@@ -193,18 +193,46 @@ pub unsafe extern "C" fn assign_entity_id(obj: *mut Json, collection: *mut i8) {
     unsafe { PlanEdit::from_raw(obj) }.set_text(c"id", &name);
 }
 
+impl PlanEdit<'_> {
+    /// Add a named item and keep the returned edit tied to this drawing.
+    /// A malformed collection is left in place.
+    pub(crate) fn append_entity(
+        &mut self,
+        collection: &CStr,
+        level: Option<&CStr>,
+    ) -> PlanEdit<'_> {
+        let Some(&initial) = collection.to_bytes().first() else {
+            return PlanEdit::missing();
+        };
+        self.default_array(collection);
+        let mut rows = self.field(collection);
+        let index = rows.view().count();
+        if !rows.append_owned(json::Owned::empty_object()) {
+            return PlanEdit::missing();
+        }
+        let mut row = rows.into_at(index);
+        row.set_text(c"id", &entity_name(initial));
+        if let Some(level) = level {
+            row.set_text(c"levelId", level);
+        }
+        row
+    }
+}
+
+/// # Safety
+/// Lend a writable drawing and terminated strings. They can belong to
+/// the drawing, so finish reading them before growing the collection.
+/// The returned row remains owned by the drawing.
 #[no_mangle]
 pub unsafe extern "C" fn create(p: *mut Json, collection: *mut i8, level: *mut i8) -> *mut Json {
-    let mut a: *mut Json = get(p, collection);
-    if a.is_null() {
-        a = put(p, collection, node(ARRAY));
+    if p.is_null() || collection.is_null() {
+        return null_mut();
     }
-    let obj: *mut Json = push(a, node(OBJECT));
-    assign_entity_id(obj, collection);
-    if !level.is_null() {
-        setstr(obj, c"levelId".as_ptr().cast_mut(), level);
-    }
-    return obj;
+    let name = unsafe { CStr::from_ptr(collection) }.to_owned();
+    let floor = (!level.is_null()).then(|| unsafe { CStr::from_ptr(level) }.to_owned());
+    unsafe { PlanEdit::from_raw(p) }
+        .append_entity(&name, floor.as_deref())
+        .as_mut_ptr()
 }
 
 fn normalize_schedules(plan: &mut PlanEdit<'_>) {

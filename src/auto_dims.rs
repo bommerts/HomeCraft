@@ -604,46 +604,63 @@ unsafe fn exterior_polygon(f: *mut DimFloor, ring: *mut Json) {
     }
 }
 
-unsafe fn room_hit(faces: *mut Faces, r: *mut Room, q: V, dir: V, result: *mut V) -> *mut Json {
-    let mut edge: i32 = -1i32;
-    let mut best: f64 = 1e+16f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*r).n {
-            {
-                let a: V = *(*r).p.offset(i as isize);
-                let b: V = *(*r).p.offset(((i + 1) % (*r).n) as isize);
-                let d: V = sub(b, a);
-                let det: f64 = cross(dir, d);
-                if fabs(det) < 1e-08f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let diff: V = sub(a, q);
-                let t: f64 = cross(diff, d) / det;
-                let s: f64 = cross(diff, dir) / det;
-                if t > 1e-06f64 && t < best && s >= (-1e-06f64) && s <= 1.0f64 + 1e-06f64 {
-                    best = t;
-                    edge = i;
-                }
-            }
-            i += 1;
+fn room_hit<'a>(
+    faces: FaceView<'_>,
+    room: i32,
+    q: V,
+    dir: V,
+    resolve: &impl Fn(*mut Json) -> PlanRef<'a>,
+) -> Option<DimensionHit> {
+    let points = faces.corners(room);
+    let mut nearest = None;
+    let mut best = 1e16;
+    for (i, (&a, &b)) in points.iter().zip(points.iter().cycle().skip(1)).enumerate() {
+        let d = sub(b, a);
+        let det = cross(dir, d);
+        if det.abs() < 1e-8 {
+            continue;
+        }
+        let diff = sub(a, q);
+        let t = cross(diff, d) / det;
+        let s = cross(diff, dir) / det;
+        if t > 1e-6 && t < best && (-1e-6..=1. + 1e-6).contains(&s) {
+            best = t;
+            nearest = Some(i);
         }
     }
-    if edge < 0 {
-        return null_mut::<Json>();
-    }
-    (*result) = add(q, mul(dir, best));
-    let index: i32 = *(*r).edges.offset(edge as isize);
-    return dim_wall_face(
-        (*(*faces).edge.offset((index / 2) as isize)).wall,
-        *result,
-        if (index & 1) != 0 { (-1i32) } else { 1 },
-    );
+    let key = *faces.boundary_edges(room).get(nearest?)?;
+    let (edge, _, _) = faces.directed(key)?;
+    let point = add(q, mul(dir, best));
+    let side = if key & 1 != 0 { -1 } else { 1 };
+    let wall = resolve(edge.wall);
+    Some(DimensionHit::new(
+        point,
+        Some(wall_face_anchor(wall, point, side)),
+        false,
+    ))
 }
 
+pub(crate) fn room_span<'a>(
+    level: &std::ffi::CStr,
+    faces: FaceView<'_>,
+    room: i32,
+    q: V,
+    axis: V,
+    resolve: impl Fn(*mut Json) -> PlanRef<'a>,
+) -> Option<json::Owned> {
+    if !contains(faces.corners(room), q) {
+        return None;
+    }
+    let hits = [
+        room_hit(faces, room, q, mul(axis, -1.), &resolve)?,
+        room_hit(faces, room, q, axis, &resolve)?,
+    ];
+    dimension_from_points(level, &hits, axis, q, c"interior", false, false)
+}
+
+/// # Safety
+/// The caller lends a terminated name, the detected room arrays and
+/// all referenced walls. The returned row is independently owned.
 #[no_mangle]
 pub unsafe extern "C" fn room_span_dim(
     level: *mut i8,
@@ -652,44 +669,15 @@ pub unsafe extern "C" fn room_span_dim(
     q: V,
     u: V,
 ) -> *mut Json {
-    if faces.is_null() || room < 0 || room >= (*faces).n {
-        return null_mut::<Json>();
+    if level.is_null() {
+        return null_mut();
     }
-    let r: *mut Room = (*faces).room.offset(room as isize);
-    if !inside(q, (*r).p, (*r).n) {
-        return null_mut::<Json>();
-    }
-    let mut hits: [DimHit; 2] = [DimHit::default(); 2];
-    {
-        let mut j: i32 = 0;
-        while j < 2 {
-            hits[j as usize].anchor = room_hit(
-                faces,
-                r,
-                q,
-                mul(u, (if j != 0 { 1 } else { (-1i32) }) as f64),
-                &raw mut hits[j as usize].p,
-            );
-            j += 1;
-        }
-    }
-    let row: *mut Json = (if !hits[0].anchor.is_null() && !hits[1].anchor.is_null() {
-        dim_from_hits(
-            level,
-            &raw mut hits as *mut DimHit,
-            2,
-            u,
-            q,
-            c"interior".as_ptr().cast_mut(),
-            false,
-            false,
-        )
-    } else {
-        null_mut::<Json>()
-    });
-    drop(hits[0].anchor);
-    drop(hits[1].anchor);
-    return row;
+    let faces = unsafe { FaceView::from_raw(faces) };
+    let level = unsafe { std::ffi::CStr::from_ptr(level) };
+    room_span(level, faces, room, q, u, |wall| unsafe {
+        PlanRef::from_raw(wall)
+    })
+    .map_or(null_mut(), json::Owned::into_raw)
 }
 
 unsafe fn duplicate_room_row(f: *mut DimFloor, first: i32, hits: *mut DimHits, u: V) -> bool {

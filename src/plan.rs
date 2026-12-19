@@ -13345,15 +13345,15 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 pt(opts, c"cursor".as_ptr().cast_mut())
             })
         };
-        let rows: *mut Json = dim_preview(q);
-        {
-            let mut j: i32 = 0;
-            while j < count(rows) {
-                dim_plan(&raw mut d, at(rows, j), true);
-                j += 1;
+        if let Some(rows) = unsafe { preview_dimensions(q) } {
+            let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+            let drawing = unsafe { PlanRef::from_raw(plan()) };
+            let mut canvas = unsafe { PlanCanvas::bind(&mut d) };
+            for row in rows {
+                let layout = DimensionLayout::new(lib, drawing, row.view());
+                draw_dimension(&mut canvas, &layout, true);
             }
         }
-        drop(rows);
     }
     if ((note_sketch() as i32) != 0
         || (note_body(app().variant.get()) as i32) != 0

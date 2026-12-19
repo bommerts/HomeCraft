@@ -1,586 +1,514 @@
 use crate::*;
+use std::ffi::CStr;
+
 #[no_mangle]
 pub extern "C" fn dim_tool(cmd: i32) -> bool {
-    return cmd == DIMENSION || (cmd >= DIM_END && cmd <= DIM_TAPE);
+    cmd == DIMENSION || (DIM_END..=DIM_TAPE).contains(&cmd)
 }
 
-fn tool_key(cmd: i32) -> *mut i8 {
-    'cases1: {
-        match cmd {
-            DIM_END => {
-                return c"end".as_ptr().cast_mut();
-            }
-            DIM_POINTS => {
-                return c"p2p".as_ptr().cast_mut();
-            }
-            DIM_INTERIOR => {
-                return c"interior".as_ptr().cast_mut();
-            }
-            DIM_RUNNING => {
-                return c"running".as_ptr().cast_mut();
-            }
-            DIM_BASELINE => {
-                return c"baseline".as_ptr().cast_mut();
-            }
-            DIM_CENTERLINE => {
-                return c"centerline".as_ptr().cast_mut();
-            }
-            DIM_ANGLE => {
-                return c"angular".as_ptr().cast_mut();
-            }
-            _ => {
-                return c"manual".as_ptr().cast_mut();
-            }
+fn tool_key(cmd: i32) -> &'static CStr {
+    match cmd {
+        DIM_END => c"end",
+        DIM_POINTS => c"p2p",
+        DIM_INTERIOR => c"interior",
+        DIM_RUNNING => c"running",
+        DIM_BASELINE => c"baseline",
+        DIM_CENTERLINE => c"centerline",
+        DIM_ANGLE => c"angular",
+        _ => c"manual",
+    }
+}
+
+struct DimensionTool<'a> {
+    lib: PlanRef<'a>,
+    drawing: PlanRef<'a>,
+    level: &'a CStr,
+    options: PlanRef<'a>,
+    prefs: PlanRef<'a>,
+    faces: FaceView<'a>,
+    zoom: f64,
+    snapping: bool,
+}
+
+/// # Safety
+/// The active editor lends the plan, options and room graph during a
+/// synchronous calculation. Finish reading before making any edits or
+/// sending window messages. Only owned results may leave this scope.
+unsafe fn tool_input<R>(read: impl FnOnce(DimensionTool<'_>) -> R) -> R {
+    let editor = app();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let prefs = unsafe { PlanRef::from_raw(editor.prefs.get()) };
+    read(DimensionTool {
+        lib: unsafe { PlanRef::from_raw(scene_library().data) },
+        drawing,
+        level: drawing.field(c"levels").at(editor.level.get()).id(),
+        options: unsafe { PlanRef::from_raw(editor.tool_options.get()) },
+        prefs,
+        faces: unsafe { FaceView::from_raw(editor.faces.as_ptr()) },
+        zoom: fmax(0.02, tool_zoom()),
+        snapping: !keydown(17) && !keydown(83) && prefs.option(c"objectSnaps", true),
+    })
+}
+
+fn pick_node(hit: DimensionHit) -> json::Owned {
+    let mut point = owned_point(hit.p);
+    if let Some(anchor) = hit.anchor {
+        point.edit().replace(c"anchor", anchor);
+    }
+    point
+}
+
+impl DimensionTool<'_> {
+    fn snap(&self, q: V) -> DimensionHit {
+        let radius = clamp(self.prefs.number(c"snapRadius", 12.), 1., 80.) / self.zoom;
+        dimension_snap(self.drawing, self.level, q, radius)
+    }
+
+    /// A stored point retains the reference picked with it even if Ctrl
+    /// has since been released or the cursor is now over a third point.
+    fn picked(&self, q: V, name: &CStr) -> DimensionHit {
+        let pick = self.options.field(name);
+        if !pick.is_null() && dist(pick.xy(), q) < 0.001 {
+            DimensionHit::new(q, pick.field(c"anchor").duplicate(), false)
+        } else if self.snapping {
+            self.snap(q)
+        } else {
+            DimensionHit::new(q, None, false)
         }
     }
-}
 
-unsafe fn snap_anchor(q: V, x: *mut V) -> *mut Json {
-    (*x) = q;
-    if (keydown(17) as i32) != 0
-        || (keydown(83) as i32) != 0
-        || !option(app().prefs.get(), c"objectSnaps".as_ptr().cast_mut(), true)
-    {
-        return null_mut::<Json>();
+    fn saved_pick(&self, q: V, name: &CStr) -> json::Owned {
+        let pick = self.options.field(name);
+        if !pick.is_null() && dist(pick.xy(), q) < 0.001 {
+            if let Some(saved) = pick.duplicate() {
+                return saved;
+            }
+        }
+        pick_node(self.picked(q, name))
     }
-    let radius: f64 = clamp(
-        number(
-            app().prefs.get(),
-            c"snapRadius".as_ptr().cast_mut(),
-            12.0f64,
-        ),
-        1.0f64,
-        80.0f64,
-    ) / fmax(0.02f64, tool_zoom());
-    return dim_snap(plan(), level_id(), q, radius, x);
-}
 
-/* A pick includes both the physical point and the reference that was active
-at that moment. Moving to a third point or releasing Ctrl must not re-snap it. */
-
-unsafe fn picked(q: V, stored: *mut i8, x: *mut V) -> *mut Json {
-    let p: *mut Json = get(app().tool_options.get(), stored);
-    if !p.is_null() && dist(xy(p), q) < 0.001f64 {
-        (*x) = q;
-        return copy(get(p, c"anchor".as_ptr().cast_mut()));
+    fn cursor(&self, raw: V, position: V, kind: i32, enabled: bool) -> (json::Owned, Option<bool>) {
+        if !enabled || !self.prefs.option(c"objectSnaps", true) {
+            return (owned_point(position), None);
+        }
+        let aim = self.snap(raw);
+        let special = matches!(
+            aim.reference().text(c"k").to_bytes(),
+            b"open" | b"wend" | b"obj" | b"cad"
+        );
+        if special
+            && self.prefs.option(c"ends", true)
+            && (dist(aim.p, raw) <= dist(position, raw) + 2.5 / self.zoom
+                || matches!(kind, SNAP_NEAR | SNAP_PERP))
+        {
+            return (pick_node(aim), Some(self.prefs.option(c"showSnap", true)));
+        }
+        let mut close = dimension_snap(self.drawing, self.level, position, 0.01);
+        close.p = position;
+        (pick_node(close), None)
     }
-    return snap_anchor(q, x);
+
+    fn pair(&self, c: V) -> Option<json::Owned> {
+        let hits = [c"a", c"b"].map(|name| self.picked(self.options.point(name), name));
+        let [a, b] = hits.each_ref().map(|p| p.p);
+        let delta = sub(b, a);
+        let mut kind = self
+            .drawing
+            .settings()
+            .field(c"dimStyle")
+            .text(c"p2pOrientation");
+        if kind.is_empty() || kind == c"auto" {
+            let between_x = c.x > fmin(a.x, b.x) && c.x < fmax(a.x, b.x);
+            let between_y = c.y > fmin(a.y, b.y) && c.y < fmax(a.y, b.y);
+            kind = if delta.y.abs() < 0.5 {
+                c"horizontal"
+            } else if delta.x.abs() < 0.5 {
+                c"vertical"
+            } else if between_x && !between_y {
+                c"horizontal"
+            } else if between_y && !between_x {
+                c"vertical"
+            } else {
+                c"aligned"
+            };
+        }
+        let axis = match kind.to_bytes() {
+            b"horizontal" => v(1., 0.),
+            b"vertical" => v(0., 1.),
+            _ => unit(delta),
+        };
+        if dot(axis, delta).abs() < 0.01 {
+            return None;
+        }
+        let mut row = dimension_from_points(self.level, &hits, axis, c, c"p2p", false, true)?;
+        row.edit().set_text(c"kind", kind);
+        row.edit().unset(c"dir");
+        row.edit()
+            .set_number(c"offset", floor(dot(sub(c, a), perp(axis)) + 0.5));
+        Some(row)
+    }
+
+    fn angle(&self, end: V) -> Option<json::Owned> {
+        make_angle(
+            self.level,
+            [
+                self.picked(self.options.point(c"a"), c"a"),
+                self.picked(end, c"cursor"),
+                self.picked(self.options.point(c"c"), c"c"),
+            ],
+        )
+    }
+
+    fn edge_near(&self, q: V) -> Option<(V, V)> {
+        let mut best = 12. / self.zoom;
+        let mut result = None;
+        let mut test = |a: V, b: V| {
+            if dist(a, b) < 0.1 {
+                return;
+            }
+            let point = closest(q, a, b);
+            let distance = dist(point, q);
+            if distance < best {
+                best = distance;
+                result = Some((point, unit(sub(b, a))));
+            }
+        };
+        let walls = self.drawing.field(c"walls");
+        for w in walls.children() {
+            if !w.is(c"levelId", self.level)
+                || !item_visible(self.drawing, c"walls", w, c"walls", false)
+                || !w.field(c"curve").is_null()
+            {
+                continue;
+            }
+            let [a, b, c, d] = WallSet::all(walls).outline(w);
+            test(a, b);
+            test(c, d);
+        }
+        for shape in self.drawing.field(c"cadShapes").children() {
+            if !shape.is(c"levelId", self.level)
+                || !item_visible(self.drawing, c"cadShapes", shape, c"cad", false)
+                || !matches!(shape.text(c"kind").to_bytes(), b"line" | b"polyline")
+            {
+                continue;
+            }
+            let pts = shape.field(c"pts");
+            let start = i32::from(!shape.flag(c"closed"));
+            for i in start..pts.count() {
+                let prev = if i == 0 { pts.count() - 1 } else { i - 1 };
+                test(pts.at(prev).xy(), pts.at(i).xy());
+            }
+        }
+        result
+    }
+
+    fn edge_angle(&self, from: V, to: V) -> Option<json::Owned> {
+        let (a, u) = self.edge_near(from)?;
+        let (b, z) = self.edge_near(to)?;
+        let det = cross(u, z);
+        if det.abs() < 1e-7 {
+            return None;
+        }
+        let center = add(a, mul(u, cross(sub(b, a), z) / det));
+        make_angle(
+            self.level,
+            [a, b, center].map(|p| DimensionHit::new(p, None, false)),
+        )
+    }
+
+    fn draw(&self, cmd: i32, from: V, to: V) -> Vec<json::Owned> {
+        let head = if self.options.field(c"a").is_null() {
+            c"press"
+        } else {
+            c"a"
+        };
+        let start = self.picked(from, head);
+        let end = self.picked(to, c"cursor");
+        let (a, b) = (start.p, end.p);
+        if dist(a, b) < 0.5 {
+            return Vec::new();
+        }
+        let u = unit(sub(b, a));
+        let style = dimension_defaults(self.lib, self.drawing);
+        let s = style.view();
+        let key = match cmd {
+            DIM_END | DIM_CENTERLINE | DIM_INTERIOR => tool_key(cmd),
+            _ => c"manual",
+        };
+        let loc = s.field(c"locate").field(key);
+        let located = locate_dimensions(
+            self.drawing,
+            self.level,
+            self.faces,
+            a,
+            b,
+            loc,
+            s.number(c"reach", 24.),
+        );
+        if located.limited {
+            return Vec::new();
+        }
+        let mut found = DimensionHits::default();
+        for pick in [&start, &end] {
+            if pick.anchor.is_some() {
+                found.push(pick.duplicate());
+            }
+        }
+        for hit in located.items {
+            found.push(hit);
+        }
+        if found.limited {
+            return Vec::new();
+        }
+        found.sort(a, u, false);
+        let points = if found.items.len() < 2 {
+            vec![start, end]
+        } else {
+            found.items
+        };
+        let widths = loc.option(c"wallWidths", true);
+        let [first, .., last] = points.as_slice() else {
+            return Vec::new();
+        };
+        if cmd == DIM_BASELINE {
+            let normal = perp(u);
+            let side = points.iter().fold(0., |s, h| s + dot(sub(h.p, a), normal));
+            let sign = if side > 0. { -1. } else { 1. };
+            let spacing = s.number(c"baselineSep", 16.);
+            return points
+                .iter()
+                .skip(1)
+                .enumerate()
+                .filter_map(|(i, h)| {
+                    let delta = sign * i as f64 * spacing;
+                    let line = add(a, mul(normal, delta));
+                    dimension_from_points(
+                        self.level,
+                        [first, h],
+                        u,
+                        line,
+                        c"baseline",
+                        false,
+                        widths,
+                    )
+                })
+                .collect();
+        }
+        let row = if cmd == DIM_END {
+            dimension_from_points(self.level, [first, last], u, a, c"end", false, widths)
+        } else {
+            let centers = cmd == DIM_CENTERLINE && s.option(c"autoCenter", true);
+            dimension_from_points(self.level, &points, u, a, tool_key(cmd), centers, widths)
+        };
+        row.into_iter().collect()
+    }
+
+    fn preview(&self, cmd: i32, dragging: bool, start: V, q: V) -> Vec<json::Owned> {
+        let o = self.options;
+        if cmd == DIM_POINTS && !o.field(c"b").is_null() {
+            return self.pair(q).into_iter().collect();
+        }
+        if cmd == DIM_ANGLE {
+            if !o.field(c"a").is_null() {
+                return self.angle(q).into_iter().collect();
+            }
+            if dragging {
+                return self.edge_angle(start, q).into_iter().collect();
+            }
+        }
+        let a = if !o.field(c"a").is_null() {
+            o.point(c"a")
+        } else if !o.field(c"c").is_null() {
+            o.point(c"c")
+        } else if dragging {
+            start
+        } else {
+            return Vec::new();
+        };
+        if dist(a, q) <= 0.5 {
+            return Vec::new();
+        }
+        if !matches!(cmd, DIM_TAPE | DIM_POINTS | DIM_ANGLE) {
+            return self.draw(cmd, a, q);
+        }
+        let mut row = json::Owned::empty_object();
+        row.edit().set_point(c"a", a);
+        row.edit().set_point(c"b", q);
+        row.edit().set_text(c"kind", c"aligned");
+        row.edit().set_number(c"offset", 0.);
+        vec![row]
+    }
 }
 
-unsafe fn keep_pick(opts: *mut Json, dest: *mut i8, source: *mut i8, q: V) {
-    let mut p: *mut Json = get(opts, source);
-    if !p.is_null() && dist(xy(p), q) < 0.001f64 {
-        put(opts, dest, copy(p));
-    } else {
-        let mut x: V = V::default();
-        let ref_: *mut Json = snap_anchor(q, &raw mut x);
-        p = put(opts, dest, point(x));
-        if !ref_.is_null() {
-            put(p, c"anchor".as_ptr().cast_mut(), ref_);
+fn make_angle(level: &CStr, hits: [DimensionHit; 3]) -> Option<json::Owned> {
+    let [a, b, c] = hits.each_ref().map(|p| p.p);
+    if dist(c, a) < 0.5 || dist(c, b) < 0.5 {
+        return None;
+    }
+    let mut draft = json::Owned::empty_object();
+    let mut row = draft.edit();
+    row.set_text(c"levelId", level);
+    row.set_text(c"kind", c"angular");
+    row.set_text(c"tool", c"angular");
+    row.set_point(c"a", a);
+    row.set_point(c"b", b);
+    row.set_point(c"c", c);
+    row.set_number(c"offset", dist(b, c));
+    for (i, hit) in hits.into_iter().enumerate() {
+        if hit.anchor.is_some() {
+            set_dimension_option(&mut row, c"anchors", i as i32, hit.anchor);
         }
     }
+    Some(draft)
 }
 
+unsafe fn keep_pick(dest: &CStr, source: &CStr, point: V) {
+    let pick = unsafe { tool_input(|input| input.saved_pick(point, source)) };
+    unsafe { PlanEdit::from_raw(app().tool_options.get()) }.replace(dest, pick);
+}
+
+/// # Safety
+/// Use on the active editor thread during a dimension gesture.
 #[no_mangle]
 pub unsafe extern "C" fn dim_motion(raw: V, keys: u64) -> V {
-    let opts: *mut Json = app().tool_options.get();
-    let ctrl: bool = (keys & 8u64) != 0 || (keydown(17) as i32) != 0;
-    let shift: bool = (keys & 4u64) != 0 || (keydown(16) as i32) != 0;
-    let suspend: bool = keydown(83);
-    if app().variant.get() == DIM_POINTS && !get(opts, c"b".as_ptr().cast_mut()).is_null() {
-        app().snap_active.set(false);
+    if !on_editor_thread() {
         return raw;
     }
-    let mut origin: *mut Json = get(
-        opts,
-        if app().variant.get() == DIM_ANGLE {
-            c"c".as_ptr().cast_mut()
-        } else {
-            c"a".as_ptr().cast_mut()
-        },
-    );
-    if origin.is_null() && app().drag.get() == 1 {
-        origin = get(opts, c"press".as_ptr().cast_mut());
+    let editor = app();
+    let options = unsafe { PlanRef::from_raw(editor.tool_options.get()) };
+    let variant = editor.variant.get();
+    if variant == DIM_POINTS && !options.field(c"b").is_null() {
+        editor.snap_active.set(false);
+        return raw;
     }
-    let save: V = app().start.get();
-    if !origin.is_null() {
-        app().start.set(xy(origin));
+    let ctrl = keys & 8 != 0 || keydown(17);
+    let shift = keys & 4 != 0 || keydown(16);
+    let suspend = keydown(83);
+    let mut first = options.field(if variant == DIM_ANGLE { c"c" } else { c"a" });
+    if first.is_null() && editor.drag.get() == 1 {
+        first = options.field(c"press");
     }
-    let mut q: V = snap_position(
-        raw,
-        (origin != (null_mut::<c_void>() as *mut Json)),
-        ctrl,
-        suspend,
-        shift,
-    );
-    app().start.set(save);
-    let mut ref_: *mut Json = null_mut::<Json>();
-    if !ctrl
-        && !suspend
-        && (option(app().prefs.get(), c"objectSnaps".as_ptr().cast_mut(), true) as i32) != 0
-    {
-        let mut aim: V = V::default();
-        let radius: f64 = clamp(
-            number(
-                app().prefs.get(),
-                c"snapRadius".as_ptr().cast_mut(),
-                12.0f64,
-            ),
-            1.0f64,
-            80.0f64,
-        ) / fmax(0.02f64, tool_zoom());
-        ref_ = dim_snap(plan(), level_id(), raw, radius, &raw mut aim);
-        let special: bool = !ref_.is_null()
-            && !is(ref_, c"k".as_ptr().cast_mut(), c"wpt".as_ptr().cast_mut())
-            && ((is(ref_, c"k".as_ptr().cast_mut(), c"open".as_ptr().cast_mut()) as i32) != 0
-                || (is(ref_, c"k".as_ptr().cast_mut(), c"wend".as_ptr().cast_mut()) as i32) != 0
-                || (is(ref_, c"k".as_ptr().cast_mut(), c"obj".as_ptr().cast_mut()) as i32) != 0
-                || (is(ref_, c"k".as_ptr().cast_mut(), c"cad".as_ptr().cast_mut()) as i32) != 0);
-        if ((special as i32) != 0
-            && (option(app().prefs.get(), c"ends".as_ptr().cast_mut(), true) as i32) != 0
-            && (dist(aim, raw) <= dist(q, raw) + 2.5f64 / fmax(0.02f64, tool_zoom())
-                || app().snap_kind.get() == SNAP_NEAR
-                || app().snap_kind.get() == SNAP_PERP))
-        {
-            q = aim;
-            app().snapped.set(q);
-            app().snap_kind.set(SNAP_END);
-            app().snap_active.set(option(
-                app().prefs.get(),
-                c"showSnap".as_ptr().cast_mut(),
-                true,
-            ));
-        } else {
-            drop(ref_);
-            ref_ = dim_snap(plan(), level_id(), q, 0.01f64, &raw mut aim);
-        }
-    }
-    let cursor: *mut Json = put(opts, c"cursor".as_ptr().cast_mut(), point(q));
-    if !ref_.is_null() {
-        put(cursor, c"anchor".as_ptr().cast_mut(), ref_);
-    }
-    return q;
-}
-
-unsafe fn accept_rows(rows: *mut Json) {
-    if count(rows) == 0 {
-        drop(rows);
-        return;
-    }
-    select_one(null_mut::<Json>());
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            {
-                let row: *mut Json = create(plan(), c"dimensions".as_ptr().cast_mut(), level_id());
-                merge_fields(row, at(rows, i));
-                if (i < ((size_of::<[*mut Json; 4095]>() / size_of::<*mut Json>()) as i32) + 1) {
-                    toggle_selection(row);
-                }
-            }
-            i += 1;
-        }
-    }
-    drop(rows);
-    changed(true);
-}
-
-unsafe fn make_pair(a: V, b: V, c: V, anchor_a: *mut Json, anchor_b: *mut Json) -> *mut Json {
-    let x: V = sub(b, a);
-    let mut kind: *mut i8 = text(
-        get(settings(plan()), c"dimStyle".as_ptr().cast_mut()),
-        c"p2pOrientation".as_ptr().cast_mut(),
-    );
-    if (*kind) == 0 || strcmp(kind, c"auto".as_ptr().cast_mut()) == 0 {
-        let between_x: bool = c.x > fmin(a.x, b.x) && c.x < fmax(a.x, b.x);
-        let between_y: bool = c.y > fmin(a.y, b.y) && c.y < fmax(a.y, b.y);
-        kind = (if fabs(x.y) < 0.5f64 {
-            c"horizontal".as_ptr().cast_mut()
-        } else {
-            (if fabs(x.x) < 0.5f64 {
-                c"vertical".as_ptr().cast_mut()
-            } else {
-                (if (between_x as i32) != 0 && !between_y {
-                    c"horizontal".as_ptr().cast_mut()
-                } else {
-                    (if (between_y as i32) != 0 && !between_x {
-                        c"vertical".as_ptr().cast_mut()
-                    } else {
-                        c"aligned".as_ptr().cast_mut()
-                    })
-                })
-            })
-        });
-    }
-    let u: V = if strcmp(kind, c"horizontal".as_ptr().cast_mut()) == 0 {
-        v(1.0f64, 0.0f64)
-    } else {
-        (if strcmp(kind, c"vertical".as_ptr().cast_mut()) == 0 {
-            v(0.0f64, 1.0f64)
-        } else {
-            unit(x)
-        })
+    let origin = (!first.is_null()).then(|| first.xy());
+    let position = {
+        let _start = origin.map(|xy| TemporaryCell::new(&editor.start, xy));
+        unsafe { snap_position(raw, origin.is_some(), ctrl, suspend, shift) }
     };
-    if fabs(dot(u, x)) < 0.01f64 {
-        return null_mut::<Json>();
+    let (cursor, snap) = unsafe {
+        tool_input(|input| input.cursor(raw, position, editor.snap_kind.get(), !ctrl && !suspend))
+    };
+    let q = cursor.view().xy();
+    if let Some(show) = snap {
+        editor.snapped.set(q);
+        editor.snap_kind.set(SNAP_END);
+        editor.snap_active.set(show);
     }
-    let mut hits: [DimHit; 2] = [
-        DimHit {
-            p: a,
-            anchor: anchor_a,
-            ..Default::default()
-        },
-        DimHit {
-            p: b,
-            anchor: anchor_b,
-            ..Default::default()
-        },
-    ];
-    let d: *mut Json = dim_from_hits(
-        level_id(),
-        &raw mut hits as *mut DimHit,
-        2,
-        u,
-        c,
-        c"p2p".as_ptr().cast_mut(),
-        false,
-        true,
-    );
-    setstr(d, c"kind".as_ptr().cast_mut(), kind);
-    unset(d, c"dir".as_ptr().cast_mut());
-    setnum(
-        d,
-        c"offset".as_ptr().cast_mut(),
-        floor(dot(sub(c, a), perp(u)) + 0.5f64),
-    );
-    return d;
+    unsafe { PlanEdit::from_raw(editor.tool_options.get()) }.replace(c"cursor", cursor);
+    q
 }
 
-unsafe fn make_angle(c: V, a: V, b: V, ac: *mut Json, aa: *mut Json, ab: *mut Json) -> *mut Json {
-    if dist(c, a) < 0.5f64 || dist(c, b) < 0.5f64 {
-        return null_mut::<Json>();
+pub(crate) fn insert_dimensions(
+    mut plan: PlanEdit<'_>,
+    level: &CStr,
+    rows: Vec<json::Owned>,
+) -> std::ops::Range<i32> {
+    let first = plan.view().field(c"dimensions").count();
+    for row in rows {
+        plan.append_entity(c"dimensions", Some(level)).merge(row);
     }
-    let d: *mut Json = node(OBJECT);
-    setstr(d, c"levelId".as_ptr().cast_mut(), level_id());
-    setstr(
-        d,
-        c"kind".as_ptr().cast_mut(),
-        c"angular".as_ptr().cast_mut(),
-    );
-    setstr(
-        d,
-        c"tool".as_ptr().cast_mut(),
-        c"angular".as_ptr().cast_mut(),
-    );
-    setpt(d, c"a".as_ptr().cast_mut(), a);
-    setpt(d, c"b".as_ptr().cast_mut(), b);
-    setpt(d, c"c".as_ptr().cast_mut(), c);
-    setnum(d, c"offset".as_ptr().cast_mut(), dist(b, c));
-    if !aa.is_null() {
-        set_dimension_option(
-            &mut PlanEdit::from_raw(d),
-            c"anchors",
-            0,
-            PlanRef::from_raw(aa).duplicate(),
-        );
-    }
-    if !ab.is_null() {
-        set_dimension_option(
-            &mut PlanEdit::from_raw(d),
-            c"anchors",
-            1,
-            PlanRef::from_raw(ab).duplicate(),
-        );
-    }
-    if !ac.is_null() {
-        set_dimension_option(
-            &mut PlanEdit::from_raw(d),
-            c"anchors",
-            2,
-            PlanRef::from_raw(ac).duplicate(),
-        );
-    }
-    return d;
+    first..plan.view().field(c"dimensions").count()
 }
 
-unsafe fn test_edge(a: V, b: V, q: V, best: *mut f64, base: *mut V, axis: *mut V) {
-    if dist(a, b) < 0.1f64 {
-        return;
+fn native_rows(rows: Vec<json::Owned>) -> *mut Json {
+    let mut array = json::Owned::empty_array();
+    for row in rows {
+        array.edit().append_owned(row);
     }
-    let m: V = closest(q, a, b);
-    if dist(m, q) < (*best) {
-        (*best) = dist(m, q);
-        (*base) = m;
-        (*axis) = unit(sub(b, a));
-    }
+    array.into_raw()
 }
 
-unsafe fn edge_near(q: V, base: *mut V, axis: *mut V) -> bool {
-    let radius: f64 = 12.0f64 / fmax(0.02f64, tool_zoom());
-    let mut best: f64 = radius;
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    let cad: *mut Json = get(plan(), c"cadShapes".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !here(w)
-                    || !object_visible(plan(), w, c"walls".as_ptr().cast_mut(), false)
-                    || !get(w, c"curve".as_ptr().cast_mut()).is_null()
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut c: [V; 4] = [V::default(); 4];
-                outline(walls, w, &raw mut c as *mut V);
-                test_edge(c[0], c[1], q, &raw mut best, base, axis);
-                test_edge(c[2], c[3], q, &raw mut best, base, axis);
-            }
-            i += 1;
-        }
+/// # Safety
+/// The active drawing, room graph and tool settings must be readable
+/// on the editor thread for the duration of the calculation.
+pub(crate) unsafe fn dimension_rows(cmd: i32, from: V, to: V) -> Vec<json::Owned> {
+    if !on_editor_thread() {
+        return Vec::new();
     }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(cad) {
-            {
-                let o: *mut Json = at(cad, i);
-                let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                if !here(o)
-                    || !object_visible(plan(), o, c"cad".as_ptr().cast_mut(), false)
-                    || (!is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut())
-                        && !is(
-                            o,
-                            c"kind".as_ptr().cast_mut(),
-                            c"polyline".as_ptr().cast_mut(),
-                        ))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                {
-                    let mut j: i32 = if (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0 {
-                        0
-                    } else {
-                        1
-                    };
-                    while j < count(pts) {
-                        test_edge(
-                            xy(at(pts, ((j + count(pts)) - 1) % count(pts))),
-                            xy(at(pts, j)),
-                            q,
-                            &raw mut best,
-                            base,
-                            axis,
-                        );
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    return best < radius;
+    unsafe { tool_input(|input| input.draw(cmd, from, to)) }
 }
 
-unsafe fn edge_angle(from: V, to: V) -> *mut Json {
-    let mut a: V = V::default();
-    let mut b: V = V::default();
-    let mut u: V = V::default();
-    let mut z: V = V::default();
-    if !edge_near(from, &raw mut a, &raw mut u) || !edge_near(to, &raw mut b, &raw mut z) {
-        return null_mut::<Json>();
-    }
-    let det: f64 = cross(u, z);
-    if fabs(det) < 1e-07f64 {
-        return null_mut::<Json>();
-    }
-    let center: V = add(a, mul(u, cross(sub(b, a), z) / det));
-    return make_angle(
-        center,
-        a,
-        b,
-        null_mut::<Json>(),
-        null_mut::<Json>(),
-        null_mut::<Json>(),
-    );
-}
-
+/// # Safety
+/// Same as dimension_rows. The caller owns the returned row array.
 #[no_mangle]
 pub unsafe extern "C" fn drawn_dimensions(cmd: i32, from: V, to: V) -> *mut Json {
-    let mut a: V = V::default();
-    let mut b: V = V::default();
-    let aa: *mut Json = picked(
-        from,
-        if !get(app().tool_options.get(), c"a".as_ptr().cast_mut()).is_null() {
-            c"a".as_ptr().cast_mut()
-        } else {
-            c"press".as_ptr().cast_mut()
-        },
-        &raw mut a,
-    );
-    let ab: *mut Json = picked(to, c"cursor".as_ptr().cast_mut(), &raw mut b);
-    let rows: *mut Json = node(ARRAY);
-    if dist(a, b) < 0.5f64 {
-        drop(aa);
-        drop(ab);
-        return rows;
+    native_rows(unsafe { dimension_rows(cmd, from, to) })
+}
+
+/// # Safety
+/// The drawing and current tool state are readable on this editor thread.
+pub(crate) unsafe fn preview_dimensions(q: V) -> Option<Vec<json::Owned>> {
+    if !on_editor_thread() {
+        return None;
     }
-    let u: V = unit(sub(b, a));
-    let normal: V = perp(u);
-    let s: *mut Json = dim_defaults(plan());
-    let loc: *mut Json = get(
-        get(s, c"locate".as_ptr().cast_mut()),
-        if cmd == DIM_END {
-            c"end".as_ptr().cast_mut()
-        } else {
-            (if cmd == DIM_CENTERLINE {
-                c"centerline".as_ptr().cast_mut()
-            } else {
-                (if cmd == DIM_INTERIOR {
-                    c"interior".as_ptr().cast_mut()
-                } else {
-                    c"manual".as_ptr().cast_mut()
-                })
-            })
-        },
-    );
-    let mut located: DimHits = locate_dims(
-        plan(),
-        level_id(),
-        app().faces.as_ptr(),
-        a,
-        b,
-        loc,
-        number(s, c"reach".as_ptr().cast_mut(), 24.0f64),
-    );
-    let mut found: DimHits = DimHits {
-        limited: located.limited,
-        ..Default::default()
-    };
-    if !aa.is_null() {
-        dim_hit(&raw mut found, a, copy(aa), false);
+    let cmd = app().variant.get();
+    if !dim_tool(cmd) {
+        return None;
     }
-    if !ab.is_null() {
-        dim_hit(&raw mut found, b, copy(ab), false);
-    }
-    {
-        let mut i: i32 = 0;
-        while i < located.n {
-            {
-                let h: *mut DimHit = located.hits.offset(i as isize);
-                dim_hit(&raw mut found, (*h).p, (*h).anchor, (*h).center);
-                (*h).anchor = null_mut::<Json>();
-            }
-            i += 1;
-        }
-    }
-    free_dim_hits(&raw mut located);
-    dim_sort_auto(&raw mut found, a, u);
-    if found.n < 2 && !found.limited {
-        free_dim_hits(&raw mut found);
-        dim_hit(&raw mut found, a, copy(aa), false);
-        dim_hit(&raw mut found, b, copy(ab), false);
-    }
-    let widths: bool = option(loc, c"wallWidths".as_ptr().cast_mut(), true);
-    if !found.limited && found.n >= 2 {
-        if cmd == DIM_BASELINE {
-            let mut side: f64 = 0.0f64;
-            {
-                let mut i: i32 = 0;
-                while i < found.n {
-                    side += dot(sub((*found.hits.offset(i as isize)).p, a), normal);
-                    i += 1;
-                }
-            }
-            {
-                let mut i: i32 = 1;
-                while i < found.n {
-                    {
-                        let mut pair: [DimHit; 2] =
-                            [*found.hits.offset(0isize), *found.hits.offset(i as isize)];
-                        let line: V = add(
-                            a,
-                            mul(
-                                normal,
-                                (((if side > 0.0f64 { (-1i32) } else { 1 }) * (i - 1)) as f64)
-                                    * number(s, c"baselineSep".as_ptr().cast_mut(), 16.0f64),
-                            ),
-                        );
-                        push(
-                            rows,
-                            dim_from_hits(
-                                level_id(),
-                                &raw mut pair as *mut DimHit,
-                                2,
-                                u,
-                                line,
-                                c"baseline".as_ptr().cast_mut(),
-                                false,
-                                widths,
-                            ),
-                        );
-                    }
-                    i += 1;
-                }
-            }
-        } else if cmd == DIM_END {
-            let mut pair: [DimHit; 2] = [
-                *found.hits.offset(0isize),
-                *found.hits.offset((found.n - 1) as isize),
-            ];
-            push(
-                rows,
-                dim_from_hits(
-                    level_id(),
-                    &raw mut pair as *mut DimHit,
-                    2,
-                    u,
-                    a,
-                    c"end".as_ptr().cast_mut(),
-                    false,
-                    widths,
-                ),
-            );
-        } else {
-            push(
-                rows,
-                dim_from_hits(
-                    level_id(),
-                    found.hits,
-                    found.n,
-                    u,
-                    a,
-                    tool_key(cmd),
-                    cmd == DIM_CENTERLINE
-                        && (option(s, c"autoCenter".as_ptr().cast_mut(), true) as i32) != 0,
-                    widths,
-                ),
-            );
-        }
-    }
-    free_dim_hits(&raw mut found);
-    drop(aa);
-    drop(ab);
-    drop(s);
-    return rows;
+    Some(unsafe {
+        tool_input(|input| input.preview(cmd, app().drag.get() == 1, app().start.get(), q))
+    })
+}
+
+/// # Safety
+/// Same as preview_dimensions. Release the returned tree after use.
+#[no_mangle]
+pub unsafe extern "C" fn dim_preview(q: V) -> *mut Json {
+    unsafe { preview_dimensions(q) }.map_or(null_mut(), native_rows)
 }
 
 unsafe fn clear_dimension() {
-    let o: *mut Json = app().tool_options.get();
-    unset(o, c"a".as_ptr().cast_mut());
-    unset(o, c"b".as_ptr().cast_mut());
-    unset(o, c"c".as_ptr().cast_mut());
-    unset(o, c"start".as_ptr().cast_mut());
-    unset(o, c"cursor".as_ptr().cast_mut());
-    unset(o, c"press".as_ptr().cast_mut());
+    let mut options = unsafe { PlanEdit::from_raw(app().tool_options.get()) };
+    for key in [c"a", c"b", c"c", c"start", c"cursor", c"press"] {
+        options.unset(key);
+    }
     app().snap_active.set(false);
-    redraw();
-    status();
+    unsafe {
+        redraw();
+        status();
+    }
+}
+
+/// Clearing the tool can dispatch editor messages. Only publish the
+/// detached rows if the same tool and drawing are still current.
+unsafe fn finish_dimension(rows: Vec<json::Owned>) {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let variant = app().variant.get();
+    let options = app().tool_options.get();
+    unsafe { clear_dimension() };
+    if rows.is_empty()
+        || !mark.current()
+        || variant != app().variant.get()
+        || options != app().tool_options.get()
+    {
+        return;
+    }
+    let level = unsafe { PlanRef::from_raw(plan()) }
+        .field(c"levels")
+        .at(app().level.get())
+        .id()
+        .to_owned();
+    let added = insert_dimensions(unsafe { PlanEdit::from_raw(plan()) }, &level, rows);
+    if added.is_empty() {
+        return;
+    }
+    unsafe { select_one(null_mut()) };
+    let dimensions = unsafe { PlanRef::from_raw(plan()) }.field(c"dimensions");
+    for i in added.take(1 + app().others.as_array_of_cells().len()) {
+        // SAFETY: selection changes only the editor's identity slots.
+        unsafe { toggle_selection(dimensions.at(i).as_ptr().cast_mut()) };
+    }
+    unsafe { changed(true) };
 }
 
 fn tape_text(plan: PlanRef<'_>, a: V, b: V) -> std::ffi::CString {
@@ -596,379 +524,277 @@ fn tape_text(plan: PlanRef<'_>, a: V, b: V) -> std::ffi::CString {
     .unwrap_or_default()
 }
 
+fn hint(
+    cmd: i32,
+    drawing: PlanRef<'_>,
+    opts: PlanRef<'_>,
+    dragging: bool,
+    start: V,
+    end: V,
+    mouse: V,
+) -> Option<Vec<u16>> {
+    let first = !opts.field(c"a").is_null();
+    let msg: &[u16] = match cmd {
+        DIM_POINTS if !opts.field(c"b").is_null() => {
+            wide_str!("Click to place the dimension line. Esc goes back.")
+        }
+        DIM_POINTS if first => wide_str!("Click the second point. Esc goes back."),
+        DIM_POINTS => wide_str!("Pick two points, then click to position the line."),
+        DIM_ANGLE if opts.field(c"c").is_null() => {
+            wide_str!("Drag between straight edges or click the vertex and then both sides.")
+        }
+        DIM_ANGLE if first => wide_str!("Pick the second side of the angle."),
+        DIM_ANGLE => wide_str!("Pick the first side of the angle."),
+        DIM_TAPE if first || dragging || !opts.text(c"last").is_empty() => {
+            let mut msg = vec![0; 384];
+            if first || dragging {
+                let a = if first { opts.point(c"a") } else { start };
+                let b = if dragging {
+                    end
+                } else if !opts.field(c"cursor").is_null() {
+                    opts.point(c"cursor")
+                } else {
+                    mouse
+                };
+                write_wide(&mut msg, &tape_text(drawing, a, b));
+            } else {
+                write_wide(&mut msg, opts.text(c"last"));
+            }
+            return Some(msg);
+        }
+        DIM_TAPE => wide_str!("Drag or click two points to measure without placing a dimension."),
+        _ if first => wide_str!("Click the end of the measurement. Esc cancels."),
+        DIM_END => {
+            wide_str!("Click a wall to measure its run or draw across the features to measure.")
+        }
+        DIM_INTERIOR => {
+            wide_str!("Click inside a room to measure both spans or draw across walls.")
+        }
+        _ => return None,
+    };
+    Some(msg.to_vec())
+}
+
+/// # Safety
+/// The active plan and tool settings are readable. The status bar
+/// borrows the returned message until the next hint on this thread.
 #[no_mangle]
 pub unsafe extern "C" fn dim_hint() -> *mut u16 {
-    // The native status bar reads this until the next hint on its UI thread.
-    thread_local! {static BUFFER: std::cell::Cell<[u16;384]>=const {std::cell::Cell::new([0;384])};}
+    thread_local! {static BUFFER:std::cell::Cell<[u16;384]>=const{std::cell::Cell::new([0;384])};}
+    if !on_editor_thread() {
+        return null_mut();
+    }
+    let editor = app();
+    let Some(text) = hint(
+        editor.variant.get(),
+        unsafe { PlanRef::from_raw(plan()) },
+        unsafe { PlanRef::from_raw(editor.tool_options.get()) },
+        editor.drag.get() == 1,
+        editor.start.get(),
+        editor.end.get(),
+        editor.mouse.get(),
+    ) else {
+        return null_mut();
+    };
     let mut msg = [0u16; 384];
-    let o: *mut Json = app().tool_options.get();
-    let first: bool = (get(o, c"a".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
-    if app().variant.get() == DIM_POINTS {
-        return if !get(o, c"b".as_ptr().cast_mut()).is_null() {
-            wide_ptr!("Click to place the dimension line. Esc goes back.")
-        } else {
-            (if (first as i32) != 0 {
-                wide_ptr!("Click the second point. Esc goes back.")
-            } else {
-                wide_ptr!("Pick two points, then click to position the line.")
-            })
-        };
-    }
-    if app().variant.get() == DIM_ANGLE {
-        return if !get(o, c"c".as_ptr().cast_mut()).is_null() {
-            (if (first as i32) != 0 {
-                wide_ptr!("Pick the second side of the angle.")
-            } else {
-                wide_ptr!("Pick the first side of the angle.")
-            })
-        } else {
-            wide_ptr!("Drag between straight edges or click the vertex and then both sides.")
-        };
-    }
-    if app().variant.get() == DIM_TAPE {
-        if (first as i32) != 0 || app().drag.get() == 1 {
-            let buf = tape_text(
-                PlanRef::from_raw(plan()),
-                if (first as i32) != 0 {
-                    pt(o, c"a".as_ptr().cast_mut())
-                } else {
-                    app().start.get()
-                },
-                if app().drag.get() == 1 {
-                    app().end.get()
-                } else {
-                    (if !get(o, c"cursor".as_ptr().cast_mut()).is_null() {
-                        pt(o, c"cursor".as_ptr().cast_mut())
-                    } else {
-                        app().mouse.get()
-                    })
-                },
-            );
-            write_wide(&mut msg, &buf);
-            return BUFFER.with(|buffer| {
-                buffer.set(msg);
-                buffer.as_ptr().cast()
-            });
-        }
-        if (*text(o, c"last".as_ptr().cast_mut())) != 0 {
-            write_wide(&mut msg, PlanRef::from_raw(o).text(c"last"));
-            return BUFFER.with(|buffer| {
-                buffer.set(msg);
-                buffer.as_ptr().cast()
-            });
-        }
-        return wide_ptr!("Drag or click two points to measure without placing a dimension.");
-    }
-    if first {
-        return wide_ptr!("Click the end of the measurement. Esc cancels.");
-    }
-    if app().variant.get() == DIM_END {
-        return wide_ptr!(
-            "Click a wall to measure its run or draw across the features to measure."
-        );
-    }
-    if app().variant.get() == DIM_INTERIOR {
-        return wide_ptr!("Click inside a room to measure both spans or draw across walls.");
-    }
-    return null_mut::<u16>();
+    let n = text.len().min(msg.len() - 1);
+    msg[..n].copy_from_slice(&text[..n]);
+    BUFFER.with(|buffer| {
+        buffer.set(msg);
+        buffer.as_ptr().cast()
+    })
 }
 
-unsafe fn pair_row(o: *mut Json, c: V) -> *mut Json {
-    let mut a: V = V::default();
-    let mut b: V = V::default();
-    let aa: *mut Json = picked(
-        pt(o, c"a".as_ptr().cast_mut()),
-        c"a".as_ptr().cast_mut(),
-        &raw mut a,
-    );
-    let ab: *mut Json = picked(
-        pt(o, c"b".as_ptr().cast_mut()),
-        c"b".as_ptr().cast_mut(),
-        &raw mut b,
-    );
-    let row: *mut Json = make_pair(a, b, c, aa, ab);
-    drop(aa);
-    drop(ab);
-    return row;
-}
-
-unsafe fn angle_row(o: *mut Json, end: V) -> *mut Json {
-    let mut a: V = V::default();
-    let mut b: V = V::default();
-    let mut c: V = V::default();
-    let ac: *mut Json = picked(
-        pt(o, c"c".as_ptr().cast_mut()),
-        c"c".as_ptr().cast_mut(),
-        &raw mut c,
-    );
-    let aa: *mut Json = picked(
-        pt(o, c"a".as_ptr().cast_mut()),
-        c"a".as_ptr().cast_mut(),
-        &raw mut a,
-    );
-    let ab: *mut Json = picked(end, c"cursor".as_ptr().cast_mut(), &raw mut b);
-    let row: *mut Json = make_angle(c, a, b, ac, aa, ab);
-    drop(aa);
-    drop(ab);
-    drop(ac);
-    return row;
-}
-
-unsafe fn one_dim(d: *mut Json) {
-    if d.is_null() {
-        return;
+unsafe fn finish_single(row: Option<json::Owned>) {
+    if let Some(row) = row {
+        unsafe { finish_dimension(vec![row]) };
     }
-    let rows: *mut Json = node(ARRAY);
-    push(rows, d);
-    clear_dimension();
-    accept_rows(rows);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_click(q: V) -> bool {
-    let cmd: i32 = app().variant.get();
-    let o: *mut Json = app().tool_options.get();
+    if !on_editor_thread() {
+        return false;
+    }
+    let editor = app();
+    let cmd = editor.variant.get();
     if !dim_tool(cmd) {
         return false;
     }
-    if cmd == DIM_POINTS && !get(o, c"b".as_ptr().cast_mut()).is_null() {
-        one_dim(pair_row(o, q));
+    if cmd == DIM_POINTS
+        && !unsafe { PlanRef::from_raw(editor.tool_options.get()) }
+            .field(c"b")
+            .is_null()
+    {
+        let row = unsafe { tool_input(|input| input.pair(q)) };
+        unsafe { finish_single(row) };
         return true;
     }
-    let b: V = dim_motion(
-        q,
-        if app().press_button.get() == 1u32 {
-            app().press_keys.get()
-        } else {
-            0u64
-        },
-    );
-    if cmd == DIM_ANGLE && !get(o, c"c".as_ptr().cast_mut()).is_null() {
-        if dist(pt(o, c"c".as_ptr().cast_mut()), b) < 0.5f64 {
+    let keys = if editor.press_button.get() == 1 {
+        editor.press_keys.get()
+    } else {
+        0
+    };
+    let b = unsafe { dim_motion(q, keys) };
+    let o = unsafe { PlanRef::from_raw(editor.tool_options.get()) };
+    if cmd == DIM_ANGLE && !o.field(c"c").is_null() {
+        if dist(o.point(c"c"), b) < 0.5 {
             return true;
         }
-        if get(o, c"a".as_ptr().cast_mut()).is_null() {
-            keep_pick(
-                o,
-                c"a".as_ptr().cast_mut(),
-                c"cursor".as_ptr().cast_mut(),
-                b,
-            );
-            redraw();
-            status();
+        if o.field(c"a").is_null() {
+            unsafe {
+                keep_pick(c"a", c"cursor", b);
+                redraw();
+                status();
+            }
         } else {
-            one_dim(angle_row(o, b));
+            let row = unsafe { tool_input(|input| input.angle(b)) };
+            unsafe { finish_single(row) };
         }
         return true;
     }
-    if !get(o, c"a".as_ptr().cast_mut()).is_null() {
-        let a: V = pt(o, c"a".as_ptr().cast_mut());
-        if dist(a, b) >= 0.5f64 {
-            dim_draw(a, b);
+    if !o.field(c"a").is_null() {
+        let a = o.point(c"a");
+        if dist(a, b) >= 0.5 {
+            unsafe { dim_draw(a, b) };
         }
         return true;
     }
-    setpt(o, c"start".as_ptr().cast_mut(), q);
-    keep_pick(
-        o,
-        c"press".as_ptr().cast_mut(),
-        c"cursor".as_ptr().cast_mut(),
-        b,
-    );
-    return false;
+    unsafe { PlanEdit::from_raw(editor.tool_options.get()) }.set_point(c"start", q);
+    unsafe { keep_pick(c"press", c"cursor", b) };
+    false
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_draw(a: V, b: V) -> bool {
-    let cmd: i32 = app().variant.get();
-    let o: *mut Json = app().tool_options.get();
+    if !on_editor_thread() {
+        return false;
+    }
+    let editor = app();
+    let cmd = editor.variant.get();
     if !dim_tool(cmd) {
         return false;
     }
-    let raw: V = if !get(o, c"start".as_ptr().cast_mut()).is_null() {
-        pt(o, c"start".as_ptr().cast_mut())
-    } else {
-        a
-    };
-    let click: bool = ((if !get(o, c"start".as_ptr().cast_mut()).is_null() {
-        dist(raw, app().mouse.get())
+    let opts = unsafe { PlanRef::from_raw(editor.tool_options.get()) };
+    let started = !opts.field(c"start").is_null();
+    let first = opts.field(c"a").is_null();
+    let raw = if started { opts.point(c"start") } else { a };
+    let movement = if started {
+        dist(raw, editor.mouse.get())
     } else {
         dist(a, b)
-    }) * fmax(0.02f64, tool_zoom())
-        <= 6.0f64
-        && get(o, c"a".as_ptr().cast_mut()).is_null()
-        && (app().typed.get()[0]) == 0);
-    unset(o, c"start".as_ptr().cast_mut());
+    };
+    let click = movement * fmax(0.02, tool_zoom()) <= 6. && first && editor.typed.get()[0] == 0;
+    unsafe { PlanEdit::from_raw(editor.tool_options.get()) }.unset(c"start");
     if cmd == DIM_ANGLE {
-        let row: *mut Json = (if (click as i32) != 0 {
-            null_mut::<Json>()
+        let row = if click {
+            None
         } else {
-            edge_angle(raw, b)
-        });
-        if !row.is_null() {
-            one_dim(row);
+            unsafe { tool_input(|input| input.edge_angle(raw, b)) }
+        };
+        if let Some(row) = row {
+            unsafe { finish_dimension(vec![row]) };
         } else {
-            keep_pick(o, c"c".as_ptr().cast_mut(), c"press".as_ptr().cast_mut(), a);
+            unsafe { keep_pick(c"c", c"press", a) };
             if !click {
-                keep_pick(
-                    o,
-                    c"a".as_ptr().cast_mut(),
-                    c"cursor".as_ptr().cast_mut(),
-                    b,
-                );
+                unsafe { keep_pick(c"a", c"cursor", b) };
             }
-            unset(o, c"press".as_ptr().cast_mut());
-            redraw();
-            status();
+            unsafe { PlanEdit::from_raw(editor.tool_options.get()) }.unset(c"press");
+            unsafe {
+                redraw();
+                status();
+            }
         }
         return true;
     }
-    if (click as i32) != 0 && (cmd == DIM_END || cmd == DIM_INTERIOR) {
-        if cmd == DIM_END {
-            let w: *mut Json = nearest_wall(
-                raw,
-                12.0f64 / fmax(tool_zoom(), 0.02f64),
-                null_mut::<Json>(),
-            );
-            let row: *mut Json = dim_end_to_end(plan(), app().faces.as_ptr(), w, raw);
-            if !row.is_null() {
-                one_dim(row);
-                return true;
-            }
-        } else {
-            let i: i32 = room_at(app().faces.as_ptr(), raw);
-            if i >= 0 {
-                let rows: *mut Json = node(ARRAY);
-                {
-                    let mut k: i32 = 0;
-                    while k < 2 {
-                        push(
-                            rows,
-                            room_span_dim(
-                                level_id(),
-                                app().faces.as_ptr(),
-                                i,
-                                raw,
-                                if k != 0 {
-                                    v(0.0f64, 1.0f64)
-                                } else {
-                                    v(1.0f64, 0.0f64)
-                                },
-                            ),
-                        );
-                        k += 1;
-                    }
-                }
-                clear_dimension();
-                accept_rows(rows);
-                return true;
-            }
+    if click && cmd == DIM_END {
+        let wall = unsafe { nearest_wall(raw, 12. / fmax(tool_zoom(), 0.02), null_mut()) };
+        let result = unsafe {
+            tool_input(|input| {
+                let w = input.drawing.field(c"walls").resolve_child(wall);
+                end_dimension(input.drawing, Some(input.faces), w, raw)
+            })
+        };
+        if let Some(row) = result {
+            unsafe { finish_dimension(vec![row]) };
+            return true;
         }
     }
-    if (click as i32) != 0 || cmd == DIM_POINTS {
-        if get(o, c"a".as_ptr().cast_mut()).is_null() {
-            keep_pick(o, c"a".as_ptr().cast_mut(), c"press".as_ptr().cast_mut(), a);
+    if click && cmd == DIM_INTERIOR {
+        let rows = unsafe {
+            tool_input(|input| {
+                let room = input.faces.room_at(raw);
+                if room < 0 {
+                    return None;
+                }
+                let walls = input.drawing.field(c"walls");
+                Some(
+                    [v(1., 0.), v(0., 1.)]
+                        .into_iter()
+                        .filter_map(|axis| {
+                            room_span(input.level, input.faces, room, raw, axis, |wall| {
+                                walls.resolve_child(wall)
+                            })
+                        })
+                        .collect(),
+                )
+            })
+        };
+        if let Some(rows) = rows {
+            unsafe { finish_dimension(rows) };
+            return true;
         }
-        if !click && dist(a, b) >= 0.5f64 {
-            keep_pick(
-                o,
-                c"b".as_ptr().cast_mut(),
-                c"cursor".as_ptr().cast_mut(),
-                b,
-            );
+    }
+    if click || cmd == DIM_POINTS {
+        if first {
+            unsafe { keep_pick(c"a", c"press", a) };
         }
-        unset(o, c"press".as_ptr().cast_mut());
-        status();
-        redraw();
+        if !click && dist(a, b) >= 0.5 {
+            unsafe { keep_pick(c"b", c"cursor", b) };
+        }
+        unsafe { PlanEdit::from_raw(editor.tool_options.get()) }.unset(c"press");
+        unsafe {
+            status();
+            redraw();
+        }
         return true;
     }
     if cmd == DIM_TAPE {
-        let buf = tape_text(PlanRef::from_raw(plan()), a, b);
-        PlanEdit::from_raw(o).set_text(c"last", &buf);
-        clear_dimension();
+        let text = tape_text(unsafe { PlanRef::from_raw(plan()) }, a, b);
+        unsafe { PlanEdit::from_raw(editor.tool_options.get()) }.set_text(c"last", &text);
+        unsafe { clear_dimension() };
         return true;
     }
-    let rows: *mut Json = drawn_dimensions(cmd, a, b);
-    clear_dimension();
-    accept_rows(rows);
-    return true;
+    let rows = unsafe { dimension_rows(cmd, a, b) };
+    unsafe { finish_dimension(rows) };
+    true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_key(key: i32) -> bool {
-    if !dim_tool(app().variant.get()) || app().drag.get() != 0 || (key != 27 && key != 8) {
-        return false;
-    }
-    let o: *mut Json = app().tool_options.get();
-    let k: *mut i8 = if !get(o, c"b".as_ptr().cast_mut()).is_null() {
-        c"b".as_ptr().cast_mut()
-    } else {
-        (if !get(o, c"a".as_ptr().cast_mut()).is_null() {
-            c"a".as_ptr().cast_mut()
-        } else {
-            (if !get(o, c"c".as_ptr().cast_mut()).is_null() {
-                c"c".as_ptr().cast_mut()
-            } else {
-                null_mut::<i8>()
-            })
-        })
-    };
-    if k.is_null() {
-        return false;
-    }
-    unset(o, k);
-    unset(o, c"cursor".as_ptr().cast_mut());
-    unset(o, c"press".as_ptr().cast_mut());
-    app().snap_active.set(false);
-    redraw();
-    status();
-    return true;
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dim_preview(q: V) -> *mut Json {
-    let o: *mut Json = app().tool_options.get();
-    let cmd: i32 = app().variant.get();
-    if !dim_tool(cmd) {
-        return null_mut::<Json>();
-    }
-    let rows: *mut Json = node(ARRAY);
-    if cmd == DIM_POINTS && !get(o, c"b".as_ptr().cast_mut()).is_null() {
-        push(rows, pair_row(o, q));
-    } else if cmd == DIM_ANGLE && !get(o, c"a".as_ptr().cast_mut()).is_null() {
-        push(rows, angle_row(o, q));
-    } else if cmd == DIM_ANGLE && app().drag.get() == 1 {
-        push(rows, edge_angle(app().start.get(), q));
-    } else if app().drag.get() == 1
-        || !get(o, c"a".as_ptr().cast_mut()).is_null()
-        || !get(o, c"c".as_ptr().cast_mut()).is_null()
+    if !on_editor_thread()
+        || !dim_tool(app().variant.get())
+        || app().drag.get() != 0
+        || !matches!(key, 27 | 8)
     {
-        let a: V = if !get(o, c"a".as_ptr().cast_mut()).is_null() {
-            pt(o, c"a".as_ptr().cast_mut())
-        } else {
-            (if !get(o, c"c".as_ptr().cast_mut()).is_null() {
-                pt(o, c"c".as_ptr().cast_mut())
-            } else {
-                app().start.get()
-            })
-        };
-        if dist(a, q) > 0.5f64 {
-            if cmd != DIM_TAPE && cmd != DIM_POINTS && cmd != DIM_ANGLE {
-                drop(rows);
-                return drawn_dimensions(cmd, a, q);
-            }
-            let d: *mut Json = push(rows, node(OBJECT));
-            setpt(d, c"a".as_ptr().cast_mut(), a);
-            setpt(d, c"b".as_ptr().cast_mut(), q);
-            setstr(
-                d,
-                c"kind".as_ptr().cast_mut(),
-                c"aligned".as_ptr().cast_mut(),
-            );
-            setnum(d, c"offset".as_ptr().cast_mut(), 0.0f64);
-        }
+        return false;
     }
-    return rows;
+    let mut options = unsafe { PlanEdit::from_raw(app().tool_options.get()) };
+    let Some(key) = [c"b", c"a", c"c"]
+        .into_iter()
+        .find(|key| !options.view().field(key).is_null())
+    else {
+        return false;
+    };
+    for name in [key, c"cursor", c"press"] {
+        options.unset(name);
+    }
+    app().snap_active.set(false);
+    unsafe {
+        redraw();
+        status();
+    }
+    true
 }
 
 unsafe fn removable_dimension(p: *mut Json, o: *mut Json, level: *mut i8, automatic: bool) -> bool {

@@ -980,16 +980,17 @@ impl DimensionHit {
     }
 }
 
-pub(crate) fn dimension_from_points(
+pub(crate) fn dimension_from_points<'a>(
     level: &CStr,
-    hits: &[DimensionHit],
+    hits: impl IntoIterator<Item = &'a DimensionHit>,
     mut axis: V,
     line: V,
     tool: &CStr,
     centers: bool,
     widths: bool,
 ) -> Option<json::Owned> {
-    let [first, middle @ .., last] = hits else {
+    let hits: Vec<_> = hits.into_iter().take(DIM_MAX_POINTS as usize + 1).collect();
+    let [first, middle @ .., last] = hits.as_slice() else {
         return None;
     };
     if hits.len() > DIM_MAX_POINTS as usize {

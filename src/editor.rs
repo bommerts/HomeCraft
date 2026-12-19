@@ -3399,15 +3399,13 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
         }
         drop(draft);
     } else if t == DIMENSION {
-        let rows: *mut Json = drawn_dimensions(DIMENSION, a, b);
-        {
-            let mut j: i32 = 0;
-            while j < count(rows) {
-                merge_fields(create(p, c"dimensions".as_ptr().cast_mut(), l), at(rows, j));
-                j += 1;
-            }
-        }
-        drop(rows);
+        let rows = unsafe { dimension_rows(DIMENSION, a, b) };
+        let level = unsafe { PlanRef::from_raw(p) }
+            .field(c"levels")
+            .at(app().level.get())
+            .id()
+            .to_owned();
+        insert_dimensions(unsafe { PlanEdit::from_raw(p) }, &level, rows);
     } else if t == STAIR {
         let draft: *mut Json = stair_draft(
             a,
