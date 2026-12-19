@@ -10059,8 +10059,9 @@ unsafe fn framing_plan(d: *mut Draw) {
                     if !(*d).writer.is_null() && m.source.is_null() {
                         dxf_layer((*d).writer, c"framing".as_ptr().cast_mut(), false);
                     }
-                    let mut q: [V; 8] = [V::default(); 8];
-                    let n: i32 = timber_outline(&raw mut m, &raw mut q as *mut V);
+                    let outline = TimberOutline::project(&m);
+                    let q = outline.points();
+                    let n = q.len();
                     if n < 3 {
                         {
                             i += 1;
@@ -10084,17 +10085,13 @@ unsafe fn framing_plan(d: *mut Draw) {
                         && ((header as i32) != 0
                             || strcmp(m.role, c"ceiling-joist".as_ptr().cast_mut()) == 0)
                     {
-                        {
-                            let mut j: i32 = 0;
-                            while j < n {
-                                dashed(d, q[j as usize], q[((j + 1) % n) as usize], ink);
-                                j += 1;
-                            }
+                        for (&a, &b) in q.iter().zip(q.iter().cycle().skip(1)) {
+                            dashed(d, a, b, ink)
                         }
                     } else {
                         path(
                             d,
-                            vertex_prefix(&q, n),
+                            q,
                             true,
                             ink,
                             if ((*d).selected as i32) != 0 {
@@ -15064,8 +15061,10 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             entity_group(plan(), app().sel.get()),
             c"dimensions".as_ptr().cast_mut(),
         ) == 0;
-    let mut grip_a: V = pt(app().sel.get(), c"a".as_ptr().cast_mut());
-    let mut grip_b: V = pt(app().sel.get(), c"b".as_ptr().cast_mut());
+    let selected_item = unsafe { PlanRef::from_raw(app().sel.get()) };
+    let grips = grip_ends(selected_item).filter(|_| !selected_dim && selection_count() == 1);
+    let (grip_a, grip_b) =
+        grips.unwrap_or_else(|| (selected_item.point(c"a"), selected_item.point(c"b")));
     if selected_dim {
         if !app().printing.get() {
             dim_handles(
@@ -15074,12 +15073,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 &raw mut d as *mut c_void,
             );
         }
-    } else if selection_count() == 1
-        && (!get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null()
-            || (frame_endpoints(app().sel.get(), &raw mut grip_a, &raw mut grip_b) as i32) != 0)
-    {
-        let a: V = grip_a;
-        let b: V = grip_b;
+    } else if let Some((a, b)) = grips {
         {
             let mut i: i32 = 0;
             while i < 2 {

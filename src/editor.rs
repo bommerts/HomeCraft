@@ -1,6 +1,14 @@
 use crate::*;
 use std::ffi::{CStr, CString};
 
+pub(crate) fn grip_ends(item: PlanRef<'_>) -> Option<(V, V)> {
+    if item.field(c"a").is_null() {
+        member_ends(item)
+    } else {
+        Some((item.point(c"a"), item.point(c"b")))
+    }
+}
+
 /// Identity of the drawing and floor that opened a modal tool. A reused
 /// address alone cannot authorize a write after another document is loaded.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1031,29 +1039,24 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
         }
         o = app().sel.get();
     }
-    let mut first: V = V::default();
-    let mut end: V = V::default();
-    if frame_endpoints(o, &raw mut first, &raw mut end) {
+    if let Some((first, end)) = member_ends(unsafe { PlanRef::from_raw(o) }) {
         if handle == 0 {
-            frame_set_ends(o, add(first, delta), add(end, delta));
+            set_member_ends(
+                unsafe { PlanEdit::from_raw(o) },
+                add(first, delta),
+                add(end, delta),
+            );
             return true;
         }
-        let mut m: Timber = Timber::default();
-        if !read_timber(plan(), o, &raw mut m) {
+        let Some(record) =
+            unsafe { FrameMember::read(PlanRef::from_raw(plan()), PlanRef::from_raw(o)) }
+                .and_then(|m| m.move_end(handle == 1, dest))
+        else {
             return false;
-        }
-        let pt0: *mut V3 = if handle == 1 {
-            (&raw mut m.a)
-        } else {
-            (&raw mut m.b)
         };
-        (*pt0).x = dest.x;
-        (*pt0).z = dest.y;
-        if timber_length(&raw mut m) < 1.0f64 {
-            return false;
-        }
-        change_member_axis(&raw mut m);
-        return (write_timber(plan(), &raw mut m, o) != (null_mut::<c_void>() as *mut Json));
+        // SAFETY: all geometry and strings were copied before this edit.
+        record.update(unsafe { PlanEdit::from_raw(o) });
+        return true;
     }
     if !get(o, c"a".as_ptr().cast_mut()).is_null() {
         let mut a: V = pt(o, c"a".as_ptr().cast_mut());
@@ -5743,14 +5746,10 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             return;
         }
         app().handle.set(special);
-        let mut grip_a: V = pt(app().sel.get(), c"a".as_ptr().cast_mut());
-        let mut grip_b: V = pt(app().sel.get(), c"b".as_ptr().cast_mut());
-        if app().handle.get() == 0
-            && !app().dim_extensions.get()
-            && selection_count() == 1
-            && (!get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null()
-                || (frame_endpoints(app().sel.get(), &raw mut grip_a, &raw mut grip_b) as i32) != 0)
-        {
+        let grips = grip_ends(unsafe { PlanRef::from_raw(app().sel.get()) });
+        if let Some((grip_a, grip_b)) = grips.filter(|_| {
+            app().handle.get() == 0 && !app().dim_extensions.get() && selection_count() == 1
+        }) {
             if (dist(app().mouse.get(), grip_a) * tool_zoom() < ((handle_radius() + 4) as f64)) {
                 app().handle.set(1);
             } else if (dist(app().mouse.get(), grip_b) * tool_zoom()

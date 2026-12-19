@@ -426,17 +426,16 @@ fn grow_box(b: &mut Bounds, other: Bounds) {
 unsafe fn grow_item(b: &mut Bounds, plan: *mut Json, level: *mut i8, group: &CStr, x: *mut Json) {
     let group = group.to_bytes();
     if group == b"framingMembers" {
-        let mut floor = text(x, key(c"planLevelId"));
-        if *floor == 0 {
-            floor = text(x, key(c"levelId"));
+        let item = unsafe { PlanRef::from_raw(x) };
+        let mut floor = item.text(c"planLevelId");
+        if floor.is_empty() {
+            floor = item.text(c"levelId")
         }
-        let mut start = v(0.0, 0.0);
-        let mut end = v(0.0, 0.0);
-        if (level.is_null() || strcmp(level, floor) == 0)
-            && frame_endpoints(x, &raw mut start, &raw mut end)
-        {
-            grow(b, start);
-            grow(b, end);
+        if level.is_null() || unsafe { CStr::from_ptr(level) } == floor {
+            if let Some((start, end)) = member_ends(item) {
+                grow(b, start);
+                grow(b, end);
+            }
         }
         return;
     }

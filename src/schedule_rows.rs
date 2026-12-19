@@ -1104,7 +1104,7 @@ fn timber_cut<'a>(src: Source<'a>, m: &'a Timber) -> Cut<'a> {
         } else {
             name
         };
-        let len = timber_length((&raw const *m).cast_mut());
+        let len = member_length(m);
         (borrowed(m.role), size, PlanRef::from_raw(m.level), len)
     };
     Cut {

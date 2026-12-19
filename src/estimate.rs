@@ -5621,7 +5621,7 @@ const timber_items: &[Takeoff; 24] = &[
     },
 ];
 unsafe fn takeoff_member(rows: *mut Json, m: *mut Timber) {
-    let len: f64 = timber_length(m);
+    let len = member_length(unsafe { &*m });
     let mut pieces: f64 = 1.0f64;
     let stock: *mut Lumber = lumber((*m).size);
     let mut code: [i8; 128] = [0; 128];

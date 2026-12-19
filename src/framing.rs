@@ -1,5 +1,9 @@
 use crate::*;
-use std::{cell::RefCell, ffi::CStr, rc::Rc};
+use std::{
+    cell::RefCell,
+    ffi::{CStr, CString},
+    rc::Rc,
+};
 
 const STOCK_NAMES: [&CStr; 10] = [
     c"2x3",
@@ -254,134 +258,133 @@ pub unsafe extern "C" fn header_stock(p: *mut Json, width: f64) -> *mut Lumber {
     std::ptr::from_ref(&sizes[header_stock_index(table, width)]).cast_mut()
 }
 
+fn group_name(group: i32) -> &'static CStr {
+    match group {
+        FRAME_FLOOR => c"floor",
+        FRAME_CEILING => c"ceiling",
+        FRAME_ROOF => c"roof",
+        FRAME_WALL => c"wall",
+        _ => c"general",
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn frame_group(group: i32) -> *mut i8 {
-    'cases1: {
-        match group {
-            FRAME_FLOOR => {
-                return c"floor".as_ptr().cast_mut();
-            }
-            FRAME_CEILING => {
-                return c"ceiling".as_ptr().cast_mut();
-            }
-            FRAME_ROOF => {
-                return c"roof".as_ptr().cast_mut();
-            }
-            FRAME_WALL => {
-                return c"wall".as_ptr().cast_mut();
-            }
-            _ => {
-                return c"general".as_ptr().cast_mut();
-            }
-        }
+    group_name(group).as_ptr().cast_mut()
+}
+
+fn frame_category(key: &CStr) -> i32 {
+    match key.to_bytes().split(|&b| b == b':').next() {
+        Some(b"floor") => FRAME_FLOOR,
+        Some(b"ceiling") => FRAME_CEILING,
+        Some(b"roof") => FRAME_ROOF,
+        Some(b"wall") => FRAME_WALL,
+        _ => FRAME_OTHER,
     }
 }
 
+/// # Safety
+/// A supplied name must be terminated.
 #[no_mangle]
 pub unsafe extern "C" fn group_id(name: *mut i8) -> i32 {
-    {
-        let mut group: i32 = 1;
-        while group < FRAME_OTHER {
-            {
-                let key: *mut i8 = frame_group(group);
-                let len: usize = strlen(key);
-                if strncmp(name, key, len) == 0
-                    && ((*name.offset(len as isize)) == 0
-                        || (*name.offset(len as isize) as i32) == 58)
-                {
-                    return group;
-                }
-            }
-            group *= 2;
-        }
+    if name.is_null() {
+        return FRAME_OTHER;
     }
-    return FRAME_OTHER;
+    frame_category(unsafe { CStr::from_ptr(name) })
 }
 
-unsafe fn owner_key(key: *mut i8, group: i32, parent: *mut Json) {
-    if !parent.is_null() {
-        snprintf(
-            key,
-            512usize,
-            c"%s:%s".as_ptr().cast_mut(),
-            frame_group(group),
-            id(parent),
-        );
+fn owner_name(group: i32, parent: PlanRef<'_>) -> CString {
+    if parent.is_null() {
+        CString::default()
     } else {
-        (*key.offset(0isize)) = 0 as i8;
+        bounded_label(&[group_name(group), c":", parent.id()], 511)
     }
+}
+
+fn frame_collection(group: i32) -> Option<&'static CStr> {
+    match group {
+        FRAME_ROOF => Some(c"roofPlanes"),
+        FRAME_WALL => Some(c"walls"),
+        FRAME_FLOOR | FRAME_CEILING => Some(c"levels"),
+        _ => None,
+    }
+}
+
+fn frame_parent<'a>(plan: PlanRef<'a>, key: &CStr) -> PlanRef<'a> {
+    let Some(group) = frame_collection(frame_category(key)) else {
+        return PlanRef::empty();
+    };
+    // Imported IDs can contain additional colons.
+    let Some(split) = key.to_bytes().iter().position(|&b| b == b':') else {
+        return PlanRef::empty();
+    };
+    let Ok(id) = CStr::from_bytes_with_nul(&key.to_bytes_with_nul()[split + 1..]) else {
+        return PlanRef::empty();
+    };
+    if id.is_empty() {
+        return PlanRef::empty();
+    }
+    plan.field(group).find_id(id)
 }
 
 unsafe fn parent_object(p: *mut Json, key: *mut i8) -> *mut Json {
-    let colon: *mut i8 = strchr(key, 58);
-    if colon.is_null() || (*colon.offset(1isize)) == 0 {
-        return null_mut::<Json>();
+    if key.is_null() {
+        return null_mut();
     }
-    let group: i32 = group_id(key);
-    if group == FRAME_OTHER {
-        return null_mut::<Json>();
-    }
-    return find_id(
-        get(
-            p,
-            if group == FRAME_ROOF {
-                c"roofPlanes".as_ptr().cast_mut()
-            } else {
-                (if group == FRAME_WALL {
-                    c"walls".as_ptr().cast_mut()
-                } else {
-                    c"levels".as_ptr().cast_mut()
-                })
-            },
-        ),
-        colon.offset(1isize),
-    );
+    unsafe { frame_parent(PlanRef::from_raw(p), CStr::from_ptr(key)) }
+        .as_ptr()
+        .cast_mut()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn frame_auto(p: *mut Json, group: i32) -> bool {
-    return option(
-        get(settings(p), c"framingAuto".as_ptr().cast_mut()),
-        frame_group(group),
-        true,
-    );
+fn automatic_frame(plan: PlanRef<'_>, group: i32) -> bool {
+    plan.settings()
+        .field(c"framingAuto")
+        .option(group_name(group), true)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn frame_retained(p: *mut Json, group: i32, parent: *mut Json) -> bool {
+fn retained_frame(plan: PlanRef<'_>, group: i32, parent: PlanRef<'_>) -> bool {
     if parent.is_null() {
         return false;
     }
     if group == FRAME_WALL {
-        return flag(parent, c"retainFraming".as_ptr().cast_mut());
+        return parent.flag(c"retainFraming");
     }
-    let held: *mut Json = get(p, c"framingRetained".as_ptr().cast_mut());
-    if count(held) == 0 {
+    let held = plan.field(c"framingRetained");
+    if held.count() == 0 {
         return false;
     }
-    let mut key: [i8; 512] = [0; 512];
-    owner_key(&raw mut key as *mut i8, group, parent);
-    {
-        let mut i: i32 = 0;
-        while i < count(held) {
-            if strcmp(str(at(held, i)), &raw mut key as *mut i8) == 0 {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+    let key = owner_name(group, parent);
+    held.children().any(|s| s.as_text() == key.as_c_str())
+}
+
+/// # Safety
+/// The plan is null or readable.
+#[no_mangle]
+pub unsafe extern "C" fn frame_auto(p: *mut Json, group: i32) -> bool {
+    automatic_frame(unsafe { PlanRef::from_raw(p) }, group)
+}
+
+/// # Safety
+/// The plan and optional owner are readable.
+#[no_mangle]
+pub unsafe extern "C" fn frame_retained(p: *mut Json, group: i32, parent: *mut Json) -> bool {
+    unsafe { retained_frame(PlanRef::from_raw(p), group, PlanRef::from_raw(parent)) }
 }
 
 unsafe fn live_member(p: *mut Json, group: i32, parent: *mut Json) -> bool {
-    return parent.is_null()
-        || ((frame_auto(p, group) as i32) != 0 && !frame_retained(p, group, parent));
+    parent.is_null() || unsafe { frame_auto(p, group) && !frame_retained(p, group, parent) }
 }
 
+pub(crate) fn member_length(m: &Timber) -> f64 {
+    let d = plus(m.b, times(m.a, -1.));
+    sqrt(dot3(d, d))
+}
+
+/// # Safety
+/// The caller supplies an initialized timber.
 #[no_mangle]
 pub unsafe extern "C" fn timber_length(m: *mut Timber) -> f64 {
-    let d: V3 = plus((*m).b, times((*m).a, -1i32 as f64));
-    return sqrt(dot3(d, d));
+    unsafe { m.as_ref() }.map_or(0., member_length)
 }
 
 #[no_mangle]
@@ -390,7 +393,7 @@ pub unsafe extern "C" fn frame_add(f: *mut HouseFrame, mut m: Timber) -> bool {
         (*f).limited = true;
         return false;
     }
-    let length0: f64 = timber_length(&raw mut m);
+    let length0 = member_length(&m);
     if (!(fpclassify(2, 1, -1i32, -2i32, 0, (length0 + m.width + m.depth) as f64) <= 0)
         || length0 < 0.01f64
         || m.depth <= 0.0f64
@@ -474,213 +477,348 @@ pub unsafe extern "C" fn free_frame(f: *mut HouseFrame) {
     (*f) = zeroed::<HouseFrame>();
 }
 
-unsafe fn geometry_value(g: *mut Json, index: i32, fallback: f64) -> f64 {
-    let n: *mut Json = at(g, index);
-    return if !n.is_null() && (*n).kind == NUMBER {
-        (*n).number
-    } else {
-        fallback
-    };
-}
-
-unsafe fn geometry_point(g: *mut Json, index: i32) -> V3 {
-    return V3 {
-        x: geometry_value(g, index, 0.0f64),
-        y: geometry_value(g, index + 1, 0.0f64),
-        z: geometry_value(g, index + 2, 0.0f64),
-    };
-}
-
-unsafe fn write_coordinate(g: *mut Json, i: i32, val: f64) {
-    let o: *mut Json = at(g, i);
-    if !o.is_null() && (*o).kind == NUMBER {
-        update_number(o, round(val * 1000.0f64) / 1000.0f64);
+fn geometry_point(g: PlanRef<'_>, index: i32) -> V3 {
+    V3 {
+        x: g.at(index).as_number(0.),
+        y: g.at(index + 1).as_number(0.),
+        z: g.at(index + 2).as_number(0.),
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn frame_endpoints(o: *mut Json, a: *mut V, b: *mut V) -> bool {
-    let g: *mut Json = get(o, c"g".as_ptr().cast_mut());
-    if count(g) < 8 || get(o, c"role".as_ptr().cast_mut()).is_null() {
-        return false;
+pub(crate) fn member_ends(item: PlanRef<'_>) -> Option<(V, V)> {
+    let g = item.field(c"g");
+    if g.count() < 8 || item.field(c"role").is_null() {
+        return None;
     }
-    (*a) = v(geometry_value(g, 0, 0.0f64), geometry_value(g, 2, 0.0f64));
-    (*b) = v(geometry_value(g, 3, 0.0f64), geometry_value(g, 5, 0.0f64));
-    return true;
+    let a = geometry_point(g, 0);
+    let b = geometry_point(g, 3);
+    Some((v(a.x, a.z), v(b.x, b.z)))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn frame_set_ends(o: *mut Json, a: V, b: V) {
-    let g: *mut Json = get(o, c"g".as_ptr().cast_mut());
-    if count(g) < 8 {
+pub(crate) fn set_member_ends(mut item: PlanEdit<'_>, a: V, b: V) {
+    let mut g = item.field(c"g");
+    if g.view().count() < 8 {
         return;
     }
-    write_coordinate(g, 0, a.x);
-    write_coordinate(g, 2, a.y);
-    write_coordinate(g, 3, b.x);
-    write_coordinate(g, 5, b.y);
+    for (i, n) in [(0, a.x), (2, a.y), (3, b.x), (5, b.y)] {
+        g.at(i).update_scalar(round(n * 1000.) / 1000.);
+    }
 }
 
+/// # Safety
+/// The row is readable. The two result slots are writable on success.
 #[no_mangle]
-pub unsafe extern "C" fn read_timber(p: *mut Json, o: *mut Json, m: *mut Timber) -> bool {
-    let g: *mut Json = get(o, c"g".as_ptr().cast_mut());
-    let level: *mut Json = find_id(
-        get(p, c"levels".as_ptr().cast_mut()),
-        text(o, c"levelId".as_ptr().cast_mut()),
-    );
-    if level.is_null()
-        || g.is_null()
-        || (*g).kind != ARRAY
-        || count(g) < 8
-        || (*text(o, c"role".as_ptr().cast_mut())) == 0
-    {
+pub unsafe extern "C" fn frame_endpoints(o: *mut Json, a: *mut V, b: *mut V) -> bool {
+    let Some((start, end)) = member_ends(unsafe { PlanRef::from_raw(o) }) else {
+        return false;
+    };
+    if a.is_null() || b.is_null() {
         return false;
     }
-    let stock: *mut Lumber = lumber(text(o, c"size".as_ptr().cast_mut()));
-    let draw: *mut Json = find_id(
-        get(p, c"levels".as_ptr().cast_mut()),
-        text(o, c"planLevelId".as_ptr().cast_mut()),
-    );
-    (*m) = Timber {
-        a: geometry_point(g, 0),
-        b: geometry_point(g, 3),
-        axis: geometry_point(g, 8),
-        width: geometry_value(g, 6, (*stock).width),
-        depth: geometry_value(g, 7, (*stock).depth),
-        precut: num(o, c"studFor".as_ptr().cast_mut()),
-        span: num(
-            get(o, c"truss".as_ptr().cast_mut()),
-            c"span".as_ptr().cast_mut(),
-        ),
-        level: if !draw.is_null() { draw } else { level },
-        parent: parent_object(p, text(o, c"owner".as_ptr().cast_mut())),
-        source: o,
-        role: text(o, c"role".as_ptr().cast_mut()),
-        size: (*stock).size,
-        chord: text(o, c"chord".as_ptr().cast_mut()),
-        group: group_id(text(o, c"group".as_ptr().cast_mut())),
-        plies: clamp(num(o, c"plies".as_ptr().cast_mut()), 0.0f64, 16.0f64) as i32,
-        plumb: flag(o, c"plumb".as_ptr().cast_mut()),
-        ..zeroed()
-    };
-    if dot3((*m).axis, (*m).axis) < 0.25f64 {
-        (*m).axis = V3 {
-            x: 0.0f64,
-            y: 1.0f64,
-            z: 0.0f64,
-        };
+    unsafe {
+        a.write(start);
+        b.write(end);
     }
-    snprintf(
-        &raw mut (*m).label as *mut i8,
-        size_of::<[i8; 80]>(),
-        c"%s".as_ptr().cast_mut(),
-        if (*text(o, c"label".as_ptr().cast_mut()) as i32) != 0 {
-            text(o, c"label".as_ptr().cast_mut())
-        } else {
-            text(
-                get(o, c"truss".as_ptr().cast_mut()),
-                c"label".as_ptr().cast_mut(),
-            )
-        },
-    );
-    return (fpclassify(2, 1, -1i32, -2i32, 0, timber_length(m) as f64) <= 0
-        && timber_length(m) > 0.01f64
-        && (*m).width > 0.0f64
-        && (*m).depth > 0.0f64);
+    true
 }
 
+/// # Safety
+/// The member is editable, including its coordinates.
+#[no_mangle]
+pub unsafe extern "C" fn frame_set_ends(o: *mut Json, a: V, b: V) {
+    set_member_ends(unsafe { PlanEdit::from_raw(o) }, a, b)
+}
+
+fn vertical_axis() -> V3 {
+    V3 {
+        x: 0.,
+        y: 1.,
+        z: 0.,
+    }
+}
+
+fn set_axis(m: &mut Timber, role: &CStr) {
+    let d = normalized(plus(m.b, times(m.a, -1.)));
+    if role == c"roof-beam" {
+        m.axis = vertical_axis()
+    } else if hypot(d.x, d.z) > 1e-8 {
+        m.axis = normalized(plus(vertical_axis(), times(d, -d.y)))
+    }
+}
+
+/// Readable assembly links and text live as long as the borrowed plan.
+/// The geometry does not require any native pointer access.
+pub(crate) struct FrameMember<'a> {
+    geometry: Timber,
+    item: PlanRef<'a>,
+    level: PlanRef<'a>,
+    parent: PlanRef<'a>,
+    role: &'a CStr,
+    size: &'a CStr,
+    chord: &'a CStr,
+}
+
+impl<'a> FrameMember<'a> {
+    fn decode(plan: PlanRef<'a>, item: PlanRef<'a>) -> Option<Self> {
+        let g = item.field(c"g");
+        let levels = plan.field(c"levels");
+        let level = levels.find_id(item.text(c"levelId"));
+        let role = item.text(c"role");
+        if level.is_null() || g.kind() != ARRAY || g.count() < 8 || role.is_empty() {
+            return None;
+        }
+        let index = stock_index(item.text(c"size")).unwrap_or(1);
+        let stock = &sizes[index];
+        let draw = levels.find_id(item.text(c"planLevelId"));
+        let mut geometry = Timber {
+            a: geometry_point(g, 0),
+            b: geometry_point(g, 3),
+            axis: geometry_point(g, 8),
+            width: g.at(6).as_number(stock.width),
+            depth: g.at(7).as_number(stock.depth),
+            precut: item.num(c"studFor"),
+            span: item.field(c"truss").num(c"span"),
+            group: frame_category(item.text(c"group")),
+            plies: clamp(item.num(c"plies"), 0., 16.) as i32,
+            plumb: item.flag(c"plumb"),
+            ..Timber::default()
+        };
+        if dot3(geometry.axis, geometry.axis) < 0.25 {
+            geometry.axis = vertical_axis()
+        }
+        let label = item.text(c"label");
+        let label = if label.is_empty() {
+            item.field(c"truss").text(c"label")
+        } else {
+            label
+        };
+        copy_label(&mut geometry.label, label);
+        Some(Self {
+            geometry,
+            item,
+            level: if draw.is_null() { level } else { draw },
+            parent: frame_parent(plan, item.text(c"owner")),
+            role,
+            size: STOCK_NAMES[index],
+            chord: item.text(c"chord"),
+        })
+    }
+    fn valid(&self) -> bool {
+        let m = &self.geometry;
+        let length = member_length(m);
+        length.is_finite() && length > 0.01 && m.width > 0. && m.depth > 0.
+    }
+
+    pub(crate) fn read(plan: PlanRef<'a>, item: PlanRef<'a>) -> Option<Self> {
+        Self::decode(plan, item).filter(Self::valid)
+    }
+
+    // Legacy callers borrow the strings and rows only until the next
+    // drawing change. Keep native fields out of the calculations above.
+    pub(crate) fn native(&self) -> Timber {
+        Timber {
+            level: self.level.as_ptr().cast_mut(),
+            parent: self.parent.as_ptr().cast_mut(),
+            source: self.item.as_ptr().cast_mut(),
+            role: self.role.as_ptr().cast_mut(),
+            size: self.size.as_ptr().cast_mut(),
+            chord: self.chord.as_ptr().cast_mut(),
+            ..self.geometry
+        }
+    }
+
+    pub(crate) fn move_end(mut self, first: bool, dest: V) -> Option<MemberRecord> {
+        let m = &mut self.geometry;
+        let endpoint = if first { &mut m.a } else { &mut m.b };
+        endpoint.x = dest.x;
+        endpoint.z = dest.y;
+        if member_length(m) < 1. {
+            return None;
+        }
+        set_axis(m, self.role);
+        Some(MemberRecord::read(
+            m,
+            self.level,
+            self.parent,
+            self.role,
+            self.size,
+            self.chord,
+        ))
+    }
+}
+
+/// # Safety
+/// The trees remain unchanged while using any borrowed pointer in the
+/// result. The output must have room for a complete timber.
+#[no_mangle]
+pub unsafe extern "C" fn read_timber(p: *mut Json, o: *mut Json, m: *mut Timber) -> bool {
+    if m.is_null() {
+        return false;
+    }
+    let Some(member) = (unsafe { FrameMember::decode(PlanRef::from_raw(p), PlanRef::from_raw(o)) })
+    else {
+        return false;
+    };
+    // Native readers also inspect decoded geometry on validation failure.
+    unsafe { m.write(member.native()) }
+    member.valid()
+}
+
+/// A complete independent record, including the fields which may be
+/// owned by the very member being overwritten.
+pub(crate) struct MemberRecord {
+    level: CString,
+    owner: CString,
+    group: i32,
+    role: CString,
+    size: CString,
+    chord: CString,
+    label: CString,
+    values: [f64; 11],
+    plumb: bool,
+    span: f64,
+    plies: i32,
+    precut: f64,
+}
+
+impl MemberRecord {
+    fn read(
+        m: &Timber,
+        level: PlanRef<'_>,
+        parent: PlanRef<'_>,
+        role: &CStr,
+        size: &CStr,
+        chord: &CStr,
+    ) -> Self {
+        let values = [
+            m.a.x, m.a.y, m.a.z, m.b.x, m.b.y, m.b.z, m.width, m.depth, m.axis.x, m.axis.y,
+            m.axis.z,
+        ]
+        .map(|x| round(x * 1000.) / 1000.);
+        Self {
+            level: level.id().to_owned(),
+            owner: owner_name(m.group, parent),
+            group: m.group,
+            role: role.to_owned(),
+            size: size.to_owned(),
+            chord: chord.to_owned(),
+            label: fixed_cstr(&m.label).to_owned(),
+            values,
+            plumb: m.plumb,
+            span: m.span,
+            plies: m.plies,
+            precut: m.precut,
+        }
+    }
+
+    /// # Safety
+    /// Row links and optional terminated strings in this timber are
+    /// readable during the copy. Nothing is borrowed by the result.
+    pub(crate) unsafe fn capture(m: &Timber) -> Self {
+        // SAFETY: the three supplied strings are optional and valid
+        // for the duration of this call. Copy them into the record.
+        unsafe fn text<'a>(s: *mut i8) -> &'a CStr {
+            if s.is_null() {
+                c""
+            } else {
+                unsafe { CStr::from_ptr(s) }
+            }
+        }
+        unsafe {
+            Self::read(
+                m,
+                PlanRef::from_raw(m.level),
+                PlanRef::from_raw(m.parent),
+                text(m.role),
+                text(m.size),
+                text(m.chord),
+            )
+        }
+    }
+
+    pub(crate) fn update(&self, mut target: PlanEdit<'_>) {
+        if self.owner.is_empty() {
+            target.unset(c"owner")
+        } else {
+            target.set_text(c"owner", &self.owner)
+        }
+        target.set_numbers(c"g", &self.values);
+        target.set_text(c"group", group_name(self.group));
+        target.set_text(c"role", &self.role);
+        target.set_text(c"size", &self.size);
+        if self.plumb {
+            target.set_flag(c"plumb", true)
+        } else {
+            target.unset(c"plumb")
+        }
+        for (key, value) in [(c"chord", &self.chord), (c"label", &self.label)] {
+            if value.is_empty() {
+                target.unset(key)
+            } else {
+                target.set_text(key, value)
+            }
+        }
+        if self.span > 0. {
+            let mut truss = target.ensure_object(c"truss");
+            truss.set_text(c"label", &self.label);
+            truss.set_number(c"span", self.span)
+        } else {
+            target.unset(c"truss")
+        }
+        if self.plies == 0 {
+            target.unset(c"plies")
+        } else {
+            target.set_number(c"plies", f64::from(self.plies))
+        }
+        if self.precut == 0. {
+            target.unset(c"studFor")
+        } else {
+            target.set_number(c"studFor", self.precut)
+        }
+    }
+
+    fn new_row(&self) -> json::Owned {
+        let mut target = json::Owned::empty_object();
+        target.edit().set_text(c"id", &entity_name(b'f'));
+        target.edit().set_text(c"levelId", &self.level);
+        self.update(target.edit());
+        target
+    }
+    pub(crate) fn append(&self, mut plan: PlanEdit<'_>) -> Option<i32> {
+        let n = plan.view().field(c"framingMembers").count();
+        if n >= 24000 {
+            return None;
+        }
+        plan.default_array(c"framingMembers");
+        plan.field(c"framingMembers")
+            .append_owned(self.new_row())
+            .then_some(n)
+    }
+}
+
+/// # Safety
+/// The timber and its links are readable. The supplied target, or the
+/// plan if inserting, is editable after the snapshot. The returned row
+/// belongs to its original owner.
 #[no_mangle]
 pub unsafe extern "C" fn write_timber(
     p: *mut Json,
     m: *mut Timber,
-    mut target: *mut Json,
+    target: *mut Json,
 ) -> *mut Json {
-    if target.is_null() && count(get(p, c"framingMembers".as_ptr().cast_mut())) >= 24000 {
-        return null_mut::<Json>();
+    let Some(m) = (unsafe { m.as_ref() }) else {
+        return null_mut();
+    };
+    let record = unsafe { MemberRecord::capture(m) };
+    if !target.is_null() {
+        record.update(unsafe { PlanEdit::from_raw(target) });
+        return target;
     }
-    if target.is_null() {
-        target = create(p, c"framingMembers".as_ptr().cast_mut(), id((*m).level));
-    }
-    let mut key: [i8; 512] = [0; 512];
-    owner_key(&raw mut key as *mut i8, (*m).group, (*m).parent);
-    if (*(&raw mut key as *mut i8)) != 0 {
-        setstr(
-            target,
-            c"owner".as_ptr().cast_mut(),
-            &raw mut key as *mut i8,
-        );
-    } else {
-        unset(target, c"owner".as_ptr().cast_mut());
-    }
-    let mut values: [f64; 11] = [
-        (*m).a.x,
-        (*m).a.y,
-        (*m).a.z,
-        (*m).b.x,
-        (*m).b.y,
-        (*m).b.z,
-        (*m).width,
-        (*m).depth,
-        (*m).axis.x,
-        (*m).axis.y,
-        (*m).axis.z,
-    ];
-    let g: *mut Json = put(target, c"g".as_ptr().cast_mut(), node(ARRAY));
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[f64; 11]>() / size_of::<f64>()) as i32)) {
-            push_number(g, round(values[i as usize] * 1000.0f64) / 1000.0f64);
-            i += 1;
-        }
-    }
-    setstr(
-        target,
-        c"group".as_ptr().cast_mut(),
-        frame_group((*m).group),
-    );
-    setstr(target, c"role".as_ptr().cast_mut(), (*m).role);
-    setstr(target, c"size".as_ptr().cast_mut(), (*m).size);
-    if (*m).plumb {
-        setbool(target, c"plumb".as_ptr().cast_mut(), true);
-    } else {
-        unset(target, c"plumb".as_ptr().cast_mut());
-    }
-    if !(*m).chord.is_null() && (*(*m).chord as i32) != 0 {
-        setstr(target, c"chord".as_ptr().cast_mut(), (*m).chord);
-    } else {
-        unset(target, c"chord".as_ptr().cast_mut());
-    }
-    if (*m).label[0] != 0 {
-        setstr(
-            target,
-            c"label".as_ptr().cast_mut(),
-            &raw mut (*m).label as *mut i8,
-        );
-    } else {
-        unset(target, c"label".as_ptr().cast_mut());
-    }
-    if (*m).span > 0.0f64 {
-        let t: *mut Json = ensure(target, c"truss".as_ptr().cast_mut(), OBJECT);
-        setstr(
-            t,
-            c"label".as_ptr().cast_mut(),
-            &raw mut (*m).label as *mut i8,
-        );
-        setnum(t, c"span".as_ptr().cast_mut(), (*m).span);
-    } else {
-        unset(target, c"truss".as_ptr().cast_mut());
-    }
-    if (*m).plies != 0 {
-        setnum(target, c"plies".as_ptr().cast_mut(), (*m).plies as f64);
-    } else {
-        unset(target, c"plies".as_ptr().cast_mut());
-    }
-    if (*m).precut != 0.0 {
-        setnum(target, c"studFor".as_ptr().cast_mut(), (*m).precut);
-    } else {
-        unset(target, c"studFor".as_ptr().cast_mut());
-    }
-    return target;
+    let mut plan = unsafe { PlanEdit::from_raw(p) };
+    let Some(i) = record.append(plan.reborrow()) else {
+        return null_mut();
+    };
+    plan.field(c"framingMembers").at(i).as_mut_ptr()
 }
 
 unsafe fn set_range(s: *mut Json, key: *mut i8, fallback: f64, lo: f64, hi: f64, integer: bool) {
@@ -838,55 +976,58 @@ pub unsafe extern "C" fn normalize_frames(p: *mut Json, loading: bool) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn frame_transfer(p: *mut Json, from: *mut Json, to: *mut Json, split: bool) {
-    if from.is_null() || to.is_null() || from == to {
-        return;
+struct WallTransfer {
+    from: CString,
+    to: CString,
+    split: Option<(V, V)>,
+    retain: bool,
+}
+
+impl WallTransfer {
+    fn read(from: PlanRef<'_>, to: PlanRef<'_>, split: bool) -> Option<Self> {
+        if from.is_null() || to.is_null() || from.same_node(to) {
+            return None;
+        }
+        Some(Self {
+            from: owner_name(FRAME_WALL, from),
+            to: owner_name(FRAME_WALL, to),
+            split: split.then(|| (from.point(c"b"), unit(from.direction()))),
+            retain: from.flag(c"retainFraming"),
+        })
     }
-    let members: *mut Json = get(p, c"framingMembers".as_ptr().cast_mut());
-    let mut old: [i8; 512] = [0; 512];
-    let mut key: [i8; 512] = [0; 512];
-    owner_key(&raw mut old as *mut i8, FRAME_WALL, from);
-    owner_key(&raw mut key as *mut i8, FRAME_WALL, to);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(members) {
-            {
-                let o: *mut Json = at(members, i);
-                if !is(o, c"owner".as_ptr().cast_mut(), &raw mut old as *mut i8) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if split {
-                    let mut a: V = V::default();
-                    let mut b: V = V::default();
-                    if !frame_endpoints(o, &raw mut a, &raw mut b) {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let center: V = mul(add(a, b), 0.5f64);
-                    if dot(
-                        sub(center, pt(from, c"b".as_ptr().cast_mut())),
-                        unit(vec(from)),
-                    ) <= 0.0001f64
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                }
-                setstr(o, c"owner".as_ptr().cast_mut(), &raw mut key as *mut i8);
+    fn apply(&self, mut members: PlanEdit<'_>) {
+        for i in 0..members.view().count() {
+            let mut item = members.at(i);
+            if !item.view().is(c"owner", &self.from) {
+                continue;
             }
-            i += 1;
+            if let Some((cut, dir)) = self.split {
+                let Some((a, b)) = member_ends(item.view()) else {
+                    continue;
+                };
+                let center = mul(add(a, b), 0.5);
+                if dot(sub(center, cut), dir) <= 0.0001 {
+                    continue;
+                }
+            }
+            item.set_text(c"owner", &self.to)
         }
     }
-    if flag(from, c"retainFraming".as_ptr().cast_mut()) {
-        setbool(to, c"retainFraming".as_ptr().cast_mut(), true);
+}
+
+/// # Safety
+/// The walls and plan are live. Members and the destination wall are
+/// editable in sequence. The destination may be a wall in the plan.
+#[no_mangle]
+pub unsafe extern "C" fn frame_transfer(p: *mut Json, from: *mut Json, to: *mut Json, split: bool) {
+    let Some(transfer) =
+        (unsafe { WallTransfer::read(PlanRef::from_raw(from), PlanRef::from_raw(to), split) })
+    else {
+        return;
+    };
+    transfer.apply(unsafe { PlanEdit::from_raw(p) }.field(c"framingMembers"));
+    if transfer.retain {
+        unsafe { PlanEdit::from_raw(to) }.set_flag(c"retainFraming", true)
     }
 }
 
@@ -1264,8 +1405,7 @@ unsafe fn remove_auto_copies(p: *mut Json, group: i32, parent: *mut Json) {
 }
 
 unsafe fn set_retained(p: *mut Json, group: i32, parent: *mut Json, retain: bool) -> bool {
-    let mut key: [i8; 512] = [0; 512];
-    owner_key(&raw mut key as *mut i8, group, parent);
+    let key = owner_name(group, unsafe { PlanRef::from_raw(parent) });
     if group == FRAME_WALL {
         if retain {
             setbool(parent, c"retainFraming".as_ptr().cast_mut(), true);
@@ -1280,14 +1420,14 @@ unsafe fn set_retained(p: *mut Json, group: i32, parent: *mut Json, retain: bool
         {
             let mut i: i32 = count(a) - 1;
             while i >= 0 {
-                if strcmp(str(at(a, i)), &raw mut key as *mut i8) == 0 {
+                if strcmp(str(at(a, i)), key.as_ptr().cast_mut()) == 0 {
                     remove_at(a, i);
                 }
                 i -= 1;
             }
         }
         if retain {
-            push(a, string_value(&raw mut key as *mut i8));
+            push(a, string_value(key.as_ptr().cast_mut()));
         } else if count(a) == 0 {
             unset(p, c"framingRetained".as_ptr().cast_mut());
         }
@@ -1305,8 +1445,7 @@ pub unsafe extern "C" fn retain_frame(
     if parent.is_null() || group == FRAME_OTHER {
         return false;
     }
-    let mut key: [i8; 512] = [0; 512];
-    owner_key(&raw mut key as *mut i8, group, parent);
+    let key = owner_name(group, unsafe { PlanRef::from_raw(parent) });
     let members: *mut Json = get(p, c"framingMembers".as_ptr().cast_mut());
     let mut found: bool = false;
     {
@@ -1315,7 +1454,7 @@ pub unsafe extern "C" fn retain_frame(
             if is(
                 at(members, i),
                 c"owner".as_ptr().cast_mut(),
-                &raw mut key as *mut i8,
+                key.as_ptr().cast_mut(),
             ) {
                 found = true;
                 break 'cycle1;
@@ -1371,56 +1510,101 @@ pub unsafe extern "C" fn retain_timber(p: *mut Json, m: *mut Timber) -> *mut Jso
     return null_mut::<Json>();
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn timber_corners(m: *mut Timber, q: *mut V3) {
-    let axis: V3 = normalized(plus((*m).b, times((*m).a, -1i32 as f64)));
-    let mut depth: V3 = normalized((*m).axis);
-    let mut w: V3 = normalized(normal3(axis, depth));
-    if dot3(w, w) < 0.25f64 {
-        let ref_: V3 = if fabs(axis.y) < 0.9f64 {
-            V3 {
-                x: 0.0f64,
-                y: 1.0f64,
-                z: 0.0f64,
-            }
+fn member_corners(m: &Timber) -> [V3; 8] {
+    let axis = normalized(plus(m.b, times(m.a, -1.)));
+    let mut depth = normalized(m.axis);
+    let mut w = normalized(normal3(axis, depth));
+    if dot3(w, w) < 0.25 {
+        let reference = if fabs(axis.y) < 0.9 {
+            vertical_axis()
         } else {
             V3 {
-                x: 1.0f64,
-                y: 0.0f64,
-                z: 0.0f64,
+                x: 1.,
+                y: 0.,
+                z: 0.,
             }
         };
-        w = normalized(normal3(axis, ref_));
+        w = normalized(normal3(axis, reference));
         depth = normalized(normal3(w, axis));
     }
-    let h: V3 = normalized(V3 {
+    let h = normalized(V3 {
         x: axis.x,
-        y: 0.0f64,
+        y: 0.,
         z: axis.z,
     });
-    let c: f64 = dot3(h, axis);
-    {
-        let mut i: i32 = 0;
-        while i < 8 {
-            {
-                let mut delta: V3 = plus(
-                    times(
-                        w,
-                        (if (i & 2) != 0 { 0.5f64 } else { (-0.5f64) }) * (*m).width,
-                    ),
-                    times(
-                        depth,
-                        (if (i & 1) != 0 { 0.5f64 } else { (-0.5f64) }) * (*m).depth,
-                    ),
-                );
-                if ((*m).plumb as i32) != 0 && c > 0.05f64 {
-                    delta = plus(delta, times(axis, (-dot3(delta, h)) / c));
+    let c = dot3(h, axis);
+    std::array::from_fn(|i| {
+        let half = |bit: usize| if i & bit != 0 { 0.5 } else { -0.5 };
+        let mut delta = plus(times(w, half(2) * m.width), times(depth, half(1) * m.depth));
+        if m.plumb && c > 0.05 {
+            delta = plus(delta, times(axis, -dot3(delta, h) / c))
+        }
+        plus(if i & 4 != 0 { m.b } else { m.a }, delta)
+    })
+}
+
+/// # Safety
+/// The timber is readable. The destination has eight writable points.
+#[no_mangle]
+pub unsafe extern "C" fn timber_corners(m: *mut Timber, q: *mut V3) {
+    if m.is_null() || q.is_null() {
+        return;
+    }
+    let corners = member_corners(unsafe { &*m });
+    unsafe { q.cast::<[V3; 8]>().write(corners) }
+}
+
+pub(crate) struct TimberOutline {
+    vertices: [V; 16],
+    len: usize,
+}
+
+impl TimberOutline {
+    pub(crate) fn project(m: &Timber) -> Self {
+        let mut points = member_corners(m).map(|p| v(p.x, p.z));
+        points.sort_unstable_by(compare_vec);
+        let mut vertices = [V::default(); 16];
+        let mut len = 0;
+        // Each half of the hull sees eight points. The shared endpoint
+        // is excluded before starting the other half.
+        for _ in 0..2 {
+            let start = len;
+            for point in points {
+                while len >= start + 2
+                    && cross(
+                        sub(vertices[len - 1], vertices[len - 2]),
+                        sub(point, vertices[len - 2]),
+                    ) < 1e-9
+                {
+                    len -= 1;
                 }
-                (*q.offset(i as isize)) = plus(if (i & 4) != 0 { (*m).b } else { (*m).a }, delta);
+                vertices[len] = point;
+                len += 1;
             }
-            i += 1;
+            len -= 1;
+            points.reverse();
+        }
+        Self {
+            vertices,
+            len: if len <= 8 { len } else { 0 },
         }
     }
+    pub(crate) fn points(&self) -> &[V] {
+        &self.vertices[..self.len]
+    }
+}
+
+/// # Safety
+/// The input is readable and the caller supplies room for up to eight points.
+#[no_mangle]
+pub unsafe extern "C" fn timber_outline(m: *mut Timber, q: *mut V) -> i32 {
+    if m.is_null() || q.is_null() {
+        return 0;
+    }
+    let outline = TimberOutline::project(unsafe { &*m });
+    let points = outline.points();
+    unsafe { std::ptr::copy_nonoverlapping(points.as_ptr(), q, points.len()) }
+    points.len() as i32
 }
 
 /// Orders points by x, then y. Adding 0.0 folds -0.0 into 0.0 so ties match
@@ -1429,64 +1613,6 @@ fn compare_vec(a: &V, b: &V) -> core::cmp::Ordering {
     (a.x + 0.0)
         .total_cmp(&(b.x + 0.0))
         .then((a.y + 0.0).total_cmp(&(b.y + 0.0)))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn timber_outline(m: *mut Timber, q: *mut V) -> i32 {
-    let mut corners: [V3; 8] = [V3::default(); 8];
-    let mut pts: [V; 8] = [V::default(); 8];
-    let mut hull: [V; 18] = [V::default(); 18];
-    timber_corners(m, &raw mut corners as *mut V3);
-    {
-        let mut i: i32 = 0;
-        while i < 8 {
-            pts[i as usize] = v(corners[i as usize].x, corners[i as usize].z);
-            i += 1;
-        }
-    }
-    pts.sort_unstable_by(compare_vec);
-    let mut n: i32 = 0;
-    {
-        let mut k: i32 = 0;
-        while k < 2 {
-            {
-                let start: i32 = n;
-                {
-                    let mut j: i32 = 0;
-                    while j < 8 {
-                        {
-                            let x: V = pts[(if k != 0 { (7 - j) } else { j }) as usize];
-                            while (n >= start + 2
-                                && cross(
-                                    sub(hull[(n - 1) as usize], hull[(n - 2) as usize]),
-                                    sub(x, hull[(n - 2) as usize]),
-                                ) < 1e-09f64)
-                            {
-                                n -= 1;
-                            }
-                            hull[{
-                                let old = n;
-                                n += 1;
-                                old
-                            } as usize] = x;
-                        }
-                        j += 1;
-                    }
-                }
-                n -= 1;
-            }
-            k += 1;
-        }
-    }
-    if n > 8 {
-        return 0;
-    }
-    memcpy(
-        q as *mut c_void,
-        (&raw mut hull as *mut V) as *mut c_void,
-        (size_of::<V>() * (n as usize)),
-    );
-    return n;
 }
 
 #[no_mangle]
@@ -1528,8 +1654,7 @@ unsafe fn wood_block(s: *mut Scene, m: *mut Timber, color0: u32) {
         [1, 3, 7, 5],
         [0, 4, 6, 2],
     ];
-    let mut q: [V3; 8] = [V3::default(); 8];
-    timber_corners(m, &raw mut q as *mut V3);
+    let q = member_corners(unsafe { &*m });
     for &[a, b, c, d] in faces {
         let [a, b, c, d] = [a, b, c, d].map(|index| q[index as usize]);
         (*s).triangle.emit((*s).user, a, b, c, color0);
@@ -3953,9 +4078,8 @@ pub unsafe extern "C" fn pick_frame_member(pos: V, mut fallback: *mut Json) -> *
                         continue 'cycle1;
                     }
                 }
-                let mut q: [V; 8] = [V::default(); 8];
-                let n: i32 = timber_outline(m, &raw mut q as *mut V);
-                let within: bool = inside(pos, &raw mut q as *mut V, n);
+                let outline = TimberOutline::project(unsafe { &*m });
+                let within = contains(outline.points(), pos);
                 if !within && distance * tool_zoom() > 3.0f64 {
                     {
                         i += 1;
@@ -4015,25 +4139,19 @@ pub unsafe extern "C" fn resolve_frame_edit() -> bool {
     return true;
 }
 
+/// # Safety
+/// The timber is editable and its role is null or terminated.
 #[no_mangle]
 pub unsafe extern "C" fn change_member_axis(m: *mut Timber) {
-    let d: V3 = normalized(plus((*m).b, times((*m).a, -1i32 as f64)));
-    if strcmp((*m).role, c"roof-beam".as_ptr().cast_mut()) == 0 {
-        (*m).axis = V3 {
-            x: 0.0f64,
-            y: 1.0f64,
-            z: 0.0f64,
-        };
-    } else if hypot(d.x, d.z) > 1e-08f64 {
-        (*m).axis = normalized(plus(
-            V3 {
-                x: 0.0f64,
-                y: 1.0f64,
-                z: 0.0f64,
-            },
-            times(d, -d.y),
-        ));
-    }
+    let Some(m) = (unsafe { m.as_mut() }) else {
+        return;
+    };
+    let role = if m.role.is_null() {
+        c""
+    } else {
+        unsafe { CStr::from_ptr(m.role) }
+    };
+    set_axis(m, role)
 }
 
 unsafe fn line_spacing(line: *mut Json) -> f64 {
@@ -4890,7 +5008,7 @@ unsafe fn member_values(
             setbool(draft, c"plumb".as_ptr().cast_mut(), m.plumb);
         }
     }
-    if timber_length(&raw mut m) < 0.1f64 {
+    if member_length(&m) < 0.1 {
         return false;
     }
     (*out) = m;
@@ -5427,4 +5545,71 @@ mod tests {
             assert!(find_target(&raw mut selection, base).is_null());
         }
     }
+}
+
+#[test]
+fn stored_member_owns_labels_and_projection_after_the_source_changes() {
+    let plan =
+        json::Owned::from_bytes(br#"{"levels":[{"id":"L"},{"id":"L2"}],"walls":[{"id":"w:2"}]}"#)
+            .unwrap();
+    let mut item=json::Owned::from_bytes(br#"{"levelId":"L","planLevelId":"L2","owner":"wall:w:2","group":"wall",
+        "role":"header","chord":"top","truss":{"label":"From truss","span":48},"g":[1,2,3,45,2,3,null,null]}"#).unwrap();
+    let member = FrameMember::read(plan.view(), item.view()).unwrap();
+    assert_eq!(member.parent.id(), c"w:2");
+    assert_eq!(member.level.id(), c"L2");
+    assert_eq!(member.size, c"2x4");
+    let native = member.native();
+    assert_eq!((native.width, native.depth), (1.5, 3.5));
+    assert_eq!(TimberOutline::project(&native).points().len(), 4);
+    let record = member.move_end(false, v(51.5558, 3.)).unwrap();
+    item.edit().set_text(c"chord", c"changed");
+    item.edit().unset(c"truss");
+    record.update(item.edit());
+    let row = item.view();
+    assert_eq!(row.text(c"role"), c"header");
+    assert_eq!(row.text(c"label"), c"From truss");
+    assert_eq!(row.field(c"truss").num(c"span"), 48.);
+    assert_eq!(row.text(c"chord"), c"top");
+    assert_eq!(row.field(c"g").count(), 11);
+    assert_eq!(member_ends(row).unwrap().1.x, 51.556);
+    assert_eq!(frame_category(c"floor:storey"), FRAME_FLOOR);
+    assert_eq!(frame_category(c"floors"), FRAME_OTHER);
+    assert!(frame_parent(plan.view(), c"wall:").is_null());
+}
+
+#[test]
+fn member_updates_skip_short_geometry_and_non_numeric_coordinates() {
+    let mut member = json::Owned::from_bytes(br#"{"role":"joist","g":[1,2,3]}"#).unwrap();
+    let before = member.view().stamp(42);
+    set_member_ends(member.edit(), v(1., 1.), v(3., 3.));
+    assert_eq!(member.view().stamp(42), before);
+    assert!(member_ends(member.view()).is_none());
+    let mut member =
+        json::Owned::from_bytes(br#"{"role":"stud","g":[1,2,"bad",10,20,30,1,2]}"#).unwrap();
+    set_member_ends(member.edit(), v(3.0041, 7.), v(8., -4.3216));
+    let g = member.view().field(c"g");
+    assert_eq!(g.at(0).scalar_number(), 3.004);
+    assert_eq!(g.at(2).as_text(), c"bad");
+    assert_eq!(g.at(4).scalar_number(), 20.);
+    assert_eq!(g.at(5).scalar_number(), -4.322);
+}
+
+#[test]
+fn wall_transfer_uses_the_center_of_each_stored_member() {
+    let a = json::Owned::from_bytes(br#"{"id":"a","a":{"x":0},"b":{"x":10},"retainFraming":true}"#)
+        .unwrap();
+    let b = json::Owned::from_bytes(br#"{"id":"b"}"#).unwrap();
+    let mut members = json::Owned::from_bytes(
+        br#"[
+      {"owner":"wall:a","role":"stud","g":[9,0,0,11,0,0,1,1]},
+      {"owner":"wall:a","role":"stud","g":[10,0,0,12,0,0,1,1]},
+      {"owner":"wall:x","role":"stud","g":[11,0,0,13,0,0,1,1]}]"#,
+    )
+    .unwrap();
+    let transfer = WallTransfer::read(a.view(), b.view(), true).unwrap();
+    assert!(transfer.retain);
+    transfer.apply(members.edit());
+    assert_eq!(members.view().at(0).text(c"owner"), c"wall:a");
+    assert_eq!(members.view().at(1).text(c"owner"), c"wall:b");
+    assert_eq!(members.view().at(2).text(c"owner"), c"wall:x");
 }

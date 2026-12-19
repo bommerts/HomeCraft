@@ -231,9 +231,7 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         free_note_box(&raw mut box_);
         return b;
     }
-    let mut a0: V = V::default();
-    let mut b0: V = V::default();
-    if frame_endpoints(o, &raw mut a0, &raw mut b0) {
+    if let Some((a0, b0)) = member_ends(unsafe { PlanRef::from_raw(o) }) {
         include(&raw mut b, a0);
         include(&raw mut b, b0);
         return b;
@@ -532,17 +530,16 @@ pub unsafe extern "C" fn transform_item(o: *mut Json, t: Transform) {
             }
         }
     }
-    let mut start: V = V::default();
-    let mut end: V = V::default();
-    if frame_endpoints(o, &raw mut start, &raw mut end) {
-        frame_set_ends(o, mapped(start, t), mapped(end, t));
-        let g: *mut Json = get(o, c"g".as_ptr().cast_mut());
-        let x: *mut Json = at(g, 8);
-        let y: *mut Json = at(g, 10);
-        if !x.is_null() && !y.is_null() && (*x).kind == NUMBER && (*y).kind == NUMBER {
-            let axis: V = direction(v((*x).number, (*y).number), t);
-            update_number(x, axis.x);
-            update_number(y, axis.y);
+    if let Some((start, end)) = member_ends(unsafe { PlanRef::from_raw(o) }) {
+        let mut member = unsafe { PlanEdit::from_raw(o) };
+        set_member_ends(member.reborrow(), mapped(start, t), mapped(end, t));
+        let mut geometry = member.field(c"g");
+        let x = geometry.view().at(8);
+        let y = geometry.view().at(10);
+        if x.kind() == NUMBER && y.kind() == NUMBER {
+            let axis = direction(v(x.scalar_number(), y.scalar_number()), t);
+            geometry.at(8).update_scalar(axis.x);
+            geometry.at(10).update_scalar(axis.y);
         }
         return;
     }
