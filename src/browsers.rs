@@ -342,210 +342,154 @@ pub unsafe extern "C" fn library_match(
     }
 }
 
-unsafe fn replaceable(source: i32) -> i32 {
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < selection_count() {
-            {
-                let o: *mut Json = selected_at(i);
-                let kind: *mut i8 = entity_group(plan(), o);
-                if (source < 0 || source == LIB_OBJECT)
-                    && strcmp(kind, c"objects".as_ptr().cast_mut()) == 0
-                {
-                    n += 1;
-                }
-                if (source < 0 || source == LIB_STYLE)
-                    && strcmp(kind, c"openings".as_ptr().cast_mut()) == 0
-                {
-                    n += 1;
-                }
-            }
-            i += 1;
+impl AssetSource {
+    fn replacement_group(self) -> Option<&'static CStr> {
+        match self {
+            Self::Object => Some(c"objects"),
+            Self::Style => Some(c"openings"),
+            _ => None,
         }
     }
-    return n;
 }
 
-unsafe fn assign_object(o: *mut Json, item: *mut Json, level: *mut Json) {
-    setstr(o, c"catalogId".as_ptr().cast_mut(), id(item));
-    setnum(
-        o,
-        c"width".as_ptr().cast_mut(),
-        num(item, c"width".as_ptr().cast_mut()),
-    );
-    setnum(
-        o,
-        c"height".as_ptr().cast_mut(),
-        num(item, c"height".as_ptr().cast_mut()),
-    );
-    setnum(
-        o,
-        c"depth".as_ptr().cast_mut(),
-        num(item, c"depth".as_ptr().cast_mut()),
-    );
-    setnum(
-        o,
-        c"elevation".as_ptr().cast_mut(),
-        if (is(
-            item,
-            c"mount".as_ptr().cast_mut(),
-            c"ceiling".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && !level.is_null()
-        {
-            fmax(
-                0.0f64,
-                num(level, c"height".as_ptr().cast_mut())
-                    - num(item, c"height".as_ptr().cast_mut()),
-            )
-        } else {
-            num(item, c"elevation".as_ptr().cast_mut())
-        },
-    );
-    if !get(item, c"defaultProps".as_ptr().cast_mut()).is_null() {
-        put(
-            o,
-            c"props".as_ptr().cast_mut(),
-            copy(get(item, c"defaultProps".as_ptr().cast_mut())),
-        );
-    } else {
-        unset(o, c"props".as_ptr().cast_mut());
+/// # Safety
+/// The editor can read its plan for the duration of this query.
+unsafe fn replaceable(source: i32) -> i32 {
+    if !editor_available() {
+        return 0;
     }
-    unset(o, c"label".as_ptr().cast_mut());
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let objects = drawing.field(c"objects");
+    let openings = drawing.field(c"openings");
+    (0..selection_count())
+        .filter(|&i| {
+            let key = selected_at(i);
+            ((source < 0 || source == LIB_OBJECT) && objects.child_index(key).is_some())
+                || ((source < 0 || source == LIB_STYLE) && openings.child_index(key).is_some())
+        })
+        .count() as i32
 }
 
-unsafe fn assign_opening(o: *mut Json, style: *mut Json) {
-    if !is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        text(style, c"kind".as_ptr().cast_mut()),
-    ) {
-        let d: *mut Json = get(style, c"defaults".as_ptr().cast_mut());
-        setnum(
-            o,
-            c"height".as_ptr().cast_mut(),
-            num(d, c"height".as_ptr().cast_mut()),
-        );
-        setnum(
-            o,
-            c"sill".as_ptr().cast_mut(),
-            if (is(
-                style,
-                c"kind".as_ptr().cast_mut(),
-                c"door".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                0.0f64
+fn assign_object(mut object: PlanEdit, item: PlanRef, level: PlanRef) {
+    object.set_text(c"catalogId", item.id());
+    let mut size = ObjectDimensions::read(item);
+    if item.is(c"mount", c"ceiling") && !level.is_null() {
+        size.elevation = fmax(0., level.num(c"height") - size.height);
+    }
+    size.apply(object.reborrow());
+    if let Some(props) = item.field(c"defaultProps").duplicate() {
+        object.replace(c"props", props);
+    } else {
+        object.unset(c"props");
+    }
+    object.unset(c"label");
+}
+
+fn assign_opening(mut opening: PlanEdit, style: PlanRef) {
+    let kind = style.text(c"kind");
+    if !opening.view().is(c"kind", kind) {
+        let defaults = style.field(c"defaults");
+        opening.set_number(c"height", defaults.num(c"height"));
+        opening.set_number(
+            c"sill",
+            if kind == c"door" {
+                0.
             } else {
-                num(d, c"sill".as_ptr().cast_mut())
+                defaults.num(c"sill")
             },
         );
     }
-    setstr(o, c"style".as_ptr().cast_mut(), id(style));
-    setstr(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        text(style, c"kind".as_ptr().cast_mut()),
-    );
+    opening.set_text(c"style", style.id());
+    opening.set_text(c"kind", kind);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn replace_from_library(item: *mut Json, source: i32) -> i32 {
-    if item.is_null() || (*id(item)) == 0 || (source != LIB_STYLE && source != LIB_OBJECT) {
-        return 0;
-    }
-    let p: *mut Json = plan();
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let mut total: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < selection_count() {
-            {
-                let o: *mut Json = selected_at(i);
-                let group: *mut i8 = entity_group(p, o);
-                if source == LIB_STYLE {
-                    if !(strcmp(group, c"openings".as_ptr().cast_mut()) == 0) {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    assign_opening(o, item);
-                } else {
-                    if !(strcmp(group, c"objects".as_ptr().cast_mut()) == 0) {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let level: *mut Json = find_id(levels, text(o, c"levelId".as_ptr().cast_mut()));
-                    let angle: f64 = num(o, c"rotation".as_ptr().cast_mut());
-                    let normal: V = v(-sin(angle), cos(angle));
-                    let back: V = sub(
-                        xy(o),
-                        mul(normal, num(o, c"depth".as_ptr().cast_mut()) * 0.5f64),
-                    );
-                    {
-                        let mut j: i32 = 0;
-                        'cycle2: while j < count(walls) {
-                            {
-                                let w: *mut Json = at(walls, j);
-                                if !is(
-                                    w,
-                                    c"levelId".as_ptr().cast_mut(),
-                                    text(o, c"levelId".as_ptr().cast_mut()),
-                                ) {
-                                    {
-                                        j += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                                let a: V = pt(w, c"a".as_ptr().cast_mut());
-                                let d: V = vec(w);
-                                let along: f64 = dot(sub(back, a), d);
-                                if along <= 0.0f64 || along >= dot(d, d) {
-                                    {
-                                        j += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                                if fabs(
-                                    dist(back, closest(back, a, pt(w, c"b".as_ptr().cast_mut())))
-                                        - num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64,
-                                ) <= 1.5f64
-                                {
-                                    let next: V = add(
-                                        back,
-                                        mul(
-                                            normal,
-                                            num(item, c"depth".as_ptr().cast_mut()) * 0.5f64,
-                                        ),
-                                    );
-                                    setxy(
-                                        o,
-                                        v(
-                                            round(next.x * 100.0f64) / 100.0f64,
-                                            round(next.y * 100.0f64) / 100.0f64,
-                                        ),
-                                    );
-                                    break 'cycle2;
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                    assign_object(o, item, level);
-                }
-                total += 1;
-            }
-            i += 1;
+/// Preserve the back of an object placed against the face of a wall.
+fn aligned_position(walls: PlanRef, object: PlanRef, depth: f64) -> Option<V> {
+    let angle = object.num(c"rotation");
+    let normal = v(-sin(angle), cos(angle));
+    let back = sub(object.xy(), mul(normal, object.num(c"depth") * 0.5));
+    for wall in walls.children() {
+        if !wall.is(c"levelId", object.text(c"levelId")) {
+            continue;
+        }
+        let a = wall.point(c"a");
+        let d = wall.direction();
+        let along = dot(sub(back, a), d);
+        if along <= 0. || along >= dot(d, d) {
+            continue;
+        }
+        let gap = dist(back, closest(back, a, wall.point(c"b"))) - wall.num(c"thickness") * 0.5;
+        if gap.abs() <= 1.5 {
+            let next = add(back, mul(normal, depth * 0.5));
+            return Some(v(round(next.x * 100.) / 100., round(next.y * 100.) / 100.));
         }
     }
-    return total;
+    None
+}
+
+fn replace_rows(
+    mut drawing: PlanEdit,
+    item: PlanRef,
+    source: AssetSource,
+    selection: &[*mut Json],
+) -> i32 {
+    if item.id().is_empty() {
+        return 0;
+    }
+    let Some(group) = source.replacement_group() else {
+        return 0;
+    };
+    let Some([mut rows, levels, walls]) = drawing.split_fields([group, c"levels", c"walls"]) else {
+        return 0;
+    };
+    let mut total = 0;
+    for &key in selection {
+        let Some(index) = rows.view().child_index(key) else {
+            continue;
+        };
+        let mut row = rows.at(index);
+        if source == AssetSource::Style {
+            assign_opening(row, item);
+        } else {
+            let level = levels.view().find_id(row.view().text(c"levelId"));
+            if let Some(position) = aligned_position(walls.view(), row.view(), item.num(c"depth")) {
+                row.set_xy(position);
+            }
+            assign_object(row, item, level);
+        }
+        total += 1;
+    }
+    total
+}
+
+/// # Safety
+/// The editor owns the current drawing exclusively during replacement.
+/// Copy the source first, since a native reference can be a selected row.
+unsafe fn replace_selected(item: PlanRef, source: AssetSource) -> i32 {
+    let Some(source_item) = item.duplicate() else {
+        return 0;
+    };
+    let keys: Vec<_> = (0..selection_count()).map(|i| selected_at(i)).collect();
+    replace_rows(
+        unsafe { PlanEdit::from_raw(plan()) },
+        source_item.view(),
+        source,
+        &keys,
+    )
+}
+
+/// # Safety
+/// The source must be null or readable, and the drawing must be editable
+/// on the editor thread. Retired selection identities are ignored.
+#[no_mangle]
+pub unsafe extern "C" fn replace_from_library(item: *mut Json, source: i32) -> i32 {
+    if !editor_available() || item.is_null() {
+        return 0;
+    }
+    let Some(kind) = AssetSource::from_id(source) else {
+        return 0;
+    };
+    unsafe { replace_selected(PlanRef::from_raw(item), kind) }
 }
 
 unsafe fn asset_model(
@@ -596,7 +540,7 @@ unsafe fn asset_model(
             c"interior".as_ptr().cast_mut(),
         );
         let o: *mut Json = create(p, c"openings".as_ptr().cast_mut(), null_mut::<i8>());
-        assign_opening(o, item);
+        assign_opening(PlanEdit::from_raw(o), PlanRef::from_raw(item));
         if !draft.is_null() {
             setnum(
                 o,
@@ -635,7 +579,11 @@ unsafe fn asset_model(
     } else {
         let o: *mut Json = create(p, c"objects".as_ptr().cast_mut(), id(level));
         setxy(o, v(0.0f64, 0.0f64));
-        assign_object(o, item, level);
+        assign_object(
+            PlanEdit::from_raw(o),
+            PlanRef::from_raw(item),
+            PlanRef::from_raw(level),
+        );
         if (placement as i32) != 0 && !cabinet_type(item).is_null() {
             cabinet_size(plan(), o);
             if !get(app().tool_options.get(), c"width".as_ptr().cast_mut()).is_null() {
@@ -4136,11 +4084,16 @@ unsafe fn in_cabinet_family(cmd: i32, k: *mut Json) -> bool {
     return k == cabinet_type(app().item.get());
 }
 
-unsafe fn placement_size() -> *mut Json {
-    let size: *mut Json = node(OBJECT);
-    setstr(size, c"catalogId".as_ptr().cast_mut(), id(app().item.get()));
-    cabinet_size(plan(), size);
-    return size;
+/// # Safety
+/// The current placement item and plan are readable on the editor thread.
+unsafe fn placement_size() -> Option<ObjectDimensions> {
+    unsafe {
+        ObjectDimensions::for_item(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().item.get()),
+        )
+    }
 }
 
 unsafe fn width_option(options: *mut Json, width: f64) {
@@ -4228,7 +4181,7 @@ unsafe fn placement_choices(b: *mut Browser, g: *mut Json) {
             null_mut::<i8>(),
         );
     }
-    let mut size: *mut Json = null_mut::<Json>();
+    let mut size = ObjectDimensions::read(PlanRef::from_raw(app().item.get()));
     let type_: *mut Json = cabinet_type(app().item.get());
     if !type_.is_null() {
         let types: *mut Json =
@@ -4251,10 +4204,10 @@ unsafe fn placement_choices(b: *mut Browser, g: *mut Json) {
                 i += 1;
             }
         }
-        size = placement_size();
-        let def: f64 = num(size, c"width".as_ptr().cast_mut());
+        size = placement_size().unwrap_or(size);
+        let def = size.width;
         let current: f64 = number(app().tool_options.get(), c"width".as_ptr().cast_mut(), def);
-        setnum(size, c"width".as_ptr().cast_mut(), current);
+        size.width = current;
         let mut key: [i8; 48] = [0; 48];
         snprintf(
             &raw mut key as *mut i8,
@@ -4303,91 +4256,41 @@ unsafe fn placement_choices(b: *mut Browser, g: *mut Json) {
             }
         }
     }
-    let mut w: [i8; 64] = [0; 64];
-    let mut d: [i8; 64] = [0; 64];
-    let mut h: [i8; 64] = [0; 64];
-    let mut label: [i8; 224] = [0; 224];
-    let item: *mut Json = if !size.is_null() {
-        size
+    let lengths = LengthFormat::of(PlanRef::from_raw(plan()));
+    let format = |n| CString::new(lengths.text(n).as_bytes()).unwrap_or_default();
+    let (w, d) = (format(size.width), format(size.depth));
+    let structural = matches!(app().variant.get(), STRUCT_COLUMN | STRUCT_SOFFIT);
+    let third = format(if structural {
+        size.elevation
     } else {
-        app().item.get()
+        size.height
+    });
+    let label = if structural {
+        bounded_label(&[&w, c" x ", &d], 223)
+    } else {
+        bounded_label(&[&w, c" x ", &d, c" x ", &third], 223)
     };
-    plan_length(
-        &raw mut w as *mut i8,
-        num(item, c"width".as_ptr().cast_mut()),
-        plan(),
+    info_row(
+        b,
+        g,
+        c"size".as_ptr().cast_mut(),
+        c"Size".as_ptr().cast_mut(),
+        label.as_ptr().cast_mut(),
     );
-    plan_length(
-        &raw mut d as *mut i8,
-        num(item, c"depth".as_ptr().cast_mut()),
-        plan(),
-    );
-    if app().variant.get() == STRUCT_COLUMN || app().variant.get() == STRUCT_SOFFIT {
-        snprintf(
-            &raw mut label as *mut i8,
-            size_of::<[i8; 224]>(),
-            c"%s x %s".as_ptr().cast_mut(),
-            &raw mut w as *mut i8,
-            &raw mut d as *mut i8,
-        );
-        info_row(
-            b,
-            g,
-            c"size".as_ptr().cast_mut(),
-            c"Size".as_ptr().cast_mut(),
-            &raw mut label as *mut i8,
-        );
-        if app().variant.get() == STRUCT_COLUMN {
-            info_row(
-                b,
-                g,
-                c"height".as_ptr().cast_mut(),
-                c"Height".as_ptr().cast_mut(),
-                c"Floor to ceiling".as_ptr().cast_mut(),
-            );
+    if structural {
+        let height = if app().variant.get() == STRUCT_COLUMN {
+            c"Floor to ceiling".to_owned()
         } else {
-            plan_length(
-                &raw mut h as *mut i8,
-                num(item, c"elevation".as_ptr().cast_mut()),
-                plan(),
-            );
-            snprintf(
-                &raw mut label as *mut i8,
-                size_of::<[i8; 224]>(),
-                c"Bottom at %s, up to the ceiling".as_ptr().cast_mut(),
-                &raw mut h as *mut i8,
-            );
-            info_row(
-                b,
-                g,
-                c"height".as_ptr().cast_mut(),
-                c"Height".as_ptr().cast_mut(),
-                &raw mut label as *mut i8,
-            );
-        }
-    } else {
-        plan_length(
-            &raw mut h as *mut i8,
-            num(item, c"height".as_ptr().cast_mut()),
-            plan(),
-        );
-        snprintf(
-            &raw mut label as *mut i8,
-            size_of::<[i8; 224]>(),
-            c"%s x %s x %s".as_ptr().cast_mut(),
-            &raw mut w as *mut i8,
-            &raw mut d as *mut i8,
-            &raw mut h as *mut i8,
-        );
+            bounded_label(&[c"Bottom at ", &third, c", up to the ceiling"], 223)
+        };
         info_row(
             b,
             g,
-            c"size".as_ptr().cast_mut(),
-            c"Size".as_ptr().cast_mut(),
-            &raw mut label as *mut i8,
+            c"height".as_ptr().cast_mut(),
+            c"Height".as_ptr().cast_mut(),
+            height.as_ptr().cast_mut(),
         );
     }
-    drop(size);
     command_row(
         b,
         g,
@@ -4487,8 +4390,10 @@ unsafe fn apply_tool_choice(key: *mut i8, value: *mut i8) -> bool {
         {
             return false;
         }
-        let size: *mut Json = placement_size();
-        if fabs(num(size, c"width".as_ptr().cast_mut()) - width) < 0.0001f64 {
+        let Some(size) = placement_size() else {
+            return false;
+        };
+        if (size.width - width).abs() < 0.0001 {
             unset(app().tool_options.get(), c"width".as_ptr().cast_mut());
         } else {
             if app().tool_options.get().is_null() {
@@ -4500,7 +4405,6 @@ unsafe fn apply_tool_choice(key: *mut i8, value: *mut i8) -> bool {
                 width,
             );
         }
-        drop(size);
     } else {
         return false;
     }
@@ -8418,13 +8322,11 @@ unsafe fn activate_asset(r: *mut Json, place: bool) {
         return;
     }
     if !place && replaceable(source) != 0 {
-        let n: i32 = replace_from_library(item, source);
-        if n != 0 {
-            snprintf(
-                app().action.as_ptr().cast::<i8>(),
-                size_of::<[i8; 128]>(),
-                c"Replace from library".as_ptr().cast_mut(),
-            );
+        let Some(kind) = AssetSource::from_id(source) else {
+            return;
+        };
+        if replace_selected(PlanRef::from_raw(item), kind) != 0 {
+            app().action.set(fixed_text(c"Replace from library"));
             changed(true);
         }
         return;
@@ -12567,6 +12469,39 @@ mod catalog_tests {
             user: root.field(c"user"),
             favorites: root.field(c"favorites"),
         }
+    }
+
+    #[test]
+    fn replacement_checks_group_and_keeps_the_wall_face_and_ceiling_mount() {
+        let mut plan = data(
+            br#"{
+            "levels":[{"id":"L","height":96}],
+            "walls":[{"levelId":"L","a":{"x":0,"y":0},"b":{"x":120,"y":0},"thickness":6}],
+            "objects":[{"id":"o","levelId":"L","x":24,"y":11,"depth":16,"label":"Old"}],
+            "openings":[{"id":"d"}]
+        }"#,
+        );
+        let asset=data(br#"{"id":"light","height":10,"depth":8,"mount":"ceiling","defaultProps":{"quantity":2}}"#);
+        let keys = [
+            std::ptr::dangling_mut(),
+            plan.view().field(c"objects").at(0).as_ptr().cast_mut(),
+            plan.view().field(c"openings").at(0).as_ptr().cast_mut(),
+        ];
+        assert_eq!(
+            replace_rows(plan.edit(), asset.view(), AssetSource::User, &keys),
+            0
+        );
+        assert_eq!(
+            replace_rows(plan.edit(), asset.view(), AssetSource::Object, &keys),
+            1
+        );
+        std::mem::drop(asset);
+        let row = plan.view().field(c"objects").at(0);
+        assert_eq!(row.xy().y, 7.);
+        assert_eq!(row.num(c"elevation"), 86.);
+        assert_eq!(row.field(c"props").num(c"quantity"), 2.);
+        assert!(!row.has(c"label"));
+        assert!(!plan.view().field(c"openings").at(0).has(c"catalogId"));
     }
 
     #[test]

@@ -160,168 +160,99 @@ pub unsafe extern "C" fn cabinet_material(p: *mut Json, o: *mut Json, key: *mut 
         .cast_mut()
 }
 
+/// Resolve the placement dimensions before touching the target. The target
+/// may already be a child of the drawing providing these defaults.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ObjectDimensions {
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) depth: f64,
+    pub(crate) elevation: f64,
+}
+
+impl ObjectDimensions {
+    pub(crate) fn read(item: PlanRef) -> Self {
+        Self {
+            width: item.num(c"width"),
+            height: item.num(c"height"),
+            depth: item.num(c"depth"),
+            elevation: item.num(c"elevation"),
+        }
+    }
+
+    pub(crate) fn for_item(library: PlanRef, drawing: PlanRef, item: PlanRef) -> Option<Self> {
+        let spec = cabinet_spec(library, item);
+        if spec.is_null() {
+            return None;
+        }
+        let mut size = Self::read(spec);
+        let kind = spec.text(c"type");
+        if kind == c"linen"
+            || matches!(
+                spec.text(c"family").to_bytes(),
+                b"vanity" | b"partition" | b"shelf"
+            )
+        {
+            return Some(size);
+        }
+
+        let family = family_of(spec);
+        let defaults = library.field(c"cabinets").field(c"family").field(family);
+        let dimension =
+            |key: &CStr, min: f64| clamp(family_number(library, drawing, family, key), min, 600.);
+        if spec.flag(c"standard") {
+            size.width = dimension(c"width", 0.25);
+        }
+        if !matches!(kind.to_bytes(), b"corner" | b"wall-corner" | b"island")
+            && (size.depth - defaults.num(c"depth")).abs() < 0.01
+        {
+            size.depth = dimension(c"depth", 1.);
+        }
+        let height = dimension(c"height", 1.);
+        let bottom = dimension(c"bottom", 0.);
+        if kind == c"wall-microwave" {
+            size.elevation = fmax(0., bottom + height - size.height);
+            return Some(size);
+        }
+        if (size.height - defaults.num(c"height")).abs() < 0.01
+            || matches!(
+                kind.to_bytes(),
+                b"filler" | b"wall-glass" | b"wall-corner" | b"wall-open"
+            )
+        {
+            size.height = height;
+        }
+        if family == c"wall" {
+            size.elevation = bottom;
+        }
+        Some(size)
+    }
+
+    pub(crate) fn apply(self, mut row: PlanEdit) {
+        row.set_number(c"width", self.width);
+        row.set_number(c"height", self.height);
+        row.set_number(c"depth", self.depth);
+        row.set_number(c"elevation", self.elevation);
+    }
+}
+
+/// # Safety
+/// The scene catalog and plan are readable, and the item is writable
+/// after reading the defaults. The item may belong to the plan.
 #[no_mangle]
 pub unsafe extern "C" fn cabinet_size(p: *mut Json, o: *mut Json) {
-    let k: *mut Json = cabinet_type(o);
-    if k.is_null() {
+    if o.is_null() {
         return;
     }
-    let family: *mut i8 = family_of(PlanRef::from_raw(k)).as_ptr().cast_mut();
-    let defaults: *mut Json = preset(family);
-    setnum(
-        o,
-        c"width".as_ptr().cast_mut(),
-        num(k, c"width".as_ptr().cast_mut()),
-    );
-    setnum(
-        o,
-        c"height".as_ptr().cast_mut(),
-        num(k, c"height".as_ptr().cast_mut()),
-    );
-    setnum(
-        o,
-        c"depth".as_ptr().cast_mut(),
-        num(k, c"depth".as_ptr().cast_mut()),
-    );
-    setnum(
-        o,
-        c"elevation".as_ptr().cast_mut(),
-        num(k, c"elevation".as_ptr().cast_mut()),
-    );
-    if (is(k, c"type".as_ptr().cast_mut(), c"linen".as_ptr().cast_mut()) as i32) != 0
-        || (is(
-            k,
-            c"family".as_ptr().cast_mut(),
-            c"vanity".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            k,
-            c"family".as_ptr().cast_mut(),
-            c"partition".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            k,
-            c"family".as_ptr().cast_mut(),
-            c"shelf".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        return;
-    }
-    if flag(k, c"standard".as_ptr().cast_mut()) {
-        setnum(
-            o,
-            c"width".as_ptr().cast_mut(),
-            clamp(
-                family_number(
-                    PlanRef::from_raw(scene_library().data),
-                    PlanRef::from_raw(p),
-                    CStr::from_ptr(family),
-                    c"width",
-                ),
-                0.25f64,
-                600.0f64,
-            ),
-        );
-    }
-    if !is(
-        k,
-        c"type".as_ptr().cast_mut(),
-        c"corner".as_ptr().cast_mut(),
-    ) && !is(
-        k,
-        c"type".as_ptr().cast_mut(),
-        c"wall-corner".as_ptr().cast_mut(),
-    ) && !is(
-        k,
-        c"type".as_ptr().cast_mut(),
-        c"island".as_ptr().cast_mut(),
-    ) && fabs(num(k, c"depth".as_ptr().cast_mut()) - num(defaults, c"depth".as_ptr().cast_mut()))
-        < 0.01f64
-    {
-        setnum(
-            o,
-            c"depth".as_ptr().cast_mut(),
-            clamp(
-                family_number(
-                    PlanRef::from_raw(scene_library().data),
-                    PlanRef::from_raw(p),
-                    CStr::from_ptr(family),
-                    c"depth",
-                ),
-                1.0f64,
-                600.0f64,
-            ),
-        );
-    }
-    let height: f64 = clamp(
-        family_number(
+    let size = unsafe {
+        ObjectDimensions::for_item(
             PlanRef::from_raw(scene_library().data),
             PlanRef::from_raw(p),
-            CStr::from_ptr(family),
-            c"height",
-        ),
-        1.0f64,
-        600.0f64,
-    );
-    let bottom: f64 = clamp(
-        family_number(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(p),
-            CStr::from_ptr(family),
-            c"bottom",
-        ),
-        0.0f64,
-        600.0f64,
-    );
-    if is(
-        k,
-        c"type".as_ptr().cast_mut(),
-        c"wall-microwave".as_ptr().cast_mut(),
-    ) {
-        setnum(
-            o,
-            c"elevation".as_ptr().cast_mut(),
-            fmax(
-                0.0f64,
-                (bottom + height) - num(k, c"height".as_ptr().cast_mut()),
-            ),
-        );
-        return;
-    }
-    if (fabs(num(k, c"height".as_ptr().cast_mut()) - num(defaults, c"height".as_ptr().cast_mut()))
-        < 0.01f64
-        || (is(
-            k,
-            c"type".as_ptr().cast_mut(),
-            c"filler".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            k,
-            c"type".as_ptr().cast_mut(),
-            c"wall-glass".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            k,
-            c"type".as_ptr().cast_mut(),
-            c"wall-corner".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            k,
-            c"type".as_ptr().cast_mut(),
-            c"wall-open".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-    {
-        setnum(o, c"height".as_ptr().cast_mut(), height);
-    }
-    if strcmp(family, c"wall".as_ptr().cast_mut()) == 0 {
-        setnum(o, c"elevation".as_ptr().cast_mut(), bottom);
+            PlanRef::from_raw(o),
+        )
+    };
+    if let Some(size) = size {
+        size.apply(unsafe { PlanEdit::from_raw(o) });
     }
 }
 
@@ -1371,7 +1302,13 @@ unsafe fn preview_at(item: *mut Json, cursor: V, w: *mut Json, ok: *mut bool) ->
         get(o, c"props".as_ptr().cast_mut()),
         c"_place".as_ptr().cast_mut(),
     );
-    cabinet_size(plan(), o);
+    if let Some(size) = ObjectDimensions::for_item(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(plan()),
+        PlanRef::from_raw(o),
+    ) {
+        size.apply(PlanEdit::from_raw(o));
+    }
     if !get(app().tool_options.get(), c"width".as_ptr().cast_mut()).is_null() {
         setnum(
             o,
@@ -6346,7 +6283,13 @@ pub unsafe extern "C" fn cabinet_command(cmd: i32) -> bool {
                                         copy(get(k, c"defaultProps".as_ptr().cast_mut())),
                                     );
                                 }
-                                cabinet_size(plan(), o);
+                                if let Some(size) = ObjectDimensions::for_item(
+                                    PlanRef::from_raw(scene_library().data),
+                                    PlanRef::from_raw(plan()),
+                                    PlanRef::from_raw(o),
+                                ) {
+                                    size.apply(PlanEdit::from_raw(o));
+                                }
                             } else {
                                 let key: *mut i8 = if cmd <= CAB_CLOSE_DOORS {
                                     c"openDoors".as_ptr().cast_mut()
