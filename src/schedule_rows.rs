@@ -242,11 +242,6 @@ impl<'a> Source<'a> {
         unsafe { TextBuf::fill(|out| plan_length(out, x, self.plan.raw())) }
     }
 
-    fn plant_size(self, x: f64) -> TextBuf<64> {
-        // SAFETY: format_plant_size writes at most 64 bytes.
-        unsafe { TextBuf::fill(|out| format_plant_size(out, x, self.units())) }
-    }
-
     fn room_name(self, tag: PlanItem<'a>) -> &'a CStr {
         self.profiles().room_name(tag.view())
     }
@@ -1419,30 +1414,23 @@ fn mark_equipment(src: Source<'_>, hvac: bool, rows: &mut PlanEdit<'_>) {
 }
 
 fn plant_dimensions(src: Source<'_>, r: &mut PlanEdit<'_>, key: &CStr, plant: PlanRef<'_>) {
-    let h = src.plant_size(plant.num(c"height"));
-    let w = src.plant_size(plant.num(c"spread"));
-    r.set_text(key, &joined_text(144, &[h.text(), c" \xc3\x97 ", w.text()]));
+    let height = plant_measure(plant.num(c"height"), src.units());
+    let width = plant_measure(plant.num(c"spread"), src.units());
+    set_string(r, key, format!("{height} \u{d7} {width}"));
 }
 
-fn plant_row(src: Source<'_>, r: &mut PlanEdit<'_>, group: PlanRef<'_>, species: PlanItem<'_>) {
+fn plant_row(src: Source<'_>, r: &mut PlanEdit<'_>, group: PlanRef<'_>, species: PlanRef<'_>) {
     r.set_number(c"qty", group.num(c"qty"));
     r.set_text(c"name", species.text(c"name"));
     r.set_text(c"botanical", species.text(c"botanical"));
     let type_ = species.text(c"type");
     r.set_text(c"type", src.catalog.field(c"plantTypes").text(type_));
     plant_dimensions(src, r, c"size", group);
-    plant_dimensions(src, r, c"mature", species.view());
-    let zones = species.item(c"zones");
+    plant_dimensions(src, r, c"mature", species);
+    let zones = species.field(c"zones");
     if zones.count() == 2 {
-        let [low, high] = [0, 1].map(|i| zones.child(i).stored_number());
-        // SAFETY: snprintf is given the size of this buffer.
-        let text = unsafe {
-            TextBuf::<512>::fill(|out| {
-                let format = c"%g\xe2\x80\x93%g".as_ptr().cast_mut();
-                snprintf(out, 512, format, low, high);
-            })
-        };
-        r.set_text(c"zones", text.text());
+        let [low, high] = [0, 1].map(|i| six_digits(zones.at(i).scalar_number()));
+        r.set_text(c"zones", &joined_text(512, &[&low, c"\xe2\x80\x93", &high]));
     }
     for sun in species.field(c"sun").children() {
         let label = match sun.as_text().to_bytes() {
@@ -1465,20 +1453,13 @@ fn plant_row(src: Source<'_>, r: &mut PlanEdit<'_>, group: PlanRef<'_>, species:
 fn plant_rows(src: Source<'_>, limited: &mut bool) -> ScheduleTree {
     let mut tree = ScheduleTree::array();
     let mut rows = tree.edit();
-    // SAFETY: the plan and catalog are live, and we own the new list.
-    let (groups, catalog) = unsafe {
-        let groups = plant_schedule(src.plan.raw(), null_mut(), false);
-        (
-            ScheduleTree::from_raw(groups),
-            PlanItem::from_raw(src.lib.data),
-        )
-    };
-    for it in catalog.item(c"items").items() {
-        let species = it.item(c"plant");
+    let table = plant_groups(src.catalog, src.plan.view(), None, false);
+    let groups = table.view();
+    for it in src.catalog.field(c"items").children() {
+        let species = it.field(c"plant");
         if species.is_null() {
             continue;
         }
-        let groups = groups.item();
         for group in groups.children().filter(|g| g.is(c"id", it.id())) {
             if rows.view().count() >= ROW_LIMIT {
                 *limited = true;

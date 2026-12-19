@@ -257,6 +257,11 @@ pub(crate) fn decimal_key(x: f64) -> std::ffi::CString {
     significant_decimal(x, 10)
 }
 
+/// Keep distinct prices from merging when a plant has a manual unit cost.
+pub(crate) fn exact_price_key(x: f64) -> std::ffi::CString {
+    significant_decimal(x, 17)
+}
+
 /// Four significant digits for compact labels.
 pub(crate) fn four_digits(x: f64) -> std::ffi::CString {
     significant_decimal(x, 4)
@@ -480,6 +485,7 @@ mod tests {
         fn check(x: f64) {
             for (format, text) in [
                 (c"%.10g", decimal_key(x)),
+                (c"%.17g", exact_price_key(x)),
                 (c"%g", six_digits(x)),
                 (c"%.4g", four_digits(x)),
             ] {

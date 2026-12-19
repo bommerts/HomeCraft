@@ -255,7 +255,7 @@ pub extern "C" fn reset_plant_search() {
     PLANT_SEARCH.take();
 }
 
-fn plant_measure(inches: f64, unit: i32) -> String {
+pub(crate) fn plant_measure(inches: f64, unit: i32) -> String {
     if unit >= MM {
         let mut metric = format!("{:.1} m", round(inches * 0.254) / 10.);
         metric.truncate(63);
@@ -1830,108 +1830,64 @@ pub unsafe extern "C" fn plant_specification(o: *mut Json) -> bool {
     true
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn plant_schedule(
-    p: *mut Json,
-    level: *mut i8,
-    estimate0: bool,
-) -> *mut Json {
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let items: *mut Json = get(scene_library().data, c"items".as_ptr().cast_mut());
-    let rows: *mut Json = node(OBJECT);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                let props: *mut Json = get(o, c"props".as_ptr().cast_mut());
-                if (!level.is_null() && !is(o, c"levelId".as_ptr().cast_mut(), level))
-                    || !option(
-                        props,
-                        if (estimate0 as i32) != 0 {
-                            c"inList".as_ptr().cast_mut()
-                        } else {
-                            c"schedule".as_ptr().cast_mut()
-                        },
-                        true,
-                    )
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let item: *mut Json = get(items, text(o, c"catalogId".as_ptr().cast_mut()));
-                let sp: *mut Json = get(item, c"plant".as_ptr().cast_mut());
-                if sp.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let price: f64 = number(
-                    props,
-                    c"price".as_ptr().cast_mut(),
-                    species_price(PlanRef::from_raw(sp)),
-                );
-                let mut key: [i8; 160] = [0; 160];
-                snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 160]>(),
-                    c"%s".as_ptr().cast_mut(),
-                    id(item),
-                );
-                let mut r: *mut Json = get(rows, &raw mut key as *mut i8);
-                if !r.is_null() && price != num(r, c"price".as_ptr().cast_mut()) {
-                    snprintf(
-                        &raw mut key as *mut i8,
-                        size_of::<[i8; 160]>(),
-                        c"%s/%.17g".as_ptr().cast_mut(),
-                        id(item),
-                        price,
-                    );
-                    r = get(rows, &raw mut key as *mut i8);
-                }
-                if r.is_null() {
-                    if count(rows) >= 10000 {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    r = put(rows, &raw mut key as *mut i8, node(OBJECT));
-                    setstr(r, c"id".as_ptr().cast_mut(), id(item));
-                    setnum(r, c"price".as_ptr().cast_mut(), price);
-                }
-                setnum(
-                    r,
-                    c"qty".as_ptr().cast_mut(),
-                    num(r, c"qty".as_ptr().cast_mut()) + 1.0f64,
-                );
-                setnum(
-                    r,
-                    c"height".as_ptr().cast_mut(),
-                    fmax(
-                        num(r, c"height".as_ptr().cast_mut()),
-                        num(o, c"height".as_ptr().cast_mut()),
-                    ),
-                );
-                setnum(
-                    r,
-                    c"spread".as_ptr().cast_mut(),
-                    fmax(
-                        num(r, c"spread".as_ptr().cast_mut()),
-                        fmax(
-                            num(o, c"width".as_ptr().cast_mut()),
-                            num(o, c"depth".as_ptr().cast_mut()),
-                        ),
-                    ),
-                );
+/// Order and spelling of the group keys are shared by schedules and estimates.
+pub(crate) fn plant_groups(
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    level: Option<&CStr>,
+    estimate: bool,
+) -> json::Owned {
+    let mut groups = json::Owned::empty_object();
+    let items = lib.field(c"items");
+    let include = if estimate { c"inList" } else { c"schedule" };
+    let mut rows = groups.edit();
+    for plant in drawing.field(c"objects").children() {
+        let props = plant.field(c"props");
+        if level.is_some_and(|id| !plant.is(c"levelId", id)) || !props.option(include, true) {
+            continue;
+        }
+        let item = items.field(plant.text(c"catalogId"));
+        let species = item.field(c"plant");
+        if species.is_null() {
+            continue;
+        }
+        let price = props.number(c"price", species_price(species));
+        let mut key = joined_text(160, &[item.id()]);
+        let first = rows.view().field(&key);
+        if !first.is_null() && price != first.num(c"price") {
+            key = joined_text(160, &[item.id(), c"/", &exact_price_key(price)]);
+        }
+        if !rows.view().has(&key) {
+            if rows.view().count() >= 10000 {
+                continue;
             }
-            i += 1;
+            let mut group = rows.ensure_object(&key);
+            group.set_text(c"id", item.id());
+            group.set_number(c"price", price);
+        }
+        let mut row = rows.field(&key);
+        row.set_number(c"qty", row.view().num(c"qty") + 1.);
+        let spread = fmax(plant.num(c"width"), plant.num(c"depth"));
+        for (key, value) in [(c"height", plant.num(c"height")), (c"spread", spread)] {
+            row.set_number(key, fmax(row.view().num(key), value));
         }
     }
-    return rows;
+    groups
+}
+
+/// # Safety
+/// The input drawing, optional terminated floor ID and active catalog
+/// must be readable. The caller takes the independent result.
+#[no_mangle]
+pub unsafe extern "C" fn plant_schedule(p: *mut Json, level: *mut i8, estimate: bool) -> *mut Json {
+    let level = (!level.is_null()).then(|| unsafe { CStr::from_ptr(level) });
+    plant_groups(
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        unsafe { PlanRef::from_raw(p) },
+        level,
+        estimate,
+    )
+    .into_raw()
 }
 
 #[no_mangle]
@@ -2010,4 +1966,33 @@ fn plant_chooser_owns_filtered_results_and_breaks_ties_by_id() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, 1);
     assert_eq!(wide_content(&rows[0].1), wide_content(wide_str!("White")));
+}
+
+#[test]
+fn plant_prices_and_visibility_are_grouped_per_output() {
+    let lib = json::Owned::from_bytes(br#"{"items":{"oak":{"id":"oak","plant":{"name":"Oak"}}}}"#)
+        .unwrap();
+    let plan=json::Owned::from_bytes(br#"{"objects":[
+        {"catalogId":"oak","levelId":"1","width":12,"depth":6,"props":{"price":4.5}},
+        {"catalogId":"oak","levelId":"1","depth":24,"props":{"price":4.5,"inList":false}},
+        {"catalogId":"oak","levelId":"2","height":44,"props":{"price":4.500000000000001,"schedule":false}}
+    ]}"#).unwrap();
+    let list = plant_groups(lib.view(), plan.view(), None, false);
+    assert_eq!(list.view().count(), 1);
+    let oak = list.view().field(c"oak");
+    assert_eq!(oak.num(c"qty"), 2.);
+    assert_eq!(oak.num(c"spread"), 24.);
+    let priced = plant_groups(lib.view(), plan.view(), None, true);
+    assert_eq!(priced.view().count(), 2);
+    assert_eq!(priced.view().field(c"oak").num(c"qty"), 1.);
+    assert_eq!(
+        priced
+            .view()
+            .field(c"oak/4.5000000000000009")
+            .num(c"height"),
+        44.
+    );
+    let second = plant_groups(lib.view(), plan.view(), Some(c"2"), true);
+    assert_eq!(second.view().count(), 1);
+    assert_eq!(second.view().field(c"oak").num(c"height"), 44.);
 }

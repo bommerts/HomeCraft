@@ -842,6 +842,25 @@ fn priced_quantity<'a>(
     Some(row)
 }
 
+fn plant_costs(rows: &mut PlanEdit<'_>, lib: PlanRef<'_>, plan: PlanRef<'_>, level: Option<&CStr>) {
+    let plants = plant_groups(lib, plan, level, true);
+    for line in plants.view().children() {
+        let sp = lib.field(c"items").field(line.id()).field(c"plant");
+        let label = joined_text(384, &[sp.text(c"name"), c" (", sp.text(c"botanical"), c")"]);
+        if let Some(mut row) = priced_quantity(
+            rows,
+            c"Landscaping",
+            line.key().unwrap_or_default(),
+            &label,
+            c"ea",
+            line.num(c"qty"),
+            line.num(c"price"),
+        ) {
+            row.set_text(c"notes", lib.field(c"plantTypes").text(sp.text(c"type")));
+        }
+    }
+}
+
 fn rail_cost(rows: &mut PlanEdit<'_>, rails: &Rails<'_>, level: bool) {
     let mut posts = 0i64;
     let mut pickets = 0i64;
@@ -3963,51 +3982,12 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
     let mut gravel: bool = false;
     roof_supplies(p, rows, level);
     cabinet_takeoff(p, rows, level);
-    let plants: *mut Json = plant_schedule(p, level, true);
-    {
-        let mut j: i32 = 0;
-        while j < count(plants) {
-            {
-                let line: *mut Json = at(plants, j);
-                let sp: *mut Json = get(
-                    get(
-                        get(scene_library().data, c"items".as_ptr().cast_mut()),
-                        id(line),
-                    ),
-                    c"plant".as_ptr().cast_mut(),
-                );
-                let mut label: [i8; 384] = [0; 384];
-                snprintf(
-                    &raw mut label as *mut i8,
-                    size_of::<[i8; 384]>(),
-                    c"%s (%s)".as_ptr().cast_mut(),
-                    text(sp, c"name".as_ptr().cast_mut()),
-                    text(sp, c"botanical".as_ptr().cast_mut()),
-                );
-                let row: *mut Json = quantity(
-                    rows,
-                    c"Landscaping".as_ptr().cast_mut(),
-                    (*line).key,
-                    &raw mut label as *mut i8,
-                    c"ea".as_ptr().cast_mut(),
-                    num(line, c"qty".as_ptr().cast_mut()),
-                );
-                rate(row, num(line, c"price".as_ptr().cast_mut()));
-                if !row.is_null() {
-                    setstr(
-                        row,
-                        c"notes".as_ptr().cast_mut(),
-                        text(
-                            get(scene_library().data, c"plantTypes".as_ptr().cast_mut()),
-                            text(sp, c"type".as_ptr().cast_mut()),
-                        ),
-                    );
-                }
-            }
-            j += 1;
-        }
-    }
-    drop(plants);
+    plant_costs(
+        &mut PlanEdit::from_raw(rows),
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(p),
+        (!level.is_null()).then(|| CStr::from_ptr(level)),
+    );
     let (junctions, _) = run_connections(
         PlanRef::from_raw(scene_library().data),
         PlanRef::from_raw(p),
