@@ -697,23 +697,29 @@ pub unsafe extern "C" fn export_filename(
     put_wide(name, DRAWING_PATH_UNITS, result.units());
 }
 
+/// Read from the same handle used for the size check. Smaller callers
+/// can enforce their own budget before allocating the file buffer.
+pub(crate) fn read_bounded_json(path: &[u16], limit: usize) -> Option<json::Owned> {
+    use std::{ffi::OsString, io::Read, os::windows::ffi::OsStringExt};
+    let mut file = std::fs::File::open(OsString::from_wide(path)).ok()?;
+    let size = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if size == 0 || size > limit.min(32 * 1024 * 1024) {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    file.read_exact(&mut buf).ok()?;
+    json::Owned::from_bytes(&buf)
+}
+
+pub(crate) fn read_json_file(path: &[u16]) -> Option<json::Owned> {
+    read_bounded_json(path, 32 * 1024 * 1024)
+}
+
+/// # Safety
+/// The caller lends a terminated Windows path and owns the returned tree.
 #[no_mangle]
 pub unsafe extern "C" fn read_plan(path: *mut u16) -> *mut Json {
-    use std::ffi::OsString;
-    use std::io::Read;
-    use std::os::windows::ffi::OsStringExt;
-    let Ok(mut file) = std::fs::File::open(OsString::from_wide(wide_units(path))) else {
-        return null_mut();
-    };
-    let size = file.metadata().map(|info| info.len()).unwrap_or(0);
-    if size == 0 || size > 32 * 1024 * 1024 {
-        return null_mut();
-    }
-    let mut buf = vec![0u8; size as usize];
-    if file.read_exact(&mut buf).is_err() {
-        return null_mut();
-    }
-    parse(buf.as_mut_ptr().cast(), buf.len())
+    read_json_file(unsafe { wide_units(path) }).map_or(null_mut(), json::Owned::into_raw)
 }
 
 // Stage beside the destination, keeping long names within component limits.
@@ -738,8 +744,7 @@ fn stage_path(full: &[u16], pid: u32) -> Option<Vec<u16>> {
 }
 
 pub(crate) fn staged_path(path: &DrawingPath) -> Option<DrawingPath> {
-    // SAFETY: this query has no arguments or ownership requirements.
-    let temp = stage_path(path.units(), unsafe { GetCurrentProcessId() })?;
+    let temp = stage_path(path.units(), GetCurrentProcessId())?;
     DrawingPath::new(&temp)
 }
 
@@ -1107,6 +1112,34 @@ mod tests {
             written: *mut usize,
         ) -> i32;
         fn CloseCompressor(handle: *mut c_void) -> i32;
+    }
+
+    #[test]
+    fn json_reader_enforces_the_callers_limit_on_the_open_file() {
+        use std::os::windows::ffi::OsStrExt;
+        let path = std::env::temp_dir().join(format!(
+            "oa-bounded-json-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let name = path.as_os_str().encode_wide().collect::<Vec<_>>();
+        let bytes = br#"{"value":13}"#;
+        {
+            use std::io::Write;
+            std::fs::File::create_new(&path)
+                .unwrap()
+                .write_all(bytes)
+                .unwrap();
+        }
+        let exact = read_bounded_json(&name, bytes.len());
+        let short = read_bounded_json(&name, bytes.len() - 1);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(exact.unwrap().view().num(c"value"), 13.);
+        assert!(short.is_none());
+        assert!(read_json_file(&name).is_none());
     }
 
     fn w(text: &str) -> Vec<u16> {

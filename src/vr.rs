@@ -1,5 +1,6 @@
 use crate::gl::{self, fixed::*};
 use crate::*;
+use std::ffi::CStr;
 use std::mem::transmute;
 use std::rc::Rc;
 fn turn(p: V3, yaw: f64) -> V3 {
@@ -42,12 +43,17 @@ fn view_from_pose(origin: HeadOrigin, metres: V3, rotation: [f32; 4]) -> HeadVie
     }
 }
 
+/// # Safety
+/// A non-null rotation must point to four readable quaternion components.
 #[no_mangle]
 pub unsafe extern "C" fn head_pose(origin: HeadOrigin, metres: V3, rotation: *mut f32) -> HeadView {
     // SAFETY: the caller supplies the four OpenXR quaternion components.
-    view_from_pose(origin, metres, unsafe {
-        rotation.cast::<[f32; 4]>().read()
-    })
+    let rotation = if rotation.is_null() {
+        [0., 0., 0., 1.]
+    } else {
+        unsafe { rotation.cast::<[f32; 4]>().read() }
+    };
+    view_from_pose(origin, metres, rotation)
 }
 
 fn translated_base(yaw: f64, mut metres: V3, floor: V3) -> V3 {
@@ -55,21 +61,32 @@ fn translated_base(yaw: f64, mut metres: V3, floor: V3) -> V3 {
     plus(floor, turn(times(metres, -INCHES_PER_METRE), yaw))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn head_teleport(origin: *mut HeadOrigin, metres: V3, floor: V3) {
-    (*origin).base = translated_base((*origin).yaw, metres, floor);
+fn turn_origin(origin: &mut HeadOrigin, mut metres: V3, angle: f64) {
+    metres.y = 0.;
+    let floor = plus(
+        origin.base,
+        turn(times(metres, INCHES_PER_METRE), origin.yaw),
+    );
+    origin.yaw = remainder(origin.yaw + angle, std::f64::consts::TAU);
+    origin.base = translated_base(origin.yaw, metres, floor);
 }
 
+/// # Safety
+/// A non-null origin must be exclusively writable for the call.
 #[no_mangle]
-pub unsafe extern "C" fn head_turn(origin: *mut HeadOrigin, mut metres: V3, angle: f64) {
-    metres.y = 0.0;
-    let floor = plus(
-        (*origin).base,
-        turn(times(metres, INCHES_PER_METRE), (*origin).yaw),
-    );
-    let yaw = remainder((*origin).yaw + angle, std::f64::consts::TAU);
-    (*origin).yaw = yaw;
-    (*origin).base = translated_base(yaw, metres, floor);
+pub unsafe extern "C" fn head_teleport(origin: *mut HeadOrigin, metres: V3, floor: V3) {
+    if let Some(origin) = unsafe { origin.as_mut() } {
+        origin.base = translated_base(origin.yaw, metres, floor);
+    }
+}
+
+/// # Safety
+/// A non-null origin must be exclusively writable for the call.
+#[no_mangle]
+pub unsafe extern "C" fn head_turn(origin: *mut HeadOrigin, metres: V3, angle: f64) {
+    if let Some(origin) = unsafe { origin.as_mut() } {
+        turn_origin(origin, metres, angle);
+    }
 }
 
 fn location(p: XrVector3f) -> V3 {
@@ -92,33 +109,10 @@ type Resolve = unsafe extern "C" fn(*mut i8) -> *mut c_void;
 type CreateInstance = unsafe extern "C" fn(*mut XrInstanceCreateInfo, *mut *mut c_void) -> i32;
 type DestroyInstance = unsafe extern "C" fn(*mut c_void) -> i32;
 
-// Publish a table only after every entry has been resolved. Each field's
-// name determines the symbol, so the call sites cannot mix up addresses.
-macro_rules! function_table {
-    ($table:ident, $prefix:literal, { $($field:ident: $ty:ty,)* }) => {
-        #[derive(Clone, Copy)]
-        struct $table {
-            $($field: $ty,)*
-        }
-        impl $table {
-            /// The resolver must supply the named API with the declared ABI.
-            /// Its module and context must stay live while the table is used.
-            unsafe fn load(mut resolve: impl FnMut(*mut i8) -> Option<*mut c_void>) -> Option<Self> {
-                Some(Self {
-                    $($field: {
-                        let symbol = concat!($prefix, stringify!($field), "\0");
-                        let address = resolve(symbol.as_ptr().cast_mut().cast())?;
-                        if address.is_null() { return None; }
-                        // SAFETY: the resolver contract ties this address to this signature.
-                        unsafe { transmute::<*mut c_void, $ty>(address) }
-                    },)*
-                })
-            }
-        }
-    };
-}
-
-function_table!(Graphics, "gl", {
+// All procedures in one table come from the same live runtime or GL
+// context. Resolve the complete table before publishing any entries.
+#[derive(Clone, Copy)]
+struct Graphics {
     GenFramebuffers: unsafe extern "C" fn(i32, *mut u32),
     BindFramebuffer: unsafe extern "C" fn(u32, u32),
     DeleteFramebuffers: unsafe extern "C" fn(i32, *mut u32),
@@ -129,40 +123,172 @@ function_table!(Graphics, "gl", {
     RenderbufferStorage: unsafe extern "C" fn(u32, u32, i32, i32),
     FramebufferRenderbuffer: unsafe extern "C" fn(u32, u32, u32, u32),
     CheckFramebufferStatus: unsafe extern "C" fn(u32) -> u32,
-});
+}
 
-function_table!(Runtime, "xr", {
+impl Graphics {
+    /// # Safety
+    /// Each non-null address must implement the named procedure with the
+    /// corresponding ABI above. Keep its module and context alive through
+    /// the last use of this table.
+    unsafe fn load(mut resolve: impl FnMut(&CStr) -> Option<*mut c_void>) -> Option<Self> {
+        let mut address = |name: &CStr| resolve(name).filter(|p| !p.is_null());
+        // SAFETY: fixed API symbols map directly to the typed fields.
+        unsafe {
+            Some(Self {
+                GenFramebuffers: transmute::<*mut c_void, _>(address(c"glGenFramebuffers")?),
+                BindFramebuffer: transmute::<*mut c_void, _>(address(c"glBindFramebuffer")?),
+                DeleteFramebuffers: transmute::<*mut c_void, _>(address(c"glDeleteFramebuffers")?),
+                FramebufferTexture2D: transmute::<*mut c_void, _>(address(
+                    c"glFramebufferTexture2D",
+                )?),
+                GenRenderbuffers: transmute::<*mut c_void, _>(address(c"glGenRenderbuffers")?),
+                BindRenderbuffer: transmute::<*mut c_void, _>(address(c"glBindRenderbuffer")?),
+                DeleteRenderbuffers: transmute::<*mut c_void, _>(address(
+                    c"glDeleteRenderbuffers",
+                )?),
+                RenderbufferStorage: transmute::<*mut c_void, _>(address(
+                    c"glRenderbufferStorage",
+                )?),
+                FramebufferRenderbuffer: transmute::<*mut c_void, _>(address(
+                    c"glFramebufferRenderbuffer",
+                )?),
+                CheckFramebufferStatus: transmute::<*mut c_void, _>(address(
+                    c"glCheckFramebufferStatus",
+                )?),
+            })
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Runtime {
     GetSystem: unsafe extern "C" fn(*mut c_void, *mut XrSystemGetInfo, *mut u64) -> i32,
-    GetOpenGLGraphicsRequirementsKHR: unsafe extern "C" fn(*mut c_void, u64, *mut XrGraphicsRequirementsOpenGLKHR) -> i32,
-    CreateSession: unsafe extern "C" fn(*mut c_void, *mut XrSessionCreateInfo, *mut *mut c_void) -> i32,
+    GetOpenGLGraphicsRequirementsKHR:
+        unsafe extern "C" fn(*mut c_void, u64, *mut XrGraphicsRequirementsOpenGLKHR) -> i32,
+    CreateSession:
+        unsafe extern "C" fn(*mut c_void, *mut XrSessionCreateInfo, *mut *mut c_void) -> i32,
     DestroySession: unsafe extern "C" fn(*mut c_void) -> i32,
-    CreateReferenceSpace: unsafe extern "C" fn(*mut c_void, *mut XrReferenceSpaceCreateInfo, *mut *mut c_void) -> i32,
-    EnumerateViewConfigurationViews: unsafe extern "C" fn(*mut c_void, u64, i32, u32, *mut u32, *mut XrViewConfigurationView) -> i32,
+    CreateReferenceSpace:
+        unsafe extern "C" fn(*mut c_void, *mut XrReferenceSpaceCreateInfo, *mut *mut c_void) -> i32,
+    EnumerateViewConfigurationViews: unsafe extern "C" fn(
+        *mut c_void,
+        u64,
+        i32,
+        u32,
+        *mut u32,
+        *mut XrViewConfigurationView,
+    ) -> i32,
     EnumerateSwapchainFormats: unsafe extern "C" fn(*mut c_void, u32, *mut u32, *mut i64) -> i32,
-    CreateSwapchain: unsafe extern "C" fn(*mut c_void, *mut XrSwapchainCreateInfo, *mut *mut c_void) -> i32,
-    EnumerateSwapchainImages: unsafe extern "C" fn(*mut c_void, u32, *mut u32, *mut XrSwapchainImageBaseHeader) -> i32,
-    AcquireSwapchainImage: unsafe extern "C" fn(*mut c_void, *mut XrSwapchainImageAcquireInfo, *mut u32) -> i32,
+    CreateSwapchain:
+        unsafe extern "C" fn(*mut c_void, *mut XrSwapchainCreateInfo, *mut *mut c_void) -> i32,
+    EnumerateSwapchainImages:
+        unsafe extern "C" fn(*mut c_void, u32, *mut u32, *mut XrSwapchainImageBaseHeader) -> i32,
+    AcquireSwapchainImage:
+        unsafe extern "C" fn(*mut c_void, *mut XrSwapchainImageAcquireInfo, *mut u32) -> i32,
     WaitSwapchainImage: unsafe extern "C" fn(*mut c_void, *mut XrSwapchainImageWaitInfo) -> i32,
-    ReleaseSwapchainImage: unsafe extern "C" fn(*mut c_void, *mut XrSwapchainImageReleaseInfo) -> i32,
+    ReleaseSwapchainImage:
+        unsafe extern "C" fn(*mut c_void, *mut XrSwapchainImageReleaseInfo) -> i32,
     BeginSession: unsafe extern "C" fn(*mut c_void, *mut XrSessionBeginInfo) -> i32,
     EndSession: unsafe extern "C" fn(*mut c_void) -> i32,
     RequestExitSession: unsafe extern "C" fn(*mut c_void) -> i32,
     WaitFrame: unsafe extern "C" fn(*mut c_void, *mut XrFrameWaitInfo, *mut XrFrameState) -> i32,
     BeginFrame: unsafe extern "C" fn(*mut c_void, *mut XrFrameBeginInfo) -> i32,
     EndFrame: unsafe extern "C" fn(*mut c_void, *mut XrFrameEndInfo) -> i32,
-    LocateViews: unsafe extern "C" fn(*mut c_void, *mut XrViewLocateInfo, *mut XrViewState, u32, *mut u32, *mut XrView) -> i32,
+    LocateViews: unsafe extern "C" fn(
+        *mut c_void,
+        *mut XrViewLocateInfo,
+        *mut XrViewState,
+        u32,
+        *mut u32,
+        *mut XrView,
+    ) -> i32,
     PollEvent: unsafe extern "C" fn(*mut c_void, *mut XrEventDataBuffer) -> i32,
     StringToPath: unsafe extern "C" fn(*mut c_void, *mut i8, *mut u64) -> i32,
-    CreateActionSet: unsafe extern "C" fn(*mut c_void, *mut XrActionSetCreateInfo, *mut *mut c_void) -> i32,
-    CreateAction: unsafe extern "C" fn(*mut c_void, *mut XrActionCreateInfo, *mut *mut c_void) -> i32,
-    SuggestInteractionProfileBindings: unsafe extern "C" fn(*mut c_void, *mut XrInteractionProfileSuggestedBinding) -> i32,
-    CreateActionSpace: unsafe extern "C" fn(*mut c_void, *mut XrActionSpaceCreateInfo, *mut *mut c_void) -> i32,
-    AttachSessionActionSets: unsafe extern "C" fn(*mut c_void, *mut XrSessionActionSetsAttachInfo) -> i32,
+    CreateActionSet:
+        unsafe extern "C" fn(*mut c_void, *mut XrActionSetCreateInfo, *mut *mut c_void) -> i32,
+    CreateAction:
+        unsafe extern "C" fn(*mut c_void, *mut XrActionCreateInfo, *mut *mut c_void) -> i32,
+    SuggestInteractionProfileBindings:
+        unsafe extern "C" fn(*mut c_void, *mut XrInteractionProfileSuggestedBinding) -> i32,
+    CreateActionSpace:
+        unsafe extern "C" fn(*mut c_void, *mut XrActionSpaceCreateInfo, *mut *mut c_void) -> i32,
+    AttachSessionActionSets:
+        unsafe extern "C" fn(*mut c_void, *mut XrSessionActionSetsAttachInfo) -> i32,
     SyncActions: unsafe extern "C" fn(*mut c_void, *mut XrActionsSyncInfo) -> i32,
-    GetActionStateBoolean: unsafe extern "C" fn(*mut c_void, *mut XrActionStateGetInfo, *mut XrActionStateBoolean) -> i32,
-    GetActionStatePose: unsafe extern "C" fn(*mut c_void, *mut XrActionStateGetInfo, *mut XrActionStatePose) -> i32,
+    GetActionStateBoolean: unsafe extern "C" fn(
+        *mut c_void,
+        *mut XrActionStateGetInfo,
+        *mut XrActionStateBoolean,
+    ) -> i32,
+    GetActionStatePose:
+        unsafe extern "C" fn(*mut c_void, *mut XrActionStateGetInfo, *mut XrActionStatePose) -> i32,
     LocateSpace: unsafe extern "C" fn(*mut c_void, *mut c_void, i64, *mut XrSpaceLocation) -> i32,
-});
+}
+
+impl Runtime {
+    /// # Safety
+    /// Each non-null address must implement the named procedure with the
+    /// corresponding ABI above. Keep its module and context alive through
+    /// the last use of this table.
+    unsafe fn load(mut resolve: impl FnMut(&CStr) -> Option<*mut c_void>) -> Option<Self> {
+        let mut address = |name: &CStr| resolve(name).filter(|p| !p.is_null());
+        // SAFETY: fixed API symbols map directly to the typed fields.
+        unsafe {
+            Some(Self {
+                GetSystem: transmute::<*mut c_void, _>(address(c"xrGetSystem")?),
+                GetOpenGLGraphicsRequirementsKHR: transmute::<*mut c_void, _>(address(
+                    c"xrGetOpenGLGraphicsRequirementsKHR",
+                )?),
+                CreateSession: transmute::<*mut c_void, _>(address(c"xrCreateSession")?),
+                DestroySession: transmute::<*mut c_void, _>(address(c"xrDestroySession")?),
+                CreateReferenceSpace: transmute::<*mut c_void, _>(address(
+                    c"xrCreateReferenceSpace",
+                )?),
+                EnumerateViewConfigurationViews: transmute::<*mut c_void, _>(address(
+                    c"xrEnumerateViewConfigurationViews",
+                )?),
+                EnumerateSwapchainFormats: transmute::<*mut c_void, _>(address(
+                    c"xrEnumerateSwapchainFormats",
+                )?),
+                CreateSwapchain: transmute::<*mut c_void, _>(address(c"xrCreateSwapchain")?),
+                EnumerateSwapchainImages: transmute::<*mut c_void, _>(address(
+                    c"xrEnumerateSwapchainImages",
+                )?),
+                AcquireSwapchainImage: transmute::<*mut c_void, _>(address(
+                    c"xrAcquireSwapchainImage",
+                )?),
+                WaitSwapchainImage: transmute::<*mut c_void, _>(address(c"xrWaitSwapchainImage")?),
+                ReleaseSwapchainImage: transmute::<*mut c_void, _>(address(
+                    c"xrReleaseSwapchainImage",
+                )?),
+                BeginSession: transmute::<*mut c_void, _>(address(c"xrBeginSession")?),
+                EndSession: transmute::<*mut c_void, _>(address(c"xrEndSession")?),
+                RequestExitSession: transmute::<*mut c_void, _>(address(c"xrRequestExitSession")?),
+                WaitFrame: transmute::<*mut c_void, _>(address(c"xrWaitFrame")?),
+                BeginFrame: transmute::<*mut c_void, _>(address(c"xrBeginFrame")?),
+                EndFrame: transmute::<*mut c_void, _>(address(c"xrEndFrame")?),
+                LocateViews: transmute::<*mut c_void, _>(address(c"xrLocateViews")?),
+                PollEvent: transmute::<*mut c_void, _>(address(c"xrPollEvent")?),
+                StringToPath: transmute::<*mut c_void, _>(address(c"xrStringToPath")?),
+                CreateActionSet: transmute::<*mut c_void, _>(address(c"xrCreateActionSet")?),
+                CreateAction: transmute::<*mut c_void, _>(address(c"xrCreateAction")?),
+                SuggestInteractionProfileBindings: transmute::<*mut c_void, _>(address(
+                    c"xrSuggestInteractionProfileBindings",
+                )?),
+                CreateActionSpace: transmute::<*mut c_void, _>(address(c"xrCreateActionSpace")?),
+                AttachSessionActionSets: transmute::<*mut c_void, _>(address(
+                    c"xrAttachSessionActionSets",
+                )?),
+                SyncActions: transmute::<*mut c_void, _>(address(c"xrSyncActions")?),
+                GetActionStateBoolean: transmute::<*mut c_void, _>(address(
+                    c"xrGetActionStateBoolean",
+                )?),
+                GetActionStatePose: transmute::<*mut c_void, _>(address(c"xrGetActionStatePose")?),
+                LocateSpace: transmute::<*mut c_void, _>(address(c"xrLocateSpace")?),
+            })
+        }
+    }
+}
 
 /// Swapchains are children of the OpenXR session. A pair of eyes is
 /// published only after both image lists and GL targets are ready.
@@ -369,7 +495,7 @@ struct Hand {
 }
 #[derive(Default)]
 struct Viewer {
-    pub module: *mut c_void,
+    module: Option<RuntimeLibrary>,
     get: Option<GetProc>,
     destroy: Option<DestroyInstance>,
     xr: Option<Runtime>,
@@ -441,171 +567,182 @@ fn transform(origin: HeadOrigin, pose: XrPosef) -> HeadView {
     view_from_pose(origin, location(pose.position), [q.x, q.y, q.z, q.w])
 }
 
-unsafe fn initial_pose(vr: &mut Viewer) {
-    vr.origin = HeadOrigin {
-        base: V3 {
-            x: 0.0f64,
-            y: grade_height(plan()),
-            z: 240.0f64,
-        },
-        yaw: 0.0f64,
-    };
-    if app().view.get() == WALK_VIEW {
-        let height: f64 = number(
-            camera_defaults(plan()),
-            c"eyeHeight".as_ptr().cast_mut(),
-            60.0f64,
-        );
-        vr.origin = HeadOrigin {
+fn initial_pose(
+    drawing: PlanRef<'_>,
+    level: PlanRef<'_>,
+    rooms: &[Room],
+    walk: Option<(V, f64, f64)>,
+    lift: f64,
+) -> HeadOrigin {
+    let mut origin = if let Some((pos, eye, yaw)) = walk {
+        let height = drawing
+            .settings()
+            .field(c"cameraDefaults")
+            .number(c"eyeHeight", 60.);
+        HeadOrigin {
             base: V3 {
-                x: app().target.get().x,
-                y: app().eye.get() - height,
-                z: app().target.get().y,
+                x: pos.x,
+                y: eye - height,
+                z: pos.y,
             },
-            yaw: app().yaw.get(),
-        };
-    } else if app().faces.get().n != 0 {
-        let mut room: *mut Room = app().faces.get().room;
-        {
-            let mut i: i32 = 1;
-            while i < app().faces.get().n {
-                if (*app().faces.get().room.offset(i as isize)).area > (*room).area {
-                    room = app().faces.get().room.offset(i as isize);
-                }
-                i += 1;
-            }
+            yaw,
         }
-        vr.origin = HeadOrigin {
+    } else if let Some(room) = rooms
+        .iter()
+        .reduce(|old, next| if next.area > old.area { next } else { old })
+    {
+        HeadOrigin {
             base: V3 {
-                x: (*room).label.x,
-                y: num(floor_data(), c"elevation".as_ptr().cast_mut()),
-                z: (*room).label.y,
+                x: room.label.x,
+                y: level.num(c"elevation"),
+                z: room.label.y,
             },
-            yaw: (-3.141592653589793f64) / 2.0f64,
-        };
-    }
-    vr.origin.base.y += vr.lift;
+            yaw: -std::f64::consts::FRAC_PI_2,
+        }
+    } else {
+        HeadOrigin {
+            base: V3 {
+                x: 0.,
+                y: site_grade(drawing),
+                z: 240.,
+            },
+            yaw: 0.,
+        }
+    };
+    origin.base.y += lift;
+    origin
 }
 
-unsafe fn load_runtime(vr: &mut Viewer) -> bool {
-    vr.module = LoadLibraryExW(
-        wide_ptr!("openxr_loader.dll"),
-        null_mut::<c_void>(),
-        (2048 | 512) as u32,
-    );
-    if !vr.module.is_null() {
-        let mut proc: *mut c_void =
-            GetProcAddress(vr.module, c"xrGetInstanceProcAddr".as_ptr().cast_mut());
-        // SAFETY: the loader exports the OpenXR entry point under this name.
-        vr.get = transmute::<*mut c_void, Option<GetProc>>(proc);
-        return vr.get.is_some();
+/// A module is retained while its function table and any child handles
+/// are in use. Failed lookups and failed negotiation release it as well.
+struct RuntimeLibrary(std::ptr::NonNull<c_void>);
+
+impl RuntimeLibrary {
+    /// # Safety
+    /// Loading a module runs native code. Only use the trusted OpenXR
+    /// loader or the machine's configured runtime on the editor thread.
+    unsafe fn open(name: &[u16], flags: u32) -> Option<Self> {
+        if name.last() != Some(&0) || wide_content(name).is_empty() {
+            return None;
+        }
+        let module = unsafe { LoadLibraryExW(name.as_ptr().cast_mut(), null_mut(), flags) };
+        std::ptr::NonNull::new(module).map(Self)
     }
-    let mut manifest: [u16; 4096] = [0; 4096];
-    let mut file: [u16; 4096] = [0; 4096];
-    let mut absolute: [u16; 8192] = [0; 8192];
-    let mut size: u32 = (size_of::<[u16; 4096]>() as u32);
-    if (RegGetValueW(
-        ((2147483650u32 as i32) as u64) as *mut c_void,
-        wide_ptr!("SOFTWARE\\Khronos\\OpenXR\\1"),
-        wide_ptr!("ActiveRuntime"),
-        2u32,
-        null_mut::<u32>(),
-        (&raw mut manifest as *mut u16) as *mut c_void,
-        &raw mut size,
-    ) != 0
-        || (manifest[1] as i32) != (58u16 as i32))
-    {
-        return false;
+    fn symbol(&self, name: &CStr) -> Option<*mut c_void> {
+        // SAFETY: the module is owned and name is terminated. The result
+        // is only an address. Calling it requires the matching signature.
+        let p = unsafe { GetProcAddress(self.0.as_ptr(), name.as_ptr().cast_mut()) };
+        (!p.is_null()).then_some(p)
     }
-    let doc: *mut Json = read_plan(&raw mut manifest as *mut u16);
-    let runtime: *mut Json = get(doc, c"runtime".as_ptr().cast_mut());
-    let name: *mut i8 = text(
-        get(runtime, c"functions".as_ptr().cast_mut()),
-        c"xrNegotiateLoaderRuntimeInterface".as_ptr().cast_mut(),
-    );
-    let valid: bool = (MultiByteToWideChar(
-        65001u32,
-        8u32,
-        text(runtime, c"library_path".as_ptr().cast_mut()),
-        -1i32,
-        &raw mut file as *mut u16,
-        ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
-    ) > 1);
-    let slash: *mut u16 = wcsrchr(&raw mut manifest as *mut u16, 92u16);
-    if !slash.is_null() {
-        (*slash.offset(1isize)) = 0u16;
+}
+
+impl Drop for RuntimeLibrary {
+    fn drop(&mut self) {
+        // SAFETY: exactly one reference came from LoadLibraryExW.
+        unsafe {
+            FreeLibrary(self.0.as_ptr());
+        }
     }
-    if (valid as i32) != 0 && (file[1] as i32) == (58u16 as i32) {
-        wcscpy(&raw mut absolute as *mut u16, &raw mut file as *mut u16);
-    } else if (valid as i32) != 0
-        && !slash.is_null()
-        && (*(&raw mut file as *mut u16) as i32) != (92u16 as i32)
-        && (*(&raw mut file as *mut u16) as i32) != (47u16 as i32)
-    {
-        swprintf(
-            &raw mut absolute as *mut u16,
-            (((size_of::<[u16; 8192]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%ls%ls"),
-            &raw mut manifest as *mut u16,
-            &raw mut file as *mut u16,
-        );
-    }
-    if (*(&raw mut absolute as *mut u16)) != 0 {
-        vr.module = LoadLibraryExW(
-            &raw mut absolute as *mut u16,
-            null_mut::<c_void>(),
-            (256 | 2048) as u32,
-        );
-    }
-    let mut proc: *mut c_void = (if !vr.module.is_null() {
-        GetProcAddress(
-            vr.module,
-            if (*name as i32) != 0 {
-                name
-            } else {
-                c"xrNegotiateLoaderRuntimeInterface".as_ptr().cast_mut()
-            },
+}
+
+fn registered_manifest() -> Option<Vec<u16>> {
+    let mut path = [0u16; 4096];
+    let mut size = std::mem::size_of_val(&path) as u32;
+    let machine = 0x8000_0002u32 as i32 as isize as *mut c_void;
+    // SAFETY: RRF_RT_REG_SZ accepts a string. The byte capacity describes
+    // exactly this stack buffer. No reference escapes RegGetValueW.
+    let result = unsafe {
+        RegGetValueW(
+            machine,
+            wide_ptr!("SOFTWARE\\Khronos\\OpenXR\\1"),
+            wide_ptr!("ActiveRuntime"),
+            2,
+            null_mut(),
+            path.as_mut_ptr().cast(),
+            &raw mut size,
         )
-    } else {
-        null_mut::<c_void>()
-    });
-    drop(doc);
-    if proc.is_null() {
-        return false;
-    }
-    // SAFETY: the manifest identifies the runtime negotiation entry point.
-    let negotiate = transmute::<
-        *mut c_void,
-        unsafe extern "C" fn(*mut XrNegotiateLoaderInfo, *mut XrNegotiateRuntimeRequest) -> i32,
-    >(proc);
-    let mut loader: XrNegotiateLoaderInfo = XrNegotiateLoaderInfo {
-        structType: XR_LOADER_INTERFACE_STRUCT_LOADER_INFO,
-        structVersion: 1u32,
-        structSize: size_of::<XrNegotiateLoaderInfo>(),
-        minInterfaceVersion: 1u32,
-        maxInterfaceVersion: 1u32,
-        minApiVersion: 1u64 << 48,
-        maxApiVersion: ((1u64 << 48) | (4294967295u32 as u64)),
     };
-    let mut request: XrNegotiateRuntimeRequest = XrNegotiateRuntimeRequest {
+    if result != 0 || size % 2 != 0 {
+        return None;
+    }
+    let path = wide_content(path.get(..size as usize / 2)?);
+    (path.get(1) == Some(&58)).then(|| path.to_vec())
+}
+
+fn library_path(manifest: &[u16], name: &CStr) -> Option<Vec<u16>> {
+    let name: Vec<_> = name.to_str().ok()?.encode_utf16().take(4096).collect();
+    if name.is_empty() || name.len() >= 4096 {
+        return None;
+    }
+    let prefix = if name.get(1) == Some(&58) {
+        &[][..]
+    } else {
+        if matches!(name.first(), Some(47 | 92)) {
+            return None;
+        }
+        let end = manifest.iter().rposition(|&c| c == 92)?;
+        &manifest[..=end]
+    };
+    if prefix.len() + name.len() >= 8192 {
+        return None;
+    }
+    Some(prefix.iter().copied().chain(name).chain([0]).collect())
+}
+
+/// # Safety
+/// The machine runtime and its negotiation entry point implement the
+/// OpenXR loader ABI. The returned library must outlive the resolver and
+/// all procedures and native handles created with it.
+unsafe fn load_runtime() -> Option<(RuntimeLibrary, GetProc)> {
+    if let Some(module) =
+        unsafe { RuntimeLibrary::open(wide_str!("openxr_loader.dll"), 2048 | 512) }
+    {
+        let proc = module.symbol(c"xrGetInstanceProcAddr")?;
+        // SAFETY: the fixed name is the standard OpenXR API resolver.
+        return Some((module, unsafe { transmute::<*mut c_void, GetProc>(proc) }));
+    }
+    let manifest = registered_manifest()?;
+    let doc = read_json_file(&manifest)?;
+    let runtime = doc.view().field(c"runtime");
+    let path = library_path(&manifest, runtime.text(c"library_path"))?;
+    let module = unsafe { RuntimeLibrary::open(&path, 256 | 2048) }?;
+    let default = c"xrNegotiateLoaderRuntimeInterface";
+    let name = runtime.field(c"functions").text(default);
+    let address = module.symbol(if name.is_empty() { default } else { name })?;
+    type Negotiate =
+        unsafe extern "C" fn(*mut XrNegotiateLoaderInfo, *mut XrNegotiateRuntimeRequest) -> i32;
+    // SAFETY: the registered runtime supplies this version negotiation
+    // entry point, whose symbol the manifest can override.
+    let negotiate = unsafe { transmute::<*mut c_void, Negotiate>(address) };
+    let mut loader = XrNegotiateLoaderInfo {
+        structType: XR_LOADER_INTERFACE_STRUCT_LOADER_INFO,
+        structVersion: 1,
+        structSize: size_of::<XrNegotiateLoaderInfo>(),
+        minInterfaceVersion: 1,
+        maxInterfaceVersion: 1,
+        minApiVersion: 1u64 << 48,
+        maxApiVersion: (1u64 << 48) | u64::from(u32::MAX),
+    };
+    let mut request = XrNegotiateRuntimeRequest {
         structType: XR_LOADER_INTERFACE_STRUCT_RUNTIME_REQUEST,
-        structVersion: 1u32,
+        structVersion: 1,
         structSize: size_of::<XrNegotiateRuntimeRequest>(),
         ..Default::default()
     };
-    if negotiate(&raw mut loader, &raw mut request) < 0
-        || request.runtimeInterfaceVersion != 1u32
+    if unsafe { negotiate(&raw mut loader, &raw mut request) } < 0
+        || request.runtimeInterfaceVersion != 1
         || request.getInstanceProcAddr.is_null()
     {
-        return false;
+        return None;
     }
-    // SAFETY: the negotiated interface version provides the OpenXR resolver.
-    vr.get = Some(transmute::<*mut c_void, GetProc>(
-        request.getInstanceProcAddr,
-    ));
-    return true;
+    // SAFETY: interface version 1 supplies the typed instance resolver.
+    Some((module, unsafe {
+        transmute::<*mut c_void, GetProc>(request.getInstanceProcAddr)
+    }))
 }
 
+/// # Safety
+/// The viewer owns its loader, whose resolver must provide the named OpenXR procedures.
 unsafe fn runtime_instance(vr: &mut Viewer) -> bool {
     let mut extension: *mut i8 = c"XR_KHR_opengl_enable".as_ptr().cast_mut();
     let mut info: XrInstanceCreateInfo = XrInstanceCreateInfo {
@@ -614,28 +751,29 @@ unsafe fn runtime_instance(vr: &mut Viewer) -> bool {
         enabledExtensionNames: &raw mut extension,
         ..Default::default()
     };
-    strcpy(
-        &raw mut info.applicationInfo.applicationName as *mut i8,
-        c"Open Architect".as_ptr().cast_mut(),
-    );
+    if !write_name(&mut info.applicationInfo.applicationName, c"Open Architect") {
+        return false;
+    }
     info.applicationInfo.apiVersion = 1u64 << 48;
     let Some(get) = vr.get else {
         return false;
     };
-    let lookup = |instance, name| {
+    let lookup = |instance, name: &CStr| {
         let mut proc = null_mut();
-        (get(instance, name, &raw mut proc) >= 0 && !proc.is_null()).then_some(proc)
+        (unsafe { get(instance, name.as_ptr().cast_mut(), &raw mut proc) } >= 0 && !proc.is_null())
+            .then_some(proc)
     };
-    let Some(proc) = lookup(null_mut(), c"xrCreateInstance".as_ptr().cast_mut()) else {
+    let Some(proc) = lookup(null_mut(), c"xrCreateInstance") else {
         return false;
     };
     // SAFETY: these two names are fixed by the OpenXR instance API.
     let create = transmute::<*mut c_void, CreateInstance>(proc);
-    if create(&raw mut info, &raw mut vr.instance) < 0 {
+    let mut instance = null_mut();
+    if unsafe { create(&raw mut info, &raw mut instance) } < 0 || instance.is_null() {
         return false;
     }
-    let instance = vr.instance;
-    let Some(proc) = lookup(instance, c"xrDestroyInstance".as_ptr().cast_mut()) else {
+    vr.instance = instance;
+    let Some(proc) = lookup(instance, c"xrDestroyInstance") else {
         return false;
     };
     // Keep the destructor even if a later function is unavailable.
@@ -648,6 +786,8 @@ fn valid_gl_address(p: *mut c_void) -> bool {
     (4..usize::MAX).contains(&(p as usize))
 }
 
+/// # Safety
+/// Create the stereo session on the editor thread with a live runtime and the resolver for the current WGL context.
 unsafe fn graphics(vr: &mut Viewer, resolve: Resolve) -> bool {
     let mut req: XrGraphicsRequirementsOpenGLKHR = XrGraphicsRequirementsOpenGLKHR {
         type_: XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_KHR,
@@ -666,7 +806,7 @@ unsafe fn graphics(vr: &mut Viewer, resolve: Resolve) -> bool {
         return false;
     }
     vr.gl = Graphics::load(|name| {
-        let p = resolve(name);
+        let p = resolve(name.as_ptr().cast_mut());
         // WGL can report missing functions using small integers or -1.
         valid_gl_address(p).then_some(p)
     });
@@ -685,9 +825,13 @@ unsafe fn graphics(vr: &mut Viewer, resolve: Resolve) -> bool {
         createFlags: 0u64,
         systemId: vr.system,
     };
-    if (vr.runtime().CreateSession)(vr.instance, &raw mut info, &raw mut vr.session) < 0 {
+    let mut session = null_mut();
+    if unsafe { (vr.runtime().CreateSession)(vr.instance, &raw mut info, &raw mut session) } < 0
+        || session.is_null()
+    {
         return false;
     }
+    vr.session = session;
     let mut ref_: XrReferenceSpaceCreateInfo = XrReferenceSpaceCreateInfo {
         type_: XR_TYPE_REFERENCE_SPACE_CREATE_INFO,
         next: null_mut::<c_void>(),
@@ -700,13 +844,25 @@ unsafe fn graphics(vr: &mut Viewer, resolve: Resolve) -> bool {
         if (vr.runtime().CreateReferenceSpace)(vr.session, &raw mut ref_, &raw mut vr.world) < 0 {
             return false;
         }
-        vr.lift = number(
-            camera_defaults(plan()),
-            c"eyeHeight".as_ptr().cast_mut(),
-            60.0f64,
-        );
+        vr.lift = unsafe { PlanRef::from_raw(plan()) }
+            .settings()
+            .field(c"cameraDefaults")
+            .number(c"eyeHeight", 60.);
     }
-    initial_pose(vr);
+    if vr.world.is_null() {
+        return false;
+    }
+    let walk = (app().view.get() == WALK_VIEW)
+        .then(|| (app().target.get(), app().eye.get(), app().yaw.get()));
+    vr.origin = unsafe {
+        initial_pose(
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(floor_data()),
+            FaceView::from_raw(app().faces.as_ptr()).rooms(),
+            walk,
+            vr.lift,
+        )
+    };
     return true;
 }
 
@@ -819,10 +975,7 @@ unsafe fn create_eye(vr: &Viewer, view: XrViewConfigurationView, format: i64) ->
     })
 }
 
-const HAND_PATH: [*mut i8; 2] = [
-    c"/user/hand/left".as_ptr().cast_mut(),
-    c"/user/hand/right".as_ptr().cast_mut(),
-];
+const HAND_PATH: [&CStr; 2] = [c"/user/hand/left", c"/user/hand/right"];
 fn write_name(dest: &mut [i8], name: &std::ffi::CStr) -> bool {
     let bytes = name.to_bytes_with_nul();
     let Some(dest) = dest.get_mut(..bytes.len()) else {
@@ -834,6 +987,8 @@ fn write_name(dest: &mut [i8], name: &std::ffi::CStr) -> bool {
     true
 }
 
+/// # Safety
+/// The leased viewer has an action set and two hand paths on this runtime.
 unsafe fn action(
     vr: &Viewer,
     kind: i32,
@@ -853,110 +1008,94 @@ unsafe fn action(
         return None;
     }
     let mut result = null_mut();
-    ((vr.runtime().CreateAction)(vr.actions, &raw mut info, &raw mut result) >= 0).then_some(result)
+    let status = unsafe { (vr.runtime().CreateAction)(vr.actions, &raw mut info, &raw mut result) };
+    (status >= 0 && !result.is_null()).then_some(result)
 }
 
-unsafe fn suggest(vr: &Viewer, profile: *mut i8, trigger: *mut i8, grip: *mut i8) -> bool {
-    let mut path: u64 = 0;
-    if (vr.runtime().StringToPath)(vr.instance, profile, &raw mut path) < 0 {
+/// # Safety
+/// The active instance and action handles belong to the leased viewer.
+/// The runtime borrows this profile and each binding only during dispatch.
+unsafe fn suggest(vr: &Viewer, profile: &CStr, trigger: &CStr, grip: Option<&CStr>) -> bool {
+    let xr = vr.runtime();
+    let lookup = |name: &CStr| {
+        let mut path = 0;
+        let status =
+            unsafe { (xr.StringToPath)(vr.instance, name.as_ptr().cast_mut(), &raw mut path) };
+        (status >= 0 && path != 0).then_some(path)
+    };
+    let Some(interactionProfile) = lookup(profile) else {
         return false;
-    }
-    let mut list: [XrActionSuggestedBinding; 6] = [XrActionSuggestedBinding::default(); 6];
-    let mut n: u32 = 0u32;
-    {
-        let mut i: i32 = 0;
-        while i < 2 {
-            {
-                let mut parts: [*mut i8; 3] = [c"aim/pose".as_ptr().cast_mut(), trigger, grip];
-                let mut actions: [*mut c_void; 3] = [vr.aim, vr.select, vr.squeeze];
-                {
-                    let mut j: i32 = 0;
-                    while (j < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                        if !parts[j as usize].is_null() {
-                            let mut name: [i8; 128] = [0; 128];
-                            snprintf(
-                                &raw mut name as *mut i8,
-                                size_of::<[i8; 128]>(),
-                                c"%s/input/%s".as_ptr().cast_mut(),
-                                HAND_PATH[i as usize],
-                                parts[j as usize],
-                            );
-                            list[n as usize].action = actions[j as usize];
-                            if ((vr.runtime().StringToPath)(
-                                vr.instance,
-                                &raw mut name as *mut i8,
-                                &raw mut list[n as usize].binding,
-                            ) < 0)
-                            {
-                                return false;
-                            }
-                            n += 1;
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+    };
+    let mut bindings = Vec::with_capacity(6);
+    for hand in HAND_PATH {
+        for (action, part) in [
+            (vr.aim, Some(c"aim/pose")),
+            (vr.select, Some(trigger)),
+            (vr.squeeze, grip),
+        ] {
+            let Some(part) = part else {
+                continue;
+            };
+            let key = bounded_label(&[hand, c"/input/", part], 127);
+            let Some(binding) = lookup(&key) else {
+                return false;
+            };
+            bindings.push(XrActionSuggestedBinding { action, binding });
         }
     }
-    let mut info: XrInteractionProfileSuggestedBinding = XrInteractionProfileSuggestedBinding {
+    let mut info = XrInteractionProfileSuggestedBinding {
         type_: XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING,
-        next: null_mut::<c_void>(),
-        interactionProfile: path,
-        countSuggestedBindings: n,
-        suggestedBindings: &raw mut list as *mut XrActionSuggestedBinding,
+        next: null_mut(),
+        interactionProfile,
+        countSuggestedBindings: bindings.len() as u32,
+        suggestedBindings: bindings.as_mut_ptr(),
     };
-    return (vr.runtime().SuggestInteractionProfileBindings)(vr.instance, &raw mut info) >= 0;
+    unsafe { (xr.SuggestInteractionProfileBindings)(vr.instance, &raw mut info) >= 0 }
 }
 
+/// # Safety
+/// Set up input on the session thread with a live instance. All action
+/// handles are children of this instance and session.
 unsafe fn controllers(vr: &mut Viewer) -> bool {
-    let mut info: XrActionSetCreateInfo = XrActionSetCreateInfo {
+    let mut info = XrActionSetCreateInfo {
         type_: XR_TYPE_ACTION_SET_CREATE_INFO,
-        next: null_mut::<c_void>(),
-        actionSetName: [
-            109i8, 111, 118, 101, 109, 101, 110, 116, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ],
-        localizedActionSetName: [
-            77i8, 111, 118, 101, 109, 101, 110, 116, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ],
         ..Default::default()
     };
-    if (vr.runtime().CreateActionSet)(vr.instance, &raw mut info, &raw mut vr.actions) < 0 {
+    if !write_name(&mut info.actionSetName, c"movement")
+        || !write_name(&mut info.localizedActionSetName, c"Movement")
+    {
         return false;
     }
+    let xr = vr.runtime();
+    if unsafe { (xr.CreateActionSet)(vr.instance, &raw mut info, &raw mut vr.actions) } < 0
+        || vr.actions.is_null()
     {
-        let mut i: i32 = 0;
-        while i < 2 {
-            if ((vr.runtime().StringToPath)(
-                vr.instance,
-                HAND_PATH[i as usize],
-                &raw mut vr.hands[i as usize].path,
-            ) < 0)
-            {
-                return false;
-            }
-            i += 1;
+        return false;
+    }
+    for (hand, name) in vr.hands.iter_mut().zip(HAND_PATH) {
+        if unsafe { (xr.StringToPath)(vr.instance, name.as_ptr().cast_mut(), &raw mut hand.path) }
+            < 0
+            || hand.path == 0
+        {
+            return false;
         }
     }
-    let Some(aim) = action(vr, XR_ACTION_TYPE_POSE_INPUT, c"aim", c"Point") else {
+    let Some(aim) = (unsafe { action(vr, XR_ACTION_TYPE_POSE_INPUT, c"aim", c"Point") }) else {
         return false;
     };
-    let Some(select) = action(vr, XR_ACTION_TYPE_BOOLEAN_INPUT, c"teleport", c"Teleport") else {
+    let Some(select) =
+        (unsafe { action(vr, XR_ACTION_TYPE_BOOLEAN_INPUT, c"teleport", c"Teleport") })
+    else {
         return false;
     };
-    let Some(squeeze) = action(vr, XR_ACTION_TYPE_BOOLEAN_INPUT, c"turn", c"Turn") else {
+    let Some(squeeze) = (unsafe { action(vr, XR_ACTION_TYPE_BOOLEAN_INPUT, c"turn", c"Turn") })
+    else {
         return false;
     };
     vr.aim = aim;
     vr.select = select;
     vr.squeeze = squeeze;
-    let mut ok = false;
+    let mut supported = false;
     for (profile, trigger, grip) in [
         (
             c"/interaction_profiles/khr/simple_controller",
@@ -984,145 +1123,136 @@ unsafe fn controllers(vr: &mut Viewer) -> bool {
             Some(c"squeeze/click"),
         ),
     ] {
-        ok |= suggest(
-            vr,
-            profile.as_ptr().cast_mut(),
-            trigger.as_ptr().cast_mut(),
-            grip.map_or(null_mut(), |name| name.as_ptr().cast_mut()),
-        );
+        // Try every profile even if the first suggestion succeeds.
+        supported |= unsafe { suggest(vr, profile, trigger, grip) };
     }
-    if !ok {
+    if !supported {
         return false;
     }
-    {
-        let mut i: i32 = 0;
-        while i < 2 {
-            {
-                let mut space: XrActionSpaceCreateInfo = XrActionSpaceCreateInfo {
-                    type_: XR_TYPE_ACTION_SPACE_CREATE_INFO,
-                    next: null_mut::<c_void>(),
-                    action: vr.aim,
-                    subactionPath: vr.hands[i as usize].path,
-                    ..Default::default()
-                };
-                space.poseInActionSpace.orientation.w = 1.0f32;
-                if ((vr.runtime().CreateActionSpace)(
-                    vr.session,
-                    &raw mut space,
-                    &raw mut vr.hands[i as usize].space,
-                ) < 0)
-                {
-                    return false;
-                }
-            }
-            i += 1;
+    for hand in &mut vr.hands {
+        let mut space = XrActionSpaceCreateInfo {
+            type_: XR_TYPE_ACTION_SPACE_CREATE_INFO,
+            action: vr.aim,
+            subactionPath: hand.path,
+            ..Default::default()
+        };
+        space.poseInActionSpace.orientation.w = 1.;
+        if unsafe { (xr.CreateActionSpace)(vr.session, &raw mut space, &raw mut hand.space) } < 0
+            || hand.space.is_null()
+        {
+            return false;
         }
     }
-    let mut set: XrSessionActionSetsAttachInfo = XrSessionActionSetsAttachInfo {
+    let mut set = XrSessionActionSetsAttachInfo {
         type_: XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO,
-        next: null_mut::<c_void>(),
-        countActionSets: 1u32,
+        next: null_mut(),
+        countActionSets: 1,
         actionSets: &raw mut vr.actions,
     };
-    return (vr.runtime().AttachSessionActionSets)(vr.session, &raw mut set) >= 0;
+    unsafe { (xr.AttachSessionActionSets)(vr.session, &raw mut set) >= 0 }
 }
 
-unsafe fn pressed(xr: &Runtime, session: *mut c_void, path: u64, act: *mut c_void) -> i32 {
-    let mut info: XrActionStateGetInfo = XrActionStateGetInfo {
+/// # Safety
+/// The supplied hand path and action belong to this runtime session.
+unsafe fn pressed(
+    xr: &Runtime,
+    session: *mut c_void,
+    path: u64,
+    action: *mut c_void,
+) -> Option<bool> {
+    let mut info = XrActionStateGetInfo {
         type_: XR_TYPE_ACTION_STATE_GET_INFO,
-        next: null_mut::<c_void>(),
-        action: act,
+        next: null_mut(),
+        action,
         subactionPath: path,
     };
-    let mut button: XrActionStateBoolean = XrActionStateBoolean {
+    let mut button = XrActionStateBoolean {
         type_: XR_TYPE_ACTION_STATE_BOOLEAN,
         ..Default::default()
     };
-    if (xr.GetActionStateBoolean)(session, &raw mut info, &raw mut button) < 0
-        || button.isActive == 0
-    {
-        return -1i32;
-    }
-    return (button.currentState != 0u32) as i32;
+    let result = unsafe { (xr.GetActionStateBoolean)(session, &raw mut info, &raw mut button) };
+    (result >= 0 && button.isActive != 0).then_some(button.currentState != 0)
 }
 
+impl Hand {
+    /// Inactive input must cancel the gesture. Only a tracked release
+    /// should teleport to the location recorded during the last frame.
+    fn buttons(
+        &mut self,
+        origin: &mut HeadOrigin,
+        head: V3,
+        lift: f64,
+        angle: f64,
+        squeeze: Option<bool>,
+        select: Option<bool>,
+    ) {
+        let turning = squeeze == Some(true);
+        if turning && !self.turning {
+            turn_origin(origin, head, angle);
+        }
+        self.turning = turning;
+        if select == Some(false) && self.selecting && self.valid {
+            let mut target = self.target;
+            target.y += lift;
+            origin.base = translated_base(origin.yaw, head, target);
+        }
+        self.selecting = select == Some(true);
+        self.valid = false;
+        self.ray = V3::default();
+    }
+}
+
+/// # Safety
+/// Poll the leased viewer on the editor thread at the predicted display
+/// time. The live scene and navigation surfaces must be readable.
 unsafe fn poll_hands(vr: &mut Viewer, time: i64, head: V3) {
-    let mut set: XrActiveActionSet = XrActiveActionSet {
+    let mut set = XrActiveActionSet {
         actionSet: vr.actions,
-        subactionPath: 0u64,
+        subactionPath: 0,
     };
-    let mut sync: XrActionsSyncInfo = XrActionsSyncInfo {
+    let mut sync = XrActionsSyncInfo {
         type_: XR_TYPE_ACTIONS_SYNC_INFO,
-        next: null_mut::<c_void>(),
-        countActiveActionSets: 1u32,
+        next: null_mut(),
+        countActiveActionSets: 1,
         activeActionSets: &raw mut set,
     };
-    let active: bool = ((vr.focused as i32) != 0
-        && (vr.input as i32) != 0
-        && (vr.runtime().SyncActions)(vr.session, &raw mut sync) == 0);
     let xr = vr.runtime();
-    for (i, hand) in vr.hands.iter_mut().enumerate() {
-        let squeeze: i32 = if (active as i32) != 0 {
-            pressed(&xr, vr.session, hand.path, vr.squeeze)
-        } else {
-            (-1i32)
-        };
-        if squeeze == 1 && !hand.turning {
-            head_turn(
-                &raw mut vr.origin,
-                head,
-                if i != 0 {
-                    ((-3.141592653589793f64) / 4.0f64)
-                } else {
-                    (3.141592653589793f64 / 4.0f64)
-                },
-            );
-        }
-        hand.turning = squeeze == 1;
-        let select: i32 = if (active as i32) != 0 {
-            pressed(&xr, vr.session, hand.path, vr.select)
-        } else {
-            (-1i32)
-        };
-        if select == 0 && (hand.selecting as i32) != 0 && (hand.valid as i32) != 0 {
-            let mut target: V3 = hand.target;
-            target.y += vr.lift;
-            head_teleport(&raw mut vr.origin, head, target);
-        }
-        hand.selecting = select == 1;
-        hand.valid = false;
-        hand.ray = V3::default();
+    if !vr.focused || !vr.input || unsafe { (xr.SyncActions)(vr.session, &raw mut sync) } != 0 {
+        cancel_gestures(vr);
+        return;
+    }
+    let quarter = std::f64::consts::FRAC_PI_4;
+    for (hand, angle) in vr.hands.iter_mut().zip([quarter, -quarter]) {
+        let squeeze = unsafe { pressed(&xr, vr.session, hand.path, vr.squeeze) };
+        let select = unsafe { pressed(&xr, vr.session, hand.path, vr.select) };
+        hand.buttons(&mut vr.origin, head, vr.lift, angle, squeeze, select);
         if !hand.selecting {
-            {
-                continue;
-            }
+            continue;
         }
-        let mut info: XrActionStateGetInfo = XrActionStateGetInfo {
+        let mut info = XrActionStateGetInfo {
             type_: XR_TYPE_ACTION_STATE_GET_INFO,
-            next: null_mut::<c_void>(),
+            next: null_mut(),
             action: vr.aim,
             subactionPath: hand.path,
         };
-        let mut aim: XrActionStatePose = XrActionStatePose {
+        let mut aim = XrActionStatePose {
             type_: XR_TYPE_ACTION_STATE_POSE,
             ..Default::default()
         };
-        let mut pos: XrSpaceLocation = XrSpaceLocation {
+        let mut pos = XrSpaceLocation {
             type_: XR_TYPE_SPACE_LOCATION,
             ..Default::default()
         };
-        if (xr.GetActionStatePose)(vr.session, &raw mut info, &raw mut aim) < 0
+        if unsafe { (xr.GetActionStatePose)(vr.session, &raw mut info, &raw mut aim) } < 0
             || aim.isActive == 0
-            || (xr.LocateSpace)(hand.space, vr.world, time, &raw mut pos) < 0
-            || (pos.locationFlags & 3u64) != 3u64
+            || unsafe { (xr.LocateSpace)(hand.space, vr.world, time, &raw mut pos) } < 0
+            || pos.locationFlags & 3 != 3
         {
-            {
-                continue;
-            }
+            continue;
         }
-        let view: HeadView = transform(vr.origin, pos.pose);
+        let view = transform(vr.origin, pos.pose);
         hand.ray = view.eye;
-        let target = walk_target(view.eye, view.forward);
+        let target = unsafe { walk_target(view.eye, view.forward) };
         hand.valid = target.is_some();
         hand.target = target.unwrap_or_else(|| plus(view.eye, times(view.forward, 160.)));
     }
@@ -1389,6 +1519,8 @@ pub extern "C" fn vr_active() -> bool {
     ACTIVE.get()
 }
 
+/// # Safety
+/// On the editor thread, the session and editor handles must remain valid through cleanup.
 #[no_mangle]
 pub unsafe extern "C" fn vr_stop() -> bool {
     if !on_editor_thread() {
@@ -1401,9 +1533,11 @@ pub unsafe extern "C" fn vr_stop() -> bool {
     stop_session(&mut owner.0)
 }
 
+/// # Safety
+/// The caller owns the exclusive lease and no driver call on the viewer is outstanding.
 unsafe fn stop_session(vr: &mut Viewer) -> bool {
     ACTIVE.set(false);
-    if vr.module.is_null() && vr.get.is_none() && vr.session.is_null() {
+    if vr.module.is_none() && vr.get.is_none() && vr.session.is_null() {
         return false;
     }
     if !app().main.get().is_null() {
@@ -1423,10 +1557,9 @@ unsafe fn stop_session(vr: &mut Viewer) -> bool {
             destroy(vr.instance);
         }
     }
-    if !vr.module.is_null() {
-        FreeLibrary(vr.module);
-    }
+    let module = vr.module.take();
     *vr = Viewer::default();
+    std::mem::drop(module);
     app().rebuild.set(true);
     if !app().main.get().is_null() {
         redraw();
@@ -1435,36 +1568,102 @@ unsafe fn stop_session(vr: &mut Viewer) -> bool {
     return true;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn session_event(
+type BeginSession = unsafe extern "C" fn(*mut c_void, *mut XrSessionBeginInfo) -> i32;
+type EndSession = unsafe extern "C" fn(*mut c_void) -> i32;
+
+/// # Safety
+/// Supply callbacks for the live session. A callback may inspect the
+/// caller's running flag, but must not invalidate it.
+unsafe fn change_session(
     session: *mut c_void,
     state: i32,
-    running: *mut i32,
-    begin: Option<unsafe extern "C" fn(*mut c_void, *mut XrSessionBeginInfo) -> i32>,
-    end: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
-) -> i32 {
-    if running.is_null() {
-        return XR_FAILURE;
-    }
-    let (result, active) = next_session_state(
+    was_running: i32,
+    begin: Option<BeginSession>,
+    end: Option<EndSession>,
+    stopping: impl FnOnce(),
+) -> (i32, i32) {
+    next_session_state(
         state,
-        *running,
+        was_running,
         || {
             let mut info = XrSessionBeginInfo {
                 type_: XR_TYPE_SESSION_BEGIN_INFO,
                 next: null_mut(),
                 primaryViewConfigurationType: XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
             };
-            begin.is_some_and(|start| start(session, &raw mut info) >= 0)
+            begin.is_some_and(|start| unsafe { start(session, &raw mut info) >= 0 })
         },
         || {
-            // Notify a reentrant stop request before calling the runtime.
-            *running = 0;
-            end.is_some_and(|stop| stop(session) >= 0)
+            stopping();
+            end.is_some_and(|stop| unsafe { stop(session) >= 0 })
         },
-    );
-    *running = active;
+    )
+}
+
+/// # Safety
+/// The optional callbacks must accept this session and a non-null
+/// running flag must remain readable and writable across both callbacks.
+#[no_mangle]
+pub unsafe extern "C" fn session_event(
+    session: *mut c_void,
+    state: i32,
+    running: *mut i32,
+    begin: Option<BeginSession>,
+    end: Option<EndSession>,
+) -> i32 {
+    if running.is_null() {
+        return XR_FAILURE;
+    }
+    // Deliberately do not borrow the flag while dispatching to native code.
+    let (result, active) = unsafe {
+        change_session(session, state, running.read(), begin, end, || {
+            running.write(0)
+        })
+    };
+    unsafe { running.write(active) };
     result
+}
+
+#[repr(C)]
+union EventStorage {
+    buffer: XrEventDataBuffer,
+    session: XrEventDataSessionStateChanged,
+}
+enum RuntimeEvent {
+    Quiet,
+    Close,
+    Change(i32),
+    Other,
+}
+
+/// # Safety
+/// Poll a live instance while holding its lease. The runtime returns
+/// one event in the common OpenXR header and payload storage.
+unsafe fn poll_event(vr: &Viewer) -> RuntimeEvent {
+    let mut event = EventStorage {
+        buffer: XrEventDataBuffer {
+            type_: XR_TYPE_EVENT_DATA_BUFFER,
+            ..Default::default()
+        },
+    };
+    let status = unsafe { (vr.runtime().PollEvent)(vr.instance, &raw mut event.buffer) };
+    if status == XR_EVENT_UNAVAILABLE {
+        return RuntimeEvent::Quiet;
+    }
+    if status < 0 {
+        return RuntimeEvent::Close;
+    }
+    // SAFETY: all event types start with the same tag. Read only the
+    // initialized fields of the member selected by that tag.
+    match unsafe { event.buffer.type_ } {
+        XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING => RuntimeEvent::Close,
+        XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED
+            if unsafe { event.session.session } == vr.session =>
+        {
+            RuntimeEvent::Change(unsafe { event.session.state })
+        }
+        _ => RuntimeEvent::Other,
+    }
 }
 
 fn next_session_state(
@@ -1487,6 +1686,8 @@ fn next_session_state(
     }
 }
 
+/// # Safety
+/// The editor scene must remain available to the leased viewer.
 #[no_mangle]
 pub unsafe extern "C" fn vr_tick() {
     if !on_editor_thread() || app().printing.get() || !gl::can_paint_window() {
@@ -1500,54 +1701,43 @@ pub unsafe extern "C" fn vr_tick() {
         return;
     }
     let mut ok = vr.context.as_deref().is_some_and(gl::SessionContext::bind);
-    'cycle1: while ok {
-        let mut data: XrEventDataBuffer = XrEventDataBuffer {
-            type_: XR_TYPE_EVENT_DATA_BUFFER,
-            ..Default::default()
+    while ok && !STOP_PENDING.get() {
+        let state = match unsafe { poll_event(vr) } {
+            RuntimeEvent::Quiet => break,
+            RuntimeEvent::Close => {
+                unsafe { stop_session(vr) };
+                return;
+            }
+            RuntimeEvent::Change(state) => state,
+            RuntimeEvent::Other => continue,
         };
-        let r: i32 = (vr.runtime().PollEvent)(vr.instance, &raw mut data);
-        if r == XR_EVENT_UNAVAILABLE {
-            break 'cycle1;
-        }
-        if r < 0 || data.type_ == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING {
-            stop_session(vr);
+        if STOP_PENDING.get() {
             return;
         }
-        if data.type_ != XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED {
-            {
-                continue 'cycle1;
-            }
-        }
-        let mut event: XrEventDataSessionStateChanged = XrEventDataSessionStateChanged::default();
-        memcpy(
-            &raw mut event as *mut c_void,
-            &raw mut data as *mut c_void,
-            size_of::<XrEventDataSessionStateChanged>(),
-        );
-        if event.session != vr.session {
-            {
-                continue 'cycle1;
-            }
-        }
-        let change: i32 = session_event(
-            vr.session,
-            event.state,
-            &raw mut vr.running,
-            Some(vr.runtime().BeginSession),
-            Some(vr.runtime().EndSession),
-        );
+        let xr = vr.runtime();
+        let (change, running) = unsafe {
+            change_session(
+                vr.session,
+                state,
+                vr.running,
+                Some(xr.BeginSession),
+                Some(xr.EndSession),
+                || vr.running = 0,
+            )
+        };
+        vr.running = running;
         if change == XR_CLOSE {
-            stop_session(vr);
+            unsafe { stop_session(vr) };
             return;
         }
-        vr.focused = event.state == XR_SESSION_STATE_FOCUSED;
+        vr.focused = state == XR_SESSION_STATE_FOCUSED;
         if !vr.focused {
             cancel_gestures(vr);
         }
         ok = change != XR_FAILURE;
     }
-    if (ok as i32) != 0 && vr.running != 0 {
-        ok = stereo_frame(vr);
+    if ok && vr.running != 0 && !STOP_PENDING.get() {
+        ok = unsafe { stereo_frame(vr) };
     }
     if !ok && !STOP_PENDING.get() {
         stop_session(vr);
@@ -1557,6 +1747,9 @@ pub unsafe extern "C" fn vr_tick() {
     }
 }
 
+/// # Safety
+/// Resolvers must return the requested OpenXR and OpenGL procedures.
+/// Their modules must stay loaded until the viewer is stopped.
 #[no_mangle]
 pub unsafe extern "C" fn vr_connect(
     runtime: Option<GetProc>,
@@ -1571,6 +1764,8 @@ pub unsafe extern "C" fn vr_connect(
     connect_session(&mut owner.0, runtime, resolve)
 }
 
+/// # Safety
+/// The viewer lease, resolver and runtime library must outlive all uses of the new session.
 unsafe fn connect_session(
     vr: &mut Viewer,
     runtime: Option<GetProc>,
@@ -1590,9 +1785,10 @@ unsafe fn connect_session(
         error = wide_ptr!("Start an OpenXR runtime with OpenGL support to use a VR headset.");
     } else if (vr.runtime().GetSystem)(vr.instance, &raw mut info, &raw mut vr.system) < 0 {
         error = wide_ptr!("No VR headset is available. Connect and start your headset.");
-    } else if !resolve.is_some_and(|resolve| graphics(vr, resolve)) {
-        error = wide_ptr!("The headset could not use this Windows OpenGL graphics driver.");
-    } else if let Some(eyes) = init_eyes(vr) {
+    } else if let Some(eyes) = resolve
+        .filter(|&proc| unsafe { graphics(vr, proc) })
+        .and_then(|_| unsafe { init_eyes(vr) })
+    {
         vr.eyes = Some(eyes);
     } else {
         error = wide_ptr!("The headset could not use this Windows OpenGL graphics driver.");
@@ -1606,6 +1802,9 @@ unsafe fn connect_session(
     return error;
 }
 
+/// # Safety
+/// The editor must own the current drawing and window.
+/// The installed runtime must implement the OpenXR loader and graphics ABI.
 #[no_mangle]
 pub unsafe extern "C" fn vr_command(cmd: i32) -> bool {
     if cmd != CAM_VR || !on_editor_thread() {
@@ -1618,7 +1817,10 @@ pub unsafe extern "C" fn vr_command(cmd: i32) -> bool {
         return true;
     };
     let vr = &mut owner.0;
-    let runtime = if load_runtime(vr) { vr.get } else { None };
+    let runtime = unsafe { load_runtime() }.map(|(module, get)| {
+        vr.module = Some(module);
+        get
+    });
     let mut error = connect_session(vr, runtime, Some(wglGetProcAddress));
     if error.is_null() && SetTimer(app().main.get(), 5u64, 10u32, None) == 0 {
         error = wide_ptr!("Could not start the headset display.");
@@ -1674,6 +1876,105 @@ mod tests {
         unsafe {
             assert!(Graphics::load(|_| None).is_none());
             assert!(Runtime::load(|_| Some(null_mut())).is_none());
+        }
+    }
+
+    #[test]
+    fn runtime_library_names_are_bounded_and_stay_relative_to_the_manifest() {
+        let utf16 = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        let manifest = utf16(r"C:\開発\active.json");
+        for (input, expected) in [
+            (c"\\local.dll", None),
+            (c"/local.dll", None),
+            (c"", None),
+            (c"driver\\main.dll", Some("C:\\開発\\driver\\main.dll\0")),
+            (c"Z:\\运行时.dll", Some("Z:\\运行时.dll\0")),
+            (c"\xFE", None),
+        ] {
+            assert_eq!(library_path(&manifest, input), expected.map(utf16));
+        }
+        let too_long = std::ffi::CString::new(vec![b'x'; 4096]).unwrap();
+        assert!(library_path(&manifest, &too_long).is_none());
+        assert!(library_path(&utf16("missing.json"), c"driver.dll").is_none());
+    }
+
+    #[test]
+    fn initial_pose_keeps_the_first_largest_room_and_walking_eye_level() {
+        let plan = json::Owned::from_bytes(br#"{"settings":{"cameraDefaults":{"eyeHeight":68}}}"#)
+            .unwrap();
+        let floor = json::Owned::from_bytes(br#"{"elevation":-22}"#).unwrap();
+        let room = |x, area| Room {
+            label: V { x, y: x + 1. },
+            area,
+            p: null_mut(),
+            n: 0,
+            tag: null_mut(),
+            edges: null_mut(),
+            standard_area: area,
+            bounds: Bounds::default(),
+        };
+        let rooms = [room(0., 9.), room(2., 12.), room(10., 12.)];
+        let room = initial_pose(plan.view(), floor.view(), &rooms, None, 60.);
+        assert_eq!((room.base.x, room.base.y, room.base.z), (2., 38., 3.));
+        let pos = V { x: 12., y: 17. };
+        let walk = initial_pose(
+            plan.view(),
+            floor.view(),
+            &rooms,
+            Some((pos, 124., 0.5)),
+            0.,
+        );
+        assert_eq!(
+            (walk.base.x, walk.base.y, walk.base.z, walk.yaw),
+            (12., 56., 17., 0.5)
+        );
+    }
+
+    #[test]
+    fn loss_of_tracking_cancels_teleport_without_moving_the_viewer() {
+        for (held, expected) in [(None, 0.), (Some(true), 0.), (Some(false), 16.)] {
+            let mut origin = HeadOrigin::default();
+            let mut hand = Hand {
+                selecting: true,
+                valid: true,
+                target: V3 {
+                    x: 3.,
+                    y: 10.,
+                    z: 2.,
+                },
+                ..Default::default()
+            };
+            hand.buttons(&mut origin, V3::default(), 6., 0., None, held);
+            assert_eq!(origin.base.y, expected);
+            assert!(!hand.valid);
+            assert_eq!(hand.selecting, held == Some(true));
+            hand.buttons(&mut origin, V3::default(), 6., 0., None, Some(false));
+            assert_eq!(origin.base.y, expected);
+        }
+    }
+
+    #[test]
+    fn grip_only_turns_on_a_new_press_and_keeps_the_head_in_place() {
+        let mut origin = HeadOrigin::default();
+        let mut hand = Hand::default();
+        let head = V3 {
+            x: 1.,
+            y: 2.,
+            z: 3.,
+        };
+        let q = [0., 0., 0., 1.];
+        let eye = view_from_pose(origin, head, q).eye;
+        for (held, yaw) in [
+            (Some(true), 0.5),
+            (Some(true), 0.5),
+            (None, 0.5),
+            (Some(true), 1.0),
+        ] {
+            hand.buttons(&mut origin, head, 0., 0.5, held, None);
+            let result = view_from_pose(origin, head, q);
+            assert_eq!(origin.yaw, yaw);
+            assert!((eye.x - result.eye.x).abs() < 1e-10 && (eye.z - result.eye.z).abs() < 1e-10);
+            assert_eq!(eye.y, result.eye.y);
         }
     }
 

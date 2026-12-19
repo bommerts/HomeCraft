@@ -5,7 +5,9 @@ enum {
     XR_BAD_FORMAT_COUNT = 9, XR_EMPTY_IMAGES, XR_LONG_LIST, XR_NO_DEPTH, XR_EMPTY_CHAIN,
     XR_SHORT_VIEWS, XR_NO_ACQUIRE, XR_NO_WAIT, XR_WAIT_TIMEOUT, XR_LOSS_ON_WAIT,
     XR_BAD_INDEX, XR_NO_TEXTURE, XR_INCOMPLETE, XR_RIGHT_EYE_FAIL, XR_RELEASE_FAIL,
-    XR_STOP_IN_DRAW, XR_STOP_IN_END, XR_END_FAIL
+    XR_STOP_IN_DRAW, XR_STOP_IN_END, XR_END_FAIL,
+    XR_STALE_INSTANCE, XR_STALE_SESSION, XR_UNAVAILABLE_PROC, XR_STOP_IN_POLL, XR_BAD_ACTION,
+    XR_BAD_HAND, XR_BAD_SPACE
 };
 #define XR_HANDLE(type, value) ((type)(uintptr_t)(value))
 #define XR_DISPLAY XR_HANDLE(XrInstance, 10)
@@ -27,6 +29,8 @@ static XrResult WINAPI mock_CreateInstance(const XrInstanceCreateInfo *info, XrI
     CHECK(SAME(info->enabledExtensionNames[0], "XR_KHR_opengl_enable"));
     CHECK(info->applicationInfo.apiVersion == (UINT64_C(1) << 48));
     *out = XR_DISPLAY;
+    if (xr.fail == XR_STALE_INSTANCE)
+        return -1;
     xr.live++;
     return 0;
 }
@@ -54,6 +58,8 @@ static XrResult WINAPI mock_CreateSession(XrInstance instance, const XrSessionCr
           g->type == XR_TYPE_GRAPHICS_BINDING_OPENGL_WIN32_KHR);
     CHECK(g->hDC == wglGetCurrentDC() && g->hGLRC == wglGetCurrentContext() && g->hDC && g->hGLRC);
     *out = XR_VIEWER;
+    if (xr.fail == XR_STALE_SESSION)
+        return -1;
     xr.session++;
     return 0;
 }
@@ -239,6 +245,12 @@ static XrResult WINAPI mock_LocateViews(XrSession session, const XrViewLocateInf
 }
 static XrResult WINAPI mock_PollEvent(XrInstance instance, XrEventDataBuffer *event) {
     CHECK(instance == XR_DISPLAY && event->type == XR_TYPE_EVENT_DATA_BUFFER);
+    if (xr.fail == XR_STOP_IN_POLL) {
+        CHECK(vr_stop() && vr_active() && xr.live && xr.session && !xr.nested);
+        vr_tick();
+        CHECK(!xr.phase && !xr.frame);
+        xr.nested++;
+    }
     if (!xr.next_state)
         return XR_EVENT_UNAVAILABLE;
     XrEventDataSessionStateChanged e = {XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED, NULL, XR_VIEWER,
@@ -250,6 +262,8 @@ static XrResult WINAPI mock_PollEvent(XrInstance instance, XrEventDataBuffer *ev
 static XrResult WINAPI mock_StringToPath(XrInstance instance, const char *label, XrPath *out) {
     CHECK(instance == XR_DISPLAY && *label == '/');
     *out = SAME(label, "/user/hand/left") ? 1 : SAME(label, "/user/hand/right") ? 2 : 3;
+    if (xr.fail == XR_BAD_HAND && *out == 2)
+        *out = 0;
     return 0;
 }
 static XrResult WINAPI mock_CreateActionSet(XrInstance instance, const XrActionSetCreateInfo *info,
@@ -263,6 +277,8 @@ static XrResult WINAPI mock_CreateAction(XrActionSet set, const XrActionCreateIn
           info->subactionPaths[1] == 2);
     CHECK(info->actionType == (xr.actions ? XR_ACTION_TYPE_BOOLEAN_INPUT : XR_ACTION_TYPE_POSE_INPUT));
     *out = XR_HANDLE(XrAction, 40 + xr.actions++);
+    if (xr.fail == XR_BAD_ACTION && xr.actions == 2)
+        *out = NULL;
     return 0;
 }
 static XrResult WINAPI
@@ -275,6 +291,8 @@ static XrResult WINAPI mock_CreateActionSpace(XrSession session, const XrActionS
                                               XrSpace *out) {
     CHECK(session == XR_VIEWER && info->action == XR_HANDLE(XrAction, 40));
     *out = XR_HANDLE(XrSpace, 50 + info->subactionPath);
+    if (xr.fail == XR_BAD_SPACE && info->subactionPath == 2)
+        *out = NULL;
     return 0;
 }
 static XrResult WINAPI mock_AttachSessionActionSets(XrSession session,
@@ -283,7 +301,7 @@ static XrResult WINAPI mock_AttachSessionActionSets(XrSession session,
     return 0;
 }
 static XrResult WINAPI mock_SyncActions(XrSession session, const XrActionsSyncInfo *info) {
-    CHECK(session == XR_VIEWER && xr.fail != 7 && info->countActiveActionSets == 1);
+    CHECK(session == XR_VIEWER && xr.fail != 7 && xr.fail < XR_BAD_ACTION && info->countActiveActionSets == 1);
     CHECK(info->activeActionSets[0].actionSet == XR_MOVEMENT);
     return 0;
 }
@@ -377,6 +395,8 @@ static GLenum APIENTRY mock_CheckFramebufferStatus(GLenum target) {
     return 0x8cd5;
 }
 static PROC WINAPI mock_gl(LPCSTR name) {
+    if (xr.fail == XR_UNAVAILABLE_PROC && SAME(name, "glCheckFramebufferStatus"))
+        return (PROC)(intptr_t)-1;
 #define GL_ENTRY(label, fn)                                                                                    \
     if (SAME(name, "gl" #label))                                                                               \
         return (PROC)mock_##fn;
@@ -436,6 +456,24 @@ static void test_stereo(void) {
         CHECK(vr_connect(mock_runtime, mock_gl) != NULL);
         CHECK(!vr_active() && !xr.live && !xr.session && xr.allocated == xr.deleted);
         CHECK(xr.deleted == (fail == XR_BAD_FORMAT_COUNT ? 0u : fail == XR_NO_DEPTH ? 3u : 2u));
+    }
+    for (int fail = XR_STALE_INSTANCE; fail <= XR_UNAVAILABLE_PROC; ++fail) {
+        xr = (XrScript){.fail = fail};
+        CHECK(vr_connect(mock_runtime, mock_gl) != NULL);
+        CHECK(!vr_active() && !xr.live && !xr.session && !xr.allocated);
+    }
+    xr = (XrScript){.fail = XR_STOP_IN_POLL, .next_state = XR_SESSION_STATE_READY};
+    CHECK(!vr_connect(mock_runtime, mock_gl) && vr_active());
+    vr_tick();
+    CHECK(!vr_active() && !xr.live && !xr.session && !xr.frame && !xr.requested_exit);
+    CHECK(xr.nested == 1 && xr.allocated == 4 && xr.deleted == 4);
+    for (int fail = XR_BAD_ACTION; fail <= XR_BAD_SPACE; ++fail) {
+        xr = (XrScript){.fail = fail, .next_state = XR_SESSION_STATE_READY};
+        app.rebuild = true;
+        CHECK(!vr_connect(mock_runtime, mock_gl) && vr_active());
+        vr_tick();
+        CHECK(xr.completed == 1 && !xr.nested && xr.actions == (fail == XR_BAD_ACTION ? 2 : fail == XR_BAD_HAND ? 0 : 3));
+        CHECK(vr_stop() && !vr_active() && !xr.live && !xr.session && xr.deleted == 4);
     }
     for (int fail = XR_SHORT_VIEWS; fail <= XR_END_FAIL; ++fail) {
         xr = (XrScript){.fail = fail, .next_state = XR_SESSION_STATE_READY};
