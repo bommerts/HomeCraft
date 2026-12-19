@@ -12046,6 +12046,12 @@ static int pave_porch(HWND h) {
     check_dimension(h, 0, -48);
     return IDOK;
 }
+static int concurrent_platform(HWND h) {
+    inspector_page(h, L"General");
+    inspector_change(h, 2, L"7 in");
+    setnum(app.sel, "thickness", 9);
+    return IDOK;
+}
 static void platform_commands(void) {
     command(NEW_PLAN);
     Json *p = plan(), *l = floor_data(), *pts = node(ARRAY);
@@ -12084,6 +12090,11 @@ static void platform_commands(void) {
     CHECK(assign_surface(p, o, "surface", "pavers-brick"));
     changed(true);
     select_one(o);
+    step = app.doc.current;
+    expect_inspector(L"Deck, Porch", concurrent_platform);
+    command(SPEC);
+    CHECK(app.doc.current == step && num(o, "thickness") == 9);
+    unset(o, "thickness");
     expect_inspector(L"Deck, Porch", paint_patio);
     command(SPEC);
     CHECK(num(o, "thickness") == 5 && num(o, "height") == -48 && !*surface_override(p, o, "surface"));

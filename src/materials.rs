@@ -1244,6 +1244,24 @@ pub unsafe extern "C" fn surface_default(
         .cast_mut()
 }
 
+/// Resolve the material before changing any of the drawing's lists.
+/// A definition found in the drawing can already be the installed one.
+pub(crate) fn install_named_finish(
+    mut drawing: PlanEdit,
+    library: PlanRef,
+    catalog: PlanRef,
+    name: &CStr,
+) -> bool {
+    let material = material_named(library, drawing.view(), name);
+    let source = if material.is_null() {
+        catalog.field(c"customMaterials").find_id(name)
+    } else {
+        material
+    };
+    FinishChange::from_catalog(drawing.view(), catalog, source)
+        .is_some_and(|change| change.apply(drawing.reborrow()))
+}
+
 /// Resolve every borrowed name before installing anything. A catalog
 /// material may already belong to the destination drawing.
 pub(crate) fn apply_surface_choice(
@@ -1257,19 +1275,8 @@ pub(crate) fn apply_surface_choice(
     let Some(key) = paint_key(owner, slot) else {
         return false;
     };
-    if !name.is_empty() {
-        let material = material_named(library, drawing.view(), name);
-        let source = if material.is_null() {
-            catalog.field(c"customMaterials").find_id(name)
-        } else {
-            material
-        };
-        let Some(change) = FinishChange::from_catalog(drawing.view(), catalog, source) else {
-            return false;
-        };
-        if !change.apply(drawing.reborrow()) {
-            return false;
-        }
+    if !name.is_empty() && !install_named_finish(drawing.reborrow(), library, catalog, name) {
+        return false;
     }
     set_surface(drawing, &key, Some(name))
 }
