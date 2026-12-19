@@ -5301,6 +5301,19 @@ static int ducts_setup(HWND h) {
     render_diagram(h);
     return IDOK;
 }
+static int cancel_nested_ducts(HWND h) {
+    ducts_setup(h);
+    return IDCANCEL;
+}
+static int stale_pipe_preview(HWND h) {
+    render_diagram(h);
+    connect_dialog(true);
+    render_diagram(h);
+    // Simulate replacing the document while the inspector is still open.
+    // Its pending OK must not install runs in the next document.
+    app.doc.instance++;
+    return IDOK;
+}
 static void routing_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -5335,6 +5348,14 @@ static void routing_commands(void) {
     CHECK(count(runs) == 1 && manual == at(runs, 0));
     uint64_t stamp = json_stamp(0, p);
     step = app.doc.current;
+    unsigned previous_instance = app.doc.instance;
+    expect_inspector(L"Connect Fixtures", stale_pipe_preview);
+    expect_inspector(L"Connect Registers", cancel_nested_ducts);
+    command(PIPE_CONNECT);
+    CHECK(app.doc.instance == previous_instance + 1);
+    app.doc.instance = previous_instance;
+    CHECK(stamp == json_stamp(0, p) && step == app.doc.current);
+    CHECK(count(runs) == 1 && at(runs, 0) == manual);
     expect_inspector(L"Connect Fixtures", cancel_pipes);
     command(PIPE_CONNECT);
     CHECK(stamp == json_stamp(0, p) && step == app.doc.current);

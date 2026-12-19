@@ -731,6 +731,19 @@ impl<'a> PlanEdit<'a> {
         unsafe { !push(self.root, value.into_raw()).is_null() }
     }
 
+    /// Transfer the children of an independent draft, in order. Taking
+    /// a child clears its old slot before handing it to the destination.
+    pub(crate) fn append_rows(&mut self, mut source: Owned) {
+        if self.view().kind() != ARRAY || source.view().kind() != ARRAY {
+            return;
+        }
+        for i in 0..source.node().slots().len() {
+            if let Some(row) = source.take_child(i) {
+                self.append_owned(row);
+            }
+        }
+    }
+
     /// Insert before an existing slot, or append at the one-past-end index.
     /// Push can relocate the array, so take the mutable slice only afterwards.
     pub(crate) fn insert_owned(&mut self, index: i32, value: Owned) -> bool {

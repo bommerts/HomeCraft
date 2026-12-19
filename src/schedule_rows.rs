@@ -1385,14 +1385,8 @@ fn equipment_rows(src: Source<'_>, hvac: bool, limited: &mut bool) -> ScheduleTr
             continue;
         }
         let role = it.field(c"mep").text(c"role").to_bytes();
-        // SAFETY: the plan and object are live, and we own the new port list.
-        let ports = unsafe {
-            ScheduleTree::from_raw(if hvac {
-                null_mut()
-            } else {
-                mep_ports(src.plan.raw(), o.raw())
-            })
-        };
+        let ports =
+            ScheduleTree((!hvac).then(|| port_tree(src.catalog, src.plan.view(), o.view())));
         let plumbing = matches!(
             role,
             b"water-heater" | b"plumbing-equipment" | b"plumbing-fixture"

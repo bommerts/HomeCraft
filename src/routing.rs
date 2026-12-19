@@ -1,6 +1,11 @@
 use crate::*;
 use core::cmp::Ordering;
-use core::ffi::CStr;
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ffi::{CStr, CString},
+    rc::Rc,
+};
 /* Ports use object-local coordinates. A double vanity has two distinct drain
 keys, so changing its size or rotation keeps both connections attached. */
 
@@ -26,504 +31,384 @@ fn local_point(o: PlanRef<'_>, x: f64, y: f64) -> V {
     return v(quarter(p.x), quarter(p.y));
 }
 
-unsafe fn add_port(
-    ports: *mut Json,
-    key: *mut i8,
-    type_: *mut i8,
-    system: *mut i8,
-    q: V,
+/// A connection owns its stable identifier. Moving, appending or filtering
+/// a collection of connections cannot invalidate the identifier of another.
+#[derive(Clone)]
+pub(crate) struct Port {
+    pub(crate) id: CString,
+    key: CString,
+    kind: &'static CStr,
+    pub(crate) system: &'static CStr,
+    pub(crate) point: V,
     size: f64,
     rise: f64,
-) -> *mut Json {
-    let mut name: [i8; 256] = [0; 256];
-    format_utf8!(
-        ((&raw mut name) as *mut i8),
-        size_of::<[i8; 256]>(),
-        c"%.210s|%.32s".as_ptr().cast_mut(),
-        key,
-        type_
-    );
-    let a: *mut Json = push(ports, point(q));
-    setstr(a, c"id".as_ptr().cast_mut(), &raw mut name as *mut i8);
-    setstr(a, c"key".as_ptr().cast_mut(), key);
-    setstr(a, c"type".as_ptr().cast_mut(), type_);
-    setstr(a, c"system".as_ptr().cast_mut(), system);
-    setnum(a, c"size".as_ptr().cast_mut(), size);
-    setnum(a, c"rise".as_ptr().cast_mut(), rise);
-    return a;
+    vent: Option<V>,
+    equipment: bool,
+    flow: Option<f64>,
+    ceiling: bool,
 }
 
-unsafe fn gas_fuel(fuel: *mut i8) -> bool {
-    let mut low: [i8; 96] = [0; 96];
-    snprintf(
-        &raw mut low as *mut i8,
-        size_of::<[i8; 96]>(),
-        c"%s".as_ptr().cast_mut(),
-        fuel,
-    );
-    CharLowerBuffA(
-        &raw mut low as *mut i8,
-        strlen(&raw mut low as *mut i8) as u32,
-    );
-    return !strstr(&raw mut low as *mut i8, c"gas".as_ptr().cast_mut()).is_null()
-        || !strstr(&raw mut low as *mut i8, c"propane".as_ptr().cast_mut()).is_null()
-        || !strstr(&raw mut low as *mut i8, c"lp".as_ptr().cast_mut()).is_null();
+impl Port {
+    fn new(
+        key: &CStr,
+        kind: &'static CStr,
+        system: &'static CStr,
+        point: V,
+        size: f64,
+        rise: f64,
+    ) -> Self {
+        let prefix = bounded_label(&[key], 210);
+        let id = bounded_label(&[&prefix, c"|", kind], prefix.count_bytes() + 1 + 32);
+        Self {
+            id,
+            key: key.to_owned(),
+            kind,
+            system,
+            point,
+            size,
+            rise,
+            vent: None,
+            equipment: false,
+            flow: None,
+            ceiling: false,
+        }
+    }
+
+    fn to_tree(&self) -> json::Owned {
+        let mut result = owned_point(self.point);
+        let mut row = result.edit();
+        row.set_text(c"id", &self.id);
+        row.set_text(c"key", &self.key);
+        row.set_text(c"type", self.kind);
+        row.set_text(c"system", self.system);
+        row.set_number(c"size", self.size);
+        row.set_number(c"rise", self.rise);
+        if let Some(vent) = self.vent {
+            row.set_point(c"vent", vent);
+        }
+        if self.equipment {
+            row.set_flag(c"equipment", true);
+        }
+        if let Some(flow) = self.flow {
+            row.set_number(c"cfm", flow);
+            row.set_flag(c"ceiling", self.ceiling);
+        }
+        result
+    }
 }
 
-unsafe fn mech(o: *mut Json) -> *mut Json {
-    return get(definition(scene_library(), o), c"mep".as_ptr().cast_mut());
+fn gas_fuel(fuel: &CStr) -> bool {
+    let mut low = [0i8; 96];
+    copy_label(&mut low, fuel);
+    let len = fixed_cstr(&low).count_bytes();
+    // SAFETY: the ANSI conversion writes at most the occupied prefix.
+    // Retain the Windows mapping used for catalog and imported fuel names.
+    unsafe { CharLowerBuffA(low.as_mut_ptr(), len as u32) };
+    let bytes = fixed_cstr(&low).to_bytes();
+    [b"gas".as_slice(), b"propane", b"lp"]
+        .iter()
+        .any(|&word| bytes.windows(word.len()).any(|part| part == word))
 }
 
-unsafe fn handler(o: *mut Json) -> bool {
-    return (is(
-        o,
-        c"catalogId".as_ptr().cast_mut(),
-        c"mep-gas-furnace".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            o,
-            c"catalogId".as_ptr().cast_mut(),
-            c"mep-air-handler".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
+fn handler(item: PlanRef<'_>) -> bool {
+    matches!(
+        item.text(c"catalogId").to_bytes(),
+        b"mep-gas-furnace" | b"mep-air-handler"
+    )
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn mep_ports(p: *mut Json, o: *mut Json) -> *mut Json {
-    let it: *mut Json = definition(scene_library(), o);
-    let ports: *mut Json = node(ARRAY);
-    if it.is_null() {
+fn water_ports(
+    lib: PlanRef<'_>,
+    item: PlanRef<'_>,
+    definition: PlanRef<'_>,
+    ports: &mut Vec<Port>,
+) {
+    let w = item.num(c"width");
+    let d = item.num(c"depth") * 0.5;
+    let mut profile = definition.field(c"fixtureProfile");
+    let mut back = -d + fmin(2., d);
+    let mut drain_y = -d + fmin(profile.num(c"drainFromBack"), d);
+    let mut vent_y = -d - 2.;
+    let off = fmin(4., w / 3.);
+    let mut centers = [0.; 2];
+    let spec = cabinet_spec(lib, item);
+    let count = if spec.is_null() {
+        usize::from(!profile.is_null())
+    } else {
+        let bowls = fixture_basins(spec, item);
+        let Some(first) = bowls.as_slice().first().filter(|b| !b.cooktop) else {
+            return;
+        };
+        let vanity = spec.is(c"family", c"vanity");
+        profile = lib
+            .field(c"items")
+            .field(if vanity {
+                c"cab-vanity"
+            } else {
+                c"cab-sink-base"
+            })
+            .field(c"fixtureProfile");
+        let mut rear = first.center.y - first.d * 0.5;
+        for (center, bowl) in centers.iter_mut().zip(bowls.as_slice()) {
+            rear = fmin(rear, bowl.center.y - bowl.d * 0.5);
+            *center = if vanity {
+                bowl.center.x
+            } else {
+                first.faucet.x
+            };
+        }
+        back = fmax(-d + 2., rear - 4.);
+        drain_y = back + 1.;
+        vent_y = back - 2.;
+        if vanity {
+            bowls.as_slice().len()
+        } else {
+            1
+        }
+    };
+    let root = bounded_label(&[item.id()], 210);
+    for (i, &x) in centers[..count].iter().enumerate() {
+        let suffix = if count == 1 {
+            c""
+        } else if i == 0 {
+            c"#1"
+        } else {
+            c"#2"
+        };
+        let key = bounded_label(&[&root, suffix], 223);
+        let rise = profile.num(c"supplyHeight");
+        let size = profile.num(c"supplySize");
+        let hot = profile.flag(c"hot");
+        let cold = profile.flag(c"cold");
+        if hot {
+            ports.push(Port::new(
+                &key,
+                c"hot",
+                c"hot",
+                local_point(item, x - if cold { off } else { 0. }, back),
+                size,
+                rise,
+            ));
+        }
+        if cold {
+            ports.push(Port::new(
+                &key,
+                c"cold",
+                c"cold",
+                local_point(item, x + if hot { off } else { 0. }, back),
+                size,
+                rise,
+            ));
+        }
+        if profile.flag(c"drain") {
+            let vent = local_point(item, x, vent_y);
+            let size = profile.num(c"drainSize");
+            let rise = profile.num(c"drainHeight");
+            let mut drain = Port::new(
+                &key,
+                c"drain",
+                c"dwv",
+                local_point(item, x, drain_y),
+                size,
+                rise,
+            );
+            drain.vent = Some(vent);
+            ports.push(drain);
+            if profile.flag(c"vented") {
+                ports.push(Port::new(
+                    &key,
+                    c"vent",
+                    c"dwv",
+                    vent,
+                    if size >= 3. { 2. } else { 1.5 },
+                    rise,
+                ));
+            }
+        }
+    }
+}
+
+pub(crate) fn fixture_ports(lib: PlanRef<'_>, plan: PlanRef<'_>, item: PlanRef<'_>) -> Vec<Port> {
+    let definition = catalog_definition(lib, item);
+    let mut ports = Vec::new();
+    if definition.is_null() {
         return ports;
     }
-    let mut prof: *mut Json = get(it, c"fixtureProfile".as_ptr().cast_mut());
-    let props: *mut Json = get(o, c"props".as_ptr().cast_mut());
-    let gas: *mut Json = get(it, c"gasProfile".as_ptr().cast_mut());
-    let meta: *mut Json = get(it, c"mep".as_ptr().cast_mut());
-    let w: f64 = num(o, c"width".as_ptr().cast_mut());
-    let d: f64 = num(o, c"depth".as_ptr().cast_mut()) * 0.5f64;
-    let mut back: f64 = (-d) + fmin(2.0f64, d);
-    let z: f64 = num(o, c"elevation".as_ptr().cast_mut());
-    let off: f64 = fmin(4.0f64, w / 3.0f64);
-    let mut units0: i32 = if !prof.is_null() { 1 } else { 0 };
-    let mut center: [f64; 2] = [0.0; 2];
-    let mut drainY: f64 = (-d) + fmin(num(prof, c"drainFromBack".as_ptr().cast_mut()), d);
-    let mut ventY: f64 = (-d) - 2.0f64;
-    if !cabinet_type(o).is_null() {
-        let c: Cabinet = cabinet(p, o);
-        let mut b: [Basin; 2] = [Basin::default(); 2];
-        let n: i32 = cabinet_basins(c, &raw mut b as *mut Basin);
-        units0 = 0;
-        if n != 0 && !b[0].cooktop {
-            prof = property(
-                scene_library().data,
-                if (c.vanity as i32) != 0 {
-                    c"items.cab-vanity.fixtureProfile".as_ptr().cast_mut()
-                } else {
-                    c"items.cab-sink-base.fixtureProfile".as_ptr().cast_mut()
-                },
-            );
-            units0 = if (c.vanity as i32) != 0 { n } else { 1 };
-            let mut rear: f64 = b[0].center.y - b[0].d * 0.5f64;
-            {
-                let mut i: i32 = 0;
-                while i < n {
-                    {
-                        rear = fmin(rear, b[i as usize].center.y - b[i as usize].d * 0.5f64);
-                        center[i as usize] = if (c.vanity as i32) != 0 {
-                            b[i as usize].center.x
-                        } else {
-                            b[0].faucet.x
-                        };
-                    }
-                    i += 1;
-                }
-            }
-            back = fmax((-d) + 2.0f64, rear - 4.0f64);
-            drainY = back + 1.0f64;
-            ventY = back - 2.0f64;
-        }
-    }
-    {
-        let mut k: i32 = 0;
-        while k < units0 {
-            {
-                let mut key: [i8; 224] = [0; 224];
-                if units0 > 1 {
-                    format_utf8!(
-                        ((&raw mut key) as *mut i8),
-                        size_of::<[i8; 224]>(),
-                        c"%.210s#%d".as_ptr().cast_mut(),
-                        id(o),
-                        (k + 1)
-                    );
-                } else {
-                    format_utf8!(
-                        ((&raw mut key) as *mut i8),
-                        size_of::<[i8; 224]>(),
-                        c"%.210s".as_ptr().cast_mut(),
-                        id(o)
-                    );
-                }
-                let x: f64 = center[k as usize];
-                let rise: f64 = num(prof, c"supplyHeight".as_ptr().cast_mut());
-                let size: f64 = num(prof, c"supplySize".as_ptr().cast_mut());
-                if flag(prof, c"hot".as_ptr().cast_mut()) {
-                    add_port(
-                        ports,
-                        &raw mut key as *mut i8,
-                        c"hot".as_ptr().cast_mut(),
-                        c"hot".as_ptr().cast_mut(),
-                        local_point(
-                            PlanRef::from_raw(o),
-                            x - (if (flag(prof, c"cold".as_ptr().cast_mut()) as i32) != 0 {
-                                off
-                            } else {
-                                0.0f64
-                            }),
-                            back,
-                        ),
-                        size,
-                        rise,
-                    );
-                }
-                if flag(prof, c"cold".as_ptr().cast_mut()) {
-                    add_port(
-                        ports,
-                        &raw mut key as *mut i8,
-                        c"cold".as_ptr().cast_mut(),
-                        c"cold".as_ptr().cast_mut(),
-                        local_point(
-                            PlanRef::from_raw(o),
-                            x + (if (flag(prof, c"hot".as_ptr().cast_mut()) as i32) != 0 {
-                                off
-                            } else {
-                                0.0f64
-                            }),
-                            back,
-                        ),
-                        size,
-                        rise,
-                    );
-                }
-                if flag(prof, c"drain".as_ptr().cast_mut()) {
-                    let vent: V = local_point(PlanRef::from_raw(o), x, ventY);
-                    let drain: *mut Json = add_port(
-                        ports,
-                        &raw mut key as *mut i8,
-                        c"drain".as_ptr().cast_mut(),
-                        c"dwv".as_ptr().cast_mut(),
-                        local_point(PlanRef::from_raw(o), x, drainY),
-                        num(prof, c"drainSize".as_ptr().cast_mut()),
-                        num(prof, c"drainHeight".as_ptr().cast_mut()),
-                    );
-                    setpt(drain, c"vent".as_ptr().cast_mut(), vent);
-                    if flag(prof, c"vented".as_ptr().cast_mut()) {
-                        add_port(
-                            ports,
-                            &raw mut key as *mut i8,
-                            c"vent".as_ptr().cast_mut(),
-                            c"dwv".as_ptr().cast_mut(),
-                            vent,
-                            if num(prof, c"drainSize".as_ptr().cast_mut()) >= 3.0f64 {
-                                2.0f64
-                            } else {
-                                1.5f64
-                            },
-                            num(prof, c"drainHeight".as_ptr().cast_mut()),
-                        );
-                    }
-                }
-            }
-            k += 1;
-        }
-    }
-    let mut fuel: *mut Json = get(props, c"fuel".as_ptr().cast_mut());
-    if fuel.is_null() {
-        fuel = property(it, c"defaultProps.fuel".as_ptr().cast_mut());
-    }
-    if ((if !fuel.is_null() && (*fuel).kind == STRING {
-        (gas_fuel(str(fuel)) as i32)
+    water_ports(lib, item, definition, &mut ports);
+    let props = item.field(c"props");
+    let gas = definition.field(c"gasProfile");
+    let meta = definition.field(c"mep");
+    let w = item.num(c"width");
+    let d = item.num(c"depth") * 0.5;
+    let z = item.num(c"elevation");
+    let fuel = props.field(c"fuel");
+    let fuel = if fuel.is_null() {
+        definition.field(c"defaultProps").field(c"fuel")
     } else {
-        ((gas != (null_mut::<c_void>() as *mut Json)) as i32)
-    }) != 0)
-    {
-        let h: f64 = if !fuel.is_null() {
-            ((if (is(
-                o,
-                c"catalogId".as_ptr().cast_mut(),
-                c"mep-tankless-water-heater".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                0
-            } else {
-                12
-            }) as f64)
+        fuel
+    };
+    let has_gas = if fuel.kind() == STRING {
+        gas_fuel(fuel.as_text())
+    } else {
+        !gas.is_null()
+    };
+    if has_gas {
+        let h = if fuel.is_null() {
+            gas.num(c"height")
+        } else if item.is(c"catalogId", c"mep-tankless-water-heater") {
+            0.
         } else {
-            num(gas, c"height".as_ptr().cast_mut())
+            12.
         };
-        let tap: *mut Json = add_port(
-            ports,
-            id(o),
-            c"gas".as_ptr().cast_mut(),
-            c"gas".as_ptr().cast_mut(),
-            local_point(
-                PlanRef::from_raw(o),
-                fmin(w * 0.25f64, 6.0f64),
-                (-d) + fmin(2.0f64, d),
-            ),
-            0.5f64,
+        let mut tap = Port::new(
+            item.id(),
+            c"gas",
+            c"gas",
+            local_point(item, fmin(w * 0.25, 6.), -d + fmin(2., d)),
+            0.5,
             fmax(h, z),
         );
-        if !meta.is_null() {
-            setbool(tap, c"equipment".as_ptr().cast_mut(), true);
+        tap.equipment = !meta.is_null();
+        ports.push(tap);
+    }
+    if meta.is(c"role", c"water-heater") {
+        let r = fmin(w * 0.5, d);
+        let top = z + item.num(c"height") * 0.9;
+        for (kind, system, x) in [
+            (c"wh-hot", c"hot", r * 0.62),
+            (c"wh-cold", c"cold", -r * 0.62),
+        ] {
+            ports.push(Port::new(
+                item.id(),
+                kind,
+                system,
+                local_point(item, x, -r * 0.2),
+                0.75,
+                top,
+            ));
         }
     }
-    if is(
-        meta,
-        c"role".as_ptr().cast_mut(),
-        c"water-heater".as_ptr().cast_mut(),
-    ) {
-        let r: f64 = fmin(w * 0.5f64, d);
-        let top: f64 = z + num(o, c"height".as_ptr().cast_mut()) * 0.9f64;
-        add_port(
-            ports,
-            id(o),
-            c"wh-hot".as_ptr().cast_mut(),
-            c"hot".as_ptr().cast_mut(),
-            local_point(PlanRef::from_raw(o), r * 0.62f64, (-r) * 0.2f64),
-            0.75f64,
-            top,
-        );
-        add_port(
-            ports,
-            id(o),
-            c"wh-cold".as_ptr().cast_mut(),
-            c"cold".as_ptr().cast_mut(),
-            local_point(PlanRef::from_raw(o), (-r) * 0.62f64, (-r) * 0.2f64),
-            0.75f64,
-            top,
-        );
-    }
-    if (is(
-        meta,
-        c"role".as_ptr().cast_mut(),
-        c"supply-register".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            meta,
-            c"role".as_ptr().cast_mut(),
-            c"return-grille".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        let supply: bool = is(
-            meta,
-            c"role".as_ptr().cast_mut(),
-            c"supply-register".as_ptr().cast_mut(),
-        );
-        let wall: bool = is(
-            it,
-            c"mount".as_ptr().cast_mut(),
-            c"wall".as_ptr().cast_mut(),
-        );
-        let high: bool = is(
-            it,
-            c"mount".as_ptr().cast_mut(),
-            c"ceiling".as_ptr().cast_mut(),
-        );
-        let l: *mut Json = find_id(
-            get(p, c"levels".as_ptr().cast_mut()),
-            text(o, c"levelId".as_ptr().cast_mut()),
-        );
-        let mut cfm: f64 = number(
-            props,
-            c"cfm".as_ptr().cast_mut(),
-            num(
-                get(it, c"defaultProps".as_ptr().cast_mut()),
-                c"cfm".as_ptr().cast_mut(),
-            ),
-        );
-        if cfm <= 0.0f64 {
-            cfm = (if (supply as i32) != 0 { 100 } else { 400 }) as f64;
+    let supply = meta.is(c"role", c"supply-register");
+    if supply || meta.is(c"role", c"return-grille") {
+        let wall = definition.is(c"mount", c"wall");
+        let high = definition.is(c"mount", c"ceiling");
+        let mut flow = props.number(c"cfm", definition.field(c"defaultProps").num(c"cfm"));
+        if flow <= 0. {
+            flow = if supply { 100. } else { 400. };
         }
-        let size: f64 = ((if cfm <= 60.0f64 {
-            5
+        let size = [(60., 5.), (110., 6.), (160., 7.), (220., 8.), (350., 10.)]
+            .into_iter()
+            .find_map(|(max, d)| (flow <= max).then_some(d))
+            .unwrap_or(12.);
+        let h = if wall {
+            z + item.num(c"height") * 0.5
+        } else if high {
+            plan.field(c"levels")
+                .find_id(item.text(c"levelId"))
+                .num(c"height")
         } else {
-            (if cfm <= 110.0f64 {
-                6
-            } else {
-                (if cfm <= 160.0f64 {
-                    7
-                } else {
-                    (if cfm <= 220.0f64 {
-                        8
-                    } else {
-                        (if cfm <= 350.0f64 { 10 } else { 12 })
-                    })
-                })
-            })
-        }) as f64);
-        let h: f64 = if (wall as i32) != 0 {
-            (z + num(o, c"height".as_ptr().cast_mut()) * 0.5f64)
-        } else {
-            (if (high as i32) != 0 {
-                num(l, c"height".as_ptr().cast_mut())
-            } else {
-                z
-            })
+            z
         };
-        let port: *mut Json = add_port(
-            ports,
-            id(o),
-            if (supply as i32) != 0 {
-                c"supply-duct".as_ptr().cast_mut()
-            } else {
-                c"return-duct".as_ptr().cast_mut()
-            },
-            c"air".as_ptr().cast_mut(),
-            if (wall as i32) != 0 {
-                local_point(PlanRef::from_raw(o), 0.0f64, -d)
-            } else {
-                xy(o)
-            },
-            size,
-            h,
-        );
-        setnum(port, c"cfm".as_ptr().cast_mut(), cfm);
-        setbool(
-            port,
-            c"ceiling".as_ptr().cast_mut(),
-            (high as i32) != 0 || ((wall as i32) != 0 && h > 48.0f64),
-        );
+        let q = if wall {
+            local_point(item, 0., -d)
+        } else {
+            item.xy()
+        };
+        let kind = if supply {
+            c"supply-duct"
+        } else {
+            c"return-duct"
+        };
+        let mut port = Port::new(item.id(), kind, c"air", q, size, h);
+        port.flow = Some(flow);
+        port.ceiling = high || (wall && h > 48.);
+        ports.push(port);
     }
-    return ports;
+    ports
 }
 
-unsafe fn level_ports(p: *mut Json, level: *mut i8) -> *mut Json {
-    let objs: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let ports: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(objs) {
-            {
-                let o: *mut Json = at(objs, i);
-                if !is(o, c"levelId".as_ptr().cast_mut(), level) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let a: *mut Json = mep_ports(p, o);
-                {
-                    let mut j: i32 = 0;
-                    while j < count(a) {
-                        push(ports, at(a, j));
-                        j += 1;
-                    }
-                }
-                (*a).n = 0;
-                drop(a);
-            }
-            i += 1;
-        }
+pub(crate) fn port_tree(lib: PlanRef<'_>, plan: PlanRef<'_>, item: PlanRef<'_>) -> json::Owned {
+    let mut rows = json::Owned::empty_array();
+    for port in fixture_ports(lib, plan, item) {
+        rows.edit().append_owned(port.to_tree());
     }
-    return ports;
+    rows
 }
 
-unsafe fn follow_ends(p: *mut Json) {
-    let runs: *mut Json = get(p, c"mepRuns".as_ptr().cast_mut());
-    let objs: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let mut index: *mut Json = null_mut::<Json>();
+/// # Safety
+/// The drawing and object must be readable on the scene thread. The
+/// caller takes ownership of the returned, independent list.
+#[no_mangle]
+pub unsafe extern "C" fn mep_ports(p: *mut Json, o: *mut Json) -> *mut Json {
+    // SAFETY: all borrowed views end before returning to the caller.
+    unsafe {
+        port_tree(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(o),
+        )
+    }
+    .into_raw()
+}
+
+fn level_ports(lib: PlanRef<'_>, plan: PlanRef<'_>, level: &CStr) -> Option<Vec<Port>> {
+    let mut ports = Vec::new();
+    for item in plan
+        .field(c"objects")
+        .children()
+        .filter(|o| o.is(c"levelId", level))
     {
-        let mut i: i32 = 0;
-        while i < count(runs) {
-            {
-                let r: *mut Json = at(runs, i);
-                {
-                    let mut end: i32 = 0;
-                    'cycle2: while end < 2 {
-                        {
-                            let field: *mut i8 = if end != 0 {
-                                c"endAt".as_ptr().cast_mut()
-                            } else {
-                                c"startAt".as_ptr().cast_mut()
-                            };
-                            let key: *mut i8 = text(r, field);
-                            if (*key) == 0 {
-                                {
-                                    end += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if index.is_null() {
-                                index = node(OBJECT);
-                                {
-                                    let mut j: i32 = 0;
-                                    while j < count(objs) {
-                                        {
-                                            let o: *mut Json = at(objs, j);
-                                            let a: *mut Json = mep_ports(p, o);
-                                            {
-                                                let mut k: i32 = 0;
-                                                while k < count(a) {
-                                                    {
-                                                        let port: *mut Json = at(a, k);
-                                                        setstr(
-                                                            port,
-                                                            c"levelId".as_ptr().cast_mut(),
-                                                            text(o, c"levelId".as_ptr().cast_mut()),
-                                                        );
-                                                        put(index, id(port), port);
-                                                    }
-                                                    k += 1;
-                                                }
-                                            }
-                                            (*a).n = 0;
-                                            drop(a);
-                                        }
-                                        j += 1;
-                                    }
-                                }
-                            }
-                            let port: *mut Json = get(index, key);
-                            let pts: *mut Json = get(r, c"pts".as_ptr().cast_mut());
-                            if port.is_null()
-                                || !is(
-                                    port,
-                                    c"levelId".as_ptr().cast_mut(),
-                                    text(r, c"levelId".as_ptr().cast_mut()),
-                                )
-                                || !is(
-                                    port,
-                                    c"system".as_ptr().cast_mut(),
-                                    text(run_info(r), c"system".as_ptr().cast_mut()),
-                                )
-                            {
-                                unset(r, field);
-                                {
-                                    end += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if dist(
-                                xy(port),
-                                xy(at(pts, if end != 0 { (count(pts) - 1) } else { 0 })),
-                            ) > 0.01f64
-                            {
-                                run_move_end(r, end == 0, xy(port));
-                            }
-                        }
-                        end += 1;
-                    }
-                }
-            }
-            i += 1;
+        ports.extend(fixture_ports(lib, plan, item));
+        if ports.len() > 4096 {
+            return None;
         }
     }
-    drop(index);
+    Some(ports)
+}
+
+// Resolve every connection against one immutable snapshot, then release
+// all object borrows before moving attached points in the drawing.
+fn follow_ends(lib: PlanRef<'_>, plan: &mut PlanEdit<'_>) {
+    let input = plan.view();
+    if !input
+        .field(c"mepRuns")
+        .children()
+        .any(|run| !run.text(c"startAt").is_empty() || !run.text(c"endAt").is_empty())
+    {
+        return;
+    }
+    let mut index = HashMap::new();
+    for item in input.field(c"objects").children() {
+        for port in fixture_ports(lib, input, item) {
+            index.insert(
+                port.id,
+                (item.text(c"levelId").to_owned(), port.system, port.point),
+            );
+        }
+    }
+    let mut runs = plan.field(c"mepRuns");
+    for i in 0..runs.view().count() {
+        let mut run = runs.at(i);
+        for (field, start) in [(c"startAt", true), (c"endAt", false)] {
+            let key = run.view().text(field);
+            if key.is_empty() {
+                continue;
+            }
+            let target = index.get(key).filter(|(level, system, _)| {
+                run.view().is(c"levelId", level)
+                    && run_definition(lib, run.view()).is(c"system", system)
+            });
+            if let Some((_, _, q)) = target {
+                let pts = run.view().field(c"pts");
+                let tip = pts.at(if start { 0 } else { pts.count() - 1 }).xy();
+                if dist(*q, tip) > 0.01 {
+                    move_end(run.field(c"pts"), start, *q);
+                }
+            } else {
+                run.unset(field);
+            }
+        }
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -565,16 +450,16 @@ struct WallMap {
     limit: bool,
 }
 
-/// One routing request. The pointers are only passed along to the plan
-/// functions. `runs` and `ports` are owned here until `free_network`.
-#[derive(Default)]
-struct Network {
+/// A network borrows the source floor and connections. Its output is a
+/// separate owned list, transferred only after the route is complete.
+struct Network<'a> {
     map: WallMap,
-    p: *mut Json,
-    level: *mut Json,
-    runs: *mut Json,
-    ports: *mut Json,
-    opts: *mut Json,
+    lib: PlanRef<'a>,
+    plan: PlanRef<'a>,
+    level: PlanRef<'a>,
+    opts: PlanRef<'a>,
+    ports: &'a [Port],
+    runs: json::Owned,
 }
 
 fn axis(a: V, vertical: bool) -> f64 {
@@ -1020,148 +905,105 @@ impl WallMap {
     }
 }
 
-/// # Safety
-/// `net.p` and `net.level` must be live. The walls returned by `detect` are
-/// copied before its buffers are released.
-unsafe fn read_walls(net: &mut Network) {
-    let mut f: Faces = detect(net.p, id(net.level));
-    if f.limited || f.edges > 8192 {
-        net.map.limit = true;
-        free_faces(&raw mut f);
-        return;
+fn read_walls(plan: PlanRef<'_>, level: &CStr) -> Option<WallMap> {
+    let faces = DetectedFaces::new(plan, level);
+    if faces.limited() || faces.edges().len() > 8192 {
+        return None;
     }
-    // SAFETY: `detect` returns `edges` initialized entries at `edge`, which
-    // stay allocated until `free_faces` below.
-    let edges: &[Stretch] = if f.edge.is_null() || f.edges <= 0 {
-        &[]
-    } else {
-        core::slice::from_raw_parts(f.edge, f.edges as usize)
-    };
-    let mut walls = Vec::with_capacity(edges.len());
-    for e in edges {
-        let wall = PlanRef::from_raw(e.wall);
-        if [c"invisible", c"divider", c"railing", c"fence"]
-            .into_iter()
-            .any(|kind| wall.is(c"kind", kind))
-        {
+    // Resolve wall identities against the same drawing that produced the
+    // edges. The native stretch record holds no borrow of its own.
+    let sources: HashMap<_, _> = plan
+        .field(c"walls")
+        .children()
+        .map(|row| (row.as_ptr(), row))
+        .collect();
+    let mut walls = Vec::with_capacity(faces.edges().len());
+    for edge in faces.edges() {
+        let wall = sources.get(&edge.wall.cast_const())?;
+        if matches!(
+            wall.text(c"kind").to_bytes(),
+            b"invisible" | b"divider" | b"railing" | b"fence"
+        ) {
             continue;
         }
-        let n = perp(unit(sub(e.b, e.a)));
+        let n = perp(unit(sub(edge.b, edge.a)));
         walls.push(RouteWall {
-            a: e.a,
-            b: e.b,
-            out: if e.left >= 0 { mul(n, -1.0) } else { n },
+            a: edge.a,
+            b: edge.b,
+            out: if edge.left >= 0 { mul(n, -1.) } else { n },
             half: wall.num(c"thickness") * 0.5,
-            exterior: (e.left >= 0) != (e.right >= 0),
+            exterior: (edge.left >= 0) != (edge.right >= 0),
         });
     }
-    free_faces(&raw mut f);
-    net.map.read(walls);
+    let mut map = WallMap {
+        budget: 30_000_000,
+        ..Default::default()
+    };
+    map.read(walls);
+    Some(map)
 }
 
-/// # Safety
-/// `net.ports` and `net.runs` must be owned trees or null. Neither may be
-/// used afterwards. The wall buffers are released when `net` is dropped.
-unsafe fn free_network(net: &mut Network) {
-    drop(net.ports);
-    drop(net.runs);
-    net.ports = null_mut();
-    net.runs = null_mut();
-}
-
-/// # Safety
-/// `runs` and `level` must be live, and `branch` must be live or null.
-unsafe fn lay(
-    runs: *mut Json,
-    level: *mut Json,
+fn lay(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    level: &CStr,
     spec: &Service,
-    q: &[V],
-    branch: *mut Json,
+    path: &[V],
+    branch: Option<&Port>,
     feed: bool,
-) {
-    let pts: *mut Json = node(ARRAY);
-    for i in 0..q.len() {
-        push(pts, point(q[if spec.drain { q.len() - i - 1 } else { i }]));
-    }
-    let r: *mut Json = new_run(runs, id(level), spec.kind.as_ptr().cast_mut(), pts, true);
-    drop(pts);
-    if r.is_null() {
-        return;
-    }
-    setstr(
-        r,
-        c"elevation".as_ptr().cast_mut(),
-        spec.route.as_ptr().cast_mut(),
-    );
-    setnum(
-        r,
-        c"size".as_ptr().cast_mut(),
-        if !branch.is_null() {
-            num(branch, c"size".as_ptr().cast_mut())
-        } else {
-            spec.size
-        },
-    );
+) -> Option<json::Owned> {
+    let points = if spec.drain {
+        owned_ring(path.iter().rev().copied())
+    } else {
+        owned_ring(path.iter().copied())
+    };
+    let mut result = prepare_run(lib, plan, level, spec.kind, points.view(), true)?;
+    let mut run = result.edit();
+    run.set_text(c"elevation", spec.route);
+    run.set_number(c"size", branch.map_or(spec.size, |port| port.size));
     if spec.drain {
-        setnum(r, c"slope".as_ptr().cast_mut(), 0.25f64);
+        run.set_number(c"slope", 0.25);
     }
-    if spec.width > 0.0f64 {
-        setstr(
-            r,
-            c"shape".as_ptr().cast_mut(),
-            if !branch.is_null() {
-                c"round".as_ptr().cast_mut()
-            } else {
-                c"rect".as_ptr().cast_mut()
-            },
-        );
-        if branch.is_null() {
-            setnum(r, c"ductWidth".as_ptr().cast_mut(), spec.width);
-            setnum(r, c"ductHeight".as_ptr().cast_mut(), 8.0f64);
+    if spec.width > 0. {
+        if branch.is_none() {
+            run.set_text(c"shape", c"rect");
+            run.set_number(c"ductWidth", spec.width);
+            run.set_number(c"ductHeight", 8.);
         } else {
-            unset(r, c"ductWidth".as_ptr().cast_mut());
-            unset(r, c"ductHeight".as_ptr().cast_mut());
+            run.set_text(c"shape", c"round");
+            run.unset(c"ductWidth");
+            run.unset(c"ductHeight");
         }
     }
-    let h: f64 = if !branch.is_null() {
-        num(branch, c"rise".as_ptr().cast_mut())
-    } else {
-        spec.rise
-    };
-    if (!branch.is_null() || feed) && h.is_finite() {
-        setnum(
-            r,
-            if !branch.is_null() != spec.drain {
-                c"riseEnd".as_ptr().cast_mut()
+    let height = branch.map_or(spec.rise, |port| port.rise);
+    if (branch.is_some() || feed) && height.is_finite() {
+        run.set_number(
+            if branch.is_some() != spec.drain {
+                c"riseEnd"
             } else {
-                c"riseStart".as_ptr().cast_mut()
+                c"riseStart"
             },
-            h,
+            height,
         );
     }
+    Some(result)
 }
 
-/// # Safety
-/// Every port must be a live node.
-unsafe fn spots(ports: &[*mut Json]) -> Vec<V> {
-    ports.iter().map(|&q| xy(q)).collect()
+fn spots(ports: &[&Port]) -> Vec<V> {
+    ports.iter().map(|port| port.point).collect()
 }
 
-/// Route one service and add its runs to `net.runs`.
-///
-/// # Safety
-/// The network trees and every port must be live. `targets` holds the
-/// position of each port.
-unsafe fn route_lines(
-    net: &mut Network,
+fn route_lines(
+    net: &mut Network<'_>,
     spec: &Service,
     source: V,
-    ports: &[*mut Json],
+    ports: &[&Port],
     targets: &[V],
     line: Trunk,
     avoid: &[f64],
 ) -> Vec<f64> {
-    let (runs, level) = (net.runs, net.level);
+    let mut runs = net.runs.edit();
+    let level = net.level.id();
     net.map.route(
         spec,
         source,
@@ -1169,219 +1011,200 @@ unsafe fn route_lines(
         line,
         avoid,
         &mut |path, branch, feed| {
-            let branch = branch.map_or(null_mut(), |i| ports[i]);
-            // SAFETY: the caller keeps the trees and ports alive. Laying a
-            // run only adds to `runs`, which the calculation never reads.
-            unsafe { lay(runs, level, spec, path, branch, feed) }
+            let port = match branch {
+                Some(i) => {
+                    let Some(&port) = ports.get(i) else { return };
+                    Some(port)
+                }
+                None => None,
+            };
+            if let Some(run) = lay(net.lib, net.plan, level, spec, path, port, feed) {
+                runs.append_owned(run);
+            }
         },
     )
 }
 
-unsafe fn near_unit(net: &Network, kind: &CStr) -> *mut Json {
-    let levels: *mut Json = get(net.p, c"levels".as_ptr().cast_mut());
-    let objs: *mut Json = get(net.p, c"objects".as_ptr().cast_mut());
-    let mut floor0: i32 = 0;
-    for i in 0..count(levels) {
-        if at(levels, i) == net.level {
-            floor0 = i;
-        }
-    }
-    for k in 0..count(levels) {
-        let l: *mut Json = at(levels, if k <= floor0 { floor0 - k } else { k });
-        for i in 0..count(objs) {
-            let o: *mut Json = at(objs, i);
-            if !is(o, c"levelId".as_ptr().cast_mut(), id(l)) {
-                continue;
-            }
-            let found = if kind == c"air" {
-                handler(o)
-            } else if kind == c"heater" {
-                is(
-                    mech(o),
-                    c"role".as_ptr().cast_mut(),
-                    c"water-heater".as_ptr().cast_mut(),
-                )
-            } else {
-                is(
-                    o,
-                    c"catalogId".as_ptr().cast_mut(),
-                    kind.as_ptr().cast_mut(),
-                )
+fn near_unit<'a>(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'a>,
+    level: PlanRef<'_>,
+    kind: &CStr,
+) -> PlanRef<'a> {
+    let levels = plan.field(c"levels");
+    let objects = plan.field(c"objects");
+    let floor = (0..levels.count())
+        .find(|&i| levels.at(i).same_node(level))
+        .unwrap_or(0);
+    for i in 0..levels.count() {
+        let current = levels.at(if i <= floor { floor - i } else { i });
+        for item in objects
+            .children()
+            .filter(|o| o.is(c"levelId", current.id()))
+        {
+            let found = match kind.to_bytes() {
+                b"air" => handler(item),
+                b"heater" => catalog_definition(lib, item)
+                    .field(c"mep")
+                    .is(c"role", c"water-heater"),
+                _ => item.is(c"catalogId", kind),
             };
             if found {
-                return o;
+                return item;
             }
         }
     }
-    null_mut::<Json>()
+    PlanRef::empty()
 }
 
-unsafe fn height_at(net: &Network, o: *mut Json, h: f64) -> f64 {
-    let l: *mut Json = find_id(
-        get(net.p, c"levels".as_ptr().cast_mut()),
-        text(o, c"levelId".as_ptr().cast_mut()),
-    );
-    (num(l, c"elevation".as_ptr().cast_mut()) - num(net.level, c"elevation".as_ptr().cast_mut()))
-        + num(o, c"elevation".as_ptr().cast_mut())
-        + h
+impl<'a> Network<'a> {
+    fn unit(&self, kind: &CStr) -> PlanRef<'a> {
+        near_unit(self.lib, self.plan, self.level, kind)
+    }
+    fn select(&self, kind: &CStr) -> Vec<&'a Port> {
+        self.ports.iter().filter(|p| p.kind == kind).collect()
+    }
+    fn height(&self, object: PlanRef<'_>, h: f64) -> f64 {
+        self.plan
+            .field(c"levels")
+            .find_id(object.text(c"levelId"))
+            .num(c"elevation")
+            - self.level.num(c"elevation")
+            + object.num(c"elevation")
+            + h
+    }
 }
 
-/// The ports of one type, in plan order. They stay owned by `net.ports`.
-unsafe fn select_ports(net: &Network, kind: &CStr) -> Vec<*mut Json> {
-    (0..count(net.ports))
-        .map(|i| at(net.ports, i))
-        .filter(|&port| is(port, c"type".as_ptr().cast_mut(), kind.as_ptr().cast_mut()))
-        .collect()
-}
-
-unsafe fn water_supply(net: &mut Network, route: &'static CStr) {
-    let heater: *mut Json = near_unit(net, c"heater");
-    let valve: *mut Json = near_unit(net, c"mep-main-shutoff");
+fn water_supply(net: &mut Network<'_>, route: &'static CStr) {
+    let heater = net.unit(c"heater");
+    let valve = net.unit(c"mep-main-shutoff");
     if heater.is_null() && valve.is_null() {
         return;
     }
-    // Hot ports first, then cold ones, then the heater inlet.
-    let mut ports: Vec<*mut Json> = if !heater.is_null() {
-        select_ports(net, c"hot")
-    } else {
+    let mut ports = if heater.is_null() {
         Vec::new()
+    } else {
+        net.select(c"hot")
     };
-    let nh = ports.len();
-    ports.extend(select_ports(net, c"cold"));
-    let radius: f64 = fmin(
-        num(heater, c"width".as_ptr().cast_mut()),
-        num(heater, c"depth".as_ptr().cast_mut()),
-    ) * 0.5f64;
-    let hot: V = local_point(
-        PlanRef::from_raw(heater),
-        radius * 0.62f64,
-        -radius * 0.2f64,
-    );
-    let cold: V = local_point(
-        PlanRef::from_raw(heater),
-        -radius * 0.62f64,
-        -radius * 0.2f64,
-    );
-    let top: f64 = height_at(
-        net,
-        heater,
-        num(heater, c"height".as_ptr().cast_mut()) * 0.9f64,
-    );
-    let mut inlet: *mut Json = null_mut::<Json>();
+    let hot_count = ports.len();
+    ports.extend(net.select(c"cold"));
+    let radius = fmin(heater.num(c"width"), heater.num(c"depth")) * 0.5;
+    let hot = local_point(heater, radius * 0.62, -radius * 0.2);
+    let cold = local_point(heater, -radius * 0.62, -radius * 0.2);
+    let top = net.height(heater, heater.num(c"height") * 0.9);
+    let inlet;
     if !heater.is_null() && !valve.is_null() {
-        inlet = point(cold);
-        setnum(inlet, c"rise".as_ptr().cast_mut(), top);
-        setnum(inlet, c"size".as_ptr().cast_mut(), 0.75f64);
-        ports.push(inlet);
+        inlet = Port::new(c"", c"cold", c"cold", cold, 0.75, top);
+        ports.push(&inlet);
     }
-    if !ports.is_empty() {
-        let targets = spots(&ports);
-        let t: Trunk = net.map.choose_trunk(
-            xy(if !heater.is_null() { heater } else { valve }),
-            &targets,
-            6.0f64,
-        );
-        let warm = Service {
-            kind: c"hot",
-            route,
-            gap: 3.0f64,
-            shift: -3.0f64,
-            size: 0.75f64,
-            rise: top,
-            width: 0.0f64,
-            drain: false,
-            avoid_inlet: true,
-            inlet: cold,
-        };
-        let legs = route_lines(net, &warm, hot, &ports[..nh], &targets[..nh], t, &[]);
-        let h: f64 = if !valve.is_null() {
-            height_at(
-                net,
-                valve,
-                num(valve, c"height".as_ptr().cast_mut()) * 0.5f64,
-            )
-        } else {
-            top
-        };
-        let cool = Service {
-            kind: c"cold",
-            route,
-            gap: 6.0f64,
-            shift: 3.0f64,
-            size: 0.75f64,
-            rise: h,
-            ..Default::default()
-        };
-        route_lines(
-            net,
-            &cool,
-            if !valve.is_null() { xy(valve) } else { cold },
-            &ports[nh..],
-            &targets[nh..],
-            t,
-            &legs,
-        );
-    }
-    drop(inlet);
-}
-
-unsafe fn drainage(net: &mut Network) {
-    let ports = select_ports(net, c"drain");
     if ports.is_empty() {
         return;
     }
     let targets = spots(&ports);
-    let mut main_size: f64 = 2.0f64;
-    let mut center: V = V::default();
-    for (&port, &q) in ports.iter().zip(&targets) {
-        center = add(center, q);
-        main_size = fmax(main_size, num(port, c"size".as_ptr().cast_mut()));
+    let t = net.map.choose_trunk(
+        if heater.is_null() {
+            valve.xy()
+        } else {
+            heater.xy()
+        },
+        &targets,
+        6.,
+    );
+    let warm = Service {
+        kind: c"hot",
+        route,
+        gap: 3.,
+        shift: -3.,
+        size: 0.75,
+        rise: top,
+        width: 0.,
+        drain: false,
+        avoid_inlet: true,
+        inlet: cold,
+    };
+    let legs = route_lines(
+        net,
+        &warm,
+        hot,
+        &ports[..hot_count],
+        &targets[..hot_count],
+        t,
+        &[],
+    );
+    let rise = if valve.is_null() {
+        top
+    } else {
+        net.height(valve, valve.num(c"height") * 0.5)
+    };
+    let cool = Service {
+        kind: c"cold",
+        route,
+        gap: 6.,
+        shift: 3.,
+        size: 0.75,
+        rise,
+        ..Default::default()
+    };
+    route_lines(
+        net,
+        &cool,
+        if valve.is_null() { cold } else { valve.xy() },
+        &ports[hot_count..],
+        &targets[hot_count..],
+        t,
+        &legs,
+    );
+}
+
+fn drainage(net: &mut Network<'_>) {
+    let ports = net.select(c"drain");
+    let Some(&first) = ports.first() else {
+        return;
+    };
+    let targets = spots(&ports);
+    let mut main_size = 2.;
+    let mut center = V::default();
+    for port in &ports {
+        center = add(center, port.point);
+        main_size = fmax(main_size, port.size);
     }
-    center = mul(center, 1.0f64 / (ports.len() as f64));
-    let mut unit0: *mut Json = null_mut::<Json>();
-    for &q in &ports {
-        if is(
-            q,
-            c"key".as_ptr().cast_mut(),
-            text(net.opts, c"stack".as_ptr().cast_mut()),
-        ) {
-            unit0 = q;
+    center = mul(center, 1. / ports.len() as f64);
+    let mut chosen = first;
+    for &port in &ports {
+        if port.key.as_c_str() == net.opts.text(c"stack") {
+            chosen = port;
             break;
         }
-        if unit0.is_null()
-            || num(q, c"size".as_ptr().cast_mut()) > num(unit0, c"size".as_ptr().cast_mut())
-            || (num(q, c"size".as_ptr().cast_mut()) == num(unit0, c"size".as_ptr().cast_mut())
-                && dist(xy(q), center) < dist(xy(unit0), center))
+        if port.size > chosen.size
+            || (port.size == chosen.size && dist(port.point, center) < dist(chosen.point, center))
         {
-            unit0 = q;
+            chosen = port;
         }
     }
-    let stack: V = pt(unit0, c"vent".as_ptr().cast_mut());
-    let t: Trunk = net.map.choose_trunk(stack, &targets, 13.0f64);
+    let stack = chosen.vent.unwrap_or_default();
+    let t = net.map.choose_trunk(stack, &targets, 13.);
     let drain = Service {
         kind: c"drain",
         route: c"joists",
-        gap: 13.0f64,
-        shift: -9.0f64,
+        gap: 13.,
+        shift: -9.,
         size: main_size,
-        rise: -num(net.level, c"floorThickness".as_ptr().cast_mut()) - 12.0f64,
-        width: 0.0f64,
+        rise: -net.level.num(c"floorThickness") - 12.,
         drain: true,
         ..Default::default()
     };
     route_lines(net, &drain, stack, &ports, &targets, t, &[]);
-    if !option(net.opts, c"vents".as_ptr().cast_mut(), true) {
+    if !net.opts.option(c"vents", true) {
         return;
     }
-    // One vent per place, and none at the stack itself.
-    let mut vents: Vec<*mut Json> = Vec::new();
-    let mut places: Vec<V> = Vec::new();
-    for port in select_ports(net, c"vent") {
-        let q: V = xy(port);
-        if dist(q, stack) < 0.5f64 {
+    let mut vents = Vec::new();
+    let mut places = Vec::new();
+    for port in net.select(c"vent") {
+        let q = port.point;
+        if dist(q, stack) < 0.5 {
             continue;
         }
-        if places.iter().all(|&place| dist(q, place) > 0.01f64) {
+        if places.iter().all(|&place| dist(q, place) > 0.01) {
             vents.push(port);
             places.push(q);
         }
@@ -1389,429 +1212,305 @@ unsafe fn drainage(net: &mut Network) {
     if vents.is_empty() {
         return;
     }
-    let levels: *mut Json = get(net.p, c"levels".as_ptr().cast_mut());
-    let mut above: *mut Json = null_mut::<Json>();
-    for i in 0..count(levels) {
-        if at(levels, i) == net.level {
-            above = at(levels, i + 1);
-        }
-    }
-    let h: f64 = if !above.is_null() {
-        (num(above, c"elevation".as_ptr().cast_mut())
-            - num(net.level, c"elevation".as_ptr().cast_mut()))
-            + num(above, c"height".as_ptr().cast_mut())
+    let levels = net.plan.field(c"levels");
+    let above = (0..levels.count())
+        .find(|&i| levels.at(i).same_node(net.level))
+        .map_or(PlanRef::empty(), |i| levels.at(i + 1));
+    let rise = if above.is_null() {
+        net.level.num(c"height") + 48.
     } else {
-        num(net.level, c"height".as_ptr().cast_mut()) + 48.0f64
+        above.num(c"elevation") - net.level.num(c"elevation") + above.num(c"height")
     };
     let vent = Service {
         kind: c"vent",
         route: c"ceiling",
-        gap: 17.0f64,
-        shift: -14.0f64,
-        size: 2.0f64,
-        rise: h,
+        gap: 17.,
+        shift: -14.,
+        size: 2.,
+        rise,
         ..Default::default()
     };
-    let t: Trunk = net.map.choose_trunk(stack, &places, 17.0f64);
+    let t = net.map.choose_trunk(stack, &places, 17.);
     route_lines(net, &vent, stack, &vents, &places, t, &[]);
 }
 
-unsafe fn gas_supply(net: &mut Network, route: &'static CStr) {
-    let ports = select_ports(net, c"gas");
-    if ports.is_empty() {
+fn gas_supply(net: &mut Network<'_>, route: &'static CStr) {
+    let ports = net.select(c"gas");
+    let Some(&first) = ports.first() else {
         return;
-    }
+    };
     let targets = spots(&ports);
-    let meter: *mut Json = near_unit(net, c"mep-gas-meter");
-    let mut source: V = xy(meter);
-    let mut rise: f64 = f64::NAN;
-    if !meter.is_null() {
-        rise = height_at(
-            net,
-            meter,
-            num(meter, c"height".as_ptr().cast_mut()) * 0.5f64,
-        );
+    let meter = net.unit(c"mep-gas-meter");
+    let (source, rise) = if meter.is_null() {
+        let port = ports
+            .iter()
+            .copied()
+            .find(|port| port.equipment)
+            .unwrap_or(first);
+        (net.map.service_entry(port.point), f64::NAN)
     } else {
-        let mut port: V = targets[0];
-        for (&p, &q) in ports.iter().zip(&targets) {
-            if flag(p, c"equipment".as_ptr().cast_mut()) {
-                port = q;
-                break;
-            }
-        }
-        source = net.map.service_entry(port);
-    }
-    let t: Trunk = net.map.choose_trunk(source, &targets, 9.0f64);
+        (meter.xy(), net.height(meter, meter.num(c"height") * 0.5))
+    };
+    let t = net.map.choose_trunk(source, &targets, 9.);
     let gas = Service {
         kind: c"gas",
         route,
-        gap: 9.0f64,
-        shift: 8.0f64,
-        size: if ports.len() > 4 { 1.0f64 } else { 0.75f64 },
+        gap: 9.,
+        shift: 8.,
+        size: if ports.len() > 4 { 1. } else { 0.75 },
         rise,
         ..Default::default()
     };
     route_lines(net, &gas, source, &ports, &targets, t, &[]);
 }
 
-unsafe fn ventilation(net: &mut Network) {
-    let unit0: *mut Json = near_unit(net, c"air");
-    if unit0.is_null() {
+fn ventilation(net: &mut Network<'_>) {
+    let unit = net.unit(c"air");
+    if unit.is_null() {
         return;
     }
-    let supply = if option(net.opts, c"supply".as_ptr().cast_mut(), true) {
-        select_ports(net, c"supply-duct")
+    let supply = if net.opts.option(c"supply", true) {
+        net.select(c"supply-duct")
     } else {
         Vec::new()
     };
-    let returns = if option(net.opts, c"returns".as_ptr().cast_mut(), true) {
-        select_ports(net, c"return-duct")
+    let returns = if net.opts.option(c"returns", true) {
+        net.select(c"return-duct")
     } else {
         Vec::new()
     };
-    let mut high: usize = 0;
-    for &port in supply.iter().chain(&returns) {
-        if flag(port, c"ceiling".as_ptr().cast_mut()) {
-            high += 1;
-        }
-    }
-    let chosen: *mut i8 = text(net.opts, c"route".as_ptr().cast_mut());
-    let route: &'static CStr = if strcmp(chosen, c"joists".as_ptr().cast_mut()) == 0 {
-        c"joists"
-    } else if strcmp(chosen, c"ceiling".as_ptr().cast_mut()) == 0 {
-        c"ceiling"
-    } else if high * 2 >= supply.len() + returns.len() {
-        c"ceiling"
-    } else {
-        c"joists"
+    let high = supply.iter().chain(&returns).filter(|p| p.ceiling).count();
+    let route = match net.opts.text(c"route").to_bytes() {
+        b"joists" => c"joists",
+        b"ceiling" => c"ceiling",
+        _ if high * 2 >= supply.len() + returns.len() => c"ceiling",
+        _ => c"joists",
     };
-    for k in 0..2 {
-        let all: &[*mut Json] = if k != 0 { &returns } else { &supply };
-        if all.is_empty() {
+    for (ports, kind, side) in [
+        (&supply, c"supply-duct", -1.),
+        (&returns, c"return-duct", 1.),
+    ] {
+        if ports.is_empty() {
             continue;
         }
-        let targets = spots(all);
-        let side: i32 = if k != 0 { 1 } else { -1 };
-        let mut total: f64 = 0.0f64;
-        for &port in all {
-            total += num(port, c"cfm".as_ptr().cast_mut());
-        }
-        let w: f64 = clamp(
-            ceil((8.0f64 + total / 60.0f64) * 0.5f64) * 2.0f64,
-            10.0f64,
-            30.0f64,
-        );
-        let h: f64 = num(unit0, c"height".as_ptr().cast_mut());
-        let source: V = local_point(
-            PlanRef::from_raw(unit0),
-            0.0f64,
-            (side as f64) * num(unit0, c"depth".as_ptr().cast_mut()) * 0.25f64,
-        );
-        let rise: f64 = height_at(
-            net,
-            unit0,
-            if k != 0 {
-                fmin(12.0f64, h * 0.25f64)
+        let targets = spots(ports);
+        let total = ports
+            .iter()
+            .fold(0., |sum, port| sum + port.flow.unwrap_or(0.));
+        let width = clamp(ceil((8. + total / 60.) * 0.5) * 2., 10., 30.);
+        let height = unit.num(c"height");
+        let source = local_point(unit, 0., side * unit.num(c"depth") * 0.25);
+        let rise = net.height(
+            unit,
+            if side > 0. {
+                fmin(12., height * 0.25)
             } else {
-                h
+                height
             },
         );
         let spec = Service {
-            kind: if k != 0 {
-                c"return-duct"
-            } else {
-                c"supply-duct"
-            },
+            kind,
             route,
-            gap: w * 0.5f64 + 3.0f64,
-            shift: (side as f64) * (w * 0.5f64 + 6.0f64),
-            size: 8.0f64,
+            gap: width * 0.5 + 3.,
+            shift: side * (width * 0.5 + 6.),
+            size: 8.,
             rise,
-            width: w,
+            width,
             ..Default::default()
         };
-        let t: Trunk = net.map.choose_trunk(source, &targets, spec.gap);
-        route_lines(net, &spec, source, all, &targets, t, &[]);
+        let t = net.map.choose_trunk(source, &targets, spec.gap);
+        route_lines(net, &spec, source, ports, &targets, t, &[]);
     }
 }
 
-unsafe fn signature(p: *mut Json, level: *mut i8, hvac: bool, out: *mut i8) {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let mut h: u64 = 0u64;
-    let mut dims: [*mut i8; 4] = [
-        c"id".as_ptr().cast_mut(),
-        c"elevation".as_ptr().cast_mut(),
-        c"height".as_ptr().cast_mut(),
-        c"floorThickness".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            {
-                let mut j: i32 = 0;
-                while (j < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-                    h = json_stamp(h, get(at(levels, i), dims[j as usize]));
-                    j += 1;
-                }
-            }
-            i += 1;
-        }
+fn stamp_fields(mut h: u64, item: PlanRef<'_>, names: &[&CStr]) -> u64 {
+    for &name in names {
+        h = item.field(name).stamp(h);
     }
-    let mut wall_fields: [*mut i8; 5] = [
-        c"id".as_ptr().cast_mut(),
-        c"a".as_ptr().cast_mut(),
-        c"b".as_ptr().cast_mut(),
-        c"thickness".as_ptr().cast_mut(),
-        c"kind".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            if is(at(walls, i), c"levelId".as_ptr().cast_mut(), level) {
-                {
-                    let mut j: i32 = 0;
-                    while (j < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-                        h = json_stamp(h, get(at(walls, i), wall_fields[j as usize]));
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    let mut fields: [*mut i8; 12] = [
-        c"id".as_ptr().cast_mut(),
-        c"catalogId".as_ptr().cast_mut(),
-        c"levelId".as_ptr().cast_mut(),
-        c"x".as_ptr().cast_mut(),
-        c"y".as_ptr().cast_mut(),
-        c"rotation".as_ptr().cast_mut(),
-        c"width".as_ptr().cast_mut(),
-        c"depth".as_ptr().cast_mut(),
-        c"height".as_ptr().cast_mut(),
-        c"elevation".as_ptr().cast_mut(),
-        c"mirrored".as_ptr().cast_mut(),
-        c"props".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        'cycle5: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                let meta: *mut Json = mech(o);
-                let local: bool = is(o, c"levelId".as_ptr().cast_mut(), level);
-                if hvac {
-                    if !handler(o)
-                        && (!local
-                            || (!is(
-                                meta,
-                                c"role".as_ptr().cast_mut(),
-                                c"supply-register".as_ptr().cast_mut(),
-                            ) && !is(
-                                meta,
-                                c"role".as_ptr().cast_mut(),
-                                c"return-grille".as_ptr().cast_mut(),
-                            )))
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle5;
-                        }
-                    }
-                } else if !is(
-                    meta,
-                    c"role".as_ptr().cast_mut(),
-                    c"water-heater".as_ptr().cast_mut(),
-                ) && !is(
-                    o,
-                    c"catalogId".as_ptr().cast_mut(),
-                    c"mep-main-shutoff".as_ptr().cast_mut(),
-                ) && !is(
-                    o,
-                    c"catalogId".as_ptr().cast_mut(),
-                    c"mep-gas-meter".as_ptr().cast_mut(),
-                ) {
-                    if !local {
-                        {
-                            i += 1;
-                            continue 'cycle5;
-                        }
-                    }
-                    let it: *mut Json = definition(scene_library(), o);
-                    if get(it, c"fixtureProfile".as_ptr().cast_mut()).is_null()
-                        && get(it, c"gasProfile".as_ptr().cast_mut()).is_null()
-                        && get(
-                            get(it, c"defaultProps".as_ptr().cast_mut()),
-                            c"fuel".as_ptr().cast_mut(),
-                        )
-                        .is_null()
-                        && get(
-                            get(o, c"props".as_ptr().cast_mut()),
-                            c"fuel".as_ptr().cast_mut(),
-                        )
-                        .is_null()
-                        && cabinet_type(o).is_null()
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle5;
-                        }
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    while (j < ((size_of::<[*mut i8; 12]>() / size_of::<*mut i8>()) as i32)) {
-                        h = json_stamp(h, get(o, fields[j as usize]));
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    snprintf(out, 32usize, c"c-%016llx".as_ptr().cast_mut(), h);
+    h
 }
 
-unsafe fn generate(p: *mut Json, level: *mut i8, hvac: bool, opts: *mut Json) -> *mut Json {
-    let l: *mut Json = find_id(get(p, c"levels".as_ptr().cast_mut()), level);
-    if l.is_null() {
-        return null_mut::<Json>();
+fn signature(lib: PlanRef<'_>, plan: PlanRef<'_>, level: &CStr, hvac: bool) -> CString {
+    let mut h = 0;
+    for floor in plan.field(c"levels").children() {
+        h = stamp_fields(
+            h,
+            floor,
+            &[c"id", c"elevation", c"height", c"floorThickness"],
+        );
     }
-    let mut net = Network {
-        map: WallMap {
-            budget: 30000000u64,
-            ..Default::default()
-        },
-        p,
-        level: l,
-        runs: node(OBJECT),
-        ports: level_ports(p, level),
-        opts,
-    };
-    if count(net.ports) > 4096 {
-        free_network(&mut net);
-        return null_mut::<Json>();
+    for wall in plan
+        .field(c"walls")
+        .children()
+        .filter(|row| row.is(c"levelId", level))
+    {
+        h = stamp_fields(h, wall, &[c"id", c"a", c"b", c"thickness", c"kind"]);
     }
-    push(
-        put(net.runs, c"levels".as_ptr().cast_mut(), node(ARRAY)),
-        copy(l),
-    );
-    let a: *mut Json = put(net.runs, c"mepRuns".as_ptr().cast_mut(), node(ARRAY));
-    read_walls(&mut net);
-    if !net.map.limit {
-        if hvac {
-            ventilation(&mut net);
+    for item in plan.field(c"objects").children() {
+        let definition = catalog_definition(lib, item);
+        let meta = definition.field(c"mep");
+        let local = item.is(c"levelId", level);
+        let include = if hvac {
+            handler(item)
+                || (local
+                    && matches!(
+                        meta.text(c"role").to_bytes(),
+                        b"supply-register" | b"return-grille"
+                    ))
         } else {
-            let route: &'static CStr = if is(
-                opts,
-                c"route".as_ptr().cast_mut(),
-                c"ceiling".as_ptr().cast_mut(),
-            ) {
-                c"ceiling"
-            } else {
-                c"joists"
-            };
-            if option(opts, c"supply".as_ptr().cast_mut(), true) {
-                water_supply(&mut net, route);
-            }
-            if option(opts, c"drains".as_ptr().cast_mut(), true) {
-                drainage(&mut net);
-            }
-            if option(opts, c"gas".as_ptr().cast_mut(), true) {
-                gas_supply(&mut net, route);
-            }
+            meta.is(c"role", c"water-heater")
+                || matches!(
+                    item.text(c"catalogId").to_bytes(),
+                    b"mep-main-shutoff" | b"mep-gas-meter"
+                )
+                || (local
+                    && (!definition.field(c"fixtureProfile").is_null()
+                        || !definition.field(c"gasProfile").is_null()
+                        || !definition.field(c"defaultProps").field(c"fuel").is_null()
+                        || !item.field(c"props").field(c"fuel").is_null()
+                        || !cabinet_spec(lib, item).is_null()))
+        };
+        if include {
+            h = stamp_fields(
+                h,
+                item,
+                &[
+                    c"id",
+                    c"catalogId",
+                    c"levelId",
+                    c"x",
+                    c"y",
+                    c"rotation",
+                    c"width",
+                    c"depth",
+                    c"height",
+                    c"elevation",
+                    c"mirrored",
+                    c"props",
+                ],
+            );
         }
     }
-    let mut out: *mut Json = null_mut::<Json>();
-    if !net.map.limit {
-        out = node(ARRAY);
-        for i in 0..count(a) {
-            push(out, at(a, i));
-        }
-        // The runs now belong to `out`. Leave the temporary plan empty.
-        (*a).n = 0;
-    }
-    free_network(&mut net);
-    return out;
+    CString::new(format!("c-{h:016x}")).unwrap()
 }
 
-unsafe fn mine(r: *mut Json, level: *mut i8, hvac: bool) -> bool {
-    return (flag(r, c"auto".as_ptr().cast_mut()) as i32) != 0
-        && (is(r, c"levelId".as_ptr().cast_mut(), level) as i32) != 0
-        && (is(
-            run_info(r),
-            c"family".as_ptr().cast_mut(),
-            if (hvac as i32) != 0 {
-                c"duct".as_ptr().cast_mut()
-            } else {
-                c"pipe".as_ptr().cast_mut()
-            },
-        ) as i32)
-            != 0;
-}
-
-unsafe fn install_runs(p: *mut Json, level: *mut i8, hvac: bool, runs: *mut Json, replace: bool) {
-    let list: *mut Json = ensure(p, c"mepRuns".as_ptr().cast_mut(), ARRAY);
-    if replace {
-        {
-            let mut i: i32 = count(list) - 1;
-            while i >= 0 {
-                if mine(at(list, i), level, hvac) {
-                    clear_entity_bindings(p, at(list, i));
-                    remove_at(list, i);
-                }
-                i -= 1;
-            }
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(runs) {
-            push(list, at(runs, i));
-            i += 1;
-        }
-    }
-    (*runs).n = 0;
-    drop(runs);
-}
-
-unsafe fn accept_routes(
-    p: *mut Json,
-    level: *mut i8,
+fn generate(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    level: &CStr,
     hvac: bool,
-    opts: *mut Json,
-    runs: *mut Json,
-) {
-    let mut config: *mut Json = copy(opts);
-    if config.is_null() {
-        config = node(OBJECT);
+    opts: PlanRef<'_>,
+) -> Option<json::Owned> {
+    let floor = plan.field(c"levels").find_id(level);
+    if floor.is_null() {
+        return None;
     }
+    let ports = level_ports(lib, plan, level)?;
+    let mut net = Network {
+        map: read_walls(plan, level)?,
+        lib,
+        plan,
+        level: floor,
+        ports: &ports,
+        opts,
+        runs: json::Owned::empty_array(),
+    };
+    if net.map.limit {
+        return None;
+    }
+    if hvac {
+        ventilation(&mut net);
+    } else {
+        let route = if opts.is(c"route", c"ceiling") {
+            c"ceiling"
+        } else {
+            c"joists"
+        };
+        if opts.option(c"supply", true) {
+            water_supply(&mut net, route);
+        }
+        if opts.option(c"drains", true) {
+            drainage(&mut net);
+        }
+        if opts.option(c"gas", true) {
+            gas_supply(&mut net, route);
+        }
+    }
+    (!net.map.limit).then_some(net.runs)
+}
+
+fn auto_run(lib: PlanRef<'_>, run: PlanRef<'_>, level: &CStr, hvac: bool) -> bool {
+    run.flag(c"auto")
+        && run.is(c"levelId", level)
+        && run_definition(lib, run).is(c"family", if hvac { c"duct" } else { c"pipe" })
+}
+
+fn install_runs(
+    lib: PlanRef<'_>,
+    plan: &mut PlanEdit<'_>,
+    level: &CStr,
+    hvac: bool,
+    runs: json::Owned,
+    replace: bool,
+) {
+    if plan.view().field(c"mepRuns").kind() == NIL {
+        plan.replace(c"mepRuns", json::Owned::empty_array());
+    }
+    if plan.view().field(c"mepRuns").kind() != ARRAY {
+        return;
+    }
+    if replace {
+        for i in (0..plan.view().field(c"mepRuns").count()).rev() {
+            if auto_run(lib, plan.view().field(c"mepRuns").at(i), level, hvac) {
+                clear_row_bindings(plan, c"mepRuns", i);
+                plan.field(c"mepRuns").remove(i);
+            }
+        }
+    }
+    plan.field(c"mepRuns").append_rows(runs);
+}
+
+fn family(hvac: bool) -> &'static CStr {
+    if hvac {
+        c"hvac"
+    } else {
+        c"plumbing"
+    }
+}
+
+fn accept_routes(
+    lib: PlanRef<'_>,
+    mut plan: PlanEdit<'_>,
+    level: &CStr,
+    hvac: bool,
+    config: json::Owned,
+    runs: json::Owned,
+) {
     install_runs(
-        p,
+        lib,
+        &mut plan,
         level,
         hvac,
         runs,
-        option(config, c"replace".as_ptr().cast_mut(), true),
+        config.view().option(c"replace", true),
     );
-    let all: *mut Json = ensure(p, c"mepAuto".as_ptr().cast_mut(), OBJECT);
-    let state: *mut Json = ensure(all, level, OBJECT);
-    let entry: *mut Json = put(
-        state,
-        if (hvac as i32) != 0 {
-            c"hvac".as_ptr().cast_mut()
-        } else {
-            c"plumbing".as_ptr().cast_mut()
-        },
-        node(OBJECT),
-    );
-    let mut sig: [i8; 32] = [0; 32];
-    signature(p, level, hvac, &raw mut sig as *mut i8);
-    put(entry, c"opts".as_ptr().cast_mut(), config);
-    setstr(entry, c"sig".as_ptr().cast_mut(), &raw mut sig as *mut i8);
+    let sig = signature(lib, plan.view(), level, hvac);
+    if plan.view().field(c"mepAuto").kind() == NIL {
+        plan.replace_object(c"mepAuto");
+    }
+    let mut all = plan.field(c"mepAuto");
+    if all.view().field(level).kind() == NIL {
+        all.replace_object(level);
+    }
+    let mut entry = json::Owned::empty_object();
+    entry.edit().replace(c"opts", config);
+    entry.edit().set_text(c"sig", &sig);
+    all.field(level).replace(family(hvac), entry);
 }
 
+/// # Safety
+/// The drawing must be editable on this thread. The level is a terminated
+/// name, and options are null or readable. Both may belong to the drawing.
 #[no_mangle]
 pub unsafe extern "C" fn connect_system(
     p: *mut Json,
@@ -1819,240 +1518,420 @@ pub unsafe extern "C" fn connect_system(
     hvac: bool,
     opts: *mut Json,
 ) -> bool {
-    let runs: *mut Json = generate(p, level, hvac, opts);
-    if count(runs) == 0 {
-        drop(runs);
+    if level.is_null() {
         return false;
     }
-    accept_routes(p, level, hvac, opts, runs);
-    return true;
+    // SAFETY: snapshot the two inputs before replacing any drawing fields.
+    let (lib, level, config) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            CStr::from_ptr(level).to_owned(),
+            PlanRef::from_raw(opts)
+                .duplicate()
+                .unwrap_or_else(json::Owned::empty_object),
+        )
+    };
+    let plan = unsafe { PlanEdit::from_raw(p) };
+    let Some(runs) = generate(lib, plan.view(), &level, hvac, config.view()) else {
+        return false;
+    };
+    if runs.view().count() == 0 {
+        return false;
+    }
+    accept_routes(lib, plan, &level, hvac, config, runs);
+    true
 }
 
+fn refresh_routes(lib: PlanRef<'_>, mut plan: PlanEdit<'_>, migration: bool) {
+    let all = plan.view().field(c"mepAuto");
+    if !all.is_null() && all.kind() != OBJECT {
+        plan.unset(c"mepAuto");
+    }
+    for i in (0..plan.view().field(c"mepAuto").count()).rev() {
+        let state = plan.view().field(c"mepAuto").at(i);
+        let Some(level) = state
+            .key()
+            .filter(|id| {
+                state.kind() == OBJECT && !plan.view().field(c"levels").find_id(id).is_null()
+            })
+            .map(CStr::to_owned)
+        else {
+            plan.field(c"mepAuto").remove(i);
+            continue;
+        };
+        for hvac in [false, true] {
+            let family = family(hvac);
+            let entry = plan.view().field(c"mepAuto").at(i).field(family);
+            if entry.is_null() {
+                continue;
+            }
+            if entry.kind() != OBJECT
+                || !plan
+                    .view()
+                    .field(c"mepRuns")
+                    .children()
+                    .any(|r| auto_run(lib, r, &level, hvac))
+            {
+                plan.field(c"mepAuto").at(i).unset(family);
+                continue;
+            }
+            let sig = signature(lib, plan.view(), &level, hvac);
+            if entry.is(c"sig", &sig) {
+                continue;
+            }
+            if !migration {
+                let Some(fresh) = generate(lib, plan.view(), &level, hvac, entry.field(c"opts"))
+                else {
+                    continue;
+                };
+                let clear = fresh.view().count() == 0;
+                install_runs(lib, &mut plan, &level, hvac, fresh, true);
+                if clear {
+                    plan.field(c"mepAuto").at(i).unset(family);
+                    continue;
+                }
+            }
+            plan.field(c"mepAuto")
+                .at(i)
+                .field(family)
+                .set_text(c"sig", &sig);
+        }
+        if plan.view().field(c"mepAuto").at(i).count() == 0 {
+            plan.field(c"mepAuto").remove(i);
+        }
+    }
+    if plan.view().field(c"mepAuto").count() == 0 {
+        plan.unset(c"mepAuto");
+    }
+    follow_ends(lib, &mut plan);
+    for i in (0..plan.view().field(c"mepRuns").count()).rev() {
+        if plan.view().field(c"mepRuns").at(i).field(c"pts").count() < 2 {
+            clear_row_bindings(&mut plan, c"mepRuns", i);
+            plan.field(c"mepRuns").remove(i);
+        }
+    }
+}
+
+/// # Safety
+/// The drawing is exclusively editable on the scene thread. The active
+/// catalog is readable, separate from the drawing and stable until return.
 #[no_mangle]
 pub unsafe extern "C" fn follow_systems(p: *mut Json, migration: bool) {
-    let mut all: *mut Json = get(p, c"mepAuto".as_ptr().cast_mut());
-    let runs: *mut Json = get(p, c"mepRuns".as_ptr().cast_mut());
-    if !all.is_null() && (*all).kind != OBJECT {
-        unset(p, c"mepAuto".as_ptr().cast_mut());
-        all = null_mut::<Json>();
-    }
+    // SAFETY: no host calls or editor callbacks run during the edits.
+    unsafe {
+        refresh_routes(
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(p),
+            migration,
+        )
+    };
+}
+
+#[derive(Default)]
+struct Connections {
+    supply: i32,
+    returns: i32,
+    drains: i32,
+    gas: i32,
+    existing: i32,
+    hvac: bool,
+    equipment: bool,
+    valve: bool,
+    meter: bool,
+}
+
+fn stack_row(rows: &mut PlanEdit<'_>, label: &CStr, key: &CStr) {
+    let mut row = rows.append_object();
+    row.set_text(c"label", label);
+    row.set_text(c"id", key);
+}
+
+fn connections(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    floor: PlanRef<'_>,
+    hvac: bool,
+    mut stacks: PlanEdit<'_>,
+) -> (Connections, CString) {
+    let mut info = Connections {
+        hvac,
+        ..Default::default()
+    };
+    stack_row(&mut stacks, c"Automatic (largest drain)", c"auto");
+    for item in plan
+        .field(c"objects")
+        .children()
+        .filter(|o| o.is(c"levelId", floor.id()))
     {
-        let mut i: i32 = count(all) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let state: *mut Json = at(all, i);
-                let level: *mut i8 = (*state).key;
-                if (*state).kind != OBJECT
-                    || find_id(get(p, c"levels".as_ptr().cast_mut()), level).is_null()
-                {
-                    remove_at(all, i);
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < 2 {
-                        {
-                            let hvac: bool = j != 0;
-                            let family: *mut i8 = if (hvac as i32) != 0 {
-                                c"hvac".as_ptr().cast_mut()
-                            } else {
-                                c"plumbing".as_ptr().cast_mut()
-                            };
-                            let entry: *mut Json = get(state, family);
-                            if entry.is_null() {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let mut has: bool = false;
-                            {
-                                let mut k: i32 = 0;
-                                'cycle3: while k < count(runs) {
-                                    if mine(at(runs, k), level, hvac) {
-                                        has = true;
-                                        break 'cycle3;
-                                    }
-                                    k += 1;
-                                }
-                            }
-                            if !has || (*entry).kind != OBJECT {
-                                unset(state, family);
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let mut sig: [i8; 32] = [0; 32];
-                            signature(p, level, hvac, &raw mut sig as *mut i8);
-                            if is(entry, c"sig".as_ptr().cast_mut(), &raw mut sig as *mut i8) {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if !migration {
-                                let fresh: *mut Json = generate(
-                                    p,
-                                    level,
-                                    hvac,
-                                    get(entry, c"opts".as_ptr().cast_mut()),
-                                );
-                                if fresh.is_null() {
-                                    {
-                                        j += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                                let clear: bool = count(fresh) == 0;
-                                install_runs(p, level, hvac, fresh, true);
-                                if clear {
-                                    unset(state, family);
-                                    {
-                                        j += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                            }
-                            setstr(entry, c"sig".as_ptr().cast_mut(), &raw mut sig as *mut i8);
-                        }
-                        j += 1;
-                    }
-                }
-                if count(state) == 0 {
-                    remove_at(all, i);
-                }
+        let ports = fixture_ports(lib, plan, item);
+        let mut previous = None;
+        for tap in &ports {
+            if hvac {
+                info.supply += i32::from(tap.kind == c"supply-duct");
+                info.returns += i32::from(tap.kind == c"return-duct");
+                continue;
             }
-            i -= 1;
+            match tap.kind.to_bytes() {
+                b"gas" => info.gas += 1,
+                b"cold" | b"hot" if previous != Some(&tap.key) => {
+                    info.supply += 1;
+                    previous = Some(&tap.key);
+                }
+                b"drain" => {
+                    info.drains += 1;
+                    let prefix = bounded_label(&[catalog_definition(lib, item).text(c"name")], 180);
+                    let detail = CString::new(format!(
+                        " #{} ({}, {})",
+                        info.drains,
+                        plan_length_text(plan, tap.point.x),
+                        plan_length_text(plan, tap.point.y)
+                    ))
+                    .unwrap();
+                    stack_row(
+                        &mut stacks,
+                        &bounded_label(&[&prefix, &detail], 359),
+                        &tap.key,
+                    );
+                }
+                _ => {}
+            }
         }
     }
-    if !all.is_null() && count(all) == 0 {
-        unset(p, c"mepAuto".as_ptr().cast_mut());
+    info.existing = plan
+        .field(c"mepRuns")
+        .children()
+        .filter(|&r| auto_run(lib, r, floor.id(), hvac))
+        .count() as i32;
+    let unit = near_unit(lib, plan, floor, if hvac { c"air" } else { c"heater" });
+    info.equipment = !unit.is_null();
+    info.valve = !hvac && !near_unit(lib, plan, floor, c"mep-main-shutoff").is_null();
+    info.meter = !hvac && !near_unit(lib, plan, floor, c"mep-gas-meter").is_null();
+    let caption = if info.equipment {
+        let name = bounded_label(&[catalog_definition(lib, unit).text(c"name")], 145);
+        let floor = plan.field(c"levels").find_id(unit.text(c"levelId"));
+        let place = bounded_label(&[floor.text(c"name")], 80);
+        bounded_label(&[&name, c" (", &place, c")"], 239)
+    } else if hvac {
+        c"No furnace or air handler".to_owned()
+    } else if info.valve {
+        c"Main shutoff only".to_owned()
+    } else {
+        c"No water heater".to_owned()
+    };
+    (info, caption)
+}
+
+fn route_options(
+    plan: PlanRef<'_>,
+    level: &CStr,
+    info: &Connections,
+    stacks: PlanRef<'_>,
+) -> json::Owned {
+    let mut opts = json::Owned::empty_object();
+    let mut draft = opts.edit();
+    draft.set_flag(c"supply", true);
+    draft.set_flag(c"replace", true);
+    draft.set_text(c"route", if info.hvac { c"auto" } else { c"joists" });
+    if info.hvac {
+        draft.set_flag(c"returns", true);
+    } else {
+        draft.set_flag(c"drains", true);
+        draft.set_flag(c"gas", info.gas > 0);
+        draft.set_flag(c"vents", true);
+        draft.set_text(c"stack", c"auto");
     }
-    follow_ends(p);
-    {
-        let mut i: i32 = count(runs) - 1;
-        while i >= 0 {
-            if count(get(at(runs, i), c"pts".as_ptr().cast_mut())) < 2 {
-                clear_entity_bindings(p, at(runs, i));
-                remove_at(runs, i);
-            }
-            i -= 1;
+    draft.merge_from(
+        plan.field(c"mepAuto")
+            .field(level)
+            .field(family(info.hvac))
+            .field(c"opts"),
+    );
+    if !info.hvac && stacks.find_id(draft.view().text(c"stack")).is_null() {
+        draft.set_text(c"stack", c"auto");
+    }
+    if info.existing == 0 {
+        draft.set_flag(c"replace", true);
+    }
+    opts
+}
+
+struct RoutePreview {
+    stamp: u64,
+    runs: Option<Rc<json::Owned>>,
+}
+
+struct RouteDialog {
+    info: Connections,
+    level: CString,
+    initial: [bool; 4],
+    drawing: *mut Json,
+    instance: u32,
+    revision: u64,
+    floor: i32,
+    preview: RefCell<Option<RoutePreview>>,
+    dispatch: std::cell::Cell<u64>,
+}
+
+impl RouteDialog {
+    fn current(&self) -> bool {
+        if !on_editor_thread() {
+            return false;
         }
+        let doc = app().doc.get();
+        self.drawing == doc.plan
+            && self.instance == doc.instance
+            && self.revision == doc.revision
+            && self.floor == app().level.get()
+    }
+    fn update(
+        &self,
+        lib: PlanRef<'_>,
+        plan: PlanRef<'_>,
+        opts: PlanRef<'_>,
+    ) -> Option<Rc<json::Owned>> {
+        let stamp = stamp_fields(
+            0,
+            opts,
+            &[
+                c"supply", c"returns", c"drains", c"vents", c"gas", c"stack", c"route",
+            ],
+        );
+        if let Some(previous) = self.preview.borrow().as_ref().filter(|p| p.stamp == stamp) {
+            return previous.runs.clone();
+        }
+        let runs = generate(lib, plan, &self.level, self.info.hvac, opts).map(Rc::new);
+        self.preview.replace(Some(RoutePreview {
+            stamp,
+            runs: runs.clone(),
+        }));
+        runs
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct RouteDialog {
-    pub options: *mut Json,
-    pub runs: *mut Json,
-    pub stamp: u64,
-    pub supply: i32,
-    pub returns: i32,
-    pub drains: i32,
-    pub gas: i32,
-    pub existing: i32,
-    pub hvac: bool,
-    pub equipment: bool,
-    pub valve: bool,
-    pub meter: bool,
-    pub ready: bool,
-}
-unsafe fn update_route(d: *mut RouteDialog, opts: *mut Json) {
-    let mut stamp: u64 = 0u64;
-    let mut keys: [*mut i8; 7] = [
-        c"supply".as_ptr().cast_mut(),
-        c"returns".as_ptr().cast_mut(),
-        c"drains".as_ptr().cast_mut(),
-        c"vents".as_ptr().cast_mut(),
-        c"gas".as_ptr().cast_mut(),
-        c"stack".as_ptr().cast_mut(),
-        c"route".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-            stamp = json_stamp(stamp, get(opts, keys[i as usize]));
-            i += 1;
-        }
-    }
-    if !(*d).ready || stamp != (*d).stamp {
-        (*d).ready = true;
-        (*d).stamp = stamp;
-        drop((*d).runs);
-        (*d).runs = generate(plan(), level_id(), (*d).hvac, opts);
-    }
+fn route_controls(
+    info: &Connections,
+    initial: [bool; 4],
+    edits: PlanRef<'_>,
+) -> [(&'static CStr, bool); 8] {
+    let supply = edits.option(c"supply", initial[0]);
+    let returns = edits.option(c"returns", initial[1]);
+    let drains = edits.option(c"drains", initial[2]);
+    let gas = edits.option(c"gas", initial[3]);
+    [
+        (c"supply", info.supply > 0),
+        (c"returns", info.returns > 0),
+        (c"drains", info.drains > 0),
+        (c"stack", info.drains > 0 && drains),
+        (c"vents", info.drains > 0 && drains),
+        (c"gas", info.gas > 0),
+        (
+            c"route",
+            (supply && info.supply != 0)
+                || (returns && info.returns != 0)
+                || (gas && info.gas != 0),
+        ),
+        (c"replace", info.existing > 0),
+    ]
 }
 
 unsafe extern "C" fn route_fields(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    let d: *mut RouteDialog = context as *mut RouteDialog;
-    let supply: bool = option(
-        changes,
-        c"supply".as_ptr().cast_mut(),
-        flag((*d).options, c"supply".as_ptr().cast_mut()),
-    );
-    let returns: bool = option(
-        changes,
-        c"returns".as_ptr().cast_mut(),
-        flag((*d).options, c"returns".as_ptr().cast_mut()),
-    );
-    let drains: bool = option(
-        changes,
-        c"drains".as_ptr().cast_mut(),
-        flag((*d).options, c"drains".as_ptr().cast_mut()),
-    );
-    let gas: bool = option(
-        changes,
-        c"gas".as_ptr().cast_mut(),
-        flag((*d).options, c"gas".as_ptr().cast_mut()),
-    );
-    enable_inspector_field(h, c"supply".as_ptr().cast_mut(), (*d).supply > 0);
-    enable_inspector_field(h, c"returns".as_ptr().cast_mut(), (*d).returns > 0);
-    enable_inspector_field(h, c"drains".as_ptr().cast_mut(), (*d).drains > 0);
-    enable_inspector_field(
-        h,
-        c"stack".as_ptr().cast_mut(),
-        (*d).drains > 0 && (drains as i32) != 0,
-    );
-    enable_inspector_field(
-        h,
-        c"vents".as_ptr().cast_mut(),
-        (*d).drains > 0 && (drains as i32) != 0,
-    );
-    enable_inspector_field(h, c"gas".as_ptr().cast_mut(), (*d).gas > 0);
-    enable_inspector_field(
-        h,
-        c"route".as_ptr().cast_mut(),
-        ((supply as i32) != 0 && (*d).supply != 0)
-            || ((returns as i32) != 0 && (*d).returns != 0)
-            || ((gas as i32) != 0 && (*d).gas != 0),
-    );
-    enable_inspector_field(h, c"replace".as_ptr().cast_mut(), (*d).existing > 0);
+    let Some(d) = InspectorContext::<RouteDialog>::lookup(context) else {
+        return;
+    };
+    // SAFETY: copy the inspector's changes before sending any messages.
+    let controls = route_controls(&d.info, d.initial, unsafe { PlanRef::from_raw(changes) });
+    let dispatch = d.dispatch.get().wrapping_add(1);
+    d.dispatch.set(dispatch);
+    for (field, enabled) in controls {
+        if !d.current()
+            || dispatch != d.dispatch.get()
+            || InspectorContext::<RouteDialog>::lookup(context).is_none()
+        {
+            break;
+        }
+        // SAFETY: the inspector resolves the live window on every call.
+        unsafe { enable_inspector_field(h, field.as_ptr().cast_mut(), enabled) };
+    }
 }
 
-unsafe fn route_issue(d: *mut RouteDialog, options: *mut Json) -> *mut u16 {
-    if (*d).runs.is_null() {
-        return wide_ptr!("This floor is too complex for automatic routing. Try a smaller floor or draw the runs manually.");
+fn route_issue(
+    info: &Connections,
+    options: PlanRef<'_>,
+    runs: Option<PlanRef<'_>>,
+) -> Option<&'static [u16]> {
+    let Some(runs) = runs else {
+        return Some(wide_str!("This floor is too complex for automatic routing. Try a smaller floor or draw the runs manually."));
+    };
+    if info.hvac && !info.equipment {
+        return Some(wide_str!("Place a furnace or air handler from Mechanical > HVAC before connecting the registers."));
     }
-    if ((*d).hvac as i32) != 0 && !(*d).equipment {
-        return wide_ptr!("Place a furnace or air handler from Mechanical > HVAC before connecting the registers.");
-    }
-    if count((*d).runs) == 0 {
-        if !(*d).hvac
-            && (*d).supply != 0
-            && (flag(options, c"supply".as_ptr().cast_mut()) as i32) != 0
-            && !(*d).equipment
-            && !(*d).valve
+    if runs.count() == 0 {
+        if !info.hvac
+            && info.supply != 0
+            && options.flag(c"supply")
+            && !info.equipment
+            && !info.valve
         {
-            return wide_ptr!("Place a water heater or main shutoff valve for the supply lines.");
+            return Some(wide_str!(
+                "Place a water heater or main shutoff valve for the supply lines."
+            ));
         }
-        return wide_ptr!("No routes to draw. Choose a system that has fixtures on this floor.");
+        return Some(wide_str!(
+            "No routes to draw. Choose a system that has fixtures on this floor."
+        ));
     }
-    return null_mut::<u16>();
+    None
+}
+
+fn route_summary(
+    plan: PlanRef<'_>,
+    runs: PlanRef<'_>,
+    options: PlanRef<'_>,
+    info: &Connections,
+) -> Vec<u16> {
+    use std::fmt::Write;
+    let services = [
+        (c"hot", "Hot water"),
+        (c"cold", "Cold water"),
+        (c"drain", "Drains"),
+        (c"vent", "Vents"),
+        (c"gas", "Gas"),
+        (c"supply-duct", "Supply"),
+        (c"return-duct", "Return"),
+    ];
+    let mut lengths = [0.; 7];
+    for run in runs.children() {
+        if let Some(index) = services.iter().position(|&(kind, _)| run.is(c"kind", kind)) {
+            let pts = run.field(c"pts");
+            lengths[index] +=
+                terrain::path_length(pts.count() as usize, false, |i| pts.at(i as i32).xy());
+        }
+    }
+    let mut note = format!("{} proposed runs", runs.count());
+    if info.existing != 0 {
+        let action = if options.flag(c"replace") {
+            "replace"
+        } else {
+            "keep"
+        };
+        let _ = write!(note, " ({action} {} existing)", info.existing);
+    }
+    for ((_, name), length) in services.into_iter().zip(lengths) {
+        if length > 0. {
+            let _ = write!(note, "\n{name}   {}", plan_length_text(plan, length));
+        }
+    }
+    if !info.hvac && info.supply != 0 && options.flag(c"supply") && !info.equipment {
+        note.push_str(if info.valve {
+            "\nNo heater. Cold water only."
+        } else {
+            "\nNo heater or valve. Supply omitted."
+        });
+    }
+    if info.gas != 0 && options.flag(c"gas") && !info.meter {
+        note.push_str("\nGas enters at the nearest outside wall.");
+    }
+    note.encode_utf16().chain([0]).collect()
 }
 
 unsafe extern "C" fn route_diagram(
@@ -2061,642 +1940,358 @@ unsafe extern "C" fn route_diagram(
     opts: *mut Json,
     context: *mut c_void,
 ) {
-    let d: *mut RouteDialog = context as *mut RouteDialog;
-    update_route(d, opts);
-    let save: i32 = SaveDC(dc);
-    theme_fill(dc, &raw mut r, ui_colors().field);
-    SetBkMode(dc, 1);
-    SetTextColor(dc, ui_colors().text);
-    let error: *mut u16 = route_issue(d, opts);
-    if !error.is_null() {
-        InflateRect(&raw mut r, -10i32, -10i32);
-        DrawTextW(dc, error, -1i32, &raw mut r, ((1 | 2048) | 16) as u32);
-    } else {
-        let mut kinds: [*mut i8; 7] = [
-            c"hot".as_ptr().cast_mut(),
-            c"cold".as_ptr().cast_mut(),
-            c"drain".as_ptr().cast_mut(),
-            c"vent".as_ptr().cast_mut(),
-            c"gas".as_ptr().cast_mut(),
-            c"supply-duct".as_ptr().cast_mut(),
-            c"return-duct".as_ptr().cast_mut(),
-        ];
-        let mut labels: [*mut u16; 7] = [
-            wide_ptr!("Hot water"),
-            wide_ptr!("Cold water"),
-            wide_ptr!("Drains"),
-            wide_ptr!("Vents"),
-            wide_ptr!("Gas"),
-            wide_ptr!("Supply"),
-            wide_ptr!("Return"),
-        ];
-        let mut length0: [f64; 7] = [0.0; 7];
-        {
-            let mut i: i32 = 0;
-            while i < count((*d).runs) {
-                {
-                    let run: *mut Json = at((*d).runs, i);
-                    {
-                        let mut j: i32 = 0;
-                        'cycle2: while (j
-                            < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32))
-                        {
-                            if is(run, c"kind".as_ptr().cast_mut(), kinds[j as usize]) {
-                                length0[j as usize] +=
-                                    site_path_length(get(run, c"pts".as_ptr().cast_mut()), false);
-                                break 'cycle2;
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                i += 1;
-            }
-        }
-        let mut lines: [u16; 768] = [0; 768];
-        swprintf(
-            &raw mut lines as *mut u16,
-            (((size_of::<[u16; 768]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%d proposed runs"),
-            count((*d).runs),
-        );
-        if (*d).existing != 0 {
-            let n: usize = wcslen(&raw mut lines as *mut u16);
-            swprintf(
-                (&raw mut lines as *mut u16).offset(n as isize),
-                ((((size_of::<[u16; 768]>() / size_of::<u16>()) as i32) as usize) - n),
-                wide_ptr!(" (%ls %d existing)"),
-                if (flag(opts, c"replace".as_ptr().cast_mut()) as i32) != 0 {
-                    wide_ptr!("replace")
-                } else {
-                    wide_ptr!("keep")
-                },
-                (*d).existing,
-            );
-        }
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-                if length0[i as usize] > 0.0f64 {
-                    let mut size: [i8; 64] = [0; 64];
-                    let mut text0: [u16; 64] = [0; 64];
-                    plan_length(&raw mut size as *mut i8, length0[i as usize], plan());
-                    write_wide(&mut text0, fixed_cstr(&size));
-                    let n: usize = wcslen(&raw mut lines as *mut u16);
-                    swprintf(
-                        (&raw mut lines as *mut u16).offset(n as isize),
-                        ((((size_of::<[u16; 768]>() / size_of::<u16>()) as i32) as usize) - n),
-                        wide_ptr!("\n%ls   %ls"),
-                        labels[i as usize],
-                        &raw mut text0 as *mut u16,
-                    );
-                }
-                i += 1;
-            }
-        }
-        if !(*d).hvac
-            && (*d).supply != 0
-            && (flag(opts, c"supply".as_ptr().cast_mut()) as i32) != 0
-            && !(*d).equipment
-        {
-            wcscat(
-                &raw mut lines as *mut u16,
-                if ((*d).valve as i32) != 0 {
-                    wide_ptr!("\nNo heater. Cold water only.")
-                } else {
-                    wide_ptr!("\nNo heater or valve. Supply omitted.")
-                },
-            );
-        }
-        if (*d).gas != 0 && (flag(opts, c"gas".as_ptr().cast_mut()) as i32) != 0 && !(*d).meter {
-            wcscat(
-                &raw mut lines as *mut u16,
-                wide_ptr!("\nGas enters at the nearest outside wall."),
-            );
-        }
-        let mut note: tagRECT = r;
-        InflateRect(&raw mut note, -6i32, -6i32);
-        let h: i32 = DrawTextW(
-            dc,
-            &raw mut lines as *mut u16,
-            -1i32,
-            &raw mut note,
-            ((1024 | 16) | 2048) as u32,
-        );
-        note.top = if r.top + 3 > r.bottom - 6 - h {
-            (r.top + 3)
+    let Some(d) = InspectorContext::<RouteDialog>::lookup(context).filter(|d| d.current()) else {
+        return;
+    };
+    // SAFETY: the current inspector lends its draft and the editor is
+    // guarded while we build the independent preview and its caption.
+    let (runs, mut lines, error) = unsafe {
+        let plan = PlanRef::from_raw(plan());
+        let options = PlanRef::from_raw(opts);
+        let runs = d.update(PlanRef::from_raw(scene_library().data), plan, options);
+        let rows = runs.as_ref().map(|r| r.view());
+        let issue = route_issue(&d.info, options, rows);
+        let lines = if let Some(issue) = issue {
+            issue.to_vec()
         } else {
-            (r.bottom - 6 - h)
+            route_summary(plan, rows.unwrap_or(PlanRef::empty()), options, &d.info)
         };
-        note.right = r.right - 6;
-        note.bottom = r.bottom - 6;
-        DrawTextW(
-            dc,
-            &raw mut lines as *mut u16,
-            -1i32,
-            &raw mut note,
-            ((1 | 16) | 2048) as u32,
-        );
-        r.bottom = note.top - 6;
-        draw_run_example(dc, r, (*d).runs);
-    }
-    RestoreDC(dc, save);
-}
-
-unsafe fn route_unit_name(out: *mut i8, unit: *mut Json, fallback: *mut i8) {
-    if unit.is_null() {
-        snprintf(out, 240usize, c"%s".as_ptr().cast_mut(), fallback);
-    } else {
-        let floor0: *mut Json = find_id(
-            get(plan(), c"levels".as_ptr().cast_mut()),
-            text(unit, c"levelId".as_ptr().cast_mut()),
-        );
-        format_utf8!(
-            out,
-            (240usize),
-            c"%.145s (%.80s)".as_ptr().cast_mut(),
-            text(
-                definition(scene_library(), unit),
-                c"name".as_ptr().cast_mut()
-            ),
-            text(floor0, c"name".as_ptr().cast_mut())
-        );
-    }
-}
-
-unsafe fn route_port_info(d: *mut RouteDialog, stacks: *mut Json) {
-    let objects: *mut Json = get(plan(), c"objects".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                if !here(o) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let ports: *mut Json = mep_ports(plan(), o);
-                let mut previous: *mut i8 = null_mut::<i8>();
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(ports) {
-                        {
-                            let tap: *mut Json = at(ports, j);
-                            if (*d).hvac {
-                                if is(
-                                    tap,
-                                    c"type".as_ptr().cast_mut(),
-                                    c"supply-duct".as_ptr().cast_mut(),
-                                ) {
-                                    (*d).supply += 1;
-                                }
-                                if is(
-                                    tap,
-                                    c"type".as_ptr().cast_mut(),
-                                    c"return-duct".as_ptr().cast_mut(),
-                                ) {
-                                    (*d).returns += 1;
-                                }
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if is(tap, c"type".as_ptr().cast_mut(), c"gas".as_ptr().cast_mut()) {
-                                (*d).gas += 1;
-                            }
-                            if (is(
-                                tap,
-                                c"type".as_ptr().cast_mut(),
-                                c"cold".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0
-                                || (is(tap, c"type".as_ptr().cast_mut(), c"hot".as_ptr().cast_mut())
-                                    as i32)
-                                    != 0
-                            {
-                                let key: *mut i8 = text(tap, c"key".as_ptr().cast_mut());
-                                if previous.is_null() || !(strcmp(previous, key) == 0) {
-                                    (*d).supply += 1;
-                                }
-                                previous = key;
-                            }
-                            if !is(
-                                tap,
-                                c"type".as_ptr().cast_mut(),
-                                c"drain".as_ptr().cast_mut(),
-                            ) {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let mut title: [i8; 360] = [0; 360];
-                            let mut x: [i8; 64] = [0; 64];
-                            let mut y: [i8; 64] = [0; 64];
-                            plan_length(
-                                &raw mut x as *mut i8,
-                                num(tap, c"x".as_ptr().cast_mut()),
-                                plan(),
-                            );
-                            plan_length(
-                                &raw mut y as *mut i8,
-                                num(tap, c"y".as_ptr().cast_mut()),
-                                plan(),
-                            );
-                            format_utf8!(
-                                ((&raw mut title) as *mut i8),
-                                size_of::<[i8; 360]>(),
-                                c"%.180s #%d (%s, %s)".as_ptr().cast_mut(),
-                                text(definition(scene_library(), o), c"name".as_ptr().cast_mut()),
-                                {
-                                    let place = (&raw mut (*d).drains);
-                                    *place += 1;
-                                    *place
-                                },
-                                ((&raw mut x) as *mut i8),
-                                ((&raw mut y) as *mut i8)
-                            );
-                            setstr(
-                                list_row(stacks, &raw mut title as *mut i8, null_mut::<i8>()),
-                                c"id".as_ptr().cast_mut(),
-                                text(tap, c"key".as_ptr().cast_mut()),
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-                drop(ports);
+        (runs, lines, issue.is_some())
+    };
+    // SAFETY: the inspector lends this DC on its drawing thread. Keep
+    // the saved level and displayed tree alive through nested paints.
+    let Some(_save) = (unsafe { SavedDc::save(dc) }) else {
+        return;
+    };
+    unsafe {
+        theme_fill(dc, &mut r, ui_colors().field);
+        SetBkMode(dc, 1);
+        SetTextColor(dc, ui_colors().text);
+        if error {
+            InflateRect(&mut r, -10, -10);
+            DrawTextW(dc, lines.as_mut_ptr(), -1, &mut r, 1 | 2048 | 16);
+        } else if let Some(runs) = runs {
+            let mut note = r;
+            InflateRect(&mut note, -6, -6);
+            let h = DrawTextW(dc, lines.as_mut_ptr(), -1, &mut note, 1024 | 16 | 2048);
+            note.top = (r.top + 3).max(r.bottom - 6 - h);
+            note.right = r.right - 6;
+            note.bottom = r.bottom - 6;
+            DrawTextW(dc, lines.as_mut_ptr(), -1, &mut note, 1 | 16 | 2048);
+            r.bottom = note.top - 6;
+            if d.current() {
+                draw_run_example(dc, r, runs.as_ptr().cast_mut());
             }
-            i += 1;
-        }
-    }
-    let runs: *mut Json = get(plan(), c"mepRuns".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(runs) {
-            if mine(at(runs, i), level_id(), (*d).hvac) {
-                (*d).existing += 1;
-            }
-            i += 1;
         }
     }
 }
 
+fn route_setting(path: &'static CStr, label: &'static [u16], kind: i32) -> Setting {
+    Setting {
+        page: wide_ptr!("Connections"),
+        path: path.as_ptr().cast_mut(),
+        label: label.as_ptr().cast_mut(),
+        type_: kind,
+        initial: if kind == CHECK_BOX { 1. } else { 0. },
+        ..Setting::EMPTY
+    }
+}
+
+/// # Safety
+/// Run on the owning editor thread with the active plan and library live.
+/// The inspector returns synchronously and owns no form data afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn connect_dialog(hvac: bool) {
-    let p: *mut Json = plan();
-    let last: *mut Json = property(
-        get(get(p, c"mepAuto".as_ptr().cast_mut()), level_id()),
-        if (hvac as i32) != 0 {
-            c"hvac".as_ptr().cast_mut()
-        } else {
-            c"plumbing".as_ptr().cast_mut()
-        },
-    );
-    let opts: *mut Json = node(OBJECT);
-    let stacks: *mut Json = node(ARRAY);
-    setstr(
-        list_row(
-            stacks,
-            c"Automatic (largest drain)".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-        ),
-        c"id".as_ptr().cast_mut(),
-        c"auto".as_ptr().cast_mut(),
-    );
-    let mut d: RouteDialog = RouteDialog {
-        options: opts,
-        hvac: hvac,
-        ..Default::default()
-    };
-    route_port_info(&raw mut d, stacks);
-    if d.supply == 0 && d.returns == 0 && d.drains == 0 && d.gas == 0 {
-        native_prompt(
-            app().main.get(),
-            if (hvac as i32) != 0 {
-                wide_ptr!("No registers on this floor. Place a supply register or return grille and a furnace or air handler first.")
-            } else {
-                wide_ptr!(
-                    "No fixtures on this floor. Place plumbing fixtures or gas appliances first."
-                )
-            },
-            if (hvac as i32) != 0 {
-                wide_ptr!("Connect Registers")
-            } else {
-                wide_ptr!("Connect Fixtures")
-            },
-            (0 | 64) as u32,
-        );
-        drop(stacks);
-        drop(opts);
+    if !on_editor_thread() {
         return;
     }
-    // Only the plan and level are needed to look for equipment.
-    let net = Network {
-        p,
-        level: floor_data(),
-        ..Default::default()
+    let _guard = EditorGuard::enter();
+    let doc = app().doc.get();
+    let mut stacks = json::Owned::empty_array();
+    let mut floor_name = [0u16; 256];
+    // SAFETY: read the active document before any UI calls. Only owned
+    // data and identity values survive the modal inspector.
+    let (info, equipment, level, mut opts) = unsafe {
+        let lib = PlanRef::from_raw(scene_library().data);
+        let drawing = PlanRef::from_raw(plan());
+        let floor = PlanRef::from_raw(floor_data());
+        let (info, equipment) = connections(lib, drawing, floor, hvac, stacks.edit());
+        let opts = route_options(drawing, floor.id(), &info, stacks.view());
+        write_wide(&mut floor_name, floor.text(c"name"));
+        (info, equipment, floor.id().to_owned(), opts)
     };
-    let unit: *mut Json = near_unit(&net, if hvac { c"air" } else { c"heater" });
-    d.equipment = (unit != (null_mut::<c_void>() as *mut Json));
-    d.valve = !hvac && !near_unit(&net, c"mep-main-shutoff").is_null();
-    d.meter = !hvac && !near_unit(&net, c"mep-gas-meter").is_null();
-    let mut equipment: [i8; 240] = [0; 240];
-    let mut devices: [i8; 112] = [0; 112];
-    route_unit_name(
-        &raw mut equipment as *mut i8,
-        unit,
-        if (hvac as i32) != 0 {
-            c"No furnace or air handler".as_ptr().cast_mut()
+    let caption: &[u16] = if hvac {
+        wide_str!("Connect Registers")
+    } else {
+        wide_str!("Connect Fixtures")
+    };
+    if info.supply == 0 && info.returns == 0 && info.drains == 0 && info.gas == 0 {
+        let reason = if hvac {
+            wide_ptr!("No registers on this floor. Place a supply register or return grille and a furnace or air handler first.")
         } else {
-            (if (d.valve as i32) != 0 {
-                c"Main shutoff only".as_ptr().cast_mut()
-            } else {
-                c"No water heater".as_ptr().cast_mut()
-            })
+            wide_ptr!("No fixtures on this floor. Place plumbing fixtures or gas appliances first.")
+        };
+        // SAFETY: prompt uses static terminated strings.
+        unsafe { native_prompt(app().main.get(), reason, caption.as_ptr().cast_mut(), 64) };
+        return;
+    }
+    let devices = CString::new(if hvac {
+        format!("{} supply, {} return", info.supply, info.returns)
+    } else {
+        format!(
+            "{} supply, {} drain, {} gas",
+            info.supply, info.drains, info.gas
+        )
+    })
+    .unwrap();
+    let mut fields = Vec::with_capacity(9);
+    let mut summary = route_setting(
+        c"_devices",
+        if hvac {
+            wide_str!("Registers")
+        } else {
+            wide_str!("Connections")
         },
+        READ_FIELD,
     );
-    if hvac {
-        snprintf(
-            &raw mut devices as *mut i8,
-            size_of::<[i8; 112]>(),
-            c"%d supply, %d return".as_ptr().cast_mut(),
-            d.supply,
-            d.returns,
-        );
-    } else {
-        snprintf(
-            &raw mut devices as *mut i8,
-            size_of::<[i8; 112]>(),
-            c"%d supply, %d drain, %d gas".as_ptr().cast_mut(),
-            d.supply,
-            d.drains,
-            d.gas,
-        );
-    }
-    setbool(opts, c"supply".as_ptr().cast_mut(), true);
-    setbool(opts, c"replace".as_ptr().cast_mut(), true);
-    setstr(
-        opts,
-        c"route".as_ptr().cast_mut(),
-        if (hvac as i32) != 0 {
-            c"auto".as_ptr().cast_mut()
+    summary.options = devices.as_ptr().cast_mut();
+    fields.push(summary);
+    let mut source = route_setting(
+        c"_equipment",
+        if hvac {
+            wide_str!("Equipment")
         } else {
-            c"joists".as_ptr().cast_mut()
+            wide_str!("Water heater")
         },
+        READ_FIELD,
     );
+    source.options = equipment.as_ptr().cast_mut();
+    fields.push(source);
+    fields.push(route_setting(
+        c"supply",
+        if hvac {
+            wide_str!("Supply ducts")
+        } else {
+            wide_str!("Hot and cold water")
+        },
+        CHECK_BOX,
+    ));
     if hvac {
-        setbool(opts, c"returns".as_ptr().cast_mut(), true);
+        fields.push(route_setting(
+            c"returns",
+            wide_str!("Return ducts"),
+            CHECK_BOX,
+        ));
     } else {
-        setbool(opts, c"drains".as_ptr().cast_mut(), true);
-        setbool(opts, c"gas".as_ptr().cast_mut(), d.gas > 0);
-        setbool(opts, c"vents".as_ptr().cast_mut(), true);
-        setstr(
-            opts,
-            c"stack".as_ptr().cast_mut(),
-            c"auto".as_ptr().cast_mut(),
-        );
-    }
-    merge_fields(opts, get(last, c"opts".as_ptr().cast_mut()));
-    if !hvac && find_id(stacks, text(opts, c"stack".as_ptr().cast_mut())).is_null() {
-        setstr(
-            opts,
-            c"stack".as_ptr().cast_mut(),
-            c"auto".as_ptr().cast_mut(),
-        );
-    }
-    if d.existing == 0 {
-        setbool(opts, c"replace".as_ptr().cast_mut(), true);
-    }
-    let mut f: [Setting; 9] = [Setting::default(); 9];
-    let mut n: i32 = 0;
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Connections"),
-        path: c"_devices".as_ptr().cast_mut(),
-        label: if (hvac as i32) != 0 {
-            wide_ptr!("Registers")
-        } else {
-            wide_ptr!("Connections")
-        },
-        type_: READ_FIELD,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: &raw mut devices as *mut i8,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Connections"),
-        path: c"_equipment".as_ptr().cast_mut(),
-        label: if (hvac as i32) != 0 {
-            wide_ptr!("Equipment")
-        } else {
-            wide_ptr!("Water heater")
-        },
-        type_: READ_FIELD,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: &raw mut equipment as *mut i8,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Connections"),
-        path: c"supply".as_ptr().cast_mut(),
-        label: if (hvac as i32) != 0 {
-            wide_ptr!("Supply ducts")
-        } else {
-            wide_ptr!("Hot and cold water")
-        },
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Default::default()
-    };
-    if hvac {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Connections"),
-            path: c"returns".as_ptr().cast_mut(),
-            label: wide_ptr!("Return ducts"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-    } else {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Connections"),
-            path: c"drains".as_ptr().cast_mut(),
-            label: wide_ptr!("Drain and waste lines"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Connections"),
-            path: c"vents".as_ptr().cast_mut(),
-            label: wide_ptr!("Vents to main stack"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Connections"),
-            path: c"stack".as_ptr().cast_mut(),
-            label: wide_ptr!("Main stack"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: stacks,
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Connections"),
-            path: c"gas".as_ptr().cast_mut(),
-            label: if (d.meter as i32) != 0 {
-                wide_ptr!("Gas from the meter")
+        fields.push(route_setting(
+            c"drains",
+            wide_str!("Drain and waste lines"),
+            CHECK_BOX,
+        ));
+        fields.push(route_setting(
+            c"vents",
+            wide_str!("Vents to main stack"),
+            CHECK_BOX,
+        ));
+        let mut stack = route_setting(c"stack", wide_str!("Main stack"), CHOICE);
+        stack.items = stacks.as_mut_ptr();
+        fields.push(stack);
+        fields.push(route_setting(
+            c"gas",
+            if info.meter {
+                wide_str!("Gas from the meter")
             } else {
-                wide_ptr!("Gas from outside wall")
+                wide_str!("Gas from outside wall")
             },
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
+            CHECK_BOX,
+        ));
     }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Connections"),
-        path: c"route".as_ptr().cast_mut(),
-        label: if (hvac as i32) != 0 {
-            wide_ptr!("Trunks")
+    let mut route = route_setting(
+        c"route",
+        if hvac {
+            wide_str!("Trunks")
         } else {
-            wide_ptr!("Supply and gas runs")
+            wide_str!("Supply and gas runs")
         },
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: if (hvac as i32) != 0 {
-            c"auto=Automatic|joists=Floor joists|ceiling=Ceiling"
-                .as_ptr()
-                .cast_mut()
-        } else {
-            c"joists=Floor joists|ceiling=Ceiling".as_ptr().cast_mut()
-        },
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Connections"),
-        path: c"replace".as_ptr().cast_mut(),
-        label: wide_ptr!("Replace automatic runs"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Default::default()
-    };
-    let mut title: [u16; 384] = [0; 384];
-    let mut floor_name: [u16; 256] = [0; 256];
-    write_wide(
-        &mut floor_name,
-        PlanRef::from_raw(floor_data()).text(c"name"),
+        CHOICE,
     );
-    swprintf(
-        &raw mut title as *mut u16,
-        (((size_of::<[u16; 384]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("%ls (%ls)"),
-        if (hvac as i32) != 0 {
-            wide_ptr!("Connect Registers")
-        } else {
-            wide_ptr!("Connect Fixtures")
-        },
-        &raw mut floor_name as *mut u16,
-    );
-    let mut ui: Inspector = Inspector {
-        title: &raw mut title as *mut u16,
-        target: opts,
-        fields: &raw mut f as *mut Setting,
-        count: n,
+    route.options = if hvac {
+        c"auto=Automatic|joists=Floor joists|ceiling=Ceiling"
+    } else {
+        c"joists=Floor joists|ceiling=Ceiling"
+    }
+    .as_ptr()
+    .cast_mut();
+    fields.push(route);
+    fields.push(route_setting(
+        c"replace",
+        wide_str!("Replace automatic runs"),
+        CHECK_BOX,
+    ));
+    let mut title = wide_content(caption).to_vec();
+    title.extend(" (".encode_utf16());
+    title.extend_from_slice(wide_content(&floor_name));
+    title.extend([b')' as u16, 0]);
+    let initial = [c"supply", c"returns", c"drains", c"gas"].map(|key| opts.view().flag(key));
+    let dialog = Rc::new(RouteDialog {
+        info,
+        level,
+        initial,
+        drawing: doc.plan,
+        instance: doc.instance,
+        revision: doc.revision,
+        floor: app().level.get(),
+        preview: RefCell::new(None),
+        dispatch: std::cell::Cell::new(0),
+    });
+    let Some(registration) = InspectorContext::register(dialog.clone()) else {
+        return;
+    };
+    let mut ui = Inspector {
+        title: title.as_mut_ptr(),
+        target: opts.as_mut_ptr(),
+        fields: fields.as_mut_ptr(),
+        count: fields.len() as i32,
         diagram: Some(route_diagram),
-        context: &raw mut d as *mut c_void,
+        context: registration.token(),
         on_edit: Some(route_fields),
         ..Default::default()
     };
-    if inspect_settings(&raw mut ui) {
-        update_route(&raw mut d, opts);
-        let issue: *mut u16 = route_issue(&raw mut d, opts);
-        if !issue.is_null() {
-            notice(issue);
-        } else {
-            let built: i32 = count(d.runs);
-            select_one(null_mut::<Json>());
-            accept_routes(p, level_id(), hvac, opts, d.runs);
-            d.runs = null_mut::<Json>();
-            changed(true);
-            if !app().status.get().is_null() {
-                let mut status0: [u16; 128] = [0; 128];
-                swprintf(
-                    &raw mut status0 as *mut u16,
-                    (((size_of::<[u16; 128]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("Added %d %ls runs on this floor."),
-                    built,
-                    if (hvac as i32) != 0 {
-                        wide_ptr!("duct")
-                    } else {
-                        wide_ptr!("pipe")
-                    },
-                );
-                SetWindowTextW(app().status.get(), &raw mut status0 as *mut u16);
-            }
-        }
+    // SAFETY: the fields, labels, choices and target stay live through
+    // the synchronous call. Unregister before dispatching any other UI.
+    let accepted = unsafe { inspect_settings(&mut ui) };
+    std::mem::drop(registration);
+    if !accepted || !dialog.current() {
+        return;
     }
-    drop(d.runs);
-    drop(stacks);
-    drop(opts);
+    // SAFETY: the document is still current and the update does not pump messages.
+    let runs = unsafe {
+        dialog.update(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            opts.view(),
+        )
+    };
+    if let Some(issue) = route_issue(&dialog.info, opts.view(), runs.as_ref().map(|r| r.view())) {
+        unsafe { notice(issue.as_ptr().cast_mut()) };
+        return;
+    }
+    dialog.preview.take();
+    let Some(runs) = runs.and_then(|tree| Rc::try_unwrap(tree).ok()) else {
+        return;
+    };
+    let count = runs.view().count();
+    // SAFETY: after selection notifications, verify the document again
+    // before borrowing the drawing for an exclusive, callback-free edit.
+    unsafe { select_one(null_mut()) };
+    if !dialog.current() {
+        return;
+    }
+    unsafe {
+        accept_routes(
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(plan()),
+            &dialog.level,
+            hvac,
+            opts,
+            runs,
+        );
+        changed(true);
+    }
+    let window = app().status.get();
+    if !window.is_null() {
+        let kind = if hvac { "duct" } else { "pipe" };
+        let mut message: Vec<_> = format!("Added {count} {kind} runs on this floor.")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        // SAFETY: the current status control copies this terminated text.
+        unsafe { SetWindowTextW(window, message.as_mut_ptr()) };
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixture_keys_positions_and_gas_equipment_survive_the_source_edit() {
+        let lib = json::Owned::from_bytes(br#"{"items":{"wh":{"mep":{"role":"water-heater"}}}}"#)
+            .unwrap();
+        let mut item = json::Owned::from_bytes(
+            br#"{"id":"h","catalogId":"wh","width":24,"depth":24,
+            "height":50,"x":100,"y":30,"mirrored":true,"props":{"fuel":"PROPANE"}}"#,
+        )
+        .unwrap();
+        let ports = fixture_ports(lib.view(), PlanRef::empty(), item.view());
+        item.edit().set_text(c"id", c"other");
+        assert_eq!(ports.len(), 3);
+        assert_eq!(ports[0].id.as_c_str(), c"h|gas");
+        assert!(ports[0].equipment);
+        assert_eq!(ports[1].id.as_c_str(), c"h|wh-hot");
+        assert!(ports[1].point.x < ports[2].point.x);
+        assert_eq!(ports[1].rise, 45.);
+    }
+
+    #[test]
+    fn following_connections_drops_missing_or_mismatched_endpoints() {
+        let lib = json::Owned::from_bytes(
+            br#"{"items":{"f":{"fixtureProfile":{"cold":true}}},
+            "mep":{"kinds":{"cold":{"system":"cold"},"hot":{"system":"hot"}}}}"#,
+        )
+        .unwrap();
+        let mut drawing=json::Owned::from_bytes(br#"{"objects":[{"id":"s","catalogId":"f","levelId":"L","x":6,"y":10}],
+          "mepRuns":[{"kind":"cold","levelId":"L","startAt":"s|cold","endAt":"missing",
+            "pts":[{"x":0,"y":0},{"x":30,"y":0}]},
+            {"kind":"hot","levelId":"L","startAt":"s|cold"},{"kind":"cold","levelId":"B","startAt":"s|cold"}]}"#).unwrap();
+        follow_ends(lib.view(), &mut drawing.edit());
+        let runs = drawing.view().field(c"mepRuns");
+        assert!(runs.at(0).is(c"startAt", c"s|cold"));
+        assert_eq!(runs.at(0).field(c"pts").count(), 3);
+        assert!(runs.at(0).field(c"endAt").is_null());
+        assert!((1..3).all(|i| runs.at(i).field(c"startAt").is_null()));
+    }
+
+    #[test]
+    fn route_summary_preserves_order_and_fallback_messages() {
+        let opts =
+            json::Owned::from_bytes(br#"{"supply":true,"gas":true,"replace":false}"#).unwrap();
+        let runs = json::Owned::from_bytes(
+            br#"[{"kind":"gas","pts":[{"x":0},{"x":12}]},
+            {"kind":"cold","pts":[{"x":0},{"x":18}]}]"#,
+        )
+        .unwrap();
+        let info = Connections {
+            supply: 2,
+            gas: 1,
+            valve: true,
+            existing: 3,
+            ..Default::default()
+        };
+        let summary = route_summary(PlanRef::empty(), runs.view(), opts.view(), &info);
+        assert_eq!(summary.last(), Some(&0));
+        let text = String::from_utf16(wide_content(&summary)).unwrap();
+        assert!(text.starts_with("2 proposed runs (keep 3 existing)\nCold water   "));
+        assert!(text.contains("\nGas   "));
+        assert!(text
+            .ends_with("\nNo heater. Cold water only.\nGas enters at the nearest outside wall."));
+    }
+
+    #[test]
+    fn a_route_over_the_port_limit_stops_before_drawing_changes() {
+        let lib = json::Owned::from_bytes(br#"{"items":{"f":{"fixtureProfile":{"cold":true}}}}"#)
+            .unwrap();
+        let mut plan = json::Owned::from_bytes(br#"{"objects":[],"levels":[{"id":"L"}]}"#).unwrap();
+        let mut objects = plan.edit().into_field(c"objects");
+        for _ in 0..4097 {
+            let mut item = objects.append_object();
+            item.set_text(c"levelId", c"L");
+            item.set_text(c"catalogId", c"f");
+        }
+        let stamp = plan.view().stamp(0);
+        assert!(generate(lib.view(), plan.view(), c"L", false, PlanRef::empty()).is_none());
+        assert_eq!(plan.view().stamp(0), stamp);
+    }
 
     fn wall(a: V, b: V, exterior: bool) -> RouteWall {
         RouteWall {

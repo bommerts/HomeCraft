@@ -511,11 +511,11 @@ unsafe fn xray_look(d: &mut Display, finish: Option<&FinishRef>, code: u32) -> L
             d.last_look = Look::Solid;
         } else if !item.field(c"fixtureProfile").is_null()
             || !item.field(c"gasProfile").is_null()
-            || !unsafe { cabinet_type(owner) }.is_null()
+            || !cabinet_spec(library, object).is_null()
         {
-            // SAFETY: mep_ports returns a new object with unique ownership.
-            let ports = unsafe { json::Owned::take_root(mep_ports(plan(), owner)) };
-            if ports.is_some_and(|p| p.view().count() > 0) {
+            // SAFETY: the plan belongs to the same scene traversal.
+            let drawing = unsafe { PlanRef::from_raw(plan()) };
+            if !fixture_ports(library, drawing, object).is_empty() {
                 d.last_look = Look::Fixture;
             }
         }

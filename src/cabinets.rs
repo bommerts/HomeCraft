@@ -560,12 +560,13 @@ pub unsafe extern "C" fn cabinet_basins(c: Cabinet, out: *mut Basin) -> i32 {
     if out.is_null() {
         return 0;
     }
-    // SAFETY: the layout is owned here and its initialized prefix contains
-    // at most two values. Do not write unused slots.
+    // The native API writes the attempted cooktop dimensions even if the
+    // top is too small. Only usable bowls appear in the Rust slice.
     let layout = unsafe { cabinet_bowls(c) };
-    let bowls = layout.as_slice();
-    unsafe { std::ptr::copy_nonoverlapping(bowls.as_ptr(), out, bowls.len()) };
-    bowls.len() as i32
+    let written = layout.count.max(usize::from(layout.bowls[0].cooktop));
+    // SAFETY: the layout owns both initialized slots and cannot overlap out.
+    unsafe { std::ptr::copy_nonoverlapping(layout.bowls.as_ptr(), out, written) };
+    layout.count as i32
 }
 
 #[no_mangle]
@@ -6443,6 +6444,26 @@ pub unsafe extern "C" fn cabinet_draw(a: V, b: V) -> bool {
 #[cfg(test)]
 mod cabinet_code_tests {
     use super::*;
+    #[test]
+    fn undersized_cooktop_reports_zero_with_the_attempted_native_dimensions() {
+        let mut props = json::Owned::from_bytes(br#"{"fixture":"cooktop"}"#).unwrap();
+        let c = Cabinet {
+            top: true,
+            island: true,
+            width: 80.,
+            depth: 2.125,
+            props: props.as_mut_ptr(),
+            ..Cabinet::default()
+        };
+        let mut out = [Basin::default(); 2];
+        out[1].w = 123.;
+        // SAFETY: the property tree is live and the result holds two slots.
+        assert_eq!(unsafe { cabinet_basins(c, out.as_mut_ptr()) }, 0);
+        assert!(out[0].cooktop);
+        assert_eq!((out[0].w, out[0].d, out[1].w), (30., 0.125, 123.));
+        assert!(lay_out_basins(c, props.view(), c"").as_slice().is_empty());
+    }
+
     #[test]
     fn double_vanity_bowls_own_their_points_and_each_has_a_faucet() {
         let spec =

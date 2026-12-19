@@ -3975,3 +3975,102 @@ mod prompt_tests {
         assert_eq!(rows.view().at(0).text(c"label"), c"Found");
     }
 }
+
+/// A modal inspector can dispatch another inspector before returning. Only
+/// a number crosses the native boundary. Each callback pins its own state
+/// and releases the registry borrow before it can send a window message.
+mod contexts {
+    use std::{
+        any::Any,
+        cell::RefCell,
+        collections::HashMap,
+        ffi::c_void,
+        marker::PhantomData,
+        rc::Rc,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    thread_local! {
+        static LIVE:RefCell<HashMap<usize,Rc<dyn Any>>>=RefCell::new(HashMap::new());
+    }
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+
+    pub(crate) struct InspectorContext<T: 'static> {
+        ticket: usize,
+        local: PhantomData<Rc<T>>,
+    }
+
+    impl<T: 'static> InspectorContext<T> {
+        pub(crate) fn register(state: Rc<T>) -> Option<Self> {
+            if !crate::on_editor_thread() {
+                return None;
+            }
+            let ticket = NEXT
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .ok()?;
+            LIVE.with_borrow_mut(|entries| entries.insert(ticket, state));
+            Some(Self {
+                ticket,
+                local: PhantomData,
+            })
+        }
+        pub(crate) fn token(&self) -> *mut c_void {
+            std::ptr::without_provenance_mut(self.ticket)
+        }
+        pub(crate) fn lookup(token: *mut c_void) -> Option<Rc<T>> {
+            if !crate::on_editor_thread() {
+                return None;
+            }
+            LIVE.with_borrow(|entries| entries.get(&token.addr()).cloned())?
+                .downcast()
+                .ok()
+        }
+    }
+
+    impl<T: 'static> Drop for InspectorContext<T> {
+        fn drop(&mut self) {
+            // State destruction may itself close a nested editor.
+            let removed = LIVE.with_borrow_mut(|entries| entries.remove(&self.ticket));
+            drop(removed);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn nested_inspectors_pin_only_live_contexts_of_the_right_type() {
+            crate::with_test_editor(|| {
+                let outer = InspectorContext::register(Rc::new(String::from("outer"))).unwrap();
+                let token = outer.token();
+                let active = InspectorContext::<String>::lookup(token).unwrap();
+                let nested = InspectorContext::register(Rc::new(String::from("inner"))).unwrap();
+                assert_ne!(token, nested.token());
+                assert!(InspectorContext::<u8>::lookup(token).is_none());
+                drop(outer);
+                assert!(InspectorContext::<String>::lookup(token).is_none());
+                assert_eq!(active.as_str(), "outer");
+                assert_eq!(
+                    InspectorContext::<String>::lookup(nested.token())
+                        .unwrap()
+                        .as_str(),
+                    "inner"
+                );
+                let id = nested.token().addr();
+                std::thread::spawn(move || {
+                    crate::with_test_editor(|| {
+                        let _other = InspectorContext::register(Rc::new(String::new())).unwrap();
+                        assert!(InspectorContext::<String>::lookup(
+                            std::ptr::without_provenance_mut(id)
+                        )
+                        .is_none());
+                    })
+                })
+                .join()
+                .unwrap();
+            });
+        }
+    }
+}
+
+pub(crate) use contexts::InspectorContext;
