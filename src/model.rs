@@ -1680,6 +1680,39 @@ pub unsafe extern "C" fn load_doc(d: *mut Document, p: *mut Json) -> bool {
     true
 }
 
+/// A scratch document used to migrate and preview a detached drawing.
+/// Keep a stable address for terrain caches and own its complete undo history.
+pub(crate) struct PreviewDocument(Box<Document>);
+
+impl PreviewDocument {
+    /// # Safety
+    /// The editor thread must have a live catalog and preferences for
+    /// migration. The input is detached, with no other owners or readers.
+    pub(crate) unsafe fn load(drawing: json::Owned) -> Option<Self> {
+        let mut storage = Box::<Document>::new_uninit();
+        // SAFETY: the empty document is the all-zero ABI record. Initialize
+        // it in place to keep the history array off the window callback stack.
+        let mut doc = unsafe {
+            storage.as_mut_ptr().write_bytes(0, 1);
+            Self(storage.assume_init())
+        };
+        // SAFETY: load_doc consumes the drawing on success and on failure.
+        unsafe { load_doc(doc.0.as_mut(), drawing.into_raw()) }.then_some(doc)
+    }
+
+    pub(crate) fn drawing(&self) -> PlanRef<'_> {
+        // SAFETY: no mutable access is exposed, and this owner outlives the view.
+        unsafe { PlanRef::from_raw(self.0.plan) }
+    }
+}
+
+impl Drop for PreviewDocument {
+    fn drop(&mut self) {
+        // SAFETY: both an empty and an initialized document can be released.
+        unsafe { release_doc(self.0.as_mut()) };
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn travel(d: *mut Document, delta: i32) -> bool {
     let doc = &mut *d;

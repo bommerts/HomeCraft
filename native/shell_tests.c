@@ -12302,6 +12302,16 @@ static int extra_template(HWND h) {
     inspector_change(h, 0, L"Too many templates");
     return IDOK;
 }
+static int replace_library_during_template_save(HWND h) {
+    inspector_change(h, 0, L"Outdated save");
+    CHECK(template_insert(plan(), "Newer template", "Saved during the dialog", true));
+    return IDOK;
+}
+static int change_drawing_during_template_save(HWND h) {
+    inspector_change(h, 0, L"Previous drawing");
+    app.doc.revision++;
+    return IDOK;
+}
 static void template_library_commands(const wchar_t *dir) {
     command(NEW_PLAN);
     Json *original = app.templates;
@@ -12313,6 +12323,20 @@ static void template_library_commands(const wchar_t *dir) {
     expect_prompt(L"Save as Plan Template", L"Replace the existing template", IDNO);
     command(SAVE_TEMPLATE);
     CHECK(count(get(app.templates, "items")) == 1 && is(item, "description", "Original"));
+    template_preferences_begin();
+    CHECK(template_insert(plan(), "Before reentry", "", true));
+    expect_inspector(L"Save as Plan Template", replace_library_during_template_save);
+    command(SAVE_TEMPLATE);
+    CHECK(count(get(app.templates, "items")) == 3);
+    CHECK(is(at(get(app.templates, "items"), 2), "name", "Newer template"));
+    CHECK(template_preferences_end(false));
+    CHECK(at(get(app.templates, "items"), 0) == item && count(get(app.templates, "items")) == 1);
+    uint64_t revision = app.doc.revision;
+    expect_inspector(L"Save as Plan Template", change_drawing_during_template_save);
+    command(SAVE_TEMPLATE);
+    CHECK(app.doc.revision == revision + 1 && count(get(app.templates, "items")) == 1);
+    app.doc.revision = revision;
+    check_ui_idle();
     char name[1024];
     for (int j = 0; j < 340; j++)
         memcpy(name + j * 3, "屋", 3);

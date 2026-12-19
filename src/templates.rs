@@ -778,59 +778,73 @@ fn put_template(
     }
 }
 
-/// # Safety
-/// The editor owns the current template library. The input plan and
-/// terminated strings must be live until their contents have been copied.
-/// A replacement is an identity only, never a pointer to follow.
-unsafe fn store_entry(
-    p: *mut Json,
-    name: *mut i8,
-    description: *mut i8,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TemplateRevision {
+    profile: *mut Json,
+    stamp: u64,
+    drawing: Option<DrawingMark>,
+}
+impl TemplateRevision {
+    fn capture(profile: PlanRef<'_>) -> Self {
+        Self {
+            profile: profile.as_ptr().cast_mut(),
+            stamp: profile.stamp(0),
+            drawing: DrawingMark::capture(),
+        }
+    }
+    /// # Safety
+    /// The current profile must be a live editor tree. The original may
+    /// have disappeared, so compare it only by identity and content.
+    unsafe fn current(self) -> bool {
+        let now = app().templates.get();
+        now == self.profile
+            && self.drawing == DrawingMark::capture()
+            && unsafe { PlanRef::from_raw(now) }.stamp(0) == self.stamp
+    }
+}
+
+struct TemplateEntry<'a> {
+    name: &'a CStr,
+    description: &'a CStr,
     defaults_only: bool,
-    replace: *mut Json,
-) -> bool {
-    if !editor_available() || p.is_null() || name.is_null() || description.is_null() {
-        return false;
+    replace: Option<i32>,
+}
+impl TemplateEntry<'_> {
+    fn prepare(
+        &self,
+        library: PlanRef<'_>,
+        profile: PlanRef<'_>,
+        source: PlanRef<'_>,
+    ) -> Option<(json::Owned, i32)> {
+        let count = profile.field(c"items").count();
+        if self.name.is_empty()
+            || self.name.to_bytes().len() > 1023
+            || self.description.to_bytes().len() > 4095
+            || self.replace.is_none() && count >= 32
+        {
+            return None;
+        }
+        let sample = template_drawing(library, source, self.defaults_only)?;
+        let mut data = profile.duplicate()?;
+        let ok = put_template(
+            data.edit(),
+            sample,
+            template_units(source),
+            self.name,
+            self.description,
+            self.replace,
+            &timestamp(),
+        );
+        ok.then_some((data, self.replace.unwrap_or(count)))
     }
-    let profile = unsafe { PlanRef::from_raw(app().templates.get()) };
-    let items = profile.field(c"items");
-    let index = if replace.is_null() {
-        None
-    } else {
-        let Some(index) = items.child_index(replace) else {
-            return false;
-        };
-        Some(index)
-    };
-    let (name, description) = unsafe { (CStr::from_ptr(name), CStr::from_ptr(description)) };
-    if name.is_empty()
-        || name.to_bytes().len() > 1023
-        || description.to_bytes().len() > 4095
-        || index.is_none() && items.count() >= 32
-    {
-        return false;
-    }
-    let source = unsafe { PlanRef::from_raw(p) };
-    let library = unsafe { PlanRef::from_raw(scene_library().data) };
-    let Some(sample) = template_drawing(library, source, defaults_only) else {
-        return false;
-    };
-    let Some(mut data) = profile.duplicate() else {
-        return false;
-    };
-    let units = template_units(source);
-    if !put_template(
-        data.edit(),
-        sample,
-        units,
-        name,
-        description,
-        index,
-        &timestamp(),
-    ) {
-        return false;
-    }
-    unsafe { store_templates(data) }
+}
+
+/// # Safety
+/// The editor owns its entire library. No borrowing view of the previous
+/// profile may remain in use after publishing the new one.
+unsafe fn publish_template(next: Option<(json::Owned, i32)>) -> Option<i32> {
+    let (data, index) = next?;
+    unsafe { store_templates(data) }.then_some(index)
 }
 
 /// # Safety
@@ -843,7 +857,23 @@ pub unsafe extern "C" fn template_insert(
     description: *mut i8,
     defaults_only: bool,
 ) -> bool {
-    unsafe { store_entry(p, name, description, defaults_only, null_mut()) }
+    if !editor_available() || p.is_null() || name.is_null() || description.is_null() {
+        return false;
+    }
+    let next = unsafe {
+        let entry = TemplateEntry {
+            name: CStr::from_ptr(name),
+            description: CStr::from_ptr(description),
+            defaults_only,
+            replace: None,
+        };
+        entry.prepare(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().templates.get()),
+            PlanRef::from_raw(p),
+        )
+    };
+    unsafe { publish_template(next) }.is_some()
 }
 
 fn open_template(entry: PlanRef<'_>, profile: PlanRef<'_>, use_mine: bool) -> Option<json::Owned> {
@@ -1286,594 +1316,546 @@ unsafe fn template_error() {
     notice(wide_ptr!("Could not save the template library. Check the folder permissions and the limits of 32 custom templates and 32 MB total."));
 }
 
-unsafe fn default_choice(t: *mut Json) {
-    setstr(
-        app().prefs.get(),
-        default_key(metric_plan(get(t, c"plan".as_ptr().cast_mut()))),
-        id(t),
-    );
-    if !preferences_save() {
-        notice(wide_ptr!("The default template changed for this session only. Windows could not save the preference."));
-    }
+struct DefaultChoice {
+    metric: bool,
+    id: std::ffi::CString,
 }
-
-unsafe fn base_name(path: *mut u16, out: *mut i8) {
-    let mut base: *mut u16 = path;
-    {
-        let mut c: *mut u16 = path;
-        while (*c) != 0 {
-            if (*c as i32) == (47u16 as i32) || (*c as i32) == (92u16 as i32) {
-                base = c.offset(1isize);
-            }
-            c = c.add(1);
+impl DefaultChoice {
+    fn from_entry(entry: PlanRef<'_>) -> Self {
+        Self {
+            metric: uses_metric(entry.field(c"plan")),
+            id: entry.id().to_owned(),
         }
     }
-    let dot: *mut u16 = wcsrchr(base, 46u16);
-    let n: i32 = (if !dot.is_null() && dot != base {
-        (dot.offset_from(base) as usize)
-    } else {
-        wcslen(base)
-    }) as i32;
-    let end: i32 = if n != 0 {
-        WideCharToMultiByte(
-            65001u32,
-            128u32,
-            base,
-            n,
-            out,
-            1023,
-            null_mut::<i8>(),
-            null_mut::<i32>(),
-        )
-    } else {
-        0
-    };
-    (*out.offset(end as isize)) = 0 as i8;
+
+    /// # Safety
+    /// Use only with a live profile and editable preferences on the UI thread.
+    unsafe fn save(&self) {
+        let entry = unsafe {
+            template_by_id(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(app().templates.get()),
+                &self.id,
+            )
+        };
+        if entry.is_null() || uses_metric(entry.field(c"plan")) != self.metric {
+            return;
+        }
+        unsafe { PlanEdit::from_raw(app().prefs.get()) }
+            .set_text(default_field(self.metric), &self.id);
+        if !unsafe { preferences_save() } {
+            unsafe {
+                notice(wide_ptr!("The default template changed for this session only. Windows could not save the preference."))
+            };
+        }
+    }
 }
 
-unsafe fn simplify_name(out: *mut i8, mut in_: *mut i8) {
-    let mut space: bool = false;
-    let mut n: usize = 0usize;
-    'cycle1: while ((*in_ as i32) != 0 && n < 1022usize) {
-        {
-            if isspace((*in_ as u8) as i32) != 0 {
-                space = n > 0usize;
-                {
-                    in_ = in_.add(1);
-                    continue 'cycle1;
-                }
-            }
-            if space {
-                (*out.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize)) = 32 as i8;
-            }
+fn base_name(path: &DrawingPath) -> std::ffi::CString {
+    let base = path_leaf(path.units());
+    let end = base
+        .iter()
+        .rposition(|&ch| ch == 46)
+        .filter(|&index| index != 0)
+        .unwrap_or(base.len());
+    String::from_utf16(&base[..end])
+        .ok()
+        .filter(|s| s.len() <= 1023)
+        .and_then(|s| std::ffi::CString::new(s).ok())
+        .unwrap_or_default()
+}
+
+fn simplify_name(name: &CStr) -> std::ffi::CString {
+    let mut text = Vec::with_capacity(name.to_bytes().len().min(1023));
+    let mut space = false;
+    let mut bytes = name.to_bytes().iter().copied().peekable();
+    while text.len() < 1022 {
+        let Some(b) = bytes.next() else {
+            break;
+        };
+        if matches!(b, b' ' | 9..=13) {
+            space = !text.is_empty();
+            continue;
+        }
+        if space {
+            text.push(b' ');
             space = false;
-            (*out.offset({
-                let old = n;
-                n += 1;
-                old
-            } as isize)) = *in_;
         }
-        in_ = in_.add(1);
+        text.push(b);
     }
-    if (((*in_ as u8) as i32) & 192) == 128 {
-        while n != 0 && (((*out.offset((n - 1usize) as isize) as u8) as i32) & 192) == 128 {
-            n -= 1;
+    if bytes.peek().is_some_and(|&b| b & 192 == 128) {
+        while text.last().is_some_and(|&b| b & 192 == 128) {
+            text.pop();
         }
-        if n != 0 {
-            n -= 1;
-        }
+        text.pop();
     }
-    while n != 0 && (*out.offset((n - 1usize) as isize) as i32) == 32 {
-        n -= 1;
+    while text.last() == Some(&b' ') {
+        text.pop();
     }
-    (*out.offset(n as isize)) = 0 as i8;
+    std::ffi::CString::new(text).unwrap_or_default()
 }
 
-unsafe fn edit_template(owner: *mut c_void, t: *mut Json, open_new: *mut bool) -> *mut Json {
-    let items: *mut Json = get(app().templates.get(), c"items".as_ptr().cast_mut());
-    let draft: *mut Json = node(OBJECT);
-    let mut initial: [i8; 1024] = [0; 1024];
-    base_name(
-        app().path.as_ptr().cast::<u16>(),
-        &raw mut initial as *mut i8,
-    );
-    setstr(
-        draft,
-        c"name".as_ptr().cast_mut(),
-        if !t.is_null() {
-            text(t, c"name".as_ptr().cast_mut())
-        } else {
-            (if (*(&raw mut initial as *mut i8) as i32) != 0 {
-                (&raw mut initial as *mut i8)
+fn imported_name(name: &CStr, items: PlanRef<'_>) -> std::ffi::CString {
+    if named_entry(items, name).is_null() {
+        return name.to_owned();
+    }
+    let bytes = name.to_bytes();
+    for i in 2..=i64::from(items.count()) + 2 {
+        let suffix = format!(" ({i})");
+        let mut keep = bytes.len().min(1023 - suffix.len());
+        while keep > 0 && bytes.get(keep).is_some_and(|&b| b & 192 == 128) {
+            keep -= 1;
+        }
+        let mut result = bytes[..keep].to_vec();
+        result.extend_from_slice(suffix.as_bytes());
+        let candidate = std::ffi::CString::new(result).unwrap_or_default();
+        if named_entry(items, &candidate).is_null() {
+            return candidate;
+        }
+    }
+    std::ffi::CString::default()
+}
+
+fn edit_fields(existing: bool, metric: bool) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    let page = wide_str!("Template");
+    fields.add(page, c"name", wide_str!("Name"), LABEL);
+    fields.add(page, c"description", wide_str!("Description"), LABEL);
+    if !existing {
+        fields.add(page, c"keep", wide_str!("Include the drawing"), CHECK_BOX);
+        fields.add(
+            page,
+            c"default",
+            if metric {
+                wide_str!("Default for metric plans")
             } else {
-                c"My Template".as_ptr().cast_mut()
-            })
-        },
-    );
-    setstr(
-        draft,
-        c"description".as_ptr().cast_mut(),
-        text(t, c"description".as_ptr().cast_mut()),
-    );
-    let mut f: [Setting; 5] = [
-        Setting {
-            page: wide_ptr!("Template"),
-            path: c"name".as_ptr().cast_mut(),
-            label: wide_ptr!("Name"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Template"),
-            path: c"description".as_ptr().cast_mut(),
-            label: wide_ptr!("Description"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Template"),
-            path: c"keep".as_ptr().cast_mut(),
-            label: wide_ptr!("Include the drawing"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Template"),
-            path: c"default".as_ptr().cast_mut(),
-            label: if (metric_plan(plan()) as i32) != 0 {
-                wide_ptr!("Default for metric plans")
-            } else {
-                wide_ptr!("Default for U.S. plans")
+                wide_str!("Default for U.S. plans")
             },
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Template"),
-            path: c"open".as_ptr().cast_mut(),
-            label: wide_ptr!("Start a new plan after saving"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: if !t.is_null() {
-            wide_ptr!("Edit Template")
-        } else {
-            wide_ptr!("Save as Plan Template")
-        },
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: (if !t.is_null() {
-            2
-        } else {
-            ((size_of::<[Setting; 5]>() / size_of::<Setting>()) as i32)
-        }),
-        owner: owner,
-        ..Default::default()
-    };
-    let mut result: *mut Json = null_mut::<Json>();
-    if inspect_settings(&raw mut ui) {
-        let mut name: [i8; 1024] = [0; 1024];
-        simplify_name(
-            &raw mut name as *mut i8,
-            text(draft, c"name".as_ptr().cast_mut()),
+            CHECK_BOX,
         );
-        let prior: *mut Json = same_name(items, &raw mut name as *mut i8);
-        if (*(&raw mut name as *mut i8)) == 0 {
-            notice(wide_ptr!("Enter a name for this template."));
-        } else if !t.is_null() {
-            if !prior.is_null() && prior != t {
-                notice(wide_ptr!("A template already uses that name."));
-            } else {
-                let mut data = PlanRef::from_raw(app().templates.get())
-                    .duplicate()
-                    .unwrap_or_else(json::Owned::empty_object);
-                let entry = find_id(get(data.as_mut_ptr(), c"items".as_ptr().cast_mut()), id(t));
-                setstr(entry, c"name".as_ptr().cast_mut(), name.as_mut_ptr());
-                setstr(
-                    entry,
-                    c"description".as_ptr().cast_mut(),
-                    text(draft, c"description".as_ptr().cast_mut()),
-                );
-                if store_templates(data) {
-                    result = entry;
-                } else {
-                    template_error();
-                }
-            }
-        } else if prior.is_null()
-            || native_prompt(
-                owner,
-                wide_ptr!("Replace the existing template with this name?"),
-                wide_ptr!("Save as Plan Template"),
-                ((4 | 32) | 256) as u32,
-            ) == 6
-        {
-            if store_entry(
-                plan(),
-                &raw mut name as *mut i8,
-                text(draft, c"description".as_ptr().cast_mut()),
-                !flag(draft, c"keep".as_ptr().cast_mut()),
-                prior,
-            ) {
-                result = same_name(
-                    get(app().templates.get(), c"items".as_ptr().cast_mut()),
-                    &raw mut name as *mut i8,
-                );
-                if flag(draft, c"default".as_ptr().cast_mut()) {
-                    default_choice(result);
-                }
-                if !open_new.is_null() {
-                    (*open_new) = flag(draft, c"open".as_ptr().cast_mut());
-                }
-            } else {
-                template_error();
-            }
-        }
+        fields.add(
+            page,
+            c"open",
+            wide_str!("Start a new plan after saving"),
+            CHECK_BOX,
+        );
     }
-    drop(draft);
-    return result;
+    fields
 }
 
-unsafe fn import_options(owner: *mut c_void, p: *mut Json) {
-    let pick: *mut Json = node(OBJECT);
-    let mut h: [i8; 64] = [0; 64];
-    let mut d: [i8; 64] = [0; 64];
-    let mut f: [i8; 64] = [0; 64];
-    let mut system: [i8; 72] = [0; 72];
-    plan_length(
-        &raw mut h as *mut i8,
-        num(settings(p), c"ceilingHeight".as_ptr().cast_mut()),
-        p,
-    );
-    plan_length(
-        &raw mut d as *mut i8,
-        num(
-            get(settings(p), c"door".as_ptr().cast_mut()),
-            c"width".as_ptr().cast_mut(),
-        ),
-        p,
-    );
-    plan_length(
-        &raw mut f as *mut i8,
-        num(settings(p), c"floorThickness".as_ptr().cast_mut()),
-        p,
-    );
-    snprintf(
-        &raw mut system as *mut i8,
-        size_of::<[i8; 72]>(),
-        c"%s%s".as_ptr().cast_mut(),
-        if (metric_plan(p) as i32) != 0 {
-            c"Metric".as_ptr().cast_mut()
-        } else {
-            c"U.S. units".as_ptr().cast_mut()
-        },
-        if (metric_plan(p) as i32) != (metric_plan(plan()) as i32) {
-            c". The current plan keeps its units and display format."
-                .as_ptr()
-                .cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-    );
-    let mut types: [u16; 80] = [0; 80];
-    let mut sets: [u16; 80] = [0; 80];
-    swprintf(
-        &raw mut types as *mut u16,
-        (((size_of::<[u16; 80]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("Wall types (%d)"),
-        count(get(p, c"wallTypes".as_ptr().cast_mut())),
-    );
-    swprintf(
-        &raw mut sets as *mut u16,
-        (((size_of::<[u16; 80]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("Layer sets (%d)"),
-        count(get(p, c"layerSets".as_ptr().cast_mut())),
-    );
-    let mut fields: [Setting; 9] = [
-        Setting {
-            page: wide_ptr!("Import"),
-            path: c"_units".as_ptr().cast_mut(),
-            label: wide_ptr!("Source units"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut system as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Import"),
-            path: c"_ceiling".as_ptr().cast_mut(),
-            label: wide_ptr!("Ceiling height"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut h as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Import"),
-            path: c"_floor".as_ptr().cast_mut(),
-            label: wide_ptr!("Floor structure"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut f as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Import"),
-            path: c"_door".as_ptr().cast_mut(),
-            label: wide_ptr!("Door width"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut d as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Import"),
-            path: c"settings".as_ptr().cast_mut(),
-            label: wide_ptr!("Default settings"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Import"),
-            path: c"walls".as_ptr().cast_mut(),
-            label: &raw mut types as *mut u16,
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Import"),
-            path: c"layers".as_ptr().cast_mut(),
-            label: &raw mut sets as *mut u16,
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Import"),
-            path: c"_replace".as_ptr().cast_mut(),
-            label: wide_ptr!("Matching names"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Replace definitions and keep links.".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Import"),
-            path: c"_history".as_ptr().cast_mut(),
-            label: wide_ptr!("Undo"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Layer sets stay in place after Undo.".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Import Settings"),
-        target: pick,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32),
-        owner: owner,
-        ..Default::default()
+fn rename_template(
+    profile: PlanRef<'_>,
+    index: i32,
+    name: &CStr,
+    description: &CStr,
+) -> Option<(json::Owned, i32)> {
+    let mut next = profile.duplicate()?;
+    let mut entry = next.edit().into_field(c"items").into_at(index);
+    if entry.view().kind() != OBJECT {
+        return None;
+    }
+    entry.set_text(c"name", name);
+    entry.set_text(c"description", description);
+    Some((next, index))
+}
+
+struct EditedTemplate {
+    index: i32,
+    start: bool,
+}
+
+/// # Safety
+/// The dialog owner is live on the editor thread. The current template
+/// profile and drawing must be readable, with no other live mutable borrow.
+/// Treat the selection as an identity, never as a borrowed row.
+unsafe fn edit_template(owner: *mut c_void, selection: *mut Json) -> Option<EditedTemplate> {
+    let profile = unsafe { PlanRef::from_raw(app().templates.get()) };
+    let revision = TemplateRevision::capture(profile);
+    let items = profile.field(c"items");
+    let existing = if selection.is_null() {
+        None
+    } else {
+        Some(items.child_index(selection)?)
     };
-    if inspect_settings(&raw mut ui) {
-        let config: bool = option(pick, c"settings".as_ptr().cast_mut(), true);
-        let walls: bool = option(pick, c"walls".as_ptr().cast_mut(), true);
-        let layers: bool = flag(pick, c"layers".as_ptr().cast_mut());
-        if (config as i32) != 0 || (walls as i32) != 0 || (layers as i32) != 0 {
-            if import_settings(plan(), p, config, walls, layers) {
-                changed(true);
+    let mut draft = json::Owned::empty_object();
+    if let Some(index) = existing {
+        let entry = items.at(index);
+        draft.edit().set_text(c"name", entry.text(c"name"));
+        draft
+            .edit()
+            .set_text(c"description", entry.text(c"description"));
+    } else {
+        let initial = base_name(&DrawingPath::current(&app()));
+        draft.edit().set_text(
+            c"name",
+            if initial.is_empty() {
+                c"My Template"
             } else {
-                notice(wide_ptr!("Import would exceed 256 wall types or 999 saved views. No settings were changed."));
-            }
+                &initial
+            },
+        );
+        draft.edit().set_text(c"description", c"");
+    }
+    let title: &[u16] = if existing.is_some() {
+        wide_str!("Edit Template")
+    } else {
+        wide_str!("Save as Plan Template")
+    };
+    let metric = uses_metric(unsafe { PlanRef::from_raw(plan()) });
+    let mut fields = edit_fields(existing.is_some(), metric);
+    if !unsafe {
+        fields.edit_using(
+            title,
+            &mut draft,
+            Inspector {
+                owner,
+                ..Default::default()
+            },
+        )
+    } || !unsafe { revision.current() }
+    {
+        return None;
+    }
+    let fields = draft.view();
+    let name = simplify_name(fields.text(c"name"));
+    if name.is_empty() {
+        unsafe { notice(wide_ptr!("Enter a name for this template.")) };
+        return None;
+    }
+    let profile = unsafe { PlanRef::from_raw(app().templates.get()) };
+    let items = profile.field(c"items");
+    let prior = items.child_index(named_entry(items, &name).as_ptr().cast_mut());
+    let description = fields.text(c"description");
+    let next = if let Some(index) = existing {
+        if prior.is_some_and(|other| other != index) {
+            unsafe { notice(wide_ptr!("A template already uses that name.")) };
+            return None;
+        }
+        rename_template(profile, index, &name, description)
+    } else {
+        if prior.is_some()
+            && (unsafe {
+                native_prompt(
+                    owner,
+                    wide_ptr!("Replace the existing template with this name?"),
+                    wide_ptr!("Save as Plan Template"),
+                    4 | 32 | 256,
+                )
+            } != 6
+                || !unsafe { revision.current() })
+        {
+            return None;
+        }
+        let entry = TemplateEntry {
+            name: &name,
+            description,
+            defaults_only: !fields.flag(c"keep"),
+            replace: prior,
+        };
+        unsafe {
+            entry.prepare(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(app().templates.get()),
+                PlanRef::from_raw(plan()),
+            )
+        }
+    };
+    let Some(index) = (unsafe { publish_template(next) }) else {
+        unsafe { template_error() };
+        return None;
+    };
+    if existing.is_none() && fields.flag(c"default") {
+        let profile = unsafe { PlanRef::from_raw(app().templates.get()) };
+        let saved = TemplateRevision::capture(profile);
+        let choice = DefaultChoice::from_entry(profile.field(c"items").at(index));
+        unsafe { choice.save() };
+        if !unsafe { saved.current() } {
+            return None;
         }
     }
-    drop(pick);
+    Some(EditedTemplate {
+        index,
+        start: existing.is_none() && fields.flag(c"open"),
+    })
 }
 
-unsafe fn confirm_save_defaults(owner: *mut c_void, p: *mut Json, import: bool) -> bool {
-    let mut prompt: [u16; 512] = [0; 512];
-    let mut date: [u16; 32] = [0; 32];
-    let mut height: [u16; 64] = [0; 64];
-    let mut depth: [u16; 64] = [0; 64];
-    let mine: *mut Json = get(app().templates.get(), system_of(p));
-    let mut value: [i8; 64] = [0; 64];
-    plan_length(
-        &raw mut value as *mut i8,
-        num(settings(p), c"ceilingHeight".as_ptr().cast_mut()),
-        p,
-    );
-    write_wide(&mut height, fixed_cstr(&value));
-    plan_length(
-        &raw mut value as *mut i8,
-        num(settings(p), c"floorThickness".as_ptr().cast_mut()),
-        p,
-    );
-    write_wide(&mut depth, fixed_cstr(&value));
-    write_wide(&mut date, PlanRef::from_raw(mine).text(c"saved"));
-    date[10] = 0u16;
-    swprintf(  &raw mut prompt  as *mut u16 , (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%ls My Defaults for %ls plans%ls%ls?\n\nCeiling height %ls\nFloor structure %ls\n%d wall types, location and plan settings"),  if ! mine .is_null() { wide_ptr!("Replace") } else { (if  (import as i32) != 0  { wide_ptr!("Import") } else { wide_ptr!("Save") }) } ,  if  (metric_plan(p) as i32) != 0  { wide_ptr!("metric") } else { wide_ptr!("U.S.") } ,  if  ( *( &raw mut date  as *mut u16)  as i32) != 0  { wide_ptr!(" saved on ") } else { wide_ptr!("") } ,   &raw mut date  as *mut u16 ,   &raw mut height  as *mut u16 ,   &raw mut depth  as *mut u16 , count(get(p, c"wallTypes".as_ptr().cast_mut())));
-    if native_prompt(
-        owner,
-        &raw mut prompt as *mut u16,
-        if (import as i32) != 0 {
-            wide_ptr!("Import My Defaults")
-        } else {
-            wide_ptr!("Save My Defaults")
-        },
-        (1 | 32) as u32,
-    ) != 1
+/// A modal import only needs the source settings and definitions. Copy
+/// those fields before dispatching, not a borrowed preview or its geometry.
+fn settings_snapshot(source: PlanRef<'_>) -> json::Owned {
+    let mut snapshot = json::Owned::empty_object();
+    for key in [c"units", c"settings", c"wallTypes", c"layerSets"] {
+        snapshot.edit().copy_field(source, key);
+    }
+    snapshot
+}
+
+fn import_fields(source: PlanRef<'_>, metric: bool) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    let page = wide_str!("Import");
+    let system = if uses_metric(source) {
+        c"Metric"
+    } else {
+        c"U.S. units"
+    };
+    let suffix = if uses_metric(source) != metric {
+        c". The current plan keeps its units and display format."
+    } else {
+        c""
+    };
+    fields
+        .add(page, c"_units", wide_str!("Source units"), READ_FIELD)
+        .options(&bounded_label(&[system, suffix], 71));
+    let settings = source.settings();
+    for (key, label, value) in [
+        (
+            c"_ceiling",
+            wide_str!("Ceiling height").as_slice(),
+            settings.num(c"ceilingHeight"),
+        ),
+        (
+            c"_floor",
+            wide_str!("Floor structure").as_slice(),
+            settings.num(c"floorThickness"),
+        ),
+        (
+            c"_door",
+            wide_str!("Door width").as_slice(),
+            settings.field(c"door").num(c"width"),
+        ),
+    ] {
+        let value =
+            std::ffi::CString::new(plan_length_text(source, value).as_bytes()).unwrap_or_default();
+        fields.add(page, key, label, READ_FIELD).options(&value);
+    }
+    fields
+        .add(page, c"settings", wide_str!("Default settings"), CHECK_BOX)
+        .initial(1.);
+    let walls = format!("Wall types ({})", source.field(c"wallTypes").count())
+        .encode_utf16()
+        .collect::<Vec<_>>();
+    let layers = format!("Layer sets ({})", source.field(c"layerSets").count())
+        .encode_utf16()
+        .collect::<Vec<_>>();
+    fields.add(page, c"walls", &walls, CHECK_BOX).initial(1.);
+    fields.add(page, c"layers", &layers, CHECK_BOX);
+    fields
+        .add(page, c"_replace", wide_str!("Matching names"), READ_FIELD)
+        .options(c"Replace definitions and keep links.");
+    fields
+        .add(page, c"_history", wide_str!("Undo"), READ_FIELD)
+        .options(c"Layer sets stay in place after Undo.");
+    fields
+}
+
+/// # Safety
+/// The owner is a live dialog or the editor window. The editor thread
+/// exclusively owns the destination when the inspector returns.
+unsafe fn import_options(owner: *mut c_void, source: json::Owned) {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let metric = uses_metric(unsafe { PlanRef::from_raw(plan()) });
+    let mut fields = import_fields(source.view(), metric);
+    let mut draft = json::Owned::empty_object();
+    if !unsafe {
+        fields.edit_using(
+            wide_str!("Import Settings"),
+            &mut draft,
+            Inspector {
+                owner,
+                ..Default::default()
+            },
+        )
+    } || !mark.current()
+    {
+        return;
+    }
+    let selected = draft.view();
+    let choices = ImportChoices {
+        by_name: true,
+        settings: selected.option(c"settings", true),
+        walls: selected.option(c"walls", true),
+        layers: selected.flag(c"layers"),
+    };
+    if !choices.settings && !choices.walls && !choices.layers {
+        return;
+    }
+    if import_profile(
+        unsafe { PlanEdit::from_raw(plan()) },
+        source.view(),
+        choices,
+    ) {
+        unsafe { changed(true) };
+    } else {
+        unsafe {
+            notice(wide_ptr!(
+                "Import would exceed 256 wall types or 999 saved views. No settings were changed."
+            ))
+        };
+    }
+}
+
+fn defaults_prompt(source: PlanRef<'_>, profile: PlanRef<'_>, import: bool) -> Vec<u16> {
+    let existing = profile.field(template_units(source));
+    let action = if !existing.is_null() {
+        "Replace"
+    } else if import {
+        "Import"
+    } else {
+        "Save"
+    };
+    let system = if uses_metric(source) {
+        "metric"
+    } else {
+        "U.S."
+    };
+    let mut date = [0; 32];
+    write_wide(&mut date, existing.text(c"saved"));
+    let date = wide_content(&date[..10]);
+    let saved = if date.is_empty() {
+        String::new()
+    } else {
+        format!(" saved on {}", String::from_utf16_lossy(date))
+    };
+    let height = plan_length_text(source, source.settings().num(c"ceilingHeight"));
+    let depth = plan_length_text(source, source.settings().num(c"floorThickness"));
+    let count = source.field(c"wallTypes").count();
+    format!("{action} My Defaults for {system} plans{saved}?\n\nCeiling height {height}\nFloor structure {depth}\n{count} wall types, location and plan settings").encode_utf16().chain([0]).collect()
+}
+
+/// # Safety
+/// Run on the editor thread with a live dialog owner and profile. No
+/// reference into the drawing or the profile survives the prompt.
+unsafe fn confirm_save_defaults(owner: *mut c_void, source: json::Owned, import: bool) -> bool {
+    let profile = unsafe { PlanRef::from_raw(app().templates.get()) };
+    let revision = TemplateRevision::capture(profile);
+    let mut prompt = defaults_prompt(source.view(), profile, import);
+    let title = if import {
+        wide_ptr!("Import My Defaults")
+    } else {
+        wide_ptr!("Save My Defaults")
+    };
+    if unsafe { native_prompt(owner, prompt.as_mut_ptr(), title, 1 | 32) } != 1
+        || !unsafe { revision.current() }
     {
         return false;
     }
-    if save_defaults(p) {
+    let Some(mut next) = (unsafe { PlanRef::from_raw(app().templates.get()) }).duplicate() else {
+        return false;
+    };
+    write_defaults(next.edit(), source.view(), &timestamp());
+    if unsafe { store_templates(next) } {
         return true;
     }
-    template_error();
-    return false;
+    unsafe { template_error() };
+    false
 }
 
-const IMPORT_TEMPLATE: i32 = 0;
-const IMPORT_MINE: i32 = 1;
-const IMPORT_SETTINGS_FILE: i32 = 2;
-const IMPORT_US: i32 = 3;
-const IMPORT_METRIC: i32 = 4;
-unsafe fn read_template(owner: *mut c_void, mode: i32) -> *mut Json {
-    let Some(path) = (unsafe { choose_file(&[], false, "house", TEMPLATE_FILTER) }) else {
-        return null_mut();
+#[derive(Clone, Copy)]
+enum TemplateImport {
+    Library,
+    MyDefaults,
+    Settings,
+    ForUnit(bool),
+}
+
+/// # Safety
+/// Run on the owning editor thread. The editor and native owner must be
+/// available for the file dialog, migration and any confirmation prompts.
+unsafe fn read_template(owner: *mut c_void, mode: TemplateImport) -> Option<i32> {
+    let revision = TemplateRevision::capture(unsafe { PlanRef::from_raw(app().templates.get()) });
+    let path = unsafe { choose_file(&[], false, "house", TEMPLATE_FILTER) }?;
+    if !unsafe { revision.current() } {
+        return None;
+    }
+    let loaded = read_json_file(path.units()).and_then(|mut data| {
+        let info = data.view().field(c"templateInfo");
+        let units = info.text(c"units");
+        if matches!(units.to_bytes(), b"imperial" | b"metric") {
+            let units = units.to_owned();
+            data.edit().set_text(c"units", &units);
+        }
+        unsafe { PreviewDocument::load(data) }
+    });
+    let Some(doc) = loaded else {
+        unsafe { notice(wide_ptr!("Choose a valid Open Architect plan or template.")) };
+        return None;
     };
-    let mut d: Document = zeroed::<Document>();
-    let p = read_json_file(path.units()).map_or(null_mut(), json::Owned::into_raw);
-    let info = get(p, c"templateInfo".as_ptr().cast_mut());
-    let mut base = [0i8; 1024];
-    base_name(path.as_ptr(), base.as_mut_ptr());
-    if (is(
-        info,
-        c"units".as_ptr().cast_mut(),
-        c"metric".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            info,
-            c"units".as_ptr().cast_mut(),
-            c"imperial".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        setstr(
-            p,
-            c"units".as_ptr().cast_mut(),
-            text(info, c"units".as_ptr().cast_mut()),
-        );
-    }
-    if !load_doc(&raw mut d, p) {
-        notice(wide_ptr!("Choose a valid Open Architect plan or template."));
-        return null_mut::<Json>();
-    }
-    let mut added: *mut Json = null_mut::<Json>();
-    if (mode == IMPORT_METRIC || mode == IMPORT_US)
-        && (metric_plan(p) as i32) != ((mode == IMPORT_METRIC) as i32)
-    {
-        native_prompt(
-            owner,
-            if mode == IMPORT_METRIC {
+    let source = doc.drawing();
+    match mode {
+        TemplateImport::ForUnit(metric) if uses_metric(source) != metric => {
+            let message = if metric {
                 wide_ptr!("Choose a metric template for metric plans.")
             } else {
                 wide_ptr!("Choose a U.S. template for U.S. plans.")
-            },
-            wide_ptr!("Plan Templates"),
-            (0 | 64) as u32,
-        );
-    } else if mode == IMPORT_SETTINGS_FILE {
-        import_options(owner, p);
-    } else if mode == IMPORT_MINE {
-        confirm_save_defaults(owner, p, true);
+            };
+            unsafe { native_prompt(owner, message, wide_ptr!("Plan Templates"), 64) };
+            return None;
+        }
+        TemplateImport::Settings => {
+            unsafe { import_options(owner, settings_snapshot(source)) };
+            return None;
+        }
+        TemplateImport::MyDefaults => {
+            unsafe { confirm_save_defaults(owner, settings_snapshot(source), true) };
+            return None;
+        }
+        _ => (),
+    }
+    let info = source.field(c"templateInfo");
+    let title = info.text(c"name");
+    let mut name = if title.is_empty() {
+        simplify_name(&base_name(&path))
     } else {
-        let mut name: [i8; 1024] = [0; 1024];
-        let mut candidate: [i8; 1100] = [0; 1100];
-        simplify_name(
-            &raw mut name as *mut i8,
-            if (*text(info, c"name".as_ptr().cast_mut()) as i32) != 0 {
-                text(info, c"name".as_ptr().cast_mut())
-            } else {
-                (&raw mut base as *mut i8)
-            },
-        );
-        if (*(&raw mut name as *mut i8)) == 0 {
-            strcpy(
-                &raw mut name as *mut i8,
-                c"Imported Template".as_ptr().cast_mut(),
-            );
-        }
-        strcpy(&raw mut candidate as *mut i8, &raw mut name as *mut i8);
-        let items: *mut Json = get(app().templates.get(), c"items".as_ptr().cast_mut());
-        let mut twin: *mut Json = (if mode == IMPORT_TEMPLATE {
-            null_mut::<Json>()
-        } else {
-            same_name(items, &raw mut candidate as *mut i8)
-        });
-        if !twin.is_null()
-            && ((flag(twin, c"defaultsOnly".as_ptr().cast_mut()) as i32) != 0
-                || (metric_plan(get(twin, c"plan".as_ptr().cast_mut())) as i32)
-                    != (metric_plan(p) as i32))
-        {
-            twin = null_mut::<Json>();
-        }
-        if !twin.is_null()
-            && native_prompt(
+        simplify_name(title)
+    };
+    if name.is_empty() {
+        name = c"Imported Template".to_owned();
+    }
+    let items = unsafe { PlanRef::from_raw(app().templates.get()) }.field(c"items");
+    let found = named_entry(items, &name);
+    let replace = if matches!(mode, TemplateImport::ForUnit(_))
+        && !found.flag(c"defaultsOnly")
+        && uses_metric(found.field(c"plan")) == uses_metric(source)
+    {
+        items.child_index(found.as_ptr().cast_mut())
+    } else {
+        None
+    };
+    if replace.is_some() {
+        if unsafe {
+            native_prompt(
                 owner,
                 wide_ptr!("Replace the existing template of this name with the selected file?"),
                 wide_ptr!("Plan Templates"),
-                ((4 | 256) | 32) as u32,
-            ) != 6
+                4 | 256 | 32,
+            )
+        } != 6
+            || !unsafe { revision.current() }
         {
-            release_doc(&raw mut d);
-            return null_mut::<Json>();
+            return None;
         }
-        {
-            let mut i: i32 = 2;
-            while twin.is_null() && !same_name(items, &raw mut candidate as *mut i8).is_null() {
-                {
-                    let mut suffix: [i8; 24] = [0; 24];
-                    snprintf(
-                        &raw mut suffix as *mut i8,
-                        size_of::<[i8; 24]>(),
-                        c" (%d)".as_ptr().cast_mut(),
-                        i,
-                    );
-                    let mut keep: usize = 1023usize - strlen(&raw mut suffix as *mut i8);
-                    if strlen(&raw mut name as *mut i8) > keep {
-                        while keep != 0 && (((name[keep as usize] as u8) as i32) & 192) == 128 {
-                            keep -= 1;
-                        }
-                        name[keep as usize] = 0 as i8;
-                    }
-                    snprintf(
-                        &raw mut candidate as *mut i8,
-                        size_of::<[i8; 1100]>(),
-                        c"%s%s".as_ptr().cast_mut(),
-                        &raw mut name as *mut i8,
-                        &raw mut suffix as *mut i8,
-                    );
-                }
-                i += 1;
-            }
-        }
-        if store_entry(
-            p,
-            &raw mut candidate as *mut i8,
-            text(info, c"description".as_ptr().cast_mut()),
-            false,
-            twin,
-        ) {
-            added = same_name(
-                get(app().templates.get(), c"items".as_ptr().cast_mut()),
-                &raw mut candidate as *mut i8,
-            );
-        } else {
-            template_error();
-        }
+    } else {
+        name = imported_name(&name, items);
     }
-    release_doc(&raw mut d);
-    return added;
+    let entry = TemplateEntry {
+        name: &name,
+        description: info.text(c"description"),
+        defaults_only: false,
+        replace,
+    };
+    let next = unsafe {
+        entry.prepare(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().templates.get()),
+            source,
+        )
+    };
+    let added = unsafe { publish_template(next) };
+    if added.is_none() {
+        unsafe { template_error() };
+    }
+    added
 }
 
 fn template_document(
@@ -2580,15 +2562,12 @@ pub unsafe extern "C" fn template_preferences_edit(
     };
     if (*action) != 0 {
         let metric: bool = strcmp(action, c"metric".as_ptr().cast_mut()) == 0;
-        let added: *mut Json = read_template(
-            h,
-            if (metric as i32) != 0 {
-                IMPORT_METRIC
-            } else {
-                IMPORT_US
-            },
-        );
-        if !added.is_null() {
+        if let Some(index) = read_template(h, TemplateImport::ForUnit(metric)) {
+            let added = PlanRef::from_raw(app().templates.get())
+                .field(c"items")
+                .at(index)
+                .as_ptr()
+                .cast_mut();
             let key: *mut i8 = default_key(metric);
             let list: *mut Json = *lists.offset(metric as isize);
             if find_id(list, id(added)).is_null() {
@@ -2621,7 +2600,7 @@ pub unsafe extern "C" fn template_preferences_edit(
         c"imperial".as_ptr().cast_mut()
     };
     if flag(changes, c"_importMine".as_ptr().cast_mut()) {
-        read_template(h, IMPORT_MINE);
+        read_template(h, TemplateImport::MyDefaults);
     }
     if !get(app().templates.get(), key).is_null() {
         if flag(changes, c"_exportMine".as_ptr().cast_mut()) {
@@ -2751,10 +2730,10 @@ unsafe fn manage_defaults(h: *mut c_void, metric: bool) {
     .show(h);
     drop(rows);
     if  choice == 0  {
-confirm_save_defaults(h, plan(), false);
+confirm_save_defaults(h,settings_snapshot(PlanRef::from_raw(plan())),false);
 }
 else if  choice == 1  {
-read_template(h, IMPORT_MINE);
+read_template(h,TemplateImport::MyDefaults);
 }
 else if  choice == 2  {
 export_defaults(false, metric);
@@ -3160,18 +3139,21 @@ unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         (*d).result = t;
         EndDialog(h, 1i64);
     } else if control == 15 || control == 17 || control == 18 {
-        let mut start: bool = false;
-        let added: *mut Json = if control == 15 {
-            read_template(h, IMPORT_TEMPLATE)
+        let added = if control == 15 {
+            read_template(h, TemplateImport::Library).map(|index| EditedTemplate {
+                index,
+                start: false,
+            })
         } else {
-            edit_template(
-                h,
-                if control == 17 { t } else { null_mut::<Json>() },
-                &raw mut start,
-            )
+            edit_template(h, if control == 17 { t } else { null_mut() })
         };
-        if !added.is_null() {
-            if start {
+        if let Some(edit) = added {
+            let added = PlanRef::from_raw(app().templates.get())
+                .field(c"items")
+                .at(edit.index)
+                .as_ptr()
+                .cast_mut();
+            if edit.start {
                 (*d).result = added;
                 (*d).use_mine = {
                     let value = false;
@@ -3237,13 +3219,13 @@ unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         if ((*d).use_mine as i32) != 0
             && !get(app().templates.get(), system_of((*d).preview.plan)).is_null()
         {
-            let mut original: Document = zeroed::<Document>();
-            if load_doc(&raw mut original, plan_from_template(t, false)) {
-                import_options(h, original.plan);
+            if let Some(drawing) = open_template(PlanRef::from_raw(t), PlanRef::empty(), false)
+                .and_then(|plan| PreviewDocument::load(plan))
+            {
+                import_options(h, settings_snapshot(drawing.drawing()));
             }
-            release_doc(&raw mut original);
         } else {
-            import_options(h, (*d).preview.plan);
+            import_options(h, settings_snapshot(PlanRef::from_raw((*d).preview.plan)));
         }
     } else {
         return 0i64;
@@ -3269,43 +3251,51 @@ unsafe fn templates() {
     );
     preview_template(&raw mut d.preview, null_mut::<Json>());
     release_doc(&raw mut d.drawing);
-    if result == 1i64 && !d.result.is_null() {
-        if (install_plan(
+    if result == 1 && !d.result.is_null() {
+        let choice = DefaultChoice::from_entry(PlanRef::from_raw(d.result));
+        if install_plan(
             plan_from_template(d.result, d.use_mine),
             wide_ptr!(""),
             false,
-        ) as i32)
-            != 0
-            && (d.make_default as i32) != 0
+        ) && d.make_default
         {
-            default_choice(d.result);
+            choice.save();
         }
     }
 }
 
+/// # Safety
+/// Call on the editor thread with the live main window, current drawing,
+/// preferences and template library. The host must support modal dialogs.
 #[no_mangle]
 pub unsafe extern "C" fn template_command(cmd: i32) {
-    'cases1: {
-        match cmd {
-            USER_TEMPLATES => {
-                templates();
-            }
-            SAVE_TEMPLATE => {
-                let mut start: bool = false;
-                let t: *mut Json =
-                    edit_template(app().main.get(), null_mut::<Json>(), &raw mut start);
-                if !t.is_null() && (start as i32) != 0 {
-                    install_plan(plan_from_template(t, false), wide_ptr!(""), false);
+    if !on_editor_thread() {
+        return;
+    }
+    let owner = app().main.get();
+    match cmd {
+        USER_TEMPLATES => unsafe { templates() },
+        SAVE_TEMPLATE => {
+            let Some(edit) = (unsafe { edit_template(owner, null_mut()) }) else {
+                return;
+            };
+            if edit.start {
+                let entry = unsafe { PlanRef::from_raw(app().templates.get()) }
+                    .field(c"items")
+                    .at(edit.index);
+                if let Some(data) = open_template(entry, PlanRef::empty(), false) {
+                    unsafe { install_plan(data.into_raw(), wide_ptr!(""), false) };
                 }
             }
-            SAVE_DEFAULTS => {
-                confirm_save_defaults(app().main.get(), plan(), false);
-            }
-            IMPORT_DEFAULTS => {
-                read_template(app().main.get(), IMPORT_SETTINGS_FILE);
-            }
-            _ => {}
         }
+        SAVE_DEFAULTS => {
+            let draft = settings_snapshot(unsafe { PlanRef::from_raw(plan()) });
+            unsafe { confirm_save_defaults(owner, draft, false) };
+        }
+        IMPORT_DEFAULTS => {
+            unsafe { read_template(owner, TemplateImport::Settings) };
+        }
+        _ => (),
     }
 }
 
@@ -3314,6 +3304,54 @@ mod storage_tests {
     use super::*;
     fn profile(value: &[u8]) -> json::Owned {
         json::Owned::from_bytes(value).unwrap()
+    }
+
+    #[test]
+    fn template_names_ignore_surrounding_space_without_splitting_utf8() {
+        assert_eq!(
+            simplify_name(c"\t New\x0b  House \n").as_c_str(),
+            c"New House"
+        );
+        assert!(simplify_name(c"\x0c \r\n").is_empty());
+        let label = std::ffi::CString::new("屋".repeat(342)).unwrap();
+        let name = simplify_name(&label);
+        assert_eq!(name.to_str().unwrap().chars().count(), 340);
+        let mut list = json::Owned::empty_array();
+        list.edit().append_object().set_text(c"name", &name);
+        let second = imported_name(&name, list.view());
+        assert!(second.to_str().unwrap().ends_with(" (2)"));
+        assert_eq!(second.to_bytes().len(), 1021);
+        list.edit().append_object().set_text(c"name", &second);
+        assert!(imported_name(&name, list.view())
+            .to_str()
+            .unwrap()
+            .ends_with(" (3)"));
+    }
+
+    #[test]
+    fn template_titles_follow_the_last_extension_with_valid_windows_text() {
+        for (path, expected) in [
+            (r"C:\Plans\Site.v3.house", c"Site.v3"),
+            ("folder/.hidden", c".hidden"),
+            ("Décor", c"Décor"),
+            ("x/", c""),
+        ] {
+            let path = DrawingPath::new(&path.encode_utf16().collect::<Vec<_>>()).unwrap();
+            assert_eq!(base_name(&path).as_c_str(), expected);
+        }
+        let invalid = DrawingPath::new(&[0xd800, 65]).unwrap();
+        assert!(base_name(&invalid).is_empty());
+    }
+
+    #[test]
+    fn an_import_snapshot_owns_its_settings_and_omits_geometry() {
+        let mut source=profile(br#"{"units":"metric","walls":[1],"settings":{"floorThickness":16},"layerSets":[{}],"wallTypes":[{}]}"#);
+        let draft = settings_snapshot(source.view());
+        source.edit().unset(c"settings");
+        assert_eq!(draft.view().settings().num(c"floorThickness"), 16.);
+        assert_eq!(draft.view().field(c"layerSets").count(), 1);
+        assert_eq!(draft.view().field(c"wallTypes").count(), 1);
+        assert!(!draft.view().has(c"walls"));
     }
 
     #[test]
