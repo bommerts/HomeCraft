@@ -1545,17 +1545,21 @@ pub unsafe extern "C" fn paint_gl() {
     }
     if !gl::bind_window() {
         release_gl();
-        let dc: *mut c_void = GetDC(app().gl.get());
-        let mut r: tagRECT = tagRECT::default();
-        GetClientRect(app().gl.get(), &raw mut r);
+        let window = app().gl.get();
+        // SAFETY: no message loop runs while displaying this failure on the
+        // editor thread. Release the DC to this exact window on every exit.
+        let Some(dc) = ClientDc::acquire(window) else {
+            return;
+        };
+        let mut r = tagRECT::default();
+        GetClientRect(window, &mut r);
         DrawTextW(
-            dc,
+            dc.raw(),
             wide_ptr!("OpenGL could not initialize."),
             -1i32,
             &raw mut r,
             ((1 | 4) | 32) as u32,
         );
-        ReleaseDC(app().gl.get(), dc);
         return;
     }
     if let Some(frame) = gl::Frame::begin() {

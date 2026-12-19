@@ -1,39 +1,44 @@
 use crate::gl::{self, fixed::*};
 use crate::*;
-// Signed spacing in inches gives hatch direction. Concrete and block use both directions.
+use std::cell::RefCell;
+use std::ffi::{CStr, CString};
+use std::rc::Rc;
 
-#[no_mangle]
-pub unsafe extern "C" fn wall_layer_hatch(material0: *mut i8) -> f64 {
-    if strncmp(material0, c"block".as_ptr().cast_mut(), 5usize) == 0
-        || strncmp(material0, c"concrete".as_ptr().cast_mut(), 8usize) == 0
-    {
-        return 3.0f64;
+// Signed spacing in inches gives hatch direction. Concrete and block use both directions.
+pub(crate) fn layer_hatching(material: &CStr) -> f64 {
+    let key = material.to_bytes();
+    if key.starts_with(b"block") || key.starts_with(b"concrete") {
+        3.0
+    } else if key.starts_with(b"brick") {
+        1.5
+    } else if key.starts_with(b"stone") || key == b"flagstone" {
+        -2.25
+    } else {
+        0.0
     }
-    if strncmp(material0, c"brick".as_ptr().cast_mut(), 5usize) == 0 {
-        return 1.5f64;
-    }
-    if strncmp(material0, c"stone".as_ptr().cast_mut(), 5usize) == 0
-        || strcmp(material0, c"flagstone".as_ptr().cast_mut()) == 0
-    {
-        return -2.25f64;
-    }
-    return 0.0f64;
 }
 
+/// # Safety
+/// A non-null name must be terminated and readable for the call.
 #[no_mangle]
-pub unsafe extern "C" fn type_width(type_: *mut Json) -> f64 {
-    let type_ = PlanRef::from_raw(type_);
-
-    let mut width: f64 = 0.0f64;
-    let layers: PlanRef<'_> = type_.field(c"layers");
-    {
-        let mut i: i32 = 0;
-        while i < layers.count() {
-            width += layers.at(i).num(c"thickness");
-            i += 1;
-        }
+pub unsafe extern "C" fn wall_layer_hatch(material: *mut i8) -> f64 {
+    if material.is_null() {
+        return 0.0;
     }
-    return width;
+    layer_hatching(unsafe { CStr::from_ptr(material) })
+}
+
+pub(crate) fn wall_width(t: PlanRef<'_>) -> f64 {
+    t.field(c"layers")
+        .children()
+        .fold(0.0, |width, layer| width + layer.num(c"thickness"))
+}
+
+/// # Safety
+/// A non-null wall type must remain readable during the calculation.
+#[no_mangle]
+pub unsafe extern "C" fn type_width(t: *mut Json) -> f64 {
+    wall_width(unsafe { PlanRef::from_raw(t) })
 }
 
 #[no_mangle]
@@ -3565,1174 +3570,1119 @@ pub unsafe extern "C" fn wall_specification(w: *mut Json) -> bool {
     return true;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+// Only the modal registration owns a reference to this draft. A list selection
+// is an index, never a pointer into an array that can be compacted or replaced.
 struct TypeEditor {
-    pub layout: DialogLayout,
-    pub host: *mut c_void,
-    pub list: *mut c_void,
-    pub grid: *mut c_void,
-    pub types: *mut Json,
-    pub exterior: *mut Json,
-    pub interior: *mut Json,
-    pub usage: *mut Json,
-    pub index: i32,
-    pub layer: i32,
-    pub filling: bool,
-    pub headline_dirty: bool,
-    pub original_width: [u16; 80],
+    layout: DialogLayout,
+    host: *mut c_void,
+    list: *mut c_void,
+    grid: *mut c_void,
+    types: json::Owned,
+    exterior: i32,
+    interior: i32,
+    usage: std::collections::HashMap<CString, usize>,
+    pony: [CString; 2],
+    index: i32,
+    layer: i32,
+    headline_dirty: bool,
+    original_width: [u16; 80],
 }
-const TYPE_USES: [*mut i8; 5] = [
-    c"exterior".as_ptr().cast_mut(),
-    c"interior".as_ptr().cast_mut(),
-    c"foundation".as_ptr().cast_mut(),
-    c"railing".as_ptr().cast_mut(),
-    c"other".as_ptr().cast_mut(),
+
+const TYPE_USES: [&CStr; 5] = [
+    c"exterior",
+    c"interior",
+    c"foundation",
+    c"railing",
+    c"other",
 ];
-const USE_LABELS: [*mut u16; 5] = [
-    wide_ptr!("Exterior wall"),
-    wide_ptr!("Interior wall"),
-    wide_ptr!("Foundation wall"),
-    wide_ptr!("Railing"),
-    wide_ptr!("Other"),
+const USE_LABELS: [&[u16]; 5] = [
+    wide_str!("Exterior wall"),
+    wide_str!("Interior wall"),
+    wide_str!("Foundation wall"),
+    wide_str!("Railing"),
+    wide_str!("Other"),
 ];
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct WallsRecord1521 {
-    pub name: *mut i8,
-    pub depth: f64,
-}
-const STUD_SIZES: [WallsRecord1521; 6] = [
-    WallsRecord1521 {
-        name: c"2x3".as_ptr().cast_mut(),
-        depth: 2.5f64,
-    },
-    WallsRecord1521 {
-        name: c"2x4".as_ptr().cast_mut(),
-        depth: 3.5f64,
-    },
-    WallsRecord1521 {
-        name: c"2x6".as_ptr().cast_mut(),
-        depth: 5.5f64,
-    },
-    WallsRecord1521 {
-        name: c"2x8".as_ptr().cast_mut(),
-        depth: 7.25f64,
-    },
-    WallsRecord1521 {
-        name: c"2x10".as_ptr().cast_mut(),
-        depth: 9.25f64,
-    },
-    WallsRecord1521 {
-        name: c"2x12".as_ptr().cast_mut(),
-        depth: 11.25f64,
-    },
+
+const STUD_SIZES: [(&CStr, f64); 6] = [
+    (c"2x3", 2.5),
+    (c"2x4", 3.5),
+    (c"2x6", 5.5),
+    (c"2x8", 7.25),
+    (c"2x10", 9.25),
+    (c"2x12", 11.25),
 ];
-unsafe fn edited_type(d: *mut TypeEditor) -> *mut Json {
-    return at((*d).types, (*d).index);
-}
 
-unsafe fn used_type(d: *mut TypeEditor, t: *mut Json) -> bool {
-    let pony: *mut Json = get(settings(plan()), c"ponyDefaults".as_ptr().cast_mut());
-    return t.is_null()
-        || t == (*d).exterior
-        || t == (*d).interior
-        || num((*d).usage, id(t)) > 0.0f64
-        || (is(pony, c"lowerTypeId".as_ptr().cast_mut(), id(t)) as i32) != 0
-        || (is(pony, c"upperTypeId".as_ptr().cast_mut(), id(t)) as i32) != 0;
-}
-
-unsafe fn unused_count(d: *mut TypeEditor) -> i32 {
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count((*d).types) {
-            if !used_type(d, at((*d).types, i)) {
-                n += 1;
-            }
-            i += 1;
-        }
-    }
-    return n;
-}
-
-unsafe fn type_text(h: *mut c_void, child: i32, value: *mut i8, capacity: i32) -> bool {
-    let mut buf: [u16; 512] = [0; 512];
-    let mut len: i32 = (GetDlgItemTextW(
-        h,
-        child,
-        &raw mut buf as *mut u16,
-        ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-    ) as i32);
-    while len != 0 && iswctype(buf[(len - 1) as usize], 8u16) != 0 {
-        buf[{
-            len -= 1;
-            len
-        } as usize] = 0u16;
-    }
-    let mut p: *mut u16 = &raw mut buf as *mut u16;
-    while iswctype(*p, 8u16) != 0 {
-        p = p.add(1);
-    }
-    return ((*p as i32) != 0
-        && WideCharToMultiByte(
-            65001u32,
-            128u32,
-            p,
-            -1i32,
-            value,
-            capacity,
-            null_mut::<i8>(),
-            null_mut::<i32>(),
-        ) > 0);
-}
-
-unsafe fn type_title(types: *mut Json, t: *mut Json, name: *mut i8, duplicate: bool) {
-    let mut root: [u16; 400] = [0; 400];
-    let mut candidate: [u16; 430] = [0; 430];
-    let mut test: [u16; 512] = [0; 512];
-    wide_source(&mut root, name);
-    if (*(&raw mut root as *mut u16)) == 0 {
-        wcscpy(&raw mut root as *mut u16, wide_ptr!("New Wall Type"));
+fn type_title(types: PlanRef<'_>, edited: PlanRef<'_>, name: &CStr, duplicate: bool) -> CString {
+    let mut base = [0; 400];
+    write_wide(&mut base, name);
+    let mut root = wide_content(&base).to_vec();
+    if root.is_empty() {
+        root.extend("New Wall Type".encode_utf16());
     }
     if duplicate {
-        let mut suffix: *mut u16 = wcsrchr(&raw mut root as *mut u16, 40u16);
-        if !suffix.is_null()
-            && suffix > (&raw mut root as *mut u16)
-            && (root[(wcslen(&raw mut root as *mut u16) - 1usize) as usize] as i32)
-                == (41u16 as i32)
-        {
-            while suffix > (&raw mut root as *mut u16)
-                && iswctype(*suffix.offset(-1i32 as isize), 8u16) != 0
-            {
-                suffix = suffix.sub(1);
-            }
-            if suffix > (&raw mut root as *mut u16) {
-                (*suffix) = 0u16;
+        if root.last() == Some(&u16::from(b')')) {
+            if let Some(mut i) = root.iter().rposition(|&ch| ch == u16::from(b'(')) {
+                while i > 0 && wide_space(root[i - 1]) {
+                    i -= 1;
+                }
+                if i != 0 {
+                    root.truncate(i);
+                }
             }
         }
-        wcscat(&raw mut root as *mut u16, wide_ptr!(" Copy"));
+        root.extend(" Copy".encode_utf16());
     }
-    {
-        let mut n: i32 = 1;
-        'cycle2: loop {
-            {
-                if n == 1 {
-                    wcscpy(&raw mut candidate as *mut u16, &raw mut root as *mut u16);
-                } else {
-                    swprintf(
-                        &raw mut candidate as *mut u16,
-                        (((size_of::<[u16; 430]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("%ls %d"),
-                        &raw mut root as *mut u16,
-                        n,
-                    );
-                }
-                let mut used: bool = false;
-                {
-                    let mut i: i32 = 0;
-                    'cycle3: while i < count(types) {
-                        {
-                            let other: *mut Json = at(types, i);
-                            if other == t {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            write_wide(&mut test, PlanRef::from_raw(other).text(c"name"));
-                            if CompareStringOrdinal(
-                                &raw mut candidate as *mut u16,
-                                -1i32,
-                                &raw mut test as *mut u16,
-                                -1i32,
-                                1,
-                            ) == 2
-                            {
-                                used = true;
-                                break 'cycle3;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                if !used {
-                    break 'cycle2;
-                }
-            }
-            n += 1;
+    let mut candidate = root.clone();
+    let mut number = 1;
+    while types.children().any(|other| {
+        if other.same_node(edited) {
+            return false;
         }
+        let mut test = [0; 512];
+        write_wide(&mut test, other.text(c"name"));
+        same_windows_text(&candidate, &test)
+    }) {
+        number += 1;
+        candidate.truncate(root.len());
+        candidate.extend(format!(" {number}").encode_utf16());
     }
-    let mut result: [i8; 1800] = [0; 1800];
-    if (WideCharToMultiByte(
-        65001u32,
-        0u32,
-        &raw mut candidate as *mut u16,
-        -1i32,
-        &raw mut result as *mut i8,
-        (size_of::<[i8; 1800]>() as i32),
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    ) != 0)
-    {
-        setstr(t, c"name".as_ptr().cast_mut(), &raw mut result as *mut i8);
+    // The bounded input stopped at the first zero and the suffix has none.
+    CString::new(String::from_utf16_lossy(&candidate)).unwrap_or_default()
+}
+
+fn default_layers(mut t: PlanEdit<'_>) {
+    t.set_text(c"use", c"interior");
+    t.set_number(c"main", 1.0);
+    t.default_array(c"layers");
+    let mut layers = t.field(c"layers");
+    for stud in [false, true, false] {
+        let mut l = layers.append_object();
+        l.set_text(c"name", if stud { c"2x4 Studs" } else { c"Drywall" });
+        l.set_text(c"role", if stud { c"framing" } else { c"standard" });
+        l.set_text(c"material", if stud { c"lumber-spf" } else { c"drywall" });
+        l.set_number(c"thickness", if stud { 3.5 } else { 0.5 });
+        if stud {
+            l.set_text(c"stud", c"2x4");
+            l.set_number(c"spacing", 16.0);
+        }
     }
 }
 
-unsafe fn new_wall_definition(d: *mut TypeEditor, src: *mut Json) -> *mut Json {
-    if count((*d).types) >= MAX_WALL_TYPES {
-        return null_mut::<Json>();
+impl TypeEditor {
+    fn new(plan: PlanRef<'_>) -> Option<Self> {
+        let types = plan.field(c"wallTypes");
+        if types.kind() != ARRAY || types.count() == 0 {
+            return None;
+        }
+        let settings = plan.settings();
+        let find = |key| {
+            types
+                .children()
+                .position(|t| t.id() == settings.text(key))
+                .map(|i| i as i32)
+        };
+        let exterior = find(c"exteriorWallType").unwrap_or(0);
+        let interior = find(c"interiorWallType").unwrap_or(exterior);
+        let mut usage = std::collections::HashMap::new();
+        for wall in plan.field(c"walls").children() {
+            let main = wall.text(c"typeId");
+            let lower = wall.field(c"pony").text(c"lowerTypeId");
+            if !main.is_empty() {
+                *usage.entry(main.to_owned()).or_default() += 1;
+            }
+            if !lower.is_empty() && lower != main {
+                *usage.entry(lower.to_owned()).or_default() += 1;
+            }
+        }
+        let pony = settings.field(c"ponyDefaults");
+        Some(Self {
+            types: types.duplicate()?,
+            exterior,
+            interior,
+            usage,
+            pony: [c"lowerTypeId", c"upperTypeId"].map(|name| pony.text(name).to_owned()),
+            index: exterior,
+            layer: 0,
+            headline_dirty: false,
+            original_width: [0; 80],
+            layout: DialogLayout::default(),
+            host: null_mut(),
+            list: null_mut(),
+            grid: null_mut(),
+        })
     }
-    let t: *mut Json = push(
-        (*d).types,
-        if !src.is_null() {
-            copy(src)
+
+    fn current(&self) -> PlanRef<'_> {
+        self.types.view().at(self.index)
+    }
+
+    fn layers(&self) -> PlanRef<'_> {
+        self.current().field(c"layers")
+    }
+
+    fn uses(&self, t: PlanRef<'_>) -> usize {
+        self.usage.get(t.id()).copied().unwrap_or(0)
+    }
+
+    fn used(&self, index: i32) -> bool {
+        let t = self.types.view().at(index);
+        t.is_null()
+            || index == self.exterior
+            || index == self.interior
+            || self.uses(t) > 0
+            || self.pony.iter().any(|id| id.as_c_str() == t.id())
+    }
+
+    fn create(&mut self, copy: bool) {
+        let types = self.types.view();
+        if types.count() >= MAX_WALL_TYPES {
+            return;
+        }
+        let mut draft = if copy {
+            let Some(t) = self.current().duplicate() else {
+                return;
+            };
+            t
         } else {
-            node(OBJECT)
-        },
-    );
-    assign_entity_id(t, c"wallTypes".as_ptr().cast_mut());
-    type_title(
-        (*d).types,
-        t,
-        if !src.is_null() {
-            text(src, c"name".as_ptr().cast_mut())
-        } else {
-            c"New Wall Type".as_ptr().cast_mut()
-        },
-        (src != (null_mut::<c_void>() as *mut Json)),
-    );
-    if src.is_null() {
-        setstr(
-            t,
-            c"use".as_ptr().cast_mut(),
-            c"interior".as_ptr().cast_mut(),
-        );
-        setnum(t, c"main".as_ptr().cast_mut(), 1.0f64);
-        let layers: *mut Json = put(t, c"layers".as_ptr().cast_mut(), node(ARRAY));
-        {
-            let mut i: i32 = 0;
-            while i < 3 {
-                {
-                    let l: *mut Json = push(layers, node(OBJECT));
-                    let stud: bool = i == 1;
-                    setstr(
-                        l,
-                        c"name".as_ptr().cast_mut(),
-                        if (stud as i32) != 0 {
-                            c"2x4 Studs".as_ptr().cast_mut()
-                        } else {
-                            c"Drywall".as_ptr().cast_mut()
-                        },
-                    );
-                    setstr(
-                        l,
-                        c"role".as_ptr().cast_mut(),
-                        if (stud as i32) != 0 {
-                            c"framing".as_ptr().cast_mut()
-                        } else {
-                            c"standard".as_ptr().cast_mut()
-                        },
-                    );
-                    setstr(
-                        l,
-                        c"material".as_ptr().cast_mut(),
-                        if (stud as i32) != 0 {
-                            c"lumber-spf".as_ptr().cast_mut()
-                        } else {
-                            c"drywall".as_ptr().cast_mut()
-                        },
-                    );
-                    setnum(
-                        l,
-                        c"thickness".as_ptr().cast_mut(),
-                        if (stud as i32) != 0 { 3.5f64 } else { 0.5f64 },
-                    );
-                    if stud {
-                        setstr(l, c"stud".as_ptr().cast_mut(), c"2x4".as_ptr().cast_mut());
-                        setnum(l, c"spacing".as_ptr().cast_mut(), 16.0f64);
-                    }
-                }
-                i += 1;
-            }
+            json::Owned::empty_object()
+        };
+        let title = type_title(types, PlanRef::empty(), draft.view().text(c"name"), copy);
+        draft.edit().set_text(c"id", &entity_name(b'w'));
+        draft.edit().set_text(c"name", &title);
+        if !copy {
+            default_layers(draft.edit());
+        }
+        if self.types.edit().append_owned(draft) {
+            self.index = self.types.view().count() - 1;
         }
     }
-    return t;
+
+    fn removals(&self, bulk: bool) -> Option<(Vec<bool>, Vec<u16>)> {
+        let types = self.types.view();
+        let keep: Vec<_> = (0..types.count())
+            .map(|i| (!bulk && i != self.index) || self.used(i))
+            .collect();
+        let n = keep.iter().filter(|&&k| !k).count();
+        if n == 0 || n >= keep.len() {
+            return None;
+        }
+        let mut prompt = Vec::new();
+        let mut name = [0; 512];
+        if bulk {
+            let plural = if n == 1 { "" } else { "s" };
+            prompt.extend(format!("Delete {n} unused wall type{plural}?").encode_utf16());
+            for (i, &retained) in keep.iter().enumerate() {
+                if retained {
+                    continue;
+                }
+                write_wide(&mut name, types.at(i as i32).text(c"name"));
+                let row = wide_content(&name);
+                if prompt.len() + row.len() + 16 >= 2048 || i > 36 {
+                    prompt.extend("\n...".encode_utf16());
+                    break;
+                }
+                prompt.push(10);
+                prompt.extend_from_slice(row);
+            }
+        } else {
+            write_wide(&mut name, self.current().text(c"name"));
+            prompt.extend("Delete the wall type \"".encode_utf16());
+            prompt.extend_from_slice(wide_content(&name));
+            prompt.extend("\"?".encode_utf16());
+        }
+        prompt.push(0);
+        Some((keep, prompt))
+    }
+
+    fn retain(&mut self, keep: &[bool]) {
+        if keep.len() != self.types.view().count() as usize
+            || keep
+                .iter()
+                .enumerate()
+                .any(|(i, &keep)| !keep && self.used(i as i32))
+        {
+            return;
+        }
+        let remap = |index: i32| {
+            let i = index as usize;
+            if keep.get(i) == Some(&true) {
+                keep[..i].iter().filter(|&&v| v).count() as i32
+            } else {
+                0
+            }
+        };
+        self.index = remap(self.index);
+        self.exterior = remap(self.exterior);
+        self.interior = remap(self.interior);
+        self.types.edit().retain_slots(keep);
+    }
+
+    fn apply(self, mut plan: PlanEdit<'_>) -> bool {
+        let types = self.types.view();
+        let exterior = types.at(self.exterior);
+        let interior = types.at(self.interior);
+        let settings = plan.view().settings();
+        if exterior.is_null()
+            || interior.is_null()
+            || (types.stamp(0) == plan.view().field(c"wallTypes").stamp(0)
+                && settings.is(c"exteriorWallType", exterior.id())
+                && settings.is(c"interiorWallType", interior.id()))
+        {
+            return false;
+        }
+        let mut settings = plan.field(c"settings");
+        settings.set_text(c"exteriorWallType", exterior.id());
+        settings.set_text(c"interiorWallType", interior.id());
+        settings.set_number(c"exteriorWallThickness", wall_width(exterior));
+        settings.set_number(c"interiorWallThickness", wall_width(interior));
+        let mut walls = plan.field(c"walls");
+        for i in 0..walls.view().count() {
+            let mut w = walls.at(i);
+            let name = w.view().text(c"typeId");
+            if name.is_empty() {
+                continue;
+            }
+            let width = wall_width(types.find_id(name));
+            if width > 0.0 && (width - w.view().num(c"thickness")).abs() > 1e-6 {
+                w.set_number(c"thickness", width);
+            }
+        }
+        plan.replace(c"wallTypes", self.types);
+        true
+    }
 }
 
-unsafe fn invalid_type(d: *mut TypeEditor, child: i32, reason: *mut u16) -> bool {
-    SetDlgItemTextW((*d).host, 31, reason);
-    let control: *mut c_void = GetDlgItem((*d).host, child);
-    SetFocus(control);
-    SendMessageW(control, 177u32, 0u64, -1i32 as i64);
-    return false;
+fn field_text(display: &[u16]) -> Option<CString> {
+    let text = wide_content(display);
+    let first = text.iter().position(|&c| !wide_space(c))?;
+    let last = text.iter().rposition(|&c| !wide_space(c))?;
+    CString::new(String::from_utf16(&text[first..=last]).ok()?).ok()
 }
 
-unsafe fn read_type(d: *mut TypeEditor) -> bool {
-    if !(*d).headline_dirty {
+impl TypeEditor {
+    fn read_headline(
+        &mut self,
+        name: &[u16],
+        width: &[u16],
+        kind: i32,
+        units: i32,
+    ) -> Result<(), (i32, &'static [u16])> {
+        let t = self.current();
+        let main = t.num(c"main") as i32;
+        let middle = self.layers().at(main);
+        if middle.is_null() {
+            return Err((
+                18,
+                wide_str!("Keep one main layer at least 1/16 inch thick."),
+            ));
+        }
+        let name = field_text(name)
+            .ok_or((16, wide_str!("Enter a name for this wall type.").as_slice()))?;
+        let title = (!t.is(c"name", &name)).then(|| type_title(self.types.view(), t, &name, false));
+        let new_width = if wide_content(width) == wide_content(&self.original_width) {
+            None
+        } else {
+            let total = field_text(width)
+                .and_then(|s| field_number(&s, POSITIVE, units))
+                .filter(|&x| x > 0.0 && x <= 1200.0)
+                .ok_or((
+                    18,
+                    wide_str!("Enter a total thickness between 1/16 inch and 100 feet.").as_slice(),
+                ))?;
+            let adjusted = (middle.num(c"thickness") + total) - wall_width(t);
+            if !adjusted.is_finite() || adjusted < 0.0625 - 1e-7 {
+                return Err((
+                    18,
+                    wide_str!("This thickness leaves less than 1/16 inch for the main layer."),
+                ));
+            }
+            Some((adjusted * 10000.0).round() * 0.0001)
+        };
+        let mut types = self.types.edit();
+        let mut t = types.at(self.index);
+        if let Some(adjusted) = new_width {
+            t.field(c"layers")
+                .at(main)
+                .set_number(c"thickness", adjusted);
+        }
+        if let Some(title) = title {
+            t.set_text(c"name", &title);
+        }
+        if let Some(&usage) = TYPE_USES.get(kind as usize) {
+            if usage != c"other" || !t.view().field(c"use").is_null() {
+                t.set_text(c"use", usage);
+            }
+        }
+        self.headline_dirty = false;
+        Ok(())
+    }
+}
+
+unsafe fn read_type(d: &mut TypeEditor, window: DialogWindow<'_>) -> bool {
+    if !d.headline_dirty {
         return true;
     }
-    let t: *mut Json = edited_type(d);
-    let main0: *mut Json = at(
-        get(t, c"layers".as_ptr().cast_mut()),
-        num(t, c"main".as_ptr().cast_mut()) as i32,
-    );
-    if t.is_null() || main0.is_null() {
+    let h = window.handle;
+    let mut name = [0; 512];
+    let mut width = [0; 256];
+    // SAFETY: both buffers are local, with capacities in UTF-16 units.
+    unsafe { GetDlgItemTextW(h, 16, name.as_mut_ptr(), name.len() as i32) };
+    if !window.is_live() {
         return false;
     }
-    let mut name: [i8; 1600] = [0; 1600];
-    let mut measure: [i8; 512] = [0; 512];
-    if !type_text(
-        (*d).host,
-        16,
-        &raw mut name as *mut i8,
-        (size_of::<[i8; 1600]>() as i32),
-    ) {
-        return invalid_type(d, 16, wide_ptr!("Enter a name for this wall type."));
+    unsafe { GetDlgItemTextW(h, 18, width.as_mut_ptr(), width.len() as i32) };
+    if !window.is_live() {
+        return false;
     }
-    let mut display: [u16; 256] = [0; 256];
-    GetDlgItemTextW(
-        (*d).host,
-        18,
-        &raw mut display as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-    );
-    if wcscmp(
-        &raw mut display as *mut u16,
-        &raw mut (*d).original_width as *mut u16,
-    ) != 0
+    let kind = unsafe { SendDlgItemMessageW(h, 17, 327, 0, 0) } as i32;
+    if !window.is_live() {
+        return false;
+    }
+    let units = plan_units(unsafe { PlanRef::from_raw(plan()) });
+    if let Err((child, reason)) = d.read_headline(&name, &width, kind, units) {
+        // SAFETY: each validation error uses a static terminated string.
+        unsafe { SetDlgItemTextW(h, 31, reason.as_ptr().cast_mut()) };
+        if window.is_live() {
+            unsafe { SetFocus(GetDlgItem(h, child)) };
+        }
+        if window.is_live() {
+            unsafe { SendDlgItemMessageW(h, child, 177, 0, -1) };
+        }
+        return false;
+    }
+    true
+}
+
+fn layer_buttons_enabled(t: PlanRef<'_>, k: i32) -> [bool; 7] {
+    let layers = t.field(c"layers");
+    let n = layers.count();
+    let layer = layers.at(k);
+    let valid = !layer.is_null();
+    [
+        valid,
+        valid && t.num(c"main") != f64::from(k) && layer.num(c"thickness") >= 0.0625,
+        valid && k > 0,
+        valid && k + 1 < n,
+        valid && n < 64,
+        valid && n > 1,
+        n < 64,
+    ]
+}
+
+unsafe fn layer_buttons(d: &TypeEditor, window: DialogWindow<'_>) {
+    let h = window.handle;
+    for (i, enabled) in layer_buttons_enabled(d.current(), d.layer)
+        .into_iter()
+        .enumerate()
     {
-        let mut width: f64 = 0.0f64;
-        if (!type_text(
-            (*d).host,
-            18,
-            &raw mut measure as *mut i8,
-            (size_of::<[i8; 512]>() as i32),
-        ) || !read_field_number(
-            &raw mut measure as *mut i8,
-            POSITIVE,
-            units(plan()),
-            &raw mut width,
-        ) || !(fpclassify(2, 1, -1i32, -2i32, 0, width as f64) <= 0)
-            || width <= 0.0f64
-            || width > 1200.0f64)
-        {
-            return invalid_type(
-                d,
-                18,
-                wide_ptr!("Enter a total thickness between 1/16 inch and 100 feet."),
-            );
+        if !window.is_live() {
+            return;
         }
-        let main_width: f64 =
-            (num(main0, c"thickness".as_ptr().cast_mut()) + width) - type_width(t);
-        if main_width < 0.0625f64 - 1e-07f64 {
-            return invalid_type(
-                d,
-                18,
-                wide_ptr!("This thickness leaves less than 1/16 inch for the main layer."),
-            );
-        }
-        setnum(
-            main0,
-            c"thickness".as_ptr().cast_mut(),
-            round(main_width * 10000.0f64) * 0.0001f64,
+        unsafe { EnableWindow(GetDlgItem(h, 23 + i as i32), i32::from(enabled)) };
+    }
+    if window.is_live() {
+        unsafe { InvalidateRect(GetDlgItem(h, 30), null_mut(), 0) };
+    }
+}
+
+fn layer_cells(
+    l: PlanRef<'_>,
+    main: bool,
+    plan: PlanRef<'_>,
+    library: PlanRef<'_>,
+) -> [Vec<u16>; 7] {
+    let role = l.text(c"role");
+    let air = role == c"air";
+    let thickness = plan_length_text(plan, l.num(c"thickness"));
+    let mut name = [0; 1024];
+    let mut material = [0; 1024];
+    write_wide(&mut name, l.text(c"name"));
+    if !air {
+        let id = l.text(c"material");
+        let def = material_named(library, plan, id);
+        write_wide(
+            &mut material,
+            if def.is_null() { id } else { def.text(c"name") },
         );
     }
-    if !is(t, c"name".as_ptr().cast_mut(), &raw mut name as *mut i8) {
-        type_title((*d).types, t, &raw mut name as *mut i8, false);
-    }
-    let use_: i32 = (SendMessageW(GetDlgItem((*d).host, 17), 327u32, 0u64, 0i64) as u32) as i32;
-    if (use_ >= 0
-        && use_ < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)
-        && (!(strcmp(TYPE_USES[use_ as usize], c"other".as_ptr().cast_mut()) == 0)
-            || !get(t, c"use".as_ptr().cast_mut()).is_null()))
-    {
-        setstr(t, c"use".as_ptr().cast_mut(), TYPE_USES[use_ as usize]);
-    }
-    (*d).headline_dirty = false;
-    return true;
-}
-
-unsafe fn layer_buttons(d: *mut TypeEditor) {
-    let t: *mut Json = edited_type(d);
-    let layers: *mut Json = get(t, c"layers".as_ptr().cast_mut());
-    let l: *mut Json = at(layers, (*d).layer);
-    let k: i32 = (*d).layer;
-    let n: i32 = count(layers);
-    let h: *mut c_void = (*d).host;
-    EnableWindow(
-        GetDlgItem(h, 23),
-        ((l != (null_mut::<c_void>() as *mut Json)) as i32),
-    );
-    EnableWindow(
-        GetDlgItem(h, 24),
-        (!l.is_null()
-            && num(t, c"main".as_ptr().cast_mut()) != (k as f64)
-            && num(l, c"thickness".as_ptr().cast_mut()) >= 0.0625f64) as i32,
-    );
-    EnableWindow(GetDlgItem(h, 25), (!l.is_null() && k > 0) as i32);
-    EnableWindow(GetDlgItem(h, 26), ((!l.is_null() && k + 1 < n) as i32));
-    EnableWindow(GetDlgItem(h, 27), ((!l.is_null() && n < 64) as i32));
-    EnableWindow(GetDlgItem(h, 28), (!l.is_null() && n > 1) as i32);
-    EnableWindow(GetDlgItem(h, 29), ((n < 64) as i32));
-    InvalidateRect(GetDlgItem(h, 30), null_mut::<tagRECT>(), 0);
-}
-
-unsafe fn layer_role(l: *mut Json) -> *mut u16 {
-    return if (is(l, c"role".as_ptr().cast_mut(), c"air".as_ptr().cast_mut()) as i32) != 0 {
-        wide_ptr!("Air gap")
-    } else {
-        (if (is(
-            l,
-            c"role".as_ptr().cast_mut(),
-            c"framing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            wide_ptr!("Framing")
-        } else {
-            (if (is(
-                l,
-                c"role".as_ptr().cast_mut(),
-                c"cladding".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                wide_ptr!("Cladding")
-            } else {
-                wide_ptr!("Standard")
-            })
-        })
+    let role_label = match role.to_bytes() {
+        b"air" => "Air gap",
+        b"framing" => "Framing",
+        b"cladding" => "Cladding",
+        _ => "Standard",
     };
-}
-
-unsafe fn fill_layers(d: *mut TypeEditor) {
-    let t: *mut Json = edited_type(d);
-    let layers: *mut Json = get(t, c"layers".as_ptr().cast_mut());
-    let grid: *mut c_void = (*d).grid;
-    SendMessageW(grid, 11u32, 0u64, 0i64);
-    (SendMessageW(grid, (4096 + 9) as u32, 0u64, 0i64) as i32);
-    {
-        let mut i: i32 = 0;
-        while i < count(layers) {
-            {
-                let l: *mut Json = at(layers, i);
-                let main0: bool = num(t, c"main".as_ptr().cast_mut()) == (i as f64);
-                let mut buf: [u16; 1024] = [0; 1024];
-                let mut r: tagLVITEMW = tagLVITEMW {
-                    mask: 1u32,
-                    iItem: i,
-                    pszText: if (main0 as i32) != 0 {
-                        wide_ptr!("Yes")
-                    } else {
-                        wide_ptr!("")
-                    },
-                    ..Default::default()
-                };
-                (SendMessageW(grid, (4096 + 77) as u32, 0u64, &raw mut r as i64) as i32);
-                write_wide(&mut buf, PlanRef::from_raw(l).text(c"name"));
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 1;
-                    _macro_lvi.pszText = &raw mut buf as *mut u16;
-                    SendMessageW(
-                        grid,
-                        (4096 + 116) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                let mut length0: [i8; 64] = [0; 64];
-                plan_length(
-                    &raw mut length0 as *mut i8,
-                    num(l, c"thickness".as_ptr().cast_mut()),
-                    plan(),
-                );
-                write_wide(&mut buf, fixed_cstr(&length0));
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 2;
-                    _macro_lvi.pszText = &raw mut buf as *mut u16;
-                    SendMessageW(
-                        grid,
-                        (4096 + 116) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                if !is(l, c"role".as_ptr().cast_mut(), c"air".as_ptr().cast_mut()) {
-                    let material0: *mut Json = material_def(
-                        scene_library(),
-                        plan(),
-                        text(l, c"material".as_ptr().cast_mut()),
-                    );
-                    wide_source(
-                        &mut buf,
-                        if !material0.is_null() {
-                            text(material0, c"name".as_ptr().cast_mut())
-                        } else {
-                            text(l, c"material".as_ptr().cast_mut())
-                        },
-                    );
-                    {
-                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                        _macro_lvi.iSubItem = 3;
-                        _macro_lvi.pszText = &raw mut buf as *mut u16;
-                        SendMessageW(
-                            grid,
-                            (4096 + 116) as u32,
-                            i as u64,
-                            &raw mut _macro_lvi as i64,
-                        );
-                    }
-                    {
-                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                        _macro_lvi.iSubItem = 6;
-                        _macro_lvi.pszText =
-                            if (flag(l, c"insulation".as_ptr().cast_mut()) as i32) != 0 {
-                                wide_ptr!("Yes")
-                            } else {
-                                wide_ptr!("No")
-                            };
-                        SendMessageW(
-                            grid,
-                            (4096 + 116) as u32,
-                            i as u64,
-                            &raw mut _macro_lvi as i64,
-                        );
-                    }
-                }
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 4;
-                    _macro_lvi.pszText = layer_role(l);
-                    SendMessageW(
-                        grid,
-                        (4096 + 116) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                if is(
-                    l,
-                    c"role".as_ptr().cast_mut(),
-                    c"framing".as_ptr().cast_mut(),
-                ) {
-                    let mut stud: [u16; 64] = [0; 64];
-                    let mut space: [u16; 80] = [0; 80];
-                    write_wide(&mut stud, PlanRef::from_raw(l).text(c"stud"));
-                    plan_length(
-                        &raw mut length0 as *mut i8,
-                        number(l, c"spacing".as_ptr().cast_mut(), 16.0f64),
-                        plan(),
-                    );
-                    write_wide(&mut space, fixed_cstr(&length0));
-                    swprintf(
-                        &raw mut buf as *mut u16,
-                        (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("%ls @ %ls"),
-                        &raw mut stud as *mut u16,
-                        &raw mut space as *mut u16,
-                    );
-                    {
-                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                        _macro_lvi.iSubItem = 5;
-                        _macro_lvi.pszText = &raw mut buf as *mut u16;
-                        SendMessageW(
-                            grid,
-                            (4096 + 116) as u32,
-                            i as u64,
-                            &raw mut _macro_lvi as i64,
-                        );
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    (*d).layer = clamp((*d).layer as f64, 0.0f64, (count(layers) - 1) as f64) as i32;
-    {
-        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-        _macro_lvi.stateMask = (2 | 1) as u32;
-        _macro_lvi.state = (2 | 1) as u32;
-        SendMessageW(
-            grid,
-            (4096 + 43) as u32,
-            (*d).layer as u64,
-            &raw mut _macro_lvi as i64,
-        );
-    }
-    (SendMessageW(
-        grid,
-        (4096 + 19) as u32,
-        (*d).layer as u64,
-        (((((((0u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-    SendMessageW(grid, 11u32, 1u64, 0i64);
-    InvalidateRect(grid, null_mut::<tagRECT>(), 1);
-    layer_buttons(d);
-}
-
-unsafe fn show_type(d: *mut TypeEditor, reset_layer: bool) {
-    (*d).filling = true;
-    let h: *mut c_void = (*d).host;
-    let top: i32 = (SendMessageW((*d).list, 398u32, 0u64, 0i64) as u32) as i32;
-    let mut extent: i32 = 0;
-    SendMessageW((*d).list, 11u32, 0u64, 0i64);
-    ((SendMessageW((*d).list, 388u32, 0u64, 0i64) as u32) as i32);
-    let dc: *mut c_void = GetDC((*d).list);
-    let old: *mut c_void = SelectObject(
-        dc,
-        SendMessageW((*d).list, 49u32, 0u64, 0i64) as *mut c_void,
-    );
-    let mut name: [u16; 512] = [0; 512];
-    let mut width: [u16; 80] = [0; 80];
-    let mut buf: [u16; 768] = [0; 768];
-    let mut length0: [i8; 64] = [0; 64];
-    {
-        let mut i: i32 = 0;
-        while i < count((*d).types) {
-            {
-                let t: *mut Json = at((*d).types, i);
-                write_wide(&mut name, PlanRef::from_raw(t).text(c"name"));
-                plan_length(&raw mut length0 as *mut i8, type_width(t), plan());
-                write_wide(&mut width, fixed_cstr(&length0));
-                swprintf(
-                    &raw mut buf as *mut u16,
-                    (((size_of::<[u16; 768]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%ls  %ls%ls%ls"),
-                    &raw mut name as *mut u16,
-                    &raw mut width as *mut u16,
-                    if (*d).exterior == t {
-                        wide_ptr!("  (ext.)")
-                    } else {
-                        wide_ptr!("")
-                    },
-                    if (*d).interior == t {
-                        wide_ptr!("  (int.)")
-                    } else {
-                        wide_ptr!("")
-                    },
-                );
-                let mut measure: tagSIZE = tagSIZE::default();
-                if GetTextExtentPoint32W(
-                    dc,
-                    &raw mut buf as *mut u16,
-                    lstrlenW(&raw mut buf as *mut u16),
-                    &raw mut measure,
-                ) != 0
-                    && measure.cx > extent
-                {
-                    extent = measure.cx;
-                }
-                ((SendMessageW((*d).list, 384u32, 0u64, (&raw mut buf as *mut u16) as i64) as u32)
-                    as i32);
-            }
-            i += 1;
-        }
-    }
-    SelectObject(dc, old);
-    ReleaseDC((*d).list, dc);
-    SendMessageW((*d).list, 404u32, (extent + 12) as u64, 0i64);
-    ((SendMessageW(
-        (*d).list,
-        407u32,
-        (clamp(top as f64, 0.0f64, (count((*d).types) - 1) as f64) as i32) as u64,
-        0i64,
-    ) as u32) as i32);
-    ((SendMessageW((*d).list, 390u32, (*d).index as u64, 0i64) as u32) as i32);
-    SendMessageW((*d).list, 11u32, 1u64, 0i64);
-    InvalidateRect((*d).list, null_mut::<tagRECT>(), 1);
-    let t: *mut Json = edited_type(d);
-    write_wide(&mut name, PlanRef::from_raw(t).text(c"name"));
-    SetDlgItemTextW(h, 16, &raw mut name as *mut u16);
-    let mut use_: i32 = 0;
-    while (use_ < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32) - 1
-        && !is(t, c"use".as_ptr().cast_mut(), TYPE_USES[use_ as usize]))
-    {
-        use_ += 1;
-    }
-    ((SendMessageW(GetDlgItem(h, 17), 334u32, use_ as u64, 0i64) as u32) as i32);
-    plan_length(&raw mut length0 as *mut i8, type_width(t), plan());
-    wide(
-        &raw mut (*d).original_width as *mut u16,
-        ((size_of::<[u16; 80]>() / size_of::<u16>()) as i32),
-        &raw mut length0 as *mut i8,
-    );
-    SetDlgItemTextW(h, 18, &raw mut (*d).original_width as *mut u16);
-    let n: i32 = num((*d).usage, id(t)) as i32;
-    swprintf(
-        &raw mut buf as *mut u16,
-        (((size_of::<[u16; 768]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("Used by %d wall%ls in this plan."),
-        n,
-        if n == 1 {
-            wide_ptr!("")
-        } else {
-            wide_ptr!("s")
-        },
-    );
-    SetDlgItemTextW(h, 20, &raw mut buf as *mut u16);
-    SetDlgItemTextW(
-        h,
-        21,
-        if t == (*d).exterior {
-            wide_ptr!("Exterior default")
-        } else {
-            wide_ptr!("Set as exterior default")
-        },
-    );
-    SetDlgItemTextW(
-        h,
-        22,
-        if t == (*d).interior {
-            wide_ptr!("Interior default")
-        } else {
-            wide_ptr!("Set as interior default")
-        },
-    );
-    EnableWindow(GetDlgItem(h, 21), (t != (*d).exterior) as i32);
-    EnableWindow(GetDlgItem(h, 22), (t != (*d).interior) as i32);
-    EnableWindow(
-        GetDlgItem(h, 12),
-        ((count((*d).types) < MAX_WALL_TYPES) as i32),
-    );
-    EnableWindow(
-        GetDlgItem(h, 13),
-        ((count((*d).types) < MAX_WALL_TYPES) as i32),
-    );
-    EnableWindow(
-        GetDlgItem(h, 14),
-        (count((*d).types) > 1 && !used_type(d, t)) as i32,
-    );
-    EnableWindow(GetDlgItem(h, 15), (unused_count(d) > 0) as i32);
-    SetDlgItemTextW(
-        h,
-        31,
-        wide_ptr!(
-            "Changing the total thickness adjusts the main layer. Double-click a layer to edit it."
-        ),
-    );
-    if reset_layer {
-        (*d).layer = num(t, c"main".as_ptr().cast_mut()) as i32;
-    }
-    fill_layers(d);
-    (*d).headline_dirty = false;
-    (*d).filling = false;
-}
-
-fn nearest_stud(depth: f64) -> i32 {
-    let mut near0: i32 = 0;
-    {
-        let mut i: i32 = 1;
-        while (i < ((size_of::<[WallsRecord1521; 6]>() / size_of::<WallsRecord1521>()) as i32)) {
-            if (fabs(STUD_SIZES[i as usize].depth - depth)
-                < fabs(STUD_SIZES[near0 as usize].depth - depth))
-            {
-                near0 = i;
-            }
-            i += 1;
-        }
-    }
-    return near0;
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct LayerEdit {
-    pub initial: *mut Json,
-    pub previous: [i8; 128],
-}
-impl Default for LayerEdit {
-    fn default() -> Self {
-        Self {
-            initial: null_mut(),
-            previous: [0; 128],
-        }
-    }
-}
-
-unsafe extern "C" fn layer_controls(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    let edit: *mut LayerEdit = context as *mut LayerEdit;
-    let base: *mut Json = (*edit).initial;
-    let role: *mut i8 = text(
-        if !get(changes, c"role".as_ptr().cast_mut()).is_null() {
-            changes
-        } else {
-            base
-        },
-        c"role".as_ptr().cast_mut(),
-    );
-    let framed: bool = strcmp(role, c"framing".as_ptr().cast_mut()) == 0;
-    let air: bool = strcmp(role, c"air".as_ptr().cast_mut()) == 0;
-    enable_inspector_field(h, c"material".as_ptr().cast_mut(), !air);
-    enable_inspector_field(h, c"insulation".as_ptr().cast_mut(), !air);
-    enable_inspector_field(h, c"stud".as_ptr().cast_mut(), framed);
-    enable_inspector_field(h, c"spacing".as_ptr().cast_mut(), framed);
-    if !framed {
-        return;
-    }
-    let next: *mut i8 = text(changes, c"stud".as_ptr().cast_mut());
-    if (*next) == 0 || strcmp(next, &raw mut (*edit).previous as *mut i8) == 0 {
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i
-            < ((size_of::<[WallsRecord1521; 6]>() / size_of::<WallsRecord1521>()) as i32))
-        {
-            if strcmp(next, STUD_SIZES[i as usize].name) == 0 {
-                setnum(
-                    changes,
-                    c"thickness".as_ptr().cast_mut(),
-                    STUD_SIZES[i as usize].depth,
-                );
-                refresh_inspector_field(h, c"thickness".as_ptr().cast_mut());
-                let name: *mut i8 = text(
-                    if !get(changes, c"name".as_ptr().cast_mut()).is_null() {
-                        changes
-                    } else {
-                        base
-                    },
-                    c"name".as_ptr().cast_mut(),
-                );
-                let n: usize = strlen(&raw mut (*edit).previous as *mut i8);
-                if n != 0 && strncmp(name, &raw mut (*edit).previous as *mut i8, n) == 0 {
-                    let mut buf: [i8; 4096] = [0; 4096];
-                    snprintf(
-                        &raw mut buf as *mut i8,
-                        size_of::<[i8; 4096]>(),
-                        c"%s%s".as_ptr().cast_mut(),
-                        next,
-                        name.offset(n as isize),
-                    );
-                    setstr(
-                        changes,
-                        c"name".as_ptr().cast_mut(),
-                        &raw mut buf as *mut i8,
-                    );
-                    refresh_inspector_field(h, c"name".as_ptr().cast_mut());
-                }
-                snprintf(
-                    &raw mut (*edit).previous as *mut i8,
-                    size_of::<[i8; 128]>(),
-                    c"%s".as_ptr().cast_mut(),
-                    next,
-                );
-                break 'cycle1;
-            }
-            i += 1;
-        }
-    }
-}
-
-unsafe fn edit_type_layer(d: *mut TypeEditor, add_layer: bool) {
-    let t: *mut Json = edited_type(d);
-    let layers: *mut Json = get(t, c"layers".as_ptr().cast_mut());
-    let old: *mut Json = (if (add_layer as i32) != 0 {
-        null_mut::<Json>()
+    let stud = if role == c"framing" {
+        let mut size = [0; 64];
+        write_wide(&mut size, l.text(c"stud"));
+        format!(
+            "{} @ {}",
+            String::from_utf16_lossy(wide_content(&size)),
+            plan_length_text(plan, l.number(c"spacing", 16.0))
+        )
     } else {
-        at(layers, (*d).layer)
-    });
-    if (if (add_layer as i32) != 0 {
-        ((count(layers) >= 64) as i32)
-    } else {
-        (old.is_null() as i32)
-    }) != 0
-    {
-        return;
-    }
-    let mut l: *mut Json = if !old.is_null() {
-        copy(old)
-    } else {
-        node(OBJECT)
+        String::new()
     };
-    if old.is_null() {
-        setstr(
-            l,
-            c"name".as_ptr().cast_mut(),
-            c"New Layer".as_ptr().cast_mut(),
-        );
-        setstr(
-            l,
-            c"role".as_ptr().cast_mut(),
-            c"standard".as_ptr().cast_mut(),
-        );
-        setnum(l, c"thickness".as_ptr().cast_mut(), 0.5f64);
-        setstr(
-            l,
-            c"material".as_ptr().cast_mut(),
-            c"drywall".as_ptr().cast_mut(),
-        );
+    let insulation = if air {
+        ""
+    } else if l.flag(c"insulation") {
+        "Yes"
+    } else {
+        "No"
+    };
+    let label = |s: &str| s.encode_utf16().chain([0]).collect();
+    [
+        label(if main { "Yes" } else { "" }),
+        name[..=wide_content(&name).len()].to_vec(),
+        label(&thickness),
+        material[..=wide_content(&material).len()].to_vec(),
+        label(role_label),
+        label(&stud),
+        label(insulation),
+    ]
+}
+
+unsafe fn select_layer(d: &TypeEditor, window: DialogWindow<'_>) {
+    if !window.is_live() || d.layers().at(d.layer).is_null() {
+        return;
     }
-    let mats: *mut Json = material_list();
-    if find_id(mats, c"default".as_ptr().cast_mut()).is_null() {
-        setstr(
-            list_row(
-                mats,
-                c"Default".as_ptr().cast_mut(),
-                c"".as_ptr().cast_mut(),
-            ),
-            c"id".as_ptr().cast_mut(),
-            c"default".as_ptr().cast_mut(),
-        );
-    }
-    let main_layer: bool =
-        !old.is_null() && num(t, c"main".as_ptr().cast_mut()) == ((*d).layer as f64);
-    let mut edit: LayerEdit = LayerEdit {
-        initial: l,
+    let mut item = tagLVITEMW {
+        stateMask: 3,
+        state: 3,
         ..Default::default()
     };
-    snprintf(
-        &raw mut edit.previous as *mut i8,
-        size_of::<[i8; 128]>(),
-        c"%s".as_ptr().cast_mut(),
-        text(l, c"stud".as_ptr().cast_mut()),
-    );
-    let mut fields: [Setting; 7] = [
+    // SAFETY: the list reads the state immediately and never stores its address.
+    unsafe { SendMessageW(d.grid, 4096 + 43, d.layer as u64, (&raw mut item) as i64) };
+    if window.is_live() {
+        unsafe { SendMessageW(d.grid, 4096 + 19, d.layer as u64, 0) };
+    }
+}
+
+unsafe fn fill_layers(d: &mut TypeEditor, window: DialogWindow<'_>) {
+    let grid = d.grid;
+    let main = d.current().num(c"main");
+    if !window.is_live() {
+        return;
+    }
+    unsafe { SendMessageW(grid, 11, 0, 0) };
+    if !window.is_live() {
+        return;
+    }
+    unsafe { SendMessageW(grid, 4096 + 9, 0, 0) };
+    for (i, layer) in d.layers().children().enumerate() {
+        if !window.is_live() {
+            return;
+        }
+        // SAFETY: the plan and catalog are only read while preparing owned cells.
+        let cells = unsafe {
+            layer_cells(
+                layer,
+                main == i as f64,
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(scene_library().data),
+            )
+        };
+        unsafe { insert_report_row(grid, cells.each_ref().map(Vec::as_slice)) };
+    }
+    d.layer = d.layer.clamp(0, (d.layers().count() - 1).max(0));
+    unsafe { select_layer(d, window) };
+    if window.is_live() {
+        unsafe { SendMessageW(grid, 11, 1, 0) };
+    }
+    if window.is_live() {
+        unsafe {
+            InvalidateRect(grid, null_mut(), 1);
+            layer_buttons(d, window);
+        }
+    }
+}
+
+impl TypeEditor {
+    fn labels(&self, plan: PlanRef<'_>) -> Vec<Vec<u16>> {
+        self.types
+            .view()
+            .children()
+            .enumerate()
+            .map(|(i, t)| {
+                let mut name = [0; 512];
+                write_wide(&mut name, t.text(c"name"));
+                let mut label = wide_content(&name).to_vec();
+                label.extend("  ".encode_utf16());
+                label.extend(plan_length_text(plan, wall_width(t)).encode_utf16());
+                if i as i32 == self.exterior {
+                    label.extend("  (ext.)".encode_utf16());
+                }
+                if i as i32 == self.interior {
+                    label.extend("  (int.)".encode_utf16());
+                }
+                label.push(0);
+                label
+            })
+            .collect()
+    }
+}
+
+unsafe fn list_extent(list: *mut c_void, font: *mut c_void, labels: &[Vec<u16>]) -> i32 {
+    // SAFETY: only measure the strings here. No messages are sent while the
+    // window DC is borrowed or while its original font is displaced.
+    let Some(dc) = (unsafe { ClientDc::acquire(list) }) else {
+        return 0;
+    };
+    let Some(_saved) = (unsafe { SavedDc::save(dc.raw()) }) else {
+        return 0;
+    };
+    if !font.is_null() {
+        unsafe { SelectObject(dc.raw(), font) };
+    }
+    let mut extent = 0;
+    for label in labels {
+        let mut size = tagSIZE::default();
+        let Ok(n) = i32::try_from(wide_content(label).len()) else {
+            continue;
+        };
+        if unsafe { GetTextExtentPoint32W(dc.raw(), label.as_ptr().cast_mut(), n, &mut size) } != 0
+        {
+            extent = extent.max(size.cx);
+        }
+    }
+    extent
+}
+
+unsafe fn show_type(d: &mut TypeEditor, window: DialogWindow<'_>, reset_layer: bool) {
+    if !window.is_live() {
+        return;
+    }
+    let h = window.handle;
+    let list = d.list;
+    let top = unsafe { SendMessageW(list, 398, 0, 0) } as i32;
+    if !window.is_live() {
+        return;
+    }
+    let font = unsafe { SendMessageW(list, 49, 0, 0) } as *mut c_void;
+    if !window.is_live() {
+        return;
+    }
+    // SAFETY: no borrow of the active plan spans a control notification.
+    let labels = d.labels(unsafe { PlanRef::from_raw(plan()) });
+    let extent = unsafe { list_extent(list, font, &labels) };
+    let n = d.types.view().count();
+    unsafe { SendMessageW(list, 11, 0, 0) };
+    if !window.is_live() {
+        return;
+    }
+    unsafe { SendMessageW(list, 388, 0, 0) };
+    for label in labels {
+        if !window.is_live() {
+            return;
+        }
+        // SAFETY: the list copies this terminated label synchronously.
+        unsafe { SendMessageW(list, 384, 0, label.as_ptr() as i64) };
+    }
+    for (msg, wp) in [
+        (404, extent.saturating_add(12)),
+        (407, top.clamp(0, (n - 1).max(0))),
+        (390, d.index),
+        (11, 1),
+    ] {
+        if !window.is_live() {
+            return;
+        }
+        unsafe { SendMessageW(list, msg, wp as u64, 0) };
+    }
+    if !window.is_live() {
+        return;
+    }
+    unsafe { InvalidateRect(list, null_mut(), 1) };
+    let t = d.current();
+    let mut name = [0; 512];
+    write_wide(&mut name, t.text(c"name"));
+    let use_ = TYPE_USES
+        .iter()
+        .position(|usage| t.is(c"use", usage))
+        .unwrap_or(TYPE_USES.len() - 1);
+    let used = d.uses(t);
+    let usage: Vec<_> = format!(
+        "Used by {used} wall{} in this plan.",
+        if used == 1 { "" } else { "s" }
+    )
+    .encode_utf16()
+    .chain([0])
+    .collect();
+    let exterior = d.index == d.exterior;
+    let interior = d.index == d.interior;
+    let length = plan_length_text(unsafe { PlanRef::from_raw(plan()) }, wall_width(t));
+    let main = t.num(c"main") as i32;
+    d.original_width.fill(0);
+    append_wide(&mut d.original_width, &length);
+    let titles: [(i32, &[u16]); 6] = [
+        (16, &name), (18, &d.original_width), (20, &usage),
+        (21, if exterior { wide_str!("Exterior default") } else { wide_str!("Set as exterior default") }),
+        (22, if interior { wide_str!("Interior default") } else { wide_str!("Set as interior default") }),
+        (31, wide_str!("Changing the total thickness adjusts the main layer. Double-click a layer to edit it.")),
+    ];
+    for (id, text) in titles {
+        if !window.is_live() {
+            return;
+        }
+        // SAFETY: these labels remain terminated and live through each message.
+        unsafe { SetDlgItemTextW(h, id, text.as_ptr().cast_mut()) };
+    }
+    if !window.is_live() {
+        return;
+    }
+    unsafe { SendDlgItemMessageW(h, 17, 334, use_ as u64, 0) };
+    for (id, enabled) in [
+        (21, !exterior),
+        (22, !interior),
+        (12, n < MAX_WALL_TYPES),
+        (13, n < MAX_WALL_TYPES),
+        (14, n > 1 && !d.used(d.index)),
+        (15, (0..n).any(|i| !d.used(i))),
+    ] {
+        if !window.is_live() {
+            return;
+        }
+        unsafe { EnableWindow(GetDlgItem(h, id), i32::from(enabled)) };
+    }
+    if reset_layer {
+        d.layer = main;
+    }
+    unsafe { fill_layers(d, window) };
+    d.headline_dirty = false;
+}
+
+fn nearest_stud(depth: f64) -> usize {
+    let mut best = 0;
+    for (index, &(_, size)) in STUD_SIZES.iter().enumerate().skip(1) {
+        if (size - depth).abs() < (STUD_SIZES[best].1 - depth).abs() {
+            best = index;
+        }
+    }
+    best
+}
+
+struct LayerEdit {
+    initial: json::Owned,
+    previous: CString,
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct LayerControls {
+    framed: bool,
+    air: bool,
+    depth_changed: bool,
+    name_changed: bool,
+}
+
+impl LayerEdit {
+    fn update(&mut self, mut changes: PlanEdit<'_>) -> LayerControls {
+        let base = self.initial.view();
+        let effective = |name| {
+            let change = changes.view().field(name);
+            if change.is_null() {
+                base.text(name)
+            } else {
+                change.as_text()
+            }
+        };
+        let role = effective(c"role");
+        let mut controls = LayerControls {
+            framed: role == c"framing",
+            air: role == c"air",
+            ..Default::default()
+        };
+        let stud = changes.view().text(c"stud");
+        if !controls.framed || stud.is_empty() || stud == self.previous.as_c_str() {
+            return controls;
+        }
+        let Some(&(next, depth)) = STUD_SIZES.iter().find(|(name, _)| *name == stud) else {
+            return controls;
+        };
+        let name = effective(c"name");
+        let caption = if self.previous.is_empty() {
+            None
+        } else {
+            name.to_bytes()
+                .strip_prefix(self.previous.as_bytes())
+                .and_then(|suffix| {
+                    let mut text = next.to_bytes().to_vec();
+                    text.extend_from_slice(suffix);
+                    CString::new(text).ok()
+                })
+        };
+        self.previous = next.to_owned();
+        changes.set_number(c"thickness", depth);
+        controls.depth_changed = true;
+        if let Some(title) = caption {
+            changes.set_text(c"name", &title);
+            controls.name_changed = true;
+        }
+        controls
+    }
+}
+
+/// # Safety
+/// Only the synchronous Wall Layer inspector calls this function. Its
+/// context is the LayerEdit below and its change tree is editable here.
+unsafe extern "C" fn layer_controls(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
+    if context.is_null() || changes.is_null() || !on_editor_thread() {
+        return;
+    }
+    // SAFETY: inspect_settings prevents nested edit callbacks for this
+    // form. End both borrows before asking Windows to refresh any fields.
+    let controls =
+        unsafe { (&mut *context.cast::<LayerEdit>()).update(PlanEdit::from_raw(changes)) };
+    unsafe {
+        enable_inspector_field(h, c"material".as_ptr().cast_mut(), !controls.air);
+        enable_inspector_field(h, c"insulation".as_ptr().cast_mut(), !controls.air);
+        enable_inspector_field(h, c"stud".as_ptr().cast_mut(), controls.framed);
+        enable_inspector_field(h, c"spacing".as_ptr().cast_mut(), controls.framed);
+        if controls.depth_changed {
+            refresh_inspector_field(h, c"thickness".as_ptr().cast_mut());
+        }
+        if controls.name_changed {
+            refresh_inspector_field(h, c"name".as_ptr().cast_mut());
+        }
+    }
+}
+
+fn new_layer() -> json::Owned {
+    let mut layer = json::Owned::empty_object();
+    let mut row = layer.edit();
+    row.set_text(c"name", c"New Layer");
+    row.set_text(c"role", c"standard");
+    row.set_number(c"thickness", 0.5);
+    row.set_text(c"material", c"drywall");
+    layer
+}
+
+fn finish_layer(mut row: PlanEdit<'_>, other_width: f64) -> bool {
+    let thickness = row.view().num(c"thickness");
+    let total = other_width + thickness;
+    if !(0.0625..=1200.0).contains(&total)
+        || row
+            .view()
+            .text(c"name")
+            .to_bytes()
+            .iter()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        return false;
+    }
+    if row.view().is(c"role", c"framing") {
+        if row.view().text(c"stud").is_empty() {
+            row.set_text(c"stud", STUD_SIZES[nearest_stud(thickness)].0);
+        }
+        if row.view().num(c"spacing") <= 0.0 {
+            row.set_number(c"spacing", 16.0);
+        }
+    } else {
+        row.unset(c"stud");
+        row.unset(c"spacing");
+    }
+    if !row.view().flag(c"insulation") || row.view().is(c"role", c"air") {
+        row.unset(c"insulation");
+    }
+    true
+}
+
+unsafe fn edit_type_layer(d: &mut TypeEditor, window: DialogWindow<'_>, add: bool) {
+    let layers = d.layers();
+    let n = layers.count();
+    let mut draft = if add {
+        if n >= 64 {
+            return;
+        }
+        new_layer()
+    } else {
+        let Some(copy) = layers.at(d.layer).duplicate() else {
+            return;
+        };
+        copy
+    };
+    let other_width = wall_width(d.current())
+        - if add {
+            0.0
+        } else {
+            draft.view().num(c"thickness")
+        };
+    let main = !add && d.current().num(c"main") == f64::from(d.layer);
+    // SAFETY: material_list returns a detached choice list. Keep it alive
+    // together with the settings and the draft for the whole modal session.
+    let Some(mut sources) = (unsafe { json::Owned::take_root(material_list()) }) else {
+        return;
+    };
+    if sources.view().find_id(c"default").is_null() {
+        let mut rows = sources.edit();
+        let mut row = rows.append_object();
+        row.set_text(c"label", c"Default");
+        row.set_text(c"hint", c"");
+        row.set_text(c"id", c"default");
+    }
+    let Some(initial) = draft.view().duplicate() else {
+        return;
+    };
+    let mut edit = LayerEdit {
+        initial,
+        previous: draft.view().text(c"stud").to_owned(),
+    };
+    let sizes = nearest_stud(draft.view().num(c"thickness"));
+    let mut fields = [
         Setting {
-            page: wide_ptr!("Layer"),
             path: c"name".as_ptr().cast_mut(),
             label: wide_ptr!("Name"),
             type_: LABEL,
-            ..Default::default()
+            ..Setting::EMPTY
         },
         Setting {
-            page: wide_ptr!("Layer"),
             path: c"thickness".as_ptr().cast_mut(),
             label: wide_ptr!("Thickness"),
-            type_: if (main_layer as i32) != 0 {
-                POSITIVE
-            } else {
-                DISTANCE
-            },
-            initial: 0.5f64,
-            min: if (main_layer as i32) != 0 {
-                0.0625f64
-            } else {
-                0.0f64
-            },
-            max: 1200.0f64,
-            ..Default::default()
+            type_: if main { POSITIVE } else { DISTANCE },
+            initial: 0.5,
+            min: if main { 0.0625 } else { 0.0 },
+            max: 1200.0,
+            ..Setting::EMPTY
         },
         Setting {
-            page: wide_ptr!("Layer"),
             path: c"role".as_ptr().cast_mut(),
             label: wide_ptr!("Role"),
             type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
             options: c"standard=Standard|framing=Framing|cladding=Cladding|air=Air gap"
                 .as_ptr()
                 .cast_mut(),
-            ..Default::default()
+            ..Setting::EMPTY
         },
         Setting {
-            page: wide_ptr!("Layer"),
             path: c"material".as_ptr().cast_mut(),
             label: wide_ptr!("Material"),
             type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: mats,
+            items: sources.as_mut_ptr(),
+            ..Setting::EMPTY
         },
         Setting {
-            page: wide_ptr!("Layer"),
             path: c"stud".as_ptr().cast_mut(),
             label: wide_ptr!("Stud size"),
             type_: CHOICE,
-            initial: nearest_stud(num(l, c"thickness".as_ptr().cast_mut())) as f64,
-            min: 0.0f64,
-            max: 0.0f64,
+            initial: sizes as f64,
             options: c"2x3|2x4|2x6|2x8|2x10|2x12".as_ptr().cast_mut(),
-            ..Default::default()
+            ..Setting::EMPTY
         },
         Setting {
-            page: wide_ptr!("Layer"),
             path: c"spacing".as_ptr().cast_mut(),
             label: wide_ptr!("Stud spacing"),
             type_: POSITIVE,
-            initial: 16.0f64,
-            min: 1.0f64,
-            max: 240.0f64,
-            ..Default::default()
+            initial: 16.0,
+            min: 1.0,
+            max: 240.0,
+            ..Setting::EMPTY
         },
         Setting {
-            page: wide_ptr!("Layer"),
             path: c"insulation".as_ptr().cast_mut(),
             label: wide_ptr!("Insulated"),
             type_: CHECK_BOX,
-            ..Default::default()
+            ..Setting::EMPTY
         },
     ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Wall Layer"),
-        target: l,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 7]>() / size_of::<Setting>()) as i32),
-        owner: (*d).host,
-        context: &raw mut edit as *mut c_void,
-        on_edit: Some(layer_controls),
-        ..Default::default()
-    };
-    'cycle1: while inspect_settings(&raw mut ui) {
-        let name: *mut i8 = text(l, c"name".as_ptr().cast_mut());
-        let total: f64 = (type_width(t) - num(old, c"thickness".as_ptr().cast_mut()))
-            + num(l, c"thickness".as_ptr().cast_mut());
-        if ((*name.offset(strspn(name, c" \t\r\n".as_ptr().cast_mut()) as isize)) == 0
-            || total < 0.0625f64
-            || total > 1200.0f64)
-        {
-            native_prompt((*d).host, wide_ptr!("Enter a layer name and keep the total thickness between 1/16 inch and 100 feet."), wide_ptr!("Wall Layer"),  (0 | 48) as u32 );
-            {
-                continue 'cycle1;
-            }
-        }
-        if is(
-            l,
-            c"role".as_ptr().cast_mut(),
-            c"framing".as_ptr().cast_mut(),
-        ) {
-            if (*text(l, c"stud".as_ptr().cast_mut())) == 0 {
-                setstr(
-                    l,
-                    c"stud".as_ptr().cast_mut(),
-                    STUD_SIZES[nearest_stud(num(l, c"thickness".as_ptr().cast_mut())) as usize]
-                        .name,
-                );
-            }
-            if num(l, c"spacing".as_ptr().cast_mut()) <= 0.0f64 {
-                setnum(l, c"spacing".as_ptr().cast_mut(), 16.0f64);
-            }
-        } else {
-            unset(l, c"stud".as_ptr().cast_mut());
-            unset(l, c"spacing".as_ptr().cast_mut());
-        }
-        if !flag(l, c"insulation".as_ptr().cast_mut())
-            || (is(l, c"role".as_ptr().cast_mut(), c"air".as_ptr().cast_mut()) as i32) != 0
-        {
-            unset(l, c"insulation".as_ptr().cast_mut());
-        }
-        if !old.is_null() {
-            (*(*layers).child.offset((*d).layer as isize)) = l;
-            drop(old);
-        } else {
-            (*d).layer = count(layers);
-            push(layers, l);
-        }
-        l = null_mut::<Json>();
-        break 'cycle1;
+    for field in &mut fields {
+        field.page = wide_ptr!("Layer");
     }
-    drop(mats);
-    drop(l);
+    while window.is_live() {
+        let mut ui = Inspector {
+            title: wide_ptr!("Wall Layer"),
+            target: draft.as_mut_ptr(),
+            fields: fields.as_mut_ptr(),
+            count: fields.len() as i32,
+            owner: window.handle,
+            context: (&raw mut edit).cast(),
+            on_edit: Some(layer_controls),
+            ..Default::default()
+        };
+        // SAFETY: the inspector borrows its isolated working copy, choices,
+        // descriptors and context synchronously. No parent array slot escapes.
+        if !unsafe { inspect_settings(&mut ui) } || !window.is_live() {
+            return;
+        }
+        if !finish_layer(draft.edit(), other_width) {
+            unsafe {
+                native_prompt(window.handle, wide_ptr!("Enter a layer name and keep the total thickness between 1/16 inch and 100 feet."), wide_ptr!("Wall Layer"), 48)
+            };
+            let Some(initial) = draft.view().duplicate() else {
+                return;
+            };
+            edit.initial = initial;
+            continue;
+        }
+        let mut types = d.types.edit();
+        let mut t = types.at(d.index);
+        let mut layers = t.field(c"layers");
+        if add {
+            if layers.append_owned(draft) {
+                d.layer = n;
+            }
+        } else {
+            layers.exchange(d.layer, draft);
+        }
+        break;
+    }
 }
 
-unsafe fn layer_action(d: *mut TypeEditor, cmd: i32) {
-    let t: *mut Json = edited_type(d);
-    let layers: *mut Json = get(t, c"layers".as_ptr().cast_mut());
-    let k: i32 = (*d).layer;
-    let mut main0: i32 = num(t, c"main".as_ptr().cast_mut()) as i32;
-    let n: i32 = count(layers);
-    let l: *mut Json = at(layers, k);
-    if cmd == 23 || cmd == 29 {
-        edit_type_layer(d, cmd == 29);
-        return;
-    }
-    if l.is_null() {
-        return;
-    }
-    if cmd == 24 && num(l, c"thickness".as_ptr().cast_mut()) >= 0.0625f64 {
-        main0 = k;
-    } else if cmd == 25 || cmd == 26 {
-        let to: i32 = k + (if cmd == 25 { (-1i32) } else { 1 });
-        if to < 0 || to >= n {
-            return;
+#[derive(Debug, PartialEq)]
+enum LayerError {
+    TooThick,
+    MissingMain,
+}
+
+impl TypeEditor {
+    fn adjust_layer(&mut self, cmd: i32) -> Result<(), LayerError> {
+        let k = self.layer;
+        let t = self.current();
+        let mut main = t.num(c"main") as i32;
+        let layers = self.layers();
+        let n = layers.count();
+        let layer = layers.at(k);
+        if layer.is_null() {
+            return Ok(());
         }
-        (*(*layers).child.offset(k as isize)) = at(layers, to);
-        (*(*layers).child.offset(to as isize)) = l;
-        if main0 == k {
-            main0 = to;
-        } else if main0 == to {
-            main0 = k;
-        }
-        (*d).layer = to;
-    } else if cmd == 27 && n < 64 {
-        if type_width(t) + num(l, c"thickness".as_ptr().cast_mut()) > 1200.0f64 {
-            native_prompt(
-                (*d).host,
-                wide_ptr!("Copying this layer would make the wall thicker than 100 feet."),
-                wide_ptr!("Wall Types"),
-                (0 | 48) as u32,
-            );
-            return;
-        }
-        let clone: *mut Json = push(layers, copy(l));
-        if k + 1 < n {
-            memmove(
-                (*layers).child.offset(k as isize).offset(2isize) as *mut c_void,
-                (*layers).child.offset(k as isize).offset(1isize) as *mut c_void,
-                (((n - k - 1) as usize) * size_of::<*mut Json>()),
-            );
-        }
-        (*(*layers).child.offset((k + 1) as isize)) = clone;
-        if main0 > k {
-            main0 += 1;
-        }
-        (*d).layer = k + 1;
-    } else if cmd == 28 && n > 1 {
-        if main0 == k {
-            let mut best: f64 = -1i32 as f64;
-            {
-                let mut i: i32 = 0;
-                'cycle1: while i < count(layers) {
-                    {
-                        let other: *mut Json = at(layers, i);
-                        if i == k || num(other, c"thickness".as_ptr().cast_mut()) < 0.0625f64 {
-                            {
-                                i += 1;
-                                continue 'cycle1;
-                            }
+        match cmd {
+            24 if layer.num(c"thickness") >= 0.0625 => main = k,
+            25 | 26 => {
+                let to = if cmd == 25 { k - 1 } else { k + 1 };
+                if !self
+                    .types
+                    .edit()
+                    .at(self.index)
+                    .field(c"layers")
+                    .swap_slots(k, to)
+                {
+                    return Ok(());
+                }
+                if main == k {
+                    main = to;
+                } else if main == to {
+                    main = k;
+                }
+                self.layer = to;
+            }
+            27 if n < 64 => {
+                if wall_width(t) + layer.num(c"thickness") > 1200.0 {
+                    return Err(LayerError::TooThick);
+                }
+                let Some(clone) = layer.duplicate() else {
+                    return Ok(());
+                };
+                if !self
+                    .types
+                    .edit()
+                    .at(self.index)
+                    .field(c"layers")
+                    .insert_owned(k + 1, clone)
+                {
+                    return Ok(());
+                }
+                if main > k {
+                    main += 1;
+                }
+                self.layer = k + 1;
+            }
+            28 if n > 1 => {
+                if main == k {
+                    let mut best = -1.0;
+                    for (i, candidate) in layers.children().enumerate() {
+                        let thickness = candidate.num(c"thickness");
+                        if i as i32 == k || thickness < 0.0625 {
+                            continue;
                         }
-                        let score: f64 = ((if (is(
-                            other,
-                            c"role".as_ptr().cast_mut(),
-                            c"framing".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        {
-                            1000
-                        } else {
-                            0
-                        }) as f64)
-                            + num(other, c"thickness".as_ptr().cast_mut());
+                        let score = thickness
+                            + if candidate.is(c"role", c"framing") {
+                                1000.0
+                            } else {
+                                0.0
+                            };
                         if score > best {
                             best = score;
-                            main0 = i;
+                            main = i as i32;
                         }
                     }
-                    i += 1;
+                    if best < 0.0 {
+                        return Err(LayerError::MissingMain);
+                    }
+                }
+                self.types.edit().at(self.index).field(c"layers").remove(k);
+                if main > k {
+                    main -= 1;
+                }
+                self.layer = self.layer.min(n - 2);
+            }
+            _ => return Ok(()),
+        }
+        self.types
+            .edit()
+            .at(self.index)
+            .set_number(c"main", f64::from(main));
+        Ok(())
+    }
+}
+
+unsafe fn type_command(d: &mut TypeEditor, window: DialogWindow<'_>, cmd: i32) {
+    let h = window.handle;
+    if cmd == 2 {
+        unsafe { EndDialog(h, 2) };
+        return;
+    }
+    let sel = unsafe { SendMessageW(d.list, 392, 0, 0) } as i32;
+    if !window.is_live() {
+        return;
+    }
+    if !unsafe { read_type(d, window) } {
+        if window.is_live() {
+            unsafe { SendMessageW(d.list, 390, d.index as u64, 0) };
+        }
+        return;
+    }
+    match cmd {
+        1 => {
+            unsafe { EndDialog(h, 1) };
+            return;
+        }
+        11 if !d.types.view().at(sel).is_null() => d.index = sel,
+        12 | 13 => d.create(cmd == 13),
+        14 | 15 => {
+            if let Some((keep, mut prompt)) = d.removals(cmd == 15) {
+                // SAFETY: prompt owns its text. The exclusive modal handler
+                // rejects nested edits, so the mask still names these rows.
+                if unsafe {
+                    native_prompt(h, prompt.as_mut_ptr(), wide_ptr!("Delete"), 4 | 32 | 256)
+                } == 6
+                    && window.is_live()
+                {
+                    d.retain(&keep);
                 }
             }
-            if best < 0.0f64 {
-                native_prompt(
-                    (*d).host,
-                    wide_ptr!("Keep one main layer at least 1/16 inch thick."),
-                    wide_ptr!("Wall Types"),
-                    (0 | 48) as u32,
-                );
-                return;
+        }
+        21 => d.exterior = d.index,
+        22 => d.interior = d.index,
+        23 | 29 => unsafe { edit_type_layer(d, window, cmd == 29) },
+        24..=28 => {
+            if let Err(err) = d.adjust_layer(cmd) {
+                let message = match err {
+                    LayerError::TooThick => {
+                        wide_ptr!("Copying this layer would make the wall thicker than 100 feet.")
+                    }
+                    LayerError::MissingMain => {
+                        wide_ptr!("Keep one main layer at least 1/16 inch thick.")
+                    }
+                };
+                unsafe { native_prompt(h, message, wide_ptr!("Wall Types"), 48) };
             }
         }
-        remove_at(layers, k);
-        if main0 > k {
-            main0 -= 1;
+        _ => (),
+    }
+    unsafe { show_type(d, window, (11..=15).contains(&cmd)) };
+    if window.is_live() && matches!(cmd, 12 | 13) {
+        unsafe { SetFocus(GetDlgItem(h, 16)) };
+        if window.is_live() {
+            unsafe { SendDlgItemMessageW(h, 16, 177, 0, -1) };
         }
     }
-    setnum(t, c"main".as_ptr().cast_mut(), main0 as f64);
 }
 
 unsafe fn type_segment(dc: *mut c_void, x0: i32, y0: i32, x1: i32, y1: i32) {
@@ -4740,13 +4690,13 @@ unsafe fn type_segment(dc: *mut c_void, x0: i32, y0: i32, x1: i32, y1: i32) {
     LineTo(dc, x1, y1);
 }
 
-unsafe fn preview_layer(dc: *mut c_void, mut r: tagRECT, l: *mut Json, scale: f64) {
+unsafe fn preview_layer(dc: *mut c_void, mut r: tagRECT, layer: PlanRef<'_>, scale: f64) {
     if r.bottom <= r.top {
         return;
     }
-    let mat: *mut i8 = text(l, c"material".as_ptr().cast_mut());
-    let air: bool = is(l, c"role".as_ptr().cast_mut(), c"air".as_ptr().cast_mut());
-    let c: u32 = plan_color(scene_library(), plan(), mat, 14868438u32);
+    let mat = layer.text(c"material");
+    let air = layer.is(c"role", c"air");
+    let c = plan_color(scene_library(), plan(), mat.as_ptr().cast_mut(), 14868438);
     let fill: u32 = (if (air as i32) != 0 {
         ui_colors().field
     } else {
@@ -4755,9 +4705,11 @@ unsafe fn preview_layer(dc: *mut c_void, mut r: tagRECT, l: *mut Json, scale: f6
             | ((((c & 255u32) as u8) as u32) << 16))
     });
     theme_fill(dc, &raw mut r, fill);
-    let hatch: f64 = wall_layer_hatch(mat);
+    let hatch = layer_hatching(mat);
     if !air && hatch != 0.0 {
-        let save: i32 = SaveDC(dc);
+        let Some(_saved) = SavedDc::save(dc) else {
+            return;
+        };
         IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
         SetDCPenColor(
             dc,
@@ -4783,18 +4735,13 @@ unsafe fn preview_layer(dc: *mut c_void, mut r: tagRECT, l: *mut Json, scale: f6
                 x += step;
             }
         }
-        RestoreDC(dc, save);
     }
-    if !is(
-        l,
-        c"role".as_ptr().cast_mut(),
-        c"framing".as_ptr().cast_mut(),
-    ) {
+    if !layer.is(c"role", c"framing") {
         return;
     }
     let stud: i32 = fmax(2.0f64, round(1.5f64 * scale)) as i32;
     let space: f64 = clamp(
-        number(l, c"spacing".as_ptr().cast_mut(), 16.0f64) * scale,
+        layer.number(c"spacing", 16.0) * scale,
         (stud + 2) as f64,
         100000.0f64,
     );
@@ -4816,7 +4763,7 @@ unsafe fn preview_layer(dc: *mut c_void, mut r: tagRECT, l: *mut Json, scale: f6
                 Rectangle(dc, x, r.top, x + stud, r.bottom);
                 type_segment(dc, x, r.top, x + stud, r.bottom - 1);
                 type_segment(dc, x, r.bottom - 1, x + stud, r.top);
-                if !flag(l, c"insulation".as_ptr().cast_mut()) {
+                if !layer.flag(c"insulation") {
                     {
                         a += space;
                         continue 'cycle2;
@@ -4863,53 +4810,56 @@ unsafe fn preview_layer(dc: *mut c_void, mut r: tagRECT, l: *mut Json, scale: f6
     }
 }
 
-unsafe fn preview_bounds(d: *mut TypeEditor, mut r: tagRECT, scale: *mut f64) -> tagRECT {
-    let total: f64 = type_width(edited_type(d));
-    let mut pad: tagRECT = tagRECT {
+unsafe fn preview_bounds(d: &TypeEditor, mut r: tagRECT) -> (tagRECT, f64) {
+    let total = wall_width(d.current());
+    let mut pad = tagRECT {
         left: 4,
         top: 13,
         right: 72,
         bottom: 13,
     };
-    MapDialogRect((*d).host, &raw mut pad);
+    unsafe { MapDialogRect(d.host, &mut pad) };
     r.left += pad.left;
     r.right -= pad.right;
     r.top += pad.top;
     r.bottom -= pad.bottom;
-    (*scale) = (if (total > 0.0f64 && fpclassify(2, 1, -1i32, -2i32, 0, total as f64) <= 0) {
-        clamp(
-            ((r.bottom - r.top) as f64) / total,
-            0.0f64,
-            (pad.top as f64) * 0.7f64,
-        )
+    let scale = if total.is_finite() && total > 0.0 {
+        (f64::from(r.bottom - r.top) / total).clamp(0.0, f64::from(pad.top.max(0)) * 0.7)
     } else {
-        0.0f64
-    });
+        0.0
+    };
     r.bottom = r.top
-        + (if (*scale) > 0.0f64 {
-            (round((*scale) * total) as i32)
+        + if scale > 0.0 {
+            (scale * total).round() as i32
         } else {
             0
-        });
-    return r;
+        };
+    (r, scale)
 }
 
-unsafe fn draw_type_preview(d: *mut TypeEditor, item: *mut tagDRAWITEMSTRUCT) {
-    let dc: *mut c_void = (*item).hDC;
-    let mut area: tagRECT = (*item).rcItem;
-    theme_fill(dc, &raw mut area, ui_colors().raised);
-    let mut scale: f64 = 0.0;
-    let r: tagRECT = preview_bounds(d, area, &raw mut scale);
-    if scale <= 0.0f64 || r.right <= r.left {
+unsafe fn draw_type_preview(d: &TypeEditor, window: DialogWindow<'_>, item: tagDRAWITEMSTRUCT) {
+    let dc = item.hDC;
+    if dc.is_null() {
         return;
     }
-    let save: i32 = SaveDC(dc);
+    let mut area = item.rcItem;
+    theme_fill(dc, &mut area, ui_colors().raised);
+    let (r, scale) = preview_bounds(d, area);
+    if scale <= 0.0 || r.right <= r.left {
+        return;
+    }
+    let font = SendMessageW(d.list, 49, 0, 0) as *mut c_void;
+    if !window.is_live() {
+        return;
+    }
+    // SAFETY: this DC belongs to WM_DRAWITEM. No messages are sent until
+    // the saved state (including the list font and clip) has been restored.
+    let Some(_saved) = SavedDc::save(dc) else {
+        return;
+    };
     SelectObject(dc, GetStockObject(19));
     SelectObject(dc, GetStockObject(18));
-    SelectObject(
-        dc,
-        SendMessageW((*d).list, 49u32, 0u64, 0i64) as *mut c_void,
-    );
+    SelectObject(dc, font);
     SetBkMode(dc, 1);
     SetTextColor(dc, ui_colors().text);
     let mut top: tagRECT = tagRECT {
@@ -4939,40 +4889,28 @@ unsafe fn draw_type_preview(d: *mut TypeEditor, item: *mut tagDRAWITEMSTRUCT) {
         ((0 | 0) | 32) as u32,
     );
     let mut y: f64 = r.top as f64;
-    let t: *mut Json = edited_type(d);
-    let layers: *mut Json = get(t, c"layers".as_ptr().cast_mut());
-    let mut selected0: tagRECT = tagRECT::default();
-    {
-        let mut i: i32 = 0;
-        while i < count(layers) {
-            {
-                let l: *mut Json = at(layers, i);
-                let mut strip: tagRECT = tagRECT {
-                    left: r.left,
-                    top: round(y) as i32,
-                    right: r.right,
-                    bottom: 0,
-                };
-                y += num(l, c"thickness".as_ptr().cast_mut()) * scale;
-                strip.bottom = round(y) as i32;
-                preview_layer(dc, strip, l, scale);
-                if i == (*d).layer {
-                    selected0 = strip;
-                }
-                SetDCBrushColor(
-                    dc,
-                    ((((74u8 as i32) | (((71u8 as u16) as i32) << 8)) as u32)
-                        | ((64u8 as u32) << 16)),
-                );
-                FrameRect(dc, &raw mut strip, GetStockObject(18));
-                if (i as f64) == num(t, c"main".as_ptr().cast_mut()) {
-                    InflateRect(&raw mut strip, -1i32, -1i32);
-                    if strip.bottom > strip.top {
-                        FrameRect(dc, &raw mut strip, GetStockObject(18));
-                    }
-                }
+    let main = d.current().num(c"main");
+    let mut selected0 = tagRECT::default();
+    for (i, layer) in d.layers().children().enumerate() {
+        let mut strip = tagRECT {
+            left: r.left,
+            top: y.round() as i32,
+            right: r.right,
+            bottom: 0,
+        };
+        y += layer.num(c"thickness") * scale;
+        strip.bottom = y.round() as i32;
+        preview_layer(dc, strip, layer, scale);
+        if i as i32 == d.layer {
+            selected0 = strip;
+        }
+        SetDCBrushColor(dc, 74 | (71 << 8) | (64 << 16));
+        FrameRect(dc, &mut strip, GetStockObject(18));
+        if i as f64 == main {
+            InflateRect(&mut strip, -1, -1);
+            if strip.bottom > strip.top {
+                FrameRect(dc, &mut strip, GetStockObject(18));
             }
-            i += 1;
         }
     }
     SetDCBrushColor(dc, ui_colors().accent);
@@ -5005,214 +4943,11 @@ unsafe fn draw_type_preview(d: *mut TypeEditor, item: *mut tagDRAWITEMSTRUCT) {
     SetTextColor(dc, ui_colors().accent);
     DrawTextW(
         dc,
-        &raw mut (*d).original_width as *mut u16,
+        d.original_width.as_ptr().cast_mut(),
         -1i32,
         &raw mut label,
         (((0 | 4) | 32) | 32768) as u32,
     );
-    RestoreDC(dc, save);
-}
-
-unsafe extern "C" fn preview_click(
-    child: *mut c_void,
-    msg: u32,
-    wp: u64,
-    lp: i64,
-    ref_: u64,
-    data: u64,
-) -> i64 {
-    ref_;
-    if msg == 513u32 || msg == 515u32 {
-        let d: *mut TypeEditor = data as *mut TypeEditor;
-        let mut r: tagRECT = tagRECT::default();
-        GetClientRect(child, &raw mut r);
-        let mut scale: f64 = 0.0;
-        r = preview_bounds(d, r, &raw mut scale);
-        let p: tagPOINT = tagPOINT {
-            x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
-            y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
-        };
-        if scale > 0.0f64 && PtInRect(&raw mut r, p) != 0 {
-            let mut y: f64 = (((p.y - r.top) as f64) + 0.5f64) / scale;
-            let layers: *mut Json = get(edited_type(d), c"layers".as_ptr().cast_mut());
-            {
-                let mut i: i32 = 0;
-                'cycle1: while i < count(layers) {
-                    {
-                        y -= num(at(layers, i), c"thickness".as_ptr().cast_mut());
-                        if y >= 0.0f64 {
-                            {
-                                i += 1;
-                                continue 'cycle1;
-                            }
-                        }
-                        {
-                            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                            _macro_lvi.stateMask = (2 | 1) as u32;
-                            _macro_lvi.state = (2 | 1) as u32;
-                            SendMessageW(
-                                (*d).grid,
-                                (4096 + 43) as u32,
-                                i as u64,
-                                &raw mut _macro_lvi as i64,
-                            );
-                        }
-                        (SendMessageW(
-                            (*d).grid,
-                            (4096 + 19) as u32,
-                            i as u64,
-                            (((((((0u64 & 65535u64) as u16) as u32)
-                                | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                                as i32) as u32) as i64),
-                        ) as i32);
-                        SetFocus((*d).grid);
-                        if msg == 515u32 {
-                            SendMessageW((*d).host, 273u32, 23u64, 0i64);
-                        }
-                        return 0i64;
-                    }
-                    i += 1;
-                }
-            }
-        }
-    }
-    return DefSubclassProc(child, msg, wp, lp);
-}
-
-unsafe fn delete_wall_types(d: *mut TypeEditor, bulk: bool) {
-    let t: *mut Json = edited_type(d);
-    let remove: i32 = if (bulk as i32) != 0 {
-        unused_count(d)
-    } else {
-        (!used_type(d, t) as i32)
-    };
-    if remove < 1 || remove >= count((*d).types) {
-        return;
-    }
-    let mut prompt: [u16; 2048] = [0; 2048];
-    let mut name: [u16; 512] = [0; 512];
-    if bulk {
-        swprintf(
-            &raw mut prompt as *mut u16,
-            (((size_of::<[u16; 2048]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("Delete %d unused wall type%ls?"),
-            remove,
-            if remove == 1 {
-                wide_ptr!("")
-            } else {
-                wide_ptr!("s")
-            },
-        );
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count((*d).types) {
-                {
-                    let o: *mut Json = at((*d).types, i);
-                    if used_type(d, o) {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    write_wide(&mut name, PlanRef::from_raw(o).text(c"name"));
-                    if (wcslen(&raw mut prompt as *mut u16)
-                        + wcslen(&raw mut name as *mut u16)
-                        + 16usize
-                        >= (((size_of::<[u16; 2048]>() / size_of::<u16>()) as i32) as usize)
-                        || i > 36)
-                    {
-                        wcscat(&raw mut prompt as *mut u16, wide_ptr!("\n..."));
-                        break 'cycle1;
-                    }
-                    wcscat(&raw mut prompt as *mut u16, wide_ptr!("\n"));
-                    wcscat(&raw mut prompt as *mut u16, &raw mut name as *mut u16);
-                }
-                i += 1;
-            }
-        }
-    } else {
-        write_wide(&mut name, PlanRef::from_raw(t).text(c"name"));
-        swprintf(
-            &raw mut prompt as *mut u16,
-            (((size_of::<[u16; 2048]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("Delete the wall type \"%ls\"?"),
-            &raw mut name as *mut u16,
-        );
-    }
-    if native_prompt(
-        (*d).host,
-        &raw mut prompt as *mut u16,
-        wide_ptr!("Delete"),
-        ((4 | 32) | 256) as u32,
-    ) != 6
-    {
-        return;
-    }
-    let mut next: i32 = (*d).index;
-    {
-        let mut i: i32 = count((*d).types) - 1;
-        'cycle2: while i >= 0 {
-            {
-                let o: *mut Json = at((*d).types, i);
-                if (if (bulk as i32) != 0 {
-                    (used_type(d, o) as i32)
-                } else {
-                    ((i != (*d).index) as i32)
-                }) != 0
-                {
-                    {
-                        i -= 1;
-                        continue 'cycle2;
-                    }
-                }
-                if i == next {
-                    next = 0;
-                } else if i < next {
-                    next -= 1;
-                }
-                remove_at((*d).types, i);
-            }
-            i -= 1;
-        }
-    }
-    (*d).index = next;
-}
-
-unsafe fn type_command(d: *mut TypeEditor, cmd: i32) {
-    if cmd == 2 {
-        EndDialog((*d).host, 2i64);
-        return;
-    }
-    let sel: i32 = (SendMessageW((*d).list, 392u32, 0u64, 0i64) as u32) as i32;
-    if !read_type(d) {
-        ((SendMessageW((*d).list, 390u32, (*d).index as u64, 0i64) as u32) as i32);
-        return;
-    }
-    if cmd == 1 {
-        EndDialog((*d).host, 1i64);
-        return;
-    }
-    let t: *mut Json = edited_type(d);
-    if cmd == 11 && !at((*d).types, sel).is_null() {
-        (*d).index = sel;
-    } else if cmd == 12 || cmd == 13 {
-        if !new_wall_definition(d, if cmd == 13 { t } else { null_mut::<Json>() }).is_null() {
-            (*d).index = count((*d).types) - 1;
-        }
-    } else if cmd == 14 || cmd == 15 {
-        delete_wall_types(d, cmd == 15);
-    } else if cmd == 21 {
-        (*d).exterior = t;
-    } else if cmd == 22 {
-        (*d).interior = t;
-    } else if cmd >= 23 && cmd <= 29 {
-        layer_action(d, cmd);
-    }
-    show_type(d, cmd >= 11 && cmd <= 15);
-    if cmd == 12 || cmd == 13 {
-        SetFocus(GetDlgItem((*d).host, 16));
-        SendDlgItemMessageW((*d).host, 16, 177u32, 0u64, -1i32 as i64);
-    }
 }
 
 unsafe fn type_columns(grid: *mut c_void) {
@@ -5229,13 +4964,82 @@ unsafe fn type_columns(grid: *mut c_void) {
     list_columns(grid, titles, widths);
 }
 
-unsafe extern "C" fn types_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut d: *mut TypeEditor = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut TypeEditor);
-    if msg == 272u32 {
-        static anchors: [DialogAnchor; 17] = [
+// The preview forwards coordinates only. A subclass may outlive its parent
+// handler, so it never carries a Rust pointer or a reference to the model.
+const LAYER_CLICK: u32 = 0x8000 + 330;
+
+unsafe extern "C" fn preview_click(
+    child: *mut c_void,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+    id: u64,
+    _data: u64,
+) -> i64 {
+    // SAFETY: this procedure is installed only on the preview child. The
+    // parent receives plain scalars and routes them through its live ticket.
+    if matches!(msg, 513 | 515) {
+        let parent = unsafe { GetParent(child) };
+        if !parent.is_null() && unsafe { SendMessageW(parent, LAYER_CLICK, msg.into(), lp) } != 0 {
+            return 0;
+        }
+    } else if msg == 130 {
+        unsafe { RemoveWindowSubclass(child, preview_click, id) };
+    }
+    unsafe { DefSubclassProc(child, msg, wp, lp) }
+}
+
+fn layer_at(layers: PlanRef<'_>, mut depth: f64) -> Option<i32> {
+    if depth < 0.0 || !depth.is_finite() {
+        return None;
+    }
+    for (i, l) in layers.children().enumerate() {
+        depth -= l.num(c"thickness");
+        if depth < 0.0 {
+            return Some(i as i32);
+        }
+    }
+    None
+}
+
+unsafe fn click_layer(d: &mut TypeEditor, window: DialogWindow<'_>, msg: u64, lp: i64) -> i64 {
+    let mut bounds = tagRECT::default();
+    if unsafe { GetClientRect(GetDlgItem(window.handle, 30), &mut bounds) } == 0 {
+        return 0;
+    }
+    let (r, scale) = unsafe { preview_bounds(d, bounds) };
+    let x = i32::from(lp as i16);
+    let y = i32::from((lp >> 16) as i16);
+    if scale <= 0.0 || !(r.left..r.right).contains(&x) || !(r.top..r.bottom).contains(&y) {
+        return 0;
+    }
+    let Some(k) = layer_at(d.layers(), (f64::from(y - r.top) + 0.5) / scale) else {
+        return 0;
+    };
+    d.layer = k;
+    unsafe {
+        select_layer(d, window);
+        layer_buttons(d, window);
+    }
+    if window.is_live() {
+        unsafe { SetFocus(d.grid) };
+    }
+    if window.is_live() && msg == 515 {
+        unsafe { type_command(d, window, 23) };
+    }
+    1
+}
+
+unsafe fn types_message(
+    d: &mut TypeEditor,
+    window: DialogWindow<'_>,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 {
+    let h = window.handle;
+    if msg == 272 {
+        static ANCHORS: [DialogAnchor; 17] = [
             DialogAnchor {
                 id: 11,
                 flags: GROW_Y,
@@ -5305,216 +5109,166 @@ unsafe extern "C" fn types_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i
                 flags: MOVE_X | MOVE_Y,
             },
         ];
-        d = lp as *mut TypeEditor;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        (*d).host = h;
-        (*d).list = GetDlgItem(h, 11);
-        (*d).grid = GetDlgItem(h, 10);
-        (*d).filling = true;
-        (*d).layout = dialog_layout(h, &anchors);
-        SetWindowSubclass(GetDlgItem(h, 30), preview_click, 1u64, d as u64);
-        SendDlgItemMessageW(h, 16, 197u32, 380u64, 0i64);
-        SendDlgItemMessageW(h, 18, 197u32, 100u64, 0i64);
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut u16; 5]>() / size_of::<*mut u16>()) as i32)) {
-                ((SendMessageW(
-                    GetDlgItem(h, 17),
-                    323u32,
-                    0u64,
-                    USE_LABELS[i as usize] as i64,
-                ) as u32) as i32);
-                i += 1;
+        // SAFETY: these are the children of the Wall Types resource. Only
+        // the static anchors and the subclass code persist after initialization.
+        unsafe {
+            d.host = h;
+            d.list = GetDlgItem(h, 11);
+            d.grid = GetDlgItem(h, 10);
+            d.layout = dialog_layout(h, &ANCHORS);
+            if !window.is_live() {
+                return 0;
+            }
+            SetWindowSubclass(GetDlgItem(h, 30), preview_click, 1, 0);
+            SendDlgItemMessageW(h, 16, 197, 380, 0);
+            if !window.is_live() {
+                return 0;
+            }
+            SendDlgItemMessageW(h, 18, 197, 100, 0);
+            for label in USE_LABELS {
+                if !window.is_live() {
+                    return 0;
+                }
+                SendDlgItemMessageW(h, 17, 323, 0, label.as_ptr() as i64);
+            }
+            if !window.is_live() {
+                return 0;
+            }
+            SendMessageW(d.grid, 4096 + 54, 0, 32 | 65536 | 1);
+            if !window.is_live() {
+                return 0;
+            }
+            type_columns(d.grid);
+            show_type(d, window, true);
+            if window.is_live() {
+                SetFocus(d.list);
             }
         }
-        (SendMessageW(
-            (*d).grid,
-            (4096 + 54) as u32,
-            0u64,
-            ((32 | 65536) | 1) as i64,
-        ) as u32);
-        type_columns((*d).grid);
-        show_type(d, true);
-        SetFocus((*d).list);
-        return 0i64;
+        return 0;
     }
-    if d.is_null() {
-        return 0i64;
-    }
-    if resize_dialog(h, (*d).layout, msg, wp, lp) {
-        if msg == 5u32 {
-            type_columns((*d).grid);
+    if unsafe { resize_dialog(h, d.layout, msg, wp, lp) } {
+        if msg == 5 && window.is_live() {
+            unsafe { type_columns(d.grid) };
         }
-        return 1i64;
+        return 1;
     }
-    if msg == 43u32 && wp == 30u64 {
-        draw_type_preview(d, lp as *mut tagDRAWITEMSTRUCT);
-        return 1i64;
+    if !window.is_live() {
+        return 0;
     }
-    if (*d).filling {
-        return 0i64;
+    if msg == LAYER_CLICK {
+        return unsafe { click_layer(d, window, wp, lp) };
     }
-    if msg == 78u32 && wp == 10u64 {
-        let hdr: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*hdr).code == (-101i32 as u32) {
-            let k: i32 = (SendMessageW(
-                (*d).grid,
-                (4096 + 12) as u32,
-                -1i32 as u64,
-                (((((((2u64 & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as i64),
-            ) as i32);
-            if k >= 0 {
-                (*d).layer = k;
-                layer_buttons(d);
+    if msg == 43 && wp == 30 && lp != 0 {
+        // SAFETY: WM_DRAWITEM gives the parent a live drawing record.
+        let item = unsafe { (lp as *const tagDRAWITEMSTRUCT).read() };
+        if item.hwndItem == unsafe { GetDlgItem(h, 30) } {
+            unsafe { draw_type_preview(d, window, item) };
+            return 1;
+        }
+    }
+    if msg == 78 && wp == 10 && lp != 0 {
+        // SAFETY: the list sends a notification header, with additional
+        // fields only for the matching NM_DBLCLK or LVN_KEYDOWN message.
+        let header = unsafe { (lp as *const tagNMHDR).read() };
+        if header.hwndFrom != d.grid {
+            return 0;
+        }
+        match header.code as i32 {
+            -101 => {
+                let k = unsafe { SendMessageW(d.grid, 4096 + 12, u64::MAX, 2) } as i32;
+                if window.is_live() && !d.layers().at(k).is_null() {
+                    d.layer = k;
+                    unsafe { layer_buttons(d, window) };
+                }
             }
-        } else if (*hdr).code == (-4i32 as u32)
-            || ((*hdr).code == (-3i32 as u32) && (*(lp as *mut tagNMITEMACTIVATE)).iItem >= 0)
-        {
-            type_command(d, 23);
-        } else if (*hdr).code == (-155i32 as u32)
-            && ((*(lp as *mut tagLVKEYDOWN)).wVKey as i32) == 46
-        {
-            type_command(d, 28);
-        } else {
-            return 0i64;
+            -4 => unsafe { type_command(d, window, 23) },
+            -3 if unsafe { (*(lp as *const tagNMITEMACTIVATE)).iItem } >= 0 => unsafe {
+                type_command(d, window, 23)
+            },
+            -155 if unsafe { (*(lp as *const tagLVKEYDOWN)).wVKey } == 46 => unsafe {
+                type_command(d, window, 28)
+            },
+            _ => return 0,
         }
-        return 1i64;
+        return 1;
     }
-    if msg != 273u32 {
-        return 0i64;
+    if msg != 273 {
+        return 0;
     }
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    let event: i32 = (((wp >> 16) & 65535u64) as u16) as i32;
-    if ((cmd == 16 || cmd == 18) && event == 768) || (cmd == 17 && event == 1) {
-        (*d).headline_dirty = true;
-        SetDlgItemTextW(
-            h,
-            31,
-            wide_ptr!("Click Apply or OK to use the name, use and total thickness."),
-        );
-        return 1i64;
+    let cmd = i32::from(wp as u16);
+    let event = (wp >> 16) as u16;
+    match (cmd, event) {
+        (16 | 18, 768) | (17, 1) => {
+            d.headline_dirty = true;
+            unsafe {
+                SetDlgItemTextW(
+                    h,
+                    31,
+                    wide_ptr!("Click Apply or OK to use the name, use and total thickness."),
+                )
+            };
+        }
+        (11, 1) | (1 | 2 | 12..=15 | 19 | 21..=29, 0) => unsafe { type_command(d, window, cmd) },
+        _ => return 0,
     }
-    if (cmd == 11 && event == 1)
-        || (event == 0
-            && (cmd == 1
-                || cmd == 2
-                || (cmd >= 12 && cmd <= 15)
-                || cmd == 19
-                || (cmd >= 21 && cmd <= 29)))
-    {
-        type_command(d, cmd);
-        return 1i64;
-    }
-    return 0i64;
+    1
+}
+
+fn wall_sources(plan: PlanRef<'_>) -> u64 {
+    [
+        plan.field(c"wallTypes"),
+        plan.field(c"walls"),
+        plan.settings().field(c"ponyDefaults"),
+        plan.settings().field(c"exteriorWallType"),
+        plan.settings().field(c"interiorWallType"),
+    ]
+    .into_iter()
+    .fold(0, |stamp, tree| tree.stamp(stamp))
 }
 
 unsafe fn edit_wall_types() {
-    let p: *mut Json = plan();
-    let types: *mut Json = get(p, c"wallTypes".as_ptr().cast_mut());
-    let s: *mut Json = settings(p);
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    if count(types) == 0 {
+    if !on_editor_thread() {
         return;
     }
-    let mut d: TypeEditor = TypeEditor {
-        types: copy(types),
-        usage: node(OBJECT),
-        ..zeroed()
+    let _guard = EditorGuard::enter();
+    let instance = app().doc.get().instance;
+    let source = plan();
+    // SAFETY: make an independent draft. Only an identity and value stamp
+    // survive the modal call, never a view into the editor's live tree.
+    let (draft, stamp) = {
+        let p = unsafe { PlanRef::from_raw(source) };
+        let Some(draft) = TypeEditor::new(p) else {
+            return;
+        };
+        (draft, wall_sources(p))
     };
-    d.exterior = find_id(d.types, text(s, c"exteriorWallType".as_ptr().cast_mut()));
-    d.interior = find_id(d.types, text(s, c"interiorWallType".as_ptr().cast_mut()));
-    if d.exterior.is_null() {
-        d.exterior = at(d.types, 0);
-    }
-    if d.interior.is_null() {
-        d.interior = d.exterior;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(d.types) {
-            if at(d.types, i) == d.exterior {
-                d.index = i;
+    let editor = Rc::new(RefCell::new(draft));
+    let callback = editor.clone();
+    // SAFETY: the ticket pins the callback on this UI thread. Ignore
+    // nested commands while a row edit or a prompt is in progress.
+    let accepted = unsafe {
+        run_dialog(app().main.get(), 223, move |window, msg, wp, lp| {
+            if !window.is_live() {
+                return 0;
             }
-            i += 1;
-        }
+            let Ok(mut state) = callback.try_borrow_mut() else {
+                return i64::from(msg == 273 || msg == LAYER_CLICK);
+            };
+            types_message(&mut state, window, msg, wp, lp)
+        })
+    };
+    if accepted != 1 || app().doc.get().instance != instance || plan() != source {
+        return;
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                let a: *mut i8 = text(w, c"typeId".as_ptr().cast_mut());
-                let b: *mut i8 = text(
-                    get(w, c"pony".as_ptr().cast_mut()),
-                    c"lowerTypeId".as_ptr().cast_mut(),
-                );
-                if (*a) != 0 {
-                    setnum(d.usage, a, num(d.usage, a) + 1.0f64);
-                }
-                if (*b as i32) != 0 && !(strcmp(a, b) == 0) {
-                    setnum(d.usage, b, num(d.usage, b) + 1.0f64);
-                }
-            }
-            i += 1;
-        }
+    let Ok(editor) = Rc::try_unwrap(editor) else {
+        return;
+    };
+    // SAFETY: reacquire the current tree and reject stale drafts. No Windows
+    // calls occur between this validation and the last plan edit.
+    let live = unsafe { PlanEdit::from_raw(plan()) };
+    if wall_sources(live.view()) == stamp && editor.into_inner().apply(live) {
+        unsafe { changed(true) };
     }
-    if native_dialog(
-        app().instance.get(),
-        (223u16 as u64) as *mut u16,
-        app().main.get(),
-        types_proc,
-        &raw mut d as i64,
-    ) == 1i64
-        && (json_stamp(0u64, types) != json_stamp(0u64, d.types)
-            || !is(s, c"exteriorWallType".as_ptr().cast_mut(), id(d.exterior))
-            || !is(s, c"interiorWallType".as_ptr().cast_mut(), id(d.interior)))
-    {
-        setstr(s, c"exteriorWallType".as_ptr().cast_mut(), id(d.exterior));
-        setstr(s, c"interiorWallType".as_ptr().cast_mut(), id(d.interior));
-        setnum(
-            s,
-            c"exteriorWallThickness".as_ptr().cast_mut(),
-            type_width(d.exterior),
-        );
-        setnum(
-            s,
-            c"interiorWallThickness".as_ptr().cast_mut(),
-            type_width(d.interior),
-        );
-        put(p, c"wallTypes".as_ptr().cast_mut(), d.types);
-        {
-            let mut i: i32 = 0;
-            'cycle3: while i < count(walls) {
-                {
-                    let w: *mut Json = at(walls, i);
-                    if (*text(w, c"typeId".as_ptr().cast_mut())) == 0 {
-                        {
-                            i += 1;
-                            continue 'cycle3;
-                        }
-                    }
-                    let width: f64 =
-                        type_width(find_id(d.types, text(w, c"typeId".as_ptr().cast_mut())));
-                    if width > 0.0f64
-                        && fabs(width - num(w, c"thickness".as_ptr().cast_mut())) > 1e-06f64
-                    {
-                        setnum(w, c"thickness".as_ptr().cast_mut(), width);
-                    }
-                }
-                i += 1;
-            }
-        }
-        d.types = null_mut::<Json>();
-        changed(true);
-    }
-    drop(d.types);
-    drop(d.usage);
 }
 
 unsafe fn edit_new_wall(reset: bool) {
@@ -5943,6 +5697,138 @@ pub unsafe extern "C" fn wall_click(p: V) -> bool {
         return true;
     }
     return false;
+}
+
+#[cfg(test)]
+mod wall_editor_tests {
+    use super::*;
+
+    fn plan_fixture() -> json::Owned {
+        json::Owned::from_bytes(br#"{
+            "settings":{"exteriorWallType":"ext","interiorWallType":"int","ponyDefaults":{"lowerTypeId":"base"}},
+            "wallTypes":[{"id":"unused"},{"id":"ext","name":"Brick (8 in)","main":1,"layers":[
+                {"name":"Finish","thickness":0.5},
+                {"name":"2x4 Studs","role":"framing","thickness":3.5},
+                {"name":"Board","thickness":1.0}]},
+                {"id":"int"},{"id":"upper"},{"id":"base"},{"id":"a","name":"BRICK COPY"},
+                {"id":"b","name":"Brick Copy 2"}],
+            "walls":[{"typeId":"upper","pony":{"lowerTypeId":"upper"}},
+                {"typeId":"ext","pony":{"lowerTypeId":"upper"},"thickness":5}]
+        }"#).unwrap()
+    }
+
+    #[test]
+    fn used_rows_survive_compaction_and_retain_their_defaults() {
+        let plan = plan_fixture();
+        let mut d = TypeEditor::new(plan.view()).unwrap();
+        std::mem::drop(plan);
+        assert_eq!(d.uses(d.types.view().at(3)), 2);
+        let (keep, prompt) = d.removals(true).unwrap();
+        assert_eq!(keep, [false, true, true, true, true, false, false]);
+        assert!(String::from_utf16(wide_content(&prompt))
+            .unwrap()
+            .starts_with("Delete 3 unused wall types?"));
+        d.retain(&[false; 7]);
+        assert_eq!(d.types.view().count(), 7);
+        d.retain(&keep);
+        assert_eq!((d.index, d.exterior, d.interior), (0, 0, 1));
+        assert_eq!(d.current().id(), c"ext");
+        assert!(d.removals(true).is_none());
+    }
+
+    #[test]
+    fn duplicate_suffixes_keep_full_unicode_names_and_skip_collisions() {
+        let plan = plan_fixture();
+        let mut d = TypeEditor::new(plan.view()).unwrap();
+        d.create(true);
+        assert_eq!(d.current().text(c"name"), c"Brick Copy 3");
+        assert_eq!(wall_width(d.current()), 5.0);
+        let title = "🏠".repeat(199) + "A";
+        let copy = type_title(
+            PlanRef::empty(),
+            PlanRef::empty(),
+            &CString::new(title.as_str()).unwrap(),
+            true,
+        );
+        assert_eq!(copy.to_str().unwrap(), format!("{title} Copy"));
+        let original = d.current().text(c"name");
+        assert_eq!(
+            type_title(d.types.view(), d.current(), original, false).as_c_str(),
+            original
+        );
+    }
+
+    #[test]
+    fn layer_reordering_respects_main_selection_and_bounds() {
+        let mut d = TypeEditor::new(plan_fixture().view()).unwrap();
+        let stamp = d.types.view().stamp(0);
+        d.adjust_layer(25).unwrap();
+        assert_eq!(d.types.view().stamp(0), stamp);
+        d.adjust_layer(27).unwrap();
+        assert_eq!((d.layer, d.current().num(c"main")), (1, 2.0));
+        d.adjust_layer(26).unwrap();
+        assert_eq!((d.layer, d.current().num(c"main")), (2, 1.0));
+        d.adjust_layer(28).unwrap();
+        assert_eq!(d.types.view().stamp(0), stamp);
+        d.layer = -1;
+        for cmd in 24..=28 {
+            d.adjust_layer(cmd).unwrap();
+        }
+        assert_eq!(d.types.view().stamp(0), stamp);
+        assert_eq!(layer_at(d.layers(), 0.5), Some(1));
+        assert_eq!(layer_at(d.layers(), 5.0), None);
+        assert_eq!(layer_at(d.layers(), -0.5), None);
+        assert_eq!(layer_at(d.layers(), f64::NAN), None);
+    }
+
+    #[test]
+    fn invalid_width_does_not_apply_other_headline_changes() {
+        let mut plan = plan_fixture();
+        let mut d = TypeEditor::new(plan.view()).unwrap();
+        let before = d.types.view().stamp(0);
+        let title = wide_str!("  Studio  ");
+        assert!(d
+            .read_headline(title, wide_str!("1/2 in"), 2, FEET)
+            .is_err());
+        assert!(d
+            .read_headline(&[0xd800, 0], wide_str!("5"), 2, FEET)
+            .is_err());
+        assert_eq!(d.types.view().stamp(0), before);
+        d.read_headline(title, wide_str!("8 1/2 in"), 2, FEET)
+            .unwrap();
+        assert_eq!(d.current().text(c"name"), c"Studio");
+        assert_eq!(d.current().text(c"use"), c"foundation");
+        assert_eq!(wall_width(d.current()), 8.5);
+        assert_eq!(plan.view().field(c"wallTypes").stamp(0), before);
+        assert!(d.apply(plan.edit()));
+        assert_eq!(plan.view().settings().num(c"exteriorWallThickness"), 8.5);
+        assert_eq!(plan.view().field(c"walls").at(1).num(c"thickness"), 8.5);
+    }
+
+    #[test]
+    fn layer_defaults_and_stud_edits_keep_custom_names() {
+        let mut editor = TypeEditor::new(plan_fixture().view()).unwrap();
+        editor.create(false);
+        assert_eq!(wall_width(editor.current()), 4.5);
+        let mut edit = LayerEdit {
+            initial: editor.layers().at(1).duplicate().unwrap(),
+            previous: c"2x4".to_owned(),
+        };
+        let mut changes = json::Owned::empty_object();
+        changes.edit().set_text(c"stud", c"2x6");
+        assert!(edit.update(changes.edit()).name_changed);
+        assert_eq!(changes.view().text(c"name"), c"2x6 Studs");
+        assert_eq!(changes.view().num(c"thickness"), 5.5);
+        changes.edit().set_text(c"name", c"Workshop");
+        changes.edit().set_text(c"stud", c"2x8");
+        assert!(!edit.update(changes.edit()).name_changed);
+        changes.edit().set_text(c"role", c"air");
+        changes.edit().set_flag(c"insulation", true);
+        assert!(finish_layer(changes.edit(), 1.0));
+        assert_eq!(changes.view().text(c"name"), c"Workshop");
+        assert!(changes.view().field(c"stud").is_null());
+        assert!(changes.view().field(c"insulation").is_null());
+    }
 }
 
 #[cfg(test)]

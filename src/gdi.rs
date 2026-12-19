@@ -330,6 +330,35 @@ impl Drop for DrawingObject {
     }
 }
 
+/// A thread-bound client DC must go back to its original window, even when
+/// another message changes which window the editor considers active.
+pub(crate) struct ClientDc {
+    window: NonNull<c_void>,
+    dc: NonNull<c_void>,
+}
+
+impl ClientDc {
+    /// # Safety
+    /// The window must belong to this thread and outlive the returned guard.
+    pub(crate) unsafe fn acquire(window: *mut c_void) -> Option<Self> {
+        let window = NonNull::new(window)?;
+        // SAFETY: the caller supplies a live client window.
+        let dc = NonNull::new(unsafe { GetDC(window.as_ptr()) })?;
+        Some(Self { window, dc })
+    }
+
+    pub(crate) fn raw(&self) -> *mut c_void {
+        self.dc.as_ptr()
+    }
+}
+
+impl Drop for ClientDc {
+    fn drop(&mut self) {
+        // SAFETY: only this guard releases the matching window/DC pair.
+        unsafe { ReleaseDC(self.window.as_ptr(), self.dc.as_ptr()) };
+    }
+}
+
 pub(crate) struct MemoryDc(NonNull<c_void>);
 
 impl MemoryDc {

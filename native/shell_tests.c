@@ -3609,7 +3609,13 @@ static void dialog_pick(HWND h, int id0, int n) {
     CHECK(ListBox_SetCurSel(GetDlgItem(h, id0), n) == n);
     SendMessageW(h, WM_COMMAND, MAKEWPARAM(id0, LBN_SELCHANGE), (LPARAM)GetDlgItem(h, id0));
 }
+static HWND active_type_editor;
 static int stud_layer(HWND h) {
+    CHECK(IsWindow(active_type_editor) && !GetWindowLongPtrW(active_type_editor, DWLP_USER));
+    HWND list = GetDlgItem(active_type_editor, 11);
+    int rows = ListBox_GetCount(list), old = ListBox_GetCurSel(list);
+    dialog_press(active_type_editor, 12);
+    CHECK(ListBox_GetCount(list) == rows && ListBox_GetCurSel(list) == old);
     CHECK(IsWindowEnabled(GetDlgItem(h, 304)));
     inspector_choose(h, 4, L"2x6");
     wchar_t name[80];
@@ -3653,7 +3659,9 @@ static int change_types(HWND h) {
     combo_select(h, 17, 1);
     dialog_press(h, 22);
     CHECK(!IsWindowEnabled(GetDlgItem(h, 22)) && !IsWindowEnabled(GetDlgItem(h, 14)));
+    active_type_editor = h;
     child_click(grid, 1, true);
+    active_type_editor = NULL;
     CHECK(grid_row(h, L"Layer", L"2x6 Studs") == 1 && grid_row(h, L"Insulated", L"Yes") == 1);
     RECT r = paint_control(h, 30);
     ListView_SetItemState(grid, 0, LVIS_SELECTED, LVIS_SELECTED);
@@ -3686,6 +3694,20 @@ static int cancel_types(HWND h) {
     dialog_press(h, 22);
     return IDCANCEL;
 }
+static int replace_live_types(HWND h) {
+    dialog_press(h, 13);
+    Json *replacement = copy(get(plan(), "wallTypes"));
+    setstr(at(replacement, 0), "name", "Replaced while editing");
+    put(plan(), "wallTypes", replacement);
+    return IDOK;
+}
+static int copy_long_type(HWND h) {
+    dialog_press(h, 13);
+    wchar_t title[512];
+    CHECK(GetDlgItemTextW(h, 16, title, COUNT(title)) == 404);
+    CHECK(title[398] == L'a' && !wcscmp(title + 399, L" Copy"));
+    return IDCANCEL;
+}
 static void wall_type_commands(void) {
     command(NEW_PLAN);
     Json *types = get(plan(), "wallTypes");
@@ -3700,6 +3722,22 @@ static void wall_type_commands(void) {
     changed(true);
     int initial = app.doc.current;
     uint64_t stamp = json_stamp(0, plan());
+    Json *saved = copy(types);
+    int rows = count(types);
+    expect_step((DialogStep){223, L"Wall Types", NULL, replace_live_types});
+    command(WALL_TYPES_EDIT);
+    types = get(plan(), "wallTypes");
+    CHECK(app.doc.current == initial && count(types) == rows);
+    CHECK(is(at(types, 0), "name", "Replaced while editing"));
+    char long_name[400];
+    memset(long_name, 'a', sizeof long_name - 1);
+    long_name[sizeof long_name - 1] = 0;
+    setstr(find_id(types, text(settings(plan()), "exteriorWallType")), "name", long_name);
+    expect_step((DialogStep){223, L"Wall Types", NULL, copy_long_type});
+    command(WALL_TYPES_EDIT);
+    CHECK(app.doc.current == initial && count(get(plan(), "wallTypes")) == rows);
+    put(plan(), "wallTypes", saved);
+    CHECK(json_stamp(0, plan()) == stamp);
     expect_step((DialogStep){223, L"Wall Types", NULL, cancel_types});
     command(WALL_TYPES_EDIT);
     CHECK(initial == app.doc.current && json_stamp(0, plan()) == stamp);

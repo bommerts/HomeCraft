@@ -171,7 +171,11 @@ pub unsafe extern "C" fn normalize_materials(p: *mut Json) {
     normalize_finishes(unsafe { PlanEdit::from_raw(p) });
 }
 
-fn material_named<'a>(library: PlanRef<'a>, plan: PlanRef<'a>, name: &CStr) -> PlanRef<'a> {
+pub(crate) fn material_named<'a>(
+    library: PlanRef<'a>,
+    plan: PlanRef<'a>,
+    name: &CStr,
+) -> PlanRef<'a> {
     if name.is_empty() {
         return PlanRef::empty();
     }

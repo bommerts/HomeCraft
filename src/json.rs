@@ -389,6 +389,10 @@ impl<'a> PlanRef<'a> {
         raw(self.0)
     }
 
+    pub(crate) fn stamp(self, seed: u64) -> u64 {
+        stamp(seed, self.0)
+    }
+
     pub(crate) fn settings(self) -> Self {
         self.field(c"settings")
     }
@@ -691,6 +695,40 @@ impl<'a> PlanEdit<'a> {
         // SAFETY: the editable array accepts a detached tree. The native
         // push consumes the value on both success and failure.
         unsafe { !push(self.root, value.into_raw()).is_null() }
+    }
+
+    /// Insert before an existing slot, or append at the one-past-end index.
+    /// Push can relocate the array, so take the mutable slice only afterwards.
+    pub(crate) fn insert_owned(&mut self, index: i32, value: Owned) -> bool {
+        if index < 0 || index > self.view().count() || !self.append_owned(value) {
+            return false;
+        }
+        self.array_slots()[index as usize..].rotate_right(1);
+        true
+    }
+
+    pub(crate) fn swap_slots(&mut self, first: i32, second: i32) -> bool {
+        let (a, b) = (first as usize, second as usize);
+        let slots = self.array_slots();
+        if a >= slots.len() || b >= slots.len() {
+            return false;
+        }
+        slots.swap(a, b);
+        true
+    }
+
+    pub(crate) fn move_slot(&mut self, from: i32, to: i32) -> bool {
+        let (a, b) = (from as usize, to as usize);
+        let slots = self.array_slots();
+        if a >= slots.len() || b >= slots.len() {
+            return false;
+        }
+        if a < b {
+            slots[a..=b].rotate_left(1);
+        } else if b < a {
+            slots[b..=a].rotate_right(1);
+        }
+        true
     }
 
     pub(crate) fn append_object(&mut self) -> PlanEdit<'_> {
@@ -1683,6 +1721,35 @@ pub unsafe extern "C" fn json_stamp(seed: u64, j: Tree) -> u64 {
 mod tests {
     use super::*;
     use std::ffi::CString;
+
+    #[test]
+    fn insert_and_move_check_bounds_before_transferring_children() {
+        let mut rows = Owned::empty_array();
+        let first = Owned::text(c"A");
+        let original = first.as_ptr();
+        assert!(rows.edit().insert_owned(0, first));
+        for i in 0..32 {
+            assert!(rows.edit().insert_owned(0, Owned::number(i.into())));
+        }
+        assert_eq!(rows.view().at(32).as_ptr(), original);
+        assert!(rows.edit().move_slot(32, 1));
+        assert_eq!(rows.view().at(1).as_ptr(), original);
+        assert!(rows.edit().swap_slots(1, 0));
+        assert!(rows.edit().move_slot(0, 32));
+        assert_eq!(rows.view().at(32).as_ptr(), original);
+        let stamp = rows.view().stamp(0);
+        for i in [-1, 34, i32::MAX] {
+            assert!(!rows.edit().insert_owned(i, Owned::text(c"unused")));
+            assert!(!rows.edit().move_slot(0, i));
+            assert!(!rows.edit().swap_slots(i, 0));
+        }
+        assert_eq!(rows.view().stamp(0), stamp);
+        assert!(!Owned::empty_object()
+            .edit()
+            .insert_owned(0, Owned::number(0.0)));
+        assert!(!rows.edit().move_slot(33, 33));
+        assert!(!rows.edit().swap_slots(33, 33));
+    }
 
     // The CRT remains the reference for number text, but only in these tests.
     extern "C" {
