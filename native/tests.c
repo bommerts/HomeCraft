@@ -20088,6 +20088,12 @@ static int clear_walk_key(HWND h) {
     return IDOK;
 }
 static int cancel_walk_frame(HWND h) {
+    // A nested control send cannot start playback while its key is being edited.
+    HWND host = browser_control(P_WALK, 0);
+    SendMessageW(host, WM_COMMAND, 45, 0);
+    wchar_t caption[16];
+    GetDlgItemTextW(host, 45, caption, COUNT(caption));
+    CHECK(!wcscmp(caption, L"Play"));
     inspector_page(h, L"Frame");
     inspector_change(h, 0, L"88 in");
     return IDCANCEL;

@@ -1174,16 +1174,7 @@ struct Browser {
     pub child_tiles: bool,
     pub child_dpi: i32,
     pub key_list: *mut c_void,
-    pub route: Route,
-    pub walk: *mut Json,
-    pub frame: *mut Json,
-    pub ticks: i32,
-    pub playing: bool,
     pub preview_shown: bool,
-    pub elapsed: f64,
-    pub offset: f64,
-    pub start: u64,
-    pub route_id: [i8; 256],
     pub preview_mode: i32,
     pub moved: bool,
     pub tracking: bool,
@@ -1250,16 +1241,7 @@ impl Default for Browser {
             child_tiles: Default::default(),
             child_dpi: Default::default(),
             key_list: Default::default(),
-            route: Default::default(),
-            walk: Default::default(),
-            frame: Default::default(),
-            ticks: Default::default(),
-            playing: Default::default(),
             preview_shown: Default::default(),
-            elapsed: Default::default(),
-            offset: Default::default(),
-            start: Default::default(),
-            route_id: [0; 256],
             preview_mode: Default::default(),
             moved: Default::default(),
             tracking: Default::default(),
@@ -1296,9 +1278,6 @@ impl Drop for Browser {
         // the last callback drops its state. Each resource belongs to this
         // browser. Normal preview resets already clear their owned fields.
         unsafe {
-            release_route(&mut self.route);
-            drop(self.frame);
-            drop(self.walk);
             preview_dispose(&mut self.model);
             drop(self.fields);
         }
@@ -1312,6 +1291,8 @@ use std::{
 struct Panel {
     ticket: u64,
     state: Cell<Browser>,
+    route: RefCell<Option<Rc<PanelWalk>>>,
+    resume: RefCell<Option<(std::ffi::CString, f64)>>,
 }
 
 type Panels = [Option<Rc<Panel>>; PANEL_COUNT as usize];
@@ -1355,6 +1336,8 @@ fn register_panel(index: i32) -> Option<Rc<Panel>> {
         let owner = Rc::new(Panel {
             ticket,
             state: Cell::new(browser),
+            route: RefCell::default(),
+            resume: RefCell::default(),
         });
         *slot = Some(Rc::clone(&owner));
         Some(owner)
@@ -6727,264 +6710,509 @@ unsafe fn palette_rows(b: *mut Browser) {
     }
 }
 
-unsafe fn stop_route(b: *mut Browser) {
-    if (*b).playing {
-        KillTimer((*b).host, 2u64);
-        (*b).playing = false;
-        SetDlgItemTextW((*b).host, B_PLAY, wide_ptr!("Play"));
+/// The host may be destroyed or repopulated by any control message.
+/// Keep the playback and the frame being painted alive independently.
+struct PanelWalk {
+    ticket: u64,
+    host: *mut c_void,
+    slider: *mut c_void,
+    combo: *mut c_void,
+    info: *mut c_void,
+    preview: *mut c_void,
+    timeline: bool,
+    path: json::Owned,
+    play: Playback,
+    frame: RefCell<Option<Rc<json::Owned>>>,
+    busy: Cell<bool>,
+    elapsed: Cell<f64>,
+    timer: Cell<Option<PanelTimer>>,
+}
+
+struct PanelTimer {
+    host: *mut c_void,
+    start: u64,
+    offset: f64,
+}
+
+impl Drop for PanelTimer {
+    fn drop(&mut self) {
+        // SAFETY: the timer belongs to this host and is taken before
+        // another route can register timer 2 or close the panel.
+        unsafe {
+            KillTimer(self.host, 2);
+        }
     }
 }
 
+fn browser_owner(b: *mut Browser) -> Option<Rc<Panel>> {
+    PANELS.with_borrow(|panels| {
+        panels
+            .iter()
+            .flatten()
+            .find(|p| p.state.as_ptr() == b)
+            .cloned()
+    })
+}
+fn panel_route(b: *mut Browser) -> Option<Rc<PanelWalk>> {
+    browser_owner(b)?.route.borrow().clone()
+}
+
+impl PanelWalk {
+    fn current(&self) -> bool {
+        registered_panel(self.ticket).is_some_and(|p| {
+            p.route
+                .borrow()
+                .as_deref()
+                .is_some_and(|active| std::ptr::eq(self, active))
+        })
+    }
+
+    fn stop(&self) -> bool {
+        let active = self.timer.take().is_some();
+        if active && self.current() {
+            // SAFETY: the registration still owns the host. The button
+            // copies its static caption before returning.
+            unsafe {
+                SetDlgItemTextW(self.host, B_PLAY, wide_ptr!("Play"));
+            }
+        }
+        active
+    }
+
+    fn start(&self) {
+        if !self.current() {
+            return;
+        }
+        self.timer.take();
+        // SAFETY: the registered host receives WM_TIMER, without a
+        // retained callback pointer. The timer is owned on success.
+        if unsafe { SetTimer(self.host, 2, 33, None) } != 0 {
+            self.timer.set(Some(PanelTimer {
+                host: self.host,
+                offset: self.elapsed.get(),
+                start: unsafe { GetTickCount64() },
+            }));
+            unsafe {
+                SetDlgItemTextW(self.host, B_PLAY, wide_ptr!("Pause"));
+            }
+        }
+    }
+
+    fn active_time(&self, now: u64) -> Option<f64> {
+        let timer = self.timer.take()?;
+        let time = timer.offset + now.saturating_sub(timer.start) as f64 / 1000.;
+        self.timer.set(Some(timer));
+        Some(time)
+    }
+
+    fn frame(&self) -> Option<Rc<json::Owned>> {
+        self.frame.borrow().clone()
+    }
+
+    fn mark(&self, position: i32) {
+        if self.current() {
+            // SAFETY: this panel's trackbar accepts scalar tick positions.
+            unsafe {
+                SendMessageW(self.slider, 1024 + 4, 0, i64::from(position));
+            }
+        }
+    }
+
+    fn key_index(&self) -> Option<i32> {
+        if !self.current() || self.combo.is_null() {
+            return None;
+        }
+        // SAFETY: the combo box returns an index or CB_ERR.
+        let index = unsafe { SendMessageW(self.combo, 327, 0, 0) } as i32;
+        self.play.track().control(index)?;
+        self.current().then_some(index)
+    }
+
+    fn configure(&self, editable: bool) {
+        if !self.current() {
+            return;
+        }
+        let track = self.play.track();
+        // SAFETY: created for the panel's standard trackbar and combo
+        // box. Recheck registration between synchronous control sends.
+        unsafe {
+            SendMessageW(self.slider, 1024 + 8, 0, i64::from(track.ticks()));
+        }
+        if self.combo.is_null() {
+            return;
+        }
+        for id in [B_DEFINE, B_EDIT_KEY] {
+            if !self.current() {
+                return;
+            }
+            unsafe {
+                EnableWindow(GetDlgItem(self.host, id), i32::from(editable));
+            }
+        }
+        if !self.current() {
+            return;
+        }
+        unsafe {
+            SendMessageW(self.combo, 331, 0, 0);
+        }
+        if !self.current() {
+            return;
+        }
+        unsafe {
+            SendMessageW(self.slider, 1024 + 9, 0, 0);
+        }
+        for (i, time, key) in track.markers(self.path.view()) {
+            if !self.current() {
+                return;
+            }
+            let label = terminated(&format!(
+                "{}{}  {:.2} s",
+                i + 1,
+                if key { " *" } else { "" },
+                time
+            ));
+            // SAFETY: CB_ADDSTRING copies this terminated UTF-16 label.
+            unsafe {
+                SendMessageW(self.combo, 323, 0, label.as_ptr() as i64);
+            }
+            if key {
+                self.mark(track.tick_at(time));
+            }
+        }
+    }
+
+    /// # Safety
+    /// The active drawing must be readable on the editor thread while
+    /// preparing the frame. Only the snapshot is used while drawing.
+    unsafe fn seek(&self, time: f64) {
+        if !self.current() {
+            return;
+        }
+        let track = self.play.track();
+        let time = clamp(time, 0., track.duration());
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let frame = self.play.frame(drawing, self.path.view(), time);
+        let text = terminated(&format!(
+            "{:.1} s of {:.1} s     {}",
+            time,
+            track.duration(),
+            plan_length_text(drawing, track.length())
+        ));
+        self.frame.replace(Some(Rc::new(frame)));
+        self.elapsed.set(time);
+        unsafe {
+            SendMessageW(self.slider, 1024 + 5, 1, i64::from(track.tick_at(time)));
+        }
+        if self.timeline && self.current() {
+            let closest = track.nearest_key(time);
+            if self.key_index() != Some(closest) && self.current() && !self.combo.is_null() {
+                unsafe {
+                    SendMessageW(self.combo, 334, closest as u64, 0);
+                }
+            }
+            if !self.current() {
+                return;
+            }
+            let selected = unsafe { PlanRef::from_raw(plan()) }
+                .field(c"walkPaths")
+                .resolve_child(app().sel.get());
+            if !selected.is_null() && selected.id() == self.path.view().id() {
+                app().picked_frame.set(track.control(closest).unwrap_or(-1));
+            }
+            let canvas = app().canvas.get();
+            if !canvas.is_null() {
+                unsafe {
+                    InvalidateRect(canvas, null_mut(), 0);
+                }
+            }
+        }
+        if self.current() && !self.info.is_null() {
+            unsafe {
+                SetWindowTextW(self.info, text.as_ptr().cast_mut());
+            }
+        }
+        if self.current() && !self.preview.is_null() {
+            unsafe {
+                InvalidateRect(self.preview, null_mut(), 0);
+            }
+        }
+    }
+
+    /// # Safety
+    /// Called while dispatching WM_TIMER or WM_HSCROLL for this panel.
+    unsafe fn advance(&self, timer: bool) {
+        if self.busy.get() || !self.current() {
+            return;
+        }
+        let _active = TemporaryCell::new(&self.busy, true);
+        let time = if timer {
+            let Some(now) = self.active_time(unsafe { GetTickCount64() }) else {
+                return;
+            };
+            if now >= self.play.duration() {
+                self.stop();
+            }
+            now
+        } else {
+            self.stop();
+            if !self.current() {
+                return;
+            }
+            let position = unsafe { SendMessageW(self.slider, 1024, 0, 0) };
+            (position as f64 / f64::from(self.play.track().ticks())) * self.play.duration()
+        };
+        unsafe {
+            self.seek(time);
+        }
+    }
+}
+
+fn stop_route(b: *mut Browser) {
+    if let Some(route) = panel_route(b) {
+        route.stop();
+    }
+}
+
+/// # Safety
+/// The caller borrows the path only until the next drawing edit.
 #[no_mangle]
 pub unsafe extern "C" fn walk_panel_path() -> *mut Json {
     let Some(owner) = panel(P_WALK) else {
         return null_mut();
     };
-    let b = owner.state.as_ptr();
-    return (if ((*b).visible as i32) != 0
-        && !(*b).walk.is_null()
-        && (panel_visible(P_WALK) as i32) != 0
-    {
-        find_id(get(plan(), c"walkPaths".as_ptr().cast_mut()), id((*b).walk))
-    } else {
-        null_mut::<Json>()
-    });
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn walk_panel_camera() -> *mut Json {
-    let Some(owner) = panel(P_WALK) else {
+    if !unsafe { (*owner.state.as_ptr()).visible } || !panel_visible(P_WALK) {
+        return null_mut();
+    }
+    let Some(active) = owner.route.borrow().clone() else {
         return null_mut();
     };
-    let b = owner.state.as_ptr();
-    return (if ((*b).preview_shown as i32) != 0 && !walk_panel_path().is_null() {
-        (*b).frame
-    } else {
-        null_mut::<Json>()
-    });
+    unsafe { PlanRef::from_raw(plan()) }
+        .field(c"walkPaths")
+        .find_id(active.path.view().id())
+        .as_ptr()
+        .cast_mut()
 }
 
-unsafe fn show_frame(b: *mut Browser, time: f64) {
-    if (*b).walk.is_null() {
-        return;
+/// # Safety
+/// On the editor thread with live panel registrations. The retained
+/// frame survives selection changes triggered during painting.
+pub(crate) unsafe fn panel_camera_frame() -> Option<Rc<json::Owned>> {
+    let owner = panel(P_WALK)?;
+    if !unsafe { (*owner.state.as_ptr()).preview_shown } || unsafe { walk_panel_path() }.is_null() {
+        return None;
     }
-    let r: *mut Route = &raw mut (*b).route;
-    (*b).elapsed = clamp(time, 0.0f64, (*r).duration);
-    drop((*b).frame);
-    (*b).frame = walk_camera((*b).walk, r, (*b).elapsed);
-    SendMessageW(
-        (*b).slider,
-        (1024 + 5) as u32,
-        1u64,
-        round(((*b).elapsed * ((*b).ticks as f64)) / (*r).duration) as i64,
-    );
-    if (*b).index == P_WALK {
-        let closest0: i32 = nearest_walk_key(r, (*b).elapsed);
-        if SendMessageW((*b).key_list, 327u32, 0u64, 0i64) != (closest0 as i64) {
-            SendMessageW((*b).key_list, 334u32, closest0 as u64, 0i64);
-        }
-        if !app().sel.get().is_null()
-            && (is(app().sel.get(), c"id".as_ptr().cast_mut(), id((*b).walk)) as i32) != 0
-        {
-            app().picked_frame.set(closest0);
-        }
-        if !app().canvas.get().is_null() {
-            InvalidateRect(app().canvas.get(), null_mut::<tagRECT>(), 0);
-        }
-    }
-    let mut msg: [u16; 256] = [0; 256];
-    let mut length_text: [i8; 64] = [0; 64];
-    let mut distance_text: [u16; 128] = [0; 128];
-    plan_length(&raw mut length_text as *mut i8, (*r).length, plan());
-    write_wide(&mut distance_text, fixed_cstr(&length_text));
-    swprintf(
-        &raw mut msg as *mut u16,
-        (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("%.1f s of %.1f s     %ls"),
-        (*b).elapsed,
-        (*r).duration,
-        &raw mut distance_text as *mut u16,
-    );
-    SetWindowTextW((*b).info, &raw mut msg as *mut u16);
-    InvalidateRect((*b).preview, null_mut::<tagRECT>(), 0);
+    let route = owner.route.borrow().clone()?;
+    route.frame()
 }
 
+/// # Safety
+/// The ABI result is read-only and expires at the next panel message.
+#[no_mangle]
+pub unsafe extern "C" fn walk_panel_camera() -> *mut Json {
+    unsafe { panel_camera_frame() }.map_or(null_mut(), |frame| frame.as_ptr().cast_mut())
+}
+
+/// # Safety
+/// The editor lends a visible browser with its own standard controls
+/// and a readable path. Neither is borrowed through a control message.
 unsafe fn show_route(b: *mut Browser, walk: *mut Json) -> bool {
-    if walk.is_null() || (*b).slider.is_null() {
+    let Some(owner) = browser_owner(b) else {
+        return false;
+    };
+    let Some(path) = unsafe { PlanRef::from_raw(walk) }.duplicate() else {
+        return false;
+    };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(play) = (unsafe { Playback::prepare(drawing, path.view(), 1., false) }) else {
+        return false;
+    };
+    let editable = !group_locked(
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        drawing,
+        c"walkPaths",
+        path.view(),
+    );
+    let time = owner
+        .resume
+        .take()
+        .filter(|(id, _)| id.as_c_str() == path.view().id())
+        .map_or(0., |(_, time)| time);
+    let (host, slider, combo, info, preview, timeline) = unsafe {
+        (
+            (*b).host,
+            (*b).slider,
+            (*b).key_list,
+            (*b).info,
+            (*b).preview,
+            (*b).index == P_WALK,
+        )
+    };
+    if slider.is_null() || host.is_null() {
         return false;
     }
-    let o: *mut Json = copy(walk);
-    let r: *mut Route = &raw mut (*b).route;
-    if !path_curve(o, r) {
-        drop(o);
-        release_route(r);
-        return false;
+    let active = Rc::new(PanelWalk {
+        ticket: owner.ticket,
+        host,
+        slider,
+        combo,
+        info,
+        preview,
+        timeline,
+        path,
+        play,
+        frame: RefCell::default(),
+        busy: Cell::new(true),
+        elapsed: Cell::new(time),
+        timer: Cell::default(),
+    });
+    if let Some(old) = owner.route.replace(Some(active.clone())) {
+        old.timer.take();
     }
-    (*b).walk = o;
-    route_heights(plan(), o, r);
-    if !(strcmp(id(o), &raw mut (*b).route_id as *mut i8) == 0) {
-        snprintf(
-            &raw mut (*b).route_id as *mut i8,
-            size_of::<[i8; 256]>(),
-            c"%s".as_ptr().cast_mut(),
-            id(o),
-        );
-        (*b).elapsed = 0.0f64;
+    active.configure(editable);
+    unsafe {
+        active.seek(time);
     }
-    (*b).ticks = fmax(1000.0f64, ceil((*r).duration * 100.0f64)) as i32;
-    SendMessageW((*b).slider, (1024 + 8) as u32, 0u64, (*b).ticks as i64);
-    if !(*b).key_list.is_null() {
-        let editable: bool = !item_locked(walk);
-        EnableWindow(GetDlgItem((*b).host, B_DEFINE), editable as i32);
-        EnableWindow(GetDlgItem((*b).host, B_EDIT_KEY), editable as i32);
-        SendMessageW((*b).key_list, 331u32, 0u64, 0i64);
-        SendMessageW((*b).slider, (1024 + 9) as u32, 0u64, 0i64);
-        {
-            let mut i: i32 = 0;
-            while (i < (*r).controls && !(*(*r).keys.offset(i as isize)).point.is_null()) {
-                {
-                    let k: Key = *(*r).keys.offset(i as isize);
-                    let key: bool = count(get(k.point, c"key".as_ptr().cast_mut())) > 0;
-                    let mut desc: [u16; 128] = [0; 128];
-                    swprintf(
-                        &raw mut desc as *mut u16,
-                        (((size_of::<[u16; 128]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("%d%ls  %.2f s"),
-                        i + 1,
-                        if (key as i32) != 0 {
-                            wide_ptr!(" *")
-                        } else {
-                            wide_ptr!("")
-                        },
-                        k.arrival,
-                    );
-                    SendMessageW(
-                        (*b).key_list,
-                        323u32,
-                        0u64,
-                        (&raw mut desc as *mut u16) as i64,
-                    );
-                    if key {
-                        SendMessageW(
-                            (*b).slider,
-                            (1024 + 4) as u32,
-                            0u64,
-                            round((k.arrival * ((*b).ticks as f64)) / (*r).duration) as i64,
-                        );
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    show_frame(b, (*b).elapsed);
-    return true;
+    active.busy.set(false);
+    active.current()
 }
 
+/// # Safety
+/// Called on the editor thread for the current panel. A nested frame
+/// inspector can replace the document, the row or the preview itself.
 unsafe fn route_button(b: *mut Browser, cmd: i32) {
-    let walk: *mut Json = walk_panel_path();
-    if walk.is_null() {
+    let Some(route) = panel_route(b) else { return };
+    if route.busy.get() {
         return;
     }
-    let r: *mut Route = &raw mut (*b).route;
-    let playing: bool = (*b).playing;
-    stop_route(b);
-    let mut t: f64 = (*b).elapsed;
-    'cases1: {
-        match cmd {
-            B_RESTART | B_PLAY => {
-                if cmd == B_PLAY && (playing as i32) != 0 {
-                    return;
+    let _active = TemporaryCell::new(&route.busy, true);
+    let walk = unsafe { walk_panel_path() };
+    let Some(row) = DrawingRow::capture(unsafe { PlanRef::from_raw(plan()) }, c"walkPaths", walk)
+    else {
+        return;
+    };
+    let playing = route.stop();
+    if !route.current() || row.locate(unsafe { PlanRef::from_raw(plan()) }).is_none() {
+        return;
+    }
+    let time = route.elapsed.get();
+    let track = route.play.track();
+    match cmd {
+        B_RESTART | B_PLAY => {
+            if cmd == B_PLAY && playing {
+                return;
+            }
+            if cmd == B_RESTART || time >= track.duration() {
+                unsafe {
+                    route.seek(0.);
                 }
-                if cmd == B_RESTART || t >= (*r).duration {
-                    t = 0.0f64;
-                    show_frame(b, 0.0f64);
-                }
-                (*b).start = GetTickCount64();
-                (*b).offset = t;
-                if SetTimer((*b).host, 2u64, 33u32, None) != 0 {
-                    (*b).playing = true;
-                    SetDlgItemTextW((*b).host, B_PLAY, wide_ptr!("Pause"));
-                }
-                return;
             }
-            B_BACK | B_AHEAD => {
-                show_frame(
-                    b,
-                    t + ((if cmd == B_BACK { (-1i32) } else { 1 }) as f64) / 30.0f64,
-                );
-                return;
-            }
-            B_PREV_KEY | B_NEXT_KEY => {
-                show_frame(b, adjacent_walk_key(r, t, cmd == B_PREV_KEY));
-                return;
-            }
-            B_KEY_LIST | B_EDIT_KEY => {
-                let i: i32 = SendMessageW((*b).key_list, 327u32, 0u64, 0i64) as i32;
-                if (i < 0 || i >= (*r).controls || (*(*r).keys.offset(i as isize)).point.is_null())
-                {
-                    return;
-                }
-                show_frame(b, (*(*r).keys.offset(i as isize)).arrival);
-                if cmd == B_EDIT_KEY && !item_locked(walk) {
-                    let draft: *mut Json = copy(walk);
-                    let mut edit: Route = Route::default();
-                    if (path_curve(draft, &raw mut edit) as i32) != 0
-                        && (walk_frame_editor(app().main.get(), draft, &raw mut edit, i) as i32)
-                            != 0
-                        && find_id(get(plan(), c"walkPaths".as_ptr().cast_mut()), id(draft)) == walk
-                    {
-                        put(
-                            walk,
-                            c"points".as_ptr().cast_mut(),
-                            copy(get(draft, c"points".as_ptr().cast_mut())),
-                        );
-                        changed(true);
-                    }
-                    release_route(&raw mut edit);
-                    drop(draft);
-                }
-                return;
-            }
-            B_CAMERA => {
-                if !save_walk_camera((*b).frame) {
-                    notice(wide_ptr!(
-                        "Could not open a camera at this frame. Check the position and target."
-                    ));
-                }
-                return;
-            }
-            B_DEFINE => {
-                walk_specification(walk);
-                return;
-            }
-            B_RECORD => {
-                select_one(walk);
-                dispatch_browser(WALK_FILE);
-                return;
-            }
-            _ => {}
+            route.start();
         }
+        B_BACK | B_AHEAD => unsafe {
+            route.seek(time + (if cmd == B_BACK { -1. } else { 1. }) / 30.)
+        },
+        B_PREV_KEY | B_NEXT_KEY => unsafe {
+            route.seek(track.adjacent(route.path.view(), time, cmd == B_PREV_KEY))
+        },
+        B_KEY_LIST | B_EDIT_KEY => {
+            let Some(index) = route.key_index() else {
+                return;
+            };
+            let Some(sample) = track.key(index) else {
+                return;
+            };
+            unsafe {
+                route.seek(sample.arrival);
+            }
+            if cmd != B_EDIT_KEY || !route.current() {
+                return;
+            }
+            let drawing = unsafe { PlanRef::from_raw(plan()) };
+            let Some(i) = row.locate(drawing) else { return };
+            let current = drawing.field(c"walkPaths").at(i);
+            if group_locked(
+                unsafe { PlanRef::from_raw(scene_library().data) },
+                drawing,
+                c"walkPaths",
+                current,
+            ) {
+                return;
+            }
+            let Some(mut draft) = current.duplicate() else {
+                return;
+            };
+            let Some(track) = WalkTrack::build(draft.view()) else {
+                return;
+            };
+            let view = ViewMark::capture();
+            if !unsafe { edit_walk_frame(app().main.get(), &mut draft, &track, index) }
+                || !view.current()
+                || !route.current()
+            {
+                return;
+            }
+            let Some(i) = row.locate(unsafe { PlanRef::from_raw(plan()) }) else {
+                return;
+            };
+            unsafe { PlanEdit::from_raw(plan()) }
+                .into_field(c"walkPaths")
+                .into_at(i)
+                .copy_field(draft.view(), c"points");
+            unsafe {
+                changed(true);
+            }
+        }
+        B_CAMERA => {
+            if let Some(frame) = route.frame() {
+                if !unsafe { save_walk_camera(frame.as_ptr().cast_mut()) } {
+                    unsafe {
+                        notice(wide_ptr!(
+                            "Could not open a camera at this frame. Check the position and target."
+                        ));
+                    }
+                }
+            }
+        }
+        B_DEFINE => unsafe {
+            walk_specification(walk);
+        },
+        B_RECORD => unsafe {
+            select_one(walk);
+            dispatch_browser(WALK_FILE);
+        },
+        _ => {}
     }
 }
 
 unsafe fn free_preview(b: *mut Browser) {
-    stop_route(b);
-    if !(*b).walk.is_null() && (*b).index == P_WALK && !app().canvas.get().is_null() {
-        InvalidateRect(app().canvas.get(), null_mut::<tagRECT>(), 0);
+    if let Some(owner) = browser_owner(b) {
+        if let Some(route) = owner.route.take() {
+            let playing = route.timer.take().is_some();
+            owner.resume.replace(Some((
+                route.path.view().id().to_owned(),
+                route.elapsed.get(),
+            )));
+            if route.timeline && !app().canvas.get().is_null() {
+                unsafe {
+                    InvalidateRect(app().canvas.get(), null_mut(), 0);
+                }
+            }
+            if playing {
+                unsafe {
+                    SetDlgItemTextW(route.host, B_PLAY, wide_ptr!("Play"));
+                }
+            }
+            if owner.route.borrow().is_some() {
+                return;
+            }
+        }
     }
-    release_route(&raw mut (*b).route);
-    drop((*b).frame);
-    drop((*b).walk);
-    (*b).walk = {
-        let value = null_mut::<Json>();
-        (*b).frame = value;
-        value
-    };
-    preview_dispose(&raw mut (*b).model);
-    (*b).map = None;
-    (*b).model = SpecPreview::default();
-    (*b).preview_mode = 0;
+    unsafe {
+        preview_dispose(&raw mut (*b).model);
+        (*b).map = None;
+        (*b).model = SpecPreview::default();
+        (*b).preview_mode = 0;
+    }
 }
 
 /* The main Library Browser keeps the folder tree in place while the
@@ -8659,7 +8887,7 @@ unsafe fn preview_selection(b: *mut Browser) {
             (*b).preview_mode = SHOW_ROUTE;
         }
     }
-    if (*b).walk.is_null() {
+    if panel_route(b).is_none() {
         write_wide(&mut label, fixed_cstr(&detail));
         SetWindowTextW((*b).info, &raw mut label as *mut u16);
     }
@@ -8759,7 +8987,9 @@ unsafe fn draw_browser_preview(b: *mut Browser, dc: *mut c_void, mut r: tagRECT)
                     painted = draw_page_thumb(dc, r, row);
                 }
                 SHOW_ROUTE => {
-                    painted = !(*b).frame.is_null() && (draw_camera(dc, r, (*b).frame) as i32) != 0;
+                    if let Some(frame) = panel_route(b).and_then(|p| p.frame()) {
+                        painted = draw_camera(dc, r, frame.as_ptr().cast_mut());
+                    }
                 }
                 _ => {}
             }
@@ -10629,8 +10859,7 @@ unsafe fn size_browser(b: *mut Browser) {
     if let Some(f) = (*b).strip.clone() {
         size_strip(&f, w, &mut top, &mut bottom);
     }
-    let route: bool =
-        ((*b).walk != (null_mut::<c_void>() as *mut Json) && (*b).preview_mode == SHOW_ROUTE);
+    let route: bool = panel_route(b).is_some() && (*b).preview_mode == SHOW_ROUTE;
     let controls: bool = (route as i32) != 0 && (*b).index == P_WALK;
     let available: i32 = bottom - top;
     let info: i32 = if ((*b).show_details as i32) != 0 && available > 118 {
@@ -11283,23 +11512,13 @@ unsafe extern "C" fn browser_proc(
         catalog_load_visible(b);
         return 0i64;
     }
-    if msg == 275u32 && wp == 2u64 && ((*b).playing as i32) != 0 && !(*b).walk.is_null() {
-        let t: f64 = (*b).offset + ((GetTickCount64() - (*b).start) as f64) / 1000.0f64;
-        if t >= (*b).route.duration {
-            stop_route(b);
-        }
-        show_frame(b, t);
-        return 0i64;
-    }
-    if msg == 276u32
-        && !(*b).slider.is_null()
-        && !(*b).walk.is_null()
-        && (lp as *mut c_void) == (*b).slider
+    if (msg == 275 && wp == 2)
+        || (msg == 276 && !(*b).slider.is_null() && lp as *mut c_void == (*b).slider)
     {
-        stop_route(b);
-        let t: f64 = (SendMessageW((*b).slider, 1024u32, 0u64, 0i64) as f64) / ((*b).ticks as f64);
-        show_frame(b, t * (*b).route.duration);
-        return 0i64;
+        if let Some(route) = panel_route(b) {
+            route.advance(msg == 275);
+            return 0;
+        }
     }
     if (*b).filling {
         return DefSubclassProc(h, msg, wp, lp);
@@ -12321,8 +12540,9 @@ pub unsafe extern "C" fn browser_dispose() {
             let host = (*b).host;
             if !host.is_null() {
                 KillTimer(host, 1);
-                KillTimer(host, 2);
-                (*b).playing = false;
+                if let Some(route) = owner.route.take() {
+                    route.timer.take();
+                }
                 DestroyWindow(host);
                 (*b).host = null_mut();
             }

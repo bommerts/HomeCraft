@@ -9807,9 +9807,13 @@ unsafe fn camera_plan(d: *mut Draw) {
         return;
     }
     if !(*d).dc.is_null() && !app().printing.get() {
-        let frame: *mut Json = walk_panel_camera();
-        if !frame.is_null() && (here(frame) as i32) != 0 {
-            camera_marker(d, frame, true);
+        if let Some(frame) = panel_camera_frame() {
+            if frame
+                .view()
+                .is(c"levelId", PlanRef::from_raw(floor_data()).id())
+            {
+                camera_marker(d, frame.as_ptr().cast_mut(), true);
+            }
         }
     }
     if (app().tiled.get() as i32) != 0
