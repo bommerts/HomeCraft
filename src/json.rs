@@ -360,10 +360,14 @@ impl<'a> Node<'a> {
 
     /// The result is always editable, including copies of compiled templates.
     fn duplicate(self) -> Owned {
+        self.copy_node(true)
+    }
+
+    fn copy_node(self, keep_key: bool) -> Owned {
         let item = self.item();
         let value = self.value().map(CText::bytes);
         let mut result = Owned::with_value(item.kind, item.number, value);
-        if let Some(key) = self.key() {
+        if let Some(key) = self.key().filter(|_| keep_key) {
             result.set_key(key.bytes());
         }
         // The source count is known, so copy directly to a single allocation.
@@ -412,6 +416,12 @@ impl<'a> PlanRef<'a> {
     /// Snapshot the complete tree without borrowing storage from the source.
     pub(crate) fn duplicate(self) -> Option<Owned> {
         self.0.map(Node::duplicate)
+    }
+
+    /// Copy an object member into an array. Only the root loses its field
+    /// name. Its children keep their keys, values and original order.
+    pub(crate) fn copy_as_item(self) -> Option<Owned> {
+        self.0.map(|node| node.copy_node(false))
     }
 
     /// # Safety
@@ -615,6 +625,12 @@ impl<'a> PlanEdit<'a> {
 
     pub(crate) fn view(&self) -> PlanRef<'_> {
         // SAFETY: the view cannot outlive this shared borrow.
+        unsafe { PlanRef::from_raw(self.root) }
+    }
+
+    /// End this exclusive edit and lend only a shared view for its remaining lifetime.
+    pub(crate) fn into_view(self) -> PlanRef<'a> {
+        // SAFETY: the edit is consumed. Its backing owner remains borrowed.
         unsafe { PlanRef::from_raw(self.root) }
     }
 

@@ -1919,7 +1919,10 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
     terrain_commit(d);
     normalize_living_labels(&mut PlanEdit::from_raw((*d).plan));
     settle_regions(PlanEdit::from_raw((*d).plan));
-    if !adopt_finishes((*d).plan) {
+    if !adopt_catalog(
+        PlanEdit::from_raw((*d).plan),
+        PlanRef::from_raw(app().catalog.get()),
+    ) {
         (*d).edit_error = wide_ptr!(
             "The plan could not include the selected materials. The previous plan was restored."
         );

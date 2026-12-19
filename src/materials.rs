@@ -1438,30 +1438,32 @@ pub unsafe extern "C" fn material_draft(source: *mut Json, keep_id: bool) -> *mu
 
 const CUSTOM_MATERIAL_LIMIT: i32 = 2048;
 
-/// Keep the identity of the new node through a replacement or append.
-/// The returned pointer is for the native caller and belongs to the plan.
-fn store_finish(mut plan: PlanEdit<'_>, mut draft: json::Owned) -> *mut Json {
+/// A replacement stays in its original slot. The returned row borrows
+/// the destination and cannot survive a later edit of the same list.
+pub(crate) fn store_finish(mut plan: PlanEdit<'_>, mut draft: json::Owned) -> PlanRef<'_> {
     if draft.view().id().is_empty() {
-        return null_mut();
+        return PlanRef::empty();
     }
     sanitize_material(draft.edit());
-    if plan.view().field(c"customMaterials").kind() == NIL {
-        plan.replace(c"customMaterials", json::Owned::empty_array());
-    }
-    let mut list = plan.field(c"customMaterials");
+    let mut list = plan.ensure_array(c"customMaterials");
     if list.view().kind() != ARRAY {
-        return null_mut();
+        return PlanRef::empty();
     }
-    let stored = draft.as_mut_ptr();
-    let existing = list.view().find_id(draft.view().id());
-    if let Some(index) = list.view().child_index(existing.as_ptr().cast_mut()) {
+    let existing =
+        (0..list.view().count()).find(|&index| list.view().at(index).is(c"id", draft.view().id()));
+    let index = if let Some(index) = existing {
         if list.exchange(index, draft).is_none() {
-            return null_mut();
+            return PlanRef::empty();
         }
-    } else if list.view().count() >= CUSTOM_MATERIAL_LIMIT || !list.append_owned(draft) {
-        return null_mut();
-    }
-    stored
+        index
+    } else {
+        let index = list.view().count();
+        if index >= CUSTOM_MATERIAL_LIMIT || !list.append_owned(draft) {
+            return PlanRef::empty();
+        }
+        index
+    };
+    plan.into_view().field(c"customMaterials").at(index)
 }
 
 /// # Safety
@@ -1474,6 +1476,8 @@ pub unsafe extern "C" fn save_material(p: *mut Json, draft: *mut Json) -> *mut J
         return null_mut();
     };
     store_finish(unsafe { PlanEdit::from_raw(p) }, copy)
+        .as_ptr()
+        .cast_mut()
 }
 
 enum Blend<'a> {
@@ -1560,7 +1564,9 @@ pub unsafe extern "C" fn blend_material(
     match result {
         None => null_mut(),
         Some(Blend::Existing(item)) => item.as_ptr().cast_mut(),
-        Some(Blend::New(draft)) => store_finish(unsafe { PlanEdit::from_raw(p) }, draft),
+        Some(Blend::New(draft)) => store_finish(unsafe { PlanEdit::from_raw(p) }, draft)
+            .as_ptr()
+            .cast_mut(),
     }
 }
 
@@ -1569,484 +1575,558 @@ fn texture_bytes(p: PlanRef<'_>) -> usize {
     p.field(c"textures")
         .children()
         .map(|image| image.text(c"dataUrl").to_bytes().len())
-        .sum()
+        .fold(0, usize::saturating_add)
 }
 
-unsafe fn copy_texture(p: *mut Json, picture: *mut Json) -> bool {
-    if picture.is_null() || (*id(picture)) == 0 {
-        return false;
-    }
-    let items: *mut Json = ensure(p, c"textures".as_ptr().cast_mut(), ARRAY);
-    let present: *mut Json = find_id(items, id(picture));
-    if !present.is_null() {
-        return is(
-            present,
-            c"dataUrl".as_ptr().cast_mut(),
-            text(picture, c"dataUrl".as_ptr().cast_mut()),
-        );
-    }
-    if items.is_null()
-        || count(items) >= 256
-        || texture_bytes(PlanRef::from_raw(p))
-            + strlen(text(picture, c"dataUrl".as_ptr().cast_mut()))
-            > (((16u32 * 1024u32 * 1024u32) as u64) as usize)
-    {
-        return false;
-    }
-    let image0: *mut Json = copy(picture);
-    free((*image0).key as *mut c_void);
-    (*image0).key = null_mut::<i8>();
-    push(items, image0);
-    return true;
+const TEXTURE_COUNT_LIMIT: i32 = 256;
+const TEXTURE_BYTE_LIMIT: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PictureSource {
+    // An exact installation must never change an existing image's bytes.
+    Exact,
+    // Local clipboard references already belong to this drawing.
+    Local,
+    // An image from a different document can share an ID by accident.
+    External,
 }
 
-// Each finish has its own repeat dimensions. Identical image bytes need
-// only one texture entry, even when imported or filed under a second name.
+/// Resolve all references before changing the destination. The source may
+/// itself be a member of its texture list, including for native callers.
+enum PictureTransfer {
+    Existing(i32),
+    Insert(json::Owned),
+}
 
-unsafe fn reuse_texture(data: *mut Json, material: *mut Json, photo: *mut Json) -> *mut Json {
-    let url: *mut i8 = text(photo, c"dataUrl".as_ptr().cast_mut());
-    if (*url) == 0 {
+fn same_picture<'a>(items: PlanRef<'a>, photo: PlanRef<'_>) -> Option<PlanRef<'a>> {
+    let url = photo.text(c"dataUrl");
+    if url.is_empty() {
+        return None;
+    }
+    items.children().find(|old| {
+        old.same_node(photo)
+            || (!old.id().is_empty() && old.id().count_bytes() <= 240 && old.is(c"dataUrl", url))
+    })
+}
+
+fn picture_id(material: PlanRef<'_>) -> Option<&CStr> {
+    material
+        .text(c"texture")
+        .to_bytes_with_nul()
+        .strip_prefix(b"asset:")
+        .and_then(|value| CStr::from_bytes_with_nul(value).ok())
+}
+
+fn linked_picture<'a>(plan: PlanRef<'a>, material: PlanRef<'_>) -> PlanRef<'a> {
+    picture_id(material).map_or(PlanRef::empty(), |id| plan.field(c"textures").find_id(id))
+}
+
+fn reuse_picture<'a>(
+    dest: PlanRef<'a>,
+    mut material: PlanEdit<'_>,
+    photo: PlanRef<'a>,
+) -> PlanRef<'a> {
+    let Some(existing) = same_picture(dest.field(c"textures"), photo) else {
         return photo;
+    };
+    if !existing.same_node(photo) {
+        material.set_text(c"texture", &bounded_label(&[c"asset:", existing.id()], 255));
     }
-    let images: *mut Json = get(data, c"textures".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(images) {
-            {
-                let old: *mut Json = at(images, i);
-                if old == photo {
-                    return old;
-                }
-                if (*id(old)) == 0
-                    || strlen(id(old)) > 240usize
-                    || !is(old, c"dataUrl".as_ptr().cast_mut(), url)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut key: [i8; 256] = [0; 256];
-                snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 256]>(),
-                    c"asset:%s".as_ptr().cast_mut(),
-                    id(old),
-                );
-                setstr(
-                    material,
-                    c"texture".as_ptr().cast_mut(),
-                    &raw mut key as *mut i8,
-                );
-                return old;
-            }
-            i += 1;
+    existing
+}
+
+fn texture_fits(used: usize, added: usize) -> bool {
+    used.checked_add(added)
+        .is_some_and(|total| total <= TEXTURE_BYTE_LIMIT)
+}
+
+impl PictureTransfer {
+    fn prepare(dest: PlanRef<'_>, photo: PlanRef<'_>, source: PictureSource) -> Option<Self> {
+        if photo.is_null() || photo.id().is_empty() {
+            return None;
         }
+        let items = dest.field(c"textures");
+        let same = items.find_id(photo.id());
+        let url = photo.text(c"dataUrl");
+        if !same.is_null() && (source == PictureSource::Local || same.is(c"dataUrl", url)) {
+            return items
+                .child_index(same.as_ptr().cast_mut())
+                .map(Self::Existing);
+        }
+        if source == PictureSource::External {
+            if let Some(reused) = same_picture(items, photo) {
+                return items
+                    .child_index(reused.as_ptr().cast_mut())
+                    .map(Self::Existing);
+            }
+        } else if !same.is_null() {
+            return None;
+        }
+        if !matches!(items.kind(), NIL | ARRAY)
+            || items.count() >= TEXTURE_COUNT_LIMIT
+            || !texture_fits(texture_bytes(dest), url.count_bytes())
+        {
+            return None;
+        }
+        let mut copy = photo.copy_as_item()?;
+        if !same.is_null() {
+            // At most one collision per existing ID. Do not spin on a
+            // damaged list or a failing source of unique identifiers.
+            for _ in 0..=items.count() {
+                fresh_id(copy.edit(), c"img");
+                if items.find_id(copy.view().id()).is_null() {
+                    return Some(Self::Insert(copy));
+                }
+            }
+            return None;
+        }
+        Some(Self::Insert(copy))
     }
-    return photo;
+
+    /// Complete a transfer on the same destination without dispatching.
+    fn install(self, mut dest: PlanEdit<'_>) -> Option<PlanRef<'_>> {
+        let index = match self {
+            Self::Existing(index) => index,
+            Self::Insert(copy) => {
+                let mut items = dest.ensure_array(c"textures");
+                let index = items.view().count();
+                if !items.append_owned(copy) {
+                    return None;
+                }
+                index
+            }
+        };
+        let saved = dest.into_view().field(c"textures").at(index);
+        (!saved.is_null()).then_some(saved)
+    }
 }
 
-/// Whether a traced image is placed on the plan or inside a CAD block.
-fn drawing_uses(p: PlanRef<'_>, key: &CStr) -> bool {
-    let placed = |shapes: PlanRef<'_>| shapes.children().any(|s| s.is(c"imageId", key));
-    placed(p.field(c"cadShapes"))
-        || p.field(c"cadBlockDefs")
-            .children()
-            .any(|block| placed(block.field(c"shapes")))
+pub(crate) fn import_picture_data<'a>(
+    dest: PlanEdit<'a>,
+    photo: PlanRef<'_>,
+    external: bool,
+) -> Option<PlanRef<'a>> {
+    let source = if external {
+        PictureSource::External
+    } else {
+        PictureSource::Local
+    };
+    PictureTransfer::prepare(dest.view(), photo, source)?.install(dest)
 }
 
-// The same photo can appear both as a tracing overlay and on one or more finishes.
+fn install_picture(dest: PlanEdit<'_>, photo: PlanRef<'_>) -> bool {
+    PictureTransfer::prepare(dest.view(), photo, PictureSource::Exact)
+        .and_then(|action| action.install(dest))
+        .is_some()
+}
 
+/// Include tracing overlays placed directly or inside CAD blocks.
+fn traced_images(plan: PlanRef<'_>) -> impl Iterator<Item = &CStr> {
+    let drawings = plan.field(c"cadShapes").children();
+    let blocks = plan
+        .field(c"cadBlockDefs")
+        .children()
+        .flat_map(|block| block.field(c"shapes").children());
+    drawings.chain(blocks).map(|shape| shape.text(c"imageId"))
+}
+
+/// # Safety
+/// Lend a writable drawing and a readable picture for this call. The
+/// returned texture belongs to the drawing, which may contain the source.
 #[no_mangle]
 pub unsafe extern "C" fn transfer_texture(
     dest: *mut Json,
     source: *mut Json,
     external: bool,
 ) -> *mut Json {
-    let items: *mut Json = get(dest, c"textures".as_ptr().cast_mut());
-    let same: *mut Json = find_id(items, id(source));
-    if !same.is_null()
-        && (!external
-            || (is(
-                same,
-                c"dataUrl".as_ptr().cast_mut(),
-                text(source, c"dataUrl".as_ptr().cast_mut()),
-            ) as i32)
-                != 0)
-    {
-        return same;
-    }
-    if (external as i32) != 0 && (*text(source, c"dataUrl".as_ptr().cast_mut()) as i32) != 0 {
-        {
-            let mut i: i32 = 0;
-            while i < count(items) {
-                {
-                    let old: *mut Json = at(items, i);
-                    if ((*id(old) as i32) != 0
-                        && strlen(id(old)) <= 240usize
-                        && (is(
-                            old,
-                            c"dataUrl".as_ptr().cast_mut(),
-                            text(source, c"dataUrl".as_ptr().cast_mut()),
-                        ) as i32)
-                            != 0)
-                    {
-                        return old;
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    if !same.is_null() {
-        let image: *mut Json = copy(source);
-        loop {
-            {
-                fresh_id(PlanEdit::from_raw(image), c"img");
-            }
-            if find_id(items, id(image)).is_null() {
-                break;
-            }
-        }
-        let ok: bool = copy_texture(dest, image);
-        drop(image);
-        return (if (ok as i32) != 0 {
-            at(items, count(items) - 1)
-        } else {
-            null_mut::<Json>()
-        });
-    }
-    return (if (copy_texture(dest, source) as i32) != 0 {
-        find_id(get(dest, c"textures".as_ptr().cast_mut()), id(source))
+    let mode = if external {
+        PictureSource::External
     } else {
-        null_mut::<Json>()
-    });
+        PictureSource::Local
+    };
+    let job = unsafe {
+        PictureTransfer::prepare(PlanRef::from_raw(dest), PlanRef::from_raw(source), mode)
+    };
+    // SAFETY: all source borrows have ended, including the aliasing case.
+    job.and_then(|job| job.install(unsafe { PlanEdit::from_raw(dest) }))
+        .map_or(null_mut(), |stored| stored.as_ptr().cast_mut())
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn discard_textures(p: *mut Json, erase0: bool) -> i32 {
-    let textures: *mut Json = get(p, c"textures".as_ptr().cast_mut());
-    let list: *mut Json = get(p, c"customMaterials".as_ptr().cast_mut());
-    let bindings: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    let mut count0: i32 = 0;
-    {
-        let mut i: i32 = count(textures) - 1;
-        while i >= 0 {
-            {
-                let key: *mut i8 = id(at(textures, i));
-                let mut used: bool = false;
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(list) {
-                        {
-                            let texture: *mut i8 =
-                                text(at(list, j), c"texture".as_ptr().cast_mut());
-                            if strncmp(texture, c"asset:".as_ptr().cast_mut(), 6usize) == 0
-                                && strcmp(texture.offset(6isize), key) == 0
-                            {
-                                used = true;
-                                break 'cycle2;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle3: while j < count(bindings) {
-                        {
-                            let m: *mut i8 = str(at(bindings, j));
-                            if strncmp(m, c"asset:".as_ptr().cast_mut(), 6usize) == 0
-                                && strcmp(m.offset(6isize), key) == 0
-                            {
-                                used = true;
-                                break 'cycle3;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if !used && !drawing_uses(PlanRef::from_raw(p), CStr::from_ptr(key)) {
-                    count0 += 1;
-                    if erase0 {
-                        remove_at(textures, i);
-                    }
-                }
-            }
-            i -= 1;
+/// Track only identifiers present in the texture list, not every material
+/// or drawing in the plan. Scan the references once for all stored images.
+fn texture_usage(p: PlanRef<'_>) -> Vec<bool> {
+    let textures = p.field(c"textures");
+    if textures.count() == 0 {
+        return Vec::new();
+    }
+    let mut referenced = textures
+        .children()
+        .map(|image| (image.id().to_bytes(), false))
+        .collect::<std::collections::HashMap<_, _>>();
+    let assets = p
+        .field(c"customMaterials")
+        .children()
+        .map(|m| m.text(c"texture"))
+        .chain(p.field(c"materials").children().map(PlanRef::as_text))
+        .filter_map(|key| key.to_bytes().strip_prefix(b"asset:"));
+    for key in assets.chain(traced_images(p).map(CStr::to_bytes)) {
+        if let Some(used) = referenced.get_mut(key) {
+            *used = true;
         }
     }
-    return count0;
+    textures
+        .children()
+        .map(|image| {
+            referenced
+                .get(image.id().to_bytes())
+                .copied()
+                .unwrap_or(false)
+        })
+        .collect()
 }
 
+fn unused_textures(plan: PlanRef<'_>) -> i32 {
+    texture_usage(plan)
+        .into_iter()
+        .filter(|used| !*used)
+        .count() as i32
+}
+
+fn purge_textures(mut plan: PlanEdit<'_>) -> i32 {
+    let keep = texture_usage(plan.view());
+    let count = keep.iter().filter(|&&used| !used).count() as i32;
+    if count > 0 {
+        plan.field(c"textures").retain_slots(&keep);
+    }
+    count
+}
+
+/// # Safety
+/// The tree must be readable for a count and editable when erasing.
+/// Finish all reads before freeing any texture that is no longer used.
 #[no_mangle]
-pub unsafe extern "C" fn catalog_install(p: *mut Json, m: *mut Json) -> bool {
-    if m.is_null() {
-        return false;
+pub unsafe extern "C" fn discard_textures(p: *mut Json, erase: bool) -> i32 {
+    if erase {
+        purge_textures(unsafe { PlanEdit::from_raw(p) })
+    } else {
+        unused_textures(unsafe { PlanRef::from_raw(p) })
     }
-    if strncmp(id(m), c"user:".as_ptr().cast_mut(), 5usize) != 0
-        || !find_id(get(p, c"customMaterials".as_ptr().cast_mut()), id(m)).is_null()
-    {
-        return true;
-    }
-    let list: *mut Json = get(p, c"customMaterials".as_ptr().cast_mut());
-    if (!list.is_null() && (*list).kind != ARRAY) || count(list) >= CUSTOM_MATERIAL_LIMIT {
-        return false;
-    }
-    let name: *mut i8 = text(m, c"texture".as_ptr().cast_mut());
-    if strncmp(name, c"asset:".as_ptr().cast_mut(), 6usize) == 0
-        && !copy_texture(
-            p,
-            find_id(
-                get(app().catalog.get(), c"textures".as_ptr().cast_mut()),
-                name.offset(6isize),
-            ),
-        )
-    {
-        return false;
-    }
-    return (save_material(p, m) != (null_mut::<c_void>() as *mut Json));
 }
 
-// Specifications can select a catalog material without using the painter. Keep
-// its definition and image in the same undo step as the first such assignment.
-
-unsafe fn adopt_fields(p: *mut Json, parent: *mut Json, finish_group: bool) -> bool {
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(parent) {
-            {
-                let part: *mut Json = at(parent, i);
-                let name: *mut i8 = if !(*part).key.is_null() {
-                    (*part).key
-                } else {
-                    c"".as_ptr().cast_mut()
+fn equivalent_finish(a: PlanRef<'_>, b: PlanRef<'_>, root: bool) -> bool {
+    if a.is_null() || b.is_null() || a.kind() != b.kind() {
+        return a.same_node(b);
+    }
+    match a.kind() {
+        STRING => a.as_text() == b.as_text(),
+        NUMBER | J_BOOL => a.scalar_number() == b.scalar_number(),
+        ARRAY => {
+            a.count() == b.count()
+                && a.children()
+                    .zip(b.children())
+                    .all(|(x, y)| equivalent_finish(x, y, false))
+        }
+        OBJECT => {
+            let included =
+                |key: &CStr| !root || !matches!(key.to_bytes(), b"id" | b"category" | b"basedOn");
+            a.children().all(|part| {
+                let Some(key) = part.key() else {
+                    return false;
                 };
-                if (*part).kind == ARRAY || (*part).kind == OBJECT {
-                    if parent == p
-                        && (strcmp(name, c"customMaterials".as_ptr().cast_mut()) == 0
-                            || strcmp(name, c"textures".as_ptr().cast_mut()) == 0)
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    if !adopt_fields(
-                        p,
-                        part,
-                        strcmp(name, c"materials".as_ptr().cast_mut()) == 0
-                            || strcmp(name, c"mat".as_ptr().cast_mut()) == 0,
-                    ) {
-                        return false;
-                    }
-                } else if (*part).kind == STRING
-                    && strncmp(str(part), c"user:".as_ptr().cast_mut(), 5usize) == 0
-                {
-                    if !finish_group
-                        && strstr(name, c"Material".as_ptr().cast_mut()).is_null()
-                        && !allowed(c"material|finish|ceiling|floor".as_ptr().cast_mut(), name)
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    if !find_id(get(p, c"customMaterials".as_ptr().cast_mut()), str(part)).is_null()
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let m: *mut Json = find_id(
-                        get(app().catalog.get(), c"customMaterials".as_ptr().cast_mut()),
-                        str(part),
-                    );
-                    if !m.is_null() && !catalog_install(p, m) {
-                        return false;
-                    }
-                }
-            }
-            i += 1;
+                !included(key) || (b.has(key) && equivalent_finish(part, b.field(key), false))
+            }) && b
+                .children()
+                .all(|part| part.key().is_some_and(|key| !included(key) || a.has(key)))
         }
+        _ => true,
     }
-    return true;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn adopt_finishes(p: *mut Json) -> bool {
-    return count(get(
-        app().catalog.get(),
-        c"customMaterials".as_ptr().cast_mut(),
-    )) == 0
-        || (adopt_fields(p, p, false) as i32) != 0;
+enum FinishChange {
+    Present,
+    Add {
+        draft: json::Owned,
+        image: Option<PictureTransfer>,
+    },
 }
 
-unsafe fn equivalent_finish(a: *mut Json, b: *mut Json, root: bool) -> bool {
-    if a.is_null() || b.is_null() || (*a).kind != (*b).kind {
-        return a == b;
+impl FinishChange {
+    fn from_catalog(plan: PlanRef<'_>, catalog: PlanRef<'_>, item: PlanRef<'_>) -> Option<Self> {
+        if item.is_null() {
+            return None;
+        }
+        let list = plan.field(c"customMaterials");
+        if !item.id().to_bytes().starts_with(b"user:") || !list.find_id(item.id()).is_null() {
+            return Some(Self::Present);
+        }
+        if (!list.is_null() && list.kind() != ARRAY) || list.count() >= CUSTOM_MATERIAL_LIMIT {
+            return None;
+        }
+        let image = if let Some(id) = picture_id(item) {
+            let photo = catalog.field(c"textures").find_id(id);
+            Some(PictureTransfer::prepare(plan, photo, PictureSource::Exact)?)
+        } else {
+            None
+        };
+        Some(Self::Add {
+            draft: item.duplicate()?,
+            image,
+        })
     }
-    if (*a).kind == STRING {
-        return strcmp(str(a), str(b)) == 0;
+
+    fn to_catalog(
+        library: PlanRef<'_>,
+        catalog: PlanRef<'_>,
+        dest: PlanRef<'_>,
+        source: PlanRef<'_>,
+        item: PlanRef<'_>,
+        folder: &CStr,
+        pending: PlanRef<'_>,
+    ) -> Option<Self> {
+        if item.is_null() || dest.is_null() {
+            return None;
+        }
+        let list = dest.field(c"customMaterials");
+        let mut draft = draft_finish(library, item, true);
+        let asset = picture_id(draft.view()).is_some();
+        let mut picture = PlanRef::empty();
+        if asset {
+            picture = if pending.is_null() {
+                linked_picture(source, draft.view())
+            } else {
+                pending
+            };
+            if picture.is_null() {
+                picture = linked_picture(catalog, draft.view());
+            }
+            picture = reuse_picture(dest, draft.edit(), picture);
+        }
+        if list
+            .children()
+            .any(|old| equivalent_finish(old, draft.view(), true))
+        {
+            return Some(Self::Present);
+        }
+        if list.count() >= CUSTOM_MATERIAL_LIMIT || (!list.is_null() && list.kind() != ARRAY) {
+            return None;
+        }
+        let base = item.text(c"basedOn");
+        draft
+            .edit()
+            .set_text(c"basedOn", if base.is_empty() { item.id() } else { base });
+        draft.edit().set_text(c"category", folder);
+        fresh_id(draft.edit(), c"user");
+        let image = if asset {
+            Some(PictureTransfer::prepare(
+                dest,
+                picture,
+                PictureSource::Exact,
+            )?)
+        } else {
+            None
+        };
+        Some(Self::Add { draft, image })
     }
-    if (*a).kind == NUMBER || (*a).kind == J_BOOL {
-        return (*a).number == (*b).number;
-    }
-    if (*a).kind == ARRAY {
-        if count(a) != count(b) {
+
+    fn apply(self, mut dest: PlanEdit<'_>) -> bool {
+        let Self::Add { draft, image } = self else {
+            return true;
+        };
+        if image.is_some_and(|image| image.install(dest.reborrow()).is_none()) {
             return false;
         }
-        {
-            let mut i: i32 = 0;
-            while i < count(a) {
-                if !equivalent_finish(at(a, i), at(b, i), false) {
-                    return false;
-                }
-                i += 1;
-            }
-        }
+        !store_finish(dest, draft).is_null()
     }
-    if (*a).kind == OBJECT {
-        {
-            let mut k: i32 = 0;
-            while k < 2 {
-                {
-                    let x: *mut Json = if k != 0 { b } else { a };
-                    let y: *mut Json = if k != 0 { a } else { b };
-                    {
-                        let mut i: i32 = 0;
-                        'cycle3: while i < count(x) {
-                            {
-                                let part: *mut Json = at(x, i);
-                                if (root as i32) != 0
-                                    && (allowed(
-                                        c"id|category|basedOn".as_ptr().cast_mut(),
-                                        (*part).key,
-                                    ) as i32)
-                                        != 0
-                                {
-                                    {
-                                        i += 1;
-                                        continue 'cycle3;
-                                    }
-                                }
-                                let other: *mut Json = get(y, (*part).key);
-                                if other.is_null()
-                                    || (k == 0 && !equivalent_finish(part, other, false))
-                                {
-                                    return false;
-                                }
-                            }
-                            i += 1;
-                        }
-                    }
-                }
-                k += 1;
-            }
-        }
-    }
-    return true;
 }
 
+pub(crate) fn install_finish(
+    mut plan: PlanEdit<'_>,
+    catalog: PlanRef<'_>,
+    item: PlanRef<'_>,
+) -> bool {
+    FinishChange::from_catalog(plan.view(), catalog, item)
+        .is_some_and(|job| job.apply(plan.reborrow()))
+}
+
+/// # Safety
+/// The plan is editable and the catalog and selected finish are live on
+/// the editor thread. The selected finish may already belong to the plan.
+#[no_mangle]
+pub unsafe extern "C" fn catalog_install(p: *mut Json, m: *mut Json) -> bool {
+    let catalog = if editor_available() {
+        unsafe { PlanRef::from_raw(app().catalog.get()) }
+    } else {
+        PlanRef::empty()
+    };
+    let job =
+        unsafe { FinishChange::from_catalog(PlanRef::from_raw(p), catalog, PlanRef::from_raw(m)) };
+    // SAFETY: the job holds only detached data and no source references.
+    job.is_some_and(|job| job.apply(unsafe { PlanEdit::from_raw(p) }))
+}
+
+/// Find assignments in document order before installing anything. Updating
+/// the top-level material lists can reallocate the very slots being scanned.
+fn finish_assignments<'a>(plan: PlanRef<'_>, catalog: PlanRef<'a>) -> Vec<PlanRef<'a>> {
+    let available = catalog.field(c"customMaterials");
+    if available.count() == 0 {
+        return Vec::new();
+    }
+    let mut pending = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![(plan, 0, false)];
+    while let Some((parent, index, group)) = stack.pop() {
+        if index >= parent.count() {
+            continue;
+        }
+        stack.push((parent, index + 1, group));
+        let part = parent.at(index);
+        let key = part.key().unwrap_or(c"").to_bytes();
+        if matches!(part.kind(), OBJECT | ARRAY) {
+            if !parent.same_node(plan) || !matches!(key, b"customMaterials" | b"textures") {
+                stack.push((part, 0, matches!(key, b"materials" | b"mat")));
+            }
+            continue;
+        }
+        let id = part.as_text();
+        if !id.to_bytes().starts_with(b"user:")
+            || !(group
+                || matches!(key, b"material" | b"finish" | b"ceiling" | b"floor")
+                || key.windows(8).any(|s| s == b"Material"))
+        {
+            continue;
+        }
+        let item = available.find_id(id);
+        if !item.is_null() && seen.insert(item.id()) {
+            pending.push(item);
+        }
+    }
+    pending
+}
+
+pub(crate) fn adopt_catalog(mut plan: PlanEdit<'_>, catalog: PlanRef<'_>) -> bool {
+    let items = finish_assignments(plan.view(), catalog);
+    items
+        .into_iter()
+        .all(|item| install_finish(plan.reborrow(), catalog, item))
+}
+
+/// # Safety
+/// The plan is editable, the user catalog is readable, and the trees
+/// have separate owners. The operation must run on the editor thread.
+#[no_mangle]
+pub unsafe extern "C" fn adopt_finishes(p: *mut Json) -> bool {
+    if !editor_available() {
+        return false;
+    }
+    let catalog = app().catalog.get();
+    if p == catalog {
+        return true;
+    }
+    unsafe { adopt_catalog(PlanEdit::from_raw(p), PlanRef::from_raw(catalog)) }
+}
+
+enum FinishTransfer {
+    Existing(i32),
+    Insert { draft: json::Owned, rename: bool },
+}
+
+impl FinishTransfer {
+    fn prepare(dest: PlanRef<'_>, source: PlanRef<'_>, external: bool) -> Option<Self> {
+        let list = dest.field(c"customMaterials");
+        let same = list.find_id(source.id());
+        if !same.is_null() {
+            if !external || same.same_node(source) || equivalent_finish(same, source, true) {
+                return list
+                    .child_index(same.as_ptr().cast_mut())
+                    .map(Self::Existing);
+            }
+            if let Some(index) =
+                (0..list.count()).find(|&index| equivalent_finish(list.at(index), source, true))
+            {
+                return Some(Self::Existing(index));
+            }
+        }
+        let mut draft = source.duplicate()?;
+        if !same.is_null() {
+            for _ in 0..=list.count() {
+                fresh_id(draft.edit(), c"custom");
+                if list.find_id(draft.view().id()).is_null() {
+                    return Some(Self::Insert {
+                        draft,
+                        rename: true,
+                    });
+                }
+            }
+            return None;
+        }
+        Some(Self::Insert {
+            draft,
+            rename: false,
+        })
+    }
+
+    fn apply(self, dest: PlanEdit<'_>) -> PlanRef<'_> {
+        match self {
+            Self::Existing(index) => dest.into_view().field(c"customMaterials").at(index),
+            Self::Insert { draft, .. } => store_finish(dest, draft),
+        }
+    }
+}
+
+/// # Safety
+/// Lend a writable destination and a live draft. A conflicting external
+/// draft must be separately editable so its new identifier can be returned.
+/// The returned row is owned by the destination.
 #[no_mangle]
 pub unsafe extern "C" fn transfer_finish(
     dest: *mut Json,
     draft: *mut Json,
     external: bool,
 ) -> *mut Json {
-    let list: *mut Json = get(dest, c"customMaterials".as_ptr().cast_mut());
-    let same: *mut Json = find_id(list, id(draft));
-    if !same.is_null() && (!external || (equivalent_finish(same, draft, true) as i32) != 0) {
-        return same;
-    }
-    if !same.is_null() {
-        {
-            let mut i: i32 = 0;
-            while i < count(list) {
-                if equivalent_finish(at(list, i), draft, true) {
-                    return at(list, i);
-                }
-                i += 1;
-            }
-        }
-        loop {
-            {
-                fresh_id(PlanEdit::from_raw(draft), c"custom");
-            }
-            if find_id(list, id(draft)).is_null() {
-                break;
-            }
-        }
-    }
-    return save_material(dest, draft);
-}
-
-unsafe fn take_finish(
-    dest: *mut Json,
-    p: *mut Json,
-    m: *mut Json,
-    folder: *mut i8,
-    pending: *mut Json,
-) -> bool {
-    if m.is_null() || dest.is_null() {
-        return false;
-    }
-    let list: *mut Json = get(dest, c"customMaterials".as_ptr().cast_mut());
-    let draft: *mut Json = material_draft(m, true);
-    let name: *mut i8 = text(draft, c"texture".as_ptr().cast_mut());
-    let asset: bool = strncmp(name, c"asset:".as_ptr().cast_mut(), 6usize) == 0;
-    let mut image0: *mut Json = null_mut::<Json>();
-    if asset {
-        image0 = if !pending.is_null() {
-            pending
-        } else {
-            find_id(get(p, c"textures".as_ptr().cast_mut()), name.offset(6isize))
-        };
-        if image0.is_null() {
-            image0 = find_id(
-                get(app().catalog.get(), c"textures".as_ptr().cast_mut()),
-                name.offset(6isize),
-            );
-        }
-        image0 = reuse_texture(dest, draft, image0);
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(list) {
-            {
-                let old: *mut Json = at(list, i);
-                if equivalent_finish(old, draft, true) {
-                    drop(draft);
-                    return true;
-                }
-            }
-            i += 1;
-        }
-    }
-    if count(list) >= CUSTOM_MATERIAL_LIMIT || (!list.is_null() && (*list).kind != ARRAY) {
-        drop(draft);
-        return false;
-    }
-    let base: *mut i8 = if (*text(m, c"basedOn".as_ptr().cast_mut()) as i32) != 0 {
-        text(m, c"basedOn".as_ptr().cast_mut())
-    } else {
-        id(m)
+    let Some(job) = (unsafe {
+        FinishTransfer::prepare(PlanRef::from_raw(dest), PlanRef::from_raw(draft), external)
+    }) else {
+        return null_mut();
     };
-    setstr(draft, c"basedOn".as_ptr().cast_mut(), base);
-    setstr(draft, c"category".as_ptr().cast_mut(), folder);
-    fresh_id(PlanEdit::from_raw(draft), c"user");
-    let mut ok: bool = !asset || (copy_texture(dest, image0) as i32) != 0;
-    if ok {
-        ok = (save_material(dest, draft) != (null_mut::<c_void>() as *mut Json));
+    if let FinishTransfer::Insert {
+        draft: copy,
+        rename: true,
+    } = &job
+    {
+        unsafe { PlanEdit::from_raw(draft) }.set_text(c"id", copy.view().id());
     }
-    drop(draft);
-    return ok;
+    job.apply(unsafe { PlanEdit::from_raw(dest) })
+        .as_ptr()
+        .cast_mut()
 }
 
+/// # Safety
+/// Use the editor's live catalog and library. The three inputs may point
+/// into that catalog, so finish all reads before installing the new entry.
 #[no_mangle]
 pub unsafe extern "C" fn catalog_take(p: *mut Json, m: *mut Json, folder: *mut i8) -> bool {
-    return take_finish(app().catalog.get(), p, m, folder, null_mut::<Json>());
+    if !editor_available() {
+        return false;
+    }
+    let dest = app().catalog.get();
+    let job = unsafe {
+        let catalog = PlanRef::from_raw(dest);
+        let folder = if folder.is_null() {
+            c""
+        } else {
+            CStr::from_ptr(folder)
+        };
+        FinishChange::to_catalog(
+            PlanRef::from_raw(scene_library().data),
+            catalog,
+            catalog,
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(m),
+            folder,
+            PlanRef::empty(),
+        )
+    };
+    job.is_some_and(|job| job.apply(unsafe { PlanEdit::from_raw(dest) }))
 }
 
 unsafe fn texture_options(draft: *mut Json) -> *mut Json {
@@ -2665,19 +2745,35 @@ struct FinishEdit<'a> {
     pub catalog: Option<&'a mut Option<json::Owned>>,
     pub saved: bool,
 }
-unsafe fn pending_picture(work: *mut Json) -> *mut Json {
-    let asset: *mut Json = property(work, c"_edit.photo".as_ptr().cast_mut());
-    let key: *mut i8 = text(work, c"texture".as_ptr().cast_mut());
-    if asset.is_null()
-        || strncmp(key, c"asset:".as_ptr().cast_mut(), 6usize) != 0
-        || !is(asset, c"id".as_ptr().cast_mut(), key.offset(6isize))
-    {
-        return null_mut::<Json>();
+fn pending_picture(work: PlanEdit<'_>) -> PlanRef<'_> {
+    let photo = work.view().property(c"_edit.photo");
+    if photo.is_null() || picture_id(work.view()) != Some(photo.id()) {
+        return PlanRef::empty();
     }
-    let tile: V = read_pair(PlanRef::from_raw(work), c"tile", v(48.0f64, 48.0f64));
-    setnum(asset, c"width".as_ptr().cast_mut(), tile.x);
-    setnum(asset, c"height".as_ptr().cast_mut(), tile.y);
-    return asset;
+    let tile = read_pair(work.view(), c"tile", v(48., 48.));
+    let mut picture = work.into_field(c"_edit").into_field(c"photo");
+    picture.set_number(c"width", tile.x);
+    picture.set_number(c"height", tile.y);
+    picture.into_view()
+}
+
+fn save_pending_picture(mut data: PlanEdit<'_>, mut work: PlanEdit<'_>) -> bool {
+    let list = data.view().field(c"customMaterials");
+    let full = (!list.is_null() && list.kind() != ARRAY)
+        || (list.find_id(work.view().id()).is_null() && list.count() >= CUSTOM_MATERIAL_LIMIT);
+    let photo = pending_picture(work.reborrow());
+    if photo.is_null() {
+        return true;
+    }
+    if full {
+        return false;
+    }
+    if let Some(old) = same_picture(data.view().field(c"textures"), photo) {
+        work.set_text(c"texture", &bounded_label(&[c"asset:", old.id()], 255));
+        true
+    } else {
+        install_picture(data.reborrow(), photo)
+    }
 }
 
 unsafe fn texture_name(image0: *mut Json) {
@@ -2913,7 +3009,7 @@ unsafe extern "C" fn finish_action(h: *mut c_void, changes: *mut Json, context: 
             );
         }
     } else if flag(changes, c"_library".as_ptr().cast_mut()) {
-        let photo: *mut Json = pending_picture((*e).work);
+        let photo = pending_picture(PlanEdit::from_raw(e.work));
         let Some(mut draft) = PlanRef::from_raw(e.work).duplicate() else {
             return;
         };
@@ -2928,13 +3024,16 @@ unsafe extern "C" fn finish_action(h: *mut c_void, changes: *mut Json, context: 
         } else {
             category
         };
-        let mut ok = take_finish(
-            next.as_mut_ptr(),
-            e.data,
-            draft.as_ptr().cast_mut(),
-            folder.as_ptr().cast_mut(),
+        let mut ok = FinishChange::to_catalog(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().catalog.get()),
+            next.view(),
+            PlanRef::from_raw(e.data),
+            draft.view(),
+            folder,
             photo,
-        );
+        )
+        .is_some_and(|job| job.apply(next.edit()));
         let added = next.view().field(c"customMaterials").count() != before;
         if ok && added {
             if let Some(staged) = e.catalog.as_deref_mut() {
@@ -3388,7 +3487,9 @@ unsafe fn edit_finish(
             - (if (user as i32) != 0 { 1 } else { 0 })),
         owner: owner,
         material: true,
-        image: finish_picture(data, draft),
+        image: linked_picture(PlanRef::from_raw(data), PlanRef::from_raw(draft))
+            .as_ptr()
+            .cast_mut(),
         context: &raw mut context as *mut c_void,
         on_edit: Some(finish_action),
         ..Default::default()
@@ -3397,20 +3498,9 @@ unsafe fn edit_finish(
     if context.saved {
         refresh();
     }
-    let photo: *mut Json = (if (ok as i32) != 0 {
-        pending_picture(work)
-    } else {
-        null_mut::<Json>()
-    });
-    if !photo.is_null() {
-        let list: *mut Json = get(data, c"customMaterials".as_ptr().cast_mut());
-        if (!list.is_null() && (*list).kind != ARRAY)
-            || (find_id(list, id(work)).is_null() && count(list) >= CUSTOM_MATERIAL_LIMIT)
-            || !copy_texture(data, reuse_texture(data, work, photo))
-        {
-            notice(wide_ptr!("Could not add this image. Check the 2,048 materials, 256 textures and 16 MiB image limits."));
-            ok = false;
-        }
+    if ok && !save_pending_picture(PlanEdit::from_raw(data), working.edit()) {
+        notice(wide_ptr!("Could not add this image. Check the 2,048 materials, 256 textures and 16 MiB image limits."));
+        ok = false;
     }
     if ok {
         clean_finish_draft(work);
@@ -3879,7 +3969,7 @@ unsafe fn import_definition() {
 
 #[no_mangle]
 pub unsafe extern "C" fn material_command(cmd: i32) -> bool {
-    if cmd < MAT_PLAN || cmd > MAT_KEEP {
+    if !editor_available() || !(MAT_PLAN..=MAT_KEEP).contains(&cmd) {
         return false;
     }
     let m: *mut Json = paint_current();
@@ -3915,26 +4005,33 @@ pub unsafe extern "C" fn material_command(cmd: i32) -> bool {
                 }
             }
             MAT_PURGE => {
-                let n: i32 = discard_textures(plan(), false);
-                if n == 0 {
+                let before = DrawingMark::capture();
+                let p = PlanRef::from_raw(plan());
+                let keep = texture_usage(p);
+                let count = keep.iter().filter(|&&used| !used).count();
+                if count == 0 {
                     notice(wide_ptr!("No unused textures were found."));
                 } else {
-                    let mut msg: [u16; 140] = [0; 140];
-                    swprintf(
-                        &raw mut msg as *mut u16,
-                        (((size_of::<[u16; 140]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("Remove %d unused texture image%ls from this plan?"),
-                        n,
-                        if n > 1 { wide_ptr!("s") } else { wide_ptr!("") },
-                    );
+                    let stamp = p.field(c"textures").stamp(0);
+                    let plural = if count == 1 { "" } else { "s" };
+                    let mut message =
+                        format!("Remove {count} unused texture image{plural} from this plan?")
+                            .encode_utf16()
+                            .chain([0])
+                            .collect::<Vec<_>>();
                     if native_prompt(
                         app().main.get(),
-                        &raw mut msg as *mut u16,
+                        message.as_mut_ptr(),
                         wide_ptr!("Plan Materials"),
-                        (1 | 32) as u32,
+                        1 | 32,
                     ) == 1
+                        && before.is_some_and(DrawingMark::current)
+                        && PlanRef::from_raw(plan()).field(c"textures").stamp(0) == stamp
+                        && texture_usage(PlanRef::from_raw(plan())) == keep
                     {
-                        discard_textures(plan(), true);
+                        PlanEdit::from_raw(plan())
+                            .field(c"textures")
+                            .retain_slots(&keep);
                         changed(true);
                     }
                 }
@@ -4086,15 +4183,6 @@ fn material_search(name: &[u16], words: &[u16]) -> bool {
         .all(|word| SearchLocale::User.contains(name, word))
 }
 
-unsafe fn finish_picture(p: *mut Json, m: *mut Json) -> *mut Json {
-    let key: *mut i8 = text(m, c"texture".as_ptr().cast_mut());
-    return if strncmp(key, c"asset:".as_ptr().cast_mut(), 6usize) == 0 {
-        find_id(get(p, c"textures".as_ptr().cast_mut()), key.offset(6isize))
-    } else {
-        null_mut::<Json>()
-    };
-}
-
 unsafe fn selected_finishes(list: *mut c_void, rows: &[FinishRow]) -> Vec<usize> {
     let mut selected = Vec::new();
     let mut previous = -1i32;
@@ -4135,8 +4223,8 @@ unsafe fn manager_buttons(h: *mut c_void, e: &mut FinishManager) {
         EnableWindow(GetDlgItem(h, id), enabled as i32);
     }
     if let Some(pane) = &e.pane {
-        let image = finish_picture(e.data.as_mut_ptr(), m);
-        pane.display(PlanRef::from_raw(m), PlanRef::from_raw(image));
+        let material = PlanRef::from_raw(m);
+        pane.display(material, linked_picture(e.data.view(), material));
     }
     let mut details = [0u16; 512];
     let mut name = [0u16; 256];
@@ -4180,7 +4268,7 @@ unsafe fn list_finishes(h: *mut c_void, e: &mut FinishManager, select: &CStr, re
     let tags = finish_tags(&e.rows, e.sort, e.descending);
     let mut words = [0u16; 256];
     GetDlgItemTextW(h, 10, words.as_mut_ptr(), words.len() as i32);
-    let mut purge = discard_textures(e.data.as_mut_ptr(), false) > 0;
+    let mut purge = unused_textures(e.data.view()) > 0;
     let mut active = 0;
     for (row, tag) in e.rows.iter().zip(tags) {
         if row.active {
@@ -4280,7 +4368,7 @@ unsafe fn manager_delete(
         }
     }
     if purge || e.user {
-        changed |= discard_textures(e.data.as_mut_ptr(), true) > 0;
+        changed |= purge_textures(e.data.edit()) > 0;
     }
     changed
 }
@@ -4309,13 +4397,17 @@ unsafe fn manager_library(e: &mut FinishManager, names: PlanRef<'_>) -> bool {
         } else {
             category
         };
-        if !take_finish(
-            next.as_mut_ptr(),
-            e.data.as_mut_ptr(),
-            m,
-            folder.as_ptr().cast_mut(),
-            null_mut(),
-        ) {
+        if !FinishChange::to_catalog(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().catalog.get()),
+            next.view(),
+            e.data.view(),
+            PlanRef::from_raw(m),
+            folder,
+            PlanRef::empty(),
+        )
+        .is_some_and(|job| job.apply(next.edit()))
+        {
             return false;
         }
     }
@@ -4350,21 +4442,14 @@ unsafe fn manager_edit(
         return None;
     }
     let mut ok = true;
-    if draft
-        .view()
-        .text(c"texture")
-        .to_bytes()
-        .starts_with(b"asset:")
-        && finish_picture(data, draft.as_mut_ptr()).is_null()
-    {
-        let source = if e.user { plan() } else { app().catalog.get() };
-        let photo = finish_picture(source, draft.as_mut_ptr());
-        ok = !photo.is_null() && copy_texture(data, photo);
+    if picture_id(draft.view()).is_some() && linked_picture(e.data.view(), draft.view()).is_null() {
+        let source = PlanRef::from_raw(if e.user { plan() } else { app().catalog.get() });
+        ok = install_picture(e.data.edit(), linked_picture(source, draft.view()));
     }
     let saved = if ok {
-        save_material(data, draft.as_mut_ptr())
+        store_finish(e.data.edit(), draft)
     } else {
-        null_mut()
+        PlanRef::empty()
     };
     if saved.is_null() {
         let error = wide_ptr!("Could not save the material. Check the image and material limits.");
@@ -4375,7 +4460,7 @@ unsafe fn manager_edit(
         }
         return None;
     }
-    Some(PlanRef::from_raw(saved).id().to_owned())
+    Some(saved.id().to_owned())
 }
 
 unsafe fn manager_action(h: *mut c_void, e: &mut FinishManager, cmd: i32) {
@@ -4779,7 +4864,7 @@ pub unsafe extern "C" fn catalog_item_action(id0: *mut i8, remove: bool) {
     } else if manager_edit(app().main.get(), &mut e, found, 14).is_none() {
         return;
     }
-    discard_textures(e.data.as_mut_ptr(), true);
+    purge_textures(e.data.edit());
     if commit_catalog(e.data) {
         refresh();
     } else {
@@ -4834,7 +4919,7 @@ pub unsafe extern "C" fn show_materials(user: bool) {
     let mut e = state.into_inner();
     e.pane = None;
     if user && e.dirty {
-        discard_textures(e.data.as_mut_ptr(), true);
+        purge_textures(e.data.edit());
         e.catalog = Some(std::mem::replace(&mut e.data, json::Owned::empty_object()));
     }
     if let Some(next) = e.catalog {
@@ -4861,6 +4946,114 @@ pub unsafe extern "C" fn show_materials(user: bool) {
 #[cfg(test)]
 mod material_tests {
     use super::*;
+
+    #[test]
+    fn external_pictures_keep_local_bytes_and_reuse_identical_content() {
+        let mut p = json::Owned::from_bytes(
+            br#"{"textures":[{"id":"local","dataUrl":"first"},{"id":"other","dataUrl":"second"}]}"#,
+        )
+        .unwrap();
+        let mut document = json::Owned::from_bytes(
+            br#"{"image":{"id":"local","dataUrl":"second","extra":{"name":"copied"}}}"#,
+        )
+        .unwrap();
+        let source = document.view().field(c"image");
+        assert!(!install_picture(p.edit(), source));
+        assert_eq!(
+            import_picture_data(p.edit(), source, false).unwrap().id(),
+            c"local"
+        );
+        assert_eq!(
+            import_picture_data(p.edit(), source, true).unwrap().id(),
+            c"other"
+        );
+        document
+            .edit()
+            .field(c"image")
+            .set_text(c"dataUrl", c"third");
+        let inserted =
+            import_picture_data(p.edit(), document.view().field(c"image"), true).unwrap();
+        assert_ne!(inserted.id(), c"local");
+        assert!(inserted.key().is_none());
+        assert!(inserted.field(c"extra").is(c"name", c"copied"));
+        assert_eq!(document.view().field(c"image").id(), c"local");
+        assert!(p.view().field(c"textures").at(0).is(c"dataUrl", c"first"));
+        assert_eq!(p.view().field(c"textures").count(), 3);
+    }
+
+    #[test]
+    fn texture_budget_rejects_overflow_and_allows_existing_entries_when_full() {
+        assert!(texture_fits(TEXTURE_BYTE_LIMIT - 5, 5));
+        assert!(!texture_fits(TEXTURE_BYTE_LIMIT - 5, 6));
+        assert!(!texture_fits(usize::MAX, 2));
+        let mut p = json::Owned::empty_object();
+        for i in 0..TEXTURE_COUNT_LIMIT {
+            let mut picture = json::Owned::empty_object();
+            picture
+                .edit()
+                .set_text(c"id", &CString::new(i.to_string()).unwrap());
+            p.edit().ensure_array(c"textures").append_owned(picture);
+        }
+        let before = p.view().stamp(0);
+        let existing = json::Owned::from_bytes(br#"{"id":"130"}"#).unwrap();
+        let extra = json::Owned::from_bytes(br#"{"id":"extra"}"#).unwrap();
+        assert!(install_picture(p.edit(), existing.view()));
+        assert!(!install_picture(p.edit(), extra.view()));
+        assert_eq!(p.view().stamp(0), before);
+    }
+
+    #[test]
+    fn cleanup_keeps_images_used_by_materials_bindings_and_block_overlays() {
+        let mut p=json::Owned::from_bytes(br#"{"textures":[{"id":"p"},{"id":"lost"},{"id":"m"},{"id":"b"},{"id":"trace"},{"id":"gone"}],
+        "materials":{"floor":"asset:b"},"customMaterials":[{"texture":"asset:m"}],"cadShapes":[{"imageId":"p"}],
+        "cadBlockDefs":[{"shapes":[{"imageId":"trace"}]}]}"#).unwrap();
+        assert_eq!(unused_textures(p.view()), 2);
+        assert_eq!(purge_textures(p.edit()), 2);
+        let ids = p
+            .view()
+            .field(c"textures")
+            .children()
+            .map(PlanRef::id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [c"p", c"m", c"b", c"trace"]);
+        assert_eq!(purge_textures(p.edit()), 0);
+    }
+
+    #[test]
+    fn material_installation_skips_definition_lists_and_keeps_first_use_order() {
+        let mut plan=json::Owned::from_bytes(br#"{"customMaterials":[{"id":"a","finish":"user:unused"}],"walls":[{"trimMaterial":"user:t","label":"user:unused"}],"mat":{"a":"user:b"},"materials":{"b":"user:t"},"textures":[{"ceiling":"user:unused"}]}"#).unwrap();
+        let catalog = json::Owned::from_bytes(
+            br#"{"customMaterials":[{"id":"user:b"},{"id":"user:t"},{"id":"user:unused"}]}"#,
+        )
+        .unwrap();
+        assert!(adopt_catalog(plan.edit(), catalog.view()));
+        assert!(adopt_catalog(plan.edit(), catalog.view()));
+        let ids = plan
+            .view()
+            .field(c"customMaterials")
+            .children()
+            .map(PlanRef::id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [c"a", c"user:t", c"user:b"]);
+    }
+
+    #[test]
+    fn finish_equality_ignores_only_root_identity_and_category() {
+        let base = json::Owned::from_bytes(
+            br#"{"id":"a","params":{"id":"nested","points":[1,2,true]},"category":"One"}"#,
+        )
+        .unwrap();
+        let mut other = json::Owned::from_bytes(
+            br#"{"basedOn":"z","params":{"points":[1,2,true],"id":"nested"},"id":"b"}"#,
+        )
+        .unwrap();
+        assert!(equivalent_finish(base.view(), other.view(), true));
+        other.edit().field(c"params").set_text(c"id", c"new");
+        assert!(!equivalent_finish(base.view(), other.view(), true));
+        other.edit().field(c"params").set_text(c"id", c"nested");
+        other.edit().field(c"params").field(c"points").remove(1);
+        assert!(!equivalent_finish(base.view(), other.view(), true));
+    }
 
     #[test]
     fn copy_label_reserves_the_suffix_and_never_splits_a_surrogate_pair() {
@@ -5326,9 +5519,9 @@ mod material_tests {
             let plan = PlanRef::from_raw(p);
             assert_eq!(texture_bytes(plan), 8);
             assert_eq!(texture_bytes(plan.field(c"walls")), 0);
-            assert!(drawing_uses(plan, c"t1"));
-            assert!(!drawing_uses(plan, c"t2"));
-            assert!(drawing_uses(plan, c"t3"));
+            assert!(traced_images(plan).any(|id| id == c"t1"));
+            assert!(!traced_images(plan).any(|id| id == c"t2"));
+            assert!(traced_images(plan).any(|id| id == c"t3"));
             let ids = [c"brick", c"oak", c"pine", c"teak", c"walnut"];
             let mut linked = [false; 5];
             direct_uses(plan.field(c"defaults"), &ids, &mut linked);
