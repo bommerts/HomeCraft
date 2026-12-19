@@ -14744,11 +14744,10 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 room_caption(&raw mut d, &raw mut draft);
                 drop(draft.tag);
             } else if selected_dim {
-                let draft: *mut Json = copy(app().sel.get());
-                if dim_drag(draft, app().handle.get(), sub(b, a), b, true) {
-                    dim_plan(&raw mut d, draft, true);
+                if let Some(layout) = unsafe { drag_preview(app().handle.get(), sub(b, a), b) } {
+                    let mut canvas = unsafe { PlanCanvas::bind(&mut d) };
+                    draw_dimension(&mut canvas, &layout, true);
                 }
-                drop(draft);
             } else if run {
                 let draft: *mut Json = copy(app().sel.get());
                 if app().handle.get() < 100 {

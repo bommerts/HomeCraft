@@ -1034,7 +1034,7 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
         && !get(o, c"offset".as_ptr().cast_mut()).is_null()
         && strcmp(entity_group(plan(), o), c"dimensions".as_ptr().cast_mut()) == 0
     {
-        return dim_drag(o, handle, delta, dest, false);
+        return move_dimension(o, handle, delta, dest);
     }
     if handle >= 100 {
         return edit_ring_vertex(o, handle, dest);
@@ -3267,7 +3267,7 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                     c"dimensions".as_ptr().cast_mut(),
                 ) == 0
             {
-                if dim_drag(app().sel.get(), app().handle.get(), sub(b, a), b, false) {
+                if move_dimension(app().sel.get(), app().handle.get(), sub(b, a), b) {
                     changed(true);
                 } else {
                     redraw();

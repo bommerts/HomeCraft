@@ -1465,200 +1465,109 @@ pub unsafe fn selected_dimension_handle(q: V) -> i32 {
     }
 }
 
-unsafe fn snapped_offset(d: *mut Json, delta: V) -> f64 {
-    let normal: V = perp(dim_axis(d));
-    let mut offset: f64 = round(num(d, c"offset".as_ptr().cast_mut()) + dot(delta, normal));
-    if !option(
-        app().prefs.get(),
-        c"dimSeparationSnaps".as_ptr().cast_mut(),
-        true,
-    ) {
+fn snapped_offset(d: PlanRef<'_>, style: PlanRef<'_>, delta: V, enabled: bool, zoom: f64) -> f64 {
+    let normal = perp(dimension_axis(d));
+    let mut offset = round(d.num(c"offset") + dot(delta, normal));
+    if !enabled {
         return offset;
     }
-    let style: *mut Json = get(settings(plan()), c"dimStyle".as_ptr().cast_mut());
-    let start: f64 = dot(dim_point(d, 0), normal);
-    let line: f64 = start + offset;
-    let mut tolerance: f64 = 6.0f64 / fmax(0.05f64, tool_zoom());
-    let n: i32 = dim_count(d);
-    {
-        let mut i: i32 = 0;
-        while i < n && i < DIM_MAX_POINTS {
-            {
-                let base: f64 = dot(dim_point(d, i), normal);
-                let sign: f64 = ((if line < base { (-1i32) } else { 1 }) as f64);
-                {
-                    let mut k: i32 = 0;
-                    while k < 4 {
-                        {
-                            let target: f64 = base
-                                + sign
-                                    * (number(style, c"firstOffset".as_ptr().cast_mut(), 40.0f64)
-                                        + (k as f64)
-                                            * number(
-                                                style,
-                                                c"separation".as_ptr().cast_mut(),
-                                                20.0f64,
-                                            ));
-                            if fabs(target - line) < tolerance {
-                                offset = round((target - start) * 1000.0f64) / 1000.0f64;
-                                tolerance = fabs(target - line);
-                            }
-                        }
-                        k += 1;
-                    }
-                }
+    let start = dot(dimension_point(d, 0), normal);
+    let line = start + offset;
+    let mut tolerance = 6. / fmax(0.05, zoom);
+    let first = style.number(c"firstOffset", 40.);
+    let separation = style.number(c"separation", 20.);
+    for i in 0..dimension_count(d).min(DIM_MAX_POINTS) {
+        let base = dot(dimension_point(d, i), normal);
+        let sign = if line < base { -1. } else { 1. };
+        for k in 0..4 {
+            let target = base + sign * (first + f64::from(k) * separation);
+            let miss = (target - line).abs();
+            if miss < tolerance {
+                offset = round((target - start) * 1000.) / 1000.;
+                tolerance = miss;
             }
-            i += 1;
         }
     }
-    return offset;
+    offset
 }
 
-unsafe fn extend_dimension(d: *mut Json, low: bool, dest: V) -> bool {
-    let layout = DimensionLayout::new(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(plan()),
-        PlanRef::from_raw(d),
-    );
-    let [first, .., last] = layout.feet.as_slice() else {
-        return false;
-    };
-    if layout.angular {
-        return false;
-    }
-    let from = if low { first.foot } else { last.foot };
-    let u = layout.u;
-    let along = dot(sub(dest, from), u);
-    if ((if (low as i32) != 0 {
-        ((along > (-1i32 as f64)) as i32)
-    } else {
-        ((along < 1.0f64) as i32)
-    }) != 0)
-    {
-        return false;
-    }
-    let key: *mut i8 = if (is(d, c"tool".as_ptr().cast_mut(), c"end".as_ptr().cast_mut()) as i32)
-        != 0
-        || (is(d, c"tool".as_ptr().cast_mut(), c"p2p".as_ptr().cast_mut()) as i32) != 0
-    {
-        c"end".as_ptr().cast_mut()
-    } else {
-        (if (is(
-            d,
-            c"tool".as_ptr().cast_mut(),
-            c"auto-exterior".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"autoExterior".as_ptr().cast_mut()
-        } else {
-            (if (is(
-                d,
-                c"tool".as_ptr().cast_mut(),
-                c"auto-room".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"autoRoom".as_ptr().cast_mut()
-            } else {
-                (if (is(
-                    d,
-                    c"tool".as_ptr().cast_mut(),
-                    c"centerline".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    c"centerline".as_ptr().cast_mut()
-                } else {
-                    (if (is(
-                        d,
-                        c"tool".as_ptr().cast_mut(),
-                        c"interior".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    {
-                        c"interior".as_ptr().cast_mut()
-                    } else {
-                        c"manual".as_ptr().cast_mut()
-                    })
-                })
-            })
-        })
-    };
-    let s: *mut Json = dim_defaults(plan());
-    let mut hits: DimHits = locate_dims(
-        plan(),
-        text(d, c"levelId".as_ptr().cast_mut()),
-        app().faces.as_ptr(),
-        add(
-            from,
-            mul(u, if (low as i32) != 0 { (-0.5f64) } else { 0.5f64 }),
-        ),
-        add(from, mul(u, along)),
-        get(get(s, c"locate".as_ptr().cast_mut()), key),
-        number(s, c"reach".as_ptr().cast_mut(), 24.0f64),
-    );
-    drop(s);
-    let count0: i32 = dim_count(d);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while !hits.limited && i < hits.n {
-            {
-                let h: DimHit = *hits.hits.offset(i as isize);
-                let position: f64 = dot(sub(h.p, from), u);
-                if ((if (low as i32) != 0 {
-                    ((position > (-0.001f64)) as i32)
-                } else {
-                    ((position < 0.001f64) as i32)
-                }) != 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut duplicate: bool = false;
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while k < dim_count(d) {
-                        {
-                            if fabs(dot(sub(h.p, dim_point(d, k)), u)) < 0.001f64 {
-                                duplicate = true;
-                                break 'cycle2;
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                if duplicate {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let anchor = PlanRef::from_raw(h.anchor).duplicate();
-                let index =
-                    insert_dimension_point(&mut PlanEdit::from_raw(d), h.p, anchor).unwrap_or(-1);
-                if index < 0 {
-                    break 'cycle1;
-                }
-                if (h.center as i32) != 0
-                    && (is(
-                        d,
-                        c"tool".as_ptr().cast_mut(),
-                        c"centerline".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    dimension_extension(&mut PlanEdit::from_raw(d), index)
-                        .set_flag(c"center", true);
-                }
-            }
-            i += 1;
+struct ExtensionPoints {
+    low: bool,
+    from: V,
+    axis: V,
+    hits: DimensionHits,
+}
+
+impl ExtensionPoints {
+    fn collect(
+        lib: PlanRef<'_>,
+        drawing: PlanRef<'_>,
+        faces: FaceView<'_>,
+        d: PlanRef<'_>,
+        low: bool,
+        dest: V,
+    ) -> Option<Self> {
+        let layout = DimensionLayout::new(lib, drawing, d);
+        let [first, .., last] = layout.feet.as_slice() else {
+            return None;
+        };
+        if layout.angular {
+            return None;
         }
+        let from = if low { first.foot } else { last.foot };
+        let axis = layout.u;
+        let along = dot(sub(dest, from), axis);
+        if (low && along > -1.) || (!low && along < 1.) {
+            return None;
+        }
+        let key = match d.text(c"tool").to_bytes() {
+            b"end" | b"p2p" => c"end",
+            b"auto-exterior" => c"autoExterior",
+            b"auto-room" => c"autoRoom",
+            b"centerline" => c"centerline",
+            b"interior" => c"interior",
+            _ => c"manual",
+        };
+        let style = dimension_defaults(lib, drawing);
+        let hits = locate_dimensions(
+            drawing,
+            d.text(c"levelId"),
+            faces,
+            add(from, mul(axis, if low { -0.5 } else { 0.5 })),
+            add(from, mul(axis, along)),
+            style.view().field(c"locate").field(key),
+            style.view().number(c"reach", 24.),
+        );
+        (!hits.limited).then_some(Self {
+            low,
+            from,
+            axis,
+            hits,
+        })
     }
-    free_dim_hits(&raw mut hits);
-    return dim_count(d) > count0;
+    fn apply(self, mut dim: PlanEdit<'_>) -> bool {
+        let n = dimension_count(dim.view());
+        let mark = dim.view().is(c"tool", c"centerline");
+        for hit in self.hits.items {
+            let position = dot(sub(hit.p, self.from), self.axis);
+            if (self.low && position > -0.001) || (!self.low && position < 0.001) {
+                continue;
+            }
+            let current = dim.view();
+            if (0..dimension_count(current))
+                .any(|k| dot(sub(hit.p, dimension_point(current, k)), self.axis).abs() < 0.001)
+            {
+                continue;
+            }
+            let Some(index) = insert_dimension_point(&mut dim, hit.p, hit.anchor) else {
+                break;
+            };
+            if hit.center && mark {
+                dimension_extension(&mut dim, index).set_flag(c"center", true);
+            }
+        }
+        dimension_count(dim.view()) > n
+    }
 }
 
 fn adjust_extension(mut dim: PlanEdit<'_>, handle: i32, dest: V) -> bool {
@@ -1743,6 +1652,261 @@ fn adjust_label(
     true
 }
 
+/// Resolve snapping and labels while the drawing is read-only. A move
+/// contains no references into the drawing, including its target dimension.
+enum DimensionMove {
+    Extend(ExtensionPoints),
+    Length(i32, V),
+    Label {
+        layout: DimensionLayout,
+        handle: i32,
+        delta: V,
+        dest: V,
+        fine: bool,
+        zoom: f64,
+    },
+    Insert(DimensionHit),
+    Point {
+        index: i32,
+        hit: DimensionHit,
+        preview: bool,
+    },
+    Offset(f64),
+    Body(V),
+}
+
+struct DragInput<'a> {
+    lib: PlanRef<'a>,
+    drawing: PlanRef<'a>,
+    prefs: PlanRef<'a>,
+    faces: FaceView<'a>,
+    ctrl: bool,
+    fine: bool,
+    suspend: bool,
+    zoom: f64,
+}
+
+impl DragInput<'_> {
+    fn prepare(
+        &self,
+        dim: PlanRef<'_>,
+        handle: i32,
+        delta: V,
+        dest: V,
+        preview: bool,
+    ) -> Option<DimensionMove> {
+        let n = dimension_count(dim);
+        if dim.is_null() || n > DIM_MAX_POINTS || handle > DIM_ADD_GRIP {
+            return None;
+        }
+        let angular = dim.is(c"kind", c"angular");
+        if matches!(handle, DIM_EXTEND_LOW | DIM_EXTEND_HIGH) {
+            return Some(DimensionMove::Extend(ExtensionPoints::collect(
+                self.lib,
+                self.drawing,
+                self.faces,
+                dim,
+                handle == DIM_EXTEND_LOW,
+                dest,
+            )?));
+        }
+        if (DIM_GAP_GRIP..DIM_EXTEND_LOW).contains(&handle) {
+            return Some(DimensionMove::Length(handle, dest));
+        }
+        if (DIM_LABEL_GRIP..DIM_GAP_GRIP).contains(&handle) {
+            return Some(DimensionMove::Label {
+                layout: DimensionLayout::new(self.lib, self.drawing, dim),
+                handle,
+                delta,
+                dest,
+                fine: self.fine,
+                zoom: self.zoom,
+            });
+        }
+        if handle >= DIM_GRIP || matches!(handle, 1 | 2) {
+            let index = match handle {
+                1 => 0,
+                2 if angular => 1,
+                2 => n - 1,
+                _ => handle - DIM_GRIP,
+            };
+            if handle != DIM_ADD_GRIP && !(0..n).contains(&index) {
+                return None;
+            }
+            let hit = if !self.ctrl && !self.suspend && self.prefs.option(c"objectSnaps", true) {
+                let radius =
+                    clamp(self.prefs.number(c"snapRadius", 12.), 1., 80.) / fmax(self.zoom, 0.02);
+                dimension_snap(self.drawing, dim.text(c"levelId"), dest, radius)
+            } else {
+                DimensionHit::new(dest, None, false)
+            };
+            return Some(if handle == DIM_ADD_GRIP {
+                DimensionMove::Insert(hit)
+            } else {
+                DimensionMove::Point {
+                    index,
+                    hit,
+                    preview,
+                }
+            });
+        }
+        if angular {
+            return Some(DimensionMove::Offset(fmax(1., dist(dest, dim.point(c"c")))));
+        }
+        if self.ctrl {
+            return Some(DimensionMove::Body(delta));
+        }
+        let style = self.drawing.settings().field(c"dimStyle");
+        Some(DimensionMove::Offset(snapped_offset(
+            dim,
+            style,
+            delta,
+            self.prefs.option(c"dimSeparationSnaps", true),
+            self.zoom,
+        )))
+    }
+}
+
+fn move_point(mut dim: PlanEdit<'_>, index: i32, hit: DimensionHit, preview: bool) -> bool {
+    let n = dimension_count(dim.view());
+    if !(0..n).contains(&index) {
+        return false;
+    }
+    let angular = dim.view().is(c"kind", c"angular");
+    let prev = dimension_point(dim.view(), index);
+    if !angular && (index == 0 || index == n - 1) {
+        fix_dimension_axis(&mut dim);
+    }
+    let u = dimension_axis(dim.view());
+    let movement = sub(hit.p, prev);
+    let shift = dot(movement, perp(u));
+    let away = shift.abs();
+    if !preview
+        && !angular
+        && hit.anchor.is_none()
+        && n > 2
+        && away > 6.
+        && dot(movement, u).abs() < away * 0.5
+    {
+        return remove_dimension_position(&mut dim, index);
+    }
+    set_dimension_position(&mut dim, index, hit.p);
+    if index == 0 && !angular {
+        dim.set_number(c"offset", dim.view().num(c"offset") - shift);
+    }
+    set_dimension_option(&mut dim, c"anchors", index, hit.anchor);
+    true
+}
+
+impl DimensionMove {
+    fn apply(self, mut dim: PlanEdit<'_>) -> bool {
+        let ok = match self {
+            Self::Extend(points) => points.apply(dim.reborrow()),
+            Self::Length(handle, dest) => adjust_extension(dim.reborrow(), handle, dest),
+            Self::Label {
+                layout,
+                handle,
+                delta,
+                dest,
+                fine,
+                zoom,
+            } => adjust_label(dim.reborrow(), &layout, handle, delta, dest, fine, zoom),
+            Self::Insert(hit) => insert_dimension_point(&mut dim, hit.p, hit.anchor).is_some(),
+            Self::Point {
+                index,
+                hit,
+                preview,
+            } => move_point(dim.reborrow(), index, hit, preview),
+            Self::Offset(offset) => {
+                dim.set_number(c"offset", offset);
+                true
+            }
+            Self::Body(delta) => {
+                transform_geometry(
+                    dim.reborrow(),
+                    Transform {
+                        delta,
+                        ..Default::default()
+                    },
+                );
+                dim.unset(c"anchors");
+                true
+            }
+        };
+        if ok {
+            detach_automatic_dimension(dim);
+        }
+        ok
+    }
+}
+
+unsafe fn drag_action(
+    drawing: PlanRef<'_>,
+    dim: PlanRef<'_>,
+    handle: i32,
+    delta: V,
+    dest: V,
+    preview: bool,
+) -> Option<DimensionMove> {
+    let editor = app();
+    let input = DragInput {
+        lib: unsafe { PlanRef::from_raw(scene_library().data) },
+        drawing,
+        prefs: unsafe { PlanRef::from_raw(editor.prefs.get()) },
+        faces: unsafe { FaceView::from_raw(editor.faces.as_ptr()) },
+        ctrl: editor.drag_ctrl.get() || keydown(17),
+        fine: editor.drag_shift.get() || keydown(16),
+        suspend: keydown(83),
+        zoom: tool_zoom(),
+    };
+    input.prepare(dim, handle, delta, dest, preview)
+}
+
+/// # Safety
+/// Use with the active editor's drawing. Resolve the candidate by
+/// identity, then end the read pass before changing the located row.
+pub(crate) unsafe fn move_dimension(identity: *mut Json, handle: i32, delta: V, dest: V) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let rows = drawing.field(c"dimensions");
+    let Some(index) = rows.child_index(identity) else {
+        return false;
+    };
+    let Some(action) =
+        (unsafe { drag_action(drawing, rows.at(index), handle, delta, dest, false) })
+    else {
+        return false;
+    };
+    let mut plan = unsafe { PlanEdit::from_raw(plan()) };
+    action.apply(plan.field(c"dimensions").at(index))
+}
+
+/// # Safety
+/// Resolve the selected dimension on the current editor thread. The
+/// returned geometry owns all text and style data needed for drawing.
+pub(crate) unsafe fn drag_preview(handle: i32, delta: V, dest: V) -> Option<DimensionLayout> {
+    if !on_editor_thread() {
+        return None;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let dim = drawing.field(c"dimensions").resolve_child(app().sel.get());
+    let mut draft = dim.duplicate()?;
+    let action = unsafe { drag_action(drawing, dim, handle, delta, dest, true) }?;
+    if !action.apply(draft.edit()) {
+        return None;
+    }
+    Some(DimensionLayout::new(
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        drawing,
+        draft.view(),
+    ))
+}
+
+/// # Safety
+/// Lend an editable dimension or detached preview for this synchronous
+/// operation on the editor thread. No drawing data survives the call.
 #[no_mangle]
 pub unsafe extern "C" fn dim_drag(
     d: *mut Json,
@@ -1751,133 +1915,20 @@ pub unsafe extern "C" fn dim_drag(
     dest: V,
     preview: bool,
 ) -> bool {
-    let ctrl: bool = (app().drag_ctrl.get() as i32) != 0 || (keydown(17) as i32) != 0;
-    let angular: bool = is(
-        d,
-        c"kind".as_ptr().cast_mut(),
-        c"angular".as_ptr().cast_mut(),
-    );
-    let n: i32 = dim_count(d);
-    if n > DIM_MAX_POINTS || handle > DIM_ADD_GRIP {
+    if d.is_null() || !on_editor_thread() {
         return false;
     }
-    if handle == DIM_EXTEND_LOW || handle == DIM_EXTEND_HIGH {
-        if !extend_dimension(d, handle == DIM_EXTEND_LOW, dest) {
-            return false;
-        }
-    } else if handle >= DIM_GAP_GRIP && handle < DIM_EXTEND_LOW {
-        if !adjust_extension(PlanEdit::from_raw(d), handle, dest) {
-            return false;
-        }
-    } else if handle >= DIM_LABEL_GRIP && handle < DIM_GAP_GRIP {
-        let layout = DimensionLayout::new(
-            PlanRef::from_raw(scene_library().data),
+    let action = unsafe {
+        drag_action(
             PlanRef::from_raw(plan()),
             PlanRef::from_raw(d),
-        );
-        let fine = app().drag_shift.get() || keydown(16);
-        if !adjust_label(
-            PlanEdit::from_raw(d),
-            &layout,
             handle,
             delta,
             dest,
-            fine,
-            tool_zoom(),
-        ) {
-            return false;
-        }
-    } else if handle >= DIM_GRIP || handle == 1 || handle == 2 {
-        let insert: bool = handle == DIM_ADD_GRIP;
-        let i: i32 = if handle >= DIM_GRIP {
-            (handle - DIM_GRIP)
-        } else {
-            (if handle == 1 {
-                0
-            } else {
-                (if (angular as i32) != 0 { 1 } else { (n - 1) })
-            })
-        };
-        if !insert && i >= n {
-            return false;
-        }
-        let mut q: V = dest;
-        let mut a: *mut Json = null_mut::<Json>();
-        if !ctrl
-            && !keydown(83)
-            && (option(app().prefs.get(), c"objectSnaps".as_ptr().cast_mut(), true) as i32) != 0
-        {
-            a = dim_snap(
-                plan(),
-                text(d, c"levelId".as_ptr().cast_mut()),
-                dest,
-                clamp(
-                    number(
-                        app().prefs.get(),
-                        c"snapRadius".as_ptr().cast_mut(),
-                        12.0f64,
-                    ),
-                    1.0f64,
-                    80.0f64,
-                ) / fmax(tool_zoom(), 0.02f64),
-                &raw mut q,
-            );
-        }
-        if insert {
-            // SAFETY: the snap query returned this detached optional anchor.
-            let anchor = json::Owned::take_root(a);
-            if insert_dimension_point(&mut PlanEdit::from_raw(d), q, anchor).is_none() {
-                return false;
-            }
-        } else {
-            let prev: V = dim_point(d, i);
-            if !angular && (i == 0 || i == n - 1) {
-                dim_fix_axis(d);
-            }
-            let u: V = dim_axis(d);
-            let mv: V = sub(q, prev);
-            let away: f64 = fabs(dot(mv, perp(u)));
-            if !preview
-                && !angular
-                && a.is_null()
-                && n > 2
-                && away > 6.0f64
-                && fabs(dot(mv, u)) < away * 0.5f64
-            {
-                if !dim_remove(d, i) {
-                    return false;
-                }
-            } else {
-                dim_set_point(d, i, q);
-                if i == 0 && !angular {
-                    setnum(
-                        d,
-                        c"offset".as_ptr().cast_mut(),
-                        num(d, c"offset".as_ptr().cast_mut()) - dot(mv, perp(u)),
-                    );
-                }
-                set_dimension_option(
-                    &mut PlanEdit::from_raw(d),
-                    c"anchors",
-                    i,
-                    json::Owned::take_root(a),
-                );
-            }
-        }
-    } else if angular {
-        setnum(
-            d,
-            c"offset".as_ptr().cast_mut(),
-            fmax(1.0f64, dist(dest, pt(d, c"c".as_ptr().cast_mut()))),
-        );
-    } else if ctrl {
-        translate_body(d, delta);
-        unset(d, c"anchors".as_ptr().cast_mut());
-    } else {
-        setnum(d, c"offset".as_ptr().cast_mut(), snapped_offset(d, delta));
-    }
-    dim_detach_auto(d);
-    return true;
+            preview,
+        )
+    };
+    action.is_some_and(|op| op.apply(unsafe { PlanEdit::from_raw(d) }))
 }
 
 #[cfg(test)]
@@ -1929,6 +1980,48 @@ mod detail_tests {
         assert_eq!(entries.at(1).count(), 1);
         assert!(entries.at(1).flag(c"center"));
         assert_eq!(dimension_point(dim.view(), 1).x, 5.);
+    }
+
+    #[test]
+    fn a_preview_moves_an_extension_without_removing_it_from_the_drawing() {
+        let mut dim = linear();
+        let mid = insert_dimension_point(&mut dim.edit(), v(5., 4.), None).unwrap();
+        let mut draft = dim.view().duplicate().unwrap();
+        let action = |preview| DimensionMove::Point {
+            index: mid,
+            hit: DimensionHit::new(v(5., 14.), None, false),
+            preview,
+        };
+        assert!(action(true).apply(draft.edit()));
+        assert_eq!(dimension_count(draft.view()), 3);
+        assert_eq!(dimension_point(draft.view(), mid).y, 14.);
+        assert_eq!(dimension_point(dim.view(), mid).y, 4.);
+        assert!(action(false).apply(dim.edit()));
+        assert_eq!(dimension_count(dim.view()), 2);
+    }
+
+    #[test]
+    fn dragging_a_freed_row_identity_is_ignored() {
+        with_test_editor(|| {
+            let mut drawing = json::Owned::from_bytes(br#"{"dimensions":[]}"#).unwrap();
+            drawing.edit().field(c"dimensions").append_owned(linear());
+            let old = drawing
+                .view()
+                .field(c"dimensions")
+                .at(0)
+                .as_ptr()
+                .cast_mut();
+            let editor = app();
+            let doc = Document {
+                plan: drawing.as_mut_ptr(),
+                ..editor.doc.get()
+            };
+            let _restore = TemporaryCell::new(&editor.doc, doc);
+            drawing.edit().field(c"dimensions").remove(0);
+            // SAFETY: only the live plan is borrowed. The removed pointer
+            // is an opaque lookup key and must not be read.
+            assert!(!unsafe { move_dimension(old, DIM_GRIP, v(1., 2.), v(1., 2.)) });
+        });
     }
 
     #[test]
