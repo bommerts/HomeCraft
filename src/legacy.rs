@@ -6,9 +6,8 @@
 //! values are owned buffers. The only unsafe call there is the read-only
 //! `GetFileAttributesW` folder check.
 //!
-//! Unsafe code starts where decoded text enters the CRT-owned JSON tree and
-//! where the import reaches the live session, the dialogs and the native ABI
-//! (`read_earlier_profile`, `import_profile`).
+//! Import works on independent, owned trees. Only the native ABI, plan
+//! migration and access to the live editor require unsafe operations.
 use crate::files::wide_units;
 use crate::*;
 use std::borrow::Cow;
@@ -152,7 +151,10 @@ fn wide(text: &str) -> Vec<u16> {
 
 /// Join a folder and a name, within the path length the editor supports.
 fn path_part(base: &[u16], name: &[u16]) -> Option<Vec<u16>> {
-    if base.is_empty() || name.is_empty() || base.len() + name.len() + 2 > PATH_UNITS {
+    if base.is_empty()
+        || name.is_empty()
+        || base.len().checked_add(name.len())?.checked_add(2)? > PATH_UNITS
+    {
         return None;
     }
     Some([base, &[92u16][..], name].concat())
@@ -956,53 +958,43 @@ fn read_store(source: &[u16], indexed: bool) -> (Vec<(&'static CStr, Vec<u8>)>, 
     (found, complete)
 }
 
-// ---- JSON boundary ----
-// Below this line text enters the CRT-owned JSON tree and the live session.
-
-const fn key(name: &CStr) -> *mut i8 {
-    name.as_ptr().cast_mut()
-}
-
-/// Parse one stored text and attach it to the profile if it has the shape
-/// the editor wrote: lists for materials and templates, objects otherwise.
-///
-/// # Safety
-/// `result` must be a live, editable object.
-unsafe fn store_json(result: *mut Json, name: &CStr, text: &[u8]) -> bool {
+/// Accept the shapes written by the earlier editor. Keep complete values
+/// even when a different record or store is missing or damaged.
+fn store_json(mut result: PlanEdit<'_>, name: &CStr, text: &[u8]) -> bool {
     let list = name == c"user-materials" || name.to_bytes().ends_with(b"templates");
-    // SAFETY: parse reads exactly `len` bytes and needs no terminator.
-    let j = parse(text.as_ptr().cast_mut().cast(), text.len());
-    if j.is_null() || (*j).kind != (if list { ARRAY } else { OBJECT }) {
-        drop(j);
+    let Some(value) = json::Owned::from_bytes(text) else {
+        return false;
+    };
+    if value.view().kind() != if list { ARRAY } else { OBJECT } {
         return false;
     }
-    put(result, key(name), j);
+    result.replace(name, value);
     true
 }
 
-/// # Safety
-/// Must run on the thread which owns the JSON allocator. The caller owns
-/// the returned object.
-unsafe fn earlier_profile(source: &[u16]) -> (*mut Json, bool) {
-    let result = node(OBJECT);
+fn earlier_profile(source: &[u16]) -> (json::Owned, bool) {
+    let mut result = json::Owned::empty_object();
     let mut complete = true;
     for indexed in [false, true] {
         let (found, read) = read_store(source, indexed);
         complete &= read;
         for (name, text) in found {
-            complete &= store_json(result, name, &text);
+            complete &= store_json(result.edit(), name, &text);
         }
     }
     (result, !complete)
 }
 
 /// # Safety
-/// `source` must be null or NUL-terminated and `partial` must be writable.
+/// Supply null or a terminated path and null or a writable status flag.
+/// The caller owns the returned tree.
 #[no_mangle]
 pub unsafe extern "C" fn read_earlier_profile(source: *mut u16, partial: *mut bool) -> *mut Json {
-    let (result, incomplete) = earlier_profile(wide_units(source));
-    *partial = incomplete;
-    result
+    let (result, incomplete) = earlier_profile(unsafe { wide_units(source) });
+    if !partial.is_null() {
+        unsafe { partial.write(incomplete) };
+    }
+    result.into_raw()
 }
 
 // Keep the current undo, recovery, file history and archive policies. Never
@@ -1087,245 +1079,258 @@ fn portable_key(name: &CStr) -> bool {
     PORTABLE_KEYS.contains(&name)
 }
 
-/// # Safety
-/// `data` must be null or a live tree. The caller owns the returned object.
-unsafe fn profile_preferences(data: *mut Json) -> *mut Json {
-    let prefs = get(data, key(c"prefs"));
-    let values = node(OBJECT);
-    for i in 0..count(prefs) {
-        let item = at(prefs, i);
-        // SAFETY: the profile is not edited while this view is in use.
-        let field = PlanRef::from_raw(item);
-        if field.kind() != NIL && field.key().is_some_and(portable_key) {
-            put(values, (*item).key, copy(item));
-        }
-    }
-    {
-        // SAFETY: `values` is new and separate from the profile being read.
-        let earlier = PlanRef::from_raw(prefs);
-        let mut edit = PlanEdit::from_raw(values);
-        if edit.view().field(c"newPlanUnits").is_null() && !earlier.text(c"units").is_empty() {
-            let metric = [c"mm", c"cm", c"m"]
-                .iter()
-                .any(|unit| earlier.is(c"units", unit));
-            edit.set_text(
-                c"newPlanUnits",
-                if metric { c"metric" } else { c"imperial" },
-            );
-        }
-        for (old, current) in [
-            (c"chiefShowToolbars", c"showToolbars"),
-            (c"chiefShowStatusBar", c"showStatusBar"),
-        ] {
-            if edit.view().field(current).is_null() && !earlier.field(old).is_null() {
-                edit.set_flag(current, earlier.option(old, true));
+fn profile_preferences(data: PlanRef<'_>) -> json::Owned {
+    let earlier = data.field(c"prefs");
+    let mut values = json::Owned::empty_object();
+    let mut edit = values.edit();
+    for item in earlier.children() {
+        if let Some(key) = item.key().filter(|key| portable_key(key)) {
+            if item.kind() != NIL {
+                edit.copy_value(key, item);
             }
         }
     }
-    let recent = get(data, key(c"toolbar-last-used"));
-    if !recent.is_null() {
-        put(values, key(c"lastChildTools"), copy(recent));
+    if !edit.view().has(c"newPlanUnits") && !earlier.text(c"units").is_empty() {
+        let metric = [c"mm", c"cm", c"m"]
+            .iter()
+            .any(|unit| earlier.is(c"units", unit));
+        edit.set_text(
+            c"newPlanUnits",
+            if metric { c"metric" } else { c"imperial" },
+        );
     }
+    for (old, current) in [
+        (c"chiefShowToolbars", c"showToolbars"),
+        (c"chiefShowStatusBar", c"showStatusBar"),
+    ] {
+        if !edit.view().has(current) && earlier.has(old) {
+            edit.set_flag(current, earlier.option(old, true));
+        }
+    }
+    edit.copy_value(c"lastChildTools", data.field(c"toolbar-last-used"));
     values
 }
 
-/// # Safety
-/// Both trees must be live and separate, with `dest` editable. Reads the
-/// template lists of the session, so it must run on the UI thread.
-unsafe fn preference_changes(dest: *mut Json, incoming: *mut Json, replace: bool) -> i32 {
+fn preference_changes(
+    mut dest: PlanEdit<'_>,
+    incoming: PlanRef<'_>,
+    replace: bool,
+    library: PlanRef<'_>,
+    profile: PlanRef<'_>,
+) -> i32 {
     let mut changes = 0;
-    for i in 0..count(incoming) {
-        let item = at(incoming, i);
-        let old = get(dest, (*item).key);
-        if !old.is_null() && (!replace || json_stamp(0, old) == json_stamp(0, item)) {
+    for item in incoming.children() {
+        let Some(name) = item.key() else {
+            continue;
+        };
+        let old = dest.view().field(name);
+        if !old.is_null() && (!replace || old.stamp(0) == item.stamp(0)) {
             continue;
         }
-        // SAFETY: imported preferences are object fields, so each has a key.
-        let name = CStr::from_ptr((*item).key);
         if name == c"defaultTemplate" || name == c"defaultMetricTemplate" {
-            let mut t = find_id(get(scene_library().data, key(c"templates")), str(item));
-            if t.is_null() {
-                t = find_id(get(app().templates.get(), key(c"items")), str(item));
-            }
-            let plan = get(t, key(c"plan"));
-            if plan.is_null() || metric_plan(plan) != (name == c"defaultMetricTemplate") {
+            let plan = template_by_id(library, profile, item.as_text()).field(c"plan");
+            if plan.is_null() || uses_metric(plan) != (name == c"defaultMetricTemplate") {
                 continue;
             }
         }
-        put(dest, (*item).key, copy(item));
+        dest.copy_value(name, item);
         changes += 1;
     }
     changes
 }
 
 /// # Safety
-/// `items` must be an editable list separate from `source`, which must be
-/// null or live. Must run on the UI thread.
-unsafe fn add_template(items: *mut Json, source: *mut Json) -> bool {
-    let p = get(source, key(c"plan"));
-    // SAFETY: the earlier profile stays unchanged while templates are added.
-    let earlier = PlanRef::from_raw(source);
-    let (ident, name) = (earlier.id(), earlier.text(c"name"));
-    if p.is_null()
-        || (*p).kind != OBJECT
+/// Plan migration requires the editor thread with its catalog and preferences loaded.
+unsafe fn add_template(
+    items: &mut PlanEdit<'_>,
+    source: PlanRef<'_>,
+    library: PlanRef<'_>,
+) -> bool {
+    let (ident, name) = (source.id(), source.text(c"name"));
+    let plan = source.field(c"plan");
+    if plan.kind() != OBJECT
         || ident.is_empty()
         || ident.count_bytes() > 240
         || name.is_empty()
         || name.count_bytes() > 1023
-        || count(items) >= 32
-        || !find_id(get(scene_library().data, key(c"templates")), key(ident)).is_null()
-        || !find_id(items, key(ident)).is_null()
+        || items.view().kind() != ARRAY
+        || items.view().count() >= 32
+        || !library.field(c"templates").find_id(ident).is_null()
+        || !items.view().find_id(ident).is_null()
+        || items.view().children().any(|t| {
+            t.text(c"name")
+                .to_bytes()
+                .eq_ignore_ascii_case(name.to_bytes())
+        })
     {
         return false;
     }
-    for i in 0..count(items) {
-        if _stricmp(text(at(items, i), key(c"name")), key(name)) == 0 {
-            return false;
-        }
-    }
-    let d = calloc(1, size_of::<Document>()) as *mut Document;
-    if d.is_null() {
+    let Some(mut candidate) = plan.duplicate() else {
         return false;
-    }
-    let candidate = copy(p);
-    let units = earlier.text(c"units");
+    };
+    let units = source.text(c"units");
     if units == c"metric" || units == c"imperial" {
-        setstr(candidate, key(c"units"), key(units));
+        candidate.edit().set_text(c"units", units);
     }
-    // Loading validates and normalizes the plan. Only the result is kept.
-    let ok = load_doc(d, candidate);
-    if ok {
-        let t = push(items, node(OBJECT));
-        setstr(t, key(c"id"), key(ident));
-        setstr(t, key(c"name"), key(name));
-        setstr(
-            t,
-            key(c"units"),
-            if metric_plan((*d).plan) {
-                key(c"metric")
-            } else {
-                key(c"imperial")
-            },
-        );
-        setstr(t, key(c"description"), key(earlier.text(c"description")));
-        setstr(t, key(c"created"), key(earlier.text(c"created")));
-        put(t, key(c"plan"), copy((*d).plan));
-    }
-    release_doc(d);
-    free(d as *mut c_void);
-    ok
+    // SAFETY: validation consumes a private copy, including on failed migration.
+    let Some(doc) = (unsafe { PreviewDocument::load(candidate) }) else {
+        return false;
+    };
+    let mut entry = json::Owned::empty_object();
+    let mut row = entry.edit();
+    row.set_text(c"id", ident);
+    row.set_text(c"name", name);
+    row.set_text(c"units", template_units(doc.drawing()));
+    row.set_text(c"description", source.text(c"description"));
+    row.set_text(c"created", source.text(c"created"));
+    row.copy_value(c"plan", doc.drawing());
+    items.append_owned(entry)
 }
 
-/// # Safety
-/// `library` must be an editable object separate from `defaults`, which
-/// must be null or live.
-unsafe fn add_defaults(library: *mut Json, defaults: *mut Json) -> i32 {
+fn add_defaults(mut library: PlanEdit<'_>, defaults: PlanRef<'_>) -> i32 {
     let mut added = 0;
     for (metric, units) in [(false, c"imperial"), (true, c"metric")] {
-        let mut source = get(defaults, key(units));
-        if source.is_null()
-            && !get(defaults, key(c"settings")).is_null()
-            && metric_plan(defaults) == metric
-        {
+        let mut source = defaults.field(units);
+        if source.is_null() && defaults.has(c"settings") && uses_metric(defaults) == metric {
             source = defaults;
         }
-        let s = get(source, key(c"settings"));
-        if s.is_null() || (*s).kind != OBJECT || !get(library, key(units)).is_null() {
+        if source.settings().kind() != OBJECT || library.view().has(units) {
             continue;
         }
-        let t = put(library, key(units), node(OBJECT));
-        put(t, key(c"settings"), copy(s));
-        setstr(t, key(c"units"), key(units));
-        setstr(t, key(c"saved"), text(source, key(c"saved")));
-        let walls = get(source, key(c"wallTypes"));
-        if !walls.is_null() && (*walls).kind == ARRAY && count(walls) <= MAX_WALL_TYPES {
-            put(t, key(c"wallTypes"), copy(walls));
+        let mut entry = json::Owned::empty_object();
+        let mut row = entry.edit();
+        row.copy_field(source, c"settings");
+        row.set_text(c"units", units);
+        row.set_text(c"saved", source.text(c"saved"));
+        let walls = source.field(c"wallTypes");
+        if walls.kind() == ARRAY && walls.count() <= MAX_WALL_TYPES {
+            row.copy_value(c"wallTypes", walls);
         }
+        library.replace(units, entry);
         added += 1;
     }
     added
 }
 
-/// # Safety
-/// `catalog` must be an editable catalog and `item` null or a live,
-/// editable entry of the earlier profile.
-unsafe fn add_material(catalog: *mut Json, item: *mut Json) -> bool {
-    let m = get(item, key(c"material"));
-    let image0 = get(item, key(c"image"));
-    let custom = get(catalog, key(c"customMaterials"));
-    // SAFETY: id and text return terminated text, empty if absent. These
-    // borrows end before the material is edited below.
-    let ident = CStr::from_ptr(id(m)).to_bytes();
+fn add_material(mut catalog: PlanEdit<'_>, item: PlanRef<'_>) -> bool {
+    let material = item.field(c"material");
+    let custom = catalog.view().field(c"customMaterials");
+    let ident = material.id().to_bytes();
     if !ident.starts_with(b"user:")
         || ident.len() == 5
         || ident.len() > 240
-        || count(custom) >= 2048
-        || !find_id(custom, id(m)).is_null()
+        || custom.count() >= 2048
+        || !custom.find_id(material.id()).is_null()
     {
         return false;
     }
-    let texture = CStr::from_ptr(text(m, key(c"texture"))).to_bytes();
-    if let Some(asset) = texture.strip_prefix(b"asset:") {
-        let picture = CStr::from_ptr(id(image0)).to_bytes();
-        if picture.is_empty() || picture.len() > 240 || picture != asset {
+    let Some(mut draft) = material.duplicate() else {
+        return false;
+    };
+    if let Some(asset) = material.text(c"texture").to_bytes().strip_prefix(b"asset:") {
+        let image = item.field(c"image");
+        let picture = image.id().to_bytes();
+        if picture.is_empty()
+            || picture.len() > 240
+            || picture != asset
+            || decode_asset(image, 32).is_none()
+        {
             return false;
         }
-        if decode_asset(PlanRef::from_raw(image0), 32).is_none() {
-            return false;
-        }
-        let added = transfer_texture(catalog, image0, true);
-        if added.is_null() {
-            return false;
-        }
-        // The reference keeps the 255 byte limit of the catalog format.
-        let mut reference = b"asset:".to_vec();
-        reference.extend_from_slice(CStr::from_ptr(id(added)).to_bytes());
-        reference.truncate(255);
-        let Ok(reference) = CString::new(reference) else {
+        let Some(added) = import_picture_data(catalog.reborrow(), image, true) else {
             return false;
         };
-        setstr(m, key(c"texture"), key(&reference));
+        let reference = bounded_label(&[c"asset:", added.id()], 255);
+        draft.edit().set_text(c"texture", &reference);
     }
-    !save_material(catalog, m).is_null()
+    !store_finish(catalog, draft).is_null()
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
 struct ImportData {
-    pub settings: *mut Json,
-    pub templates: *mut Json,
-    pub catalog: *mut Json,
-    pub plans: i32,
-    pub defaults: i32,
-    pub finishes: i32,
-    pub skipped: i32,
+    settings: json::Owned,
+    templates: json::Owned,
+    catalog: json::Owned,
+    plans: i32,
+    defaults: i32,
+    finishes: i32,
+    skipped: i32,
+    original: ImportRevision,
+}
+
+/// A review owns its drafts. No reference into the live profile survives
+/// the dialog. Compare only the preferences that might be replaced since
+/// the window manager can record unrelated dialog positions during review.
+struct ImportRevision {
+    templates: ProfileRevision,
+    catalog: ProfileRevision,
+    preferences: ProfileRevision,
+}
+
+impl ImportRevision {
+    /// # Safety
+    /// All three session roots must be live on the editor thread.
+    unsafe fn current(&self, settings: PlanRef<'_>, options: PlanRef<'_>) -> bool {
+        if !on_editor_thread() || preferences_active() {
+            return false;
+        }
+        // SAFETY: read only current roots and compare old addresses by identity.
+        unsafe {
+            (!options.flag(c"library") || self.templates.current())
+                && (!options.flag(c"materials") || self.catalog.current())
+                && (!options.flag(c"preferences") || self.preferences.current_fields(settings))
+        }
+    }
 }
 
 /// # Safety
-/// `data` must be null or a live, editable profile. Must run on the UI
-/// thread. The caller owns the three trees of the result.
-unsafe fn prepare_import(data: *mut Json) -> ImportData {
-    let mut result: ImportData = ImportData {
-        settings: profile_preferences(data),
-        templates: copy(app().templates.get()),
-        catalog: copy(app().catalog.get()),
-        ..Default::default()
+/// The editor thread owns the live profile, library and migration services.
+unsafe fn prepare_import(data: PlanRef<'_>) -> ImportData {
+    let settings = profile_preferences(data);
+    // SAFETY: all session borrows end before the review can dispatch messages.
+    let (templates, catalog, prefs, library) = unsafe {
+        (
+            PlanRef::from_raw(app().templates.get()),
+            PlanRef::from_raw(app().catalog.get()),
+            PlanRef::from_raw(app().prefs.get()),
+            PlanRef::from_raw(scene_library().data),
+        )
     };
-    let items = ensure(result.templates, key(c"items"), ARRAY);
-    for name in [c"idb:templates", c"templates"] {
-        let list = get(data, key(name));
-        for i in 0..count(list) {
-            if !items.is_null() && add_template(items, at(list, i)) {
-                result.plans += 1;
-            } else {
-                result.skipped += 1;
-            }
+    let original = ImportRevision {
+        templates: ProfileRevision::capture(ProfileFile::Templates, templates),
+        catalog: ProfileRevision::capture(ProfileFile::Materials, catalog),
+        preferences: ProfileRevision::capture_fields(ProfileFile::Settings, prefs, settings.view()),
+    };
+    let mut result = ImportData {
+        settings,
+        original,
+        templates: templates
+            .duplicate()
+            .unwrap_or_else(json::Owned::empty_object),
+        catalog: catalog
+            .duplicate()
+            .unwrap_or_else(json::Owned::empty_object),
+        plans: 0,
+        defaults: 0,
+        finishes: 0,
+        skipped: 0,
+    };
+    let mut profile = result.templates.edit();
+    let mut items = profile.ensure_array(c"items");
+    for t in data
+        .field(c"idb:templates")
+        .children()
+        .chain(data.field(c"templates").children())
+    {
+        // SAFETY: migration reads the initialized session and a detached candidate.
+        if unsafe { add_template(&mut items, t, library) } {
+            result.plans += 1;
+        } else {
+            result.skipped += 1;
         }
     }
-    result.defaults = add_defaults(result.templates, get(data, key(c"my-defaults")));
-    let materials = get(data, key(c"user-materials"));
-    for i in 0..count(materials) {
-        if i < 2048 && add_material(result.catalog, at(materials, i)) {
+    result.defaults = add_defaults(profile, data.field(c"my-defaults"));
+    for (i, item) in data.field(c"user-materials").children().enumerate() {
+        if i < 2048 && add_material(result.catalog.edit(), item) {
             result.finishes += 1;
         } else {
             result.skipped += 1;
@@ -1334,352 +1339,453 @@ unsafe fn prepare_import(data: *mut Json) -> ImportData {
     result
 }
 
-unsafe fn save_import(
-    path: *mut u16,
-    dest: *mut *mut Json,
-    next: *mut *mut Json,
-    limit: usize,
-) -> bool {
-    if (*path) == 0 || !save_bounded_json(path, *next, limit) {
-        return false;
+impl ProfileFile {
+    /// # Safety
+    /// The editor has exclusive ownership of the corresponding live root.
+    /// No reference into that root may survive its replacement.
+    unsafe fn install_import(self, next: json::Owned) -> bool {
+        // Unlike a session-only preference change an import must persist.
+        if !on_editor_thread()
+            || preferences_active()
+            || self.path()[0] == 0
+            || !self.save(next.view())
+        {
+            return false;
+        }
+        let previous = match self {
+            Self::Settings => app().prefs.replace(next.into_raw()),
+            Self::Templates => app().templates.replace(next.into_raw()),
+            Self::Materials => app().catalog.replace(next.into_raw()),
+        };
+        // SAFETY: the session surrendered the old root after a successful save.
+        unsafe { drop(previous) };
+        true
     }
-    drop(*dest);
-    (*dest) = *next;
-    (*next) = null_mut::<Json>();
-    return true;
 }
 
-unsafe fn accept_import(data: *mut ImportData, options: *mut Json) {
-    // A live Preferences inspector or template transaction retains its
-    // profile root until it has accepted or rolled back the preview.
-    if preferences_active() {
-        return;
+#[derive(Default)]
+struct ImportResult {
+    plans: i32,
+    defaults: i32,
+    materials: i32,
+    preferences: i32,
+    failed_templates: bool,
+    failed_catalog: bool,
+    failed_prefs: bool,
+}
+
+impl ImportResult {
+    fn changed(&self) -> bool {
+        self.plans != 0 || self.defaults != 0 || self.materials != 0 || self.preferences != 0
     }
-    let mut failed: u32 = 0u32;
-    let mut settings0: i32 = 0;
-    let mut plans: i32 = 0;
-    let mut defaults: i32 = 0;
-    let mut materials: i32 = 0;
-    if (flag(options, c"library".as_ptr().cast_mut()) as i32) != 0
-        && ((*data).plans != 0 || (*data).defaults != 0)
-    {
-        if save_import(
-            app().templates_path.as_ptr().cast::<u16>(),
-            app().templates.as_ptr(),
-            &raw mut (*data).templates,
-            (32u32 * 1024u32 * 1024u32) as usize,
-        ) {
-            plans = (*data).plans;
-            defaults = (*data).defaults;
-        } else {
-            failed |= 1u32;
+    fn failed(&self) -> bool {
+        self.failed_templates || self.failed_catalog || self.failed_prefs
+    }
+
+    fn message(&self) -> String {
+        let mut summary=format!("Templates added    {}\nDefault sets added    {}\nMaterials added    {}\nPreferences updated    {}",self.plans,self.defaults,self.materials,self.preferences);
+        if self.failed() {
+            summary.push_str(
+                "\n\nCheck the file location and size limit for each list that could not be saved.",
+            );
         }
-    }
-    if (flag(options, c"materials".as_ptr().cast_mut()) as i32) != 0 && (*data).finishes != 0 {
-        if save_import(
-            app().catalog_path.as_ptr().cast::<u16>(),
-            app().catalog.as_ptr(),
-            &raw mut (*data).catalog,
-            (16 * PROFILE_MB) as usize,
-        ) {
-            materials = (*data).finishes;
-        } else {
-            failed |= 2u32;
+        if self.failed_templates {
+            summary.push_str("\nTemplates and defaults were left unchanged (32 MB limit).");
         }
-    }
-    if flag(options, c"preferences".as_ptr().cast_mut()) {
-        let mut next: *mut Json = copy(app().prefs.get());
-        let n: i32 = preference_changes(
-            next,
-            (*data).settings,
-            flag(options, c"replace".as_ptr().cast_mut()),
-        );
-        if n != 0
-            && (save_import(
-                app().preferences_path.as_ptr().cast::<u16>(),
-                app().prefs.as_ptr(),
-                &raw mut next,
-                PROFILE_MB as usize,
-            ) as i32)
-                != 0
-        {
-            settings0 = n;
-        } else if n != 0 {
-            failed |= 4u32;
+        if self.failed_catalog {
+            summary.push_str("\nThe material catalog was left unchanged (16 MB limit).");
         }
-        drop(next);
+        if self.failed_prefs {
+            summary.push_str("\nPreferences were left unchanged (1 MB limit).");
+        }
+        summary
     }
-    if materials != 0 || settings0 != 0 || plans != 0 || defaults != 0 {
-        migrate_templates();
-        preferences_apply();
-        theme_update();
-        app().rebuild.set(true);
-        preview_stop();
-        arrange_windows();
-        {
-            let mut i: i32 = 0;
-            while i < PANEL_COUNT {
-                browser_refresh(i, true);
-                i += 1;
+}
+
+impl ImportData {
+    fn any(&self) -> bool {
+        self.settings.view().count() != 0
+            || self.plans != 0
+            || self.defaults != 0
+            || self.finishes != 0
+    }
+
+    /// # Safety
+    /// The editor owns the session roots exclusively. No messages may be
+    /// pumped between validating the revisions and installing all drafts.
+    unsafe fn save(self, options: PlanRef<'_>) -> Option<ImportResult> {
+        if !unsafe { self.original.current(self.settings.view(), options) } {
+            return None;
+        }
+        let mut result = ImportResult::default();
+        if options.flag(c"library") && (self.plans != 0 || self.defaults != 0) {
+            if unsafe { ProfileFile::Templates.install_import(self.templates) } {
+                result.plans = self.plans;
+                result.defaults = self.defaults;
+            } else {
+                result.failed_templates = true;
             }
         }
-        view_refresh();
-        update_ui();
-        redraw();
+        if options.flag(c"materials") && self.finishes != 0 {
+            if unsafe { ProfileFile::Materials.install_import(self.catalog) } {
+                result.materials = self.finishes;
+            } else {
+                result.failed_catalog = true;
+            }
+        }
+        if options.flag(c"preferences") {
+            // Read the latest preferences and only templates actually installed.
+            // Unchecked or failed template imports cannot become the default.
+            let mut next = unsafe { PlanRef::from_raw(app().prefs.get()) }
+                .duplicate()
+                .unwrap_or_else(json::Owned::empty_object);
+            let changes = preference_changes(
+                next.edit(),
+                self.settings.view(),
+                options.flag(c"replace"),
+                unsafe { PlanRef::from_raw(scene_library().data) },
+                unsafe { PlanRef::from_raw(app().templates.get()) },
+            );
+            if changes != 0 {
+                if unsafe { ProfileFile::Settings.install_import(next) } {
+                    result.preferences = changes;
+                } else {
+                    result.failed_prefs = true;
+                }
+            }
+        }
+        Some(result)
     }
-    let mut summary: [u16; 512] = [0; 512];
-    swprintf(  &raw mut summary  as *mut u16 , (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("Templates added    %d\nDefault sets added    %d\nMaterials added    %d\nPreferences updated    %d%ls%ls%ls%ls"), plans, defaults, materials, settings0,  if  failed != 0  { wide_ptr!("\n\nCheck the file location and size limit for each list that could not be saved.") } else { wide_ptr!("") } ,  if  (failed &  1u32 ) != 0  { wide_ptr!("\nTemplates and defaults were left unchanged (32 MB limit).") } else { wide_ptr!("") } ,  if  (failed &  2u32 ) != 0  { wide_ptr!("\nThe material catalog was left unchanged (16 MB limit).") } else { wide_ptr!("") } ,  if  (failed &  4u32 ) != 0  { wide_ptr!("\nPreferences were left unchanged (1 MB limit).") } else { wide_ptr!("") } );
-    native_prompt(
-        app().main.get(),
-        &raw mut summary as *mut u16,
-        wide_ptr!("Import Earlier Data"),
-        (0 | (if failed != 0 { 48 } else { 64 })) as u32,
-    );
+
+    fn fields(&self, name: &CStr, partial: bool) -> (InspectorFields, json::Owned) {
+        let prefs = self.settings.view().count();
+        let library = self.plans != 0 || self.defaults != 0;
+        let materials = self.finishes != 0;
+        let mut options = json::Owned::empty_object();
+        options.edit().set_flag(c"preferences", prefs != 0);
+        options.edit().set_flag(c"library", library);
+        options.edit().set_flag(c"materials", materials);
+        let summary = CString::new(format!(
+            "Templates {}   Defaults {}   Materials {}   Preferences {}",
+            self.plans, self.defaults, self.finishes, prefs
+        ))
+        .expect("integer counts");
+        let skipped = CString::new(format!(
+            "Duplicates or unsupported items skipped    {}",
+            self.skipped
+        ))
+        .expect("integer count");
+        let mut fields = InspectorFields::default();
+        let page = wide_str!("Import");
+        fields
+            .add(page, c"_profile", wide_str!("Earlier profile"), READ_FIELD)
+            .options(name);
+        fields
+            .add(page, c"_count", wide_str!("Available"), READ_FIELD)
+            .options(&summary);
+        for (key, label, available, empty) in [
+            (
+                c"library",
+                wide_str!("Add templates and defaults").as_slice(),
+                library,
+                c"None to add",
+            ),
+            (
+                c"materials",
+                wide_str!("Add user materials"),
+                materials,
+                c"None to add",
+            ),
+            (
+                c"preferences",
+                wide_str!("Import preferences"),
+                prefs != 0,
+                c"None to add",
+            ),
+            (
+                c"replace",
+                wide_str!("Replace existing preferences"),
+                prefs != 0,
+                c"No",
+            ),
+        ] {
+            fields
+                .add(
+                    page,
+                    key,
+                    label,
+                    if available { CHECK_BOX } else { READ_FIELD },
+                )
+                .options(empty);
+        }
+        fields
+            .add(page, c"_info", wide_str!("Review"), READ_FIELD)
+            .options(&skipped);
+        if partial {
+            fields
+                .add(page, c"_warning", wide_str!("Partial import"), READ_FIELD)
+                .options(c"Some data could not be read. Close the old editor before retrying.");
+        }
+        (fields, options)
+    }
+
+    /// # Safety
+    /// Run on the editor thread with a live main window and session roots.
+    unsafe fn review(self, name: &CStr, partial: bool) {
+        let (mut fields, mut options) = self.fields(name, partial);
+        let ui=Inspector{
+            owner:app().main.get(),
+            help:wide_ptr!("Bring in data from an earlier version of Open Architect. Import adds missing entries. Replace existing preferences lets earlier values take precedence. File history, recovery and undo settings stay unchanged. The earlier profile is read only."),
+            ..Default::default()
+        };
+        // SAFETY: only the private options tree is lent to the inspector.
+        if !unsafe { fields.edit_using(wide_str!("Import Earlier Data"), &mut options, ui) }
+            || !on_editor_thread()
+            || preferences_active()
+        {
+            return;
+        }
+        let selected = options.view();
+        if ![c"preferences", c"materials", c"library"]
+            .into_iter()
+            .any(|k| selected.flag(k))
+        {
+            return;
+        }
+        let Some(result) = (unsafe { self.save(selected) }) else {
+            unsafe {
+                notice(wide_ptr!(
+                    "The profile changed during review. Please review the import again."
+                ))
+            };
+            return;
+        };
+        if result.changed() {
+            // SAFETY: replacements have finished and no session borrows
+            // remain while the main window and browsers process messages.
+            unsafe {
+                migrate_templates();
+                preferences_apply();
+                theme_update();
+                app().rebuild.set(true);
+                preview_stop();
+                arrange_windows();
+                for i in 0..PANEL_COUNT {
+                    browser_refresh(i, true);
+                }
+                view_refresh();
+                update_ui();
+                redraw();
+            }
+        }
+        let mut summary: Vec<u16> = result.message().encode_utf16().chain([0]).collect();
+        unsafe {
+            native_prompt(
+                app().main.get(),
+                summary.as_mut_ptr(),
+                wide_ptr!("Import Earlier Data"),
+                if result.failed() { 48 } else { 64 },
+            )
+        };
+    }
 }
 
-unsafe fn review_import(data: *mut ImportData, name: *mut i8, partial: bool) {
-    let options: *mut Json = node(OBJECT);
-    setbool(
-        options,
-        c"preferences".as_ptr().cast_mut(),
-        count((*data).settings) > 0,
-    );
-    setbool(
-        options,
-        c"library".as_ptr().cast_mut(),
-        (*data).plans + (*data).defaults > 0,
-    );
-    setbool(
-        options,
-        c"materials".as_ptr().cast_mut(),
-        (*data).finishes > 0,
-    );
-    let mut summary: [i8; 180] = [0; 180];
-    let mut skipped: [i8; 120] = [0; 120];
-    snprintf(
-        &raw mut summary as *mut i8,
-        size_of::<[i8; 180]>(),
-        c"Templates %d   Defaults %d   Materials %d   Preferences %d"
-            .as_ptr()
-            .cast_mut(),
-        (*data).plans,
-        (*data).defaults,
-        (*data).finishes,
-        count((*data).settings),
-    );
-    snprintf(
-        &raw mut skipped as *mut i8,
-        size_of::<[i8; 120]>(),
-        c"Duplicates or unsupported items skipped    %d"
-            .as_ptr()
-            .cast_mut(),
-        (*data).skipped,
-    );
-    let mut choices: [Setting; 8] = [
-        Setting {
-            page: wide_ptr!("Import"),
-            path: c"_profile".as_ptr().cast_mut(),
-            label: wide_ptr!("Earlier profile"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: name,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Import"),
-            path: c"_count".as_ptr().cast_mut(),
-            label: wide_ptr!("Available"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut summary as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Import"),
-            path: c"library".as_ptr().cast_mut(),
-            label: wide_ptr!("Add templates and defaults"),
-            type_: if (*data).plans != 0 || (*data).defaults != 0 {
-                CHECK_BOX
-            } else {
-                READ_FIELD
-            },
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"None to add".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Import"),
-            path: c"materials".as_ptr().cast_mut(),
-            label: wide_ptr!("Add user materials"),
-            type_: if (*data).finishes != 0 {
-                CHECK_BOX
-            } else {
-                READ_FIELD
-            },
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"None to add".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Import"),
-            path: c"preferences".as_ptr().cast_mut(),
-            label: wide_ptr!("Import preferences"),
-            type_: if count((*data).settings) != 0 {
-                CHECK_BOX
-            } else {
-                READ_FIELD
-            },
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"None to add".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Import"),
-            path: c"replace".as_ptr().cast_mut(),
-            label: wide_ptr!("Replace existing preferences"),
-            type_: if count((*data).settings) != 0 {
-                CHECK_BOX
-            } else {
-                READ_FIELD
-            },
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"No".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Import"),
-            path: c"_info".as_ptr().cast_mut(),
-            label: wide_ptr!("Review"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut skipped as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Import"),
-            path: c"_warning".as_ptr().cast_mut(),
-            label: wide_ptr!("Partial import"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Some data could not be read. Close the old editor before retrying."
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Import Earlier Data"),
-        target: options,
-        fields: &raw mut choices as *mut Setting,
-        count: (((size_of::<[Setting; 8]>() / size_of::<Setting>()) as i32)
-            - (if (partial as i32) != 0 { 0 } else { 1 })),
-        owner: app().main.get(),
-        ..Default::default()
-    };
-    ui .help = wide_ptr!("Bring in data from an earlier version of Open Architect. Import adds missing entries. Replace existing preferences lets earlier values take precedence. File history, recovery and undo settings stay unchanged. The earlier profile is read only.");
-    if (inspect_settings(&raw mut ui) as i32) != 0
-        && ((flag(options, c"preferences".as_ptr().cast_mut()) as i32) != 0
-            || (flag(options, c"materials".as_ptr().cast_mut()) as i32) != 0
-            || (flag(options, c"library".as_ptr().cast_mut()) as i32) != 0)
-    {
-        accept_import(data, options);
-    }
-    drop(options);
+thread_local! {
+    static IMPORTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// # Safety
 /// Must run on the UI thread with the session initialized.
 #[no_mangle]
 pub unsafe extern "C" fn import_profile() {
-    if !editor_available() || preferences_active() {
+    if !on_editor_thread() || preferences_active() || IMPORTING.get() {
         return;
     }
+    // Keep recursive commands out until all import dialogs have returned.
+    scoped_value(&IMPORTING, true, || unsafe { choose_profile() });
+}
+
+/// # Safety
+/// Run once per import on the initialized editor thread.
+unsafe fn choose_profile() {
     const PROFILES: [(&str, &CStr); 2] = [
         ("Open 3D House Designer", c"Open 3D House Designer"),
         ("Open Architect", c"Open Architect"),
     ];
-    // SAFETY: the roaming folder is terminated text set at startup. It is
-    // copied because the dialogs below run a message loop.
-    let roaming = wide_units(app().roaming.as_ptr().cast_const() as *const u16).to_vec();
-    let found: Vec<(&str, &CStr)> = PROFILES
+    let folder = app().roaming.get();
+    let roaming = wide_content(&folder);
+    let found: Vec<_> = PROFILES
         .into_iter()
         .filter(|(name, _)| {
-            profile_folder(&roaming, &wide(name)).is_some_and(|profile| {
+            profile_folder(roaming, &wide(name)).is_some_and(|profile| {
                 profile_folder(&profile, &wide("Local Storage")).is_some()
                     || profile_folder(&profile, &wide("IndexedDB")).is_some()
             })
         })
         .collect();
     if found.is_empty() {
-        notice(wide_ptr!(
-            "No earlier Open Architect profile was found for this Windows account."
-        ));
+        unsafe {
+            notice(wide_ptr!(
+                "No earlier Open Architect profile was found for this Windows account."
+            ))
+        };
         return;
     }
-    let mut pick: i32 = 0;
-    if found.len() > 1 {
-        let rows: *mut Json = node(ARRAY);
-        for (_, label) in &found {
-            list_row(rows, key(label), null_mut::<i8>());
-        }
-        pick = ChoicePrompt::read(
+    let pick = if found.len() > 1 {
+        let rows = found
+            .iter()
+            .enumerate()
+            .map(|(i, (_, name))| ListChoice::new(name, c"", i as i32, true))
+            .collect();
+        let choices = ChoicePrompt::new(
             wide_str!("Earlier Open Architect Profiles"),
-            PlanRef::from_raw(rows),
+            rows,
             0,
             wide_str!("Review"),
-        )
-        .show(app().main.get());
-        drop(rows);
-    }
+        );
+        unsafe { choices.show(app().main.get()) }
+    } else {
+        0
+    };
     let Some(&(name, label)) = usize::try_from(pick).ok().and_then(|i| found.get(i)) else {
         return;
     };
-    // The folder may have gone while the list was open.
-    let Some(profile) = profile_folder(&roaming, &wide(name)) else {
+    // Recheck the source and the session after the modal choice.
+    if !on_editor_thread() || preferences_active() || wide_content(&app().roaming.get()) != roaming
+    {
+        return;
+    }
+    let Some(profile) = profile_folder(roaming, &wide(name)) else {
         return;
     };
-    let cursor_guard = WaitCursor::enter();
-    let (raw, partial) = earlier_profile(&profile);
-    let mut data: ImportData = prepare_import(raw);
-    drop(raw);
-    std::mem::drop(cursor_guard);
-    if count(data.settings) == 0 && data.plans == 0 && data.finishes == 0 && data.defaults == 0 {
-        if partial {
+    let (data, partial) = {
+        let _wait = WaitCursor::enter();
+        let (raw, partial) = earlier_profile(&profile);
+        (unsafe { prepare_import(raw.view()) }, partial)
+    };
+    if data.any() {
+        unsafe { data.review(label, partial) };
+    } else if partial {
+        unsafe {
             notice(wide_ptr!(
                 "The earlier profile could not be read. Close the old editor and try again."
-            ));
-        } else {
+            ))
+        };
+    } else {
+        unsafe {
             notice(wide_ptr!(
                 "No new templates, materials, defaults or preferences were found."
-            ));
-        }
-    } else {
-        review_import(&raw mut data, key(label), partial);
+            ))
+        };
     }
-    drop(data.settings);
-    drop(data.templates);
-    drop(data.catalog);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_values_are_checked_before_replacing_a_valid_entry() {
+        let mut data = json::Owned::empty_object();
+        assert!(store_json(data.edit(), c"prefs", br#"{"angleStep":42}"#));
+        assert!(store_json(data.edit(), c"idb:templates", br#"[{}]"#));
+        let before = data.view().stamp(0);
+        for (name, text) in [
+            (c"prefs", b"[]".as_slice()),
+            (c"prefs", b"{"),
+            (c"user-materials", b"{}"),
+            (c"idb:templates", b"null"),
+        ] {
+            assert!(!store_json(data.edit(), name, text));
+        }
+        assert_eq!(data.view().stamp(0), before);
+    }
+
+    #[test]
+    fn migrate_earlier_options_without_copying_private_settings() {
+        let data=json::Owned::from_bytes(br#"{"prefs":{"units":"cm","chiefShowToolbars":false,"chiefShowStatusBar":false,"showStatusBar":true,"autosave":false,"undoEnabled":false,"showGrid":null,"recentFiles":["old"],"newPlanUnits":null},"toolbar-last-used":{"walls":"wallExterior"}}"#).unwrap();
+        let prefs = profile_preferences(data.view());
+        let p = prefs.view();
+        assert!(p.is(c"newPlanUnits", c"metric"));
+        assert!(!p.option(c"showToolbars", true));
+        assert!(p.flag(c"showStatusBar"));
+        assert!(p.field(c"lastChildTools").is(c"walls", c"wallExterior"));
+        for key in [
+            c"autosave",
+            c"undoEnabled",
+            c"recentFiles",
+            c"showGrid",
+            c"chiefShowToolbars",
+        ] {
+            assert!(!p.has(key));
+        }
+    }
+
+    #[test]
+    fn preference_defaults_require_installed_templates_of_matching_units() {
+        let templates =
+            json::Owned::from_bytes(br#"{"items":[{"id":"first","plan":{"units":"metric"}}]}"#)
+                .unwrap();
+        let mut prefs = json::Owned::from_bytes(br#"{"showGrid":true}"#).unwrap();
+        let request = json::Owned::from_bytes(
+            br#"{"showGrid":false,"defaultMetricTemplate":"first","defaultTemplate":"first"}"#,
+        )
+        .unwrap();
+        let update = |p: &mut json::Owned, replace: bool, installed: PlanRef<'_>| {
+            preference_changes(
+                p.edit(),
+                request.view(),
+                replace,
+                PlanRef::empty(),
+                installed,
+            )
+        };
+        assert_eq!(update(&mut prefs, false, PlanRef::empty()), 0);
+        assert_eq!(update(&mut prefs, false, templates.view()), 1);
+        assert!(prefs.view().is(c"defaultMetricTemplate", c"first"));
+        assert!(!prefs.view().has(c"defaultTemplate"));
+        assert_eq!(update(&mut prefs, true, templates.view()), 1);
+        assert!(!prefs.view().flag(c"showGrid"));
+        assert_eq!(update(&mut prefs, true, templates.view()), 0);
+    }
+
+    #[test]
+    fn invalid_images_do_not_add_a_dangling_material() {
+        let mut catalog = json::Owned::empty_object();
+        for item in [br#"{"material":{"id":"user:m","texture":"asset:brick"}}"#.as_slice(),br#"{"material":{"id":"user:m","texture":"asset:brick"},"image":{"id":"brick","data":"bad"}}"#,br#"{"material":{"id":"user:"}}"#]{
+            let source=json::Owned::from_bytes(item).unwrap();
+            let original=source.view().stamp(0);
+            assert!(!add_material(catalog.edit(),source.view()));
+            assert_eq!(source.view().stamp(0),original);
+            assert_eq!(catalog.view().count(),0);
+        }
+    }
+
+    #[test]
+    fn defaults_are_kept_separate_by_unit_and_do_not_overwrite_existing_data() {
+        let mut local =
+            json::Owned::from_bytes(br#"{"metric":{"settings":{"ceilingHeight":90}}}"#).unwrap();
+        let source=json::Owned::from_bytes(br#"{"settings":{"ceilingHeight":120},"units":"imperial","wallTypes":{},"metric":{"settings":{"ceilingHeight":80}}}"#).unwrap();
+        assert_eq!(add_defaults(local.edit(), source.view()), 1);
+        assert_eq!(add_defaults(local.edit(), source.view()), 0);
+        assert_eq!(
+            local
+                .view()
+                .field(c"metric")
+                .settings()
+                .num(c"ceilingHeight"),
+            90.
+        );
+        assert_eq!(
+            local
+                .view()
+                .field(c"imperial")
+                .settings()
+                .num(c"ceilingHeight"),
+            120.
+        );
+        assert!(!local.view().field(c"imperial").has(c"wallTypes"));
+    }
 
     fn put_var(out: &mut Vec<u8>, mut n: u64) {
         while n >= 128 {

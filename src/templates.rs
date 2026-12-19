@@ -97,11 +97,11 @@ pub unsafe extern "C" fn sync_plan_display() {
     }
 }
 
-fn uses_metric(plan: PlanRef<'_>) -> bool {
+pub(crate) fn uses_metric(plan: PlanRef<'_>) -> bool {
     plan.is(c"units", c"metric") || (!plan.is(c"units", c"imperial") && plan_units(plan) >= MM)
 }
 
-fn template_units(plan: PlanRef<'_>) -> &'static CStr {
+pub(crate) fn template_units(plan: PlanRef<'_>) -> &'static CStr {
     if uses_metric(plan) {
         c"metric"
     } else {
@@ -131,7 +131,11 @@ fn blank_id(metric: bool) -> &'static CStr {
     }
 }
 
-fn template_by_id<'a>(library: PlanRef<'a>, profile: PlanRef<'a>, id: &CStr) -> PlanRef<'a> {
+pub(crate) fn template_by_id<'a>(
+    library: PlanRef<'a>,
+    profile: PlanRef<'a>,
+    id: &CStr,
+) -> PlanRef<'a> {
     let built = library.field(c"templates").find_id(id);
     if !built.is_null() {
         built

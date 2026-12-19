@@ -15060,7 +15060,24 @@ static int earlier_replace(HWND h) {
     inspector_check(h, 5, true);
     return IDOK;
 }
+static int earlier_changed(HWND h) {
+    CHECK(earlier_review(h) == IDOK);
+    import_profile();
+    setstr(app.templates, "reviewEdit", "newer");
+    return IDOK;
+}
+static int earlier_path_changed(HWND h) {
+    CHECK(earlier_review(h) == IDOK);
+    *app.catalog_path = 0;
+    return IDOK;
+}
+static int earlier_prefs_changed(HWND h) {
+    CHECK(earlier_review(h) == IDOK);
+    setnum(app.prefs, "angleStep", 15);
+    return IDOK;
+}
 static int earlier_catalog_test(HWND h) {
+    setstr(app.prefs, "localDialog", "keep");
     CHECK(earlier_review(h) == IDOK);
     inspector_check(h, 2, false);
     return IDOK;
@@ -15086,6 +15103,9 @@ static void profile_commands(const wchar_t *dir) {
     CHECK(count(get(raw, "idb:templates")) == 2 &&
           is(at(get(raw, "idb:templates"), 0), "name", "Drawing \xe4\xb8\x80"));
     uint64_t source = json_stamp(0, raw);
+    drop(raw);
+    raw = read_earlier_profile(root, NULL);
+    CHECK(json_stamp(0, raw) == source);
     drop(raw);
     swprintf(name, COUNT(name), L"%ls\\Local Storage\\leveldb\\LOCK", root);
     HANDLE busy = CreateFileW(name, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
@@ -15118,6 +15138,21 @@ static void profile_commands(const wchar_t *dir) {
     expect_inspector(L"Import Earlier Data", earlier_cancel);
     command(IMPORT_PROFILE);
     CHECK(RemoveDirectoryW(name) && RemoveDirectoryW(alternate));
+    expect_inspector(L"Import Earlier Data", earlier_changed);
+    expect_prompt(L"Open Architect", L"profile changed during review", IDOK);
+    command(IMPORT_PROFILE);
+    CHECK(is(app.templates, "reviewEdit", "newer"));
+    unset(app.templates, "reviewEdit");
+    expect_inspector(L"Import Earlier Data", earlier_path_changed);
+    expect_prompt(L"Open Architect", L"profile changed during review", IDOK);
+    command(IMPORT_PROFILE);
+    CHECK(!*app.catalog_path);
+    swprintf(app.catalog_path, COUNT(app.catalog_path), L"%ls\\new-materials.json", dir);
+    expect_inspector(L"Import Earlier Data", earlier_prefs_changed);
+    expect_prompt(L"Open Architect", L"profile changed during review", IDOK);
+    command(IMPORT_PROFILE);
+    CHECK(num(app.prefs, "angleStep") == 15);
+    unset(app.prefs, "angleStep");
     CHECK(!count(get(app.templates, "items")) && !count(app.catalog) && !get(app.prefs, "angleStep"));
     CHECK(GetFileAttributesW(app.catalog_path) == INVALID_FILE_ATTRIBUTES &&
           GetFileAttributesW(app.templates_path) == INVALID_FILE_ATTRIBUTES);
@@ -15134,6 +15169,8 @@ static void profile_commands(const wchar_t *dir) {
     Json *preserved = read_plan(app.catalog_path);
     CHECK(num(preserved, "sentinel") == 7 && !get(app.prefs, "defaultMetricTemplate"));
     CHECK(num(app.prefs, "angleStep") == 30 && DeleteFileW(app.catalog_path));
+    CHECK(is(app.prefs, "localDialog", "keep"));
+    unset(app.prefs, "localDialog");
     drop(preserved);
     expect_inspector(L"Import Earlier Data", earlier_review);
     expect_prompt(L"Import Earlier Data", L"Templates added    1", IDOK);

@@ -37,7 +37,7 @@ impl ProfileFile {
         path
     }
 
-    fn path(self) -> [u16; 1024] {
+    pub(crate) fn path(self) -> [u16; 1024] {
         match self {
             Self::Settings => app().preferences_path.get(),
             Self::Materials => app().catalog_path.get(),
@@ -58,6 +58,81 @@ impl ProfileFile {
         }
         let path = self.path();
         save_json(wide_content(&path), data, self.limit())
+    }
+}
+
+/// Identity and contents of a profile file while a dialog is open.
+/// The address is only a comparison token. It may be stale after dispatch.
+pub(crate) struct ProfileRevision {
+    file: ProfileFile,
+    path: Vec<u16>,
+    root: *const Json,
+    stamp: u64,
+}
+
+impl ProfileRevision {
+    pub(crate) fn capture(file: ProfileFile, root: PlanRef<'_>) -> Self {
+        Self {
+            file,
+            path: wide_content(&file.path()).to_vec(),
+            root: root.as_ptr(),
+            stamp: root.stamp(0),
+        }
+    }
+
+    fn field_stamp(root: PlanRef<'_>, fields: PlanRef<'_>) -> u64 {
+        fields
+            .children()
+            .filter_map(|item| item.key())
+            .fold(0, |seed, key| root.field(key).stamp(seed))
+    }
+
+    pub(crate) fn capture_fields(
+        file: ProfileFile,
+        root: PlanRef<'_>,
+        fields: PlanRef<'_>,
+    ) -> Self {
+        Self {
+            file,
+            path: wide_content(&file.path()).to_vec(),
+            root: root.as_ptr(),
+            stamp: Self::field_stamp(root, fields),
+        }
+    }
+
+    /// # Safety
+    /// The editor must own readable profile trees on its thread.
+    unsafe fn matches(&self, fields: Option<PlanRef<'_>>) -> bool {
+        if !on_editor_thread() || wide_content(&self.file.path()) != self.path {
+            return false;
+        }
+        let now = match self.file {
+            ProfileFile::Templates => app().templates.get(),
+            ProfileFile::Settings => app().prefs.get(),
+            ProfileFile::Materials => app().catalog.get(),
+        };
+        if now.cast_const() != self.root {
+            return false;
+        }
+        // SAFETY: read the newly acquired root, never the saved address.
+        let current = unsafe { PlanRef::from_raw(now) };
+        self.stamp
+            == match fields {
+                Some(keys) => Self::field_stamp(current, keys),
+                None => current.stamp(0),
+            }
+    }
+
+    /// # Safety
+    /// The editor must own readable profile trees on its thread.
+    pub(crate) unsafe fn current(&self) -> bool {
+        unsafe { self.matches(None) }
+    }
+
+    /// # Safety
+    /// As for current. Use the same field list used to capture the revision.
+    pub(crate) unsafe fn current_fields(&self, keys: PlanRef<'_>) -> bool {
+        unsafe { self.matches(Some(keys)) }
     }
 }
 
