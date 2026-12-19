@@ -1,5 +1,5 @@
 use crate::*;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 
 #[derive(Clone, Copy)]
 struct Piece {
@@ -1349,351 +1349,284 @@ pub unsafe extern "C" fn molding_model(s: *mut Scene) {
     }
 }
 
-unsafe fn tally(
-    s: *mut Scene,
-    rows: *mut Json,
-    list: *mut Json,
-    pl: *mut Json,
-    interior: Option<&TrimFloor<'_>>,
-) {
-    let seen: *mut Json = node(OBJECT);
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j < count(list) {
-            {
-                let item: *mut Json = at(list, j);
-                let pr: *mut Json =
-                    profile_by_id((*s).lib, text(item, c"profile".as_ptr().cast_mut()));
-                if pr.is_null() {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let source = MoldingSource::new(
-                    PlanRef::from_raw((*s).lib.data),
-                    PlanRef::from_raw((*s).plan),
-                );
-                let course = if let Some(floor) = interior {
-                    Course::room(
-                        floor,
-                        (*s).room,
-                        PlanRef::from_raw((*s).level).num(c"height"),
-                    )
-                } else {
-                    Course::Path(PlanRef::from_raw(pl))
-                };
-                let len = course.run(source, PlanRef::from_raw(item), j, 0., None);
-                if len <= 0.0f64 {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let k: i32 = kind_index(PlanRef::from_raw(item));
-                let h: f64 = round(
-                    number(
-                        item,
-                        c"height".as_ptr().cast_mut(),
-                        num(pr, c"size".as_ptr().cast_mut()),
-                    ) * 8.0f64,
-                ) / 8.0f64;
-                let mut key: [i8; 160] = [0; 160];
-                snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 160]>(),
-                    c"%s|%s|%.3f".as_ptr().cast_mut(),
-                    MoldingKind::ALL[k as usize].key().as_ptr().cast_mut(),
-                    id(pr),
-                    h,
-                );
-                let mut row: *mut Json = find_id(rows, &raw mut key as *mut i8);
-                if row.is_null() {
-                    let mut label: [i8; 256] = [0; 256];
-                    snprintf(
-                        &raw mut label as *mut i8,
-                        size_of::<[i8; 256]>(),
-                        c"%s   %s   %.3g in".as_ptr().cast_mut(),
-                        MoldingKind::ALL[k as usize].label().as_ptr().cast_mut(),
-                        text(pr, c"label".as_ptr().cast_mut()),
-                        h,
-                    );
-                    row = list_row(rows, &raw mut label as *mut i8, null_mut::<i8>());
-                    setstr(row, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
-                    setstr(row, c"profile".as_ptr().cast_mut(), id(pr));
-                    let mut code: [i8; 256] = [0; 256];
-                    if fabs(h - num(pr, c"size".as_ptr().cast_mut())) > 1e-06f64 {
-                        snprintf(
-                            &raw mut code as *mut i8,
-                            size_of::<[i8; 256]>(),
-                            c"trim-%s-%.8g".as_ptr().cast_mut(),
-                            id(pr),
-                            h,
-                        );
-                    } else {
-                        snprintf(
-                            &raw mut code as *mut i8,
-                            size_of::<[i8; 256]>(),
-                            c"trim-%s".as_ptr().cast_mut(),
-                            id(pr),
-                        );
-                    }
-                    setstr(row, c"code".as_ptr().cast_mut(), &raw mut code as *mut i8);
-                    setstr(
-                        row,
-                        c"type".as_ptr().cast_mut(),
-                        MoldingKind::ALL[k as usize].key().as_ptr().cast_mut(),
-                    );
-                    setnum(row, c"height".as_ptr().cast_mut(), h);
-                    setnum(
-                        row,
-                        c"unitCost".as_ptr().cast_mut(),
-                        num(pr, c"unitCost".as_ptr().cast_mut()),
-                    );
-                }
-                setnum(
-                    row,
-                    c"length".as_ptr().cast_mut(),
-                    num(row, c"length".as_ptr().cast_mut()) + len,
-                );
-                if get(seen, &raw mut key as *mut i8).is_null() {
-                    setbool(seen, &raw mut key as *mut i8, true);
-                    setnum(
-                        row,
-                        c"rooms".as_ptr().cast_mut(),
-                        num(row, c"rooms".as_ptr().cast_mut()) + 1.0f64,
-                    );
-                }
-            }
-            j += 1;
-        }
-    }
-    drop(seen);
+pub(crate) struct TrimOrder<'a> {
+    kind: MoldingKind,
+    profile: PlanRef<'a>,
+    height: f64,
+    length: f64,
+    rooms: usize,
+    key: CString,
+    pub(crate) code: CString,
+    pub(crate) label: CString,
 }
 
+impl<'a> TrimOrder<'a> {
+    fn new(kind: MoldingKind, profile: PlanRef<'a>, height: f64, key: CString) -> Self {
+        let size = CString::new(significant_text(height, 3)).expect("decimal height");
+        let label = bounded_label(
+            &[
+                kind.label(),
+                c"   ",
+                profile.text(c"label"),
+                c"   ",
+                &size,
+                c" in",
+            ],
+            255,
+        );
+        let code = if (height - profile.num(c"size")).abs() > 1e-6 {
+            let n = CString::new(significant_text(height, 8)).expect("decimal height");
+            bounded_label(&[c"trim-", profile.id(), c"-", &n], 255)
+        } else {
+            bounded_label(&[c"trim-", profile.id()], 255)
+        };
+        Self {
+            kind,
+            profile,
+            height,
+            length: 0.,
+            rooms: 0,
+            key,
+            code,
+            label,
+        }
+    }
+
+    pub(crate) fn unit_cost(&self) -> f64 {
+        self.profile.num(c"unitCost")
+    }
+
+    fn order_feet(inches: f64) -> f64 {
+        ((inches / 12.) * 1.1 - 1e-6).ceil()
+    }
+    fn order(&self) -> f64 {
+        Self::order_feet(self.length)
+    }
+    fn sticks(&self) -> f64 {
+        (self.order() / 16.).ceil()
+    }
+    fn cost(&self) -> f64 {
+        self.order() * self.unit_cost()
+    }
+
+    /// Selected rooms share rounding with the rest of the building.
+    pub(crate) fn quantity(&self, all: &[TrimOrder<'_>]) -> f64 {
+        if let Some(total) = all
+            .iter()
+            .find(|t| t.code == self.code && t.label == self.label)
+        {
+            return total.order() - Self::order_feet(fmax(0., total.length - self.length));
+        }
+        self.order()
+    }
+
+    pub(crate) fn hint(&self) -> CString {
+        let hint = CString::new(format!(
+            "{:.1} ft in {} rooms or paths. Order {:.0} ft ({:.0} x 16 ft) with 10% waste. ${:.2}",
+            self.length / 12.,
+            self.rooms,
+            self.order(),
+            self.sticks(),
+            self.cost()
+        ))
+        .expect("order description");
+        bounded_label(&[&hint], 199)
+    }
+
+    fn write(&self, mut row: PlanEdit) {
+        row.set_text(c"label", &self.label);
+        row.set_text(c"id", &self.key);
+        row.set_text(c"profile", self.profile.id());
+        row.set_text(c"code", &self.code);
+        row.set_text(c"type", self.kind.key());
+        row.set_number(c"height", self.height);
+        row.set_number(c"unitCost", self.unit_cost());
+        row.set_number(c"length", self.length);
+        row.set_number(c"rooms", self.rooms as f64);
+        row.set_number(c"order", self.order());
+        row.set_number(c"sticks", self.sticks());
+        row.set_number(c"cost", self.cost());
+        row.set_text(c"hint", &self.hint());
+    }
+
+    fn cells(&self, plan: PlanRef) -> json::Owned {
+        let label = self.profile.text(c"label");
+        let name = if (self.height - self.profile.num(c"size")).abs() > 1e-6 {
+            let size =
+                CString::new(plan_length_text(plan, self.height).as_bytes()).unwrap_or_default();
+            bounded_label(&[label, c" at ", &size], 255)
+        } else {
+            bounded_label(&[label], 255)
+        };
+        let mut cells = json::Owned::empty_array();
+        let mut row = cells.edit();
+        row.append_owned(json::Owned::text(self.kind.label()));
+        row.append_owned(json::Owned::text(&name));
+        for cell in [
+            self.rooms.to_string(),
+            plan_length_text(plan, self.length.round()).into_owned(),
+            format!("{:.0} lf", self.order()),
+            format!("{:.0}", self.sticks()),
+            format!("${:.2}", self.cost()),
+        ] {
+            let text = CString::new(cell).unwrap_or_default();
+            row.append_owned(json::Owned::text(&bounded_label(&[&text], 255)));
+        }
+        cells
+    }
+}
+
+#[derive(Default)]
+struct Orders<'a> {
+    by_key: std::collections::HashMap<CString, usize>,
+    rows: Vec<TrimOrder<'a>>,
+}
+
+impl<'a> Orders<'a> {
+    fn tally(&mut self, source: MoldingSource<'a>, course: Course<'_, '_>, items: PlanRef) {
+        // Additional copies in the same room increase length only.
+        let mut counted = std::collections::HashSet::new();
+        for (j, item) in items.children().enumerate() {
+            let profile = source.profile(item.text(c"profile"));
+            if profile.is_null() {
+                continue;
+            }
+            let len = course.run(source, item, j as i32, 0., None);
+            if len <= 0. {
+                continue;
+            }
+            let kind = MoldingKind::named(item.text(c"type"));
+            let h = (item.number(c"height", profile.num(c"size")) * 8.).round() / 8.;
+            let height = CString::new(format!("{h:.3}")).expect("decimal height");
+            let key = bounded_label(&[kind.key(), c"|", profile.id(), c"|", &height], 159);
+            let i = if let Some(&i) = self.by_key.get(&key) {
+                i
+            } else {
+                let i = self.rows.len();
+                self.by_key.insert(key.clone(), i);
+                self.rows.push(TrimOrder::new(kind, profile, h, key));
+                i
+            };
+            self.rows[i].length += len;
+            if counted.insert(i) {
+                self.rows[i].rooms += 1;
+            }
+        }
+    }
+}
+
+pub(crate) fn trim_orders<'a>(
+    library: PlanRef<'a>,
+    drawing: PlanRef<'a>,
+    level: Option<&CStr>,
+    scope: PlanRef<'_>,
+) -> Vec<TrimOrder<'a>> {
+    let mut orders = Orders::default();
+    let source = MoldingSource::new(library, drawing);
+    let lines = drawing.field(c"moldingPolylines");
+    let tags = drawing.field(c"roomTags");
+    let refs = scope.field(c"refs");
+    for story in drawing.field(c"levels").children() {
+        if level.is_some_and(|id| story.id() != id) {
+            continue;
+        }
+        let faces = DetectedFaces::new(drawing, story.id());
+        let graph = FaceView::detected(&faces);
+        let floor = TrimFloor::new(library, drawing, story.id(), graph, true);
+        for (j, room) in graph.rooms().iter().enumerate() {
+            let index = j as i32;
+            let tag = tags.resolve_child(room.tag);
+            let id = tag.id();
+            if !scope.is_null()
+                && (id.is_empty() || !scope.is(c"roomId", id) && refs.find_id(id).is_null())
+                && !selected_perimeter(drawing, scope, graph, index)
+            {
+                continue;
+            }
+            let list = source.room(tag);
+            orders.tally(
+                source,
+                Course::room(&floor, index, story.num(c"height")),
+                list.view(),
+            );
+        }
+        for path in lines.children() {
+            if path.is(c"levelId", story.id())
+                && (scope.is_null() || !refs.find_id(path.id()).is_null())
+            {
+                orders.tally(source, Course::Path(path), path.field(c"items"));
+            }
+        }
+    }
+    orders.rows.sort_by(|a, b| {
+        (a.kind as i32)
+            .cmp(&(b.kind as i32))
+            .then_with(|| a.profile.id().cmp(b.profile.id()))
+            .then_with(|| compare_measure(a.height, b.height))
+    });
+    orders.rows
+}
+
+fn trim_table(library: PlanRef, drawing: PlanRef) -> json::Owned {
+    let headers = [
+        c"Molding",
+        c"Profile",
+        c"Rooms",
+        c"Length",
+        c"Order (+10%)",
+        c"16 ft pieces",
+        c"Cost",
+    ];
+    let mut table = report_data(c"Molding Report", headers, 2);
+    let mut rows = table.edit().into_field(c"rows");
+    for order in trim_orders(library, drawing, None, PlanRef::empty()) {
+        rows.append_owned(order.cells(drawing));
+    }
+    table
+}
+
+/// # Safety
+/// The plan and current library stay readable. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn molding_report(p: *mut Json) -> *mut Json {
-    return molding_totals(p, null_mut::<i8>(), null_mut::<Json>());
+    unsafe { molding_totals(p, null_mut(), null_mut()) }
 }
 
+/// # Safety
+/// The plan and current library stay readable. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn molding_table(p: *mut Json) -> *mut Json {
-    let rows: *mut Json = molding_report(p);
-    let mut headers: [*mut i8; 7] = [
-        c"Molding".as_ptr().cast_mut(),
-        c"Profile".as_ptr().cast_mut(),
-        c"Rooms".as_ptr().cast_mut(),
-        c"Length".as_ptr().cast_mut(),
-        c"Order (+10%)".as_ptr().cast_mut(),
-        c"16 ft pieces".as_ptr().cast_mut(),
-        c"Cost".as_ptr().cast_mut(),
-    ];
-    let table: *mut Json = report_table(
-        c"Molding Report".as_ptr().cast_mut(),
-        &raw mut headers as *mut *mut i8,
-        ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32),
-        2,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            {
-                let o: *mut Json = at(rows, i);
-                let pr: *mut Json =
-                    profile_by_id(scene_library(), text(o, c"profile".as_ptr().cast_mut()));
-                let line: *mut Json = push(get(table, c"rows".as_ptr().cast_mut()), node(ARRAY));
-                push(
-                    line,
-                    string_value(
-                        MoldingKind::named(PlanRef::from_raw(o).text(c"type"))
-                            .label()
-                            .as_ptr()
-                            .cast_mut(),
-                    ),
-                );
-                let mut tmp: [i8; 256] = [0; 256];
-                let mut size: [i8; 64] = [0; 64];
-                if fabs(
-                    num(o, c"height".as_ptr().cast_mut()) - num(pr, c"size".as_ptr().cast_mut()),
-                ) > 1e-06f64
-                {
-                    plan_length(
-                        &raw mut size as *mut i8,
-                        num(o, c"height".as_ptr().cast_mut()),
-                        p,
-                    );
-                    snprintf(
-                        &raw mut tmp as *mut i8,
-                        size_of::<[i8; 256]>(),
-                        c"%s at %s".as_ptr().cast_mut(),
-                        text(pr, c"label".as_ptr().cast_mut()),
-                        &raw mut size as *mut i8,
-                    );
-                } else {
-                    snprintf(
-                        &raw mut tmp as *mut i8,
-                        size_of::<[i8; 256]>(),
-                        c"%s".as_ptr().cast_mut(),
-                        text(pr, c"label".as_ptr().cast_mut()),
-                    );
-                }
-                push(line, string_value(&raw mut tmp as *mut i8));
-                snprintf(
-                    &raw mut tmp as *mut i8,
-                    size_of::<[i8; 256]>(),
-                    c"%.0f".as_ptr().cast_mut(),
-                    num(o, c"rooms".as_ptr().cast_mut()),
-                );
-                push(line, string_value(&raw mut tmp as *mut i8));
-                plan_length(
-                    &raw mut size as *mut i8,
-                    round(num(o, c"length".as_ptr().cast_mut())),
-                    p,
-                );
-                push(line, string_value(&raw mut size as *mut i8));
-                snprintf(
-                    &raw mut tmp as *mut i8,
-                    size_of::<[i8; 256]>(),
-                    c"%.0f lf".as_ptr().cast_mut(),
-                    num(o, c"order".as_ptr().cast_mut()),
-                );
-                push(line, string_value(&raw mut tmp as *mut i8));
-                snprintf(
-                    &raw mut tmp as *mut i8,
-                    size_of::<[i8; 256]>(),
-                    c"%.0f".as_ptr().cast_mut(),
-                    num(o, c"sticks".as_ptr().cast_mut()),
-                );
-                push(line, string_value(&raw mut tmp as *mut i8));
-                snprintf(
-                    &raw mut tmp as *mut i8,
-                    size_of::<[i8; 256]>(),
-                    c"$%.2f".as_ptr().cast_mut(),
-                    num(o, c"cost".as_ptr().cast_mut()),
-                );
-                push(line, string_value(&raw mut tmp as *mut i8));
-            }
-            i += 1;
-        }
-    }
-    drop(rows);
-    return table;
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+        )
+    };
+    trim_table(library, drawing).into_raw()
 }
 
+/// # Safety
+/// The plan, optional scope and library stay readable and the optional
+/// level ID is terminated. The caller owns the independent result.
 #[no_mangle]
 pub unsafe extern "C" fn molding_totals(
     p: *mut Json,
     level: *mut i8,
     scope: *mut Json,
 ) -> *mut Json {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let rows: *mut Json = node(ARRAY);
-    let lines: *mut Json = get(p, c"moldingPolylines".as_ptr().cast_mut());
-    let mut s: Scene = Scene {
-        lib: scene_library(),
-        plan: p,
-        ..Default::default()
+    let (library, drawing, level, scope) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            (!level.is_null()).then(|| CStr::from_ptr(level)),
+            PlanRef::from_raw(scope),
+        )
     };
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            {
-                s.level = at(levels, i);
-                if !level.is_null() && !(strcmp(id(s.level), level) == 0) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut faces: Faces = detect(p, id(s.level));
-                s.faces = &raw mut faces;
-                let floor = TrimFloor::from_scene(&s, true);
-                let interior = Some(&floor);
-                {
-                    // SAFETY: this floor's graph and source rows stay live
-                    // while tallying each room.
-                    let (plan, selection, graph) = unsafe {
-                        (
-                            PlanRef::from_raw(p),
-                            PlanRef::from_raw(scope),
-                            FaceView::from_raw(&faces),
-                        )
-                    };
-                    for (j, room) in graph.rooms().iter().enumerate() {
-                        s.room = j as i32;
-                        let tag = plan.field(c"roomTags").resolve_child(room.tag);
-                        let id = tag.id();
-                        if !selection.is_null()
-                            && (id.is_empty()
-                                || (!selection.is(c"roomId", id)
-                                    && selection.field(c"refs").find_id(id).is_null()))
-                            && !selected_perimeter(plan, selection, graph, s.room)
-                        {
-                            continue;
-                        }
-                        let mut list = room_trim(PlanRef::from_raw(s.lib.data), plan, tag);
-                        tally(&raw mut s, rows, list.as_mut_ptr(), null_mut(), interior);
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < count(lines) {
-                        if (is(at(lines, j), c"levelId".as_ptr().cast_mut(), id(s.level)) as i32)
-                            != 0
-                            && (scope.is_null()
-                                || !find_id(
-                                    get(scope, c"refs".as_ptr().cast_mut()),
-                                    id(at(lines, j)),
-                                )
-                                .is_null())
-                        {
-                            tally(
-                                &raw mut s,
-                                rows,
-                                get(at(lines, j), c"items".as_ptr().cast_mut()),
-                                at(lines, j),
-                                None,
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-                free_faces(&raw mut faces);
-            }
-            i += 1;
-        }
+    let mut rows = json::Owned::empty_array();
+    for order in trim_orders(library, drawing, level, scope) {
+        order.write(rows.edit().append_object());
     }
-    if count(rows) > 1 {
-        PlanEdit::from_raw(rows).sort_rows(|x, y| {
-            kind_index(x)
-                .cmp(&kind_index(y))
-                .then_with(|| x.text(c"profile").cmp(y.text(c"profile")))
-                .then_with(|| compare_measure(x.num(c"height"), y.num(c"height")))
-        });
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            {
-                let row: *mut Json = at(rows, i);
-                let feet: f64 = num(row, c"length".as_ptr().cast_mut()) / 12.0f64;
-                let order: f64 = ceil(feet * 1.1f64 - 1e-06f64);
-                let sticks: f64 = ceil(order / 16.0f64);
-                setnum(row, c"order".as_ptr().cast_mut(), order);
-                setnum(row, c"sticks".as_ptr().cast_mut(), sticks);
-                setnum(
-                    row,
-                    c"cost".as_ptr().cast_mut(),
-                    order * num(row, c"unitCost".as_ptr().cast_mut()),
-                );
-                let mut hint: [i8; 200] = [0; 200];
-                snprintf(  &raw mut hint  as *mut i8 , size_of::<[i8; 200]>(), c"%.1f ft in %.0f rooms or paths. Order %.0f ft (%.0f x 16 ft) with 10%% waste. $%.2f".as_ptr().cast_mut(), feet, num(row, c"rooms".as_ptr().cast_mut()), order, sticks, num(row, c"cost".as_ptr().cast_mut()));
-                setstr(row, c"hint".as_ptr().cast_mut(), &raw mut hint as *mut i8);
-            }
-            i += 1;
-        }
-    }
-    return rows;
+    rows.into_raw()
 }
 
 unsafe fn make_path(
@@ -4958,13 +4891,15 @@ pub unsafe extern "C" fn molding_command(cmd: i32) -> bool {
     } else if cmd == MOLD_ROOM_PATH {
         convert_room(selected_room());
     } else if cmd == MOLD_REPORT {
-        let rows: *mut Json = molding_table(plan());
-        if count(get(rows, c"rows".as_ptr().cast_mut())) != 0 {
-            show_report(rows);
+        let mut table = trim_table(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        );
+        if table.view().field(c"rows").count() > 0 {
+            show_report(table.as_mut_ptr());
         } else {
             notice(wide_ptr!("No moldings on this plan."));
         }
-        drop(rows);
     } else if cmd == TRIM_BOARDS || cmd == TRIM_QUOINS {
         if layer_locked(c"corner-trim".as_ptr().cast_mut()) {
             return true;
@@ -5188,5 +5123,31 @@ mod tests {
         assert_eq!(finishes[0].owner, path.as_ptr().cast_mut());
         assert_eq!(finishes[0].molding, 2);
         assert_eq!(fixed_cstr(&finishes[0].slot), c"molding-1");
+    }
+
+    #[test]
+    fn trim_orders_count_each_path_once_and_share_rounding() {
+        let lib=json::Owned::from_bytes(br#"{"trim":{"profiles":[{"id":"stock","label":"Stock","size":2,"unitCost":1.25,"pts":[{},{"x":1},{"y":2}]}]}}"#).unwrap();
+        let plan=json::Owned::from_bytes(br#"{"levels":[{"id":"A"},{"id":"B"}],"moldingPolylines":[
+            {"id":"one","levelId":"A","pts":[{},{"x":10}],"items":[{"profile":"stock"},{"profile":"stock"}]},
+            {"id":"two","levelId":"B","pts":[{},{"x":10}],"items":[{"profile":"stock"},{"profile":"missing"}]}
+        ]}"#).unwrap();
+        let scope = json::Owned::from_bytes(br#"{"refs":[{"id":"one"}]}"#).unwrap();
+        let all = trim_orders(lib.view(), plan.view(), None, PlanRef::empty());
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].label.as_c_str(), c"Base Molding   Stock   2 in");
+        assert_eq!(all[0].length, 30.);
+        assert_eq!(all[0].rooms, 2);
+        assert_eq!(all[0].order(), 3.);
+        assert_eq!(all[0].cost(), 3.75);
+        let sel = trim_orders(lib.view(), plan.view(), None, scope.view());
+        assert_eq!(sel[0].length, 20.);
+        assert_eq!(sel[0].rooms, 1);
+        assert_eq!(sel[0].quantity(&all), 2.);
+        assert!(trim_orders(lib.view(), plan.view(), Some(c"B"), scope.view()).is_empty());
+        let mut first = TrimOrder::new(all[0].kind, all[0].profile, 2., all[0].key.clone());
+        first.length = 1.;
+        assert_eq!(first.order(), 1.);
+        assert_eq!(first.quantity(&all), 0.);
     }
 }

@@ -842,6 +842,34 @@ fn priced_quantity<'a>(
     Some(row)
 }
 
+fn trim_costs(
+    mut rows: PlanEdit,
+    library: PlanRef,
+    plan: PlanRef,
+    level: Option<&CStr>,
+    scope: PlanRef,
+    has_rooms: bool,
+) {
+    let all = if has_rooms {
+        trim_orders(library, plan, None, PlanRef::empty())
+    } else {
+        Vec::new()
+    };
+    for order in trim_orders(library, plan, level, scope) {
+        if let Some(mut line) = priced_quantity(
+            &mut rows,
+            c"Interior Trim",
+            &order.code,
+            &order.label,
+            c"lf",
+            order.quantity(&all),
+            order.unit_cost(),
+        ) {
+            line.set_text(c"notes", &order.hint());
+        }
+    }
+}
+
 fn plant_costs(rows: &mut PlanEdit<'_>, lib: PlanRef<'_>, plan: PlanRef<'_>, level: Option<&CStr>) {
     let plants = plant_groups(lib, plan, level, true);
     for line in plants.view().children() {
@@ -6456,71 +6484,18 @@ unsafe fn calculate(
         }
     }
     drop(room.ceilings);
-    let all_trim: *mut Json = (if (has_rooms as i32) != 0 {
-        molding_totals(p, null_mut::<i8>(), null_mut::<Json>())
-    } else {
-        null_mut::<Json>()
-    });
-    let trim: *mut Json = molding_totals(p, level, scope);
-    {
-        let mut i: i32 = 0;
-        while i < count(trim) {
-            {
-                let r: *mut Json = at(trim, i);
-                let mut order: f64 = num(r, c"order".as_ptr().cast_mut());
-                {
-                    let mut k: i32 = 0;
-                    'cycle8: while k < count(all_trim) {
-                        {
-                            let total: *mut Json = at(all_trim, k);
-                            if !is(
-                                total,
-                                c"code".as_ptr().cast_mut(),
-                                text(r, c"code".as_ptr().cast_mut()),
-                            ) || !is(
-                                total,
-                                c"label".as_ptr().cast_mut(),
-                                text(r, c"label".as_ptr().cast_mut()),
-                            ) {
-                                {
-                                    k += 1;
-                                    continue 'cycle8;
-                                }
-                            }
-                            let rest: f64 = fmax(
-                                0.0f64,
-                                num(total, c"length".as_ptr().cast_mut())
-                                    - num(r, c"length".as_ptr().cast_mut()),
-                            );
-                            order = num(total, c"order".as_ptr().cast_mut())
-                                - ceil((rest / 12.0f64) * 1.1f64 - 1e-06f64);
-                            break 'cycle8;
-                        }
-                        k += 1;
-                    }
-                }
-                let line: *mut Json = quantity(
-                    rows,
-                    c"Interior Trim".as_ptr().cast_mut(),
-                    text(r, c"code".as_ptr().cast_mut()),
-                    text(r, c"label".as_ptr().cast_mut()),
-                    c"lf".as_ptr().cast_mut(),
-                    order,
-                );
-                if !line.is_null() {
-                    rate(line, num(r, c"unitCost".as_ptr().cast_mut()));
-                    setstr(
-                        line,
-                        c"notes".as_ptr().cast_mut(),
-                        text(r, c"hint".as_ptr().cast_mut()),
-                    );
-                }
-            }
-            i += 1;
-        }
+    // SAFETY: the output rows are separate from the read-only scope,
+    // drawing and catalog for the duration of this calculation.
+    unsafe {
+        trim_costs(
+            PlanEdit::from_raw(rows),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            (!level.is_null()).then(|| CStr::from_ptr(level)),
+            PlanRef::from_raw(scope),
+            has_rooms,
+        );
     }
-    drop(all_trim);
-    drop(trim);
     let work: *mut Json = if !scope.is_null() {
         takeoff_subset(p, scope)
     } else {
