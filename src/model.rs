@@ -1700,7 +1700,7 @@ unsafe fn install_plan(d: *mut Document, p: *mut Json) {
     terrain_reset(d);
     (*d).room_stamp = room_stamp(PlanRef::from_raw(p));
     (*d).roof_stamp = roof_stamp(PlanRef::from_raw(p));
-    (*d).shadow_stamp = shadow_revision(p);
+    (*d).shadow_stamp = shadow_stamp(PlanRef::from_raw(p));
 }
 
 #[no_mangle]

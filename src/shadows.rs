@@ -352,18 +352,26 @@ fn simplify_loop(ring: &mut Vec<V>, tolerance: f64) {
 extern "C" fn ignore_glass(_: *mut c_void, _: V3, _: V3, _: V3, _: u32) {}
 
 unsafe extern "C" fn send_face<F: FnMut([V3; 3])>(data: *mut c_void, a: V3, b: V3, c: V3, _: u32) {
-    // SAFETY: `each_face` pairs this callback with an exclusive `F`.
-    (*data.cast::<F>())([a, b, c]);
+    // SAFETY: each_face provides a live, local visitor for the duration
+    // of this traversal. A nested callback cannot borrow it twice.
+    let visitor = unsafe { &*data.cast::<std::cell::RefCell<F>>() };
+    if let Ok(mut visit) = visitor.try_borrow_mut() {
+        visit([a, b, c]);
+    }
 }
 
 /// Build the view and pass each solid face to `visit`.
 ///
 /// # Safety
-/// The scene and camera must be valid for `build_view`.
-unsafe fn each_face<F: FnMut([V3; 3])>(scene: &mut Scene, camera: *mut Json, mut visit: F) {
+/// The scene and camera must be valid for build_view. It must call the
+/// visitor synchronously on this thread and never retain its address.
+unsafe fn each_face<F: FnMut([V3; 3])>(scene: &mut Scene, camera: *mut Json, visit: F) {
+    let visitor = std::cell::RefCell::new(visit);
     scene.triangle = Triangle::new(send_face::<F>);
-    scene.user = (&raw mut visit).cast();
-    build_view(scene, camera);
+    scene.user = std::ptr::from_ref(&visitor).cast_mut().cast();
+    unsafe {
+        build_view(scene, camera);
+    }
     scene.triangle = Triangle::default();
     scene.user = null_mut();
 }
@@ -428,9 +436,9 @@ pub(crate) unsafe fn build_shadow_map(
     }
     let sun = Sun {
         offset: v(direction.x / direction.y, direction.z / direction.y),
-        grade: grade_height(p),
+        grade: site_grade(unsafe { PlanRef::from_raw(p) }),
     };
-    let view = PlanRef::from_raw(camera);
+    let view = unsafe { PlanRef::from_raw(camera) };
     let mut scene = Scene {
         lib: scene_library(),
         plan: p,
@@ -440,7 +448,7 @@ pub(crate) unsafe fn build_shadow_map(
         ..Default::default()
     };
     if !view.field(c"position").is_null() {
-        scene.camera = camera_xz(camera, c"position".as_ptr().cast_mut());
+        scene.camera = camera_plan_point(view, c"position");
         scene.camera_known = true;
     }
     let mut bounds = Bounds::default();
@@ -492,8 +500,12 @@ pub unsafe extern "C" fn sun_map(
 /// `m` must be a map from `sun_map` or an empty one.
 #[no_mangle]
 pub unsafe extern "C" fn sun_map_drop(m: *mut SunMap) {
-    free((*m).height_map.cast());
-    m.write(SunMap::default());
+    if let Some(map) = unsafe { m.as_mut() } {
+        let previous = std::mem::take(map);
+        unsafe {
+            free(previous.height_map.cast());
+        }
+    }
 }
 
 /// Workers share only a read-only slice and values fixed for the frame.
@@ -560,65 +572,123 @@ pub unsafe extern "C" fn sun_visibility(m: *mut SunMap, point: V3) -> f64 {
         .map_or(1.0, |source| SunShade::new(source).visibility(point))
 }
 
-/// # Safety
-/// The caller owns the result.
-unsafe fn ring_list(rings: &[Vec<V>]) -> *mut Json {
-    let list = node(ARRAY);
+fn ring_list(rings: Vec<Vec<V>>) -> json::Owned {
+    let mut list = json::Owned::empty_array();
     for ring in rings {
-        let points = push(list, node(ARRAY));
-        for &q in ring {
-            push(points, point(q));
-        }
+        list.edit().append_owned(owned_ring(ring));
     }
     list
 }
 
+/// Snapshot the light direction and key. The angle may itself be in
+/// the drawing whose outlines will be replaced.
+pub(crate) struct ShadowSource {
+    key: std::ffi::CString,
+    direction: V3,
+}
+
+impl ShadowSource {
+    pub(crate) fn read(drawing: PlanRef<'_>, angle: PlanRef<'_>) -> Self {
+        let site = drawing.settings();
+        Self {
+            key: angle.id().to_owned(),
+            direction: sun_vector(solar_position(site, angle), site.num(c"northAngle")),
+        }
+    }
+    pub(crate) fn key(&self) -> &std::ffi::CStr {
+        &self.key
+    }
+    /// # Safety
+    /// The drawing and scene resources must remain live through the two
+    /// synchronous passes. No angle references are retained for the draw.
+    unsafe fn project(&self, p: *mut Json) -> Option<Vec<Vec<V>>> {
+        let map = unsafe { build_shadow_map(p, null_mut(), self.direction, true) };
+        match map.view() {
+            None => Some(Vec::new()),
+            Some(view) => view.outlines(),
+        }
+    }
+    /// # Safety
+    /// The editor lends its live scene exclusively for the projection.
+    pub(crate) unsafe fn prepare(self, p: *mut Json, make: bool) -> Option<ShadowChange> {
+        if self.key.is_empty() {
+            return None;
+        }
+        let rings = if make {
+            Some(unsafe { self.project(p) }?)
+        } else {
+            None
+        };
+        Some(ShadowChange {
+            key: self.key,
+            rings,
+        })
+    }
+}
+
+/// Keep projections as Rust geometry until every angle succeeds and the
+/// whole selection fits the point budget. An early return drops the batch.
+pub(crate) struct ShadowChange {
+    key: std::ffi::CString,
+    rings: Option<Vec<Vec<V>>>,
+}
+
+impl ShadowChange {
+    pub(crate) fn within(&self, remaining: &mut usize) -> bool {
+        let Some(rings) = &self.rings else {
+            return true;
+        };
+        let Some(left) = rings
+            .iter()
+            .try_fold(*remaining, |n, r| n.checked_sub(r.len()))
+        else {
+            return false;
+        };
+        *remaining = left;
+        true
+    }
+    pub(crate) fn apply(self, mut drawing: PlanEdit<'_>) -> i32 {
+        let Some(rings) = self.rings else {
+            drawing.field(c"sunShadows").unset(&self.key);
+            return 0;
+        };
+        let mut shadows = drawing.ensure_object(c"sunShadows");
+        let loops = ring_list(rings);
+        if shadows.view().has(&self.key) {
+            // Existing selections can refer to the shadow root. Preserve
+            // both the row's address and its key while swapping its points.
+            shadows.field(&self.key).replace_contents(loops);
+        } else {
+            shadows.replace(&self.key, loops);
+        }
+        shadows.view().field(&self.key).count()
+    }
+}
+
 /// # Safety
-/// The plan must be live, and the angle live or null.
+/// Borrow a live scene and an optional angle. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn shadow_loops(p: *mut Json, angle: *mut Json) -> *mut Json {
-    let site = PlanRef::from_raw(p).settings();
-    let direction = sun_vector(
-        solar_position(site, PlanRef::from_raw(angle)),
-        site.num(c"northAngle"),
-    );
-    let map = build_shadow_map(p, null_mut(), direction, true);
-    let Some(view) = map.view() else {
-        return node(ARRAY);
-    };
-    let rings = view.outlines();
-    rings.map_or(null_mut(), |rings| ring_list(&rings))
+    let source = ShadowSource::read(unsafe { PlanRef::from_raw(p) }, unsafe {
+        PlanRef::from_raw(angle)
+    });
+    unsafe { source.project(p) }
+        .map(ring_list)
+        .map_or(null_mut(), json::Owned::into_raw)
 }
 
 /// # Safety
-/// The plan must be live and editable, and the angle live or null.
+/// The plan must be live and editable. The angle may be a child and
+/// need only stay readable for the initial snapshot.
 #[no_mangle]
 pub unsafe extern "C" fn shadow_set(p: *mut Json, angle: *mut Json, enabled: bool) -> i32 {
-    if PlanRef::from_raw(angle).id().is_empty() {
+    let source = ShadowSource::read(unsafe { PlanRef::from_raw(p) }, unsafe {
+        PlanRef::from_raw(angle)
+    });
+    let Some(update) = (unsafe { source.prepare(p, enabled) }) else {
         return -1;
-    }
-    if !enabled {
-        unset(get(p, c"sunShadows".as_ptr().cast_mut()), id(angle));
-        return 0;
-    }
-    let loops = shadow_loops(p, angle);
-    if loops.is_null() {
-        return -1;
-    }
-    let shadows = ensure(p, c"sunShadows".as_ptr().cast_mut(), OBJECT);
-    let previous = get(shadows, id(angle));
-    if previous.is_null() {
-        return count(put(shadows, id(angle), loops));
-    }
-    replace_contents(&mut *previous, &mut *loops);
-    drop(loops);
-    count(previous)
-}
-
-/// Swap everything except the keys, so pointers to `target` stay valid.
-fn replace_contents(target: &mut Json, source: &mut Json) {
-    core::mem::swap(target, source);
-    core::mem::swap(&mut target.key, &mut source.key);
+    };
+    update.apply(unsafe { PlanEdit::from_raw(p) })
 }
 
 /// Parts of a plan that cast no shadow.
@@ -638,41 +708,53 @@ const SHADOWLESS: [&CStr; 13] = [
     c"cadData",
 ];
 
-/// # Safety
-/// The plan must be null or live.
-#[no_mangle]
-pub unsafe extern "C" fn shadow_revision(p: *mut Json) -> u64 {
-    if PlanRef::from_raw(p).field(c"sunShadows").count() == 0 {
+pub(crate) fn shadow_stamp(drawing: PlanRef<'_>) -> u64 {
+    if drawing.field(c"sunShadows").count() == 0 {
         return 0;
     }
-    (0..count(p))
-        .map(|i| at(p, i))
-        .filter(|&o| {
-            let key = PlanRef::from_raw(o).key();
-            !key.is_some_and(|key| SHADOWLESS.contains(&key))
-        })
-        .fold(0, |hash, o| json_stamp(hash, o))
+    drawing
+        .children()
+        .filter(|row| !row.key().is_some_and(|key| SHADOWLESS.contains(&key)))
+        .fold(0, |hash, row| row.stamp(hash))
 }
 
 /// # Safety
-/// The document must be live, with an editable plan.
+/// The plan must be null or readable for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn shadow_revision(p: *mut Json) -> u64 {
+    shadow_stamp(unsafe { PlanRef::from_raw(p) })
+}
+
+/// # Safety
+/// The document must have exclusive use of the plan through all scene
+/// visits. Rebuild one outline at a time to limit temporary storage.
 #[no_mangle]
 pub unsafe extern "C" fn update_shadows(d: *mut Document) {
-    let p = (*d).plan;
-    let stamp = shadow_revision(p);
-    let before = (*d).shadow_stamp;
+    if d.is_null() {
+        return;
+    }
+    // SAFETY: copy the fields before projection. Never borrow the document
+    // or a child of its plan across a call into the scene renderer.
+    let (p, before) = unsafe { ((*d).plan, (*d).shadow_stamp) };
+    let drawing = unsafe { PlanRef::from_raw(p) };
+    let stamp = shadow_stamp(drawing);
     if stamp != 0 && before != 0 && stamp != before {
-        let angles = get(p, c"sunAngles".as_ptr().cast_mut());
-        let shadows = get(p, c"sunShadows".as_ptr().cast_mut());
-        for i in 0..count(angles) {
-            let angle = at(angles, i);
-            let automatic = PlanRef::from_raw(angle).flag(c"alwaysUpdate");
-            if automatic && !get(shadows, id(angle)).is_null() {
-                shadow_set(p, angle, true);
+        let shadows = drawing.field(c"sunShadows");
+        let sources: Vec<_> = drawing
+            .field(c"sunAngles")
+            .children()
+            .filter(|angle| angle.flag(c"alwaysUpdate") && shadows.has(angle.id()))
+            .map(|angle| ShadowSource::read(drawing, angle))
+            .collect();
+        for source in sources {
+            if let Some(change) = unsafe { source.prepare(p, true) } {
+                change.apply(unsafe { PlanEdit::from_raw(p) });
             }
         }
     }
-    (*d).shadow_stamp = stamp;
+    unsafe {
+        (*d).shadow_stamp = stamp;
+    }
 }
 
 #[cfg(test)]
@@ -920,42 +1002,60 @@ mod tests {
 
     #[test]
     fn revision_ignores_parts_without_shadows() {
-        unsafe {
-            let name = |s: &CStr| s.as_ptr().cast_mut();
-            let plan = node(OBJECT);
-            setnum(plan, name(c"walls"), 1.0);
-            assert_eq!(shadow_revision(plan), 0);
-            let shadows = put(plan, name(c"sunShadows"), node(OBJECT));
-            assert_eq!(shadow_revision(plan), 0);
-            put(shadows, name(c"noon"), node(ARRAY));
-            let before = shadow_revision(plan);
-            assert_ne!(before, 0);
-            for key in SHADOWLESS.into_iter().skip(1) {
-                setnum(plan, name(key), 2.0);
-            }
-            assert_eq!(shadow_revision(plan), before);
-            setnum(plan, name(c"walls"), 2.0);
-            assert_ne!(shadow_revision(plan), before);
-            drop(plan);
+        let mut drawing = json::Owned::empty_object();
+        drawing.edit().set_number(c"walls", 1.);
+        assert_eq!(shadow_stamp(drawing.view()), 0);
+        drawing.edit().ensure_object(c"sunShadows");
+        assert_eq!(shadow_stamp(drawing.view()), 0);
+        drawing
+            .edit()
+            .field(c"sunShadows")
+            .replace(c"noon", json::Owned::empty_array());
+        let before = shadow_stamp(drawing.view());
+        assert_ne!(before, 0);
+        for key in SHADOWLESS.into_iter().skip(1) {
+            drawing.edit().set_number(key, 2.);
         }
+        assert_eq!(shadow_stamp(drawing.view()), before);
+        drawing.edit().set_number(c"walls", 2.);
+        assert_ne!(shadow_stamp(drawing.view()), before);
     }
 
     #[test]
     fn replacing_a_shadow_keeps_its_place_and_key() {
-        unsafe {
-            let name = c"noon".as_ptr().cast_mut();
-            let shadows = node(OBJECT);
-            let old = put(shadows, name, node(ARRAY));
-            let square = [v(0.0, 0.0), v(4.0, 0.0), v(4.0, 4.0)];
-            let new = ring_list(&[square.to_vec(), square.to_vec()]);
-            replace_contents(&mut *old, &mut *new);
-            assert!((*new).key.is_null());
-            assert_eq!(count(new), 0);
-            drop(new);
-            assert_eq!(get(shadows, name), old);
-            assert_eq!(count(old), 2);
-            assert_eq!(num(at(at(old, 1), 2), c"y".as_ptr().cast_mut()), 4.0);
-            drop(shadows);
-        }
+        let mut drawing = json::Owned::from_bytes(br#"{"sunShadows":{"noon":[]}}"#).unwrap();
+        let old = drawing.view().property(c"sunShadows.noon").as_ptr();
+        assert!(!old.is_null());
+        let square = [v(0., 0.), v(4., 0.), v(4., 4.)];
+        let change = ShadowChange {
+            key: c"noon".to_owned(),
+            rings: Some(vec![square.to_vec(), square.to_vec()]),
+        };
+        let mut remaining = 5;
+        assert!(!change.within(&mut remaining));
+        assert_eq!(remaining, 5);
+        remaining = 6;
+        assert!(change.within(&mut remaining));
+        assert_eq!(remaining, 0);
+        assert_eq!(change.apply(drawing.edit()), 2);
+        let row = drawing.view().property(c"sunShadows.noon");
+        assert_eq!(row.as_ptr(), old);
+        assert_eq!(row.key(), Some(c"noon"));
+        assert_eq!(row.at(1).at(2).num(c"y"), 4.);
+    }
+
+    #[test]
+    fn empty_projection_and_removal_are_distinct() {
+        let mut drawing = json::Owned::empty_object();
+        let change = |rings| ShadowChange {
+            key: c"a".to_owned(),
+            rings,
+        };
+        change(None).apply(drawing.edit());
+        assert!(!drawing.view().has(c"sunShadows"));
+        change(Some(vec![])).apply(drawing.edit());
+        assert_eq!(drawing.view().property(c"sunShadows.a").kind(), ARRAY);
+        change(None).apply(drawing.edit());
+        assert!(!drawing.view().field(c"sunShadows").has(c"a"));
     }
 }

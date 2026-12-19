@@ -640,26 +640,65 @@ pub unsafe extern "C" fn solar_move(o: *mut Json, a: V, b: V, handle: i32) {
     );
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn solar_selection(shadows: bool) -> bool {
-    let mut found: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < selection_count() {
-            {
-                let o: *mut Json = solar_source(selected_at(i));
-                if o.is_null() {
-                    return false;
-                }
-                if !shadows || !get(get(plan(), c"sunShadows".as_ptr().cast_mut()), id(o)).is_null()
-                {
-                    found = true;
-                }
-            }
-            i += 1;
+/// Keep the order of the first occurrence when both a shadow and its
+/// source arrow are selected. A foreign row invalidates the whole batch.
+fn angle_indices(
+    drawing: PlanRef<'_>,
+    selection: impl IntoIterator<Item = *mut Json>,
+) -> Option<Vec<i32>> {
+    let angles = drawing.field(c"sunAngles");
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    for candidate in selection {
+        let source = source_angle(drawing, candidate);
+        let index = angles.child_index(source.as_ptr().cast_mut())?;
+        if seen.insert(index) {
+            rows.push(index);
         }
     }
-    return found;
+    (!rows.is_empty()).then_some(rows)
+}
+
+fn selected_angles(drawing: PlanRef<'_>) -> Option<Vec<i32>> {
+    let editor = app();
+    angle_indices(
+        drawing,
+        (0..editor.selection_len()).map(|i| editor.selection_at(i as i32)),
+    )
+}
+
+/// # Safety
+/// The active drawing must remain readable during this editor query.
+#[no_mangle]
+pub unsafe extern "C" fn solar_selection(shadows: bool) -> bool {
+    if !editor_available() {
+        return false;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(rows) = selected_angles(drawing) else {
+        return false;
+    };
+    if !shadows {
+        return true;
+    }
+    let angles = drawing.field(c"sunAngles");
+    let outlines = drawing.field(c"sunShadows");
+    rows.into_iter().any(|i| outlines.has(angles.at(i).id()))
+}
+
+#[test]
+fn shadow_and_angle_selection_deduplicates_before_projection() {
+    let plan=json::Owned::from_bytes(br#"{"sunAngles":[{"id":"a","minutes":0},{"id":"b","minutes":300}],"sunShadows":{"a":[],"b":[]}}"#).unwrap();
+    let drawing = plan.view();
+    let [a, b] = [0, 1].map(|i| drawing.field(c"sunAngles").at(i).as_ptr().cast_mut());
+    let [one, two] =
+        [c"a", c"b"].map(|k| drawing.field(c"sunShadows").field(k).as_ptr().cast_mut());
+    assert_eq!(angle_indices(drawing, [two, a, b, one]), Some(vec![1, 0]));
+    assert_eq!(angle_indices(drawing, []), None);
+    assert_eq!(
+        angle_indices(drawing, [b, std::ptr::without_provenance_mut(1)]),
+        None
+    );
 }
 
 /// # Safety
@@ -1307,281 +1346,262 @@ fn clock_preview_can_select_a_city_and_reject_an_invalid_date_without_changing_t
     assert!(saved.is(c"city", c"Tokyo") && !saved.has(c"_city") && !saved.has(c"_hour"));
 }
 
+fn shadow_locked(library: PlanRef<'_>, drawing: PlanRef<'_>, key: &std::ffi::CStr) -> bool {
+    group_locked(
+        library,
+        drawing,
+        c"sunShadows",
+        drawing.field(c"sunShadows").field(key),
+    )
+}
+
+/// # Safety
+/// Called on the editor thread. The candidate is an identity only. A
+/// dialog may replace the entire drawing before returning.
 #[no_mangle]
 pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
-    let angle: *mut Json = solar_source(o);
-    if angle.is_null() {
+    if !editor_available() {
         return false;
     }
-    if angle != o {
-        let mut label: [i8; 96] = [0; 96];
-        let m: i32 = num(angle, c"minutes".as_ptr().cast_mut()) as i32;
-        snprintf(
-            &raw mut label as *mut i8,
-            size_of::<[i8; 96]>(),
-            c"%s %02d:%02d".as_ptr().cast_mut(),
-            text(angle, c"date".as_ptr().cast_mut()),
-            m / 60,
-            m % 60,
-        );
-        let mut fields: [Setting; 2] = [
-            Setting {
-                page: wide_ptr!("Shadow"),
-                path: c"_angle".as_ptr().cast_mut(),
-                label: wide_ptr!("Sun Angle"),
-                type_: READ_FIELD,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: &raw mut label as *mut i8,
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("Shadow"),
-                path: c"_action".as_ptr().cast_mut(),
-                label: wide_ptr!("Action"),
-                type_: CHOICE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: c"keep=Keep shadow|update=Make Shadow|delete=Delete Shadow"
-                    .as_ptr()
-                    .cast_mut(),
-                ..Default::default()
-            },
-        ];
-        let edit: *mut Json = node(OBJECT);
-        let mut ui: Inspector = Inspector {
-            title: wide_ptr!("Sun Shadow"),
-            target: edit,
-            fields: &raw mut fields as *mut Setting,
-            count: ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32),
-            ..Default::default()
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let angle = source_angle(drawing, o);
+    let original = angle.as_ptr().cast_mut();
+    let Some(target) = DrawingRow::capture(drawing, c"sunAngles", original) else {
+        return false;
+    };
+    let view = ViewMark::capture();
+    let mut fields = InspectorFields::default();
+    if original != o {
+        let Some(shadow) = DrawingRow::capture(drawing, c"sunShadows", o) else {
+            return false;
         };
-        if (inspect_settings(&raw mut ui) as i32) != 0
-            && ((is(
-                edit,
-                c"_action".as_ptr().cast_mut(),
-                c"update".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-                || (is(
-                    edit,
-                    c"_action".as_ptr().cast_mut(),
-                    c"delete".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0)
-        {
-            select_one(angle);
-            solar_command(
-                if (is(
-                    edit,
-                    c"_action".as_ptr().cast_mut(),
-                    c"update".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    SUN_SHAPE
-                } else {
-                    SUN_CLEAR
-                },
-            );
+        let minutes = clock_text(angle.num(c"minutes") as i32);
+        let label = bounded_label(&[angle.text(c"date"), c" ", &minutes], 95);
+        fields
+            .add(
+                wide_str!("Shadow"),
+                c"_angle",
+                wide_str!("Sun Angle"),
+                READ_FIELD,
+            )
+            .options(&label);
+        fields
+            .add(wide_str!("Shadow"), c"_action", wide_str!("Action"), CHOICE)
+            .options(c"keep=Keep shadow|update=Make Shadow|delete=Delete Shadow");
+        let mut draft = json::Owned::empty_object();
+        if unsafe { fields.edit(wide_str!("Sun Shadow"), &mut draft) } && view.current() {
+            let command = match draft.view().text(c"_action").to_bytes() {
+                b"update" => SUN_SHAPE,
+                b"delete" => SUN_CLEAR,
+                _ => return true,
+            };
+            let current = unsafe { PlanRef::from_raw(plan()) };
+            if target.locate(current).is_some()
+                && shadow.locate(current).is_some()
+                && source_angle(current, o).as_ptr() == original
+            {
+                unsafe {
+                    select_one(original);
+                    solar_command(command);
+                }
+            }
         }
-        drop(edit);
         return true;
     }
-    let draft: *mut Json = copy(o);
-    clock_field(PlanEdit::from_raw(draft));
-    let info = day_description(
-        PlanRef::from_raw(plan()).settings(),
-        PlanRef::from_raw(draft),
-    );
-    let mut fields: [Setting; 16] = [
-        Setting {
-            page: wide_ptr!("Sun Angle"),
-            path: c"date".as_ptr().cast_mut(),
-            label: wide_ptr!("Date (YYYY-MM-DD)"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sun Angle"),
-            path: c"_time".as_ptr().cast_mut(),
-            label: wide_ptr!("Time (HH:MM)"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sun Angle"),
-            path: c"utcOffset".as_ptr().cast_mut(),
-            label: wide_ptr!("Standard UTC offset (hours)"),
-            type_: REAL_VALUE,
-            initial: 0.0f64,
-            min: -12i32 as f64,
-            max: 14.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sun Angle"),
-            path: c"dst".as_ptr().cast_mut(),
-            label: wide_ptr!("Observe daylight saving time"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sun Angle"),
-            path: c"_day".as_ptr().cast_mut(),
-            label: wide_ptr!("Current sun"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: info.as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sun Angle"),
-            path: c"length".as_ptr().cast_mut(),
-            label: wide_ptr!("Arrow length"),
-            type_: POSITIVE,
-            initial: 96.0f64,
-            min: 6.0f64,
-            max: 100000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sun Angle"),
-            path: c"showDate".as_ptr().cast_mut(),
-            label: wide_ptr!("Show date and time"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sun Angle"),
-            path: c"lineColor".as_ptr().cast_mut(),
-            label: wide_ptr!("Line color"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Sun Angle"),
-            path: c"fillColor".as_ptr().cast_mut(),
-            label: wide_ptr!("Shadow color"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Lighting"),
-            path: c"alwaysUpdate".as_ptr().cast_mut(),
-            label: wide_ptr!("Update shadow when the plan changes"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Lighting"),
-            path: c"castsShadows".as_ptr().cast_mut(),
-            label: wide_ptr!("Cast shadows in 3D"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Lighting"),
-            path: c"color".as_ptr().cast_mut(),
-            label: wide_ptr!("Sunlight color"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Lighting"),
-            path: c"intensity".as_ptr().cast_mut(),
-            label: wide_ptr!("Intensity"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 4.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Lighting"),
-            path: c"at.x".as_ptr().cast_mut(),
-            label: wide_ptr!("X position"),
-            type_: DISTANCE,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Lighting"),
-            path: c"at.y".as_ptr().cast_mut(),
-            label: wide_ptr!("Y position"),
-            type_: DISTANCE,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Lighting"),
-            path: c"_shadow".as_ptr().cast_mut(),
-            label: wide_ptr!("Plan shadow"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"keep=Keep current|make=Make Shadow|clear=Delete Shadow"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Sun Angle"),
-        target: draft,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 16]>() / size_of::<Setting>()) as i32),
-        ..Default::default()
+    let Some(mut draft) = angle.duplicate() else {
+        return false;
     };
-    'cycle1: while inspect_settings(&raw mut ui) {
-        if !read_clock(PlanEdit::from_raw(draft)) {
-            notice(wide_ptr!("Enter a valid date and 24-hour time."));
-            {
-                continue 'cycle1;
-            }
+    clock_field(draft.edit());
+    let info = day_description(drawing.settings(), draft.view());
+    fields.add(
+        wide_str!("Sun Angle"),
+        c"date",
+        wide_str!("Date (YYYY-MM-DD)"),
+        LABEL,
+    );
+    fields.add(
+        wide_str!("Sun Angle"),
+        c"_time",
+        wide_str!("Time (HH:MM)"),
+        LABEL,
+    );
+    fields
+        .add(
+            wide_str!("Sun Angle"),
+            c"utcOffset",
+            wide_str!("Standard UTC offset (hours)"),
+            REAL_VALUE,
+        )
+        .range(0., -12., 14.);
+    fields.add(
+        wide_str!("Sun Angle"),
+        c"dst",
+        wide_str!("Observe daylight saving time"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Sun Angle"),
+            c"_day",
+            wide_str!("Current sun"),
+            READ_FIELD,
+        )
+        .options(&info);
+    fields
+        .add(
+            wide_str!("Sun Angle"),
+            c"length",
+            wide_str!("Arrow length"),
+            POSITIVE,
+        )
+        .range(96., 6., 100000.);
+    fields
+        .add(
+            wide_str!("Sun Angle"),
+            c"showDate",
+            wide_str!("Show date and time"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields.add(
+        wide_str!("Sun Angle"),
+        c"lineColor",
+        wide_str!("Line color"),
+        HEX_COLOR,
+    );
+    fields.add(
+        wide_str!("Sun Angle"),
+        c"fillColor",
+        wide_str!("Shadow color"),
+        HEX_COLOR,
+    );
+    fields
+        .add(
+            wide_str!("Lighting"),
+            c"alwaysUpdate",
+            wide_str!("Update shadow when the plan changes"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("Lighting"),
+            c"castsShadows",
+            wide_str!("Cast shadows in 3D"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields.add(
+        wide_str!("Lighting"),
+        c"color",
+        wide_str!("Sunlight color"),
+        HEX_COLOR,
+    );
+    fields
+        .add(
+            wide_str!("Lighting"),
+            c"intensity",
+            wide_str!("Intensity"),
+            REAL_VALUE,
+        )
+        .range(1., 0., 4.);
+    fields.add(
+        wide_str!("Lighting"),
+        c"at.x",
+        wide_str!("X position"),
+        DISTANCE,
+    );
+    fields.add(
+        wide_str!("Lighting"),
+        c"at.y",
+        wide_str!("Y position"),
+        DISTANCE,
+    );
+    fields
+        .add(
+            wide_str!("Lighting"),
+            c"_shadow",
+            wide_str!("Plan shadow"),
+            CHOICE,
+        )
+        .options(c"keep=Keep current|make=Make Shadow|clear=Delete Shadow");
+    while view.current()
+        && target
+            .locate(unsafe { PlanRef::from_raw(plan()) })
+            .is_some()
+    {
+        if !unsafe { fields.edit(wide_str!("Sun Angle"), &mut draft) } || !view.current() {
+            break;
         }
-        let make: bool = is(
-            draft,
-            c"_shadow".as_ptr().cast_mut(),
-            c"make".as_ptr().cast_mut(),
-        );
-        let clear: bool = is(
-            draft,
-            c"_shadow".as_ptr().cast_mut(),
-            c"clear".as_ptr().cast_mut(),
-        );
-        unset(draft, c"_shadow".as_ptr().cast_mut());
-        if ((make as i32) != 0 || (clear as i32) != 0)
-            && (item_locked(get(get(plan(), c"sunShadows".as_ptr().cast_mut()), id(o))) as i32) != 0
-        {
-            notice(wide_ptr!(
-                "Unlock the shadow's layer before changing its outline."
-            ));
-            {
-                continue 'cycle1;
-            }
+        let current = unsafe { PlanRef::from_raw(plan()) };
+        let Some(index) = target.locate(current) else {
+            break;
+        };
+        if source_angle(current, o).as_ptr() != original {
+            break;
         }
-        if (((make as i32) != 0 || (clear as i32) != 0) && shadow_set(plan(), draft, make) < 0) {
-            clock_field(PlanEdit::from_raw(draft));
-            notice(wide_ptr!(
-                "The projected shadow is too complex for the plan."
-            ));
-            {
-                continue 'cycle1;
+        if !read_clock(draft.edit()) {
+            unsafe {
+                notice(wide_ptr!("Enter a valid date and 24-hour time."));
             }
+            continue;
         }
-        merge_fields(o, draft);
-        changed(true);
-        break 'cycle1;
+        let make = draft.view().is(c"_shadow", c"make");
+        let clear = draft.view().is(c"_shadow", c"clear");
+        draft.edit().unset(c"_shadow");
+        if make || clear {
+            let source = ShadowSource::read(current, draft.view());
+            let library = unsafe { PlanRef::from_raw(scene_library().data) };
+            if shadow_locked(library, current, source.key()) {
+                clock_field(draft.edit());
+                unsafe {
+                    notice(wide_ptr!(
+                        "Unlock the shadow's layer before changing its outline."
+                    ));
+                }
+                continue;
+            }
+            let change = {
+                let _guard = EditorGuard::enter();
+                unsafe { source.prepare(plan(), make) }
+            };
+            let Some(change) = change else {
+                clock_field(draft.edit());
+                unsafe {
+                    notice(wide_ptr!(
+                        "The projected shadow is too complex for the plan."
+                    ));
+                }
+                continue;
+            };
+            let drawing = unsafe { PlanRef::from_raw(plan()) };
+            if !view.current() || target.locate(drawing) != Some(index) {
+                break;
+            }
+            if clear {
+                let removed = drawing
+                    .field(c"sunShadows")
+                    .field(draft.view().id())
+                    .as_ptr()
+                    .cast_mut();
+                if !removed.is_null() && selected(removed) {
+                    unsafe {
+                        toggle_selection(removed);
+                    }
+                }
+            }
+            change.apply(unsafe { PlanEdit::from_raw(plan()) });
+        }
+        unsafe { PlanEdit::from_raw(plan()) }
+            .field(c"sunAngles")
+            .at(index)
+            .merge(draft);
+        unsafe {
+            changed(true);
+        }
+        break;
     }
-    drop(draft);
-    return true;
+    true
 }
 
 fn sun_angle_choices(angles: PlanRef<'_>) -> json::Owned {
@@ -1761,10 +1781,11 @@ unsafe fn sunlight_dialog() {
 
 #[no_mangle]
 pub unsafe extern "C" fn solar_click(pos: V) -> bool {
-    if app().variant.get() != SUN_ANGLE {
+    if !editor_available() || app().variant.get() != SUN_ANGLE {
         return false;
     }
     let o: *mut Json = new_sun_angle(plan(), floor_data(), pos);
+    let row = DrawingRow::capture(PlanRef::from_raw(plan()), c"sunAngles", o);
     set_tool(SELECT_TOOL);
     if o.is_null() {
         notice(wide_ptr!(
@@ -1772,8 +1793,13 @@ pub unsafe extern "C" fn solar_click(pos: V) -> bool {
         ));
         return true;
     }
-    select_one(o);
-    changed(true);
+    if row
+        .and_then(|r| r.locate(PlanRef::from_raw(plan())))
+        .is_some()
+    {
+        select_one(o);
+        changed(true);
+    }
     return true;
 }
 
@@ -3407,130 +3433,83 @@ pub unsafe extern "C" fn sun_interact(cmd: i32, diff: V, commit0: bool) -> bool 
     true
 }
 
+/// # Safety
+/// Only the UI thread may project the live editor scene or publish changes.
 unsafe fn selected_shadows(make: bool) {
-    if !solar_selection(false) {
-        notice(wide_ptr!("Select one or more Sun Angle arrows first."));
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(rows) = selected_angles(drawing) else {
+        unsafe {
+            notice(wide_ptr!("Select one or more Sun Angle arrows first."));
+        }
+        return;
+    };
+    let angles = drawing.field(c"sunAngles");
+    let sources: Vec<_> = rows
+        .iter()
+        .map(|&i| ShadowSource::read(drawing, angles.at(i)))
+        .collect();
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    if sources
+        .iter()
+        .any(|s| shadow_locked(library, drawing, s.key()))
+    {
+        unsafe {
+            notice(wide_ptr!(
+                "Unlock the shadow's layer before changing its outline."
+            ));
+        }
         return;
     }
-    {
-        let mut i: i32 = 0;
-        while i < selection_count() {
-            {
-                let source: *mut Json = solar_source(selected_at(i));
-                if item_locked(get(
-                    get(plan(), c"sunShadows".as_ptr().cast_mut()),
-                    id(source),
-                )) {
-                    notice(wide_ptr!(
-                        "Unlock the shadow's layer before changing its outline."
-                    ));
-                    return;
-                }
-            }
-            i += 1;
+    let batch: Option<Vec<_>> = {
+        let _guard = EditorGuard::enter();
+        let mut remaining = 250_000;
+        sources
+            .into_iter()
+            .map(|s| {
+                unsafe { s.prepare(plan(), make) }.filter(|change| change.within(&mut remaining))
+            })
+            .collect()
+    };
+    if !mark.current() {
+        return;
+    }
+    let Some(batch) = batch else {
+        unsafe {
+            notice(wide_ptr!(
+                "The projected shadows are too complex. Select fewer sun angles."
+            ));
+        }
+        return;
+    };
+    // Clear all borrowed shadow identities before removing any rows. No
+    // callbacks occur between this point and restoring the arrow selection.
+    unsafe {
+        select_one(null_mut());
+    }
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let mut any = false;
+    for change in batch {
+        any |= change.apply(drawing.reborrow()) > 0;
+    }
+    let angles = drawing.view().field(c"sunAngles");
+    for index in rows {
+        unsafe {
+            toggle_selection(angles.at(index).as_ptr().cast_mut());
         }
     }
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct Pending {
-        pub source: *mut Json,
-        pub loops: *mut Json,
-    }
-    let items: *mut Pending = (resize(
-        null_mut::<c_void>(),
-        ((selection_count() as usize) * size_of::<Pending>()),
-    ) as *mut Pending);
-    let mut n: i32 = 0;
-    let mut ok: bool = true;
-    let mut any: bool = false;
-    let mut total: usize = 0usize;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while (i < selection_count() && (ok as i32) != 0) {
-            {
-                let o: *mut Json = solar_source(selected_at(i));
-                let mut k: i32 = 0;
-                while (k < n && (*items.offset(k as isize)).source != o) {
-                    k += 1;
-                }
-                if k < n {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let loops: *mut Json = (if (make as i32) != 0 {
-                    shadow_loops(plan(), o)
-                } else {
-                    null_mut::<Json>()
-                });
-                (*items.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize)) = Pending {
-                    source: o,
-                    loops: loops,
-                };
-                {
-                    let mut j: i32 = 0;
-                    while j < count(loops) {
-                        total += count(at(loops, j)) as usize;
-                        j += 1;
-                    }
-                }
-                {
-                    let place = &raw mut any;
-                    *place = ((*place as i32) | ((count(loops) > 0) as i32)) != 0;
-                    *place
-                };
-                ok = !make || (!loops.is_null() && total <= 250000usize);
-            }
-            i += 1;
-        }
-    }
-    if ok {
-        let p: *mut Json = plan();
-        let shadows: *mut Json = if (make as i32) != 0 {
-            ensure(p, c"sunShadows".as_ptr().cast_mut(), OBJECT)
-        } else {
-            get(p, c"sunShadows".as_ptr().cast_mut())
-        };
-        select_one(null_mut::<Json>());
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    let o: *mut Json = (*items.offset(i as isize)).source;
-                    if make {
-                        put(shadows, id(o), (*items.offset(i as isize)).loops);
-                    } else {
-                        unset(shadows, id(o));
-                    }
-                    toggle_selection(o);
-                }
-                i += 1;
-            }
-        }
+    unsafe {
         changed(true);
-        if (make as i32) != 0 && !any {
+    }
+    if make && !any && mark.same_drawing() {
+        unsafe {
             notice(wide_ptr!(
                 "No shadow was found. Check the sun altitude and visible model."
             ));
         }
-    } else {
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                drop((*items.offset(i as isize)).loops);
-                i += 1;
-            }
-        }
-        notice(wide_ptr!(
-            "The projected shadows are too complex. Select fewer sun angles."
-        ));
     }
-    free(items as *mut c_void);
 }
 
 #[no_mangle]
