@@ -9524,353 +9524,213 @@ unsafe fn molding_plan(d: *mut Draw) {
     }
 }
 
-unsafe fn camera_marker(d: *mut Draw, c: *mut Json, live: bool) {
-    let s: *mut Json = get(c, c"section".as_ptr().cast_mut());
-    let ink: u32 = (if (live as i32) != 0 {
-        PALETTE.get().line
-    } else {
-        ((((48u8 as i32) | (((86u8 as u16) as i32) << 8)) as u32) | ((126u8 as u32) << 16))
-    });
-    let mut a: V = if !s.is_null() {
-        pt(s, c"a".as_ptr().cast_mut())
-    } else {
-        camera_xz(c, c"position".as_ptr().cast_mut())
-    };
-    let mut b: V = if !s.is_null() {
-        pt(s, c"b".as_ptr().cast_mut())
-    } else {
-        camera_xz(c, c"target".as_ptr().cast_mut())
-    };
-    let u: V = unit(sub(b, a));
-    let mut n: V = perp(u);
-    let scale: f64 = camera_scale();
-    if !s.is_null() {
-        n = mul(
-            n,
-            (if num(s, c"look".as_ptr().cast_mut()) == (-1i32 as f64) {
-                (-1i32)
-            } else {
-                1
-            }) as f64,
-        );
-        if is(
-            c,
-            c"view".as_ptr().cast_mut(),
-            c"wall-elevation".as_ptr().cast_mut(),
-        ) {
-            let mid: V = mul(add(a, b), 0.5f64);
-            if (*d).selected {
-                dashed(d, a, b, ink);
-            }
-            a = {
-                let value = mid;
-                b = value;
-                value
-            };
-        } else {
-            dashed(d, a, b, ink);
+fn camera_marker(
+    canvas: &mut PlanCanvas<'_>,
+    drawing: PlanRef<'_>,
+    camera: PlanRef<'_>,
+    live: bool,
+) {
+    let section = camera.field(c"section");
+    let ink = if live { PALETTE.get().line } else { 0x7e5630 };
+    let scale = camera_scale();
+    let zoom = tool_zoom();
+    let name = camera.text(c"name");
+    let show_name = !camera.flag(c"noLabel") && !name.is_empty();
+    if !section.is_null() {
+        let a = section.point(c"a");
+        let b = section.point(c"b");
+        let u = unit(sub(b, a));
+        let n = mul(perp(u), if section.num(c"look") == -1. { -1. } else { 1. });
+        let elevation = camera.is(c"view", c"wall-elevation");
+        let mid = mul(add(a, b), 0.5);
+        if !elevation || canvas.selected() {
+            canvas.dash(a, b, ink);
         }
-        {
-            let mut i: i32 = 0;
-            while i < (if dist(a, b) < 0.01f64 { 1 } else { 2 }) {
-                {
-                    let q: V = if i != 0 { b } else { a };
-                    let r: V = add(q, mul(n, scale * 17.0f64));
-                    let mut tri: [V; 3] = [
-                        r,
-                        add(q, mul(u, scale * 6.0f64)),
-                        sub(q, mul(u, scale * 6.0f64)),
-                    ];
-                    path(d, &tri, true, ink, ink, 1);
-                    if (*text(c, c"label".as_ptr().cast_mut())) != 0 {
-                        let mut ring: [V; 24] = [V::default(); 24];
-                        let center: V = sub(q, mul(n, 10.0f64 * scale));
-                        {
-                            let mut k: i32 = 0;
-                            while k < 24 {
-                                ring[k as usize] = add(
-                                    center,
-                                    rotate(
-                                        v(10.0f64 * scale, 0.0f64),
-                                        ((k as f64) * 3.141592653589793f64) / 12.0f64,
-                                    ),
-                                );
-                                k += 1;
-                            }
-                        }
-                        path(
-                            d,
-                            &ring,
-                            true,
-                            ink,
-                            ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                                | ((255u8 as u32) << 16)),
-                            1,
-                        );
-                        caption(
-                            d,
-                            center,
-                            text(c, c"label".as_ptr().cast_mut()),
-                            px(clamp(11.0f64 * scale * tool_zoom(), 7.0f64, 25.0f64)),
-                            ink,
-                        );
-                    }
-                }
-                i += 1;
+        let ends = if elevation { [mid, mid] } else { [a, b] };
+        let count = if dist(ends[0], ends[1]) < 0.01 { 1 } else { 2 };
+        for &q in &ends[..count] {
+            let arrow = [
+                add(q, mul(n, 17. * scale)),
+                add(q, mul(u, 6. * scale)),
+                sub(q, mul(u, 6. * scale)),
+            ];
+            canvas.polygon(&arrow, ink, ink);
+            let label = camera.text(c"label");
+            if !label.is_empty() {
+                let center = sub(q, mul(n, 10. * scale));
+                let ring: [V; 24] = std::array::from_fn(|i| {
+                    add(
+                        center,
+                        rotate(v(10. * scale, 0.), i as f64 * std::f64::consts::PI / 12.),
+                    )
+                });
+                canvas.polygon(&ring, ink, 0xffffff);
+                canvas.label(center, label, px(clamp(11. * scale * zoom, 7., 25.)), ink);
             }
         }
-        if !flag(c, c"noLabel".as_ptr().cast_mut())
-            && (*text(c, c"name".as_ptr().cast_mut()) as i32) != 0
-        {
-            let center: V = mul(add(a, b), 0.5f64);
-            let offset: f64 = (if (is(
-                c,
-                c"view".as_ptr().cast_mut(),
-                c"wall-elevation".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                27
-            } else {
-                10
-            }) as f64;
-            styled_caption(
-                d,
-                sub(center, mul(n, offset * scale)),
-                text(c, c"name".as_ptr().cast_mut()),
-                px(clamp(6.0f64 * scale * tool_zoom(), 9.0f64, 24.0f64)),
+        if show_name {
+            let offset = if elevation { 27. } else { 10. };
+            canvas.caption(
+                sub(mid, mul(n, offset * scale)),
+                name,
+                px(clamp(6. * scale * zoom, 9., 24.)),
                 ink,
-                0.0f64,
+                0.,
                 false,
                 false,
                 true,
+                6,
             );
         }
-        if ((*d).selected as i32) != 0 && num(s, c"backClip".as_ptr().cast_mut()) > 0.0f64 {
-            let z: V = mul(n, num(s, c"backClip".as_ptr().cast_mut()));
-            dashed(
-                d,
-                add(pt(s, c"a".as_ptr().cast_mut()), z),
-                add(pt(s, c"b".as_ptr().cast_mut()), z),
-                ink,
-            );
-            dashed(
-                d,
-                pt(s, c"a".as_ptr().cast_mut()),
-                add(pt(s, c"a".as_ptr().cast_mut()), z),
-                ink,
-            );
-            dashed(
-                d,
-                pt(s, c"b".as_ptr().cast_mut()),
-                add(pt(s, c"b".as_ptr().cast_mut()), z),
-                ink,
-            );
+        let depth = section.num(c"backClip");
+        if canvas.selected() && depth > 0. {
+            let z = mul(n, depth);
+            canvas.dash(add(a, z), add(b, z), ink);
+            canvas.dash(a, add(a, z), ink);
+            canvas.dash(b, add(b, z), ink);
         }
-    } else {
-        let focal: f64 = (clamp(
-            number(c, c"fov".as_ptr().cast_mut(), 55.0f64),
-            5.0f64,
-            140.0f64,
-        ) * 3.141592653589793f64)
-            / 360.0f64;
-        let reach: f64 = fmin(dist(a, b), scale * 45.0f64);
-        let mut fan: [V; 3] = [
-            add(a, mul(rotate(u, focal), reach)),
-            a,
-            add(a, mul(rotate(u, -focal), reach)),
-        ];
-        path(d, &fan, false, ink, 4294967295u32, 1);
-        let mut q: [V; 4] = [V::default(); 4];
-        footprint(
-            a,
-            atan2(u.y, u.x),
-            14.0f64 * scale,
-            10.0f64 * scale,
-            &raw mut q as *mut V,
-        );
-        path(d, &q, true, ink, ink, 1);
-        dashed(d, a, b, ink);
-        if !flag(c, c"noLabel".as_ptr().cast_mut()) {
-            caption(
-                d,
-                add(a, v(0.0f64, (-16i32 as f64) * scale)),
-                text(c, c"name".as_ptr().cast_mut()),
-                12,
-                ink,
-            );
-        }
+        return;
     }
-    if ((*d).selected as i32) != 0 && !live && s.is_null() && !app().printing.get() {
-        let mut height: [i8; 64] = [0; 64];
-        let mut label: [i8; 128] = [0; 128];
-        plan_length(
-            &raw mut height as *mut i8,
-            num(c, c"eyeHeight".as_ptr().cast_mut()),
-            plan(),
-        );
-        snprintf(
-            &raw mut label as *mut i8,
-            size_of::<[i8; 128]>(),
-            c"Eye %s   FOV %.0f\xc2\xb0".as_ptr().cast_mut(),
-            &raw mut height as *mut i8,
-            number(c, c"fov".as_ptr().cast_mut(), 55.0f64),
-        );
-        styled_caption(
-            d,
-            add(b, v(0.0f64, 17.0f64 / fmax(0.02f64, tool_zoom()))),
-            &raw mut label as *mut i8,
+    let a = camera_plan_point(camera, c"position");
+    let b = camera_plan_point(camera, c"target");
+    let u = unit(sub(b, a));
+    let fov = camera.number(c"fov", 55.);
+    let focal = clamp(fov, 5., 140.) * std::f64::consts::PI / 360.;
+    let reach = fmin(dist(a, b), scale * 45.);
+    let fan = [
+        add(a, mul(rotate(u, focal), reach)),
+        a,
+        add(a, mul(rotate(u, -focal), reach)),
+    ];
+    canvas.polyline(&fan, ink, 1);
+    let body = footprint_points(a, atan2(u.y, u.x), 14. * scale, 10. * scale);
+    canvas.polygon(&body, ink, ink);
+    canvas.dash(a, b, ink);
+    if show_name {
+        canvas.label(add(a, v(0., -16. * scale)), name, 12, ink);
+    }
+    if canvas.selected() && !live && !app().printing.get() {
+        let height = plan_length_text(drawing, camera.num(c"eyeHeight"));
+        let label = CString::new(format!("Eye {height}   FOV {fov:.0}°")).unwrap();
+        let label = bounded_label(&[&label], 127);
+        canvas.caption(
+            add(b, v(0., 17. / fmax(0.02, zoom))),
+            &label,
             11,
             PALETTE.get().line,
-            0.0f64,
+            0.,
             true,
             false,
             true,
+            6,
         );
     }
 }
 
-unsafe fn camera_plan(d: *mut Draw) {
-    let cams: *mut Json = get(plan(), c"cameras".as_ptr().cast_mut());
-    let walks: *mut Json = get(plan(), c"walkPaths".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(cams) {
-            {
-                let c: *mut Json = at(cams, i);
-                if !camera_on_level(PlanRef::from_raw(c), PlanRef::from_raw(floor_data()))
-                    || (get(c, c"section".as_ptr().cast_mut()).is_null()
-                        && (!is(
-                            c,
-                            c"view".as_ptr().cast_mut(),
-                            c"camera".as_ptr().cast_mut(),
-                        ) || (app().printing.get() as i32) != 0
-                            || (is(
-                                c,
-                                c"kind".as_ptr().cast_mut(),
-                                c"orthographic".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !object_visible(
-                    plan(),
-                    c,
-                    if !get(c, c"section".as_ptr().cast_mut()).is_null() {
-                        c"section-markers".as_ptr().cast_mut()
-                    } else {
-                        c"cameras".as_ptr().cast_mut()
-                    },
-                    false,
-                ) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                owner(d, c);
-                camera_marker(d, c, false);
-            }
-            i += 1;
-        }
+fn walker_marker(canvas: &mut PlanCanvas<'_>, q: V, yaw: f64, zoom: f64) {
+    let ink = 0x2f55e0;
+    let u = rotate(v(0., -1. / zoom), -yaw);
+    let n = perp(u);
+    let tips = [
+        add(q, mul(u, 10.)),
+        add(q, mul(sub(n, u), 6.)),
+        sub(q, mul(add(u, n), 6.)),
+    ];
+    let mut sector = [q; 26];
+    for (point, angle) in sector[1..].iter_mut().zip(-12..=12) {
+        *point = add(q, mul(rotate(u, f64::from(angle) / 24.), 60.));
     }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(walks) {
-            {
-                let w: *mut Json = at(walks, i);
-                if !here(w) || !object_visible(plan(), w, c"walk-paths".as_ptr().cast_mut(), false)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                owner(d, w);
-                draw_walk(
-                    &mut PlanCanvas::bind(&mut *d),
-                    PlanRef::from_raw(plan()),
-                    PlanRef::from_raw(w),
-                    false,
-                    PlanRef::from_raw(app().tool_options.get()),
-                );
-            }
-            i += 1;
+    canvas.polygon(
+        &sector,
+        u32::MAX,
+        blend_color(PALETTE.get().background, ink, 0.18),
+    );
+    canvas.polygon(&tips, ink, ink);
+}
+
+/// # Safety
+/// The drawing and editor scene must remain readable, and the current
+/// pass owns its outputs. The owner is cleared before drawing previews.
+unsafe fn camera_plan(d: &mut Draw) {
+    let editor = app();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let floor = unsafe { PlanRef::from_raw(floor_data()) };
+    for camera in drawing.field(c"cameras").children() {
+        if !camera_on_level(camera, floor) {
+            continue;
         }
+        let section = camera.has(c"section");
+        if !section
+            && (!camera.is(c"view", c"camera")
+                || editor.printing.get()
+                || camera.is(c"kind", c"orthographic"))
+        {
+            continue;
+        }
+        let layer = if section {
+            c"section-markers"
+        } else {
+            c"cameras"
+        };
+        if !on_visible_layer(drawing, c"cameras", camera, layer, false) {
+            continue;
+        }
+        unsafe {
+            owner(d, camera.as_ptr().cast_mut());
+        }
+        camera_marker(&mut unsafe { PlanCanvas::bind(d) }, drawing, camera, false);
     }
-    owner(d, null_mut::<Json>());
-    if (*d).fitting {
+    let tool = unsafe { PlanRef::from_raw(editor.tool_options.get()) };
+    for walk in drawing.field(c"walkPaths").children() {
+        if !walk.is(c"levelId", floor.id())
+            || !on_visible_layer(drawing, c"walkPaths", walk, c"walk-paths", false)
+        {
+            continue;
+        }
+        unsafe {
+            owner(d, walk.as_ptr().cast_mut());
+        }
+        draw_walk(
+            &mut unsafe { PlanCanvas::bind(d) },
+            drawing,
+            walk,
+            false,
+            tool,
+        );
+    }
+    unsafe {
+        owner(d, null_mut());
+    }
+    if d.fitting || d.dc.is_null() || editor.printing.get() {
         return;
     }
-    if !(*d).dc.is_null() && !app().printing.get() {
-        if let Some(frame) = panel_camera_frame() {
-            if frame
-                .view()
-                .is(c"levelId", PlanRef::from_raw(floor_data()).id())
-            {
-                camera_marker(d, frame.as_ptr().cast_mut(), true);
-            }
+    let mut canvas = unsafe { PlanCanvas::bind(d) };
+    if let Some(frame) = unsafe { panel_camera_frame() } {
+        if frame.view().is(c"levelId", floor.id()) {
+            camera_marker(&mut canvas, drawing, frame.view(), true);
         }
     }
-    if (app().tiled.get() as i32) != 0
-        && !(*d).dc.is_null()
-        && !app().printing.get()
-        && !app().lens.get().is_null()
+    if !editor.tiled.get() || editor.lens.get().is_null() {
+        return;
+    }
+    let _mode = (editor.view.get() == PLAN_VIEW)
+        .then(|| TemporaryCell::new(&editor.view, editor.tiled_view.get()));
+    if walker_view() {
+        walker_marker(
+            &mut canvas,
+            editor.target.get(),
+            editor.yaw.get(),
+            tool_zoom(),
+        );
+    } else if drawing
+        .settings()
+        .field(c"cameraDefaults")
+        .option(c"alwaysShowActive", true)
     {
-        let old: i32 = app().view.get();
-        if old == PLAN_VIEW {
-            app().view.set(app().tiled_view.get());
+        let camera = unsafe { captured_camera() };
+        if camera.view().is(c"view", c"camera") || camera.view().has(c"section") {
+            camera_marker(&mut canvas, drawing, camera.view(), true);
         }
-        if walker_view() {
-            let ink: u32 =
-                ((((224u8 as i32) | (((85u8 as u16) as i32) << 8)) as u32) | ((47u8 as u32) << 16));
-            let u: V = rotate(v(0.0f64, (-1i32 as f64) / tool_zoom()), -app().yaw.get());
-            let n: V = perp(u);
-            let q: V = app().target.get();
-            let mut tips: [V; 3] = [
-                add(q, mul(u, 10.0f64)),
-                add(q, mul(sub(n, u), 6.0f64)),
-                sub(q, mul(add(u, n), 6.0f64)),
-            ];
-            let mut sector: [V; 26] = {
-                let mut values = [V::default(); 26];
-                values[0] = q;
-                values
-            };
-            {
-                let mut i: i32 = -12i32;
-                while i <= 12 {
-                    sector[(i + 13) as usize] =
-                        add(q, mul(rotate(u, (i as f64) / 24.0f64), 60.0f64));
-                    i += 1;
-                }
-            }
-            path(
-                d,
-                &sector,
-                true,
-                4294967295u32,
-                blend_color(PALETTE.get().background, ink, 0.18f64),
-                1,
-            );
-            path(d, &tips, true, ink, ink, 1);
-        } else if option(
-            camera_defaults(plan()),
-            c"alwaysShowActive".as_ptr().cast_mut(),
-            true,
-        ) {
-            let mut camera = unsafe { captured_camera() };
-            if camera.view().is(c"view", c"camera") || camera.view().has(c"section") {
-                unsafe {
-                    camera_marker(d, camera.as_mut_ptr(), true);
-                }
-            }
-        }
-        app().view.set(old);
     }
 }
 
@@ -11309,7 +11169,7 @@ unsafe fn draw_all(d: *mut Draw) {
     (*d).has_roof = false;
     (*d).spans.fill(0);
     plan_tables(d, p);
-    camera_plan(d);
+    camera_plan(&mut *d);
     solar_plan(d, false);
     (*d).switches = None;
     owner(d, null_mut::<Json>());
@@ -13271,7 +13131,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         } else {
             a
         };
-        if let Some(mut preview) = preview_camera(
+        if let Some(preview) = preview_camera(
             PlanRef::from_raw(scene_library().data),
             PlanRef::from_raw(plan()),
             PlanRef::from_raw(floor_data()),
@@ -13284,7 +13144,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 segment(&raw mut d, a, b, PALETTE.get().line, 4);
             }
             d.selected = true;
-            camera_marker(&raw mut d, preview.row.as_mut_ptr(), true);
+            camera_marker(
+                &mut PlanCanvas::bind(&mut d),
+                PlanRef::from_raw(plan()),
+                preview.row.view(),
+                true,
+            );
             d.selected = false;
         }
     }
@@ -14025,7 +13890,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     if let Some(mut draft) = camera.duplicate() {
                         change.preview(draft.edit());
                         d.selected = true;
-                        camera_marker(&raw mut d, draft.as_mut_ptr(), true);
+                        camera_marker(
+                            &mut PlanCanvas::bind(&mut d),
+                            PlanRef::from_raw(plan()),
+                            draft.view(),
+                            true,
+                        );
                         d.selected = false;
                     }
                 }
