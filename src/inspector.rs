@@ -4400,6 +4400,10 @@ impl InspectorField {
 }
 
 impl InspectorFields {
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &CStr> {
+        self.0.iter().map(|field| field.key.as_c_str())
+    }
+
     pub(crate) fn surface_slots(&mut self, choices: &InspectorChoices) -> Vec<CString> {
         self.0
             .iter_mut()

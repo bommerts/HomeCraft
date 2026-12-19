@@ -4521,8 +4521,25 @@ static int use_area_defaults(HWND h) {
     inspector_choose(h, 3, L"Room type default (unconditioned)");
     return IDOK;
 }
+static int concurrent_type_change(HWND h) {
+    inspector_change(h, 0, L"Discarded draft");
+    setstr(ensure(settings(plan()), "roomLabels", OBJECT), "testChange", "keep");
+    return IDOK;
+}
+static int interrupted_type_list(HWND h) {
+    dialog_press(h, 12);
+    return IDCANCEL;
+}
 static void room_types_commands(void) {
     command(NEW_PLAN);
+    int start = app.doc.current;
+    expect_step((DialogStep){213, L"Room Type Defaults", NULL, interrupted_type_list});
+    expect_inspector(L"Room Type", concurrent_type_change);
+    command(ROOM_DEFINITIONS);
+    check_ui_idle();
+    CHECK(app.doc.current == start && !property(plan(), "roomTypeEdits.room-type-1"));
+    CHECK(is(get(settings(plan()), "roomLabels"), "testChange", "keep"));
+    unset(get(settings(plan()), "roomLabels"), "testChange");
     expect_step((DialogStep){213, L"Room Type Defaults", NULL, room_types_list});
     expect_inspector(L"Room Type", make_room_type);
     expect_inspector(L"Room Type", copy_room_type);

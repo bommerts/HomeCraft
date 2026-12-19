@@ -3837,22 +3837,19 @@ unsafe extern "C" fn room_options(h: *mut c_void, changes: *mut Json, token: *mu
         if !unsafe { state.target.current() } {
             return;
         }
-        let mut model = state
+        let model = state
             .model
             .take()
             .unwrap_or_else(|| room_type_draft(unsafe { PlanRef::from_raw(plan()) }));
-        let mut choice = [0; 512];
-        // SAFETY: the nested editor borrows only private, stable storage.
-        // No reference to either the inspector or active drawing is lent.
-        unsafe {
-            type_editor(h, model.as_mut_ptr(), native(&kind), choice.as_mut_ptr());
-        }
+        let (Some(model), choice) = (unsafe { type_editor(h, Some(model), Some(&kind)) }) else {
+            return;
+        };
         if !ui.active() || !unsafe { state.target.current() } {
             return;
         }
         let library = unsafe { PlanRef::from_raw(scene_library().data) };
         let fresh = available_room_types(library, model.view());
-        let choice = fixed_cstr(&choice);
+        let choice = choice.as_deref().unwrap_or(c"");
         let replace = !choice.is_empty() || fresh.view().find_id(&kind).is_null();
         state.model.set(Some(model));
         if !state.types.replace_entries(fresh) {
@@ -5064,747 +5061,768 @@ pub unsafe extern "C" fn change_room_types(
     }
 }
 
-unsafe fn type_form(t: *mut Json) -> *mut Json {
-    let form: *mut Json = if !t.is_null() { copy(t) } else { node(OBJECT) };
-    if t.is_null() {
-        setstr(
-            form,
-            c"label".as_ptr().cast_mut(),
-            c"New Room Type".as_ptr().cast_mut(),
-        );
-        setstr(
-            form,
-            c"fn".as_ptr().cast_mut(),
-            c"interior".as_ptr().cast_mut(),
-        );
-    }
-    let slots: [*mut i8; 2] = [c"floor".as_ptr().cast_mut(), c"ceiling".as_ptr().cast_mut()];
-    {
-        let mut i: i32 = 0;
-        while (i < 2) {
-            if (*text(form, slots[i as usize])) == 0 {
-                setstr(form, slots[i as usize], c"".as_ptr().cast_mut());
-            }
-            i += 1;
-        }
-    }
-    setstr(
-        form,
-        c"_fillMode".as_ptr().cast_mut(),
-        if get(form, c"fill".as_ptr().cast_mut()).is_null() {
-            c"auto".as_ptr().cast_mut()
-        } else {
-            (if (*text(form, c"fill".as_ptr().cast_mut()) as i32) != 0 {
-                c"color".as_ptr().cast_mut()
-            } else {
-                c"none".as_ptr().cast_mut()
-            })
-        },
-    );
-    setstr(
-        form,
-        c"_moldingMode".as_ptr().cast_mut(),
-        c"keep".as_ptr().cast_mut(),
-    );
-    let parts: *mut Json = ensure(form, c"labelParts".as_ptr().cast_mut(), OBJECT);
-    let labels: *mut Json = get(settings(plan()), c"roomLabels".as_ptr().cast_mut());
-    let keys: [*mut i8; 3] = [
-        c"name".as_ptr().cast_mut(),
-        c"dims".as_ptr().cast_mut(),
-        c"area".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < 3) {
-            if get(parts, keys[i as usize]).is_null() {
-                setbool(
-                    parts,
-                    keys[i as usize],
-                    option(labels, keys[i as usize], true),
-                );
-            }
-            i += 1;
-        }
-    }
-    return form;
-}
-
 static TYPE_HELP: [u16; 222] = utf16(
     "A room type sets the function, area calculations, moldings, plan fill, labels and finishes for rooms of that type. Rooms that use the default finish follow changes here. Finishes painted on individual rooms stay in place.",
 );
 
-unsafe fn type_fields(
-    owner: *mut c_void,
-    model: *mut Json,
-    types: *mut Json,
-    duplicate: bool,
-    rename_only: bool,
-) -> *mut Json {
-    let t: *mut Json = at(types, 0);
-    let mats: *mut Json = material_list();
-    let mut values: *mut Json = node(OBJECT);
-    let form: *mut Json = type_form(t);
-    let many: bool = count(types) > 1;
-    let fixed: bool = !t.is_null()
-        && !duplicate
-        && !many
-        && strcmp(id(t), c"unspecified".as_ptr().cast_mut()) == 0;
-    setstr(
-        list_row(
-            mats,
-            c"Use default material".as_ptr().cast_mut(),
-            c"".as_ptr().cast_mut(),
-        ),
-        c"id".as_ptr().cast_mut(),
-        c"".as_ptr().cast_mut(),
-    );
-    if duplicate {
-        let mut name: [i8; 512] = [0; 512];
-        snprintf(
-            &raw mut name as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"%s 2".as_ptr().cast_mut(),
-            text(t, c"label".as_ptr().cast_mut()),
-        );
-        setstr(form, c"label".as_ptr().cast_mut(), &raw mut name as *mut i8);
+fn type_form(t: PlanRef, defaults: PlanRef) -> json::Owned {
+    let mut form = t.duplicate().unwrap_or_else(json::Owned::empty_object);
+    let mut edit = form.edit();
+    if t.is_null() {
+        edit.set_text(c"label", c"New Room Type");
+        edit.set_text(c"fn", c"interior");
     }
-    let mut fields: [Setting; 14] = [Setting { page: wide_ptr!("Type"), path: c"label".as_ptr().cast_mut(), label: wide_ptr!("Type name"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Type"), path: c"fn".as_ptr().cast_mut(), label: wide_ptr!("Function"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"interior=Interior|garage=Garage|porch=Porch|slab=Slab|deck=Deck|balcony=Balcony|court=Court|attic=Attic|open-below=Open below".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Type"), path: c"living".as_ptr().cast_mut(), label: wide_ptr!("Include in living area"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Type"), path: c"conditioned".as_ptr().cast_mut(), label: wide_ptr!("Conditioned"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Type"), path: c"_areaNote".as_ptr().cast_mut(), label: wide_ptr!("After changing function"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Area follows the new function unless changed here.".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Finishes"), path: c"floor".as_ptr().cast_mut(), label: wide_ptr!("Floor material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Finishes"), path: c"ceiling".as_ptr().cast_mut(), label: wide_ptr!("Ceiling material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Finishes"), path: c"_moldingMode".as_ptr().cast_mut(), label: wide_ptr!("Moldings"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:  if  (many as i32) != 0  { c"keep=No change|floor=Use floor defaults|freeze=Keep current profiles".as_ptr().cast_mut() } else { c"keep=No change|floor=Use floor defaults|edit=Edit individual moldings...".as_ptr().cast_mut() } , ..Default::default() }, Setting { page: wide_ptr!("Finishes"), path: c"_fillMode".as_ptr().cast_mut(), label: wide_ptr!("Plan fill"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Default tint|none=No fill|color=Solid color".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Finishes"), path: c"fill".as_ptr().cast_mut(), label: wide_ptr!("Fill color (#RRGGBB)"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelParts.name".as_ptr().cast_mut(), label: wide_ptr!("Show name"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelParts.dims".as_ptr().cast_mut(), label: wide_ptr!("Show dimensions"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelParts.area".as_ptr().cast_mut(), label: wide_ptr!("Show area"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Defaults"), path: c"_restore".as_ptr().cast_mut(), label: wide_ptr!("Reset to original defaults"), type_: CHECK_BOX, ..Default::default() }];
-    let start: i32 = if (fixed as i32) != 0 {
-        2
+    for slot in TYPE_SURFACES {
+        if edit.view().text(slot).is_empty() {
+            edit.set_text(slot, c"");
+        }
+    }
+    let fill = if !edit.view().has(c"fill") {
+        c"auto"
+    } else if edit.view().text(c"fill").is_empty() {
+        c"none"
     } else {
-        (if (many as i32) != 0 { 1 } else { 0 })
+        c"color"
     };
-    let end: i32 = (if (rename_only as i32) != 0 {
-        1
-    } else {
-        (14 - ((t.is_null() || (duplicate as i32) != 0) as i32))
-    });
-    let mixed: *mut Json = (if (many as i32) != 0 {
-        node(OBJECT)
-    } else {
-        null_mut::<Json>()
-    });
-    {
-        let mut i: i32 = 1;
-        while i < count(types) {
-            {
-                let b: *mut Json = type_form(at(types, i));
-                {
-                    let mut j: i32 = start;
-                    while j < end {
-                        {
-                            let key: *mut i8 = fields[j as usize].path;
-                            if json_stamp(0u64, property(form, key))
-                                != json_stamp(0u64, property(b, key))
-                            {
-                                setbool(mixed, key, true);
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                drop(b);
+    edit.set_text(c"_fillMode", fill);
+    edit.set_text(c"_moldingMode", c"keep");
+    let mut parts = edit.ensure_object(c"labelParts");
+    for key in ROOM_PARTS {
+        if !parts.view().has(key) {
+            parts.set_flag(key, defaults.option(key, true));
+        }
+    }
+    form
+}
+
+const TYPE_FUNCTIONS:&CStr=c"interior=Interior|garage=Garage|porch=Porch|slab=Slab|deck=Deck|balcony=Balcony|court=Court|attic=Attic|open-below=Open below";
+
+struct TypeForm {
+    title: &'static [u16],
+    fields: InspectorFields,
+    defaults: json::Owned,
+    mixed: Option<json::Owned>,
+    create: bool,
+    moldings: json::Owned,
+}
+
+impl TypeForm {
+    fn prepare(
+        library: PlanRef,
+        catalog: PlanRef,
+        drawing: PlanRef,
+        model: PlanRef,
+        types: PlanRef,
+        duplicate: bool,
+        rename: bool,
+    ) -> Option<Self> {
+        let first = types.at(0);
+        let many = types.count() > 1;
+        let fixed = !duplicate && !many && first.id() == c"unspecified";
+        let create = first.is_null() || duplicate;
+        if (rename && (fixed || many || create)) || (duplicate && types.count() != 1) {
+            return None;
+        }
+        let labels = drawing.settings().field(c"roomLabels");
+        let mut defaults = type_form(first, labels);
+        if duplicate {
+            defaults.edit().set_text(
+                c"label",
+                &bounded_label(&[first.text(c"label"), c" 2"], 511),
+            );
+        }
+        let mut fields = InspectorFields::default();
+        if !fixed && !many {
+            fields.add(wide_str!("Type"), c"label", wide_str!("Type name"), LABEL);
+        }
+        if !rename {
+            if !fixed {
+                fields
+                    .add(wide_str!("Type"), c"fn", wide_str!("Function"), CHOICE)
+                    .options(TYPE_FUNCTIONS);
             }
-            i += 1;
-        }
-    }
-    let mut ui: Inspector = Inspector {
-        title: if (rename_only as i32) != 0 {
-            wide_ptr!("Rename Room Type")
-        } else {
-            (if (many as i32) != 0 {
-                wide_ptr!("Multiple Room Type Defaults")
-            } else {
-                wide_ptr!("Room Type")
-            })
-        },
-        target: values,
-        fields: (&raw mut fields as *mut Setting).offset(start as isize),
-        count: end - start,
-        owner: owner,
-        initial_page: null_mut::<u16>(),
-        defaults: form,
-        mixed: mixed,
-        help: TYPE_HELP.as_ptr().cast_mut(),
-        ..Default::default()
-    };
-    let mut ok: bool = inspect_settings(&raw mut ui);
-    if many {
-        let nested: *mut Json = node(OBJECT);
-        {
-            let mut i: i32 = 0;
-            while i < count(values) {
-                assign_property(nested, (*at(values, i)).key, copy(at(values, i)));
-                i += 1;
-            }
-        }
-        drop(values);
-        values = nested;
-    }
-    if (ok as i32) != 0
-        && (t.is_null() || (duplicate as i32) != 0)
-        && get(values, c"label".as_ptr().cast_mut()).is_null()
-    {
-        setstr(
-            values,
-            c"label".as_ptr().cast_mut(),
-            text(form, c"label".as_ptr().cast_mut()),
-        );
-    }
-    if (ok as i32) != 0
-        && !get(values, c"label".as_ptr().cast_mut()).is_null()
-        && (*text(values, c"label".as_ptr().cast_mut())) == 0
-    {
-        native_prompt(
-            owner,
-            wide_ptr!("Enter a name for this room type."),
-            wide_ptr!("Room Type"),
-            64u32,
-        );
-        ok = false;
-    }
-    if (ok as i32) != 0
-        && !flag(values, c"_restore".as_ptr().cast_mut())
-        && (is(
-            values,
-            c"_moldingMode".as_ptr().cast_mut(),
-            c"edit".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        let mut tag = json::Owned::empty_object();
-        tag.edit().set_text(c"type", PlanRef::from_raw(t).id());
-        let mut list = room_trim(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(model),
-            tag.view(),
-        );
-        if let Some(list) = edit_trim_items(app().main.get(), list, false, false) {
-            PlanEdit::from_raw(values).replace(c"moldings", list);
-        } else {
-            ok = false;
-        }
-    }
-    drop(mats);
-    drop(mixed);
-    drop(form);
-    if (ok as i32) != 0 && count(values) != 0 {
-        return values;
-    }
-    drop(values);
-    return null_mut::<Json>();
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct RoomTypePanel {
-    pub layout: DialogLayout,
-    pub model: *mut Json,
-    pub types: *mut Json,
-    pub initial: *mut i8,
-    pub choice: [i8; 512],
-    pub filling: bool,
-}
-impl Default for RoomTypePanel {
-    fn default() -> Self {
-        Self {
-            layout: Default::default(),
-            model: null_mut(),
-            types: null_mut(),
-            initial: null_mut(),
-            choice: [0; 512],
-            filling: false,
-        }
-    }
-}
-
-unsafe fn type_table(list: *mut c_void) {
-    let columns: [&[u16]; 5] = [
-        wide_str!("Name"),
-        wide_str!("Function"),
-        wide_str!("Living"),
-        wide_str!("Conditioned"),
-        wide_str!("Source"),
-    ];
-    let widths: [i32; 5] = [31, 22, 12, 19, 16];
-    list_columns(list, columns, widths);
-}
-
-unsafe fn update_type_list(h: *mut c_void, d: *mut RoomTypePanel) {
-    if (*d).filling {
-        return;
-    }
-    let list: *mut c_void = GetDlgItem(h, 10);
-    let n: i32 = (SendMessageW(list, (4096 + 50) as u32, 0u64, 0i64) as u32) as i32;
-    let first: *mut Json = at(
-        (*d).types,
-        (SendMessageW(
-            list,
-            (4096 + 12) as u32,
-            -1i32 as u64,
-            (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32),
-    );
-    let can: bool = n > 1
-        || (!first.is_null()
-            && !is(
-                first,
-                c"id".as_ptr().cast_mut(),
-                c"unspecified".as_ptr().cast_mut(),
-            ));
-    EnableWindow(GetDlgItem(h, 1), (n > 0) as i32);
-    EnableWindow(GetDlgItem(h, 13), (n == 1) as i32);
-    EnableWindow(GetDlgItem(h, 14), can as i32);
-    EnableWindow(GetDlgItem(h, 18), (n == 1 && (can as i32) != 0) as i32);
-    EnableWindow(GetDlgItem(h, 19), (n > 0) as i32);
-    EnableWindow(GetDlgItem(h, 20), (n == 1) as i32);
-    let mut msg: [u16; 128] = [0; 128];
-    swprintf(
-        &raw mut msg as *mut u16,
-        (128 as usize),
-        wide_ptr!("%d of %d room types selected"),
-        n,
-        count((*d).types),
-    );
-    SetDlgItemTextW(h, 17, &raw mut msg as *mut u16);
-}
-
-unsafe fn fill_type_list(h: *mut c_void, d: *mut RoomTypePanel, keep: *mut Json, added: bool) {
-    let list: *mut c_void = GetDlgItem(h, 10);
-    (*d).filling = true;
-    SendMessageW(list, 11u32, 0u64, 0i64);
-    (SendMessageW(list, (4096 + 9) as u32, 0u64, 0i64) as i32);
-    let old: *mut Json = (*d).types;
-    let types: *mut Json = {
-        let value = plan_room_types((*d).model);
-        (*d).types = value;
-        value
-    };
-    let edits: *mut Json = get((*d).model, c"roomTypeEdits".as_ptr().cast_mut());
-    let mut first: i32 = -1i32;
-    let mut functions: Setting = Setting { options: c"interior=Interior|garage=Garage|porch=Porch|slab=Slab|deck=Deck|balcony=Balcony|court=Court|attic=Attic|open-below=Open below".as_ptr().cast_mut(), ..Default::default() };
-    {
-        let mut i: i32 = 0;
-        while i < count(types) {
-            {
-                let t: *mut Json = at(types, i);
-                let mut name: [u16; 1024] = [0; 1024];
-                let mut fn_: [u16; 256] = [0; 256];
-                write_wide(&mut name, PlanRef::from_raw(t).text(c"label"));
-                let mut value: [i8; 512] = [0; 512];
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while Choices::for_setting(&functions).write(k, &mut value, &mut fn_) {
-                        if is(t, c"fn".as_ptr().cast_mut(), &raw mut value as *mut i8) {
-                            break 'cycle2;
-                        }
-                        k += 1;
-                    }
-                }
-                let cells: [&[u16]; 5] = [
-                    &name,
-                    &fn_,
-                    if (flag(t, c"living".as_ptr().cast_mut()) as i32) != 0 {
-                        wide_str!("Yes")
-                    } else {
-                        wide_str!("No")
-                    },
-                    if (flag(t, c"conditioned".as_ptr().cast_mut()) as i32) != 0 {
-                        wide_str!("Yes")
-                    } else {
-                        wide_str!("No")
-                    },
-                    if (flag(t, c"custom".as_ptr().cast_mut()) as i32) != 0 {
-                        wide_str!("Plan")
-                    } else {
-                        (if !get(edits, id(t)).is_null() {
-                            wide_str!("Edited")
-                        } else {
-                            wide_str!("Built in")
-                        })
-                    },
-                ];
-                let row: i32 = insert_report_row(list, cells);
-                let pick: bool = ((if (added as i32) != 0 {
-                    (find_id(old, id(t)).is_null() as i32)
+            let mut materials = material_choices(library, catalog, drawing);
+            let mut extra = json::Owned::empty_object();
+            extra.edit().set_text(c"label", c"Use default material");
+            extra.edit().set_text(c"hint", c"");
+            extra.edit().set_text(c"id", c"");
+            materials.edit().append_owned(extra);
+            let mats = InspectorChoices::new(materials);
+            fields
+                .add(
+                    wide_str!("Type"),
+                    c"living",
+                    wide_str!("Include in living area"),
+                    CHECK_BOX,
+                )
+                .initial(1.);
+            fields
+                .add(
+                    wide_str!("Type"),
+                    c"conditioned",
+                    wide_str!("Conditioned"),
+                    CHECK_BOX,
+                )
+                .initial(1.);
+            fields
+                .add(
+                    wide_str!("Type"),
+                    c"_areaNote",
+                    wide_str!("After changing function"),
+                    READ_FIELD,
+                )
+                .options(c"Area follows the new function unless changed here.");
+            fields
+                .add(
+                    wide_str!("Finishes"),
+                    c"floor",
+                    wide_str!("Floor material"),
+                    CHOICE,
+                )
+                .shared_items(&mats);
+            fields
+                .add(
+                    wide_str!("Finishes"),
+                    c"ceiling",
+                    wide_str!("Ceiling material"),
+                    CHOICE,
+                )
+                .shared_items(&mats);
+            fields
+                .add(
+                    wide_str!("Finishes"),
+                    c"_moldingMode",
+                    wide_str!("Moldings"),
+                    CHOICE,
+                )
+                .options(if many {
+                    c"keep=No change|floor=Use floor defaults|freeze=Keep current profiles"
                 } else {
-                    (if !keep.is_null() {
-                        ((find_id(keep, id(t)) != (null_mut::<c_void>() as *mut Json)) as i32)
-                    } else {
-                        ((!(*d).initial.is_null()
-                            && (is(t, c"id".as_ptr().cast_mut(), (*d).initial) as i32) != 0)
-                            as i32)
-                    })
-                }) != 0);
-                if row >= 0 && (pick as i32) != 0 {
+                    c"keep=No change|floor=Use floor defaults|edit=Edit individual moldings..."
+                });
+            fields
+                .add(
+                    wide_str!("Finishes"),
+                    c"_fillMode",
+                    wide_str!("Plan fill"),
+                    CHOICE,
+                )
+                .options(c"auto=Default tint|none=No fill|color=Solid color");
+            fields.add(
+                wide_str!("Finishes"),
+                c"fill",
+                wide_str!("Fill color (#RRGGBB)"),
+                HEX_COLOR,
+            );
+            fields
+                .add(
+                    wide_str!("Label"),
+                    c"labelParts.name",
+                    wide_str!("Show name"),
+                    CHECK_BOX,
+                )
+                .initial(1.);
+            fields
+                .add(
+                    wide_str!("Label"),
+                    c"labelParts.dims",
+                    wide_str!("Show dimensions"),
+                    CHECK_BOX,
+                )
+                .initial(1.);
+            fields
+                .add(
+                    wide_str!("Label"),
+                    c"labelParts.area",
+                    wide_str!("Show area"),
+                    CHECK_BOX,
+                )
+                .initial(1.);
+            if !create {
+                fields.add(
+                    wide_str!("Defaults"),
+                    c"_restore",
+                    wide_str!("Reset to original defaults"),
+                    CHECK_BOX,
+                );
+            }
+        }
+        let mut mixed = many.then(json::Owned::empty_object);
+        if let Some(mixed) = &mut mixed {
+            for i in 1..types.count() {
+                let other = type_form(types.at(i), labels);
+                for key in fields.paths() {
+                    if defaults.view().property(key).stamp(0) != other.view().property(key).stamp(0)
                     {
-                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                        _macro_lvi.stateMask = 2u32;
-                        _macro_lvi.state = 2u32;
-                        SendMessageW(
-                            list,
-                            (4096 + 43) as u32,
-                            row as u64,
-                            &raw mut _macro_lvi as i64,
-                        );
-                    }
-                    if first < 0 {
-                        first = row;
+                        mixed.edit().set_flag(key, true);
                     }
                 }
             }
-            i += 1;
         }
+        let title: &[u16] = if rename {
+            wide_str!("Rename Room Type")
+        } else if many {
+            wide_str!("Multiple Room Type Defaults")
+        } else {
+            wide_str!("Room Type")
+        };
+        let mut tag = json::Owned::empty_object();
+        tag.edit().set_text(c"type", first.id());
+        let moldings = room_trim(library, model, tag.view());
+        Some(Self {
+            title,
+            fields,
+            defaults,
+            mixed,
+            create,
+            moldings,
+        })
     }
-    drop(old);
-    if first < 0 && count(types) != 0 {
-        first = 0;
-        {
-            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-            _macro_lvi.stateMask = 2u32;
-            _macro_lvi.state = 2u32;
-            SendMessageW(list, (4096 + 43) as u32, 0u64, &raw mut _macro_lvi as i64);
+
+    fn expand(&self, values: json::Owned) -> json::Owned {
+        if self.mixed.is_none() {
+            return values;
         }
-    }
-    if first >= 0 {
-        {
-            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-            _macro_lvi.stateMask = 1u32;
-            _macro_lvi.state = 1u32;
-            SendMessageW(
-                list,
-                (4096 + 43) as u32,
-                first as u64,
-                &raw mut _macro_lvi as i64,
-            );
-        }
-        (SendMessageW(list, (4096 + 67) as u32, 0u64, first as i64) as i32);
-        (SendMessageW(
-            list,
-            (4096 + 19) as u32,
-            first as u64,
-            (((((((0u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
-    }
-    SendMessageW(list, 11u32, 1u64, 0i64);
-    InvalidateRect(list, null_mut::<tagRECT>(), 1);
-    let mut deleted: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < count(edits) {
-            if flag(at(edits, i), c"deleted".as_ptr().cast_mut()) {
-                deleted = true;
-                break 'cycle3;
+        let mut nested = json::Owned::empty_object();
+        for value in values.view().children() {
+            if let Some(key) = value.key() {
+                nested.edit().copy_property(key, value);
             }
-            i += 1;
         }
+        nested
     }
-    EnableWindow(GetDlgItem(h, 15), deleted as i32);
-    (*d).filling = false;
-    update_type_list(h, d);
+
+    /// # Safety
+    /// Supply a modal owner on this editor thread. The form and private
+    /// draft retain all buffers through the synchronous inspector.
+    unsafe fn inspect(&mut self, owner: *mut c_void) -> Option<json::Owned> {
+        let mut values = json::Owned::empty_object();
+        let opts = Inspector {
+            owner,
+            defaults: self.defaults.as_mut_ptr(),
+            mixed: self
+                .mixed
+                .as_mut()
+                .map_or(null_mut(), json::Owned::as_mut_ptr),
+            help: TYPE_HELP.as_ptr().cast_mut(),
+            ..Default::default()
+        };
+        if !unsafe { self.fields.edit_using(self.title, &mut values, opts) } {
+            return None;
+        }
+        let mut values = self.expand(values);
+        if self.create && !values.view().has(c"label") {
+            values
+                .edit()
+                .set_text(c"label", self.defaults.view().text(c"label"));
+        }
+        (values.view().count() != 0).then_some(values)
+    }
+
+    unsafe fn run(mut self, window: DialogWindow) -> Option<json::Owned> {
+        if !window.is_live() {
+            return None;
+        }
+        let mut values = unsafe { self.inspect(window.handle) }?;
+        if !window.is_live() {
+            return None;
+        }
+        if values.view().has(c"label") && values.view().text(c"label").is_empty() {
+            unsafe {
+                native_prompt(
+                    window.handle,
+                    wide_ptr!("Enter a name for this room type."),
+                    wide_ptr!("Room Type"),
+                    64,
+                );
+            }
+            return None;
+        }
+        if !values.view().flag(c"_restore") && values.view().is(c"_moldingMode", c"edit") {
+            let list = unsafe { edit_trim_items(app().main.get(), self.moldings, false, false) }?;
+            values.edit().replace(c"moldings", list);
+        }
+        Some(values)
+    }
 }
 
-unsafe extern "C" fn type_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut d: *mut RoomTypePanel = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut RoomTypePanel);
-    if msg == 272u32 {
-        // The layout code only reads this table.
-        static ANCHORS: [DialogAnchor; 13] = [
-            DialogAnchor {
-                id: 10,
-                flags: GROW_X | GROW_Y,
-            },
-            DialogAnchor {
-                id: 1,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 12,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 13,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 14,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 15,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 16,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 17,
-                flags: GROW_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 18,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 19,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 20,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 2,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 9,
-                flags: MOVE_X,
-            },
-        ];
-        d = lp as *mut RoomTypePanel;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
+struct RoomTypePanel {
+    layout: DialogLayout,
+    // A room inspector lends its private model by value. A top-level
+    // editor reads the live plan afresh for each accepted undo step.
+    draft: Option<json::Owned>,
+    types: json::Owned,
+    initial: Option<CString>,
+    choice: Option<CString>,
+    mark: DrawingMark,
+    view: ViewMark,
+    stamp: u64,
+}
+
+impl RoomTypePanel {
+    fn stamp(drawing: PlanRef) -> u64 {
+        [
+            c"roomTypeEdits",
+            c"settings",
+            c"roomTags",
+            c"materials",
+            c"customMaterials",
+        ]
+        .into_iter()
+        .fold(0, |stamp, key| drawing.field(key).stamp(stamp))
+    }
+
+    unsafe fn current(&self) -> bool {
+        self.mark.current()
+            && self.view.current()
+            && self.stamp == Self::stamp(unsafe { PlanRef::from_raw(plan()) })
+    }
+
+    fn columns(list: ReportList) {
+        list.columns(
+            [
+                wide_str!("Name"),
+                wide_str!("Function"),
+                wide_str!("Living"),
+                wide_str!("Conditioned"),
+                wide_str!("Source"),
+            ],
+            [31, 22, 12, 19, 16],
         );
-        (*d).layout = dialog_layout(h, &ANCHORS);
-        let list: *mut c_void = GetDlgItem(h, 10);
-        ShowWindow(GetDlgItem(h, 20), if (*d).model != plan() { 5 } else { 0 });
-        (SendMessageW(
-            list,
-            (4096 + 54) as u32,
-            0u64,
-            (((32 | 65536) | 16384) | 1) as i64,
-        ) as u32);
-        type_table(list);
-        fill_type_list(h, d, null_mut::<Json>(), false);
-        SetFocus(list);
-        return 0i64;
     }
-    if d.is_null() {
-        return 0i64;
-    }
-    if resize_dialog(h, (*d).layout, msg, wp, lp) {
-        if msg == 5u32 {
-            type_table(GetDlgItem(h, 10));
+
+    fn update(&self, window: DialogWindow, list: ReportList) {
+        let mut selected = list.selections().filter(|&i| i < self.types.view().count());
+        let first = selected.next();
+        let n = usize::from(first.is_some()) + selected.count();
+        let can =
+            n > 1 || first.is_some_and(|i| !self.types.view().at(i).is(c"id", c"unspecified"));
+        for (id, enabled) in [
+            (1, n != 0),
+            (13, n == 1),
+            (14, can),
+            (18, can && n == 1),
+            (19, n != 0),
+            (20, n == 1),
+        ] {
+            window.enable_child(id, enabled);
         }
-        return 1i64;
+        let msg = format!("{n} of {} room types selected", self.types.view().count());
+        window.child_text(17, &msg.encode_utf16().chain([0]).collect::<Vec<_>>());
     }
-    if msg == 273u32 && (((wp & 65535u64) as u16) as i32) == 9 {
-        native_prompt(
-            h,
-            TYPE_HELP.as_ptr().cast_mut(),
-            wide_ptr!("Help for Room Type Defaults"),
-            (0 | 64) as u32,
-        );
-        return 1i64;
-    }
-    if msg == 78u32 && wp == 10u64 && !(*d).filling {
-        let header: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*header).code == (-101i32 as u32) {
-            update_type_list(h, d);
+
+    fn row(list: ReportList, t: PlanRef, edited: bool, index: i32) -> Option<i32> {
+        let name = wide_label::<1024>(t.text(c"label"));
+        let mut key = [0; 512];
+        let mut function = [0; 256];
+        let mut k = 0;
+        while Choices::Text(TYPE_FUNCTIONS).write(k, &mut key, &mut function) {
+            if t.is(c"fn", fixed_cstr(&key)) {
+                break;
+            }
+            k += 1;
         }
-        if (*header).code == (-3i32 as u32) && (*(header as *mut tagNMITEMACTIVATE)).iItem >= 0 {
-            SendMessageW(h, 273u32, 1u64, 0i64);
-        }
-        if (*header).code == (-155i32 as u32) {
-            let vk: u16 = (*(lp as *mut tagLVKEYDOWN)).wVKey;
-            let cmd: i32 = (if (vk as i32) == 46 {
-                14
+        let yes = |on| -> &'static [u16] {
+            if on {
+                wide_str!("Yes")
             } else {
-                (if (vk as i32) == 113 {
-                    18
-                } else {
-                    (if ((vk as i32) == 65 && (GetKeyState(17) as i32) < 0) {
-                        16
-                    } else {
-                        0
+                wide_str!("No")
+            }
+        };
+        let source: &[u16] = if t.flag(c"custom") {
+            wide_str!("Plan")
+        } else if edited {
+            wide_str!("Edited")
+        } else {
+            wide_str!("Built in")
+        };
+        list.insert(
+            [
+                &name,
+                &function,
+                yes(t.flag(c"living")),
+                yes(t.flag(c"conditioned")),
+                source,
+            ],
+            i64::from(index),
+        )
+    }
+
+    unsafe fn refresh(
+        &mut self,
+        window: DialogWindow,
+        list: ReportList,
+        keep: Option<PlanRef>,
+        added: bool,
+    ) -> Option<()> {
+        if !window.is_live() || !unsafe { self.current() } {
+            return None;
+        }
+        let (types, edited, deleted) = {
+            let drawing = unsafe { PlanRef::from_raw(plan()) };
+            let model = self.draft.as_ref().map_or(drawing, json::Owned::view);
+            let types =
+                available_room_types(unsafe { PlanRef::from_raw(scene_library().data) }, model);
+            let edits = model.field(c"roomTypeEdits");
+            let edited: Vec<_> = types
+                .view()
+                .children()
+                .map(|row| edits.has(row.id()))
+                .collect();
+            let deleted = edits.children().any(|e| e.flag(c"deleted"));
+            (types, edited, deleted)
+        };
+        // Only private data is borrowed while notifying the list.
+        let old = std::mem::replace(&mut self.types, types);
+        let redraw = list.refill()?;
+        let mut first = None;
+        for (i, was_edited) in edited.into_iter().enumerate() {
+            let t = self.types.view().at(i as i32);
+            let row = Self::row(list, t, was_edited, i as i32)?;
+            if row != i as i32 {
+                return None;
+            }
+            let pick = if added {
+                old.view().find_id(t.id()).is_null()
+            } else if let Some(selected) = keep {
+                !selected.find_id(t.id()).is_null()
+            } else {
+                self.initial.as_deref() == Some(t.id())
+            };
+            if pick {
+                list.mark(row);
+                first.get_or_insert(row);
+            }
+        }
+        if self.types.view().count() > 0 {
+            list.select(first.unwrap_or(0));
+        }
+        std::mem::drop(redraw);
+        window.enable_child(15, deleted);
+        self.update(window, list);
+        Some(())
+    }
+
+    fn selection(&self, grid: ReportList) -> Option<json::Owned> {
+        let mut rows = json::Owned::empty_array();
+        for i in grid.selections() {
+            let row = self.types.view().at(i).duplicate()?;
+            if !rows.edit().append_owned(row) {
+                return None;
+            }
+        }
+        grid.live().then_some(rows)
+    }
+
+    unsafe fn request(
+        &self,
+        window: DialogWindow,
+        cmd: i32,
+        chosen: PlanRef,
+    ) -> Option<json::Owned> {
+        if !window.is_live() || !unsafe { self.current() } {
+            return None;
+        }
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let model = self.draft.as_ref().map_or(drawing, json::Owned::view);
+        if matches!(cmd, 14 | 15) {
+            if cmd == 14 {
+                let count = model
+                    .field(c"roomTags")
+                    .children()
+                    .filter(|tag| {
+                        !tag.is(c"type", c"unspecified")
+                            && !chosen.find_id(tag.text(c"type")).is_null()
                     })
-                })
-            });
-            if cmd != 0 && IsWindowEnabled(GetDlgItem(h, cmd)) != 0 {
-                SendMessageW(h, 273u32, cmd as u64, 0i64);
-            }
-        }
-        return 0i64;
-    }
-    if msg != 273u32 {
-        return 0i64;
-    }
-    let list: *mut c_void = GetDlgItem(h, 10);
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    if cmd == 2 {
-        EndDialog(h, 0i64);
-        return 1i64;
-    }
-    if cmd == 16 || cmd == 19 {
-        (*d).filling = true;
-        {
-            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-            _macro_lvi.stateMask = 2u32;
-            _macro_lvi.state = (if cmd == 16 { 2 } else { 0 }) as u32;
-            SendMessageW(
-                list,
-                (4096 + 43) as u32,
-                -1i32 as u64,
-                &raw mut _macro_lvi as i64,
-            );
-        }
-        (*d).filling = false;
-        update_type_list(h, d);
-        return 1i64;
-    }
-    if cmd == 20 {
-        let k: i32 = (SendMessageW(
-            list,
-            (4096 + 12) as u32,
-            -1i32 as u64,
-            (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
-        if k >= 0 && (SendMessageW(list, (4096 + 50) as u32, 0u64, 0i64) as u32) == 1u32 {
-            snprintf(
-                &raw mut (*d).choice as *mut i8,
-                size_of::<[i8; 512]>(),
-                c"%s".as_ptr().cast_mut(),
-                id(at((*d).types, k)),
-            );
-            EndDialog(h, 1i64);
-        }
-        return 1i64;
-    }
-    if cmd != 1 && cmd != 18 && (cmd < 12 || cmd > 15) {
-        return 0i64;
-    }
-    if IsWindowEnabled(GetDlgItem(h, cmd)) == 0 {
-        return 1i64;
-    }
-    let chosen: *mut Json = node(ARRAY);
-    if cmd != 12 {
-        {
-            let mut i: i32 = (SendMessageW(
-                list,
-                (4096 + 12) as u32,
-                -1i32 as u64,
-                (((((((2u64 & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as i64),
-            ) as i32);
-            while i >= 0 {
-                push(chosen, copy(at((*d).types, i)));
-                i = (SendMessageW(
-                    list,
-                    (4096 + 12) as u32,
-                    i as u64,
-                    (((((((2u64 & 65535u64) as u16) as u32)
-                        | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                        as i32) as u32) as i64),
-                ) as i32);
-            }
-        }
-    }
-    let mut request: *mut Json = null_mut::<Json>();
-    if cmd == 14 || cmd == 15 {
-        let mut n: i32 = 0;
-        let tags: *mut Json = get((*d).model, c"roomTags".as_ptr().cast_mut());
-        {
-            let mut k: i32 = 0;
-            while k < count(tags) {
-                if !is(
-                    at(tags, k),
-                    c"type".as_ptr().cast_mut(),
-                    c"unspecified".as_ptr().cast_mut(),
-                ) && !find_id(chosen, text(at(tags, k), c"type".as_ptr().cast_mut())).is_null()
+                    .count();
+                let mut message:Vec<u16>=format!("Remove the selected room types from this plan? {count} rooms will become Unspecified.").encode_utf16().chain([0]).collect();
+                if unsafe {
+                    native_prompt(
+                        window.handle,
+                        message.as_mut_ptr(),
+                        wide_ptr!("Room Types"),
+                        32 | 4 | 256,
+                    )
+                } != 6
                 {
-                    n += 1;
+                    return None;
                 }
-                k += 1;
             }
-        }
-        let mut confirm: [u16; 256] = [0; 256];
-        swprintf(
-            &raw mut confirm as *mut u16,
-            (256 as usize),
-            wide_ptr!(
-                "Remove the selected room types from this plan? %d rooms will become Unspecified."
-            ),
-            n,
-        );
-        if cmd == 15
-            || native_prompt(
-                h,
-                &raw mut confirm as *mut u16,
-                wide_ptr!("Room Types"),
-                ((32 | 4) | 256) as u32,
-            ) == 6
-        {
-            request = node(OBJECT);
-            setbool(
-                request,
+            let mut request = json::Owned::empty_object();
+            request.edit().set_flag(
                 if cmd == 15 {
-                    c"_restoreDeleted".as_ptr().cast_mut()
+                    c"_restoreDeleted"
                 } else {
-                    c"_delete".as_ptr().cast_mut()
+                    c"_delete"
                 },
                 true,
             );
+            return Some(request);
         }
-    } else if cmd == 12 || count(chosen) != 0 {
-        request = type_fields(h, (*d).model, chosen, cmd == 13, cmd == 18);
+        if cmd != 12 && chosen.count() == 0 {
+            return None;
+        }
+        let form = unsafe {
+            TypeForm::prepare(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(app().catalog.get()),
+                drawing,
+                model,
+                chosen,
+                cmd == 13,
+                cmd == 18,
+            )
+        }?;
+        unsafe { form.run(window) }
     }
-    if !request.is_null() {
-        let ok = edit_room_types(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(app().catalog.get()),
-            PlanEdit::from_raw((*d).model),
-            PlanRef::from_raw(chosen),
-            PlanRef::from_raw(request),
-            cmd == 13,
-        );
-        if (*d).model == plan() {
+
+    unsafe fn apply(
+        &mut self,
+        window: DialogWindow,
+        grid: ReportList,
+        chosen: PlanRef,
+        changes: PlanRef,
+        cmd: i32,
+    ) {
+        if !window.is_live() {
+            return;
+        }
+        if !unsafe { self.current() } {
+            window.end(false);
+            return;
+        }
+        let ok = {
+            let (library, catalog) = unsafe {
+                (
+                    PlanRef::from_raw(scene_library().data),
+                    PlanRef::from_raw(app().catalog.get()),
+                )
+            };
+            let model = if let Some(draft) = &mut self.draft {
+                draft.edit()
+            } else {
+                unsafe { PlanEdit::from_raw(plan()) }
+            };
+            edit_room_types(library, catalog, model, chosen, changes, cmd == 13)
+        };
+        if self.draft.is_none() {
             if ok {
-                changed(true);
+                unsafe {
+                    changed(true);
+                }
             }
-            (*d).model = plan();
+            // An accepted edit advances history. Only continue on the same
+            // drawing and view. No pointer to a previous plan is retained.
+            if !window.is_live() {
+                return;
+            }
+            if !self.mark.same_drawing() || !self.view.current() {
+                window.end(false);
+                return;
+            }
+            let Some(next) = DrawingMark::capture() else {
+                window.end(false);
+                return;
+            };
+            self.mark = next;
+            self.stamp = Self::stamp(unsafe { PlanRef::from_raw(plan()) });
         } else if !ok {
-            native_prompt(
-                h,
-                wide_ptr!("The room type could not be saved. Check the selected materials."),
-                wide_ptr!("Room Types"),
-                64u32,
-            );
+            unsafe {
+                native_prompt(
+                    window.handle,
+                    wide_ptr!("The room type could not be saved. Check the selected materials."),
+                    wide_ptr!("Room Types"),
+                    64,
+                );
+            }
         }
-        fill_type_list(h, d, chosen, (ok as i32) != 0 && (cmd == 12 || cmd == 13));
+        if unsafe { self.refresh(window, grid, Some(chosen), ok && matches!(cmd, 12 | 13)) }
+            .is_none()
+        {
+            window.end(false);
+        }
     }
-    drop(request);
-    drop(chosen);
-    return 1i64;
+
+    unsafe fn command(&mut self, window: DialogWindow, grid: ReportList, cmd: i32) {
+        match cmd {
+            2 => window.end(false),
+            9 => unsafe {
+                native_prompt(
+                    window.handle,
+                    TYPE_HELP.as_ptr().cast_mut(),
+                    wide_ptr!("Help for Room Type Defaults"),
+                    64,
+                );
+            },
+            16 | 19 => {
+                grid.mark_all(cmd == 16);
+                self.update(window, grid);
+            }
+            20 if self.draft.is_some() => {
+                let Some(selected) = self.selection(grid) else {
+                    return;
+                };
+                if selected.view().count() == 1 && unsafe { self.current() } {
+                    self.choice = Some(selected.view().at(0).id().to_owned());
+                    window.end(true);
+                }
+            }
+            1 | 12..=15 | 18 if window.child_enabled(cmd) => {
+                let selected = if cmd == 12 {
+                    json::Owned::empty_array()
+                } else {
+                    let Some(rows) = self.selection(grid) else {
+                        return;
+                    };
+                    rows
+                };
+                let Some(request) = (unsafe { self.request(window, cmd, selected.view()) }) else {
+                    return;
+                };
+                unsafe {
+                    self.apply(window, grid, selected.view(), request.view(), cmd);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    unsafe fn message(&mut self, window: DialogWindow, msg: u32, wp: u64, lp: i64) -> i64 {
+        if !matches!(msg, 272 | 273 | 78 | 5 | 36) {
+            return 0;
+        }
+        // SAFETY: resource 213 owns a standard list view at id 10.
+        let Some(list) = (unsafe { ReportList::attach(window, 10) }) else {
+            if msg == 272 {
+                window.end(false);
+            }
+            return 0;
+        };
+        if msg == 272 {
+            static ANCHORS: [DialogAnchor; 13] = [
+                DialogAnchor {
+                    id: 10,
+                    flags: GROW_X | GROW_Y,
+                },
+                DialogAnchor {
+                    id: 1,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 12,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 13,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 14,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 15,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 16,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 17,
+                    flags: GROW_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 18,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 19,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 20,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 2,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 9,
+                    flags: MOVE_X,
+                },
+            ];
+            self.layout = unsafe { dialog_layout(window.handle, &ANCHORS) };
+            if self.draft.is_none() {
+                window.hide_child(20);
+            }
+            list.configure();
+            Self::columns(list);
+            if unsafe { self.refresh(window, list, None, false) }.is_none() {
+                window.end(false);
+            } else {
+                list.focus();
+            }
+            return 0;
+        }
+        if unsafe { resize_dialog(window.handle, self.layout, msg, wp, lp) } {
+            if msg == 5 {
+                Self::columns(list);
+            }
+            return 1;
+        }
+        let cmd = match msg {
+            78 => match unsafe { list.event(wp, lp) } {
+                Some(ReportEvent::Changed) => {
+                    self.update(window, list);
+                    return 0;
+                }
+                Some(ReportEvent::Click {
+                    row, twice: true, ..
+                }) if row >= 0 => 1,
+                Some(ReportEvent::Key(46)) => 14,
+                Some(ReportEvent::Key(113)) => 18,
+                Some(ReportEvent::Key(65)) if unsafe { GetKeyState(17) } < 0 => 16,
+                _ => return 0,
+            },
+            273 => i32::from(wp as u16),
+            _ => return 0,
+        };
+        if !matches!(cmd,1|2|9|12..=16|18..=20) {
+            return 0;
+        }
+        unsafe {
+            self.command(window, list, cmd);
+        }
+        i64::from(msg == 273)
+    }
 }
 
-unsafe fn type_editor(owner: *mut c_void, model: *mut Json, initial: *mut i8, choice: *mut i8) {
-    let mut d: RoomTypePanel = RoomTypePanel {
-        model: model,
-        initial: initial,
-        ..Default::default()
+/// # Safety
+/// The editor owns the live drawing and the supplied modal parent.
+/// The nested editor always receives its model back by value, including
+/// when the user closes the list without choosing a type.
+unsafe fn type_editor(
+    owner: *mut c_void,
+    draft: Option<json::Owned>,
+    initial: Option<&CStr>,
+) -> (Option<json::Owned>, Option<CString>) {
+    let Some(mark) = DrawingMark::capture() else {
+        return (draft, None);
     };
-    if native_dialog(
-        app().instance.get(),
-        (213u16 as u64) as *mut u16,
-        owner,
-        type_dialog,
-        &raw mut d as i64,
-    ) == 1i64
-        && !choice.is_null()
-    {
-        strcpy(choice, &raw mut d.choice as *mut i8);
-    }
-    drop(d.types);
+    let panel = RoomTypePanel {
+        layout: DialogLayout::default(),
+        draft,
+        types: json::Owned::empty_array(),
+        initial: initial.map(CStr::to_owned),
+        choice: None,
+        mark,
+        view: ViewMark::capture(),
+        stamp: RoomTypePanel::stamp(unsafe { PlanRef::from_raw(plan()) }),
+    };
+    let (ok, panel) = unsafe { run_form(owner, 213, panel, RoomTypePanel::message) };
+    (panel.draft, if ok == 1 { panel.choice } else { None })
 }
 
 #[no_mangle]
@@ -5813,7 +5831,9 @@ pub unsafe extern "C" fn room_command(cmd: i32) -> bool {
         return false;
     }
     if cmd == ROOM_DEFINITIONS {
-        type_editor(app().main.get(), plan(), null_mut::<i8>(), null_mut::<i8>());
+        unsafe {
+            type_editor(app().main.get(), None, None);
+        }
         return true;
     }
     if cmd == AUTO_ROOM_NAMES {
@@ -6389,6 +6409,27 @@ mod tests {
             size_label(v(150.0, 125.6), FEET).as_c_str(),
             c"12'-6\" x 10'-6\""
         );
+    }
+
+    #[test]
+    fn mixed_room_defaults_use_literal_keys_before_expanding_nested_fields() {
+        let rows = Plan::new(
+            r#"[{"id":"one","label":"One","fn":"garage","labelParts":{"dims":false}},
+            {"id":"two","label":"Two","fn":"garage","labelParts":{"area":false}}]"#,
+        );
+        let empty = PlanRef::empty();
+        let form =
+            TypeForm::prepare(empty, empty, empty, empty, rows.view(), false, false).unwrap();
+        let mixed = form.mixed.as_ref().unwrap().view();
+        assert!(mixed.flag(c"labelParts.dims") && mixed.flag(c"labelParts.area"));
+        assert!(!mixed.has(c"label") && !mixed.has(c"fn") && !mixed.has(c"labelParts.name"));
+        let changes = form.expand(
+            json::Owned::from_bytes(br#"{"labelParts.dims":true,"conditioned":false}"#).unwrap(),
+        );
+        assert!(changes.view().field(c"labelParts").flag(c"dims"));
+        assert!(changes.view().has(c"conditioned"));
+        assert!(!changes.view().has(c"labelParts.dims"));
+        assert!(TypeForm::prepare(empty, empty, empty, empty, rows.view(), false, true).is_none());
     }
 
     #[test]

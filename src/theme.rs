@@ -1691,6 +1691,9 @@ impl<'a> ReportList<'a> {
             self.set_state(row, 0xf000, if checked { 2 << 12 } else { 1 << 12 })
         }
     }
+    pub(crate) fn mark_all(self, selected: bool) {
+        self.set_state(-1, 2, if selected { 2 } else { 0 })
+    }
     pub(crate) fn mark(self, row: i32) {
         if row >= 0 {
             self.set_state(row, 2, 2)
