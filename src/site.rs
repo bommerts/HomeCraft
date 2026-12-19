@@ -823,34 +823,45 @@ pub unsafe extern "C" fn site_normalize(p: *mut Json, loading: bool) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn site_is_open(o: *mut Json) -> bool {
-    let g: *mut i8 = entity_group(plan(), o);
-    if strcmp(g, c"paved".as_ptr().cast_mut()) == 0 {
-        return is(o, c"shape".as_ptr().cast_mut(), c"line".as_ptr().cast_mut());
+pub(crate) fn site_open_path(o: PlanRef<'_>, group: &std::ffi::CStr) -> bool {
+    match group.to_bytes() {
+        b"paved" => o.is(c"shape", c"line"),
+        b"terrainWalls" | b"breaks" => true,
+        b"propertyLines" | b"lines" | b"fences" => !o.flag(c"closed"),
+        _ => false,
     }
-    if strcmp(g, c"terrainWalls".as_ptr().cast_mut()) == 0
-        || strcmp(g, c"breaks".as_ptr().cast_mut()) == 0
-    {
-        return true;
-    }
-    return !flag(o, c"closed".as_ptr().cast_mut())
-        && (strcmp(g, c"propertyLines".as_ptr().cast_mut()) == 0
-            || strcmp(g, c"lines".as_ptr().cast_mut()) == 0
-            || strcmp(g, c"fences".as_ptr().cast_mut()) == 0);
 }
 
+pub(crate) fn site_path_group(group: &std::ffi::CStr) -> bool {
+    matches!(
+        group.to_bytes(),
+        b"paved"
+            | b"fences"
+            | b"terrainWalls"
+            | b"propertyLines"
+            | b"lines"
+            | b"modifiers"
+            | b"breaks"
+            | b"terrain"
+    )
+}
+
+/// # Safety
+/// The current plan and supplied object must be readable.
+#[no_mangle]
+pub unsafe extern "C" fn site_is_open(o: *mut Json) -> bool {
+    let object = unsafe { PlanRef::from_raw(o) };
+    entity_location(unsafe { PlanRef::from_raw(plan()) }, object)
+        .is_some_and(|(group, _)| site_open_path(object, group))
+}
+
+/// # Safety
+/// The current plan and supplied object must be readable.
 #[no_mangle]
 pub unsafe extern "C" fn site_is_path(o: *mut Json) -> bool {
-    let g: *mut i8 = entity_group(plan(), o);
-    return strcmp(g, c"paved".as_ptr().cast_mut()) == 0
-        || strcmp(g, c"fences".as_ptr().cast_mut()) == 0
-        || strcmp(g, c"terrainWalls".as_ptr().cast_mut()) == 0
-        || strcmp(g, c"propertyLines".as_ptr().cast_mut()) == 0
-        || strcmp(g, c"lines".as_ptr().cast_mut()) == 0
-        || strcmp(g, c"modifiers".as_ptr().cast_mut()) == 0
-        || strcmp(g, c"breaks".as_ptr().cast_mut()) == 0
-        || strcmp(g, c"terrain".as_ptr().cast_mut()) == 0;
+    let object = unsafe { PlanRef::from_raw(o) };
+    entity_location(unsafe { PlanRef::from_raw(plan()) }, object)
+        .is_some_and(|(group, _)| site_path_group(group))
 }
 
 #[no_mangle]

@@ -873,100 +873,44 @@ unsafe fn offset_copy(o: *mut Json, mut amount: f64) -> *mut Json {
 /* Keep direction changes, including retraced edges. A distance-only test
 can remove real corners from short segments and retain straight long ones. */
 
-unsafe fn simplify(o: *mut Json, duplicates: bool) {
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    let closed: bool = flag(o, c"closed".as_ptr().cast_mut());
-    let n: i32 = count(pts);
-    let minimum: i32 = if (closed as i32) != 0 { 3 } else { 2 };
+fn simplify(mut o: PlanEdit<'_>, duplicates: bool) {
+    let closed = o.view().flag(c"closed");
+    let points = o.view().field(c"pts");
+    let n = points.count();
+    let minimum = if closed { 3 } else { 2 };
     if n <= minimum {
         return;
     }
-    let kept: *mut i32 =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<i32>())) as *mut i32);
-    let mut m: i32 = 0;
+    let at = |i| points.at(i).xy();
+    // Compare each original pair, even if the earlier one was a duplicate.
+    let mut kept: Vec<_> = (0..n)
+        .filter(|&i| !duplicates || i == 0 || dist(at(i), at(i - 1)) > 0.05)
+        .collect();
+    if duplicates
+        && closed
+        && kept.len() > minimum as usize
+        && dist(at(kept[0]), at(kept[kept.len() - 1])) <= 0.05
     {
-        let mut i: i32 = 0;
-        while i < n {
-            if !duplicates
-                || i == 0
-                || dist(
-                    vertex(PlanRef::from_raw(o), i),
-                    vertex(PlanRef::from_raw(o), i - 1),
-                ) > 0.05f64
-            {
-                (*kept.offset({
-                    let old = m;
-                    m += 1;
-                    old
-                } as isize)) = i;
-            }
-            i += 1;
-        }
+        kept.pop();
     }
-    if ((duplicates as i32) != 0
-        && (closed as i32) != 0
-        && m > minimum
-        && dist(
-            vertex(PlanRef::from_raw(o), *kept.offset(0isize)),
-            vertex(PlanRef::from_raw(o), *kept.offset((m - 1) as isize)),
-        ) <= 0.05f64)
-    {
-        m -= 1;
+    let m = kept.len();
+    if m < minimum as usize {
+        return;
     }
-    let mut left: i32 = 0;
-    if m >= minimum {
-        let first: V = vertex(PlanRef::from_raw(o), *kept.offset(0isize));
-        let mut prev: V = vertex(PlanRef::from_raw(o), *kept.offset((m - 1) as isize));
-        {
-            let mut i: i32 = 0;
-            while i < m {
-                {
-                    let p: V = vertex(PlanRef::from_raw(o), *kept.offset(i as isize));
-                    let next: V = if i + 1 == m {
-                        first
-                    } else {
-                        vertex(PlanRef::from_raw(o), *kept.offset((i + 1) as isize))
-                    };
-                    let u: V = unit(sub(p, prev));
-                    let v0: V = unit(sub(next, p));
-                    if (!closed && (i == 0 || i + 1 == m))
-                        || fabs(cross(u, v0)) >= 1e-06f64
-                        || dot(u, v0) <= 0.0f64
-                    {
-                        (*kept.offset({
-                            let old = left;
-                            left += 1;
-                            old
-                        } as isize)) = *kept.offset(i as isize);
-                    }
-                    prev = p;
-                }
-                i += 1;
-            }
+    let mut mask = vec![false; n as usize];
+    let mut left = 0;
+    for (i, &index) in kept.iter().enumerate() {
+        let point = at(index);
+        let u = unit(sub(point, at(kept[(i + m - 1) % m])));
+        let v = unit(sub(at(kept[(i + 1) % m]), point));
+        if (!closed && (i == 0 || i + 1 == m)) || cross(u, v).abs() >= 1e-6 || dot(u, v) <= 0.0 {
+            mask[index as usize] = true;
+            left += 1;
         }
     }
     if left >= minimum && left < n {
-        let mut to: i32 = 0;
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    if (to < left && (*kept.offset(to as isize)) == i) {
-                        (*(*pts).child.offset({
-                            let old = to;
-                            to += 1;
-                            old
-                        } as isize)) = *(*pts).child.offset(i as isize);
-                    } else {
-                        drop(*(*pts).child.offset(i as isize));
-                    }
-                }
-                i += 1;
-            }
-        }
-        (*pts).n = left;
+        o.field(c"pts").retain_slots(&mask);
     }
-    free(kept as *mut c_void);
 }
 
 #[repr(C)]
@@ -1121,7 +1065,7 @@ pub unsafe extern "C" fn cad_join_selection() -> *mut Json {
         if closed {
             setbool(out, c"closed".as_ptr().cast_mut(), true);
         }
-        simplify(out, false);
+        simplify(PlanEdit::from_raw(out), false);
         {
             let mut i: i32 = n - 1;
             while i >= 0 {
@@ -1269,7 +1213,7 @@ pub unsafe extern "C" fn cad_convert(o: *mut Json, target: *mut i8, detail: i32)
         ) as i32)
             != 0
     {
-        simplify(o, true);
+        simplify(PlanEdit::from_raw(o), true);
     } else if strcmp(target, c"spline".as_ptr().cast_mut()) == 0
         && (is(
             o,
@@ -2278,6 +2222,23 @@ pub unsafe extern "C" fn cad_edit_command(cmd: i32) -> bool {
 #[cfg(test)]
 mod intersection_tests {
     use super::*;
+
+    #[test]
+    fn simplification_keeps_endpoint_metadata_and_never_collapses_a_path() {
+        let mut line = json::Owned::from_bytes(
+            br#"{"pts":[{"x":0,"id":"a"},{"x":1},{"x":1.001},{"x":5,"id":"b"}]}"#,
+        )
+        .unwrap();
+        let end = line.view().field(c"pts").at(3).as_ptr();
+        simplify(line.edit(), true);
+        let points = line.view().field(c"pts");
+        assert_eq!(points.count(), 2);
+        assert_eq!(points.at(1).as_ptr(), end);
+        assert_eq!(points.at(0).id(), c"a");
+        let mut tiny = json::Owned::from_bytes(br#"{"closed":true,"pts":[{},{},{},{}]}"#).unwrap();
+        simplify(tiny.edit(), true);
+        assert_eq!(tiny.view().field(c"pts").count(), 4);
+    }
 
     #[test]
     fn circle_tangent_is_emitted_once_and_hits_respect_the_budget() {

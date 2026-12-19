@@ -1540,57 +1540,9 @@ pub unsafe extern "C" fn edit_click(p: V) -> bool {
         {
             ok = split_wall(plan(), o, p);
         } else {
-            let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-            if (count(pts) < 2
-                || (is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) as i32) != 0)
-            {
+            if !split_path_at(PlanEdit::from_raw(o), p) {
                 return true;
             }
-            let mut index: i32 = -1i32;
-            let mut best: f64 = 1000000000000.0f64;
-            let mut at0: V = V::default();
-            {
-                let mut i: i32 = 1;
-                while (i < count(pts)
-                    + (if (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0 {
-                        1
-                    } else {
-                        0
-                    }))
-                {
-                    {
-                        let a: V = xy(at(pts, i - 1));
-                        let b: V = xy(at(pts, i % count(pts)));
-                        let q: V = closest(p, a, b);
-                        if dist(p, q) < best && dist(a, q) > 0.001f64 && dist(b, q) > 0.001f64 {
-                            index = i;
-                            best = dist(p, q);
-                            at0 = q;
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            if index < 0 {
-                return true;
-            }
-            let vertex: *mut Json = push(pts, point(at0));
-            let n: i32 = count(pts) - index - 1;
-            memmove(
-                (*pts).child.offset(index as isize).offset(1isize) as *mut c_void,
-                (*pts).child.offset(index as isize) as *mut c_void,
-                ((n as usize) * size_of::<*mut Json>()),
-            );
-            (*(*pts).child.offset(index as isize)) = vertex;
-            if is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) {
-                setstr(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"polyline".as_ptr().cast_mut(),
-                );
-            }
-            unset(o, c"rect".as_ptr().cast_mut());
-            unset(o, c"box".as_ptr().cast_mut());
         }
     } else if mode == POINT_MOVE {
         if app().edit_step.get() == 0 {
@@ -1960,369 +1912,424 @@ pub unsafe extern "C" fn selection_command(cmd: i32) -> bool {
     return true;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathKind {
+    Walk,
+    Cad,
+    Roof,
+    Terrain,
+    Molding,
+    Shape,
+}
+
+#[derive(Clone, Copy)]
+struct PathSpec {
+    kind: PathKind,
+    open: bool,
+    run: bool,
+    site: bool,
+    cad_midpoints: bool,
+    available: bool,
+}
+
+impl PathSpec {
+    fn describe(o: PlanRef<'_>, group: &std::ffi::CStr, run: bool) -> Self {
+        let mut kind = PathKind::Shape;
+        let mut available = false;
+        let walk = !o.field(c"points").is_null() && !o.field(c"speed").is_null();
+        let site = site_path_group(group);
+        let closed = o.flag(c"closed");
+        let name = o.text(c"kind").to_bytes();
+        let open = if walk {
+            !closed
+        } else if name == b"arrow" {
+            true
+        } else if group == c"cadShapes" && !o.field(c"pts").is_null() {
+            !closed
+        } else {
+            site_open_path(o, group)
+                || (!closed && matches!(group.to_bytes(), b"moldingPolylines" | b"mepRuns"))
+        };
+        if !o.field(c"baseA").is_null()
+            && o.field(c"dormerId").is_null()
+            && (3..=2048).contains(&o.field(c"outline").count())
+        {
+            kind = PathKind::Roof;
+            available = true;
+        } else if walk && (2..=4096).contains(&o.field(c"points").count()) {
+            kind = PathKind::Walk;
+            available = true;
+        } else if group == c"terrain" {
+            kind = PathKind::Terrain;
+            available = true;
+        } else {
+            let n = o.field(c"pts").count();
+            if (2..=2048).contains(&n) {
+                kind = match group.to_bytes() {
+                    b"cadShapes" => PathKind::Cad,
+                    b"moldingPolylines" => PathKind::Molding,
+                    _ => PathKind::Shape,
+                };
+                available = site
+                    || matches!(name, b"arrow" | b"cloud")
+                    || matches!(
+                        group.to_bytes(),
+                        b"cadShapes" | b"moldingPolylines" | b"mepRuns"
+                    )
+                    || (n >= 3 && matches!(group.to_bytes(), b"countertops" | b"slabs"));
+            }
+        }
+        Self {
+            kind,
+            open,
+            run,
+            site,
+            available,
+            cad_midpoints: !matches!(name, b"arc" | b"line" | b"spline"),
+        }
+    }
+
+    fn key(self) -> &'static std::ffi::CStr {
+        match self.kind {
+            PathKind::Walk => c"points",
+            PathKind::Roof => c"outline",
+            PathKind::Terrain => c"perimeter",
+            _ => c"pts",
+        }
+    }
+
+    fn grip(self, points: PlanRef<'_>, q: V, zoom: f64, radius: i32, cad: bool) -> i32 {
+        let n = points.count();
+        let spacing = if self.run {
+            36.0
+        } else if self.site {
+            28.0
+        } else {
+            22.0
+        };
+        for mid in [false, true] {
+            if mid && cad && !self.cad_midpoints {
+                break;
+            }
+            for i in 0..n {
+                let a = points.at(i).xy();
+                let center = if mid {
+                    if self.open && i + 1 == n {
+                        break;
+                    }
+                    let b = points.at((i + 1) % n).xy();
+                    if dist(a, b) * zoom < spacing {
+                        continue;
+                    }
+                    mul(add(a, b), 0.5)
+                } else {
+                    a
+                };
+                if dist(q, center) * zoom < f64::from(radius) + if mid { 2.0 } else { 4.0 } {
+                    return i
+                        .checked_mul(2)
+                        .and_then(|base| base.checked_add(100 + i32::from(mid)))
+                        .unwrap_or(0);
+                }
+            }
+        }
+        0
+    }
+}
+
+pub(crate) struct PathHandles {
+    pub(crate) points: Vec<V>,
+    pub(crate) open: bool,
+    pub(crate) run: bool,
+    pub(crate) site: bool,
+}
+
+impl Default for PathHandles {
+    fn default() -> Self {
+        Self {
+            points: Vec::new(),
+            open: false,
+            run: false,
+            site: false,
+        }
+    }
+}
+
+/// # Safety
+/// Called by the editor with a live object. Only site_perimeter may
+/// manufacture a temporary boundary. Complete that operation before taking
+/// the short read borrow passed to the consumer.
+unsafe fn read_path<T>(o: *mut Json, read: impl FnOnce(PathSpec, PlanRef<'_>) -> T) -> T {
+    let info = unsafe {
+        let object = PlanRef::from_raw(o);
+        let group = entity_location(PlanRef::from_raw(plan()), object).map_or(c"", |(key, _)| key);
+        let run = !object.is_null()
+            && !run_definition(PlanRef::from_raw(scene_library().data), object).is_null();
+        PathSpec::describe(object, group, run)
+    };
+    let points = if !info.available {
+        PlanRef::empty()
+    } else if info.kind == PathKind::Terrain {
+        let shape = unsafe { PlanRef::from_raw(site_perimeter(o)) };
+        if (2..=2048).contains(&shape.count()) {
+            shape
+        } else {
+            PlanRef::empty()
+        }
+    } else {
+        unsafe { PlanRef::from_raw(o) }.field(info.key())
+    };
+    read(info, points)
+}
+
+/// # Safety
+/// The selection must be readable for this short copy on the editor thread.
+pub(crate) unsafe fn selected_handles(o: *mut Json) -> PathHandles {
+    unsafe {
+        read_path(o, |info, list| PathHandles {
+            points: list.children().map(PlanRef::xy).collect(),
+            open: info.open,
+            run: info.run,
+            site: info.site,
+        })
+    }
+}
+
+/// # Safety
+/// The object and current plan must be live on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn open_edit_path(o: *mut Json) -> bool {
-    if !get(o, c"points".as_ptr().cast_mut()).is_null()
-        && !get(o, c"speed".as_ptr().cast_mut()).is_null()
-    {
-        return !flag(o, c"closed".as_ptr().cast_mut());
-    }
-    if !o.is_null()
-        && (is(o, c"kind".as_ptr().cast_mut(), c"arrow".as_ptr().cast_mut()) as i32) != 0
-    {
-        return true;
-    }
-    if !o.is_null()
-        && !get(o, c"pts".as_ptr().cast_mut()).is_null()
-        && strcmp(entity_group(plan(), o), c"cadShapes".as_ptr().cast_mut()) == 0
-    {
-        return !flag(o, c"closed".as_ptr().cast_mut());
-    }
-    if site_is_open(o) {
-        return true;
-    }
-    return !o.is_null()
-        && !flag(o, c"closed".as_ptr().cast_mut())
-        && (strcmp(
-            entity_group(plan(), o),
-            c"moldingPolylines".as_ptr().cast_mut(),
-        ) == 0
-            || strcmp(entity_group(plan(), o), c"mepRuns".as_ptr().cast_mut()) == 0);
+    // SAFETY: no mutation occurs during classification.
+    let object = unsafe { PlanRef::from_raw(o) };
+    let group = entity_location(unsafe { PlanRef::from_raw(plan()) }, object)
+        .map_or(c"", |(group, _)| group);
+    PathSpec::describe(object, group, false).open
 }
 
+/// # Safety
+/// The returned array is borrowed from the object or the terrain cache.
+/// The caller must finish reading it before further editor operations.
 #[no_mangle]
 pub unsafe extern "C" fn editable_ring(o: *mut Json) -> *mut Json {
-    if !get(o, c"baseA".as_ptr().cast_mut()).is_null()
-        && get(o, c"dormerId".as_ptr().cast_mut()).is_null()
-        && !get(o, c"outline".as_ptr().cast_mut()).is_null()
-        && count(get(o, c"outline".as_ptr().cast_mut())) >= 3
-        && count(get(o, c"outline".as_ptr().cast_mut())) <= 2048
-    {
-        return get(o, c"outline".as_ptr().cast_mut());
-    }
-    if !get(o, c"speed".as_ptr().cast_mut()).is_null()
-        && count(get(o, c"points".as_ptr().cast_mut())) >= 2
-        && count(get(o, c"points".as_ptr().cast_mut())) <= 4096
-    {
-        return get(o, c"points".as_ptr().cast_mut());
-    }
-    let pts: *mut Json = if !o.is_null() && o == get(plan(), c"terrain".as_ptr().cast_mut()) {
-        site_perimeter(o)
-    } else {
-        get(o, c"pts".as_ptr().cast_mut())
-    };
-    if (count(pts) >= 2
-        && count(pts) <= 2048
-        && ((is(o, c"kind".as_ptr().cast_mut(), c"arrow".as_ptr().cast_mut()) as i32) != 0
-            || (is(o, c"kind".as_ptr().cast_mut(), c"cloud".as_ptr().cast_mut()) as i32) != 0))
-    {
-        return pts;
-    }
-    if count(pts) >= 2
-        && count(pts) <= 2048
-        && strcmp(entity_group(plan(), o), c"cadShapes".as_ptr().cast_mut()) == 0
-    {
-        return pts;
-    }
-    if (count(pts) >= 2 && count(pts) <= 2048 && (site_is_path(o) as i32) != 0) {
-        return pts;
-    }
-    if count(pts) >= 2
-        && count(pts) <= 2048
-        && (strcmp(
-            entity_group(plan(), o),
-            c"moldingPolylines".as_ptr().cast_mut(),
-        ) == 0
-            || strcmp(entity_group(plan(), o), c"mepRuns".as_ptr().cast_mut()) == 0)
-    {
-        return pts;
-    }
-    if count(pts) < 3 || count(pts) > 2048 {
-        return null_mut::<Json>();
-    }
-    let group: *mut i8 = entity_group(plan(), o);
-    return (if strcmp(group, c"countertops".as_ptr().cast_mut()) == 0
-        || strcmp(group, c"slabs".as_ptr().cast_mut()) == 0
-        || (strcmp(group, c"cadShapes".as_ptr().cast_mut()) == 0
-            && (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0
-            && (is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"polyline".as_ptr().cast_mut(),
-            ) as i32)
-                != 0)
-    {
-        pts
-    } else {
-        null_mut::<Json>()
-    });
+    unsafe { read_path(o, |_, list| list.as_ptr().cast_mut()) }
 }
 
+/// # Safety
+/// Called on the UI thread with the current live selection.
+pub(crate) unsafe fn selected_grip(o: *mut Json, q: V) -> i32 {
+    let cad = unsafe { cad_selected(o) };
+    let radius = unsafe { handle_radius() };
+    let zoom = tool_zoom();
+    unsafe { read_path(o, |info, points| info.grip(points, q, zoom, radius, cad)) }
+}
+
+/// # Safety
+/// The selection and point list must be live on the UI thread.
 #[no_mangle]
 pub unsafe extern "C" fn ring_grip(pts: *mut Json, q: V) -> i32 {
-    if count(pts) == 0 {
+    if pts.is_null() || !on_editor_thread() {
         return 0;
     }
-    let spacing: i32 = if !run_info(app().sel.get()).is_null() {
-        36
-    } else {
-        (if (site_is_path(app().sel.get()) as i32) != 0 {
-            28
-        } else {
-            22
-        })
-    };
-    let open: bool = open_edit_path(app().sel.get());
-    {
-        let mut mid: i32 = 0;
-        while mid < 2 {
-            {
-                let mut i: i32 = 0;
-                'cycle2: while i < count(pts) {
-                    {
-                        let p: V = xy(at(pts, i));
-                        let next: V = xy(at(pts, (i + 1) % count(pts)));
-                        if mid != 0 && i + 1 == count(pts) && (open as i32) != 0 {
-                            {
-                                i += 1;
-                                continue 'cycle2;
-                            }
-                        }
-                        if mid != 0
-                            && ((is(
-                                app().sel.get(),
-                                c"kind".as_ptr().cast_mut(),
-                                c"arc".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0
-                                || (is(
-                                    app().sel.get(),
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"line".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                || (is(
-                                    app().sel.get(),
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"spline".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0)
-                            && (cad_selected(app().sel.get()) as i32) != 0
-                        {
-                            {
-                                i += 1;
-                                continue 'cycle2;
-                            }
-                        }
-                        if (mid != 0 && dist(p, next) * tool_zoom() < (spacing as f64)) {
-                            {
-                                i += 1;
-                                continue 'cycle2;
-                            }
-                        }
-                        let center: V = if mid != 0 {
-                            mul(add(p, next), 0.5f64)
-                        } else {
-                            p
-                        };
-                        if (dist(q, center) * tool_zoom()
-                            < ((handle_radius() + (if mid != 0 { 2 } else { 4 })) as f64))
-                        {
-                            return 100 + 2 * i + mid;
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            mid += 1;
-        }
+    let o = app().sel.get();
+    // SAFETY: classify without touching the automatic terrain boundary, since
+    // the input may already point to the cache produced by editable_ring.
+    let object = unsafe { PlanRef::from_raw(o) };
+    let group = entity_location(unsafe { PlanRef::from_raw(plan()) }, object)
+        .map_or(c"", |(group, _)| group);
+    let info = PathSpec::describe(object, group, !unsafe { run_info(o) }.is_null());
+    unsafe {
+        info.grip(
+            PlanRef::from_raw(pts),
+            q,
+            tool_zoom(),
+            handle_radius(),
+            cad_selected(o),
+        )
     }
-    return 0;
 }
 
+#[derive(Clone, Copy)]
+struct VertexEdit {
+    index: i32,
+    split: bool,
+    dest: V,
+}
+
+impl VertexEdit {
+    fn decode(handle: i32, dest: V, count: i32) -> Option<Self> {
+        let code = handle.checked_sub(100).filter(|&n| n >= 0)?;
+        let index = code / 2;
+        (index < count && (dest.x + dest.y).is_finite()).then_some(Self {
+            index,
+            split: code % 2 == 1,
+            dest,
+        })
+    }
+
+    fn draft(self, info: PathSpec, points: PlanRef<'_>, arc: bool) -> Option<json::Owned> {
+        let i = self.index;
+        if points.kind() != ARRAY
+            || !(0..points.count()).contains(&i)
+            || (self.split && info.open && i + 1 == points.count())
+        {
+            return None;
+        }
+        let mut edited = points.duplicate()?;
+        if self.split {
+            if !edited.edit().insert_owned(i + 1, owned_point(self.dest)) {
+                return None;
+            }
+        } else {
+            edited.edit().at(i).set_xy(self.dest);
+        }
+        let list = edited.view();
+        let n = list.count();
+        let point = |k| list.at(k).xy();
+        match info.kind {
+            PathKind::Walk => {
+                if n > 4096 {
+                    return None;
+                }
+                for j in i32::from(info.open)..n {
+                    if dist(point(j), point(if j == 0 { n - 1 } else { j - 1 })) < 0.5 {
+                        return None;
+                    }
+                }
+            }
+            PathKind::Cad if arc => {
+                if self.split || n < 3 {
+                    return None;
+                }
+                arc_through(point(0), point(1), point(2))?;
+            }
+            PathKind::Cad => (),
+            _ if info.open => {
+                if (1..n).any(|j| dist(point(j), point(j - 1)) < 0.05) {
+                    return None;
+                }
+            }
+            _ => {
+                // Validate a coordinate copy so clockwise rings keep their
+                // original order and their per-edge flags remain aligned.
+                if !(3..=2048).contains(&n) {
+                    return None;
+                }
+                let mut vertices: Vec<_> = list.children().map(PlanRef::xy).collect();
+                if outline_area(&vertices) < 0.0 {
+                    vertices.reverse();
+                }
+                if !simple_outline(&vertices) {
+                    return None;
+                }
+            }
+        }
+        Some(edited)
+    }
+
+    fn apply(self, mut object: PlanEdit<'_>, info: PathSpec, draft: json::Owned) {
+        if info.kind == PathKind::Cad {
+            if self.split && object.view().is(c"kind", c"line") {
+                object.set_text(c"kind", c"polyline");
+            }
+            object.unset(c"box");
+            object.unset(c"rect");
+        } else if info.kind != PathKind::Walk && self.split {
+            let key = if info.kind == PathKind::Molding {
+                c"skip"
+            } else {
+                c"waterfall"
+            };
+            let mut ends = object.field(key);
+            let mut duplicate = false;
+            let index = f64::from(self.index);
+            for j in 0..ends.view().count() {
+                let point = ends.view().at(j);
+                if point.kind() != NUMBER {
+                    continue;
+                }
+                let value = point.scalar_number();
+                if value > index {
+                    ends.at(j).update_scalar(value + 1.0);
+                } else if value == index {
+                    duplicate = true;
+                }
+            }
+            if duplicate {
+                ends.append_owned(json::Owned::number(index + 1.0));
+            }
+        }
+        object.replace(info.key(), draft);
+    }
+}
+
+/// # Safety
+/// Supply the current editable object on the editor thread or a detached
+/// copy used to draw a preview. The geometry is never borrowed across edits.
 #[no_mangle]
 pub unsafe extern "C" fn edit_ring_vertex(o: *mut Json, handle: i32, dest: V) -> bool {
-    let pts: *mut Json = editable_ring(o);
-    let i: i32 = (handle - 100) / 2;
-    let split: bool = (handle % 2) != 0;
-    if (handle < 100
-        || i >= count(pts)
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, (dest.x + dest.y) as f64) <= 0))
-    {
+    if handle < 100 || o.is_null() || !on_editor_thread() {
         return false;
     }
-    if !run_info(o).is_null() {
-        return edit_run_handle(o, handle, app().start.get(), dest, app().drag_ctrl.get());
+    // SAFETY: the current editor owns the document, library and optional
+    // terrain cache. Only a detached copy leaves this read pass.
+    let arc = unsafe { PlanRef::from_raw(o) }.is(c"kind", c"arc");
+    let change = unsafe {
+        read_path(o, |info, points| {
+            let edit = VertexEdit::decode(handle, dest, points.count())?;
+            let draft = if info.run {
+                None
+            } else {
+                Some(edit.draft(info, points, arc)?)
+            };
+            Some((info, edit, draft))
+        })
+    };
+    let Some((info, edit, draft)) = change else {
+        return false;
+    };
+    let Some(draft) = draft else {
+        // SAFETY: run handles belong to the active utility editor.
+        return unsafe {
+            edit_run_handle(o, handle, app().start.get(), dest, app().drag_ctrl.get())
+        };
+    };
+    if info.kind == PathKind::Roof {
+        unsafe { mark_plane(plan(), o) };
     }
-    let edited: *mut Json = copy(pts);
-    if split {
-        let vertex: *mut Json = push(edited, point(dest));
-        memmove(
-            (*edited).child.offset(i as isize).offset(2isize) as *mut c_void,
-            (*edited).child.offset(i as isize).offset(1isize) as *mut c_void,
-            (((count(pts) as usize) - (i as usize) - 1usize) * size_of::<*mut Json>()),
-        );
-        (*(*edited).child.offset((i + 1) as isize)) = vertex;
-    } else {
-        setxy(at(edited, i), dest);
-    }
-    let open: bool = open_edit_path(o);
-    if !get(o, c"speed".as_ptr().cast_mut()).is_null()
-        && !get(o, c"points".as_ptr().cast_mut()).is_null()
-    {
-        if ((open as i32) != 0 && (split as i32) != 0 && i + 1 == count(pts))
-            || count(edited) > 4096
-        {
-            drop(edited);
-            return false;
-        }
-        {
-            let mut k: i32 = if (open as i32) != 0 { 1 } else { 0 };
-            while k < count(edited) {
-                if dist(
-                    xy(at(edited, k)),
-                    xy(at(
-                        edited,
-                        if k != 0 { (k - 1) } else { (count(edited) - 1) },
-                    )),
-                ) < 0.5f64
-                {
-                    drop(edited);
-                    return false;
-                }
-                k += 1;
-            }
-        }
-        put(o, c"points".as_ptr().cast_mut(), edited);
-        return true;
-    }
-    if strcmp(entity_group(plan(), o), c"cadShapes".as_ptr().cast_mut()) == 0 {
-        if (split as i32) != 0
-            && (is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) as i32) != 0
-        {
-            drop(edited);
-            return false;
-        }
-        if is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) {
-            let mut c: V = V::default();
-            let mut sweep: f64 = 0.0;
-            if !arc_geometry(
-                xy(at(edited, 0)),
-                xy(at(edited, 1)),
-                xy(at(edited, 2)),
-                &raw mut c,
-                &raw mut sweep,
-            ) {
-                drop(edited);
-                return false;
-            }
-        }
-        if (open as i32) != 0 && (split as i32) != 0 && i == count(pts) - 1 {
-            drop(edited);
-            return false;
-        }
-        if (is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) as i32) != 0
-            && (split as i32) != 0
-        {
-            setstr(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"polyline".as_ptr().cast_mut(),
-            );
-        }
-        unset(o, c"box".as_ptr().cast_mut());
-        unset(o, c"rect".as_ptr().cast_mut());
-        put(o, c"pts".as_ptr().cast_mut(), edited);
-        return true;
-    }
-    if open {
-        if (split as i32) != 0 && i + 1 == count(pts) {
-            drop(edited);
-            return false;
-        }
-        {
-            let mut j: i32 = 1;
-            while j < count(edited) {
-                if dist(xy(at(edited, j)), xy(at(edited, j - 1))) < 0.05f64 {
-                    drop(edited);
-                    return false;
-                }
-                j += 1;
-            }
-        }
-    }
-    let clockwise: bool = !open && polygon_signed_area(edited) < 0.0f64;
-    if !open && !normalize_outline(edited) {
-        drop(edited);
+    edit.apply(unsafe { PlanEdit::from_raw(o) }, info, draft);
+    true
+}
+
+fn split_path_at(mut object: PlanEdit<'_>, p: V) -> bool {
+    let pts = object.view().field(c"pts");
+    let n = pts.count();
+    if n < 2 || object.view().is(c"kind", c"arc") {
         return false;
     }
-    if clockwise {
-        {
-            let mut j: i32 = 0;
-            while j < count(edited) / 2 {
-                {
-                    let k: i32 = count(edited) - 1 - j;
-                    let temp: *mut Json = at(edited, j);
-                    (*(*edited).child.offset(j as isize)) = at(edited, k);
-                    (*(*edited).child.offset(k as isize)) = temp;
-                }
-                j += 1;
-            }
+    let mut best = 1e12;
+    let mut found = None;
+    for i in 1..n + i32::from(object.view().flag(c"closed")) {
+        let a = pts.at(i - 1).xy();
+        let b = pts.at(i % n).xy();
+        let q = closest(p, a, b);
+        let distance = dist(p, q);
+        if distance < best && dist(a, q) > 0.001 && dist(b, q) > 0.001 {
+            best = distance;
+            found = Some((i, q));
         }
     }
-    if split {
-        let ends: *mut Json = get(
-            o,
-            if strcmp(
-                entity_group(plan(), o),
-                c"moldingPolylines".as_ptr().cast_mut(),
-            ) == 0
-            {
-                c"skip".as_ptr().cast_mut()
-            } else {
-                c"waterfall".as_ptr().cast_mut()
-            },
-        );
-        let mut duplicate: bool = false;
-        {
-            let mut j: i32 = 0;
-            'cycle4: while j < count(ends) {
-                {
-                    let value: *mut Json = at(ends, j);
-                    if (*value).kind != NUMBER {
-                        {
-                            j += 1;
-                            continue 'cycle4;
-                        }
-                    }
-                    if (*value).number > (i as f64) {
-                        update_number(value, (*value).number + 1.0f64);
-                    } else if (*value).number == (i as f64) {
-                        duplicate = true;
-                    }
-                }
-                j += 1;
-            }
-        }
-        if duplicate {
-            push_number(ends, (i + 1) as f64);
-        }
+    let Some((index, q)) = found else {
+        return false;
+    };
+    if !object.field(c"pts").insert_owned(index, owned_point(q)) {
+        return false;
     }
-    if pts == get(o, c"outline".as_ptr().cast_mut()) {
-        mark_plane(plan(), o);
-        put(o, c"outline".as_ptr().cast_mut(), edited);
-    } else {
-        put(
-            o,
-            if o == get(plan(), c"terrain".as_ptr().cast_mut()) {
-                c"perimeter".as_ptr().cast_mut()
-            } else {
-                c"pts".as_ptr().cast_mut()
-            },
-            edited,
-        );
+    if object.view().is(c"kind", c"line") {
+        object.set_text(c"kind", c"polyline");
     }
-    return true;
+    object.unset(c"rect");
+    object.unset(c"box");
+    true
 }
 
 #[repr(C)]
@@ -4373,6 +4380,88 @@ pub unsafe extern "C" fn drag_shape(
         ),
     );
     return true;
+}
+
+#[cfg(test)]
+mod vertex_tests {
+    use super::*;
+    #[test]
+    fn invalid_handles_and_nonfinite_input_are_rejected_before_editing() {
+        for handle in [i32::MIN, -1, 0, 99, 108, i32::MAX] {
+            assert!(VertexEdit::decode(handle, v(1.0, 2.0), 4).is_none());
+        }
+        assert!(VertexEdit::decode(100, v(1.0, f64::NAN), 3).is_none());
+        assert!(VertexEdit::decode(101, v(f64::INFINITY, 2.0), 3).is_none());
+    }
+
+    #[test]
+    fn closed_outline_preserves_winding_and_remaps_split_edge_labels() {
+        let mut shape = json::Owned::from_bytes(br#"{"pts":[{"x":0,"y":0},{"x":0,"y":50},{"x":50,"y":50},{"x":50,"y":0}],"waterfall":[0,2]}"#).unwrap();
+        let info = PathSpec::describe(shape.view(), c"countertops", false);
+        let points = shape.view().field(c"pts");
+        let edit = VertexEdit::decode(101, v(0.0, 25.0), 4).unwrap();
+        let draft = edit.draft(info, points, false).unwrap();
+        assert_eq!(points.count(), 4);
+        edit.apply(shape.edit(), info, draft);
+        let list = shape.view().field(c"pts");
+        assert_eq!(list.at(1).num(c"y"), 25.0);
+        assert!(outline_area(&list.children().map(PlanRef::xy).collect::<Vec<_>>()) < 0.0);
+        assert_eq!(
+            shape
+                .view()
+                .field(c"waterfall")
+                .children()
+                .map(PlanRef::scalar_number)
+                .collect::<Vec<_>>(),
+            [0.0, 3.0, 1.0]
+        );
+        let before = shape.view().stamp(0);
+        assert!(VertexEdit::decode(100, v(50., 50.), 5)
+            .unwrap()
+            .draft(info, list, false)
+            .is_none());
+        assert_eq!(shape.view().stamp(0), before);
+    }
+
+    #[test]
+    fn open_paths_ignore_the_closing_edge_and_nearby_repeated_points() {
+        let path =
+            json::Owned::from_bytes(br#"{"points":[{"x":0},{"x":50},{"x":100,"y":50}],"speed":1}"#)
+                .unwrap();
+        let info = PathSpec::describe(path.view(), c"walks", false);
+        let points = path.view().field(info.key());
+        assert!(info.open && info.available);
+        assert_eq!(info.grip(points, v(25., 0.), 1., 4, false), 101);
+        assert_eq!(info.grip(points, v(50., 25.), 1., 4, false), 0);
+        assert!(VertexEdit::decode(105, v(20., 20.), 3)
+            .unwrap()
+            .draft(info, points, false)
+            .is_none());
+        assert!(VertexEdit::decode(101, v(0.1, 0.), 3)
+            .unwrap()
+            .draft(info, points, false)
+            .is_none());
+    }
+
+    #[test]
+    fn cad_breaks_preserve_metadata_and_reject_degenerate_arcs() {
+        let mut line = json::Owned::from_bytes(
+            br#"{"kind":"line","rect":true,"pts":[{"x":10,"i":1},{"x":50,"i":2}]}"#,
+        )
+        .unwrap();
+        assert!(!split_path_at(line.edit(), v(10., 0.)));
+        assert!(split_path_at(line.edit(), v(25., 15.)));
+        assert!(line.view().is(c"kind", c"polyline"));
+        assert!(line.view().field(c"rect").is_null());
+        let points = line.view().field(c"pts");
+        assert_eq!(points.at(2).num(c"i"), 2.0);
+        assert_eq!(points.at(1).num(c"x"), 25.0);
+        let info = PathSpec::describe(line.view(), c"cadShapes", false);
+        for handle in [101, 102] {
+            let edit = VertexEdit::decode(handle, v(30., 0.), 3).unwrap();
+            assert!(edit.draft(info, points, true).is_none());
+        }
+    }
 }
 
 #[cfg(test)]

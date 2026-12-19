@@ -25532,6 +25532,11 @@ static void test_numeric_edits(void) {
     trim = at(get(p, "moldingPolylines"), 0);
     member = at(get(p, "framingMembers"), 0);
     CHECK(top && trim && member);
+    uint64_t unedited = json_stamp(0, p);
+    CHECK(!edit_ring_vertex(top, INT_MIN, v(18, 58)));
+    CHECK(!edit_ring_vertex(trim, INT_MAX, v(18, 58)));
+    CHECK(!edit_ring_vertex(top, 101, v(NAN, 58)));
+    CHECK(json_stamp(0, p) == unedited);
     CHECK(edit_ring_vertex(top, 101, v(18, 58)));
     CHECK(edit_ring_vertex(trim, 101, v(18, 58)));
     frame_set_ends(member, v(18, 10), v(18, 11));

@@ -598,6 +598,12 @@ impl<'a> PlanEdit<'a> {
         }
     }
 
+    pub(crate) fn update_scalar(&mut self, value: f64) {
+        // SAFETY: this borrow owns the slot. The edit also clears the old
+        // serialized spelling, and ignores nodes that are not numbers.
+        unsafe { update_number(self.root, value) }
+    }
+
     pub(crate) fn set_number(&mut self, name: &CStr, value: f64) {
         self.replace(name, Owned::number(value));
     }

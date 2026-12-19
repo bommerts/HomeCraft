@@ -210,11 +210,15 @@ fn doubled_area(points: impl Iterator<Item = V>) -> f64 {
     sides(points).fold(0.0, |area, (a, b)| area + cross(a, b))
 }
 
+pub(crate) fn owned_point(p: V) -> json::Owned {
+    let mut row = json::Owned::empty_object();
+    row.edit().set_xy(p);
+    row
+}
+
 #[no_mangle]
-pub unsafe extern "C" fn point(p: V) -> *mut Json {
-    let j = node(OBJECT);
-    setxy(j, p);
-    j
+pub extern "C" fn point(p: V) -> *mut Json {
+    owned_point(p).into_raw()
 }
 
 unsafe fn ring_node(points: impl Iterator<Item = V>) -> *mut Json {

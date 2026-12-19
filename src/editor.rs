@@ -5559,7 +5559,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             special = dim_grip(app().sel.get(), app().mouse.get());
         }
         if special == 0 && selection_count() == 1 {
-            special = ring_grip(editable_ring(app().sel.get()), app().mouse.get());
+            special = selected_grip(app().sel.get(), app().mouse.get());
         }
         if special == GRIP_CONNECT {
             reset_wiring();

@@ -15178,15 +15178,18 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         draft_walk(&raw mut d);
     }
     let grip: f64 = ((2 * PALETTE.get().handle_size + 1) as f64) / tool_zoom();
-    let ring: *mut Json =
+    // Own the selected vertices for the full pass, including the drag
+    // preview. A later message may replace the automatic site boundary.
+    let handles =
         if app().tool.get() == SELECT_TOOL && selection_count() == 1 && !app().printing.get() {
-            editable_ring(app().sel.get())
+            selected_handles(app().sel.get())
         } else {
-            null_mut::<Json>()
+            PathHandles::default()
         };
-    let run: bool = !ring.is_null() && !run_info(app().sel.get()).is_null();
-    let site: bool = !ring.is_null() && (site_is_path(app().sel.get()) as i32) != 0;
-    let open_ring: bool = !ring.is_null() && (open_edit_path(app().sel.get()) as i32) != 0;
+    let mut ring = handles.points;
+    let run = !ring.is_empty() && handles.run;
+    let site = !ring.is_empty() && handles.site;
+    let open_ring = !ring.is_empty() && handles.open;
     let cad_item: bool = selection_count() == 1 && (cad_selected(app().sel.get()) as i32) != 0;
     if (cad_item as i32) != 0
         && (is(
@@ -15195,7 +15198,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             c"line".as_ptr().cast_mut(),
         ) as i32)
             != 0
-        && count(ring) == 2
+        && ring.len() == 2
         && (option(
             app().prefs.get(),
             c"temporaryDimensions".as_ptr().cast_mut(),
@@ -15203,19 +15206,14 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         ) as i32)
             != 0
     {
-        dimension(
-            &raw mut d,
-            xy(at(ring, 0)),
-            xy(at(ring, 1)),
-            (-18i32 as f64) / tool_zoom(),
-        );
+        dimension(&raw mut d, ring[0], ring[1], (-18i32 as f64) / tool_zoom());
     }
     {
-        let mut i: i32 = 0;
-        while i < count(ring) {
+        let mut i = 0;
+        while i < ring.len() {
             {
-                let a: V = xy(at(ring, i));
-                let b: V = xy(at(ring, (i + 1) % count(ring)));
+                let a: V = ring[i];
+                let b: V = ring[(i + 1) % ring.len()];
                 let mut q: [V; 4] = [V::default(); 4];
                 footprint(a, 0.0f64, grip, grip, &raw mut q as *mut V);
                 path(
@@ -15233,7 +15231,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                         c"polyline".as_ptr().cast_mut(),
                     ) as i32)
                         != 0)
-                    && (!open_ring || i + 1 < count(ring))
+                    && (!open_ring || i + 1 < ring.len())
                     && dist(a, b) * tool_zoom()
                         >= ((if (run as i32) != 0 {
                             36
@@ -16100,7 +16098,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     run_plan(&raw mut d, draft, 0, true);
                 }
                 drop(draft);
-            } else if !ring.is_null()
+            } else if !ring.is_empty()
                 && !get(app().sel.get(), c"speed".as_ptr().cast_mut()).is_null()
                 && !get(app().sel.get(), c"points".as_ptr().cast_mut()).is_null()
             {
@@ -16114,13 +16112,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     draw_walk(&raw mut d, draft, true);
                 }
                 drop(draft);
-            } else if !ring.is_null() {
-                let mut q = points(ring);
-                preview_ring(&mut q, app().handle.get(), a, b);
+            } else if !ring.is_empty() {
+                preview_ring(&mut ring, app().handle.get(), a, b);
                 path(
                     &raw mut d,
-                    &q,
-                    !open_edit_path(app().sel.get()),
+                    &ring,
+                    !open_ring,
                     PALETTE.get().line,
                     u32::MAX,
                     2,

@@ -634,46 +634,59 @@ pub unsafe extern "C" fn entity_group(p: *mut Json, item: *mut Json) -> *mut i8 
     return entity_position(p, item, &raw mut position);
 }
 
+/// Locate an item by identity without borrowing any storage from the
+/// editor. The group names are static and the index is relative to its list.
+pub(crate) fn entity_location(
+    plan: PlanRef<'_>,
+    item: PlanRef<'_>,
+) -> Option<(&'static CStr, i32)> {
+    if item.is_null() {
+        return None;
+    }
+    if item.same_node(plan.field(c"foundation")) && item.flag(c"built") {
+        return Some((c"foundation", -1));
+    }
+    let find = |owner: PlanRef<'_>, groups: &[&'static CStr]| {
+        groups.iter().find_map(|&group| {
+            owner
+                .field(group)
+                .child_index(item.as_ptr().cast_mut())
+                .map(|i| (group, i))
+        })
+    };
+    if let Some(found) = find(plan, &COLLECTIONS) {
+        return Some(found);
+    }
+    let terrain = plan.field(c"terrain");
+    if item.same_node(terrain) {
+        return Some((c"terrain", -1));
+    }
+    find(plan, &[c"livingAreaLabels", c"sunShadows"])
+        .or_else(|| find(terrain, &[c"points", c"lines", c"modifiers", c"breaks"]))
+}
+
+/// # Safety
+/// Inputs are null or readable nodes. A non-null index must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn entity_position(
     p: *mut Json,
     item: *mut Json,
     index: *mut i32,
 ) -> *mut i8 {
-    (*index) = -1i32;
-    if item.is_null() {
-        return c"".as_ptr().cast_mut();
+    let found = unsafe { entity_location(PlanRef::from_raw(p), PlanRef::from_raw(item)) };
+    let (group, slot) = found.unwrap_or_else(|| {
+        // SAFETY: transient room labels are owned by the active editor, not
+        // stored in the drawing. Check their identities only on this thread.
+        if !item.is_null() && on_editor_thread() && unsafe { automatic_room(item) } {
+            (c"roomTags", -1)
+        } else {
+            (c"", -1)
+        }
+    });
+    if !index.is_null() {
+        unsafe { index.write(slot) };
     }
-    if item == get(p, c"foundation".as_ptr().cast_mut()) && flag(item, c"built".as_ptr().cast_mut())
-    {
-        return c"foundation".as_ptr().cast_mut();
-    }
-    let find = |owner: PlanRef<'_>, groups: &[&'static CStr]| {
-        groups.iter().find_map(|group| {
-            let found = owner.field(group).child_index(item)?;
-            Some((group.as_ptr().cast_mut(), found))
-        })
-    };
-    let p = PlanRef::from_raw(p);
-    if let Some((group, found)) = find(p, &COLLECTIONS) {
-        (*index) = found;
-        return group;
-    }
-    let t = p.field(c"terrain");
-    if std::ptr::eq(t.as_ptr(), item) {
-        return c"terrain".as_ptr().cast_mut();
-    }
-    if let Some((group, found)) = find(p, &[c"livingAreaLabels", c"sunShadows"])
-        .or_else(|| find(t, &[c"points", c"lines", c"modifiers", c"breaks"]))
-    {
-        (*index) = found;
-        return group;
-    }
-    if automatic_room(item) {
-        c"roomTags".as_ptr().cast_mut()
-    } else {
-        c"".as_ptr().cast_mut()
-    }
+    group.as_ptr().cast_mut()
 }
 
 #[no_mangle]
@@ -4097,7 +4110,7 @@ pub(crate) fn normalize_ring(mut pts: PlanEdit<'_>) -> bool {
     ok
 }
 
-fn simple_outline(q: &[V]) -> bool {
+pub(crate) fn simple_outline(q: &[V]) -> bool {
     let n = q.len();
     if n < 3 || outline_area(q) < 1.0 {
         return false;
