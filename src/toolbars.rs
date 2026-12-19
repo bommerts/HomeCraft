@@ -793,15 +793,15 @@ unsafe fn append_setting(m: *mut c_void, code: i32, label: *mut u16, active: boo
 
 // An uninserted popup always belongs to this thread, including on an
 // early return after a nested menu message. A parent takes it on success.
-struct ToolMenu(std::ptr::NonNull<c_void>);
+pub(crate) struct ToolMenu(std::ptr::NonNull<c_void>);
 
 impl ToolMenu {
-    fn new() -> Option<Self> {
+    pub(crate) fn new() -> Option<Self> {
         // SAFETY: no inputs. Windows transfers ownership of a new menu.
         std::ptr::NonNull::new(unsafe { CreatePopupMenu() }).map(Self)
     }
 
-    fn raw(&self) -> *mut c_void {
+    pub(crate) fn raw(&self) -> *mut c_void {
         self.0.as_ptr()
     }
 

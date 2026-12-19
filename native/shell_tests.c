@@ -2942,6 +2942,49 @@ static RECT tab_rect(int index) {
     CHECK(TabCtrl_GetItemRect(app.tab, index, &r) && r.right > r.left && r.bottom > r.top);
     return r;
 }
+static void reuse_view_slot(void) {
+    int slot = view_active();
+    CHECK(slot && view_count() == 2);
+    CHECK(view_command(VIEW_CLOSE) && view_count() == 1);
+    CHECK(view_open(ISO_VIEW, NULL, true) && view_active() == slot);
+}
+static LRESULT CALLBACK replace_tab_on_message(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id0,
+                                                DWORD_PTR data) {
+    if (msg != (UINT)data)
+        return DefSubclassProc(h, msg, wp, lp);
+    CHECK(RemoveWindowSubclass(h, replace_tab_on_message, id0));
+    LRESULT result = DefSubclassProc(h, msg, wp, lp);
+    reuse_view_slot();
+    return result;
+}
+static void exercise_tab_reentry(void) {
+    CHECK(view_count() == 1);
+    CHECK(view_open(ORBIT_VIEW, NULL, true));
+    RECT r = tab_rect(1);
+    LPARAM close = MAKELPARAM(r.right - 11, r.top + 10);
+    SendMessageW(app.tab, WM_LBUTTONDOWN, MK_LBUTTON, close);
+    CHECK(GetCapture() == app.tab);
+    CHECK(SetWindowSubclass(app.tab, replace_tab_on_message, 401, WM_CAPTURECHANGED));
+    SendMessageW(app.tab, WM_LBUTTONUP, 0, close);
+    CHECK(!GetCapture() && view_count() == 2 && app.view == ISO_VIEW);
+    CHECK(SetWindowSubclass(app.tab, replace_tab_on_message, 402, TCM_HITTEST));
+    r = tab_rect(1);
+    SendMessageW(app.tab, WM_MBUTTONDOWN, 0, MAKELPARAM(r.left + 12, r.top + 8));
+    CHECK(view_count() == 2 && app.view == ISO_VIEW);
+    before_popup_answer = reuse_view_slot;
+    choose_popup(app.tab, L"Close View");
+    CHECK(!before_popup_answer && view_count() == 2 && app.view == ISO_VIEW);
+    r = tab_rect(1);
+    close = MAKELPARAM(r.right - 11, r.top + 10);
+    SendMessageW(app.tab, WM_LBUTTONDOWN, MK_LBUTTON, close);
+    CHECK(GetCapture() == app.tab);
+    views_init();
+    CHECK(!GetCapture() && view_count() == 1);
+    CHECK(view_open(ISO_VIEW, NULL, true));
+    SendMessageW(app.tab, WM_LBUTTONUP, 0, close);
+    CHECK(view_count() == 2 && app.view == ISO_VIEW);
+    CHECK(view_command(VIEW_CLOSE) && view_count() == 1);
+}
 static void view_commands(void) {
     command(NEW_PLAN);
     CHECK(view_count() == 1 && child_shown(app.view_list));
@@ -3024,6 +3067,7 @@ static void view_commands(void) {
     command(ORBIT_VIEW);
     choose_popup(app.tab, L"Close All Views");
     CHECK(!view_active() && view_count() == 1);
+    exercise_tab_reentry();
     command(DOCK_RESTORE);
     check_ui_idle();
 }

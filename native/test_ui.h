@@ -108,6 +108,7 @@ bool native_file(wchar_t *path, bool save, const wchar_t *ext, const wchar_t *fi
     return true;
 }
 static const wchar_t *popup_action;
+static void (*before_popup_answer)(void);
 static inline void expect_popup(const wchar_t *prefix) {
     CHECK(prefix && !popup_action);
     popup_action = prefix;
@@ -141,6 +142,11 @@ int native_popup(HMENU menu, UINT flags, int x, int y, HWND owner) {
         exit(1);
     }
     popup_action = NULL;
+    if (before_popup_answer) {
+        void (*run)(void) = before_popup_answer;
+        before_popup_answer = NULL;
+        run();
+    }
     if (cmd && !(flags & TPM_RETURNCMD)) {
         PostMessageW(owner, WM_COMMAND, cmd, 0);
         return TRUE;
@@ -241,6 +247,6 @@ bool native_print(HWND owner, const wchar_t *name, PreparePrint prepare, PrintPa
 }
 static void check_ui_idle(void) {
     CHECK(!print_test.name && !verify_copy && !verify_dib && !folder_expected);
-    CHECK(!dialog_test && !answer_count && !file_answers && !before_file_answer && !popup_action);
+    CHECK(!dialog_test && !answer_count && !file_answers && !before_file_answer && !popup_action && !before_popup_answer);
 }
 #endif
