@@ -4239,26 +4239,22 @@ unsafe fn extras(s: *mut Scene, l: *mut Json, f: *mut Faces) {
                                 );
                                 drop(cuts);
                             } else if k == 2 {
-                                let top: f64 = base + beam_top((*s).lib, p, l, f, o);
-                                let wrap: bool = (is(
-                                    o,
-                                    c"material".as_ptr().cast_mut(),
-                                    c"drywall".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                    && !(*s).framing;
-                                let boards: i32 = if (wrap as i32) != 0 || beam_size(o) == 0 {
+                                let row = PlanRef::from_raw(o);
+                                let top = base
+                                    + beam_elevation(
+                                        SurfaceLookup::read((*s).lib, p),
+                                        PlanRef::from_raw(l),
+                                        FaceView::from_raw(f),
+                                        row,
+                                    );
+                                let wrap = row.is(c"material", c"drywall") && !(*s).framing;
+                                let boards = if wrap || nominal_beam_size(row) == 0 {
                                     1
                                 } else {
-                                    (clamp(
-                                        round(num(o, c"plies".as_ptr().cast_mut())),
-                                        1.0f64,
-                                        8.0f64,
-                                    ) as i32)
+                                    clamp(round(row.num(c"plies")), 1., 8.) as i32
                                 };
-                                let normal: V = perp(unit(vec(o)));
-                                let width: f64 =
-                                    num(o, c"width".as_ptr().cast_mut()) / (boards as f64);
+                                let normal = perp(unit(row.direction()));
+                                let width = row.num(c"width") / f64::from(boards);
                                 let rgb: u32 = finish(
                                     s,
                                     o,

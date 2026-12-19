@@ -1,89 +1,95 @@
 use crate::*;
 use std::ffi::{CStr, CString};
 static BEAM_DEPTHS: [f64; 5] = [3.5f64, 5.5f64, 7.25f64, 9.25f64, 11.25f64];
-#[no_mangle]
-pub unsafe extern "C" fn beam_size(o: *mut Json) -> i32 {
-    let o = PlanRef::from_raw(o);
-
-    if fabs(o.num(c"width") - o.num(c"plies") * 1.5f64) > 0.059999f64 || o.num(c"plies") < 1.0f64 {
+pub(crate) fn nominal_beam_size(beam: PlanRef<'_>) -> i32 {
+    let plies = beam.num(c"plies");
+    if plies < 1. || (beam.num(c"width") - plies * 1.5).abs() > 0.059999 {
         return 0;
     }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[f64; 5]>() / size_of::<f64>()) as i32)) {
-            if (fabs(o.num(c"depth") - BEAM_DEPTHS[i as usize]) < 0.06f64) {
-                return 4 + 2 * i;
-            }
-            i += 1;
-        }
-    }
-    return 0;
+    let depth = beam.num(c"depth");
+    BEAM_DEPTHS
+        .iter()
+        .position(|&d| (depth - d).abs() < 0.06)
+        .map_or(0, |i| 4 + 2 * i as i32)
 }
 
+/// # Safety
+/// The row is null or readable for this lookup.
 #[no_mangle]
-pub unsafe extern "C" fn beam_label(o: *mut Json, custom: bool, name: *mut i8) {
-    let n: i32 = beam_size(o);
-    let plies: i32 = clamp(round(num(o, c"plies".as_ptr().cast_mut())), 1.0f64, 8.0f64) as i32;
-    let mut label: *mut i8 = text(o, c"label".as_ptr().cast_mut());
-    {
-        let place = &raw mut label;
-        *place = (*place).offset(strspn(label, c" \t\r\n".as_ptr().cast_mut()) as isize);
-        *place
-    };
-    if (custom as i32) != 0 && (*label as i32) != 0 {
-        snprintf(name, 256usize, c"%s".as_ptr().cast_mut(), label);
-        let mut len: usize = strlen(name);
-        while len != 0
-            && !strchr(
-                c" \t\r\n".as_ptr().cast_mut(),
-                *name.offset((len - 1usize) as isize) as i32,
-            )
-            .is_null()
-        {
-            (*name.offset({
-                len -= 1;
-                len
-            } as isize)) = 0 as i8;
+pub unsafe extern "C" fn beam_size(o: *mut Json) -> i32 {
+    nominal_beam_size(unsafe { PlanRef::from_raw(o) })
+}
+
+pub(crate) fn beam_description(beam: PlanRef<'_>, custom: bool) -> CString {
+    if custom {
+        let whitespace = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
+        let bytes = beam.text(c"label").to_bytes();
+        if let Some(start) = bytes.iter().position(|&b| !whitespace(b)) {
+            // Keep the same byte limit and trimming order as the file
+            // and drawing interfaces, including old non-UTF-8 labels.
+            let text = &bytes[start..];
+            let text = &text[..text.len().min(255)];
+            let length = text
+                .iter()
+                .rposition(|&b| !whitespace(b))
+                .map_or(0, |i| i + 1);
+            return CString::new(&text[..length]).unwrap_or_default();
         }
-    } else if n != 0 {
+    }
+    let nominal = nominal_beam_size(beam);
+    let caption = if nominal != 0 {
+        let plies = clamp(round(beam.num(c"plies")), 1., 8.) as i32;
         if plies > 1 {
-            snprintf(
-                name,
-                256usize,
-                c"%d-2x%d BEAM".as_ptr().cast_mut(),
-                plies,
-                n,
-            );
+            format!("{plies}-2x{nominal} BEAM")
         } else {
-            snprintf(name, 256usize, c"2x%d BEAM".as_ptr().cast_mut(), n);
+            format!("2x{nominal} BEAM")
         }
     } else {
-        let mut w: [i8; 64] = [0; 64];
-        let mut h: [i8; 64] = [0; 64];
-        format_length(
-            &raw mut w as *mut i8,
-            num(o, c"width".as_ptr().cast_mut()),
-            INCHES,
-            8,
-        );
-        format_length(
-            &raw mut h as *mut i8,
-            num(o, c"depth".as_ptr().cast_mut()),
-            INCHES,
-            8,
-        );
-        w[strcspn(&raw mut w as *mut i8, c"\"".as_ptr().cast_mut()) as usize] = 0 as i8;
-        h[strcspn(&raw mut h as *mut i8, c"\"".as_ptr().cast_mut()) as usize] = 0 as i8;
-        snprintf(
-            name,
-            256usize,
-            c"%sx%s BEAM".as_ptr().cast_mut(),
-            &raw mut w as *mut i8,
-            &raw mut h as *mut i8,
-        );
+        let inches = |key: &CStr| measurement_text(beam.num(key), INCHES, 8, -1);
+        let width = inches(c"width");
+        let depth = inches(c"depth");
+        format!(
+            "{}x{} BEAM",
+            width.trim_end_matches('"'),
+            depth.trim_end_matches('"')
+        )
+    };
+    CString::new(caption).unwrap_or_default()
+}
+
+/// # Safety
+/// The row must be readable. A non-null output must hold 256 bytes.
+/// Complete the read before writing any bytes to the caller.
+#[no_mangle]
+pub unsafe extern "C" fn beam_label(o: *mut Json, custom: bool, name: *mut i8) {
+    if name.is_null() {
+        return;
+    }
+    let label = beam_description(unsafe { PlanRef::from_raw(o) }, custom);
+    let len = label.count_bytes().min(255);
+    // SAFETY: the caption has separate storage. Include a terminator
+    // within the caller's fixed capacity.
+    unsafe {
+        std::ptr::copy_nonoverlapping(label.as_ptr(), name, len);
+        name.add(len).write(0);
     }
 }
 
+pub(crate) fn beam_elevation(
+    lookup: SurfaceLookup<'_>,
+    level: PlanRef<'_>,
+    faces: FaceView<'_>,
+    beam: PlanRef<'_>,
+) -> f64 {
+    if beam.field(c"top").kind() == NUMBER {
+        return beam.num(c"top");
+    }
+    let mid = mul(add(beam.point(c"a"), beam.point(c"b")), 0.5);
+    room_heights(lookup, level, faces, mid).ceiling
+}
+
+/// # Safety
+/// The scene, floor, face graph and beam are readable for this query.
 #[no_mangle]
 pub unsafe extern "C" fn beam_top(
     lib: Library,
@@ -92,18 +98,14 @@ pub unsafe extern "C" fn beam_top(
     faces: *mut Faces,
     o: *mut Json,
 ) -> f64 {
-    let beam = PlanRef::from_raw(o);
-    if beam.field(c"top").kind() == NUMBER {
-        return beam.num(c"top");
+    unsafe {
+        beam_elevation(
+            SurfaceLookup::read(lib, p),
+            PlanRef::from_raw(level),
+            FaceView::from_raw(faces),
+            PlanRef::from_raw(o),
+        )
     }
-    let mid = mul(add(beam.point(c"a"), beam.point(c"b")), 0.5);
-    room_heights(
-        SurfaceLookup::read(lib, p),
-        PlanRef::from_raw(level),
-        FaceView::from_raw(faces),
-        mid,
-    )
-    .ceiling
 }
 
 pub(crate) fn structural_item(row: PlanRef<'_>) -> i32 {
@@ -453,56 +455,129 @@ unsafe fn structure_tool(cmd: i32) -> bool {
     return true;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn beam_settings(o: *mut Json, a: V, b: V) {
-    let mut t: BeamPreset = app().beam_preset.get();
-    if t.plies == 0 {
-        t = BeamPreset {
-            width: 4.5f64,
-            depth: 9.25f64,
+pub(crate) fn apply_beam_preset(mut beam: PlanEdit<'_>, preset: BeamPreset, a: V, b: V) {
+    let preset = if preset.plies == 0 {
+        BeamPreset {
+            width: 4.5,
+            depth: 9.25,
             plies: 3,
             ..Default::default()
-        };
-    }
-    setpt(o, c"a".as_ptr().cast_mut(), a);
-    setpt(o, c"b".as_ptr().cast_mut(), b);
-    setnum(o, c"plies".as_ptr().cast_mut(), t.plies as f64);
-    setnum(o, c"width".as_ptr().cast_mut(), t.width);
-    setnum(o, c"depth".as_ptr().cast_mut(), t.depth);
-    setstr(
-        o,
-        c"material".as_ptr().cast_mut(),
-        if (t.drywall as i32) != 0 {
-            c"drywall".as_ptr().cast_mut()
-        } else {
-            c"wood".as_ptr().cast_mut()
-        },
-    );
-    if t.fixed {
-        setnum(o, c"top".as_ptr().cast_mut(), t.top);
+        }
     } else {
-        unset(o, c"top".as_ptr().cast_mut());
+        preset
+    };
+    beam.set_point(c"a", a);
+    beam.set_point(c"b", b);
+    beam.set_number(c"plies", f64::from(preset.plies));
+    beam.set_number(c"width", preset.width);
+    beam.set_number(c"depth", preset.depth);
+    beam.set_text(
+        c"material",
+        if preset.drywall { c"drywall" } else { c"wood" },
+    );
+    if preset.fixed {
+        beam.set_number(c"top", preset.top)
+    } else {
+        beam.unset(c"top");
     }
 }
 
+/// # Safety
+/// The active editor owns the preset and lends an editable row.
+#[no_mangle]
+pub unsafe extern "C" fn beam_settings(o: *mut Json, a: V, b: V) {
+    if !editor_available() {
+        return;
+    }
+    apply_beam_preset(
+        unsafe { PlanEdit::from_raw(o) },
+        app().beam_preset.get(),
+        a,
+        b,
+    );
+}
+
+#[derive(Clone, Copy)]
+enum BeamStock {
+    Board(f64),
+    Solid,
+    Unknown,
+}
+impl BeamStock {
+    fn read(name: &CStr) -> Self {
+        let Some(digits) = name.to_bytes().strip_prefix(b"2x") else {
+            return Self::Solid;
+        };
+        // The old stock list interprets a decimal prefix as a nominal
+        // dimension. Ignore out-of-range and overflowing dimensions.
+        let digits = digits.trim_ascii_start();
+        let digits = digits.strip_prefix(b"+").unwrap_or(digits);
+        let number = digits
+            .iter()
+            .copied()
+            .take_while(u8::is_ascii_digit)
+            .try_fold(0i32, |n, b| {
+                n.checked_mul(10)?.checked_add(i32::from(b - b'0'))
+            });
+        number
+            .and_then(|n| usize::try_from((n - 4) / 2).ok())
+            .and_then(|index| BEAM_DEPTHS.get(index))
+            .map_or(Self::Unknown, |&d| Self::Board(d))
+    }
+
+    fn apply(self, mut beam: PlanEdit<'_>) {
+        match self {
+            Self::Board(depth) => {
+                beam.set_number(c"width", beam.view().num(c"plies") * 1.5);
+                beam.set_number(c"depth", depth);
+            }
+            Self::Solid => {
+                if nominal_beam_size(beam.view()) != 0 && beam.view().num(c"plies") == 1. {
+                    beam.set_number(c"width", 3.5);
+                }
+                beam.set_number(c"plies", 1.);
+            }
+            Self::Unknown => {}
+        }
+    }
+}
+
+/// # Safety
+/// The beam must be writable. A non-null name must be terminated. It
+/// may be a field of the beam itself, so resolve it before the edit.
 #[no_mangle]
 pub unsafe extern "C" fn beam_stock(t: *mut Json, stock: *mut i8) {
-    if (*stock.offset(0isize) as i32) == 50 && (*stock.offset(1isize) as i32) == 120 {
-        let idx: i32 = (atoi(stock.offset(2isize)) - 4) / 2;
-        if (idx >= 0 && idx < ((size_of::<[f64; 5]>() / size_of::<f64>()) as i32)) {
-            setnum(
-                t,
-                c"width".as_ptr().cast_mut(),
-                num(t, c"plies".as_ptr().cast_mut()) * 1.5f64,
-            );
-            setnum(t, c"depth".as_ptr().cast_mut(), BEAM_DEPTHS[idx as usize]);
-        }
-    } else {
-        if beam_size(t) != 0 && num(t, c"plies".as_ptr().cast_mut()) == 1.0f64 {
-            setnum(t, c"width".as_ptr().cast_mut(), 3.5f64);
-        }
-        setnum(t, c"plies".as_ptr().cast_mut(), 1.0f64);
+    if stock.is_null() {
+        return;
     }
+    let choice = BeamStock::read(unsafe { CStr::from_ptr(stock) });
+    choice.apply(unsafe { PlanEdit::from_raw(t) });
+}
+
+#[test]
+fn beam_labels_and_sizes_respect_the_legacy_limits() {
+    let mut beam = json::Owned::empty_object();
+    apply_beam_preset(beam.edit(), BeamPreset::default(), v(10., 5.), v(22., 35.));
+    assert_eq!(
+        beam_description(beam.view(), true).as_c_str(),
+        c"3-2x10 BEAM"
+    );
+    beam.edit().set_text(c"label", c"  \tlabel  \r\n");
+    assert_eq!(beam_description(beam.view(), true).as_c_str(), c"label");
+    beam.edit()
+        .set_text(c"label", &CString::new(vec![b'X'; 300]).unwrap());
+    assert_eq!(beam_description(beam.view(), true).count_bytes(), 255);
+    let before = beam.view().stamp(0);
+    for key in [c"2x", c"2x-2", c"2x99999999999999999999999", c"2x14"] {
+        BeamStock::read(key).apply(beam.edit());
+        assert_eq!(beam.view().stamp(0), before);
+    }
+    BeamStock::read(c"2x8").apply(beam.edit());
+    assert_eq!(nominal_beam_size(beam.view()), 8);
+    assert_eq!(
+        beam_description(beam.view(), false).as_c_str(),
+        c"3-2x8 BEAM"
+    );
 }
 
 #[no_mangle]

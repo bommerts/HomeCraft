@@ -5384,52 +5384,48 @@ unsafe fn circuit_overlay(d: *mut Draw) {
     }
 }
 
-unsafe fn beam_plan(d: *mut Draw, o: *mut Json, preview: bool) {
-    if length(vec(o)) < 0.5f64 {
+fn beam_plan(canvas: &mut PlanCanvas<'_>, beam: PlanRef<'_>, preview: bool) {
+    let direction = beam.direction();
+    if length(direction) < 0.5 {
         return;
     }
-    let a: V = pt(o, c"a".as_ptr().cast_mut());
-    let b: V = pt(o, c"b".as_ptr().cast_mut());
-    let u: V = unit(vec(o));
-    let n: V = mul(perp(u), num(o, c"width".as_ptr().cast_mut()) * 0.5f64);
-    let mut q: [V; 4] = [add(a, n), add(b, n), sub(b, n), sub(a, n)];
-    let col: u32 = (if (preview as i32) != 0 {
+    let a = beam.point(c"a");
+    let b = beam.point(c"b");
+    let u = unit(direction);
+    let half = beam.num(c"width") * 0.5;
+    let n = mul(perp(u), half);
+    let corners = [add(a, n), add(b, n), sub(b, n), sub(a, n)];
+    let ink = if preview {
         PALETTE.get().line
     } else {
-        ((((125u8 as i32) | (((89u8 as u16) as i32) << 8)) as u32) | ((58u8 as u32) << 16))
-    });
-    if (*d).dc.is_null() {
-        path(d, &q, true, col, col, 1);
-    } else {
-        {
-            let mut j: i32 = 0;
-            while j < 4 {
-                dashed(d, q[j as usize], q[((j + 1) % 4) as usize], col);
-                j += 1;
-            }
-        }
-        let mut angle: f64 = atan2(u.y, u.x);
-        if angle > 3.141592653589793f64 / 2.0f64 || angle < (-3.141592653589793f64) / 2.0f64 {
-            angle += 3.141592653589793f64;
-        }
-        let mut title: [i8; 256] = [0; 256];
-        beam_label(o, true, &raw mut title as *mut i8);
-        let pos: V = add(
-            mul(add(a, b), 0.5f64),
-            mul(
-                v(sin(angle), -cos(angle)),
-                num(o, c"width".as_ptr().cast_mut()) * 0.5f64 + 5.0f64,
-            ),
-        );
-        rotated_caption(
-            d,
-            pos,
-            &raw mut title as *mut i8,
-            px(clamp(6.0f64 * tool_zoom(), 8.0f64, 60.0f64)),
-            col,
-            angle,
-        );
+        125 | (89 << 8) | (58 << 16)
+    };
+    if !canvas.on_dc() {
+        canvas.polygon(&corners, ink, ink);
+        return;
     }
+    for (&a, &b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+        canvas.dash(a, b, ink);
+    }
+    let mut angle = atan2(u.y, u.x);
+    if angle.abs() > std::f64::consts::FRAC_PI_2 {
+        angle += std::f64::consts::PI
+    }
+    let position = add(
+        mul(add(a, b), 0.5),
+        mul(v(sin(angle), -cos(angle)), half + 5.),
+    );
+    canvas.caption(
+        position,
+        &beam_description(beam, true),
+        px(clamp(6. * tool_zoom(), 8., 60.)),
+        ink,
+        angle,
+        false,
+        false,
+        false,
+        6,
+    );
 }
 
 // Half-open edge crossings prevent counting a shared vertex twice.
@@ -5874,7 +5870,11 @@ unsafe fn linework(d: *mut Draw) {
                                 }
                             }
                             if k == 2 {
-                                beam_plan(d, o, false);
+                                beam_plan(
+                                    &mut PlanCanvas::bind(&mut *d),
+                                    PlanRef::from_raw(o),
+                                    false,
+                                );
                             } else if k == 4 {
                                 stair_plan(d, o, false);
                             } else if k == 5 {
@@ -14350,10 +14350,9 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 app().variant.get() >= CURVE_EXT && app().variant.get() <= CURVE_PONY,
             );
         } else if app().tool.get() == BEAM {
-            let draft: *mut Json = node(OBJECT);
-            beam_settings(draft, a, b);
-            beam_plan(&raw mut d, draft, true);
-            drop(draft);
+            let mut draft = json::Owned::empty_object();
+            apply_beam_preset(draft.edit(), app().beam_preset.get(), a, b);
+            beam_plan(&mut PlanCanvas::bind(&mut d), draft.view(), true);
         } else if site_shape_tool(app().variant.get()) {
             let pts: *mut Json = site_shape(app().variant.get(), a, b);
             site_preview_plan(&raw mut d, pts);

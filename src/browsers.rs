@@ -4804,18 +4804,17 @@ unsafe fn next_placement(b: *mut Browser) {
                 break 'cases1;
             }
             NEW_BEAM_OPTIONS => {
-                let beam: *mut Json = node(OBJECT);
-                beam_settings(beam, app().mouse.get(), app().mouse.get());
-                let mut label: [i8; 256] = [0; 256];
-                beam_label(beam, false, &raw mut label as *mut i8);
+                let mut beam = json::Owned::empty_object();
+                let at = app().mouse.get();
+                apply_beam_preset(beam.edit(), app().beam_preset.get(), at, at);
+                let label = beam_description(beam.view(), false);
                 info_row(
                     b,
                     g,
                     c"new-stock".as_ptr().cast_mut(),
                     c"Size".as_ptr().cast_mut(),
-                    &raw mut label as *mut i8,
+                    label.as_ptr().cast_mut(),
                 );
-                drop(beam);
                 command_row(
                     b,
                     g,

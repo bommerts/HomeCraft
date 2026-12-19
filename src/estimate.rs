@@ -4247,7 +4247,8 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
                                     3 => {
                                         let d: f64 = num(o, c"depth".as_ptr().cast_mut());
                                         let plies: f64 = num(o, c"plies".as_ptr().cast_mut());
-                                        let size: i32 = beam_size(o);
+                                        let beam = PlanRef::from_raw(o);
+                                        let size = nominal_beam_size(beam);
                                         let mut price: [f64; 5] =
                                             [0.7f64, 1.05f64, 1.35f64, 1.75f64, 2.4f64];
                                         if size != 0 {
@@ -4267,7 +4268,7 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
                                                 d,
                                             );
                                         }
-                                        beam_label(o, false, &raw mut name as *mut i8);
+                                        copy_label(&mut name, &beam_description(beam, false));
                                         rate(
                                             quantity(
                                                 rows,

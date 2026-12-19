@@ -432,21 +432,17 @@ unsafe fn level_blocks(
         rails.guards(library, plan, index, Some(graph));
         rail_blocks(world, &rails);
     }
+    let lookup = SurfaceLookup {
+        plan,
+        library,
+        loaded: library,
+    };
     for beam in plan
         .field(c"beams")
         .children()
         .filter(|b| b.is(c"levelId", level.id()))
     {
-        let top = base
-            + unsafe {
-                beam_top(
-                    lib,
-                    plan.as_ptr().cast_mut(),
-                    level.as_ptr().cast_mut(),
-                    faces,
-                    beam.as_ptr().cast_mut(),
-                )
-            };
+        let top = base + beam_elevation(lookup, level, graph, beam);
         world.block(
             beam.point(c"a"),
             beam.point(c"b"),
@@ -455,11 +451,6 @@ unsafe fn level_blocks(
             top,
         );
     }
-    let lookup = SurfaceLookup {
-        plan,
-        library,
-        loaded: library,
-    };
     object_blocks(world, lookup, level);
     // SAFETY: these native countertop results are read and released
     // before the drawing or the level can change.

@@ -3454,7 +3454,7 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
             return;
         }
         o = create(p, c"beams".as_ptr().cast_mut(), l);
-        beam_settings(o, a, b);
+        apply_beam_preset(PlanEdit::from_raw(o), app().beam_preset.get(), a, b);
     } else if t >= COLD && t <= DUCT {
         let mut kinds: [*mut i8; 4] = [
             c"cold".as_ptr().cast_mut(),
