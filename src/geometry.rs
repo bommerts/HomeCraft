@@ -447,7 +447,17 @@ unsafe fn grow_item(b: &mut Bounds, plan: *mut Json, level: *mut i8, group: &CSt
         return;
     }
     match group {
-        b"dimensions" => return grow_box(b, dim_bounds(plan, x)),
+        b"dimensions" => {
+            return grow_box(
+                b,
+                DimensionLayout::new(
+                    PlanRef::from_raw(scene_library().data),
+                    PlanRef::from_raw(plan),
+                    PlanRef::from_raw(x),
+                )
+                .bounds(),
+            )
+        }
         b"cadImports" => return grow_box(b, imported_bounds(plan, x)),
         b"cadBlocks" => return grow_box(b, cad_block_bounds(plan, x)),
         b"cadShapes" => return include_cad(b, x),

@@ -183,7 +183,12 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         && get(o, c"wallId".as_ptr().cast_mut()).is_null()
         && strcmp(entity_group(plan(), o), c"dimensions".as_ptr().cast_mut()) == 0
     {
-        return dim_bounds(plan(), o);
+        return DimensionLayout::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(o),
+        )
+        .bounds();
     }
     if !get(o, c"def".as_ptr().cast_mut()).is_null() && !get(o, c"at".as_ptr().cast_mut()).is_null()
     {

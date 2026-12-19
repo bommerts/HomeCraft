@@ -2473,227 +2473,165 @@ unsafe fn line_head(
     );
 }
 
-unsafe fn center_mark(d: *mut Draw, a: V, size: f64, angle: f64, ink: u32) {
-    let mut c: [V; 15] = [V::default(); 15];
-    let r: f64 = size * 0.42f64;
-    {
-        let mut j: i32 = 0;
-        while j < 15 {
-            c[j as usize] = add(
-                a,
-                rotate(
-                    v(r, 0.0f64),
-                    angle - 3.141592653589793f64 * (0.28f64 + ((j as f64) * 1.44f64) / 14.0f64),
-                ),
-            );
-            j += 1;
-        }
-    }
-    path(d, &c, false, ink, 4294967295u32, 1);
-    let b: V = add(a, rotate(v((-0.05f64) * r, 1.05f64 * r), angle));
-    segment(
-        d,
-        add(a, rotate(v((-0.05f64) * r, (-1.05f64) * r), angle)),
-        b,
-        ink,
-        1,
-    );
-    segment(d, b, add(b, rotate(v(0.8f64 * r, 0.0f64), angle)), ink, 1);
+fn center_mark(canvas: &mut PlanCanvas<'_>, a: V, size: f64, angle: f64, ink: u32) {
+    let r = size * 0.42;
+    let points: [V; 15] = std::array::from_fn(|i| {
+        add(
+            a,
+            rotate(
+                v(r, 0.),
+                angle - std::f64::consts::PI * (0.28 + i as f64 * 1.44 / 14.),
+            ),
+        )
+    });
+    canvas.polyline(&points, ink, 1);
+    let b = add(a, rotate(v(-0.05 * r, 1.05 * r), angle));
+    canvas.line(add(a, rotate(v(-0.05 * r, -1.05 * r), angle)), b, ink, 1);
+    canvas.line(b, add(b, rotate(v(0.8 * r, 0.), angle)), ink, 1);
 }
 
-unsafe fn dim_plan(d: *mut Draw, o: *mut Json, temporary: bool) {
-    let mut l: DimLayout = dim_layout(plan(), o);
-    if l.n < 2 {
-        free_dim_layout(&raw mut l);
+fn draw_dimension(canvas: &mut PlanCanvas<'_>, layout: &DimensionLayout, temporary: bool) {
+    use std::f64::consts::PI;
+    let [first, .., last] = layout.feet.as_slice() else {
         return;
-    }
-    let s: *mut Json = l.style;
-    let ink: u32 = if (temporary as i32) != 0 {
+    };
+    let style = layout.style();
+    let color = |key: &CStr| rgb(parse_color(style.text(key).to_bytes(), true).unwrap_or(0x22211e));
+    let ink = if temporary {
         PALETTE.get().line
     } else {
-        rgb(color(text(s, c"color".as_ptr().cast_mut()), 2236702u32))
+        color(c"color")
     };
-    let fg: u32 = if !temporary && (*text(s, c"textColor".as_ptr().cast_mut()) as i32) != 0 {
-        rgb(color(text(s, c"textColor".as_ptr().cast_mut()), 2236702u32))
+    let fg = if !temporary && !style.text(c"textColor").is_empty() {
+        color(c"textColor")
     } else {
         ink
     };
-    let weight: i32 = clamp(
-        round(number(s, c"weight".as_ptr().cast_mut(), 0.75f64)),
-        1.0f64,
-        24.0f64,
-    ) as i32;
-    let mark: *mut i8 = text(s, c"arrow".as_ptr().cast_mut());
-    let tick: bool = strcmp(mark, c"tick".as_ptr().cast_mut()) == 0;
-    {
-        let mut k: i32 = 0;
-        while k < l.n {
-            {
-                let f: *mut DimFoot = l.feet.offset(k as isize);
-                if (*f).extension {
-                    (*d).dash = if ((*f).center as i32) != 0 { 3 } else { 0 };
-                    segment(d, (*f).start, (*f).end, ink, weight);
-                    (*d).dash = 0;
-                    if (*f).center {
-                        let at0: V = add(
-                            (*f).end,
-                            mul(
-                                unit(sub((*f).end, (*f).start)),
-                                number(s, c"centerOffset".as_ptr().cast_mut(), 2.0f64)
-                                    + l.size * 0.45f64,
-                            ),
-                        );
-                        center_mark(
-                            d,
-                            at0,
-                            l.size,
-                            if (flag(s, c"centerSameAngle".as_ptr().cast_mut()) as i32) != 0 {
-                                l.angle
-                            } else {
-                                0.0f64
-                            },
-                            ink,
-                        );
-                    }
-                }
-            }
-            k += 1;
+    let weight = clamp(round(style.number(c"weight", 0.75)), 1., 24.) as i32;
+    let mark = style.text(c"arrow");
+    let tick = mark == c"tick";
+
+    for foot in &layout.feet {
+        if !foot.extension {
+            continue;
+        }
+        canvas.extension(foot, ink, weight);
+        if foot.center {
+            let at = add(
+                foot.end,
+                mul(
+                    unit(sub(foot.end, foot.start)),
+                    style.number(c"centerOffset", 2.) + layout.size * 0.45,
+                ),
+            );
+            let angle = if style.flag(c"centerSameAngle") {
+                layout.angle
+            } else {
+                0.
+            };
+            center_mark(canvas, at, layout.size, angle, ink);
         }
     }
-    if l.angular {
-        let mut arc: [V; 97] = [V::default(); 97];
-        {
-            let mut i: i32 = 0;
-            while i < 97 {
-                arc[i as usize] = add(
-                    l.center,
-                    rotate(
-                        v(l.radius, 0.0f64),
-                        l.start + (l.sweep * (i as f64)) / 96.0f64,
+    if layout.angular {
+        let arc: [V; 97] = std::array::from_fn(|i| {
+            add(
+                layout.center,
+                rotate(
+                    v(layout.radius, 0.),
+                    layout.start + layout.sweep * i as f64 / 96.,
+                ),
+            )
+        });
+        canvas.polyline(&arc, ink, weight);
+    } else {
+        let extra = mul(layout.u, if tick { layout.size * 0.45 } else { 0. });
+        canvas.line(sub(first.foot, extra), add(last.foot, extra), ink, weight);
+    }
+    for (k, f) in layout.feet.iter().enumerate() {
+        let a = f.foot;
+        if layout.running && k == 0 {
+            let ring: [V; 24] = std::array::from_fn(|i| {
+                add(
+                    a,
+                    rotate(v(fmax(1., layout.mark * 0.4), 0.), i as f64 * PI / 12.),
+                )
+            });
+            canvas.closed(&ring, ink, u32::MAX, weight);
+        } else if tick {
+            let axis = if layout.angular {
+                unit(sub(a, layout.center))
+            } else {
+                layout.u
+            };
+            let slash = rotate(
+                mul(axis, layout.mark * 0.5),
+                if layout.angular { PI / 4. } else { -PI / 4. },
+            );
+            canvas.line(sub(a, slash), add(a, slash), ink, weight);
+        } else if layout.angular {
+            canvas.head(a, sub(a, f.dir), mark, layout.mark, ink, weight);
+        } else {
+            if k != 0 {
+                canvas.head(a, sub(a, layout.u), mark, layout.mark, ink, weight);
+            }
+            if k + 1 < layout.feet.len() && (k == 0 || mark != c"dot") {
+                canvas.head(a, add(a, layout.u), mark, layout.mark, ink, weight);
+            }
+        }
+    }
+    let font = px(clamp(layout.size * tool_zoom(), 3., 1024.));
+    for text in &layout.texts {
+        if text.leader {
+            let mut bend = text.line_end;
+            if style.is(c"leader", c"square") {
+                bend = add(
+                    text.line_start,
+                    mul(
+                        layout.normal,
+                        dot(sub(text.line_end, text.line_start), layout.normal),
                     ),
                 );
-                i += 1;
+                canvas.line(bend, text.line_end, ink, weight);
             }
-        }
-        path(d, &arc, false, ink, 4294967295u32, weight);
-    } else {
-        let extra: V = mul(
-            l.u,
-            if (tick as i32) != 0 {
-                (l.size * 0.45f64)
-            } else {
-                0.0f64
-            },
-        );
-        segment(
-            d,
-            sub((*l.feet.offset(0isize)).foot, extra),
-            add((*l.feet.offset((l.n - 1) as isize)).foot, extra),
-            ink,
-            weight,
-        );
-    }
-    {
-        let mut k: i32 = 0;
-        while k < l.n {
-            {
-                let f: *mut DimFoot = l.feet.offset(k as isize);
-                let a: V = (*f).foot;
-                if (l.running as i32) != 0 && k == 0 {
-                    let mut ring: [V; 24] = [V::default(); 24];
-                    {
-                        let mut i: i32 = 0;
-                        while i < 24 {
-                            ring[i as usize] = add(
-                                a,
-                                rotate(
-                                    v(fmax(1.0f64, l.mark * 0.4f64), 0.0f64),
-                                    ((i as f64) * 3.141592653589793f64) / 12.0f64,
-                                ),
-                            );
-                            i += 1;
-                        }
-                    }
-                    path(d, &ring, true, ink, 4294967295u32, weight);
-                } else if tick {
-                    let slash: V = rotate(
-                        mul(
-                            if (l.angular as i32) != 0 {
-                                unit(sub(a, l.center))
-                            } else {
-                                l.u
-                            },
-                            l.mark * 0.5f64,
-                        ),
-                        if (l.angular as i32) != 0 {
-                            (3.141592653589793f64 / 4.0f64)
-                        } else {
-                            ((-3.141592653589793f64) / 4.0f64)
-                        },
-                    );
-                    segment(d, sub(a, slash), add(a, slash), ink, weight);
-                } else if l.angular {
-                    line_head(d, a, sub(a, (*f).dir), mark, l.mark, ink, weight);
-                } else {
-                    if k != 0 {
-                        line_head(d, a, sub(a, l.u), mark, l.mark, ink, weight);
-                    }
-                    if k + 1 < l.n && (k == 0 || !(strcmp(mark, c"dot".as_ptr().cast_mut()) == 0)) {
-                        line_head(d, a, add(a, l.u), mark, l.mark, ink, weight);
-                    }
-                }
-            }
-            k += 1;
-        }
-    }
-    let font: i32 = px(clamp(l.size * tool_zoom(), 3.0f64, 1024.0f64));
-    {
-        let mut i: i32 = 0;
-        while i < l.labels {
-            {
-                let t: *mut DimText = l.texts.offset(i as isize);
-                if (*t).leader {
-                    let mut bend: V = (*t).line_end;
-                    if is(
-                        s,
-                        c"leader".as_ptr().cast_mut(),
-                        c"square".as_ptr().cast_mut(),
-                    ) {
-                        bend = add(
-                            (*t).line_start,
-                            mul(l.normal, dot(sub((*t).line_end, (*t).line_start), l.normal)),
-                        );
-                        segment(d, bend, (*t).line_end, ink, weight);
-                    }
-                    segment(d, (*t).line_start, bend, ink, weight);
-                    if flag(s, c"leaderArrow".as_ptr().cast_mut()) {
-                        line_head(
-                            d,
-                            (*t).line_start,
-                            bend,
-                            c"arrow".as_ptr().cast_mut(),
-                            l.mark * 0.65f64,
-                            ink,
-                            weight,
-                        );
-                    }
-                }
-                styled_caption(
-                    d,
-                    (*t).center,
-                    &raw mut (*t).value_text as *mut i8,
-                    font,
-                    fg,
-                    (*t).angle,
-                    flag(s, c"textBold".as_ptr().cast_mut()),
-                    flag(s, c"textItalic".as_ptr().cast_mut()),
-                    option(s, c"textFill".as_ptr().cast_mut(), true),
+            canvas.line(text.line_start, bend, ink, weight);
+            if style.flag(c"leaderArrow") {
+                canvas.head(
+                    text.line_start,
+                    bend,
+                    c"arrow",
+                    layout.mark * 0.65,
+                    ink,
+                    weight,
                 );
             }
-            i += 1;
         }
+        canvas.caption(
+            text.center,
+            text.caption(),
+            font,
+            fg,
+            text.angle,
+            style.flag(c"textBold"),
+            style.flag(c"textItalic"),
+            style.option(c"textFill", true),
+            6,
+        );
     }
-    free_dim_layout(&raw mut l);
+}
+
+/// # Safety
+/// The active drawing, dimension and catalog are readable for layout.
+/// The editor lends an exclusive draw pass with separate live outputs.
+unsafe fn dim_plan(d: *mut Draw, o: *mut Json, temporary: bool) {
+    let layout = unsafe {
+        DimensionLayout::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(o),
+        )
+    };
+    let mut canvas = unsafe { PlanCanvas::bind(&mut *d) };
+    draw_dimension(&mut canvas, &layout, temporary);
 }
 
 unsafe fn shape(d: *mut Draw, o: *mut Json) {
@@ -3840,7 +3778,12 @@ mod canvas {
                 std::array::from_fn(|i| add(c, rotate(v(radius, 0.), (i * 2) as f64 * PI / 40.)));
             self.closed(&points, ink, fill, width);
         }
-        fn closed(&mut self, points: &[V], ink: u32, fill: u32, width: i32) {
+        pub(super) fn extension(&mut self, foot: &DimFoot, ink: u32, weight: i32) {
+            self.0.dash = if foot.center { 3 } else { 0 };
+            self.line(foot.start, foot.end, ink, weight);
+            self.0.dash = 0;
+        }
+        pub(super) fn closed(&mut self, points: &[V], ink: u32, fill: u32, width: i32) {
             // SAFETY: points are consumed during this pass.
             unsafe { path(self.0, points, true, ink, fill, width) }
         }

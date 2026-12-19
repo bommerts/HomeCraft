@@ -1562,7 +1562,7 @@ impl Default for PlanTextResults {
 pub const LEADER_GRIP: i32 = 1000000;
 pub const DIM_MAX_POINTS: i32 = 2048;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct DimFoot {
     pub p: V,
     pub foot: V,
