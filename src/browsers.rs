@@ -2156,73 +2156,119 @@ fn panel_rows_bound_parent_positions_and_keep_labels_after_source_changes() {
     assert_eq!(table.parent.len(), PANEL_ROWS);
 }
 
-unsafe fn row_of(b: *mut Browser, h: *mut c_void) -> *mut Json {
-    if h.is_null() {
-        return null_mut();
+/// # Safety
+/// The caller owns the registered tree for this dispatch. Resolve the
+/// control's tag after the message, then make a private copy of that row.
+unsafe fn row_of(b: *mut Browser, handle: *mut c_void) -> RowSnapshot {
+    if handle.is_null() {
+        return RowSnapshot::default();
     }
+    let Some(tree) = PanelTree::capture(b) else {
+        return RowSnapshot::default();
+    };
     let mut tv = tagTVITEMW {
         mask: 4,
-        hItem: h,
+        hItem: handle,
         ..Default::default()
     };
-    // SAFETY: the control fills the local structure synchronously. Resolve
-    // against the active generation only after the message has returned.
-    unsafe {
-        if SendMessageW((*b).tree, 4352 + 62, 0, &raw mut tv as i64) == 0 {
-            return null_mut();
-        }
-        (*b).tagged_row(tv.lParam).as_ptr().cast_mut()
+    if unsafe { SendMessageW((*b).tree, 4352 + 62, 0, &raw mut tv as i64) } == 0 || !tree.current()
+    {
+        return RowSnapshot::default();
     }
+    let panel = unsafe { &*b };
+    let Some(index) = panel.tagged_index(tv.lParam) else {
+        return RowSnapshot::default();
+    };
+    if panel.handle(index as i32) != handle {
+        return RowSnapshot::default();
+    }
+    RowSnapshot::copy(panel.rows_view().at(index as i32))
 }
 
+/// # Safety
+/// The registered panel's tree follows the Windows tree control ABI.
+unsafe fn selected_tree_row(b: *mut Browser) -> RowSnapshot {
+    let Some(tree) = PanelTree::capture(b) else {
+        return RowSnapshot::default();
+    };
+    let item = unsafe { SendMessageW((*b).tree, 4352 + 10, 9, 0) } as *mut c_void;
+    if !tree.current() {
+        return RowSnapshot::default();
+    }
+    unsafe { row_of(b, item) }
+}
+
+/// # Safety
+/// Read the selection from this editor's tree or catalog list.
 unsafe fn current_row(b: *mut Browser) -> RowSnapshot {
-    // SAFETY: the callback pins the panel through all control messages.
-    unsafe {
-        if let Some(c) = (*b).catalog.clone() {
-            let i = SendMessageW(c.list, 4096 + 12, u64::MAX, 2) as i32;
+    if let Some(c) = unsafe { (*b).catalog.clone() } {
+        let Some(tree) = PanelTree::capture(b) else {
+            return RowSnapshot::default();
+        };
+        let generation = c.generation.get();
+        let item = unsafe { SendMessageW(c.list, 4096 + 12, u64::MAX, 2) };
+        if !tree.current() || c.generation.get() != generation {
+            return RowSnapshot::default();
+        }
+        if let Ok(i) = i32::try_from(item) {
             if i >= 0 {
-                return catalog_row(&c, i);
+                return unsafe { catalog_row(&c, i) };
             }
         }
-        let item = SendMessageW((*b).tree, 4352 + 10, 9, 0) as *mut c_void;
-        RowSnapshot::copy(PlanRef::from_raw(row_of(b, item)))
+    }
+    unsafe { selected_tree_row(b) }
+}
+
+impl Browser {
+    fn row_handle(&self, row: PlanRef<'_>) -> *mut c_void {
+        let index = row.number(c"index", -1.) as i32;
+        let current = self.rows_view().at(index);
+        if row.is_null()
+            || current.is_null()
+            || current.id() != row.id()
+            || current.num(c"type") != row.num(c"type")
+        {
+            return null_mut();
+        }
+        self.handle(index)
     }
 }
 
-unsafe fn handle_of(b: *mut Browser, row: *mut Json) -> *mut c_void {
-    if row.is_null() {
-        return null_mut();
+impl PanelTree {
+    /// # Safety
+    /// The registered tree copies its title synchronously. The panel can
+    /// be retired before insertion returns. Reacquire by tag and index
+    /// before updating any metadata. The edit cannot dispatch messages.
+    unsafe fn insert_row(
+        &self,
+        parent: *mut c_void,
+        kind: i32,
+        key: &CStr,
+        label: &CStr,
+        edit: impl FnOnce(PlanEdit<'_>),
+    ) -> Option<*mut c_void> {
+        if !self.current() {
+            return None;
+        }
+        let b = self.owner.state.as_ptr();
+        let (index, tag) = unsafe { (*b).append_row(kind, key, label) }?;
+        let mut title = [0; 1024];
+        write_wide(&mut title, label);
+        let handle = unsafe { self.insert_handle(index, tag, parent, kind, &mut title) }?;
+        if !self.current() {
+            return None;
+        }
+        let panel = unsafe { &mut *b };
+        if panel.tagged_index(tag) != Some(index) || panel.handle(index as i32) != handle {
+            return None;
+        }
+        let row = panel.rows.as_mut()?.edit().into_at(index as i32);
+        if row.view().id() != key {
+            return None;
+        }
+        edit(row);
+        Some(handle)
     }
-    let row = unsafe { PlanRef::from_raw(row) };
-    let index = row.number(c"index", -1.) as i32;
-    let state = unsafe { &*b };
-    if state.rows_view().at(index).id() != row.id() {
-        return null_mut();
-    }
-    state.handle(index)
-}
-
-unsafe fn add_tree_row(
-    b: *mut Browser,
-    parent: *mut c_void,
-    kind: i32,
-    key: &CStr,
-    label: &CStr,
-) -> *mut Json {
-    // SAFETY: the panel owns this row table. Release the mutable borrow
-    // before sending TVM_INSERTITEM, which may request an icon immediately.
-    let Some((index, tag)) = (unsafe { (*b).append_row(kind, key, label) }) else {
-        return null_mut();
-    };
-    let mut title = [0; 1024];
-    write_wide(&mut title, label);
-    let Some(tree) = PanelTree::capture(b) else {
-        return null_mut();
-    };
-    if unsafe { tree.insert_handle(index, tag, parent, kind, &mut title) }.is_none() {
-        return null_mut();
-    }
-    unsafe { (*b).tagged_row(tag).as_ptr().cast_mut() }
 }
 
 impl PanelTree {
@@ -2258,7 +2304,7 @@ impl PanelTree {
             item.lParam = tag;
             SendMessageW((*b).tree, 4352 + 50, 0, &raw mut t as i64) as *mut c_void
         };
-        if !self.current() || unsafe { (*b).tagged_index(tag) } != Some(index) {
+        if handle.is_null() || !self.current() || unsafe { (*b).tagged_index(tag) } != Some(index) {
             return None;
         }
         unsafe {
@@ -2527,13 +2573,15 @@ unsafe fn publish_tree(
     entries: &[AssetEntry],
     separate_list: bool,
 ) {
-    let generation = unsafe { (*b).tree_generation };
+    let Some(batch) = PanelTree::capture(b) else {
+        return;
+    };
     let compact = unsafe { matches!((*b).index, P_LIBRARY | P_OPENINGS) };
     let mut sort = Vec::new();
     if compact {
         sort.push(-65536isize as *mut c_void);
     }
-    for (index, (parent, node)) in tree.nodes.into_iter().enumerate() {
+    for (parent, node) in tree.nodes {
         // SAFETY: the parent always precedes the child. Only a handle, not
         // a reference to the table, is passed across control callbacks.
         let parent = parent.map_or(-65536isize as *mut c_void, |i| unsafe {
@@ -2547,35 +2595,34 @@ unsafe fn publish_tree(
                 } else {
                     folder.label.clone()
                 };
-                // SAFETY: labels are owned here. add_tree_row validates
-                // the generation on return, before the row is edited.
-                unsafe {
-                    let r = add_tree_row(b, parent, NODE_FOLDER, &folder.key, &title);
-                    if r.is_null() {
-                        return;
-                    }
-                    let mut row = PlanEdit::from_raw(r);
-                    row.set_flag(c"expanded", folder.expanded);
-                    if separate_list {
-                        row.set_text(c"label", &folder.label);
-                        row.set_number(c"count", folder.count as f64);
-                    }
-                    if compact || separate_list {
-                        sort.push((*b).handle(index as i32));
-                    }
+                let handle = unsafe {
+                    batch.insert_row(parent, NODE_FOLDER, &folder.key, &title, |mut row| {
+                        row.set_flag(c"expanded", folder.expanded);
+                        if separate_list {
+                            row.set_text(c"label", &folder.label);
+                            row.set_number(c"count", folder.count as f64);
+                        }
+                    })
+                };
+                let Some(handle) = handle else {
+                    return;
+                };
+                if compact || separate_list {
+                    sort.push(handle);
                 }
             }
             CatalogNode::Asset(i) => {
                 let Some(entry) = entries.get(i) else {
                     return;
                 };
-                // SAFETY: take a short edit of the newly inserted row.
-                unsafe {
-                    let r = add_tree_row(b, parent, NODE_ASSET, &entry.key, &entry.title);
-                    if r.is_null() {
-                        return;
-                    }
-                    entry.annotate(PlanEdit::from_raw(r));
+                if unsafe {
+                    batch.insert_row(parent, NODE_ASSET, &entry.key, &entry.title, |row| {
+                        entry.annotate(row)
+                    })
+                }
+                .is_none()
+                {
+                    return;
                 }
             }
         }
@@ -2584,7 +2631,7 @@ unsafe fn publish_tree(
         // SAFETY: TVM_SORTCHILDRENCB only borrows the sort descriptor
         // during the synchronous call. The callback uses an opaque ticket.
         unsafe {
-            if (*b).tree_generation != generation {
+            if !batch.current() {
                 return;
             }
             let mut request = tagTVSORTCB {
@@ -3359,16 +3406,11 @@ impl PanelTree {
             return Some(unsafe { (*b).handle(existing.number(c"index", -1.) as i32) });
         }
         let root = -65536isize as *mut c_void;
-        let row = unsafe { add_tree_row(b, root, NODE_FOLDER, key, label) };
-        if !self.current() || row.is_null() {
-            return None;
+        unsafe {
+            self.insert_row(root, NODE_FOLDER, key, label, |mut row| {
+                row.set_flag(c"expanded", expanded)
+            })
         }
-        // SAFETY: the table still owns this new row. Save only its native
-        // handle across subsequent calls, never its address.
-        let mut row = unsafe { PlanEdit::from_raw(row) };
-        row.set_flag(c"expanded", expanded);
-        let index = row.view().number(c"index", -1.) as i32;
-        Some(unsafe { (*b).handle(index) })
     }
 
     /// # Safety
@@ -3377,21 +3419,12 @@ impl PanelTree {
         let Some(handle) = (unsafe { self.group(&line.page, &line.section, true) }) else {
             return false;
         };
-        let row = unsafe {
-            add_tree_row(
-                self.owner.state.as_ptr(),
-                handle,
-                NODE_FIELD,
-                &line.key,
-                &line.label,
-            )
-        };
-        if !self.current() || row.is_null() {
-            return false;
+        unsafe {
+            self.insert_row(handle, NODE_FIELD, &line.key, &line.label, |mut row| {
+                row.set_text(c"field", &line.name)
+            })
         }
-        // SAFETY: no more messages before writing to this checked row.
-        unsafe { PlanEdit::from_raw(row) }.set_text(c"field", &line.name);
-        true
+        .is_some()
     }
 
     /// # Safety
@@ -3426,7 +3459,7 @@ impl PanelTree {
                 PanelLine::Fields => unsafe { property_field_rows(b) },
                 PanelLine::Info(key, label) => {
                     if label_matches(&query, &label, c"") {
-                        unsafe { add_tree_row(b, parent, NODE_INFO, &key, &label) };
+                        unsafe { self.insert_row(parent, NODE_INFO, &key, &label, |_| {}) };
                     }
                 }
                 PanelLine::Command {
@@ -3444,19 +3477,19 @@ impl PanelTree {
                     } else {
                         CString::new(format!("cmd:{cmd}")).unwrap_or_default()
                     };
-                    let row = unsafe { add_tree_row(b, parent, NODE_COMMAND, &key, caption) };
-                    if !self.current() || row.is_null() {
+                    let inserted = unsafe {
+                        self.insert_row(parent, NODE_COMMAND, &key, caption, |mut row| {
+                            row.set_number(c"command", f64::from(cmd));
+                            if let Some(hint) = hint {
+                                row.set_text(c"hint", hint);
+                            }
+                            if let Some(section) = section {
+                                row.set_text(c"section", &section);
+                            }
+                        })
+                    };
+                    if inserted.is_none() {
                         return;
-                    }
-                    // SAFETY: the row was resolved in this generation and
-                    // none of the following changes can send messages.
-                    let mut row = unsafe { PlanEdit::from_raw(row) };
-                    row.set_number(c"command", f64::from(cmd));
-                    if let Some(hint) = hint {
-                        row.set_text(c"hint", hint);
-                    }
-                    if let Some(section) = section {
-                        row.set_text(c"section", &section);
                     }
                 }
             }
@@ -8214,7 +8247,12 @@ unsafe fn activate(b: *mut Browser, r: *mut Json) {
     'cases1: {
         match num(r, c"type".as_ptr().cast_mut()) as i32 {
             NODE_FOLDER => {
-                (SendMessageW((*b).tree, (4352 + 2) as u32, 3u64, handle_of(b, r) as i64) as i32);
+                (SendMessageW(
+                    (*b).tree,
+                    (4352 + 2) as u32,
+                    3u64,
+                    (*b).row_handle(PlanRef::from_raw(r)) as i64,
+                ) as i32);
             }
             NODE_COMMAND => {
                 if (*b).index == P_PROPERTIES
@@ -11120,25 +11158,11 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
     let n: *mut tagNMHDR = lp as *mut tagNMHDR;
     if (*n).hwndFrom == (*b).tree {
         if (*n).code == (-451i32 as u32) {
-            let folder: *mut Json = row_of(
-                b,
-                (SendMessageW(
-                    (*b).tree,
-                    (4352 + 10) as u32,
-                    9u64,
-                    (null_mut::<c_void>() as i64),
-                ) as *mut c_void),
-            );
+            let folder = selected_tree_row(b);
             c.forced.set(false);
-            if !folder.is_null() && !(strcmp(id(folder), &raw mut (*b).filter_path as *mut i8) == 0)
-            {
-                snprintf(
-                    &raw mut (*b).filter_path as *mut i8,
-                    size_of::<[i8; 1024]>(),
-                    c"%s".as_ptr().cast_mut(),
-                    id(folder),
-                );
-                (*b).selected[0] = 0 as i8;
+            if !folder.view().is_null() && folder.view().id() != fixed_cstr(&(*b).filter_path) {
+                (*b).filter_path = fixed_text(folder.view().id());
+                (*b).selected = [0; 1024];
                 catalog_navigate(b);
             }
             return true;
@@ -11349,7 +11373,7 @@ unsafe extern "C" fn browser_proc(
         if wp == ((*b).generation as u64) {
             let selected_row = current_row(b);
             let row = selected_row.raw();
-            if lp == 0 || lp == (handle_of(b, row) as i64) {
+            if lp == 0 || lp == ((*b).row_handle(selected_row.view()) as i64) {
                 activate(b, row);
             }
         }
@@ -11483,13 +11507,10 @@ unsafe extern "C" fn browser_proc(
         }
         if (*n).code == (-414i32 as u32) {
             let tip: *mut tagNMTVGETINFOTIPW = lp as *mut tagNMTVGETINFOTIPW;
-            let row: *mut Json = row_of(b, (*tip).hItem);
-            if (*text(row, c"hint".as_ptr().cast_mut())) != 0 {
-                wide(
-                    (*tip).pszText,
-                    (*tip).cchTextMax,
-                    text(row, c"hint".as_ptr().cast_mut()),
-                );
+            let row = row_of(b, (*tip).hItem);
+            let hint = row.view().text(c"hint");
+            if !hint.is_empty() {
+                wide((*tip).pszText, (*tip).cchTextMax, hint.as_ptr().cast_mut());
             }
             return 0i64;
         }
@@ -11536,8 +11557,8 @@ unsafe extern "C" fn browser_proc(
                 return 0i64;
             }
             (SendMessageW((*b).tree, (4352 + 11) as u32, 9u64, item as i64) as i32);
-            let r: *mut Json = row_of(b, item);
-            let type_: i32 = num(r, c"type".as_ptr().cast_mut()) as i32;
+            let row = row_of(b, item);
+            let type_ = row.view().num(c"type") as i32;
             let single: bool = type_ == NODE_COST
                 || type_ == NODE_ASSET
                 || type_ == NODE_LAYER
@@ -12082,13 +12103,9 @@ pub unsafe extern "C" fn browser_reveal(index: i32, key: *mut i8) {
     (*b).filling = false;
     populate(b);
     if (*(&raw mut path as *mut i8)) != 0 {
-        let r: *mut Json = (*b)
-            .rows_view()
-            .find_id(fixed_cstr(&path))
-            .as_ptr()
-            .cast_mut();
-        if !r.is_null() {
-            let h: *mut c_void = handle_of(b, r);
+        let row = (*b).rows_view().find_id(fixed_cstr(&path));
+        let h = (*b).row_handle(row);
+        if !h.is_null() {
             (SendMessageW((*b).tree, (4352 + 2) as u32, 2u64, h as i64) as i32);
             (SendMessageW((*b).tree, (4352 + 20) as u32, 0u64, h as i64) as i32);
         }
@@ -12237,18 +12254,8 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
                     return true;
                 }
                 if (*m).hwnd == (*b).tree && (*m).wParam == 13u64 {
-                    activate(
-                        b,
-                        row_of(
-                            b,
-                            (SendMessageW(
-                                (*b).tree,
-                                (4352 + 10) as u32,
-                                9u64,
-                                (null_mut::<c_void>() as i64),
-                            ) as *mut c_void),
-                        ),
-                    );
+                    let row = selected_tree_row(b);
+                    activate(b, row.raw());
                     return true;
                 }
                 if (*m).hwnd == (*b).tree
