@@ -2902,6 +2902,360 @@ pub unsafe fn is_library_command(cmd: i32) -> bool {
         && cmd - LIBRARY_ITEM < count(get(scene_library().data, c"items".as_ptr().cast_mut()))
 }
 
+/// The current drawing, preferences and transient selection are borrowed
+/// only during command calculation. All output is owned before any send.
+struct CommandContext<'a> {
+    library: PlanRef<'a>,
+    drawing: PlanRef<'a>,
+    preferences: PlanRef<'a>,
+    lens: PlanRef<'a>,
+    refs: PlanRef<'a>,
+    faces: FaceView<'a>,
+    slots: Vec<Option<SelectedRow<'a>>>,
+    render: json::Owned,
+    has_points: bool,
+}
+
+impl<'a> CommandContext<'a> {
+    /// # Safety
+    /// The editor owns each input until this snapshot has been evaluated.
+    /// Do not pump messages, edit or change views during that interval.
+    unsafe fn read(editor: &'a App) -> Self {
+        let (library, drawing, preferences, lens, refs, faces, tabs, preview, points) = unsafe {
+            (
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(editor.prefs.get()),
+                PlanRef::from_raw(editor.lens.get()),
+                PlanRef::from_raw(editor.room_refs.get()),
+                FaceView::from_raw(editor.faces.as_ptr()),
+                PlanRef::from_raw(editor.render_tabs.get()),
+                PlanRef::from_raw(editor.render_preview.get()),
+                PlanRef::from_raw(editor.cad_points.get()),
+            )
+        };
+        let slots = unsafe { selection_slots(drawing, editor) };
+        let render = effective_render_settings(
+            library,
+            drawing,
+            lens,
+            tabs.field(&render_slot_name()),
+            preview,
+        );
+        Self {
+            library,
+            drawing,
+            preferences,
+            lens,
+            refs,
+            faces,
+            slots,
+            render,
+            has_points: points.count() != 0,
+        }
+    }
+
+    fn plan_actions(&self, actions: &mut CommandState) {
+        let editor = app();
+        let (library, drawing) = (self.library, self.drawing);
+        let levels = drawing.field(c"levels");
+        let level = editor.level.get();
+        let floor = levels.at(level).id();
+        let up = level.saturating_add(1);
+        let down = level.saturating_sub(1);
+        let locks = drawing.field(c"layerLocks");
+        let terrain = drawing.field(c"terrain");
+        let foundation = drawing.field(c"foundation");
+        let site = !terrain.is_null() && !group_locked(library, drawing, c"terrain", terrain);
+        let clear = site && !terrain.flag(c"cleared");
+        let foundation_locked = group_locked(library, drawing, c"foundation", foundation);
+        let built = foundation.flag(c"built") && !foundation_locked;
+        let can_delete = removable_level(levels, level)
+            && (!foundation.is(c"levelId", floor) || !foundation_locked);
+        let workspace = workspace_active();
+        let editing = workspace.is_null();
+        let flat = editing && editor.view.get() == PLAN_VIEW;
+        let rooms = editing && trim_selection(library, drawing, self.refs, self.faces).is_some();
+        let trim = !locks.flag(c"corner-trim");
+        let electrical = !locks.flag(c"electrical");
+        let flip = editing
+            && self.slots.iter().flatten().any(|slot| {
+                wall_has_layers(drawing, slot.row)
+                    && !group_locked(library, drawing, slot.group, slot.row)
+            });
+        let selected = self.slots.first().is_some_and(Option::is_some);
+        let target = selected || note_selected(drawing, self.lens);
+        let access = CopyAccess::check(drawing, level, &self.slots);
+        let layout = !editing && workspace == workspace_find(SHEETS);
+        let copy = layout || (editing && access.copy);
+        let paste = layout || (editing && !editor.clipboard.get().is_null());
+        let doc = editor.doc.get();
+        let (arrow, shadow) = solar_actions(drawing);
+        actions.enabled.extend([
+            (REMOVE_LEVEL, can_delete),
+            (SWAP_UP, can_exchange_levels_for(drawing, level, up)),
+            (SWAP_DOWN, can_exchange_levels_for(drawing, level, down)),
+            (REVERSE_WALL, flip),
+            (DELETE_OBJECTS, flat),
+            (CAD_INPUT_LINE, flat),
+            (CAD_WALLS, has_wall_sources(drawing)),
+            (ZOOM_SELECTION, flat && selected),
+            (ZOOM_BACK, editor.zoom_count.get() > 0),
+            (SPEC, editing && target),
+            (EL_AUTO_LIGHT, electrical),
+            (EL_FLOOR_OUTLETS, electrical),
+            (EL_AUTO_OUTLET, electrical),
+            (TRIM_BOARDS, trim),
+            (TRIM_QUOINS, trim),
+            (TRIM_BOARD, trim),
+            (TRIM_QUOIN, trim),
+            (MOLD_ROOMS, rooms),
+            (MOLD_RESET, rooms),
+            (DIM_DELETE_AUTO, has_dimensions(drawing, floor, true)),
+            (DIM_DELETE_SHOWN, has_dimensions(drawing, floor, false)),
+            (SITE_SETUP, site),
+            (SITE_CONTOURS, site),
+            (SITE_CLEAR, clear),
+            (SITE_DELETE, clear),
+            (MEP_REMOVE, has_auto_runs(library, drawing, level)),
+            (VIEW_CLOSE, view_active() != 0),
+            (VIEW_CLOSE_ALL, view_count() > 1),
+            (VIEW_CLOSE_3D, view_has_3d()),
+            (COPY_IN_PLACE, editing && access.in_place),
+            (DUPLICATE_ITEM, copy),
+            (PASTE_HOLD, paste),
+            (UNDO, doc.current > 0),
+            (REDO, doc.current < doc.last),
+            (CUT, layout || (editing && access.cut)),
+            (COPY_ITEM, copy),
+            (DELETE_ITEM, !editing || target),
+            (PASTE, paste),
+            (UP_FLOOR, up < levels.count()),
+            (DOWN_FLOOR, level > 0),
+            (
+                ROTATE_ITEM,
+                editing && rotation_available(drawing, level, &self.slots),
+            ),
+            (DELETE_CEILINGS, editable_ceilings(library, drawing)),
+            (CAD_CLEAR_POINTS, self.has_points),
+            (EL_DELETE, has_wiring(drawing, level)),
+            (SUN_SHAPE, arrow),
+            (SUN_CLEAR, shadow),
+            (FOUNDATION_AUTO, built),
+            (FOUNDATION_SELECT, built),
+            (FOUNDATION_REMOVE, built),
+            (
+                EDIT_ROOFS,
+                first_editable_roof(library, drawing, false).is_some(),
+            ),
+            (
+                DELETE_ROOF,
+                first_editable_roof(library, drawing, true).is_some(),
+            ),
+        ]);
+        let ceiling = if editing {
+            ceiling_action(library, drawing, self.refs, self.faces)
+        } else {
+            0
+        };
+        for cmd in FLAT_CEILING..=NO_CEILING {
+            actions.enabled.push((cmd, ceiling != 0));
+            actions.checked.push((cmd, cmd == ceiling));
+        }
+        actions.checked.extend([
+            (
+                FOUNDATION_AUTO,
+                foundation.flag(c"built") && foundation.flag(c"auto"),
+            ),
+            (AUTO_ROOF, drawing.settings().flag(c"autoRoof")),
+            (SITE_CONTOURS, terrain.flag(c"showContours")),
+            (PIPE_SHOW, layer_visible(drawing, c"plumbing", true)),
+            (DUCT_SHOW, layer_visible(drawing, c"hvac", true)),
+            (MEP_XRAY, editor.mep_xray.get()),
+        ]);
+        cost_actions(actions, drawing, self.refs);
+        layout_actions(actions, drawing);
+    }
+
+    fn display_actions(&self, actions: &mut CommandState) {
+        let editor = app();
+        let prefs = self.preferences;
+        let view = editor.view.get();
+        let frame = view == FRAME_VIEW;
+        let ortho = orthographic(view, self.lens);
+        actions.checked.extend([
+            (TOGGLE_TOOLBARS, prefs.option(c"showToolbars", true)),
+            (TOGGLE_STATUS, prefs.option(c"showStatusBar", true)),
+            (SHOW_LINE_WEIGHTS, !editor.thin_lines.get()),
+            (GRID_SNAPS, prefs.option(c"gridSnaps", true)),
+            (OBJECT_SNAPS, prefs.option(c"objectSnaps", true)),
+            (EL_AUTO_OUTLET, editor.variant.get() == EL_AUTO_OUTLET),
+            (CAM_VR, vr_active()),
+            (
+                SHOW_FRAME,
+                frame || layer_visible(self.drawing, c"framing", true),
+            ),
+            (
+                FRAME_PLAN,
+                self.drawing.is(c"activeLayerSet", c"framing-plan"),
+            ),
+            (FRAME_VIEW, frame && !ortho),
+            (FRAME_ORTHO, frame && ortho),
+            (ANGLE_SNAPS, prefs.option(c"angleSnaps", true)),
+            (SPLIT_VIEW, editor.tiled.get()),
+            (CAM_BAR, prefs.option(c"cameraBar", true)),
+            (AXES_FLOAT, prefs.option(c"axesFloating", true)),
+            (AXES_FIXED, prefs.flag(c"axesFixed")),
+            (AXES_ORIGIN, prefs.flag(c"axesOrigin")),
+            (NAV_SPIN, editor.spin.get() != 0.0),
+            (SHOW_ABOVE, !editor.hide_above.get()),
+            (CROSSHAIRS, editor.crosshairs.get()),
+            (COLOR_MODE, editor.monochrome.get()),
+            (STAIR_DOWN, editor.stair_down.get()),
+            (GRID, editor.grid.get()),
+            (LY_OUTLINE, prefs.flag(c"layoutDrawingSheet")),
+            (SHOW_GHOST, editor.ghost.get()),
+            (DIM_TEMP, prefs.option(c"temporaryDimensions", true)),
+            (TOGGLE_SIDE, editor.side.get()),
+        ]);
+        let arc = arc_mode(prefs);
+        actions
+            .checked
+            .extend((CAD_ARC_FREE..=CAD_ARC_ABOUT).map(|id| (id, id == arc)));
+        let units = plan_units(self.drawing);
+        actions
+            .checked
+            .extend((0..5).map(|i| (UNITS_MENU + i, i == units)));
+        let paint = prefs.field(c"materials");
+        actions.checked.extend([
+            (MAT_MATCH, paint.option(c"match", true)),
+            (MAT_BLEND, paint.flag(c"blend")),
+        ]);
+        let selected = material_scope(paint, editor.variant.get() == PAINT_EDIT);
+        for (i, key) in [c"component", c"object", c"room", c"floor", c"plan"]
+            .into_iter()
+            .enumerate()
+        {
+            actions
+                .checked
+                .push((MAT_COMPONENT + i as i32, key == selected));
+        }
+        panel_actions(actions);
+    }
+
+    fn collect(self, panel: *mut Json) -> CommandState {
+        let editor = app();
+        let mut actions = CommandState::default();
+        self.plan_actions(&mut actions);
+        self.display_actions(&mut actions);
+        let recording = recording_active();
+        let paused = recording_paused();
+        actions.enabled.extend([
+            (WALK_RECORD, !recording),
+            (WALK_PAUSE, recording),
+            (WALK_FRAME, paused),
+            (WALK_STOP_RECORD, recording),
+            (WALK_STOP, walk_playing()),
+        ]);
+        actions.checked.push((WALK_PAUSE, paused));
+        camera_actions(&mut actions, self.library, self.drawing, self.lens, panel);
+        render_actions(
+            &mut actions,
+            self.render.view(),
+            self.lens,
+            self.preferences,
+        );
+        actions.check_button(ButtonBar::Camera, NAV_SPIN, editor.spin.get() != 0.0);
+        let lighting = LightSettings::read(self.preferences, editor.lights_mode.get());
+        let lights = lighting.enabled(
+            self.drawing,
+            editor.view.get(),
+            Some(|| (self.render, editor.yaw.get())),
+        );
+        actions.checked.push((EL_MASTER, lights));
+        actions
+    }
+}
+
+fn camera_caption(lens: PlanRef<'_>, view: i32, tiled: i32, walker: bool) -> [u16; 256] {
+    const VIEWS: [&CStr; 8] = [
+        c"Floor Plan",
+        c"3D Overview",
+        c"Walkthrough",
+        c"Framing",
+        c"Front Elevation",
+        c"Side Elevation",
+        c"Isometric",
+        c"Floor Overview",
+    ];
+    let active = if view == PLAN_VIEW { tiled } else { view };
+    let name = lens.text(c"name");
+    let label = if !name.is_empty() {
+        name
+    } else if view == WALK_VIEW && !walker {
+        c"Full Camera"
+    } else if !lens.is_null() && matches!(active, FRAME_VIEW | FLOOR_VIEW | ISO_VIEW) {
+        camera_name(lens)
+    } else {
+        let index = active.saturating_sub(PLAN_VIEW) as usize;
+        VIEWS.get(index).copied().unwrap_or(VIEWS[0])
+    };
+    let mut caption = [0; 256];
+    write_wide(&mut caption, label);
+    caption
+}
+
+/// # Safety
+/// Called on the editor thread with live model and toolbar owners.
+/// Reading the plan must finish before any Windows control can reenter.
+pub unsafe fn refresh_commands() {
+    if !on_editor_thread() {
+        return;
+    }
+    let editor = app();
+    let panel = unsafe { walk_panel_path() };
+    let source = unsafe { CommandContext::read(&editor) };
+    let mut caption = camera_caption(
+        source.lens,
+        editor.view.get(),
+        editor.tiled_view.get(),
+        walker_view(),
+    );
+    let commands = source.collect(panel);
+    let view = ViewMark::capture();
+    let title = editor.camera_title.get();
+    let main = editor.main.get();
+    unsafe { commands.apply(GetMenu(main)) };
+    if view.current()
+        && editor.main.get() == main
+        && !title.is_null()
+        && editor.camera_title.get() == title
+    {
+        // The control copies this owned, terminated string synchronously.
+        unsafe { SetWindowTextW(title, caption.as_mut_ptr()) };
+    }
+}
+
+#[test]
+fn camera_caption_uses_the_active_view_and_bounds_custom_names() {
+    let empty = PlanRef::empty();
+    for (view, tiled, walker, expected) in [
+        (WALK_VIEW, PLAN_VIEW, false, c"Full Camera"),
+        (WALK_VIEW, PLAN_VIEW, true, c"Walkthrough"),
+        (PLAN_VIEW, ISO_VIEW, false, c"Isometric"),
+        (PLAN_VIEW, i32::MIN, false, c"Floor Plan"),
+        (i32::MAX, PLAN_VIEW, true, c"Floor Plan"),
+    ] {
+        let mut want = [0; 256];
+        write_wide(&mut want, expected);
+        assert_eq!(camera_caption(empty, view, tiled, walker), want);
+    }
+    let mut lens = json::Owned::empty_object();
+    lens.edit()
+        .set_text(c"name", &CString::new("Q".repeat(600)).unwrap());
+    assert_eq!(camera_caption(lens.view(), WALK_VIEW, 0, false)[255], 0);
+}
+
 #[cfg(test)]
 mod shortcut_map_tests {
     use super::*;

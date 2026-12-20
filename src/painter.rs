@@ -1,4 +1,16 @@
 use crate::*;
+
+pub(crate) fn material_scope(state: PlanRef<'_>, edit: bool) -> &std::ffi::CStr {
+    let scope = state.text(if edit { c"adjustScope" } else { c"scope" });
+    if !scope.is_empty() {
+        scope
+    } else if edit {
+        c"plan"
+    } else {
+        c"component"
+    }
+}
+
 use std::cmp::Ordering;
 use std::{
     cell::{Cell, RefCell},
@@ -1707,14 +1719,7 @@ pub unsafe extern "C" fn paint_motion(pos: V, pixel: V) {
     }
     let edit = app().variant.get() == PAINT_EDIT;
     let state = unsafe { PlanRef::from_raw(painter()) };
-    let scope = state.text(if edit { c"adjustScope" } else { c"scope" });
-    let scope = if !scope.is_empty() {
-        scope
-    } else if edit {
-        c"plan"
-    } else {
-        c"component"
-    };
+    let scope = material_scope(state, edit);
     let matching = edit || state.option(c"match", true);
     let scope_key = fixed_text(scope);
     let scope = PaintScope::parse(scope);

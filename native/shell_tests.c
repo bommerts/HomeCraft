@@ -2918,8 +2918,32 @@ static LRESULT CALLBACK nested_status(HWND h, UINT msg, WPARAM wp, LPARAM lp, UI
     }
     return DefSubclassProc(h, msg, wp, lp);
 }
+static int ui_nested, ui_title_writes;
+
+static LRESULT CALLBACK nested_ui(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+    (void)id;
+    (void)data;
+    if (msg == WM_SETTEXT) {
+        CHECK(ui_nested == 0);
+        ui_nested++;
+        if (++ui_title_writes == 1)
+            app.grid = !app.grid;
+        update_ui();
+        ui_nested--;
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
 static void status_commands(void) {
     command(NEW_PLAN);
+    update_ui();
+    bool old_grid = app.grid, old_sync = app.sync;
+    ui_nested = ui_title_writes = 0;
+    CHECK(SetWindowSubclass(app.camera_title, nested_ui, 1401, 0));
+    update_ui();
+    CHECK(RemoveWindowSubclass(app.camera_title, nested_ui, 1401));
+    CHECK(ui_title_writes == 2 && !ui_nested && app.sync == old_sync && app.grid != old_grid);
+    CHECK(!!(GetMenuState(GetMenu(app.main), GRID, MF_BYCOMMAND) & MF_CHECKED) == app.grid);
+    app.grid = old_grid;
     update_ui();
     CHECK(status_has(L"Floor 1") && status_has(L"X  ") && !status_has(L"Layer: "));
     HMENU menu = GetSubMenu(GetMenu(app.main), 0);
