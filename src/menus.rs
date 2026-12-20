@@ -4,17 +4,66 @@ use std::{
     rc::Rc,
 };
 
+use std::ffi::{CStr, CString};
+
+struct MenuItem {
+    position: u32,
+    label: CString,
+    id: CString,
+    layout: Option<CString>,
+    camera: Option<CString>,
+}
+
+impl MenuItem {
+    fn new(position: u32, entry: PlanRef<'_>) -> Self {
+        Self {
+            position,
+            label: entry.text(c"label").to_owned(),
+            id: entry.id().to_owned(),
+            layout: entry
+                .has(c"layout")
+                .then(|| entry.text(c"layout").to_owned()),
+            camera: entry
+                .has(c"camera")
+                .then(|| entry.text(c"camera").to_owned()),
+        }
+    }
+
+    fn name(&self, view: i32) -> &CStr {
+        match view {
+            SHEETS => self.layout.as_deref(),
+            ORBIT_VIEW => self.camera.as_deref(),
+            _ => None,
+        }
+        .unwrap_or(&self.id)
+    }
+
+    fn title(&self, key: &CStr) -> [u16; 512] {
+        let separator = if key.is_empty() { c"" } else { c"\t" };
+        let caption = bounded_label(&[&self.label, separator, key], 511);
+        let mut title = [0; 512];
+        write_wide(&mut title, &caption);
+        title
+    }
+}
+
+// Copy just the fields used when Windows opens a menu. Neither the popup
+// nor a status hint needs to keep an address inside the catalog.
 struct MenuPane {
     handle: *mut c_void,
-    definition: *mut Json,
+    source: Option<CString>,
+    windows: bool,
+    static_count: i32,
+    items: Vec<MenuItem>,
 }
 
 struct Menus {
     // Windows owns the attached menu. The application owns its item bitmaps.
     root: *mut c_void,
     panes: Vec<MenuPane>,
-    icons: Vec<RefCell<Option<OwnedBitmap>>>,
+    icons: Vec<RefCell<Option<Rc<OwnedBitmap>>>>,
     px: Cell<i32>,
+    updating: Cell<bool>,
 }
 
 thread_local! {
@@ -22,11 +71,40 @@ thread_local! {
 }
 
 impl Menus {
-    fn pane(&self, handle: *mut c_void) -> Option<*mut Json> {
-        self.panes
-            .iter()
-            .find(|p| p.handle == handle)
-            .map(|p| p.definition)
+    fn active(&self) -> bool {
+        MENUS.with_borrow(|m| m.as_deref().is_some_and(|live| std::ptr::eq(live, self)))
+    }
+
+    fn pane(&self, handle: *mut c_void) -> Option<&MenuPane> {
+        self.panes.iter().find(|p| p.handle == handle)
+    }
+
+    fn resize(&self, px: i32) {
+        if self.px.get() == px {
+            return;
+        }
+        let mut clear = tagMENUITEMINFOW {
+            cbSize: size_of::<tagMENUITEMINFOW>() as u32,
+            fMask: 128,
+            ..Default::default()
+        };
+        // Keep every bitmap if even one item could still reference it.
+        // A later popup can retry the change without losing the old cache.
+        for pane in &self.panes {
+            for entry in &pane.items {
+                // SAFETY: positions belong to this registered pane. The
+                // bitmap-only update copies a null handle, with no text.
+                if !self.active()
+                    || unsafe { SetMenuItemInfoW(pane.handle, entry.position, 1, &mut clear) } == 0
+                {
+                    return;
+                }
+            }
+        }
+        self.px.set(px);
+        for slot in &self.icons {
+            slot.take();
+        }
     }
 }
 
@@ -87,116 +165,123 @@ fn menu_labels_keep_ampersands_together() {
     assert_eq!(&out[..8], &[65, 38, 38, 32, 32, 66, 0, 99]);
 }
 
+/// # Safety
+/// Retire only after the native owner has finished using the menu.
 #[no_mangle]
-pub extern "C" fn dispose_menu_icons() {
+pub unsafe extern "C" fn dispose_menu_icons() {
     MENUS.take();
 }
 
-unsafe fn menu_glyph(menus: &Menus, key: *mut i8) -> *mut c_void {
-    if !option(
-        app().prefs.get(),
-        c"menuShowIcons".as_ptr().cast_mut(),
-        true,
-    ) {
-        return null_mut();
-    }
-    let index = number(
-        get(scene_library().data, c"icons".as_ptr().cast_mut()),
-        key,
-        -1.,
-    ) as i32;
-    let Some(slot) = menus.icons.get(index as usize) else {
-        return null_mut();
-    };
-    if let Some(bitmap) = slot.borrow().as_ref() {
-        return bitmap.handle();
-    }
-    // Windows supplies the menu background independently of the canvas theme.
-    let [r, g, b, _] = GetSysColor(4).to_le_bytes();
-    let dark = u32::from(r) + 2 * u32::from(g) + u32::from(b) < 512;
-    let px = menus.px.get();
-    let Some(surface) = action_surface(key, px, dark) else {
-        return null_mut();
-    };
-    if menus.px.get() != px {
-        return null_mut();
-    }
-    slot.borrow_mut()
-        .get_or_insert_with(|| surface.finish())
-        .handle()
-}
-
-unsafe fn build_menu(parent: *mut c_void, list: *mut Json, panes: &mut Vec<MenuPane>) {
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(list) {
-            {
-                let entry: *mut Json = at(list, i);
-                let items: *mut Json = get(entry, c"items".as_ptr().cast_mut());
-                if entry.is_null() || (*entry).kind == NIL {
-                    AppendMenuW(parent, 2048u32, 0u64, null_mut::<u16>());
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut label: [u16; 256] = [0; 256];
-                write_wide(&mut label, PlanRef::from_raw(entry).text(c"label"));
-                if !items.is_null() || !get(entry, c"source".as_ptr().cast_mut()).is_null() {
-                    let sub: *mut c_void = CreatePopupMenu();
-                    if sub.is_null()
-                        || AppendMenuW(parent, 16u32, sub as u64, &raw mut label as *mut u16) == 0
-                    {
-                        if !sub.is_null() {
-                            DestroyMenu(sub);
-                        }
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    panes.push(MenuPane {
-                        handle: sub,
-                        definition: entry,
-                    });
-                    build_menu(sub, items, panes);
-                } else {
-                    let cmd: i32 = command_id(id(entry));
-                    AppendMenuW(
-                        parent,
-                        (0 | (if cmd != 0 { 0 } else { 1 })) as u32,
-                        cmd as u64,
-                        &raw mut label as *mut u16,
-                    );
-                }
-            }
-            i += 1;
+/// # Safety
+/// The editor is starting on the window thread. The main window is
+/// live and has no previously installed menu.
+pub unsafe fn install_main_menu() {
+    let owner = app().main.get();
+    let root = unsafe { main_menu() };
+    if !root.is_null() && unsafe { SetMenu(owner, root) } == 0 {
+        // Windows did not take the menu. Do not retire another menu
+        // installed by a nested window message.
+        unsafe {
+            DestroyMenu(root);
+        }
+        if MENUS.with_borrow(|m| m.as_ref().is_some_and(|m| m.root == root)) {
+            MENUS.take();
         }
     }
 }
 
+unsafe fn menu_glyph(menus: &Menus, index: i32) -> Option<Rc<OwnedBitmap>> {
+    let slot = menus.icons.get(usize::try_from(index).ok()?)?;
+    if let Some(bitmap) = slot.borrow().as_ref() {
+        return Some(Rc::clone(bitmap));
+    }
+    // Windows supplies the menu background independently of the canvas theme.
+    let [r, g, b, _] = unsafe { GetSysColor(4) }.to_le_bytes();
+    let dark = u32::from(r) + 2 * u32::from(g) + u32::from(b) < 512;
+    let px = menus.px.get();
+    // SAFETY: indices and icon sheet dimensions are checked before copying.
+    let surface = unsafe { action_surface(index, px, dark) }?;
+    let bitmap = Rc::new(surface.finish());
+    if !menus.active() || menus.px.get() != px {
+        return None;
+    }
+    let mut cached = slot.borrow_mut();
+    Some(Rc::clone(cached.get_or_insert(bitmap)))
+}
+
+fn build_menu(
+    parent: &ToolMenu,
+    entries: PlanRef<'_>,
+    library: PlanRef<'_>,
+    panes: &mut Vec<MenuPane>,
+) -> Vec<MenuItem> {
+    let mut commands = Vec::new();
+    for entry in entries.children() {
+        if entry.kind() == NIL {
+            parent.separator();
+            continue;
+        }
+        let mut label = [0; 256];
+        write_wide(&mut label, entry.text(c"label"));
+        if entry.has(c"items") || entry.has(c"source") {
+            let Some(child) = ToolMenu::new() else {
+                continue;
+            };
+            let start = panes.len();
+            let items = build_menu(&child, entry.field(c"items"), library, panes);
+            let pane = MenuPane {
+                handle: child.raw(),
+                source: entry
+                    .has(c"source")
+                    .then(|| entry.text(c"source").to_owned()),
+                windows: entry.flag(c"windows"),
+                static_count: child.len(),
+                items,
+            };
+            if parent.submenu(child, &label) {
+                panes.push(pane);
+            } else {
+                panes.truncate(start);
+            }
+        } else {
+            let cmd = command_for(library, entry.id().to_bytes());
+            let position = parent.len() as u32;
+            if parent.checked_command(cmd, &label, cmd != 0, false) && !entry.id().is_empty() {
+                commands.push(MenuItem::new(position, entry));
+            }
+        }
+    }
+    commands
+}
+
+/// # Safety
+/// Use on the editor thread with a live catalog and no other attached
+/// application menu. The caller takes the returned menu and must retire
+/// its bitmap registration after destruction.
 #[no_mangle]
 pub unsafe extern "C" fn main_menu() -> *mut c_void {
-    dispose_menu_icons();
-    let root = CreateMenu();
-    if root.is_null() {
-        return root;
+    if !editor_available() {
+        return null_mut();
     }
+    let Some(menu) = ToolMenu::bar() else {
+        return null_mut();
+    };
     let px = ui_metric(49).clamp(16, 96);
-    let n = num(scene_library().data, c"iconCount".as_ptr().cast_mut()) as i32;
+    // SAFETY: construction uses only detached menus. No popup message
+    // loop or dispatch runs while borrowing the catalog.
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let n = library.num(c"iconCount") as i32;
     let count = if (1..=2048).contains(&n) { n } else { 0 };
     let icons = (0..count).map(|_| RefCell::new(None)).collect();
     let mut panes = Vec::new();
-    build_menu(
-        root,
-        get(scene_library().data, c"menus".as_ptr().cast_mut()),
-        &mut panes,
-    );
+    build_menu(&menu, library.field(c"menus"), library, &mut panes);
+    let root = menu.into_raw();
     MENUS.set(Some(Rc::new(Menus {
         root,
         px: Cell::new(px),
         panes,
         icons,
+        updating: Cell::new(false),
     })));
     root
 }
@@ -219,125 +304,177 @@ fn recent_label(index: usize, path: &DrawingPath) -> Vec<u16> {
     label
 }
 
-unsafe fn recent_plans(m: *mut c_void) {
-    // Snapshot before calling Windows so a callback can update preferences.
-    let labels: Vec<_> = (0..CLEAR_RECENT - RECENT_PLAN)
-        .filter_map(|i| recent_drawing(i).map(|path| (i, recent_label(i as usize, &path))))
+struct MenuChoice {
+    label: Vec<u16>,
+    id: i32,
+    flags: u32,
+}
+
+impl MenuChoice {
+    fn command(id: i32, label: &[u16], enabled: bool, checked: bool) -> Self {
+        Self {
+            id,
+            label: label.to_vec(),
+            flags: u32::from(!enabled) | 8 * u32::from(checked),
+        }
+    }
+}
+
+fn recent_plans(files: impl Iterator<Item = (i32, DrawingPath)>) -> Vec<MenuChoice> {
+    let mut rows: Vec<_> = files
+        .map(|(i, path)| MenuChoice {
+            label: recent_label(i as usize, &path),
+            id: RECENT_PLAN + i,
+            flags: 0,
+        })
         .collect();
-    for (i, label) in &labels {
-        AppendMenuW(m, 0, (RECENT_PLAN + i) as u64, label.as_ptr().cast_mut());
-    }
-    if labels.is_empty() {
-        AppendMenuW(m, 1, 0, wide_ptr!("No recent files"));
+    if rows.is_empty() {
+        rows.push(MenuChoice::command(
+            0,
+            wide_str!("No recent files"),
+            false,
+            false,
+        ));
     } else {
-        AppendMenuW(m, 2048, 0, null_mut());
-        AppendMenuW(m, 0, CLEAR_RECENT as u64, wide_ptr!("Clear Recent Files"));
+        rows.push(MenuChoice {
+            id: 0,
+            label: Vec::new(),
+            flags: 2048,
+        });
+        rows.push(MenuChoice::command(
+            CLEAR_RECENT,
+            wide_str!("Clear Recent Files"),
+            true,
+            false,
+        ));
     }
+    rows
 }
 
-unsafe fn definition_menu(m: *mut c_void, source: *mut i8) {
-    let wall: bool = strcmp(source, c"wall-types".as_ptr().cast_mut()) == 0;
-    let templates: bool = strcmp(source, c"templates".as_ptr().cast_mut()) == 0;
-    let options: *mut Json = if (templates as i32) != 0 {
-        get(scene_library().data, c"templates".as_ptr().cast_mut())
-    } else {
-        get(
-            plan(),
-            if (wall as i32) != 0 {
-                c"wallTypes".as_ptr().cast_mut()
+fn definition_menu(
+    source: &CStr,
+    drawing: PlanRef<'_>,
+    library: PlanRef<'_>,
+    selection: PlanRef<'_>,
+    locked: bool,
+) -> Vec<MenuChoice> {
+    let (options, selected, enabled, base, end) = match source.to_bytes() {
+        b"wall-types" => (
+            drawing.field(c"wallTypes"),
+            Some(selection.text(c"typeId")),
+            selection.has(c"thickness") && !locked,
+            WALL_TYPES,
+            LAYER_SETS,
+        ),
+        b"templates" => (library.field(c"templates"), None, true, TEMPLATES, STYLES),
+        _ => (
+            drawing.field(c"layerSets"),
+            Some(drawing.text(c"activeLayerSet")),
+            true,
+            LAYER_SETS,
+            RECENT_PLAN,
+        ),
+    };
+    if options.count() == 0 {
+        return vec![MenuChoice::command(
+            0,
+            wide_str!("No definitions in this plan"),
+            false,
+            false,
+        )];
+    }
+    (0..options.count().min(end - base))
+        .map(|i| {
+            let item = options.at(i);
+            let mut name = [0; 256];
+            let mut label = [0; 512];
+            write_wide(&mut name, item.text(c"name"));
+            write_menu_label(&mut label, &name);
+            MenuChoice::command(base + i, &label, enabled, Some(item.id()) == selected)
+        })
+        .collect()
+}
+
+fn unit_menu(current: i32) -> Vec<MenuChoice> {
+    [
+        wide_str!("Feet and inches") as &[u16],
+        wide_str!("Inches"),
+        wide_str!("Millimeters"),
+        wide_str!("Centimeters"),
+        wide_str!("Meters"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, label)| MenuChoice::command(UNITS_MENU + i as i32, label, true, i as i32 == current))
+    .collect()
+}
+
+unsafe fn menu_choices(source: &CStr) -> Vec<MenuChoice> {
+    // SAFETY: read the current editor values into owned labels before
+    // modifying the native menu. No references cross a Windows callback.
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    match source.to_bytes() {
+        b"recent" => recent_plans(
+            (0..CLEAR_RECENT - RECENT_PLAN)
+                .filter_map(|i| unsafe { recent_drawing(i) }.map(|path| (i, path))),
+        ),
+        b"units" => unit_menu(plan_units(drawing)),
+        _ => {
+            let library = unsafe { PlanRef::from_raw(scene_library().data) };
+            let selection = if source == c"wall-types" {
+                app().sel.get()
             } else {
-                c"layerSets".as_ptr().cast_mut()
-            },
-        )
-    };
-    let selected0: *mut i8 = if (wall as i32) != 0 {
-        text(app().sel.get(), c"typeId".as_ptr().cast_mut())
-    } else {
-        text(plan(), c"activeLayerSet".as_ptr().cast_mut())
-    };
-    let base: i32 = if (wall as i32) != 0 {
-        WALL_TYPES
-    } else {
-        (if (templates as i32) != 0 {
-            TEMPLATES
-        } else {
-            LAYER_SETS
-        })
-    };
-    let end: i32 = if (wall as i32) != 0 {
-        LAYER_SETS
-    } else {
-        (if (templates as i32) != 0 {
-            STYLES
-        } else {
-            RECENT_PLAN
-        })
-    };
-    {
-        let mut i: i32 = 0;
-        while i < count(options) && base + i < end {
-            {
-                let item: *mut Json = at(options, i);
-                let mut name: [u16; 256] = [0; 256];
-                let mut label: [u16; 512] = [0; 512];
-                write_wide(&mut name, PlanRef::from_raw(item).text(c"name"));
-                write_menu_label(&mut label, &name);
-                let mut mode: u32 = (if !templates && strcmp(id(item), selected0) == 0 {
-                    8
-                } else {
-                    0
-                }) as u32;
-                if (wall as i32) != 0
-                    && (get(app().sel.get(), c"thickness".as_ptr().cast_mut()).is_null()
-                        || (item_locked(app().sel.get()) as i32) != 0)
-                {
-                    mode |= 1u32;
-                }
-                AppendMenuW(m, mode, (base + i) as u64, &raw mut label as *mut u16);
-            }
-            i += 1;
+                null_mut()
+            };
+            let locked = !selection.is_null() && unsafe { item_locked(selection) };
+            definition_menu(
+                source,
+                drawing,
+                library,
+                unsafe { PlanRef::from_raw(selection) },
+                locked,
+            )
         }
-    }
-    if count(options) == 0 {
-        AppendMenuW(m, 1u32, 0u64, wide_ptr!("No definitions in this plan"));
     }
 }
 
-unsafe fn populate(m: *mut c_void, source: *mut i8) {
-    'cycle1: while GetMenuItemCount(m) > 0 {
-        if DeleteMenu(m, 0u32, 1024u32) == 0 {
-            break 'cycle1;
+unsafe fn populate(menus: &Menus, pane: &MenuPane, source: &CStr) {
+    let m = pane.handle;
+    if source == c"toolbars" {
+        unsafe { tools_menu(m) };
+        return;
+    }
+    let rows = unsafe { menu_choices(source) };
+    while menus.active() && unsafe { GetMenuItemCount(m) } > 0 {
+        if unsafe { DeleteMenu(m, 0, 1024) } == 0 {
+            return;
         }
     }
-    if strcmp(source, c"toolbars".as_ptr().cast_mut()) == 0 {
-        tools_menu(m);
-    } else if strcmp(source, c"recent".as_ptr().cast_mut()) == 0 {
-        recent_plans(m);
-    } else if strcmp(source, c"units".as_ptr().cast_mut()) == 0 {
-        let mut labels: [*mut u16; 5] = [
-            wide_ptr!("Feet and inches"),
-            wide_ptr!("Inches"),
-            wide_ptr!("Millimeters"),
-            wide_ptr!("Centimeters"),
-            wide_ptr!("Meters"),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut u16; 5]>() / size_of::<*mut u16>()) as i32)) {
-                {
-                    let state: u32 = (if i == units(plan()) { 8 } else { 0 }) as u32;
-                    AppendMenuW(m, state, (UNITS_MENU + i) as u64, labels[i as usize]);
-                }
-                i += 1;
-            }
+    for mut row in rows {
+        if !menus.active() {
+            return;
         }
-    } else {
-        definition_menu(m, source);
+        // SAFETY: separators have no text. String entries own their
+        // terminated labels until AppendMenuW copies them.
+        let text = if row.flags == 2048 {
+            null_mut()
+        } else if row.label.contains(&0) {
+            row.label.as_mut_ptr()
+        } else {
+            continue;
+        };
+        unsafe {
+            AppendMenuW(m, row.flags, row.id as u64, text);
+        }
     }
 }
 
-unsafe fn tool_checked(cmd: i32, action: *mut Json) -> bool {
-    if cmd == LAYER_PAINT || cmd == LAYER_PICK || cmd == ZOOM_REGION || cmd == PAN_TOOL {
+fn library_item_command(library: PlanRef<'_>, cmd: i32) -> bool {
+    cmd >= LIBRARY_ITEM && cmd - LIBRARY_ITEM < library.field(c"items").count()
+}
+
+fn tool_checked(cmd: i32, library: PlanRef<'_>, action: PlanRef<'_>) -> bool {
+    if matches!(cmd, LAYER_PAINT | LAYER_PICK | ZOOM_REGION | PAN_TOOL) {
         return app().edit_mode.get() == cmd;
     }
     if cmd == SELECT_TOOL && app().edit_mode.get() != 0 {
@@ -346,49 +483,53 @@ unsafe fn tool_checked(cmd: i32, action: *mut Json) -> bool {
     if cmd == DIM_EXTENSIONS {
         return app().dim_extensions.get();
     }
-    if cmd >= STYLES && cmd < UNITS_MENU {
-        return !app().style.get().is_null()
-            && app().style.get()
-                == at(
-                    get(scene_library().data, c"styles".as_ptr().cast_mut()),
-                    cmd - STYLES,
-                );
+    if (STYLES..UNITS_MENU).contains(&cmd) {
+        let style = app().style.get();
+        return !style.is_null()
+            && style.cast_const() == library.field(c"styles").at(cmd - STYLES).as_ptr();
     }
-    if is_library_command(cmd) {
+    if library_item_command(library, cmd) {
         return app().tool.get() == PLACE
-            && app().item.get()
-                == at(
-                    get(scene_library().data, c"items".as_ptr().cast_mut()),
-                    cmd - LIBRARY_ITEM,
-                );
+            && app().item.get().cast_const()
+                == library.field(c"items").at(cmd - LIBRARY_ITEM).as_ptr();
     }
-    if cmd >= DOCK_FIRST && cmd < DOCK_FIRST + PANEL_COUNT {
+    if (DOCK_FIRST..DOCK_FIRST + PANEL_COUNT).contains(&cmd) {
         return panel_visible(cmd - DOCK_FIRST);
     }
     if cmd == TOOLS_PANEL {
         return panel_visible(P_PALETTE);
     }
-    return (cmd == app().variant.get() && app().variant.get() != 0)
-        || ((is(
-            action,
-            c"category".as_ptr().cast_mut(),
-            c"tool".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && app().variant.get() == 0
-            && cmd == app().tool.get());
-}
-
-unsafe fn menu_action(entry: *mut Json, view: i32) -> *mut i8 {
-    let mut name: *mut i8 = id(entry);
-    if view == SHEETS && !get(entry, c"layout".as_ptr().cast_mut()).is_null() {
-        name = text(entry, c"layout".as_ptr().cast_mut());
-    } else if view == ORBIT_VIEW && !get(entry, c"camera".as_ptr().cast_mut()).is_null() {
-        name = text(entry, c"camera".as_ptr().cast_mut());
+    let variant = app().variant.get();
+    if variant != 0 {
+        cmd == variant
+    } else {
+        action.is(c"category", c"tool") && cmd == app().tool.get()
     }
-    return name;
 }
 
+fn help_line(pane: &MenuPane, cmd: i32, view: i32, library: PlanRef<'_>) -> Option<[u16; 1200]> {
+    let name = pane
+        .items
+        .iter()
+        .map(|entry| entry.name(view))
+        .find(|name| !name.is_empty() && command_for(library, name.to_bytes()) == cmd)?;
+    let action = library.field(c"actions").find_id(name);
+    let hint = action.text(c"hint");
+    let message = if hint.is_empty() {
+        action.text(c"label")
+    } else {
+        hint
+    };
+    if message.is_empty() {
+        return None;
+    }
+    let mut line = [0; 1200];
+    write_wide(&mut line, message);
+    Some(line)
+}
+
+/// # Safety
+/// Call on the editor thread while the status control and catalog are live.
 #[no_mangle]
 pub unsafe extern "C" fn menu_help(menu: *mut c_void, cmd: i32, view: i32) -> bool {
     let Some(menus) = MENUS.with_borrow(Clone::clone) else {
@@ -397,99 +538,105 @@ pub unsafe extern "C" fn menu_help(menu: *mut c_void, cmd: i32, view: i32) -> bo
     let Some(pane) = menus.pane(menu) else {
         return false;
     };
-    let items = get(pane, c"items".as_ptr().cast_mut());
-    for j in 0..count(items) {
-        let name = menu_action(at(items, j), view);
-        if *name == 0 || command_id(name) != cmd {
-            continue;
-        }
-        let action = find_id(
-            get(scene_library().data, c"actions".as_ptr().cast_mut()),
-            name,
-        );
-        let hint = text(action, c"hint".as_ptr().cast_mut());
-        let message = if *hint != 0 {
-            hint
-        } else {
-            text(action, c"label".as_ptr().cast_mut())
-        };
-        if *message == 0 {
-            return false;
-        }
-        let mut line = [0u16; 1200];
-        wide_source(&mut line, message);
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let Some(mut line) = help_line(pane, cmd, view, library) else {
+        return false;
+    };
+    unsafe {
         SetWindowTextW(app().status.get(), line.as_mut_ptr());
-        return true;
     }
-    false
+    true
 }
 
-unsafe fn menu_entry(menus: &Menus, m: *mut c_void, position: i32, entry: *mut Json, view: i32) {
-    let name: *mut i8 = menu_action(entry, view);
-    let cmd: i32 = command_id(name);
+struct MenuUpdate {
+    title: [u16; 512],
+    cmd: i32,
+    checked: bool,
+    reset_check: bool,
+    icon: i32,
+}
+
+fn menu_update(
+    entry: &MenuItem,
+    view: i32,
+    library: PlanRef<'_>,
+    prefs: PlanRef<'_>,
+) -> Option<MenuUpdate> {
+    let name = entry.name(view);
+    let cmd = command_for(library, name.to_bytes());
     if cmd == 0 {
+        return None;
+    }
+    let action = library.field(c"actions").find_id(name);
+    let key = if cmd == EXIT_APP {
+        c"Alt+F4"
+    } else {
+        ShortcutMap::new(library, prefs, shortcut_context()).caption(action)
+    };
+    Some(MenuUpdate {
+        title: entry.title(key),
+        cmd,
+        checked: tool_checked(cmd, library, action),
+        reset_check: cmd == DIM_EXTENSIONS
+            || action.is(c"category", c"tool")
+            || (STYLES..UNITS_MENU).contains(&cmd)
+            || library_item_command(library, cmd),
+        icon: if prefs.option(c"menuShowIcons", true) {
+            icon_number(library, name)
+        } else {
+            -1
+        },
+    })
+}
+
+unsafe fn menu_entry(menus: &Menus, pane: &MenuPane, entry: &MenuItem, view: i32) {
+    // SAFETY: finish reading the catalog and preferences before any icon
+    // rendering or calls which can dispatch nested UI work.
+    let Some(mut update) = (unsafe {
+        menu_update(
+            entry,
+            view,
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().prefs.get()),
+        )
+    }) else {
+        return;
+    };
+    let cmd = update.cmd as u32;
+    let mut state = unsafe { GetMenuState(menus.root, cmd, 0) };
+    if state == u32::MAX {
+        state = 0;
+    }
+    state &= if update.reset_check { 3 } else { 3 | 8 };
+    if update.checked {
+        state |= 8;
+    }
+    let bitmap = if state & 8 == 0 {
+        unsafe { menu_glyph(menus, update.icon) }
+    } else {
+        None
+    };
+    if !menus.active() {
         return;
     }
-    let action: *mut Json = find_id(
-        get(scene_library().data, c"actions".as_ptr().cast_mut()),
-        name,
-    );
-    let key: *mut i8 = if cmd == EXIT_APP {
-        c"Alt+F4".as_ptr().cast_mut()
-    } else {
-        hotkey_text(action)
-    };
-    let mut caption: [i8; 512] = [0; 512];
-    snprintf(
-        &raw mut caption as *mut i8,
-        size_of::<[i8; 512]>(),
-        c"%s%s%s".as_ptr().cast_mut(),
-        text(entry, c"label".as_ptr().cast_mut()),
-        if (*key as i32) != 0 {
-            c"\t".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        key,
-    );
-    let mut title: [u16; 512] = [0; 512];
-    write_wide(&mut title, fixed_cstr(&caption));
-    let mut state: u32 = GetMenuState(menus.root, cmd as u32, 0u32);
-    if state == (-1i32 as u32) {
-        state = 0u32;
-    }
-    state &= (3 | 8) as u32;
-    if (cmd == DIM_EXTENSIONS
-        || (is(
-            action,
-            c"category".as_ptr().cast_mut(),
-            c"tool".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (cmd >= STYLES && cmd < UNITS_MENU)
-        || is_library_command(cmd))
-    {
-        state &= !8 as u32;
-    }
-    if tool_checked(cmd, action) {
-        state |= 8u32;
-    }
-    let mut mi: tagMENUITEMINFOW = tagMENUITEMINFOW {
-        cbSize: (size_of::<tagMENUITEMINFOW>() as u32),
+    let mut info = tagMENUITEMINFOW {
+        cbSize: size_of::<tagMENUITEMINFOW>() as u32,
+        fMask: 2 | 64 | 1 | 128,
+        wID: cmd,
+        fState: state,
+        dwTypeData: update.title.as_mut_ptr(),
+        hbmpItem: bitmap.as_ref().map_or(null_mut(), |b| b.handle()),
         ..Default::default()
     };
-    mi.fMask = (((2 | 64) | 1) | 128) as u32;
-    mi.wID = cmd as u32;
-    mi.fState = state;
-    mi.dwTypeData = &raw mut title as *mut u16;
-    mi.hbmpItem = if (state & 8u32) != 0 {
-        null_mut::<c_void>()
-    } else {
-        menu_glyph(menus, name)
-    };
-    SetMenuItemInfoW(m, position as u32, 1, &raw mut mi);
+    // SAFETY: Windows copies the label and borrows the bitmap. The live
+    // registration retains the bitmap beyond this call.
+    unsafe {
+        SetMenuItemInfoW(pane.handle, entry.position, 1, &mut info);
+    }
 }
 
+/// # Safety
+/// Windows must still own the registered menu on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn main_menu_popup(m: *mut c_void, view: i32) -> bool {
     let Some(menus) = MENUS.with_borrow(Clone::clone) else {
@@ -498,43 +645,75 @@ pub unsafe extern "C" fn main_menu_popup(m: *mut c_void, view: i32) -> bool {
     let Some(pane) = menus.pane(m) else {
         return false;
     };
-    let px = ui_metric(49).clamp(16, 96);
-    if menus.px.replace(px) != px {
-        let mut clear = tagMENUITEMINFOW {
-            cbSize: size_of::<tagMENUITEMINFOW>() as u32,
-            fMask: 128,
-            ..Default::default()
-        };
-        for popup in &menus.panes {
-            for j in 0..GetMenuItemCount(popup.handle) {
-                SetMenuItemInfoW(popup.handle, j as u32, 1, &mut clear);
-            }
-        }
-        for slot in &menus.icons {
-            slot.take();
-        }
+    if menus.updating.get() {
+        return true;
     }
-    let items: *mut Json = get(pane, c"items".as_ptr().cast_mut());
-    if !get(pane, c"source".as_ptr().cast_mut()).is_null() {
-        populate(m, text(pane, c"source".as_ptr().cast_mut()));
+    let _updating = TemporaryCell::new(&menus.updating, true);
+    menus.resize(ui_metric(49).clamp(16, 96));
+    if !menus.active() {
+        return false;
+    }
+    if let Some(source) = &pane.source {
+        unsafe { populate(&menus, pane, source) };
     } else {
-        {
-            let mut i: i32 = 0;
-            while i < count(items) {
-                {
-                    let entry: *mut Json = at(items, i);
-                    if (*id(entry)) != 0 {
-                        menu_entry(&menus, m, i, entry, view);
-                    }
-                }
-                i += 1;
+        for entry in &pane.items {
+            if !menus.active() {
+                return false;
+            }
+            unsafe { menu_entry(&menus, pane, entry, view) };
+        }
+        if pane.windows && menus.active() {
+            unsafe {
+                view_menu(m, pane.static_count);
             }
         }
-        if flag(pane, c"windows".as_ptr().cast_mut()) {
-            view_menu(m, count(items));
-        }
     }
-    return true;
+    true
+}
+
+#[test]
+fn menu_labels_and_view_actions_survive_replacing_the_definition() {
+    let entry = {
+        let definition = json::Owned::from_bytes(
+            br#"{"label":"&Copy","id":"copy","layout":"sheet","camera":"picture"}"#,
+        )
+        .unwrap();
+        MenuItem::new(2, definition.view())
+    };
+    assert_eq!(entry.name(PLAN_VIEW), c"copy");
+    assert_eq!(entry.name(SHEETS), c"sheet");
+    assert_eq!(entry.name(ORBIT_VIEW), c"picture");
+    assert!(entry.title(c"F5").starts_with(wide_str!("&Copy\tF5")));
+    assert!(entry.title(c"").starts_with(wide_str!("&Copy")));
+}
+
+#[test]
+fn dynamic_menu_choices_own_their_text_and_checkmarks() {
+    let rows = {
+        let drawing = json::Owned::from_bytes(
+            br#"{"wallTypes":[{"name":"A&B","id":"A"},{"name":"B","id":"B"}]}"#,
+        )
+        .unwrap();
+        let selection = json::Owned::from_bytes(br#"{"thickness":5,"typeId":"A"}"#).unwrap();
+        definition_menu(
+            c"wall-types",
+            drawing.view(),
+            drawing.view(),
+            selection.view(),
+            true,
+        )
+    };
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].flags, 9);
+    assert_eq!(rows[1].flags, 1);
+    assert!(rows[0].label.starts_with(wide_str!("A&&B")));
+    assert_eq!(
+        unit_menu(2)
+            .iter()
+            .map(|item| item.flags)
+            .collect::<Vec<_>>(),
+        [0, 0, 8, 0, 0]
+    );
 }
 
 #[test]

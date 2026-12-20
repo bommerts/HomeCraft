@@ -6033,7 +6033,11 @@ unsafe fn palette_update(b: *mut Browser) {
                         let img = icons
                             .as_ref()
                             .and_then(|list| {
-                                let bitmap = action_surface(key, px, (*b).child_dark)?.finish();
+                                let index = icon_number(
+                                    PlanRef::from_raw(scene_library().data),
+                                    CStr::from_ptr(key),
+                                );
+                                let bitmap = action_surface(index, px, (*b).child_dark)?.finish();
                                 list.add(&bitmap).map(|index| index as i32)
                             })
                             .unwrap_or(-1);

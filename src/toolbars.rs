@@ -579,12 +579,8 @@ unsafe fn toolbar_stamp() -> u64 {
     settings_stamp(prefs, &arrangement_key(prefs), ui_colors().dark, ui_dpi())
 }
 
-unsafe fn icon_number(key: *mut i8) -> i32 {
-    return number(
-        get(scene_library().data, c"icons".as_ptr().cast_mut()),
-        key,
-        -2i32 as f64,
-    ) as i32;
+pub(crate) fn icon_number(library: PlanRef<'_>, key: &CStr) -> i32 {
+    library.field(c"icons").number(key, -2.) as i32
 }
 
 struct IconSet {
@@ -662,8 +658,10 @@ unsafe fn icon_data(px: i32, dark: bool) -> Option<Rc<IconSet>> {
     Some(set)
 }
 
-pub(crate) unsafe fn action_surface(key: *mut i8, px: i32, dark: bool) -> Option<MemorySurface> {
-    let index = usize::try_from(icon_number(key)).ok()?;
+/// # Safety
+/// Use the live icon library on the editor thread.
+pub(crate) unsafe fn action_surface(index: i32, px: i32, dark: bool) -> Option<MemorySurface> {
+    let index = usize::try_from(index).ok()?;
     let set = icon_data(px, dark)?;
     let tile = set.tiles().nth(index)?;
     let mut surface = MemorySurface::dib(px, -px)?;
@@ -677,7 +675,12 @@ pub(crate) unsafe fn action_surface(key: *mut i8, px: i32, dark: bool) -> Option
 /// resulting bitmap and must release it with DeleteObject.
 #[no_mangle]
 pub unsafe extern "C" fn action_bitmap(key: *mut i8, px: i32, dark: bool) -> *mut c_void {
-    unsafe { action_surface(key, px, dark) }
+    if key.is_null() || !editor_available() {
+        return null_mut();
+    }
+    let index =
+        unsafe { icon_number(PlanRef::from_raw(scene_library().data), CStr::from_ptr(key)) };
+    unsafe { action_surface(index, px, dark) }
         .map_or(null_mut(), |surface| surface.finish().into_raw().0)
 }
 
@@ -687,7 +690,11 @@ pub unsafe extern "C" fn action_bitmap(key: *mut i8, px: i32, dark: bool) -> *mu
 #[no_mangle]
 pub unsafe extern "C" fn draw_action_icon(dc: *mut c_void, x: i32, y: i32, key: *mut i8) {
     let px = ui_px(16).min(96);
-    if let Some(surface) = action_surface(key, px, ui_colors().dark) {
+    if key.is_null() || !editor_available() {
+        return;
+    }
+    let index = icon_number(PlanRef::from_raw(scene_library().data), CStr::from_ptr(key));
+    if let Some(surface) = action_surface(index, px, ui_colors().dark) {
         AlphaBlend(
             dc,
             x,
@@ -796,6 +803,17 @@ unsafe fn append_setting(m: *mut c_void, code: i32, label: *mut u16, active: boo
 pub(crate) struct ToolMenu(std::ptr::NonNull<c_void>);
 
 impl ToolMenu {
+    pub(crate) fn bar() -> Option<Self> {
+        // SAFETY: Windows transfers ownership just as for a popup.
+        std::ptr::NonNull::new(unsafe { CreateMenu() }).map(Self)
+    }
+
+    pub(crate) fn into_raw(self) -> *mut c_void {
+        let handle = self.raw();
+        std::mem::forget(self);
+        handle
+    }
+
     pub(crate) fn new() -> Option<Self> {
         // SAFETY: no inputs. Windows transfers ownership of a new menu.
         std::ptr::NonNull::new(unsafe { CreatePopupMenu() }).map(Self)
@@ -803,6 +821,11 @@ impl ToolMenu {
 
     pub(crate) fn raw(&self) -> *mut c_void {
         self.0.as_ptr()
+    }
+
+    pub(crate) fn len(&self) -> i32 {
+        // SAFETY: the menu remains owned by this value.
+        unsafe { GetMenuItemCount(self.raw()) }.max(0)
     }
 
     pub(crate) fn separator(&self) {
@@ -816,23 +839,29 @@ impl ToolMenu {
         self.checked_command(id, label, enabled, false);
     }
 
-    pub(crate) fn checked_command(&self, id: i32, label: &[u16], enabled: bool, checked: bool) {
+    pub(crate) fn checked_command(
+        &self,
+        id: i32,
+        label: &[u16],
+        enabled: bool,
+        checked: bool,
+    ) -> bool {
         if id < 0 || !label.contains(&0) {
-            return;
+            return false;
         }
         let flags = u32::from(!enabled) | (8 * u32::from(checked));
         // SAFETY: these flags select plain copied text. No item data or
         // owner-draw pointer is passed. The popup stays on its own thread.
-        unsafe {
-            AppendMenuW(self.raw(), flags, id as u64, label.as_ptr().cast_mut());
-        }
+        unsafe { AppendMenuW(self.raw(), flags, id as u64, label.as_ptr().cast_mut()) != 0 }
     }
 
-    pub(crate) fn submenu(&self, child: Self, label: &[u16]) {
+    pub(crate) fn submenu(&self, child: Self, label: &[u16]) -> bool {
         if label.contains(&0) {
             // SAFETY: both menus are uniquely owned. The parent takes
             // ownership only after a successful append.
-            unsafe { child.attach(self.raw(), 0, label.as_ptr().cast_mut()) };
+            unsafe { child.attach(self.raw(), 0, label.as_ptr().cast_mut()) }
+        } else {
+            false
         }
     }
 
@@ -845,10 +874,12 @@ impl ToolMenu {
 
     /// # Safety
     /// Supply a live parent on this thread, and a terminated label.
-    unsafe fn attach(self, parent: *mut c_void, flags: u32, label: *mut u16) {
-        if unsafe { AppendMenuW(parent, flags | 16, self.raw() as u64, label) } != 0 {
-            std::mem::forget(self);
+    unsafe fn attach(self, parent: *mut c_void, flags: u32, label: *mut u16) -> bool {
+        if unsafe { AppendMenuW(parent, flags | 16, self.raw() as u64, label) } == 0 {
+            return false;
         }
+        self.into_raw();
+        true
     }
 }
 
@@ -2103,7 +2134,7 @@ unsafe fn search_draw(item: *mut tagDRAWITEMSTRUCT) -> bool {
             PlanRef::from_raw(scene_library().data),
             &a.id,
         ));
-        let icon = icon_number(a.id.as_ptr().cast_mut());
+        let icon = icon_number(PlanRef::from_raw(scene_library().data), &a.id);
         if !bars.icons.get().is_null() && icon >= 0 {
             ImageList_Draw(
                 bars.icons.get(),

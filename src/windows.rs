@@ -2997,10 +2997,7 @@ unsafe fn resize_desktop(h: *mut c_void, dpi: i32, suggested: *mut tagRECT) {
 unsafe fn controls() {
     app().dpi.set(window_dpi(app().main.get()));
     app().font.set(desktop_font());
-    let menu: *mut c_void = main_menu();
-    if SetMenu(app().main.get(), menu) == 0 {
-        DestroyMenu(menu);
-    }
+    install_main_menu();
     tools_init();
     app().render_bar.set(toolbar(0, render_buttons));
     app().camera_bar.set(toolbar(0, camera_buttons));
