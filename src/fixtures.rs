@@ -640,9 +640,24 @@ fn fit_fixtures(mut plan: PlanEdit<'_>, library: PlanRef<'_>, migration: bool) {
 /// The plan is exclusively editable and distinct from the scene catalog.
 #[no_mangle]
 pub unsafe extern "C" fn normalize_fixtures(p: *mut Json, migration: bool) {
-    unsafe { attach_treatments(p, migration) };
     let library = unsafe { PlanRef::from_raw(scene_library().data) };
-    fit_fixtures(unsafe { PlanEdit::from_raw(p) }, library, migration);
+    let mut drawing = unsafe { PlanEdit::from_raw(p) };
+    let active = on_editor_thread() && p == plan();
+    attach_treatments(library, drawing.reborrow(), migration, |item, cut| {
+        let from = item.as_ptr().cast_mut();
+        let to = cut.as_ptr().cast_mut();
+        if active && selected(from) {
+            // SAFETY: both identities belong to this active drawing. Only
+            // selection slots are changed, before the old object is removed.
+            unsafe {
+                toggle_selection(from);
+                if !selected(to) {
+                    toggle_selection(to);
+                }
+            }
+        }
+    });
+    fit_fixtures(drawing, library, migration);
 }
 
 #[test]
@@ -1827,721 +1842,509 @@ pub(crate) fn blind_default_for(o: PlanRef<'_>) -> f64 {
     }
 }
 
-unsafe fn under_treatment(p: *mut Json, o: *mut Json) -> *mut Json {
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    let mut nearest: *mut Json = null_mut::<Json>();
-    let mut best: f64 = f64::INFINITY;
-    let back: V = add(
-        xy(o),
-        rotate(
-            v(0.0f64, (-num(o, c"depth".as_ptr().cast_mut())) * 0.5f64),
-            num(o, c"rotation".as_ptr().cast_mut()),
-        ),
+fn treatment_target(library: PlanRef<'_>, drawing: PlanRef<'_>, item: PlanRef<'_>) -> Option<i32> {
+    let back = add(
+        item.xy(),
+        rotate(v(0., -item.num(c"depth") * 0.5), item.num(c"rotation")),
     );
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(ops) {
-            {
-                let op: *mut Json = at(ops, i);
-                if !accepts_treatment(op) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let w: *mut Json = host(p, op);
-                if w.is_null()
-                    || !is(
-                        o,
-                        c"levelId".as_ptr().cast_mut(),
-                        text(w, c"levelId".as_ptr().cast_mut()),
-                    )
-                    || length(vec(w)) < 0.01f64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let u: V = unit(vec(w));
-                let q: V = sub(back, pt(w, c"a".as_ptr().cast_mut()));
-                if fabs(cross(q, u)) > num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 3.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let dx: f64 = fabs(dot(q, u) - num(op, c"offset".as_ptr().cast_mut()));
-                if dx <= num(op, c"width".as_ptr().cast_mut()) * 0.5f64 + 6.0f64 && dx < best {
-                    nearest = op;
-                    best = dx;
-                }
-            }
-            i += 1;
+    let mut best = f64::INFINITY;
+    let mut nearest = None;
+    let walls = drawing.field(c"walls");
+    for (index, cut) in drawing.field(c"openings").children().enumerate() {
+        if !treatment_supported(cut, catalog_definition(library, cut)) {
+            continue;
+        }
+        let wall = walls.find_id(cut.text(c"wallId"));
+        if wall.is_null()
+            || !item.is(c"levelId", wall.text(c"levelId"))
+            || length(wall.direction()) < 0.01
+        {
+            continue;
+        }
+        let axis = unit(wall.direction());
+        let delta = sub(back, wall.point(c"a"));
+        if cross(delta, axis).abs() > wall.num(c"thickness") * 0.5 + 3. {
+            continue;
+        }
+        let dx = (dot(delta, axis) - cut.num(c"offset")).abs();
+        if dx <= cut.num(c"width") * 0.5 + 6. && dx < best {
+            nearest = Some(index as i32);
+            best = dx;
         }
     }
-    return nearest;
+    nearest
 }
 
-unsafe fn attach_treatments(p: *mut Json, migration: bool) {
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                let opt: *mut Json = get(o, c"props".as_ptr().cast_mut());
-                if get(opt, c"_attach".as_ptr().cast_mut()).is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                unset(opt, c"_attach".as_ptr().cast_mut());
-                if migration {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let op: *mut Json = under_treatment(p, o);
-                if op.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let t: *mut Json = ensure(op, c"treatments".as_ptr().cast_mut(), OBJECT);
-                if is(
-                    o,
-                    c"catalogId".as_ptr().cast_mut(),
-                    c"furn-curtains".as_ptr().cast_mut(),
-                ) {
-                    setstr(
-                        t,
-                        c"curtains".as_ptr().cast_mut(),
-                        if (is(
-                            opt,
-                            c"state".as_ptr().cast_mut(),
-                            c"closed".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        {
-                            c"panels-closed".as_ptr().cast_mut()
-                        } else {
-                            c"panels".as_ptr().cast_mut()
-                        },
-                    );
-                } else if !get(opt, c"curtains".as_ptr().cast_mut()).is_null() {
-                    setstr(
-                        t,
-                        c"curtains".as_ptr().cast_mut(),
-                        text(opt, c"curtains".as_ptr().cast_mut()),
-                    );
-                } else if !get(opt, c"blinds".as_ptr().cast_mut()).is_null() {
-                    setstr(
-                        t,
-                        c"blinds".as_ptr().cast_mut(),
-                        text(opt, c"blinds".as_ptr().cast_mut()),
-                    );
-                    unset(t, c"lowered".as_ptr().cast_mut());
-                } else {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if p == plan() && (selected(o) as i32) != 0 {
-                    toggle_selection(o);
-                    if !selected(op) {
-                        toggle_selection(op);
-                    }
-                }
-                erase(p, o);
-                i -= 1;
-            }
-            i += 1;
-        }
+fn apply_treatment(mut opening: PlanEdit<'_>, item: PlanRef<'_>) -> bool {
+    let options = item.field(c"props");
+    let mut treatments = opening.ensure_object(c"treatments");
+    if item.is(c"catalogId", c"furn-curtains") {
+        let state = if options.is(c"state", c"closed") {
+            c"panels-closed"
+        } else {
+            c"panels"
+        };
+        treatments.set_text(c"curtains", state);
+    } else if options.has(c"curtains") {
+        treatments.set_text(c"curtains", options.text(c"curtains"));
+    } else if options.has(c"blinds") {
+        treatments.set_text(c"blinds", options.text(c"blinds"));
+        treatments.unset(c"lowered");
+    } else {
+        return false;
     }
+    true
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct WindowCover {
-    pub scene: *mut Scene,
-    pub center: V,
-    pub u: V,
-    pub n: V,
-    pub floor: f64,
-    pub sill: f64,
-    pub top: f64,
-    pub w: f64,
-    pub trim: f64,
-    pub curtain: u32,
-    pub sheer: u32,
-    pub rod: u32,
-    pub blind: u32,
-    pub shade: u32,
-}
-unsafe fn cover_point(c: *mut WindowCover, x: f64, y: f64) -> V {
-    return add((*c).center, add(mul((*c).u, x), mul((*c).n, y)));
-}
-
-unsafe fn cover_xyz(c: *mut WindowCover, x: f64, y: f64, h: f64) -> V3 {
-    let p: V = cover_point(c, x, y);
-    return V3 {
-        x: p.x,
-        y: h,
-        z: p.y,
-    };
-}
-
-unsafe fn rail_cover(c: *mut WindowCover, x0: f64, x1: f64, y: f64, z: f64, radius: f64, rgb: u32) {
-    cylinder_model(
-        (*c).scene,
-        cover_xyz(c, x0, y, z),
-        cover_xyz(c, x1, y, z),
-        radius,
-        radius,
-        12,
-        rgb,
-    );
-}
-
-unsafe fn slat(c: *mut WindowCover, x: f64, w: f64, y: f64, d: f64, z0: f64, z1: f64, rgb: u32) {
-    let a: V = cover_point(c, x - w * 0.5f64, y);
-    let b: V = cover_point(c, x + w * 0.5f64, y);
-    bar_model((*c).scene, a, b, d, z0, z1, rgb);
-}
-
-unsafe fn pleats(
-    c: *mut WindowCover,
-    from: f64,
-    to: f64,
-    bottom: f64,
-    top: f64,
-    y: f64,
-    wave: f64,
-    period: f64,
-    rgb: u32,
+fn attach_treatments(
+    library: PlanRef<'_>,
+    mut drawing: PlanEdit<'_>,
+    migration: bool,
+    mut transfer: impl FnMut(PlanRef<'_>, PlanRef<'_>),
 ) {
-    if from >= to || bottom >= top {
-        return;
-    }
-    let n: i32 = clamp(ceil(((to - from) * 8.0f64) / period), 8.0f64, 1200.0f64) as i32;
-    let mut prev0: V3 = cover_xyz(c, from, y, bottom);
-    let mut prev1: V3 = cover_xyz(c, from, y, top);
-    {
-        let mut i: i32 = 1;
-        while i <= n {
-            {
-                let x: f64 = from + ((to - from) * (i as f64)) / (n as f64);
-                let z: f64 = y + wave * sin(((x - from) * 2.0f64 * 3.141592653589793f64) / period);
-                let a: V3 = cover_xyz(c, x, z, bottom);
-                let b: V3 = cover_xyz(c, x, z, top);
-                model_quad((*c).scene, prev0, a, b, prev1, rgb);
-                prev0 = a;
-                prev1 = b;
-            }
+    let mut i = 0;
+    while i < drawing.view().field(c"objects").count() {
+        let mut props = drawing.field(c"objects").into_at(i).into_field(c"props");
+        if !props.view().has(c"_attach") {
+            i += 1;
+            continue;
+        }
+        props.unset(c"_attach");
+        if migration {
+            i += 1;
+            continue;
+        }
+        let item = drawing.view().field(c"objects").at(i);
+        let Some(target) = treatment_target(library, drawing.view(), item) else {
+            i += 1;
+            continue;
+        };
+        let (mut openings, objects) = drawing.field_with(c"openings", c"objects");
+        if !apply_treatment(openings.at(target), objects.at(i)) {
+            i += 1;
+            continue;
+        }
+        transfer(objects.at(i), openings.view().at(target));
+        // The next object shifts into the same slot. Reopen both lists
+        // from the drawing before resolving the next attachment.
+        if !erase_row(library, &mut drawing, c"objects", i) {
             i += 1;
         }
     }
 }
 
-unsafe fn drapes(c: *mut WindowCover, t: *mut Json) {
-    let type_: *mut i8 = text(t, c"curtains".as_ptr().cast_mut());
-    if (*type_) == 0 || strcmp(type_, c"none".as_ptr().cast_mut()) == 0 {
-        return;
-    }
-    let mut half: f64 = (*c).w * 0.5f64 + (*c).trim;
-    if strcmp(type_, c"cafe".as_ptr().cast_mut()) == 0 {
-        let mid: f64 = ((*c).sill + (*c).top) * 0.5f64;
-        rail_cover(c, -half, half, 1.6f64, mid, 0.3f64, (*c).rod);
-        pleats(
-            c,
-            -half,
-            -0.2f64,
-            (*c).sill + 0.25f64,
-            mid - 0.2f64,
-            1.6f64,
-            0.7f64,
-            2.8f64,
-            (*c).curtain,
-        );
-        pleats(
-            c,
-            0.2f64,
-            half,
-            (*c).sill + 0.25f64,
-            mid - 0.2f64,
-            1.6f64,
-            0.7f64,
-            2.8f64,
-            (*c).curtain,
-        );
-        return;
-    }
-    half += 8.0f64;
-    let top: f64 = (*c).top
-        + (*c).trim
-        + clamp(
-            number(t, c"above".as_ptr().cast_mut(), 4.0f64),
-            0.0f64,
-            48.0f64,
-        );
-    let rod: f64 = top - 1.0f64;
-    let bottom: f64 = fmin(
-        (*c).floor
-            + clamp(
-                number(t, c"floor".as_ptr().cast_mut(), 0.5f64),
-                0.0f64,
-                120.0f64,
-            ),
-        rod - 6.0f64,
-    );
-    let closed: bool = strcmp(type_, c"panels-closed".as_ptr().cast_mut()) == 0;
-    let width: f64 = if (closed as i32) != 0 {
-        (half - 1.2f64)
-    } else {
-        clamp(half * 0.36f64, 8.0f64, half - 2.0f64)
-    };
-    let period: f64 = if (closed as i32) != 0 { 4.4f64 } else { 2.4f64 };
-    rail_cover(c, -half, half, 4.5f64, rod, 0.55f64, (*c).rod);
-    {
-        let mut j: i32 = 0;
-        while j < 2 {
-            {
-                let x: f64 = if j != 0 {
-                    (half - 1.0f64 - width)
-                } else {
-                    ((-half) + 1.0f64)
-                };
-                pleats(
-                    c,
-                    x,
-                    x + width,
-                    bottom,
-                    rod - 0.4f64,
-                    4.5f64,
-                    if (closed as i32) != 0 { 1.1f64 } else { 1.7f64 },
-                    period,
-                    (*c).curtain,
-                );
-                let end: f64 = if j != 0 { half } else { (-half) };
-                rail_cover(
-                    c,
-                    end - 0.8f64,
-                    end + 0.8f64,
-                    4.5f64,
-                    rod,
-                    1.05f64,
-                    (*c).rod,
-                );
-                let n: i32 = clamp(round(width / period), 1.0f64, 256.0f64) as i32;
-                {
-                    let mut k: i32 = 0;
-                    while k < n {
-                        {
-                            let loc: f64 = x + (width * ((k as f64) + 0.5f64)) / (n as f64);
-                            rail_cover(
-                                c,
-                                loc - 0.12f64,
-                                loc + 0.12f64,
-                                4.5f64,
-                                rod,
-                                0.76f64,
-                                (*c).rod,
-                            );
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            j += 1;
-        }
-    }
-    if strcmp(type_, c"sheers".as_ptr().cast_mut()) == 0 {
-        rail_cover(
-            c,
-            (-half) + 0.5f64,
-            half - 0.5f64,
-            2.4f64,
-            rod - 0.6f64,
-            0.3f64,
-            (*c).rod,
-        );
-        pleats(
-            c,
-            (-half) + 1.0f64,
-            half - 1.0f64,
-            bottom + 0.5f64,
-            rod - 0.9f64,
-            2.4f64,
-            0.6f64,
-            3.2f64,
-            (*c).sheer,
-        );
-    }
-    if strcmp(type_, c"valance".as_ptr().cast_mut()) == 0 {
-        pleats(
-            c,
-            (-half) - 2.0f64,
-            half + 2.0f64,
-            rod - 13.0f64,
-            top + 0.5f64,
-            6.3f64,
-            0.8f64,
-            3.0f64,
-            (*c).curtain,
-        );
-        slat(
-            c,
-            0.0f64,
-            half * 2.0f64 + 4.4f64,
-            3.7f64,
-            7.4f64,
-            top + 0.5f64,
-            top + 1.25f64,
-            (*c).curtain,
-        );
-    }
+#[test]
+fn treatments_resolve_again_after_erasure_and_preserve_other_floors() {
+    let mut drawing = json::Owned::from_bytes(br#"{
+        "objects":[
+            {"id":"a","catalogId":"furn-curtains","x":44,"y":2,"levelId":"first","props":{"_attach":1,"state":"closed"}},
+            {"id":"b","x":44,"y":1,"levelId":"first","props":{"_attach":1,"blinds":"roman"}},
+            {"id":"c","x":44,"y":2,"levelId":"other","props":{"_attach":1,"blinds":"roman"}},
+            {"id":"d","x":75,"y":44,"levelId":"first","props":{"_attach":1,"curtains":"cafe"}}],
+        "walls":[{"id":"wall","levelId":"first","a":{},"b":{"x":240},"thickness":4}],
+        "openings":[{"id":"one","kind":"window","offset":40,"width":12,"wallId":"wall","treatments":{"lowered":80}},
+            {"id":"two","kind":"window","offset":48,"width":12,"wallId":"wall"}]
+    }"#).unwrap();
+    let mut migrated = drawing.view().duplicate().unwrap();
+    attach_treatments(PlanRef::empty(), migrated.edit(), true, |_, _| {
+        panic!("migration must keep items")
+    });
+    assert_eq!(migrated.view().field(c"objects").count(), 4);
+    assert!(migrated
+        .view()
+        .field(c"objects")
+        .children()
+        .all(|o| !o.field(c"props").has(c"_attach")));
+    let mut seen = Vec::new();
+    attach_treatments(PlanRef::empty(), drawing.edit(), false, |item, cut| {
+        assert_eq!(cut.id(), c"one");
+        seen.push(item.id().to_owned());
+    });
+    assert_eq!(seen, [c"a".to_owned(), c"b".to_owned()]);
+    let items = drawing.view().field(c"objects");
+    assert_eq!(items.count(), 2);
+    assert_eq!(items.at(0).id(), c"c");
+    assert_eq!(items.at(1).id(), c"d");
+    let covers = drawing.view().field(c"openings").at(0).field(c"treatments");
+    assert!(covers.is(c"curtains", c"panels-closed"));
+    assert!(covers.is(c"blinds", c"roman"));
+    assert!(!covers.has(c"lowered"));
 }
 
-unsafe fn blinds(c: *mut WindowCover, o: *mut Json, t: *mut Json) {
-    let style: *mut i8 = text(t, c"blinds".as_ptr().cast_mut());
-    if (*style) == 0 || strcmp(style, c"none".as_ptr().cast_mut()) == 0 {
-        return;
+struct WindowCover<'a> {
+    out: SceneOutput<'a>,
+    center: V,
+    u: V,
+    n: V,
+    floor: f64,
+    sill: f64,
+    top: f64,
+    width: f64,
+    trim: f64,
+    curtain: u32,
+    sheer: u32,
+    rod: u32,
+    blind: u32,
+    shade: u32,
+}
+
+impl WindowCover<'_> {
+    fn point(&self, x: f64, y: f64) -> V {
+        add(self.center, add(mul(self.u, x), mul(self.n, y)))
     }
-    let outside: bool = is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut());
-    let width: f64 = if (outside as i32) != 0 {
-        ((*c).w + 2.0f64 * (*c).trim + 1.0f64)
-    } else {
-        fmax(4.0f64, (*c).w - 0.75f64)
-    };
-    let top: f64 = (*c).top
-        + (if (outside as i32) != 0 {
-            ((*c).trim + 1.75f64)
+
+    fn xyz(&self, x: f64, y: f64, h: f64) -> V3 {
+        let p = self.point(x, y);
+        V3 {
+            x: p.x,
+            y: h,
+            z: p.y,
+        }
+    }
+
+    fn rail(&mut self, x0: f64, x1: f64, y: f64, z: f64, radius: f64, color: u32) {
+        let ends = [x0, x1].map(|x| self.xyz(x, y, z));
+        self.out.cylinder(ends, [radius; 2], 12, color);
+    }
+
+    fn slat(&mut self, x: f64, width: f64, y: f64, depth: f64, bottom: f64, top: f64, color: u32) {
+        let a = self.point(x - width * 0.5, y);
+        let b = self.point(x + width * 0.5, y);
+        self.out.bar(a, b, depth, bottom, top, color);
+    }
+
+    fn pleats(
+        &mut self,
+        span: [f64; 2],
+        heights: [f64; 2],
+        y: f64,
+        wave: f64,
+        period: f64,
+        color: u32,
+    ) {
+        let [from, to] = span;
+        let [bottom, top] = heights;
+        if from >= to || bottom >= top {
+            return;
+        }
+        let n = clamp(ceil((to - from) * 8. / period), 8., 1200.) as i32;
+        let mut previous = heights.map(|h| self.xyz(from, y, h));
+        for i in 1..=n {
+            let x = from + (to - from) * f64::from(i) / f64::from(n);
+            let z = y + wave * sin((x - from) * 2. * std::f64::consts::PI / period);
+            let next = heights.map(|h| self.xyz(x, z, h));
+            self.out
+                .quad(previous[0], next[0], next[1], previous[1], color);
+            previous = next;
+        }
+    }
+
+    fn drapes(&mut self, kind: &CStr, above: f64, floor: f64) {
+        if kind.is_empty() || kind == c"none" {
+            return;
+        }
+        let mut half = self.width * 0.5 + self.trim;
+        if kind == c"cafe" {
+            let mid = (self.sill + self.top) * 0.5;
+            self.rail(-half, half, 1.6, mid, 0.3, self.rod);
+            for span in [[-half, -0.2], [0.2, half]] {
+                self.pleats(
+                    span,
+                    [self.sill + 0.25, mid - 0.2],
+                    1.6,
+                    0.7,
+                    2.8,
+                    self.curtain,
+                );
+            }
+            return;
+        }
+        half += 8.;
+        let top = self.top + self.trim + clamp(above, 0., 48.);
+        let rod = top - 1.;
+        let bottom = (self.floor + clamp(floor, 0., 120.)).min(rod - 6.);
+        let closed = kind == c"panels-closed";
+        let width = if closed {
+            half - 1.2
         } else {
-            (-0.4f64)
-        });
-    let bottom: f64 = (*c).sill
-        + (if (outside as i32) != 0 {
-            0.5f64
-        } else {
-            0.4f64
-        });
-    let y: f64 = if (outside as i32) != 0 {
-        2.6f64
-    } else {
-        (-1.3f64)
-    };
-    let fraction: f64 = clamp(
-        number(t, c"lowered".as_ptr().cast_mut(), blind_default(o)),
-        0.0f64,
-        100.0f64,
-    ) * 0.01f64;
-    let length0: f64 = fmax(0.0f64, top - 2.0f64 - bottom);
-    let low: f64 = top - 2.0f64 - length0 * fraction;
-    slat(c, 0.0f64, width, y, 2.2f64, top - 2.0f64, top, (*c).blind);
-    if strcmp(style, c"mini-blinds".as_ptr().cast_mut()) == 0
-        || strcmp(style, c"blinds".as_ptr().cast_mut()) == 0
-    {
-        let wood: bool = strcmp(style, c"blinds".as_ptr().cast_mut()) == 0;
-        let spacing: f64 = if (wood as i32) != 0 { 1.75f64 } else { 0.85f64 };
-        let depth: f64 = (if (wood as i32) != 0 { 2 } else { 1 }) as f64;
-        let thick: f64 = if (wood as i32) != 0 { 0.12f64 } else { 0.04f64 };
-        {
-            let mut i: i32 = 1;
-            'cycle1: while i <= 1024 {
-                {
-                    let z: f64 = top - 2.0f64 - spacing * (i as f64);
-                    if z <= low + 0.5f64 {
-                        break 'cycle1;
-                    }
-                    let x: f64 = width * 0.5f64 - 0.1f64;
-                    let a: V3 = cover_xyz(c, -x, y - depth * 0.45f64, z + depth * 0.22f64);
-                    let b: V3 = cover_xyz(c, x, y - depth * 0.45f64, z + depth * 0.22f64);
-                    let near1: V3 = cover_xyz(c, x, y + depth * 0.45f64, z - depth * 0.22f64);
-                    let near0: V3 = cover_xyz(c, -x, y + depth * 0.45f64, z - depth * 0.22f64);
-                    model_quad((*c).scene, a, b, near1, near0, (*c).blind);
-                }
-                i += 1;
+            clamp(half * 0.36, 8., half - 2.)
+        };
+        let period = if closed { 4.4 } else { 2.4 };
+        let wave = if closed { 1.1 } else { 1.7 };
+        self.rail(-half, half, 4.5, rod, 0.55, self.rod);
+        for (x, end) in [(-half + 1., -half), (half - 1. - width, half)] {
+            self.pleats(
+                [x, x + width],
+                [bottom, rod - 0.4],
+                4.5,
+                wave,
+                period,
+                self.curtain,
+            );
+            self.rail(end - 0.8, end + 0.8, 4.5, rod, 1.05, self.rod);
+            let rings = clamp(round(width / period), 1., 256.) as i32;
+            for k in 0..rings {
+                let loc = x + width * (f64::from(k) + 0.5) / f64::from(rings);
+                self.rail(loc - 0.12, loc + 0.12, 4.5, rod, 0.76, self.rod);
             }
         }
-        let raised: i32 = clamp(
-            round((length0 * (1.0f64 - fraction)) / spacing),
-            0.0f64,
-            40.0f64,
-        ) as i32;
-        {
-            let mut i: i32 = 0;
-            while i < raised {
-                {
-                    let z: f64 = top - 2.2f64 - ((i + 1) as f64) * thick * 1.4f64;
-                    slat(
-                        c,
-                        0.0f64,
-                        width - 0.2f64,
-                        y,
-                        depth,
-                        z,
-                        z + thick,
-                        (*c).blind,
+        if kind == c"sheers" {
+            self.rail(-half + 0.5, half - 0.5, 2.4, rod - 0.6, 0.3, self.rod);
+            self.pleats(
+                [-half + 1., half - 1.],
+                [bottom + 0.5, rod - 0.9],
+                2.4,
+                0.6,
+                3.2,
+                self.sheer,
+            );
+        } else if kind == c"valance" {
+            self.pleats(
+                [-half - 2., half + 2.],
+                [rod - 13., top + 0.5],
+                6.3,
+                0.8,
+                3.,
+                self.curtain,
+            );
+            self.slat(
+                0.,
+                half * 2. + 4.4,
+                3.7,
+                7.4,
+                top + 0.5,
+                top + 1.25,
+                self.curtain,
+            );
+        }
+    }
+
+    fn blinds(&mut self, style: &CStr, outside: bool, lowered: f64) {
+        if style.is_empty() || style == c"none" {
+            return;
+        }
+        let width = if outside {
+            self.width + 2. * self.trim + 1.
+        } else {
+            (self.width - 0.75).max(4.)
+        };
+        let top = self.top + if outside { self.trim + 1.75 } else { -0.4 };
+        let bottom = self.sill + if outside { 0.5 } else { 0.4 };
+        let y = if outside { 2.6 } else { -1.3 };
+        let fraction = clamp(lowered, 0., 100.) * 0.01;
+        let length = (top - 2. - bottom).max(0.);
+        let low = top - 2. - length * fraction;
+        self.slat(0., width, y, 2.2, top - 2., top, self.blind);
+        match style.to_bytes() {
+            b"mini-blinds" | b"blinds" => {
+                let wood = style == c"blinds";
+                let (spacing, depth, thick) = if wood {
+                    (1.75, 2., 0.12)
+                } else {
+                    (0.85, 1., 0.04)
+                };
+                let x = width * 0.5 - 0.1;
+                for i in 1..=1024 {
+                    let z = top - 2. - spacing * f64::from(i);
+                    if z <= low + 0.5 {
+                        break;
+                    }
+                    let [a, b] = [-x, x].map(|x| self.xyz(x, y - depth * 0.45, z + depth * 0.22));
+                    let [near0, near1] =
+                        [-x, x].map(|x| self.xyz(x, y + depth * 0.45, z - depth * 0.22));
+                    self.out.quad(a, b, near1, near0, self.blind);
+                }
+                let raised = clamp(round(length * (1. - fraction) / spacing), 0., 40.) as i32;
+                for i in 1..=raised {
+                    let z = top - 2.2 - f64::from(i) * thick * 1.4;
+                    self.slat(0., width - 0.2, y, depth, z, z + thick, self.blind);
+                }
+                self.slat(
+                    0.,
+                    width - 0.1,
+                    y,
+                    depth + 0.15,
+                    low,
+                    low + if wood { 0.8 } else { 0.45 },
+                    self.blind,
+                );
+                for x in [-width, width] {
+                    self.slat(
+                        x * 0.33,
+                        0.08,
+                        y + depth * 0.5,
+                        0.06,
+                        low,
+                        top - 2.,
+                        self.blind,
                     );
                 }
-                i += 1;
             }
-        }
-        slat(
-            c,
-            0.0f64,
-            width - 0.1f64,
-            y,
-            depth + 0.15f64,
-            low,
-            low + (if (wood as i32) != 0 { 0.8f64 } else { 0.45f64 }),
-            (*c).blind,
-        );
-        {
-            let mut i: i32 = -1i32;
-            while i <= 1 {
-                slat(
-                    c,
-                    (i as f64) * width * 0.33f64,
-                    0.08f64,
-                    y + depth * 0.5f64,
-                    0.06f64,
-                    low,
-                    top - 2.0f64,
-                    (*c).blind,
-                );
-                i += 2;
-            }
-        }
-    } else if strcmp(style, c"vertical".as_ptr().cast_mut()) == 0 {
-        let extent: f64 = fmax(3.0f64, width * fmax(0.12f64, fraction));
-        let angle: f64 = if fraction < 0.99f64 { 1.35f64 } else { 0.7f64 };
-        let leaves: i32 = clamp(floor(extent / 3.0f64), 1.0f64, 1000.0f64) as i32;
-        {
-            let mut i: i32 = 0;
-            while i < leaves {
-                {
-                    let x: f64 = ((-width) * 0.5f64
-                        + 1.75f64
-                        + (i as f64)
-                            * (if fraction < 0.99f64 {
-                                fmin(3.0f64, extent / (leaves as f64))
-                            } else {
-                                ((width - 3.5f64) / fmax(1.0f64, (leaves - 1) as f64))
-                            }));
-                    let mid: V = cover_point(c, fmin(x, width * 0.5f64 - 1.75f64), y + 0.4f64);
-                    let arm: V = mul(rotate((*c).u, angle), 1.75f64);
-                    bar_model(
-                        (*c).scene,
+            b"vertical" => {
+                let extent = (width * fraction.max(0.12)).max(3.);
+                let angle = if fraction < 0.99 { 1.35 } else { 0.7 };
+                let leaves = clamp(floor(extent / 3.), 1., 1000.) as i32;
+                let step = if fraction < 0.99 {
+                    (extent / f64::from(leaves)).min(3.)
+                } else {
+                    (width - 3.5) / f64::from((leaves - 1).max(1))
+                };
+                let arm = mul(rotate(self.u, angle), 1.75);
+                for i in 0..leaves {
+                    let x = -width * 0.5 + 1.75 + f64::from(i) * step;
+                    let mid = self.point(x.min(width * 0.5 - 1.75), y + 0.4);
+                    self.out.bar(
                         sub(mid, arm),
                         add(mid, arm),
-                        0.06f64,
-                        if (outside as i32) != 0 {
-                            ((*c).floor + 0.75f64)
-                        } else {
-                            bottom
-                        },
-                        top - 2.2f64,
-                        (*c).blind,
+                        0.06,
+                        if outside { self.floor + 0.75 } else { bottom },
+                        top - 2.2,
+                        self.blind,
                     );
                 }
-                i += 1;
             }
-        }
-    } else if strcmp(style, c"roller".as_ptr().cast_mut()) == 0 {
-        rail_cover(
-            c,
-            (-width) * 0.5f64 + 0.3f64,
-            width * 0.5f64 - 0.3f64,
-            y + 0.3f64,
-            top - 1.0f64,
-            1.0f64,
-            (*c).shade,
-        );
-        slat(
-            c,
-            0.0f64,
-            width - 0.8f64,
-            y + 1.1f64,
-            0.06f64,
-            low,
-            top - 2.0f64,
-            (*c).shade,
-        );
-        slat(
-            c,
-            0.0f64,
-            width - 0.6f64,
-            y + 1.1f64,
-            0.5f64,
-            low - 0.45f64,
-            low + 0.45f64,
-            (*c).blind,
-        );
-    } else if strcmp(style, c"roman".as_ptr().cast_mut()) == 0 {
-        slat(
-            c,
-            0.0f64,
-            width - 0.4f64,
-            y + 0.6f64,
-            0.12f64,
-            low + 1.5f64,
-            top - 0.5f64,
-            (*c).shade,
-        );
-        {
-            let mut i: i32 = 0;
-            while i < (if fraction > 0.97f64 { 1 } else { 3 }) {
-                rail_cover(
-                    c,
-                    (-width) * 0.5f64 + 0.2f64,
-                    width * 0.5f64 - 0.2f64,
-                    y + 0.9f64,
-                    low + 1.5f64 + (i as f64) * 2.6f64,
-                    1.25f64,
-                    (*c).shade,
+            b"roller" => {
+                self.rail(
+                    -width * 0.5 + 0.3,
+                    width * 0.5 - 0.3,
+                    y + 0.3,
+                    top - 1.,
+                    1.,
+                    self.shade,
                 );
-                i += 1;
+                self.slat(0., width - 0.8, y + 1.1, 0.06, low, top - 2., self.shade);
+                self.slat(
+                    0.,
+                    width - 0.6,
+                    y + 1.1,
+                    0.5,
+                    low - 0.45,
+                    low + 0.45,
+                    self.blind,
+                );
             }
-        }
-    } else if strcmp(style, c"cellular".as_ptr().cast_mut()) == 0 {
-        {
-            let mut i: i32 = 0;
-            'cycle6: while i < 1024 {
-                {
-                    let z: f64 = top - 3.5f64 - (i as f64) * 1.5f64;
-                    if z < low - 0.01f64 {
-                        break 'cycle6;
-                    }
-                    slat(
-                        c,
-                        0.0f64,
-                        width - 0.4f64,
-                        y + 0.3f64,
-                        0.9f64,
-                        z + 0.125f64,
-                        z + 1.375f64,
-                        (*c).shade,
-                    );
-                    slat(
-                        c,
-                        0.0f64,
-                        width - 0.4f64,
-                        y + 0.3f64,
-                        0.6f64,
-                        z,
-                        z + 0.25f64,
-                        (*c).shade,
+            b"roman" => {
+                self.slat(
+                    0.,
+                    width - 0.4,
+                    y + 0.6,
+                    0.12,
+                    low + 1.5,
+                    top - 0.5,
+                    self.shade,
+                );
+                let folds = if fraction > 0.97 { 1 } else { 3 };
+                for i in 0..folds {
+                    self.rail(
+                        -width * 0.5 + 0.2,
+                        width * 0.5 - 0.2,
+                        y + 0.9,
+                        low + 1.5 + f64::from(i) * 2.6,
+                        1.25,
+                        self.shade,
                     );
                 }
-                i += 1;
             }
+            b"cellular" => {
+                for i in 0..1024 {
+                    let z = top - 3.5 - f64::from(i) * 1.5;
+                    if z < low - 0.01 {
+                        break;
+                    }
+                    self.slat(
+                        0.,
+                        width - 0.4,
+                        y + 0.3,
+                        0.9,
+                        z + 0.125,
+                        z + 1.375,
+                        self.shade,
+                    );
+                    self.slat(0., width - 0.4, y + 0.3, 0.6, z, z + 0.25, self.shade);
+                }
+                self.slat(0., width - 0.4, y + 0.3, 1., low - 0.7, low, self.blind);
+            }
+            _ => {}
         }
-        slat(
-            c,
-            0.0f64,
-            width - 0.4f64,
-            y + 0.3f64,
-            1.0f64,
-            low - 0.7f64,
-            low,
-            (*c).blind,
-        );
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn treatment_model(s: *mut Scene, o: *mut Json, w: *mut Json, sill: f64) {
-    let t: *mut Json = get(o, c"treatments".as_ptr().cast_mut());
-    if t.is_null()
-        || !accepts_treatment(o)
-        || !visible((*s).plan, c"window-treatments".as_ptr().cast_mut(), true)
+pub(crate) fn draw_treatments(
+    mut out: SceneOutput<'_>,
+    library: PlanRef<'_>,
+    wall: PlanRef<'_>,
+    sill: f64,
+    facing: i32,
+) {
+    let item = out.owner();
+    let options = item.field(c"treatments");
+    if options.is_null()
+        || !treatment_supported(item, catalog_definition(library, item))
+        || !layer_visible(out.plan(), c"window-treatments", true)
     {
         return;
     }
-    let mid: V = along(w, num(o, c"offset".as_ptr().cast_mut()));
-    let mut u: V = unit(vec(w));
-    let mut n: V = perp(u);
-    let side = -f64::from(read_opening_sides((*s).lib, (*s).plan, (*s).faces, w, o).direction);
-    n = mul(n, side);
-    u = mul(u, side);
-    let details = OpeningRules::new(
-        PlanRef::from_raw((*s).lib.data),
-        PlanRef::from_raw((*s).plan),
-    )
-    .details(PlanRef::from_raw(o));
+    let mid = wall.along(item.num(c"offset"));
+    let u = unit(wall.direction());
+    let side = -f64::from(facing);
+    let n = mul(perp(u), side);
+    let details = OpeningRules::new(library, out.plan()).details(item);
     let trim = details.view().field(c"casing");
-    let cw = if trim.option(c"interior", true) && !trim.is(c"style", c"none") {
+    let width = if trim.option(c"interior", true) && !trim.is(c"style", c"none") {
         clamp(trim.number(c"width", 3.5), 0., 36.)
     } else {
         0.
     };
-    let mut c: WindowCover = WindowCover {
-        scene: s,
-        center: add(
-            mid,
-            mul(n, num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64),
-        ),
-        u: u,
-        n: n,
-        floor: sill - num(o, c"sill".as_ptr().cast_mut()),
-        sill: sill,
-        top: sill + num(o, c"height".as_ptr().cast_mut()),
-        w: num(o, c"width".as_ptr().cast_mut()),
-        trim: cw,
-        curtain: surface_finish(
-            s,
-            o,
-            c"curtain".as_ptr().cast_mut(),
-            c"fabric-linen".as_ptr().cast_mut(),
-            14801352u32,
-        ),
-        sheer: surface_finish(
-            s,
-            o,
-            c"sheer".as_ptr().cast_mut(),
-            c"furn-sheer".as_ptr().cast_mut(),
-            15921126u32,
-        ),
-        rod: surface_finish(
-            s,
-            o,
-            c"rod".as_ptr().cast_mut(),
-            c"metal-black".as_ptr().cast_mut(),
-            3157808u32,
-        ),
-        blind: surface_finish(
-            s,
-            o,
-            c"blind".as_ptr().cast_mut(),
-            if (is(
-                t,
-                c"blinds".as_ptr().cast_mut(),
-                c"blinds".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"wood-white-oak".as_ptr().cast_mut()
-            } else {
-                c"plastic-white".as_ptr().cast_mut()
-            },
-            16184814u32,
-        ),
-        shade: surface_finish(
-            s,
-            o,
-            c"shade".as_ptr().cast_mut(),
-            c"fabric-white".as_ptr().cast_mut(),
-            16052975u32,
-        ),
+    let blind = if options.is(c"blinds", c"blinds") {
+        c"wood-white-oak"
+    } else {
+        c"plastic-white"
     };
-    drapes(&raw mut c, t);
-    blinds(&raw mut c, o, t);
+    let mut cover = WindowCover {
+        center: add(mid, mul(n, wall.num(c"thickness") * 0.5)),
+        u: mul(u, side),
+        n,
+        floor: sill - item.num(c"sill"),
+        sill,
+        top: sill + item.num(c"height"),
+        width: item.num(c"width"),
+        trim: width,
+        curtain: out.surface(c"curtain", c"fabric-linen", 14801352),
+        sheer: out.surface(c"sheer", c"furn-sheer", 15921126),
+        rod: out.surface(c"rod", c"metal-black", 3157808),
+        blind: out.surface(c"blind", blind, 16184814),
+        shade: out.surface(c"shade", c"fabric-white", 16052975),
+        out,
+    };
+    cover.drapes(
+        options.text(c"curtains"),
+        options.number(c"above", 4.),
+        options.number(c"floor", 0.5),
+    );
+    cover.blinds(
+        options.text(c"blinds"),
+        item.is(c"kind", c"door"),
+        options.number(c"lowered", blind_default_for(item)),
+    );
+}
+
+/// # Safety
+/// The scene, its triangle callback and material owner obey scene_build.
+/// The wall, opening, catalog and room graph must outlive the pass.
+#[no_mangle]
+pub unsafe extern "C" fn treatment_model(s: *mut Scene, o: *mut Json, w: *mut Json, sill: f64) {
+    if s.is_null() || o.is_null() || w.is_null() {
+        return;
+    }
+    let (out, library, wall, side) = unsafe {
+        (
+            SceneOutput::bind(s, o),
+            PlanRef::from_raw((*s).lib.data),
+            PlanRef::from_raw(w),
+            read_opening_sides((*s).lib, (*s).plan, (*s).faces, w, o),
+        )
+    };
+    draw_treatments(out, library, wall, sill, side.direction);
 }
 
 #[test]

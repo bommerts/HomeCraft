@@ -1916,6 +1916,36 @@ mod output {
             unsafe { sink.emit(user, a, b, c, color) };
         }
 
+        pub(crate) fn cylinder(
+            &mut self,
+            [a, b]: [V3; 2],
+            [ra, rb]: [f64; 2],
+            sides: i32,
+            color: u32,
+        ) {
+            let axis = normalized(plus(b, times(a, -1.)));
+            if !(3..=128).contains(&sides) || dot3(axis, axis) < 0.5 || ra.max(rb) < 1e-5 {
+                return;
+            }
+            // SAFETY: the scene belongs to this pass. Release the exclusive
+            // borrow before the first triangle callback can reenter it.
+            unsafe {
+                let scene = self.scene.as_mut();
+                if scene.section_solid {
+                    scene.cut_index = scene.cut_index.saturating_add(1);
+                }
+            }
+            for [p0, p1, p2] in cylinder_triangles(a, b, axis, ra, rb, sides) {
+                self.triangle(p0, p1, p2, color);
+            }
+        }
+
+        pub(crate) fn bar(&mut self, a: V, b: V, width: f64, low: f64, high: f64, color: u32) {
+            if width > 0.0001 && dist(a, b) > 0.0001 {
+                self.beam(a, b, width, low, high, color);
+            }
+        }
+
         pub(crate) fn beam(&mut self, a: V, b: V, width: f64, low: f64, high: f64, color: u32) {
             self.block(beam_points(a, b, width), low, high, color);
         }
@@ -7700,6 +7730,9 @@ fn cylinder_triangles(a: V3, b: V3, axis: V3, ra: f64, rb: f64, sides: i32) -> V
     out
 }
 
+/// # Safety
+/// The active scene has a readable drawing, live triangle sink and
+/// writable section counter for this synchronous geometry pass.
 #[no_mangle]
 pub unsafe extern "C" fn cylinder_model(
     s: *mut Scene,
@@ -7710,15 +7743,8 @@ pub unsafe extern "C" fn cylinder_model(
     sides: i32,
     rgb: u32,
 ) {
-    let axis: V3 = normalized(plus(b, times(a, -1i32 as f64)));
-    if sides < 3 || sides > 128 || dot3(axis, axis) < 0.5f64 || fmax(ra, rb) < 1e-05f64 {
-        return;
-    }
-    if (*s).section_solid {
-        (*s).cut_index += 1;
-    }
-    for [p0, p1, p2] in cylinder_triangles(a, b, axis, ra, rb, sides) {
-        tri(s, p0, p1, p2, rgb);
+    if !s.is_null() {
+        unsafe { SceneOutput::bind(s, null_mut()) }.cylinder([a, b], [ra, rb], sides, rgb);
     }
 }
 

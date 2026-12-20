@@ -3302,21 +3302,20 @@ unsafe fn coverings(b: *mut OpeningBuild, e: Elevation) {
     ) {
         return;
     }
-    let own: *mut Json = get((*b).opening, c"treatments".as_ptr().cast_mut());
-    if ((*text(own, c"blinds".as_ptr().cast_mut()) as i32) != 0
-        && !is(
-            own,
-            c"blinds".as_ptr().cast_mut(),
-            c"none".as_ptr().cast_mut(),
-        ))
-        || ((*text(own, c"curtains".as_ptr().cast_mut()) as i32) != 0
-            && !is(
-                own,
-                c"curtains".as_ptr().cast_mut(),
-                c"none".as_ptr().cast_mut(),
-            ))
+    let own = PlanRef::from_raw((*b).opening).field(c"treatments");
+    if [c"blinds", c"curtains"]
+        .iter()
+        .any(|key| !matches!(own.text(key).to_bytes(), b"" | b"none"))
     {
-        treatment_model((*b).scene, (*b).opening, (*b).wall, (*b).base);
+        let scene = (*b).scene;
+        let out = SceneOutput::bind(scene, (*b).opening);
+        draw_treatments(
+            out,
+            PlanRef::from_raw((*scene).lib.data),
+            PlanRef::from_raw((*b).wall),
+            (*b).base,
+            (*b).exterior,
+        );
         return;
     }
     let t: *mut Json = get((*b).r, c"treatment".as_ptr().cast_mut());
