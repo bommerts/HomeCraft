@@ -15835,6 +15835,11 @@ static void inspector_commands(void) {
     app.prefs = saved;
     check_ui_idle();
 }
+static void replace_list_defaults_in_prompt(void) {
+    Json *spec = put(app.prefs, "estimatingListSpec", node(OBJECT));
+    setstr(spec, "fontSize", "small");
+    setstr(spec, "other", "newer");
+}
 static void damaged_list_commands(void) {
     command(NEW_PLAN);
     Json *saved = copy(get(app.prefs, "estimatingListSpec"));
@@ -15867,6 +15872,13 @@ static void damaged_list_commands(void) {
         CHECK(is(spec, "fontSize", "large") && flag(get(spec, "grid"), "vertical"));
         CHECK(i ? is(spec, "_included", "preserve") && flag(spec, "extra") : !get(spec, "_included"));
         CHECK(count(get(spec, "columns")) > 10);
+        if (i) {
+            expect_inspector(L"Materials List Settings", settings_list);
+            expect_prompt(L"Materials List Settings", L"Use these settings", IDYES);
+            before_prompt_answer = replace_list_defaults_in_prompt;
+            SendMessageW(h, WM_COMMAND, 23, 0);
+            CHECK(!before_prompt_answer && is(get(app.prefs, "estimatingListSpec"), "other", "newer"));
+        }
         workspace_close(h);
     }
     if (saved)

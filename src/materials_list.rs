@@ -1868,7 +1868,7 @@ impl ListHost {
 
 fn list_source_with_defaults(mut source: json::Owned, prefs: PlanRef<'_>) -> json::Owned {
     if !source.view().has(c"spec") && !source.view().is(c"kind", c"report") {
-        if let Some(spec) = prefs.field(c"estimatingListSpec").duplicate() {
+        if let Some(spec) = prefs.field(LIST_SPEC).duplicate() {
             source.edit().replace(c"spec", spec);
         }
     }
@@ -1973,21 +1973,27 @@ impl ListAction {
     }
 }
 
-/// A price answer belongs to one open tab and one version of the shared
-/// prices. Edits to unrelated preferences need not cancel the operation.
-struct PricePrompt {
+/// Check the tab, drawing and the preference used by this dialog.
+/// Changes to other preferences do not invalidate the answer.
+struct ListPrompt {
     action: ListAction,
     keys: json::Owned,
     profile: ProfileRevision,
 }
 
-impl PricePrompt {
+impl ListPrompt {
     /// # Safety
     /// The current drawing and profile must be readable on the UI thread.
     unsafe fn capture(owner: *mut c_void) -> Option<Self> {
+        unsafe { Self::for_field(owner, PRICE_BOOK) }
+    }
+
+    /// # Safety
+    /// The current drawing and profile must be readable on the UI thread.
+    unsafe fn for_field(owner: *mut c_void, field: &CStr) -> Option<Self> {
         let action = unsafe { ListAction::capture(owner) }?;
         let mut keys = json::Owned::empty_object();
-        keys.edit().set_flag(PRICE_BOOK, true);
+        keys.edit().set_flag(field, true);
         let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) };
         let profile = ProfileRevision::capture_fields(ProfileFile::Settings, prefs, keys.view());
         Some(Self {
@@ -2005,7 +2011,7 @@ impl PricePrompt {
 }
 
 fn store_prices(
-    mut prefs: PlanEdit<'_>,
+    prefs: PlanEdit<'_>,
     prices: json::Owned,
     persist: impl FnOnce(PlanRef<'_>) -> bool,
 ) -> bool {
@@ -2016,19 +2022,28 @@ fn store_prices(
     {
         return false;
     }
+    store_preference(prefs, PRICE_BOOK, prices, persist)
+}
+
+fn store_preference(
+    mut prefs: PlanEdit<'_>,
+    key: &CStr,
+    value: json::Owned,
+    persist: impl FnOnce(PlanRef<'_>) -> bool,
+) -> bool {
+    if prefs.view().kind() != OBJECT {
+        return false;
+    }
     // Write a detached candidate. Even the identity and order of the
     // old fields stay intact if the settings file cannot be replaced.
     let Some(mut proposed) = prefs.view().duplicate() else {
         return false;
     };
-    let Some(copy) = prices.view().duplicate() else {
-        return false;
-    };
-    proposed.edit().replace(PRICE_BOOK, copy);
+    proposed.edit().copy_value(key, value.view());
     if !persist(proposed.view()) {
         return false;
     }
-    prefs.replace(PRICE_BOOK, prices);
+    prefs.replace(key, value);
     true
 }
 
@@ -2589,7 +2604,7 @@ impl CostForm {
 /// and preferences on the editor thread, separately from each prompt.
 unsafe fn edit_cost(window: DialogWindow<'_>, e: &mut ListEditor, add: bool) {
     let h = window.handle;
-    let Some(before) = (unsafe { PricePrompt::capture(h) }) else {
+    let Some(before) = (unsafe { ListPrompt::capture(h) }) else {
         return;
     };
     let row = if add {
@@ -2674,367 +2689,254 @@ unsafe fn edit_cost(window: DialogWindow<'_>, e: &mut ListEditor, add: bool) {
     }
 }
 
+const LIST_SPEC: &CStr = c"estimatingListSpec";
+
+/// The inspector edits a private copy and owns all its choices. Keep
+/// fields outside this form, even an existing _included property.
+struct ListSettings {
+    fields: InspectorFields,
+    draft: json::Owned,
+    columns: Vec<CostColumn>,
+    categories: Vec<CString>,
+}
+
+fn include_key(i: usize) -> CString {
+    CString::new(i.to_string()).expect("decimal index")
+}
+
+impl ListSettings {
+    fn read(spec: PlanRef<'_>, rows: PlanRef<'_>, master: bool) -> Self {
+        let mut draft = spec.duplicate().unwrap_or_else(json::Owned::empty_object);
+        draft.edit().replace_object(c"_included");
+        if draft.view().field(c"grid").kind() != OBJECT {
+            draft.edit().unset(c"grid")
+        }
+        let mut suppliers = json::Owned::empty_array();
+        suppliers
+            .edit()
+            .append_owned(named_choice(c"", c"All suppliers"));
+        suppliers
+            .edit()
+            .append_owned(named_choice(c"#none", c"No supplier"));
+        let mut categories = Vec::new();
+        for row in rows.children() {
+            let cat = row.text(c"category");
+            if !cat.is_empty()
+                && categories.len() < 96
+                && !categories
+                    .iter()
+                    .any(|name: &CString| name.as_c_str() == cat)
+            {
+                categories.push(cat.to_owned())
+            }
+            let supplier = row.text(c"supplier");
+            if !supplier.is_empty()
+                && suppliers.view().count() < 1000
+                && suppliers.view().find_id(supplier).is_null()
+            {
+                suppliers
+                    .edit()
+                    .append_owned(named_choice(supplier, supplier));
+            }
+        }
+        let mut fields = InspectorFields::default();
+        let page = wide_str!("Display");
+        fields
+            .add(page, c"supplier", wide_str!("Supplier"), CHOICE)
+            .items(suppliers);
+        fields
+            .add(page, c"fontSize", wide_str!("Text size"), CHOICE)
+            .initial(1.)
+            .options(c"small=Small|normal=Normal|large=Large");
+        fields
+            .add(
+                page,
+                c"grid.horizontal",
+                wide_str!("Horizontal grid"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        fields.add(
+            page,
+            c"grid.vertical",
+            wide_str!("Vertical grid"),
+            CHECK_BOX,
+        );
+        fields
+            .add(page, c"grid.solid", wide_str!("Solid lines"), CHECK_BOX)
+            .initial(1.);
+        fields
+            .add(
+                page,
+                c"_note",
+                wide_str!("Excluded from totals"),
+                READ_FIELD,
+            )
+            .options(c"Hidden extra, labor, markup and equipment");
+        let mut checkbox = |page: &[u16], i: usize, label: &CStr, checked: bool| {
+            let mut caption = [0u16; 128];
+            write_wide(&mut caption, label);
+            draft
+                .edit()
+                .field(c"_included")
+                .set_flag(&include_key(i), checked);
+            let path = CString::new(format!("_included.{i}")).expect("field name");
+            fields.add(page, &path, &caption, CHECK_BOX);
+        };
+        let mut columns = Vec::new();
+        let prior = spec.field(c"columns");
+        for (i, &column) in COLUMNS.iter().enumerate() {
+            let shown = show_column(spec, column);
+            if (!master && column.id == c"waste")
+                || (master && !shown && prior.find_id(column.id).is_null())
+            {
+                continue;
+            }
+            checkbox(wide_str!("Columns"), i, column.label, shown);
+            columns.push(column);
+        }
+        for (i, name) in categories.iter().enumerate() {
+            checkbox(
+                wide_str!("Categories"),
+                COLUMNS.len() + i,
+                name,
+                !hidden_category(spec, name),
+            )
+        }
+        Self {
+            draft,
+            fields,
+            columns,
+            categories,
+        }
+    }
+
+    fn finish(mut self, original: PlanRef<'_>) -> json::Owned {
+        let included = self.draft.view().field(c"_included");
+        let mut order = json::Owned::empty_array();
+        let mut any = false;
+        let previous = original
+            .field(c"columns")
+            .children()
+            .filter_map(|row| column_for(row.id()));
+        for column in previous.chain(self.columns.iter().copied()) {
+            if !self.columns.contains(&column) || !order.view().find_id(column.id).is_null() {
+                continue;
+            }
+            let Some(i) = column_index(column.id) else {
+                continue;
+            };
+            let shown = included.flag(&include_key(i));
+            append_column(&mut order, column, shown);
+            any |= shown;
+        }
+        if !any {
+            if let Some(i) = order.view().id_index(c"item") {
+                order.edit().at(i).set_flag(c"visible", true)
+            }
+        }
+        let mut hidden = json::Owned::empty_array();
+        for entry in original.field(c"hiddenCategories").children() {
+            if !self
+                .categories
+                .iter()
+                .any(|name| name.as_c_str() == entry.as_text())
+            {
+                if let Some(copy) = entry.duplicate() {
+                    hidden.edit().append_owned(copy);
+                }
+            }
+        }
+        for (i, name) in self.categories.iter().enumerate() {
+            if !included.option(&include_key(i + COLUMNS.len()), true) {
+                hidden.edit().append_owned(json::Owned::text(name));
+            }
+        }
+        let mut draft = self.draft.edit();
+        draft.replace(c"columns", order);
+        draft.replace(c"hiddenCategories", hidden);
+        if original.has(c"_included") {
+            draft.copy_field(original, c"_included")
+        } else {
+            draft.unset(c"_included")
+        }
+        self.draft
+    }
+}
+
+/// # Safety
+/// The originating tab and document have just been checked. The shared
+/// default can change while the optional confirmation is open.
+unsafe fn apply_list_spec(e: &mut ListEditor, before: &ListPrompt, spec: json::Owned, ask: bool) {
+    if e.master {
+        e.master_spec = spec;
+        return;
+    }
+    e.src.edit().copy_value(c"spec", spec.view());
+    let id = e.src.view().id();
+    if !id.is_empty() {
+        let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+        if let Some(i) = drawing.view().field(LISTS).id_index(id) {
+            drawing.field(LISTS).at(i).replace(c"spec", spec);
+            unsafe { commit_list(e) }
+            return;
+        }
+    }
+    let h = before.action.owner;
+    if ask
+        && unsafe {
+            native_prompt(
+                h,
+                wide_ptr!("Use these settings for new materials lists too?"),
+                wide_ptr!("Materials List Settings"),
+                4 | 256,
+            )
+        } != 6
+    {
+        return;
+    }
+    if !unsafe { before.current() } {
+        return;
+    }
+    if !store_preference(
+        unsafe { PlanEdit::from_raw(app().prefs.get()) },
+        LIST_SPEC,
+        spec,
+        persist_preferences,
+    ) && ask
+    {
+        unsafe {
+            native_prompt(
+                h,
+                wide_ptr!("Could not save the default list settings."),
+                wide_ptr!("Materials List Settings"),
+                48,
+            )
+        };
+    }
+}
+
+/// # Safety
+/// The current materials tab lends its editor to this one command.
 unsafe fn update_spec(h: *mut c_void, e: &mut ListEditor) {
-    let spec: *mut Json = active_spec(e);
-    let draft: *mut Json = if !spec.is_null() {
-        copy(spec)
-    } else {
-        node(OBJECT)
+    let Some(before) = (unsafe { ListPrompt::for_field(h, LIST_SPEC) }) else {
+        return;
     };
-    let rows: *mut Json = get(e.raw.as_mut_ptr(), c"rows".as_ptr().cast_mut());
-    let cats: *mut Json = node(ARRAY);
-    let suppliers: *mut Json = node(ARRAY);
-    const MAX_CATEGORIES: i32 = 96;
-    const CHOICES: i32 = 115;
-    put(draft, c"_included".as_ptr().cast_mut(), node(OBJECT));
-    let grid: *mut Json = get(draft, c"grid".as_ptr().cast_mut());
-    if !grid.is_null() && (*grid).kind != OBJECT {
-        unset(draft, c"grid".as_ptr().cast_mut());
-    }
-    setstr(
-        list_row(
-            suppliers,
-            c"All suppliers".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-        ),
-        c"id".as_ptr().cast_mut(),
-        c"".as_ptr().cast_mut(),
-    );
-    setstr(
-        list_row(
-            suppliers,
-            c"No supplier".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-        ),
-        c"id".as_ptr().cast_mut(),
-        c"#none".as_ptr().cast_mut(),
-    );
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            {
-                let s: *mut i8 = text(at(rows, i), c"category".as_ptr().cast_mut());
-                let vendor: *mut i8 = text(at(rows, i), c"supplier".as_ptr().cast_mut());
-                if ((*s as i32) != 0 && find_id(cats, s).is_null() && count(cats) < MAX_CATEGORIES)
-                {
-                    setstr(
-                        list_row(cats, s, null_mut::<i8>()),
-                        c"id".as_ptr().cast_mut(),
-                        s,
-                    );
-                }
-                if ((*vendor as i32) != 0
-                    && find_id(suppliers, vendor).is_null()
-                    && count(suppliers) < 1000)
-                {
-                    setstr(
-                        list_row(suppliers, vendor, null_mut::<i8>()),
-                        c"id".as_ptr().cast_mut(),
-                        vendor,
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    let mut fields: [Setting; 121] = [Setting::default(); 121];
-    let labels: *mut [u16; 128] = (resize(
-        null_mut::<c_void>(),
-        (size_of::<[u16; 128]>()
-            * ((((size_of::<[CostColumn; 19]>() / size_of::<CostColumn>()) as i32) + count(cats))
-                as usize)),
-    ) as *mut [u16; 128]);
-    let mut keys: [[i8; 40]; 115] = [[0; 40]; 115];
-    let mut n: i32 = 0;
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Display"),
-        path: c"supplier".as_ptr().cast_mut(),
-        label: wide_ptr!("Supplier"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: null_mut::<i8>(),
-        items: suppliers,
-    };
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Display"),
-        path: c"fontSize".as_ptr().cast_mut(),
-        label: wide_ptr!("Text size"),
-        type_: CHOICE,
-        initial: 1.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"small=Small|normal=Normal|large=Large".as_ptr().cast_mut(),
-        ..Default::default()
-    };
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Display"),
-        path: c"grid.horizontal".as_ptr().cast_mut(),
-        label: wide_ptr!("Horizontal grid"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Default::default()
-    };
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Display"),
-        path: c"grid.vertical".as_ptr().cast_mut(),
-        label: wide_ptr!("Vertical grid"),
-        type_: CHECK_BOX,
-        initial: 0.0f64,
-        ..Default::default()
-    };
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Display"),
-        path: c"grid.solid".as_ptr().cast_mut(),
-        label: wide_ptr!("Solid lines"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Default::default()
-    };
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Display"),
-        path: c"_note".as_ptr().cast_mut(),
-        label: wide_ptr!("Excluded from totals"),
-        type_: READ_FIELD,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"Hidden extra, labor, markup and equipment"
-            .as_ptr()
-            .cast_mut(),
-        ..Default::default()
-    };
-    {
-        let mut i: i32 = 0;
-        'cycle2: while (i
-            < ((size_of::<[CostColumn; 19]>() / size_of::<CostColumn>()) as i32) + count(cats))
-        {
-            {
-                let column: bool =
-                    (i < ((size_of::<[CostColumn; 19]>() / size_of::<CostColumn>()) as i32));
-                if (column as i32) != 0
-                    && ((!e.master && COLUMNS[i as usize].id == c"waste")
-                        || ((e.master as i32) != 0
-                            && !show_column(e.master_spec.view(), COLUMNS[i as usize])
-                            && find_id(
-                                get(e.master_spec.as_mut_ptr(), c"columns".as_ptr().cast_mut()),
-                                COLUMNS[i as usize].id.as_ptr().cast_mut(),
-                            )
-                            .is_null()))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let label: *mut i8 = (if (column as i32) != 0 {
-                    COLUMNS[i as usize].label.as_ptr().cast_mut()
-                } else {
-                    id(at(
-                        cats,
-                        (i - ((size_of::<[CostColumn; 19]>() / size_of::<CostColumn>()) as i32)),
-                    ))
-                });
-                wide(
-                    labels.offset(i as isize) as *mut u16,
-                    ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
-                    label,
-                );
-                snprintf(
-                    (&raw mut keys as *mut [i8; 40]).offset(i as isize) as *mut i8,
-                    size_of::<[i8; 40]>(),
-                    c"_included.%d".as_ptr().cast_mut(),
-                    i,
-                );
-                let value: *mut Json = node(J_BOOL);
-                (*value).number = (if (column as i32) != 0 {
-                    (show_column(PlanRef::from_raw(spec), COLUMNS[i as usize]) as i32)
-                } else {
-                    (!hidden_category(PlanRef::from_raw(spec), CStr::from_ptr(label)) as i32)
-                }) as f64;
-                assign_property(
-                    draft,
-                    (&raw mut keys as *mut [i8; 40]).offset(i as isize) as *mut i8,
-                    value,
-                );
-                fields[{
-                    let old = n;
-                    n += 1;
-                    old
-                } as usize] = Setting {
-                    page: if (column as i32) != 0 {
-                        wide_ptr!("Columns")
-                    } else {
-                        wide_ptr!("Categories")
-                    },
-                    path: (&raw mut keys as *mut [i8; 40]).offset(i as isize) as *mut i8,
-                    label: labels.offset(i as isize) as *mut u16,
-                    type_: CHECK_BOX,
-                    ..Default::default()
-                };
-            }
-            i += 1;
-        }
-    }
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Materials List Settings"),
-        target: draft,
-        fields: &raw mut fields as *mut Setting,
-        count: n,
+    let mut form = ListSettings::read(e.spec(), e.raw.view().field(c"rows"), e.master);
+    let dialog = Inspector {
         owner: h,
         ..Default::default()
     };
-    if inspect_settings(&raw mut ui) {
-        let ordered: *mut Json = put(draft, c"columns".as_ptr().cast_mut(), node(ARRAY));
-        let old: *mut Json = get(spec, c"columns".as_ptr().cast_mut());
-        let mut visible0: bool = false;
-        {
-            let mut i: i32 = 0;
-            'cycle3: while (i < count(old)
-                + ((size_of::<[CostColumn; 19]>() / size_of::<CostColumn>()) as i32))
-            {
-                {
-                    let k: i32 = if i < count(old) {
-                        column_index(PlanRef::from_raw(old).at(i).id()).map_or(-1, |v| v as i32)
-                    } else {
-                        (i - count(old))
-                    };
-                    if (k < 0
-                        || (*((&raw mut keys as *mut [i8; 40]).offset(k as isize) as *mut i8)) == 0
-                        || !find_id(ordered, COLUMNS[k as usize].id.as_ptr().cast_mut()).is_null())
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle3;
-                        }
-                    }
-                    let value: *mut Json = property(
-                        draft,
-                        (&raw mut keys as *mut [i8; 40]).offset(k as isize) as *mut i8,
-                    );
-                    let shown: bool = !value.is_null() && (*value).number != 0.0f64;
-                    let a: *mut Json = push(ordered, node(OBJECT));
-                    setstr(
-                        a,
-                        c"id".as_ptr().cast_mut(),
-                        COLUMNS[k as usize].id.as_ptr().cast_mut(),
-                    );
-                    setbool(a, c"visible".as_ptr().cast_mut(), shown);
-                    {
-                        let place = &raw mut visible0;
-                        *place = ((*place as i32) | (shown as i32)) != 0;
-                        *place
-                    };
-                }
-                i += 1;
-            }
-        }
-        if !visible0 {
-            setbool(
-                find_id(ordered, c"item".as_ptr().cast_mut()),
-                c"visible".as_ptr().cast_mut(),
-                true,
-            );
-        }
-        let hidden: *mut Json = put(draft, c"hiddenCategories".as_ptr().cast_mut(), node(ARRAY));
-        let prev: *mut Json = get(spec, c"hiddenCategories".as_ptr().cast_mut());
-        {
-            let mut j: i32 = 0;
-            while j < count(prev) {
-                if find_id(cats, str(at(prev, j))).is_null() {
-                    push(hidden, copy(at(prev, j)));
-                }
-                j += 1;
-            }
-        }
-        {
-            let mut i: i32 = 0;
-            while i < count(cats) {
-                {
-                    let value: *mut Json = property(
-                        draft,
-                        ((&raw mut keys as *mut [i8; 40]).offset(
-                            (((size_of::<[CostColumn; 19]>() / size_of::<CostColumn>()) as i32) + i)
-                                as isize,
-                        ) as *mut i8),
-                    );
-                    if !value.is_null() && (*value).number == 0.0 {
-                        push(hidden, string_value(id(at(cats, i))));
-                    }
-                }
-                i += 1;
-            }
-        }
-        if !get(spec, c"_included".as_ptr().cast_mut()).is_null() {
-            put(
-                draft,
-                c"_included".as_ptr().cast_mut(),
-                copy(get(spec, c"_included".as_ptr().cast_mut())),
-            );
-        } else {
-            unset(draft, c"_included".as_ptr().cast_mut());
-        }
-        if e.master {
-            e.master_spec = json::Owned::take_root(draft).unwrap_or_else(json::Owned::empty_object);
-        } else {
-            put(e.src.as_mut_ptr(), c"spec".as_ptr().cast_mut(), draft);
-            let saved: *mut Json = saved_list(e);
-            if !saved.is_null() {
-                put(saved, c"spec".as_ptr().cast_mut(), copy(draft));
-                commit_list(e);
-            } else if native_prompt(
-                h,
-                wide_ptr!("Use these settings for new materials lists too?"),
-                ui.title,
-                (4 | 256) as u32,
-            ) == 6
-            {
-                put(
-                    app().prefs.get(),
-                    c"estimatingListSpec".as_ptr().cast_mut(),
-                    copy(draft),
-                );
-                if !preferences_save() {
-                    native_prompt(
-                        h,
-                        wide_ptr!("Could not save the default list settings."),
-                        ui.title,
-                        48u32,
-                    );
-                }
-            }
-        }
-    } else {
-        drop(draft);
+    if unsafe {
+        form.fields.edit_using(
+            wide_str!("Materials List Settings"),
+            &mut form.draft,
+            dialog,
+        ) && before.current()
+    } {
+        let spec = form.finish(e.spec());
+        unsafe { apply_list_spec(e, &before, spec, true) }
     }
-    free(labels as *mut c_void);
-    drop(cats);
-    drop(suppliers);
 }
 
 fn unique_list_name(lists: PlanRef<'_>, draft: PlanRef<'_>) -> bool {
@@ -3212,7 +3114,7 @@ fn suggested_name(source: PlanRef<'_>, report: bool) -> json::Owned {
 /// This tab belongs to the UI thread. Snapshot the rows and edit the
 /// drawing only after checking the response against the original tab.
 unsafe fn save_as(h: *mut c_void, e: &mut ListEditor, report: bool) {
-    let Some(before) = (unsafe { PricePrompt::capture(h) }) else {
+    let Some(before) = (unsafe { ListPrompt::capture(h) }) else {
         return;
     };
     let title: &[u16] = if report {
@@ -3549,7 +3451,7 @@ unsafe fn choose_scope(h: *mut c_void) -> Option<json::Owned> {
 /// A command uses the original selection, even if a nested message moves
 /// the focus while the user reads the confirmation.
 struct PriceSelection {
-    prompt: PricePrompt,
+    prompt: ListPrompt,
     indices: Vec<i32>,
     selected: bool,
 }
@@ -3558,7 +3460,7 @@ impl PriceSelection {
     /// # Safety
     /// The registered tab owns a Unicode list view at control 10.
     unsafe fn read(window: DialogWindow<'_>, editor: &ListEditor) -> Option<Self> {
-        let prompt = unsafe { PricePrompt::capture(window.handle) }?;
+        let prompt = unsafe { ListPrompt::capture(window.handle) }?;
         let list = unsafe { ReportList::attach(window, 10) }?;
         let n = editor.shown.view().field(c"rows").count();
         let mut indices: Vec<_> = list.selections().take(n as usize + 1).collect();
@@ -3863,7 +3765,7 @@ unsafe fn remove_rows(window: DialogWindow<'_>, e: &mut ListEditor) {
 /// # Safety
 /// The registered master list owns the input dialog and confirmation.
 unsafe fn import_prices(h: *mut c_void) {
-    let Some(before) = (unsafe { PricePrompt::capture(h) }) else {
+    let Some(before) = (unsafe { ListPrompt::capture(h) }) else {
         return;
     };
     let Some(path) = (unsafe {
@@ -3906,7 +3808,7 @@ unsafe fn import_prices(h: *mut c_void) {
 /// The current editor owns this tab. Reject a reply to a retired tab or
 /// to a prompt for a list that changed while the question was open.
 unsafe fn clear_master_prices(h: *mut c_void) {
-    let Some(before) = (unsafe { PricePrompt::capture(h) }) else {
+    let Some(before) = (unsafe { ListPrompt::capture(h) }) else {
         return;
     };
     if unsafe {
@@ -3973,7 +3875,7 @@ unsafe fn export_materials(h: *mut c_void, e: &ListEditor) {
         };
         return;
     }
-    let Some(before) = (unsafe { PricePrompt::capture(h) }) else {
+    let Some(before) = (unsafe { ListPrompt::capture(h) }) else {
         return;
     };
     let format = if e.master {
@@ -4905,7 +4807,7 @@ impl CostDraft {
 
 struct CostCell {
     input: ReportInput,
-    before: PricePrompt,
+    before: ListPrompt,
     source: json::Owned,
     row: i32,
     col: i32,
@@ -4952,7 +4854,7 @@ unsafe fn start_cost_edit(
     let Some(source) = e.row_view(row).duplicate() else {
         return false;
     };
-    let Some(before) = (unsafe { PricePrompt::capture(window.handle) }) else {
+    let Some(before) = (unsafe { ListPrompt::capture(window.handle) }) else {
         return false;
     };
     let Some(draft) = CostDraft::read(source.view(), column, unsafe { PlanRef::from_raw(plan()) })
@@ -5331,7 +5233,7 @@ unsafe fn reorder_columns(window: DialogWindow<'_>, e: &mut ListEditor) {
     let Some(list) = (unsafe { ReportList::attach(window, 10) }) else {
         return;
     };
-    let Some(action) = (unsafe { ListAction::capture(window.handle) }) else {
+    let Some(action) = (unsafe { ListPrompt::for_field(window.handle, LIST_SPEC) }) else {
         return;
     };
     let Some(order) = list.column_order(e.order.len()) else {
@@ -5348,23 +5250,7 @@ unsafe fn reorder_columns(window: DialogWindow<'_>, e: &mut ListEditor) {
         .duplicate()
         .unwrap_or_else(json::Owned::empty_object);
     spec.edit().replace(c"columns", columns);
-    if e.master {
-        e.master_spec = spec;
-        return;
-    }
-    e.src.edit().copy_value(c"spec", spec.view());
-    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
-    let key = e.src.view().id();
-    let index = (!key.is_empty())
-        .then(|| drawing.view().field(LISTS).id_index(key))
-        .flatten();
-    if let Some(index) = index {
-        drawing.field(LISTS).at(index).replace(c"spec", spec);
-        unsafe { commit_list(e) }
-    } else {
-        unsafe { PlanEdit::from_raw(app().prefs.get()) }.replace(c"estimatingListSpec", spec);
-        unsafe { preferences_save() };
-    }
+    unsafe { apply_list_spec(e, &action, spec, false) }
 }
 
 unsafe fn list_controls(h: *mut c_void, e: &mut ListEditor) {
@@ -6216,6 +6102,33 @@ mod order_tests {
             add.draft.edit().set_text(c"code", code);
             assert!(!add.price(book.edit()))
         }
+    }
+
+    #[test]
+    fn list_settings_preserve_other_categories_and_user_fields() {
+        let spec=json::Owned::from_bytes(br#"{"grid":17,"_included":"keep","columns":[{"id":"unit"},{"id":"item"},{"id":"item"}],"hiddenCategories":["Old","B"]}"#).unwrap();
+        let rows=json::Owned::from_bytes(br#"[{"category":"A","supplier":"One"},{"category":"B","supplier":"One"},{"category":"B","supplier":"Two"}]"#).unwrap();
+        let mut form = ListSettings::read(spec.view(), rows.view(), false);
+        assert_eq!(form.fields.entry(0).unwrap().3, 4);
+        assert_eq!(form.categories.len(), 2);
+        assert!(!form.draft.view().has(c"grid"));
+        for i in 0..COLUMNS.len() {
+            form.draft
+                .edit()
+                .field(c"_included")
+                .set_flag(&include_key(i), false)
+        }
+        let next = form.finish(spec.view());
+        assert_eq!(next.view().text(c"_included"), c"keep");
+        assert_eq!(next.view().field(c"columns").at(0).id(), c"unit");
+        assert_eq!(next.view().field(c"columns").count(), 18);
+        assert!(hidden_category(next.view(), c"Old"));
+        assert!(hidden_category(next.view(), c"B"));
+        assert!(!hidden_category(next.view(), c"A"));
+        assert_eq!(
+            shown_columns(next.view(), false),
+            [column_for(c"item").unwrap()]
+        );
     }
 
     #[test]
