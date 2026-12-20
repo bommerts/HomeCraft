@@ -1684,238 +1684,404 @@ pub unsafe extern "C" fn plant_icon(dc: *mut c_void, r: tagRECT, o: *mut Json, s
     }
 }
 
-unsafe fn panel_mark(d: *mut Draw, a: V, b: V, width: f64, fill: u32) {
-    let mut q: [V; 4] = [V::default(); 4];
-    let u: V = sub(b, a);
-    if length(u) < 0.001f64 {
+const GLASS_EDGE: u32 = 0xa68d54;
+
+fn panel_mark(canvas: &mut PlanCanvas<'_>, a: V, b: V, width: f64, fill: u32) {
+    let u = sub(b, a);
+    let span = length(u);
+    if span < 0.001 {
         return;
     }
-    footprint(
-        mul(add(a, b), 0.5f64),
-        atan2(u.y, u.x),
-        length(u),
-        width,
-        &raw mut q as *mut V,
-    );
-    path(
-        d,
-        &q,
-        true,
-        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-        fill,
-        1,
-    );
+    let q = footprint_points(mul(add(a, b), 0.5), atan2(u.y, u.x), span, width);
+    canvas.closed(&q, OPENING_INK, fill, 1);
 }
 
-unsafe fn swing_mark(d: *mut Draw, hinge: V, closed: V, sweep: f64, hidden: bool) {
-    let mut arc: [V; 25] = [V::default(); 25];
-    let arm: V = sub(closed, hinge);
-    if fabs(sweep) < 1e-06f64 {
+fn swing_path(hinge: V, closed: V, sweep: f64) -> [V; 25] {
+    let arm = sub(closed, hinge);
+    std::array::from_fn(|i| add(hinge, rotate(arm, sweep * i as f64 / 24.)))
+}
+
+fn swing_mark(canvas: &mut PlanCanvas<'_>, hinge: V, closed: V, sweep: f64, hidden: bool) {
+    if sweep.abs() < 1e-6 {
         return;
     }
-    {
-        let mut i: i32 = 0;
-        while i < 25 {
-            arc[i as usize] = add(hinge, rotate(arm, (sweep * (i as f64)) / 24.0f64));
-            i += 1;
-        }
-    }
-    if ((*d).collect as i32) != 0 || ((*d).openings as i32) != 0 {
-        {
-            let mut i: i32 = 0;
-            while (i + 4 < ((size_of::<[V; 25]>() / size_of::<V>()) as i32)) {
-                {
-                    let x: V = arc[i as usize];
-                    let y: V = arc[(i + 4) as usize];
-                    note_obstacle(
-                        d,
-                        FrameLabelBox {
-                            center: mul(add(x, y), 0.5f64),
-                            axis: unit(sub(y, x)),
-                            half_width: dist(x, y) * 0.5f64 + 1.0f64,
-                            half_height: 2.0f64,
-                            wall: false,
-                        },
-                    );
-                }
-                i += 4;
-            }
-        }
-        note_obstacle(
-            d,
-            FrameLabelBox {
-                center: mul(add(hinge, arc[24]), 0.5f64),
-                axis: unit(sub(arc[24], hinge)),
-                half_width: length(arm) * 0.5f64,
-                half_height: 1.5f64,
+    let arc = swing_path(hinge, closed, sweep);
+    let end = arc[24];
+    if canvas.collecting_obstacles() {
+        for section in arc.windows(5).step_by(4) {
+            let (x, y) = (section[0], section[4]);
+            canvas.obstacle(FrameLabelBox {
+                center: mul(add(x, y), 0.5),
+                axis: unit(sub(y, x)),
+                half_width: dist(x, y) * 0.5 + 1.,
+                half_height: 2.,
                 wall: false,
-            },
-        );
+            });
+        }
+        canvas.obstacle(FrameLabelBox {
+            center: mul(add(hinge, end), 0.5),
+            axis: unit(sub(end, hinge)),
+            half_width: length(sub(closed, hinge)) * 0.5,
+            half_height: 1.5,
+            wall: false,
+        });
     }
-    let save: i32 = (*d).dash;
     if hidden {
-        (*d).dash = 4;
-        segment(
-            d,
-            hinge,
-            arc[24],
-            ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-            1,
-        );
+        canvas.with_dash(4, |canvas| {
+            canvas.line(hinge, end, OPENING_INK, 1);
+            canvas.polyline(&arc, OPENING_INK, 1);
+        });
+    } else {
+        canvas.polyline(&arc, OPENING_INK, 1);
     }
-    path(
-        d,
-        &arc,
-        false,
-        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-        4294967295u32,
-        1,
-    );
-    (*d).dash = save;
 }
 
-unsafe fn bay_plan(d: *mut Draw, r: PlanRef<'_>, profile: &BayProfile, center: V, axis: V, out: V) {
-    let n = profile.sections();
-    let saved = (*d).dash;
+fn bay_plan(
+    canvas: &mut PlanCanvas<'_>,
+    r: PlanRef<'_>,
+    profile: &BayProfile,
+    center: V,
+    axis: V,
+    out: V,
+) {
     let garden = r.is(c"family", c"garden");
-    let mut edge: [V; 13] = [V::default(); 13];
-    let mut roof: [V; 13] = [V::default(); 13];
-    for (i, p) in profile.stations().iter().enumerate() {
-        edge[i] = add(center, add(mul(axis, p.x), mul(out, p.y)));
+    let stations = profile.stations();
+    let mut edge = [V::default(); 13];
+    let Some(edge) = edge.get_mut(..stations.len()) else {
+        return;
+    };
+    let mut roof = [V::default(); 13];
+    let roof = &mut roof[..edge.len()];
+    for (point, station) in edge.iter_mut().zip(stations) {
+        *point = add(center, add(mul(axis, station.x), mul(out, station.y)));
     }
-    let sign: f64 = ((if cross(axis, out) < 0.0f64 {
-        (-1i32)
-    } else {
-        1
-    }) as f64);
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < n {
-            {
-                let a: V = edge[i as usize];
-                let b: V = edge[(i + 1) as usize];
-                let u: V = unit(sub(b, a));
-                let normal: V = mul(perp(u), sign);
-                let style = bay_section_style(r, i, n);
-                panel_mark(
-                    d,
-                    a,
-                    b,
-                    if (garden as i32) != 0 { 2.0f64 } else { 3.5f64 },
-                    ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                        | ((255u8 as u32) << 16)),
-                );
-                roof[i as usize] = add(a, mul(normal, 3.25f64));
-                if i != 0 {
-                    roof[i as usize] = add(
-                        roof[i as usize],
-                        mul(
-                            perp(unit(sub(edge[i as usize], edge[(i - 1) as usize]))),
-                            1.35f64 * sign,
-                        ),
-                    );
-                } else {
-                    roof[0] = sub(a, mul(axis, 3.0f64));
-                }
-                if i + 1 == n {
-                    roof[n as usize] = add(b, mul(axis, 3.0f64));
-                }
-                if dist(a, b) < 4.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let first: V = add(a, mul(u, 2.0f64));
-                let end: V = sub(b, mul(u, 2.0f64));
-                let hung: bool = style == c"double-hung" || style == c"window-single-hung";
-                {
-                    let mut k: i32 = 0;
-                    while (k < (if (hung as i32) != 0 { 2 } else { 1 })) {
-                        {
-                            let shift: V = mul(
-                                normal,
-                                if (hung as i32) != 0 {
-                                    (if k != 0 { 0.7f64 } else { (-0.7f64) })
-                                } else {
-                                    0.0f64
-                                },
-                            );
-                            segment(
-                                d,
-                                add(first, shift),
-                                add(end, shift),
-                                ((((84u8 as i32) | (((141u8 as u16) as i32) << 8)) as u32)
-                                    | ((166u8 as u32) << 16)),
-                                1,
-                            );
-                        }
-                        k += 1;
-                    }
-                }
-                if style == c"window-casement" && r.flag(c"showOpen2d") {
-                    let right: bool = i + 1 == n;
-                    let from: f64 = if i != 0 { 1.75f64 } else { 0.5f64 };
-                    let to: f64 = if (right as i32) != 0 { 0.5f64 } else { 1.75f64 };
-                    let start: V = add(a, mul(u, from));
-                    let finish: V = sub(b, mul(u, to));
-                    let sweep: f64 = ((clamp(r.num(c"openAngle"), 5.0f64, 90.0f64)
-                        * 3.141592653589793f64)
-                        / 180.0f64)
-                        * sign;
-                    swing_mark(
-                        d,
-                        if (right as i32) != 0 { finish } else { start },
-                        if (right as i32) != 0 { start } else { finish },
-                        if (right as i32) != 0 { (-sweep) } else { sweep },
-                        true,
-                    );
-                }
+    let sign = if cross(axis, out) < 0. { -1. } else { 1. };
+    let n = profile.sections();
+    for (i, section) in edge.windows(2).enumerate() {
+        let (a, b) = (section[0], section[1]);
+        let u = unit(sub(b, a));
+        let normal = mul(perp(u), sign);
+        let style = bay_section_style(r, i as i32, n);
+        panel_mark(canvas, a, b, if garden { 2. } else { 3.5 }, 0xffffff);
+        roof[i] = if i == 0 {
+            sub(a, mul(axis, 3.))
+        } else {
+            let previous = perp(unit(sub(a, edge[i - 1])));
+            add(add(a, mul(normal, 3.25)), mul(previous, 1.35 * sign))
+        };
+        let right = i + 2 == edge.len();
+        if right {
+            roof[i + 1] = add(b, mul(axis, 3.));
+        }
+        if dist(a, b) < 4. {
+            continue;
+        }
+        let first = add(a, mul(u, 2.));
+        let end = sub(b, mul(u, 2.));
+        let offsets: &[f64] = if matches!(style.to_bytes(), b"double-hung" | b"window-single-hung")
+        {
+            &[-0.7, 0.7]
+        } else {
+            &[0.]
+        };
+        for &offset in offsets {
+            let shift = mul(normal, offset);
+            canvas.line(add(first, shift), add(end, shift), GLASS_EDGE, 1);
+        }
+        if style == c"window-casement" && r.flag(c"showOpen2d") {
+            let start = add(a, mul(u, if i == 0 { 0.5 } else { 1.75 }));
+            let finish = sub(b, mul(u, if right { 0.5 } else { 1.75 }));
+            let sweep = clamp(r.num(c"openAngle"), 5., 90.) * std::f64::consts::PI / 180. * sign;
+            if right {
+                swing_mark(canvas, finish, start, -sweep, true);
+            } else {
+                swing_mark(canvas, start, finish, sweep, true);
             }
-            i += 1;
         }
     }
-    {
-        let mut i: i32 = 1;
-        while i < n {
-            {
-                let s: f64 = if (garden as i32) != 0 { 0.9f64 } else { 1.6f64 };
-                panel_mark(
-                    d,
-                    sub(edge[i as usize], mul(axis, s)),
-                    add(edge[i as usize], mul(axis, s)),
-                    2.0f64 * s,
-                    ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                        | ((255u8 as u32) << 16)),
-                );
-            }
-            i += 1;
-        }
+    for section in edge.windows(3) {
+        let s = if garden { 0.9 } else { 1.6 };
+        let post = section[1];
+        panel_mark(
+            canvas,
+            sub(post, mul(axis, s)),
+            add(post, mul(axis, s)),
+            2. * s,
+            0xffffff,
+        );
     }
     if !garden {
-        (*d).dash = 4;
-        path(
-            d,
-            vertex_prefix(&roof, n + 1),
-            false,
-            ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-            4294967295u32,
-            1,
-        );
-        (*d).dash = saved;
+        canvas.with_dash(4, |canvas| canvas.polyline(roof, OPENING_INK, 1));
     }
 }
 
-unsafe fn opening_plan(d: *mut Draw, o: *mut Json, w: *mut Json, def: *mut Json) {
-    if let Some(parts) = joined_openings(PlanRef::from_raw(o)) {
+struct PlanOpening<'a> {
+    source: PlanOpenings<'a>,
+    item: PlanRef<'a>,
+    wall: PlanRef<'a>,
+    style: PlanRef<'a>,
+    details: PlanRef<'a>,
+    position: OpeningSides,
+    window: bool,
+    thickness: f64,
+    width: f64,
+    jamb: f64,
+    axis: V,
+    out: V,
+    center: V,
+    a: V,
+    b: V,
+}
+
+impl<'a> PlanOpening<'a> {
+    fn read(
+        source: PlanOpenings<'a>,
+        item: PlanRef<'a>,
+        wall: PlanRef<'a>,
+        style: PlanRef<'a>,
+        details: PlanRef<'a>,
+    ) -> Self {
+        let window = item.is(c"kind", c"window");
+        let position = source.facing(wall, item);
+        let width = item.num(c"width");
+        let offset = item.num(c"offset");
+        let thickness = wall.num(c"thickness");
+        let center = wall.along(offset);
+        let axis = unit(wall.direction());
+        let out = mul(perp(axis), f64::from(position.direction));
+        let a = wall.along(offset - width * 0.5);
+        let b = wall.along(offset + width * 0.5);
+        let jamb = if window {
+            details.num(c"frameWidth")
+        } else if details.is(c"family", c"sliding") {
+            1.5
+        } else {
+            0.75
+        };
+        Self {
+            source,
+            item,
+            wall,
+            style,
+            details,
+            position,
+            window,
+            thickness,
+            width,
+            jamb: clamp(jamb, 0.05, width * 0.24),
+            axis,
+            out,
+            center,
+            a,
+            b,
+        }
+    }
+
+    fn trim(&self, canvas: &mut PlanCanvas<'_>) {
+        let (a, b) = (self.a, self.b);
+        if !matches!(
+            self.details.text(c"family").to_bytes(),
+            b"wrapped" | b"niche"
+        ) {
+            let shift = mul(self.axis, self.jamb);
+            panel_mark(canvas, a, add(a, shift), self.thickness, 0xc6cfd2);
+            panel_mark(canvas, sub(b, shift), b, self.thickness, 0xc6cfd2);
+        }
+        let casing = self.details.field(c"casing");
+        for outside in [false, true] {
+            let (shown, style, width) = if outside && self.position.exterior {
+                (c"exterior", c"extStyle", c"extWidth")
+            } else {
+                (c"interior", c"style", c"width")
+            };
+            if !casing.flag(shown) || casing.is(style, c"none") {
+                continue;
+            }
+            let span = mul(self.axis, clamp(casing.num(width), 0., 16.));
+            let sign = if outside { 1. } else { -1. };
+            let shift = mul(self.out, sign * (self.thickness * 0.5 + 0.45));
+            if !self.item.flag(c"mullL") {
+                let start = add(a, shift);
+                panel_mark(canvas, start, sub(start, span), 0.9, 0xffffff);
+            }
+            if !self.item.flag(c"mullR") {
+                let start = add(b, shift);
+                panel_mark(canvas, start, add(start, span), 0.9, 0xffffff);
+            }
+        }
+    }
+
+    fn sketch(&self, canvas: &mut PlanCanvas<'_>) {
+        self.trim(canvas);
+        let half = self.thickness * 0.5;
+        if let Some(profile) = BayProfile::read(self.item, self.details) {
+            let center = add(self.center, mul(self.out, half));
+            bay_plan(canvas, self.details, &profile, center, self.axis, self.out);
+        } else if self.details.is(c"family", c"niche") {
+            let depth = clamp(
+                self.details.num(c"nicheDepth"),
+                0.,
+                (self.thickness - 1.).max(0.),
+            );
+            let shift = mul(self.out, depth * 0.5);
+            panel_mark(
+                canvas,
+                add(self.a, shift),
+                add(self.b, shift),
+                self.thickness - depth,
+                0xc8cdd0,
+            );
+        } else if self.details.is(c"family", c"pass-through") {
+            let lip = mul(self.axis, 4.);
+            panel_mark(
+                canvas,
+                sub(self.a, lip),
+                add(self.b, lip),
+                self.thickness + 6.,
+                0xffffff,
+            );
+            canvas.with_dash(4, |canvas| canvas.line(self.a, self.b, OPENING_INK, 1));
+        } else {
+            self.panels(canvas);
+        }
+        if self.details.flag(c"topEdge") {
+            canvas.with_dash(4, |canvas| {
+                for depth in [-half, half] {
+                    let shift = mul(self.out, depth);
+                    canvas.line(add(self.a, shift), add(self.b, shift), OPENING_INK, 1);
+                }
+            });
+        }
+    }
+
+    fn pocket(&self, canvas: &mut PlanCanvas<'_>, count: usize, index: usize, thickness: f64) {
+        let right = if count == 1 {
+            self.item.flag(c"hingeAtB")
+        } else {
+            index != 0
+        };
+        let (sign, start) = if right { (1, self.b) } else { (-1, self.a) };
+        let gap = opening_space(self.source.drawing, self.wall, self.item, sign);
+        let free = (self.width / count as f64).min((gap - 1.).max(0.));
+        let end = add(start, mul(self.axis, f64::from(sign) * free));
+        canvas.with_dash(4, |canvas| {
+            panel_mark(canvas, start, end, thickness + 0.6, 0xffffff)
+        });
+    }
+
+    fn panels(&self, canvas: &mut PlanCanvas<'_>) {
+        const GLASS: u32 = 0xebe1c9;
+        let panels = OpeningPanels::read(
+            self.source.drawing,
+            self.style,
+            self.wall,
+            self.item,
+            self.details,
+            self.position.direction,
+            false,
+        );
+        let leaves = panels.as_slice();
+        let family = self.details.text(c"family").to_bytes();
+        if let [leaf] = leaves {
+            if family == b"entry" && self.width - 1.5 >= 52. {
+                let delta = (self.width - 1.5 - dist(leaf.a, leaf.b)) * 0.5;
+                for (edge, dir) in [(self.a, self.axis), (self.b, mul(self.axis, -1.))] {
+                    let start = add(edge, mul(dir, 0.75));
+                    let end = add(start, mul(dir, delta));
+                    panel_mark(canvas, start, end, 1.8, GLASS);
+                    panel_mark(
+                        canvas,
+                        sub(end, mul(dir, 2.5)),
+                        end,
+                        self.thickness,
+                        0xffffff,
+                    );
+                }
+            }
+        }
+        if self.window && leaves.is_empty() {
+            let shift = mul(self.axis, self.jamb);
+            panel_mark(
+                canvas,
+                add(self.a, shift),
+                sub(self.b, shift),
+                self.thickness.min(3.5),
+                0xffffff,
+            );
+            canvas.line(self.a, self.b, GLASS_EDGE, 1);
+        }
+        let thickness = if self.window {
+            1.5
+        } else {
+            clamp(self.details.num(c"thickness"), 0.25, 4.)
+        };
+        for (index, leaf) in leaves.iter().enumerate() {
+            if family == b"pocket" {
+                self.pocket(canvas, leaves.len(), index, thickness);
+            }
+            let end = if family == b"casement" {
+                leaf.closed
+            } else {
+                leaf.b
+            };
+            panel_mark(
+                canvas,
+                leaf.a,
+                end,
+                thickness,
+                if leaf.glass { GLASS } else { 0xffffff },
+            );
+            if leaf.glass {
+                canvas.line(leaf.a, end, GLASS_EDGE, 1);
+            }
+            swing_mark(
+                canvas,
+                leaf.a,
+                leaf.closed,
+                leaf.sweep,
+                matches!(family, b"casement" | b"shower"),
+            );
+            if self.details.flag(c"swingBoth") && !self.window && leaf.sweep.abs() > 0. {
+                let width = if self.item.flag(c"swingRight") {
+                    self.thickness
+                } else {
+                    -self.thickness
+                };
+                let shift = mul(perp(self.axis), width);
+                swing_mark(
+                    canvas,
+                    add(leaf.a, shift),
+                    add(leaf.closed, shift),
+                    -leaf.sweep,
+                    true,
+                );
+            }
+        }
+        if matches!(family, b"barn" | b"garage" | b"bifold") {
+            canvas.with_dash(4, |canvas| canvas.line(self.a, self.b, OPENING_INK, 1));
+        }
+    }
+}
+
+fn opening_plan(
+    canvas: &mut PlanCanvas<'_>,
+    source: PlanOpenings<'_>,
+    item: PlanRef<'_>,
+    wall: PlanRef<'_>,
+    style: PlanRef<'_>,
+) {
+    let rules = OpeningRules::new(source.library, source.drawing);
+    let draw = |canvas: &mut PlanCanvas<'_>, opening: PlanRef<'_>, style: PlanRef<'_>| {
+        let details = rules.details(opening);
+        PlanOpening::read(source, opening, wall, style, details.view()).sketch(canvas);
+    };
+    if let Some(parts) = joined_openings(item) {
         for (i, part) in parts.view().children().enumerate() {
-            let sub = part.as_ptr().cast_mut();
-            opening_plan(d, sub, w, definition(scene_library(), sub));
+            draw(canvas, part, catalog_definition(source.library, part));
             if i != 0 {
                 let x = part.num(c"offset") - part.num(c"width") * 0.5;
-                let wall = PlanRef::from_raw(w);
                 panel_mark(
-                    d,
+                    canvas,
                     wall.along(x - 2.),
                     wall.along(x),
                     wall.num(c"thickness"),
@@ -1923,354 +2089,8 @@ unsafe fn opening_plan(d: *mut Draw, o: *mut Json, w: *mut Json, def: *mut Json)
                 );
             }
         }
-        return;
-    }
-    let details = OpeningRules::new(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(plan()),
-    )
-    .details(PlanRef::from_raw(o));
-    let r = details.view().as_ptr().cast_mut();
-    let casing: *mut Json = get(r, c"casing".as_ptr().cast_mut());
-    let f: *mut i8 = text(r, c"family".as_ptr().cast_mut());
-    let win: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"window".as_ptr().cast_mut(),
-    );
-    let position = read_opening_sides(scene_library(), plan(), app().faces.as_ptr(), w, o);
-    let side = position.direction;
-    let exterior = position.exterior;
-    let width: f64 = num(o, c"width".as_ptr().cast_mut());
-    let off: f64 = num(o, c"offset".as_ptr().cast_mut());
-    let th: f64 = num(w, c"thickness".as_ptr().cast_mut());
-    let half: f64 = th * 0.5f64;
-    let center: V = along(w, off);
-    let axis: V = unit(vec(w));
-    let out: V = mul(perp(axis), side as f64);
-    let a: V = along(w, off - width * 0.5f64);
-    let b: V = along(w, off + width * 0.5f64);
-    let profile = BayProfile::read(PlanRef::from_raw(o), details.view());
-    let saved: i32 = (*d).dash;
-    let white: u32 =
-        ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32) | ((255u8 as u32) << 16));
-    let glass: u32 =
-        ((((201u8 as i32) | (((225u8 as u16) as i32) << 8)) as u32) | ((235u8 as u32) << 16));
-    let jamb: f64 = clamp(
-        if (win as i32) != 0 {
-            num(r, c"frameWidth".as_ptr().cast_mut())
-        } else {
-            (if strcmp(f, c"sliding".as_ptr().cast_mut()) == 0 {
-                1.5f64
-            } else {
-                0.75f64
-            })
-        },
-        0.05f64,
-        width * 0.24f64,
-    );
-    if !(strcmp(f, c"wrapped".as_ptr().cast_mut()) == 0)
-        && !(strcmp(f, c"niche".as_ptr().cast_mut()) == 0)
-    {
-        panel_mark(
-            d,
-            a,
-            add(a, mul(axis, jamb)),
-            th,
-            ((((210u8 as i32) | (((207u8 as u16) as i32) << 8)) as u32) | ((198u8 as u32) << 16)),
-        );
-        panel_mark(
-            d,
-            sub(b, mul(axis, jamb)),
-            b,
-            th,
-            ((((210u8 as i32) | (((207u8 as u16) as i32) << 8)) as u32) | ((198u8 as u32) << 16)),
-        );
-    }
-    {
-        let mut k: i32 = 0;
-        'cycle2: while k < 2 {
-            {
-                let ext: bool = k != 0 && (exterior as i32) != 0;
-                if !flag(
-                    casing,
-                    if (ext as i32) != 0 {
-                        c"exterior".as_ptr().cast_mut()
-                    } else {
-                        c"interior".as_ptr().cast_mut()
-                    },
-                ) || (is(
-                    casing,
-                    if (ext as i32) != 0 {
-                        c"extStyle".as_ptr().cast_mut()
-                    } else {
-                        c"style".as_ptr().cast_mut()
-                    },
-                    c"none".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    {
-                        k += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let cw: f64 = clamp(
-                    num(
-                        casing,
-                        if (ext as i32) != 0 {
-                            c"extWidth".as_ptr().cast_mut()
-                        } else {
-                            c"width".as_ptr().cast_mut()
-                        },
-                    ),
-                    0.0f64,
-                    16.0f64,
-                );
-                let depth: V = mul(
-                    out,
-                    ((if k != 0 { 1 } else { (-1i32) }) as f64) * (half + 0.45f64),
-                );
-                if !flag(o, c"mullL".as_ptr().cast_mut()) {
-                    panel_mark(
-                        d,
-                        add(a, depth),
-                        sub(add(a, depth), mul(axis, cw)),
-                        0.9f64,
-                        white,
-                    );
-                }
-                if !flag(o, c"mullR".as_ptr().cast_mut()) {
-                    panel_mark(
-                        d,
-                        add(b, depth),
-                        add(add(b, depth), mul(axis, cw)),
-                        0.9f64,
-                        white,
-                    );
-                }
-            }
-            k += 1;
-        }
-    }
-    if let Some(profile) = profile {
-        bay_plan(
-            d,
-            details.view(),
-            &profile,
-            add(center, mul(out, half)),
-            axis,
-            out,
-        );
-    } else if strcmp(f, c"niche".as_ptr().cast_mut()) == 0 {
-        let depth: f64 = clamp(
-            num(r, c"nicheDepth".as_ptr().cast_mut()),
-            0.0f64,
-            fmax(0.0f64, th - 1.0f64),
-        );
-        let shift: V = mul(out, depth * 0.5f64);
-        panel_mark(
-            d,
-            add(a, shift),
-            add(b, shift),
-            th - depth,
-            ((((208u8 as i32) | (((205u8 as u16) as i32) << 8)) as u32) | ((200u8 as u32) << 16)),
-        );
-    } else if strcmp(f, c"pass-through".as_ptr().cast_mut()) == 0 {
-        panel_mark(
-            d,
-            sub(a, mul(axis, 4.0f64)),
-            add(b, mul(axis, 4.0f64)),
-            th + 6.0f64,
-            white,
-        );
-        (*d).dash = 4;
-        segment(
-            d,
-            a,
-            b,
-            ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-            1,
-        );
-        (*d).dash = saved;
     } else {
-        let panels = OpeningPanels::read(
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(def),
-            PlanRef::from_raw(w),
-            PlanRef::from_raw(o),
-            details.view(),
-            side,
-            false,
-        );
-        let leaves = panels.as_slice();
-        let n = leaves.len() as i32;
-        if strcmp(f, c"entry".as_ptr().cast_mut()) == 0 && n == 1 && width - 1.5f64 >= 52.0f64 {
-            let delta: f64 = (width - 1.5f64 - dist(leaves[0].a, leaves[0].b)) * 0.5f64;
-            {
-                let mut k: i32 = 0;
-                while k < 2 {
-                    {
-                        let dir: V = mul(axis, (if k != 0 { (-1i32) } else { 1 }) as f64);
-                        let start: V = add(if k != 0 { b } else { a }, mul(dir, 0.75f64));
-                        let end: V = add(start, mul(dir, delta));
-                        panel_mark(d, start, end, 1.8f64, glass);
-                        panel_mark(d, sub(end, mul(dir, 2.5f64)), end, th, white);
-                    }
-                    k += 1;
-                }
-            }
-        }
-        if (win as i32) != 0 && n == 0 {
-            panel_mark(
-                d,
-                add(a, mul(axis, jamb)),
-                sub(b, mul(axis, jamb)),
-                fmin(th, 3.5f64),
-                white,
-            );
-            segment(
-                d,
-                a,
-                b,
-                ((((84u8 as i32) | (((141u8 as u16) as i32) << 8)) as u32)
-                    | ((166u8 as u32) << 16)),
-                1,
-            );
-        }
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    let leaf: Leaf = leaves[i as usize];
-                    let casement: bool = strcmp(f, c"casement".as_ptr().cast_mut()) == 0;
-                    let thickness: f64 = if (win as i32) != 0 {
-                        1.5f64
-                    } else {
-                        clamp(num(r, c"thickness".as_ptr().cast_mut()), 0.25f64, 4.0f64)
-                    };
-                    if strcmp(f, c"pocket".as_ptr().cast_mut()) == 0 {
-                        let sign: f64 = (if n == 1 {
-                            (if (flag(o, c"hingeAtB".as_ptr().cast_mut()) as i32) != 0 {
-                                1
-                            } else {
-                                (-1i32)
-                            })
-                        } else {
-                            (if i != 0 { 1 } else { (-1i32) })
-                        }) as f64;
-                        let start: V = if sign < 0.0f64 { a } else { b };
-                        let free0: f64 = fmin(
-                            width / (n as f64),
-                            fmax(
-                                0.0f64,
-                                opening_space(
-                                    PlanRef::from_raw(plan()),
-                                    PlanRef::from_raw(w),
-                                    PlanRef::from_raw(o),
-                                    sign as i32,
-                                ) - 1.0f64,
-                            ),
-                        );
-                        (*d).dash = 4;
-                        panel_mark(
-                            d,
-                            start,
-                            add(start, mul(axis, sign * free0)),
-                            thickness + 0.6f64,
-                            white,
-                        );
-                        (*d).dash = saved;
-                    }
-                    let end: V = if (casement as i32) != 0 {
-                        leaf.closed
-                    } else {
-                        leaf.b
-                    };
-                    panel_mark(
-                        d,
-                        leaf.a,
-                        end,
-                        thickness,
-                        if (leaf.glass as i32) != 0 {
-                            glass
-                        } else {
-                            white
-                        },
-                    );
-                    if leaf.glass {
-                        segment(
-                            d,
-                            leaf.a,
-                            end,
-                            ((((84u8 as i32) | (((141u8 as u16) as i32) << 8)) as u32)
-                                | ((166u8 as u32) << 16)),
-                            1,
-                        );
-                    }
-                    swing_mark(
-                        d,
-                        leaf.a,
-                        leaf.closed,
-                        leaf.sweep,
-                        (casement as i32) != 0 || strcmp(f, c"shower".as_ptr().cast_mut()) == 0,
-                    );
-                    if (flag(r, c"swingBoth".as_ptr().cast_mut()) as i32) != 0
-                        && !win
-                        && fabs(leaf.sweep) > 0.0f64
-                    {
-                        let shift: V = mul(
-                            perp(axis),
-                            if (flag(o, c"swingRight".as_ptr().cast_mut()) as i32) != 0 {
-                                th
-                            } else {
-                                (-th)
-                            },
-                        );
-                        swing_mark(
-                            d,
-                            add(leaf.a, shift),
-                            add(leaf.closed, shift),
-                            -leaf.sweep,
-                            true,
-                        );
-                    }
-                }
-                i += 1;
-            }
-        }
-        if strcmp(f, c"barn".as_ptr().cast_mut()) == 0
-            || strcmp(f, c"garage".as_ptr().cast_mut()) == 0
-            || strcmp(f, c"bifold".as_ptr().cast_mut()) == 0
-        {
-            (*d).dash = 4;
-            segment(
-                d,
-                a,
-                b,
-                ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-                1,
-            );
-            (*d).dash = saved;
-        }
-    }
-    if flag(r, c"topEdge".as_ptr().cast_mut()) {
-        (*d).dash = 4;
-        {
-            let mut k: i32 = -1i32;
-            while k <= 1 {
-                segment(
-                    d,
-                    add(a, mul(out, half * (k as f64))),
-                    add(b, mul(out, half * (k as f64))),
-                    ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                        | ((38u8 as u32) << 16)),
-                    1,
-                );
-                k += 2;
-            }
-        }
-        (*d).dash = saved;
+        draw(canvas, item, style);
     }
 }
 
@@ -2330,7 +2150,18 @@ unsafe fn symbol(d: *mut Draw, w: *mut Json, o: *mut Json) {
                     + 120.0f64
                     + 16.0f64 / fmax(0.05f64, tool_zoom()))
         {
-            opening_plan(d, o, w, def);
+            // SAFETY: this pass lends its outputs to the canvas. The
+            // opening and its host remain live throughout the sketch.
+            let source = unsafe { PlanOpenings::current(PlanRef::from_raw(plan())) };
+            let mut canvas = unsafe { PlanCanvas::bind(&mut *d) };
+            let (item, wall, style) = unsafe {
+                (
+                    PlanRef::from_raw(o),
+                    PlanRef::from_raw(w),
+                    PlanRef::from_raw(def),
+                )
+            };
+            opening_plan(&mut canvas, source, item, wall, style);
         }
         return;
     }
@@ -3488,6 +3319,10 @@ mod canvas {
                 let mut samples = unsafe { PlanEdit::from_raw(self.0.samples) };
                 self.0.sample = samples.ensure_object(layer).as_mut_ptr();
             }
+        }
+
+        pub(super) fn collecting_obstacles(&self) -> bool {
+            self.0.collect || self.0.openings
         }
 
         pub(super) fn obstacle(&mut self, bounds: FrameLabelBox) {
@@ -14641,6 +14476,19 @@ mod path_tests {
         let curve = flex_curve(v(0., 0.), v(10000., 0.), 5., 1.).unwrap();
         assert_eq!(curve.len(), 2049);
         assert!(flex_curve(v(0., 0.), v(500., 0.), 4., 0.1).is_none());
+    }
+
+    #[test]
+    fn swing_paths_keep_the_hinge_radius_and_both_endpoints() {
+        let hinge = v(37., -12.);
+        let closed = v(37., 26.);
+        for sweep in [0., -1.7, std::f64::consts::PI, 0.04] {
+            let arc = swing_path(hinge, closed, sweep);
+            assert_eq!(arc.len(), 25);
+            assert!(dist(arc[0], closed) < 1e-9);
+            assert!(dist(arc[24], add(hinge, rotate(sub(closed, hinge), sweep))) < 1e-9);
+            assert!(arc.into_iter().all(|p| (dist(p, hinge) - 38.).abs() < 1e-9));
+        }
     }
 
     #[test]
