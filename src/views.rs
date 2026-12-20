@@ -159,45 +159,35 @@ pub extern "C" fn tile_cell(r: tagRECT, n: i32, i: i32, horizontal: bool) -> tag
     if n <= 1 || n > VIEW_LIMIT - VIEW_FIRST || i < 0 || i >= n {
         return r;
     }
-    let major: i32 = if n <= 3 { n } else { ((n + 1) / 2) };
-    let minor: i32 = ((n + major) - 1) / major;
-    let cols: i32 = if (horizontal as i32) != 0 {
-        minor
+    let major = if n <= 3 { n } else { (n + 1) / 2 };
+    let minor = (n + major - 1) / major;
+    let (cols, rows, col, row) = if horizontal {
+        (minor, major, i % minor, i / minor)
     } else {
-        major
+        (major, minor, i / minor, i % minor)
     };
-    let rows: i32 = if (horizontal as i32) != 0 {
-        major
+    let x = if i == n - 1 && horizontal {
+        cols
     } else {
-        minor
+        col + 1
     };
-    let col: i32 = if (horizontal as i32) != 0 {
-        (i % cols)
+    let y = if i == n - 1 && !horizontal {
+        rows
     } else {
-        (i / rows)
+        row + 1
     };
-    let row: i32 = if (horizontal as i32) != 0 {
-        (i / cols)
-    } else {
-        (i % rows)
+    // Even a full signed coordinate span times 32 fits in i64. Each
+    // result lies between its endpoints, with the same integer rounding.
+    let edge = |start: i32, end: i32, index: i32, total: i32| {
+        let base = i64::from(start);
+        (base + (i64::from(end) - base) * i64::from(index) / i64::from(total)) as i32
     };
-    let mut x: i32 = col + 1;
-    let mut y: i32 = row + 1;
-    if i == n - 1 {
-        if horizontal {
-            x = cols;
-        } else {
-            y = rows;
-        }
+    tagRECT {
+        left: edge(r.left, r.right, col, cols),
+        top: edge(r.top, r.bottom, row, rows),
+        right: edge(r.left, r.right, x, cols),
+        bottom: edge(r.top, r.bottom, y, rows),
     }
-    let w: i32 = r.right - r.left;
-    let h: i32 = r.bottom - r.top;
-    return tagRECT {
-        left: r.left + (w * col) / cols,
-        top: r.top + (h * row) / rows,
-        right: r.left + (w * x) / cols,
-        bottom: r.top + (h * y) / rows,
-    };
 }
 
 /// A read-only pose can be in use by a tile, camera export or prompt
@@ -479,6 +469,7 @@ struct Windows {
     hot_close: Cell<bool>,
     after: Cell<bool>,
     placement: Cell<[i32; 32]>,
+    arrangement: Cell<u64>,
     updating: Cell<bool>,
 }
 impl Default for Windows {
@@ -500,6 +491,7 @@ impl Default for Windows {
             hot_close: Cell::new(Default::default()),
             after: Cell::new(Default::default()),
             placement: Cell::new(Default::default()),
+            arrangement: Cell::new(0),
             updating: Cell::new(Default::default()),
         }
     }
@@ -1334,242 +1326,444 @@ unsafe extern "C" fn tile_proc(
     unsafe { tile_message(TilePart::Preview, h, msg, wp, lp, sid, slot as i32) }
 }
 
-unsafe fn tile_heading(slot: i32, box_: &mut tagRECT, tiled: bool) {
-    let book = BOOK.with(Rc::clone);
-    let Some(entry) = book.slot(slot) else { return };
-    let view = entry.get();
-    if !tiled || app().main.get().is_null() || box_.bottom - box_.top < ui_px(50) {
-        if !view.head.is_null() {
-            ShowWindow(view.head, 0);
-        }
-        return;
-    }
-    let mut h: *mut c_void = view.head;
-    if h.is_null() {
-        h = CreateWindowExW(
-            0u32,
-            wide_ptr!("STATIC"),
-            wide_ptr!(""),
-            (((1073741824 | 67108864) | 33554432) | 256) as u32,
-            0,
-            0,
-            1,
-            1,
-            app().main.get(),
-            null_mut::<c_void>(),
-            app().instance.get(),
-            null_mut::<c_void>(),
-        );
-        if h.is_null() {
-            return;
-        }
-        if !entry.current(&view)
-            || !entry.get().head.is_null()
-            || SetWindowSubclass(h, header_proc, 1, slot as u64) == 0
-        {
-            DestroyWindow(h);
-            return;
-        }
-        entry.update(|mut current| {
-            current.head = h;
-            current
-        });
-        let tips: *mut c_void = CreateWindowExW(
-            0u32,
-            wide_ptr!("tooltips_class32"),
-            null_mut::<u16>(),
-            2147483648u32 | 1u32,
-            2147483648u32 as i32,
-            2147483648u32 as i32,
-            2147483648u32 as i32,
-            2147483648u32 as i32,
-            h,
-            null_mut::<c_void>(),
-            app().instance.get(),
-            null_mut::<c_void>(),
-        );
-        {
-            let mut k: i32 = 1;
-            while k <= (if slot != 0 { 2 } else { 1 }) {
-                {
-                    let b: *mut c_void = CreateWindowExW(
-                        0u32,
-                        wide_ptr!("BUTTON"),
-                        if k == 1 {
-                            wide_ptr!("□")
-                        } else {
-                            wide_ptr!("×")
-                        },
-                        ((1073741824 | 268435456) | 0) as u32,
-                        0,
-                        0,
-                        21,
-                        21,
-                        h,
-                        (k as i64) as *mut c_void,
-                        app().instance.get(),
-                        null_mut::<c_void>(),
-                    );
-                    SendMessageW(b, 48u32, app().font.get() as u64, 0i64);
-                    control_tip(
-                        tips,
-                        h,
-                        b,
-                        if k == 1 {
-                            wide_ptr!("Tab Windows (show only this view)")
-                        } else {
-                            wide_ptr!("Close View")
-                        },
-                    );
+struct ViewCell {
+    target: TabTarget,
+    bounds: tagRECT,
+    shown: bool,
+}
+
+/// One layout pass. Moving a window can resize its parent, close a
+/// workspace or run this routine again. An older pass must then stop.
+struct TileLayout<'a> {
+    book: &'a Windows,
+    serial: u64,
+    mode: i32,
+    active: i32,
+    live: i32,
+    main: *mut c_void,
+    canvas: *mut c_void,
+    gl: *mut c_void,
+    cells: Vec<ViewCell>,
+}
+
+impl<'a> TileLayout<'a> {
+    fn begin(book: &'a Windows, area: tagRECT, gap: i32) -> Option<Self> {
+        let serial = book.arrangement.get().wrapping_add(1);
+        book.arrangement.set(serial);
+        let tabs = book.tabs.get();
+        let len = tabs.len().filter(|&n| n > 0)?;
+        let mode = book.tile.get();
+        let tiled = mode != VIEW_TABS && len > 1;
+        let order = if tiled {
+            book.placement.get()
+        } else {
+            tabs.recent
+        };
+        let visible = if tiled { len } else { 1 };
+        let mut cells = Vec::with_capacity(len);
+        let mut seen = [false; 32];
+        for (i, &slot) in order.get(..len)?.iter().enumerate() {
+            let target = book.target(slot)?;
+            if std::mem::replace(seen.get_mut(slot as usize)?, true) {
+                return None;
+            }
+            let mut bounds = tile_cell(area, visible as i32, i as i32, mode == VIEW_HORIZONTAL);
+            if tiled {
+                if bounds.right != area.right {
+                    bounds.right = bounds.right.saturating_sub(gap);
                 }
-                k += 1;
+                if bounds.bottom != area.bottom {
+                    bounds.bottom = bounds.bottom.saturating_sub(gap);
+                }
+            }
+            cells.push(ViewCell {
+                target,
+                bounds,
+                shown: i < visible,
+            });
+        }
+        Some(Self {
+            book,
+            serial,
+            mode,
+            active: tabs.recent[0],
+            live: book.live.get(),
+            main: app().main.get(),
+            canvas: app().canvas.get(),
+            gl: app().gl.get(),
+            cells,
+        })
+    }
+
+    fn current(&self) -> bool {
+        self.serial == self.book.arrangement.get()
+            && self.mode == self.book.tile.get()
+            && self.active == self.book.tabs.get().recent[0]
+            && self.live == self.book.live.get()
+            && self.main == app().main.get()
+            && self.canvas == app().canvas.get()
+            && self.gl == app().gl.get()
+            && self.book.tabs.get().len() == Some(self.cells.len())
+    }
+
+    fn view(&self, target: &TabTarget) -> Option<View> {
+        if !self.current() || !target.current(self.book) {
+            return None;
+        }
+        self.book.snapshot(target.slot)
+    }
+
+    fn owns(&self, target: &TabTarget, part: TilePart, h: *mut c_void) -> bool {
+        self.view(target)
+            .is_some_and(|view| part.window(&view) == h)
+    }
+
+    unsafe fn create(&self, target: &TabTarget, part: TilePart) -> Option<*mut c_void> {
+        if self.main.is_null() || !self.owns(target, part, null_mut()) {
+            return None;
+        }
+        let mut style = 0x40000000 | 0x04000000 | 0x100;
+        if part == TilePart::Heading {
+            style |= 0x02000000;
+        }
+        // SAFETY: create a hidden STATIC child on the editor thread.
+        // It is owned locally until the matching slot can adopt it.
+        let h = unsafe {
+            CreateWindowExW(
+                0,
+                wide_ptr!("STATIC"),
+                wide_ptr!(""),
+                style,
+                0,
+                0,
+                1,
+                1,
+                self.main,
+                null_mut(),
+                app().instance.get(),
+                null_mut(),
+            )
+        };
+        if h.is_null() {
+            return None;
+        }
+        if !self.owns(target, part, null_mut())
+            || unsafe { SetWindowSubclass(h, part.procedure(), 1, target.slot as u64) } == 0
+        {
+            // Never destroy a replacement supplied by another layout.
+            if unsafe { GetParent(h) } == self.main {
+                unsafe {
+                    DestroyWindow(h);
+                }
+            }
+            return None;
+        }
+        // SetWindowSubclass installs the function without calling it.
+        let entry = self.book.slot(target.slot)?;
+        entry.update(|mut view| {
+            part.set(&mut view, h);
+            view
+        });
+        Some(h)
+    }
+
+    unsafe fn heading_controls(&self, target: &TabTarget, h: *mut c_void) -> bool {
+        let live = || self.owns(target, TilePart::Heading, h);
+        // SAFETY: the heading owns the tooltip window and buttons.
+        // ToolInfo retains only static text. Revalidate after each message.
+        let tips = unsafe {
+            CreateWindowExW(
+                0,
+                wide_ptr!("tooltips_class32"),
+                null_mut(),
+                0x80000001,
+                i32::MIN,
+                i32::MIN,
+                i32::MIN,
+                i32::MIN,
+                h,
+                null_mut(),
+                app().instance.get(),
+                null_mut(),
+            )
+        };
+        let buttons: [(&[u16], &[u16]); 2] = [
+            (
+                wide_str!("□"),
+                wide_str!("Tab Windows (show only this view)"),
+            ),
+            (wide_str!("×"), wide_str!("Close View")),
+        ];
+        for (index, (label, tip)) in
+            buttons
+                .into_iter()
+                .enumerate()
+                .take(if target.slot == 0 { 1 } else { 2 })
+        {
+            if !live() {
+                return false;
+            }
+            let id = index + 1;
+            let button = unsafe {
+                CreateWindowExW(
+                    0,
+                    wide_ptr!("BUTTON"),
+                    label.as_ptr().cast_mut(),
+                    0x50000000,
+                    0,
+                    0,
+                    21,
+                    21,
+                    h,
+                    std::ptr::without_provenance_mut(id),
+                    app().instance.get(),
+                    null_mut(),
+                )
+            };
+            if !live() {
+                return false;
+            }
+            if button.is_null() {
+                continue;
+            }
+            unsafe {
+                SendMessageW(button, 48, app().font.get() as u64, 0);
+            }
+            if !live() {
+                return false;
+            }
+            if !tips.is_null()
+                && unsafe { GetDlgItem(h, id as i32) } == button
+                && unsafe { GetParent(tips) } == h
+            {
+                unsafe { control_tip(tips, h, button, tip.as_ptr().cast_mut()) };
             }
         }
-        theme_apply(h);
+        if !live() {
+            return false;
+        }
+        unsafe { theme_apply(h) };
+        live()
     }
-    if !entry.current(&view) || entry.get().head != h {
-        return;
+
+    unsafe fn heading(&self, cell: &ViewCell) -> Option<tagRECT> {
+        let mut bounds = cell.bounds;
+        let target = &cell.target;
+        let mut h = self.view(target)?.head;
+        if self.mode == VIEW_TABS
+            || self.cells.len() < 2
+            || self.main.is_null()
+            || bounds.bottom.saturating_sub(bounds.top) < ui_px(50)
+        {
+            if !h.is_null() {
+                unsafe {
+                    ShowWindow(h, 0);
+                }
+            }
+            return Some(bounds);
+        }
+        if h.is_null() {
+            let Some(heading) = (unsafe { self.create(target, TilePart::Heading) }) else {
+                return self.view(target).map(|_| bounds);
+            };
+            h = heading;
+            if !unsafe { self.heading_controls(target, h) } {
+                return None;
+            }
+        }
+        let width = bounds.right.saturating_sub(bounds.left).max(1);
+        let height = ui_px(24);
+        // SAFETY: validate the same heading before every child lookup,
+        // show or invalidation. A nested pass owns the newer positions.
+        unsafe {
+            MoveWindow(h, bounds.left, bounds.top, width, height, 0);
+        }
+        for id in 1..=if target.slot == 0 { 1 } else { 2 } {
+            if !self.owns(target, TilePart::Heading, h) {
+                return None;
+            }
+            let button = unsafe { GetDlgItem(h, id) };
+            let inset = if id == 1 && target.slot != 0 { 45 } else { 23 };
+            if !button.is_null() {
+                unsafe {
+                    MoveWindow(
+                        button,
+                        width - ui_px(inset),
+                        ui_px(1),
+                        ui_px(21),
+                        ui_px(21),
+                        0,
+                    );
+                }
+            }
+        }
+        if !self.owns(target, TilePart::Heading, h) {
+            return None;
+        }
+        unsafe {
+            ShowWindow(h, 8);
+        }
+        if !self.owns(target, TilePart::Heading, h) {
+            return None;
+        }
+        unsafe {
+            InvalidateRect(h, null_mut(), 0);
+        }
+        bounds.top = bounds.top.saturating_add(height);
+        Some(bounds)
     }
-    let width: i32 = fmax(1.0f64, (box_.right - box_.left) as f64) as i32;
-    MoveWindow(h, box_.left, box_.top, width, ui_px(24), 0);
-    MoveWindow(
-        GetDlgItem(h, 1),
-        width - ui_px(if slot != 0 { 45 } else { 23 }),
-        ui_px(1),
-        ui_px(21),
-        ui_px(21),
-        0,
-    );
-    if slot != 0 {
-        MoveWindow(
-            GetDlgItem(h, 2),
-            width - ui_px(23),
-            ui_px(1),
-            ui_px(21),
-            ui_px(21),
-            0,
-        );
+
+    unsafe fn place(
+        &self,
+        cell: &ViewCell,
+        rect: tagRECT,
+        shown: bool,
+        window: impl Fn(&View) -> *mut c_void,
+    ) -> Option<()> {
+        let h = window(&self.view(&cell.target)?);
+        if h.is_null() {
+            return Some(());
+        }
+        let current = || {
+            self.view(&cell.target)
+                .is_some_and(|view| window(&view) == h)
+        };
+        // SAFETY: the child is reselected from the current view. No
+        // slot or document borrow is active when Windows dispatches.
+        if shown {
+            unsafe {
+                MoveWindow(
+                    h,
+                    rect.left,
+                    rect.top,
+                    rect.right.saturating_sub(rect.left).max(1),
+                    rect.bottom.saturating_sub(rect.top).max(1),
+                    0,
+                );
+            }
+            if !current() {
+                return None;
+            }
+        }
+        unsafe {
+            ShowWindow(h, if shown { 8 } else { 0 });
+        }
+        if !current() {
+            return None;
+        }
+        if shown {
+            unsafe {
+                InvalidateRect(h, null_mut(), 0);
+            }
+        }
+        Some(())
     }
-    ShowWindow(h, 8);
-    InvalidateRect(h, null_mut::<tagRECT>(), 0);
-    box_.top += ui_px(24);
+
+    unsafe fn arrange(&self) -> Option<()> {
+        for cell in &self.cells {
+            let slot = cell.target.slot;
+            let bounds = unsafe { self.heading(cell) }?;
+            let view = self.view(&cell.target)?;
+            if slot == self.active {
+                app()
+                    .width
+                    .set(bounds.right.saturating_sub(bounds.left).max(1));
+                app()
+                    .height
+                    .set(bounds.bottom.saturating_sub(bounds.top).max(1));
+                if slot == self.live && camera_kind(view.kind) {
+                    unsafe { resize_overview() };
+                }
+            }
+            if slot == 0 {
+                unsafe { self.place(cell, bounds, cell.shown, |_| self.canvas) }?;
+            } else if !view.child.is_null() {
+                unsafe { self.place(cell, bounds, cell.shown, |v| v.child) }?;
+            } else if slot == self.live {
+                unsafe { self.place(cell, bounds, false, |v| v.still) }?;
+                unsafe { self.place(cell, bounds, cell.shown, |_| self.gl) }?;
+            } else {
+                if cell.shown && view.still.is_null() && !self.main.is_null() {
+                    unsafe { self.create(&cell.target, TilePart::Preview) }?;
+                }
+                unsafe { self.place(cell, bounds, cell.shown, |v| v.still) }?;
+            }
+        }
+        if self.current() && self.live < 1 && !self.gl.is_null() {
+            unsafe {
+                ShowWindow(self.gl, 0);
+            }
+        }
+        Some(())
+    }
 }
 
-unsafe fn place(h: *mut c_void, r: tagRECT, shown: bool) {
-    if h.is_null() {
-        return;
-    }
-    if shown {
-        MoveWindow(
-            h,
-            r.left,
-            r.top,
-            fmax(1.0f64, (r.right - r.left) as f64) as i32,
-            fmax(1.0f64, (r.bottom - r.top) as f64) as i32,
-            0,
-        );
-    }
-    ShowWindow(h, if (shown as i32) != 0 { 8 } else { 0 });
-    if shown {
-        InvalidateRect(h, null_mut::<tagRECT>(), 0);
+#[test]
+fn tile_bounds_use_the_full_signed_coordinate_range() {
+    let bounds = tagRECT {
+        left: i32::MIN,
+        top: i32::MIN,
+        right: i32::MAX,
+        bottom: i32::MAX,
+    };
+    let second = tile_cell(bounds, 2, 1, false);
+    assert_eq!((second.left, second.right), (-1, i32::MAX));
+    for horizontal in [false, true] {
+        for count in 1..=32 {
+            let mut area = 0u128;
+            for index in 0..count {
+                let r = tile_cell(bounds, count, index, horizontal);
+                let width = i64::from(r.right) - i64::from(r.left);
+                let height = i64::from(r.bottom) - i64::from(r.top);
+                assert!(width > 0 && height > 0);
+                area += width as u128 * height as u128;
+            }
+            assert_eq!(area, u128::from(u32::MAX).pow(2));
+        }
     }
 }
 
+#[test]
+fn nested_layout_supersedes_the_previous_pass_and_rejects_repeated_slots() {
+    let book = Windows::default();
+    let mut order = TabOrder::default();
+    for slot in [0, 1, 2] {
+        assert!(order.touch(slot));
+    }
+    book.tabs.set(order);
+    book.tile.set(VIEW_HORIZONTAL);
+    book.placement.set(order.recent);
+    let area = tagRECT {
+        right: 802,
+        bottom: 600,
+        ..Default::default()
+    };
+    let first = TileLayout::begin(&book, area, 2).unwrap();
+    assert!(first.current());
+    assert_eq!(first.cells[1].bounds.bottom, 398);
+    assert_eq!(first.cells[2].bounds.bottom, 600);
+    let next = TileLayout::begin(&book, area, 3).unwrap();
+    assert!(!first.current() && next.current());
+    let second = &next.cells[1].target;
+    let slot = book.slot(second.slot).unwrap();
+    slot.take();
+    assert!(next.view(second).is_none());
+    book.placement.set([1; 32]);
+    assert!(TileLayout::begin(&book, area, 2).is_none());
+    assert!(!next.current());
+}
+
+/// # Safety
+/// Arrange a live desktop on the owning thread. Child windows are
+/// supplied by the active view table and the editor.
 #[no_mangle]
 pub unsafe extern "C" fn view_arrange(r: tagRECT) {
-    let book = BOOK.with(Rc::clone);
-    if book.tabs.get().n == 0 {
+    if !on_editor_thread() {
         return;
     }
-    let tiled: bool = book.tile.get() != VIEW_TABS && book.tabs.get().n > 1;
-    let n: i32 = if (tiled as i32) != 0 {
-        book.tabs.get().n
-    } else {
-        1
-    };
-    let active: i32 = view_active();
-    {
-        let mut i: i32 = 0;
-        while i < book.tabs.get().n {
-            {
-                let slot: i32 = if (tiled as i32) != 0 {
-                    book.placement.get()[i as usize]
-                } else {
-                    book.tabs.get().recent[i as usize]
-                };
-                let Some(entry) = book.slot(slot) else { return };
-                let previous = entry.get();
-                let visible0: bool = i < n;
-                let mut box_: tagRECT = tile_cell(r, n, i, book.tile.get() == VIEW_HORIZONTAL);
-                if tiled {
-                    if box_.right != r.right {
-                        box_.right -= ui_px(2);
-                    }
-                    if box_.bottom != r.bottom {
-                        box_.bottom -= ui_px(2);
-                    }
-                }
-                tile_heading(slot, &mut box_, tiled);
-                if !entry.current(&previous) {
-                    return;
-                }
-                let v0 = entry.get();
-                if slot == active {
-                    app()
-                        .width
-                        .set(fmax(1.0f64, (box_.right - box_.left) as f64) as i32);
-                    app()
-                        .height
-                        .set(fmax(1.0f64, (box_.bottom - box_.top) as f64) as i32);
-                    if slot == book.live.get() && (camera_kind(v0.kind) as i32) != 0 {
-                        resize_overview();
-                    }
-                }
-                if slot == 0 {
-                    place(app().canvas.get(), box_, visible0);
-                } else if !v0.child.is_null() {
-                    place(v0.child, box_, visible0);
-                } else if slot == book.live.get() {
-                    place(v0.still, box_, false);
-                    place(app().gl.get(), box_, visible0);
-                } else {
-                    if (visible0 as i32) != 0 && v0.still.is_null() && !app().main.get().is_null() {
-                        let still = CreateWindowExW(
-                            0u32,
-                            wide_ptr!("STATIC"),
-                            wide_ptr!(""),
-                            ((1073741824 | 67108864) | 256) as u32,
-                            0,
-                            0,
-                            1,
-                            1,
-                            app().main.get(),
-                            null_mut::<c_void>(),
-                            app().instance.get(),
-                            null_mut::<c_void>(),
-                        );
-                        if !still.is_null() {
-                            if !entry.current(&v0)
-                                || !entry.get().still.is_null()
-                                || SetWindowSubclass(still, tile_proc, 1, slot as u64) == 0
-                            {
-                                DestroyWindow(still);
-                                return;
-                            }
-                            entry.update(|mut view| {
-                                view.still = still;
-                                view
-                            });
-                        }
-                    }
-                    place(entry.get().still, box_, visible0);
-                }
-            }
-            i += 1;
-        }
-    }
-    if book.live.get() < 1 && !app().gl.get().is_null() {
-        ShowWindow(app().gl.get(), 0);
+    let book = BOOK.with(Rc::clone);
+    if let Some(layout) = TileLayout::begin(&book, r, ui_px(2)) {
+        let _ = unsafe { layout.arrange() };
     }
 }
 

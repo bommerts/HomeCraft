@@ -3431,6 +3431,24 @@ static void exercise_tab_reentry(void) {
     CHECK(view_count() == 2 && app.view == ISO_VIEW);
     CHECK(view_command(VIEW_CLOSE) && view_count() == 1);
 }
+static bool nested_tile_moved;
+static RECT nested_tile_caption;
+static int nested_view_width, nested_view_height;
+static LRESULT CALLBACK resize_during_layout(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id0,
+                                             DWORD_PTR data) {
+    (void)data;
+    if (msg != WM_WINDOWPOSCHANGED)
+        return DefSubclassProc(h, msg, wp, lp);
+    CHECK(RemoveWindowSubclass(h, resize_during_layout, id0));
+    LRESULT result = DefSubclassProc(h, msg, wp, lp);
+    view_arrange((RECT){8, 12, 1090, 640});
+    CHECK(GetWindowRect(tile_title(false), &nested_tile_caption));
+    nested_view_width = app.width;
+    nested_view_height = app.height;
+    nested_tile_moved = true;
+    return result;
+}
+
 static void view_commands(void) {
     command(NEW_PLAN);
     CHECK(view_count() == 1 && child_shown(app.view_list));
@@ -3490,6 +3508,11 @@ static void view_commands(void) {
     view_arrange((RECT){2, 10, 802, 610});
     other = tile_title(false);
     CHECK(IsWindow(other) && GetDlgItem(other, 2) && view_live() == orbit);
+    nested_tile_moved = false;
+    CHECK(SetWindowSubclass(head, resize_during_layout, 401, 0));
+    view_arrange((RECT){0, 0, 710, 510});
+    CHECK(nested_tile_moved && GetWindowRect(other, &bounds) && EqualRect(&bounds, &nested_tile_caption));
+    CHECK(app.width == nested_view_width && app.height == nested_view_height);
     SendMessageW(other, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(5, 6));
     CHECK(view_active() == orbit && app.tiled);
     choose_popup(head, L"Tile Horizontally");
