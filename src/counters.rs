@@ -1,9 +1,7 @@
 //! Countertops, fillers and backsplashes derived from a cabinet layout.
 //!
-//! Everything is built in owned Rust buffers. `Run::finish` copies the results
-//! to CRT memory once, because native callers hold a `Kitchen` and release it
-//! through `free_kitchen`. Plan lookups shared with other modules still take
-//! raw nodes, so the functions that call them remain unsafe.
+//! Rust callers borrow the source drawing through KitchenLayout. Only
+//! the exported C entry point transfers results into native arrays.
 
 use crate::*;
 use std::collections::HashSet;
@@ -17,7 +15,7 @@ const KEY_SIZE: usize = 768;
 
 /// One footprint under a countertop: a cabinet, a filler or a bridged appliance.
 struct Unit<'a> {
-    c: Cabinet,
+    owner: PlanRef<'a>,
     fp: Footprint,
     box_: Bounds,
     root: usize,
@@ -31,13 +29,13 @@ struct Unit<'a> {
 }
 
 #[derive(Copy, Clone, Default)]
-struct Edge {
+struct Edge<'a> {
     a: V,
     b: V,
     u: V,
     n: V,
-    owner: *mut Json,
-    wall: *mut Json,
+    owner: PlanRef<'a>,
+    wall: PlanRef<'a>,
     offset: f64,
     splash: bool,
     exposed: bool,
@@ -59,128 +57,208 @@ struct Contact {
     joined: bool,
 }
 
-struct Run<'a> {
-    plan: *mut Json,
-    level: *mut Json,
-    parts: Vec<Unit<'a>>,
-    root: usize,
-    /// Each top with the index of its first cell.
-    tops: Vec<(Counter, usize)>,
-    splash: Vec<Splash>,
-    fill: Vec<Filler>,
-    cells: Vec<CounterCell>,
-    limited: bool,
+/// The geometry and cutouts belong to the layout. Item identities and
+/// material names borrow the same immutable drawing and catalog.
+pub(crate) struct Worktop<'a> {
+    pub(crate) owner: PlanRef<'a>,
+    pub(crate) outline: json::Owned,
+    pub(crate) holes: json::Owned,
+    pub(crate) members: json::Owned,
+    pub(crate) bottom: f64,
+    pub(crate) thickness: f64,
+    pub(crate) area: f64,
+    pub(crate) material: &'a CStr,
+    pub(crate) edge: &'a CStr,
+    pub(crate) waterfall: Vec<bool>,
+    cells: std::ops::Range<usize>,
 }
 
-impl Run<'_> {
-    fn new(plan: *mut Json, level: *mut Json) -> Self {
+impl<'a> Worktop<'a> {
+    fn new(owner: PlanRef<'a>) -> Self {
         Self {
-            plan,
-            level,
-            parts: Vec::new(),
-            root: 0,
-            tops: Vec::new(),
-            splash: Vec::new(),
-            fill: Vec::new(),
-            cells: Vec::new(),
-            limited: false,
+            owner,
+            outline: json::Owned::empty_array(),
+            holes: json::Owned::empty_array(),
+            members: json::Owned::empty_array(),
+            bottom: 0.,
+            thickness: 0.,
+            area: 0.,
+            material: c"",
+            edge: c"",
+            waterfall: Vec::new(),
+            cells: 0..0,
         }
     }
-
-    /// Hand the results to the native caller, who releases them.
-    fn finish(self) -> Kitchen {
-        let cells = crt_copy(&self.cells);
-        let tops: Vec<Counter> = self
-            .tops
+    pub(crate) fn drops(&self) -> impl Iterator<Item = (V, V)> + '_ {
+        let ring = self.outline.view();
+        let n = ring.count();
+        self.waterfall
             .iter()
-            .map(|&(top, start)| Counter {
-                cells: if top.ncells > 0 {
-                    cells.wrapping_add(start)
-                } else {
-                    null_mut()
-                },
-                ..top
+            .take(n.max(0) as usize)
+            .enumerate()
+            .filter_map(move |(i, &on)| {
+                let index = i as i32;
+                on.then(|| (ring.at(index).xy(), ring.at((index + 1) % n).xy()))
+            })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Backsplash<'a> {
+    pub(crate) a: V,
+    pub(crate) b: V,
+    pub(crate) n: V,
+    pub(crate) bottom: f64,
+    pub(crate) top: f64,
+    pub(crate) thickness: f64,
+    pub(crate) owner: PlanRef<'a>,
+    pub(crate) material: &'a CStr,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct GapFill<'a> {
+    pub(crate) owner: PlanRef<'a>,
+    pub(crate) other: PlanRef<'a>,
+    pub(crate) pts: [V; 4],
+    pub(crate) width: f64,
+    pub(crate) depth: f64,
+}
+
+pub(crate) struct TopCell<'a> {
+    pub(crate) owner: PlanRef<'a>,
+    pub(crate) normal: [V; 16],
+    pub(crate) plane: [f64; 16],
+    pub(crate) n: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct KitchenLayout<'a> {
+    pub(crate) tops: Vec<Worktop<'a>>,
+    pub(crate) splash: Vec<Backsplash<'a>>,
+    pub(crate) fill: Vec<GapFill<'a>>,
+    cells: Vec<TopCell<'a>>,
+    pub(crate) limited: bool,
+}
+
+impl<'a> KitchenLayout<'a> {
+    pub(crate) fn cells(&self, top: &Worktop<'a>) -> &[TopCell<'a>] {
+        self.cells.get(top.cells.clone()).unwrap_or_default()
+    }
+
+    /// Transfer owned rings to C and copy only the required contiguous
+    /// arrays. Cell ranges may be shared by several disconnected rings.
+    fn into_native(self) -> Kitchen {
+        let cells: Vec<_> = self
+            .cells
+            .iter()
+            .map(|cell| CounterCell {
+                owner: cell.owner.as_ptr().cast_mut(),
+                normal: cell.normal,
+                plane: cell.plane,
+                n: cell.n as i32,
+            })
+            .collect();
+        let saved = crt_copy(&cells);
+        let tops: Vec<_> = self
+            .tops
+            .into_iter()
+            .map(|top| {
+                let slice = cells.get(top.cells.clone()).unwrap_or_default();
+                Counter {
+                    owner: top.owner.as_ptr().cast_mut(),
+                    outline: top.outline.into_raw(),
+                    holes: top.holes.into_raw(),
+                    members: top.members.into_raw(),
+                    bottom: top.bottom,
+                    thickness: top.thickness,
+                    area: top.area,
+                    material: key(top.material),
+                    edge: key(top.edge),
+                    waterfall: crt_copy(&top.waterfall),
+                    cells: if slice.is_empty() {
+                        null_mut()
+                    } else {
+                        saved.wrapping_add(top.cells.start)
+                    },
+                    ncells: slice.len() as i32,
+                }
+            })
+            .collect();
+        let splash: Vec<_> = self
+            .splash
+            .into_iter()
+            .map(|s| Splash {
+                a: s.a,
+                b: s.b,
+                n: s.n,
+                bottom: s.bottom,
+                top: s.top,
+                thickness: s.thickness,
+                owner: s.owner.as_ptr().cast_mut(),
+                material: key(s.material),
+            })
+            .collect();
+        let fill: Vec<_> = self
+            .fill
+            .into_iter()
+            .map(|f| Filler {
+                owner: f.owner.as_ptr().cast_mut(),
+                other: f.other.as_ptr().cast_mut(),
+                pts: f.pts,
+                width: f.width,
+                depth: f.depth,
             })
             .collect();
         Kitchen {
             tops: crt_copy(&tops),
-            splash: crt_copy(&self.splash),
-            fill: crt_copy(&self.fill),
+            splash: crt_copy(&splash),
+            fill: crt_copy(&fill),
             n: tops.len() as i32,
-            ns: self.splash.len() as i32,
-            nf: self.fill.len() as i32,
+            ns: splash.len() as i32,
+            nf: fill.len() as i32,
             limited: self.limited,
-            cells,
-            ncells: self.cells.len() as i32,
+            cells: saved,
+            ncells: cells.len() as i32,
         }
     }
 }
 
-/// Results of `counter_runs`, released at the end of the scope.
-struct Runs(Kitchen);
-
-impl Runs {
-    /// # Safety
-    /// Both nodes must be null or live parts of one plan.
-    unsafe fn new(p: *mut Json, level: *mut Json) -> Self {
-        Self(counter_runs(p, level))
-    }
-
-    fn tops(&self) -> &[Counter] {
-        if self.0.n <= 0 {
-            return &[];
+struct Run<'a> {
+    lookup: SurfaceLookup<'a>,
+    level: PlanRef<'a>,
+    parts: Vec<Unit<'a>>,
+    root: usize,
+    layout: KitchenLayout<'a>,
+}
+impl<'a> Run<'a> {
+    fn new(lookup: SurfaceLookup<'a>, level: PlanRef<'a>) -> Self {
+        Self {
+            lookup,
+            level,
+            parts: Vec::new(),
+            root: 0,
+            layout: KitchenLayout::default(),
         }
-        // SAFETY: `finish` stored exactly `n` tops, which live until the drop.
-        unsafe { std::slice::from_raw_parts(self.0.tops, self.0.n as usize) }
     }
 }
 
 /// Emit the edges where a countertop turns down to the floor.
-/// # Safety
-/// Both arguments and the associated catalog stay readable during this
-/// pass. The visitor may only consume its copied geometry.
-pub(crate) unsafe fn counter_waterfalls(
-    plan: PlanRef<'_>,
+pub(crate) fn counter_waterfalls(
+    lookup: SurfaceLookup<'_>,
     level: PlanRef<'_>,
     mut visit: impl FnMut(V, V, f64, f64),
 ) {
-    if !plan
+    if !lookup
+        .plan
         .field(c"countertops")
         .children()
         .any(|item| item.is(c"levelId", level.id()) && item.field(c"waterfall").count() > 0)
     {
         return;
     }
-    let runs = unsafe { Runs::new(plan.as_ptr().cast_mut(), level.as_ptr().cast_mut()) };
-    for top in runs.tops() {
-        if top.waterfall.is_null() {
-            continue;
+    for top in kitchen_layout(lookup, level).tops {
+        for (a, b) in top.drops() {
+            visit(a, b, top.thickness, top.bottom);
         }
-        let ring = unsafe { PlanRef::from_raw(top.outline) };
-        let n = ring.count();
-        if n <= 0 {
-            continue;
-        }
-        // SAFETY: edge_flags allocates one flag per outline edge. Both
-        // arrays belong to this Runs and are only read during the loop.
-        let flags = unsafe { std::slice::from_raw_parts(top.waterfall, n as usize) };
-        for (i, &on) in flags.iter().enumerate() {
-            if on {
-                visit(
-                    ring.at(i as i32).xy(),
-                    ring.at((i as i32 + 1) % n).xy(),
-                    top.thickness,
-                    top.bottom,
-                );
-            }
-        }
-    }
-}
-
-impl Drop for Runs {
-    fn drop(&mut self) {
-        // SAFETY: we are the only owner of these results.
-        unsafe { free_kitchen(&raw mut self.0) };
     }
 }
 
@@ -193,12 +271,6 @@ const fn key(name: &CStr) -> *mut i8 {
 /// `s` must be terminated text which stays unchanged during `'a`.
 unsafe fn borrowed<'a>(s: *mut i8) -> &'a CStr {
     CStr::from_ptr(s)
-}
-
-/// # Safety
-/// `list` must be null or a live node which keeps its children meanwhile.
-unsafe fn nodes(list: *mut Json) -> impl Iterator<Item = *mut Json> {
-    (0..count(list)).map(move |i| unsafe { at(list, i) })
 }
 
 fn corners(fp: &Footprint) -> &[V] {
@@ -220,16 +292,6 @@ fn centroid_of(fp: &Footprint) -> V {
     let pts = corners(fp);
     let sum = pts.iter().fold(V::default(), |sum, &p| add(sum, p));
     mul(sum, 1.0 / pts.len() as f64)
-}
-
-/// The caller owns the new array.
-fn loop_of(points: &[V]) -> *mut Json {
-    let ring = node(ARRAY);
-    for &p in points {
-        // SAFETY: `ring` is a new array and `push` takes ownership of the point.
-        unsafe { push(ring, point(p)) };
-    }
-    ring
 }
 
 fn same_level(a: PlanRef<'_>, b: PlanRef<'_>) -> bool {
@@ -257,24 +319,16 @@ fn fits_under(catalog_id: &CStr) -> bool {
         .any(|name| id.windows(name.len()).any(|part| part == *name))
 }
 
-unsafe fn bridge_item(o: *mut Json) -> bool {
-    let item = PlanRef::from_raw(o);
-    cabinet_type(o).is_null()
-        && !(item.num(c"height") > 36.0)
-        && fits_under(item.text(c"catalogId"))
-}
-
-unsafe fn custom_above(p: *mut Json, c: Cabinet) -> bool {
-    let center = centroid_of(&cabinet_outline(c, false));
-    let owner = PlanRef::from_raw(c.owner);
-    nodes(get(p, key(c"countertops"))).any(|o| {
-        let top = PlanRef::from_raw(o);
-        !top.flag(c"hole") && same_level(top, owner) && in_outline(get(o, key(c"pts")), center)
+fn custom_above(cab: CabinetUnit<'_>) -> bool {
+    let center = centroid_of(&cab.outline(false));
+    cab.lookup.plan.field(c"countertops").children().any(|top| {
+        !top.flag(c"hole") && same_level(top, cab.item) && inside_ring(top.field(c"pts"), center)
     })
 }
 
 impl<'a> Unit<'a> {
     fn new(
+        owner: PlanRef<'a>,
         c: Cabinet,
         fp: Footprint,
         bridge: bool,
@@ -287,7 +341,7 @@ impl<'a> Unit<'a> {
             grow(&mut box_, p);
         }
         Self {
-            c,
+            owner,
             fp,
             box_,
             root,
@@ -301,20 +355,20 @@ impl<'a> Unit<'a> {
     }
 }
 
-unsafe fn add_unit(r: &mut Run<'_>, c: Cabinet, fp: Footprint, bridge: bool, filler: bool) {
+fn add_unit<'a>(r: &mut Run<'a>, cab: CabinetUnit<'a>, fp: Footprint, bridge: bool, filler: bool) {
     let index = r.parts.len();
     if index >= UNIT_LIMIT {
-        r.limited = true;
+        r.layout.limited = true;
         return;
     }
     let material = if bridge {
         c""
     } else {
-        // Plan and catalog text does not change while the tops are built.
-        borrowed(cabinet_material(r.plan, c.owner, key(c"countertop")))
+        r.lookup.cabinet(cab.item, c"countertop")
     };
-    r.parts
-        .push(Unit::new(c, fp, bridge, filler, material, index));
+    r.parts.push(Unit::new(
+        cab.item, cab.body, fp, bridge, filler, material, index,
+    ));
 }
 
 /// Bounds along the axes `u` and `d` through `center`.
@@ -338,52 +392,51 @@ pub unsafe extern "C" fn filler_box(c: Cabinet) -> bool {
     unsafe { filler_allowed(CStr::from_ptr(c.type_), PlanRef::from_raw(c.props)) }
 }
 
-unsafe fn fits_gap(
-    plan: *mut Json,
-    a: Cabinet,
-    other: *mut Json,
+fn fits_gap(
+    cab: CabinetUnit<'_>,
+    other: PlanRef<'_>,
     left: f64,
     right: f64,
     back: f64,
     front: f64,
 ) -> bool {
-    if right - left < 0.01 || right - left > 3.001 || front - back <= 1.0 {
+    if right - left < 0.01 || right - left > 3.001 || front - back <= 1. {
         return false;
     }
-    let owner = PlanRef::from_raw(a.owner);
-    !nodes(get(plan, key(c"objects"))).any(|o| {
-        let item = PlanRef::from_raw(o);
-        if o == a.owner || o == other || !same_level(item, owner) {
+    let a = cab.body;
+    !cab.lookup.plan.field(c"objects").children().any(|item| {
+        if item.same_node(cab.item) || item.same_node(other) || !same_level(item, cab.item) {
             return false;
         }
         let low = item.num(c"elevation");
         let high = low + item.num(c"height");
-        if fmin(high, a.z + a.height) - fmax(low, a.z) <= 1.0 {
+        if fmin(high, a.z + a.height) - fmax(low, a.z) <= 1. {
             return false;
         }
-        let fp = cabinet_outline(cabinet(plan, o), false);
+        let fp = CabinetUnit::read(cab.lookup, item).outline(false);
         let b = local_box(a.center, a.u, a.d, corners(&fp));
         fmin(right, b.hi.x) - fmax(left, b.lo.x) > 0.05
             && fmin(front, b.hi.y) - fmax(back, b.lo.y) > 0.05
     })
 }
 
-unsafe fn filler_between(
-    r: &mut Run<'_>,
-    c: Cabinet,
-    other: *mut Json,
+fn filler_between<'a>(
+    r: &mut Run<'a>,
+    cab: CabinetUnit<'a>,
+    other: PlanRef<'a>,
     l: f64,
     h: f64,
     y0: f64,
     y1: f64,
 ) {
-    if r.fill.len() >= UNIT_LIMIT {
-        r.limited = true;
+    if r.layout.fill.len() >= UNIT_LIMIT {
+        r.layout.limited = true;
         return;
     }
-    if !fits_gap(r.plan, c, other, l, h, y0, y1) {
+    if !fits_gap(cab, other, l, h, y0, y1) {
         return;
     }
+    let c = cab.body;
     let pts = [
         cabinet_xy(c, l, y0),
         cabinet_xy(c, h, y0),
@@ -392,79 +445,87 @@ unsafe fn filler_between(
     ];
     let middle = |pts: &[V; 4]| mul(add(pts[0], pts[2]), 0.5);
     let mid = middle(&pts);
-    if r.fill.iter().any(|f| {
-        dist(mid, middle(&f.pts)) < 0.05
-            && fabs(PlanRef::from_raw(f.owner).num(c"elevation") - c.z) < 0.1
-    }) {
+    if r.layout
+        .fill
+        .iter()
+        .any(|f| dist(mid, middle(&f.pts)) < 0.05 && fabs(f.owner.num(c"elevation") - c.z) < 0.1)
+    {
         return;
     }
-    r.fill.push(Filler {
-        owner: c.owner,
+    r.layout.fill.push(GapFill {
+        owner: cab.item,
         other,
         pts,
         width: h - l,
         depth: y1 - y0,
     });
-    if c.top && !custom_above(r.plan, c) {
+    if c.top && !custom_above(cab) {
         let mut fp = Footprint {
             n: 4,
             ..Default::default()
         };
         fp.edge[..4].copy_from_slice(&[CAB_BACK, CAB_SIDE, CAB_FRONT, CAB_SIDE]);
         // A mirrored cabinet needs the opposite winding.
-        let flip = usize::from(cross(c.u, c.d) < 0.0);
+        let flip = usize::from(cross(c.u, c.d) < 0.);
         for i in 0..4 {
             fp.pt[i] = pts[i ^ flip];
         }
-        add_unit(r, c, fp, false, true);
+        add_unit(r, cab, fp, false, true);
     }
 }
 
-unsafe fn find_fillers(r: &mut Run<'_>, c: Cabinet) {
-    if !filler_box(c) {
+fn permits_filler(cab: CabinetUnit<'_>) -> bool {
+    !cab.spec.is_null() && !cab.body.island && filler_allowed(cab.kind, cab.props)
+}
+
+fn find_fillers<'a>(r: &mut Run<'a>, cab: CabinetUnit<'a>) {
+    if !permits_filler(cab) {
         return;
     }
+    let c = cab.body;
     let w = c.width * 0.5;
     let d = c.depth * 0.5;
-    let p = r.plan;
-    let owner = PlanRef::from_raw(c.owner);
-    for o in nodes(get(p, key(c"objects"))) {
-        if o == c.owner || !same_level(PlanRef::from_raw(o), owner) || cabinet_type(o).is_null() {
+    let p = r.lookup.plan;
+    for o in p.field(c"objects").children() {
+        if o.same_node(cab.item)
+            || !same_level(o, cab.item)
+            || cabinet_spec(r.lookup.loaded, o).is_null()
+        {
             continue;
         }
-        let b = cabinet(p, o);
-        if !filler_box(b)
+        let other = CabinetUnit::read(r.lookup, o);
+        let b = other.body;
+        if !permits_filler(other)
             || b.wall != c.wall
             || fabs(c.z - b.z) > 0.1
             || fabs(c.height - b.height) > 0.1
         {
             continue;
         }
-        let fp = cabinet_outline(b, false);
+        let fp = other.outline(false);
         let limits = local_box(c.center, c.u, c.d, corners(&fp));
         let back = fmax(-d, limits.lo.y);
         let front = fmin(d, limits.hi.y);
         let align = dot(c.d, b.d);
         if align > 0.9999 && fabs(limits.hi.y - d) <= 0.5 {
-            filler_between(r, c, o, w, limits.lo.x, back, front);
-            filler_between(r, c, o, limits.hi.x, -w, back, front);
-        } else if fabs(align) < 0.0001 && front - back > 1.0 {
-            if dot(b.d, c.u) > 0.0 {
-                filler_between(r, c, o, limits.hi.x, -w, -d, d);
+            filler_between(r, cab, o, w, limits.lo.x, back, front);
+            filler_between(r, cab, o, limits.hi.x, -w, back, front);
+        } else if fabs(align) < 0.0001 && front - back > 1. {
+            if dot(b.d, c.u) > 0. {
+                filler_between(r, cab, o, limits.hi.x, -w, -d, d);
             } else {
-                filler_between(r, c, o, w, limits.lo.x, -d, d);
+                filler_between(r, cab, o, w, limits.lo.x, -d, d);
             }
         }
     }
-    let walls = get(p, key(c"walls"));
+    let walls = p.field(c"walls");
     let mut gaps = [f64::INFINITY; 2];
-    for o in nodes(walls) {
-        let wall = PlanRef::from_raw(o);
-        if !same_level(wall, owner) || is_divider(wall) {
+    for wall in walls.children() {
+        if !same_level(wall, cab.item) || is_divider(wall) {
             continue;
         }
-        let b = local_box(c.center, c.u, c.d, &wall_outline(walls, o));
-        if fmin(d, b.hi.y) - fmax(-d, b.lo.y) <= 1.0 {
+        let b = local_box(c.center, c.u, c.d, &WallSet::all(walls).outline(wall));
+        if fmin(d, b.hi.y) - fmax(-d, b.lo.y) <= 1. {
             continue;
         }
         for (gap, x) in gaps.iter_mut().zip([-w - b.hi.x, b.lo.x - w]) {
@@ -475,17 +536,11 @@ unsafe fn find_fillers(r: &mut Run<'_>, c: Cabinet) {
     }
     let [left, right] = gaps;
     if left.is_finite() {
-        filler_between(r, c, null_mut(), -w - left, -w, -d, d);
+        filler_between(r, cab, PlanRef::empty(), -w - left, -w, -d, d);
     }
     if right.is_finite() {
-        filler_between(r, c, null_mut(), w, w + right, -d, d);
+        filler_between(r, cab, PlanRef::empty(), w, w + right, -d, d);
     }
-}
-
-unsafe fn wall_outline(walls: *mut Json, wall: *mut Json) -> [V; 4] {
-    let mut pts = [V::default(); 4];
-    outline(walls, wall, pts.as_mut_ptr());
-    pts
 }
 
 fn group_of(parts: &mut [Unit<'_>], mut index: usize) -> usize {
@@ -588,24 +643,24 @@ fn join_units(parts: &mut [Unit<'_>]) {
 
 /// # Safety
 /// Materials must be terminated text.
-unsafe fn add_splash_piece(r: &mut Run<'_>, s: Splash) {
-    if r.splash.len() >= SPLASH_LIMIT {
-        r.limited = true;
+fn add_splash_piece<'a>(r: &mut Run<'a>, s: Backsplash<'a>) {
+    if r.layout.splash.len() >= SPLASH_LIMIT {
+        r.layout.limited = true;
         return;
     }
-    if let Some(last) = r.splash.last_mut() {
-        if last.owner == s.owner
+    if let Some(last) = r.layout.splash.last_mut() {
+        if last.owner.same_node(s.owner)
             && dist(last.b, s.a) < 0.001
             && dot(last.n, s.n) > 0.9999
             && fabs(last.top - s.top) < 1e-05
             && fabs(last.bottom - s.bottom) < 1e-05
-            && borrowed(last.material) == borrowed(s.material)
+            && last.material == s.material
         {
             last.b = s.b;
             return;
         }
     }
-    r.splash.push(s);
+    r.layout.splash.push(s);
 }
 
 /// Clip to the panel. Anything under half an inch has no effect.
@@ -656,20 +711,25 @@ fn splash_bands(len: f64, height: f64, spans: &[Span]) -> Vec<(f64, f64, f64)> {
     bands
 }
 
-unsafe fn setting_number(p: *mut Json, o: *mut Json, name: &CStr, fallback: f64) -> f64 {
-    let value = cabinet_setting(p, o, key(name));
+fn setting_number<'a>(
+    lookup: SurfaceLookup<'a>,
+    o: PlanRef<'a>,
+    name: &CStr,
+    fallback: f64,
+) -> f64 {
+    let value = lookup.cabinet_setting(o, name);
     if value.is_null() {
         fallback
     } else {
-        (*value).number
+        value.scalar_number()
     }
 }
 
-unsafe fn split_splash(r: &mut Run<'_>, counter: &Counter, edge: &Edge) {
-    let p = r.plan;
+fn split_splash<'a>(r: &mut Run<'a>, counter: &Worktop<'a>, edge: &Edge<'a>) {
+    let p = r.lookup.plan;
     let o = edge.owner;
     let (a, b) = (edge.a, edge.b);
-    let style = borrowed(str(cabinet_setting(p, o, key(c"backsplash"))));
+    let style = r.lookup.cabinet_setting(o, c"backsplash").as_text();
     let len = dist(a, b);
     let z = counter.bottom + counter.thickness;
     if len < 0.5 || style == c"none" {
@@ -679,18 +739,20 @@ unsafe fn split_splash(r: &mut Run<'_>, counter: &Counter, edge: &Edge) {
     let h = if full {
         18.0
     } else {
-        clamp(setting_number(p, o, c"backsplashHeight", 4.0), 0.25, 120.0)
+        clamp(
+            setting_number(r.lookup, o, c"backsplashHeight", 4.0),
+            0.25,
+            120.0,
+        )
     };
     let u = unit(sub(b, a));
     let mut spans = Vec::new();
-    let owner = PlanRef::from_raw(o);
-    for obj in nodes(get(p, key(c"objects"))) {
-        let item = PlanRef::from_raw(obj);
-        if !same_level(item, owner) || !PlanRef::from_raw(cabinet_type(obj)).is(c"family", c"wall")
-        {
+    let owner = o;
+    for item in p.field(c"objects").children() {
+        if !same_level(item, owner) || !cabinet_spec(r.lookup.loaded, item).is(c"family", c"wall") {
             continue;
         }
-        let fp = cabinet_outline(cabinet(p, obj), false);
+        let fp = CabinetUnit::read(r.lookup, item).outline(false);
         let q = local_box(a, u, mul(edge.n, -1.0), corners(&fp));
         let stop = item.num(c"elevation") - z;
         if q.lo.y > 3.0 || q.hi.y < -1.0 || stop <= 0.5 {
@@ -699,8 +761,8 @@ unsafe fn split_splash(r: &mut Run<'_>, counter: &Counter, edge: &Edge) {
         spans.extend(clip_span(len, q.lo.x, q.hi.x, stop, full));
     }
     if !edge.wall.is_null() {
-        let wall = PlanRef::from_raw(edge.wall);
-        for opening in PlanRef::from_raw(p).field(c"openings").children() {
+        let wall = edge.wall;
+        for opening in p.field(c"openings").children() {
             if !opening.is(c"wallId", wall.id()) {
                 continue;
             }
@@ -714,11 +776,11 @@ unsafe fn split_splash(r: &mut Run<'_>, counter: &Counter, edge: &Edge) {
             spans.extend(clip_span(len, mid - half, mid + half, stop, false));
         }
     }
-    let material = cabinet_material(p, o, key(c"backsplash"));
+    let material = r.lookup.cabinet(o, c"backsplash");
     for (t0, t1, top) in splash_bands(len, h, &spans) {
         add_splash_piece(
             r,
-            Splash {
+            Backsplash {
                 a: add(a, mul(u, t0)),
                 b: add(a, mul(u, t1)),
                 n: edge.n,
@@ -768,8 +830,10 @@ fn nearest_side<'a, 'b>(parts: &'b [Unit<'a>], root: usize, mid: V) -> Option<(&
     found
 }
 
-fn in_group(r: &Run<'_>, o: *mut Json) -> bool {
-    r.parts.iter().any(|m| m.root == r.root && m.c.owner == o)
+fn in_group(r: &Run<'_>, o: PlanRef<'_>) -> bool {
+    r.parts
+        .iter()
+        .any(|m| m.root == r.root && m.owner.same_node(o))
 }
 
 /// The cabinet side facing along a direction given on its own axes.
@@ -787,7 +851,7 @@ fn overhang_key(x: f64, y: f64) -> &'static CStr {
     }
 }
 
-unsafe fn decorate(r: &Run<'_>, top: &Counter, a: V, b: V) -> Edge {
+fn decorate<'a>(r: &Run<'a>, top: &Worktop<'a>, a: V, b: V) -> Edge<'a> {
     let u = unit(sub(b, a));
     let n = mul(perp(u), -1.0);
     let mid = mul(add(a, b), 0.5);
@@ -803,62 +867,63 @@ unsafe fn decorate(r: &Run<'_>, top: &Counter, a: V, b: V) -> Edge {
     if let Some((m, side)) = nearest_side(&r.parts, r.root, mid) {
         role = side;
         if !m.bridge {
-            edge.owner = m.c.owner;
+            edge.owner = m.owner;
         }
     }
     if role == CAB_CUT {
         return edge;
     }
-    let c = cabinet(r.plan, edge.owner);
+    let cab = CabinetUnit::read(r.lookup, edge.owner);
+    let c = cab.body;
     edge.offset = clamp(
-        PlanRef::from_raw(c.props)
+        cab.props
             .field(c"overhangSides")
             .number(overhang_key(dot(n, c.u), dot(n, c.d)), c.overhang),
         0.0,
         120.0,
     );
     edge.exposed = true;
-    let owner = PlanRef::from_raw(edge.owner);
-    let walls = get(r.plan, key(c"walls"));
+    let owner = edge.owner;
+    let walls = r.lookup.plan.field(c"walls");
     let mut best = 3.0001;
-    for o in nodes(walls) {
-        let wall = PlanRef::from_raw(o);
+    for wall in walls.children() {
         if !same_level(wall, owner) || is_divider(wall) {
             continue;
         }
-        let t = ray_distance(mid, n, &wall_outline(walls, o));
+        let t = ray_distance(mid, n, &WallSet::all(walls).outline(wall));
         if t >= best {
             continue;
         }
         best = t;
-        edge.wall = o;
+        edge.wall = wall;
         edge.offset = t;
         edge.splash = role != CAB_FRONT;
         edge.exposed = false;
     }
-    let items = get(scene_library().data, key(c"items"));
+    let items = r.lookup.loaded.field(c"items");
     let top_z = top.bottom + top.thickness;
-    for o in nodes(get(r.plan, key(c"objects"))) {
-        if !same_level(PlanRef::from_raw(o), owner) || in_group(r, o) {
+    for o in r.lookup.plan.field(c"objects").children() {
+        if !same_level(o, owner) || in_group(r, o) {
             continue;
         }
-        if cabinet_type(o).is_null() && !is_appliance(get(items, text(o, key(c"catalogId")))) {
+        let cabinet = !cabinet_spec(r.lookup.loaded, o).is_null();
+        if !cabinet && !appliance(items.field(o.text(c"catalogId"))) {
             continue;
         }
-        let other = cabinet(r.plan, o);
+        let unit = CabinetUnit::read(r.lookup, o);
+        let other = unit.body;
         if other.z >= top_z || other.z + other.height + other.thick < top.bottom - 0.01 {
             continue;
         }
-        let t = ray_distance(mid, n, corners(&cabinet_outline(other, false)));
+        let t = ray_distance(mid, n, corners(&unit.outline(false)));
         if t >= best {
             continue;
         }
         best = t;
-        edge.wall = null_mut();
+        edge.wall = PlanRef::empty();
         edge.offset = 0.0;
         edge.exposed = false;
-        edge.splash =
-            role == CAB_SIDE && !other.kind.is_null() && other.z + other.height > top_z + 0.01;
+        edge.splash = role == CAB_SIDE && cabinet && other.z + other.height > top_z + 0.01;
     }
     edge
 }
@@ -947,7 +1012,7 @@ fn drop_collinear(pts: &mut Vec<V>) {
     }
 }
 
-unsafe fn overhang_loop(r: &mut Run<'_>, top: &Counter, ring: &[V], outer: bool) -> Vec<V> {
+fn overhang_loop<'a>(r: &mut Run<'a>, top: &Worktop<'a>, ring: &[V], outer: bool) -> Vec<V> {
     let mut edges: Vec<Edge> = Vec::new();
     for (a, b) in ring_sides(ring) {
         let u = unit(sub(b, a));
@@ -960,7 +1025,7 @@ unsafe fn overhang_loop(r: &mut Run<'_>, top: &Counter, ring: &[V], outer: bool)
                 continue;
             }
             if edges.len() >= EDGE_LIMIT {
-                r.limited = true;
+                r.layout.limited = true;
                 return Vec::new();
             }
             let (from, to) = (add(a, mul(u, pair[0])), add(a, mul(u, pair[1])));
@@ -977,11 +1042,13 @@ unsafe fn overhang_loop(r: &mut Run<'_>, top: &Counter, ring: &[V], outer: bool)
         let prev = &edges[(i + n - 1) % n];
         let mut trimmed = false;
         if let Some(turn) = open_corner(prev, cur).filter(|_| outer) {
-            let style = cabinet_setting(r.plan, prev.owner, key(c"counterCorner"));
-            let style = borrowed(str(style));
+            let style = r
+                .lookup
+                .cabinet_setting(prev.owner, c"counterCorner")
+                .as_text();
             let round = style == c"rounded";
             if round || style == c"clipped" {
-                let width = setting_number(r.plan, prev.owner, c"counterCornerWidth", 2.0);
+                let width = setting_number(r.lookup, prev.owner, c"counterCornerWidth", 2.0);
                 trim_corner(&mut pts, prev, cur, turn, width, round);
                 trimmed = true;
             }
@@ -999,38 +1066,31 @@ unsafe fn overhang_loop(r: &mut Run<'_>, top: &Counter, ring: &[V], outer: bool)
 }
 
 /// Cut the sinks and cooktops of one cabinet from a top.
-unsafe fn basin_cuts(t: &Counter, c: Cabinet, custom: bool) {
-    let props = PlanRef::from_raw(c.props);
-    let layout = cabinet_bowls(c);
+fn basin_cuts(top: &mut Worktop<'_>, cab: CabinetUnit<'_>, custom: bool) {
+    let c = cab.body;
+    let layout = cab.basins();
     let bowls = layout.as_slice();
     for &b in bowls {
-        if (b.apron && !custom)
+        if b.apron && !custom
             || b.vessel
-            || !in_outline(t.outline, cabinet_xy(c, b.center.x, b.center.y))
+            || !inside_ring(top.outline.view(), cabinet_xy(c, b.center.x, b.center.y))
         {
             continue;
         }
         let rim = !c.vanity
             && !b.apron
-            && (bowls.len() == 2 || props.is(c"sink", c"single") || props.is(c"sink", c"drop-in"));
+            && (bowls.len() == 2
+                || cab.props.is(c"sink", c"single")
+                || cab.props.is(c"sink", c"drop-in"));
         let expand = if b.cooktop {
             -0.5
         } else if rim {
             0.25
         } else {
-            0.0
+            0.
         };
-        push(t.holes, basin_outline(c, b, expand));
+        top.holes.edit().append_owned(basin_ring(c, b, expand));
     }
-}
-
-/// # Safety
-/// The top must own its arrays, which are invalid afterwards.
-unsafe fn release_top(t: &Counter) {
-    free(t.waterfall.cast());
-    drop(t.members);
-    drop(t.outline);
-    drop(t.holes);
 }
 
 fn contains_member(members: PlanRef<'_>, id: &CStr) -> bool {
@@ -1038,68 +1098,63 @@ fn contains_member(members: PlanRef<'_>, id: &CStr) -> bool {
 }
 
 /// Finish one top and keep it, or release it when it is empty.
-unsafe fn record_top(r: &mut Run<'_>, mut t: Counter, first_cell: usize) {
-    if r.tops.len() >= UNIT_LIMIT {
-        r.limited = true;
-        release_top(&t);
+fn record_top<'a>(r: &mut Run<'a>, mut t: Worktop<'a>) {
+    if r.layout.tops.len() >= UNIT_LIMIT {
+        r.layout.limited = true;
         return;
     }
-    let owner = PlanRef::from_raw(t.owner);
-    for o in nodes(get(r.plan, key(c"objects"))) {
-        let item = PlanRef::from_raw(o);
+    let p = r.lookup.plan;
+    let owner = t.owner;
+    for item in p.field(c"objects").children() {
         let host = item.field(c"host").id();
-        if host.is_empty()
-            || !same_level(item, owner)
-            || !contains_member(PlanRef::from_raw(t.members), host)
-        {
+        if host.is_empty() || !same_level(item, owner) || !contains_member(t.members.view(), host) {
             continue;
         }
-        let Some(cut) = fixture_hole(unsafe { PlanRef::from_raw(scene_library().data) }, item)
-        else {
+        let Some(cut) = fixture_hole(r.lookup.loaded, item) else {
             continue;
         };
         if cut.view().count() >= 3
             && cut
                 .view()
                 .children()
-                .all(|pt| in_outline(t.outline, pt.xy()))
+                .all(|pt| inside_ring(t.outline.view(), pt.xy()))
         {
-            unsafe { PlanEdit::from_raw(t.holes) }.append_owned(cut);
+            t.holes.edit().append_owned(cut);
         }
     }
-    t.area = fabs(polygon_signed_area(t.outline));
-    if count(t.outline) < 3 || t.area < 0.01 {
-        release_top(&t);
+    t.area = fabs(ring_signed_area(t.outline.view()));
+    if t.outline.view().count() < 3 || t.area < 0.01 {
         return;
     }
-    if cabinet_type(t.owner).is_null() {
-        for o in nodes(get(r.plan, key(c"countertops"))) {
-            let hole = PlanRef::from_raw(o);
-            let pts = get(o, key(c"pts"));
+    if cabinet_spec(r.lookup.loaded, owner).is_null() {
+        for hole in p.field(c"countertops").children() {
+            let pts = hole.field(c"pts");
             if same_level(owner, hole)
                 && hole.flag(c"hole")
-                && count(pts) >= 3
-                && in_outline(t.outline, center_of(PlanRef::from_raw(pts)))
+                && pts.count() >= 3
+                && inside_ring(t.outline.view(), center_of(pts))
             {
-                push(t.holes, copy(pts));
+                if let Some(copy) = pts.duplicate() {
+                    t.holes.edit().append_owned(copy);
+                }
             }
         }
     }
-    if count(t.holes) > 0 {
-        t.area = cut_area(PlanRef::from_raw(t.outline), PlanRef::from_raw(t.holes));
+    if t.holes.view().count() > 0 {
+        t.area = cut_area(t.outline.view(), t.holes.view());
     }
-    t.area = fmax(0.0, t.area);
-    let edges = get(t.owner, key(c"waterfall"));
-    if count(edges) != 0 {
-        t.waterfall = edge_flags(edges, count(t.outline));
+    t.area = fmax(0., t.area);
+    let edges = owner.field(c"waterfall");
+    if edges.count() != 0 {
+        t.waterfall = edge_mask(edges, t.outline.view().count());
     }
-    r.tops.push((t, first_cell));
+    r.layout.tops.push(t);
 }
 
 /// The shared sides of a unit, used to divide a joined top among its cabinets.
-fn counter_cell(m: &Unit<'_>) -> CounterCell {
-    let mut cell = CounterCell {
-        owner: m.c.owner,
+fn counter_cell<'a>(m: &Unit<'a>) -> TopCell<'a> {
+    let mut cell = TopCell {
+        owner: m.owner,
         normal: [V::default(); 16],
         plane: [0.0; 16],
         n: 0,
@@ -1126,64 +1181,73 @@ fn join_rings(rings: &[Vec<V>]) -> Option<Vec<Vec<V>>> {
     Some(joined.view().children().map(outline_points).collect())
 }
 
-unsafe fn grouped_top(r: &mut Run<'_>) {
-    let group: Vec<&Unit<'_>> = r.parts.iter().filter(|m| m.root == r.root).collect();
-    let cabinets: Vec<Cabinet> = group
+fn grouped_top(r: &mut Run<'_>) {
+    let group: Vec<_> = r.parts.iter().filter(|m| m.root == r.root).collect();
+    let cabinets: Vec<_> = group
         .iter()
         .filter(|m| !m.bridge && !m.filler)
-        .map(|m| m.c)
+        .map(|m| CabinetUnit::read(r.lookup, m.owner))
         .collect();
     let Some(first) = group.iter().find(|m| !m.bridge && !m.filler) else {
         return;
     };
-    let base = Counter {
-        owner: first.c.owner,
-        bottom: first.bottom,
-        thickness: first.thickness,
-        material: key(first.material),
-        edge: str(cabinet_setting(r.plan, first.c.owner, key(c"counterEdge"))),
-        ..Default::default()
-    };
-    let mut loops: Vec<Vec<V>> = group.iter().map(|m| corners(&m.fp).to_vec()).collect();
-    let start = r.cells.len();
+    let (owner, bottom, thickness, material) =
+        (first.owner, first.bottom, first.thickness, first.material);
+    let edge = r.lookup.cabinet_setting(owner, c"counterEdge").as_text();
+    let mut loops: Vec<_> = group.iter().map(|m| corners(&m.fp).to_vec()).collect();
+    let start = r.layout.cells.len();
     if loops.len() > 1 {
-        let shared = group.iter().filter(|m| m.shared != 0);
-        r.cells.extend(shared.map(|m| counter_cell(m)));
+        r.layout.cells.extend(
+            group
+                .iter()
+                .filter(|m| m.shared != 0)
+                .map(|m| counter_cell(m)),
+        );
         match join_rings(&loops) {
             Some(joined) => loops = joined,
-            None => r.limited = true,
+            None => r.layout.limited = true,
         }
     }
+    let cells = start..r.layout.cells.len();
     for ring in &loops {
         if outline_area(ring) <= 0.01 {
             continue;
         }
-        let members = node(ARRAY);
-        for c in &cabinets {
-            push(members, string_value(id(c.owner)));
-        }
-        let mut t = Counter {
-            holes: node(ARRAY),
-            members,
-            ncells: (r.cells.len() - start) as i32,
-            ..base
+        let mut t = Worktop {
+            bottom,
+            thickness,
+            material,
+            edge,
+            cells: cells.clone(),
+            ..Worktop::new(owner)
         };
-        t.outline = loop_of(&overhang_loop(r, &t, ring, true));
+        for cab in &cabinets {
+            t.members
+                .edit()
+                .append_owned(json::Owned::text(cab.item.id()));
+        }
+        t.outline = owned_ring(overhang_loop(r, &t, ring, true));
         for hole in &loops {
-            if outline_area(hole) < 0.0 && in_outline(t.outline, hole[0]) {
-                push(t.holes, loop_of(&overhang_loop(r, &t, hole, false)));
+            if outline_area(hole) < 0.
+                && hole
+                    .first()
+                    .is_some_and(|&point| inside_ring(t.outline.view(), point))
+            {
+                let cut = owned_ring(overhang_loop(r, &t, hole, false));
+                t.holes.edit().append_owned(cut);
             }
         }
-        for &c in &cabinets {
-            basin_cuts(&t, c, false);
+        for &cab in &cabinets {
+            basin_cuts(&mut t, cab, false);
         }
-        record_top(r, t, start);
+        record_top(r, t);
     }
 }
 
-unsafe fn default_size(p: *mut Json, family: &CStr, name: &CStr) -> f64 {
-    let builtin = PlanRef::from_raw(property(scene_library().data, key(c"cabinets.family")));
-    PlanRef::from_raw(p)
+fn default_size(lookup: SurfaceLookup<'_>, family: &CStr, name: &CStr) -> f64 {
+    let builtin = lookup.loaded.property(c"cabinets.family");
+    lookup
+        .plan
         .settings()
         .field(c"cabinets")
         .field(family)
@@ -1191,107 +1255,122 @@ unsafe fn default_size(p: *mut Json, family: &CStr, name: &CStr) -> f64 {
 }
 
 /// A painted surface, then the item's own material, then the cabinet's.
-unsafe fn custom_material(p: *mut Json, o: *mut Json, cabinet: *mut Json, slot: &CStr) -> *mut i8 {
-    for name in [surface_override(p, o, key(slot)), text(o, key(c"material"))] {
-        if !borrowed(name).is_empty() {
+fn custom_material<'a>(
+    lookup: SurfaceLookup<'a>,
+    item: PlanRef<'a>,
+    cabinet: PlanRef<'a>,
+    slot: &CStr,
+) -> &'a CStr {
+    for name in [lookup.override_for(item, slot), item.text(c"material")] {
+        if !name.is_empty() {
             return name;
         }
     }
-    cabinet_material(p, cabinet, key(slot))
+    lookup.cabinet(cabinet, slot)
 }
 
-unsafe fn manual_tops(r: &mut Run<'_>) {
-    let p = r.plan;
-    let level = PlanRef::from_raw(r.level).id();
-    for o in nodes(get(p, key(c"countertops"))) {
-        let item = PlanRef::from_raw(o);
-        let pts = get(o, key(c"pts"));
-        if item.flag(c"hole") || !item.is(c"levelId", level) || count(pts) < 3 {
+fn manual_tops(r: &mut Run<'_>) {
+    let lookup = r.lookup;
+    let p = lookup.plan;
+    let level = r.level.id();
+    for item in p.field(c"countertops").children() {
+        let pts = item.field(c"pts");
+        if item.flag(c"hole") || !item.is(c"levelId", level) || pts.count() < 3 {
             continue;
         }
-        let mut t = Counter {
-            owner: o,
-            outline: copy(pts),
-            holes: node(ARRAY),
-            members: node(ARRAY),
-            edge: text(o, key(c"edge")),
-            ..Default::default()
+        let Some(outline) = pts.duplicate() else {
+            continue;
         };
-        let mut highest: Option<Cabinet> = None;
-        for obj in nodes(get(p, key(c"objects"))) {
-            if !same_level(PlanRef::from_raw(obj), item) || cabinet_type(obj).is_null() {
+        let mut t = Worktop {
+            outline,
+            edge: item.text(c"edge"),
+            ..Worktop::new(item)
+        };
+        let mut highest: Option<CabinetUnit<'_>> = None;
+        for obj in p.field(c"objects").children() {
+            if !same_level(obj, item) || cabinet_spec(lookup.loaded, obj).is_null() {
                 continue;
             }
-            let c = cabinet(p, obj);
-            if !c.top || !in_outline(t.outline, centroid_of(&cabinet_outline(c, false))) {
+            let cab = CabinetUnit::read(lookup, obj);
+            let c = cab.body;
+            if !c.top || !inside_ring(t.outline.view(), centroid_of(&cab.outline(false))) {
                 continue;
             }
-            push(t.members, string_value(id(obj)));
-            if highest.is_none_or(|h| c.z + c.height > h.z + h.height) {
-                highest = Some(c);
+            t.members.edit().append_owned(json::Owned::text(obj.id()));
+            if highest.is_none_or(|h| c.z + c.height > h.body.z + h.body.height) {
+                highest = Some(cab);
             }
-            basin_cuts(&t, c, true);
+            basin_cuts(&mut t, cab, true);
         }
         let (bottom, thickness) = match highest {
-            Some(c) => (c.z + c.height, c.thick),
+            Some(c) => (c.body.z + c.body.height, c.body.thick),
             None => (
-                default_size(p, c"base", c"height"),
-                default_size(p, c"base", c"counterThickness"),
+                default_size(lookup, c"base", c"height"),
+                default_size(lookup, c"base", c"counterThickness"),
             ),
         };
         t.bottom = item.number(c"bottom", bottom);
-        t.thickness = clamp(item.number(c"thickness", thickness), 0.25, 120.0);
-        t.material = custom_material(p, o, highest.map_or(o, |c| c.owner), c"countertop");
-        if borrowed(t.edge).is_empty() {
-            t.edge = str(cabinet_setting(p, o, key(c"counterEdge")));
+        t.thickness = clamp(item.number(c"thickness", thickness), 0.25, 120.);
+        t.material = custom_material(
+            lookup,
+            item,
+            highest.map_or(item, |c| c.item),
+            c"countertop",
+        );
+        if t.edge.is_empty() {
+            t.edge = lookup.cabinet_setting(item, c"counterEdge").as_text();
         }
-        record_top(r, t, 0);
+        record_top(r, t);
     }
-    for o in nodes(get(p, key(c"backsplashes"))) {
-        let item = PlanRef::from_raw(o);
+    for item in p.field(c"backsplashes").children() {
         let (bottom, top) = (item.num(c"bottom"), item.num(c"top"));
         if !item.is(c"levelId", level) || length(item.direction()) < 0.1 || top <= bottom {
             continue;
         }
-        let piece = Splash {
-            a: item.point(c"a"),
-            b: item.point(c"b"),
-            n: mul(unit(item.point(c"n")), -1.0),
-            bottom,
-            top,
-            thickness: clamp(item.number(c"thickness", 0.75), 0.05, 24.0),
-            owner: o,
-            material: custom_material(p, o, o, c"backsplash"),
-        };
-        add_splash_piece(r, piece);
+        add_splash_piece(
+            r,
+            Backsplash {
+                a: item.point(c"a"),
+                b: item.point(c"b"),
+                n: mul(unit(item.point(c"n")), -1.),
+                bottom,
+                top,
+                thickness: clamp(item.number(c"thickness", 0.75), 0.05, 24.),
+                owner: item,
+                material: custom_material(lookup, item, item, c"backsplash"),
+            },
+        );
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn counter_runs(p: *mut Json, level: *mut Json) -> Kitchen {
-    let mut r = Run::new(p, level);
-    let fillers = PlanRef::from_raw(p)
+pub(crate) fn kitchen_layout<'a>(
+    lookup: SurfaceLookup<'a>,
+    level: PlanRef<'a>,
+) -> KitchenLayout<'a> {
+    let mut r = Run::new(lookup, level);
+    let fillers = lookup
+        .plan
         .settings()
         .field(c"cabinets")
         .option(c"autoFillers", true);
-    let level_id = PlanRef::from_raw(level).id();
-    for o in nodes(get(p, key(c"objects"))) {
-        if !PlanRef::from_raw(o).is(c"levelId", level_id) {
+    let level_id = level.id();
+    for item in lookup.plan.field(c"objects").children() {
+        if !item.is(c"levelId", level_id) {
             continue;
         }
-        let bridge = bridge_item(o);
-        if !bridge && cabinet_type(o).is_null() {
+        let bridge = cabinet_spec(lookup.loaded, item).is_null();
+        if bridge && (item.num(c"height") > 36. || !fits_under(item.text(c"catalogId"))) {
             continue;
         }
-        let c = cabinet(p, o);
-        if (c.top || bridge) && !custom_above(p, c) {
-            add_unit(&mut r, c, cabinet_outline(c, true), bridge, false);
+        let cab = CabinetUnit::read(lookup, item);
+        if (cab.body.top || bridge) && !custom_above(cab) {
+            add_unit(&mut r, cab, cab.outline(true), bridge, false);
         }
-        if fillers && !c.kind.is_null() {
-            find_fillers(&mut r, c);
+        if fillers && !bridge {
+            find_fillers(&mut r, cab);
         }
         if r.parts.len() >= UNIT_LIMIT {
-            r.limited = true;
+            r.layout.limited = true;
             break;
         }
     }
@@ -1304,24 +1383,86 @@ pub unsafe extern "C" fn counter_runs(p: *mut Json, level: *mut Json) -> Kitchen
     }
     r.parts = Vec::new();
     manual_tops(&mut r);
-    r.finish()
+    r.layout
 }
 
+/// # Safety
+/// Keep the plan, level and active catalog readable until all borrowed
+/// names and identities have been consumed. Free the returned arrays once.
+#[no_mangle]
+pub unsafe extern "C" fn counter_runs(p: *mut Json, level: *mut Json) -> Kitchen {
+    let layout = unsafe { kitchen_layout(SurfaceLookup::active(p), PlanRef::from_raw(level)) };
+    layout.into_native()
+}
+
+/// # Safety
+/// A non-null argument points to an exclusively owned, unchanged result
+/// of counter_runs or a previously cleared record. Copies must not be freed.
 #[no_mangle]
 pub unsafe extern "C" fn free_kitchen(kit: *mut Kitchen) {
-    let kit = &mut *kit;
-    if kit.n > 0 {
-        for top in std::slice::from_raw_parts(kit.tops, kit.n as usize) {
-            release_top(top);
+    let Some(out) = (unsafe { kit.as_mut() }) else {
+        return;
+    };
+    let kit = std::mem::take(out);
+    if kit.n > 0 && !kit.tops.is_null() {
+        // SAFETY: into_native initialized every top in this array and
+        // transferred ownership of each of its four optional allocations.
+        for top in unsafe { std::slice::from_raw_parts(kit.tops, kit.n as usize) } {
+            unsafe {
+                free(top.waterfall.cast());
+                drop(top.members);
+                drop(top.outline);
+                drop(top.holes);
+            }
         }
     }
-    free(kit.tops.cast());
-    free(kit.splash.cast());
-    free(kit.fill.cast());
-    free(kit.cells.cast());
-    *kit = Kitchen::default();
+    // SAFETY: the cell array may be shared by multiple tops and is
+    // released only here. The caller's original record is already empty.
+    unsafe {
+        free(kit.tops.cast());
+        free(kit.splash.cast());
+        free(kit.fill.cast());
+        free(kit.cells.cast());
+    }
 }
 
+fn save_counter<'a>(
+    plan: &'a mut PlanEdit<'_>,
+    level: &CStr,
+    mut ring: json::Owned,
+    hole: bool,
+) -> Option<PlanEdit<'a>> {
+    if ring.view().count() < 3 || fabs(ring_signed_area(ring.view())) < 0.5 {
+        return None;
+    }
+    if hole {
+        let center = center_of(ring.view());
+        let found = plan.view().field(c"countertops").children().any(|top| {
+            top.is(c"levelId", level)
+                && !top.flag(c"hole")
+                && inside_ring(top.field(c"pts"), center)
+        });
+        if !found {
+            return None;
+        }
+    }
+    if !normalize_ring(ring.edit()) {
+        return None;
+    }
+    let mut item = plan.append_entity(c"countertops", Some(level));
+    if item.view().is_null() {
+        return None;
+    }
+    item.replace(c"pts", ring);
+    if hole {
+        item.set_flag(c"hole", true);
+    }
+    Some(item)
+}
+
+/// # Safety
+/// The drawing must be writable. Level and ring may be borrowed from it
+/// and must be readable until copied. The result belongs to the drawing.
 #[no_mangle]
 pub unsafe extern "C" fn add_counter(
     p: *mut Json,
@@ -1329,33 +1470,15 @@ pub unsafe extern "C" fn add_counter(
     ring: *mut Json,
     hole: bool,
 ) -> *mut Json {
-    if count(ring) < 3 || level.is_null() || fabs(polygon_signed_area(ring)) < 0.5 {
+    if p.is_null() || level.is_null() {
         return null_mut();
     }
-    if hole {
-        let level = PlanRef::from_raw(level).id();
-        let center = center_of(PlanRef::from_raw(ring));
-        let found = nodes(get(p, key(c"countertops"))).any(|o| {
-            let top = PlanRef::from_raw(o);
-            top.is(c"levelId", level)
-                && !top.flag(c"hole")
-                && in_outline(get(o, key(c"pts")), center)
-        });
-        if !found {
-            return null_mut();
-        }
-    }
-    let pts = copy(ring);
-    if !normalize_outline(pts) {
-        drop(pts);
+    let id = unsafe { PlanRef::from_raw(level) }.id().to_owned();
+    let Some(copy) = unsafe { PlanRef::from_raw(ring) }.duplicate() else {
         return null_mut();
-    }
-    let o = create(p, key(c"countertops"), id(level));
-    put(o, key(c"pts"), pts);
-    if hole {
-        setbool(o, key(c"hole"), true);
-    }
-    o
+    };
+    save_counter(&mut unsafe { PlanEdit::from_raw(p) }, &id, copy, hole)
+        .map_or(null_mut(), |mut row| row.as_mut_ptr())
 }
 
 /// The closest wall face within 30 inches, with the direction of the wall and
@@ -1400,8 +1523,10 @@ pub unsafe extern "C" fn add_splash(p: *mut Json, level: *mut Json, a: V, b: V) 
     // Creating the panel edits the plan, so finish reading the wall first.
     let wall_id = wall.id().to_owned();
     let o = create(p, key(c"backsplashes"), id(level));
-    let z = default_size(p, c"base", c"height") + default_size(p, c"base", c"counterThickness");
-    let top = fmax(z + 4.0, default_size(p, c"wall", c"bottom"));
+    let lookup = SurfaceLookup::active(p);
+    let z = default_size(lookup, c"base", c"height")
+        + default_size(lookup, c"base", c"counterThickness");
+    let top = fmax(z + 4.0, default_size(lookup, c"wall", c"bottom"));
     let mut panel = PlanEdit::from_raw(o);
     panel.set_point(c"a", add(start, mul(u, lo)));
     panel.set_point(c"b", add(start, mul(u, hi)));
@@ -1426,10 +1551,15 @@ pub unsafe extern "C" fn custom_counter_draw(mut a: V, mut b: V) -> bool {
         if fabs(a.x - b.x) < 1.0 || fabs(a.y - b.y) < 1.0 {
             return true;
         }
-        let ring = loop_of(&[a, v(b.x, a.y), b, v(a.x, b.y)]);
-        let o = add_counter(plan(), floor_data(), ring, cmd == COUNTER_HOLE);
-        drop(ring);
-        o
+        let ring = owned_ring([a, v(b.x, a.y), b, v(a.x, b.y)]);
+        let floor = PlanRef::from_raw(floor_data()).id().to_owned();
+        save_counter(
+            &mut PlanEdit::from_raw(plan()),
+            &floor,
+            ring,
+            cmd == COUNTER_HOLE,
+        )
+        .map_or(null_mut(), |mut row| row.as_mut_ptr())
     } else {
         return false;
     };
@@ -1446,59 +1576,105 @@ pub unsafe extern "C" fn custom_counter_draw(mut a: V, mut b: V) -> bool {
     true
 }
 
-unsafe fn convert_floor_counters(level: *mut Json, members: &HashSet<CString>) -> i32 {
-    let runs = Runs::new(plan(), level);
-    let mut n = 0;
-    for t in runs.tops() {
-        let chosen = PlanRef::from_raw(t.members)
-            .children()
-            .any(|member| members.contains(member.as_text()));
-        if cabinet_type(t.owner).is_null() || !chosen {
-            continue;
-        }
-        let o = add_counter(plan(), level, t.outline, false);
-        if o.is_null() {
-            continue;
-        }
-        let mut top = PlanEdit::from_raw(o);
-        top.set_text(c"material", borrowed(t.material));
-        top.set_number(c"bottom", t.bottom);
-        top.set_number(c"thickness", t.thickness);
-        let edge = borrowed(t.edge);
-        if !edge.is_empty() {
-            top.set_text(c"edge", edge);
-        }
-        n += 1;
-    }
-    n
+struct SavedTop {
+    outline: json::Owned,
+    material: CString,
+    bottom: f64,
+    thickness: f64,
+    edge: CString,
 }
 
+fn selected_tops<'a>(
+    lookup: SurfaceLookup<'a>,
+    level: PlanRef<'a>,
+    members: &HashSet<CString>,
+) -> Vec<SavedTop> {
+    kitchen_layout(lookup, level)
+        .tops
+        .into_iter()
+        .filter_map(|t| {
+            let chosen = t
+                .members
+                .view()
+                .children()
+                .any(|m| members.contains(m.as_text()));
+            if !chosen || cabinet_spec(lookup.loaded, t.owner).is_null() {
+                return None;
+            }
+            Some(SavedTop {
+                outline: t.outline,
+                material: t.material.to_owned(),
+                bottom: t.bottom,
+                thickness: t.thickness,
+                edge: t.edge.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// # Safety
+/// Run on the editor thread with a readable selection and writable drawing.
 #[no_mangle]
 pub unsafe extern "C" fn counter_from_selection() -> i32 {
-    let p = plan();
+    if !on_editor_thread() {
+        return 0;
+    }
+    let p = unsafe { plan() };
+    let lookup = unsafe { SurfaceLookup::active(p) };
     let mut floors = HashSet::new();
     let mut members = HashSet::new();
-    for i in 0..selection_count() {
-        let o = selected_at(i);
-        if !cabinet(p, o).top || item_locked(o) {
+    for i in 0..unsafe { selection_count() } {
+        let o = unsafe { selected_at(i) };
+        let item = lookup.plan.field(c"objects").resolve_child(o);
+        if item.is_null() || !cabinet_dimensions(lookup, item).top || unsafe { item_locked(o) } {
             return 0;
         }
-        // Creating a top edits the plan, so keep separate copies.
-        let item = PlanRef::from_raw(o);
         floors.insert(item.text(c"levelId").to_owned());
         members.insert(item.id().to_owned());
     }
+    let levels: Vec<_> = lookup
+        .plan
+        .field(c"levels")
+        .children()
+        .enumerate()
+        .filter_map(|(i, l)| floors.contains(l.id()).then_some(i as i32))
+        .collect();
     let mut n = 0;
-    for level in nodes(get(p, key(c"levels"))) {
-        if floors.contains(PlanRef::from_raw(level).id()) {
-            n += convert_floor_counters(level, &members);
+    for index in levels {
+        // The source may share a brush or an edge name with the drawing
+        // being edited. Finish copying every selected top before insertion.
+        let lookup = unsafe { SurfaceLookup::active(p) };
+        let level = lookup.plan.field(c"levels").at(index);
+        let id = level.id().to_owned();
+        let tops = selected_tops(lookup, level, &members);
+        let mut drawing = unsafe { PlanEdit::from_raw(p) };
+        for t in tops {
+            let Some(mut row) = save_counter(&mut drawing, &id, t.outline, false) else {
+                continue;
+            };
+            row.set_text(c"material", &t.material);
+            row.set_number(c"bottom", t.bottom);
+            row.set_number(c"thickness", t.thickness);
+            if !t.edge.is_empty() {
+                row.set_text(c"edge", &t.edge);
+            }
+            n += 1;
         }
     }
     if n != 0 {
-        let tops = get(p, key(c"countertops"));
-        select_one(null_mut());
-        for i in count(tops) - n..count(tops) {
-            if !toggle_selection(at(tops, i)) {
+        let mark = DrawingMark::capture();
+        let end = unsafe { PlanRef::from_raw(p) }
+            .field(c"countertops")
+            .count();
+        unsafe { select_one(null_mut()) };
+        for index in end - n..end {
+            if !mark.is_some_and(DrawingMark::current) {
+                break;
+            }
+            let top = unsafe { PlanRef::from_raw(plan()) }
+                .field(c"countertops")
+                .at(index);
+            if top.is_null() || !unsafe { toggle_selection(top.as_ptr().cast_mut()) } {
                 break;
             }
         }
@@ -1515,6 +1691,44 @@ fn surface_key(id: &CStr, slot: &CStr) -> Option<CString> {
     CString::new(text).ok()
 }
 
+fn finish_keys<'a>(lookup: SurfaceLookup<'a>, item: PlanRef<'a>, slot: &CStr) -> Vec<CString> {
+    let level = lookup.plan.field(c"levels").find_id(item.text(c"levelId"));
+    let mut keys = Vec::new();
+    for top in kitchen_layout(lookup, level).tops {
+        let members = top.members.view();
+        if cabinet_spec(lookup.loaded, top.owner).is_null() || !contains_member(members, item.id())
+        {
+            continue;
+        }
+        keys.extend(
+            members
+                .children()
+                .filter_map(|m| surface_key(m.as_text(), slot)),
+        );
+    }
+    keys
+}
+
+fn apply_finish(mut plan: PlanEdit<'_>, keys: &[CString], name: Option<&CStr>) -> bool {
+    let mut materials = plan.ensure_object(c"materials");
+    let mut changed = false;
+    for key in keys {
+        if let Some(name) = name {
+            if !materials.view().is(key, name) {
+                materials.set_text(key, name);
+                changed = true;
+            }
+        } else if materials.view().has(key) {
+            materials.unset(key);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// # Safety
+/// The drawing is writable. The item, slot and optional terminated name
+/// may borrow plan storage and must be readable until the edit starts.
 #[no_mangle]
 pub unsafe extern "C" fn change_counter_finish(
     p: *mut Json,
@@ -1522,31 +1736,18 @@ pub unsafe extern "C" fn change_counter_finish(
     slot: *mut i8,
     name: *mut i8,
 ) -> bool {
-    let level = find_id(get(p, key(c"levels")), text(o, key(c"levelId")));
-    let runs = Runs::new(p, level);
-    let m = ensure(p, key(c"materials"), OBJECT);
-    let target = PlanRef::from_raw(o).id().to_owned();
-    let mut changed_any = false;
-    for t in runs.tops() {
-        let members = PlanRef::from_raw(t.members);
-        if cabinet_type(t.owner).is_null() || !contains_member(members, &target) {
-            continue;
-        }
-        for member in members.children() {
-            let Some(surface) = surface_key(member.as_text(), borrowed(slot)) else {
-                continue;
-            };
-            let surface = key(&surface);
-            if !name.is_null() && !is(m, surface, name) {
-                setstr(m, surface, name);
-                changed_any = true;
-            } else if name.is_null() && !get(m, surface).is_null() {
-                unset(m, surface);
-                changed_any = true;
-            }
-        }
+    if p.is_null() || o.is_null() || slot.is_null() {
+        return false;
     }
-    changed_any
+    let keys = unsafe {
+        finish_keys(
+            SurfaceLookup::active(p),
+            PlanRef::from_raw(o),
+            CStr::from_ptr(slot),
+        )
+    };
+    let name = (!name.is_null()).then(|| unsafe { CStr::from_ptr(name) }.to_owned());
+    apply_finish(unsafe { PlanEdit::from_raw(p) }, &keys, name.as_deref())
 }
 
 /// An inspector field with a starting value and a range.
@@ -1606,12 +1807,14 @@ pub unsafe extern "C" fn custom_counter_spec(o: *mut Json) -> bool {
             ..Default::default()
         });
         if !hole {
-            for t in Runs::new(plan(), floor_data()).tops() {
-                if t.owner == o {
-                    setnum(defaults, key(c"bottom"), t.bottom);
-                    setnum(defaults, key(c"thickness"), t.thickness);
-                    setstr(defaults, key(c"material"), t.material);
-                    setstr(defaults, key(c"edge"), t.edge);
+            let lookup = SurfaceLookup::active(plan());
+            for t in kitchen_layout(lookup, PlanRef::from_raw(floor_data())).tops {
+                if t.owner.as_ptr() == o {
+                    let mut row = PlanEdit::from_raw(defaults);
+                    row.set_number(c"bottom", t.bottom);
+                    row.set_number(c"thickness", t.thickness);
+                    row.set_text(c"material", t.material);
+                    row.set_text(c"edge", t.edge);
                 }
             }
             fields.extend([
@@ -1798,7 +2001,15 @@ mod tests {
             thick: 1.5,
             ..Default::default()
         };
-        Unit::new(c, rect(x0, 0.0, x1, 24.0), false, false, material, root)
+        Unit::new(
+            PlanRef::empty(),
+            c,
+            rect(x0, 0.0, x1, 24.0),
+            false,
+            false,
+            material,
+            root,
+        )
     }
 
     fn bridge(x0: f64, x1: f64, root: usize) -> Unit<'static> {
@@ -1806,7 +2017,15 @@ mod tests {
             height: 34.0,
             ..Default::default()
         };
-        Unit::new(c, rect(x0, 0.0, x1, 24.0), true, false, c"", root)
+        Unit::new(
+            PlanRef::empty(),
+            c,
+            rect(x0, 0.0, x1, 24.0),
+            true,
+            false,
+            c"",
+            root,
+        )
     }
 
     fn xys(points: &[V]) -> Vec<(f64, f64)> {
@@ -1923,7 +2142,7 @@ mod tests {
         splash_bands(f64::NAN, 4.0, &[window, door]);
     }
 
-    fn edges(points: &[V], offsets: &[f64]) -> Vec<Edge> {
+    fn edges(points: &[V], offsets: &[f64]) -> Vec<Edge<'static>> {
         ring_sides(points)
             .zip(offsets)
             .map(|((a, b), &offset)| {
@@ -2041,40 +2260,51 @@ mod tests {
 
     #[test]
     fn results_move_to_native_memory_once() {
-        let piece = |x: f64| Splash {
-            a: v(x, 0.0),
-            b: v(x + 1.0, 0.0),
-            n: v(0.0, 1.0),
-            bottom: 36.0,
-            top: 40.0,
+        let piece = |x: f64| Backsplash {
+            a: v(x, 0.),
+            b: v(x + 1., 0.),
+            n: v(0., 1.),
+            bottom: 36.,
+            top: 40.,
             thickness: 0.75,
-            owner: null_mut(),
-            material: key(c"tile"),
+            owner: PlanRef::empty(),
+            material: c"tile",
         };
-        let mut r = Run::new(null_mut(), null_mut());
-        unsafe {
-            add_splash_piece(&mut r, piece(0.0));
-            add_splash_piece(&mut r, piece(1.0));
-            assert_eq!((r.splash.len(), r.splash[0].b.x), (1, 2.0));
-            r.splash.resize(SPLASH_LIMIT, piece(9.0));
-            add_splash_piece(&mut r, piece(50.0));
-        }
-        assert!(r.limited && r.splash.len() == SPLASH_LIMIT);
-        r.cells = (0..3)
-            .map(|i| counter_cell(&base(0.0, 1.0, c"", i)))
+        let lookup = SurfaceLookup {
+            plan: PlanRef::empty(),
+            library: PlanRef::empty(),
+            loaded: PlanRef::empty(),
+        };
+        let mut r = Run::new(lookup, PlanRef::empty());
+        add_splash_piece(&mut r, piece(0.));
+        add_splash_piece(&mut r, piece(1.));
+        assert_eq!((r.layout.splash.len(), r.layout.splash[0].b.x), (1, 2.));
+        r.layout.splash.resize(SPLASH_LIMIT, piece(9.));
+        add_splash_piece(&mut r, piece(50.));
+        assert!(r.layout.limited && r.layout.splash.len() == SPLASH_LIMIT);
+        r.layout.cells = (0..3)
+            .map(|i| counter_cell(&base(0., 1., c"", i)))
             .collect();
-        let top = |ncells| Counter {
-            holes: node(ARRAY),
-            ncells,
-            ..Default::default()
+        let top = |cells| Worktop {
+            cells,
+            ..Worktop::new(PlanRef::empty())
         };
-        r.tops = vec![(top(0), 3), (top(2), 1)];
-        let mut runs = Runs(r.finish());
-        assert!(runs.0.limited && runs.0.fill.is_null() && runs.0.nf == 0);
-        assert_eq!((runs.0.n, runs.0.ncells, runs.0.ns), (2, 3, 16384));
-        assert!(runs.tops()[0].cells.is_null());
-        assert_eq!(runs.tops()[1].cells, runs.0.cells.wrapping_add(1));
-        unsafe { free_kitchen(&raw mut runs.0) };
-        assert!(runs.tops().is_empty() && runs.0.cells.is_null());
+        r.layout.tops = vec![top(3..3), top(1..3)];
+        assert_eq!(r.layout.cells(&r.layout.tops[1]).len(), 2);
+        let mut native = r.layout.into_native();
+        assert!(native.limited && native.fill.is_null() && native.nf == 0);
+        assert_eq!((native.n, native.ncells, native.ns), (2, 3, 16384));
+        // SAFETY: the two records came directly from into_native and
+        // are consumed before we release their shared cell allocation.
+        let tops = unsafe { std::slice::from_raw_parts(native.tops, 2) };
+        assert!(tops[0].cells.is_null());
+        assert_eq!(tops[1].cells, native.cells.wrapping_add(1));
+        unsafe {
+            free_kitchen(&mut native);
+            free_kitchen(&mut native);
+            free_kitchen(null_mut());
+        }
+        assert!(native.tops.is_null() && native.cells.is_null() && native.splash.is_null());
+        assert_eq!((native.n, native.ns, native.ncells), (0, 0, 0));
     }
 }

@@ -100,7 +100,7 @@ impl<'a> SurfaceLookup<'a> {
         }
     }
 
-    fn cabinet_setting(self, item: PlanRef<'a>, key: &CStr) -> PlanRef<'a> {
+    pub(crate) fn cabinet_setting(self, item: PlanRef<'a>, key: &CStr) -> PlanRef<'a> {
         let spec = cabinet_spec(self.loaded, item);
         for source in [item.field(c"props"), spec.field(c"defaultProps")] {
             let value = source.property(key);
@@ -3483,42 +3483,26 @@ unsafe fn copy_cabinet_style(p: *mut Json, src: *mut Json) {
     }
 }
 
-unsafe fn run_members(p: *mut Json, o: *mut Json) -> *mut Json {
-    let mut result: *mut Json = null_mut::<Json>();
-    let mut k: Kitchen = counter_runs(
-        p,
-        find_id(
-            get(p, c"levels".as_ptr().cast_mut()),
-            text(o, c"levelId".as_ptr().cast_mut()),
-        ),
-    );
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < k.n && result.is_null() {
-            {
-                let t: *mut Counter = k.tops.offset(i as isize);
-                if cabinet_type((*t).owner).is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count((*t).members) {
-                        if strcmp(str(at((*t).members, j)), id(o)) == 0 {
-                            result = copy((*t).members);
-                            break 'cycle2;
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+fn run_members<'a>(lookup: SurfaceLookup<'a>, item: PlanRef<'a>) -> Vec<CString> {
+    let level = lookup.plan.field(c"levels").find_id(item.text(c"levelId"));
+    for t in kitchen_layout(lookup, level).tops {
+        if cabinet_spec(lookup.loaded, t.owner).is_null() {
+            continue;
+        }
+        if t.members
+            .view()
+            .children()
+            .any(|m| m.as_text() == item.id())
+        {
+            return t
+                .members
+                .view()
+                .children()
+                .map(|m| m.as_text().to_owned())
+                .collect();
         }
     }
-    free_kitchen(&raw mut k);
-    return result;
+    Vec::new()
 }
 
 unsafe fn apply_cabinet_options(p: *mut Json, old: Cabinet, draft: *mut Json) {
@@ -3543,11 +3527,11 @@ unsafe fn apply_cabinet_options(p: *mut Json, old: Cabinet, draft: *mut Json) {
             i += 1;
         }
     }
-    let members: *mut Json = (if (shared as i32) != 0 && (old.top as i32) != 0 {
-        run_members(p, o)
+    let members = if shared && old.top {
+        run_members(SurfaceLookup::active(p), PlanRef::from_raw(o))
     } else {
-        null_mut::<Json>()
-    });
+        Vec::new()
+    };
     if !get(draft, c"catalogId".as_ptr().cast_mut()).is_null() {
         change_type(
             o,
@@ -3688,35 +3672,18 @@ unsafe fn apply_cabinet_options(p: *mut Json, old: Cabinet, draft: *mut Json) {
             i += 1;
         }
     }
-    {
-        let mut j: i32 = 0;
-        'cycle6: while j < count(members) {
-            {
-                let other: *mut Json =
-                    find_id(get(p, c"objects".as_ptr().cast_mut()), str(at(members, j)));
-                if other == o || cabinet_type(other).is_null() {
-                    {
-                        j += 1;
-                        continue 'cycle6;
-                    }
-                }
-                {
-                    let mut i: i32 = 0;
-                    while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                        set_common_value(
-                            p,
-                            other,
-                            run_keys[i as usize],
-                            property(props, run_keys[i as usize]),
-                        );
-                        i += 1;
-                    }
-                }
-            }
-            j += 1;
+    for id in members {
+        let other = find_id(
+            get(p, c"objects".as_ptr().cast_mut()),
+            id.as_ptr().cast_mut(),
+        );
+        if other == o || cabinet_type(other).is_null() {
+            continue;
+        }
+        for key in run_keys {
+            set_common_value(p, other, key, property(props, key));
         }
     }
-    drop(members);
     if uniform {
         unset(
             get(o, c"props".as_ptr().cast_mut()),

@@ -452,13 +452,9 @@ unsafe fn level_blocks(
         );
     }
     object_blocks(world, lookup, level);
-    // SAFETY: these native countertop results are read and released
-    // before the drawing or the level can change.
-    unsafe {
-        counter_waterfalls(plan, level, |a, b, width, bottom| {
-            world.block(a, b, width, base, base + bottom);
-        })
-    };
+    counter_waterfalls(lookup, level, |a, b, width, bottom| {
+        world.block(a, b, width, base, base + bottom);
+    });
     world.levels.push(WalkLevel::new(
         library,
         plan,
