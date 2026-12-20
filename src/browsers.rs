@@ -1650,15 +1650,15 @@ impl BrowserMaterial {
     unsafe fn prepare(plan: *mut Json, item: *mut Json, pixels: i32) -> Self {
         // SAFETY: the catalog and item stay live until the new map owns
         // both of its decoded images.
-        let mut value = Self(unsafe {
-            surface_map(
+        let (library, definition, drawing) = unsafe {
+            (
                 PlanRef::from_raw(scene_library().data),
                 PlanRef::from_raw(item),
+                PlanRef::from_raw(plan),
             )
-        });
-        unsafe {
-            material_pixels(&mut value.0, plan, pixels, false);
-        }
+        };
+        let mut value = Self(surface_map(library, definition));
+        prepare_texture(&mut value.0, library, definition, drawing, pixels, false);
         value.0.def = null_mut();
         value
     }

@@ -626,7 +626,14 @@ impl SceneBook {
         };
         // SAFETY: the selected map is exclusively borrowed and the caller
         // keeps the definition and plan alive during the synchronous decode.
-        if !unsafe { material_pixels(map, plan, size, linework) } {
+        let (library, definition, source) = unsafe {
+            (
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(map.def),
+                PlanRef::from_raw(plan),
+            )
+        };
+        if !prepare_texture(map, library, definition, source, size, linework) {
             return false;
         }
         let Some(n) = image_length(map) else {
@@ -1646,7 +1653,7 @@ fn same_picture<'a>(items: PlanRef<'a>, photo: PlanRef<'_>) -> Option<PlanRef<'a
     })
 }
 
-fn picture_id(material: PlanRef<'_>) -> Option<&CStr> {
+pub(crate) fn picture_id(material: PlanRef<'_>) -> Option<&CStr> {
     material
         .text(c"texture")
         .to_bytes_with_nul()

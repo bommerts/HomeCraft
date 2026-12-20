@@ -3591,85 +3591,73 @@ pub(crate) fn texture_seed(key: &CStr) -> i32 {
         .map_or(0, |g| g.seed)
 }
 
+pub(crate) fn generate_tile(
+    library: PlanRef<'_>,
+    definition: PlanRef<'_>,
+    size: i32,
+    tint: u32,
+) -> Option<TextureImage> {
+    let name = definition.text(c"texture");
+    let generator = GENERATORS.iter().find(|g| g.id == name)?;
+    let mut image = TextureImage::tile(size)?;
+    let info = library.field(c"generators").field(name);
+    let params = definition.field(c"textureParams");
+    let source = if params.is_null() {
+        info.field(c"defaults")
+    } else {
+        params
+    };
+    let mut options = source.duplicate().unwrap_or_else(json::Owned::empty_object);
+    let catalog = library
+        .field(c"materials")
+        .field(definition.id())
+        .same_node(definition);
+    let color = definition.text(c"color");
+    if (!catalog || params.is_null()) && !color.is_empty() {
+        options.edit().set_text(c"color", color);
+    }
+    let accent = info.text(c"accent");
+    let value = definition.text(c"accent");
+    if !accent.is_empty() && !value.is_empty() {
+        options.edit().set_text(accent, value);
+    }
+    let (pixels, relief) = image.buffers();
+    let mut tile = Tile {
+        params: options.view(),
+        kind: name,
+        size,
+        step: 512. / f64::from(size),
+        seed: tile_seed(options.view(), generator.seed),
+        tint,
+        pixels,
+        relief: relief?,
+    };
+    (generator.draw)(&mut tile);
+    Some(image)
+}
+
+/// # Safety
+/// Supply an exclusively writable map and a readable definition and
+/// scene library. Successful results must be freed with free_material_map.
 #[no_mangle]
 pub unsafe extern "C" fn generate_texture(map: *mut MaterialMap, pixels: i32) -> bool {
-    if map.is_null()
-        || pixels < 1
-        || pixels > 2048
-        || !(*map).pixels.is_null()
-        || !(*map).relief.is_null()
-    {
-        return false;
-    }
-    // SAFETY: the caller passes a live map which nothing else touches during
-    // the call.
-    let map: &mut MaterialMap = &mut *map;
-    // `text` returns a terminated string owned by the definition, or "".
-    let key: *mut i8 = crate::text(map.def, c"texture".as_ptr().cast_mut());
-    let name: &CStr = CStr::from_ptr(key);
-    let Some(generator) = GENERATORS.iter().find(|g| g.id == name) else {
+    let Some(map) = (unsafe { map.as_mut() }) else {
         return false;
     };
-    let info: *mut Json = crate::get(
-        crate::get(scene_library().data, c"generators".as_ptr().cast_mut()),
-        key,
-    );
-    let params: *mut Json = crate::get(map.def, c"textureParams".as_ptr().cast_mut());
-    let mut p: *mut Json = copy(if !params.is_null() {
-        params
-    } else {
-        crate::get(info, c"defaults".as_ptr().cast_mut())
-    });
-    if p.is_null() {
-        p = node(OBJECT);
-    }
-    let catalog: bool = crate::get(
-        crate::get(scene_library().data, c"materials".as_ptr().cast_mut()),
-        id(map.def),
-    ) == map.def;
-    if (!catalog || params.is_null()) && *crate::text(map.def, c"color".as_ptr().cast_mut()) != 0 {
-        setstr(
-            p,
-            c"color".as_ptr().cast_mut(),
-            crate::text(map.def, c"color".as_ptr().cast_mut()),
-        );
-    }
-    if *crate::text(info, c"accent".as_ptr().cast_mut()) != 0
-        && *crate::text(map.def, c"accent".as_ptr().cast_mut()) != 0
+    if !(1..=2048).contains(&pixels)
+        || map.def.is_null()
+        || !map.pixels.is_null()
+        || !map.relief.is_null()
     {
-        setstr(
-            p,
-            crate::text(info, c"accent".as_ptr().cast_mut()),
-            crate::text(map.def, c"accent".as_ptr().cast_mut()),
-        );
+        return false;
     }
-    let area: usize = (pixels as usize) * (pixels as usize);
-    map.width = pixels;
-    map.height = pixels;
-    map.pixels = resize(null_mut::<c_void>(), area * size_of::<u32>()) as *mut u32;
-    map.relief = resize(null_mut::<c_void>(), area) as *mut u8;
-    // Clear the new buffers so they can be lent out as initialized slices.
-    std::ptr::write_bytes(map.pixels, 0, area);
-    std::ptr::write_bytes(map.relief, 0, area);
-    {
-        // SAFETY: `p` is our own copy, unchanged until it is dropped below.
-        // The buffers were just allocated with `area` items each, do not
-        // overlap, and are only reached through these slices until the
-        // tile is gone.
-        let mut t: Tile = Tile {
-            params: PlanRef::from_raw(p),
-            kind: name,
-            size: pixels,
-            step: 512.0f64 / (pixels as f64),
-            seed: tile_seed(PlanRef::from_raw(p), generator.seed),
-            tint: map.tint,
-            pixels: std::slice::from_raw_parts_mut(map.pixels, area),
-            relief: std::slice::from_raw_parts_mut(map.relief, area),
-        };
-        (generator.draw)(&mut t);
-    }
-    drop(p);
-    true
+    let (library, definition) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(map.def),
+        )
+    };
+    generate_tile(library, definition, pixels, map.tint).is_some_and(|image| image.install(map))
 }
 
 #[cfg(test)]
@@ -3685,8 +3673,7 @@ mod tests {
         let mut pixels = vec![0u32; area];
         let mut relief = vec![0u8; area];
         {
-            // SAFETY: a null tree is the empty view.
-            let params = unsafe { PlanRef::from_raw(null_mut()) };
+            let params = PlanRef::empty();
             let mut t = Tile {
                 params,
                 kind: generator.id,
@@ -3773,12 +3760,7 @@ mod tests {
         hex_palette(&mut pal, &text);
         assert_eq!(pal.n as usize, pal.colors.len());
         assert_eq!(rgb(pal.colors[63]), rgb(tone(63)));
-        // SAFETY: a null tree reads as empty, so the fallback is parsed.
-        let from_fallback = palette_for(
-            unsafe { PlanRef::from_raw(null_mut()) },
-            c"palette",
-            c"010203",
-        );
+        let from_fallback = palette_for(PlanRef::empty(), c"palette", c"010203");
         assert_eq!(from_fallback.n, 1);
         assert_eq!(rgb(pick_color(&from_fallback, 0.7)), rgb(tone(0x010203)));
         assert_eq!(rgb(pick_color(&Palette::default(), 0.3)), [0.5; 3]);

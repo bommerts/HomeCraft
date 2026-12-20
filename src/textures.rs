@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::CStr;
 pub(crate) const PICTURE_FILTER: &str = "Images (*.png, *.jpg, *.gif, *.bmp, *.tif, *.webp, *.svg)\0*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.tif;*.tiff;*.webp;*.svg\0All files\0*.*\0";
 
 #[no_mangle]
@@ -1458,221 +1459,131 @@ fn distance_to_line(x: f64, period: f64) -> f64 {
     d.min(period - d)
 }
 
-unsafe fn texture_units(params: *mut Json, key: *mut i8, fallback: i32) -> i32 {
-    return clamp(
-        round(number(params, key, fallback as f64)),
-        1.0f64,
-        1024.0f64,
-    ) as i32;
-}
-
-unsafe fn component(object: *mut Json, key: *mut i8, i: i32, fallback: f64) -> f64 {
-    let x: *mut Json = at(get(object, key), i);
-    return if !x.is_null() && (*x).kind == NUMBER {
-        (*x).number
+fn material_component(item: PlanRef<'_>, key: &CStr, index: i32, default: f64) -> f64 {
+    let part = item.field(key).at(index);
+    if part.kind() == NUMBER {
+        part.scalar_number()
     } else {
-        fallback
-    };
+        default
+    }
 }
 
+/// A generated pattern has its own lifetime. A custom pattern must also
+/// remain editable without modifying the material or the active preview.
+pub(crate) fn finish_pattern(material: PlanRef<'_>) -> json::Owned {
+    let explicit = material.field(c"pattern");
+    if !explicit.text(c"type").is_empty() {
+        if let Some(copy) = explicit.duplicate() {
+            return copy;
+        }
+    }
+    let mut result = json::Owned::empty_object();
+    let mut pattern = result.edit();
+    let params = material.field(c"textureParams");
+    let units = |key: &CStr, fallback: f64| clamp(round(params.number(key, fallback)), 1., 1024.);
+    let tw = material_component(material, c"tile", 0, 48.);
+    let th = material_component(material, c"tile", 1, 48.);
+    let mut angle = material.num(c"angle");
+    let key = material.text(c"texture").to_bytes();
+    let (kind, w, h) = match key {
+        b"brick" => (
+            if params.is(c"bond", c"stack") {
+                c"grid"
+            } else {
+                c"brick"
+            },
+            tw / units(c"cols", 4.),
+            th / units(c"courses", 12.),
+        ),
+        b"subway" | b"pavers" if key == b"subway" || !params.is(c"pattern", c"herringbone") => {
+            (c"brick", tw / units(c"cols", 4.), th / units(c"rows", 8.))
+        }
+        b"tile-grid" | b"checker" => (c"tile", tw / units(c"cols", 2.), th / units(c"rows", 2.)),
+        b"hex-tile" | b"penny-tile" => (c"tile", tw / 4., th / 4.),
+        b"ashlar" | b"ledgestone" => {
+            let ash = key == b"ashlar";
+            let h = th / units(c"courses", if ash { 6. } else { 20. });
+            pattern.set_number(c"rowOffset", if ash { 0.5 } else { 0.37 });
+            (c"grid-offset", h * if ash { 2.2 } else { 7. }, h)
+        }
+        b"fieldstone" => {
+            let size = tw / units(c"cells", 6.);
+            (c"stone", size, size)
+        }
+        b"shingles" | b"slate" | b"cedar-shake" => {
+            let columns = match key {
+                b"shingles" => units(c"tabs", 3.),
+                b"slate" => units(c"cols", 4.),
+                _ => 6.,
+            };
+            (c"shingles", tw / columns, th / units(c"rows", 8.))
+        }
+        b"barrel-tile" => (c"grid", tw / units(c"cols", 6.), th / units(c"rows", 5.)),
+        b"standing-seam" | b"board-batten" => {
+            let width = tw
+                / units(
+                    if key == b"standing-seam" {
+                        c"panels"
+                    } else {
+                        c"battens"
+                    },
+                    3.,
+                );
+            angle = modulus(angle + 90., 360.);
+            (c"lines", width, width)
+        }
+        b"lap-siding" | b"log" => {
+            let size = th
+                / if key == b"log" {
+                    units(c"rows", 6.)
+                } else {
+                    units(c"boards", 8.)
+                };
+            (c"siding", size, size)
+        }
+        b"wood-planks" => {
+            pattern.set_number(c"rowOffset", 0.37);
+            (
+                c"grid-offset",
+                tw / 2.,
+                th / units(c"planks", units(c"rows", 16.)),
+            )
+        }
+        b"pavers" | b"herringbone" => {
+            let h = th / (units(c"rows", 8.) * sqrt(2.));
+            (
+                c"herringbone",
+                h * if key == b"pavers" {
+                    2.
+                } else {
+                    units(c"ratio", 4.)
+                },
+                h,
+            )
+        }
+        b"concrete" | b"broom" | b"stucco" | b"asphalt" | b"terrazzo" => (c"concrete", 6., 6.),
+        b"gravel" | b"soil" => (c"sand", 3., 3.),
+        _ => (c"none", 12., 12.),
+    };
+    pattern.set_text(c"type", kind);
+    pattern.set_number(c"width", round(w * 1000.) / 1000.);
+    pattern.set_number(c"height", round(h * 1000.) / 1000.);
+    if kind != c"none" {
+        if angle != 0. {
+            pattern.set_number(c"angle", angle);
+        }
+        if (0..2).any(|i| material_component(material, c"offset", i, 0.) != 0.) {
+            pattern.copy_field(material, c"offset");
+        }
+    }
+    result
+}
+
+/// # Safety
+/// The optional material is readable. The caller owns the returned pattern.
 #[no_mangle]
 pub unsafe extern "C" fn material_pattern(m: *mut Json) -> *mut Json {
-    let explicit0: *mut Json = get(m, c"pattern".as_ptr().cast_mut());
-    if (*text(explicit0, c"type".as_ptr().cast_mut())) != 0 {
-        return copy(explicit0);
-    }
-    let p: *mut Json = node(OBJECT);
-    let par: *mut Json = get(m, c"textureParams".as_ptr().cast_mut());
-    let tw: f64 = component(m, c"tile".as_ptr().cast_mut(), 0, 48.0f64);
-    let th: f64 = component(m, c"tile".as_ptr().cast_mut(), 1, 48.0f64);
-    let mut w: f64 = 12.0f64;
-    let mut h: f64 = 12.0f64;
-    let mut turn: f64 = num(m, c"angle".as_ptr().cast_mut());
-    let key: *mut i8 = text(m, c"texture".as_ptr().cast_mut());
-    let mut type_: *mut i8 = c"none".as_ptr().cast_mut();
-    if strcmp(key, c"brick".as_ptr().cast_mut()) == 0 {
-        type_ = if (is(
-            par,
-            c"bond".as_ptr().cast_mut(),
-            c"stack".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"grid".as_ptr().cast_mut()
-        } else {
-            c"brick".as_ptr().cast_mut()
-        };
-        w = tw / (texture_units(par, c"cols".as_ptr().cast_mut(), 4) as f64);
-        h = th / (texture_units(par, c"courses".as_ptr().cast_mut(), 12) as f64);
-    } else if strcmp(key, c"subway".as_ptr().cast_mut()) == 0
-        || (strcmp(key, c"pavers".as_ptr().cast_mut()) == 0
-            && !is(
-                par,
-                c"pattern".as_ptr().cast_mut(),
-                c"herringbone".as_ptr().cast_mut(),
-            ))
-    {
-        type_ = c"brick".as_ptr().cast_mut();
-        w = tw / (texture_units(par, c"cols".as_ptr().cast_mut(), 4) as f64);
-        h = th / (texture_units(par, c"rows".as_ptr().cast_mut(), 8) as f64);
-    } else if strcmp(key, c"tile-grid".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"checker".as_ptr().cast_mut()) == 0
-    {
-        type_ = c"tile".as_ptr().cast_mut();
-        w = tw / (texture_units(par, c"cols".as_ptr().cast_mut(), 2) as f64);
-        h = th / (texture_units(par, c"rows".as_ptr().cast_mut(), 2) as f64);
-    } else if strcmp(key, c"hex-tile".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"penny-tile".as_ptr().cast_mut()) == 0
-    {
-        type_ = c"tile".as_ptr().cast_mut();
-        w = tw / 4.0f64;
-        h = th / 4.0f64;
-    } else if strcmp(key, c"ashlar".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"ledgestone".as_ptr().cast_mut()) == 0
-    {
-        let ash: bool = strcmp(key, c"ashlar".as_ptr().cast_mut()) == 0;
-        type_ = c"grid-offset".as_ptr().cast_mut();
-        h = th
-            / (texture_units(
-                par,
-                c"courses".as_ptr().cast_mut(),
-                if (ash as i32) != 0 { 6 } else { 20 },
-            ) as f64);
-        w = h * (if (ash as i32) != 0 { 2.2f64 } else { 7.0f64 });
-        setnum(
-            p,
-            c"rowOffset".as_ptr().cast_mut(),
-            if (ash as i32) != 0 { 0.5f64 } else { 0.37f64 },
-        );
-    } else if strcmp(key, c"fieldstone".as_ptr().cast_mut()) == 0 {
-        type_ = c"stone".as_ptr().cast_mut();
-        w = {
-            let value = tw / (texture_units(par, c"cells".as_ptr().cast_mut(), 6) as f64);
-            h = value;
-            value
-        };
-    } else if strcmp(key, c"shingles".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"slate".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"cedar-shake".as_ptr().cast_mut()) == 0
-    {
-        type_ = c"shingles".as_ptr().cast_mut();
-        h = th / (texture_units(par, c"rows".as_ptr().cast_mut(), 8) as f64);
-        w = tw
-            / ((if strcmp(key, c"shingles".as_ptr().cast_mut()) == 0 {
-                texture_units(par, c"tabs".as_ptr().cast_mut(), 3)
-            } else {
-                (if strcmp(key, c"slate".as_ptr().cast_mut()) == 0 {
-                    texture_units(par, c"cols".as_ptr().cast_mut(), 4)
-                } else {
-                    6
-                })
-            }) as f64);
-    } else if strcmp(key, c"barrel-tile".as_ptr().cast_mut()) == 0 {
-        type_ = c"grid".as_ptr().cast_mut();
-        w = tw / (texture_units(par, c"cols".as_ptr().cast_mut(), 6) as f64);
-        h = th / (texture_units(par, c"rows".as_ptr().cast_mut(), 5) as f64);
-    } else if strcmp(key, c"standing-seam".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"board-batten".as_ptr().cast_mut()) == 0
-    {
-        type_ = c"lines".as_ptr().cast_mut();
-        w = {
-            let value = tw
-                / (texture_units(
-                    par,
-                    if strcmp(key, c"standing-seam".as_ptr().cast_mut()) == 0 {
-                        c"panels".as_ptr().cast_mut()
-                    } else {
-                        c"battens".as_ptr().cast_mut()
-                    },
-                    3,
-                ) as f64);
-            h = value;
-            value
-        };
-        turn = modulus(turn + 90.0f64, 360.0f64);
-    } else if strcmp(key, c"lap-siding".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"log".as_ptr().cast_mut()) == 0
-    {
-        type_ = c"siding".as_ptr().cast_mut();
-        w = {
-            let value = th
-                / ((if strcmp(key, c"log".as_ptr().cast_mut()) == 0 {
-                    texture_units(par, c"rows".as_ptr().cast_mut(), 6)
-                } else {
-                    texture_units(par, c"boards".as_ptr().cast_mut(), 8)
-                }) as f64);
-            h = value;
-            value
-        };
-    } else if strcmp(key, c"wood-planks".as_ptr().cast_mut()) == 0 {
-        type_ = c"grid-offset".as_ptr().cast_mut();
-        w = tw / 2.0f64;
-        h = th
-            / (texture_units(
-                par,
-                c"planks".as_ptr().cast_mut(),
-                texture_units(par, c"rows".as_ptr().cast_mut(), 16),
-            ) as f64);
-        setnum(p, c"rowOffset".as_ptr().cast_mut(), 0.37f64);
-    } else if strcmp(key, c"pavers".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"herringbone".as_ptr().cast_mut()) == 0
-    {
-        type_ = c"herringbone".as_ptr().cast_mut();
-        h = th / ((texture_units(par, c"rows".as_ptr().cast_mut(), 8) as f64) * sqrt(2.0f64));
-        w = h
-            * ((if strcmp(key, c"pavers".as_ptr().cast_mut()) == 0 {
-                2
-            } else {
-                texture_units(par, c"ratio".as_ptr().cast_mut(), 4)
-            }) as f64);
-    } else if strcmp(key, c"concrete".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"broom".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"stucco".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"asphalt".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"terrazzo".as_ptr().cast_mut()) == 0
-    {
-        type_ = c"concrete".as_ptr().cast_mut();
-        w = {
-            let value = 6.0f64;
-            h = value;
-            value
-        };
-    } else if strcmp(key, c"gravel".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"soil".as_ptr().cast_mut()) == 0
-    {
-        type_ = c"sand".as_ptr().cast_mut();
-        w = {
-            let value = 3.0f64;
-            h = value;
-            value
-        };
-    }
-    setstr(p, c"type".as_ptr().cast_mut(), type_);
-    setnum(
-        p,
-        c"width".as_ptr().cast_mut(),
-        round(w * 1000.0f64) / 1000.0f64,
-    );
-    setnum(
-        p,
-        c"height".as_ptr().cast_mut(),
-        round(h * 1000.0f64) / 1000.0f64,
-    );
-    if !(strcmp(type_, c"none".as_ptr().cast_mut()) == 0) {
-        if turn != 0.0 {
-            setnum(p, c"angle".as_ptr().cast_mut(), turn);
-        }
-        if component(m, c"offset".as_ptr().cast_mut(), 0, 0.0f64) != 0.0
-            || component(m, c"offset".as_ptr().cast_mut(), 1, 0.0f64) != 0.0
-        {
-            put(
-                p,
-                c"offset".as_ptr().cast_mut(),
-                copy(get(m, c"offset".as_ptr().cast_mut())),
-            );
-        }
-    }
-    return p;
+    finish_pattern(unsafe { PlanRef::from_raw(m) }).into_raw()
 }
 
 #[no_mangle]
@@ -2525,12 +2436,7 @@ enum Finish<'a> {
     Generated(Generator<'a>, u32),
 }
 
-fn paint_material(
-    out: &mut [std::mem::MaybeUninit<u32>],
-    side: usize,
-    base: u32,
-    finish: Finish<'_>,
-) {
+fn paint_material(out: &mut [u32], side: usize, base: u32, finish: Finish<'_>) {
     let size = side as f64;
     for (y, row) in out.chunks_exact_mut(side).enumerate() {
         let t = (y as f64 + 0.5) / size;
@@ -2561,70 +2467,148 @@ fn paint_material(
                     Motif::Flame => flame_pixel(g, u, t),
                 },
             };
-            pixel.write(color);
+            *pixel = color;
         }
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn material_pixels(
-    map: *mut MaterialMap,
-    p: *mut Json,
+/// Native MaterialMap consumers release both arrays with the CRT. Own
+/// them here until every texel has been filled and both can be published.
+pub(crate) struct TextureImage {
+    colors: std::ptr::NonNull<u32>,
+    relief: Option<std::ptr::NonNull<u8>>,
+    width: i32,
+    height: i32,
+}
+
+impl TextureImage {
+    fn allocate(width: i32, height: i32, relief: bool) -> Option<Self> {
+        if !(1..=2048).contains(&width) || !(1..=2048).contains(&height) {
+            return None;
+        }
+        let count = width as usize * height as usize;
+        // SAFETY: count is at most 2048 squared. Zeroed storage is
+        // initialized for both integer types and calloc supplies alignment.
+        let colors = std::ptr::NonNull::new(unsafe { calloc(count, size_of::<u32>()) }.cast())?;
+        let mut image = Self {
+            colors,
+            relief: None,
+            width,
+            height,
+        };
+        if relief {
+            let values = std::ptr::NonNull::new(unsafe { calloc(count, 1) }.cast())?;
+            image.relief = Some(values);
+        }
+        Some(image)
+    }
+
+    pub(crate) fn tile(side: i32) -> Option<Self> {
+        Self::allocate(side, side, true)
+    }
+
+    pub(crate) fn buffers(&mut self) -> (&mut [u32], Option<&mut [u8]>) {
+        let n = self.width as usize * self.height as usize;
+        // SAFETY: allocate initialized exactly n values per allocation.
+        // The separate buffers cannot overlap and borrow this owner.
+        unsafe {
+            (
+                std::slice::from_raw_parts_mut(self.colors.as_ptr(), n),
+                self.relief
+                    .map(|p| std::slice::from_raw_parts_mut(p.as_ptr(), n)),
+            )
+        }
+    }
+
+    pub(crate) fn install(self, map: &mut MaterialMap) -> bool {
+        if !map.pixels.is_null() || !map.relief.is_null() {
+            return false;
+        }
+        map.width = self.width;
+        map.height = self.height;
+        map.pixels = self.colors.as_ptr();
+        map.relief = self.relief.map_or(null_mut(), std::ptr::NonNull::as_ptr);
+        // The recipient frees this pair together in free_material_map.
+        std::mem::forget(self);
+        true
+    }
+}
+
+impl Drop for TextureImage {
+    fn drop(&mut self) {
+        // SAFETY: only untransferred CRT allocations reach this destructor.
+        unsafe {
+            free(self.colors.as_ptr().cast());
+            if let Some(p) = self.relief {
+                free(p.as_ptr().cast());
+            }
+        }
+    }
+}
+
+/// Prepare a map from borrowed, immutable inputs. The map's native
+/// definition pointer is only an identity. Texture generation works on
+/// an owned image and publishes it once both buffers are complete.
+pub(crate) fn prepare_texture(
+    map: &mut MaterialMap,
+    library: PlanRef<'_>,
+    definition: PlanRef<'_>,
+    source: PlanRef<'_>,
     pixels: i32,
     linework: bool,
 ) -> bool {
-    if (*map).prepared {
-        return ((*map).pixels != (null_mut::<c_void>() as *mut u32));
+    if map.prepared {
+        return !map.pixels.is_null();
     }
-    (*map).prepared = true;
-    let def: *mut Json = (*map).def;
-    let key: *mut i8 = text(def, c"texture".as_ptr().cast_mut());
-    if def.is_null() || pixels < 1 || pixels > 2048 {
+    map.prepared = true;
+    if definition.is_null()
+        || !(1..=2048).contains(&pixels)
+        || !map.pixels.is_null()
+        || !map.relief.is_null()
+    {
         return false;
     }
-    if !linework && strncmp(key, c"asset:".as_ptr().cast_mut(), 6usize) == 0 {
-        let mut image0: *mut Json =
-            find_id(get(p, c"textures".as_ptr().cast_mut()), key.offset(6isize));
-        if image0.is_null()
-            && (is(p, c"id".as_ptr().cast_mut(), key.offset(6isize)) as i32) != 0
-            && !get(p, c"dataUrl".as_ptr().cast_mut()).is_null()
-        {
-            image0 = p;
+    if !linework {
+        if let Some(id) = picture_id(definition) {
+            let mut asset = source.field(c"textures").find_id(id);
+            if asset.is_null() && source.is(c"id", id) && source.has(c"dataUrl") {
+                asset = source;
+            }
+            map.width = 0;
+            map.height = 0;
+            let Some(decoded) = decode_asset(asset, pixels) else {
+                return false;
+            };
+            let Some(mut image) = TextureImage::allocate(decoded.width, decoded.height, false)
+            else {
+                return false;
+            };
+            let (colors, _) = image.buffers();
+            if decoded.pixels.len() != colors.len() {
+                return false;
+            }
+            for (out, pixel) in colors.iter_mut().zip(decoded.pixels) {
+                *out = (pixel & 0xff000000) | rgb_times(pixel, map.tint);
+            }
+            return image.install(map);
         }
-        if !decode_picture(
-            image0,
-            pixels,
-            &raw mut (*map).pixels,
-            &raw mut (*map).width,
-            &raw mut (*map).height,
-        ) {
-            return false;
+        if let Some(tile) = generate_tile(library, definition, pixels, map.tint) {
+            return tile.install(map);
         }
-        // SAFETY: decode_picture returned a complete, exclusively owned image.
-        let texels =
-            std::slice::from_raw_parts_mut((*map).pixels, ((*map).width * (*map).height) as usize);
-        for pixel in texels {
-            *pixel = (*pixel & 0xff000000) | rgb_times(*pixel, (*map).tint);
-        }
-        return true;
     }
-    if !linework && (generate_texture(map, pixels) as i32) != 0 {
-        return true;
-    }
-    let mut info = null_mut();
+    let pattern;
     let finish = if linework {
-        info = material_pattern(def);
-        let view = PlanRef::from_raw(info);
+        pattern = finish_pattern(definition);
+        let view = pattern.view();
         if view.is(c"type", c"none") {
-            drop(info);
             return false;
         }
         let pat = pattern_info(view);
-        (*map).tile = pat.tile;
-        (*map).angle = view.num(c"angle") * std::f64::consts::PI / 180.;
-        (*map).offset = v(
-            component(info, c"offset".as_ptr().cast_mut(), 0, 0.),
-            component(info, c"offset".as_ptr().cast_mut(), 1, 0.),
+        map.tile = pat.tile;
+        map.angle = view.num(c"angle") * std::f64::consts::PI / 180.;
+        map.offset = v(
+            material_component(view, c"offset", 0, 0.),
+            material_component(view, c"offset", 1, 0.),
         );
         Finish::Pattern(
             pat,
@@ -2632,31 +2616,69 @@ pub unsafe extern "C" fn material_pixels(
             parse_color(view.text(c"lineColor").to_bytes(), true).unwrap_or(0),
         )
     } else {
-        let view = PlanRef::from_raw(def);
-        let Some(g) = generator(view) else {
+        let Some(g) = generator(definition) else {
             return false;
         };
-        let tint = if view.text(c"tint").is_empty() {
+        let tint = if definition.text(c"tint").is_empty() {
             g.base
         } else {
-            (*map).tint
+            map.tint
         };
         Finish::Generated(g, tint)
     };
-    let n = pixels as usize;
-    // SAFETY: n is in 1..=2048. The fresh CRT buffer holds n full rows.
-    let buffer = resize(null_mut(), size_of::<u32>() * n * n).cast::<std::mem::MaybeUninit<u32>>();
-    paint_material(
-        std::slice::from_raw_parts_mut(buffer, n * n),
-        n,
-        (*map).color,
-        finish,
-    );
-    (*map).width = pixels;
-    (*map).height = pixels;
-    (*map).pixels = buffer.cast();
-    drop(info);
-    true
+    let Some(mut image) = TextureImage::allocate(pixels, pixels, false) else {
+        return false;
+    };
+    paint_material(image.buffers().0, pixels as usize, map.color, finish);
+    image.install(map)
+}
+
+/// # Safety
+/// The caller exclusively owns the map and keeps its definition, source
+/// images and scene library live throughout the synchronous decode.
+#[no_mangle]
+pub unsafe extern "C" fn material_pixels(
+    map: *mut MaterialMap,
+    p: *mut Json,
+    pixels: i32,
+    linework: bool,
+) -> bool {
+    let Some(map) = (unsafe { map.as_mut() }) else {
+        return false;
+    };
+    if map.prepared {
+        return !map.pixels.is_null();
+    }
+    let (library, definition, source) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(map.def),
+            PlanRef::from_raw(p),
+        )
+    };
+    prepare_texture(map, library, definition, source, pixels, linework)
+}
+
+#[test]
+fn texture_publication_keeps_the_original_buffers_until_release() {
+    assert!(TextureImage::tile(0).is_none());
+    assert!(TextureImage::tile(2049).is_none());
+    let mut map = MaterialMap::default();
+    let mut image = TextureImage::tile(3).unwrap();
+    let (colors, relief) = image.buffers();
+    assert_eq!(colors, &[0; 9]);
+    colors[8] = 123;
+    relief.unwrap()[8] = 17;
+    assert!(image.install(&mut map));
+    let original = map.pixels;
+    assert!(!TextureImage::tile(8).unwrap().install(&mut map));
+    assert_eq!(map.pixels, original);
+    // SAFETY: the map holds the two complete 3x3 allocations above.
+    let view = unsafe { MaterialSample::borrow(&map) };
+    assert_eq!(view.pixels.unwrap().data.last(), Some(&123));
+    assert_eq!(view.relief.unwrap().data.last(), Some(&17));
+    unsafe { free_material_map(&mut map) };
+    assert!(map.pixels.is_null() && map.relief.is_null());
 }
 
 /// # Safety
@@ -3513,34 +3535,26 @@ pub(crate) unsafe fn paint_material_sample(
     let view = SampleView::from(preview);
     // SAFETY: the pinned definition and source are read only to prepare
     // the map. No editor pointers are passed to the pixel renderer.
-    let source = unsafe {
-        let plan = PlanRef::from_raw(plan());
-        let key = PlanRef::from_raw(map.def).text(c"texture");
-        if let Some(id) = key.to_bytes().strip_prefix(b"asset:") {
-            if !image.is_null() && image.id().to_bytes() == id {
-                image.as_ptr().cast_mut()
-            } else if !plan
+    let (drawing, definition, library) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(map.def),
+            PlanRef::from_raw(scene_library().data),
+        )
+    };
+    let source = match picture_id(definition) {
+        Some(id) if !image.is_null() && image.id() == id => image,
+        Some(id)
+            if !drawing
                 .field(c"textures")
                 .children()
-                .any(|item| item.id().to_bytes() == id)
-            {
-                app().catalog.get()
-            } else {
-                plan.as_ptr().cast_mut()
-            }
-        } else {
-            plan.as_ptr().cast_mut()
-        }
+                .any(|item| item.id() == id) =>
+        unsafe { PlanRef::from_raw(app().catalog.get()) },
+        _ => drawing,
     };
-    unsafe {
-        material_pixels(map, source, 256, view.vector);
-    }
+    prepare_texture(map, library, definition, source, 256, view.vector);
     let contrast = if view.vector {
-        // SAFETY: material_pattern returns an independent definition.
-        let pattern = unsafe { json::Owned::take_root(material_pattern(map.def)) };
-        let shading = pattern
-            .as_ref()
-            .map_or(50., |o| o.view().number(c"shading", 50.));
+        let shading = finish_pattern(definition).view().number(c"shading", 50.);
         clamp(shading / 100., 0., 1.)
     } else {
         0.
