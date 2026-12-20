@@ -1272,6 +1272,14 @@ unsafe extern "C" fn trace_preview(
     paint_traces(&mut canvas, rect, &segments.lines, walls, &caption);
 }
 
+pub(crate) fn has_wall_sources(drawing: PlanRef<'_>) -> bool {
+    drawing
+        .field(c"cadImports")
+        .children()
+        .any(|row| import_visible(drawing, row))
+        || selected_paths(drawing).next().is_some()
+}
+
 /// # Safety
 /// The editor's current drawing must be readable during this query.
 #[no_mangle]
@@ -1281,11 +1289,7 @@ pub unsafe extern "C" fn cad_walls_available() -> bool {
     }
     // SAFETY: no UI calls or drawing changes during this scan.
     let drawing = unsafe { PlanRef::from_raw(plan()) };
-    drawing
-        .field(c"cadImports")
-        .children()
-        .any(|row| import_visible(drawing, row))
-        || selected_paths(drawing).next().is_some()
+    has_wall_sources(drawing)
 }
 
 /// Dialog choices kept for the next conversion in this session.

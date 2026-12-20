@@ -286,6 +286,14 @@ impl Target {
     }
 }
 
+pub(crate) fn note_selected(drawing: PlanRef<'_>, lens: PlanRef<'_>) -> bool {
+    EDIT.with(|edit| {
+        !edit.selection.borrow().is_empty()
+            && active(drawing, lens)
+                .is_some_and(|camera| edit.picked(camera.field(c"notes")).is_some())
+    })
+}
+
 /// # Safety
 /// Read only the live drawing and lens on the editor thread.
 #[no_mangle]
@@ -293,18 +301,12 @@ pub unsafe extern "C" fn section_selected() -> bool {
     if !editor_available() {
         return false;
     }
-    EDIT.with(|edit| {
-        if edit.selection.borrow().is_empty() {
-            return false;
-        }
-        let section = unsafe {
-            active(
-                PlanRef::from_raw(plan()),
-                PlanRef::from_raw(app().lens.get()),
-            )
-        };
-        section.is_some_and(|camera| edit.picked(camera.field(c"notes")).is_some())
-    })
+    unsafe {
+        note_selected(
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().lens.get()),
+        )
+    }
 }
 
 /// # Safety

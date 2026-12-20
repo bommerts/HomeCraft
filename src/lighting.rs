@@ -819,10 +819,6 @@ fn lamp_ranking_respects_capacity_and_source_order() {
     }
 }
 
-unsafe fn light_prefs() -> *mut Json {
-    return get(app().prefs.get(), c"lighting".as_ptr().cast_mut());
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct LightSettings {
     mode: i32,
@@ -835,9 +831,16 @@ impl LightSettings {
     /// # Safety
     /// Capture on the editor thread with live preferences before spawning.
     pub(crate) unsafe fn capture() -> Self {
-        let prefs = PlanRef::from_raw(light_prefs());
+        Self::read(
+            unsafe { PlanRef::from_raw(app().prefs.get()) },
+            app().lights_mode.get(),
+        )
+    }
+
+    pub(crate) fn read(preferences: PlanRef<'_>, mode: i32) -> Self {
+        let prefs = preferences.field(c"lighting");
         Self {
-            mode: app().lights_mode.get(),
+            mode,
             automatic: prefs.option(c"autoOn", true),
             limit: clamp(prefs.number(c"maxLights", 12.0), 0.0, 64.0) as i32,
             brightness: clamp(prefs.number(c"brightness", 1.0), 0.0, 10.0),
@@ -849,42 +852,59 @@ impl LightSettings {
     }
 }
 
+impl LightSettings {
+    /// Resolve the active view's render options lazily. A background render
+    /// has its own copy of the site and must never access the editor.
+    pub(crate) fn enabled(
+        self,
+        drawing: PlanRef<'_>,
+        view: i32,
+        active: Option<impl FnOnce() -> (json::Owned, f64)>,
+    ) -> bool {
+        if self.mode != 0 {
+            return self.mode > 0;
+        }
+        if !self.automatic {
+            return false;
+        }
+        if view == WALK_VIEW {
+            return true;
+        }
+        let site = drawing.settings();
+        let clock = site.field(c"sun");
+        if !drawing
+            .field(c"rendering")
+            .option(c"nightLights", clock.option(c"nightLights", true))
+        {
+            return false;
+        }
+        let Some(active) = active else {
+            return solar_position(site, clock).y <= 0.;
+        };
+        let (options, yaw) = active();
+        let forward = V3 {
+            x: -sin(yaw),
+            y: 0.,
+            z: -cos(yaw),
+        };
+        if options.view().has(c"_location") {
+            sunlight(drawing, options.view(), forward, PlanRef::empty()).state <= 0
+        } else {
+            study_sun(drawing, options.view(), forward).state <= 0
+        }
+    }
+}
+
+/// # Safety
+/// The drawing is readable for the call and either the active editor or
+/// the current render job supplies the lighting settings.
 #[no_mangle]
 pub unsafe extern "C" fn interior_lights(p: *mut Json, view: i32) -> bool {
-    let lights = LightSettings::current();
-    if lights.mode != 0 {
-        return lights.mode > 0;
-    }
-    if !lights.automatic {
-        return false;
-    }
-    if view == WALK_VIEW {
-        return true;
-    }
-    let drawing = PlanRef::from_raw(p);
-    let site = drawing.settings();
-    let clock = site.field(c"sun");
-    if !drawing
-        .field(c"rendering")
-        .option(c"nightLights", clock.option(c"nightLights", true))
-    {
-        return false;
-    }
-    if rendering_copy() || p != plan() {
-        return solar_position(site, clock).y <= 0.;
-    }
-    let options = active_render_settings();
-    let yaw = app().yaw.get();
-    let forward = V3 {
-        x: -sin(yaw),
-        y: 0.,
-        z: -cos(yaw),
-    };
-    if options.view().has(c"_location") {
-        sunlight(drawing, options.view(), forward, PlanRef::empty()).state <= 0
-    } else {
-        study_sun(drawing, options.view(), forward).state <= 0
-    }
+    let lights = unsafe { LightSettings::current() };
+    let drawing = unsafe { PlanRef::from_raw(p) };
+    let active = (!rendering_copy() && editor_available() && p == plan())
+        .then_some(|| (unsafe { active_render_settings() }, app().yaw.get()));
+    lights.enabled(drawing, view, active)
 }
 
 #[no_mangle]

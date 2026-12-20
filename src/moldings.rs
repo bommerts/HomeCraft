@@ -3327,20 +3327,35 @@ pub unsafe extern "C" fn edit_molding_list(list: *mut Json, covering: bool) -> b
     unsafe { PlanEdit::from_raw(list) }.replace_contents(result)
 }
 
+pub(crate) fn trim_selection(
+    library: PlanRef,
+    drawing: PlanRef,
+    refs: PlanRef,
+    faces: FaceView,
+) -> Option<i32> {
+    (0..selection_count())
+        .map(|i| faces.selection_index(refs, selected_at(i), app().mouse.get()))
+        .find(|&index| can_edit_trim(library, drawing, faces, index))
+}
+
 /// # Safety
 /// The current graph, temporary selection and editor document are readable.
 unsafe fn selected_room() -> i32 {
     if !editor_available() {
         return -1;
     }
-    let n = selection_count();
-    if n == 0 {
+    if selection_count() == 0 {
         return unsafe { room_index(null_mut()) };
     }
-    (0..n)
-        .map(|i| unsafe { room_index(selected_at(i)) })
-        .find(|&index| unsafe { can_trim(index) })
-        .unwrap_or(-1)
+    let (library, drawing, refs, faces) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().room_refs.get()),
+            FaceView::from_raw(app().faces.as_ptr()),
+        )
+    };
+    trim_selection(library, drawing, refs, faces).unwrap_or(-1)
 }
 
 fn can_edit_trim(library: PlanRef, drawing: PlanRef, faces: FaceView, index: i32) -> bool {

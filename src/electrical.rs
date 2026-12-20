@@ -1937,6 +1937,13 @@ fn wire_has_device(wire: PlanRef<'_>, id: &CStr) -> bool {
     wire.is(c"from", id) || wire.is(c"to", id)
 }
 
+pub(crate) fn has_wiring(plan: PlanRef<'_>, level: i32) -> bool {
+    let floor = plan.field(c"levels").at(level);
+    plan.field(c"wires")
+        .children()
+        .any(|wire| wire.is(c"levelId", floor.id()) && unlocked_connection(plan, wire))
+}
+
 /// # Safety
 /// The current drawing remains readable on the editor thread.
 #[no_mangle]
@@ -1945,10 +1952,7 @@ pub unsafe extern "C" fn wiring_available() -> bool {
         return false;
     }
     let plan = unsafe { PlanRef::from_raw(plan()) };
-    let floor = plan.field(c"levels").at(app().level.get());
-    plan.field(c"wires")
-        .children()
-        .any(|wire| wire.is(c"levelId", floor.id()) && unlocked_connection(plan, wire))
+    has_wiring(plan, app().level.get())
 }
 
 fn disconnect_device(drawing: PlanEdit<'_>, index: i32) {

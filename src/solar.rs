@@ -667,6 +667,16 @@ fn selected_angles(drawing: PlanRef<'_>) -> Option<Vec<i32>> {
     )
 }
 
+pub(crate) fn solar_actions(drawing: PlanRef<'_>) -> (bool, bool) {
+    let Some(rows) = selected_angles(drawing) else {
+        return (false, false);
+    };
+    let angles = drawing.field(c"sunAngles");
+    let outlines = drawing.field(c"sunShadows");
+    let has_shadows = rows.into_iter().any(|i| outlines.has(angles.at(i).id()));
+    (true, has_shadows)
+}
+
 /// # Safety
 /// The active drawing must remain readable during this editor query.
 #[no_mangle]
@@ -674,16 +684,12 @@ pub unsafe extern "C" fn solar_selection(shadows: bool) -> bool {
     if !editor_available() {
         return false;
     }
-    let drawing = unsafe { PlanRef::from_raw(plan()) };
-    let Some(rows) = selected_angles(drawing) else {
-        return false;
-    };
-    if !shadows {
-        return true;
+    let (arrow, outline) = solar_actions(unsafe { PlanRef::from_raw(plan()) });
+    if shadows {
+        outline
+    } else {
+        arrow
     }
-    let angles = drawing.field(c"sunAngles");
-    let outlines = drawing.field(c"sunShadows");
-    rows.into_iter().any(|i| outlines.has(angles.at(i).id()))
 }
 
 #[test]

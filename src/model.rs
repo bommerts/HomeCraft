@@ -4595,7 +4595,7 @@ pub unsafe extern "C" fn can_exchange_levels(p: *mut Json, first: i32, second: i
     can_exchange_levels_for(PlanRef::from_raw(p), first, second)
 }
 
-fn can_exchange_levels_for(p: PlanRef<'_>, first: i32, second: i32) -> bool {
+pub(crate) fn can_exchange_levels_for(p: PlanRef<'_>, first: i32, second: i32) -> bool {
     let levels = p.field(c"levels");
     first != second
         && levels.at(first).is(c"kind", c"floor")

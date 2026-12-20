@@ -33,7 +33,7 @@ fn render_class(cam: PlanRef<'_>) -> &'static std::ffi::CStr {
     }
 }
 
-fn slot_name() -> std::borrow::Cow<'static, std::ffi::CStr> {
+pub(crate) fn render_slot_name() -> std::borrow::Cow<'static, std::ffi::CStr> {
     use std::borrow::Cow;
     let slot = view_live();
     if slot > 0 {
@@ -608,7 +608,7 @@ pub unsafe extern "C" fn render_reset() {
     cancel_render_preview();
 }
 
-fn effective_render_settings(
+pub(crate) fn effective_render_settings(
     library: PlanRef<'_>,
     drawing: PlanRef<'_>,
     camera: PlanRef<'_>,
@@ -678,7 +678,7 @@ pub(crate) unsafe fn render_settings_for(drawing: PlanRef<'_>, camera: PlanRef<'
         // SAFETY: no callbacks occur during this synchronous read. No
         // borrowed view escapes the independent result.
         let tabs = unsafe { PlanRef::from_raw(app().render_tabs.get()) };
-        (tabs.field(&slot_name()), unsafe {
+        (tabs.field(&render_slot_name()), unsafe {
             PlanRef::from_raw(app().render_preview.get())
         })
     } else {
@@ -755,7 +755,7 @@ pub(crate) unsafe fn apply_camera_lighting(camera: &std::ffi::CStr, changes: Pla
             .into_field(c"renderViews")
             .into_field(&id)
     } else {
-        unsafe { PlanEdit::from_raw(app().render_tabs.get()) }.into_field(&slot_name())
+        unsafe { PlanEdit::from_raw(app().render_tabs.get()) }.into_field(&render_slot_name())
     };
     remove_look_overrides(target, edited);
 }
@@ -815,7 +815,7 @@ pub(crate) unsafe fn copy_active_camera_look(dest: &std::ffi::CStr) {
     let source = unsafe { PlanRef::from_raw(app().lens.get()) }
         .id()
         .to_owned();
-    let tab = unsafe { PlanRef::from_raw(app().render_tabs.get()) }.field(&slot_name());
+    let tab = unsafe { PlanRef::from_raw(app().render_tabs.get()) }.field(&render_slot_name());
     copy_camera_look(unsafe { PlanEdit::from_raw(plan()) }, dest, &source, tab);
 }
 
@@ -828,7 +828,7 @@ pub unsafe extern "C" fn render_copy_camera(p: *mut Json, dest: *mut Json, sourc
     let from = unsafe { PlanRef::from_raw(source) }.id().to_owned();
     let tab = if editor_available() && p == plan() && source == app().lens.get() && from.is_empty()
     {
-        unsafe { PlanRef::from_raw(app().render_tabs.get()) }.field(&slot_name())
+        unsafe { PlanRef::from_raw(app().render_tabs.get()) }.field(&render_slot_name())
     } else {
         PlanRef::empty()
     };
@@ -895,7 +895,7 @@ unsafe fn publish_render_change(patch: PlanRef<'_>) {
             .render_tabs
             .set(json::Owned::empty_object().into_raw());
     }
-    let tab = slot_name();
+    let tab = render_slot_name();
     // SAFETY: plan and render_tabs are distinct owned roots on this
     // editor. Both edits end before any native notification is sent.
     let edited = install_render_patch(

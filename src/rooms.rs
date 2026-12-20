@@ -3157,12 +3157,31 @@ unsafe fn active_ceilings() -> Vec<SelectedRoom> {
     }
 }
 
+pub(crate) fn ceiling_action(
+    library: PlanRef,
+    drawing: PlanRef,
+    refs: PlanRef,
+    faces: FaceView,
+) -> i32 {
+    common_ceiling(&ceiling_selection(library, drawing, refs, faces))
+}
+
 /// # Safety
 /// Called with the editor's current graph. Zero means no editable room
 /// and minus one means the selected rooms have different ceiling types.
 #[no_mangle]
 pub unsafe extern "C" fn selected_ceiling() -> i32 {
-    common_ceiling(&unsafe { active_ceilings() })
+    if !editor_available() {
+        return 0;
+    }
+    unsafe {
+        ceiling_action(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().room_refs.get()),
+            FaceView::from_raw(app().faces.as_ptr()),
+        )
+    }
 }
 
 fn unlocked_planes(library: PlanRef, drawing: PlanRef) -> Vec<i32> {
@@ -3170,6 +3189,13 @@ fn unlocked_planes(library: PlanRef, drawing: PlanRef) -> Vec<i32> {
     (0..planes.count())
         .filter(|&i| !group_locked(library, drawing, c"ceilingPlanes", planes.at(i)))
         .collect()
+}
+
+pub(crate) fn editable_ceilings(library: PlanRef, drawing: PlanRef) -> bool {
+    drawing
+        .field(c"ceilingPlanes")
+        .children()
+        .any(|item| !group_locked(library, drawing, c"ceilingPlanes", item))
 }
 
 /// # Safety
@@ -3185,7 +3211,7 @@ pub unsafe extern "C" fn can_delete_ceilings() -> bool {
             PlanRef::from_raw(plan()),
         )
     };
-    !unlocked_planes(library, drawing).is_empty()
+    editable_ceilings(library, drawing)
 }
 
 pub(crate) fn plane_outline(plane: PlanRef<'_>) -> [V; 4] {

@@ -872,6 +872,10 @@ impl PendingDeletion {
     }
 }
 
+pub(crate) fn has_dimensions(p: PlanRef<'_>, level: &CStr, automatic: bool) -> bool {
+    removable_rows(p, level, automatic).next().is_some()
+}
+
 /// # Safety
 /// The active drawing must remain readable on its editor thread.
 #[no_mangle]
@@ -881,7 +885,7 @@ pub unsafe extern "C" fn can_remove_dimensions(automatic: bool) -> bool {
     }
     let p = unsafe { PlanRef::from_raw(plan()) };
     let level = p.field(c"levels").at(app().level.get()).id();
-    removable_rows(p, level, automatic).next().is_some()
+    has_dimensions(p, level, automatic)
 }
 
 /// # Safety

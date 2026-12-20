@@ -443,7 +443,7 @@ pub unsafe extern "C" fn normalize_cad(p: *mut Json) {
 
 const ARC_MODE: [&std::ffi::CStr; 5] = [c"free", c"center", c"startEndOn", c"tangent", c"about"];
 
-fn arc_mode(prefs: PlanRef<'_>) -> i32 {
+pub(crate) fn arc_mode(prefs: PlanRef<'_>) -> i32 {
     ARC_MODE
         .iter()
         .position(|name| prefs.is(c"arcCreationMode", name))
