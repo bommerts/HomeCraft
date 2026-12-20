@@ -14890,6 +14890,18 @@ static int title_info(HWND h) {
     inspector_change(h, 0, L"Page template test");
     return IDOK;
 }
+static void close_sheet_in_prompt(void) {
+    HWND owner = workspace_find(SHEETS);
+    CHECK(owner && !GetWindowLongPtrW(owner, DWLP_USER));
+    CHECK(!choose_sheet_layer(0, NULL));
+    workspace_close(owner);
+    CHECK(!workspace_find(SHEETS));
+}
+
+static void edit_sheet_in_prompt(void) {
+    setstr(page(0), "name", "More recent change");
+}
+
 static void layout_page_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -14985,7 +14997,17 @@ static void layout_page_commands(void) {
     CHECK(ListBox_GetCurSel(GetDlgItem(h, 10)) == total + 1 && menu_enabled(LY_UP));
     command(UNDO);
     CHECK(count(property(plan(), "layout.sheets")) == total);
-    workspace_close(h);
+    expect_prompt(L"New Layout", NULL, IDYES);
+    before_prompt_answer = edit_sheet_in_prompt;
+    command(LY_NEW);
+    CHECK(!before_prompt_answer && is(page(0), "name", "More recent change"));
+    CHECK(count(property(plan(), "layout.sheets")) == total);
+    uint64_t layout_stamp = json_stamp(0, get(plan(), "layout"));
+    expect_prompt(L"New Layout", NULL, IDYES);
+    before_prompt_answer = close_sheet_in_prompt;
+    command(LY_NEW);
+    CHECK(!before_prompt_answer && !workspace_find(SHEETS));
+    CHECK(layout_stamp == json_stamp(0, get(plan(), "layout")));
     expect_prompt(L"Open Architect", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();

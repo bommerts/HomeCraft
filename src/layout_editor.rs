@@ -908,42 +908,221 @@ const RESIZE_ITEM: i32 = 3;
 const PAN_VIEWPORT: i32 = 4;
 const DRAW_SHAPE: i32 = 5;
 const SELECT_WINDOW: i32 = 6;
-#[repr(C)]
-#[derive(Copy, Clone)]
 struct SheetEditor {
-    pub owner: *mut c_void,
-    pub canvas: *mut c_void,
-    pub layout: *mut Json,
-    pub master: *mut Json,
-    pub clipboard: *mut Json,
-    pub clip_images: *mut Json,
-    pub original: *mut Json,
-    pub page: i32,
-    pub item: i32,
-    pub tool: i32,
-    pub initial: i32,
-    pub handle: i32,
-    pub selected: [bool; 2048],
-    pub snap: bool,
-    pub arming: bool,
-    pub space: bool,
-    pub updating: bool,
-    pub gesture: i32,
-    pub sheet: tagRECT,
-    pub start: V,
-    pub end: V,
-    pub offset: V,
-    pub drag_start: V,
-    pub guide_x: bool,
-    pub guide_y: bool,
-    pub guide: V,
-    pub zoom: f64,
-    pub placing: bool,
-    pub draft_stamp: u64,
-    pub document_stamp: u64,
-    pub applying: bool,
-    pub frame: DialogLayout,
+    owner: *mut c_void,
+    canvas: *mut c_void,
+    closed: std::rc::Rc<std::cell::Cell<bool>>,
+    layout: json::Owned,
+    master: json::Owned,
+    clipboard: json::Owned,
+    clip_images: json::Owned,
+    original: Option<json::Owned>,
+    page: i32,
+    item: i32,
+    tool: i32,
+    initial: i32,
+    handle: i32,
+    selected: [bool; 2048],
+    snap: bool,
+    arming: bool,
+    space: bool,
+    gesture: i32,
+    sheet: tagRECT,
+    start: V,
+    end: V,
+    offset: V,
+    drag_start: V,
+    guide_x: bool,
+    guide_y: bool,
+    guide: V,
+    zoom: f64,
+    placing: bool,
+    draft_stamp: u64,
+    document_stamp: u64,
+    drawing: Option<DrawingMark>,
+    frame: DialogLayout,
+    refresh_panels: bool,
 }
+
+impl SheetEditor {
+    fn new(layout: json::Owned, initial: i32, page: i32) -> Self {
+        let mut editor = Self {
+            owner: null_mut(),
+            canvas: null_mut(),
+            closed: std::rc::Rc::new(std::cell::Cell::new(false)),
+            master: page_template(layout.view()),
+            layout,
+            clipboard: json::Owned::empty_array(),
+            clip_images: json::Owned::empty_object(),
+            original: None,
+            page: -1,
+            item: -1,
+            tool: LY_SELECT,
+            initial,
+            handle: 0,
+            selected: [false; 2048],
+            snap: true,
+            arming: false,
+            space: false,
+            gesture: IDLE,
+            sheet: tagRECT::default(),
+            start: V::default(),
+            end: V::default(),
+            offset: V::default(),
+            drag_start: V::default(),
+            guide_x: false,
+            guide_y: false,
+            guide: V::default(),
+            zoom: 1.,
+            placing: false,
+            draft_stamp: 0,
+            document_stamp: 0,
+            drawing: None,
+            frame: DialogLayout::default(),
+            refresh_panels: false,
+        };
+        switch_sheet(&mut editor, page);
+        editor
+    }
+    fn page_view(&self) -> PlanRef<'_> {
+        if self.page < 0 {
+            self.master.view()
+        } else {
+            self.layout.view().field(c"sheets").at(self.page)
+        }
+    }
+    fn items(&self) -> PlanRef<'_> {
+        page_items(self.layout.view(), self.page_view())
+    }
+    fn item_view(&self) -> PlanRef<'_> {
+        self.items().at(self.item)
+    }
+    fn items_edit(&mut self) -> PlanEdit<'_> {
+        if self.page < 0 {
+            self.layout.edit().into_field(c"master")
+        } else {
+            self.layout
+                .edit()
+                .into_field(c"sheets")
+                .into_at(self.page)
+                .into_field(c"items")
+        }
+    }
+    fn item_index(&self, index: i32) -> Option<usize> {
+        let k = usize::try_from(index).ok()?;
+        (k < self.selected.len() && !self.items().at(index).is_null()).then_some(k)
+    }
+    fn current(&self) -> bool {
+        !self.closed.get() && self.drawing.is_some_and(DrawingMark::current)
+    }
+    fn cancel_items(&mut self, revert: bool) {
+        if let Some(original) = self.original.take().filter(|_| revert) {
+            if self.page < 0 {
+                self.layout.edit().replace(c"master", original)
+            } else {
+                self.layout
+                    .edit()
+                    .field(c"sheets")
+                    .at(self.page)
+                    .replace(c"items", original)
+            }
+        }
+    }
+}
+
+struct SheetHost {
+    editor: std::cell::RefCell<SheetEditor>,
+    closed: std::rc::Rc<std::cell::Cell<bool>>,
+    repaint: std::cell::Cell<bool>,
+    cancel: std::cell::Cell<bool>,
+    refreshing: std::cell::Cell<bool>,
+}
+
+impl SheetHost {
+    fn new(editor: SheetEditor) -> Self {
+        Self {
+            closed: editor.closed.clone(),
+            editor: std::cell::RefCell::new(editor),
+            repaint: std::cell::Cell::new(false),
+            cancel: std::cell::Cell::new(false),
+            refreshing: std::cell::Cell::new(false),
+        }
+    }
+    fn edit<T>(&self, f: impl FnOnce(&mut SheetEditor) -> T) -> Option<T> {
+        if self.closed.get() {
+            return None;
+        }
+        let mut editor = self.editor.try_borrow_mut().ok()?;
+        Some(f(&mut editor))
+    }
+
+    /// # Safety
+    /// This is a live session on its UI thread. A callback may destroy the
+    /// tab. Only use the canvas and owner while their session is open.
+    unsafe fn update<T>(&self, f: impl FnOnce(&mut SheetEditor) -> T) -> Option<T> {
+        let (result, owner, canvas, panels) = self.edit(|editor| {
+            let value = f(editor);
+            if self.cancel.replace(false) && !self.closed.get() && editor.gesture != IDLE {
+                unsafe { clear_drag(editor, true) }
+            }
+            (
+                value,
+                editor.owner,
+                editor.canvas,
+                std::mem::take(&mut editor.refresh_panels),
+            )
+        })?;
+        if self.closed.get() {
+            return None;
+        }
+        if self.repaint.replace(false) && !canvas.is_null() {
+            unsafe { InvalidateRect(canvas, null_mut(), 0) };
+        }
+        // The Layers panel reads the draft synchronously. Release the edit
+        // before refreshing it and coalesce repeated requests from the panel.
+        if panels && !self.refreshing.get() && !owner.is_null() {
+            let _refreshing = TemporaryCell::new(&self.refreshing, true);
+            let active = || !self.closed.get() && workspace_active() == owner;
+            if active() {
+                unsafe { layout_checks(GetMenu(app().main.get())) }
+            }
+            if active() {
+                unsafe { tools_refresh() }
+            }
+            if active() {
+                unsafe { browser_refresh(P_LAYERS, true) }
+            }
+            if active() {
+                unsafe { browser_refresh(P_PROJECT, false) }
+            }
+            if active() {
+                unsafe { status() }
+            }
+        }
+        (!self.closed.get()).then_some(result)
+    }
+
+    /// # Safety
+    /// The registered workspace receives Windows messages for this tab.
+    unsafe fn message(&self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        if matches!(msg, 2 | 130) {
+            self.closed.set(true);
+            return i64::from(msg == 2);
+        }
+        // SAFETY: the binding keeps the state alive for this whole call.
+        if let Some(result) =
+            unsafe { self.update(|editor| sheet_dialog(editor, window, msg, wp, lp)) }
+        {
+            return result;
+        }
+        if msg == 43 && wp == 25 && window.is_live() {
+            self.repaint.set(true);
+            return 1;
+        }
+        0
+    }
+}
+
 thread_local! {
     static ACTIVE_SHEET:std::cell::Cell<[i8;512]>=const {std::cell::Cell::new([0;512])};
 }
@@ -1033,141 +1212,146 @@ pub unsafe extern "C" fn layout_checks(menu: *mut c_void) {
     }
 }
 
-unsafe fn page_of(e: *mut SheetEditor) -> *mut Json {
-    return if (*e).page < 0 {
-        (*e).master
+// These pointers are only for legacy sheet operations. Each borrows
+// storage in the private draft, never in the active drawing.
+fn page_of(e: &mut SheetEditor) -> *mut Json {
+    if e.page < 0 {
+        e.master.as_mut_ptr()
     } else {
-        at(get((*e).layout, c"sheets".as_ptr().cast_mut()), (*e).page)
-    };
-}
-
-unsafe fn items_of(e: *mut SheetEditor) -> *mut Json {
-    return sheet_items((*e).layout, page_of(e));
-}
-
-unsafe fn primary(e: *mut SheetEditor) -> *mut Json {
-    return at(items_of(e), (*e).item);
-}
-
-unsafe fn selected_count0(e: *mut SheetEditor) -> i32 {
-    let mut n: i32 = 0;
-    let items: i32 = count(items_of(e));
-    {
-        let mut i: i32 = 0;
-        while (i < items && i < ((size_of::<[bool; 2048]>() / size_of::<bool>()) as i32)) {
-            if (*e).selected[i as usize] {
-                n += 1;
-            }
-            i += 1;
-        }
-    }
-    return n;
-}
-
-unsafe fn choose_one(e: *mut SheetEditor, i: i32) {
-    (*e).placing = false;
-    memset(
-        (&raw mut (*e).selected as *mut bool) as *mut c_void,
-        0,
-        size_of::<[bool; 2048]>(),
-    );
-    (*e).item = if i >= 0 && i < 2048 && !at(items_of(e), i).is_null() {
-        i
-    } else {
-        (-1i32)
-    };
-    if (*e).item >= 0 {
-        (*e).selected[(*e).item as usize] = true;
+        e.layout.edit().field(c"sheets").at(e.page).as_mut_ptr()
     }
 }
 
-unsafe fn home_sheet(e: *mut SheetEditor) {
-    (*e).zoom = 1.0f64;
-    (*e).offset = v(0.0f64, 0.0f64);
+fn items_of(e: &mut SheetEditor) -> *mut Json {
+    e.items_edit().as_mut_ptr()
+}
+fn primary(e: &mut SheetEditor) -> *mut Json {
+    let item = e.item;
+    e.items_edit().at(item).as_mut_ptr()
 }
 
-unsafe fn switch_sheet(e: *mut SheetEditor, page: i32) {
-    let n: i32 = count(get((*e).layout, c"sheets".as_ptr().cast_mut()));
-    (*e).page = clamp(page as f64, -1i32 as f64, (n - 1) as f64) as i32;
-    let id = if n != 0 {
-        PlanRef::from_raw(page_of(e)).text(c"id")
-    } else {
-        c""
-    };
-    ACTIVE_SHEET.set(fixed_text(id));
-    choose_one(e, -1i32);
+fn selected_count0(e: &SheetEditor) -> i32 {
+    e.selected
+        .iter()
+        .take(e.items().count() as usize)
+        .filter(|&&on| on)
+        .count() as i32
+}
+fn choose_one(e: &mut SheetEditor, index: i32) {
+    e.placing = false;
+    e.selected.fill(false);
+    e.item = -1;
+    if let Some(i) = e.item_index(index) {
+        e.selected[i] = true;
+        e.item = index
+    }
+}
+fn home_sheet(e: &mut SheetEditor) {
+    e.zoom = 1.;
+    e.offset = v(0., 0.)
+}
+fn switch_sheet(e: &mut SheetEditor, page: i32) {
+    if e.closed.get() {
+        return;
+    }
+    let n = e.layout.view().field(c"sheets").count();
+    e.page = page.clamp(-1, n - 1);
+    ACTIVE_SHEET.set(fixed_text(if n != 0 { e.page_view().id() } else { c"" }));
+    choose_one(e, -1);
     home_sheet(e);
-    (*e).arming = false;
-    (*e).tool = LY_SELECT;
+    e.arming = false;
+    e.tool = LY_SELECT;
+}
+fn rebuild_master(e: &mut SheetEditor) {
+    e.master = page_template(e.layout.view());
 }
 
-unsafe fn rebuild_master(e: *mut SheetEditor) {
-    drop((*e).master);
-    (*e).master = layout_page_zero((*e).layout);
-}
-
-// Layout edits share the document's bounded history, including pictures. A
-// change is committed on release, never midway through a drag.
-
-unsafe fn sync_sheet(e: *mut SheetEditor, force: bool) {
-    let stamp: u64 = json_stamp(0u64, get(plan(), c"layout".as_ptr().cast_mut()));
-    if ((*e).applying as i32) != 0
-        || (*e).gesture != IDLE
-        || (!force && stamp == (*e).document_stamp)
-    {
+/// # Safety
+/// Borrow the current drawing and library on the editor thread. Never
+/// replace a draft in the middle of a gesture.
+unsafe fn sync_sheet(e: &mut SheetEditor, force: bool) {
+    if e.closed.get() || e.gesture != IDLE {
         return;
     }
-    let l: *mut Json = layout_draft(plan());
-    if l.is_null() {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let stamp = drawing.field(c"layout").stamp(0);
+    if !force && stamp == e.document_stamp && e.drawing.is_some_and(DrawingMark::same_drawing) {
+        e.drawing = DrawingMark::capture();
         return;
     }
-    drop((*e).layout);
-    (*e).layout = l;
+    let Some(layout) = draft_layout(unsafe { PlanRef::from_raw(scene_library().data) }, drawing)
+    else {
+        e.drawing = None;
+        return;
+    };
+    e.layout = layout;
     rebuild_master(e);
-    switch_sheet(e, (*e).page);
-    (*e).draft_stamp = json_stamp(0u64, l);
-    (*e).document_stamp = stamp;
+    switch_sheet(e, e.page);
+    e.draft_stamp = e.layout.view().stamp(0);
+    e.document_stamp = stamp;
+    e.drawing = DrawingMark::capture();
 }
 
-unsafe fn remember_sheet(e: *mut SheetEditor) {
-    if (*e).page >= 0 {
-        ACTIVE_SHEET.set(fixed_text(PlanRef::from_raw(page_of(e)).text(c"id")));
-    }
-    if (*e).draft_stamp == json_stamp(0u64, (*e).layout) {
+/// # Safety
+/// The tab holds the only edit to its detached draft. Recheck the
+/// drawing after modal controls, before handing an owned copy to history.
+unsafe fn remember_sheet(e: &mut SheetEditor) {
+    if e.closed.get() {
         return;
     }
-    (*e).applying = true;
-    let draft: *mut Json = copy((*e).layout);
-    let mut ok: bool = apply_layout(plan(), draft);
-    if !ok {
-        drop(draft);
-    } else {
-        ok = commit_action(app().doc.as_ptr(), c"Edit layout".as_ptr().cast_mut());
+    let source = unsafe { PlanRef::from_raw(plan()) }
+        .field(c"layout")
+        .stamp(0);
+    if !e.current() || source != e.document_stamp {
+        unsafe { sync_sheet(e, true) }
+        return;
     }
+    if e.page >= 0 {
+        ACTIVE_SHEET.set(fixed_text(e.page_view().id()))
+    }
+    let stamp = e.layout.view().stamp(0);
+    if stamp == e.draft_stamp {
+        return;
+    }
+    let Some(draft) = e.layout.view().duplicate() else {
+        return;
+    };
+    // SAFETY: the private copy is independent of the plan. No drawing
+    // borrow survives commit, which can restore the previous snapshot.
+    let (drawing, library) = unsafe {
+        (
+            PlanEdit::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+        )
+    };
+    let ok = install_layout(drawing, library, draft)
+        && unsafe { commit_action(app().doc.as_ptr(), c"Edit layout".as_ptr().cast_mut()) };
     if ok {
-        unset((*e).layout, c"_pictures".as_ptr().cast_mut());
-        unset((*e).layout, c"_printLayers".as_ptr().cast_mut());
-        (*e).draft_stamp = json_stamp(0u64, (*e).layout);
-        (*e).document_stamp = json_stamp(0u64, get(plan(), c"layout".as_ptr().cast_mut()));
+        e.layout.edit().unset(c"_pictures");
+        e.layout.edit().unset(c"_printLayers");
+        e.draft_stamp = e.layout.view().stamp(0);
+        e.document_stamp = unsafe { PlanRef::from_raw(plan()) }
+            .field(c"layout")
+            .stamp(0);
+        e.drawing = DrawingMark::capture();
     } else {
-        select_one(null_mut::<Json>());
+        app().clear_selection();
+        unsafe { sync_sheet(e, true) }
     }
-    (*e).applying = false;
-    if !ok {
-        sync_sheet(e, true);
-    }
-    refresh();
-    if !ok {
-        warning(
-            (*e).owner,
-            wide_ptr!("This edit could not be saved. The previous layout was restored."),
-        );
+    unsafe { refresh() };
+    if !ok && !e.closed.get() {
+        unsafe {
+            warning(
+                e.owner,
+                wide_ptr!("This edit could not be saved. The previous layout was restored."),
+            )
+        };
     }
 }
 
-unsafe fn sheet_status(e: *mut SheetEditor, ok: bool) {
+unsafe fn sheet_status(e: &mut SheetEditor, ok: bool) {
     let s: *mut Json = page_of(e);
-    let b: PaperFrame = sheet_frame((*e).layout, s);
+    let b: PaperFrame = sheet_frame(e.layout.as_mut_ptr(), s);
     let mut hint: [i8; 1200] = [0; 1200];
     let mut wide0: [u16; 1200] = [0; 1200];
     let mut tip: *mut i8 =
@@ -1178,7 +1362,7 @@ unsafe fn sheet_status(e: *mut SheetEditor, ok: bool) {
         tip = c"A view or picture is unavailable. Relink or remove it before export."
             .as_ptr()
             .cast_mut();
-    } else if (*e).placing {
+    } else if e.placing {
         tip = c"Click to position the view. Esc keeps the suggested position."
             .as_ptr()
             .cast_mut();
@@ -1186,12 +1370,12 @@ unsafe fn sheet_status(e: *mut SheetEditor, ok: bool) {
         tip = c"The model has changed. Update the selected view to see the latest drawing."
             .as_ptr()
             .cast_mut();
-    } else if (*e).tool != LY_SELECT {
+    } else if e.tool != LY_SELECT {
         let actions: *mut Json = get(scene_library().data, c"actions".as_ptr().cast_mut());
         {
             let mut i: i32 = 0;
             'cycle1: while i < count(actions) {
-                if command_id(id(at(actions, i))) == (*e).tool {
+                if command_id(id(at(actions, i))) == e.tool {
                     tip = text(at(actions, i), c"hint".as_ptr().cast_mut());
                     break 'cycle1;
                 }
@@ -1209,20 +1393,22 @@ unsafe fn sheet_status(e: *mut SheetEditor, ok: bool) {
         text(s, c"name".as_ptr().cast_mut()),
         b.w,
         b.h,
-        100.0f64 * (*e).zoom,
+        100.0f64 * e.zoom,
         selected_count0(e),
         tip,
     );
     write_wide(&mut wide0, fixed_cstr(&hint));
-    SetDlgItemTextW((*e).owner, 26, &raw mut wide0 as *mut u16);
+    SetDlgItemTextW(e.owner, 26, &raw mut wide0 as *mut u16);
 }
 
-unsafe fn reload_sheet(e: *mut SheetEditor) {
-    let h: *mut c_void = (*e).owner;
-    let a: *mut Json = get((*e).layout, c"sheets".as_ptr().cast_mut());
+unsafe fn reload_sheet(e: &mut SheetEditor) {
+    if e.closed.get() {
+        return;
+    }
+    let h: *mut c_void = e.owner;
+    let a: *mut Json = get(e.layout.as_mut_ptr(), c"sheets".as_ptr().cast_mut());
     let items: *mut Json = items_of(e);
     let o: *mut Json = primary(e);
-    (*e).updating = true;
     {
         let mut k: i32 = 0;
         while k < 2 {
@@ -1248,7 +1434,7 @@ unsafe fn reload_sheet(e: *mut SheetEditor) {
                                     &raw mut buf as *mut i8,
                                     size_of::<[i8; 1024]>(),
                                     c"%s%s   %s".as_ptr().cast_mut(),
-                                    if (sheet_hidden((*e).layout, r) as i32) != 0 {
+                                    if (sheet_hidden(e.layout.as_mut_ptr(), r) as i32) != 0 {
                                         c"(Hidden) ".as_ptr().cast_mut()
                                     } else {
                                         c"".as_ptr().cast_mut()
@@ -1283,17 +1469,17 @@ unsafe fn reload_sheet(e: *mut SheetEditor) {
                     {
                         let mut i: i32 = 0;
                         while i < count(items) {
-                            if (i < 2048 && ((*e).selected[i as usize] as i32) != 0) {
+                            if (i < 2048 && (e.selected[i as usize] as i32) != 0) {
                                 ((SendMessageW(list, 389u32, 1u64, i as i64) as u32) as i32);
                             }
                             i += 1;
                         }
                     }
-                    if (*e).item >= 0 {
-                        ((SendMessageW(list, 414u32, (*e).item as u64, 0i64) as u32) as i32);
+                    if e.item >= 0 {
+                        ((SendMessageW(list, 414u32, e.item as u64, 0i64) as u32) as i32);
                     }
                 } else {
-                    ((SendMessageW(list, 390u32, ((*e).page + 1) as u64, 0i64) as u32) as i32);
+                    ((SendMessageW(list, 390u32, (e.page + 1) as u64, 0i64) as u32) as i32);
                 }
                 SendMessageW(list, 11u32, 1u64, 0i64);
                 InvalidateRect(list, null_mut::<tagRECT>(), 1);
@@ -1332,7 +1518,7 @@ unsafe fn reload_sheet(e: *mut SheetEditor) {
         while (i < ((size_of::<[i32; 6]>() / size_of::<i32>()) as i32)) {
             EnableWindow(
                 GetDlgItem(h, 13 + i),
-                page_available(page_actions[i as usize], (*e).page, count(a)) as i32,
+                page_available(page_actions[i as usize], e.page, count(a)) as i32,
             );
             i += 1;
         }
@@ -1349,82 +1535,110 @@ unsafe fn reload_sheet(e: *mut SheetEditor) {
         GetDlgItem(h, 37),
         ((app().doc.get().current < app().doc.get().last) as i32),
     );
-    CheckDlgButton(h, 38, (if ((*e).snap as i32) != 0 { 1 } else { 0 }) as u32);
+    CheckDlgButton(h, 38, (if (e.snap as i32) != 0 { 1 } else { 0 }) as u32);
     ((SendMessageW(
         GetDlgItem(h, 35),
         334u32,
-        (if (*e).tool == LY_SELECT {
+        (if e.tool == LY_SELECT {
             0
         } else {
-            (((*e).tool - LY_TEXT) + 1)
+            ((e.tool - LY_TEXT) + 1)
         }) as u64,
         0i64,
     ) as u32) as i32);
-    (*e).updating = false;
-    InvalidateRect((*e).canvas, null_mut::<tagRECT>(), 0);
-    if workspace_active() == h {
-        layout_checks(GetMenu(app().main.get()));
-        tools_refresh();
-        browser_refresh(P_LAYERS, true);
-        browser_refresh(P_PROJECT, false);
-        status();
+    if !e.closed.get() {
+        InvalidateRect(e.canvas, null_mut(), 0);
+        e.refresh_panels = true;
     }
 }
 
-/* The Layers panel reads the active draft, including page zero, and
-writes through the same undoable path as the layout editor. */
-
-#[no_mangle]
-pub unsafe extern "C" fn sheet_layer_items(selected0: *mut i32) -> *mut Json {
-    let h: *mut c_void = workspace_find(SHEETS);
-    let e: *mut SheetEditor = (if !h.is_null() && workspace_active() == h {
-        (GetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-        ) as *mut SheetEditor)
-    } else {
-        null_mut::<SheetEditor>()
-    });
-    if e.is_null() || (*e).layout.is_null() {
-        return null_mut::<Json>();
+/// # Safety
+/// Called by the editor thread with the current document loaded.
+pub(crate) unsafe fn with_sheet_layers<T>(read: impl FnOnce(PlanRef<'_>, i32) -> T) -> Option<T> {
+    let owner = workspace_find(SHEETS);
+    if owner.is_null() || owner != workspace_active() {
+        return None;
     }
-    sync_sheet(e, false);
-    if !selected0.is_null() {
-        (*selected0) = (*e).item;
-    }
-    return items_of(e);
+    let host = workspace_state::<SheetHost>(owner)?;
+    host.edit(|e| {
+        unsafe { sync_sheet(e, false) };
+        read(e.items(), e.item)
+    })
 }
 
+/// # Safety
+/// The optional output slot is writable. The result is borrowed for
+/// reading only until the next edit or window message.
 #[no_mangle]
-pub unsafe extern "C" fn choose_sheet_layer(index: i32, set_id: *mut i8) -> bool {
-    let h: *mut c_void = workspace_find(SHEETS);
-    let o: *mut Json = at(sheet_layer_items(null_mut::<i32>()), index);
-    let e: *mut SheetEditor = (if !h.is_null() {
-        (GetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-        ) as *mut SheetEditor)
-    } else {
-        null_mut::<SheetEditor>()
-    });
-    if o.is_null()
-        || e.is_null()
-        || (*e).gesture != IDLE
-        || ((*e).applying as i32) != 0
-        || (!set_id.is_null()
-            && (!is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut())
-                || ((*set_id as i32) != 0
-                    && find_id(get(plan(), c"layerSets".as_ptr().cast_mut()), set_id).is_null())))
-    {
+pub unsafe extern "C" fn sheet_layer_items(selected: *mut i32) -> *mut Json {
+    if !on_editor_thread() {
+        return null_mut();
+    }
+    unsafe {
+        with_sheet_layers(|items, index| {
+            if !selected.is_null() {
+                selected.write(index)
+            }
+            items.as_ptr().cast_mut()
+        })
+    }
+    .unwrap_or(null_mut())
+}
+
+/// # Safety
+/// The editor owns the active layout and drawing throughout this command.
+pub(crate) unsafe fn select_sheet_layer(index: i32, set: Option<&std::ffi::CStr>) -> bool {
+    let owner = workspace_find(SHEETS);
+    if owner.is_null() || workspace_active() != owner {
         return false;
     }
-    choose_one(e, index);
-    if !set_id.is_null() {
-        setstr(o, c"layerSetId".as_ptr().cast_mut(), set_id);
-        remember_sheet(e);
+    let Some(host) = workspace_state::<SheetHost>(owner) else {
+        return false;
+    };
+    // SAFETY: take one exclusive edit and keep the input valid across
+    // refresh by copying it into the draft before any call to the UI.
+    unsafe {
+        host.update(|e| {
+            if e.gesture != IDLE {
+                return false;
+            }
+            sync_sheet(e, false);
+            if !e.current() || e.item_index(index).is_none() {
+                return false;
+            }
+            if let Some(set) = set {
+                if !e.items().at(index).is(c"kind", c"plan")
+                    || (!set.is_empty()
+                        && PlanRef::from_raw(plan())
+                            .field(c"layerSets")
+                            .find_id(set)
+                            .is_null())
+                {
+                    return false;
+                }
+                e.items_edit().at(index).set_text(c"layerSetId", set);
+            }
+            choose_one(e, index);
+            if set.is_some() {
+                remember_sheet(e)
+            }
+            reload_sheet(e);
+            true
+        })
     }
-    reload_sheet(e);
-    return true;
+    .unwrap_or(false)
+}
+
+/// # Safety
+/// The optional layer set ID must be terminated. The current drawing is
+/// live and belongs to this editor thread.
+#[no_mangle]
+pub unsafe extern "C" fn choose_sheet_layer(index: i32, set_id: *mut i8) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
+    let set = (!set_id.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(set_id) }.to_owned());
+    unsafe { select_sheet_layer(index, set.as_deref()) }
 }
 
 #[no_mangle]
@@ -1505,13 +1719,13 @@ pub unsafe extern "C" fn title_block_dialog(owner: *mut c_void, block: *mut Json
     return inspect_settings(&raw mut ui);
 }
 
-unsafe fn page_properties(e: *mut SheetEditor, cmd: i32) -> bool {
+unsafe fn page_properties(e: &mut SheetEditor, cmd: i32) -> bool {
     let s: *mut Json = page_of(e);
-    let layout: *mut Json = (*e).layout;
+    let layout: *mut Json = e.layout.as_mut_ptr();
     let d: *mut Json = get(layout, c"defaults".as_ptr().cast_mut());
     let a: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-    if cmd == LY_TITLE || (cmd == LY_PAGE_INFO && (*e).page < 0) {
-        return title_block_dialog((*e).owner, get(layout, c"titleBlock".as_ptr().cast_mut()));
+    if cmd == LY_TITLE || (cmd == LY_PAGE_INFO && e.page < 0) {
+        return title_block_dialog(e.owner, get(layout, c"titleBlock".as_ptr().cast_mut()));
     }
     if cmd == LY_SETUP {
         let mut fields: [Setting; 5] = [Setting { page: wide_ptr!("Layout Pages"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Paper size"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Layout Pages"), path: c"orientation".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"landscape=Landscape|portrait=Portrait".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Layout Pages"), path: c"strip".as_ptr().cast_mut(), label: wide_ptr!("Title strip"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|right=Right|bottom=Bottom|none=None".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Layout Pages"), path: c"margin".as_ptr().cast_mut(), label: wide_ptr!("Border margin"), type_: PAPER_LENGTH, initial: 0.5f64, min: 0.1f64, max: 2.0f64, ..Default::default() }, Setting { page: wide_ptr!("Layout Pages"), path: c"_note".as_ptr().cast_mut(), label: wide_ptr!("Apply changes to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Every layout page".as_ptr().cast_mut(), ..Default::default() }];
@@ -1531,7 +1745,7 @@ unsafe fn page_properties(e: *mut SheetEditor, cmd: i32) -> bool {
             target: draft,
             fields: &raw mut fields as *mut Setting,
             count: ((size_of::<[Setting; 5]>() / size_of::<Setting>()) as i32),
-            owner: (*e).owner,
+            owner: e.owner,
             ..Default::default()
         };
         let ok: bool = inspect_settings(&raw mut ui);
@@ -1576,7 +1790,7 @@ unsafe fn page_properties(e: *mut SheetEditor, cmd: i32) -> bool {
                     }
                 }
                 rebuild_master(e);
-                adjust_paper(layout, (*e).master);
+                adjust_paper(layout, e.master.as_mut_ptr());
                 home_sheet(e);
             }
         }
@@ -1586,7 +1800,7 @@ unsafe fn page_properties(e: *mut SheetEditor, cmd: i32) -> bool {
     let mut setup: [Setting; 6] = [Setting { page: wide_ptr!("Paper"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Default paper"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Paper"), path: c"orientation".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"landscape=Landscape|portrait=Portrait".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Paper"), path: c"apply".as_ptr().cast_mut(), label: wide_ptr!("Apply paper to existing pages"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Paper"), path: c"strip".as_ptr().cast_mut(), label: wide_ptr!("Title strip"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|right=Right|bottom=Bottom|none=None".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Paper"), path: c"margin".as_ptr().cast_mut(), label: wide_ptr!("Margin"), type_: PAPER_LENGTH, initial: 0.5f64, min: 0.1f64, max: 2.0f64, ..Default::default() }, Setting { page: wide_ptr!("Paper"), path: c"border".as_ptr().cast_mut(), label: wide_ptr!("Draw border"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }];
     let mut props: [Setting; 8] = [Setting { page: wide_ptr!("Page"), path: c"name".as_ptr().cast_mut(), label: wide_ptr!("Page title"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"description".as_ptr().cast_mut(), label: wide_ptr!("Description"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"number".as_ptr().cast_mut(), label: wide_ptr!("Page number"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"customNumber".as_ptr().cast_mut(), label: wide_ptr!("Keep custom number"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"inTable".as_ptr().cast_mut(), label: wide_ptr!("Include in page table"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"noMaster".as_ptr().cast_mut(), label: wide_ptr!("Hide page template"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Paper"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"orientation".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"landscape=Landscape|portrait=Portrait".as_ptr().cast_mut(), ..Default::default() }];
     let defaults: bool = cmd == LY_PAGE_SETUP;
-    if !defaults && (*e).page < 0 {
+    if !defaults && e.page < 0 {
         return false;
     }
     let o: *mut Json = if (defaults as i32) != 0 { d } else { s };
@@ -1626,7 +1840,7 @@ unsafe fn page_properties(e: *mut SheetEditor, cmd: i32) -> bool {
         } else {
             ((size_of::<[Setting; 8]>() / size_of::<Setting>()) as i32)
         }),
-        owner: (*e).owner,
+        owner: e.owner,
         ..Default::default()
     };
     if !inspect_settings(&raw mut ui) {
@@ -1656,7 +1870,7 @@ unsafe fn page_properties(e: *mut SheetEditor, cmd: i32) -> bool {
         }
         unset(o, c"apply".as_ptr().cast_mut());
         rebuild_master(e);
-        adjust_paper(layout, (*e).master);
+        adjust_paper(layout, e.master.as_mut_ptr());
         home_sheet(e);
     } else {
         if (*text(o, c"number".as_ptr().cast_mut()) as i32) != 0
@@ -1690,7 +1904,7 @@ unsafe fn page_properties(e: *mut SheetEditor, cmd: i32) -> bool {
     return true;
 }
 
-unsafe fn layer_display(e: *mut SheetEditor) {
+unsafe fn layer_display(e: &mut SheetEditor) {
     let mut fields: [Setting; 6] = [
         Setting {
             page: wide_ptr!("Layers"),
@@ -1742,7 +1956,7 @@ unsafe fn layer_display(e: *mut SheetEditor) {
         },
     ];
     let draft: *mut Json = node(OBJECT);
-    let hidden: *mut Json = get((*e).layout, c"hidden".as_ptr().cast_mut());
+    let hidden: *mut Json = get(e.layout.as_mut_ptr(), c"hidden".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
         while i < count(hidden) {
@@ -1755,7 +1969,7 @@ unsafe fn layer_display(e: *mut SheetEditor) {
         target: draft,
         fields: fields.as_mut_ptr(),
         count: ((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32),
-        owner: (*e).owner,
+        owner: e.owner,
         ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
@@ -1796,18 +2010,18 @@ unsafe fn layer_display(e: *mut SheetEditor) {
             }
         }
         if count(next) != 0 {
-            put((*e).layout, c"hidden".as_ptr().cast_mut(), next);
+            put(e.layout.as_mut_ptr(), c"hidden".as_ptr().cast_mut(), next);
         } else {
-            unset((*e).layout, c"hidden".as_ptr().cast_mut());
+            unset(e.layout.as_mut_ptr(), c"hidden".as_ptr().cast_mut());
             drop(next);
         }
     }
     drop(draft);
 }
 
-unsafe fn edit_revision(e: *mut SheetEditor, choose: bool) {
-    let a: *mut Json = get((*e).layout, c"revisions".as_ptr().cast_mut());
-    let sheets: *mut Json = get((*e).layout, c"sheets".as_ptr().cast_mut());
+unsafe fn edit_revision(e: &mut SheetEditor, choose: bool) {
+    let a: *mut Json = get(e.layout.as_mut_ptr(), c"revisions".as_ptr().cast_mut());
+    let sheets: *mut Json = get(e.layout.as_mut_ptr(), c"sheets".as_ptr().cast_mut());
     let mut index: i32 = -1i32;
     if choose {
         let rows: *mut Json = node(ARRAY);
@@ -1846,7 +2060,7 @@ unsafe fn edit_revision(e: *mut SheetEditor, choose: bool) {
             0,
             wide_str!("Edit"),
         )
-        .show((*e).owner)
+        .show(e.owner)
             - 1;
         drop(rows);
         if index < (-1i32) {
@@ -1858,7 +2072,7 @@ unsafe fn edit_revision(e: *mut SheetEditor, choose: bool) {
     if r.is_null() {
         if count(a) >= 2048 {
             warning(
-                (*e).owner,
+                e.owner,
                 wide_ptr!("This layout already has 2,048 revisions."),
             );
             drop(draft);
@@ -1887,7 +2101,7 @@ unsafe fn edit_revision(e: *mut SheetEditor, choose: bool) {
             c"number".as_ptr().cast_mut(),
             &raw mut buf as *mut i8,
         );
-        if (*e).page >= 0 {
+        if e.page >= 0 {
             setstr(draft, c"sheetId".as_ptr().cast_mut(), id(page_of(e)));
         }
     }
@@ -1968,7 +2182,7 @@ unsafe fn edit_revision(e: *mut SheetEditor, choose: bool) {
         fields: &raw mut fields as *mut Setting,
         count: (((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32)
             - ((r == (null_mut::<c_void>() as *mut Json)) as i32)),
-        owner: (*e).owner,
+        owner: e.owner,
         ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
@@ -1977,7 +2191,7 @@ unsafe fn edit_revision(e: *mut SheetEditor, choose: bool) {
         } else {
             if r.is_null() {
                 r = create(
-                    (*e).layout,
+                    e.layout.as_mut_ptr(),
                     c"revisions".as_ptr().cast_mut(),
                     null_mut::<i8>(),
                 );
@@ -1987,7 +2201,7 @@ unsafe fn edit_revision(e: *mut SheetEditor, choose: bool) {
                 unset(r, c"sheetId".as_ptr().cast_mut());
             }
             setstr(
-                get((*e).layout, c"titleBlock".as_ptr().cast_mut()),
+                get(e.layout.as_mut_ptr(), c"titleBlock".as_ptr().cast_mut()),
                 c"revision".as_ptr().cast_mut(),
                 text(r, c"number".as_ptr().cast_mut()),
             );
@@ -2045,7 +2259,7 @@ unsafe fn drawing_layer_options(o: *mut Json) -> *mut Json {
     return options;
 }
 
-unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
+unsafe fn edit_item(e: &mut SheetEditor, cmd: i32) {
     let o: *mut Json = primary(e);
     if o.is_null() {
         return;
@@ -2072,7 +2286,7 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
     {
         let mut sum: bool = flag(o, c"sumSimilar".as_ptr().cast_mut());
         schedule_options(
-            (*e).owner,
+            e.owner,
             o,
             text(o, c"scheduleId".as_ptr().cast_mut()),
             &raw mut sum,
@@ -2082,7 +2296,7 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
     if (is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) as i32) != 0
         && cmd == LY_EDIT
     {
-        edit_note_text((*e).owner, o, false);
+        edit_note_text(e.owner, o, false);
         return;
     }
     let mut f: [Setting; 32] = [Setting::default(); 32];
@@ -2644,7 +2858,7 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
         target: o,
         fields: &raw mut f as *mut Setting,
         count: n,
-        owner: (*e).owner,
+        owner: e.owner,
         initial_page: if cmd == LY_FRAME {
             tab
         } else {
@@ -2699,20 +2913,20 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
     drop(sources);
 }
 
-unsafe fn refresh_primary(e: *mut SheetEditor) {
-    if ((*e).item >= 0
-        && (*e).item < 2048
-        && ((*e).selected[(*e).item as usize] as i32) != 0
+unsafe fn refresh_primary(e: &mut SheetEditor) {
+    if (e.item >= 0
+        && e.item < 2048
+        && (e.selected[e.item as usize] as i32) != 0
         && !primary(e).is_null())
     {
         return;
     }
-    (*e).item = -1i32;
+    e.item = -1i32;
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(items_of(e)) {
-            if (i < 2048 && ((*e).selected[i as usize] as i32) != 0) {
-                (*e).item = i;
+            if (i < 2048 && (e.selected[i as usize] as i32) != 0) {
+                e.item = i;
                 break 'cycle1;
             }
             i += 1;
@@ -2720,7 +2934,7 @@ unsafe fn refresh_primary(e: *mut SheetEditor) {
     }
 }
 
-unsafe fn copy_items(e: *mut SheetEditor) -> bool {
+unsafe fn copy_items(e: &mut SheetEditor) -> bool {
     if selected_count0(e) == 0 {
         return false;
     }
@@ -2729,39 +2943,43 @@ unsafe fn copy_items(e: *mut SheetEditor) -> bool {
     {
         let mut i: i32 = 0;
         while i < count(a) {
-            if (i < 2048 && ((*e).selected[i as usize] as i32) != 0) {
+            if (i < 2048 && (e.selected[i as usize] as i32) != 0) {
                 push(items, copy(at(a, i)));
             }
             i += 1;
         }
     }
-    let pictures: *mut Json = copy_sheet_pictures((*e).layout, items);
+    let pictures: *mut Json = copy_sheet_pictures(e.layout.as_mut_ptr(), items);
     if pictures.is_null() {
         drop(items);
-        warning((*e).owner, wide_ptr!("Could not copy the selection. Check for missing pictures or more than 12 MB of pictures."));
+        warning(e.owner, wide_ptr!("Could not copy the selection. Check for missing pictures or more than 12 MB of pictures."));
         return false;
     }
-    drop((*e).clipboard);
-    drop((*e).clip_images);
-    (*e).clipboard = items;
-    (*e).clip_images = pictures;
+    // SAFETY: the selection and its pictures were freshly copied.
+    let items = json::Owned::take_root(items);
+    let pictures = json::Owned::take_root(pictures);
+    let (Some(items), Some(pictures)) = (items, pictures) else {
+        return false;
+    };
+    e.clipboard = items;
+    e.clip_images = pictures;
     return true;
 }
 
-unsafe fn paste_items(e: *mut SheetEditor, hold: bool) {
+unsafe fn paste_items(e: &mut SheetEditor, hold: bool) {
     let a: *mut Json = items_of(e);
-    if a.is_null() || (*a).kind != ARRAY || count((*e).clipboard) == 0 {
+    if a.is_null() || (*a).kind != ARRAY || count(e.clipboard.as_mut_ptr()) == 0 {
         return;
     }
-    if count(a) + count((*e).clipboard) > 2048 {
-        warning((*e).owner, wide_ptr!("A page can hold up to 2,048 items."));
+    if count(a) + count(e.clipboard.as_mut_ptr()) > 2048 {
+        warning(e.owner, wide_ptr!("A page can hold up to 2,048 items."));
         return;
     }
-    let items: *mut Json = copy((*e).clipboard);
-    if !paste_sheet_pictures((*e).layout, items, (*e).clip_images) {
+    let items: *mut Json = copy(e.clipboard.as_mut_ptr());
+    if !paste_sheet_pictures(e.layout.as_mut_ptr(), items, e.clip_images.as_mut_ptr()) {
         drop(items);
         warning(
-            (*e).owner,
+            e.owner,
             wide_ptr!("These pictures would exceed the layout limit of 256 pictures or 12 MB."),
         );
         return;
@@ -2777,12 +2995,12 @@ unsafe fn paste_items(e: *mut SheetEditor, hold: bool) {
         'cycle1: while i < count(items) {
             {
                 let o: *mut Json = create(
-                    if (*e).page < 0 {
-                        (*e).layout
+                    if e.page < 0 {
+                        e.layout.as_mut_ptr()
                     } else {
                         page_of(e)
                     },
-                    if (*e).page < 0 {
+                    if e.page < 0 {
                         c"master".as_ptr().cast_mut()
                     } else {
                         c"items".as_ptr().cast_mut()
@@ -2795,12 +3013,12 @@ unsafe fn paste_items(e: *mut SheetEditor, hold: bool) {
                 unset(at(items, i), c"id".as_ptr().cast_mut());
                 merge_fields(o, at(items, i));
                 setxy(o, add(xy(o), delta));
-                (*e).item = {
+                e.item = {
                     let old = next;
                     next += 1;
                     old
                 };
-                (*e).selected[(*e).item as usize] = true;
+                e.selected[e.item as usize] = true;
             }
             i += 1;
         }
@@ -2808,7 +3026,7 @@ unsafe fn paste_items(e: *mut SheetEditor, hold: bool) {
     drop(items);
 }
 
-unsafe fn arrange_items(e: *mut SheetEditor, cmd: i32) {
+unsafe fn arrange_items(e: &mut SheetEditor, cmd: i32) {
     let a: *mut Json = items_of(e);
     let n: i32 = count(a);
     let total: i32 = selected_count0(e);
@@ -2830,7 +3048,7 @@ unsafe fn arrange_items(e: *mut SheetEditor, cmd: i32) {
                     {
                         let mut i: i32 = 0;
                         while i < count(a) {
-                            if ((*e).selected[i as usize] as i32) == (sel as i32) {
+                            if (e.selected[i as usize] as i32) == (sel as i32) {
                                 (*reorder.offset(pos as isize)) = at(a, i);
                                 pos += 1;
                             }
@@ -2852,7 +3070,7 @@ unsafe fn arrange_items(e: *mut SheetEditor, cmd: i32) {
         {
             let mut i: i32 = 1;
             while i < total {
-                (*e).selected[(index + i) as usize] = true;
+                e.selected[(index + i) as usize] = true;
                 i += 1;
             }
         }
@@ -2873,8 +3091,8 @@ unsafe fn arrange_items(e: *mut SheetEditor, cmd: i32) {
     {
         let mut i: i32 = 0;
         while i < count(a) {
-            if (*e).selected[i as usize] {
-                let b: Bounds = sheet_bounds((*e).layout, page_of(e), at(a, i));
+            if e.selected[i as usize] {
+                let b: Bounds = sheet_bounds(e.layout.as_mut_ptr(), page_of(e), at(a, i));
                 (*rects.offset(i as isize)) = b;
                 include(&raw mut all, b.lo);
                 include(&raw mut all, b.hi);
@@ -3453,7 +3671,10 @@ unsafe fn send_options(
     return ok;
 }
 
-unsafe fn send_layout_view(owner: *mut c_void, cmd: i32) {
+unsafe fn send_layout_view(owner: *mut c_void, cmd: i32, editing: Option<&mut SheetEditor>) {
+    let Some(start) = DocumentMark::capture() else {
+        return;
+    };
     let mut layout: *mut Json = layout_draft(plan());
     if layout.is_null() {
         warning(
@@ -3479,7 +3700,10 @@ unsafe fn send_layout_view(owner: *mut c_void, cmd: i32) {
     };
     let current = pose.as_mut().map_or(null_mut(), json::Owned::as_mut_ptr);
     'to_done: {
-        if !send_options(owner, options, layout, cmd, current) {
+        if !send_options(owner, options, layout, cmd, current)
+            || !start.current()
+            || editing.as_ref().is_some_and(|e| e.closed.get())
+        {
             break 'to_done;
         }
         let show: bool = flag(options, c"show".as_ptr().cast_mut());
@@ -3629,38 +3853,26 @@ unsafe fn send_layout_view(owner: *mut c_void, cmd: i32) {
             );
             break 'to_done;
         }
+        let key = PlanRef::from_raw(plan())
+            .property(c"layout.sheets")
+            .at(index)
+            .id()
+            .to_owned();
+        let saved = DrawingMark::capture();
         refresh();
-        let dest: *mut Json = at(
-            property(plan(), c"layout.sheets".as_ptr().cast_mut()),
-            index,
-        );
+        if !saved.is_some_and(DrawingMark::current)
+            || editing.as_ref().is_some_and(|e| e.closed.get())
+        {
+            break 'to_done;
+        }
         if show {
-            if !show_layout_page(id(dest)) {
+            if !present_sheet(&key, editing, Some((all, cmd))) {
                 warning(
                     owner,
                     wide_ptr!("The view was saved. Close an unused tab to open the layout."),
                 );
                 break 'to_done;
             }
-            let h: *mut c_void = workspace_find(SHEETS);
-            let e: *mut SheetEditor = (GetWindowLongPtrW(
-                h,
-                ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            ) as *mut SheetEditor);
-            choose_one(e, count(items_of(e)) - 1);
-            if all {
-                {
-                    let mut i: i32 = 1;
-                    while i < 4 && (*e).item >= i {
-                        (*e).selected[((*e).item - i) as usize] = true;
-                        i += 1;
-                    }
-                }
-            }
-            (*e).placing = !all && cmd != LY_3D && !primary(e).is_null();
-            (*e).end = xy(primary(e));
-            reload_sheet(e);
-            SetFocus((*e).canvas);
         } else {
             SetWindowTextW(app().status.get(), wide_ptr!("View sent to layout."));
         }
@@ -3836,7 +4048,7 @@ unsafe fn change_drawing_view(o: *mut Json, key: *mut i8, fit: bool) {
     }
 }
 
-unsafe fn relink_view(e: *mut SheetEditor) {
+unsafe fn relink_view(e: &mut SheetEditor) {
     let o: *mut Json = primary(e);
     let floor0: bool = is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut());
     if !floor0
@@ -3861,7 +4073,7 @@ unsafe fn relink_view(e: *mut SheetEditor) {
         if start < 0 { 0 } else { start },
         wide_str!("Choose"),
     )
-    .show((*e).owner);
+    .show(e.owner);
     if index >= 0 && index != start {
         let key: *mut i8 = id(at(rows, index));
         if floor0 {
@@ -3889,22 +4101,26 @@ unsafe fn relink_view(e: *mut SheetEditor) {
     drop(rows);
 }
 
-unsafe fn add_table(e: *mut SheetEditor) {
+unsafe fn add_table(e: &mut SheetEditor) {
     let mut sum: bool = false;
-    let key: *mut i8 = choose_schedule((*e).owner, &raw mut sum);
+    let key: *mut i8 = choose_schedule(e.owner, &raw mut sum);
     if key.is_null() {
         return;
     }
     let a: *mut Json = items_of(e);
-    let sheets: *mut Json = get((*e).layout, c"sheets".as_ptr().cast_mut());
+    let sheets: *mut Json = get(e.layout.as_mut_ptr(), c"sheets".as_ptr().cast_mut());
     let start: i32 = count(sheets);
     let n: i32 = count(a);
     if n >= 2048 {
-        warning((*e).owner, wide_ptr!("A page can hold up to 2,048 items."));
+        warning(e.owner, wide_ptr!("A page can hold up to 2,048 items."));
         return;
     }
-    if (*e).page < 0 {
-        let o: *mut Json = create((*e).layout, c"master".as_ptr().cast_mut(), null_mut::<i8>());
+    if e.page < 0 {
+        let o: *mut Json = create(
+            e.layout.as_mut_ptr(),
+            c"master".as_ptr().cast_mut(),
+            null_mut::<i8>(),
+        );
         setstr(
             o,
             c"kind".as_ptr().cast_mut(),
@@ -3919,7 +4135,7 @@ unsafe fn add_table(e: *mut SheetEditor) {
         if t.is_null() || (flag(t, c"limited".as_ptr().cast_mut()) as i32) != 0 {
             remove_at(a, n);
             warning(
-                (*e).owner,
+                e.owner,
                 wide_ptr!("This schedule is unavailable or too large."),
             );
             return;
@@ -3932,56 +4148,58 @@ unsafe fn add_table(e: *mut SheetEditor) {
         let size: V = schedule_dimensions(t, o, true);
         setnum(o, c"w".as_ptr().cast_mut(), size.x);
         setnum(o, c"h".as_ptr().cast_mut(), size.y);
-        free_position((*e).layout, page_of(e), o);
-    } else if !schedule_on_sheets((*e).layout, (*e).page, key, sum) {
+        free_position(e.layout.as_mut_ptr(), page_of(e), o);
+    } else if !schedule_on_sheets(e.layout.as_mut_ptr(), e.page, key, sum) {
         warning(
-            (*e).owner,
+            e.owner,
             wide_ptr!(
                 "The schedule does not fit on these pages. Check the paper size and page count."
             ),
         );
         return;
     } else if count(a) == n && count(sheets) > start {
-        switch_sheet(e, (*e).page + 1);
+        switch_sheet(e, e.page + 1);
     }
-    choose_one(e, count(items_of(e)) - 1);
+    let last = e.items().count() - 1;
+    choose_one(e, last);
 }
 
-unsafe fn add_picture(e: *mut SheetEditor) {
+unsafe fn add_picture(e: &mut SheetEditor) {
     let path: *mut u16 = select_path(false, null_mut::<u16>(), picture_filter());
     if path.is_null() {
         return;
     }
-    let added: bool = layout_picture((*e).layout, page_of(e), path, v(1.0f64, 1.0f64));
+    let added: bool = layout_picture(e.layout.as_mut_ptr(), page_of(e), path, v(1.0f64, 1.0f64));
     free(path as *mut c_void);
     if !added {
         warning(
-            (*e).owner,
+            e.owner,
             wide_ptr!(
                 "Could not load the picture. Check the format and the 12 MB layout picture limit."
             ),
         );
         return;
     }
-    choose_one(e, count(items_of(e)) - 1);
-    free_position((*e).layout, page_of(e), primary(e));
+    let last = e.items().count() - 1;
+    choose_one(e, last);
+    free_position(e.layout.as_mut_ptr(), page_of(e), primary(e));
 }
 
-unsafe fn zoom_at(e: *mut SheetEditor, factor: f64, pos: V) {
+unsafe fn zoom_at(e: &mut SheetEditor, factor: f64, pos: V) {
     let mut r: tagRECT = tagRECT::default();
-    GetClientRect((*e).canvas, &raw mut r);
-    let fit: f64 = fit_density(r, sheet_frame((*e).layout, page_of(e)));
-    let z: f64 = clamp((*e).zoom * fit * factor, 4.0f64, 600.0f64) / fit;
+    GetClientRect(e.canvas, &raw mut r);
+    let fit: f64 = fit_density(r, sheet_frame(e.layout.as_mut_ptr(), page_of(e)));
+    let z: f64 = clamp(e.zoom * fit * factor, 4.0f64, 600.0f64) / fit;
     let center: V = v((r.right as f64) * 0.5f64, (r.bottom as f64) * 0.5f64);
     let shift: V = sub(pos, center);
-    (*e).offset = sub(shift, mul(sub(shift, (*e).offset), z / (*e).zoom));
-    (*e).zoom = z;
-    InvalidateRect((*e).canvas, null_mut::<tagRECT>(), 0);
+    e.offset = sub(shift, mul(sub(shift, e.offset), z / e.zoom));
+    e.zoom = z;
+    InvalidateRect(e.canvas, null_mut::<tagRECT>(), 0);
 }
 
-unsafe fn zoom_center(e: *mut SheetEditor, factor: f64) {
+unsafe fn zoom_center(e: &mut SheetEditor, factor: f64) {
     let mut r: tagRECT = tagRECT::default();
-    GetClientRect((*e).canvas, &raw mut r);
+    GetClientRect(e.canvas, &raw mut r);
     zoom_at(
         e,
         factor,
@@ -3989,25 +4207,27 @@ unsafe fn zoom_center(e: *mut SheetEditor, factor: f64) {
     );
 }
 
-unsafe fn action(e: *mut SheetEditor, cmd: i32) {
-    if cmd == 0 || (*e).gesture != IDLE {
+unsafe fn action(e: &mut SheetEditor, cmd: i32) {
+    if cmd == 0 || e.gesture != IDLE {
         return;
     }
-    let layout: *mut Json = (*e).layout;
+    let layout: *mut Json = e.layout.as_mut_ptr();
     let a: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
     let items: *mut Json = items_of(e);
     let o: *mut Json = primary(e);
-    let index: i32 = (*e).page;
-    let h: *mut c_void = (*e).owner;
+    let index: i32 = e.page;
+    let h: *mut c_void = e.owner;
     if cmd != LY_ZOOM_IN && cmd != LY_ZOOM_OUT && cmd != LY_FIT {
-        (*e).arming = false;
-        (*e).placing = false;
+        e.arming = false;
+        e.placing = false;
     }
     if (cmd >= LY_TEXT && cmd <= LY_REVISIONS) || cmd == LY_SELECT {
-        (*e).tool = cmd;
+        e.tool = cmd;
         choose_one(e, -1i32);
         reload_sheet(e);
-        SetFocus((*e).canvas);
+        if !e.closed.get() {
+            SetFocus(e.canvas);
+        }
         return;
     }
     if cmd >= LY_LEFT_ALIGN && cmd <= LY_SPREAD_V {
@@ -4021,7 +4241,7 @@ return;
 },
 LY_FIT => {
 home_sheet(e);
-InvalidateRect((*e).canvas, null_mut::<tagRECT>(), 0);
+InvalidateRect(e.canvas, null_mut::<tagRECT>(), 0);
 return;
 },
 LY_UNDO | LY_REDO => {
@@ -4077,7 +4297,7 @@ break 'cases1;
 },
 LY_CHANGE => {
 {
-let next: i32 = choose_page(h, layout, (*e).page, true);
+let next: i32 = choose_page(h, layout, e.page, true);
 if  next >= (-1i32)  {
 switch_sheet(e, next);
 }
@@ -4122,7 +4342,7 @@ layer_display(e);
 let mut i: i32 = 0;
 while  i < count(items)  {
 if ( i < 2048  &&  (sheet_hidden(layout, at(items, i)) as i32) != 0 ) {
-(*(( &raw mut (*e).selected  as *mut bool)).offset(i as isize)) = false;
+e.selected[i as usize] = false;
 }
 i += 1;
 }
@@ -4130,7 +4350,7 @@ i += 1;
 refresh_primary(e);
 },
 LY_SEND | LY_PLAN | LY_3D | LY_ELEVATION => {
-send_layout_view((*e).owner, cmd);
+send_layout_view(e.owner,cmd,Some(e));
 return;
 },
 LY_RELINK => {
@@ -4186,7 +4406,7 @@ let columns: i32 = schedule_columns(table, draft);
 setnum(draft, c"w".as_ptr().cast_mut(), clamp( ( dim .x -  0.25f64 * ((columns - 1) as f64) ) / (columns as f64) , 0.1f64, 240.0f64));
 }
 setnum(draft, c"h".as_ptr().cast_mut(),  schedule_dimensions(table, draft, true) .y);
-(* (*items).child .offset((*e).item as isize)) = draft;
+(* (*items).child .offset(e.item as isize)) = draft;
 drop(o);
 break 'cases1;
 }
@@ -4261,7 +4481,7 @@ return;
 {
 let mut i: i32 =  count(items) - 1 ;
 while  i >= 0  {
-if ( i < 2048  &&  ( *(( &raw mut (*e).selected  as *mut bool)).offset(i as isize)  as i32) != 0 ) {
+if ( i < 2048  &&  ( e.selected[i as usize]  as i32) != 0 ) {
 remove_at(items, i);
 }
 i -= 1;
@@ -4275,7 +4495,7 @@ choose_one(e,  -1i32 );
 let mut i: i32 = 0;
 while  i < count(items)  {
 if   i < 2048  && !sheet_hidden(layout, at(items, i))  {
-(*(( &raw mut (*e).selected  as *mut bool)).offset(i as isize)) = true;
+e.selected[i as usize] = true;
 }
 i += 1;
 }
@@ -4317,24 +4537,24 @@ unsafe fn pop_command(m: *mut c_void, cmd: i32, caption: *mut u16, enabled: bool
     );
 }
 
-unsafe fn page_popup(m: *mut c_void, e: *mut SheetEditor) {
-    let n: i32 = count(get((*e).layout, c"sheets".as_ptr().cast_mut()));
+unsafe fn page_popup(m: *mut c_void, e: &mut SheetEditor) {
+    let n: i32 = count(get(e.layout.as_mut_ptr(), c"sheets".as_ptr().cast_mut()));
     pop_command(
         m,
         LY_MASTER,
-        if (*e).page < 0 {
+        if e.page < 0 {
             wide_ptr!("Return to pages")
         } else {
             null_mut::<u16>()
         },
-        n > 0 || (*e).page >= 0,
+        n > 0 || e.page >= 0,
     );
     pop_command(m, LY_CHANGE, null_mut::<u16>(), n > 0);
     pop_command(
         m,
         LY_SHEET_SETUP,
         wide_ptr!("Page information..."),
-        (*e).page >= 0,
+        e.page >= 0,
     );
     pop_command(m, 0, null_mut::<u16>(), false);
     let mut cmds: [i32; 10] = [
@@ -4354,7 +4574,7 @@ unsafe fn page_popup(m: *mut c_void, e: *mut SheetEditor) {
         while (i < ((size_of::<[i32; 10]>() / size_of::<i32>()) as i32)) {
             {
                 let cmd: i32 = cmds[i as usize];
-                let enabled: bool = page_available(cmd, (*e).page, n);
+                let enabled: bool = page_available(cmd, e.page, n);
                 pop_command(
                     m,
                     cmd,
@@ -4370,10 +4590,10 @@ unsafe fn page_popup(m: *mut c_void, e: *mut SheetEditor) {
         }
     }
     pop_command(m, 0, null_mut::<u16>(), false);
-    pop_command(m, LY_SHEET_PDF, null_mut::<u16>(), (*e).page >= 0);
+    pop_command(m, LY_SHEET_PDF, null_mut::<u16>(), e.page >= 0);
 }
 
-unsafe fn view_popup(m: *mut c_void, e: *mut SheetEditor) {
+unsafe fn view_popup(m: *mut c_void, e: &mut SheetEditor) {
     let mut cmds: [i32; 8] = [
         LY_PLAN,
         LY_3D,
@@ -4384,7 +4604,7 @@ unsafe fn view_popup(m: *mut c_void, e: *mut SheetEditor) {
         LY_LIVE,
         LY_PLOTS,
     ];
-    let n: i32 = count(get((*e).layout, c"sheets".as_ptr().cast_mut()));
+    let n: i32 = count(get(e.layout.as_mut_ptr(), c"sheets".as_ptr().cast_mut()));
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[i32; 8]>() / size_of::<i32>()) as i32)) {
@@ -4392,14 +4612,14 @@ unsafe fn view_popup(m: *mut c_void, e: *mut SheetEditor) {
                 m,
                 cmds[i as usize],
                 null_mut::<u16>(),
-                page_available(cmds[i as usize], (*e).page, n),
+                page_available(cmds[i as usize], e.page, n),
             );
             i += 1;
         }
     }
 }
 
-unsafe fn popup(e: *mut SheetEditor, button: i32, mut point0: tagPOINT) {
+unsafe fn popup(e: &mut SheetEditor, button: i32, mut point0: tagPOINT) {
     let menu: *mut c_void = CreatePopupMenu();
     if menu.is_null() {
         return;
@@ -4482,7 +4702,7 @@ unsafe fn popup(e: *mut SheetEditor, button: i32, mut point0: tagPOINT) {
             menu,
             LY_PASTE,
             wide_ptr!("Paste\tCtrl+V"),
-            count((*e).clipboard) > 0,
+            count(e.clipboard.as_mut_ptr()) > 0,
         );
         pop_command(menu, LY_DUP_ITEMS, wide_ptr!("Duplicate"), n > 0);
         pop_command(menu, LY_REMOVE, wide_ptr!("Remove\tDel"), n > 0);
@@ -4539,13 +4759,13 @@ unsafe fn popup(e: *mut SheetEditor, button: i32, mut point0: tagPOINT) {
     }
     if button != 0 {
         let mut r: tagRECT = tagRECT::default();
-        GetWindowRect(GetDlgItem((*e).owner, button), &raw mut r);
+        GetWindowRect(GetDlgItem(e.owner, button), &raw mut r);
         point0 = tagPOINT {
             x: r.left,
             y: r.bottom,
         };
     }
-    let cmd: i32 = native_popup(menu, (256 | 2) as u32, point0.x, point0.y, (*e).owner);
+    let cmd: i32 = native_popup(menu, (256 | 2) as u32, point0.x, point0.y, e.owner);
     DestroyMenu(menu);
     action(e, cmd);
 }
@@ -4553,46 +4773,46 @@ unsafe fn popup(e: *mut SheetEditor, button: i32, mut point0: tagPOINT) {
 /* GDI maps each axis to the rounded paper rectangle. Keep grips and
 pointer coordinates on that same rectangle even between paint messages. */
 
-unsafe fn paper_scale(e: *mut SheetEditor) -> V {
-    let b: PaperFrame = sheet_frame((*e).layout, page_of(e));
+unsafe fn paper_scale(e: &mut SheetEditor) -> V {
+    let b: PaperFrame = sheet_frame(e.layout.as_mut_ptr(), page_of(e));
     return v(
-        fmax(1.0f64, ((*e).sheet.right - (*e).sheet.left) as f64) / b.w,
-        fmax(1.0f64, ((*e).sheet.bottom - (*e).sheet.top) as f64) / b.h,
+        fmax(1.0f64, (e.sheet.right - e.sheet.left) as f64) / b.w,
+        fmax(1.0f64, (e.sheet.bottom - e.sheet.top) as f64) / b.h,
     );
 }
 
-unsafe fn paper_zoom(e: *mut SheetEditor) -> f64 {
+unsafe fn paper_zoom(e: &mut SheetEditor) -> f64 {
     return paper_scale(e).x;
 }
 
-unsafe fn to_paper(e: *mut SheetEditor, p: V) -> V {
+unsafe fn to_paper(e: &mut SheetEditor, p: V) -> V {
     let k: V = paper_scale(e);
     return v(
-        (p.x - ((*e).sheet.left as f64)) / k.x,
-        (p.y - ((*e).sheet.top as f64)) / k.y,
+        (p.x - (e.sheet.left as f64)) / k.x,
+        (p.y - (e.sheet.top as f64)) / k.y,
     );
 }
 
-unsafe fn sheet_px(e: *mut SheetEditor, p: V) -> tagPOINT {
+unsafe fn sheet_px(e: &mut SheetEditor, p: V) -> tagPOINT {
     let k: V = paper_scale(e);
     return tagPOINT {
         x: clamp(
-            round(((*e).sheet.left as f64) + p.x * k.x),
+            round((e.sheet.left as f64) + p.x * k.x),
             -8000000i32 as f64,
             8000000.0f64,
         ) as i32,
         y: clamp(
-            round(((*e).sheet.top as f64) + p.y * k.y),
+            round((e.sheet.top as f64) + p.y * k.y),
             -8000000i32 as f64,
             8000000.0f64,
         ) as i32,
     };
 }
 
-unsafe fn grip_at(e: *mut SheetEditor, p: V) -> i32 {
+unsafe fn grip_at(e: &mut SheetEditor, p: V) -> i32 {
     let mut grips: [V; 8] = [V::default(); 8];
     let n: i32 = sheet_grips(
-        (*e).layout,
+        e.layout.as_mut_ptr(),
         page_of(e),
         primary(e),
         &raw mut grips as *mut V,
@@ -4609,7 +4829,7 @@ unsafe fn grip_at(e: *mut SheetEditor, p: V) -> i32 {
     return -1i32;
 }
 
-unsafe fn overlay(e: *mut SheetEditor, dc: *mut c_void) {
+unsafe fn overlay(e: &mut SheetEditor, dc: *mut c_void) {
     let saved: i32 = SaveDC(dc);
     if saved == 0 {
         return;
@@ -4625,10 +4845,10 @@ unsafe fn overlay(e: *mut SheetEditor, dc: *mut c_void) {
         let mut i: i32 = 0;
         while i < count(items) {
             if (i < 2048
-                && ((*e).selected[i as usize] as i32) != 0
-                && !sheet_hidden((*e).layout, at(items, i)))
+                && (e.selected[i as usize] as i32) != 0
+                && !sheet_hidden(e.layout.as_mut_ptr(), at(items, i)))
             {
-                let b: Bounds = sheet_bounds((*e).layout, s, at(items, i));
+                let b: Bounds = sheet_bounds(e.layout.as_mut_ptr(), s, at(items, i));
                 let lo: tagPOINT = sheet_px(e, b.lo);
                 let hi: tagPOINT = sheet_px(e, b.hi);
                 Rectangle(
@@ -4642,13 +4862,13 @@ unsafe fn overlay(e: *mut SheetEditor, dc: *mut c_void) {
             i += 1;
         }
     }
-    if ((*e).placing as i32) != 0 && !primary(e).is_null() {
+    if (e.placing as i32) != 0 && !primary(e).is_null() {
         let o: *mut Json = primary(e);
-        let a: tagPOINT = sheet_px(e, (*e).end);
+        let a: tagPOINT = sheet_px(e, e.end);
         let b: tagPOINT = sheet_px(
             e,
             add(
-                (*e).end,
+                e.end,
                 v(
                     num(o, c"w".as_ptr().cast_mut()),
                     num(o, c"h".as_ptr().cast_mut()),
@@ -4657,32 +4877,37 @@ unsafe fn overlay(e: *mut SheetEditor, dc: *mut c_void) {
         );
         Rectangle(dc, a.x, a.y, b.x, b.y);
     }
-    if (*e).gesture == SELECT_WINDOW || (*e).gesture == DRAW_SHAPE || ((*e).arming as i32) != 0 {
-        let a: tagPOINT = sheet_px(e, (*e).start);
-        let b: tagPOINT = sheet_px(e, (*e).end);
-        if (((*e).gesture == DRAW_SHAPE || ((*e).arming as i32) != 0)
-            && (*e).tool >= LY_DIM
-            && (*e).tool <= LY_ARROW)
+    if e.gesture == SELECT_WINDOW || e.gesture == DRAW_SHAPE || (e.arming as i32) != 0 {
+        let a: tagPOINT = sheet_px(e, e.start);
+        let b: tagPOINT = sheet_px(e, e.end);
+        if ((e.gesture == DRAW_SHAPE || (e.arming as i32) != 0)
+            && e.tool >= LY_DIM
+            && e.tool <= LY_ARROW)
         {
             MoveToEx(dc, a.x, a.y, null_mut::<tagPOINT>());
             LineTo(dc, b.x, b.y);
-        } else if (*e).gesture == DRAW_SHAPE && (*e).tool == LY_CIRCLE {
+        } else if e.gesture == DRAW_SHAPE && e.tool == LY_CIRCLE {
             Ellipse(dc, a.x, a.y, b.x, b.y);
         } else {
             Rectangle(dc, a.x, a.y, b.x, b.y);
         }
     }
-    let guide: tagPOINT = sheet_px(e, (*e).guide);
-    if (*e).guide_x {
-        MoveToEx(dc, guide.x, (*e).sheet.top, null_mut::<tagPOINT>());
-        LineTo(dc, guide.x, (*e).sheet.bottom);
+    let guide: tagPOINT = sheet_px(e, e.guide);
+    if e.guide_x {
+        MoveToEx(dc, guide.x, e.sheet.top, null_mut::<tagPOINT>());
+        LineTo(dc, guide.x, e.sheet.bottom);
     }
-    if (*e).guide_y {
-        MoveToEx(dc, (*e).sheet.left, guide.y, null_mut::<tagPOINT>());
-        LineTo(dc, (*e).sheet.right, guide.y);
+    if e.guide_y {
+        MoveToEx(dc, e.sheet.left, guide.y, null_mut::<tagPOINT>());
+        LineTo(dc, e.sheet.right, guide.y);
     }
     let mut grips: [V; 8] = [V::default(); 8];
-    let n: i32 = sheet_grips((*e).layout, s, primary(e), &raw mut grips as *mut V);
+    let n: i32 = sheet_grips(
+        e.layout.as_mut_ptr(),
+        s,
+        primary(e),
+        &raw mut grips as *mut V,
+    );
     SelectObject(dc, GetStockObject(6));
     SelectObject(dc, GetSysColorBrush(13));
     {
@@ -4734,7 +4959,7 @@ unsafe fn overlay(e: *mut SheetEditor, dc: *mut c_void) {
     DeleteObject(pen);
 }
 
-unsafe fn paint_sheet(e: *mut SheetEditor, target: *mut c_void, mut r: tagRECT) {
+unsafe fn paint_sheet(e: &mut SheetEditor, target: *mut c_void, mut r: tagRECT) {
     let buffer: *mut c_void = CreateCompatibleDC(target);
     let bitmap: *mut c_void = if !buffer.is_null() {
         CreateCompatibleBitmap(target, r.right, r.bottom)
@@ -4749,8 +4974,8 @@ unsafe fn paint_sheet(e: *mut SheetEditor, target: *mut c_void, mut r: tagRECT) 
     let dc: *mut c_void = if !old.is_null() { buffer } else { target };
     FillRect(dc, &raw mut r, GetSysColorBrush(12));
     let s: *mut Json = page_of(e);
-    (*e).sheet = fit_rect(r, sheet_frame((*e).layout, s), (*e).zoom, (*e).offset);
-    let ok: bool = draw_layout_page(dc, (*e).layout, s, (*e).sheet);
+    e.sheet = fit_rect(r, sheet_frame(e.layout.as_mut_ptr(), s), e.zoom, e.offset);
+    let ok: bool = draw_layout_page(dc, e.layout.as_mut_ptr(), s, e.sheet);
     overlay(e, dc);
     if !old.is_null() {
         BitBlt(target, 0, 0, r.right, r.bottom, buffer, 0, 0, 13369376u32);
@@ -4780,10 +5005,10 @@ fn constrain(a: V, b: V, square: bool) -> V {
     return add(a, mul(v(cos(theta), sin(theta)), dist(a, b)));
 }
 
-unsafe fn guide_point(e: *mut SheetEditor, p: V, move_: *mut Bounds) -> V {
-    (*e).guide_x = false;
-    (*e).guide_y = false;
-    if !(*e).snap || (held(18) as i32) != 0 {
+unsafe fn guide_point(e: &mut SheetEditor, p: V, move_: *mut Bounds) -> V {
+    e.guide_x = false;
+    e.guide_y = false;
+    if !e.snap || (held(18) as i32) != 0 {
         return p;
     }
     let mut out: V = sheet_point(p, true);
@@ -4803,7 +5028,7 @@ unsafe fn guide_point(e: *mut SheetEditor, p: V, move_: *mut Bounds) -> V {
     }
     let s: *mut Json = page_of(e);
     let items: *mut Json = items_of(e);
-    let b: PaperFrame = sheet_frame((*e).layout, s);
+    let b: PaperFrame = sheet_frame(e.layout.as_mut_ptr(), s);
     {
         let mut i: i32 = -1i32;
         'cycle1: while i < count(items) {
@@ -4817,15 +5042,15 @@ unsafe fn guide_point(e: *mut SheetEditor, p: V, move_: *mut Bounds) -> V {
                     };
                 } else {
                     if i >= 2048
-                        || ((*e).selected[i as usize] as i32) != 0
-                        || (sheet_hidden((*e).layout, at(items, i)) as i32) != 0
+                        || (e.selected[i as usize] as i32) != 0
+                        || (sheet_hidden(e.layout.as_mut_ptr(), at(items, i)) as i32) != 0
                     {
                         {
                             i += 1;
                             continue 'cycle1;
                         }
                     }
-                    bounds0 = sheet_bounds((*e).layout, s, at(items, i));
+                    bounds0 = sheet_bounds(e.layout.as_mut_ptr(), s, at(items, i));
                 }
                 let mut to: [V; 3] = [
                     bounds0.lo,
@@ -4843,14 +5068,14 @@ unsafe fn guide_point(e: *mut SheetEditor, p: V, move_: *mut Bounds) -> V {
                                     if fabs(d.x) < near0.x {
                                         near0.x = fabs(d.x);
                                         out.x = p.x + d.x;
-                                        (*e).guide.x = to[j as usize].x;
-                                        (*e).guide_x = true;
+                                        e.guide.x = to[j as usize].x;
+                                        e.guide_x = true;
                                     }
                                     if fabs(d.y) < near0.y {
                                         near0.y = fabs(d.y);
                                         out.y = p.y + d.y;
-                                        (*e).guide.y = to[j as usize].y;
-                                        (*e).guide_y = true;
+                                        e.guide.y = to[j as usize].y;
+                                        e.guide_y = true;
                                     }
                                 }
                                 j += 1;
@@ -4866,49 +5091,56 @@ unsafe fn guide_point(e: *mut SheetEditor, p: V, move_: *mut Bounds) -> V {
     return out;
 }
 
-unsafe fn move_items(e: *mut SheetEditor, orig: *mut Json, delta: V) {
-    let items: *mut Json = items_of(e);
-    {
-        let mut i: i32 = 0;
-        while i < count(items) {
-            if (i < 2048 && ((*e).selected[i as usize] as i32) != 0) {
-                setxy(at(items, i), add(xy(at(orig, i)), delta));
-            }
-            i += 1;
+fn move_items(e: &mut SheetEditor, delta: V) {
+    let count = e.items().count().min(e.selected.len() as i32);
+    for i in 0..count {
+        if e.selected[i as usize] {
+            let start = e
+                .original
+                .as_ref()
+                .map_or_else(|| e.items(), json::Owned::view)
+                .at(i)
+                .xy();
+            e.items_edit().at(i).set_xy(add(start, delta));
         }
     }
 }
 
-unsafe fn drag_update(e: *mut SheetEditor, px: V) {
+unsafe fn drag_update(e: &mut SheetEditor, px: V) {
     let shift: bool = held(16);
     let p: V = to_paper(e, px);
-    if (*e).gesture == PAN_PAGE {
-        (*e).offset = add((*e).start, sub(px, (*e).drag_start));
-    } else if ((*e).placing as i32) != 0 && !primary(e).is_null() {
-        (*e).end = sheet_placement(
-            (*e).layout,
+    if e.gesture == PAN_PAGE {
+        e.offset = add(e.start, sub(px, e.drag_start));
+    } else if (e.placing as i32) != 0 && !primary(e).is_null() {
+        e.end = sheet_placement(
+            e.layout.as_mut_ptr(),
             page_of(e),
             primary(e),
             p,
-            ((*e).snap as i32) != 0 && !held(18),
+            (e.snap as i32) != 0 && !held(18),
         );
-    } else if (*e).gesture == DRAW_SHAPE || ((*e).arming as i32) != 0 {
-        (*e).end = guide_point(e, p, null_mut::<Bounds>());
+    } else if e.gesture == DRAW_SHAPE || (e.arming as i32) != 0 {
+        e.end = guide_point(e, p, null_mut::<Bounds>());
         if ((shift as i32) != 0
-            && (((*e).tool >= LY_DIM && (*e).tool <= LY_ARROW) || (*e).tool == LY_CIRCLE))
+            && ((e.tool >= LY_DIM && e.tool <= LY_ARROW) || e.tool == LY_CIRCLE))
         {
-            (*e).end = constrain((*e).start, (*e).end, (*e).tool == LY_CIRCLE);
+            e.end = constrain(e.start, e.end, e.tool == LY_CIRCLE);
         }
-    } else if (*e).gesture == SELECT_WINDOW {
-        (*e).end = p;
-    } else if (*e).gesture != IDLE {
+    } else if e.gesture == SELECT_WINDOW {
+        e.end = p;
+    } else if e.gesture != IDLE {
         let o: *mut Json = primary(e);
-        let orig: *mut Json = at((*e).original, (*e).item);
-        if (o.is_null() || orig.is_null() || dist(px, (*e).drag_start) < (ui_px(2) as f64)) {
+        let orig: *mut Json = at(
+            e.original
+                .as_mut()
+                .map_or(null_mut(), json::Owned::as_mut_ptr),
+            e.item,
+        );
+        if (o.is_null() || orig.is_null() || dist(px, e.drag_start) < (ui_px(2) as f64)) {
             return;
         }
-        let mut d: V = sub(p, (*e).start);
-        if (*e).gesture == PAN_VIEWPORT {
+        let mut d: V = sub(p, e.start);
+        if e.gesture == PAN_VIEWPORT {
             d = mul(d, scales[scale_index(orig) as usize].divisor);
             setnum(
                 o,
@@ -4931,7 +5163,7 @@ unsafe fn drag_update(e: *mut SheetEditor, px: V) {
                         (-d.y)
                     }),
             );
-        } else if (*e).gesture == MOVE_ITEMS {
+        } else if e.gesture == MOVE_ITEMS {
             let lock_x: bool = ((shift as i32) != 0 && fabs(d.x) < fabs(d.y));
             let lock_y: bool = (shift as i32) != 0 && !lock_x;
             if lock_x {
@@ -4940,24 +5172,24 @@ unsafe fn drag_update(e: *mut SheetEditor, px: V) {
             if lock_y {
                 d.y = 0.0f64;
             }
-            let mut b: Bounds = sheet_bounds((*e).layout, page_of(e), orig);
+            let mut b: Bounds = sheet_bounds(e.layout.as_mut_ptr(), page_of(e), orig);
             b.lo = add(b.lo, d);
             b.hi = add(b.hi, d);
             d = sub(guide_point(e, add(xy(orig), d), &raw mut b), xy(orig));
             if lock_x {
                 d.x = 0.0f64;
-                (*e).guide_x = false;
+                e.guide_x = false;
             }
             if lock_y {
                 d.y = 0.0f64;
-                (*e).guide_y = false;
+                e.guide_y = false;
             }
-            move_items(e, (*e).original, d);
-        } else if (*e).gesture == RESIZE_ITEM {
+            move_items(e, d);
+        } else if e.gesture == RESIZE_ITEM {
             let mut to: V = guide_point(e, p, null_mut::<Bounds>());
-            if ((two_point_item(orig) as i32) != 0 && (*e).handle < 2 && (shift as i32) != 0) {
+            if ((two_point_item(orig) as i32) != 0 && e.handle < 2 && (shift as i32) != 0) {
                 let mut origin: V = xy(orig);
-                if (*e).handle == 0 {
+                if e.handle == 0 {
                     origin = add(
                         origin,
                         v(
@@ -4971,7 +5203,7 @@ unsafe fn drag_update(e: *mut SheetEditor, px: V) {
             resize_sheet_item(
                 o,
                 orig,
-                (*e).handle,
+                e.handle,
                 to,
                 ((shift as i32) != 0
                     && ((is(
@@ -4999,96 +5231,94 @@ unsafe fn drag_update(e: *mut SheetEditor, px: V) {
     } else {
         return;
     }
-    InvalidateRect((*e).canvas, null_mut::<tagRECT>(), 0);
+    InvalidateRect(e.canvas, null_mut::<tagRECT>(), 0);
 }
 
-unsafe fn clear_drag(e: *mut SheetEditor, revert: bool) {
-    if (revert as i32) != 0 && (*e).gesture == PAN_PAGE {
-        (*e).offset = (*e).start;
+unsafe fn clear_drag(e: &mut SheetEditor, revert: bool) {
+    if (revert as i32) != 0 && e.gesture == PAN_PAGE {
+        e.offset = e.start;
     }
-    if (revert as i32) != 0 && !(*e).original.is_null() {
-        if (*e).page < 0 {
-            put((*e).layout, c"master".as_ptr().cast_mut(), (*e).original);
-        } else {
-            put(page_of(e), c"items".as_ptr().cast_mut(), (*e).original);
-        }
-    } else {
-        drop((*e).original);
-    }
-    (*e).original = null_mut::<Json>();
-    (*e).guide_x = false;
-    (*e).guide_y = false;
-    (*e).gesture = IDLE;
+    e.cancel_items(revert);
+    e.guide_x = false;
+    e.guide_y = false;
+    e.gesture = IDLE;
     if revert {
-        (*e).arming = false;
+        e.arming = false;
     }
-    if GetCapture() == (*e).canvas {
+    if GetCapture() == e.canvas {
         ReleaseCapture();
     }
-    InvalidateRect((*e).canvas, null_mut::<tagRECT>(), 0);
+    InvalidateRect(e.canvas, null_mut::<tagRECT>(), 0);
 }
 
-unsafe fn drag_start(e: *mut SheetEditor, px: V, middle: bool) {
-    if (*e).gesture != IDLE {
+unsafe fn drag_start(e: &mut SheetEditor, px: V, middle: bool) {
+    if e.gesture != IDLE {
         return;
     }
-    SetFocus((*e).canvas);
-    (*e).drag_start = px;
+    if !e.closed.get() {
+        SetFocus(e.canvas);
+    }
+    e.drag_start = px;
     let s: *mut Json = page_of(e);
     let items: *mut Json = items_of(e);
     let p: V = to_paper(e, px);
-    if (middle as i32) != 0 || ((*e).space as i32) != 0 {
-        (*e).arming = false;
-        (*e).gesture = PAN_PAGE;
-        (*e).start = (*e).offset;
-    } else if ((*e).placing as i32) != 0 && !primary(e).is_null() {
+    if (middle as i32) != 0 || (e.space as i32) != 0 {
+        e.arming = false;
+        e.gesture = PAN_PAGE;
+        e.start = e.offset;
+    } else if (e.placing as i32) != 0 && !primary(e).is_null() {
         setxy(
             primary(e),
             sheet_placement(
-                (*e).layout,
+                e.layout.as_mut_ptr(),
                 s,
                 primary(e),
                 p,
-                ((*e).snap as i32) != 0 && !held(18),
+                (e.snap as i32) != 0 && !held(18),
             ),
         );
-        (*e).placing = false;
+        e.placing = false;
         remember_sheet(e);
         reload_sheet(e);
         return;
-    } else if (*e).tool != LY_SELECT {
-        if !(*e).arming {
-            (*e).start = guide_point(e, p, null_mut::<Bounds>());
+    } else if e.tool != LY_SELECT {
+        if !e.arming {
+            e.start = guide_point(e, p, null_mut::<Bounds>());
         }
-        (*e).end = guide_point(e, p, null_mut::<Bounds>());
-        (*e).gesture = DRAW_SHAPE;
+        e.end = guide_point(e, p, null_mut::<Bounds>());
+        e.gesture = DRAW_SHAPE;
     } else {
-        (*e).start = {
+        e.start = {
             let value = p;
-            (*e).end = value;
+            e.end = value;
             value
         };
-        let hit: i32 = sheet_hit((*e).layout, s, p, (ui_px(5) as f64) / paper_zoom(e));
+        let hit: i32 = sheet_hit(
+            e.layout.as_mut_ptr(),
+            s,
+            p,
+            (ui_px(5) as f64) / paper_zoom(e),
+        );
         if hit >= 2048 {
             return;
         }
-        (*e).handle = grip_at(e, p);
-        if (*e).handle >= 0 {
-            (*e).gesture = RESIZE_ITEM;
+        e.handle = grip_at(e, p);
+        if e.handle >= 0 {
+            e.gesture = RESIZE_ITEM;
         } else if hit >= 0 {
             if held(17) {
-                (*e).selected[hit as usize] = !(*e).selected[hit as usize];
-                if (*e).selected[hit as usize] {
-                    (*e).item = hit;
+                e.selected[hit as usize] = !e.selected[hit as usize];
+                if e.selected[hit as usize] {
+                    e.item = hit;
                 }
                 refresh_primary(e);
                 reload_sheet(e);
                 return;
             }
-            if !(*e).selected[hit as usize] {
+            if !e.selected[hit as usize] {
                 choose_one(e, hit);
             }
-            (*e).item = hit;
+            e.item = hit;
             let pan: bool = (held(18) as i32) != 0
                 && ((is(
                     primary(e),
@@ -5102,7 +5332,7 @@ unsafe fn drag_start(e: *mut SheetEditor, px: V, middle: bool) {
                         c"elevation".as_ptr().cast_mut(),
                     ) as i32)
                         != 0);
-            (*e).gesture = if (pan as i32) != 0 {
+            e.gesture = if (pan as i32) != 0 {
                 PAN_VIEWPORT
             } else {
                 MOVE_ITEMS
@@ -5111,25 +5341,27 @@ unsafe fn drag_start(e: *mut SheetEditor, px: V, middle: bool) {
             if !held(17) {
                 choose_one(e, -1i32);
             }
-            (*e).gesture = SELECT_WINDOW;
+            e.gesture = SELECT_WINDOW;
         }
-        if (*e).gesture != SELECT_WINDOW {
-            (*e).original = copy(items);
+        if e.gesture != SELECT_WINDOW {
+            e.original = e.items().duplicate();
         }
         reload_sheet(e);
     }
-    SetCapture((*e).canvas);
+    if !e.closed.get() {
+        SetCapture(e.canvas);
+    }
 }
 
-unsafe fn finish_drag(e: *mut SheetEditor, px: V) {
-    if (*e).gesture == IDLE {
+unsafe fn finish_drag(e: &mut SheetEditor, px: V) {
+    if e.gesture == IDLE {
         return;
     }
-    let gesture: i32 = (*e).gesture;
+    let gesture: i32 = e.gesture;
     drag_update(e, px);
     clear_drag(
         e,
-        (!(*e).original.is_null() && dist(px, (*e).drag_start) < (ui_px(2) as f64)),
+        (e.original.is_some() && dist(px, e.drag_start) < (ui_px(2) as f64)),
     );
     if gesture == PAN_PAGE {
         return;
@@ -5137,45 +5369,45 @@ unsafe fn finish_drag(e: *mut SheetEditor, px: V) {
     let s: *mut Json = page_of(e);
     let items: *mut Json = items_of(e);
     if gesture == DRAW_SHAPE {
-        if (!(*e).arming
-            && (*e).tool >= LY_DIM
-            && (*e).tool <= LY_CLOUD
-            && dist(px, (*e).drag_start) < (ui_px(3) as f64))
+        if (!e.arming
+            && e.tool >= LY_DIM
+            && e.tool <= LY_CLOUD
+            && dist(px, e.drag_start) < (ui_px(3) as f64))
         {
-            (*e).arming = true;
+            e.arming = true;
             return;
         }
-        (*e).arming = false;
-        let o: *mut Json = draw_sheet_item((*e).layout, s, (*e).tool, (*e).start, (*e).end);
+        e.arming = false;
+        let o: *mut Json = draw_sheet_item(e.layout.as_mut_ptr(), s, e.tool, e.start, e.end);
         if o.is_null() {
-            warning((*e).owner, wide_ptr!("A page can hold up to 2,048 items."));
+            warning(e.owner, wide_ptr!("A page can hold up to 2,048 items."));
             return;
         }
         choose_one(e, count(items) - 1);
-        if (*e).tool == LY_TEXT && !edit_note_text((*e).owner, o, false) {
-            remove_at(items, (*e).item);
+        if e.tool == LY_TEXT && !edit_note_text(e.owner, o, false) {
+            remove_at(items, e.item);
             choose_one(e, -1i32);
-        } else if (*e).tool == LY_CALLOUT {
+        } else if e.tool == LY_CALLOUT {
             edit_item(e, LY_EDIT);
         }
-        (*e).tool = LY_SELECT;
-    } else if gesture == SELECT_WINDOW && dist(px, (*e).drag_start) > (ui_px(2) as f64) {
+        e.tool = LY_SELECT;
+    } else if gesture == SELECT_WINDOW && dist(px, e.drag_start) > (ui_px(2) as f64) {
         let mut window: Bounds = Bounds::default();
-        include(&raw mut window, (*e).start);
-        include(&raw mut window, (*e).end);
+        include(&raw mut window, e.start);
+        include(&raw mut window, e.end);
         {
             let mut i: i32 = 0;
             'cycle1: while i < count(items) {
                 {
                     let o: *mut Json = at(items, i);
-                    if i >= 2048 || (sheet_hidden((*e).layout, o) as i32) != 0 {
+                    if i >= 2048 || (sheet_hidden(e.layout.as_mut_ptr(), o) as i32) != 0 {
                         {
                             i += 1;
                             continue 'cycle1;
                         }
                     }
-                    let b: Bounds = sheet_bounds((*e).layout, s, o);
-                    let crossing: bool = (*e).start.x > (*e).end.x;
+                    let b: Bounds = sheet_bounds(e.layout.as_mut_ptr(), s, o);
+                    let crossing: bool = e.start.x > e.end.x;
                     if ((if (crossing as i32) != 0 {
                         ((b.hi.x >= window.lo.x
                             && b.lo.x <= window.hi.x
@@ -5188,7 +5420,7 @@ unsafe fn finish_drag(e: *mut SheetEditor, px: V) {
                             && b.hi.y <= window.hi.y) as i32)
                     }) != 0)
                     {
-                        (*e).selected[i as usize] = true;
+                        e.selected[i as usize] = true;
                     }
                 }
                 i += 1;
@@ -5200,29 +5432,29 @@ unsafe fn finish_drag(e: *mut SheetEditor, px: V) {
     reload_sheet(e);
 }
 
-unsafe fn sheet_key(e: *mut SheetEditor, key: i32, repeat: bool) -> bool {
+unsafe fn sheet_key(e: &mut SheetEditor, key: i32, repeat: bool) -> bool {
     let ctrl: bool = held(17);
     let shift: bool = held(16);
     let alt: bool = held(18);
     if key == 27 {
-        if (*e).gesture != IDLE || ((*e).arming as i32) != 0 {
+        if e.gesture != IDLE || (e.arming as i32) != 0 {
             clear_drag(e, true);
-        } else if (*e).placing {
-            (*e).placing = false;
-            InvalidateRect((*e).canvas, null_mut::<tagRECT>(), 0);
-        } else if (*e).tool != LY_SELECT || selected_count0(e) != 0 {
+        } else if e.placing {
+            e.placing = false;
+            InvalidateRect(e.canvas, null_mut::<tagRECT>(), 0);
+        } else if e.tool != LY_SELECT || selected_count0(e) != 0 {
             action(e, LY_SELECT);
         }
         return true;
     }
-    if (*e).gesture != IDLE {
+    if e.gesture != IDLE {
         return ((gesture_key(key, ctrl, alt) as i32) != 0 || (key >= 37 && key <= 40));
     }
     if key == 32 && !ctrl && !alt {
-        if (*e).tool != LY_SELECT {
+        if e.tool != LY_SELECT {
             action(e, LY_SELECT);
         }
-        (*e).space = true;
+        e.space = true;
         return true;
     }
     if !ctrl && !alt && key >= 37 && key <= 40 {
@@ -5233,7 +5465,6 @@ unsafe fn sheet_key(e: *mut SheetEditor, key: i32, repeat: bool) -> bool {
         };
         move_items(
             e,
-            items_of(e),
             v(
                 if key == 37 {
                     (-step)
@@ -5286,15 +5517,61 @@ unsafe fn sheet_key(e: *mut SheetEditor, key: i32, repeat: bool) -> bool {
     return cmd != 0;
 }
 
+/// # Safety
+/// Windows supplies the live subclass chain. No Rust address is stored
+/// on the child. Resolve its parent and verify the canvas for each event.
 unsafe extern "C" fn canvas_proc(
     h: *mut c_void,
     msg: u32,
     wp: u64,
     lp: i64,
     uid: u64,
-    arg: u64,
+    _arg: u64,
 ) -> i64 {
-    let e: *mut SheetEditor = arg as *mut SheetEditor;
+    if msg == 130 {
+        unsafe { RemoveWindowSubclass(h, canvas_proc, uid) };
+        return unsafe { DefSubclassProc(h, msg, wp, lp) };
+    }
+    let Some(host) = workspace_state::<SheetHost>(unsafe { GetParent(h) }) else {
+        return unsafe { DefSubclassProc(h, msg, wp, lp) };
+    };
+    if msg == 20 {
+        return 1;
+    }
+    if msg == 135 {
+        return if wp == 9 { 256 } else { 1 | 128 | 4 };
+    }
+    // Ordinary painting must reach the owner-draw handler with no edit held.
+    if !matches!(
+        msg,
+        8 | 31 | 32 | 123 | 256 | 257 | 258 | 260 | 512..=515 | 519 | 520 | 522 | 533
+    ) {
+        return unsafe { DefSubclassProc(h, msg, wp, lp) };
+    }
+    let result = unsafe {
+        host.update(|editor| {
+            if editor.canvas != h {
+                return DefSubclassProc(h, msg, wp, lp);
+            }
+            sheet_input(editor, h, msg, wp, lp)
+        })
+    };
+    if let Some(result) = result {
+        return result;
+    }
+    if host.closed.get() {
+        return 0;
+    }
+    if matches!(msg, 533 | 31) {
+        host.cancel.set(true);
+        return 0;
+    }
+    unsafe { DefSubclassProc(h, msg, wp, lp) }
+}
+
+/// # Safety
+/// Only the canvas's registered subclass may dispatch these messages.
+unsafe fn sheet_input(e: &mut SheetEditor, h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
     let px: V = v(
         (((((lp as u64) & 65535u64) as u16) as i16) as i32) as f64,
         ((((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32) as f64,
@@ -5302,24 +5579,15 @@ unsafe extern "C" fn canvas_proc(
     if (msg >= 512u32 && msg <= 526u32) || msg == 123u32 || msg == 32u32 {
         let mut r: tagRECT = tagRECT::default();
         GetClientRect(h, &raw mut r);
-        (*e).sheet = fit_rect(
+        e.sheet = fit_rect(
             r,
-            sheet_frame((*e).layout, page_of(e)),
-            (*e).zoom,
-            (*e).offset,
+            sheet_frame(e.layout.as_mut_ptr(), page_of(e)),
+            e.zoom,
+            e.offset,
         );
     }
     'cases1: {
         match msg {
-            130 => {
-                RemoveWindowSubclass(h, canvas_proc, uid);
-            }
-            20 => {
-                return 1i64;
-            }
-            135 => {
-                return (if wp == 9u64 { 256 } else { ((1 | 128) | 4) }) as i64;
-            }
             256 | 260 => {
                 if (!alt_graph()
                     && (sheet_key(e, wp as i32, ((lp & ((1 << 30) as i64)) != 0i64)) as i32) != 0)
@@ -5328,11 +5596,11 @@ unsafe extern "C" fn canvas_proc(
                 }
             }
             8 => {
-                (*e).space = false;
+                e.space = false;
             }
             257 => {
                 if wp == 32u64 {
-                    (*e).space = false;
+                    e.space = false;
                 }
             }
             258 => {
@@ -5351,7 +5619,7 @@ unsafe extern "C" fn canvas_proc(
                 return 0i64;
             }
             515 => {
-                if (*e).arming {
+                if e.arming {
                     drag_start(e, px, false);
                     finish_drag(e, px);
                 } else if !primary(e).is_null() {
@@ -5360,7 +5628,7 @@ unsafe extern "C" fn canvas_proc(
                 return 0i64;
             }
             533 | 31 => {
-                if (*e).gesture != IDLE {
+                if e.gesture != IDLE {
                     clear_drag(e, true);
                 }
                 return 0i64;
@@ -5371,7 +5639,7 @@ unsafe extern "C" fn canvas_proc(
                     y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
                 };
                 ScreenToClient(h, &raw mut pt);
-                if (*e).gesture == IDLE {
+                if e.gesture == IDLE {
                     zoom_at(
                         e,
                         pow(
@@ -5384,12 +5652,12 @@ unsafe extern "C" fn canvas_proc(
                 return 0i64;
             }
             123 => {
-                if (*e).placing {
-                    (*e).placing = false;
-                    InvalidateRect((*e).canvas, null_mut::<tagRECT>(), 0);
+                if e.placing {
+                    e.placing = false;
+                    InvalidateRect(e.canvas, null_mut::<tagRECT>(), 0);
                     return 0i64;
                 }
-                if (*e).gesture != IDLE || ((*e).arming as i32) != 0 {
+                if e.gesture != IDLE || (e.arming as i32) != 0 {
                     clear_drag(e, true);
                     return 0i64;
                 }
@@ -5403,15 +5671,15 @@ unsafe extern "C" fn canvas_proc(
                     let mut local: tagPOINT = pt;
                     ScreenToClient(h, &raw mut local);
                     let hit: i32 = sheet_hit(
-                        (*e).layout,
+                        e.layout.as_mut_ptr(),
                         page_of(e),
                         to_paper(e, v(local.x as f64, local.y as f64)),
                         (ui_px(5) as f64) / paper_zoom(e),
                     );
-                    if (hit < 0 || hit >= 2048 || !(*e).selected[hit as usize]) {
+                    if (hit < 0 || hit >= 2048 || !e.selected[hit as usize]) {
                         choose_one(e, hit);
                     } else {
-                        (*e).item = hit;
+                        e.item = hit;
                     }
                     reload_sheet(e);
                 }
@@ -5426,12 +5694,9 @@ unsafe extern "C" fn canvas_proc(
                     GetCursorPos(&raw mut pt);
                     ScreenToClient(h, &raw mut pt);
                     let pos: V = to_paper(e, v(pt.x as f64, pt.y as f64));
-                    if ((*e).space as i32) != 0
-                        || (*e).gesture == PAN_PAGE
-                        || (*e).gesture == PAN_VIEWPORT
-                    {
+                    if (e.space as i32) != 0 || e.gesture == PAN_PAGE || e.gesture == PAN_VIEWPORT {
                         shape = SystemCursor::Hand;
-                    } else if (*e).tool != LY_SELECT || ((*e).placing as i32) != 0 {
+                    } else if e.tool != LY_SELECT || (e.placing as i32) != 0 {
                         shape = SystemCursor::Cross;
                     } else {
                         let handle: i32 = grip_at(e, pos);
@@ -5455,7 +5720,7 @@ unsafe extern "C" fn canvas_proc(
                                     .unwrap_or(SystemCursor::Arrow)
                             };
                         } else if sheet_hit(
-                            (*e).layout,
+                            e.layout.as_mut_ptr(),
                             page_of(e),
                             pos,
                             (ui_px(5) as f64) / paper_zoom(e),
@@ -5478,7 +5743,7 @@ unsafe extern "C" fn canvas_proc(
     return DefSubclassProc(h, msg, wp, lp);
 }
 
-unsafe fn measure_controls(e: *mut SheetEditor) {
+unsafe fn measure_controls(e: &mut SheetEditor) {
     static anchors: [DialogAnchor; 9] = [
         DialogAnchor {
             id: 25,
@@ -5517,24 +5782,29 @@ unsafe fn measure_controls(e: *mut SheetEditor) {
             flags: MOVE_X | MOVE_Y,
         },
     ];
-    (*e).frame = dialog_layout((*e).owner, &anchors);
+    e.frame = dialog_layout(e.owner, &anchors);
 }
 
-unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut e: *mut SheetEditor = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut SheetEditor);
-    if msg == 272u32 {
-        e = lp as *mut SheetEditor;
-        (*e).owner = h;
-        (*e).canvas = GetDlgItem(h, 25);
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        SetWindowSubclass((*e).canvas, canvas_proc, 1u64, e as u64);
+/// # Safety
+/// Only the registered dialog may dispatch this message and lend its payload.
+unsafe fn sheet_dialog(
+    e: &mut SheetEditor,
+    window: DialogWindow<'_>,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 {
+    let h = window.handle;
+    if msg == 272 {
+        e.owner = h;
+        e.canvas = GetDlgItem(h, 25);
+        if e.canvas.is_null() || SetWindowSubclass(e.canvas, canvas_proc, 1, 0) == 0 {
+            DestroyWindow(h);
+            return 0;
+        }
+        e.drawing = DrawingMark::capture();
+        e.document_stamp = PlanRef::from_raw(plan()).field(c"layout").stamp(0);
+        e.draft_stamp = e.layout.view().stamp(0);
         measure_controls(e);
         ((SendMessageW(GetDlgItem(h, 35), 323u32, 0u64, wide_ptr!("Select") as i64) as u32) as i32);
         {
@@ -5581,34 +5851,40 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                 i += 1;
             }
         }
-        (*e).document_stamp = json_stamp(0u64, get(plan(), c"layout".as_ptr().cast_mut()));
-        (*e).draft_stamp = json_stamp(0u64, (*e).layout);
-        if count(get((*e).layout, c"sheets".as_ptr().cast_mut())) == 0
-            && (*e).initial != LY_DEFAULTS
-            && (*e).initial != LY_MASTER
-            && (*e).initial != LY_AFTER
-            && (*e).initial != LY_BEFORE
-            && (*e).initial != LY_NEW
-            && (*e).initial != LY_SEND
-            && (*e).initial != LY_TITLE
-            && (*e).initial != LY_PAGE_INFO
-            && (*e).initial != LY_CHANGE
-            && (*e).initial != LY_DISPLAY
+        if !window.is_live() {
+            return 0;
+        }
+        if count(get(e.layout.as_mut_ptr(), c"sheets".as_ptr().cast_mut())) == 0
+            && e.initial != LY_DEFAULTS
+            && e.initial != LY_MASTER
+            && e.initial != LY_AFTER
+            && e.initial != LY_BEFORE
+            && e.initial != LY_NEW
+            && e.initial != LY_SEND
+            && e.initial != LY_TITLE
+            && e.initial != LY_PAGE_INFO
+            && e.initial != LY_CHANGE
+            && e.initial != LY_DISPLAY
         {
-            new_sheet((*e).layout, false);
+            new_sheet(e.layout.as_mut_ptr(), false);
             switch_sheet(e, 0);
             remember_sheet(e);
         }
         reload_sheet(e);
-        SetFocus((*e).canvas);
+        if !window.is_live() {
+            return 0;
+        }
+        if !e.closed.get() {
+            SetFocus(e.canvas);
+        }
+        if !window.is_live() {
+            return 0;
+        }
         PostMessageW(h, (32768 + 42) as u32, 0u64, 0i64);
         return 0i64;
     }
-    if e.is_null() {
-        return 0i64;
-    }
     if msg == ((32768 + 50) as u32) {
-        if !(*e).applying && !(*e).updating && (*e).gesture == IDLE {
+        if e.gesture == IDLE {
             sync_sheet(e, false);
             reload_sheet(e);
         }
@@ -5617,7 +5893,7 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
     if msg == ((32768 + 53) as u32) {
         let repeat: bool = ((lp & ((1 << 30) as i64)) != 0i64);
         if (wp == 27u64 && (repeat as i32) != 0) || (sheet_key(e, wp as i32, repeat) as i32) != 0 {
-            SetWindowLongPtrW(h, 0, 1i64);
+            window.reply(1);
             return 1i64;
         }
         return 0i64;
@@ -5678,31 +5954,33 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
         }
         sync_sheet(e, false);
         action(e, cmd);
-        SetWindowLongPtrW(h, 0, 1i64);
+        window.reply(1);
         return 1i64;
     }
     if msg == ((32768 + 42) as u32) {
-        if (*e).initial != SHEETS {
-            action(e, (*e).initial);
+        if e.initial != SHEETS {
+            action(e, e.initial);
         }
         return 1i64;
     }
-    if resize_dialog(h, (*e).frame, msg, wp, lp) {
+    if resize_dialog(h, e.frame, msg, wp, lp) {
         if msg == 5u32 {
-            InvalidateRect((*e).canvas, null_mut::<tagRECT>(), 0);
+            InvalidateRect(e.canvas, null_mut::<tagRECT>(), 0);
         }
         return 1i64;
     }
     if msg == 43u32 && wp == 25u64 {
-        let di: *mut tagDRAWITEMSTRUCT = lp as *mut tagDRAWITEMSTRUCT;
-        paint_sheet(e, (*di).hDC, (*di).rcItem);
+        let Some(di) = window.draw_item(wp, lp) else {
+            return 0;
+        };
+        paint_sheet(e, di.hDC, di.rcItem);
         return 1i64;
     }
     if msg == 16u32 {
         PostMessageW(app().main.get(), (32768 + 52) as u32, h as u64, 0i64);
         return 1i64;
     }
-    if msg != 273u32 || ((*e).updating as i32) != 0 {
+    if msg != 273u32 {
         return 0i64;
     }
     let control: i32 = ((wp & 65535u64) as u16) as i32;
@@ -5712,7 +5990,7 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
         return sheet_key(e, 27, false) as i64;
     }
     if control == 1 {
-        if (*e).gesture != IDLE || ((*e).arming as i32) != 0 {
+        if e.gesture != IDLE || (e.arming as i32) != 0 {
             clear_drag(e, true);
             return 1i64;
         }
@@ -5746,16 +6024,16 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                 let mut i: i32 = 0;
                 while i < count(items_of(e)) {
                     if i < 2048 {
-                        (*e).selected[i as usize] =
+                        e.selected[i as usize] =
                             ((SendMessageW(list, 391u32, i as u64, 0i64) as u32) as i32) > 0;
                     }
                     i += 1;
                 }
             }
-            (*e).item = (SendMessageW(list, 415u32, 0u64, 0i64) as u32) as i32;
+            e.item = (SendMessageW(list, 415u32, 0u64, 0i64) as u32) as i32;
             refresh_primary(e);
-            (*e).tool = LY_SELECT;
-            (*e).arming = false;
+            e.tool = LY_SELECT;
+            e.arming = false;
         }
         reload_sheet(e);
         return 1i64;
@@ -5789,7 +6067,9 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                 },
             );
         }
-        SetFocus((*e).canvas);
+        if !e.closed.get() {
+            SetFocus(e.canvas);
+        }
         return 1i64;
     }
     if notify != 0 {
@@ -5798,7 +6078,7 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
     if control == 12 || control == 32 {
         popup(e, control, tagPOINT::default());
     } else if control == 38 {
-        (*e).snap = IsDlgButtonChecked(h, 38) == 1u32;
+        e.snap = IsDlgButtonChecked(h, 38) == 1u32;
     } else {
         const left: &[i32; 9] = &[
             LY_AFTER,
@@ -5842,138 +6122,206 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
         }
         action(e, cmd);
     }
-    SetFocus((*e).canvas);
+    if !e.closed.get() {
+        SetFocus(e.canvas);
+    }
     return 1i64;
 }
 
-unsafe extern "C" fn destroy_sheet_editor(data: *mut c_void) {
-    let e: *mut SheetEditor = data as *mut SheetEditor;
-    drop((*e).original);
-    drop((*e).clipboard);
-    drop((*e).clip_images);
-    drop((*e).master);
-    drop((*e).layout);
-    free(e as *mut c_void);
-}
-
+/// # Safety
+/// The editor owns the live main and workspace windows and the scene
+/// library for this command.
 #[no_mangle]
 pub unsafe extern "C" fn open_sheets(cmd: i32) {
-    if cmd == LY_SEND || cmd == LY_PLAN || cmd == LY_3D || cmd == LY_ELEVATION {
-        send_layout_view(app().main.get(), cmd);
+    if !on_editor_thread() {
         return;
     }
-    let editor: *mut c_void = workspace_find(SHEETS);
-    if !editor.is_null() && cmd != LY_SHEET_PDF && cmd != PDF_FILE {
-        workspace_show(SHEETS);
-        workspace_command(cmd);
+    let owner = app().main.get();
+    if matches!(cmd, LY_SEND | LY_PLAN | LY_3D | LY_ELEVATION) {
+        unsafe { send_layout_view(owner, cmd, None) }
         return;
     }
-    let e: SheetEditor = SheetEditor {
-        layout: layout_draft(plan()),
-        item: -1i32,
-        initial: cmd,
-        snap: true,
-        ..zeroed()
-    };
-    if e.layout.is_null() {
-        warning(
-            app().main.get(),
-            wide_ptr!("This project's layout data is incomplete."),
-        );
-        return;
-    }
-    let a: *mut Json = get(e.layout, c"sheets".as_ptr().cast_mut());
-    let current = current_sheet(PlanRef::from_raw(a));
-    if !page_available(cmd, current, count(a)) {
-        drop(e.layout);
-        return;
-    }
-    if cmd == LY_SHEET_PDF || cmd == PDF_FILE {
-        sheet_output(
-            app().main.get(),
-            e.layout,
-            current,
-            true,
-            cmd == LY_SHEET_PDF,
-        );
-        drop(e.layout);
-        return;
-    }
-    if count(a) > 128 || count(get(e.layout, c"master".as_ptr().cast_mut())) > 2048 {
-        warning(
-            app().main.get(),
-            wide_ptr!("Layouts support up to 128 pages and 2,048 items per page."),
-        );
-        drop(e.layout);
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(a) {
-            if count(get(at(a, i), c"items".as_ptr().cast_mut())) > 2048 {
-                warning(
-                    app().main.get(),
-                    wide_ptr!("One of the pages exceeds the limit of 2,048 items."),
-                );
-                drop(e.layout);
-                return;
+    let pdf = matches!(cmd, LY_SHEET_PDF | PDF_FILE);
+    if !workspace_find(SHEETS).is_null() && !pdf {
+        unsafe {
+            if workspace_show(SHEETS) {
+                workspace_command(cmd);
             }
-            i += 1;
         }
-    }
-    let session: *mut SheetEditor = (calloc(1usize, size_of::<SheetEditor>()) as *mut SheetEditor);
-    if session.is_null() {
-        drop(e.layout);
         return;
     }
-    (*session) = e;
-    rebuild_master(session);
-    switch_sheet(session, current);
-    if !workspace_open(
-        SHEETS,
-        202,
-        Some(sheet_dialog),
-        session as *mut c_void,
-        Some(destroy_sheet_editor),
-    ) {
-        destroy_sheet_editor(session as *mut c_void);
-        warning(
-            app().main.get(),
-            wide_ptr!("Could not open the layout tab. Close an unused view and try again."),
-        );
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    let Some(mut layout) = draft_layout(library, drawing) else {
+        unsafe {
+            warning(
+                owner,
+                wide_ptr!("This project's layout data is incomplete."),
+            )
+        }
+        return;
+    };
+    let sheets = layout.view().field(c"sheets");
+    let page = current_sheet(sheets);
+    if !page_available(cmd, page, sheets.count()) {
+        return;
+    }
+    if pdf {
+        unsafe {
+            sheet_output(owner, layout.as_mut_ptr(), page, true, cmd == LY_SHEET_PDF);
+        }
+        return;
+    }
+    if sheets.count() > 128 || layout.view().field(c"master").count() > 2048 {
+        unsafe {
+            warning(
+                owner,
+                wide_ptr!("Layouts support up to 128 pages and 2,048 items per page."),
+            )
+        }
+        return;
+    }
+    if sheets.children().any(|s| s.field(c"items").count() > 2048) {
+        unsafe {
+            warning(
+                owner,
+                wide_ptr!("One of the pages exceeds the limit of 2,048 items."),
+            )
+        }
+        return;
+    }
+    let session = std::rc::Rc::new(SheetHost::new(SheetEditor::new(layout, cmd, page)));
+    // SAFETY: the session owns the draft through the last message.
+    if !unsafe { open_workspace(SHEETS, 202, session, SheetHost::message) } {
+        unsafe {
+            warning(
+                owner,
+                wide_ptr!("Could not open the layout tab. Close an unused view and try again."),
+            )
+        }
     }
 }
 
+/// # Safety
+/// The editor holds its detached layout and the current document is live.
+unsafe fn visit_sheet(
+    e: &mut SheetEditor,
+    key: &std::ffi::CStr,
+    placing: Option<(bool, i32)>,
+) -> bool {
+    if e.closed.get() || e.gesture != IDLE {
+        return false;
+    }
+    unsafe { sync_sheet(e, false) }
+    if !e.current() {
+        return false;
+    }
+    let page = if key.is_empty() {
+        -1
+    } else {
+        let Some(index) = e.layout.view().field(c"sheets").id_index(key) else {
+            return false;
+        };
+        index
+    };
+    switch_sheet(e, page);
+    if let Some((all, cmd)) = placing {
+        choose_one(e, e.items().count() - 1);
+        if all && e.item >= 0 {
+            let end = e.item as usize;
+            e.selected[end.saturating_sub(3)..=end].fill(true)
+        }
+        e.placing = !all && cmd != LY_3D && !e.item_view().is_null();
+        e.end = e.item_view().xy();
+    }
+    unsafe { reload_sheet(e) }
+    if placing.is_some() && !e.closed.get() {
+        unsafe { SetFocus(e.canvas) };
+    }
+    !e.closed.get()
+}
+
+/// # Safety
+/// Run on the editor thread. A view sent from this tab already holds
+/// the edit. A command from another tab must acquire it after opening.
+unsafe fn present_sheet(
+    key: &std::ffi::CStr,
+    editing: Option<&mut SheetEditor>,
+    placing: Option<(bool, i32)>,
+) -> bool {
+    let Some(mark) = DrawingMark::capture() else {
+        return false;
+    };
+    if !key.is_empty()
+        && unsafe { PlanRef::from_raw(plan()) }
+            .property(c"layout.sheets")
+            .find_id(key)
+            .is_null()
+    {
+        return false;
+    }
+    if let Some(editor) = editing {
+        return unsafe { visit_sheet(editor, key, placing) };
+    }
+    if !unsafe { workspace_show(SHEETS) } {
+        unsafe { sheet_editor() }
+    }
+    if !mark.on_floor(app().level.get()).current() {
+        return false;
+    }
+    let Some(host) = workspace_state::<SheetHost>(workspace_find(SHEETS)) else {
+        return false;
+    };
+    unsafe { host.update(|e| visit_sheet(e, key, placing)) }.unwrap_or(false)
+}
+
+/// # Safety
+/// The page ID is a terminated string. It can be part of the plan and
+/// must be copied before opening a window or processing other messages.
 #[no_mangle]
 pub unsafe extern "C" fn show_layout_page(page_id: *mut i8) -> bool {
-    let sheets: *mut Json = property(plan(), c"layout.sheets".as_ptr().cast_mut());
-    let mut page: i32 = -1i32;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(sheets) {
-            if is(at(sheets, i), c"id".as_ptr().cast_mut(), page_id) {
-                page = i;
-                break 'cycle1;
-            }
-            i += 1;
+    if page_id.is_null() || !on_editor_thread() {
+        return false;
+    }
+    let key = unsafe { std::ffi::CStr::from_ptr(page_id) }.to_owned();
+    unsafe { present_sheet(&key, None, None) }
+}
+
+#[test]
+fn sheet_session_excludes_nested_edits_and_owns_cancelled_drags() {
+    let layout = json::Owned::from_bytes(
+        br#"{"sheets":[{"id":"x","items":[{"id":"a"},{"id":"b"}]}],"master":[{"id":"top"}]}"#,
+    )
+    .unwrap();
+    let saved = ACTIVE_SHEET.get();
+    let host = SheetHost::new(SheetEditor::new(layout, SHEETS, 0));
+    host.edit(|e| {
+        assert!(host.edit(|_| panic!("second edit")).is_none());
+        choose_one(e, 1);
+        assert_eq!(selected_count0(e), 1);
+        assert!(e.item_view().is(c"id", c"b"));
+        e.original = e.items().duplicate();
+        e.items_edit().remove(1);
+        e.cancel_items(true);
+        assert_eq!(e.items().count(), 2);
+        for i in [-1, 2, i32::MAX] {
+            choose_one(e, i);
+            assert_eq!(e.item, -1);
+            assert_eq!(selected_count0(e), 0);
         }
-    }
-    if (page < 0 && (*page_id as i32) != 0) {
-        return false;
-    }
-    if !workspace_show(SHEETS) {
-        sheet_editor();
-    }
-    let h: *mut c_void = workspace_find(SHEETS);
-    if h.is_null() {
-        return false;
-    }
-    let e: *mut SheetEditor = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut SheetEditor);
-    sync_sheet(e, false);
-    switch_sheet(e, page);
-    reload_sheet(e);
-    return true;
+        switch_sheet(e, -1);
+        e.original = e.items().duplicate();
+        e.items_edit().remove(0);
+        e.cancel_items(true);
+        assert!(e.items().at(0).is(c"id", c"top"));
+        host.closed.set(true);
+        assert!(e.closed.get());
+    })
+    .unwrap();
+    assert!(host.edit(|_| ()).is_none());
+    ACTIVE_SHEET.set(saved)
 }

@@ -3177,7 +3177,8 @@ pub extern "C" fn workspace_find(kind: i32) -> *mut c_void {
 #[no_mangle]
 pub extern "C" fn workspace_active() -> *mut c_void {
     let book = BOOK.with(Rc::clone);
-    return book.entries[view_active() as usize].get().editor;
+    book.slot(view_active())
+        .map_or(null_mut(), |entry| entry.get().editor)
 }
 
 /// # Safety
@@ -3196,7 +3197,7 @@ pub unsafe extern "C" fn workspace_label(editor: *mut c_void, name: *mut i8) {
 /// The editor and tab book are initialized on this thread.
 pub(crate) unsafe fn set_workspace_label(editor: *mut c_void, name: &std::ffi::CStr) {
     let book = BOOK.with(Rc::clone);
-    let Some(entry) = book.slot(unsafe { find_workspace(0, editor) }) else {
+    let Some(entry) = book.slot(find_workspace(0, editor)) else {
         return;
     };
     let view = entry.get();
@@ -3212,23 +3213,31 @@ pub(crate) unsafe fn set_workspace_label(editor: *mut c_void, name: &std::ffi::C
     }
 }
 
+/// # Safety
+/// The workspace windows and current drawing belong to this UI thread.
 #[no_mangle]
 pub unsafe extern "C" fn workspace_show(kind: i32) -> bool {
-    let book = BOOK.with(Rc::clone);
-    let slot: i32 = find_workspace(kind, null_mut::<c_void>());
-    if slot < 0 {
+    if !on_editor_thread() {
         return false;
     }
+    let book = BOOK.with(Rc::clone);
+    let slot = find_workspace(kind, null_mut());
+    let Some(target) = book.target(slot) else {
+        return false;
+    };
+    let Some(entry) = book.slot(slot) else {
+        return false;
+    };
+    let editor = entry.get().editor;
     if view_active() != slot {
-        change_view(slot);
+        unsafe { change_view(slot) }
     }
-    SendMessageW(
-        book.entries[slot as usize].get().editor,
-        (32768 + 50) as u32,
-        0u64,
-        0i64,
-    );
-    return true;
+    if !target.current(&book) || view_active() != slot {
+        return false;
+    }
+    // SAFETY: this is the same tab, and the update has no payload.
+    unsafe { SendMessageW(editor, 32768 + 50, 0, 0) };
+    target.current(&book) && view_active() == slot
 }
 
 /// The native tab owns the registration. The registration pins the Rust
@@ -3430,136 +3439,243 @@ pub unsafe extern "C" fn workspace_close(editor: *mut c_void) {
     }
 }
 
+/// # Safety
+/// Dispatch an editor command on its owning thread. Once the original
+/// tab goes away the command is consumed, even if Windows reports zero.
 #[no_mangle]
 pub unsafe extern "C" fn workspace_command(cmd: i32) -> bool {
-    let editor: *mut c_void = workspace_active();
-    return !editor.is_null()
-        && SendMessageW(editor, (32768 + 51) as u32, cmd as u64, 0i64) != 0i64;
+    if !on_editor_thread() {
+        return false;
+    }
+    let book = BOOK.with(Rc::clone);
+    let Some(target) = book.target(view_active()) else {
+        return false;
+    };
+    let Some(slot) = book.slot(target.slot) else {
+        return false;
+    };
+    let editor = slot.get().editor;
+    if editor.is_null() {
+        return false;
+    }
+    // SAFETY: this category of workspace messages only takes a command ID.
+    let result = unsafe { SendMessageW(editor, 32768 + 51, cmd as u64, 0) };
+    result != 0 || !target.current(&book) || target.slot != view_active()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn workspace_input(msg: *mut tagMSG) -> bool {
-    let book = BOOK.with(Rc::clone);
-    if (*msg).hwnd.is_null() || book.tabs.get().n == 0 {
-        return false;
+#[derive(Clone, Copy)]
+struct WorkspaceKey {
+    key: i32,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    repeat: bool,
+    layout: bool,
+    field: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum KeyAction {
+    Search,
+    Backspace,
+    Sheet,
+    Deselect,
+    Normal,
+}
+
+impl WorkspaceKey {
+    fn action(self) -> KeyAction {
+        if self.layout {
+            if !self.field {
+                return KeyAction::Sheet;
+            }
+        } else if !self.alt {
+            if self.ctrl && !self.shift && self.key == 70 {
+                return KeyAction::Search;
+            }
+            if !self.ctrl {
+                if !self.shift && !self.field && self.key == 8 {
+                    return KeyAction::Backspace;
+                }
+                if self.key == 27 {
+                    return KeyAction::Deselect;
+                }
+            }
+        }
+        KeyAction::Normal
     }
-    let key: bool = (*msg).message == 256u32 || (*msg).message == 260u32;
-    if !key
-        && (*msg).message != 513u32
-        && (*msg).message != 516u32
-        && (*msg).message != 519u32
-        && (*msg).message != 522u32
-        && (*msg).message != 526u32
-        && (*msg).message != 257u32
-    {
-        return false;
+    /// # Safety
+    /// Use the active view's shortcut map on the editor thread.
+    unsafe fn shortcut(self) -> Option<i32> {
+        if self.field && !self.ctrl {
+            return None;
+        }
+        let kind = if self.layout { SHEETS } else { ESTIMATE };
+        let cmd = unsafe { shortcut_for_view(kind, self.key, self.ctrl, self.shift, self.alt) };
+        (cmd != 0 && (!self.field || (VIEW_SWAP..=VIEW_CLOSE_ALL).contains(&cmd))).then_some(cmd)
     }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < book.tabs.get().n {
-            {
-                let slot: i32 = book.tabs.get().order[i as usize];
-                let editor: *mut c_void = book.entries[slot as usize].get().editor;
-                if editor.is_null() || ((*msg).hwnd != editor && IsChild(editor, (*msg).hwnd) == 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
+}
+
+impl TabTarget {
+    /// # Safety
+    /// The message belongs to the live keyboard input queue on this
+    /// editor thread. A callback may switch, replace or close this tab.
+    unsafe fn keyboard(&self, book: &Windows, editor: *mut c_void, msg: &tagMSG) -> bool {
+        let active = || self.current(book) && view_active() == self.slot;
+        let mut class = [0u16; 64];
+        // SAFETY: the class name buffer holds 64 UTF-16 units. Native
+        // key state is copied on the thread that owns the control.
+        unsafe { GetClassNameW(msg.hwnd, class.as_mut_ptr(), class.len() as i32) };
+        let key = WorkspaceKey {
+            key: msg.wParam as i32,
+            ctrl: GetKeyState(17) < 0,
+            shift: GetKeyState(16) < 0,
+            alt: GetKeyState(18) < 0,
+            repeat: msg.lParam & (1 << 30) != 0,
+            layout: editor == workspace_find(SHEETS),
+            field: same_windows_text(&class, wide_str!("Edit"))
+                || same_windows_text(&class, wide_str!("ComboBox")),
+        };
+        match key.action() {
+            KeyAction::Search => {
+                // SAFETY: recheck the field after scrolling and setting
+                // focus. Both can synchronously run window procedures.
+                let search = unsafe { GetDlgItem(editor, 22) };
+                if !search.is_null() {
+                    unsafe { workspace_focus(search) };
+                    if active() && unsafe { GetDlgItem(editor, 22) } == search {
+                        unsafe { SetFocus(search) };
                     }
-                }
-                if view_active() != slot {
-                    change_view(slot);
-                }
-                if (key as i32) != 0 && !alt_graph() {
-                    let ctrl: bool = ((GetKeyState(17) as i32) < 0);
-                    let shift: bool = ((GetKeyState(16) as i32) < 0);
-                    let alt: bool = ((GetKeyState(18) as i32) < 0);
-                    let repeat: bool = (((*msg).lParam & ((1 << 30) as i64)) != 0i64);
-                    let k: i32 = (*msg).wParam as i32;
-                    let mut name: [u16; 64] = [
-                        0u16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                    ];
-                    GetClassNameW(
-                        (*msg).hwnd,
-                        &raw mut name as *mut u16,
-                        ((size_of::<[u16; 64]>() / size_of::<u16>()) as i32),
-                    );
-                    let field: bool = _wcsicmp(&raw mut name as *mut u16, wide_ptr!("Edit")) == 0
-                        || _wcsicmp(&raw mut name as *mut u16, wide_ptr!("ComboBox")) == 0;
-                    let layout: bool = editor == workspace_find(SHEETS);
-                    if !layout && (ctrl as i32) != 0 && !alt && !shift && k == 70 {
-                        let search: *mut c_void = GetDlgItem(editor, 22);
-                        if !search.is_null() {
-                            workspace_focus(search);
-                            SetFocus(search);
-                            SendMessageW(search, 177u32, 0u64, -1i32 as i64);
-                            return true;
-                        }
+                    if active() && unsafe { GetDlgItem(editor, 22) } == search {
+                        unsafe { SendMessageW(search, 177, 0, -1) };
                     }
-                    if !layout && !field && k == 8 && !ctrl && !shift && !alt {
-                        if !repeat {
-                            workspace_command(DELETE_ITEM);
-                        }
-                        return true;
-                    }
-                    if !field
-                        && (layout as i32) != 0
-                        && SendMessageW(editor, (32768 + 53) as u32, k as u64, (*msg).lParam) != 0
-                    {
-                        return true;
-                    }
-                    if !layout && k == 27 && !ctrl && !alt {
-                        if !repeat {
-                            SendMessageW(editor, 273u32, 2u64, 0i64);
-                        }
-                        return true;
-                    }
-                    if !field || (ctrl as i32) != 0 {
-                        let cmd: i32 = shortcut_for_view(
-                            if (layout as i32) != 0 {
-                                SHEETS
-                            } else {
-                                ESTIMATE
-                            },
-                            k,
-                            ctrl,
-                            shift,
-                            alt,
-                        );
-                        let window: bool = cmd >= VIEW_SWAP && cmd <= VIEW_CLOSE_ALL;
-                        if cmd != 0 && (!field || (window as i32) != 0) {
-                            if (repeat as i32) != 0 && !hotkey_repeat(cmd) {
-                                return true;
-                            }
-                            if window {
-                                return view_command(cmd);
-                            }
-                            if !workspace_command(cmd) {
-                                SendMessageW(app().main.get(), 273u32, cmd as u64, 0i64);
-                            }
-                            return true;
-                        }
-                    }
-                    if !layout && !field && k == 13 && (*msg).hwnd == GetDlgItem(editor, 10) {
-                        if !repeat {
-                            workspace_command(SPEC);
-                        }
-                        return true;
-                    }
-                }
-                if IsDialogMessageW(editor, msg) != 0 {
                     return true;
                 }
-                TranslateMessage(msg);
-                DispatchMessageW(msg);
+            }
+            KeyAction::Backspace => {
+                if !key.repeat {
+                    unsafe { workspace_command(DELETE_ITEM) };
+                }
                 return true;
             }
-            i += 1;
+            KeyAction::Sheet => {
+                // SAFETY: sheet shortcuts take the key and repeat bits by value.
+                let done =
+                    unsafe { SendMessageW(editor, 32768 + 53, key.key as u64, msg.lParam) } != 0;
+                if done || !active() {
+                    return true;
+                }
+            }
+            KeyAction::Deselect => {
+                if !key.repeat {
+                    unsafe { SendMessageW(editor, 273, 2, 0) };
+                }
+                return true;
+            }
+            KeyAction::Normal => {}
         }
+        if let Some(cmd) = unsafe { key.shortcut() } {
+            if key.repeat && !hotkey_repeat(cmd) {
+                return true;
+            }
+            if (VIEW_SWAP..=VIEW_CLOSE_ALL).contains(&cmd) {
+                return unsafe { view_command(cmd) };
+            }
+            if !unsafe { workspace_command(cmd) } && active() {
+                unsafe { SendMessageW(app().main.get(), 273, cmd as u64, 0) };
+            }
+            return true;
+        }
+        if !key.layout
+            && !key.field
+            && key.key == 13
+            && msg.hwnd == unsafe { GetDlgItem(editor, 10) }
+        {
+            if !key.repeat {
+                unsafe { workspace_command(SPEC) };
+            }
+            return true;
+        }
+        false
     }
-    return false;
+}
+
+/// # Safety
+/// This receives a message from the editor's native message loop. Its
+/// window, parameters and any system data must be valid for dispatch.
+#[no_mangle]
+pub unsafe extern "C" fn workspace_input(msg: *mut tagMSG) -> bool {
+    if msg.is_null() || !on_editor_thread() {
+        return false;
+    }
+    // SAFETY: copy scalar message fields before any reentrant call.
+    let mut msg = unsafe { msg.read_unaligned() };
+    if msg.hwnd.is_null() || !matches!(msg.message, 256 | 260 | 513 | 516 | 519 | 522 | 526 | 257) {
+        return false;
+    }
+    let book = BOOK.with(Rc::clone);
+    let Some(tabs) = book.ordered_tabs() else {
+        return false;
+    };
+    for target in tabs {
+        let Some(entry) = book.slot(target.slot) else {
+            continue;
+        };
+        let editor = entry.get().editor;
+        let belongs = || msg.hwnd == editor || unsafe { IsChild(editor, msg.hwnd) } != 0;
+        if editor.is_null() || !belongs() {
+            continue;
+        }
+        if view_active() != target.slot {
+            unsafe { change_view(target.slot) }
+        }
+        let active = || target.current(&book) && view_active() == target.slot && belongs();
+        if !active() {
+            return true;
+        }
+        if matches!(msg.message, 256 | 260)
+            && !alt_graph()
+            && unsafe { target.keyboard(&book, editor, &msg) }
+        {
+            return true;
+        }
+        // SAFETY: pass only the original queue event to the live window.
+        // Deferred dialog navigation may itself have destroyed the target.
+        let mut dialog_msg = msg;
+        if active() && unsafe { IsDialogMessageW(editor, &raw mut dialog_msg) } == 0 && active() {
+            unsafe {
+                TranslateMessage(&raw mut msg);
+                DispatchMessageW(&raw mut msg);
+            }
+        }
+        return true;
+    }
+    false
+}
+
+#[test]
+fn workspace_keys_let_native_fields_handle_backspace_and_sheet_input() {
+    let mut key = WorkspaceKey {
+        key: 8,
+        ctrl: false,
+        shift: false,
+        alt: false,
+        repeat: false,
+        layout: false,
+        field: false,
+    };
+    assert_eq!(key.action(), KeyAction::Backspace);
+    key.field = true;
+    assert_eq!(key.action(), KeyAction::Normal);
+    key.key = 27;
+    assert_eq!(key.action(), KeyAction::Deselect);
+    key.key = 70;
+    key.ctrl = true;
+    assert_eq!(key.action(), KeyAction::Search);
+    key.layout = true;
+    assert_eq!(key.action(), KeyAction::Normal);
+    key.field = false;
+    assert_eq!(key.action(), KeyAction::Sheet);
 }
 
 #[test]
