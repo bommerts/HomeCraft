@@ -778,6 +778,19 @@ impl Stroke<'_> {
             })
     }
 
+    pub(crate) fn bezier(&self, points: &[tagPOINT; 4]) -> bool {
+        // SAFETY: one complete cubic segment with three control/end points
+        // following its initial point. GDI retains no pointer.
+        unsafe { PolyBezier(self.dc.as_ptr(), points.as_ptr().cast_mut(), 4) != 0 }
+    }
+
+    pub(crate) fn rectangle(&self, r: tagRECT, fill: Option<u32>) -> bool {
+        self.with_brush(fill, |dc| {
+            // SAFETY: only scalar bounds on the live drawing DC.
+            unsafe { Rectangle(dc, r.left, r.top, r.right, r.bottom) != 0 }
+        })
+    }
+
     pub(crate) fn ellipse(&self, a: tagPOINT, b: tagPOINT, fill: Option<u32>) -> bool {
         self.with_brush(fill, |dc| {
             // SAFETY: only scalar bounds and the currently selected DC.

@@ -5059,9 +5059,20 @@ unsafe fn paint_sheet(e: &mut SheetEditor, target: *mut c_void, mut r: tagRECT) 
     };
     let dc: *mut c_void = if !old.is_null() { buffer } else { target };
     FillRect(dc, &raw mut r, GetSysColorBrush(12));
-    let s: *mut Json = page_of(e);
-    e.sheet = fit_rect(r, sheet_frame(e.layout.as_mut_ptr(), s), e.zoom, e.offset);
-    let ok: bool = draw_layout_page(dc, e.layout.as_mut_ptr(), s, e.sheet);
+    e.sheet = fit_rect(
+        r,
+        frame_of(e.layout.view(), e.page_view()),
+        e.zoom,
+        e.offset,
+    );
+    let ok = compose_page(
+        dc,
+        e.layout.view(),
+        e.page_view(),
+        e.sheet,
+        PlanRef::empty(),
+        false,
+    );
     overlay(e, dc);
     if !old.is_null() {
         BitBlt(target, 0, 0, r.right, r.bottom, buffer, 0, 0, 13369376u32);

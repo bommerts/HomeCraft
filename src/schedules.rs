@@ -947,6 +947,28 @@ pub unsafe extern "C" fn schedule_content(p: *mut Json, o: *mut Json) -> *mut Js
     push_tree(&mut tables, t).as_mut_ptr()
 }
 
+/// # Safety
+/// Resolve the live editor's schedule cache on its owner thread. No
+/// previous borrower may be using the cache during a width calculation.
+pub(crate) unsafe fn placed_schedule_size(item: PlanRef<'_>) -> V {
+    let table = unsafe { schedule_content(plan(), item.as_ptr().cast_mut()) };
+    let mut table = unsafe { PlanEdit::from_raw(table) };
+    let metrics = ScheduleMetrics::new(&mut table);
+    metrics.size(item)
+}
+
+/// # Safety
+/// The editor owns the schedule cache on this thread. Copy a complete
+/// result before GDI can dispatch callbacks that replace a cached table.
+pub(crate) unsafe fn placed_schedule(item: PlanRef<'_>) -> Option<json::Owned> {
+    let source = unsafe { schedule_content(plan(), item.as_ptr().cast_mut()) };
+    let table = unsafe { PlanRef::from_raw(source) };
+    if table.flag(c"limited") {
+        return None;
+    }
+    table.duplicate()
+}
+
 /// The layout of a placed table. `x` holds the edges of every column.
 struct Grid {
     first: i32,

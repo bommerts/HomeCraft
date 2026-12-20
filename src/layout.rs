@@ -169,18 +169,6 @@ fn put_tree(target: &mut PlanEdit<'_>, name: &CStr, value: OwnedTree) {
     }
 }
 
-fn push_array<'a>(list: &'a mut PlanEdit<'_>) -> PlanEdit<'a> {
-    // SAFETY: push consumes the new node. The child borrows its list.
-    unsafe { PlanEdit::from_raw(push(list.as_mut_ptr(), node(ARRAY))) }
-}
-
-fn push_text(list: &mut PlanEdit<'_>, value: &CStr) {
-    // SAFETY: the text is copied, and push consumes the new node.
-    unsafe {
-        push(list.as_mut_ptr(), string_value(key(value)));
-    }
-}
-
 fn require_kind(target: &mut PlanEdit<'_>, name: &CStr, kind: i32) {
     if target.view().field(name).kind() != kind {
         put_tree(target, name, OwnedTree::new(kind));
@@ -1249,16 +1237,15 @@ fn dimension_shift(o: PlanRef<'_>) -> V {
 ///
 /// # Safety
 /// The drawing must be live, with no edit of it in progress.
-unsafe fn item_size(layout: *mut Json, s: *mut Json, o: *mut Json) -> V {
-    let item = PlanRef::from_raw(o);
+unsafe fn item_size(layout: PlanRef<'_>, page: PlanRef<'_>, item: PlanRef<'_>) -> V {
     let mut size = span(item);
     if item.is(c"kind", c"text") {
-        size.y = sheet_note_height(PlanRef::from_raw(layout), PlanRef::from_raw(s), item);
+        size.y = sheet_note_height(layout, page, item);
     } else if item.is(c"kind", c"schedule") {
-        size = schedule_dimensions(schedule_content(plan(), o), o, true);
+        size = unsafe { placed_schedule_size(item) };
     } else if item.is(c"kind", c"table") {
-        let table = OwnedTree::from_raw(layout_table(layout, s, o));
-        size = schedule_dimensions(table.raw(), o, true);
+        let mut table = index_table(layout, page, item);
+        size = ScheduleMetrics::new(&mut table.edit()).size(item);
     }
     size
 }
@@ -1276,13 +1263,31 @@ fn outline(o: PlanRef<'_>, size: V) -> Bounds {
     b
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn sheet_bounds(layout: *mut Json, s: *mut Json, o: *mut Json) -> Bounds {
-    if o.is_null() {
+/// # Safety
+/// Only schedule sizing needs the editor. Its cache must be available
+/// exclusively during the width calculation on this thread.
+pub(crate) unsafe fn page_item_bounds(
+    layout: PlanRef<'_>,
+    page: PlanRef<'_>,
+    item: PlanRef<'_>,
+) -> Bounds {
+    if item.is_null() {
         return Bounds::default();
     }
-    let size = item_size(layout, s, o);
-    outline(PlanRef::from_raw(o), size)
+    outline(item, unsafe { item_size(layout, page, item) })
+}
+
+/// # Safety
+/// Native inputs are readable during the bounds query on the editor thread.
+#[no_mangle]
+pub unsafe extern "C" fn sheet_bounds(layout: *mut Json, s: *mut Json, o: *mut Json) -> Bounds {
+    unsafe {
+        page_item_bounds(
+            PlanRef::from_raw(layout),
+            PlanRef::from_raw(s),
+            PlanRef::from_raw(o),
+        )
+    }
 }
 
 fn hits(o: PlanRef<'_>, b: Bounds, pos: V, tolerance: f64) -> bool {
@@ -1323,19 +1328,40 @@ fn hits(o: PlanRef<'_>, b: Bounds, pos: V, tolerance: f64) -> bool {
     true
 }
 
+/// # Safety
+/// Use on the editor thread with the schedule cache available for sizing.
+pub(crate) unsafe fn page_hit(
+    layout: PlanRef<'_>,
+    page: PlanRef<'_>,
+    pos: V,
+    tolerance: f64,
+) -> Option<i32> {
+    let items = page_items(layout, page);
+    (0..items.count()).rev().find(|&i| {
+        let item = items.at(i);
+        !is_hidden(layout, item)
+            && hits(
+                item,
+                unsafe { page_item_bounds(layout, page, item) },
+                pos,
+                tolerance,
+            )
+    })
+}
+
+/// # Safety
+/// The layout and sheet remain readable during this editor query.
 #[no_mangle]
 pub unsafe extern "C" fn sheet_hit(layout: *mut Json, s: *mut Json, pos: V, tolerance: f64) -> i32 {
-    let items = sheet_items(layout, s);
-    for i in (0..count(items)).rev() {
-        let o = at(items, i);
-        if !sheet_hidden(layout, o) {
-            let b = sheet_bounds(layout, s, o);
-            if hits(PlanRef::from_raw(o), b, pos, tolerance) {
-                return i;
-            }
-        }
+    unsafe {
+        page_hit(
+            PlanRef::from_raw(layout),
+            PlanRef::from_raw(s),
+            pos,
+            tolerance,
+        )
     }
-    -1
+    .unwrap_or(-1)
 }
 
 /// Fill in a newly drawn item. The caller measures the height of a table.
@@ -1427,7 +1453,12 @@ pub unsafe extern "C" fn draw_sheet_item(
     let number = PlanRef::from_raw(s).text(c"number").to_owned();
     start_item(&mut PlanEdit::from_raw(o), cmd, from, to, &number);
     if matches!(cmd, LY_PAGES | LY_REVISIONS) {
-        let height = item_size(layout, s, o).y;
+        let height = item_size(
+            PlanRef::from_raw(layout),
+            PlanRef::from_raw(s),
+            PlanRef::from_raw(o),
+        )
+        .y;
         PlanEdit::from_raw(o).set_number(c"h", height);
     }
     o
@@ -1584,8 +1615,23 @@ fn dimension_scale(items: PlanRef<'_>, o: PlanRef<'_>) -> f64 {
     divisor
 }
 
+pub(crate) fn dimension_label(
+    items: PlanRef<'_>,
+    item: PlanRef<'_>,
+    format: LengthFormat,
+) -> std::borrow::Cow<'static, str> {
+    let len = length(span(item));
+    let divisor = dimension_scale(items, item);
+    if divisor == 1. {
+        measurement_text(len, INCHES, 16, -1)
+    } else {
+        format.text(len * divisor)
+    }
+}
+
 /// # Safety
-/// `out` must have room for 64 bytes.
+/// The sheet, layout and drawing are live on the editor thread. The host
+/// supplies a 64-byte output buffer.
 #[no_mangle]
 pub unsafe extern "C" fn sheet_dimension(
     layout: *mut Json,
@@ -1593,18 +1639,23 @@ pub unsafe extern "C" fn sheet_dimension(
     o: *mut Json,
     out: *mut i8,
 ) {
-    let item = PlanRef::from_raw(o);
-    let items = page_items(PlanRef::from_raw(layout), PlanRef::from_raw(s));
-    let len = length(span(item));
-    let divisor = dimension_scale(items, item);
-    if divisor == 1.0 {
-        format_length(out, len, INCHES, 16);
-    } else {
-        plan_length(out, len * divisor, plan());
+    if out.is_null() {
+        return;
     }
+    let (layout, page, item, drawing) = unsafe {
+        (
+            PlanRef::from_raw(layout),
+            PlanRef::from_raw(s),
+            PlanRef::from_raw(o),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    let label = dimension_label(page_items(layout, page), item, LengthFormat::of(drawing));
+    let text = CString::new(label.into_owned()).unwrap_or_default();
+    unsafe { write_text(out, 64, &text) }
 }
 
-fn build_table(layout: PlanRef<'_>, sheet: &CStr, revisions: bool) -> OwnedTree {
+fn build_table(layout: PlanRef<'_>, sheet: &CStr, revisions: bool) -> json::Owned {
     let columns: &[(&CStr, &CStr, &CStr)] = if revisions {
         &[
             (c"Rev.", c"number", c"center"),
@@ -1624,7 +1675,7 @@ fn build_table(layout: PlanRef<'_>, sheet: &CStr, revisions: bool) -> OwnedTree 
     } else {
         (c"Index of Sheets", c"sheets")
     };
-    let mut table = OwnedTree::new(OBJECT);
+    let mut table = json::Owned::empty_object();
     let mut t = table.edit();
     t.default_array(c"columns");
     t.default_array(c"rows");
@@ -1644,20 +1695,37 @@ fn build_table(layout: PlanRef<'_>, sheet: &CStr, revisions: bool) -> OwnedTree 
             entry.option(c"inTable", true)
         };
         if shown {
-            let mut row = push_array(&mut rows);
+            let mut row = json::Owned::empty_array();
             for &(_, field, _) in columns {
-                push_text(&mut row, entry.text(field));
+                row.edit()
+                    .append_owned(json::Owned::text(entry.text(field)));
             }
+            rows.append_owned(row);
         }
     }
     table
 }
 
+pub(crate) fn index_table(
+    layout: PlanRef<'_>,
+    page: PlanRef<'_>,
+    item: PlanRef<'_>,
+) -> json::Owned {
+    build_table(layout, page.id(), item.is(c"table", c"revisions"))
+}
+
+/// # Safety
+/// The caller lends three readable nodes and owns the returned table.
 #[no_mangle]
 pub unsafe extern "C" fn layout_table(layout: *mut Json, s: *mut Json, o: *mut Json) -> *mut Json {
-    let revisions = PlanRef::from_raw(o).is(c"table", c"revisions");
-    let sheet = PlanRef::from_raw(s).id();
-    build_table(PlanRef::from_raw(layout), sheet, revisions).into_raw()
+    unsafe {
+        index_table(
+            PlanRef::from_raw(layout),
+            PlanRef::from_raw(s),
+            PlanRef::from_raw(o),
+        )
+    }
+    .into_raw()
 }
 
 fn fill_setup(a: &mut PlanEdit<'_>, metric: bool) {

@@ -13,26 +13,15 @@ fn box_(x: f64, y: f64, w: f64, h: f64) -> tagRECT {
     };
 }
 
-unsafe fn item_box(o: *mut Json) -> tagRECT {
-    if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"schedule".as_ptr().cast_mut(),
-    ) {
-        let size: V = schedule_dimensions(schedule_content(plan(), o), o, true);
-        return box_(
-            num(o, c"x".as_ptr().cast_mut()),
-            num(o, c"y".as_ptr().cast_mut()),
-            (size).x,
-            (size).y,
-        );
-    }
-    return box_(
-        num(o, c"x".as_ptr().cast_mut()),
-        num(o, c"y".as_ptr().cast_mut()),
-        num(o, c"w".as_ptr().cast_mut()),
-        num(o, c"h".as_ptr().cast_mut()),
-    );
+/// # Safety
+/// Resolve schedule columns only on the current editor thread.
+unsafe fn item_box(item: PlanRef<'_>) -> tagRECT {
+    let size = if item.is(c"kind", c"schedule") {
+        unsafe { placed_schedule_size(item) }
+    } else {
+        v(item.num(c"w"), item.num(c"h"))
+    };
+    box_(item.num(c"x"), item.num(c"y"), size.x, size.y)
 }
 
 /// # Safety
@@ -968,17 +957,7 @@ unsafe fn viewport(dc: *mut c_void, item: PlanRef<'_>, r: tagRECT) -> bool {
         unsafe { border(dc, r) };
     }
     if item.flag(c"showTitle") {
-        let mut title = [0i8; 1024];
-        let scale = printed_scale(item);
-        for (dest, byte) in title[..1023].iter_mut().zip(
-            item.text(c"title")
-                .to_bytes()
-                .iter()
-                .chain(b"    ")
-                .chain(scale.to_bytes()),
-        ) {
-            *dest = *byte as i8;
-        }
+        let title = view_caption(item, b"    ", &printed_scale(item));
         unsafe {
             sheet_label(
                 dc,
@@ -1080,385 +1059,299 @@ fn empty_sheet_measurement_falls_back_to_one_floor_then_all_walls_then_blank_pap
     assert_eq!((blank.hi.x, blank.hi.y), (480., 360.));
 }
 
-unsafe fn ink(o: *mut Json, key: *mut i8) -> u32 {
-    let c: u32 = color(text(o, key), (2368548u32));
-    return ((((((c >> 16) as u8) as i32) | (((((c >> 8) as u8) as u16) as i32) << 8)) as u32)
-        | (((c as u8) as u32) << 16));
+fn ink(item: PlanRef<'_>, field: &CStr) -> u32 {
+    let rgb = parse_color(item.text(field).to_bytes(), true).unwrap_or(0x242424);
+    (rgb & 0xff00) | ((rgb & 0xff) << 16) | (rgb >> 16)
 }
 
 fn dot_point(a: V) -> tagPOINT {
-    return tagPOINT {
-        x: (clamp(round((a).x), ((-1000000i32) as f64), 1000000.0f64) as i32),
-        y: (clamp(round((a).y), ((-1000000i32) as f64), 1000000.0f64) as i32),
-    };
+    tagPOINT {
+        x: clamp(round(a.x), -1000000., 1000000.) as i32,
+        y: clamp(round(a.y), -1000000., 1000000.) as i32,
+    }
 }
 
-unsafe fn stroke_line(dc: *mut c_void, a: V, b: V) {
-    let p: tagPOINT = dot_point(a);
-    let q: tagPOINT = dot_point(b);
-    line(dc, (p).x, (p).y, (q).x, (q).y);
-}
-
-unsafe fn cloud(dc: *mut c_void, r: tagRECT) {
-    let mut corner: [V; 4] = [
-        V {
-            x: ((r).left as f64),
-            y: ((r).top as f64),
-        },
-        V {
-            x: ((r).right as f64),
-            y: ((r).top as f64),
-        },
-        V {
-            x: ((r).right as f64),
-            y: ((r).bottom as f64),
-        },
-        V {
-            x: ((r).left as f64),
-            y: ((r).bottom as f64),
-        },
-    ];
-    let arc: f64 = clamp(
-        (fmin(
-            (((r).right - (r).left) as f64),
-            (((r).bottom - (r).top) as f64),
-        ) * 0.25f64),
-        (0.12f64 * 102.0f64),
-        (0.45f64 * 102.0f64),
-    );
-    {
-        let mut j: i32 = 0;
-        while (j < 4) {
-            {
-                let a: V = (*((&raw mut corner) as *mut V).offset(j as isize));
-                let delta: V = sub(
-                    (*((&raw mut corner) as *mut V).offset(((j + 1) % 4) as isize)),
-                    a,
-                );
-                let n: i32 = (clamp(round((length(delta) / arc)), 1.0f64, 2048.0f64) as i32);
-                let step: V = mul(delta, (1.0f64 / (n as f64)));
-                let offset: V = mul(perp(step), (-0.55f64));
-                {
-                    let mut i: i32 = 0;
-                    while (i < n) {
-                        {
-                            let c: V = add(a, mul(step, (i as f64)));
-                            let mut pts: [tagPOINT; 4] = [
-                                dot_point(c),
-                                dot_point(add(c, offset)),
-                                dot_point(add(add(c, step), offset)),
-                                dot_point(add(c, step)),
-                            ];
-                            PolyBezier(dc, ((&raw mut pts) as *mut tagPOINT), (4u32));
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            j += 1;
+fn cloud_arcs(r: tagRECT, mut draw: impl FnMut([tagPOINT; 4])) {
+    let (x, y) = (f64::from(r.left), f64::from(r.top));
+    let (end, bottom) = (f64::from(r.right), f64::from(r.bottom));
+    let corners = [v(x, y), v(end, y), v(end, bottom), v(x, bottom), v(x, y)];
+    let arc = clamp(fmin(end - x, bottom - y) * 0.25, 0.12 * 102., 0.45 * 102.);
+    for &[start, stop] in corners.array_windows::<2>() {
+        let delta = sub(stop, start);
+        let count = clamp(round(length(delta) / arc), 1., 2048.) as i32;
+        let step = mul(delta, 1. / f64::from(count));
+        let offset = mul(perp(step), -0.55);
+        for i in 0..count {
+            let c = add(start, mul(step, f64::from(i)));
+            let next = add(c, step);
+            draw([c, add(c, offset), add(next, offset), next].map(dot_point))
         }
     }
 }
 
-unsafe fn paper_dimension(
-    dc: *mut c_void,
-    layout: *mut Json,
-    s: *mut Json,
-    o: *mut Json,
+fn paper_dimension(
+    canvas: &mut SavedDc,
+    pen: &Stroke<'_>,
+    items: PlanRef<'_>,
+    item: PlanRef<'_>,
     r: tagRECT,
+    units: LengthFormat,
+    color: u32,
 ) {
-    let a: V = v(((r).left as f64), ((r).top as f64));
-    let b: V = v(((r).right as f64), ((r).bottom as f64));
-    let u: V = unit(sub(b, a));
-    let normal: V = mul(perp(u), ((-1i32) as f64));
-    if (length(u) < 0.001f64) {
+    let a = v(f64::from(r.left), f64::from(r.top));
+    let b = v(f64::from(r.right), f64::from(r.bottom));
+    let u = unit(sub(b, a));
+    if length(u) < 0.001 {
         return;
     }
-    let offset: f64 = (clamp(
-        number(o, c"offset".as_ptr().cast_mut(), 0.375f64),
-        ((-5000i32) as f64),
-        5000.0f64,
-    ) * 102.0f64);
-    let delta: V = mul(normal, offset);
-    let tick: V = mul(add(u, normal), (102.0f64 / 22.627417f64));
-    {
-        let mut i: i32 = 0;
-        while (i < 2) {
-            {
-                let end: V = (if (i != 0) { b } else { a });
-                let tip: V = add(end, delta);
-                let extension: V = mul(normal, copysign((102.0f64 / 16.0f64), offset));
-                if (fabs(offset) > (102.0f64 / 16.0f64)) {
-                    stroke_line(dc, add(end, extension), add(tip, extension));
-                }
-                stroke_line(dc, sub(tip, tick), add(tip, tick));
-            }
-            i += 1;
+    let normal = mul(perp(u), -1.);
+    let offset = clamp(item.number(c"offset", 0.375), -5000., 5000.) * 102.;
+    let delta = mul(normal, offset);
+    let tick = mul(add(u, normal), 102. / 22.627417);
+    let extension = mul(normal, copysign(102. / 16., offset));
+    let segment = |p, q| {
+        pen.segment(dot_point(p), dot_point(q));
+    };
+    for end in [a, b] {
+        let tip = add(end, delta);
+        if fabs(offset) > 102. / 16. {
+            segment(add(end, extension), add(tip, extension))
         }
+        segment(sub(tip, tick), add(tip, tick))
     }
-    stroke_line(
-        dc,
-        add(sub(a, mul(u, (102.0f64 / 16.0f64))), delta),
-        add(add(b, mul(u, (102.0f64 / 16.0f64))), delta),
+    segment(
+        add(sub(a, mul(u, 102. / 16.)), delta),
+        add(add(b, mul(u, 102. / 16.)), delta),
     );
-    let mut text0: [i8; 64] = [0; 64];
-    sheet_dimension(layout, s, o, ((&raw mut text0) as *mut i8));
-    let mut angle: f64 = atan2((u).y, (u).x);
-    if ((angle > ((3.141592653589793f64 * 0.5f64) + 1e-06f64))
-        || (angle <= (((-3.141592653589793f64) * 0.5f64) + 1e-06f64)))
-    {
-        angle += (if (angle > 0.0f64) {
-            (-3.141592653589793f64)
-        } else {
-            3.141592653589793f64
-        });
+    let label = dimension_label(items, item, units);
+    let mut angle = atan2(u.y, u.x);
+    let pi = std::f64::consts::PI;
+    if angle > pi * 0.5 + 1e-6 || angle <= -pi * 0.5 + 1e-6 {
+        angle += if angle > 0. { -pi } else { pi }
     }
-    let rot: i32 = (round((((-angle) * 1800.0f64) / 3.141592653589793f64)) as i32);
-    let size: i32 = dots(
-        (clamp(
-            number(o, c"fontSize".as_ptr().cast_mut(), 9.0f64),
-            3.0f64,
-            144.0f64,
-        ) / 72.0f64),
+    let rotation = round(-angle * 1800. / pi) as i32;
+    let size = dots(clamp(item.number(c"fontSize", 9.), 3., 144.) / 72.);
+    let Some(font) = UiFont::new(-size, rotation, 400, false, false, 4) else {
+        return;
+    };
+    let Some(mut run) = canvas.font(&font) else {
+        return;
+    };
+    let pos = add(
+        add(mul(add(a, b), 0.5), delta),
+        mul(v(sin(angle), -cos(angle)), f64::from(size) * 0.35),
     );
-    let font: *mut c_void = CreateFontW(
-        (-size),
-        0,
-        rot,
-        rot,
-        400,
-        (0u32),
-        (0u32),
-        (0u32),
-        (1u32),
-        (0u32),
-        (0u32),
-        (4u32),
-        (0u32),
-        wide_ptr!("Segoe UI"),
-    );
-    let old: *mut c_void = SelectObject(dc, font);
-    let mut label0: [u16; 128] = [0; 128];
-    write_wide(&mut label0, fixed_cstr(&text0));
-    let p: V = add(
-        add(mul(add(a, b), 0.5f64), delta),
-        mul(v(sin(angle), (-cos(angle))), ((size as f64) * 0.35f64)),
-    );
-    let c: tagPOINT = dot_point(p);
-    SetTextAlign(dc, ((6 | 24) as u32));
-    TextOutW(
-        dc,
-        (c).x,
-        (c).y,
-        ((&raw mut label0) as *mut u16),
-        (wcslen(((&raw mut label0) as *mut u16)) as i32),
-    );
-    SelectObject(dc, old);
-    DeleteObject(font);
+    run.style(color, 6 | 24, None);
+    run.draw(dot_point(pos), &label.encode_utf16().collect::<Vec<_>>());
 }
 
-unsafe fn detail_label(dc: *mut c_void, mut r: tagRECT, text0: *mut i8, size: f64, bold: bool) {
-    let mut w: [u16; 4096] = [0; 4096];
-    label_source(&mut w, text0);
-    let mut h: i32 = (clamp(
-        (dots((size / 72.0f64)) as f64),
-        3.0f64,
-        fmax(3.0f64, (((r).bottom - (r).top) as f64)),
-    ) as i32);
-    let fit: f64 = ((((r).right - (r).left) as f64)
-        / fmax(
-            1.0f64,
-            ((wcslen(((&raw mut w) as *mut u16)) as f64) * 0.63f64),
-        ));
-    h = (fmax(3.0f64, fmin((h as f64), fit)) as i32);
-    let font: *mut c_void = CreateFontW(
-        (-h),
-        0,
-        0,
-        0,
-        (if ((bold as i32) != 0) { 700 } else { 400 }),
-        (0u32),
-        (0u32),
-        (0u32),
-        (1u32),
-        (0u32),
-        (0u32),
-        (4u32),
-        (0u32),
-        wide_ptr!("Segoe UI"),
-    );
-    let old: *mut c_void = SelectObject(dc, font);
-    DrawTextW(
-        dc,
-        ((&raw mut w) as *mut u16),
-        (-1i32),
-        (&raw mut r),
-        ((((32 | 1) | 4) | 2048) as u32),
-    );
-    SelectObject(dc, old);
-    DeleteObject(font);
+fn detail_label(canvas: &mut SavedDc, r: tagRECT, label: &CStr, size: f64, bold: bool) {
+    let mut text = [0; 4096];
+    write_wide_label(&mut text, label);
+    let text = wide_content(&text);
+    let h = clamp(
+        f64::from(dots(size / 72.)),
+        3.,
+        fmax(3., f64::from(r.bottom) - f64::from(r.top)),
+    ) as i32;
+    let fit = (f64::from(r.right) - f64::from(r.left)) / fmax(1., text.len() as f64 * 0.63);
+    let height = fmax(3., fmin(f64::from(h), fit)) as i32;
+    let Some(font) = UiFont::new(-height, 0, if bold { 700 } else { 400 }, false, false, 4) else {
+        return;
+    };
+    let Some(run) = canvas.font(&font) else {
+        return;
+    };
+    run.centered_or_wrapped(r, text, false);
 }
 
-unsafe fn detail_symbol(
-    dc: *mut c_void,
-    layout: *mut Json,
-    s: *mut Json,
-    o: *mut Json,
+/// Sheet rectangles originate from dots(), so coordinates are bounded
+/// to 100000 in either direction before computing the symbol geometry.
+fn detail_symbol(
+    canvas: &mut SavedDc,
+    pen: &Stroke<'_>,
+    layout: PlanRef<'_>,
+    page: PlanRef<'_>,
+    item: PlanRef<'_>,
     mut r: tagRECT,
 ) {
-    let cx: i32 = (((r).left + (r).right) / 2);
-    let cy: i32 = (((r).top + (r).bottom) / 2);
-    let radius: i32 = (fmax(
-        1.0f64,
-        (fmin(
-            (((r).right - (r).left) as f64),
-            (((r).bottom - (r).top) as f64),
-        ) * 0.5f64),
-    ) as i32);
-    SelectObject(dc, GetStockObject(0));
-    if is(o, c"shape".as_ptr().cast_mut(), c"box".as_ptr().cast_mut()) {
-        border(dc, r);
+    let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    let radius = ((r.right - r.left).min(r.bottom - r.top) / 2).max(1);
+    let white = Some(0xffffff);
+    if item.is(c"shape", c"box") {
+        pen.rectangle(r, white);
     } else {
         r = tagRECT {
-            left: (cx - radius),
-            top: (cy - radius),
-            right: (cx + radius),
-            bottom: (cy + radius),
+            left: cx - radius,
+            top: cy - radius,
+            right: cx + radius,
+            bottom: cy + radius,
         };
-        if is(
-            o,
-            c"shape".as_ptr().cast_mut(),
-            c"hexagon".as_ptr().cast_mut(),
-        ) {
-            let mut pts: [tagPOINT; 6] = [tagPOINT::default(); 6];
-            {
-                let mut i: i32 = 0;
-                while (i < 6) {
-                    (*((&raw mut pts) as *mut tagPOINT).offset(i as isize)) = dot_point(v(
-                        ((cx as f64)
-                            + ((radius as f64)
-                                * cos((((i as f64) * 3.141592653589793f64) / 3.0f64)))),
-                        ((cy as f64)
-                            + ((radius as f64)
-                                * sin((((i as f64) * 3.141592653589793f64) / 3.0f64)))),
-                    ));
-                    i += 1;
-                }
-            }
-            Polygon(dc, ((&raw mut pts) as *mut tagPOINT), 6);
+        if item.is(c"shape", c"hexagon") {
+            let vertices: [tagPOINT; 6] = std::array::from_fn(|i| {
+                let angle = i as f64 * std::f64::consts::PI / 3.;
+                dot_point(v(
+                    f64::from(cx) + f64::from(radius) * cos(angle),
+                    f64::from(cy) + f64::from(radius) * sin(angle),
+                ))
+            });
+            pen.polygon(&vertices, white);
         } else {
-            Ellipse(dc, (r).left, (r).top, (r).right, (r).bottom);
+            pen.ellipse(
+                tagPOINT {
+                    x: r.left,
+                    y: r.top,
+                },
+                tagPOINT {
+                    x: r.right,
+                    y: r.bottom,
+                },
+                white,
+            );
         }
     }
-    let mut top = sheet_words(
-        PlanRef::from_raw(o).text(c"text"),
-        PlanRef::from_raw(layout),
-        PlanRef::from_raw(s),
-    );
-    let size: f64 = clamp(
-        number(o, c"fontSize".as_ptr().cast_mut(), 10.0f64),
-        3.0f64,
-        144.0f64,
-    );
-    if is(
-        o,
-        c"shape".as_ptr().cast_mut(),
-        c"split".as_ptr().cast_mut(),
-    ) {
-        let mut bottom = sheet_words(
-            PlanRef::from_raw(o).text(c"sub"),
-            PlanRef::from_raw(layout),
-            PlanRef::from_raw(s),
+    let top = sheet_words(item.text(c"text"), layout, page);
+    let size = clamp(item.number(c"fontSize", 10.), 3., 144.);
+    if item.is(c"shape", c"split") {
+        let bottom = sheet_words(item.text(c"sub"), layout, page);
+        pen.segment(
+            tagPOINT { x: r.left, y: cy },
+            tagPOINT { x: r.right, y: cy },
         );
-        line(dc, (r).left, cy, (r).right, cy);
+        let left = cx - radius * 2 / 3;
+        let right = cx + radius * 2 / 3;
         detail_label(
-            dc,
+            canvas,
             tagRECT {
-                left: (cx - ((radius * 2) / 3)),
-                top: (cy - ((radius * 4) / 5)),
-                right: (cx + ((radius * 2) / 3)),
+                left,
+                top: cy - radius * 4 / 5,
+                right,
                 bottom: cy,
             },
-            ((&raw mut top) as *mut i8),
+            fixed_cstr(&top),
             size,
             true,
         );
         detail_label(
-            dc,
+            canvas,
             tagRECT {
-                left: (cx - ((radius * 2) / 3)),
+                left,
                 top: cy,
-                right: (cx + ((radius * 2) / 3)),
-                bottom: (cy + ((radius * 4) / 5)),
+                right,
+                bottom: cy + radius * 4 / 5,
             },
-            ((&raw mut bottom) as *mut i8),
-            (size * 0.8f64),
+            fixed_cstr(&bottom),
+            size * 0.8,
             false,
         );
     } else {
-        InflateRect(
-            (&raw mut r),
-            ((-((r).right - (r).left)) / 8),
-            ((-((r).bottom - (r).top)) / 8),
-        );
-        let mut start: *mut i8 = ((&raw mut top) as *mut i8);
-        let mut lines: [*mut i8; 3] = {
-            let mut values = [null_mut::<i8>(); 3];
-            values[0] = ((&raw mut top) as *mut i8);
-            values
-        };
-        let mut n: i32 = 1;
-        while ((n < 3)
-            && ({
-                let value = strchr(start, 10);
-                start = value;
-                value
-            } != (null_mut::<c_void>() as *mut i8)))
-        {
-            (*{
-                let place = (&raw mut start);
-                let old = *place;
-                *place = (*place).add(1);
-                old
-            }) = (0 as i8);
-            (*((&raw mut lines) as *mut *mut i8).offset({
-                let place = (&raw mut n);
-                let old = *place;
-                *place += 1;
-                old
-            } as isize)) = start;
+        let dx = (r.right - r.left) / 8;
+        let dy = (r.bottom - r.top) / 8;
+        let height = r.bottom - r.top - 2 * dy;
+        let text = fixed_cstr(&top).to_bytes();
+        let rows = text.splitn(3, |&byte| byte == b'\n');
+        let count = 1 + text.iter().filter(|&&b| b == 10).take(2).count() as i32;
+        for (index, line) in rows.enumerate() {
+            let label = std::ffi::CString::new(line).unwrap_or_default();
+            let y = |n: i32| r.top + dy + n * height / count;
+            detail_label(
+                canvas,
+                tagRECT {
+                    left: r.left + dx,
+                    top: y(index as i32),
+                    right: r.right - dx,
+                    bottom: y(index as i32 + 1),
+                },
+                &label,
+                size,
+                true,
+            );
         }
-        {
-            let mut i: i32 = 0;
-            while (i < n) {
-                detail_label(
-                    dc,
-                    tagRECT {
-                        left: (r).left,
-                        top: ((r).top + ((i * ((r).bottom - (r).top)) / n)),
-                        right: (r).right,
-                        bottom: ((r).top + (((i + 1) * ((r).bottom - (r).top)) / n)),
+    }
+}
+
+fn arrow_lines(item: PlanRef<'_>, r: tagRECT, mut draw: impl FnMut(tagPOINT, tagPOINT)) {
+    let a = v(f64::from(r.left), f64::from(r.top));
+    let b = v(f64::from(r.right), f64::from(r.bottom));
+    draw(dot_point(a), dot_point(b));
+    let direction = unit(sub(b, a));
+    for (key, origin, len) in [(c"arrowStart", a, 12.), (c"arrowEnd", b, -12.)] {
+        if item.flag(key) {
+            for angle in [-0.42, 0.42] {
+                let tip = add(origin, rotate(mul(direction, len), angle));
+                draw(
+                    dot_point(origin),
+                    tagPOINT {
+                        x: tip.x as i32,
+                        y: tip.y as i32,
                     },
-                    (*((&raw mut lines) as *mut *mut i8).offset(i as isize)),
-                    size,
-                    true,
                 );
-                i += 1;
             }
         }
     }
 }
 
+#[test]
+fn cloud_segments_join_at_the_four_corners_and_limit_very_large_sheets() {
+    let rect = tagRECT {
+        left: 12,
+        top: 0,
+        right: 450,
+        bottom: 250,
+    };
+    let mut last = (12, 0);
+    let mut joins = 0;
+    cloud_arcs(rect, |[start, _, _, end]| {
+        assert_eq!(last, (start.x, start.y));
+        last = (end.x, end.y);
+        if [12, 450].contains(&end.x) && [0, 250].contains(&end.y) {
+            joins += 1
+        }
+    });
+    assert_eq!(joins, 4);
+    let mut n = 0;
+    cloud_arcs(
+        tagRECT {
+            left: i32::MIN,
+            top: 0,
+            right: i32::MAX,
+            bottom: i32::MAX,
+        },
+        |_| n += 1,
+    );
+    assert_eq!(n, 4 * 2048);
+}
+
+#[test]
+fn arrows_keep_both_endpoints_and_reverse_direction_on_the_far_tip() {
+    let item = json::Owned::from_bytes(br##"{"arrowStart":true,"arrowEnd":true,"color":"#abc"}"##)
+        .unwrap();
+    assert_eq!(ink(item.view(), c"color"), 0xccbbaa);
+    let mut lines = Vec::new();
+    arrow_lines(
+        item.view(),
+        tagRECT {
+            left: 100,
+            top: 10,
+            right: 0,
+            bottom: 10,
+        },
+        |a, b| lines.push((a.x, a.y, b.x, b.y)),
+    );
+    assert_eq!(lines.len(), 5);
+    assert_eq!(lines[0], (100, 10, 0, 10));
+    assert!(lines[1].2 < 100 && lines[3].2 > 0);
+}
+
 /// # Safety
 /// The editor owns the drawing and lends a live layout, item and sheet DC.
-unsafe fn draw_picture(dc: *mut c_void, layout: *mut Json, o: *mut Json, r: tagRECT) -> bool {
-    let (layout, item, drawing) = unsafe {
-        (
-            PlanRef::from_raw(layout),
-            PlanRef::from_raw(o),
-            PlanRef::from_raw(plan()),
-        )
-    };
+unsafe fn draw_picture(
+    dc: *mut c_void,
+    layout: PlanRef<'_>,
+    item: PlanRef<'_>,
+    r: tagRECT,
+) -> bool {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
     let key = item.text(c"imageId");
     let saved = layout.field(c"_pictures").field(key);
     let value = if saved.is_null() {
@@ -1483,298 +1376,243 @@ unsafe fn draw_picture(dc: *mut c_void, layout: *mut Json, o: *mut Json, r: tagR
     ok
 }
 
+/// # Safety
+/// The caller lends an editor DC for this complete draw. Keep the drawing
+/// live while preparing its view, picture or detached schedule.
 unsafe fn draw_item(
     dc: *mut c_void,
-    layout: *mut Json,
-    s: *mut Json,
-    o: *mut Json,
+    layout: PlanRef<'_>,
+    page: PlanRef<'_>,
+    item: PlanRef<'_>,
     output: bool,
 ) -> bool {
-    let r: tagRECT = item_box(o);
-    let k: *mut i8 = text(o, c"kind".as_ptr().cast_mut());
-    if sheet_hidden(layout, o) {
+    let r = unsafe { item_box(item) };
+    if is_hidden(layout, item) {
         return true;
     }
-    if (strcmp(k, c"plan".as_ptr().cast_mut()) == 0) {
-        return viewport(dc, PlanRef::from_raw(o), r);
-    }
-    if (strcmp(k, c"image".as_ptr().cast_mut()) == 0) {
-        return draw_picture(dc, layout, o, r);
-    }
-    if ((strcmp(k, c"view3d".as_ptr().cast_mut()) == 0)
-        || (strcmp(k, c"elevation".as_ptr().cast_mut()) == 0))
-    {
-        let legacy: bool = (((strcmp(k, c"view3d".as_ptr().cast_mut()) == 0)
-            && (((*text(o, c"imageId".as_ptr().cast_mut())) as i32) != 0))
-            && !is(
-                o,
-                c"style".as_ptr().cast_mut(),
-                c"lines".as_ptr().cast_mut(),
-            ));
-        let picture: bool = (((((legacy as i32) != 0) && !output)
-            && sheet_plot_stale(PlanRef::from_raw(o)))
-            && ((draw_picture(dc, layout, o, r) as i32) != 0));
-        if ((!picture && !draw_sheet_plot(dc, r, PlanRef::from_raw(o), 102., output))
-            && !(((legacy as i32) != 0) && ((draw_picture(dc, layout, o, r) as i32) != 0)))
-        {
-            return false;
+    let kind = item.text(c"kind").to_bytes();
+    match kind {
+        b"plan" => return unsafe { viewport(dc, item, r) },
+        b"image" => return unsafe { draw_picture(dc, layout, item, r) },
+        b"view3d" | b"elevation" => {
+            let legacy = kind == b"view3d"
+                && !item.text(c"imageId").is_empty()
+                && !item.is(c"style", c"lines");
+            // SAFETY: a stored picture may stand in for an old live
+            // preview. Both paint operations borrow the current DC.
+            let picture = legacy
+                && !output
+                && unsafe { sheet_plot_stale(item) && draw_picture(dc, layout, item, r) };
+            if !picture
+                && !unsafe { draw_sheet_plot(dc, r, item, 102., output) }
+                && !(legacy && unsafe { draw_picture(dc, layout, item, r) })
+            {
+                return false;
+            }
+            if item.flag(c"border") {
+                unsafe { border(dc, r) }
+            }
+            if item.flag(c"showTitle") {
+                let scale = if kind == b"elevation" {
+                    printed_scale(item)
+                } else {
+                    std::ffi::CString::default()
+                };
+                let label = view_caption(item, b"   ", &scale);
+                let caption = tagRECT {
+                    left: r.left,
+                    top: r.bottom + 3,
+                    right: r.right,
+                    bottom: r.bottom + 40,
+                };
+                unsafe { sheet_label(dc, caption, fixed_cstr(&label)) };
+            }
+            return true;
         }
-        if flag(o, c"border".as_ptr().cast_mut()) {
-            border(dc, r);
-        }
-        if flag(o, c"showTitle".as_ptr().cast_mut()) {
-            let item = PlanRef::from_raw(o);
-            let scale = if item.is(c"kind", c"elevation") {
-                printed_scale(item)
+        b"schedule" | b"table" => {
+            let (mut table, rect) = if kind == b"schedule" {
+                let Some(table) = (unsafe { placed_schedule(item) }) else {
+                    return false;
+                };
+                (table, r)
             } else {
-                std::ffi::CString::default()
+                let mut table = index_table(layout, page, item);
+                let dim = ScheduleMetrics::new(&mut table.edit()).size(item);
+                (table, box_(item.num(c"x"), item.num(c"y"), dim.x, dim.y))
             };
-            let mut title = [0i8; 1024];
-            for (dest, byte) in title[..1023].iter_mut().zip(
-                item.text(c"title")
-                    .to_bytes()
-                    .iter()
-                    .chain(b"   ")
-                    .chain(scale.to_bytes()),
-            ) {
-                *dest = *byte as i8;
-            }
-            sheet_label(
-                dc,
-                tagRECT {
-                    left: (r).left,
-                    top: ((r).bottom + 3),
-                    right: (r).right,
-                    bottom: ((r).bottom + 40),
-                },
-                fixed_cstr(&title),
-            );
+            // SAFETY: the width cache belongs to this private table.
+            // The native grid only borrows the item for its display settings.
+            unsafe {
+                schedule_draw(
+                    dc,
+                    rect,
+                    table.as_mut_ptr(),
+                    item.as_ptr().cast_mut(),
+                    0x262a2b,
+                    true,
+                )
+            };
+            return true;
         }
-        return true;
+        _ => (),
     }
-    if (strcmp(k, c"schedule".as_ptr().cast_mut()) == 0) {
-        let t: *mut Json = schedule_content(plan(), o);
-        if ((t).is_null() || ((flag(t, c"limited".as_ptr().cast_mut()) as i32) != 0)) {
-            return false;
-        }
-        schedule_draw(
-            dc,
-            r,
-            t,
-            o,
-            (((((43u8) as i32) | ((((42u8) as u16) as i32) << 8)) as u32)
-                | (((38u8) as u32) << 16)),
-            true,
-        );
-        return true;
-    }
-    if (strcmp(k, c"table".as_ptr().cast_mut()) == 0) {
-        let t: *mut Json = layout_table(layout, s, o);
-        let dim: V = schedule_dimensions(t, o, true);
-        schedule_draw(
-            dc,
-            box_(
-                num(o, c"x".as_ptr().cast_mut()),
-                num(o, c"y".as_ptr().cast_mut()),
-                (dim).x,
-                (dim).y,
-            ),
-            t,
-            o,
-            (((((43u8) as i32) | ((((42u8) as u16) as i32) << 8)) as u32)
-                | (((38u8) as u32) << 16)),
-            true,
-        );
-        drop(t);
-        return true;
-    }
-    let saved: i32 = SaveDC(dc);
-    if (saved == 0) {
-        return false;
-    }
-    let c: u32 = ink(o, c"color".as_ptr().cast_mut());
-    let pen: *mut c_void = CreatePen(
-        (if ((flag(o, c"dash".as_ptr().cast_mut()) as i32) != 0) {
-            1
-        } else {
-            0
-        }),
-        (if ((flag(o, c"dash".as_ptr().cast_mut()) as i32) != 0) {
-            1
-        } else {
-            dots(
-                (clamp(
-                    number(o, c"weight".as_ptr().cast_mut(), 0.25f64),
-                    0.13f64,
-                    4.0f64,
-                ) / 25.4f64),
-            )
-        }),
-        c,
-    );
-    let brush: *mut c_void = (if !(get(o, c"fill".as_ptr().cast_mut())).is_null() {
-        CreateSolidBrush(ink(o, c"fill".as_ptr().cast_mut()))
-    } else {
-        null_mut::<c_void>()
-    });
-    SelectObject(dc, pen);
-    if !(brush).is_null() {
-        SelectObject(dc, brush);
-    }
-    SetTextColor(dc, c);
-    let mut ok: bool = true;
-    if (strcmp(k, c"text".as_ptr().cast_mut()) == 0) {
-        draw_sheet_note(
-            dc,
-            PlanRef::from_raw(layout),
-            PlanRef::from_raw(s),
-            PlanRef::from_raw(o),
-        );
-    } else if (strcmp(k, c"callout".as_ptr().cast_mut()) == 0) {
-        detail_symbol(dc, layout, s, o, r);
-    } else if (strcmp(k, c"dim".as_ptr().cast_mut()) == 0) {
-        paper_dimension(dc, layout, s, o, r);
-    } else if (strcmp(k, c"cloud".as_ptr().cast_mut()) == 0) {
-        cloud(dc, r);
-    } else if (strcmp(k, c"rect".as_ptr().cast_mut()) == 0) {
-        border(dc, r);
-    } else if (strcmp(k, c"circle".as_ptr().cast_mut()) == 0) {
-        Ellipse(dc, (r).left, (r).top, (r).right, (r).bottom);
-    } else if (strcmp(k, c"line".as_ptr().cast_mut()) == 0) {
-        line(dc, (r).left, (r).top, (r).right, (r).bottom);
-        {
-            let mut i: i32 = 0;
-            while (i < 2) {
-                if flag(
-                    o,
-                    (if (i != 0) {
-                        c"arrowEnd".as_ptr().cast_mut()
-                    } else {
-                        c"arrowStart".as_ptr().cast_mut()
-                    }),
-                ) {
-                    let p: V = (if (i != 0) {
-                        v(((r).right as f64), ((r).bottom as f64))
-                    } else {
-                        v(((r).left as f64), ((r).top as f64))
-                    });
-                    let u: V = mul(
-                        unit(v(
-                            (((r).right - (r).left) as f64),
-                            (((r).bottom - (r).top) as f64),
-                        )),
-                        ((if (i != 0) { (-12i32) } else { 12 }) as f64),
-                    );
-                    {
-                        let mut j: i32 = (-1i32);
-                        while (j <= 1) {
-                            {
-                                let t: V = add(p, rotate(u, ((j as f64) * 0.42f64)));
-                                line(
-                                    dc,
-                                    ((p).x as i32),
-                                    ((p).y as i32),
-                                    ((t).x as i32),
-                                    ((t).y as i32),
-                                );
-                            }
-                            j += 2;
-                        }
-                    }
-                }
-                i += 1;
-            }
-        }
-    } else {
-        ok = false;
-    }
-    RestoreDC(dc, saved);
-    DeleteObject(pen);
-    if !(brush).is_null() {
-        DeleteObject(brush);
-    }
-    return ok;
-}
 
-unsafe fn compose_page(
-    dc: *mut c_void,
-    layout: *mut Json,
-    s: *mut Json,
-    mut area: tagRECT,
-    selection: *mut Json,
-    output: bool,
-) -> bool {
-    let b: PaperFrame = sheet_frame(layout, s);
-    let Some(_saved) = SavedDc::save(dc) else {
+    let color = ink(item, c"color");
+    let width = dots(clamp(item.number(c"weight", 0.25), 0.13, 4.) / 25.4);
+    let Some(pen) = (if item.flag(c"dash") {
+        Pen::dashed(false, color)
+    } else {
+        Pen::solid(width, color)
+    }) else {
         return false;
     };
-    IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
-    FillRect(dc, (&raw mut area), GetStockObject(0));
-    SetMapMode(dc, 8);
-    SetWindowExtEx(dc, dots((b).w), dots((b).h), null_mut::<tagSIZE>());
-    SetViewportExtEx(
-        dc,
-        ((area).right - (area).left),
-        ((area).bottom - (area).top),
-        null_mut::<tagSIZE>(),
-    );
-    SetViewportOrgEx(dc, (area).left, (area).top, null_mut::<tagPOINT>());
-    SetBkMode(dc, 1);
-    SelectObject(dc, GetStockObject(5));
-    title_block(dc, PlanRef::from_raw(layout), PlanRef::from_raw(s), b);
-    let mut ok: bool = true;
-    {
-        let mut layer: i32 = (if ((flag(s, c"noMaster".as_ptr().cast_mut()) as i32) != 0) {
-            1
-        } else {
-            0
-        });
-        while (layer <= 1) {
-            {
-                let items: *mut Json = (if (layer != 0) {
-                    sheet_items(layout, s)
-                } else {
-                    get(layout, c"master".as_ptr().cast_mut())
-                });
-                {
-                    let mut i: i32 = 0;
-                    while (i < count(items)) {
-                        {
-                            let o: *mut Json = at(items, i);
-                            if !draw_item(dc, layout, s, o, output) {
-                                ok = false;
-                                let r: tagRECT = item_box(o);
-                                border(dc, r);
-                                sheet_label(dc, r, c"Unavailable view or item");
-                            }
-                        }
-                        i += 1;
-                    }
-                }
+    let fill = (!item.field(c"fill").is_null()).then(|| ink(item, c"fill"));
+    // SAFETY: the selected pen and any nested fonts drop before the
+    // saved DC is restored, and the pen is then deleted by its owner.
+    let Some(mut canvas) = (unsafe { SavedDc::save(dc) }) else {
+        return false;
+    };
+    let Some(stroke) = (unsafe { pen.select(dc) }) else {
+        return false;
+    };
+    unsafe { SetTextColor(dc, color) };
+    match kind {
+        b"text" => {
+            unsafe { draw_sheet_note(dc, layout, page, item) };
+        }
+        b"callout" => detail_symbol(&mut canvas, &stroke, layout, page, item, r),
+        b"dim" => {
+            let units = LengthFormat::of(unsafe { PlanRef::from_raw(plan()) });
+            paper_dimension(
+                &mut canvas,
+                &stroke,
+                page_items(layout, page),
+                item,
+                r,
+                units,
+                color,
+            )
+        }
+        b"cloud" => cloud_arcs(r, |points| {
+            stroke.bezier(&points);
+        }),
+        b"rect" => {
+            stroke.rectangle(r, fill);
+        }
+        b"circle" => {
+            stroke.ellipse(
+                tagPOINT {
+                    x: r.left,
+                    y: r.top,
+                },
+                tagPOINT {
+                    x: r.right,
+                    y: r.bottom,
+                },
+                fill,
+            );
+        }
+        b"line" => arrow_lines(item, r, |a, b| {
+            stroke.segment(a, b);
+        }),
+        _ => return false,
+    }
+    true
+}
+
+fn view_caption(item: PlanRef<'_>, gap: &[u8], scale: &CStr) -> [i8; 1024] {
+    let mut title = [0i8; 1024];
+    let bytes = item
+        .text(c"title")
+        .to_bytes()
+        .iter()
+        .chain(gap)
+        .chain(scale.to_bytes());
+    for (dest, &byte) in title[..1023].iter_mut().zip(bytes) {
+        *dest = byte as i8
+    }
+    title
+}
+
+/// # Safety
+/// Lend a live DC, layout and page on the owner thread. Sheet commands
+/// cannot change the drawing while the page is being composed.
+pub(crate) unsafe fn compose_page(
+    dc: *mut c_void,
+    layout: PlanRef<'_>,
+    page: PlanRef<'_>,
+    mut area: tagRECT,
+    selection: PlanRef<'_>,
+    output: bool,
+) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
+    let Some(width) = area.right.checked_sub(area.left) else {
+        return false;
+    };
+    let Some(height) = area.bottom.checked_sub(area.top) else {
+        return false;
+    };
+    let frame = frame_of(layout, page);
+    let _busy = EditorGuard::enter();
+    let Some(mut saved) = (unsafe { SavedDc::save(dc) }) else {
+        return false;
+    };
+    if !saved.clip(area) {
+        return false;
+    }
+    // SAFETY: the stock white brush is borrowed. Map and clip state
+    // return to their previous settings on every exit path.
+    unsafe { FillRect(dc, &mut area, GetStockObject(0)) };
+    if !saved.map_viewport(
+        [dots(frame.w), dots(frame.h)],
+        [width, height],
+        tagPOINT {
+            x: area.left,
+            y: area.top,
+        },
+    ) {
+        return false;
+    }
+    saved.transparent();
+    unsafe {
+        SelectObject(dc, GetStockObject(5));
+        title_block(dc, layout, page, frame);
+    }
+    let master = if page.flag(c"noMaster") {
+        PlanRef::empty()
+    } else {
+        layout.field(c"master")
+    };
+    let mut ok = true;
+    for item in master.children().chain(page_items(layout, page).children()) {
+        if !unsafe { draw_item(dc, layout, page, item, output) } {
+            ok = false;
+            let r = unsafe { item_box(item) };
+            unsafe {
+                border(dc, r);
+                sheet_label(dc, r, c"Unavailable view or item");
             }
-            layer += 1;
         }
     }
-    if !(selection).is_null() {
-        SelectObject(dc, GetStockObject(19));
-        SetDCPenColor(
-            dc,
-            (((((10u8) as i32) | ((((100u8) as u16) as i32) << 8)) as u32)
-                | (((255u8) as u32) << 16)),
-        );
-        let bb: Bounds = sheet_bounds(layout, s, selection);
-        let mut r: tagRECT = box_(
-            ((bb).lo).x,
-            ((bb).lo).y,
-            (((bb).hi).x - ((bb).lo).x),
-            (((bb).hi).y - ((bb).lo).y),
-        );
-        InflateRect((&raw mut r), 6, 6);
-        border(dc, r);
+    if !selection.is_null() {
+        let b = unsafe { page_item_bounds(layout, page, selection) };
+        let mut r = box_(b.lo.x, b.lo.y, b.hi.x - b.lo.x, b.hi.y - b.lo.y);
+        // SAFETY: the stock selection pen is confined to the saved DC.
+        unsafe {
+            SelectObject(dc, GetStockObject(19));
+            SetDCPenColor(dc, 0xff640a);
+            InflateRect(&mut r, 6, 6);
+            border(dc, r);
+        }
     }
     ok
 }
 
+/// # Safety
+/// Native callers lend a live drawing DC and readable page, layout and
+/// optional selection for the duration of the composition.
 #[no_mangle]
 pub unsafe extern "C" fn draw_page(
     dc: *mut c_void,
@@ -1783,9 +1621,20 @@ pub unsafe extern "C" fn draw_page(
     area: tagRECT,
     selection: *mut Json,
 ) -> bool {
-    return compose_page(dc, layout, s, area, selection, true);
+    unsafe {
+        compose_page(
+            dc,
+            PlanRef::from_raw(layout),
+            PlanRef::from_raw(s),
+            area,
+            PlanRef::from_raw(selection),
+            true,
+        )
+    }
 }
 
+/// # Safety
+/// All inputs must remain live on the editor thread through the preview.
 #[no_mangle]
 pub unsafe extern "C" fn draw_layout_page(
     dc: *mut c_void,
@@ -1793,7 +1642,16 @@ pub unsafe extern "C" fn draw_layout_page(
     s: *mut Json,
     area: tagRECT,
 ) -> bool {
-    return compose_page(dc, layout, s, area, null_mut::<Json>(), false);
+    unsafe {
+        compose_page(
+            dc,
+            PlanRef::from_raw(layout),
+            PlanRef::from_raw(s),
+            area,
+            PlanRef::empty(),
+            false,
+        )
+    }
 }
 
 /* Restyle vector marks only. Placed photos and rendered views keep their
@@ -2049,15 +1907,7 @@ impl SheetMetafile {
         let _busy = EditorGuard::enter();
         let dc = Recording::new()?;
         // SAFETY: the new recording remains open through composition.
-        if !unsafe {
-            draw_page(
-                dc.0.as_ptr(),
-                layout.as_ptr().cast_mut(),
-                sheet.as_ptr().cast_mut(),
-                area,
-                null_mut(),
-            )
-        } {
+        if !unsafe { compose_page(dc.0.as_ptr(), layout, sheet, area, PlanRef::empty(), true) } {
             return None;
         }
         dc.finish()
@@ -2111,17 +1961,8 @@ pub(crate) unsafe fn render_sheet(
         return false;
     }
     if style.color == PRINT_COLOR && !style.fine {
-        // SAFETY: the legacy renderer reads these two trees and never
-        // retains them. There is no mutable selection on output pages.
-        return unsafe {
-            draw_page(
-                dc,
-                layout.as_ptr().cast_mut(),
-                sheet.as_ptr().cast_mut(),
-                area,
-                null_mut(),
-            )
-        };
+        // SAFETY: the page and DC are lent for this synchronous draw.
+        return unsafe { compose_page(dc, layout, sheet, area, PlanRef::empty(), true) };
     }
     let frame = frame_of(layout, sheet);
     let bounds = tagRECT {
