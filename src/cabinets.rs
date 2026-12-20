@@ -5636,7 +5636,7 @@ pub unsafe extern "C" fn cabinet_command(cmd: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn cabinet_draw(a: V, b: V) -> bool {
-    return custom_counter_draw(a, b);
+    unsafe { draw_counter(a, b) }
 }
 
 #[cfg(test)]

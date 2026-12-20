@@ -3010,7 +3010,7 @@ pub unsafe extern "C" fn extra_draw(a: V, b: V) -> bool {
     if molding_draw(a, b) {
         return true;
     }
-    if cabinet_draw(a, b) {
+    if draw_counter(a, b) {
         return true;
     }
     if frame_draw(a, b) {

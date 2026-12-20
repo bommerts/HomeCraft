@@ -1204,7 +1204,7 @@ pub unsafe extern "C" fn model_place(pixel: V, preview: bool) -> bool {
         }
     }
     if app().tool.get() == SELECT_TOOL {
-        return custom_counter_draw(pos, pos);
+        return draw_counter(pos, pos);
     }
     if app().tool.get() == PLACE {
         if app().item.get().is_null() {

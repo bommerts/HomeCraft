@@ -1502,32 +1502,40 @@ fn nearest_face<'a>(walls: PlanRef<'a>, level: &CStr, a: V) -> Option<(PlanRef<'
     best
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn add_splash(p: *mut Json, level: *mut Json, a: V, b: V) -> *mut Json {
-    let walls = PlanRef::from_raw(p).field(c"walls");
-    let Some((wall, u, n)) = nearest_face(walls, PlanRef::from_raw(level).id(), a) else {
-        return null_mut();
-    };
+fn save_splash<'a>(
+    plan: &'a mut PlanEdit<'_>,
+    library: PlanRef<'_>,
+    level: &CStr,
+    a: V,
+    b: V,
+) -> Option<PlanEdit<'a>> {
+    let walls = plan.view().field(c"walls");
+    let (wall, u, n) = nearest_face(walls, level, a)?;
     let start = add(wall.point(c"a"), mul(n, wall.num(c"thickness") * 0.5));
     let mut t0 = dot(sub(a, start), u);
     let mut t1 = dot(sub(b, start), u);
-    if fabs(t0 - t1) < 1.0 {
-        t0 -= 12.0;
-        t1 = t0 + 24.0;
+    if fabs(t0 - t1) < 1. {
+        t0 -= 12.;
+        t1 = t0 + 24.;
     }
-    let lo = fmax(0.0, round(fmin(t0, t1)));
+    let lo = fmax(0., round(fmin(t0, t1)));
     let hi = fmin(length(wall.direction()), round(fmax(t0, t1)));
-    if hi - lo < 1.0 {
-        return null_mut();
+    if hi - lo < 1. {
+        return None;
     }
-    // Creating the panel edits the plan, so finish reading the wall first.
     let wall_id = wall.id().to_owned();
-    let o = create(p, key(c"backsplashes"), id(level));
-    let lookup = SurfaceLookup::active(p);
+    let lookup = SurfaceLookup {
+        plan: plan.view(),
+        library,
+        loaded: library,
+    };
     let z = default_size(lookup, c"base", c"height")
         + default_size(lookup, c"base", c"counterThickness");
-    let top = fmax(z + 4.0, default_size(lookup, c"wall", c"bottom"));
-    let mut panel = PlanEdit::from_raw(o);
+    let top = fmax(z + 4., default_size(lookup, c"wall", c"bottom"));
+    let mut panel = plan.append_entity(c"backsplashes", Some(level));
+    if panel.view().is_null() {
+        return None;
+    }
     panel.set_point(c"a", add(start, mul(u, lo)));
     panel.set_point(c"b", add(start, mul(u, hi)));
     panel.set_point(c"n", n);
@@ -1535,45 +1543,123 @@ pub unsafe extern "C" fn add_splash(p: *mut Json, level: *mut Json, a: V, b: V) 
     panel.set_number(c"bottom", z);
     panel.set_number(c"top", top);
     panel.set_number(c"thickness", 0.75);
-    o
+    Some(panel)
 }
 
+/// # Safety
+/// The caller lends an editable plan and readable level. The active
+/// catalog is stable and separate from the plan for this operation.
 #[no_mangle]
-pub unsafe extern "C" fn custom_counter_draw(mut a: V, mut b: V) -> bool {
-    let cmd = app().variant.get();
-    let o = if cmd == SPLASH_DRAW {
-        add_splash(plan(), floor_data(), a, b)
-    } else if cmd == COUNTER_DRAW || cmd == COUNTER_HOLE {
-        if dist(a, b) < 1.0 {
-            b = add(a, v(12.0, 12.0));
-            a = sub(a, v(12.0, 12.0));
-        }
-        if fabs(a.x - b.x) < 1.0 || fabs(a.y - b.y) < 1.0 {
-            return true;
-        }
-        let ring = owned_ring([a, v(b.x, a.y), b, v(a.x, b.y)]);
-        let floor = PlanRef::from_raw(floor_data()).id().to_owned();
-        save_counter(
-            &mut PlanEdit::from_raw(plan()),
-            &floor,
-            ring,
-            cmd == COUNTER_HOLE,
-        )
+pub unsafe extern "C" fn add_splash(p: *mut Json, level: *mut Json, a: V, b: V) -> *mut Json {
+    if p.is_null() || level.is_null() {
+        return null_mut();
+    }
+    // SAFETY: copy the level ID before editing its parent tree.
+    let id = unsafe { PlanRef::from_raw(level) }.id().to_owned();
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    save_splash(&mut unsafe { PlanEdit::from_raw(p) }, lib, &id, a, b)
         .map_or(null_mut(), |mut row| row.as_mut_ptr())
-    } else {
+}
+
+#[derive(Clone, Copy)]
+enum CounterStroke {
+    Splash(V, V),
+    Rectangle { a: V, b: V, hole: bool },
+    Empty,
+}
+
+impl CounterStroke {
+    fn read(cmd: i32, mut a: V, mut b: V) -> Option<Self> {
+        match cmd {
+            SPLASH_DRAW => Some(Self::Splash(a, b)),
+            COUNTER_DRAW | COUNTER_HOLE => {
+                if dist(a, b) < 1. {
+                    b = add(a, v(12., 12.));
+                    a = sub(a, v(12., 12.));
+                }
+                if fabs(a.x - b.x) < 1. || fabs(a.y - b.y) < 1. {
+                    return Some(Self::Empty);
+                }
+                Some(Self::Rectangle {
+                    a,
+                    b,
+                    hole: cmd == COUNTER_HOLE,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn store<'a>(
+        self,
+        plan: &'a mut PlanEdit<'_>,
+        library: PlanRef<'_>,
+        level: &CStr,
+    ) -> Option<PlanEdit<'a>> {
+        match self {
+            Self::Splash(a, b) => save_splash(plan, library, level, a, b),
+            Self::Rectangle { a, b, hole } => save_counter(
+                plan,
+                level,
+                owned_ring([a, v(b.x, a.y), b, v(a.x, b.y)]),
+                hole,
+            ),
+            Self::Empty => None,
+        }
+    }
+
+    /// # Safety
+    /// Run on the UI thread between drawing mutations. Selection and
+    /// change notifications may enter the editor again.
+    unsafe fn apply(self) {
+        if matches!(self, Self::Empty) || !on_editor_thread() {
+            return;
+        }
+        let item = {
+            // SAFETY: take copies before editing the document. Neither the
+            // plan edit nor a borrowed catalog row escapes to a callback.
+            let level = unsafe { PlanRef::from_raw(floor_data()) }.id().to_owned();
+            let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+            let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+            self.store(&mut drawing, lib, &level)
+                .map(|mut row| row.as_mut_ptr())
+        };
+        if let Some(item) = item {
+            // SAFETY: item is the row just appended to this drawing.
+            unsafe { select_one(item) };
+            // Publish last, with all drawing views released.
+            unsafe { changed(true) };
+        } else {
+            // SAFETY: the notice text is static.
+            unsafe {
+                notice(if matches!(self, Self::Splash(..)) {
+                    wide_ptr!("Draw along the face of a wall.")
+                } else {
+                    wide_ptr!("Draw a hole inside a custom countertop.")
+                })
+            };
+        }
+    }
+}
+
+/// # Safety
+/// Called on the UI thread with a live drawing.
+pub(crate) unsafe fn draw_counter(a: V, b: V) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
+    let Some(stroke) = CounterStroke::read(app().variant.get(), a, b) else {
         return false;
     };
-    if !o.is_null() {
-        select_one(o);
-        changed(true);
-    } else {
-        notice(if cmd == SPLASH_DRAW {
-            wide_ptr!("Draw along the face of a wall.")
-        } else {
-            wide_ptr!("Draw a hole inside a custom countertop.")
-        });
-    }
+    unsafe { stroke.apply() };
     true
+}
+
+/// # Safety
+/// The caller supplies the same editor state as draw_counter.
+#[no_mangle]
+pub unsafe extern "C" fn custom_counter_draw(a: V, b: V) -> bool {
+    unsafe { draw_counter(a, b) }
 }
 
 struct SavedTop {
@@ -1750,234 +1836,218 @@ pub unsafe extern "C" fn change_counter_finish(
     apply_finish(unsafe { PlanEdit::from_raw(p) }, &keys, name.as_deref())
 }
 
-/// An inspector field with a starting value and a range.
-fn number_field(
-    page: *mut u16,
-    path: &'static CStr,
-    label: *mut u16,
-    type_: i32,
-    [initial, min, max]: [f64; 3],
-) -> Setting {
-    Setting {
-        page,
-        path: key(path),
-        label,
-        type_,
-        initial,
-        min,
-        max,
-        ..Default::default()
+struct CounterForm {
+    splash: bool,
+    title: &'static [u16],
+    defaults: json::Owned,
+    fields: InspectorFields,
+    edges: Vec<(CString, bool)>,
+}
+
+impl CounterForm {
+    fn prepare<'a>(
+        lookup: SurfaceLookup<'a>,
+        level: PlanRef<'a>,
+        catalog: PlanRef<'_>,
+        item: PlanRef<'a>,
+        splash: bool,
+    ) -> Option<Self> {
+        let hole = item.flag(c"hole");
+        let mut defaults = item.duplicate()?;
+        let mut fields = InspectorFields::default();
+        let mut edges = Vec::new();
+        let title: &'static [u16] = if splash {
+            let page = wide_str!("Backsplash");
+            fields
+                .add(page, c"bottom", wide_str!("Bottom above floor"), DISTANCE)
+                .range(36., -600., 6000.);
+            fields
+                .add(page, c"top", wide_str!("Top above floor"), DISTANCE)
+                .range(54., -600., 6000.);
+            fields
+                .add(page, c"thickness", wide_str!("Thickness"), POSITIVE)
+                .range(0.75, 0.05, 24.);
+            fields
+                .add(page, c"material", wide_str!("Material"), CHOICE)
+                .shared_items(&finish_picker(lookup.loaded, catalog, lookup.plan));
+            if item.text(c"material").is_empty() {
+                defaults
+                    .edit()
+                    .set_text(c"material", lookup.cabinet(item, c"backsplash"));
+            }
+            wide_str!("Custom Backsplash")
+        } else {
+            let page = wide_str!("Countertop");
+            fields.add(page, c"label", wide_str!("Label"), LABEL);
+            if hole {
+                wide_str!("Custom Counter Hole")
+            } else {
+                for top in kitchen_layout(lookup, level).tops {
+                    if top.owner.same_node(item) {
+                        let mut row = defaults.edit();
+                        row.set_number(c"bottom", top.bottom);
+                        row.set_number(c"thickness", top.thickness);
+                        row.set_text(c"material", top.material);
+                        row.set_text(c"edge", top.edge);
+                    }
+                }
+                fields
+                    .add(page, c"bottom", wide_str!("Bottom above floor"), DISTANCE)
+                    .range(34.5, -600., 6000.);
+                fields
+                    .add(page, c"thickness", wide_str!("Thickness"), POSITIVE)
+                    .range(1.5, 0.25, 120.);
+                fields
+                    .add(page, c"edge", wide_str!("Edge profile"), CHOICE)
+                    .options(c"square=Square|eased=Eased|bevel=Beveled|bullnose=Bullnose");
+                fields
+                    .add(page, c"material", wide_str!("Material"), CHOICE)
+                    .shared_items(&finish_picker(lookup.loaded, catalog, lookup.plan));
+                fields.add(
+                    page,
+                    c"inherit",
+                    wide_str!("Use cabinet height and thickness"),
+                    CHECK_BOX,
+                );
+                let outline = outline_points(item.field(c"pts"));
+                if (1..=2048).contains(&outline.len()) {
+                    let mask = edge_mask(item.field(c"waterfall"), outline.len() as i32);
+                    for (i, ((a, b), on)) in ring_sides(&outline).zip(mask).enumerate() {
+                        let path = CString::new(format!("edge{i}")).ok()?;
+                        let label: Vec<_> = format!("Edge {} ({:.2} in)", i + 1, dist(a, b))
+                            .encode_utf16()
+                            .chain([0])
+                            .collect();
+                        fields
+                            .add(wide_str!("Waterfall ends"), &path, &label, CHECK_BOX)
+                            .initial(f64::from(u8::from(on)));
+                        edges.push((path, on));
+                    }
+                }
+                wide_str!("Custom Countertop")
+            }
+        };
+        Some(Self {
+            splash,
+            title,
+            defaults,
+            fields,
+            edges,
+        })
+    }
+
+    fn commit(self, mut drawing: PlanEdit<'_>, index: i32, mut values: json::Owned) -> bool {
+        let (group, slot) = if self.splash {
+            (c"backsplashes", c"backsplash")
+        } else {
+            (c"countertops", c"countertop")
+        };
+        let original = drawing.view().field(group).at(index);
+        if original.is_null() {
+            return false;
+        }
+        let height = |name: &CStr| values.view().number(name, original.num(name));
+        if self.splash && height(c"top") <= height(c"bottom") {
+            return false;
+        }
+        let surface = if values.view().has(c"material") {
+            surface_key(original.id(), slot)
+        } else {
+            None
+        };
+        let mut row = drawing.field(group).into_at(index);
+        if !self.edges.is_empty() {
+            let mut ends = Vec::new();
+            for (i, (path, on)) in self.edges.into_iter().enumerate() {
+                if values.view().option(&path, on) {
+                    ends.push(i as f64);
+                }
+                values.edit().unset(&path);
+            }
+            if ends.is_empty() {
+                row.unset(c"waterfall");
+            } else {
+                row.set_numbers(c"waterfall", &ends);
+            }
+        }
+        let inherit = values.view().flag(c"inherit");
+        values.edit().unset(c"inherit");
+        row.merge(values);
+        if inherit {
+            row.unset(c"bottom");
+            row.unset(c"thickness");
+        }
+        if let Some(name) = surface {
+            drawing.field(c"materials").unset(&name);
+        }
+        true
     }
 }
 
-/// Flags for the waterfall ends of an outline with `n` sides.
-unsafe fn waterfall_flags(edges: *mut Json, n: i32) -> Vec<bool> {
-    let flags = edge_flags(edges, n);
-    if flags.is_null() {
-        return Vec::new();
-    }
-    let result = std::slice::from_raw_parts(flags, n as usize).to_vec();
-    free(flags.cast());
-    result
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn custom_counter_spec(o: *mut Json) -> bool {
-    let group = borrowed(entity_group(plan(), o));
-    let splash = group == c"backsplashes";
-    if !splash && group != c"countertops" {
+/// # Safety
+/// Run on the UI thread with a live editor and writable drawing. The
+/// identity is compared only against the current list of saved objects.
+pub(crate) unsafe fn edit_counter(identity: *mut Json) -> bool {
+    if !on_editor_thread() {
         return false;
     }
-    let hole = flag(o, key(c"hole"));
-    let mats = finish_choices(null_mut(), null_mut());
-    let values = node(OBJECT);
-    let defaults = copy(o);
-    let mut fields: Vec<Setting> = Vec::new();
-    // The fields point into these buffers until the inspector closes.
-    let mut paths: Vec<CString> = Vec::new();
-    let mut labels: Vec<[u16; 64]> = Vec::new();
-    let mut waterfall: Vec<bool> = Vec::new();
-    if !splash {
-        let page = wide_ptr!("Countertop");
-        fields.push(Setting {
-            page,
-            path: key(c"label"),
-            label: wide_ptr!("Label"),
-            type_: LABEL,
-            ..Default::default()
-        });
-        if !hole {
-            let lookup = SurfaceLookup::active(plan());
-            for t in kitchen_layout(lookup, PlanRef::from_raw(floor_data())).tops {
-                if t.owner.as_ptr() == o {
-                    let mut row = PlanEdit::from_raw(defaults);
-                    row.set_number(c"bottom", t.bottom);
-                    row.set_number(c"thickness", t.thickness);
-                    row.set_text(c"material", t.material);
-                    row.set_text(c"edge", t.edge);
-                }
-            }
-            fields.extend([
-                number_field(
-                    page,
-                    c"bottom",
-                    wide_ptr!("Bottom above floor"),
-                    DISTANCE,
-                    [34.5, -600.0, 6000.0],
-                ),
-                number_field(
-                    page,
-                    c"thickness",
-                    wide_ptr!("Thickness"),
-                    POSITIVE,
-                    [1.5, 0.25, 120.0],
-                ),
-                Setting {
-                    page,
-                    path: key(c"edge"),
-                    label: wide_ptr!("Edge profile"),
-                    type_: CHOICE,
-                    options: key(c"square=Square|eased=Eased|bevel=Beveled|bullnose=Bullnose"),
-                    ..Default::default()
-                },
-                Setting {
-                    page,
-                    path: key(c"material"),
-                    label: wide_ptr!("Material"),
-                    type_: CHOICE,
-                    items: mats,
-                    ..Default::default()
-                },
-                Setting {
-                    page,
-                    path: key(c"inherit"),
-                    label: wide_ptr!("Use cabinet height and thickness"),
-                    type_: CHECK_BOX,
-                    ..Default::default()
-                },
-            ]);
-            let outline = outline_points(PlanRef::from_raw(o).field(c"pts"));
-            if (1..=2048).contains(&outline.len()) {
-                waterfall = waterfall_flags(get(o, key(c"waterfall")), outline.len() as i32);
-                for (i, (a, b)) in ring_sides(&outline).enumerate() {
-                    paths.extend(CString::new(format!("edge{i}")));
-                    let mut label = [0u16; 64];
-                    swprintf(
-                        label.as_mut_ptr(),
-                        label.len(),
-                        wide_ptr!("Edge %d (%.2f in)"),
-                        i as i32 + 1,
-                        dist(a, b),
-                    );
-                    labels.push(label);
-                }
-                for ((path, label), &on) in paths.iter().zip(&mut labels).zip(&waterfall) {
-                    fields.push(Setting {
-                        page: wide_ptr!("Waterfall ends"),
-                        path: key(path),
-                        label: label.as_mut_ptr(),
-                        type_: CHECK_BOX,
-                        initial: f64::from(u8::from(on)),
-                        ..Default::default()
-                    });
-                }
-            }
+    let (row, mut form) = {
+        // SAFETY: no callbacks are made while preparing the owned form.
+        let lookup = unsafe { SurfaceLookup::active(plan()) };
+        let Some((group, _, item)) = stored_entity(lookup.plan, identity) else {
+            return false;
+        };
+        let splash = group == c"backsplashes";
+        if !splash && group != c"countertops" {
+            return false;
         }
-    } else {
-        let page = wide_ptr!("Backsplash");
-        fields.extend([
-            number_field(
-                page,
-                c"bottom",
-                wide_ptr!("Bottom above floor"),
-                DISTANCE,
-                [36.0, -600.0, 6000.0],
-            ),
-            number_field(
-                page,
-                c"top",
-                wide_ptr!("Top above floor"),
-                DISTANCE,
-                [54.0, -600.0, 6000.0],
-            ),
-            number_field(
-                page,
-                c"thickness",
-                wide_ptr!("Thickness"),
-                POSITIVE,
-                [0.75, 0.05, 24.0],
-            ),
-            Setting {
-                page,
-                path: key(c"material"),
-                label: wide_ptr!("Material"),
-                type_: CHOICE,
-                items: mats,
-                ..Default::default()
-            },
-        ]);
-        if borrowed(text(defaults, key(c"material"))).is_empty() {
-            setstr(
-                defaults,
-                key(c"material"),
-                cabinet_material(plan(), o, key(c"backsplash")),
-            );
-        }
-    }
-    let mut ui = Inspector {
-        title: if splash {
-            wide_ptr!("Custom Backsplash")
-        } else if hole {
-            wide_ptr!("Custom Counter Hole")
-        } else {
-            wide_ptr!("Custom Countertop")
-        },
-        target: values,
-        fields: fields.as_mut_ptr(),
-        count: fields.len() as i32,
-        defaults,
+        let Some(row) = DrawingRow::capture(lookup.plan, group, identity) else {
+            return true;
+        };
+        let (level, catalog) = unsafe {
+            (
+                PlanRef::from_raw(floor_data()),
+                PlanRef::from_raw(app().catalog.get()),
+            )
+        };
+        let Some(form) = CounterForm::prepare(lookup, level, catalog, item, splash) else {
+            return true;
+        };
+        (row, form)
+    };
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return true;
+    };
+    let mut values = json::Owned::empty_object();
+    let options = Inspector {
+        defaults: form.defaults.as_mut_ptr(),
         ..Default::default()
     };
-    if inspect_settings(&raw mut ui) {
-        let height = |name: &CStr| number(values, key(name), num(o, key(name)));
-        if splash && height(c"top") <= height(c"bottom") {
-            notice(wide_ptr!("The top of the panel must be above its bottom."));
-        } else {
-            if !paths.is_empty() {
-                let wf = node(ARRAY);
-                for (i, (path, &on)) in paths.iter().zip(&waterfall).enumerate() {
-                    if option(values, key(path), on) {
-                        push_number(wf, i as f64);
-                    }
-                    unset(values, key(path));
-                }
-                if count(wf) != 0 {
-                    put(o, key(c"waterfall"), wf);
-                } else {
-                    drop(wf);
-                    unset(o, key(c"waterfall"));
-                }
-            }
-            if !get(values, key(c"material")).is_null() {
-                let slot = if splash { c"backsplash" } else { c"countertop" };
-                if let Some(surface) = surface_key(borrowed(id(o)), slot) {
-                    unset(get(plan(), key(c"materials")), key(&surface));
-                }
-            }
-            let inherit = flag(values, key(c"inherit"));
-            unset(values, key(c"inherit"));
-            merge_fields(o, values);
-            if inherit {
-                unset(o, key(c"bottom"));
-                unset(o, key(c"thickness"));
-            }
-            changed(true);
-        }
+    // SAFETY: the modal inspector borrows only the form's private data.
+    if !unsafe { form.fields.edit_using(form.title, &mut values, options) }
+        || !unsafe { mark.current() }
+    {
+        return true;
     }
-    release_finish_choices(mats);
-    drop(values);
-    drop(defaults);
+    // SAFETY: re-resolve the destination after modal reentry. No old
+    // drawing pointer is dereferenced, even for a replacement with the same ID.
+    let p = unsafe { plan() };
+    let Some(index) = row.locate(unsafe { PlanRef::from_raw(p) }) else {
+        return true;
+    };
+    if form.commit(unsafe { PlanEdit::from_raw(p) }, index, values) {
+        unsafe { changed(true) };
+    } else {
+        unsafe { notice(wide_ptr!("The top of the panel must be above its bottom.")) };
+    }
     true
+}
+
+/// # Safety
+/// Same editor requirements as edit_counter.
+#[no_mangle]
+pub unsafe extern "C" fn custom_counter_spec(o: *mut Json) -> bool {
+    unsafe { edit_counter(o) }
 }
 
 #[cfg(test)]
@@ -2050,6 +2120,69 @@ mod tests {
         fn drop(&mut self) {
             unsafe { super::drop(self.0) }
         }
+    }
+
+    #[test]
+    fn single_click_counter_is_centered_and_invalid_holes_do_not_append() {
+        let mut plan = json::Owned::empty_object();
+        let pos = v(50., 80.);
+        let top = CounterStroke::read(COUNTER_DRAW, pos, pos).unwrap();
+        let mut drawing = plan.edit();
+        let row = top.store(&mut drawing, PlanRef::empty(), c"L").unwrap();
+        let points = row.view().field(c"pts");
+        assert_eq!(points.count(), 4);
+        assert_eq!(ring_signed_area(points).abs(), 576.);
+        assert_eq!(dist(center_of(points), pos), 0.);
+        let fail = CounterStroke::read(COUNTER_HOLE, v(1., 1.), v(4., 8.)).unwrap();
+        assert!(fail.store(&mut drawing, PlanRef::empty(), c"L").is_none());
+        assert_eq!(drawing.view().field(c"countertops").count(), 1);
+        assert!(matches!(
+            CounterStroke::read(COUNTER_DRAW, pos, v(50., 95.)),
+            Some(CounterStroke::Empty)
+        ));
+        assert!(CounterStroke::read(-1, pos, pos).is_none());
+    }
+
+    #[test]
+    fn edit_counter_keeps_unedited_edges_and_discards_transient_fields() {
+        let mut p=json::Owned::from_bytes(br#"{"countertops":[{"id":"a","waterfall":[1],"bottom":21,"thickness":3}],"materials":{"a:countertop":"oak","b:countertop":"red"}}"#).unwrap();
+        let form = CounterForm {
+            splash: false,
+            title: &[],
+            fields: InspectorFields::default(),
+            defaults: json::Owned::empty_object(),
+            edges: vec![(c"edge0".to_owned(), false), (c"edge1".to_owned(), true)],
+        };
+        let values =
+            json::Owned::from_bytes(br#"{"material":"pine","edge0":true,"inherit":true}"#).unwrap();
+        assert!(form.commit(p.edit(), 0, values));
+        let row = p.view().field(c"countertops").at(0);
+        assert_eq!(row.text(c"material"), c"pine");
+        assert_eq!(edge_mask(row.field(c"waterfall"), 2), [true, true]);
+        for name in [c"edge0", c"edge1", c"inherit", c"bottom", c"thickness"] {
+            assert!(!row.has(name));
+        }
+        assert!(!p.view().field(c"materials").has(c"a:countertop"));
+        assert_eq!(p.view().field(c"materials").text(c"b:countertop"), c"red");
+    }
+
+    #[test]
+    fn invalid_panel_height_does_not_change_the_saved_finish_or_dimensions() {
+        let mut p=json::Owned::from_bytes(br#"{"backsplashes":[{"id":"a","bottom":36,"top":50}],"materials":{"a:backsplash":"oak"}}"#).unwrap();
+        let form = CounterForm {
+            splash: true,
+            title: &[],
+            fields: InspectorFields::default(),
+            defaults: json::Owned::empty_object(),
+            edges: Vec::new(),
+        };
+        let before = p.view().stamp(0);
+        assert!(!form.commit(
+            p.edit(),
+            0,
+            json::Owned::from_bytes(br#"{"top":36,"material":"pine"}"#).unwrap()
+        ));
+        assert_eq!(p.view().stamp(0), before);
     }
 
     #[test]
