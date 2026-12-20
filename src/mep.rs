@@ -2842,110 +2842,151 @@ pub unsafe extern "C" fn mep_schedule(p: *mut Json, level: *mut i8, hvac: bool) 
     .into_raw()
 }
 
-unsafe fn removable_run(run: *mut Json) -> bool {
-    return (here(run) as i32) != 0
-        && (flag(run, c"auto".as_ptr().cast_mut()) as i32) != 0
-        && !item_locked(run);
+fn automatic_runs<'a>(
+    library: PlanRef<'a>,
+    drawing: PlanRef<'a>,
+    level: i32,
+) -> impl Iterator<Item = (i32, bool)> + 'a {
+    let floor = drawing.field(c"levels").at(level).id();
+    let runs = drawing.field(c"mepRuns");
+    (0..runs.count()).filter_map(move |index| {
+        let run = runs.at(index);
+        (run.is(c"levelId", floor) && run.flag(c"auto"))
+            .then(|| (index, group_locked(library, drawing, c"mepRuns", run)))
+    })
+}
+
+pub(crate) fn has_auto_runs(library: PlanRef<'_>, drawing: PlanRef<'_>, level: i32) -> bool {
+    automatic_runs(library, drawing, level).any(|(_, locked)| !locked)
+}
+
+fn remove_automatic(library: PlanRef<'_>, mut drawing: PlanEdit<'_>, level: i32) -> bool {
+    let mut slots = Vec::new();
+    let mut keep = false;
+    for (index, locked) in automatic_runs(library, drawing.view(), level) {
+        if locked {
+            keep = true;
+        } else {
+            slots.push(index);
+        }
+    }
+    if slots.is_empty() {
+        return false;
+    }
+    app().clear_selection();
+    for index in slots.into_iter().rev() {
+        clear_row_bindings(&mut drawing, c"mepRuns", index);
+        drawing.field(c"mepRuns").remove(index);
+    }
+    if !keep {
+        let floor = drawing.view().field(c"levels").at(level).id().to_owned();
+        drawing.field(c"mepAuto").unset(&floor);
+    }
+    true
+}
+
+fn toggle_system(mut drawing: PlanEdit<'_>, cmd: i32, xray: bool) -> bool {
+    drawing.ensure_object(c"layers3d");
+    if cmd == MEP_XRAY {
+        if !xray
+            || (layer_visible(drawing.view(), c"plumbing", true)
+                && layer_visible(drawing.view(), c"hvac", true))
+        {
+            return false;
+        }
+        for layer in [c"plumbing", c"hvac"] {
+            set_layer_visibility(drawing.reborrow(), layer, true, true);
+        }
+    } else {
+        let layer = if cmd == DUCT_SHOW {
+            c"hvac"
+        } else {
+            c"plumbing"
+        };
+        let show = !layer_visible(drawing.view(), layer, true);
+        set_layer_visibility(drawing, layer, true, show);
+    }
+    true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn can_remove_runs() -> bool {
-    let runs: *mut Json = get(plan(), c"mepRuns".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(runs) {
-            if removable_run(at(runs, i)) {
-                return true;
-            }
-            i += 1;
-        }
+    if !editor_available() {
+        return false;
     }
-    return false;
+    // The current plan and catalog are read only for this query on the editing thread.
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    has_auto_runs(library, drawing, app().level.get())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn mep_command(cmd: i32) -> bool {
-    if !run_kind(cmd).is_empty() {
-        let base: i32 = if cmd == DUCT_FLEX || cmd == DUCT_RETURN {
-            DUCT
-        } else {
-            (if cmd == PIPE_GAS || cmd == PIPE_VENT {
-                COLD
-            } else {
-                cmd
-            })
-        };
-        start_sketch(base, cmd, false, Some(finish_run), null_mut::<Json>());
-        return true;
-    }
-    if cmd < PIPE_CONNECT || cmd > MEP_XRAY {
+    if !on_editor_thread() {
         return false;
     }
-    let p: *mut Json = plan();
-    if cmd == MEP_DEFAULTS {
-        edit_defaults();
-    } else if cmd == PIPE_CONNECT || cmd == DUCT_CONNECT {
-        connect_dialog(cmd == DUCT_CONNECT);
-    } else if cmd == PIPE_SCHEDULE || cmd == DUCT_SCHEDULE {
-        return show_catalog_schedule(if cmd == DUCT_SCHEDULE {
-            c"hvac-schedule"
-        } else {
-            c"plumbing-fixture-schedule"
-        });
-    } else if cmd == MEP_REMOVE {
-        let runs: *mut Json = get(p, c"mepRuns".as_ptr().cast_mut());
-        if !can_remove_runs() {
-            return true;
+    if !run_kind(cmd).is_empty() {
+        let base = match cmd {
+            DUCT_FLEX | DUCT_RETURN => DUCT,
+            PIPE_GAS | PIPE_VENT => COLD,
+            _ => cmd,
+        };
+        unsafe { start_sketch(base, cmd, false, Some(finish_run), null_mut()) };
+        return true;
+    }
+    if !(PIPE_CONNECT..=MEP_XRAY).contains(&cmd) {
+        return false;
+    }
+    match cmd {
+        MEP_DEFAULTS => {
+            unsafe { edit_defaults() };
         }
-        select_one(null_mut::<Json>());
-        let mut keep: bool = false;
-        {
-            let mut i: i32 = count(runs) - 1;
-            while i >= 0 {
-                {
-                    let run: *mut Json = at(runs, i);
-                    if removable_run(run) {
-                        clear_entity_bindings(p, run);
-                        remove_at(runs, i);
-                    } else if (here(run) as i32) != 0
-                        && (flag(run, c"auto".as_ptr().cast_mut()) as i32) != 0
-                    {
-                        keep = true;
-                    }
-                }
-                i -= 1;
+        PIPE_CONNECT | DUCT_CONNECT => {
+            unsafe { connect_dialog(cmd == DUCT_CONNECT) };
+        }
+        PIPE_SCHEDULE | DUCT_SCHEDULE => {
+            return unsafe {
+                show_catalog_schedule(if cmd == DUCT_SCHEDULE {
+                    c"hvac-schedule"
+                } else {
+                    c"plumbing-fixture-schedule"
+                })
             }
         }
-        if !keep {
-            unset(get(p, c"mepAuto".as_ptr().cast_mut()), level_id());
-        }
-        changed(true);
-    } else {
-        let layers: *mut Json = ensure(p, c"layers3d".as_ptr().cast_mut(), OBJECT);
-        if cmd == MEP_XRAY {
-            app().mep_xray.set(!app().mep_xray.get());
-            if (app().mep_xray.get() as i32) != 0
-                && (!visible(p, c"plumbing".as_ptr().cast_mut(), true)
-                    || !visible(p, c"hvac".as_ptr().cast_mut(), true))
-            {
-                setbool(layers, c"plumbing".as_ptr().cast_mut(), true);
-                setbool(layers, c"hvac".as_ptr().cast_mut(), true);
-                changed(true);
-            }
-            app().rebuild.set(true);
-            redraw();
-            update_ui();
-        } else {
-            let layer: *mut i8 = if cmd == DUCT_SHOW {
-                c"hvac".as_ptr().cast_mut()
-            } else {
-                c"plumbing".as_ptr().cast_mut()
+        MEP_REMOVE => {
+            // Finish all edits before changed can send Windows messages.
+            let (library, drawing) = unsafe {
+                (
+                    PlanRef::from_raw(scene_library().data),
+                    PlanEdit::from_raw(plan()),
+                )
             };
-            setbool(layers, layer, !visible(p, layer, true));
-            changed(true);
+            if remove_automatic(library, drawing, app().level.get()) {
+                unsafe { changed(true) };
+            }
+        }
+        _ => {
+            if cmd == MEP_XRAY {
+                app().mep_xray.set(!app().mep_xray.get());
+            }
+            let drawing = unsafe { PlanEdit::from_raw(plan()) };
+            if toggle_system(drawing, cmd, app().mep_xray.get()) {
+                unsafe { changed(true) };
+            }
+            if cmd == MEP_XRAY {
+                app().rebuild.set(true);
+                unsafe {
+                    redraw();
+                    update_ui();
+                }
+            }
         }
     }
-    return true;
+    true
 }
 
 #[cfg(test)]
@@ -2961,6 +3002,38 @@ mod tests {
         }}}"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn clearing_runs_respects_floor_locks_bindings_and_saved_options() {
+        let library = test_library();
+        let mut drawing = json::Owned::from_bytes(
+            br#"{
+            "levels":[{"id":"g"},{"id":"up"}],
+            "mepRuns":[{"id":"a","levelId":"g","auto":true},
+                       {"id":"b","levelId":"g","auto":true},
+                       {"id":"c","levelId":"up","auto":true},
+                       {"id":"d","levelId":"g"}],
+            "objectLayers":{"run:a":"custom","run:b":"fixed"},
+            "layerLocks":{"fixed":true},"mepAuto":{"g":true,"up":true}
+        }"#,
+        )
+        .unwrap();
+        assert!(has_auto_runs(library.view(), drawing.view(), 0));
+        assert!(remove_automatic(library.view(), drawing.edit(), 0));
+        assert!(!has_auto_runs(library.view(), drawing.view(), 0));
+        assert!(has_auto_runs(library.view(), drawing.view(), 1));
+        assert!(!drawing.view().field(c"objectLayers").has(c"run:a"));
+        assert!(drawing.view().field(c"mepAuto").flag(c"g"));
+        assert!(!remove_automatic(library.view(), drawing.edit(), 0));
+        drawing.edit().field(c"layerLocks").unset(c"fixed");
+        assert!(remove_automatic(library.view(), drawing.edit(), 0));
+        assert!(!drawing.view().field(c"mepAuto").has(c"g"));
+        assert!(drawing.view().field(c"mepAuto").flag(c"up"));
+        let runs = drawing.view().field(c"mepRuns");
+        assert_eq!(runs.count(), 2);
+        assert_eq!(runs.at(0).id(), c"c");
+        assert_eq!(runs.at(1).id(), c"d");
     }
 
     #[test]
