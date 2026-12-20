@@ -194,7 +194,7 @@ pub unsafe extern "C" fn assign_entity_id(obj: *mut Json, collection: *mut i8) {
     unsafe { PlanEdit::from_raw(obj) }.set_text(c"id", &name);
 }
 
-impl PlanEdit<'_> {
+impl<'a> PlanEdit<'a> {
     /// Add a named item and keep the returned edit tied to this drawing.
     /// A malformed collection is left in place.
     pub(crate) fn append_entity(
@@ -202,11 +202,20 @@ impl PlanEdit<'_> {
         collection: &CStr,
         level: Option<&CStr>,
     ) -> PlanEdit<'_> {
+        self.reborrow().into_new_entity(collection, level)
+    }
+
+    /// Consume the root edit when the caller will only need the new row.
+    pub(crate) fn into_new_entity(
+        mut self,
+        collection: &CStr,
+        level: Option<&CStr>,
+    ) -> PlanEdit<'a> {
         let Some(&initial) = collection.to_bytes().first() else {
             return PlanEdit::missing();
         };
         self.default_array(collection);
-        let mut rows = self.field(collection);
+        let mut rows = self.into_field(collection);
         let index = rows.view().count();
         if !rows.append_owned(json::Owned::empty_object()) {
             return PlanEdit::missing();

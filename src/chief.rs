@@ -2,8 +2,8 @@
 //!
 //! The file is one borrowed byte slice. Every read from it is checked, and a
 //! read past the end of a record yields zero, NaN or nothing. Records form a
-//! tree of indices into one list. Only the calls into the shared plan, wall and
-//! room code use raw nodes, each inside a small helper.
+//! tree of indices into one list. The plan is a private draft until conversion
+//! completes. The editor supplies the catalog and any automatic roof rebuild.
 
 use crate::*;
 use std::collections::HashMap;
@@ -566,67 +566,6 @@ const CATEGORIES: [(i32, &str); 23] = [
 
 /* The plan being built */
 
-/// The only owner of an editable tree.
-struct OwnedTree(*mut Json);
-
-impl OwnedTree {
-    fn object() -> Self {
-        Self(node(OBJECT))
-    }
-
-    /// An independent copy, or an empty tree when the source is missing.
-    fn copy(source: &mut PlanEdit<'_>) -> Self {
-        // SAFETY: the borrow keeps the source live, and copy only reads it.
-        Self(unsafe { copy(source.as_mut_ptr()) })
-    }
-
-    fn view(&self) -> PlanRef<'_> {
-        // SAFETY: we own the tree, and edits need an exclusive borrow.
-        unsafe { PlanRef::from_raw(self.0) }
-    }
-
-    fn edit(&mut self) -> PlanEdit<'_> {
-        // SAFETY: we own the tree and lend it for one exclusive borrow.
-        unsafe { PlanEdit::from_raw(self.0) }
-    }
-
-    fn settings(&mut self) -> PlanEdit<'_> {
-        // SAFETY: as for edit. The settings are part of this tree.
-        unsafe { PlanEdit::from_raw(settings(self.0)) }
-    }
-
-    /// Replace a list in place, so its field keeps its position.
-    fn clear_list(&mut self, name: &CStr) {
-        // SAFETY: put copies the name and takes ownership of the new list.
-        unsafe { put(self.0, name.as_ptr().cast_mut(), node(ARRAY)) };
-    }
-
-    /// Add an object with a new id to a list of the plan.
-    fn create(&mut self, collection: &CStr, level: Option<&CStr>) -> PlanEdit<'_> {
-        let level = level.map_or(null_mut(), |id| id.as_ptr().cast_mut());
-        // SAFETY: create copies both names. The result belongs to this tree.
-        unsafe { PlanEdit::from_raw(create(self.0, collection.as_ptr().cast_mut(), level)) }
-    }
-
-    fn into_raw(self) -> *mut Json {
-        std::mem::ManuallyDrop::new(self).0
-    }
-}
-
-impl Drop for OwnedTree {
-    fn drop(&mut self) {
-        // SAFETY: this value owns the whole tree, and null is accepted.
-        unsafe { crate::drop(self.0) };
-    }
-}
-
-/// Add a separate tree to the end of a list.
-fn append<'a>(list: &'a mut PlanEdit<'_>, child: OwnedTree) -> PlanEdit<'a> {
-    // SAFETY: push takes ownership, even on failure. The result is null or the
-    // child, which now belongs to the borrowed list.
-    unsafe { PlanEdit::from_raw(push(list.as_mut_ptr(), child.into_raw())) }
-}
-
 fn push_points(list: &mut PlanEdit<'_>, points: &[V]) {
     for &p in points {
         list.append_object().set_xy(p);
@@ -639,18 +578,8 @@ fn set_points(o: &mut PlanEdit<'_>, name: &CStr, points: &[V]) {
     push_points(&mut o.field(name), points);
 }
 
-fn layer_total(wall_type: &mut PlanEdit<'_>) -> f64 {
-    // SAFETY: type_width only reads the borrowed node, or null.
-    unsafe { type_width(wall_type.as_mut_ptr()) }
-}
-
-fn extend(bounds: &mut Bounds, p: V) {
-    // SAFETY: an exclusive reference is a valid pointer.
-    unsafe { include(bounds, p) }
-}
-
 impl DetectedFaces {
-    fn detect_floor(plan: &mut OwnedTree, level: &CStr) -> Self {
+    fn detect_floor(plan: &mut json::Owned, level: &CStr) -> Self {
         Self::new(plan.view(), level)
     }
 
@@ -683,12 +612,12 @@ impl DetectedFaces {
             })
     }
 
-    fn tag<'p>(&self, room: usize, plan: &'p OwnedTree) -> PlanRef<'p> {
+    fn tag<'p>(&self, room: usize, plan: &'p json::Owned) -> PlanRef<'p> {
         let tags = plan.view().field(c"roomTags");
         tags.at(tags.child_index(self.rooms()[room].tag).unwrap_or(-1))
     }
 
-    fn move_tag(&self, room: usize, plan: &mut OwnedTree, pos: V) {
+    fn move_tag(&self, room: usize, plan: &mut json::Owned, pos: V) {
         let mut root = plan.edit();
         let mut tags = root.field(c"roomTags");
         if let Some(index) = tags.view().child_index(self.rooms()[room].tag) {
@@ -769,7 +698,7 @@ impl Storey<'_> {
 struct Chief<'a> {
     report: &'a mut ChiefReport,
     library: PlanRef<'a>,
-    plan: OwnedTree,
+    plan: json::Owned,
     definitions: Vec<WallType<'a>>,
     /// Definitions that were added to the plan as new wall types.
     custom: Vec<usize>,
@@ -947,7 +876,7 @@ fn add_layer<'a>(
     material: &CStr,
     role: &CStr,
 ) -> PlanEdit<'a> {
-    let mut layer = append(layers, OwnedTree::object());
+    let mut layer = layers.append_object();
     layer.set_text(c"name", name);
     layer.set_text(c"role", role);
     layer.set_text(c"material", material);
@@ -959,11 +888,11 @@ fn add_layer<'a>(
 /// can list a housewrap layer that the library type does not have.
 fn copy_layers(
     layers: &mut PlanEdit<'_>,
-    example: &mut PlanEdit<'_>,
+    example: PlanRef<'_>,
     widths: &[f64],
     wrap: Option<usize>,
 ) -> i32 {
-    let core = example.view().num(c"main") as i32;
+    let core = example.num(c"main") as i32;
     let mut main = 0;
     for (i, &width) in widths.iter().enumerate() {
         if wrap == Some(i) {
@@ -971,8 +900,10 @@ fn copy_layers(
             continue;
         }
         let index = i as i32 - i32::from(wrap.is_some_and(|wrap| i > wrap));
-        let source = OwnedTree::copy(&mut example.field(c"layers").at(index));
-        let mut layer = append(layers, source);
+        let Some(mut source) = example.field(c"layers").at(index).duplicate() else {
+            continue;
+        };
+        let mut layer = source.edit();
         if index == core {
             main = i as i32;
             if layer.view().is(c"role", c"framing") && width != layer.view().num(c"thickness") {
@@ -988,6 +919,7 @@ fn copy_layers(
             }
         }
         layer.set_number(c"thickness", width);
+        layers.append_owned(source);
     }
     main
 }
@@ -1054,14 +986,12 @@ impl Chief<'_> {
         let widths = t.layers();
         let mut plan = self.plan.edit();
         let mut types = plan.field(c"wallTypes");
-        let position = types.view().children().position(|t| t.is(c"id", base));
-        let position = position.map_or(-1, |i| i as i32);
-        let mut example = OwnedTree::copy(&mut types.at(position));
-        let total = layer_total(&mut example.edit());
+        let example = types.view().find_id(base);
+        let total = wall_width(example);
         if t.width < 0.5 {
             t.width = total;
         }
-        let source = example.view().field(c"layers");
+        let source = example.field(c"layers");
         let n = source.count() as usize;
         let standard = (t.width - total).abs() < 1e-6
             && (widths.is_empty() || widths.len() == n)
@@ -1099,24 +1029,24 @@ impl Chief<'_> {
         } else {
             None
         };
-        let mut added = OwnedTree::object();
+        let mut added = json::Owned::empty_object();
         let mut type_ = added.edit();
         type_.default_array(c"layers");
         type_.set_text(c"id", &id);
         type_.set_text(c"name", t.name);
-        type_.set_text(c"use", example.view().text(c"use"));
+        type_.set_text(c"use", example.text(c"use"));
         let mut layers = type_.field(c"layers");
         let main = if widths.is_empty() {
-            standard_layers(&mut layers, example.view(), t)
+            standard_layers(&mut layers, example, t)
         } else if widths.len() == n + usize::from(wrap.is_some()) {
-            copy_layers(&mut layers, &mut example.edit(), &widths, wrap)
+            copy_layers(&mut layers, example, &widths, wrap)
         } else {
             plain_layers(&mut layers, &widths)
         };
         type_.set_number(c"main", f64::from(main));
-        t.width = layer_total(&mut type_);
+        t.width = wall_width(type_.view());
         t.id = Some(id);
-        append(&mut types, added);
+        types.append_owned(added);
     }
 
     /// Draw new walls with the types this plan uses most.
@@ -1136,8 +1066,8 @@ impl Chief<'_> {
                 }
             }
             if let Some((i, id)) = best {
-                let width = layer_total(&mut self.plan.edit().field(c"wallTypes").at(i));
-                let mut settings = self.plan.settings();
+                let width = wall_width(types.at(i));
+                let mut settings = self.plan.edit().into_field(c"settings");
                 settings.set_text(type_key, &id);
                 settings.set_number(width_key, width);
             }
@@ -1209,7 +1139,7 @@ impl Chief<'_> {
             }
             let id = definition.map_or(Some(c"interior-4"), |t| t.id.as_deref());
             let kind = definition.map_or(c"wall", |t| t.kind);
-            let mut options = OwnedTree::object();
+            let mut options = json::Owned::empty_object();
             if let Some(id) = id {
                 options.edit().set_text(c"typeId", id);
                 *self.uses.entry(id.to_owned()).or_default() += 1;
@@ -1426,7 +1356,7 @@ impl Chief<'_> {
         if change > 0.001 {
             self.report.fitted += 1;
         }
-        let mut o = self.plan.create(c"openings", None);
+        let mut o = self.plan.edit().into_new_entity(c"openings", None);
         o.set_text(c"wallId", &wall_id);
         o.set_text(c"style", style);
         o.set_text(c"kind", kind);
@@ -1605,7 +1535,10 @@ impl Chief<'_> {
             catalog = c"shape-box";
         }
         let center = add(b.pos, mul(b.dir, b.depth / 2.0));
-        let mut item = self.plan.create(c"objects", Some(&self.floors[floor].id));
+        let mut item = self
+            .plan
+            .edit()
+            .into_new_entity(c"objects", Some(&self.floors[floor].id));
         item.set_text(c"catalogId", catalog);
         if let Some(name) = name.filter(|_| r.kind() == 123) {
             item.set_text(c"label", name);
@@ -1635,7 +1568,10 @@ impl Chief<'_> {
         } else {
             16.0
         };
-        let mut o = self.plan.create(c"objects", Some(&self.floors[floor].id));
+        let mut o = self
+            .plan
+            .edit()
+            .into_new_entity(c"objects", Some(&self.floors[floor].id));
         o.set_text(c"catalogId", catalog);
         o.set_xy(sub(pos, self.shift));
         o.set_number(c"rotation", 0.0);
@@ -1801,7 +1737,8 @@ impl<'a> Chief<'a> {
         };
         let mut o = self
             .plan
-            .create(c"annotations", Some(&self.floors[floor].id));
+            .edit()
+            .into_new_entity(c"annotations", Some(&self.floors[floor].id));
         o.set_text(c"kind", c"text");
         o.set_text(c"text", text);
         o.set_text(c"align", c"center");
@@ -1880,7 +1817,10 @@ impl<'a> Chief<'a> {
                     self.note(floor, pos, name, 0.0);
                     continue;
                 };
-                let mut tag = self.plan.create(c"roomTags", Some(&self.floors[floor].id));
+                let mut tag = self
+                    .plan
+                    .edit()
+                    .into_new_entity(c"roomTags", Some(&self.floors[floor].id));
                 faces.set_tag(room, &mut tag);
                 tag.set_text(c"name", name);
                 self.report.rooms += 1;
@@ -1973,19 +1913,8 @@ fn cad_points(r: Record, closed: bool, shift: V) -> Option<Vec<V>> {
             {
                 return None;
             }
-            let mut corners = [V::default(); 4];
             let angle = (-run.dir.x).atan2(run.dir.y);
-            // SAFETY: there is room for the four corners.
-            unsafe {
-                footprint(
-                    sub(run.start, shift),
-                    angle,
-                    width,
-                    run.len,
-                    corners.as_mut_ptr(),
-                )
-            };
-            return Some(corners.to_vec());
+            return Some(footprint_points(sub(run.start, shift), angle, width, run.len).to_vec());
         }
         _ => {}
     }
@@ -2045,7 +1974,8 @@ impl Chief<'_> {
         let last = points.len() - 1;
         let mut o = self
             .plan
-            .create(c"dimensions", Some(&self.floors[floor].id));
+            .edit()
+            .into_new_entity(c"dimensions", Some(&self.floors[floor].id));
         o.set_text(c"kind", c"linear");
         o.set_text(c"tool", c"manual");
         o.set_number(c"dir", dir.y.atan2(dir.x));
@@ -2067,12 +1997,8 @@ impl Chief<'_> {
             return None;
         }
         let jpeg = r.slice(230, len).filter(|data| usable_jpeg(data))?;
-        let mut picture = OwnedTree::object();
-        // SAFETY: the picture is a live object of ours, and the call only
-        // reads the given length of the data.
-        let embedded =
-            unsafe { set_picture_bytes(picture.0, jpeg.as_ptr().cast_mut(), len as u32, true) };
-        if !embedded {
+        let mut picture = json::Owned::empty_object();
+        if !embed_jpeg_bytes(picture.edit(), jpeg) {
             return None;
         }
         let id = c_string(format!("chief-image-{}", n + 1));
@@ -2084,7 +2010,7 @@ impl Chief<'_> {
         self.image_bytes += len;
         let mut plan = self.plan.edit();
         plan.default_array(c"textures");
-        append(&mut plan.field(c"textures"), picture);
+        plan.field(c"textures").append_owned(picture);
         Some(id)
     }
 
@@ -2104,7 +2030,10 @@ impl Chief<'_> {
                 return false;
             }
         }
-        let mut o = self.plan.create(c"cadShapes", Some(&self.floors[floor].id));
+        let mut o = self
+            .plan
+            .edit()
+            .into_new_entity(c"cadShapes", Some(&self.floors[floor].id));
         if let Some(picture) = picture {
             o.set_text(c"imageId", &picture);
             o.set_flag(c"box", true);
@@ -2407,13 +2336,16 @@ impl Chief<'_> {
             })
             .to_owned();
         let storey = &self.floors[floor];
-        let mut o = self.plan.create(c"roofPlanes", Some(&storey.id));
+        let mut o = self
+            .plan
+            .edit()
+            .into_new_entity(c"roofPlanes", Some(&storey.id));
         set_points(&mut o, c"outline", &plane.rings[0]);
         if plane.rings.len() > 1 {
             o.default_array(c"cutouts");
             let mut cutouts = o.field(c"cutouts");
             for ring in &plane.rings[1..] {
-                push_points(&mut append(&mut cutouts, OwnedTree(node(ARRAY))), ring);
+                cutouts.append_owned(owned_ring(ring.iter().copied()));
             }
         }
         let a = sub(plane.run.start, self.shift);
@@ -2431,7 +2363,10 @@ impl Chief<'_> {
     }
 
     fn add_stair(&mut self, floor: usize, s: &StairShape) -> PlanEdit<'_> {
-        let mut o = self.plan.create(c"stairs", Some(&self.floors[floor].id));
+        let mut o = self
+            .plan
+            .edit()
+            .into_new_entity(c"stairs", Some(&self.floors[floor].id));
         let type_ = if s.landing { c"landing" } else { c"straight" };
         o.set_text(c"type", type_);
         o.set_number(c"tread", 0.0);
@@ -2529,11 +2464,11 @@ impl<'a> Chief<'a> {
     fn measure(&mut self, r: Record, limits: &mut Bounds) -> bool {
         let vertices = &mut self.vertices;
         match r.kind() {
-            46 => flight(r).map(|f| extend(limits, f.start)),
-            47 => landing(r, V::default(), vertices).map(|l| extend(limits, l.center)),
+            46 => flight(r).map(|f| grow(limits, f.start)),
+            47 => landing(r, V::default(), vertices).map(|l| grow(limits, l.center)),
             _ => roof_plane(r, self.report.version, V::default(), vertices).map(|plane| {
                 for &p in &plane.rings[0] {
-                    extend(limits, p);
+                    grow(limits, p);
                 }
             }),
         }
@@ -2567,8 +2502,8 @@ impl<'a> Chief<'a> {
                         return Err(too_large());
                     }
                     let ends = [run.start, run.end()];
-                    extend(limits, ends[0]);
-                    extend(limits, ends[1]);
+                    grow(limits, ends[0]);
+                    grow(limits, ends[1]);
                     self.walls.push(Wall {
                         record: r,
                         run,
@@ -2685,7 +2620,7 @@ impl<'a> Chief<'a> {
                 c_string(format!("Floor {}", i + 1 - usize::from(basement)))
             };
             floor.id = c_string(format!("L{}", i + 1));
-            let mut o = self.plan.create(c"levels", None);
+            let mut o = self.plan.edit().into_new_entity(c"levels", None);
             o.set_text(c"id", &floor.id);
             o.set_text(c"name", &name);
             o.set_text(c"kind", if below { c"basement" } else { c"floor" });
@@ -2694,7 +2629,10 @@ impl<'a> Chief<'a> {
             o.set_number(c"elevation", floor.elevation);
         }
         let ceiling = self.floors[usize::from(basement)].height;
-        self.plan.settings().set_number(c"ceilingHeight", ceiling);
+        self.plan
+            .edit()
+            .into_field(c"settings")
+            .set_number(c"ceilingHeight", ceiling);
     }
 
     fn base_molding(&mut self, r: Record) -> bool {
@@ -2706,7 +2644,7 @@ impl<'a> Chief<'a> {
         {
             return false;
         }
-        let mut settings = self.plan.settings();
+        let mut settings = self.plan.edit().into_field(c"settings");
         let mut m = settings.field(c"moldings");
         let current = m.view();
         if !current.field(c"baseWidth").is_null() {
@@ -2912,7 +2850,7 @@ impl Chief<'_> {
             return;
         };
         for end in ends.iter().filter(|end| !end.filled) {
-            let mut o = self.plan.create(c"openings", None);
+            let mut o = self.plan.edit().into_new_entity(c"openings", None);
             o.set_text(c"wallId", &end.id);
             o.set_text(c"kind", c"opening");
             o.set_text(c"style", c"opening-wrapped");
@@ -3088,13 +3026,12 @@ impl Chief<'_> {
 
     /* The whole plan */
 
-    fn convert(&mut self, template: OwnedTree) -> Result<(), Failure> {
+    fn convert(&mut self, template: json::Owned) -> Result<(), Failure> {
         self.plan = template;
-        if self.plan.view().is_null() {
-            return Err(wide_ptr!("The blank drawing template is missing."));
-        }
-        self.plan.clear_list(c"levels");
-        let mut settings = self.plan.settings();
+        self.plan
+            .edit()
+            .replace(c"levels", json::Owned::empty_array());
+        let mut settings = self.plan.edit().into_field(c"settings");
         settings.set_flag(c"autoRoof", false);
         if self.pitch.is_finite() {
             settings.set_number(c"roofPitch", self.pitch);
@@ -3133,7 +3070,7 @@ impl Chief<'_> {
             && !self.walls.is_empty()
         {
             // SAFETY: we own the plan, and both other arguments are optional.
-            unsafe { rebuild_roofs(self.plan.0, null_mut(), null_mut()) };
+            unsafe { rebuild_roofs(self.plan.as_mut_ptr(), null_mut(), null_mut()) };
             self.report.rebuilt_roofs = self.plan.view().field(c"roofPlanes").count();
         }
         Ok(())
@@ -3223,8 +3160,8 @@ fn import(
     bytes: &[u8],
     report: &mut ChiefReport,
     library: PlanRef<'_>,
-    template: impl FnOnce() -> OwnedTree,
-) -> Result<OwnedTree, Failure> {
+    template: impl FnOnce() -> Option<json::Owned>,
+) -> Result<json::Owned, Failure> {
     let file = Bytes(bytes);
     if bytes.len() < 16 || !bytes.starts_with(&[1, 0xca]) {
         return Err(wide_ptr!("Choose a valid Chief Architect .plan file."));
@@ -3253,7 +3190,7 @@ fn import(
     let mut chief = Chief {
         report,
         library,
-        plan: OwnedTree(null_mut()),
+        plan: json::Owned::empty_object(),
         definitions: wall_types(&items),
         custom: Vec::new(),
         uses: HashMap::new(),
@@ -3275,7 +3212,8 @@ fn import(
         ));
     }
     found?;
-    chief.convert(template())?;
+    let template = template().ok_or_else(|| wide_ptr!("The blank drawing template is missing."))?;
+    chief.convert(template)?;
     Ok(chief.plan)
 }
 
@@ -3295,12 +3233,9 @@ pub unsafe extern "C" fn parse_chief(
     } else {
         std::slice::from_raw_parts(bytes, size)
     };
-    let library = scene_library().data;
-    let template = || {
-        let templates = get(library, c"templates".as_ptr().cast_mut());
-        OwnedTree(copy(get(at(templates, 0), c"plan".as_ptr().cast_mut())))
-    };
-    match import(data, report, PlanRef::from_raw(library), template) {
+    let library = PlanRef::from_raw(scene_library().data);
+    let template = || library.field(c"templates").at(0).field(c"plan").duplicate();
+    match import(data, report, library, template) {
         Ok(plan) => plan.into_raw(),
         Err(error) => {
             report.error = error;
@@ -3364,18 +3299,7 @@ fn field_text(units: &[u16]) -> String {
 
 /// Up to four significant digits without trailing zeros.
 fn short_number(x: f64) -> String {
-    let mut text = [0i8; 32];
-    // SAFETY: the buffer has the given size, and the format takes one number.
-    unsafe {
-        snprintf(
-            text.as_mut_ptr(),
-            text.len(),
-            c"%.4g".as_ptr().cast_mut(),
-            x,
-        )
-    };
-    let digits = text.iter().take_while(|&&c| c != 0);
-    digits.map(|&c| c as u8 as char).collect()
+    significant_text(x, 4)
 }
 
 /// The message to show for a finished or failed import.
@@ -3772,9 +3696,8 @@ mod tests {
     fn bad_files_give_a_reason() {
         let fail = |bytes: &[u8]| {
             let mut report = blank_report(null_mut());
-            // SAFETY: a null library is an empty view.
-            let library = unsafe { PlanRef::from_raw(null_mut()) };
-            let empty = || OwnedTree(null_mut());
+            let library = PlanRef::empty();
+            let empty = || None;
             let error = import(bytes, &mut report, library, empty).err();
             message(error.expect("failure"))
         };
@@ -3798,8 +3721,7 @@ mod tests {
         for kind in [6, 9, 9, 10, 15, 999] {
             skip(&mut report, kind);
         }
-        // SAFETY: a null plan is an empty view.
-        let none = unsafe { PlanRef::from_raw(null_mut()) };
+        let none = PlanRef::empty();
         let text = summary(&report, none, &utf16::<9>("Too large"));
         let expected = "Too large\n\nSkipped 6 records\nwalls (1), doors (2), windows (1), \
                         cabinets (1)\nother records (1)";

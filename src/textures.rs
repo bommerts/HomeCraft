@@ -761,6 +761,13 @@ fn image_prefix(jpeg: bool) -> &'static [u8] {
     }
 }
 
+pub(crate) fn embed_jpeg_bytes(picture: PlanEdit<'_>, data: &[u8]) -> bool {
+    (1..=8 * 1024 * 1024).contains(&data.len()) && embed_bytes(picture, data, image_prefix(true))
+}
+
+/// # Safety
+/// The picture must be writable and data readable for the supplied length.
+/// Input bytes can be part of the existing picture.
 #[no_mangle]
 pub unsafe extern "C" fn set_picture_bytes(
     picture: *mut Json,
