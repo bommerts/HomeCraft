@@ -1849,107 +1849,147 @@ fn placement_type(tool: i32, variant: i32, style: PlanRef<'_>, exterior: bool) -
     };
 }
 
-unsafe fn opening_draft(
-    w: *mut Json,
-    offset: f64,
+pub(crate) fn plan_opening_sides(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    faces: FaceView<'_>,
+    wall: PlanRef<'_>,
+    item: PlanRef<'_>,
+) -> OpeningSides {
+    let profiles = RoomProfiles::new(library, library, drawing);
+    let tags = drawing.field(c"roomTags");
+    opening_facing(faces, wall, item, |index| {
+        let ptr = faces.rooms().get(index).map_or(null_mut(), |room| room.tag);
+        profiles.kind(tags.resolve_child(ptr))
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OpeningTool<'a> {
+    drawing: PlanRef<'a>,
+    library: PlanRef<'a>,
+    faces: FaceView<'a>,
     tool: i32,
     variant: i32,
-    mut style: *mut Json,
-    options: *mut Json,
-) -> *mut Json {
-    let o: *mut Json = node(OBJECT);
-    setnum(o, c"offset".as_ptr().cast_mut(), offset);
-    setstr(o, c"wallId".as_ptr().cast_mut(), id(w));
-    let exterior = !w.is_null()
-        && read_opening_sides(scene_library(), plan(), app().faces.as_ptr(), w, o).exterior;
-    let type_: i32 = placement_type(tool, variant, PlanRef::from_raw(style), exterior);
-    let t = &OPENING_TYPES[type_ as usize];
-    let custom: *mut Json = stored_type(PlanRef::from_raw(plan()), type_)
-        .as_ptr()
-        .cast_mut();
-    let styles: *mut Json = get(scene_library().data, c"styles".as_ptr().cast_mut());
-    let mut preset: *mut Json = find_id(styles, text(custom, c"style".as_ptr().cast_mut()));
-    if preset.is_null() || !choice_listed(t.families, PlanRef::from_raw(preset).text(c"family")) {
-        preset = find_id(styles, t.style.as_ptr().cast_mut());
-    }
-    if   style .is_null() || ( get(options, c"library".as_ptr().cast_mut()) .is_null() &&  (choice_listed(c"door-pocket|door-bifold-2|door-fixed|door-barn|door-shower|window-box|opening-pass-through|window-niche", PlanRef::from_raw(style).id()) as i32) != 0 )  {
-style = preset;
+    style: PlanRef<'a>,
+    options: PlanRef<'a>,
 }
-    if style.is_null() {
-        drop(o);
-        return null_mut::<Json>();
+
+impl<'a> OpeningTool<'a> {
+    /// # Safety
+    /// The editor's drawing, graph, catalog and placement options must
+    /// remain live and read-only for the borrow, with no message dispatch.
+    pub(crate) unsafe fn active() -> Self {
+        let editor = app();
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        Self {
+            drawing: unsafe { PlanRef::from_raw(plan()) },
+            library,
+            faces: unsafe { FaceView::from_raw(editor.faces.as_ptr()) },
+            tool: editor.tool.get(),
+            variant: editor.variant.get(),
+            style: library.field(c"styles").resolve_child(editor.style.get()),
+            options: unsafe { PlanRef::from_raw(editor.tool_options.get()) },
+        }
     }
-    let size: *mut Json = if style == preset {
-        custom
-    } else {
-        get(style, c"defaults".as_ptr().cast_mut())
-    };
-    let door: bool = is(
-        style,
-        c"kind".as_ptr().cast_mut(),
-        c"door".as_ptr().cast_mut(),
-    );
-    setnum(
-        o,
-        c"width".as_ptr().cast_mut(),
-        clamp(
-            number(
-                options,
-                c"width".as_ptr().cast_mut(),
-                number(size, c"width".as_ptr().cast_mut(), (*t).width),
-            ),
-            0.1f64,
-            10000.0f64,
-        ),
-    );
-    setnum(
-        o,
-        c"height".as_ptr().cast_mut(),
-        clamp(
-            number(
-                options,
-                c"height".as_ptr().cast_mut(),
-                number(size, c"height".as_ptr().cast_mut(), (*t).height),
-            ),
-            0.1f64,
-            10000.0f64,
-        ),
-    );
-    setnum(
-        o,
-        c"sill".as_ptr().cast_mut(),
-        if (door as i32) != 0 {
-            0.0f64
+
+    fn draft(self, wall: PlanRef<'_>, offset: f64) -> Option<json::Owned> {
+        let mut result = json::Owned::empty_object();
+        let mut row = result.edit();
+        row.set_number(c"offset", offset);
+        row.set_text(c"wallId", wall.id());
+        let exterior = !wall.is_null()
+            && plan_opening_sides(self.library, self.drawing, self.faces, wall, row.view())
+                .exterior;
+        let index = placement_type(self.tool, self.variant, self.style, exterior);
+        let ty = OPENING_TYPES.get(usize::try_from(index).ok()?)?;
+        let custom = stored_type(self.drawing, index);
+        let styles = self.library.field(c"styles");
+        let preset = styles.find_id(custom.text(c"style"));
+        let preset = if preset.is_null() || !choice_listed(ty.families, preset.text(c"family")) {
+            styles.find_id(ty.style)
         } else {
-            clamp(
-                number(
-                    options,
-                    c"sill".as_ptr().cast_mut(),
-                    number(size, c"sill".as_ptr().cast_mut(), (*t).sill),
-                ),
-                0.0f64,
-                10000.0f64,
-            )
-        },
-    );
-    setstr(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        text(style, c"kind".as_ptr().cast_mut()),
-    );
-    setstr(o, c"style".as_ptr().cast_mut(), id(style));
-    if door {
-        setstr(
-            o,
-            c"location".as_ptr().cast_mut(),
-            if (exterior as i32) != 0 {
-                c"exterior".as_ptr().cast_mut()
+            preset
+        };
+        let options = self.options;
+        let style = if self.style.is_null()
+            || (!options.has(c"library")
+                && choice_listed(c"door-pocket|door-bifold-2|door-fixed|door-barn|door-shower|window-box|opening-pass-through|window-niche", self.style.id()))
+        {
+            preset
+        } else {
+            self.style
+        };
+        if style.is_null() {
+            return None;
+        }
+        let size = if style.same_node(preset) {
+            custom
+        } else {
+            style.field(c"defaults")
+        };
+        let door = style.is(c"kind", c"door");
+        for (key, base, min) in [
+            (c"width", ty.width, 0.1),
+            (c"height", ty.height, 0.1),
+            (c"sill", ty.sill, 0.),
+        ] {
+            let value = if door && key == c"sill" {
+                0.
             } else {
-                c"interior".as_ptr().cast_mut()
-            },
-        );
+                clamp(options.number(key, size.number(key, base)), min, 10000.)
+            };
+            row.set_number(key, value);
+        }
+        row.set_text(c"kind", style.text(c"kind"));
+        row.set_text(c"style", style.id());
+        if door {
+            row.set_text(
+                c"location",
+                if exterior { c"exterior" } else { c"interior" },
+            );
+        }
+        Some(result)
     }
-    return o;
+
+    fn settings(self, draft: PlanRef<'_>) -> InspectorFields {
+        let mut fields = InspectorFields::default();
+        fields
+            .add(wide_str!("Size"), c"width", wide_str!("Width"), POSITIVE)
+            .range(36., 6., 10000.);
+        fields
+            .add(wide_str!("Size"), c"height", wide_str!("Height"), POSITIVE)
+            .range(80., 6., 10000.);
+        if draft.is(c"kind", c"window") {
+            fields
+                .add(
+                    wide_str!("Size"),
+                    c"sill",
+                    wide_str!("Sill height"),
+                    DISTANCE,
+                )
+                .range(32., 0., 10000.);
+        }
+        if !self.style.is_null() {
+            let mut choices = json::Owned::empty_array();
+            for item in self
+                .library
+                .field(c"styles")
+                .children()
+                .filter(|s| s.is(c"kind", draft.text(c"kind")))
+            {
+                let mut row = json::Owned::empty_object();
+                row.edit().set_text(c"label", item.text(c"label"));
+                row.edit().set_text(c"hint", c"");
+                row.edit().set_text(c"id", item.id());
+                choices.edit().append_owned(row);
+            }
+            fields
+                .add(wide_str!("Size"), c"style", wide_str!("Style"), CHOICE)
+                .items(choices);
+        }
+        fields
+    }
 }
 
 unsafe fn insert_opening(draft: *mut Json) -> *mut Json {
@@ -1958,6 +1998,9 @@ unsafe fn insert_opening(draft: *mut Json) -> *mut Json {
     return o;
 }
 
+/// # Safety
+/// Edit only a live editor drawing. The optional style and host must be
+/// readable until the detached placement has been computed.
 #[no_mangle]
 pub unsafe extern "C" fn add_opening(
     w: *mut Json,
@@ -1966,22 +2009,21 @@ pub unsafe extern "C" fn add_opening(
     variant: i32,
     style: *mut Json,
 ) -> *mut Json {
-    // SAFETY: opening_draft produces a fresh root or null. Keep ownership
-    // through placement, then merge its fields into a new drawing row.
-    let Some(mut draft) = (unsafe {
-        json::Owned::take_root(opening_draft(w, offset, tool, variant, style, null_mut()))
-    }) else {
+    let setup = OpeningTool {
+        tool,
+        variant,
+        style: unsafe { PlanRef::from_raw(style) },
+        options: PlanRef::empty(),
+        ..unsafe { OpeningTool::active() }
+    };
+    let wall = unsafe { PlanRef::from_raw(w) };
+    let Some(mut draft) = setup.draft(wall, offset) else {
         return null_mut();
     };
-    if !position_opening_draft(
-        PlanRef::from_raw(plan()),
-        PlanRef::from_raw(w),
-        draft.edit(),
-        offset,
-    ) {
+    if !position_opening_draft(setup.drawing, wall, draft.edit(), offset) {
         return null_mut();
     }
-    let mut drawing = PlanEdit::from_raw(plan());
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
     let mut row = drawing.append_entity(c"openings", None);
     row.merge(draft);
     row.as_mut_ptr()
@@ -1989,172 +2031,114 @@ pub unsafe extern "C" fn add_opening(
 
 #[no_mangle]
 pub extern "C" fn opening_tool() -> bool {
-    if !editor_available() {
-        return false;
-    }
-    return app().tool.get() == DOOR
-        || app().tool.get() == WINDOW_TOOL
-        || app().tool.get() == OPENING;
+    editor_available() && matches!(app().tool.get(), DOOR | WINDOW_TOOL | OPENING)
 }
 
+/// # Safety
+/// The editor's active drawing, catalog and options must be readable.
+pub(crate) unsafe fn current_opening_preset() -> Option<json::Owned> {
+    if !opening_tool() {
+        return None;
+    }
+    unsafe { OpeningTool::active() }.draft(PlanRef::empty(), 0.)
+}
+
+/// # Safety
+/// Same requirements as current_opening_preset. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn opening_preset() -> *mut Json {
-    return (if (opening_tool() as i32) != 0 {
-        opening_draft(
-            null_mut::<Json>(),
-            0.0f64,
-            app().tool.get(),
-            app().variant.get(),
-            app().style.get(),
-            app().tool_options.get(),
-        )
-    } else {
-        null_mut::<Json>()
-    });
+    unsafe { current_opening_preset() }.map_or(null_mut(), json::Owned::into_raw)
 }
 
+#[derive(PartialEq, Eq)]
+struct OpeningSettingsMark {
+    tool: i32,
+    variant: i32,
+    style: *const Json,
+    styles: *const Json,
+    options: *const Json,
+    option_stamp: u64,
+}
+
+impl OpeningTool<'_> {
+    fn mark(self) -> OpeningSettingsMark {
+        OpeningSettingsMark {
+            tool: self.tool,
+            variant: self.variant,
+            style: self.style.as_ptr(),
+            styles: self.library.field(c"styles").as_ptr(),
+            options: self.options.as_ptr(),
+            option_stamp: self.options.stamp(0),
+        }
+    }
+}
+
+/// # Safety
+/// Run on the editor thread with exclusive access to the current options
+/// outside message dispatch. The modal editor works on its own tree.
 unsafe fn edit_opening_preset(reset: bool) {
     if !opening_tool() {
         return;
     }
-    let mut prefs: *mut Json = app().tool_options.get();
     if reset {
-        unset(prefs, c"width".as_ptr().cast_mut());
-        unset(prefs, c"height".as_ptr().cast_mut());
-        unset(prefs, c"sill".as_ptr().cast_mut());
+        let mut prefs = unsafe { PlanEdit::from_raw(app().tool_options.get()) };
+        for key in [c"width", c"height", c"sill"] {
+            prefs.unset(key);
+        }
     } else {
-        let draft: *mut Json = opening_preset();
-        if draft.is_null() {
+        let Some(source) = (unsafe { PropertyMark::capture() }) else {
             return;
-        }
-        if prefs.is_null() {
-            prefs = node(OBJECT);
-        }
-        let choices: *mut Json = node(ARRAY);
-        let styles: *mut Json = get(scene_library().data, c"styles".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while i < count(styles) {
-                {
-                    let item: *mut Json = at(styles, i);
-                    if is(
-                        item,
-                        c"kind".as_ptr().cast_mut(),
-                        text(draft, c"kind".as_ptr().cast_mut()),
-                    ) {
-                        setstr(
-                            list_row(
-                                choices,
-                                text(item, c"label".as_ptr().cast_mut()),
-                                c"".as_ptr().cast_mut(),
-                            ),
-                            c"id".as_ptr().cast_mut(),
-                            id(item),
-                        );
-                    }
-                }
-                i += 1;
-            }
-        }
-        let mut f: [Setting; 4] = [
-            Setting {
-                page: wide_ptr!("Size"),
-                path: c"width".as_ptr().cast_mut(),
-                label: wide_ptr!("Width"),
-                type_: POSITIVE,
-                initial: 36.0f64,
-                min: 6.0f64,
-                max: 10000.0f64,
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("Size"),
-                path: c"height".as_ptr().cast_mut(),
-                label: wide_ptr!("Height"),
-                type_: POSITIVE,
-                initial: 80.0f64,
-                min: 6.0f64,
-                max: 10000.0f64,
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("Size"),
-                path: c"sill".as_ptr().cast_mut(),
-                label: wide_ptr!("Sill height"),
-                type_: DISTANCE,
-                initial: 32.0f64,
-                min: 0.0f64,
-                max: 10000.0f64,
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("Size"),
-                path: c"style".as_ptr().cast_mut(),
-                label: wide_ptr!("Style"),
-                type_: CHOICE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: null_mut::<i8>(),
-                items: choices,
-            },
-        ];
-        let mut fields: [Setting; 4] = {
-            let mut values = [Setting::default(); 4];
-            values[0] = f[0];
-            values[1] = f[1];
-            values
         };
-        let mut n: i32 = 2;
-        if is(
-            draft,
-            c"kind".as_ptr().cast_mut(),
-            c"window".as_ptr().cast_mut(),
-        ) {
-            fields[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = f[2];
-        }
-        if !app().style.get().is_null() {
-            fields[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = f[3];
-        }
-        let mut ui: Inspector = Inspector {
-            title: wide_ptr!("New Opening Settings"),
-            target: prefs,
-            fields: &raw mut fields as *mut Setting,
-            count: n,
-            owner: null_mut::<c_void>(),
-            initial_page: null_mut::<u16>(),
-            defaults: draft,
+        let (mark, mut draft, mut fields, mut prefs) = {
+            let tool = unsafe { OpeningTool::active() };
+            let Some(draft) = tool.draft(PlanRef::empty(), 0.) else {
+                return;
+            };
+            let fields = tool.settings(draft.view());
+            let prefs = tool
+                .options
+                .duplicate()
+                .unwrap_or_else(json::Owned::empty_object);
+            (tool.mark(), draft, fields, prefs)
+        };
+        let options = Inspector {
+            defaults: draft.as_mut_ptr(),
             ..Default::default()
         };
-        if (inspect_settings(&raw mut ui) as i32) != 0
-            && !get(prefs, c"style".as_ptr().cast_mut()).is_null()
-        {
-            app()
-                .style
-                .set(find_id(styles, text(prefs, c"style".as_ptr().cast_mut())));
-            unset(prefs, c"style".as_ptr().cast_mut());
-            setnum(prefs, c"library".as_ptr().cast_mut(), 1.0f64);
+        let accepted =
+            unsafe { fields.edit_using(wide_str!("New Opening Settings"), &mut prefs, options) };
+        // The modal loop can change the active tool or replace the plan,
+        // catalog and options. Never read the previous editor pointers here.
+        if !unsafe { source.current() } {
+            return;
         }
-        drop(choices);
-        drop(draft);
-        if app().tool_options.get().is_null() {
-            if count(prefs) != 0 {
-                app().tool_options.set(prefs);
+        let current = unsafe { OpeningTool::active() };
+        if mark != current.mark() {
+            return;
+        }
+        if accepted {
+            if prefs.view().has(c"style") {
+                let style = current
+                    .library
+                    .field(c"styles")
+                    .find_id(prefs.view().text(c"style"));
+                app().style.set(style.as_ptr().cast_mut());
+                prefs.edit().unset(c"style");
+                prefs.edit().set_number(c"library", 1.);
+            }
+            if current.options.is_null() {
+                if prefs.view().count() != 0 {
+                    app().tool_options.set(prefs.into_raw());
+                }
             } else {
-                drop(prefs);
+                unsafe { PlanEdit::from_raw(app().tool_options.get()) }.replace_contents(prefs);
             }
         }
     }
-    update_ui();
-    redraw();
+    unsafe {
+        update_ui();
+        redraw();
+    }
 }
 
 fn opening_host<'a>(
@@ -2319,14 +2303,9 @@ pub unsafe extern "C" fn opening_candidate(
     );
     let offset: f64 = dot(sub(hit, pt(w, c"a".as_ptr().cast_mut())), dir);
     let right: bool = dot(sub(pos, hit), perp(dir)) < 0.0f64;
-    let mut draft: *mut Json = opening_draft(
-        w,
-        offset,
-        app().tool.get(),
-        app().variant.get(),
-        app().style.get(),
-        app().tool_options.get(),
-    );
+    let mut draft = unsafe { OpeningTool::active() }
+        .draft(unsafe { PlanRef::from_raw(w) }, offset)
+        .map_or(null_mut(), json::Owned::into_raw);
     if draft.is_null() {
         return placement;
     }

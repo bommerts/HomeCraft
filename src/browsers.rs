@@ -601,8 +601,7 @@ unsafe fn prepare_asset(
     placement: bool,
 ) -> Option<PreviewDrawing> {
     let preset = if placement && source == AssetSource::Style {
-        // SAFETY: each opening preset is a new detached object.
-        unsafe { json::Owned::take_root(opening_preset()) }
+        unsafe { current_opening_preset() }
     } else {
         None
     };
@@ -4842,8 +4841,7 @@ unsafe fn next_placement(cmd: i32) -> PropertyPage {
                 .as_ref()
                 .is_some_and(|table| table.view().has(c"style"))
             {
-                // SAFETY: the preset is returned as an independent root.
-                let opening = unsafe { json::Owned::take_root(opening_preset()) };
+                let opening = unsafe { current_opening_preset() };
                 let item = opening.as_ref().map_or_else(PlanRef::empty, |v| v.view());
                 page.info(
                     c"style",

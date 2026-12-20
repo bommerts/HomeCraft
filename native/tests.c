@@ -12876,6 +12876,23 @@ static void test_opening_placement(void) {
     CHECK(num(get(defs, "window"), "height") == 60 && num(get(defs, "window"), "sill") == 24);
     release_doc(&app.doc);
 }
+static int preset_width(HWND h) {
+    inspector_page(h, L"Size");
+    inspector_change(h, 0, L"51 in");
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    return IDOK;
+}
+static int replace_preset(HWND h) {
+    Json *prior = app.tool_options;
+    app.tool_options = copy(prior);
+    CHECK(prior && app.tool_options && app.tool_options != prior);
+    drop(prior);
+    return preset_width(h);
+}
+static int change_preset(HWND h) {
+    setnum(app.tool_options, "width", 63);
+    return preset_width(h);
+}
 static void test_opening_panels(void) {
 
     CHECK(load_doc(&app.doc, empty_plan()));
@@ -12891,6 +12908,16 @@ static void test_opening_panels(void) {
     preset = opening_preset();
     CLOSE_TO(num(preset, "height"), 48);
     drop(preset);
+    expected_dialog = 207;
+    dialog_test = replace_preset;
+    CHECK(opening_command(NEW_OPENING_OPTIONS) && !dialog_test && !get(app.tool_options, "width"));
+    dialog_test = change_preset;
+    CHECK(opening_command(NEW_OPENING_OPTIONS) && !dialog_test);
+    CLOSE_TO(num(app.tool_options, "width"), 63);
+    Json *active = app.tool_options;
+    dialog_test = preset_width;
+    CHECK(opening_command(NEW_OPENING_OPTIONS) && !dialog_test && app.tool_options == active);
+    CLOSE_TO(num(app.tool_options, "width"), 51);
     set_tool(SELECT_TOOL);
     Json *styles = get(app.lib.data, "styles");
     Json *bay = add_opening(w, 120, WINDOW_TOOL, BAY_WINDOW, NULL);

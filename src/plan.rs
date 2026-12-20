@@ -9525,16 +9525,7 @@ impl<'a> PlanOpenings<'a> {
     }
 
     fn facing(self, wall: PlanRef<'_>, item: PlanRef<'_>) -> OpeningSides {
-        let profiles = RoomProfiles::new(self.library, self.library, self.drawing);
-        let tags = self.drawing.field(c"roomTags");
-        opening_facing(self.faces, wall, item, |index| {
-            let ptr = self
-                .faces
-                .rooms()
-                .get(index)
-                .map_or(null_mut(), |room| room.tag);
-            profiles.kind(tags.resolve_child(ptr))
-        })
+        plan_opening_sides(self.library, self.drawing, self.faces, wall, item)
     }
 
     fn code(self, canvas: &mut PlanCanvas<'_>, item: PlanRef<'_>, pos: V, axis: V, size: f64) {
