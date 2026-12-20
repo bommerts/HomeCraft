@@ -8998,233 +8998,185 @@ fn import_site<'file>(s: &mut Step<'file>, mut plan: PlanEdit<'_>) {
     }
 }
 
-unsafe fn import_opening<'file>(
+/// Prefer the explicit void geometry. Some writers supply only a placement
+/// for that void and leave the dimensions on the door or window.
+fn opening_geometry<'file>(
     s: &mut Step<'file>,
-    p: *mut Json,
+    opening: Entity<'file>,
+    fill: Entity<'file>,
+) -> Option<Geometry<'file>> {
+    let mut g = Geometry::default();
+    let placed = !opening.is_null() && read_geometry(s, opening, &mut g);
+    if fill.is_null() || (placed && !g.points.is_empty()) {
+        return placed.then_some(g);
+    }
+    let old = g.f;
+    if read_geometry(s, fill, &mut g) {
+        if placed && g.points.is_empty() && eq(arg(fill, 5), c"$") {
+            g.f = old;
+            g.body = old;
+        }
+        Some(g)
+    } else {
+        placed.then_some(Geometry {
+            f: old,
+            body: old,
+            ..Default::default()
+        })
+    }
+}
+
+fn nearest_wall<'plan>(
+    walls: PlanRef<'plan>,
+    level: &CStr,
+    center: V,
+    axis: Option<V>,
+) -> Option<PlanRef<'plan>> {
+    let mut nearest = f64::INFINITY;
+    let mut best = None;
+    for wall in walls.children() {
+        if !wall.is(c"levelId", level)
+            || axis.is_some_and(|u| dot(u, unit(wall.direction())).abs() < 0.9)
+        {
+            continue;
+        }
+        let d = dist(center, closest(center, wall.point(c"a"), wall.point(c"b")));
+        if d <= wall.num(c"thickness") * 0.5 + 4.0 && d < nearest {
+            nearest = d;
+            best = Some(wall)
+        }
+    }
+    best
+}
+
+fn door_handing<'file>(s: &Step<'file>, fill: Entity<'file>, direction: V, mut row: PlanEdit<'_>) {
+    let mut frame = IDENTITY;
+    placement(s, &mut frame, link_to(s, fill, 5), 0);
+    row.set_flag(c"swingRight", dot(flat(frame.y), perp(direction)) < 0.);
+    let unspecified = |op: Value<'_>| op.is_null() || eq(op, c"$") || eq(op, c".NOTDEFINED.");
+    let mut op = arg(fill, 11);
+    if unspecified(op) {
+        op = arg(fill, 10)
+    }
+    let kind = fill.link(Relation::InstanceType);
+    if unspecified(op) && !kind.is_null() {
+        op = arg(kind, if isa(kind, c"IFCDOORSTYLE") { 8 } else { 10 });
+    }
+    let name = op.text();
+    if name.len() < 128 && contains_term(name, b"LEFT|RIGHT") {
+        let sign = if contains_term(name, b"LEFT") {
+            -1.
+        } else {
+            1.
+        };
+        row.set_flag(c"hingeAtB", dot(flat(frame.x), direction) * sign > 0.);
+    }
+}
+
+fn import_opening<'file>(
+    s: &mut Step<'file>,
+    library: PlanRef<'_>,
+    mut plan: PlanEdit<'_>,
     e: Entity<'file>,
     floors: &Storeys<'file>,
 ) -> bool {
-    let door: bool = door_item(e);
-    let window: bool = window_item(e);
-    let fill: Entity<'file> = (if (door as i32) != 0 || (window as i32) != 0 {
-        e
+    let door = door_item(e);
+    let window = window_item(e);
+    let (fill, opening) = if door || window {
+        (e, e.link(Relation::Opening))
     } else {
-        Entity::default()
-    });
-    let opening: Entity<'file> = if !fill.is_null() {
-        fill.link(Relation::Opening)
-    } else {
-        e
+        (Entity::default(), e)
     };
-    let anchor: Entity<'file> =
-        (if !opening.is_null() && (wall_entity(opening.link(Relation::Wall)) as i32) != 0 {
-            opening.link(Relation::Wall)
-        } else {
-            Entity::default()
-        });
+    let anchor = opening.link(Relation::Wall);
+    let walls = plan.view().field(c"walls");
     let mut wall = match anchor.target() {
-        ImportTarget::Wall(index) => at(get(p, c"walls".as_ptr().cast_mut()), index),
-        _ => null_mut(),
+        ImportTarget::Wall(i) if wall_entity(anchor) => walls.at(i),
+        _ => PlanRef::empty(),
     };
     if fill.is_null() && wall.is_null() {
         return false;
     }
-    let mut g: Geometry = Geometry::default();
-    let mut ok: bool = !opening.is_null() && (read_geometry(s, opening, &mut g) as i32) != 0;
-    if !fill.is_null() && (!ok || g.n() == 0) {
-        let old: Frame = if (ok as i32) != 0 { g.f } else { IDENTITY };
-        if read_geometry(s, fill, &mut g) {
-            if (ok as i32) != 0 && g.n() == 0 && (eq(arg(fill, 5), c"$") as i32) != 0 {
-                g.f = {
-                    let value = old;
-                    g.body = value;
-                    value
-                };
-            }
-            ok = true;
-        } else if ok {
-            g = Geometry {
-                f: old,
-                body: old,
-                ..Default::default()
-            };
-        }
-    }
-    if !ok || {
-        let place = &raw mut s.vertices;
-        *place = (*place) + g.n();
-        *place
-    } > 100000
-    {
+    let Some(g) = opening_geometry(s, opening, fill) else {
         return false;
-    }
-    let l = floors.floor(if !wall.is_null() { anchor } else { e }, g.body.start.z);
-    let seek_dir: bool = g.n() >= 2 && wall.is_null();
-    let mut u: V = if !wall.is_null() {
-        unit(vec(wall))
-    } else {
-        (if (seek_dir as i32) != 0 {
-            long_direction(&g.points, g.f)
-        } else {
-            unit(flat(g.f.x))
-        })
     };
-    let size: Extents = extents(&g.points, u);
-    let mut width: f64 = real(arg(fill, 9)) * s.scale;
-    let mut height: f64 = real(arg(fill, 8)) * s.scale;
-    if width <= 0.0f64 {
-        width = size.width;
-    }
-    if height <= 0.0f64 {
-        height = g.height;
-    }
-    if width < 0.1f64 || width > 100000.0f64 || height < 0.1f64 || height > 100000.0f64 {
+    s.vertices += g.n();
+    if s.vertices > 100000 {
         return false;
     }
-    let mut sill: f64 = g.body.start.z - l.elevation;
-    if fill.is_null()
-        && (height < 60.0f64 || sill >= 6.0f64)
-        && !eq(arg(s.application, 2), c"'Open Architect'")
-    {
+    let level = floors.floor(if wall.is_null() { e } else { anchor }, g.body.start.z);
+    let seek = wall.is_null() && g.points.len() >= 2;
+    let mut direction = if !wall.is_null() {
+        unit(wall.direction())
+    } else if seek {
+        long_direction(&g.points, g.f)
+    } else {
+        unit(flat(g.f.x))
+    };
+    let size = extents(&g.points, direction);
+    let mut width = real(arg(fill, 9)) * s.scale;
+    let mut height = real(arg(fill, 8)) * s.scale;
+    if width <= 0. {
+        width = size.width
+    }
+    if height <= 0. {
+        height = g.height
+    }
+    if !(0.1..=100000.).contains(&width) || !(0.1..=100000.).contains(&height) {
         return false;
     }
-    let center: V = if g.n() >= 2 {
+    let mut sill = g.body.start.z - level.elevation;
+    let native = eq(arg(s.application, 2), c"'Open Architect'");
+    if fill.is_null() && (height < 60. || sill >= 6.) && !native {
+        return false;
+    }
+    let center = if g.points.len() >= 2 {
         size.center
     } else {
         flat(g.f.start)
     };
-    if wall.is_null() || !get(wall, c"curve".as_ptr().cast_mut()).is_null() {
-        let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-        let mut best: *mut Json = null_mut::<Json>();
-        let mut nearest: f64 = f64::INFINITY;
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(walls) {
-                {
-                    let w: *mut Json = at(walls, i);
-                    if (!is(w, c"levelId".as_ptr().cast_mut(), l.id.as_ptr().cast_mut())
-                        || ((seek_dir as i32) != 0 && fabs(dot(u, unit(vec(w)))) < 0.9f64))
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let d: f64 = dist(
-                        center,
-                        closest(
-                            center,
-                            pt(w, c"a".as_ptr().cast_mut()),
-                            pt(w, c"b".as_ptr().cast_mut()),
-                        ),
-                    );
-                    if d > num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 4.0f64
-                        || d >= nearest
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    nearest = d;
-                    best = w;
-                }
-                i += 1;
-            }
-        }
-        if best.is_null() {
+    if wall.is_null() || wall.has(c"curve") {
+        let Some(found) = nearest_wall(walls, &level.id, center, seek.then_some(direction)) else {
             return false;
-        }
-        wall = best;
-        u = unit(vec(wall));
+        };
+        wall = found;
+        direction = unit(wall.direction());
     }
-    let offset: f64 = dot(sub(center, pt(wall, c"a".as_ptr().cast_mut())), u);
-    let span: f64 = length(vec(wall));
-    if offset < (-0.1f64) || offset > span + 0.1f64 || width > span + 1.0f64 {
+    let offset = dot(sub(center, wall.point(c"a")), direction);
+    let span = length(wall.direction());
+    if offset < -0.1 || offset > span + 0.1 || width > span + 1. {
         return false;
     }
-    let o: *mut Json = create(p, c"openings".as_ptr().cast_mut(), null_mut::<i8>());
-    let kind: *mut i8 = if (door as i32) != 0 {
-        c"door".as_ptr().cast_mut()
+    let id = wall.id().to_owned();
+    let mut row = plan.append_entity(c"openings", None);
+    let kind = if door {
+        c"door"
+    } else if window {
+        c"window"
     } else {
-        (if (window as i32) != 0 {
-            c"window".as_ptr().cast_mut()
-        } else {
-            c"opening".as_ptr().cast_mut()
-        })
+        c"opening"
     };
-    setstr(o, c"kind".as_ptr().cast_mut(), kind);
-    setstr(o, c"wallId".as_ptr().cast_mut(), id(wall));
-    setnum(o, c"width".as_ptr().cast_mut(), width);
-    setnum(o, c"height".as_ptr().cast_mut(), height);
-    setnum(
-        o,
-        c"offset".as_ptr().cast_mut(),
-        clamp(offset, 0.0f64, span),
-    );
-    if !window && fabs(sill) < 3.0f64 && !eq(arg(s.application, 2), c"'Open Architect'") {
-        sill = 0.0f64;
+    row.set_text(c"kind", kind);
+    row.set_text(c"wallId", &id);
+    row.set_number(c"width", width);
+    row.set_number(c"height", height);
+    row.set_number(c"offset", clamp(offset, 0., span));
+    if !window && sill.abs() < 3. && !native {
+        sill = 0.
     }
-    setnum(o, c"sill".as_ptr().cast_mut(), fmax(0.0f64, sill));
-    let mut style: [i8; 1024] = [0; 1024];
-    label(arg(fill, 7), &mut style);
-    if (*(&raw mut style as *mut i8) as i32) != 0
-        && (is(
-            find_id(
-                get(scene_library().data, c"styles".as_ptr().cast_mut()),
-                &raw mut style as *mut i8,
-            ),
-            c"kind".as_ptr().cast_mut(),
-            kind,
-        ) as i32)
-            != 0
-    {
-        setstr(o, c"style".as_ptr().cast_mut(), &raw mut style as *mut i8);
+    row.set_number(c"sill", sill.max(0.));
+    let style = label_text(arg(fill, 7));
+    if !style.is_empty() && library.field(c"styles").find_id(&style).is(c"kind", kind) {
+        row.set_text(c"style", &style)
     }
-    read_entity_id(&mut PlanEdit::from_raw(o), e, c"ifcGuid");
+    read_entity_id(&mut row, e, c"ifcGuid");
     if door {
-        let mut f: Frame = IDENTITY;
-        placement(s, &mut f, link_to(s, fill, 5), 0);
-        let swing: bool = dot(flat(f.y), perp(u)) < 0.0f64;
-        setbool(o, c"swingRight".as_ptr().cast_mut(), swing);
-        let mut op: Value<'file> = arg(fill, 11);
-        if op.is_null() || (eq(op, c"$") as i32) != 0 || (eq(op, c".NOTDEFINED.") as i32) != 0 {
-            op = arg(fill, 10);
-        }
-        if (op.is_null() || (eq(op, c"$") as i32) != 0 || (eq(op, c".NOTDEFINED.") as i32) != 0)
-            && !fill.link(Relation::InstanceType).is_null()
-        {
-            op = arg(
-                fill.link(Relation::InstanceType),
-                if (isa(fill.link(Relation::InstanceType), c"IFCDOORSTYLE") as i32) != 0 {
-                    8
-                } else {
-                    10
-                },
-            );
-        }
-        let operation0 = op.text();
-        if operation0.len() < 128 {
-            if contains_term(operation0, b"LEFT|RIGHT") {
-                setbool(
-                    o,
-                    c"hingeAtB".as_ptr().cast_mut(),
-                    dot(flat(f.x), u)
-                        * (if contains_term(operation0, b"LEFT") {
-                            -1.0f64
-                        } else {
-                            1.0f64
-                        })
-                        > 0.0f64,
-                );
-            }
-        }
+        door_handing(s, fill, direction, row.reborrow())
     }
-    read_design(s, e, PlanEdit::from_raw(o), OPENING_DESIGN);
+    read_design(s, e, row, OPENING_DESIGN);
     if !opening.is_null() {
-        opening.set_consumed(true);
+        opening.set_consumed(true)
     }
-    return true;
+    true
 }
 
 fn furnishing<'file>(e: Entity<'file>) -> bool {
@@ -9449,7 +9401,13 @@ unsafe fn convert<'file>(
                     break 'cycle3;
                 }
                 if !isa(e, c"IFCSPACE") {
-                    e.set_consumed(import_opening(s, p, e, &floors));
+                    e.set_consumed(import_opening(
+                        s,
+                        library,
+                        PlanEdit::from_raw(p),
+                        e,
+                        &floors,
+                    ));
                     if !e.consumed() {
                         *skipped += 1;
                     }
@@ -10166,6 +10124,62 @@ mod tests {
         assert!(objects.at(1).is(c"levelId", c"upper"));
         assert!(objects.at(1).is(c"label", c"Desk"));
         assert_eq!(objects.at(1).num(c"elevation"), -96.);
+    }
+
+    #[test]
+    fn matching_openings_respects_floor_direction_reach_and_first_equal_distance() {
+        let rows = json::Owned::from_bytes(
+            br#"[
+           {"id":"upper","levelId":"b","a":{"x":0,"y":0},"b":{"x":100,"y":0}},
+           {"id":"across","levelId":"a","a":{"x":50,"y":-20},"b":{"x":50,"y":20}},
+           {"id":"first","levelId":"a","a":{"x":0,"y":1},"b":{"x":100,"y":1},"thickness":4},
+           {"id":"second","levelId":"a","a":{"x":100,"y":-1},"b":{"x":0,"y":-1},"thickness":4}
+        ]"#,
+        )
+        .unwrap();
+        let center = v(50., 0.);
+        let axis = Some(v(1., 0.));
+        assert_eq!(
+            nearest_wall(rows.view(), c"a", center, None).unwrap().id(),
+            c"across"
+        );
+        assert_eq!(
+            nearest_wall(rows.view(), c"a", center, axis).unwrap().id(),
+            c"first"
+        );
+        assert_eq!(
+            nearest_wall(rows.view(), c"a", v(50., -7.), axis)
+                .unwrap()
+                .id(),
+            c"second"
+        );
+        assert!(nearest_wall(rows.view(), c"a", v(50., -7.001), axis).is_none());
+        assert!(nearest_wall(rows.view(), c"c", center, None).is_none());
+    }
+
+    #[test]
+    fn door_handing_uses_instance_then_style_and_flips_with_wall_direction() {
+        let bytes = file(
+            "",
+            concat!(
+                "#1=IFCDOOR($,$,$,$,$,$,$,$,84.,36.,$,.NOTDEFINED.);",
+                "#2=IFCDOORSTYLE($,$,$,$,$,$,$,$,.SINGLE_SWING_RIGHT.);",
+                "#3=IFCDOOR($,$,$,$,$,$,$,$,84.,36.,$,.SINGLE_SWING_LEFT.);"
+            ),
+        );
+        let index = part21::parse(&bytes).unwrap();
+        let s = Step::start(&index, 100);
+        let mut row = json::Owned::empty_object();
+        for i in [0, 2] {
+            let door = s.item(i);
+            door.connect(Relation::InstanceType, s.item(1));
+            for dir in [1., -1.] {
+                door_handing(&s, door, v(dir, 0.), row.edit());
+                // IFC positive Y becomes negative Y in plan coordinates.
+                assert_eq!(row.view().flag(c"swingRight"), dir > 0.);
+                assert_eq!(row.view().flag(c"hingeAtB"), (dir > 0.) == (i == 0));
+            }
+        }
     }
 
     #[test]
