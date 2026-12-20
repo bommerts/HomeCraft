@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::CStr;
 fn dots(x: f64) -> i32 {
     return (clamp(round((x * 102.0f64)), ((-100000i32) as f64), 100000.0f64) as i32);
 }
@@ -91,199 +92,161 @@ unsafe fn line(dc: *mut c_void, x: i32, y: i32, u: i32, z: i32) {
     LineTo(dc, u, z);
 }
 
-unsafe fn scale_label(o: *mut Json, out: *mut i8) {
-    let k: i32 = scale_index(o);
-    snprintf(
-        out,
-        (48usize),
-        c"%s%s".as_ptr().cast_mut(),
-        scales[k as usize].name.as_ptr(),
-        (if (k < 9) {
-            c"\" = 1'-0\"".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        }),
-    );
+fn printed_scale(item: PlanRef<'_>) -> std::ffi::CString {
+    let index = scale_of(item);
+    let mut text = scales[index].name.text().to_bytes().to_vec();
+    if index < 9 {
+        text.extend_from_slice(b"\" = 1'-0\"")
+    }
+    std::ffi::CString::new(text).unwrap_or_default()
 }
 
+fn sheet_scale(items: PlanRef<'_>) -> std::ffi::CString {
+    let mut scale = None;
+    for item in items
+        .children()
+        .filter(|row| row.is(c"kind", c"plan") || row.is(c"kind", c"elevation"))
+    {
+        let next = printed_scale(item);
+        if scale.as_ref().is_some_and(|old| old != &next) {
+            return c"AS NOTED".to_owned();
+        }
+        scale = Some(next);
+    }
+    scale.unwrap_or_default()
+}
+
+fn local_calendar_date() -> String {
+    let mut t = _SYSTEMTIME::default();
+    // SAFETY: Windows fills this one local SYSTEMTIME synchronously.
+    unsafe { GetLocalTime(&mut t) };
+    format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
+}
+
+/// Unknown names stay literal. Scan at most the longest supported key
+/// between percent signs, even if a drawing contains an enormous note.
+fn expand_sheet_text(
+    mut input: &[u8],
+    layout: PlanRef<'_>,
+    sheet: PlanRef<'_>,
+    today: &[u8],
+) -> [i8; 4096] {
+    let mut out = [0i8; 4096];
+    let pages = layout.field(c"sheets");
+    let page = pages
+        .children()
+        .position(|p| p.same_node(sheet))
+        .unwrap_or(0);
+    let page = (page + 1).to_string();
+    let total = pages.count().to_string();
+    let title = layout.field(c"titleBlock");
+    let date = title.text(c"date").to_bytes();
+    let scale = sheet_scale(sheet.field(c"items"));
+    let fields: [(&[u8], &[u8]); 15] = [
+        (b"page", page.as_bytes()),
+        (b"numpages", total.as_bytes()),
+        (b"sheet_name", sheet.text(c"name").to_bytes()),
+        (b"sheet_number", sheet.text(c"number").to_bytes()),
+        (b"scale", scale.to_bytes()),
+        (b"today", today),
+        (b"date", if date.is_empty() { today } else { date }),
+        (b"project", title.text(c"project").to_bytes()),
+        (b"address", title.text(c"address").to_bytes()),
+        (b"client", title.text(c"client").to_bytes()),
+        (b"designer", title.text(c"designer").to_bytes()),
+        (b"company", title.text(c"company").to_bytes()),
+        (b"phone", title.text(c"phone").to_bytes()),
+        (b"revision", title.text(c"revision").to_bytes()),
+        (b"notes", title.text(c"notes").to_bytes()),
+    ];
+    let mut dest = &mut out[..4095];
+    while !input.is_empty() && !dest.is_empty() {
+        let mut take = 1;
+        let mut text = &input[..1];
+        if input[0] == b'%' {
+            if let Some((key, value)) = fields.iter().find(|(key, _)| {
+                input.get(1 + key.len()) == Some(&b'%')
+                    && input[1..1 + key.len()].eq_ignore_ascii_case(key)
+            }) {
+                text = value;
+                take = key.len() + 2;
+            }
+        }
+        let size = text.len().min(dest.len());
+        for (slot, &byte) in dest[..size].iter_mut().zip(text) {
+            *slot = byte as i8;
+        }
+        dest = &mut dest[size..];
+        input = &input[take..];
+    }
+    out
+}
+
+fn sheet_words(input: &CStr, layout: PlanRef<'_>, sheet: PlanRef<'_>) -> [i8; 4096] {
+    expand_sheet_text(
+        input.to_bytes(),
+        layout,
+        sheet,
+        local_calendar_date().as_bytes(),
+    )
+}
+
+/// # Safety
+/// The output has room for 4096 bytes. Strings and trees must remain
+/// readable until expansion finishes. The native caller owns the buffer.
 #[no_mangle]
 pub unsafe extern "C" fn page_macros(
     out: *mut i8,
-    mut s: *mut i8,
+    s: *mut i8,
     layout: *mut Json,
     sheet: *mut Json,
 ) {
-    let tb: *mut Json = get(layout, c"titleBlock".as_ptr().cast_mut());
-    let sheets: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-    let items: *mut Json = get(sheet, c"items".as_ptr().cast_mut());
-    let mut page: [i8; 20] = [
-        49i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let mut pages: [i8; 20] = [0; 20];
-    let mut date: [i8; 32] = [0; 32];
-    let mut scale: [i8; 48] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let mut t: _SYSTEMTIME = _SYSTEMTIME::default();
-    GetLocalTime((&raw mut t));
-    snprintf(
-        ((&raw mut date) as *mut i8),
-        size_of::<[i8; 32]>(),
-        c"%04u-%02u-%02u".as_ptr().cast_mut(),
-        ((t).wYear as i32),
-        ((t).wMonth as i32),
-        ((t).wDay as i32),
+    if out.is_null() {
+        return;
+    }
+    let input = if s.is_null() {
+        c""
+    } else {
+        unsafe { CStr::from_ptr(s) }
+    };
+    let result = sheet_words(input, unsafe { PlanRef::from_raw(layout) }, unsafe {
+        PlanRef::from_raw(sheet)
+    });
+    let used = fixed_cstr(&result).count_bytes() + 1;
+    // SAFETY: one terminated local result, at most 4096 bytes.
+    unsafe { std::ptr::copy_nonoverlapping(result.as_ptr(), out, used) };
+}
+
+#[test]
+fn page_fields_keep_unrecognized_text_and_do_not_expand_a_value_twice() {
+    let layout=json::Owned::from_bytes(br#"{"titleBlock":{"notes":"%page%","date":"12/18","client":"Kay"},"sheets":[{},{"number":"X-9","name":"Roof","items":[{"kind":"plan","scale":"1:20"},{"kind":"elevation","scale":"1:50"}]}]}"#).unwrap();
+    let page = layout.view().field(c"sheets").at(1);
+    let result=expand_sheet_text(b"%page%/%NUMPAGES% %sheet_NUMBER% %sHeet_Name% %date% %today% %scale% %unknown% %notes% %%client%",layout.view(),page,b"12/19");
+    assert_eq!(
+        fixed_cstr(&result),
+        c"2/2 X-9 Roof 12/18 12/19 AS NOTED %unknown% %page% %Kay"
     );
-    {
-        let mut i: i32 = 0;
-        while (i < count(sheets)) {
-            if (at(sheets, i) == sheet) {
-                snprintf(
-                    ((&raw mut page) as *mut i8),
-                    size_of::<[i8; 20]>(),
-                    c"%d".as_ptr().cast_mut(),
-                    (i + 1),
-                );
-            }
-            i += 1;
-        }
-    }
-    snprintf(
-        ((&raw mut pages) as *mut i8),
-        size_of::<[i8; 20]>(),
-        c"%d".as_ptr().cast_mut(),
-        count(sheets),
+    let text = expand_sheet_text(
+        b"%date% %page% %scale%",
+        layout.view().field(c"sheets"),
+        PlanRef::empty(),
+        b"1/1",
     );
-    {
-        let mut i: i32 = 0;
-        'cycle2: while (i < count(items)) {
-            {
-                let a: *mut Json = at(items, i);
-                if (!is(a, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut())
-                    && !is(
-                        a,
-                        c"kind".as_ptr().cast_mut(),
-                        c"elevation".as_ptr().cast_mut(),
-                    ))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut sc: [i8; 48] = [0; 48];
-                scale_label(a, ((&raw mut sc) as *mut i8));
-                if ((((*((&raw mut scale) as *mut i8)) as i32) != 0)
-                    && !(strcmp(((&raw mut sc) as *mut i8), ((&raw mut scale) as *mut i8)) == 0))
-                {
-                    strcpy(
-                        ((&raw mut scale) as *mut i8),
-                        c"AS NOTED".as_ptr().cast_mut(),
-                    );
-                    break 'cycle2;
-                }
-                strcpy(((&raw mut scale) as *mut i8), ((&raw mut sc) as *mut i8));
-            }
-            i += 1;
-        }
-    }
-    let mut names: [*mut i8; 15] = [
-        c"page".as_ptr().cast_mut(),
-        c"numpages".as_ptr().cast_mut(),
-        c"sheet_name".as_ptr().cast_mut(),
-        c"sheet_number".as_ptr().cast_mut(),
-        c"scale".as_ptr().cast_mut(),
-        c"today".as_ptr().cast_mut(),
-        c"date".as_ptr().cast_mut(),
-        c"project".as_ptr().cast_mut(),
-        c"address".as_ptr().cast_mut(),
-        c"client".as_ptr().cast_mut(),
-        c"designer".as_ptr().cast_mut(),
-        c"company".as_ptr().cast_mut(),
-        c"phone".as_ptr().cast_mut(),
-        c"revision".as_ptr().cast_mut(),
-        c"notes".as_ptr().cast_mut(),
-    ];
-    let mut values: [*mut i8; 7] = [
-        ((&raw mut page) as *mut i8),
-        ((&raw mut pages) as *mut i8),
-        text(sheet, c"name".as_ptr().cast_mut()),
-        text(sheet, c"number".as_ptr().cast_mut()),
-        ((&raw mut scale) as *mut i8),
-        ((&raw mut date) as *mut i8),
-        (if (((*text(tb, c"date".as_ptr().cast_mut())) as i32) != 0) {
-            text(tb, c"date".as_ptr().cast_mut())
-        } else {
-            ((&raw mut date) as *mut i8)
-        }),
-    ];
-    let mut n: usize = (0usize);
-    while ((((*s) as i32) != 0) && (n < (4095usize))) {
-        let end: *mut i8 = (if (((*s) as i32) == 37) {
-            strchr((s).offset((1isize)), 37)
-        } else {
-            null_mut::<i8>()
-        });
-        let mut substitution: *mut i8 = null_mut::<i8>();
-        if !(end).is_null() {
-            {
-                let mut i: i32 = 0;
-                'cycle4: while (i < ((size_of::<[*mut i8; 15]>() / size_of::<*mut i8>()) as i32)) {
-                    {
-                        let len: usize = (((end).offset_from(s) - (1isize)) as usize);
-                        if ((len
-                            == strlen((*((&raw mut names) as *mut *mut i8).offset(i as isize))))
-                            && (_strnicmp(
-                                (*((&raw mut names) as *mut *mut i8).offset(i as isize)),
-                                (s).offset((1isize)),
-                                len,
-                            ) == 0))
-                        {
-                            substitution = (if (i
-                                < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32))
-                            {
-                                (*((&raw mut values) as *mut *mut i8).offset(i as isize))
-                            } else {
-                                text(tb, (*((&raw mut names) as *mut *mut i8).offset(i as isize)))
-                            });
-                            break 'cycle4;
-                        }
-                    }
-                    i += 1;
-                }
-            }
-        }
-        if !(substitution).is_null() {
-            while ((((*substitution) as i32) != 0) && (n < (4095usize))) {
-                (*(out).offset({
-                    let place = (&raw mut n);
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = (*{
-                    let place = (&raw mut substitution);
-                    let old = *place;
-                    *place = (*place).add(1);
-                    old
-                });
-            }
-            s = (end).offset((1isize));
-        } else {
-            (*(out).offset({
-                let place = (&raw mut n);
-                let old = *place;
-                *place += 1;
-                old
-            } as isize)) = (*{
-                let place = (&raw mut s);
-                let old = *place;
-                *place = (*place).add(1);
-                old
-            });
-        }
-    }
-    (*(out).offset(n as isize)) = (0 as i8);
+    assert_eq!(fixed_cstr(&text), c"1/1 1 ");
+}
+
+#[test]
+fn expanded_sheet_text_reserves_its_terminator_even_inside_a_substitution() {
+    let mut source = vec![b'-'; 4093];
+    source.extend_from_slice(b"%today% too long");
+    let text = expand_sheet_text(&source, PlanRef::empty(), PlanRef::empty(), b"2026-01-01");
+    assert_eq!(fixed_cstr(&text).count_bytes(), 4095);
+    assert_eq!(&text[4093..], &[50, 48, 0]);
+    let mixed = json::Owned::from_bytes(
+        br#"[{"kind":"plan"},{"kind":"plan","scale":"1/4"},{"kind":"image","scale":"1:50"}]"#,
+    )
+    .unwrap();
+    assert_eq!(sheet_scale(mixed.view()).as_c_str(), c"1/4\" = 1'-0\"");
 }
 
 /* Rounded GDI character widths can overflow a column at small scales.
@@ -484,13 +447,11 @@ pub unsafe extern "C" fn sheet_text(
     sheet: *mut Json,
     o: *mut Json,
 ) -> f64 {
-    let mut expanded: [i8; 4096] = [0; 4096];
     let mut w: [u16; 4096] = [0; 4096];
-    page_macros(
-        ((&raw mut expanded) as *mut i8),
-        text(o, c"text".as_ptr().cast_mut()),
-        layout,
-        sheet,
+    let expanded = sheet_words(
+        PlanRef::from_raw(o).text(c"text"),
+        PlanRef::from_raw(layout),
+        PlanRef::from_raw(sheet),
     );
     write_wide(&mut w, fixed_cstr(&expanded));
     let size: f64 = (clamp(
@@ -944,13 +905,7 @@ unsafe fn title_block(dc: *mut c_void, layout: *mut Json, s: *mut Json, b: Paper
             (c).h *= 0.5f64;
             title_rule(dc, (c).x, ((c).y + (c).h), ((c).x + (c).w), ((c).y + (c).h));
         }
-        let mut buf: [i8; 4096] = [0; 4096];
-        page_macros(
-            ((&raw mut buf) as *mut i8),
-            c"%date%".as_ptr().cast_mut(),
-            layout,
-            s,
-        );
+        let mut buf = sheet_words(c"%date%", PlanRef::from_raw(layout), PlanRef::from_raw(s));
         {
             let mut i: i32 = 0;
             while (i < 2) {
@@ -1005,12 +960,7 @@ unsafe fn title_block(dc: *mut c_void, layout: *mut Json, s: *mut Json, b: Paper
             (TITLE_BOLD | TITLE_UPPER),
             2,
         );
-        page_macros(
-            ((&raw mut buf) as *mut i8),
-            c"%scale%".as_ptr().cast_mut(),
-            layout,
-            s,
-        );
+        buf = sheet_words(c"%scale%", PlanRef::from_raw(layout), PlanRef::from_raw(s));
         if ((*((&raw mut buf) as *mut i8)) != 0) {
             let mut line0: [i8; 128] = [0; 128];
             format_utf8!(
@@ -1044,11 +994,10 @@ unsafe fn title_block(dc: *mut c_void, layout: *mut Json, s: *mut Json, b: Paper
             (TITLE_BOLD | TITLE_CENTER),
             1,
         );
-        page_macros(
-            ((&raw mut buf) as *mut i8),
-            c"%page% OF %numpages%".as_ptr().cast_mut(),
-            layout,
-            s,
+        buf = sheet_words(
+            c"%page% OF %numpages%",
+            PlanRef::from_raw(layout),
+            PlanRef::from_raw(s),
         );
         title_value(
             dc,
@@ -1067,136 +1016,196 @@ unsafe fn title_block(dc: *mut c_void, layout: *mut Json, s: *mut Json, b: Paper
 
 /* Share the plan renderer. All viewport overrides are local to this draw, including the saved layer set. */
 
-unsafe fn viewport(dc: *mut c_void, o: *mut Json, r: tagRECT, measure: *mut Bounds) -> bool {
-    let mut level: i32 = (-1i32);
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while (i < count(levels)) {
-            if is(o, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) {
-                level = i;
-            }
-            i += 1;
-        }
-    }
-    if (((level < 0) || ((r).right <= (r).left)) || ((r).bottom <= (r).top)) {
-        return false;
-    }
-    let mut saved: i32 = 0;
-    if (measure).is_null() {
-        saved = SaveDC(dc);
-        if (saved == 0) {
-            return false;
-        }
-        IntersectClipRect(dc, (r).left, (r).top, (r).right, (r).bottom);
-        OffsetWindowOrgEx(dc, (-(r).left), (-(r).top), null_mut::<tagPOINT>());
-    }
-    let state = PlanOutput::begin(
-        level,
-        PlanOutputOptions::read(PlanRef::from_raw(o)),
-        v(
-            num(o, c"cx".as_ptr().cast_mut()),
-            num(o, c"cy".as_ptr().cast_mut()),
-        ),
-        (if !(measure).is_null() {
-            (102.0f64 / 48.0f64)
-        } else {
-            (102.0f64 / scales[scale_index(o) as usize].divisor)
-        }),
-        ((r).right - (r).left),
-        ((r).bottom - (r).top),
-    );
-    if !(measure).is_null() {
-        (*measure) = measure_plan();
-    } else {
-        render_plan(dc);
-    }
-    std::mem::drop(state);
-    if !(measure).is_null() {
-        return true;
-    }
-    RestoreDC(dc, saved);
-    if flag(o, c"border".as_ptr().cast_mut()) {
-        border(dc, r);
-    }
-    if flag(o, c"showTitle".as_ptr().cast_mut()) {
-        let mut sc: [i8; 48] = [0; 48];
-        let mut title: [i8; 1024] = [0; 1024];
-        scale_label(o, ((&raw mut sc) as *mut i8));
-        snprintf(
-            ((&raw mut title) as *mut i8),
-            size_of::<[i8; 1024]>(),
-            c"%s    %s".as_ptr().cast_mut(),
-            text(o, c"title".as_ptr().cast_mut()),
-            ((&raw mut sc) as *mut i8),
-        );
-        label(
-            dc,
-            tagRECT {
-                left: (r).left,
-                top: ((r).bottom + 3),
-                right: (r).right,
-                bottom: ((r).bottom + 40),
-            },
-            ((&raw mut title) as *mut i8),
-            12.0f64,
-            true,
-            1,
-        );
-    }
-    return true;
+/// All inputs for one plan viewport are copied before changing editor
+/// layers. No text from the drawing is borrowed while the override is live.
+struct SheetViewport {
+    level: i32,
+    options: PlanOutputOptions,
+    center: V,
+    divisor: f64,
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn sheet_plan_extent(o: *mut Json) -> Bounds {
-    let mut box_: Bounds = Bounds::default();
-    viewport(
-        null_mut::<c_void>(),
-        o,
-        tagRECT {
-            left: 0,
-            top: 0,
-            right: 2048,
-            bottom: 2048,
-        },
-        (&raw mut box_),
-    );
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    {
-        let mut pass: i32 = 0;
-        while (!(box_).valid && (pass < 2)) {
-            {
-                let mut i: i32 = 0;
-                while (i < count(walls)) {
-                    {
-                        let w: *mut Json = at(walls, i);
-                        if ((pass != 0)
-                            || ((is(
-                                w,
-                                c"levelId".as_ptr().cast_mut(),
-                                text(o, c"levelId".as_ptr().cast_mut()),
-                            ) as i32)
-                                != 0))
-                        {
-                            include((&raw mut box_), pt(w, c"a".as_ptr().cast_mut()));
-                            include((&raw mut box_), pt(w, c"b".as_ptr().cast_mut()));
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            pass += 1;
+impl SheetViewport {
+    fn read(levels: PlanRef<'_>, item: PlanRef<'_>) -> Option<Self> {
+        let level = levels
+            .children()
+            .enumerate()
+            .filter(|(_, floor)| item.is(c"levelId", floor.id()))
+            .map(|(i, _)| i)
+            .last()?;
+        Some(Self {
+            level: i32::try_from(level).ok()?,
+            options: PlanOutputOptions::read(item),
+            center: v(item.num(c"cx"), item.num(c"cy")),
+            divisor: divisor_of(item),
+        })
+    }
+
+    /// # Safety
+    /// Use on the editor thread with the drawing used to resolve the floor.
+    /// Keep the DC live and exclusively available until the clip is restored.
+    unsafe fn draw(self, dc: *mut c_void, rect: tagRECT) -> bool {
+        let (Some(w), Some(h), Some(x), Some(y)) = (
+            rect.right.checked_sub(rect.left).filter(|n| *n > 0),
+            rect.bottom.checked_sub(rect.top).filter(|n| *n > 0),
+            rect.left.checked_neg(),
+            rect.top.checked_neg(),
+        ) else {
+            return false;
+        };
+        let Some(mut saved) = (unsafe { gdi::SavedDc::save(dc) }) else {
+            return false;
+        };
+        // SAFETY: translation affects only the saved level on this DC.
+        if !saved.clip(rect) || unsafe { OffsetWindowOrgEx(dc, x, y, null_mut()) } == 0 {
+            return false;
+        }
+        {
+            // SAFETY: the guard restores the editor before the DC is released.
+            let _output = unsafe {
+                PlanOutput::begin(
+                    self.level,
+                    self.options,
+                    self.center,
+                    102. / self.divisor,
+                    w,
+                    h,
+                )
+            };
+            unsafe { render_plan(dc) };
+        }
+        saved.restore()
+    }
+}
+
+/// # Safety
+/// The DC and item must be live on the editor thread through the draw.
+/// The item may not be part of the temporary editor layer override.
+unsafe fn viewport(dc: *mut c_void, item: PlanRef<'_>, r: tagRECT) -> bool {
+    let levels = unsafe { PlanRef::from_raw(plan()) }.field(c"levels");
+    let Some(view) = SheetViewport::read(levels, item) else {
+        return false;
+    };
+    if !unsafe { view.draw(dc, r) } {
+        return false;
+    }
+    if item.flag(c"border") {
+        unsafe { border(dc, r) };
+    }
+    if item.flag(c"showTitle") {
+        let mut title = [0i8; 1024];
+        let scale = printed_scale(item);
+        for (dest, byte) in title[..1023].iter_mut().zip(
+            item.text(c"title")
+                .to_bytes()
+                .iter()
+                .chain(b"    ")
+                .chain(scale.to_bytes()),
+        ) {
+            *dest = *byte as i8;
+        }
+        unsafe {
+            label(
+                dc,
+                tagRECT {
+                    left: r.left,
+                    top: r.bottom.saturating_add(3),
+                    right: r.right,
+                    bottom: r.bottom.saturating_add(40),
+                },
+                title.as_mut_ptr(),
+                12.,
+                true,
+                1,
+            )
+        };
+    }
+    true
+}
+
+fn wall_extent(walls: PlanRef<'_>, level: &CStr) -> Bounds {
+    let mut bounds = Bounds::default();
+    for all in [false, true] {
+        for wall in walls.children().filter(|w| all || w.is(c"levelId", level)) {
+            grow(&mut bounds, wall.point(c"a"));
+            grow(&mut bounds, wall.point(c"b"));
+        }
+        if bounds.valid {
+            return bounds;
         }
     }
-    return (if (((box_).valid as i32) != 0) {
-        box_
-    } else {
-        Bounds {
-            lo: v(0.0f64, 0.0f64),
-            hi: v(480.0f64, 360.0f64),
-            valid: true,
+    Bounds {
+        lo: v(0., 0.),
+        hi: v(480., 360.),
+        valid: true,
+    }
+}
+
+/// # Safety
+/// Keep the drawing current on the editor thread while measuring the view.
+/// The item must not overlap the active layer field in the drawing.
+pub(crate) unsafe fn measured_sheet_extent(item: PlanRef<'_>) -> Bounds {
+    let levels = unsafe { PlanRef::from_raw(plan()) }.field(c"levels");
+    if let Some(view) = SheetViewport::read(levels, item) {
+        let bounds = {
+            // SAFETY: this scope restores all view overrides even on failure.
+            let _output = unsafe {
+                PlanOutput::begin(
+                    view.level,
+                    view.options,
+                    view.center,
+                    102. / 48.,
+                    2048,
+                    2048,
+                )
+            };
+            unsafe { measure_plan() }
+        };
+        if bounds.valid {
+            return bounds;
         }
-    });
+    }
+    wall_extent(
+        unsafe { PlanRef::from_raw(plan()) }.field(c"walls"),
+        item.text(c"levelId"),
+    )
+}
+
+/// # Safety
+/// The native item must be live for the measurement on the editor thread.
+#[no_mangle]
+pub unsafe extern "C" fn sheet_plan_extent(o: *mut Json) -> Bounds {
+    unsafe { measured_sheet_extent(PlanRef::from_raw(o)) }
+}
+
+#[test]
+fn sheet_viewport_owns_settings_and_uses_the_last_matching_floor() {
+    let levels = json::Owned::from_bytes(br#"[{"id":"f"},{"id":"x"},{"id":"f"}]"#).unwrap();
+    let view = {
+        let item = json::Owned::from_bytes(
+            br#"{"levelId":"f","cx":1.75,"cy":-7,"scale":"1:50","layerSetId":"walls"}"#,
+        )
+        .unwrap();
+        SheetViewport::read(levels.view(), item.view()).unwrap()
+    };
+    assert_eq!(view.level, 2);
+    assert_eq!(view.divisor, 50.);
+    assert_eq!((view.center.x, view.center.y), (1.75, -7.));
+    assert!(SheetViewport::read(levels.view(), PlanRef::empty()).is_none());
+}
+
+#[test]
+fn empty_sheet_measurement_falls_back_to_one_floor_then_all_walls_then_blank_paper() {
+    let drawing=json::Owned::from_bytes(br#"[{"levelId":"f","a":{"x":7,"y":2},"b":{"x":9,"y":-1}},{"levelId":"g","b":{"x":25,"y":3}}]"#).unwrap();
+    let floor = wall_extent(drawing.view(), c"f");
+    assert_eq!(
+        (floor.lo.x, floor.hi.x, floor.lo.y, floor.hi.y),
+        (7., 9., -1., 2.)
+    );
+    let all = wall_extent(drawing.view(), c"unknown");
+    assert_eq!((all.hi.x, all.hi.y), (25., 3.));
+    let blank = wall_extent(PlanRef::empty(), c"");
+    assert_eq!((blank.hi.x, blank.hi.y), (480., 360.));
 }
 
 unsafe fn ink(o: *mut Json, key: *mut i8) -> u32 {
@@ -1469,12 +1478,10 @@ unsafe fn detail_symbol(
             Ellipse(dc, (r).left, (r).top, (r).right, (r).bottom);
         }
     }
-    let mut top: [i8; 4096] = [0; 4096];
-    page_macros(
-        ((&raw mut top) as *mut i8),
-        text(o, c"text".as_ptr().cast_mut()),
-        layout,
-        s,
+    let mut top = sheet_words(
+        PlanRef::from_raw(o).text(c"text"),
+        PlanRef::from_raw(layout),
+        PlanRef::from_raw(s),
     );
     let size: f64 = clamp(
         number(o, c"fontSize".as_ptr().cast_mut(), 10.0f64),
@@ -1486,12 +1493,10 @@ unsafe fn detail_symbol(
         c"shape".as_ptr().cast_mut(),
         c"split".as_ptr().cast_mut(),
     ) {
-        let mut bottom: [i8; 4096] = [0; 4096];
-        page_macros(
-            ((&raw mut bottom) as *mut i8),
-            text(o, c"sub".as_ptr().cast_mut()),
-            layout,
-            s,
+        let mut bottom = sheet_words(
+            PlanRef::from_raw(o).text(c"sub"),
+            PlanRef::from_raw(layout),
+            PlanRef::from_raw(s),
         );
         line(dc, (r).left, cy, (r).right, cy);
         detail_label(
@@ -1619,7 +1624,7 @@ unsafe fn draw_item(
         return true;
     }
     if (strcmp(k, c"plan".as_ptr().cast_mut()) == 0) {
-        return viewport(dc, o, r, null_mut::<Bounds>());
+        return viewport(dc, PlanRef::from_raw(o), r);
     }
     if (strcmp(k, c"image".as_ptr().cast_mut()) == 0) {
         return draw_picture(dc, layout, o, r);
@@ -1646,21 +1651,22 @@ unsafe fn draw_item(
             border(dc, r);
         }
         if flag(o, c"showTitle".as_ptr().cast_mut()) {
-            let mut sc: [i8; 48] = [
-                0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ];
-            let mut title: [i8; 1024] = [0; 1024];
-            if (strcmp(k, c"elevation".as_ptr().cast_mut()) == 0) {
-                scale_label(o, ((&raw mut sc) as *mut i8));
+            let item = PlanRef::from_raw(o);
+            let scale = if item.is(c"kind", c"elevation") {
+                printed_scale(item)
+            } else {
+                std::ffi::CString::default()
+            };
+            let mut title = [0i8; 1024];
+            for (dest, byte) in title[..1023].iter_mut().zip(
+                item.text(c"title")
+                    .to_bytes()
+                    .iter()
+                    .chain(b"   ")
+                    .chain(scale.to_bytes()),
+            ) {
+                *dest = *byte as i8;
             }
-            snprintf(
-                ((&raw mut title) as *mut i8),
-                size_of::<[i8; 1024]>(),
-                c"%s   %s".as_ptr().cast_mut(),
-                text(o, c"title".as_ptr().cast_mut()),
-                ((&raw mut sc) as *mut i8),
-            );
             label(
                 dc,
                 tagRECT {
