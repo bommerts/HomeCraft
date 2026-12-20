@@ -607,6 +607,21 @@ impl<'a> PlanRef<'a> {
             .map(Self)
     }
 
+    /// This node and its descendants in document order. A wide list
+    /// needs just one cursor, even in drawings with large survey arrays.
+    pub(crate) fn subtree(self) -> impl Iterator<Item = Self> {
+        let mut path = vec![self.children()];
+        std::iter::once(self).chain(std::iter::from_fn(move || loop {
+            if let Some(child) = path.last_mut()?.next() {
+                if child.count() > 0 {
+                    path.push(child.children());
+                }
+                return Some(child);
+            }
+            path.pop();
+        }))
+    }
+
     pub(crate) fn as_text(self) -> &'a CStr {
         self.0
             .filter(|n| n.kind() == STRING)

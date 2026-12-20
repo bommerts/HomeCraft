@@ -3425,9 +3425,9 @@ fn fixed_text(text: &[i8]) -> Vec<u8> {
 }
 
 /// One painted surface: the owner and slot it is filed under, and its finish.
-struct MaterialUse {
+struct MaterialUse<'a> {
     key: Vec<u8>,
-    definition: *mut Json,
+    definition: PlanRef<'a>,
 }
 
 /// The key a surface has in the plan's paint table: `owner` or `owner:slot`.
@@ -3459,44 +3459,123 @@ fn surface_listed(uses: &[MaterialUse], key: &[u8]) -> bool {
     crt_search(uses, |item| key.cmp(item.key.as_slice())).is_some()
 }
 
-unsafe fn material_entry(rows: *mut Json, m: *mut Json) -> *mut Json {
-    let mut r: *mut Json = find_id(rows, id(m));
-    if r.is_null() {
-        r = list_row(
-            rows,
-            text(m, c"name".as_ptr().cast_mut()),
-            text(m, c"category".as_ptr().cast_mut()),
-        );
-        setstr(r, c"id".as_ptr().cast_mut(), id(m));
-    }
-    return r;
-}
-
-// Preserve saved finishes used by defaults and embedded component specifications,
-// including objects that currently have no visible geometry.
-
-/// Mark each finish which any text below `item` names. `ids` is sorted.
+/// Mark names from the sorted inventory in nested components and defaults.
 fn direct_uses(item: PlanRef<'_>, ids: &[&CStr], linked: &mut [bool]) {
-    let name = item.as_text();
-    if !name.is_empty() {
-        if let Some(row) = crt_search(ids, |&id| name.cmp(id)) {
-            linked[row] = true;
+    for value in item.subtree() {
+        let name = value.as_text();
+        if name.is_empty() {
+            continue;
         }
-    } else {
-        for part in item.children() {
-            direct_uses(part, ids, linked);
+        if let Some(flag) =
+            crt_search(ids, |&id| name.cmp(id)).and_then(|index| linked.get_mut(index))
+        {
+            *flag = true;
         }
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn used_materials(p: *mut Json) -> *mut Json {
-    let book = indexed_surfaces(p, null_mut());
+fn material_entry<'a>(mut rows: PlanEdit<'a>, material: PlanRef<'_>) -> PlanEdit<'a> {
+    if let Some(i) = rows.view().id_index(material.id()) {
+        return rows.into_at(i);
+    }
+    let index = rows.view().count();
+    let mut row = rows.append_object();
+    row.set_text(c"label", material.text(c"name"));
+    row.set_text(c"hint", material.text(c"category"));
+    row.set_text(c"id", material.id());
+    rows.into_at(index)
+}
+
+fn count_usage(mut entry: PlanEdit<'_>) {
+    let count = entry.view().num(c"uses");
+    entry.set_number(c"uses", count + 1.);
+}
+
+/// Retain definitions named in defaults and embedded specifications
+/// even when their components have no geometry in the scene.
+fn mark_links(plan: PlanRef<'_>, mut rows: PlanEdit<'_>) {
+    rows.sort_rows(|a, b| a.id().cmp(b.id()));
+    let links = {
+        let ids: Vec<_> = rows.view().children().map(PlanRef::id).collect();
+        let mut linked = vec![false; ids.len()];
+        let (list, paint) = (plan.field(c"customMaterials"), plan.field(c"materials"));
+        for part in plan.children() {
+            if part.same_node(list) || part.same_node(paint) || part.key() == Some(c"textures") {
+                continue;
+            }
+            direct_uses(part, &ids, &mut linked);
+        }
+        linked
+    };
+    for (i, linked) in links.into_iter().enumerate() {
+        if linked {
+            rows.at(i as i32).set_flag(c"linked", true);
+        }
+    }
+}
+
+fn usage_rows<'a>(
+    library: PlanRef<'a>,
+    plan: PlanRef<'a>,
+    mut items: Vec<MaterialUse<'a>>,
+    limited: bool,
+) -> json::Owned {
+    let paint = plan.field(c"materials");
+    let ground = paint.text(c"ground");
+    let material = material_named(
+        library,
+        plan,
+        if ground.is_empty() {
+            c"ground-grass"
+        } else {
+            ground
+        },
+    );
+    if !material.is_null() {
+        items.push(MaterialUse {
+            key: usage_key(b"ground", b""),
+            definition: material,
+        });
+    }
+    let mut result = json::Owned::empty_array();
+    let mut rows = result.edit();
+    for i in distinct_uses(&mut items) {
+        count_usage(material_entry(rows.reborrow(), items[i].definition));
+    }
+    for item in paint.children() {
+        let Some(key) = item.key() else {
+            continue;
+        };
+        let material = material_named(library, plan, item.as_text());
+        if material.is_null() {
+            continue;
+        }
+        let mut entry = material_entry(rows.reborrow(), material);
+        entry.set_flag(c"assigned", true);
+        if !surface_listed(&items, key.to_bytes()) {
+            count_usage(entry);
+        }
+    }
+    for material in plan.field(c"customMaterials").children() {
+        let mut entry = material_entry(rows.reborrow(), material);
+        entry.set_flag(c"custom", true);
+        if limited {
+            entry.set_flag(c"limited", true);
+        }
+    }
+    if rows.view().count() != 0 {
+        mark_links(plan, rows);
+    }
+    result
+}
+
+/// # Safety
+/// Keep the drawing and scene library live for this synchronous surface
+/// index. The returned list owns its labels, IDs, flags and counts.
+pub(crate) unsafe fn material_inventory(p: *mut Json) -> json::Owned {
+    let book = unsafe { indexed_surfaces(p, null_mut()) };
     let mut limited = book.limited();
     let table = book.table();
-    let rows: *mut Json = node(ARRAY);
-    let paint: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    let list: *mut Json = get(p, c"customMaterials".as_ptr().cast_mut());
     let mut items = Vec::with_capacity(table.finishes.len() + 1);
     for r in table.finishes {
         let slot = fixed_cstr(&r.slot).to_bytes();
@@ -3507,9 +3586,12 @@ pub unsafe extern "C" fn used_materials(p: *mut Json) -> *mut Json {
             limited = true;
             continue;
         };
-        let owner = CStr::from_ptr(id(r.owner)).to_bytes();
+        // SAFETY: the completed scene holds references only to the
+        // supplied drawing and its active library. This read cannot
+        // dispatch or replace either tree.
+        let owner = unsafe { PlanRef::from_raw(r.owner) }.id().to_bytes();
         let key = if owner.is_empty() {
-            usage_key(&room_key(r.level as usize, r.room), slot)
+            usage_key(&room_key(r.level.addr(), r.room), slot)
         } else if owner.len() > 768 {
             limited = true;
             continue;
@@ -3518,96 +3600,23 @@ pub unsafe extern "C" fn used_materials(p: *mut Json) -> *mut Json {
         };
         items.push(MaterialUse {
             key,
-            definition: map.def,
+            definition: unsafe { PlanRef::from_raw(map.def) },
         });
     }
-    let ground: *mut i8 = if (*text(paint, c"ground".as_ptr().cast_mut()) as i32) != 0 {
-        text(paint, c"ground".as_ptr().cast_mut())
-    } else {
-        c"ground-grass".as_ptr().cast_mut()
+    let (library, plan) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+        )
     };
-    let gm: *mut Json = material_def(scene_library(), p, ground);
-    if !gm.is_null() {
-        items.push(MaterialUse {
-            key: usage_key(b"ground", b""),
-            definition: gm,
-        });
-    }
-    for i in distinct_uses(&mut items) {
-        let entry: *mut Json = material_entry(rows, items[i].definition);
-        setnum(
-            entry,
-            c"uses".as_ptr().cast_mut(),
-            num(entry, c"uses".as_ptr().cast_mut()) + 1.0f64,
-        );
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < count(paint) {
-            {
-                let item: *mut Json = at(paint, i);
-                let m: *mut Json = material_def(scene_library(), p, str(item));
-                if m.is_null() || (*item).key.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let entry: *mut Json = material_entry(rows, m);
-                setbool(entry, c"assigned".as_ptr().cast_mut(), true);
-                if !surface_listed(&items, CStr::from_ptr((*item).key).to_bytes()) {
-                    setnum(
-                        entry,
-                        c"uses".as_ptr().cast_mut(),
-                        num(entry, c"uses".as_ptr().cast_mut()) + 1.0f64,
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(list) {
-            {
-                let m: *mut Json = at(list, i);
-                let entry: *mut Json = material_entry(rows, m);
-                setbool(entry, c"custom".as_ptr().cast_mut(), true);
-                if limited {
-                    setbool(entry, c"limited".as_ptr().cast_mut(), true);
-                }
-            }
-            i += 1;
-        }
-    }
-    if count(rows) != 0 {
-        // SAFETY: `rows` is a new array which nothing else refers to yet.
-        PlanEdit::from_raw(rows).sort_rows(|a, b| a.id().cmp(b.id()));
-        let linked = {
-            // SAFETY: the plan and the rows stay unchanged while the search
-            // borrows them. The marks are applied once it has finished.
-            let plan = PlanRef::from_raw(p);
-            let ids: Vec<&CStr> = PlanRef::from_raw(rows).children().map(|r| r.id()).collect();
-            let mut linked = vec![false; ids.len()];
-            let (list, paint) = (plan.field(c"customMaterials"), plan.field(c"materials"));
-            for part in plan.children() {
-                if !part.same_node(list)
-                    && !part.same_node(paint)
-                    && part.key() != Some(c"textures")
-                {
-                    direct_uses(part, &ids, &mut linked);
-                }
-            }
-            linked
-        };
-        for (i, _) in linked.iter().enumerate().filter(|(_, &linked)| linked) {
-            let row: *mut Json = at(rows, i as i32);
-            if !flag(row, c"linked".as_ptr().cast_mut()) {
-                setbool(row, c"linked".as_ptr().cast_mut(), true);
-            }
-        }
-    }
-    return rows;
+    usage_rows(library, plan, items, limited)
+}
+
+/// # Safety
+/// Supply the active scene's readable plan. The caller owns the result.
+#[no_mangle]
+pub unsafe extern "C" fn used_materials(p: *mut Json) -> *mut Json {
+    unsafe { material_inventory(p) }.into_raw()
 }
 
 unsafe fn plan_folder(buf: *mut i8) -> *mut i8 {
@@ -4041,18 +4050,13 @@ fn in_use(row: PlanRef<'_>) -> bool {
 
 unsafe fn finish_rows(data: &mut json::Owned, user: bool) -> Vec<FinishRow> {
     let source = if user {
-        let list = node(ARRAY);
-        let items = get(data.as_mut_ptr(), c"customMaterials".as_ptr().cast_mut());
-        for i in 0..count(items) {
-            material_entry(list, at(items, i));
+        let mut list = json::Owned::empty_array();
+        for material in data.view().field(c"customMaterials").children() {
+            material_entry(list.edit(), material);
         }
         list
     } else {
-        used_materials(data.as_mut_ptr())
-    };
-    // SAFETY: both producers return a fresh list owned by this read.
-    let Some(source) = (unsafe { json::Owned::take_root(source) }) else {
-        return Vec::new();
+        unsafe { material_inventory(data.as_mut_ptr()) }
     };
     let library = PlanRef::from_raw(scene_library().data).field(c"materials");
     source
@@ -5407,10 +5411,9 @@ mod material_tests {
     fn each_surface_counts_once() {
         let mut uses: Vec<MaterialUse> = ["w2:left", "w1", "w2:left", "ground", "w1:right", "w1"]
             .iter()
-            .enumerate()
-            .map(|(i, key)| MaterialUse {
+            .map(|key| MaterialUse {
                 key: key.as_bytes().to_vec(),
-                definition: wall(i + 1),
+                definition: PlanRef::empty(),
             })
             .collect();
         let first = distinct_uses(&mut uses);
@@ -5476,23 +5479,19 @@ mod material_tests {
             "defaults":{"door":{"finish":"oak","parts":["pine",{"trim":"walnut"}]}},
             "walls":[{"id":"w","material":"brick"}]
         }"#;
-        // SAFETY: all views borrow this private tree until the explicit drop.
-        unsafe {
-            let p = parse(src.as_ptr().cast_mut().cast(), src.len());
-            let plan = PlanRef::from_raw(p);
-            assert_eq!(texture_bytes(plan), 8);
-            assert_eq!(texture_bytes(plan.field(c"walls")), 0);
-            assert!(traced_images(plan).any(|id| id == c"t1"));
-            assert!(!traced_images(plan).any(|id| id == c"t2"));
-            assert!(traced_images(plan).any(|id| id == c"t3"));
-            let ids = [c"brick", c"oak", c"pine", c"teak", c"walnut"];
-            let mut linked = [false; 5];
-            direct_uses(plan.field(c"defaults"), &ids, &mut linked);
-            assert_eq!(linked, [false, true, true, false, true]);
-            direct_uses(plan.field(c"walls"), &ids, &mut linked);
-            assert_eq!(linked, [true, true, true, false, true]);
-            drop(p);
-        }
+        let tree = json::Owned::from_bytes(src).unwrap();
+        let plan = tree.view();
+        assert_eq!(texture_bytes(plan), 8);
+        assert_eq!(texture_bytes(plan.field(c"walls")), 0);
+        assert!(traced_images(plan).any(|id| id == c"t1"));
+        assert!(!traced_images(plan).any(|id| id == c"t2"));
+        assert!(traced_images(plan).any(|id| id == c"t3"));
+        let ids = [c"brick", c"oak", c"pine", c"teak", c"walnut"];
+        let mut linked = [false; 5];
+        direct_uses(plan.field(c"defaults"), &ids, &mut linked);
+        assert_eq!(linked, [false, true, true, false, true]);
+        direct_uses(plan.field(c"walls"), &ids, &mut linked);
+        assert_eq!(linked, [true, true, true, false, true]);
     }
 }
 

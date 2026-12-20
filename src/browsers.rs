@@ -2622,7 +2622,7 @@ unsafe fn catalog_rows(b: *mut Browser) {
         let strip = (*b).strip.clone();
         let assignments = if let Some(strip) = strip.as_ref().filter(|s| s.used.get()) {
             if strip.uses.borrow().is_none() || strip.revision.get() != (*b).revision {
-                let current = json::Owned::take_root(used_materials(plan())).map(Rc::new);
+                let current = Some(Rc::new(material_inventory(plan())));
                 strip.uses.replace(current);
                 strip.revision.set((*b).revision);
             }

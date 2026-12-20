@@ -1422,17 +1422,8 @@ fn paint_owner(plan: PlanRef<'_>, identity: *mut Json) -> Option<PlanRef<'_>> {
     }
     // Components nested inside a block are not top-level entities.
     // Search only the active tree, never the saved address.
-    let mut pending = vec![plan];
-    while let Some(row) = pending.pop() {
-        if row.as_ptr() == identity {
-            return Some(row);
-        }
-        pending.extend(
-            row.children()
-                .filter(|entry| matches!(entry.kind(), OBJECT | ARRAY)),
-        );
-    }
-    None
+    plan.subtree()
+        .find(|row| !row.is_null() && row.as_ptr() == identity)
 }
 
 /// # Safety
