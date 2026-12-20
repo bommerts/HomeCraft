@@ -3005,6 +3005,11 @@ impl<'a> TextList<'a> {
         let i = usize::try_from(self.send(ListAction::Current)?).ok()?;
         (i < len).then_some(i)
     }
+    pub(crate) fn select_index(self, index: usize) -> bool {
+        index < i32::MAX as usize
+            && self.send(ListAction::Select(index as u64)) == Some(index as i64)
+    }
+
     pub(crate) fn marks(self, flags: &mut [bool]) -> Option<i32> {
         flags.fill(false);
         for (i, mark) in flags.iter_mut().enumerate() {

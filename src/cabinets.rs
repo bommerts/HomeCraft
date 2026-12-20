@@ -1594,17 +1594,6 @@ pub unsafe extern "C" fn normalize_cabinets(p: *mut Json) {
     }
 }
 
-unsafe fn add_row(rows: *mut Json, type_: *mut i8, h: f64, n: i32) {
-    let r: *mut Json = push(rows, node(OBJECT));
-    setstr(r, c"type".as_ptr().cast_mut(), type_);
-    if h > 0.0f64 {
-        setnum(r, c"h".as_ptr().cast_mut(), h);
-    }
-    if n > 1 {
-        setnum(r, c"n".as_ptr().cast_mut(), n as f64);
-    }
-}
-
 const FACE_ROWS: usize = 32;
 
 fn adjustable_front(kind: &CStr) -> bool {
@@ -3759,6 +3748,21 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
         return false;
     }
     let c: Cabinet = cabinet(p, o);
+    // Use a detached original for child inspectors. A modal callback can
+    // change the active document or selection between notification and OK.
+    let Some(mark) = PropertyMark::capture() else {
+        return false;
+    };
+    let target = DrawingRow::capture(PlanRef::from_raw(p), c"objects", o);
+    let Some(initial_row) = PlanRef::from_raw(o).duplicate() else {
+        return false;
+    };
+    let Some(context) = InspectorContext::register(std::rc::Rc::new(CabinetSession {
+        initial: initial_row,
+        editing: std::cell::Cell::new(false),
+    })) else {
+        return false;
+    };
     let draft: *mut Json = node(OBJECT);
     let initial: *mut Json = copy(o);
     let mats: *mut Json = finish_choices(
@@ -4175,12 +4179,15 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
         fields: &raw mut f as *mut Setting,
         count: n,
         defaults: initial,
-        context: o as *mut c_void,
+        context: context.token(),
         on_edit: Some(cabinet_face_action),
         ..Default::default()
     };
-    if inspect_settings(&raw mut ui) {
-        apply_cabinet_options(p, c, draft);
+    if inspect_settings(&raw mut ui)
+        && mark.current()
+        && target.is_none_or(|row| row.locate(PlanRef::from_raw(plan())).is_some())
+    {
+        apply_cabinet_options(p, cabinet(p, o), draft);
         changed(true);
     }
     drop(widths);
@@ -4192,1351 +4199,1143 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
     return true;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
 struct FaceBand {
-    pub bottom: f64,
-    pub top: f64,
-    pub width: f64,
-    pub cells: i32,
-    pub kind: *mut i8,
-    pub left: bool,
-    pub doors: bool,
-}
-unsafe fn automatic_bands(faces: *mut CabinetFace, n: i32, bands: *mut FaceBand) -> i32 {
-    let mut used: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                let f: CabinetFace = *faces.offset(i as isize);
-                if ((f.outside as i32) != 0 || f.row < 0) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut k: i32 = 0;
-                while (k < used
-                    && (fabs((*bands.offset(k as isize)).top - f.top) > 0.005f64
-                        || fabs((*bands.offset(k as isize)).bottom - f.bottom) > 0.005f64))
-                {
-                    k += 1;
-                }
-                if k == used {
-                    if used >= 32 {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    (*bands.offset({
-                        let old = used;
-                        used += 1;
-                        old
-                    } as isize)) = FaceBand {
-                        bottom: f.bottom,
-                        top: f.top,
-                        kind: f.kind,
-                        left: f.left,
-                        doors: true,
-                        ..Default::default()
-                    };
-                }
-                {
-                    let place = &raw mut (*bands.offset(k as isize)).doors;
-                    *place = ((*place as i32)
-                        & ((strcmp(f.kind, c"door".as_ptr().cast_mut()) == 0) as i32))
-                        != 0;
-                    *place
-                };
-                (*bands.offset(k as isize)).width += dist(f.a, f.b);
-                (*bands.offset(k as isize)).cells += 1;
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 1;
-        while i < used {
-            {
-                let band0: FaceBand = *bands.offset(i as isize);
-                let mut k: i32 = i;
-                while (k != 0 && (*bands.offset((k - 1) as isize)).top < band0.top) {
-                    (*bands.offset(k as isize)) = *bands.offset((k - 1) as isize);
-                    k -= 1;
-                }
-                (*bands.offset(k as isize)) = band0;
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle5: while i < n {
-            {
-                let f: *mut CabinetFace = faces.offset(i as isize);
-                if (*f).row < 0 {
-                    {
-                        i += 1;
-                        continue 'cycle5;
-                    }
-                }
-                {
-                    let mut k: i32 = 0;
-                    'cycle6: while k < used {
-                        if (fabs((*bands.offset(k as isize)).top - (*f).top) <= 0.005f64
-                            && fabs((*bands.offset(k as isize)).bottom - (*f).bottom) <= 0.005f64)
-                        {
-                            (*f).row = k;
-                            break 'cycle6;
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    return used;
+    bottom: f64,
+    top: f64,
+    width: f64,
+    cells: i32,
+    kind: &'static CStr,
+    left: bool,
+    doors: bool,
 }
 
-unsafe fn face_layout(p: *mut Json, c: Cabinet, faces: *mut CabinetFace, n: i32) -> *mut Json {
-    let custom: *mut Json = get(c.props, c"face".as_ptr().cast_mut());
-    if count(custom) != 0 && (*custom).kind == ARRAY {
-        return copy(custom);
+impl FaceBand {
+    fn matches(&self, face: &CabinetPanel<'_>) -> bool {
+        fabs(self.top - face.top) <= 0.005 && fabs(self.bottom - face.bottom) <= 0.005
     }
-    let mut bands: [FaceBand; 32] = [FaceBand::default(); 32];
-    let used: i32 = automatic_bands(faces, n, &raw mut bands as *mut FaceBand);
-    let rows: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < used {
-            {
-                let mut a: FaceBand = bands[i as usize];
-                if cross(c.u, c.d) < 0.0f64
-                    && (strcmp(c.type_, c"wall-corner".as_ptr().cast_mut()) == 0
-                        || strcmp(c.type_, c"end".as_ptr().cast_mut()) == 0
-                        || (strcmp(c.type_, c"corner".as_ptr().cast_mut()) == 0
-                            && !is(
-                                c.props,
-                                c"cornerType".as_ptr().cast_mut(),
-                                c"blind".as_ptr().cast_mut(),
-                            )))
-                {
-                    a.left = !a.left;
-                }
-                let h: f64 = if i + 1 < used {
-                    (round((a.top - a.bottom) * 16.0f64) / 16.0f64)
-                } else {
-                    0.0f64
-                };
-                if a.doors {
-                    if a.cells
-                        == CabinetUnit::supplied(SurfaceLookup::active(p), c).door_count(a.width)
-                    {
-                        add_row(rows, c"door".as_ptr().cast_mut(), h, 1);
-                        if a.cells == 1 {
-                            setstr(
-                                at(rows, i),
-                                c"hinge".as_ptr().cast_mut(),
-                                if (a.left as i32) != 0 {
-                                    c"left".as_ptr().cast_mut()
-                                } else {
-                                    c"right".as_ptr().cast_mut()
-                                },
-                            );
-                        }
-                    } else if a.cells == 2 {
-                        add_row(rows, c"double-door".as_ptr().cast_mut(), h, 1);
-                    } else {
-                        add_row(rows, c"door".as_ptr().cast_mut(), h, 1);
-                        setnum(
-                            at(rows, i),
-                            c"n".as_ptr().cast_mut(),
-                            fmax(1.0f64, round((a.cells as f64) * 0.5f64)),
-                        );
-                    }
-                } else {
-                    add_row(
-                        rows,
-                        if strcmp(a.kind, c"panel".as_ptr().cast_mut()) == 0 {
-                            c"blank".as_ptr().cast_mut()
-                        } else {
-                            a.kind
-                        },
-                        h,
-                        a.cells,
-                    );
-                }
+    fn row(&self, unit: CabinetUnit<'_>, last: bool) -> json::Owned {
+        let mut row = json::Owned::empty_object();
+        let mut edit = row.edit();
+        let automatic = self.doors && self.cells == unit.door_count(self.width);
+        let (kind, n) = if self.doors {
+            if automatic {
+                (c"door", 1)
+            } else if self.cells == 2 {
+                (c"double-door", 1)
+            } else {
+                (c"door", (self.cells + 1) / 2)
             }
-            i += 1;
+        } else if self.kind == c"panel" {
+            (c"blank", self.cells)
+        } else {
+            (self.kind, self.cells)
+        };
+        edit.set_text(c"type", kind);
+        if !last {
+            let height = round((self.top - self.bottom) * 16.) / 16.;
+            if height > 0. {
+                edit.set_number(c"h", height);
+            }
         }
+        if n > 1 || self.doors && !automatic && self.cells != 2 {
+            edit.set_number(c"n", f64::from(n));
+        }
+        if automatic && self.cells == 1 {
+            let c = unit.body;
+            let mirrored = cross(c.u, c.d) < 0.
+                && (matches!(unit.kind.to_bytes(), b"wall-corner" | b"end")
+                    || unit.kind == c"corner" && !unit.props.is(c"cornerType", c"blind"));
+            edit.set_text(
+                c"hinge",
+                if self.left != mirrored {
+                    c"left"
+                } else {
+                    c"right"
+                },
+            );
+        }
+        row
     }
-    if count(rows) == 0 {
-        add_row(rows, c"door".as_ptr().cast_mut(), 0.0f64, 1);
-    }
-    return rows;
 }
 
+fn automatic_bands(faces: &mut [CabinetPanel<'_>]) -> Vec<FaceBand> {
+    let mut bands: Vec<FaceBand> = Vec::new();
+    for face in faces.iter().filter(|f| !f.outside && f.row >= 0) {
+        let band = if let Some(index) = bands.iter().position(|a| a.matches(face)) {
+            &mut bands[index]
+        } else {
+            if bands.len() >= FACE_ROWS {
+                continue;
+            }
+            bands.push(FaceBand {
+                bottom: face.bottom,
+                top: face.top,
+                kind: face.kind,
+                left: face.left,
+                doors: true,
+                width: 0.,
+                cells: 0,
+            });
+            bands.last_mut().expect("just inserted")
+        };
+        band.doors &= face.kind == c"door";
+        band.width += dist(face.a, face.b);
+        band.cells += 1;
+    }
+    // A stable order keeps panels that begin at the same height in model order.
+    bands.sort_by(|a, b| b.top.total_cmp(&a.top));
+    for face in faces.iter_mut().filter(|f| f.row >= 0) {
+        if let Some(index) = bands.iter().position(|a| a.matches(face)) {
+            face.row = index as i32;
+        }
+    }
+    bands
+}
+
+impl CabinetUnit<'_> {
+    fn face_layout(self, faces: &mut [CabinetPanel<'_>]) -> json::Owned {
+        let custom = self.props.field(c"face");
+        if custom.kind() == ARRAY && custom.count() > 0 {
+            if let Some(rows) = custom.duplicate() {
+                return rows;
+            }
+        }
+        let bands = automatic_bands(faces);
+        let mut rows = json::Owned::empty_array();
+        for (index, band) in bands.iter().enumerate() {
+            rows.edit()
+                .append_owned(band.row(self, index + 1 == bands.len()));
+        }
+        if bands.is_empty() {
+            let mut row = json::Owned::empty_object();
+            row.edit().set_text(c"type", c"door");
+            rows.edit().append_owned(row);
+        }
+        rows
+    }
+}
+
+/// # Safety
+/// The caller keeps the plan, catalog and item live during this read
+/// and assumes ownership of the returned row array.
 #[no_mangle]
 pub unsafe extern "C" fn cabinet_rows(p: *mut Json, o: *mut Json) -> *mut Json {
-    let c: Cabinet = cabinet(p, o);
-    let mut n: i32 = 0;
-    let faces: *mut CabinetFace = all_cabinet_faces(p, c, &raw mut n);
-    let rows: *mut Json = face_layout(p, c, faces, n);
-    free(faces as *mut c_void);
-    return rows;
+    let unit = unsafe { CabinetUnit::read(SurfaceLookup::active(p), PlanRef::from_raw(o)) };
+    unit.face_layout(&mut unit.panels()).into_raw()
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+// The preview survives a nested item editor. Keep only value data and
+// static names here, never a style borrowed from an editable JSON row.
+struct PreviewPanel {
+    a: V,
+    b: V,
+    bottom: f64,
+    top: f64,
+    row: i32,
+    left: bool,
+    outside: bool,
+    kind: &'static CStr,
+    glass: bool,
+    inset: bool,
+}
+impl From<CabinetPanel<'_>> for PreviewPanel {
+    fn from(f: CabinetPanel<'_>) -> Self {
+        Self {
+            a: f.a,
+            b: f.b,
+            bottom: f.bottom,
+            top: f.top,
+            row: f.row,
+            left: f.left,
+            outside: f.outside,
+            kind: f.kind,
+            glass: f.style == c"glass",
+            inset: matches!(f.style.to_bytes(), b"shaker" | b"raised" | b"glass"),
+        }
+    }
+}
+
 struct FaceEditor {
-    pub host: *mut c_void,
-    pub list: *mut c_void,
-    pub layout: DialogFrame,
-    pub draft: *mut Json,
-    pub rows: *mut Json,
-    pub c: Cabinet,
-    pub selected: i32,
-    pub side: i32,
-    pub n: i32,
-    pub faces: *mut CabinetFace,
-    pub heights: [f64; 32],
-    pub span: f64,
-    pub filling: bool,
-    pub editable: bool,
-    pub custom: bool,
+    layout: DialogFrame,
+    draft: json::Owned,
+    rows: json::Owned,
+    c: Cabinet,
+    selected: i32,
+    side: usize,
+    faces: Vec<PreviewPanel>,
+    heights: [f64; FACE_ROWS],
+    span: f64,
+    editable: bool,
+    custom: bool,
 }
-const cabinet_sides: &[*mut i8; 4] = &[
-    c"front".as_ptr().cast_mut(),
-    c"back".as_ptr().cast_mut(),
-    c"left".as_ptr().cast_mut(),
-    c"right".as_ptr().cast_mut(),
+
+const CABINET_SIDES: [&CStr; 4] = [c"front", c"back", c"left", c"right"];
+const SIDE_OPTIONS: [(&CStr, &[u16]); 6] = [
+    (c"default", wide_str!("Default")),
+    (c"finished", wide_str!("Finished")),
+    (c"auto-paneled", wide_str!("Auto paneled")),
+    (c"paneled", wide_str!("Paneled")),
+    (c"match-front", wide_str!("Match front")),
+    (c"none", wide_str!("No panel")),
 ];
+const FACE_TYPES:&CStr=c"drawer=Drawer|false-drawer=False drawer|door=Door (automatic)|door-left=Left door|door-right=Right door|double-door=Double doors|opening=Opening|blank=Blank panel|appliance=Appliance";
+const FRONT_STYLES: &CStr =
+    c"auto=Use cabinet style|slab=Slab|shaker=Shaker|raised=Raised panel|glass=Glass";
+
 fn face_door(r: PlanRef<'_>) -> bool {
-    return (r.is(c"type", c"door") as i32) != 0
-        || (r.is(c"type", c"double-door") as i32) != 0
-        || (r.is(c"type", c"door-left") as i32) != 0
-        || (r.is(c"type", c"door-right") as i32) != 0;
+    matches!(
+        r.text(c"type").to_bytes(),
+        b"door" | b"double-door" | b"door-left" | b"door-right"
+    )
+}
+fn drawer_row(r: PlanRef<'_>) -> bool {
+    matches!(r.text(c"type").to_bytes(), b"drawer" | b"false-drawer")
 }
 
-unsafe fn face_option(
-    combo: *mut c_void,
-    options: *mut i8,
-    current: *mut i8,
-    label: *mut u16,
-) -> bool {
-    let f: Setting = Setting {
-        options: options,
-        ..Default::default()
-    };
-    let mut value: [i8; 512] = [0; 512];
-    let mut name: [u16; 256] = [0; 256];
-    let mut sel: i32 = -1i32;
-    {
-        let mut i: i32 = 0;
-        while Choices::for_setting(&f).write(i, &mut value, &mut name) {
-            {
-                if !combo.is_null() {
-                    ((SendMessageW(combo, 323u32, 0u64, (&raw mut name as *mut u16) as i64) as u32)
-                        as i32);
-                }
-                if !current.is_null() && strcmp(&raw mut value as *mut i8, current) == 0 {
-                    sel = i;
-                    if !label.is_null() {
-                        wcscpy(label, &raw mut name as *mut u16);
-                    }
-                }
+fn face_option(options: &'static CStr, current: &CStr) -> Option<&'static str> {
+    options
+        .to_str()
+        .ok()?
+        .split('|')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(value, _)| value.as_bytes() == current.to_bytes())
+        .map(|(_, label)| label)
+}
+fn face_name(row: PlanRef<'_>) -> String {
+    let n = clamp(row.number(c"n", 1.), 1., 512.) as i32;
+    let kind = row.text(c"type");
+    let name = face_option(FACE_TYPES, kind).unwrap_or("Panel");
+    match (n, kind.to_bytes()) {
+        (2, b"drawer") => "Double drawer".into(),
+        (2, b"false-drawer") => "False double drawer".into(),
+        (1, b"door") if !row.text(c"hinge").is_empty() => {
+            if row.is(c"hinge", c"left") {
+                "Auto left door".into()
+            } else {
+                "Auto right door".into()
             }
-            i += 1;
+        }
+        (1, _) => name.into(),
+        _ => format!("{n} x {name}"),
+    }
+}
+
+fn flexible_last(mut rows: PlanEdit<'_>, keep: i32) {
+    let n = rows.view().count();
+    if n >= 2 && !rows.view().children().any(|row| row.num(c"h") <= 0.) {
+        rows.at(if keep == n - 1 { n - 2 } else { n - 1 })
+            .unset(c"h");
+    }
+}
+
+impl FaceEditor {
+    fn new(draft: json::Owned) -> Self {
+        Self {
+            draft,
+            rows: json::Owned::empty_array(),
+            layout: DialogFrame::default(),
+            c: Cabinet::default(),
+            selected: 0,
+            side: 0,
+            faces: Vec::new(),
+            heights: [0.; FACE_ROWS],
+            span: 0.,
+            editable: false,
+            custom: false,
         }
     }
-    if !combo.is_null() {
-        ((SendMessageW(combo, 334u32, (if sel >= 0 { sel } else { 0 }) as u64, 0i64) as u32)
-            as i32);
-    }
-    return sel >= 0;
-}
 
-unsafe fn face_name(r: *mut Json, label: *mut u16) {
-    let n: i32 = clamp(
-        number(r, c"n".as_ptr().cast_mut(), 1.0f64),
-        1.0f64,
-        512.0f64,
-    ) as i32;
-    let mut type_: [u16; 256] = [
-        80u16, 97, 110, 101, 108, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    face_option(null_mut::<c_void>(), c"drawer=Drawer|false-drawer=False drawer|door=Door (automatic)|door-left=Left door|door-right=Right door|double-door=Double doors|opening=Opening|blank=Blank panel|appliance=Appliance".as_ptr().cast_mut(), text(r, c"type".as_ptr().cast_mut()),   &raw mut type_  as *mut u16 );
-    if n == 2
-        && (is(
-            r,
-            c"type".as_ptr().cast_mut(),
-            c"drawer".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        wcscpy(label, wide_ptr!("Double drawer"));
-    } else if n == 2
-        && (is(
-            r,
-            c"type".as_ptr().cast_mut(),
-            c"false-drawer".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        wcscpy(label, wide_ptr!("False double drawer"));
-    } else if n > 1 {
-        swprintf(
-            label,
-            320usize,
-            wide_ptr!("%d x %ls"),
-            n,
-            &raw mut type_ as *mut u16,
-        );
-    } else if (is(r, c"type".as_ptr().cast_mut(), c"door".as_ptr().cast_mut()) as i32) != 0
-        && (*text(r, c"hinge".as_ptr().cast_mut()) as i32) != 0
-    {
-        wcscpy(
-            label,
-            if (is(r, c"hinge".as_ptr().cast_mut(), c"left".as_ptr().cast_mut()) as i32) != 0 {
-                wide_ptr!("Auto left door")
-            } else {
-                wide_ptr!("Auto right door")
-            },
-        );
-    } else {
-        wcscpy(label, &raw mut type_ as *mut u16);
-    }
-}
-
-unsafe fn face_enable(d: *mut FaceEditor) {
-    let k: i32 = (*d).selected;
-    let n: i32 = count((*d).rows);
-    let can: bool = ((*d).side == 0 && ((*d).editable as i32) != 0 && k >= 0 && k < n && n <= 32);
-    let r: *mut Json = at((*d).rows, k);
-    let divide: bool = (can as i32) != 0
-        && !is(
-            r,
-            c"type".as_ptr().cast_mut(),
-            c"appliance".as_ptr().cast_mut(),
-        );
-    let cells: f64 = clamp(number(r, c"n".as_ptr().cast_mut(), 1.0f64), 1.0f64, 6.0f64);
-    let enabled: [bool; 9] = [
-        ((can as i32) != 0 && n < 32),
-        (can as i32) != 0 && n > 1,
-        (can as i32) != 0 && k > 0,
-        ((can as i32) != 0 && k + 1 < n),
-        ((divide as i32) != 0 && cells < 6.0f64 && (*d).c.width / cells > 3.0f64),
-        ((divide as i32) != 0 && n < 32 && (*d).heights[k as usize] > 3.0f64),
-        (can as i32) != 0 && n > 1,
-        can,
-        (*d).side == 0 && ((*d).custom as i32) != 0,
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[bool; 9]>() / size_of::<bool>()) as i32)) {
-            EnableWindow(GetDlgItem((*d).host, 15 + i), enabled[i as usize] as i32);
-            i += 1;
+    fn rebuild(&mut self, lookup: SurfaceLookup<'_>) -> Vec<Vec<u16>> {
+        let unit = CabinetUnit::read(lookup, self.draft.view());
+        self.c = unit.body;
+        self.custom = unit.props.field(c"face").count() > 0;
+        self.editable = adjustable_front(unit.kind);
+        self.span = self.c.height - self.c.toe;
+        if unit.basins().as_slice().first().is_some_and(|b| b.apron) {
+            self.span = fmax(0., self.span - 9.);
         }
-    }
-    let mut label: [u16; 512] = [
-        0u16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0,
-    ];
-    if can {
-        let mut name: [u16; 320] = [0; 320];
-        let mut style: [u16; 256] = [
-            68u16, 101, 102, 97, 117, 108, 116, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ];
-        face_name(r, &raw mut name as *mut u16);
-        face_option(
-            null_mut::<c_void>(),
-            c"slab=Slab|shaker=Shaker|raised=Raised panel|glass=Glass"
-                .as_ptr()
-                .cast_mut(),
-            text(r, c"style".as_ptr().cast_mut()),
-            &raw mut style as *mut u16,
-        );
-        swprintf(
-            &raw mut label as *mut u16,
-            (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%ls    /    %ls%ls"),
-            &raw mut name as *mut u16,
-            &raw mut style as *mut u16,
-            if num(r, c"h".as_ptr().cast_mut()) <= 0.0f64 {
-                wide_ptr!("    /    Flexible height")
-            } else {
-                wide_ptr!("")
-            },
-        );
-    }
-    SetDlgItemTextW((*d).host, 24, &raw mut label as *mut u16);
-    InvalidateRect(GetDlgItem((*d).host, 14), null_mut::<tagRECT>(), 0);
-}
-
-unsafe fn face_show(d: *mut FaceEditor) {
-    (*d).filling = true;
-    let h: *mut c_void = (*d).host;
-    (*d).c = cabinet(plan(), (*d).draft);
-    (*d).custom = count(get((*d).c.props, c"face".as_ptr().cast_mut())) > 0;
-    (*d).editable = adjustable_front(CStr::from_ptr((*d).c.type_));
-    (*d).span = (*d).c.height - (*d).c.toe;
-    if cabinet_bowls((*d).c)
-        .as_slice()
-        .first()
-        .is_some_and(|b| b.apron)
-    {
-        (*d).span = fmax(0.0f64, (*d).span - 9.0f64);
-    }
-    free((*d).faces as *mut c_void);
-    (*d).faces = all_cabinet_faces(plan(), (*d).c, &raw mut (*d).n);
-    drop((*d).rows);
-    (*d).rows = face_layout(plan(), (*d).c, (*d).faces, (*d).n);
-    let (n, heights) = row_sizes(PlanRef::from_raw((*d).rows), (*d).span);
-    (*d).heights = heights;
-    (*d).selected = clamp((*d).selected as f64, 0.0f64, (n - 1) as f64) as i32;
-    let type_: *mut c_void = GetDlgItem(h, 12);
-    ((SendMessageW(type_, 331u32, 0u64, 0i64) as u32) as i32);
-    face_option(type_, c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel".as_ptr().cast_mut(), text(get( (*d).c .props, c"sides".as_ptr().cast_mut()),  cabinet_sides[(*d).side as usize] ), null_mut::<u16>());
-    EnableWindow(
-        type_,
-        ((*d).side != 0 && ((*d).editable as i32) != 0) as i32,
-    );
-    EnableWindow(
-        GetDlgItem(h, 27),
-        ((*d).side != 0 && ((*d).editable as i32) != 0) as i32,
-    );
-    let show_rows: bool = (*d).side == 0 && ((*d).editable as i32) != 0;
-    EnableWindow((*d).list, show_rows as i32);
-    SetDlgItemTextW(
-        h,
-        13,
-        if !(*d).editable {
-            wide_ptr!("Layout follows the cabinet type")
-        } else {
-            (if (*d).side != 0 {
-                wide_ptr!("Side finish")
-            } else {
-                (if ((*d).custom as i32) != 0 {
-                    wide_ptr!("Vertical layout (custom)")
-                } else {
-                    wide_ptr!("Vertical layout (automatic)")
-                })
+        let mut panels = unit.panels();
+        self.rows = unit.face_layout(&mut panels);
+        self.faces = panels.into_iter().map(PreviewPanel::from).collect();
+        let (n, heights) = row_sizes(self.rows.view(), self.span);
+        self.heights = heights;
+        self.selected = self.selected.clamp(0, (n - 1).max(0));
+        if self.side != 0 || !self.editable {
+            return Vec::new();
+        }
+        self.rows
+            .view()
+            .children()
+            .zip(self.heights)
+            .enumerate()
+            .map(|(i, (row, height))| {
+                let name = face_name(row);
+                let size = plan_length_text(lookup.plan, height);
+                let star = if row.num(c"h") > 0. { "" } else { "   *" };
+                format!("{}.   {name}     {size}{star}\0", i + 1)
+                    .encode_utf16()
+                    .collect()
             })
-        },
-    );
-    SendMessageW((*d).list, 11u32, 0u64, 0i64);
-    ((SendMessageW((*d).list, 388u32, 0u64, 0i64) as u32) as i32);
-    if show_rows {
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    let r: *mut Json = at((*d).rows, i);
-                    let mut length0: [i8; 64] = [0; 64];
-                    plan_length(
-                        &raw mut length0 as *mut i8,
-                        (*d).heights[i as usize],
-                        plan(),
-                    );
-                    let mut label: [u16; 520] = [0; 520];
-                    let mut name: [u16; 320] = [0; 320];
-                    let mut size: [u16; 96] = [0; 96];
-                    write_wide(&mut size, fixed_cstr(&length0));
-                    face_name(r, &raw mut name as *mut u16);
-                    swprintf(
-                        &raw mut label as *mut u16,
-                        (((size_of::<[u16; 520]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("%d.   %ls     %ls%ls"),
-                        i + 1,
-                        &raw mut name as *mut u16,
-                        &raw mut size as *mut u16,
-                        if num(r, c"h".as_ptr().cast_mut()) > 0.0f64 {
-                            wide_ptr!("")
-                        } else {
-                            wide_ptr!("   *")
-                        },
-                    );
-                    ((SendMessageW((*d).list, 384u32, 0u64, (&raw mut label as *mut u16) as i64)
-                        as u32) as i32);
-                }
-                i += 1;
-            }
+            .collect()
+    }
+
+    fn buttons(&self) -> [bool; 9] {
+        let k = self.selected;
+        let n = self.rows.view().count();
+        let can = self.side == 0 && self.editable && (0..n).contains(&k) && n <= FACE_ROWS as i32;
+        let r = self.rows.view().at(k);
+        let divide = can && !r.is(c"type", c"appliance");
+        let cells = clamp(r.number(c"n", 1.), 1., 6.);
+        [
+            can && n < FACE_ROWS as i32,
+            can && n > 1,
+            can && k > 0,
+            can && k + 1 < n,
+            divide && cells < 6. && self.c.width / cells > 3.,
+            divide && n < FACE_ROWS as i32 && self.heights.get(k as usize).is_some_and(|h| *h > 3.),
+            can && n > 1,
+            can,
+            self.side == 0 && self.custom,
+        ]
+    }
+
+    fn side_finish(&mut self, index: i32) -> bool {
+        if self.side == 0 || !self.editable {
+            return false;
         }
-    }
-    if show_rows {
-        ((SendMessageW((*d).list, 390u32, (*d).selected as u64, 0i64) as u32) as i32);
-    }
-    SendMessageW((*d).list, 11u32, 1u64, 0i64);
-    InvalidateRect((*d).list, null_mut::<tagRECT>(), 1);
-    SetDlgItemTextW(
-        h,
-        25,
-        if !(*d).editable {
-            wide_ptr!(
-                "This cabinet follows its shape. Set doors and drawers in Cabinet Specification."
-            )
+        let Some(&key) = CABINET_SIDES.get(self.side) else {
+            return false;
+        };
+        let Some(&(value, _)) = SIDE_OPTIONS.get(index as usize) else {
+            return false;
+        };
+        let mut draft = self.draft.edit();
+        let mut props = draft.ensure_object(c"props");
+        let mut sides = props.ensure_object(c"sides");
+        if index == 0 {
+            sides.unset(key);
         } else {
-            (if count((*d).rows) > 32 {
-                wide_ptr!(
-                    "This front exceeds 32 rows. Choose Use Automatic to replace this layout."
-                )
-            } else {
-                (if (*d).side != 0 {
-                    wide_ptr!("Match front repeats the layout on this side. Auto paneled adds a panel only when the side is exposed.")
-                } else {
-                    wide_ptr!("Double-click a row or a face to edit it. Rows marked * share the remaining height. Deleting a door leaves an opening.")
-                })
-            })
-        },
-    );
-    face_enable(d);
-    (*d).filling = false;
-}
-
-unsafe fn flexible_last(rows: *mut Json, keep: i32) {
-    let n: i32 = count(rows);
-    if n < 2 {
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            if num(at(rows, i), c"h".as_ptr().cast_mut()) <= 0.0f64 {
-                return;
-            }
-            i += 1;
+            sides.set_text(key, value);
         }
+        if sides.view().count() == 0 {
+            props.unset(c"sides");
+        }
+        true
     }
-    unset(
-        at(rows, if keep == n - 1 { (n - 2) } else { (n - 1) }),
-        c"h".as_ptr().cast_mut(),
-    );
-}
 
-unsafe extern "C" fn front_row_controls(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    let r: *mut Json = context as *mut Json;
-    let value: *mut Json = if !get(edits, c"type".as_ptr().cast_mut()).is_null() {
-        edits
-    } else {
-        r
-    };
-    let door: bool = face_door(PlanRef::from_raw(value));
-    let drawer: bool = (is(
-        value,
-        c"type".as_ptr().cast_mut(),
-        c"drawer".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            value,
-            c"type".as_ptr().cast_mut(),
-            c"false-drawer".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    enable_inspector_field(
-        h,
-        c"style".as_ptr().cast_mut(),
-        (door as i32) != 0 || (drawer as i32) != 0,
-    );
-    enable_inspector_field(
-        h,
-        c"hinge".as_ptr().cast_mut(),
-        (is(
-            value,
-            c"type".as_ptr().cast_mut(),
-            c"door".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && number(
-                edits,
-                c"n".as_ptr().cast_mut(),
-                number(r, c"n".as_ptr().cast_mut(), 1.0f64),
-            ) == 1.0f64,
-    );
-    if (drawer as i32) != 0
-        && (is(
-            if !get(edits, c"style".as_ptr().cast_mut()).is_null() {
-                edits
-            } else {
-                r
-            },
-            c"style".as_ptr().cast_mut(),
-            c"glass".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        setstr(
-            edits,
-            c"style".as_ptr().cast_mut(),
-            c"auto".as_ptr().cast_mut(),
-        );
-        refresh_inspector_field(h, c"style".as_ptr().cast_mut());
-    }
-}
-
-unsafe fn front_row(d: *mut FaceEditor) -> bool {
-    let k: i32 = (*d).selected;
-    let r: *mut Json = at((*d).rows, k);
-    if r.is_null() {
-        return false;
-    }
-    let mut f: [Setting; 5] = [Setting { page: wide_ptr!("Face item"), path: c"type".as_ptr().cast_mut(), label: wide_ptr!("Item type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"drawer=Drawer|false-drawer=False drawer|door=Door (automatic)|door-left=Left door|door-right=Right door|double-door=Double doors|opening=Opening|blank=Blank panel|appliance=Appliance".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Face item"), path: c"h".as_ptr().cast_mut(), label: wide_ptr!("Height (0 to fill)"), type_: DISTANCE, initial: 0.0f64, min: 0.0f64, max: fmax(1.0f64, (*d).span), ..Default::default() }, Setting { page: wide_ptr!("Face item"), path: c"n".as_ptr().cast_mut(), label: wide_ptr!("Items across"), type_: INTEGER, initial: 1.0f64, min: 1.0f64, max: fmax(6.0f64,  face_cells((*d).c, PlanRef::from_raw(r)) as f64 ), ..Default::default() }, Setting { page: wide_ptr!("Face item"), path: c"hinge".as_ptr().cast_mut(), label: wide_ptr!("Hinge (single door)"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|left=Left|right=Right".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Face item"), path: c"style".as_ptr().cast_mut(), label: wide_ptr!("Front style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Use cabinet style|slab=Slab|shaker=Shaker|raised=Raised panel|glass=Glass".as_ptr().cast_mut(), ..Default::default() }];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Cabinet Face Item"),
-        target: r,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 5]>() / size_of::<Setting>()) as i32),
-        owner: (*d).host,
-        context: r as *mut c_void,
-        on_edit: Some(front_row_controls),
-        ..Default::default()
-    };
-    let old: f64 = num(r, c"h".as_ptr().cast_mut());
-    let stamp: u64 = json_stamp(0u64, (*d).rows);
-    if !inspect_settings(&raw mut ui) {
-        return false;
-    }
-    if !is(r, c"type".as_ptr().cast_mut(), c"door".as_ptr().cast_mut())
-        || num(r, c"n".as_ptr().cast_mut()) > 1.0f64
-        || (is(r, c"hinge".as_ptr().cast_mut(), c"auto".as_ptr().cast_mut()) as i32) != 0
-    {
-        unset(r, c"hinge".as_ptr().cast_mut());
-    }
-    if (!face_door(PlanRef::from_raw(r))
-        && !is(
-            r,
-            c"type".as_ptr().cast_mut(),
-            c"drawer".as_ptr().cast_mut(),
-        )
-        && !is(
-            r,
-            c"type".as_ptr().cast_mut(),
-            c"false-drawer".as_ptr().cast_mut(),
-        ))
-        || (is(r, c"style".as_ptr().cast_mut(), c"auto".as_ptr().cast_mut()) as i32) != 0
-    {
-        unset(r, c"style".as_ptr().cast_mut());
-    }
-    if num(r, c"n".as_ptr().cast_mut()) <= 1.0f64 {
-        unset(r, c"n".as_ptr().cast_mut());
-    }
-    if num(r, c"h".as_ptr().cast_mut()) <= 0.0f64 {
-        unset(r, c"h".as_ptr().cast_mut());
-    } else if num(r, c"h".as_ptr().cast_mut()) != old {
-        flexible_last((*d).rows, k);
-    }
-    return stamp != json_stamp(0u64, (*d).rows);
-}
-
-unsafe fn insert_face_row(rows: *mut Json, at0: i32, item: *mut Json) {
-    let n: i32 = count(rows);
-    push(rows, item);
-    if at0 < n {
-        memmove(
-            (*rows).child.offset(at0 as isize).offset(1isize) as *mut c_void,
-            (*rows).child.offset(at0 as isize) as *mut c_void,
-            (((n - at0) as usize) * size_of::<*mut Json>()),
-        );
-    }
-    (*(*rows).child.offset(at0 as isize)) = item;
-}
-
-unsafe fn face_action(d: *mut FaceEditor, cmd: i32) {
-    if IsWindowEnabled(GetDlgItem((*d).host, cmd)) == 0 {
-        return;
-    }
-    let rows: *mut Json = (*d).rows;
-    let props: *mut Json = get((*d).draft, c"props".as_ptr().cast_mut());
-    let k: i32 = (*d).selected;
-    let n: i32 = count(rows);
-    let r: *mut Json = at(rows, k);
-    if r.is_null() || (*d).side != 0 || !(*d).editable {
-        return;
-    }
-    'cases1: {
+    fn apply(&mut self, cmd: i32, edited: Option<json::Owned>) -> bool {
+        if !(15..=23).contains(&cmd) || !self.editable || !self.buttons()[(cmd - 15) as usize] {
+            return false;
+        }
+        let k = self.selected;
+        let n = self.rows.view().count();
+        let mut rows = self.rows.edit();
+        let row = rows.view().at(k);
+        if row.is_null() {
+            return false;
+        }
         match cmd {
             15 => {
-                let item: *mut Json = node(OBJECT);
-                setstr(
-                    item,
-                    c"type".as_ptr().cast_mut(),
-                    c"drawer".as_ptr().cast_mut(),
-                );
-                setnum(item, c"h".as_ptr().cast_mut(), 6.0f64);
-                insert_face_row(rows, k + 1, item);
-                flexible_last(rows, -1i32);
-                (*d).selected += 1;
-                break 'cases1;
+                let mut added = json::Owned::empty_object();
+                added.edit().set_text(c"type", c"drawer");
+                added.edit().set_number(c"h", 6.);
+                if !rows.insert_owned(k + 1, added) {
+                    return false;
+                }
+                flexible_last(rows, -1);
+                self.selected += 1;
+            }
+            16 if face_door(row) => {
+                let mut row = rows.at(k);
+                row.set_text(c"type", c"opening");
+                row.unset(c"hinge");
+                row.unset(c"style");
             }
             16 => {
-                if face_door(PlanRef::from_raw(r)) {
-                    setstr(
-                        r,
-                        c"type".as_ptr().cast_mut(),
-                        c"opening".as_ptr().cast_mut(),
-                    );
-                    unset(r, c"hinge".as_ptr().cast_mut());
-                    unset(r, c"style".as_ptr().cast_mut());
-                } else {
-                    remove_at(rows, k);
-                    (*d).selected = if k > 0 { (k - 1) } else { 0 };
+                if rows.take_slot(k).is_none() {
+                    return false;
                 }
+                self.selected = (k - 1).max(0);
             }
             17 | 18 => {
-                let dst: i32 = k + (if cmd == 17 { (-1i32) } else { 1 });
-                if at(rows, dst).is_null() {
-                    return;
+                let to = k + if cmd == 17 { -1 } else { 1 };
+                if !rows.swap_slots(k, to) {
+                    return false;
                 }
-                (*(*rows).child.offset(k as isize)) = *(*rows).child.offset(dst as isize);
-                (*(*rows).child.offset(dst as isize)) = r;
-                (*d).selected = dst;
-                break 'cases1;
+                self.selected = to;
             }
             19 => {
-                setnum(
-                    r,
-                    c"n".as_ptr().cast_mut(),
-                    clamp(
-                        number(r, c"n".as_ptr().cast_mut(), 1.0f64) + 1.0f64,
-                        2.0f64,
-                        6.0f64,
-                    ),
-                );
-                unset(r, c"hinge".as_ptr().cast_mut());
+                let cells = clamp(row.number(c"n", 1.) + 1., 2., 6.);
+                let mut row = rows.at(k);
+                row.set_number(c"n", cells);
+                row.unset(c"hinge");
             }
             20 => {
-                let item: *mut Json = copy(r);
-                let full: f64 = (*d).heights[k as usize];
-                let half: f64 = round(full * 8.0f64) / 16.0f64;
-                if num(r, c"h".as_ptr().cast_mut()) > 0.0f64 {
-                    setnum(item, c"h".as_ptr().cast_mut(), full - half);
+                let Some(mut copy) = row.duplicate() else {
+                    return false;
+                };
+                let Some(&full) = self.heights.get(k as usize) else {
+                    return false;
+                };
+                let half = round(full * 8.) / 16.;
+                if row.num(c"h") > 0. {
+                    copy.edit().set_number(c"h", full - half);
                 }
-                setnum(r, c"h".as_ptr().cast_mut(), half);
-                insert_face_row(rows, k + 1, item);
-                break 'cases1;
+                if !rows.insert_owned(k + 1, copy) {
+                    return false;
+                }
+                rows.at(k).set_number(c"h", half);
             }
             21 => {
-                let mut i: i32 = 0;
-                while i < n {
-                    {
-                        if i == n - 1 {
-                            unset(at(rows, i), c"h".as_ptr().cast_mut());
-                        } else {
-                            setnum(
-                                at(rows, i),
-                                c"h".as_ptr().cast_mut(),
-                                round(((*d).span * 16.0f64) / (n as f64)) / 16.0f64,
-                            );
-                        }
-                    }
-                    i += 1;
+                let height = round(self.span * 16. / f64::from(n)) / 16.;
+                for i in 0..n - 1 {
+                    rows.at(i).set_number(c"h", height);
                 }
+                rows.at(n - 1).unset(c"h");
             }
             22 => {
-                if !front_row(d) {
-                    return;
+                let Some(mut edited) = edited else {
+                    return false;
+                };
+                let stamp = rows.view().stamp(0);
+                let old = row.num(c"h");
+                let height = clean_front(edited.edit());
+                if rows.exchange(k, edited).is_none() {
+                    return false;
+                }
+                if height > 0. && height != old {
+                    flexible_last(rows.reborrow(), k);
+                }
+                if stamp == rows.view().stamp(0) {
+                    return false;
                 }
             }
             23 => {
-                unset(props, c"face".as_ptr().cast_mut());
-                (*d).selected = 0;
-                face_show(d);
-                return;
+                self.draft.edit().field(c"props").unset(c"face");
+                self.selected = 0;
+                return true;
             }
-            _ => {
-                return;
-            }
+            _ => return false,
         }
+        let rows = std::mem::replace(&mut self.rows, json::Owned::empty_array());
+        self.draft
+            .edit()
+            .ensure_object(c"props")
+            .replace(c"face", rows);
+        true
     }
-    put(
-        ensure((*d).draft, c"props".as_ptr().cast_mut(), OBJECT),
-        c"face".as_ptr().cast_mut(),
-        rows,
-    );
-    (*d).rows = null_mut::<Json>();
-    face_show(d);
 }
 
-unsafe fn face_select(d: *mut FaceEditor, k: i32) {
-    if k < 0 || k >= count((*d).rows) || k >= 32 || (*d).side != 0 || !(*d).editable {
-        return;
+fn clean_front(mut row: PlanEdit<'_>) -> f64 {
+    let n = row.view().num(c"n");
+    let h = row.view().num(c"h");
+    if !row.view().is(c"type", c"door") || n > 1. || row.view().is(c"hinge", c"auto") {
+        row.unset(c"hinge");
     }
-    (*d).selected = k;
-    ((SendMessageW((*d).list, 390u32, k as u64, 0i64) as u32) as i32);
-    face_enable(d);
+    if !face_door(row.view()) && !drawer_row(row.view()) || row.view().is(c"style", c"auto") {
+        row.unset(c"style");
+    }
+    if n <= 1. {
+        row.unset(c"n");
+    }
+    if h <= 0. {
+        row.unset(c"h");
+    }
+    h
 }
 
-unsafe fn face_finish(d: *mut FaceEditor) {
-    let sel: i32 = (SendMessageW(GetDlgItem((*d).host, 12), 327u32, 0u64, 0i64) as u32) as i32;
-    if (*d).side == 0 || !(*d).editable || sel < 0 {
+unsafe extern "C" fn front_row_controls(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
+    let Some(update) = InspectorUpdate::for_edit(h, edits, context) else {
         return;
-    }
-    let f: Setting = Setting { options: c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel".as_ptr().cast_mut(), ..Default::default() };
-    let mut label: [u16; 256] = [0; 256];
-    let mut value: [i8; 512] = [0; 512];
-    if !Choices::for_setting(&f).write(sel, &mut value, &mut label) {
+    };
+    let Some(initial) = InspectorContext::<json::Owned>::lookup(context) else {
         return;
+    };
+    let Some((style, hinge, reset)) = update.edit(|mut changes| {
+        let row = initial.view();
+        let data = changes.view();
+        let value = if data.has(c"type") { data } else { row };
+        let drawer = drawer_row(value);
+        let style = face_door(value) || drawer;
+        let hinge = value.is(c"type", c"door") && data.number(c"n", row.number(c"n", 1.)) == 1.;
+        let reset = drawer && (if data.has(c"style") { data } else { row }).is(c"style", c"glass");
+        if reset {
+            changes.set_text(c"style", c"auto");
+        }
+        (style, hinge, reset)
+    }) else {
+        return;
+    };
+    update.enable(c"style", style);
+    update.enable(c"hinge", hinge);
+    if reset {
+        update.refresh(c"style");
     }
-    let props: *mut Json = ensure((*d).draft, c"props".as_ptr().cast_mut(), OBJECT);
-    let sides: *mut Json = ensure(props, c"sides".as_ptr().cast_mut(), OBJECT);
-    if sel == 0 {
-        unset(sides, cabinet_sides[(*d).side as usize]);
-    } else {
-        setstr(
-            sides,
-            cabinet_sides[(*d).side as usize],
-            &raw mut value as *mut i8,
+}
+
+impl FaceEditor {
+    fn enable(&self, window: DialogWindow<'_>) {
+        let enabled = self.buttons();
+        for (i, on) in enabled.into_iter().enumerate() {
+            window.enable_child(i as i32 + 15, on);
+        }
+        let label = if enabled[7] {
+            let row = self.rows.view().at(self.selected);
+            let name = face_name(row);
+            let style = face_option(FRONT_STYLES, row.text(c"style"))
+                .filter(|_| !row.is(c"style", c"auto"))
+                .unwrap_or("Default");
+            let suffix = if row.num(c"h") <= 0. {
+                "    /    Flexible height"
+            } else {
+                ""
+            };
+            format!("{name}    /    {style}{suffix}")
+        } else {
+            String::new()
+        };
+        let label: Vec<_> = label.encode_utf16().chain([0]).collect();
+        window.child_text(24, &label);
+        window.invalidate_child(14);
+    }
+
+    /// # Safety
+    /// Use the live face dialog on the editor thread with its standard
+    /// copying list box. The plan is read only while computing the labels.
+    unsafe fn show(&mut self, window: DialogWindow<'_>) {
+        if !window.is_live() {
+            return;
+        }
+        let labels = self.rebuild(unsafe { SurfaceLookup::active(plan()) });
+        let Some(&key) = CABINET_SIDES.get(self.side) else {
+            return;
+        };
+        let finish = self.draft.view().property(c"props.sides").text(key);
+        let index = SIDE_OPTIONS
+            .iter()
+            .position(|&(k, _)| k == finish)
+            .unwrap_or(0);
+        window.combo(12, SIDE_OPTIONS.map(|(_, label)| label), index as i32);
+        let flank = self.side != 0;
+        window.enable_child(12, flank && self.editable);
+        window.enable_child(27, flank && self.editable);
+        window.enable_child(10, !flank && self.editable);
+        window.child_text(
+            13,
+            if !self.editable {
+                wide_str!("Layout follows the cabinet type")
+            } else if flank {
+                wide_str!("Side finish")
+            } else if self.custom {
+                wide_str!("Vertical layout (custom)")
+            } else {
+                wide_str!("Vertical layout (automatic)")
+            },
         );
+        // SAFETY: resource 224 uses a standard non-sorting string list.
+        if let Some(list) = unsafe { TextList::attach(window, 10) } {
+            list.refill(
+                labels.iter().map(Vec::as_slice),
+                1,
+                Some(self.selected as usize),
+            );
+        }
+        window.child_text(25,if !self.editable{
+            wide_str!("This cabinet follows its shape. Set doors and drawers in Cabinet Specification.")
+        }else if self.rows.view().count()>FACE_ROWS as i32{
+            wide_str!("This front exceeds 32 rows. Choose Use Automatic to replace this layout.")
+        }else if flank{
+            wide_str!("Match front repeats the layout on this side. Auto paneled adds a panel only when the side is exposed.")
+        }else{
+            wide_str!("Double-click a row or a face to edit it. Rows marked * share the remaining height. Deleting a door leaves an opening.")
+        });
+        self.enable(window);
     }
-    if count(sides) == 0 {
-        unset(props, c"sides".as_ptr().cast_mut());
-    }
-    face_show(d);
-}
 
-unsafe fn outline_face(dc: *mut c_void, r: tagRECT, line: u32, fill: u32) {
-    if r.right <= r.left || r.bottom <= r.top {
-        return;
+    /// # Safety
+    /// Resource 224 keeps list 10 in drawing order for this dispatch.
+    unsafe fn select(&mut self, window: DialogWindow<'_>, k: i32) {
+        if k < 0
+            || k >= self.rows.view().count()
+            || k >= FACE_ROWS as i32
+            || self.side != 0
+            || !self.editable
+        {
+            return;
+        }
+        let Some(list) = (unsafe { TextList::attach(window, 10) }) else {
+            return;
+        };
+        if !list.select_index(k as usize) {
+            return;
+        }
+        self.selected = k;
+        self.enable(window);
     }
-    SetDCPenColor(dc, line);
-    SetDCBrushColor(dc, fill);
-    Rectangle(dc, r.left, r.top, r.right, r.bottom);
-}
 
-unsafe fn draw_front(
-    d: *mut FaceEditor,
-    mut box_: tagRECT,
-    dc: *mut c_void,
-    click: tagPOINT,
-) -> i32 {
-    let c: Cabinet = (*d).c;
-    let flank: bool = (*d).side >= 2;
-    let width: f64 = if (flank as i32) != 0 {
-        (c.depth - c.seat)
-    } else {
-        c.width
-    };
-    let scale: f64 = fmin(
-        (((box_.right - box_.left) as f64) - 24.0f64) / width,
-        (((box_.bottom - box_.top) as f64) - 24.0f64) / c.height,
-    );
-    if (scale <= 0.0f64 || !(fpclassify(2, 1, -1i32, -2i32, 0, scale as f64) <= 0)) {
-        return -1i32;
-    }
-    let x: f64 = (((box_.right + box_.left) as f64) - width * scale) * 0.5f64;
-    let y: f64 = (((box_.bottom + box_.top) as f64) + c.height * scale) * 0.5f64;
-    let base: tagRECT = tagRECT {
-        left: round(x) as i32,
-        top: round(y - c.height * scale) as i32,
-        right: round(x + width * scale) as i32,
-        bottom: round(y) as i32,
-    };
-    let mut saved: i32 = 0;
-    if !dc.is_null() {
-        saved = SaveDC(dc);
-        theme_fill(dc, &raw mut box_, ui_colors().raised);
-        SelectObject(dc, GetStockObject(18));
-        SelectObject(dc, GetStockObject(19));
-        outline_face(dc, base, ui_colors().muted, ui_colors().field);
-        if c.toe > 0.0f64 {
-            let mut toe: tagRECT = base;
-            toe.top = round(y - c.toe * scale) as i32;
-            outline_face(dc, toe, ui_colors().muted, ui_colors().border);
+    /// # Safety
+    /// The parent dialog remains registered across the modal inspector.
+    /// It may close, in which case the private edits are discarded.
+    unsafe fn edit_row(&self, window: DialogWindow<'_>) -> Option<json::Owned> {
+        let row = self.rows.view().at(self.selected);
+        let mut draft = row.duplicate()?;
+        let context = InspectorContext::register(std::rc::Rc::new(row.duplicate()?))?;
+        let mut fields = InspectorFields::default();
+        let page = wide_str!("Face item");
+        fields
+            .add(page, c"type", wide_str!("Item type"), CHOICE)
+            .options(FACE_TYPES);
+        fields
+            .add(page, c"h", wide_str!("Height (0 to fill)"), DISTANCE)
+            .range(0., 0., fmax(1., self.span));
+        fields
+            .add(page, c"n", wide_str!("Items across"), INTEGER)
+            .range(1., 1., fmax(6., f64::from(face_cells(self.c, row))));
+        fields
+            .add(page, c"hinge", wide_str!("Hinge (single door)"), CHOICE)
+            .options(c"auto=Automatic|left=Left|right=Right");
+        fields
+            .add(page, c"style", wide_str!("Front style"), CHOICE)
+            .options(FRONT_STYLES);
+        let options = Inspector {
+            owner: window.handle,
+            context: context.token(),
+            on_edit: Some(front_row_controls),
+            ..Default::default()
+        };
+        if window.is_live()
+            && unsafe { fields.edit_using(wide_str!("Cabinet Face Item"), &mut draft, options) }
+            && window.is_live()
+        {
+            Some(draft)
+        } else {
+            None
         }
     }
-    let start: V = cabinet_xy(
-        c,
-        if (*d).side == 1 || (*d).side == 3 {
-            (c.width * 0.5f64)
+
+    /// # Safety
+    /// Called only by the registered form for this dialog's controls.
+    unsafe fn action(&mut self, window: DialogWindow<'_>, cmd: i32) {
+        if !(15..=23).contains(&cmd)
+            || !self.buttons()[(cmd - 15) as usize]
+            || !window.child_enabled(cmd)
+        {
+            return;
+        }
+        let edited = if cmd == 22 {
+            unsafe { self.edit_row(window) }
         } else {
-            ((-c.width) * 0.5f64)
-        },
-        if (*d).side == 0 || (*d).side == 3 {
-            (c.depth * 0.5f64)
-        } else {
-            ((-c.depth) * 0.5f64 + c.seat)
-        },
-    );
-    let mut u: V = if (flank as i32) != 0 { c.d } else { c.u };
-    if (*d).side == 1 || (*d).side == 3 {
-        u = mul(u, -1i32 as f64);
+            None
+        };
+        if window.is_live() && self.apply(cmd, edited) {
+            unsafe { self.show(window) };
+        }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*d).n {
+}
+
+impl FaceEditor {
+    // Painting and hit testing share the same projection. Hit boxes use
+    // the complete face while the painted panel includes a door reveal.
+    fn preview(
+        &self,
+        bounds: tagRECT,
+        mut paint: Option<&mut gdi::SavedDc>,
+        click: tagPOINT,
+    ) -> Option<i32> {
+        fn inset(r: tagRECT, n: i32) -> tagRECT {
+            tagRECT {
+                left: r.left.saturating_add(n),
+                right: r.right.saturating_sub(n),
+                top: r.top.saturating_add(n),
+                bottom: r.bottom.saturating_sub(n),
+            }
+        }
+        fn panel(dc: &mut gdi::SavedDc, r: tagRECT, ink: u32, fill: u32) {
+            if r.right > r.left && r.bottom > r.top {
+                dc.rectangle(r, ink, fill);
+            }
+        }
+        let c = self.c;
+        let flank = self.side >= 2;
+        let width = if flank { c.depth - c.seat } else { c.width };
+        let scale = fmin(
+            (f64::from(bounds.right) - f64::from(bounds.left) - 24.) / width,
+            (f64::from(bounds.bottom) - f64::from(bounds.top) - 24.) / c.height,
+        );
+        if width <= 0. || c.height <= 0. || scale <= 0. || !scale.is_finite() {
+            return None;
+        }
+        let x = (f64::from(bounds.right) + f64::from(bounds.left) - width * scale) * 0.5;
+        let y = (f64::from(bounds.bottom) + f64::from(bounds.top) + c.height * scale) * 0.5;
+        let colors = ui_colors();
+        if let Some(dc) = paint.as_deref_mut() {
+            dc.fill(bounds, colors.raised);
+            let base = tagRECT {
+                left: round(x) as i32,
+                top: round(y - c.height * scale) as i32,
+                right: round(x + width * scale) as i32,
+                bottom: round(y) as i32,
+            };
+            panel(dc, base, colors.muted, colors.field);
+            if c.toe > 0. {
+                panel(
+                    dc,
+                    tagRECT {
+                        top: round(y - c.toe * scale) as i32,
+                        ..base
+                    },
+                    colors.muted,
+                    colors.border,
+                );
+            }
+        }
+        let reverse = matches!(self.side, 1 | 3);
+        let start = cabinet_xy(
+            c,
+            if reverse {
+                c.width * 0.5
+            } else {
+                -c.width * 0.5
+            },
+            if matches!(self.side, 0 | 3) {
+                c.depth * 0.5
+            } else {
+                -c.depth * 0.5 + c.seat
+            },
+        );
+        let mut u = if flank { c.d } else { c.u };
+        if reverse {
+            u = mul(u, -1.);
+        }
+        for f in &self.faces {
+            if f.outside != (self.side != 0) || dot(unit(sub(f.b, f.a)), u) < 0.999 {
+                continue;
+            }
+            let mut r = tagRECT {
+                left: round(x + dot(sub(f.a, start), u) * scale) as i32,
+                top: round(y - f.top * scale) as i32,
+                right: round(x + dot(sub(f.b, start), u) * scale) as i32,
+                bottom: round(y - f.bottom * scale) as i32,
+            };
+            let Some(dc) = paint.as_deref_mut() else {
+                if (r.left..r.right).contains(&click.x) && (r.top..r.bottom).contains(&click.y) {
+                    return Some(f.row);
+                }
+                continue;
+            };
+            let pad = fmax(1., round(0.2 * scale)) as i32;
+            if r.right.saturating_sub(r.left) > pad.saturating_mul(2).saturating_add(1)
+                && r.bottom.saturating_sub(r.top) > pad.saturating_mul(2).saturating_add(1)
             {
-                let f: CabinetFace = *(*d).faces.offset(i as isize);
-                if ((f.outside as i32) != (((*d).side != 0) as i32)
-                    || dot(unit(sub(f.b, f.a)), u) < 0.999f64)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut r: tagRECT = tagRECT {
-                    left: round(x + dot(sub(f.a, start), u) * scale) as i32,
-                    top: round(y - f.top * scale) as i32,
-                    right: round(x + dot(sub(f.b, start), u) * scale) as i32,
-                    bottom: round(y - f.bottom * scale) as i32,
-                };
-                if dc.is_null() {
-                    if PtInRect(&raw mut r, click) != 0 {
-                        return f.row;
-                    }
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let pad: i32 = fmax(1.0f64, round(0.2f64 * scale)) as i32;
-                if r.right - r.left > 2 * pad + 1 && r.bottom - r.top > 2 * pad + 1 {
-                    InflateRect(&raw mut r, -pad, -pad);
-                }
-                let chosen: bool =
-                    (*d).side == 0 && ((*d).editable as i32) != 0 && (*d).selected == f.row;
-                let ink: u32 = if (chosen as i32) != 0 {
-                    ui_colors().accent
-                } else {
-                    ui_colors().muted
-                };
-                let open: bool = strcmp(f.kind, c"opening".as_ptr().cast_mut()) == 0;
-                let glass: bool = strcmp(f.style, c"glass".as_ptr().cast_mut()) == 0;
-                let mut fill: u32 = if (open as i32) != 0 {
-                    ui_colors().field
-                } else {
-                    (if (glass as i32) != 0 {
-                        blend_color(ui_colors().field, ui_colors().accent, 0.2f64)
-                    } else {
-                        ui_colors().chrome
-                    })
-                };
-                if strcmp(f.kind, c"appliance".as_ptr().cast_mut()) == 0 {
-                    fill = ui_colors().border;
-                }
-                if chosen {
-                    fill = blend_color(fill, ui_colors().accent, 0.23f64);
-                }
-                outline_face(dc, r, ink, fill);
-                let cx: i32 = (r.left + r.right) / 2;
-                let cy: i32 = (r.top + r.bottom) / 2;
-                if !open
-                    && (strcmp(f.style, c"shaker".as_ptr().cast_mut()) == 0
-                        || strcmp(f.style, c"raised".as_ptr().cast_mut()) == 0
-                        || (glass as i32) != 0)
-                {
-                    let inset: i32 = round(fmin(
-                        2.0f64 * scale,
-                        0.18f64 * fmin((r.right - r.left) as f64, (r.bottom - r.top) as f64),
-                    )) as i32;
-                    let mut panel0: tagRECT = r;
-                    InflateRect(&raw mut panel0, -inset, -inset);
-                    outline_face(dc, panel0, blend_color(fill, ink, 0.5f64), fill);
-                }
-                SetDCPenColor(dc, ink);
-                if strcmp(f.kind, c"door".as_ptr().cast_mut()) == 0 {
-                    let hinge: i32 = if (f.left as i32) != 0 {
-                        (r.left + 1)
-                    } else {
-                        (r.right - 2)
-                    };
-                    let other: i32 = if (f.left as i32) != 0 {
-                        (r.right - 2)
-                    } else {
-                        (r.left + 1)
-                    };
-                    let mut points: [tagPOINT; 3] = [
+                r = inset(r, pad);
+            }
+            let chosen = self.side == 0 && self.editable && self.selected == f.row;
+            let ink = if chosen { colors.accent } else { colors.muted };
+            let open = f.kind == c"opening";
+            let mut fill = if open {
+                colors.field
+            } else if f.kind == c"appliance" {
+                colors.border
+            } else if f.glass {
+                blend_color(colors.field, colors.accent, 0.2)
+            } else {
+                colors.chrome
+            };
+            if chosen {
+                fill = blend_color(fill, colors.accent, 0.23);
+            }
+            panel(dc, r, ink, fill);
+            let cx = ((i64::from(r.left) + i64::from(r.right)) / 2) as i32;
+            let cy = ((i64::from(r.top) + i64::from(r.bottom)) / 2) as i32;
+            let w = r.right.saturating_sub(r.left);
+            if !open && f.inset {
+                let size = round(fmin(
+                    2. * scale,
+                    0.18 * fmin(f64::from(w), f64::from(r.bottom.saturating_sub(r.top))),
+                )) as i32;
+                panel(dc, inset(r, size), blend_color(fill, ink, 0.5), fill);
+            }
+            if f.kind == c"door" {
+                let (left, right) = (r.left.saturating_add(1), r.right.saturating_sub(2));
+                let (hinge, other) = if f.left { (left, right) } else { (right, left) };
+                dc.polyline(
+                    &[
                         tagPOINT {
                             x: other,
-                            y: r.top + 1,
+                            y: r.top.saturating_add(1),
                         },
                         tagPOINT { x: hinge, y: cy },
                         tagPOINT {
                             x: other,
-                            y: r.bottom - 2,
+                            y: r.bottom.saturating_sub(2),
                         },
-                    ];
-                    Polyline(
-                        dc,
-                        &raw mut points as *mut tagPOINT,
-                        ((size_of::<[tagPOINT; 3]>() / size_of::<tagPOINT>()) as i32),
-                    );
-                } else if strcmp(f.kind, c"drawer".as_ptr().cast_mut()) == 0 {
-                    let reach: i32 =
-                        fmin(4.0f64 * scale, ((r.right - r.left) as f64) * 0.2f64) as i32;
-                    let mut pull: tagRECT = tagRECT {
-                        left: cx - reach,
-                        top: cy - 1,
-                        right: cx + reach,
-                        bottom: cy + 2,
-                    };
-                    theme_fill(dc, &raw mut pull, ink);
-                }
+                    ],
+                    ink,
+                );
+            } else if f.kind == c"drawer" {
+                let reach = fmin(4. * scale, f64::from(w) * 0.2) as i32;
+                dc.fill(
+                    tagRECT {
+                        left: cx.saturating_sub(reach),
+                        top: cy.saturating_sub(1),
+                        right: cx.saturating_add(reach),
+                        bottom: cy.saturating_add(2),
+                    },
+                    ink,
+                );
             }
-            i += 1;
         }
+        None
     }
-    if !dc.is_null() {
-        RestoreDC(dc, saved);
-    }
-    return -1i32;
 }
 
+const FACE_CLICK: u32 = 0x8000 + 224;
+/// Child input carries only scalar commands. No window owns a pointer to
+/// a stack frame, row or dialog state, even during a double-click.
 unsafe extern "C" fn face_input(
     child: *mut c_void,
     msg: u32,
     wp: u64,
     lp: i64,
-    ref_: u64,
-    data: u64,
+    id: u64,
+    _data: u64,
 ) -> i64 {
-    let d: *mut FaceEditor = data as *mut FaceEditor;
-    if ref_ == 10u64 && msg == 256u32 && wp == 46u64 {
-        face_action(d, 16);
-        return 0i64;
-    }
-    if ref_ == 14u64
-        && (*d).side == 0
-        && ((*d).editable as i32) != 0
-        && (msg == 513u32 || msg == 515u32)
-    {
-        let mut box_: tagRECT = tagRECT::default();
-        GetClientRect(child, &raw mut box_);
-        let k: i32 = draw_front(
-            d,
-            box_,
-            null_mut::<c_void>(),
-            tagPOINT {
-                x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
-                y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
-            },
-        );
-        if k >= 0 {
-            face_select(d, k);
-            SetFocus((*d).list);
-            if msg == 515u32 {
-                face_action(d, 22);
+    if msg == 130 {
+        unsafe { RemoveWindowSubclass(child, face_input, id) };
+    } else if id == 10 && msg == 256 && wp == 46 || id == 14 && matches!(msg, 513 | 515) {
+        // SAFETY: the parent is queried for this message and used once.
+        let parent = unsafe { GetParent(child) };
+        if !parent.is_null() {
+            if id == 10 {
+                unsafe { SendMessageW(parent, 273, 16, 0) };
+                return 0;
+            }
+            if unsafe { SendMessageW(parent, FACE_CLICK, u64::from(msg), lp) } != 0 {
+                return 0;
             }
         }
-        return 0i64;
     }
-    return DefSubclassProc(child, msg, wp, lp);
+    unsafe { DefSubclassProc(child, msg, wp, lp) }
 }
 
-unsafe extern "C" fn face_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut d: *mut FaceEditor = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut FaceEditor);
-    if msg == 272u32 {
-        static anchors: [DialogAnchor; 15] = [
-            DialogAnchor {
-                id: 10,
-                flags: GROW_Y,
-            },
-            DialogAnchor {
-                id: 14,
-                flags: GROW_X | GROW_Y,
-            },
-            DialogAnchor {
-                id: 15,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 16,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 17,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 18,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 19,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 20,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 21,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 22,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 23,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 24,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 25,
-                flags: GROW_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 1,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 2,
-                flags: MOVE_X | MOVE_Y,
-            },
-        ];
-        d = lp as *mut FaceEditor;
-        (*d).host = h;
-        (*d).list = GetDlgItem(h, 10);
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        (*d).layout = dialog_layout(h, &anchors);
-        let titles: [*mut u16; 4] = [
-            wide_ptr!("Front"),
-            wide_ptr!("Back"),
-            wide_ptr!("Left"),
-            wide_ptr!("Right"),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut u16; 4]>() / size_of::<*mut u16>()) as i32)) {
-                ((SendMessageW(GetDlgItem(h, 11), 323u32, 0u64, titles[i as usize] as i64) as u32)
-                    as i32);
-                i += 1;
+impl FaceEditor {
+    /// # Safety
+    /// Only registered for the standard face editor (resource 224). The
+    /// form dispatcher grants one callback exclusive access at a time.
+    unsafe fn message(&mut self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        if !window.is_live() {
+            return 0;
+        }
+        let h = window.handle;
+        if msg == 272 {
+            const ANCHORS: [DialogAnchor; 15] = [
+                DialogAnchor {
+                    id: 10,
+                    flags: GROW_Y,
+                },
+                DialogAnchor {
+                    id: 14,
+                    flags: GROW_X | GROW_Y,
+                },
+                DialogAnchor {
+                    id: 15,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 16,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 17,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 18,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 19,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 20,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 21,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 22,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 23,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 24,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 25,
+                    flags: GROW_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 1,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 2,
+                    flags: MOVE_X | MOVE_Y,
+                },
+            ];
+            self.layout = unsafe { dialog_layout(h, &ANCHORS) };
+            let titles: [&[u16]; 4] = [
+                wide_str!("Front"),
+                wide_str!("Back"),
+                wide_str!("Left"),
+                wide_str!("Right"),
+            ];
+            window.combo(11, titles, 0);
+            for id in [10, 14] {
+                if !window.is_live() {
+                    return 0;
+                }
+                // SAFETY: these children are created on our thread. The
+                // procedure removes itself on destruction and retains no data.
+                let child = unsafe { GetDlgItem(h, id) };
+                if !child.is_null() {
+                    unsafe { SetWindowSubclass(child, face_input, id as u64, 0) };
+                }
             }
+            unsafe { self.show(window) };
+            return 1;
         }
-        ((SendMessageW(GetDlgItem(h, 11), 334u32, 0u64, 0i64) as u32) as i32);
-        SetWindowSubclass((*d).list, face_input, 10u64, d as u64);
-        SetWindowSubclass(GetDlgItem(h, 14), face_input, 14u64, d as u64);
-        face_show(d);
-        return 1i64;
-    }
-    if d.is_null() {
-        return 0i64;
-    }
-    if resize_dialog(h, (*d).layout, msg, wp, lp) {
-        return 1i64;
-    }
-    if msg == 43u32 && wp == 14u64 {
-        let item: *mut tagDRAWITEMSTRUCT = lp as *mut tagDRAWITEMSTRUCT;
-        draw_front(d, (*item).rcItem, (*item).hDC, tagPOINT::default());
-        return 1i64;
-    }
-    if msg != 273u32 || ((*d).filling as i32) != 0 {
-        return 0i64;
-    }
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    let event: i32 = (((wp >> 16) & 65535u64) as u16) as i32;
-    if cmd == 1 || cmd == 2 {
-        EndDialog(h, cmd as i64);
-    } else if cmd == 10 && (event == 1 || event == 2) {
-        face_select(
-            d,
-            (SendMessageW((*d).list, 392u32, 0u64, 0i64) as u32) as i32,
-        );
-        if event == 2 {
-            face_action(d, 22);
+        if unsafe { resize_dialog(h, self.layout, msg, wp, lp) } {
+            return 1;
         }
-    } else if cmd == 11 && event == 1 {
-        let i: i32 = (SendMessageW(GetDlgItem(h, 11), 327u32, 0u64, 0i64) as u32) as i32;
-        if (i >= 0 && i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            (*d).side = i;
-            face_show(d);
+        match msg {
+            43 if wp == 14 => {
+                // SAFETY: the owner-draw DC lasts for this message only.
+                if let Some(info) = unsafe { window.draw_item(wp, lp) } {
+                    if let Some(mut paint) = unsafe { gdi::SavedDc::save(info.hDC) } {
+                        self.preview(info.rcItem, Some(&mut paint), tagPOINT::default());
+                    }
+                }
+            }
+            FACE_CLICK if self.side == 0 && self.editable => {
+                let Some(bounds) = window.child_client(14) else {
+                    return 0;
+                };
+                let click = tagPOINT {
+                    x: i32::from(lp as i16),
+                    y: i32::from((lp >> 16) as i16),
+                };
+                if let Some(k) = self.preview(bounds, None, click).filter(|k| *k >= 0) {
+                    unsafe { self.select(window, k) };
+                    window.focus_child(10);
+                    if wp == 515 && window.is_live() {
+                        unsafe { self.action(window, 22) };
+                    }
+                }
+            }
+            273 => {
+                let cmd = i32::from(wp as u16);
+                let event = i32::from((wp >> 16) as u16);
+                match (cmd, event) {
+                    (1 | 2, _) => window.end_with(i64::from(cmd)),
+                    (10, 1 | 2) => {
+                        // SAFETY: list 10 copies the labels displayed by show.
+                        if let Some(list) = unsafe { TextList::attach(window, 10) } {
+                            if let Some(index) = list.selected(1, FACE_ROWS) {
+                                unsafe { self.select(window, index as i32) };
+                                if event == 2 {
+                                    unsafe { self.action(window, 22) };
+                                }
+                            }
+                        }
+                    }
+                    (11, 1) => {
+                        if let Some(index) = window
+                            .combo_index(11)
+                            .filter(|&i| (i as usize) < CABINET_SIDES.len())
+                        {
+                            self.side = index as usize;
+                            unsafe { self.show(window) };
+                        }
+                    }
+                    (12, 1) => {
+                        if window
+                            .combo_index(12)
+                            .is_some_and(|index| self.side_finish(index))
+                        {
+                            unsafe { self.show(window) };
+                        }
+                    }
+                    (15..=23, 0) => unsafe { self.action(window, cmd) },
+                    _ => return 0,
+                }
+            }
+            _ => return 0,
         }
-    } else if cmd == 12 && event == 1 {
-        face_finish(d);
-    } else if cmd >= 15 && cmd <= 23 && event == 0 {
-        face_action(d, cmd);
-    } else {
-        return 0i64;
+        1
     }
-    return 1i64;
 }
 
-unsafe fn edit_faces(owner: *mut c_void, draft: *mut Json) -> bool {
-    let mut d: FaceEditor = FaceEditor {
-        draft: draft,
-        ..Default::default()
-    };
-    let stamp: u64 = json_stamp(0u64, get(draft, c"props".as_ptr().cast_mut()));
-    let ok: bool = native_dialog(
-        app().instance.get(),
-        (224u16 as u64) as *mut u16,
-        owner,
-        face_proc,
-        &raw mut d as i64,
-    ) == 1i64;
-    free(d.faces as *mut c_void);
-    drop(d.rows);
-    return (ok as i32) != 0 && stamp != json_stamp(0u64, get(draft, c"props".as_ptr().cast_mut()));
+/// # Safety
+/// Open from a live editor owner. All editable values are private copies.
+unsafe fn edit_faces(owner: *mut c_void, draft: json::Owned) -> Option<json::Owned> {
+    let stamp = draft.view().field(c"props").stamp(0);
+    // SAFETY: the form owns the draft. Ignore recursive notifications
+    // while filling the list or editing a private copy of the selected row.
+    let (result, editor) =
+        unsafe { run_form(owner, 224, FaceEditor::new(draft), FaceEditor::message) };
+    (result == 1 && stamp != editor.draft.view().field(c"props").stamp(0)).then_some(editor.draft)
 }
 
 unsafe fn front_editor(o: *mut Json) {
-    if !cabinet_has_fronts(o) || (item_locked(o) as i32) != 0 {
-        notice(wide_ptr!("Select an unlocked cabinet with a front first."));
+    if !unsafe { cabinet_has_fronts(o) } || unsafe { item_locked(o) } {
+        unsafe { notice(wide_ptr!("Select an unlocked cabinet with a front first.")) };
         return;
     }
-    let draft: *mut Json = copy(o);
-    if edit_faces(app().main.get(), draft) {
-        put(
-            o,
-            c"props".as_ptr().cast_mut(),
-            copy(get(draft, c"props".as_ptr().cast_mut())),
-        );
-        changed(true);
+    // SAFETY: read and copy the active object before dispatching. Re-find
+    // it after editing, as the owner might have switched to a different plan.
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(target) = DrawingRow::capture(drawing, c"objects", o) else {
+        return;
+    };
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
+    };
+    let Some(draft) = drawing.field(c"objects").resolve_child(o).duplicate() else {
+        return;
+    };
+    let Some(edited) = (unsafe { edit_faces(app().main.get(), draft) }) else {
+        return;
+    };
+    if !unsafe { mark.current() } {
+        return;
     }
-    drop(draft);
+    let Some(index) = target.locate(unsafe { PlanRef::from_raw(plan()) }) else {
+        return;
+    };
+    let Some(props) = edited.into_field(c"props") else {
+        return;
+    };
+    // SAFETY: this validated row is changed before the next message.
+    unsafe { PlanEdit::from_raw(plan()) }
+        .field(c"objects")
+        .at(index)
+        .replace(c"props", props);
+    unsafe { changed(true) };
+}
+
+struct CabinetSession {
+    initial: json::Owned,
+    editing: std::cell::Cell<bool>,
+}
+
+impl CabinetSession {
+    /// # Safety
+    /// The active editor supplies a live cabinet catalog for this read.
+    unsafe fn finish_draft(&self, changes: PlanRef<'_>) -> Option<json::Owned> {
+        let mut draft = self.initial.view().duplicate()?;
+        if changes.has(c"catalogId") {
+            // SAFETY: only the private draft is changed. The catalog entry
+            // is borrowed for this synchronous type change.
+            let library = unsafe { PlanRef::from_raw(scene_library().data) };
+            let next = library
+                .property(c"cabinets.types")
+                .field(changes.text(c"catalogId"));
+            unsafe { change_type(draft.as_mut_ptr(), next.as_ptr().cast_mut(), false) };
+        }
+        let mut out = draft.edit();
+        for value in changes.children() {
+            let Some(key) = value.key() else {
+                continue;
+            };
+            if !key.to_bytes().starts_with(b"_") && key != c"catalogId" {
+                out.replace_property(key, value.duplicate());
+            }
+        }
+        for (choice, number) in [(c"_width", c"width"), (c"_height", c"height")] {
+            if changes.has(choice) && !changes.has(number) {
+                let x = numeric_prefix(changes.text(choice)).map_or(0., |(x, _)| x);
+                out.set_number(number, x);
+            }
+        }
+        Some(draft)
+    }
 }
 
 unsafe extern "C" fn cabinet_face_action(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    if !flag(edits, c"_editFace".as_ptr().cast_mut()) {
+    let Some(update) = InspectorUpdate::for_edit(h, edits, context) else {
+        return;
+    };
+    let Some(session) = InspectorContext::<CabinetSession>::lookup(context) else {
+        return;
+    };
+    if session.editing.get() {
         return;
     }
-    let o: *mut Json = context as *mut Json;
-    let draft: *mut Json = copy(o);
-    if !get(edits, c"catalogId".as_ptr().cast_mut()).is_null() {
-        change_type(
-            draft,
-            get(
-                get(specs(), c"types".as_ptr().cast_mut()),
-                text(edits, c"catalogId".as_ptr().cast_mut()),
-            ),
-            false,
-        );
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(edits) {
-            {
-                let v0: *mut Json = at(edits, i);
-                if (*(*v0).key as i32) != 95
-                    && !(strcmp((*v0).key, c"catalogId".as_ptr().cast_mut()) == 0)
-                {
-                    assign_property(draft, (*v0).key, copy(v0));
-                }
+    let _busy = TemporaryCell::new(&session.editing, true);
+    // Release the inspector's changes before opening the child dialog.
+    let Some((stamp, draft)) = update
+        .edit(|edits| {
+            let changes = edits.view();
+            if !changes.flag(c"_editFace") {
+                return None;
             }
-            i += 1;
+            Some((changes.stamp(0), unsafe { session.finish_draft(changes) }?))
+        })
+        .flatten()
+    else {
+        return;
+    };
+    let before = draft.view().field(c"props").duplicate();
+    let Some(edited) = (unsafe { edit_faces(h, draft) }) else {
+        return;
+    };
+    let old = before.as_ref().map_or(PlanRef::empty(), json::Owned::view);
+    let props = edited.view().field(c"props");
+    let Some(refresh) = update.edit(|mut changes| {
+        let mut refresh = Vec::new();
+        if changes.view().stamp(0) != stamp {
+            return refresh;
         }
-    }
-    if !get(edits, c"_width".as_ptr().cast_mut()).is_null()
-        && get(edits, c"width".as_ptr().cast_mut()).is_null()
-    {
-        setnum(
-            draft,
-            c"width".as_ptr().cast_mut(),
-            strtod(
-                text(edits, c"_width".as_ptr().cast_mut()),
-                null_mut::<*mut i8>(),
-            ),
-        );
-    }
-    if !get(edits, c"_height".as_ptr().cast_mut()).is_null()
-        && get(edits, c"height".as_ptr().cast_mut()).is_null()
-    {
-        setnum(
-            draft,
-            c"height".as_ptr().cast_mut(),
-            strtod(
-                text(edits, c"_height".as_ptr().cast_mut()),
-                null_mut::<*mut i8>(),
-            ),
-        );
-    }
-    let before: *mut Json = copy(get(draft, c"props".as_ptr().cast_mut()));
-    if edit_faces(h, draft) {
-        let props: *mut Json = get(draft, c"props".as_ptr().cast_mut());
-        let face: *mut Json = get(props, c"face".as_ptr().cast_mut());
-        let sides: *mut Json = get(props, c"sides".as_ptr().cast_mut());
-        if json_stamp(0u64, get(before, c"face".as_ptr().cast_mut())) != json_stamp(0u64, face) {
-            put(
-                edits,
-                c"props.face".as_ptr().cast_mut(),
-                if !face.is_null() {
-                    copy(face)
-                } else {
-                    node(ARRAY)
-                },
+        let face = props.field(c"face");
+        if old.field(c"face").stamp(0) != face.stamp(0) {
+            changes.replace(
+                c"props.face",
+                face.duplicate().unwrap_or_else(json::Owned::empty_array),
             );
         }
-        {
-            let mut i: i32 = 1;
-            while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    let side: *mut i8 = cabinet_sides[i as usize];
-                    if !(strcmp(
-                        text(get(before, c"sides".as_ptr().cast_mut()), side),
-                        text(sides, side),
-                    ) == 0)
-                    {
-                        let mut key: [i8; 32] = [0; 32];
-                        snprintf(
-                            &raw mut key as *mut i8,
-                            size_of::<[i8; 32]>(),
-                            c"props.sides.%s".as_ptr().cast_mut(),
-                            side,
-                        );
-                        setstr(
-                            edits,
-                            &raw mut key as *mut i8,
-                            if (*text(sides, side) as i32) != 0 {
-                                text(sides, side)
-                            } else {
-                                c"default".as_ptr().cast_mut()
-                            },
-                        );
-                        refresh_inspector_field(h, &raw mut key as *mut i8);
-                    }
-                }
-                i += 1;
+        for (side, path) in [
+            (c"back", c"props.sides.back"),
+            (c"left", c"props.sides.left"),
+            (c"right", c"props.sides.right"),
+        ] {
+            let finish = props.field(c"sides").text(side);
+            if old.field(c"sides").text(side) != finish {
+                changes.set_text(
+                    path,
+                    if finish.is_empty() {
+                        c"default"
+                    } else {
+                        finish
+                    },
+                );
+                refresh.push(path);
             }
         }
+        refresh
+    }) else {
+        return;
+    };
+    for key in refresh {
+        update.refresh(key);
     }
-    drop(before);
-    drop(draft);
 }
 
 /// Preserve decimal, exponent and hexadecimal parts accepted by Windows.
@@ -5930,6 +5729,83 @@ mod cabinet_code_tests {
         fit_row_heights(&mut single, 0.5);
         assert_eq!(single, [0.5]);
         fit_row_heights(&mut [], 4.);
+    }
+
+    #[test]
+    fn face_edits_keep_the_last_band_flexible_and_side_changes_private() {
+        let library = json::Owned::from_bytes(
+            br#"{"cabinets":{"types":{"case":{"type":"base","family":"base"}}}}"#,
+        )
+        .unwrap();
+        let item=json::Owned::from_bytes(br#"{"catalogId":"case","width":24,"height":34.5,"depth":24,"props":{"face":[{"type":"door","h":24,"hinge":"left","style":"glass"},{"type":"drawer"}]}}"#).unwrap();
+        let lookup = SurfaceLookup {
+            plan: PlanRef::empty(),
+            loaded: library.view(),
+            library: library.view(),
+        };
+        let mut editor = FaceEditor::new(item.view().duplicate().unwrap());
+        assert_eq!(editor.rebuild(lookup).len(), 2);
+        assert!(!editor.apply(17, None));
+        assert!(editor.apply(16, None));
+        editor.rebuild(lookup);
+        let opening = editor.rows.view().at(0);
+        assert!(
+            opening.is(c"type", c"opening") && !opening.has(c"hinge") && !opening.has(c"style")
+        );
+        assert!(editor.apply(20, None));
+        editor.rebuild(lookup);
+        assert_eq!(editor.rows.view().count(), 3);
+        assert_eq!(editor.rows.view().at(1).num(c"h"), 12.);
+        assert!(editor.apply(21, None));
+        editor.rebuild(lookup);
+        assert!(!editor.rows.view().at(2).has(c"h"));
+        editor.side = 3;
+        assert!(!editor.apply(16, None) && !editor.side_finish(-1) && !editor.side_finish(6));
+        assert!(editor.side_finish(4));
+        assert_eq!(
+            editor.draft.view().property(c"props.sides.right").as_text(),
+            c"match-front"
+        );
+        assert!(editor.side_finish(0));
+        assert!(!editor.draft.view().field(c"props").has(c"sides"));
+        assert!(item
+            .view()
+            .property(c"props.face")
+            .at(0)
+            .is(c"type", c"door"));
+        assert!(!item.view().field(c"props").has(c"sides"));
+    }
+
+    #[test]
+    fn overlong_fronts_offer_only_reset_and_leave_all_rows_intact_until_selected() {
+        let library = json::Owned::from_bytes(
+            br#"{"cabinets":{"types":{"case":{"type":"base","family":"base"}}}}"#,
+        )
+        .unwrap();
+        let mut item = json::Owned::from_bytes(
+            br#"{"catalogId":"case","width":24,"height":34.5,"depth":24,"props":{"face":[]}}"#,
+        )
+        .unwrap();
+        for _ in 0..=FACE_ROWS {
+            item.edit()
+                .field(c"props")
+                .field(c"face")
+                .append_object()
+                .set_text(c"type", c"drawer");
+        }
+        let lookup = SurfaceLookup {
+            plan: PlanRef::empty(),
+            loaded: library.view(),
+            library: library.view(),
+        };
+        let mut editor = FaceEditor::new(item);
+        assert_eq!(editor.rebuild(lookup).len(), FACE_ROWS);
+        for cmd in 15..23 {
+            assert!(!editor.apply(cmd, None));
+        }
+        assert_eq!(editor.draft.view().property(c"props.face").count(), 33);
+        assert!(editor.apply(23, None));
+        assert!(!editor.draft.view().field(c"props").has(c"face"));
     }
 
     #[test]

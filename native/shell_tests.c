@@ -4844,7 +4844,16 @@ static void panorama_commands(const wchar_t *dir) {
     command(NEW_PLAN);
     check_ui_idle();
 }
+static HWND face_editor_under_test;
 static int set_face_item(HWND h) {
+    // A command sent back to the parent during a child edit must not
+    // remove the item under inspection or change its row number.
+    HWND parent = face_editor_under_test;
+    HWND list = GetDlgItem(parent, 10);
+    CHECK(list && ListBox_GetCount(list) == 3 && ListBox_GetCurSel(list) == 1);
+    SendMessageW(list, WM_KEYDOWN, VK_DELETE, 0);
+    SendMessageW(parent, WM_COMMAND, MAKEWPARAM(17, BN_CLICKED), (LPARAM)GetDlgItem(parent, 17));
+    CHECK(ListBox_GetCount(list) == 3 && ListBox_GetCurSel(list) == 1);
     inspector_choose(h, 0, L"Door (automatic)");
     inspector_change(h, 1, L"8 in");
     inspector_change(h, 2, L"1");
@@ -4875,7 +4884,9 @@ static int set_face_items(HWND h) {
     CHECK(ListBox_GetCurSel(list) == 0);
     dialog_press(h, 18);
     CHECK(ListBox_GetCurSel(list) == 1);
+    face_editor_under_test = h;
     SendMessageW(h, WM_COMMAND, MAKEWPARAM(10, LBN_DBLCLK), (LPARAM)list);
+    face_editor_under_test = NULL;
     CHECK(ListBox_FindString(list, -1, L"2.   Auto left door") == 1);
     paint_control(h, 14);
     combo_select(h, 11, 1);
