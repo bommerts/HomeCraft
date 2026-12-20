@@ -617,7 +617,15 @@ fn drawing_sheet_fields() -> InspectorFields {
             CHOICE,
         )
         .options(PAPER_ORIENTATION);
-    fields.add(wide_str!("Drawing sheet"),c"scale",wide_str!("Drawing scale"),CHOICE).initial(4.0).options(c"1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20");
+    fields
+        .add(
+            wide_str!("Drawing sheet"),
+            c"scale",
+            wide_str!("Drawing scale"),
+            CHOICE,
+        )
+        .initial(4.0)
+        .options(VIEW_SCALES);
     fields
         .add(
             wide_str!("Drawing sheet"),
@@ -2474,7 +2482,10 @@ fn sheet_item_fields(
                 );
             }
             if kind != b"view3d" {
-                fields.add(wide_str!("Item"),c"scale",wide_str!("Scale"),CHOICE).initial(4.0).options(c"1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20");
+                fields
+                    .add(wide_str!("Item"), c"scale", wide_str!("Scale"), CHOICE)
+                    .initial(4.0)
+                    .options(VIEW_SCALES);
                 fields.add(
                     wide_str!("Item"),
                     c"cx",
@@ -3059,7 +3070,6 @@ fn sheet_clipboard_keeps_the_last_good_copy_and_relinks_colliding_pictures() {
     ACTIVE_SHEET.set(saved)
 }
 
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct SendChoices {
     pub scale: [i8; 16],
@@ -3111,392 +3121,304 @@ fn camera_index(key: &CStr) -> Option<i32> {
     std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
-unsafe fn view_source(
-    cmd: i32,
-    options: *mut Json,
-    current: *mut Json,
-    recent: &CameraPose,
-) -> *mut Json {
-    if cmd == LY_PLAN {
-        return find_id(
-            get(plan(), c"levels".as_ptr().cast_mut()),
-            text(options, c"levelId".as_ptr().cast_mut()),
-        );
-    }
-    let view: *mut i8 = text(options, c"view".as_ptr().cast_mut());
-    if strncmp(view, c"cam:".as_ptr().cast_mut(), 4usize) == 0 {
-        return at(
-            get(plan(), c"cameras".as_ptr().cast_mut()),
-            atoi(view.offset(4isize)),
-        );
-    }
-    if strcmp(view, c"current".as_ptr().cast_mut()) == 0 {
-        return if !current.is_null() {
-            current
-        } else {
-            recent.as_ptr()
-        };
-    }
-    return null_mut::<Json>();
+const LIVE_STYLES: &CStr =
+    c"image=Live view, update on demand|always=Live view, always update|lines=Plot lines";
+const VIEW_SCALES:&CStr=c"1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20";
+const AUTO_SCALES:&CStr=c"auto=Fit to sheet|1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SendSource {
+    Plan,
+    Elevation,
+    View,
+    Camera { ortho: bool },
 }
 
-const LIVE_STYLES: &std::ffi::CStr =
-    c"image=Live view, update on demand|always=Live view, always update|lines=Plot lines";
-unsafe fn send_options(
-    owner: *mut c_void,
-    options: *mut Json,
-    layout: *mut Json,
-    cmd: i32,
-    current: *mut Json,
-) -> bool {
-    let mut last_send = LAST_SEND.get();
-    let from_camera: bool = cmd == LY_SEND && !current.is_null();
-    let ortho: bool = (from_camera as i32) != 0
-        && (is(
-            current,
-            c"kind".as_ptr().cast_mut(),
-            c"orthographic".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    let floor0: bool = cmd == LY_PLAN || (cmd == LY_SEND && !from_camera);
-    let elevation: bool = cmd == LY_ELEVATION;
-    let title: *mut u16 = if cmd == LY_3D {
-        wide_ptr!("Add 3D View")
-    } else {
-        (if (elevation as i32) != 0 {
-            wide_ptr!("Add Elevation View")
-        } else {
-            wide_ptr!("Send to Layout")
-        })
-    };
-    let sheets: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-    let pages: *mut Json = node(ARRAY);
-    let views: *mut Json = node(ARRAY);
-    let mut page0 = find_id(sheets, ACTIVE_SHEET.get().as_mut_ptr());
-    if page0.is_null() {
-        page0 = at(sheets, 0);
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(sheets) {
-            {
-                let s: *mut Json = at(sheets, i);
-                let mut key: [i8; 32] = [0; 32];
-                let mut label: [i8; 640] = [0; 640];
-                snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 32]>(),
-                    c"%d".as_ptr().cast_mut(),
-                    i,
-                );
-                format_utf8!(
-                    ((&raw mut label) as *mut i8),
-                    size_of::<[i8; 640]>(),
-                    c"%.80s   %.512s".as_ptr().cast_mut(),
-                    text(s, c"number".as_ptr().cast_mut()),
-                    text(s, c"name".as_ptr().cast_mut())
-                );
-                setstr(
-                    list_row(pages, &raw mut label as *mut i8, null_mut::<i8>()),
-                    c"id".as_ptr().cast_mut(),
-                    &raw mut key as *mut i8,
-                );
-                if s == page0 && (cmd == LY_3D || count(get(s, c"items".as_ptr().cast_mut())) == 0)
-                {
-                    setstr(
-                        options,
-                        c"page".as_ptr().cast_mut(),
-                        &raw mut key as *mut i8,
-                    );
-                }
-            }
-            i += 1;
+impl SendSource {
+    fn read(cmd: i32, current: PlanRef<'_>) -> Self {
+        match cmd {
+            LY_PLAN => Self::Plan,
+            LY_ELEVATION => Self::Elevation,
+            LY_SEND if current.is_null() => Self::Plan,
+            LY_SEND => Self::Camera {
+                ortho: current.is(c"kind", c"orthographic"),
+            },
+            _ => Self::View,
         }
     }
-    setstr(
-        list_row(pages, c"New page".as_ptr().cast_mut(), null_mut::<i8>()),
-        c"id".as_ptr().cast_mut(),
-        c"new".as_ptr().cast_mut(),
-    );
-    if get(options, c"page".as_ptr().cast_mut()).is_null() {
-        setstr(
-            options,
-            c"page".as_ptr().cast_mut(),
-            c"new".as_ptr().cast_mut(),
-        );
-    }
-    setbool(options, c"show".as_ptr().cast_mut(), last_send.show);
-    let mut fields: [Setting; 8] = [Setting::default(); 8];
-    let mut n: i32 = 0;
-    let group: *mut u16 = wide_ptr!("Source View");
-    if floor0 {
-        setstr(options, c"levelId".as_ptr().cast_mut(), level_id());
-        setstr(
-            options,
-            c"layerSetId".as_ptr().cast_mut(),
-            text(plan(), c"activeLayerSet".as_ptr().cast_mut()),
-        );
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: group,
-            path: c"levelId".as_ptr().cast_mut(),
-            label: wide_ptr!("Floor"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: get(plan(), c"levels".as_ptr().cast_mut()),
-        };
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: group,
-            path: c"layerSetId".as_ptr().cast_mut(),
-            label: wide_ptr!("Layer set"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: get(plan(), c"layerSets".as_ptr().cast_mut()),
-        };
-    } else if from_camera {
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: group,
-            path: c"camera".as_ptr().cast_mut(),
-            label: if (ortho as i32) != 0 {
-                wide_ptr!("Orthographic view")
-            } else {
-                wide_ptr!("Camera view")
-            },
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: text(current, c"name".as_ptr().cast_mut()),
-            ..Default::default()
-        };
-        setstr(
-            options,
-            c"view".as_ptr().cast_mut(),
-            c"current".as_ptr().cast_mut(),
-        );
-    } else {
-        view_choices(
-            unsafe { PlanEdit::from_raw(views) },
-            unsafe { PlanRef::from_raw(plan()) },
-            elevation,
-            true,
-        );
-        setstr(options, c"view".as_ptr().cast_mut(), id(at(views, 0)));
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: group,
-            path: c"view".as_ptr().cast_mut(),
-            label: if (elevation as i32) != 0 {
-                wide_ptr!("Elevation")
-            } else {
-                wide_ptr!("3D view")
-            },
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: views,
-        };
-    }
-    if !floor0 && !elevation {
-        let styles: *mut i8 = if (ortho as i32) != 0 {
-            c"lines=Plot lines to scale|image=Live view, update on demand|picture=Static picture"
-                .as_ptr()
-                .cast_mut()
-        } else {
-            (if (from_camera as i32) != 0 {
-                c"image=Live view, update on demand|always=Live view, always update|lines=Plot lines|picture=Static picture".as_ptr().cast_mut()
-            } else {
-                (LIVE_STYLES.as_ptr().cast_mut())
-            })
-        };
-        setstr(
-            options,
-            c"style".as_ptr().cast_mut(),
-            if (ortho as i32) != 0 {
-                (last_send.ortho.as_mut_ptr())
-            } else {
-                (last_send.style.as_mut_ptr())
-            },
-        );
-        if !from_camera
-            && (is(
-                options,
-                c"style".as_ptr().cast_mut(),
-                c"picture".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            setstr(
-                options,
-                c"style".as_ptr().cast_mut(),
-                c"image".as_ptr().cast_mut(),
-            );
+    fn command(self, options: PlanRef<'_>) -> i32 {
+        match self {
+            Self::Plan => LY_PLAN,
+            Self::Elevation => LY_ELEVATION,
+            Self::Camera { ortho: true } if options.is(c"style", c"lines") => LY_ELEVATION,
+            _ => LY_3D,
         }
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: group,
-            path: c"style".as_ptr().cast_mut(),
-            label: wide_ptr!("Send as"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: styles,
-            ..Default::default()
-        };
     }
-    if (floor0 as i32) != 0 || (elevation as i32) != 0 || (ortho as i32) != 0 {
-        let setup: *mut Json = drawing_setup(plan());
-        let mut scale: *mut i8 = last_send.scale.as_mut_ptr();
-        if (*scale) == 0 || ((ortho as i32) != 0 && strcmp(scale, c"auto".as_ptr().cast_mut()) == 0)
-        {
-            scale = text(setup, c"scale".as_ptr().cast_mut());
+    fn remember(self, values: PlanRef<'_>) {
+        let mut last = LAST_SEND.get();
+        if matches!(self, Self::Plan | Self::Camera { ortho: true }) {
+            last.scale = fixed_text(values.text(c"scale"));
         }
-        setstr(
-            options,
-            c"scale".as_ptr().cast_mut(),
-            if (elevation as i32) != 0 {
-                c"auto".as_ptr().cast_mut()
-            } else {
-                scale
-            },
-        );
-        drop(setup);
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: group,
-            path: c"scale".as_ptr().cast_mut(),
-            label: wide_ptr!("Drawing scale"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: if (ortho as i32) != 0 {
-                c"1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20".as_ptr().cast_mut()
-            } else {
-                c"auto=Fit to sheet|1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20".as_ptr().cast_mut()
-            },
-            ..Default::default()
-        };
-    }
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: group,
-        path: c"page".as_ptr().cast_mut(),
-        label: wide_ptr!("Send to layout page"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: null_mut::<i8>(),
-        items: pages,
-    };
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: group,
-        path: c"show".as_ptr().cast_mut(),
-        label: wide_ptr!("Show page after sending"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Default::default()
-    };
-    if cmd != LY_3D {
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: group,
-            path: c"tip".as_ptr().cast_mut(),
-            label: wide_ptr!("Position"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Click to place a single view on the page. Esc keeps the suggested position."
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        };
-    }
-    let mut ui: Inspector = Inspector {
-        title: title,
-        target: options,
-        fields: &raw mut fields as *mut Setting,
-        count: n,
-        owner: owner,
-        ..Default::default()
-    };
-    let ok: bool = inspect_settings(&raw mut ui);
-    if ok {
-        let values = PlanRef::from_raw(options);
-        if floor0 || ortho {
-            last_send.scale = fixed_text(values.text(c"scale"));
-        }
-        if from_camera {
+        if let Self::Camera { ortho } = self {
             let style = fixed_text(values.text(c"style"));
             if ortho {
-                last_send.ortho = style;
+                last.ortho = style
             } else {
-                last_send.style = style;
+                last.style = style
             }
         }
-        last_send.show = values.flag(c"show");
-        LAST_SEND.set(last_send);
+        last.show = values.flag(c"show");
+        LAST_SEND.set(last);
     }
-    drop(views);
-    drop(pages);
-    return ok;
 }
 
+fn destination_choices(
+    sheets: PlanRef<'_>,
+    active: &CStr,
+    view: bool,
+    mut options: PlanEdit<'_>,
+) -> json::Owned {
+    let mut pages = json::Owned::empty_array();
+    let selected = sheets.id_index(active).unwrap_or(0);
+    for (index, sheet) in sheets.children().enumerate() {
+        let key = CString::new(index.to_string()).unwrap();
+        let mut label = Vec::new();
+        label.extend(sheet.text(c"number").to_bytes().iter().take(80).copied());
+        label.extend_from_slice(b"   ");
+        label.extend(sheet.text(c"name").to_bytes().iter().take(512).copied());
+        pages
+            .edit()
+            .append_owned(named_choice(&key, &CString::new(label).unwrap()));
+        if index as i32 == selected && (view || sheet.field(c"items").count() == 0) {
+            options.set_text(c"page", &key);
+        }
+    }
+    pages.edit().append_owned(named_choice(c"new", c"New page"));
+    if !options.view().has(c"page") {
+        options.set_text(c"page", c"new");
+    }
+    pages
+}
+
+fn send_fields(
+    drawing: PlanRef<'_>,
+    floor: i32,
+    layout: PlanRef<'_>,
+    source: SendSource,
+    current: PlanRef<'_>,
+) -> (InspectorFields, json::Owned) {
+    let mut draft = json::Owned::empty_object();
+    let mut options = draft.edit();
+    let mut fields = InspectorFields::default();
+    let group = wide_str!("Source View");
+    let last = LAST_SEND.get();
+    let elevation = source == SendSource::Elevation;
+    let ortho = matches!(source, SendSource::Camera { ortho: true });
+    let pages = destination_choices(
+        layout.field(c"sheets"),
+        fixed_cstr(&ACTIVE_SHEET.get()),
+        source == SendSource::View,
+        options.reborrow(),
+    );
+    options.set_flag(c"show", last.show);
+    match source {
+        SendSource::Plan => {
+            options.set_text(c"levelId", drawing.field(c"levels").at(floor).id());
+            options.set_text(c"layerSetId", drawing.text(c"activeLayerSet"));
+            let rows = |key: &CStr| {
+                drawing
+                    .field(key)
+                    .duplicate()
+                    .unwrap_or_else(json::Owned::empty_array)
+            };
+            fields
+                .add(group, c"levelId", wide_str!("Floor"), CHOICE)
+                .items(rows(c"levels"));
+            fields
+                .add(group, c"layerSetId", wide_str!("Layer set"), CHOICE)
+                .items(rows(c"layerSets"));
+        }
+        SendSource::Camera { .. } => {
+            let label: &[u16] = if ortho {
+                wide_str!("Orthographic view")
+            } else {
+                wide_str!("Camera view")
+            };
+            fields
+                .add(group, c"camera", label, READ_FIELD)
+                .options(current.text(c"name"));
+            options.set_text(c"view", c"current");
+        }
+        SendSource::Elevation | SendSource::View => {
+            let mut views = json::Owned::empty_array();
+            view_choices(views.edit(), drawing, elevation, true);
+            options.set_text(c"view", views.view().at(0).id());
+            let label: &[u16] = if elevation {
+                wide_str!("Elevation")
+            } else {
+                wide_str!("3D view")
+            };
+            fields.add(group, c"view", label, CHOICE).items(views);
+        }
+    }
+    if matches!(source, SendSource::View | SendSource::Camera { .. }) {
+        let styles=match source{
+            SendSource::Camera{ortho:true}=>c"lines=Plot lines to scale|image=Live view, update on demand|picture=Static picture",
+            SendSource::Camera{ortho:false}=>c"image=Live view, update on demand|always=Live view, always update|lines=Plot lines|picture=Static picture",
+            _=>LIVE_STYLES,
+        };
+        let mut style = fixed_cstr(if ortho { &last.ortho } else { &last.style });
+        if source == SendSource::View && style == c"picture" {
+            style = c"image";
+        }
+        options.set_text(c"style", style);
+        fields
+            .add(group, c"style", wide_str!("Send as"), CHOICE)
+            .options(styles);
+    }
+    if source == SendSource::Plan || elevation || ortho {
+        let scale = fixed_cstr(&last.scale);
+        let setup;
+        let scale = if elevation {
+            c"auto"
+        } else if scale.is_empty() || (ortho && scale == c"auto") {
+            setup = drawing_sheet_settings(drawing);
+            setup.view().text(c"scale")
+        } else {
+            scale
+        };
+        options.set_text(c"scale", scale);
+        fields
+            .add(group, c"scale", wide_str!("Drawing scale"), CHOICE)
+            .options(if ortho { VIEW_SCALES } else { AUTO_SCALES });
+    }
+    fields
+        .add(group, c"page", wide_str!("Send to layout page"), CHOICE)
+        .items(pages);
+    fields
+        .add(
+            group,
+            c"show",
+            wide_str!("Show page after sending"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    if source != SendSource::View {
+        fields
+            .add(group, c"tip", wide_str!("Position"), READ_FIELD)
+            .options(
+                c"Click to place a single view on the page. Esc keeps the suggested position.",
+            );
+    }
+    (fields, draft)
+}
+
+fn view_source<'a>(
+    cmd: i32,
+    options: PlanRef<'_>,
+    drawing: PlanRef<'a>,
+    current: PlanRef<'a>,
+    recent: PlanRef<'a>,
+) -> PlanRef<'a> {
+    if cmd == LY_PLAN {
+        return drawing.field(c"levels").find_id(options.text(c"levelId"));
+    }
+    let key = options.text(c"view");
+    if let Some(index) = camera_index(key) {
+        return drawing.field(c"cameras").at(index);
+    }
+    if key == c"current" {
+        return if current.is_null() { recent } else { current };
+    }
+    PlanRef::empty()
+}
+
+fn send_page(
+    mut layout: PlanEdit<'_>,
+    options: PlanRef<'_>,
+    cmd: i32,
+    source: PlanRef<'_>,
+) -> Option<i32> {
+    let sheets = layout.view().field(c"sheets");
+    let key = options.text(c"page");
+    if key != c"new" {
+        if !key.to_bytes().iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let index = key.to_str().ok()?.parse::<i32>().ok()?;
+        return (sheets.at(index).kind() == OBJECT).then_some(index);
+    }
+    let index = sheets.count();
+    let seed = PageSeed::capture(layout.view(), sheets.at(index - 1), false)?;
+    if !seed.insert(&mut layout, index) {
+        return None;
+    }
+    let mut sheet = layout.field(c"sheets").into_at(index);
+    match cmd {
+        LY_PLAN => sheet.set_text(c"name", &floor_title(source.text(c"name"))),
+        LY_ELEVATION => sheet.set_text(c"name", c"Elevations"),
+        _ => sheet.set_text(c"name", c"3D Views"),
+    }
+    Some(index)
+}
+
+/// # Safety
+/// Drawing measurements and image capture run on the owning thread.
+/// The draft is separate from the document and is thrown away on failure.
+unsafe fn fill_destination(
+    mut layout: PlanEdit<'_>,
+    index: i32,
+    kind: i32,
+    source: PlanRef<'_>,
+    options: PlanRef<'_>,
+    all: bool,
+) -> bool {
+    let Some(target) = SheetDestination::at(layout.view(), index) else {
+        return false;
+    };
+    if all {
+        let scale = (!options.is(c"scale", c"auto")).then(|| scale_of(options));
+        return unsafe { place_elevations(layout, target, scale) };
+    }
+    let Some(slot) =
+        (unsafe { place_sheet_view(layout.reborrow(), target, kind, source, options) })
+    else {
+        return false;
+    };
+    let sheet = layout.view().field(c"sheets").at(index);
+    if sheet.field(c"items").count() >= 2 {
+        let item = slot.view(layout.view());
+        let space = unsafe { PageSpace::measure(layout.view(), sheet, item.as_ptr()) };
+        if let Some((pos, size)) = free_placement(&space, area_of(layout.view(), sheet), item) {
+            let mut item = slot.edit(layout);
+            item.set_xy(pos);
+            set_span(&mut item, size);
+        }
+    }
+    true
+}
+
+/// # Safety
+/// Use the editor thread with a live owner. A workspace caller holds its
+/// edit guard. Recheck the document after the inspector and rendering,
+/// and never carry references into the document through either operation.
 unsafe fn send_layout_view(owner: *mut c_void, cmd: i32, editing: Option<&mut SheetEditor>) {
-    let Some(start) = DocumentMark::capture() else {
+    let Some(start) = (unsafe { DocumentMark::capture() }) else {
         return;
     };
-    let mut layout: *mut Json = layout_draft(plan());
-    if layout.is_null() {
-        warning(
-            owner,
-            wide_ptr!("This project's layout data is incomplete."),
-        );
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(mut layout) =
+        draft_layout(unsafe { PlanRef::from_raw(scene_library().data) }, drawing)
+    else {
+        unsafe {
+            warning(
+                owner,
+                wide_ptr!("This project's layout data is incomplete."),
+            )
+        };
         return;
-    }
-    let options: *mut Json = node(OBJECT);
-    let mut pose = if matches!(cmd, LY_SEND | LY_3D) && app().view.get() != PLAN_VIEW {
+    };
+    let pose = if matches!(cmd, LY_SEND | LY_3D) && app().view.get() != PLAN_VIEW {
         let mut camera = unsafe { captured_camera() };
         let saved = unsafe { PlanRef::from_raw(current_camera()) };
         if saved.is_null() {
@@ -3510,194 +3432,167 @@ unsafe fn send_layout_view(owner: *mut c_void, cmd: i32, editing: Option<&mut Sh
     } else {
         None
     };
-    let current = pose.as_mut().map_or(null_mut(), json::Owned::as_mut_ptr);
-    'to_done: {
-        if !send_options(owner, options, layout, cmd, current)
-            || !start.current()
-            || editing.as_ref().is_some_and(|e| e.closed.get())
-        {
-            break 'to_done;
+    let current = pose.as_ref().map_or_else(PlanRef::empty, json::Owned::view);
+    let mode = SendSource::read(cmd, current);
+    let title: &[u16] = match mode {
+        SendSource::View => wide_str!("Add 3D View"),
+        SendSource::Elevation => wide_str!("Add Elevation View"),
+        _ => wide_str!("Send to Layout"),
+    };
+    let (fields, mut draft) = send_fields(drawing, app().level.get(), layout.view(), mode, current);
+    let valid = || editing.as_ref().is_none_or(|e| e.current()) && unsafe { start.current() };
+    if !unsafe { inspect_sheet_fields(owner, title, fields, &mut draft) } || !valid() {
+        return;
+    }
+    let options = draft.view();
+    mode.remember(options);
+    let show = options.flag(c"show");
+    let kind = mode.command(options);
+    let all = kind == LY_ELEVATION && options.is(c"view", c"all");
+    let source = view_source(
+        kind,
+        options,
+        unsafe { PlanRef::from_raw(plan()) },
+        current,
+        recent_camera().view(),
+    )
+    .duplicate();
+    let source = source
+        .as_ref()
+        .map_or_else(PlanRef::empty, json::Owned::view);
+    let Some(index) = send_page(layout.edit(), options, kind, source) else {
+        unsafe { warning(owner, wide_ptr!("This layout already has 128 pages.")) };
+        return;
+    };
+    if layout
+        .view()
+        .field(c"sheets")
+        .at(index)
+        .field(c"items")
+        .count()
+        > 2048 - if all { 4 } else { 1 }
+    {
+        unsafe { warning(owner, wide_ptr!("A page can hold up to 2,048 items.")) };
+        return;
+    }
+    let placed = {
+        let _busy = EditorGuard::enter();
+        let _cursor = WaitCursor::enter();
+        if !valid() {
+            return;
         }
-        let show: bool = flag(options, c"show".as_ptr().cast_mut());
-        let mut kind: i32 = if cmd == LY_SEND {
-            (if !current.is_null() { LY_3D } else { LY_PLAN })
+        unsafe { fill_destination(layout.edit(), index, kind, source, options, all) }
+    };
+    if !valid() {
+        return;
+    }
+    if !placed {
+        let message = if options.is(c"style", c"picture") {
+            wide_ptr!("Could not capture the view. Check the layout picture limit of 12 MB.")
         } else {
-            cmd
+            wide_ptr!("Could not place the view. Check the source drawing and page size.")
         };
-        if !current.is_null()
-            && cmd == LY_SEND
-            && (is(
-                current,
-                c"kind".as_ptr().cast_mut(),
-                c"orthographic".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            && (is(
-                options,
-                c"style".as_ptr().cast_mut(),
-                c"lines".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            kind = LY_ELEVATION;
-        }
-        let sheets: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-        let recent = recent_camera();
-        let source = view_source(kind, options, current, &recent);
-        let add: bool = is(
-            options,
-            c"page".as_ptr().cast_mut(),
-            c"new".as_ptr().cast_mut(),
-        );
-        let all: bool = kind == LY_ELEVATION
-            && (is(
-                options,
-                c"view".as_ptr().cast_mut(),
-                c"all".as_ptr().cast_mut(),
-            ) as i32)
-                != 0;
-        let index: i32 = if (add as i32) != 0 {
-            count(sheets)
-        } else {
-            atoi(text(options, c"page".as_ptr().cast_mut()))
-        };
-        let s: *mut Json = if (add as i32) != 0 {
-            let view = PlanRef::from_raw(layout);
-            let seed = PageSeed::capture(view, view.field(c"sheets").at(index - 1), false);
-            let mut edit = PlanEdit::from_raw(layout);
-            if seed.is_some_and(|seed| seed.insert(&mut edit, index)) {
-                edit.field(c"sheets").at(index).as_mut_ptr()
-            } else {
-                null_mut()
-            }
-        } else {
-            at(sheets, index)
-        };
-        if s.is_null() {
-            warning(owner, wide_ptr!("This layout already has 128 pages."));
-            break 'to_done;
-        }
-        if add {
-            let mut title: [i8; 256] = [0; 256];
-            plan_title(
-                if kind == LY_PLAN {
-                    source
-                } else {
-                    null_mut::<Json>()
-                },
-                &raw mut title as *mut i8,
-            );
-            setstr(
-                s,
-                c"name".as_ptr().cast_mut(),
-                if kind == LY_PLAN {
-                    (&raw mut title as *mut i8)
-                } else {
-                    (if kind == LY_ELEVATION {
-                        c"Elevations".as_ptr().cast_mut()
-                    } else {
-                        c"3D Views".as_ptr().cast_mut()
-                    })
-                },
-            );
-        }
-        let items: *mut Json = get(s, c"items".as_ptr().cast_mut());
-        if count(items) > 2048 - (if (all as i32) != 0 { 4 } else { 1 }) {
-            warning(owner, wide_ptr!("A page can hold up to 2,048 items."));
-            break 'to_done;
-        }
-        let cursor_guard = WaitCursor::enter();
-        let mut ok: bool = false;
-        if all {
-            ok = sheet_elevations(
-                layout,
-                s,
-                if (is(
-                    options,
-                    c"scale".as_ptr().cast_mut(),
-                    c"auto".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    (-1i32)
-                } else {
-                    scale_index(options)
-                },
-            );
-        } else {
-            let o: *mut Json = send_sheet_view(layout, s, kind, source, options);
-            ok = (o != (null_mut::<c_void>() as *mut Json));
-            if !o.is_null() {
-                free_position(layout, s, o);
-            }
-        }
-        std::mem::drop(cursor_guard);
-        if !ok {
-            warning(
-                owner,
-                if (is(
-                    options,
-                    c"style".as_ptr().cast_mut(),
-                    c"picture".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    wide_ptr!(
-                        "Could not capture the view. Check the layout picture limit of 12 MB."
-                    )
-                } else {
-                    wide_ptr!("Could not place the view. Check the source drawing and page size.")
-                },
-            );
-            break 'to_done;
-        }
-        if !apply_layout(plan(), layout) {
+        unsafe { warning(owner, message) };
+        return;
+    }
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    if !install_layout(unsafe { PlanEdit::from_raw(plan()) }, library, layout) {
+        unsafe {
             warning(
                 owner,
                 wide_ptr!("The view could not be added to this layout."),
-            );
-            break 'to_done;
-        }
-        layout = null_mut::<Json>();
-        if !commit_action(app().doc.as_ptr(), c"Send to Layout".as_ptr().cast_mut()) {
-            select_one(null_mut::<Json>());
-            refresh();
-            warning(
-                owner,
-                if !app().doc.get().edit_error.is_null() {
-                    app().doc.get().edit_error
-                } else {
-                    wide_ptr!("The view could not be sent to the layout.")
-                },
-            );
-            break 'to_done;
-        }
-        let key = PlanRef::from_raw(plan())
-            .property(c"layout.sheets")
-            .at(index)
-            .id()
-            .to_owned();
-        let saved = DrawingMark::capture();
-        refresh();
-        if !saved.is_some_and(DrawingMark::current)
-            || editing.as_ref().is_some_and(|e| e.closed.get())
+            )
+        };
+        return;
+    }
+    if !unsafe { commit_action(app().doc.as_ptr(), c"Send to Layout".as_ptr().cast_mut()) } {
+        app().clear_selection();
+        unsafe { refresh() };
+        if editing.as_ref().is_none_or(|e| !e.closed.get())
+            && (owner.is_null() || unsafe { IsWindow(owner) } != 0)
         {
-            break 'to_done;
+            let error = app().doc.get().edit_error;
+            let message = if error.is_null() {
+                wide_ptr!("The view could not be sent to the layout.")
+            } else {
+                error
+            };
+            unsafe { warning(owner, message) };
         }
-        if show {
-            if !present_sheet(&key, editing, Some((all, cmd))) {
+        return;
+    }
+    let key = unsafe { PlanRef::from_raw(plan()) }
+        .property(c"layout.sheets")
+        .at(index)
+        .id()
+        .to_owned();
+    let saved = DrawingMark::capture();
+    unsafe { refresh() };
+    if !saved.is_some_and(DrawingMark::current) || editing.as_ref().is_some_and(|e| e.closed.get())
+    {
+        return;
+    }
+    if show {
+        if !unsafe { present_sheet(&key, editing, Some((all, cmd))) }
+            && saved.is_some_and(DrawingMark::current)
+            && (owner.is_null() || unsafe { IsWindow(owner) } != 0)
+        {
+            unsafe {
                 warning(
                     owner,
                     wide_ptr!("The view was saved. Close an unused tab to open the layout."),
-                );
-                break 'to_done;
-            }
-        } else {
-            SetWindowTextW(app().status.get(), wide_ptr!("View sent to layout."));
+                )
+            };
         }
+    } else {
+        unsafe { SetWindowTextW(app().status.get(), wide_ptr!("View sent to layout.")) };
     }
-    drop(layout);
-    drop(options);
+}
+
+#[test]
+fn send_destinations_default_to_empty_pages_and_reject_missing_or_malformed_numbers() {
+    let mut layout =
+        json::Owned::from_bytes(br#"{"sheets":[{"id":"a","items":[{}]},{"id":"b","items":[]}]}"#)
+            .unwrap();
+    for (active, view, page) in [
+        (c"a", false, c"new"),
+        (c"a", true, c"0"),
+        (c"b", false, c"1"),
+        (c"unknown", false, c"new"),
+    ] {
+        let mut options = json::Owned::empty_object();
+        let pages =
+            destination_choices(layout.view().field(c"sheets"), active, view, options.edit());
+        assert_eq!(options.view().text(c"page"), page);
+        assert_eq!(pages.view().count(), 3);
+    }
+    let before = layout.view().duplicate().unwrap();
+    for key in [c"", c"2", c"-1", c"+1", c"1abc", c"2147483648"] {
+        let mut options = json::Owned::empty_object();
+        options.edit().set_text(c"page", key);
+        assert!(send_page(layout.edit(), options.view(), LY_PLAN, PlanRef::empty()).is_none());
+    }
+    assert!(layout.view().same_value(before.view()));
+}
+
+#[test]
+fn sending_an_orthographic_camera_uses_an_elevation_only_for_lines() {
+    let camera = json::Owned::from_bytes(br#"{"kind":"orthographic"}"#).unwrap();
+    let source = SendSource::read(LY_SEND, camera.view());
+    let mut options = json::Owned::empty_object();
+    for (style, cmd) in [
+        (c"lines", LY_ELEVATION),
+        (c"image", LY_3D),
+        (c"picture", LY_3D),
+    ] {
+        options.edit().set_text(c"style", style);
+        assert_eq!(source.command(options.view()), cmd);
+    }
+    assert_eq!(
+        SendSource::read(LY_SEND, PlanRef::empty()),
+        SendSource::Plan
+    );
+    assert_eq!(SendSource::read(LY_3D, camera.view()), SendSource::View);
 }
 
 struct DrawingSources {

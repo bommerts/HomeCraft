@@ -812,6 +812,14 @@ static int cancel_view(HWND h) {
     inspector_page(h, L"Source View");
     return IDCANCEL;
 }
+static int modify_source_while_sending(HWND h) {
+    inspector_page(h, L"Source View");
+    /* A new history step invalidates the source even if the owner lives. */
+    put(plan(), "levels", copy(get(plan(), "levels")));
+    setstr(plan(), "sheetEdit", "newer");
+    CHECK(commit(&app.doc));
+    return IDOK;
+}
 static int send_picture(HWND h) {
     inspector_page(h, L"Source View");
     inspector_choose(h, 1, L"Static picture");
@@ -867,6 +875,11 @@ static void layout_view_commands(void) {
     dialog_test = cancel_view;
     command(LY_SEND);
     CHECK(!dialog_test && !dirty(&app.doc) && !workspace_find(SHEETS) && !page(0));
+    dialog_test = modify_source_while_sending;
+    command(LY_SEND);
+    CHECK(!dialog_test && is(plan(), "sheetEdit", "newer") && !workspace_find(SHEETS) && !page(0));
+    command(UNDO);
+    CHECK(!get(plan(), "sheetEdit") && !page(0));
     V corners[] = {{0, 0}, {168, 0}, {168, 132}, {0, 132}};
     for (int i = 0; i < 4; i++)
         CHECK(wall_add(plan(), level_id(), corners[i], corners[(i + 1) % 4], 6, "wall"));
