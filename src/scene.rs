@@ -623,201 +623,336 @@ pub unsafe extern "C" fn object_model(s: *mut Scene, o: *mut Json, base: f64) {
     model(s, o, null_mut::<Json>(), base);
 }
 
+/// Each catalog vertex stores three signed 16-bit coordinates. Each
+/// face stores three unsigned vertex indices and an unsigned slot index.
+#[derive(Debug, PartialEq, Eq)]
+struct MeshSpan {
+    offset: usize,
+    position_words: usize,
+    words: usize,
+    bytes: usize,
+    stock: bool,
+}
+
+impl MeshSpan {
+    fn read(mesh: PlanRef<'_>) -> Option<Self> {
+        let stock = mesh.has(c"stockOffset");
+        let offset = mesh.num(if stock { c"stockOffset" } else { c"offset" });
+        if !offset.is_finite() || offset < 0. || offset.fract() != 0. || offset > isize::MAX as f64
+        {
+            return None;
+        }
+        let offset = offset as usize;
+        if offset % 2 != 0 {
+            return None;
+        }
+        let count = |key: &std::ffi::CStr| {
+            let n = mesh.num(key);
+            (n >= 1. && n <= f64::from(i32::MAX) && n.fract() == 0.).then_some(n as usize)
+        };
+        let position_words = count(c"count")?.checked_mul(3)?;
+        let words = position_words.checked_add(count(c"triangles")?.checked_mul(4)?)?;
+        let bytes = words.checked_mul(2)?;
+        let end = offset.checked_add(bytes)?;
+        (end <= isize::MAX as usize).then_some(Self {
+            offset,
+            position_words,
+            words,
+            bytes,
+            stock,
+        })
+    }
+
+    fn split<'a>(&self, words: &'a [i16]) -> Option<(&'a [i16], &'a [i16])> {
+        let data = words.get(..self.words)?;
+        data.split_at_checked(self.position_words)
+    }
+
+    /// # Safety
+    /// The base model buffer has the advertised length and stays
+    /// immutable until the last borrow of this catalog pass ends.
+    unsafe fn load<'a>(&self, library: &'a Library) -> Option<MeshWords<'a>> {
+        if self.stock {
+            // stock_bytes describes the decoded address space. Never
+            // form a slice of that length over the compressed resource.
+            if library.stock.is_null() || self.offset.checked_add(self.bytes)? > library.stock_bytes
+            {
+                return None;
+            }
+            return crate::files::cached_stock_mesh(self.offset, self.bytes).map(MeshWords::Stock);
+        }
+        if library.models.is_null() || self.offset.checked_add(self.bytes)? > library.bytes {
+            return None;
+        }
+        // SAFETY: this range is within the catalog buffer, positive,
+        // and fits isize. Only an aligned sequence may be read as i16.
+        let start = unsafe { library.models.add(self.offset) }.cast::<i16>();
+        if !start.is_aligned() {
+            return None;
+        }
+        Some(MeshWords::Base(unsafe {
+            std::slice::from_raw_parts(start, self.words)
+        }))
+    }
+}
+
+enum MeshWords<'a> {
+    Base(&'a [i16]),
+    Stock(std::rc::Rc<[i16]>),
+}
+
+impl MeshWords<'_> {
+    fn as_slice(&self) -> &[i16] {
+        match self {
+            Self::Base(data) => data,
+            Self::Stock(data) => data.as_ref(),
+        }
+    }
+}
+
+#[test]
+fn mesh_span_checks_offsets_counts_alignment_and_partial_faces() {
+    let mut mesh = json::Owned::from_bytes(br#"{"offset":2,"count":3,"triangles":1}"#).unwrap();
+    let span = MeshSpan::read(mesh.view()).unwrap();
+    let mut words = [0i16; 14];
+    words[1] = -34;
+    words[10] = -1;
+    assert!(span.split(&words[..12]).is_none());
+    let mut library = Library {
+        models: words.as_mut_ptr().cast(),
+        bytes: std::mem::size_of_val(&words),
+        ..Default::default()
+    };
+    // SAFETY: this test owns all 14 words. The shortened descriptors
+    // stay inside that allocation and are rejected before any read.
+    unsafe {
+        let data = span.load(&library).unwrap();
+        let (xyz, indices) = span.split(data.as_slice()).unwrap();
+        assert_eq!(
+            (xyz.len(), indices.len(), xyz[0], indices[0] as u16),
+            (9, 4, -34, 65535)
+        );
+        library.bytes -= 1;
+        assert!(span.load(&library).is_none());
+        library.models = library.models.add(1);
+        mesh.edit().set_number(c"offset", 0.);
+        assert!(MeshSpan::read(mesh.view())
+            .unwrap()
+            .load(&library)
+            .is_none());
+    }
+    for (name, value) in [
+        (c"offset", -2.),
+        (c"offset", 3.),
+        (c"offset", 0.5),
+        (c"offset", 1e30),
+        (c"count", 0.),
+        (c"count", 1.5),
+        (c"triangles", -1.),
+        (c"triangles", 1e30),
+    ] {
+        let mut draft = mesh.view().duplicate().unwrap();
+        draft.edit().set_number(name, value);
+        assert!(MeshSpan::read(draft.view()).is_none());
+    }
+}
+
+struct CatalogObject<'a> {
+    lookup: SurfaceLookup<'a>,
+    definition: PlanRef<'a>,
+    variant: PlanRef<'a>,
+    item: PlanRef<'a>,
+    wall: PlanRef<'a>,
+}
+
+impl CatalogObject<'_> {
+    fn terrain_base<'a>(
+        &self,
+        level: PlanRef<'_>,
+        ground: impl FnOnce() -> Option<TerrainView<'a>>,
+        base: f64,
+    ) -> f64 {
+        let plan = self.lookup.plan;
+        if self.wall.is_null()
+            && self.definition.is(c"layer", c"plants")
+            && level.same_node(first_site_floor(plan))
+            && self.item.field(c"props").option(c"followTerrain", true)
+        {
+            let grade = plan.settings().number(c"grade", site_grade(plan));
+            return ground().map_or(grade - 0.6, |g| g.landscape(self.item.xy()))
+                + self.item.num(c"elevation");
+        }
+        base
+    }
+
+    fn finishes(&self, out: &mut SceneOutput<'_>, slots: PlanRef<'_>) -> Vec<Option<(u32, bool)>> {
+        let free = self.wall.is_null();
+        let def = self.definition;
+        let dark = free
+            && def.has(c"lights")
+            && !LightState::read(current_light_set(self.lookup.plan), self.item).on;
+        let has_host = !self.item.field(c"host").id().is_empty();
+        let fx = def.has(c"fx");
+        let props = self.item.field(c"props");
+        slots
+            .children()
+            .map(|entry| {
+                let raw = entry.as_text();
+                let name = raw.to_bytes();
+                let slot = match name {
+                    b"flame-glow" => c"flame",
+                    b"flameCore-glow" => c"flameCore",
+                    b"bulb" if dark => c"bulbOff",
+                    b"lens" if dark => c"lensOff",
+                    _ => raw,
+                };
+                let mut material = if free {
+                    def.field(c"slots").text(slot)
+                } else {
+                    slot
+                };
+                if dark && matches!(material.to_bytes(), b"" | b"light-bulb" | b"light-diffuser") {
+                    material = c"glass-frosted";
+                }
+                // Keep the lookup order, including hidden parts, because it
+                // determines material indices in exported models.
+                let rgb = out.surface(slot, material, 13153436);
+                let replacement = self.lookup.override_for(out.owner(), slot);
+                let actual = if replacement.is_empty() {
+                    material
+                } else {
+                    replacement
+                };
+                let hidden = rgb == u32::MAX
+                    || (has_host && name == b"fixtures-countertop-mask")
+                    || (fx
+                        && ((!props.option(c"fire", true)
+                            && (name.starts_with(b"flame") || name.starts_with(b"embers")))
+                            || (!props.option(c"pad", true) && name == b"pad")
+                            || (!props.option(c"mantel", true) && name == b"mantel")));
+                (!hidden).then_some((rgb, actual == c"glass-clear"))
+            })
+            .collect()
+    }
+
+    fn emit(&self, out: &mut SceneOutput<'_>, base: f64, positions: &[i16], faces: &[i16]) {
+        let SymbolTransform {
+            center,
+            rotation,
+            sx,
+            mut sy,
+        } = SymbolTransform::read(self.wall, self.item, self.variant);
+        let sizes = if self.wall.is_null() {
+            self.variant
+        } else {
+            self.definition.field(c"defaults")
+        };
+        let sz = self.item.num(c"height") / sizes.num(c"height").max(0.01);
+        if !self.wall.is_null() {
+            let sign = if sy < 0. { -1. } else { 1. };
+            sy = sign * self.wall.num(c"thickness") / 6.;
+        }
+        let mesh = self.variant.field(c"mesh");
+        let vertices = catalog_vertices(
+            positions,
+            center,
+            rotation,
+            base,
+            mesh.num(c"scale"),
+            [sx, sy, sz],
+        );
+        let finishes = self.finishes(out, mesh.field(c"slots"));
+        let reverse = sx * sy * sz < 0.;
+        for face in faces.chunks_exact(4) {
+            let Some((points, slot)) = catalog_face(face, &vertices, reverse) else {
+                continue;
+            };
+            if let Some(&Some((rgb, glass))) = finishes.get(slot) {
+                out.catalog_triangle(points, rgb, glass);
+            }
+        }
+    }
+}
+
+/// # Safety
+/// Use a live scene and matching callback context. Its catalog buffers,
+/// drawing and terrain must remain readable across nested output. The
+/// material owner (the proxy when present) outlives the material book.
 #[no_mangle]
-pub unsafe extern "C" fn catalog_mesh(s: *mut Scene, o: *mut Json, w: *mut Json, mut base: f64) {
-    let def: *mut Json = definition((*s).lib, o);
-    // SAFETY: the catalog, object and optional host are readable for this pass.
-    let (item, wall, style) = unsafe {
+pub unsafe extern "C" fn catalog_mesh(s: *mut Scene, o: *mut Json, w: *mut Json, base: f64) {
+    let Some(ptr) = std::ptr::NonNull::new(s) else {
+        return;
+    };
+    // SAFETY: copy the pass inputs before any external callback. The
+    // scene itself must never be borrowed during a triangle emission.
+    let (library, plan, level, ground, owner) = unsafe {
+        let scene = ptr.as_ref();
         (
-            PlanRef::from_raw(o),
-            PlanRef::from_raw(w),
-            PlanRef::from_raw(def),
+            scene.lib,
+            scene.plan,
+            scene.level,
+            scene.ground,
+            if scene.proxy.is_null() {
+                o
+            } else {
+                scene.proxy
+            },
         )
     };
-    let selected = catalog_variant(style, item);
-    let variant = selected.as_ptr().cast_mut();
-    let m: *mut Json = get(variant, c"mesh".as_ptr().cast_mut());
-    let slots: *mut Json = get(m, c"slots".as_ptr().cast_mut());
-    if w.is_null()
-        && (is(
-            def,
-            c"layer".as_ptr().cast_mut(),
-            c"plants".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        && (*s).level == site_floor((*s).plan)
-        && (option(
-            get(o, c"props".as_ptr().cast_mut()),
-            c"followTerrain".as_ptr().cast_mut(),
-            true,
-        ) as i32)
-            != 0
-    {
-        let plan = PlanRef::from_raw((*s).plan);
-        let grade = plan.settings().number(c"grade", site_grade(plan));
-        let ground = (*s)
-            .ground
-            .as_ref()
-            .and_then(|header| TerrainView::read(header));
-        let object = PlanRef::from_raw(o);
-        base = ground.map_or(grade - 0.6, |g| g.landscape(object.xy())) + object.num(c"elevation");
-    }
-    if w.is_null() && !get(def, c"plant".as_ptr().cast_mut()).is_null() {
-        plant_model(s, o, def, base);
+    let (lookup, item, wall, level) = unsafe {
+        (
+            SurfaceLookup::read(library, plan),
+            PlanRef::from_raw(o),
+            PlanRef::from_raw(w),
+            PlanRef::from_raw(level),
+        )
+    };
+    let definition = catalog_definition(lookup.library, item);
+    let variant = catalog_variant(definition, item);
+    let object = CatalogObject {
+        lookup,
+        item,
+        wall,
+        definition,
+        variant,
+    };
+    // SAFETY: only a terrain-following plant reads the terrain of this
+    // pass. The view ends before the first output callback can run.
+    let base = object.terrain_base(
+        level,
+        || unsafe { ground.as_ref().and_then(|g| TerrainView::read(g)) },
+        base,
+    );
+    if wall.is_null() && definition.has(c"plant") {
+        // SAFETY: the plant generator receives the live catalog entry
+        // and the actual placement, even when there is a material proxy.
+        unsafe { plant_model(s, o, definition.as_ptr().cast_mut(), base) };
         return;
     }
-    let n: i32 = num(m, c"count".as_ptr().cast_mut()) as i32;
-    let nt: i32 = num(m, c"triangles".as_ptr().cast_mut()) as i32;
-    let stock: bool =
-        (get(m, c"stockOffset".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
-    let models: *mut u8 = if (stock as i32) != 0 {
-        (*s).lib.stock
-    } else {
-        (*s).lib.models
-    };
-    let bytes: usize = if (stock as i32) != 0 {
-        (*s).lib.stock_bytes
-    } else {
-        (*s).lib.bytes
-    };
-    let offset: usize = num(
-        m,
-        if (stock as i32) != 0 {
-            c"stockOffset".as_ptr().cast_mut()
-        } else {
-            c"offset".as_ptr().cast_mut()
-        },
-    ) as usize;
-    if (models.is_null()
-        || n <= 0
-        || nt <= 0
-        || offset > bytes
-        || (offset & 1usize) != 0
-        || (6u32 as usize) * (n as usize) + (8u32 as usize) * (nt as usize) > bytes - offset)
-    {
-        if w.is_null() && def.is_null() {
-            let q = footprint_points(
-                xy(o),
-                num(o, c"rotation".as_ptr().cast_mut()),
-                num(o, c"width".as_ptr().cast_mut()),
-                num(o, c"depth".as_ptr().cast_mut()),
+    // SAFETY: the caller keeps the material owner and callback context
+    // alive, including any parent item used in place of this component.
+    let mut out = unsafe { SceneOutput::bind(s, owner) };
+    let Some(span) = MeshSpan::read(variant.field(c"mesh")) else {
+        if wall.is_null() && definition.is_null() {
+            let points = footprint_points(
+                item.xy(),
+                item.num(c"rotation"),
+                item.num(c"width"),
+                item.num(c"depth"),
             );
-            block(
-                s,
-                q,
-                base,
-                base + num(o, c"height".as_ptr().cast_mut()),
-                12168337u32,
-                12168337u32,
-            );
+            out.block(points, base, base + item.num(c"height"), 12168337);
         }
         return;
-    }
-    let SymbolTransform {
-        center,
-        rotation: r,
-        sx,
-        mut sy,
-    } = SymbolTransform::read(wall, item, selected);
-    let sz: f64 = num(o, c"height".as_ptr().cast_mut())
-        / fmax(
-            0.01f64,
-            num(
-                if !w.is_null() {
-                    get(def, c"defaults".as_ptr().cast_mut())
-                } else {
-                    variant
-                },
-                c"height".as_ptr().cast_mut(),
-            ),
-        );
-    if !w.is_null() {
-        sy = ((((if sy < 0.0f64 { (-1i32) } else { 1 }) as f64)
-            * num(w, c"thickness".as_ptr().cast_mut()))
-            / 6.0f64);
-    }
-    let word_count = 3 * n as usize + 4 * nt as usize;
-    // Keep the cache reference alive through nested render callbacks.
-    let cached;
-    let words = if stock {
-        let Some(mesh) = crate::files::cached_stock_mesh(offset, word_count * 2) else {
-            return;
-        };
-        cached = mesh;
-        &cached[..]
-    } else {
-        // SAFETY: original models live in the library for the whole draw.
-        // The bounds check above covers every vertex and face in this slice.
-        let start = unsafe { models.add(offset).cast::<i16>() };
-        if !start.is_aligned() {
-            return;
-        }
-        unsafe { std::slice::from_raw_parts(start, word_count) }
     };
-    let (positions, triangles) = words.split_at(3 * n as usize);
-    let scale = num(m, c"scale".as_ptr().cast_mut());
-    let verts = catalog_vertices(positions, center, r, base, scale, [sx, sy, sz]);
-
-    let dark: bool = w.is_null()
-        && !get(def, c"lights".as_ptr().cast_mut()).is_null()
-        && !light_state((*s).plan, o, null_mut::<f64>());
-    let slot_count = count(slots);
-    let mut finishes = Vec::with_capacity(slot_count as usize);
-    let has_host = *id(get(o, c"host".as_ptr().cast_mut())) != 0;
-    let fx = !get(def, c"fx".as_ptr().cast_mut()).is_null();
-    let props = get(o, c"props".as_ptr().cast_mut());
-    for i in 0..slot_count {
-        let raw = str(at(slots, i));
-        // SAFETY: str returns a terminated slot name in the live catalog.
-        let name = unsafe { std::ffi::CStr::from_ptr(raw) }.to_bytes();
-        let slot = match name {
-            b"flame-glow" => c"flame".as_ptr().cast_mut(),
-            b"flameCore-glow" => c"flameCore".as_ptr().cast_mut(),
-            b"bulb" if dark => c"bulbOff".as_ptr().cast_mut(),
-            b"lens" if dark => c"lensOff".as_ptr().cast_mut(),
-            _ => raw,
-        };
-        let mut mat = if w.is_null() {
-            text(get(def, c"slots".as_ptr().cast_mut()), slot)
-        } else {
-            slot
-        };
-        if dark
-            && (*mat == 0
-                || strcmp(mat, c"light-bulb".as_ptr().cast_mut()) == 0
-                || strcmp(mat, c"light-diffuser".as_ptr().cast_mut()) == 0)
-        {
-            mat = c"glass-frosted".as_ptr().cast_mut();
-        }
-        let rgb = surface_finish(s, o, slot, mat, 13153436);
-        let owner = if (*s).proxy.is_null() { o } else { (*s).proxy };
-        let replacement = surface_override((*s).plan, owner, slot);
-        let actual = if *replacement != 0 { replacement } else { mat };
-        let glass = strcmp(actual, c"glass-clear".as_ptr().cast_mut()) == 0;
-        let hidden = rgb == u32::MAX
-            || (has_host && name == b"fixtures-countertop-mask")
-            || (fx
-                && ((!option(props, c"fire".as_ptr().cast_mut(), true)
-                    && (name.starts_with(b"flame") || name.starts_with(b"embers")))
-                    || (!option(props, c"pad".as_ptr().cast_mut(), true) && name == b"pad")
-                    || (!option(props, c"mantel".as_ptr().cast_mut(), true) && name == b"mantel")));
-        finishes.push((!hidden).then_some((rgb, glass)));
-    }
-    let reverse = sx * sy * sz < 0.0;
-    for face in triangles.chunks_exact(4) {
-        let Some((points, slot)) = catalog_face(face, &verts, reverse) else {
-            continue;
-        };
-        let Some(&Some((rgb, glass))) = finishes.get(slot) else {
-            continue;
-        };
-        let emit = if glass && !(*s).glass.is_null() {
-            (*s).glass
-        } else {
-            (*s).triangle
-        };
-        emit.emit((*s).user, points[0], points[1], points[2], rgb);
-    }
+    // SAFETY: the scene owns the base buffer through this pass. The
+    // decoded stock frame holds a strong reference during nested draws.
+    let Some(data) = (unsafe { span.load(&library) }) else {
+        return;
+    };
+    let Some((positions, faces)) = span.split(data.as_slice()) else {
+        return;
+    };
+    object.emit(&mut out, base, positions, faces);
 }
 
 fn catalog_vertices(
@@ -1659,8 +1794,9 @@ mod output {
     impl<'a> SceneOutput<'a> {
         /// # Safety
         /// The scene and its callbacks satisfy scene_build for this pass. The
-        /// initial owner is null or a node of the scene plan, which stays live
-        /// through both this pass and any use of the resulting material book.
+        /// initial owner is null or readable throughout this pass. When a
+        /// book is present the material owner also lives through every use
+        /// of that book, including a permanent proxy for temporary geometry.
         pub(crate) unsafe fn bind(scene: *mut Scene, owner: *mut Json) -> Self {
             let ptr = std::ptr::NonNull::new(scene).expect("live scene");
             // SAFETY: the scene and owner belong to the active build. Do not
@@ -1761,9 +1897,22 @@ mod output {
         }
 
         pub(crate) fn triangle(&mut self, a: V3, b: V3, c: V3, color: u32) {
-            // SAFETY: bind ties this pass to a writable scene with a live
-            // callback and context. No scene borrow crosses the callback.
-            let (sink, user) = unsafe { (self.scene.as_ref().triangle, self.scene.as_ref().user) };
+            self.catalog_triangle([a, b, c], color, false);
+        }
+
+        pub(super) fn catalog_triangle(&mut self, [a, b, c]: [V3; 3], color: u32, glass: bool) {
+            // SAFETY: bind ties this pass to a live callback and context.
+            // Resolve them afresh for each face and release the scene
+            // borrow before the callback can reenter another pass.
+            let (sink, user) = unsafe {
+                let scene = self.scene.as_ref();
+                let sink = if glass && !scene.glass.is_null() {
+                    scene.glass
+                } else {
+                    scene.triangle
+                };
+                (sink, scene.user)
+            };
             unsafe { sink.emit(user, a, b, c, color) };
         }
 
