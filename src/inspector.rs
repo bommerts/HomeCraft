@@ -86,7 +86,7 @@ pub(crate) struct ChoicePrompt {
     entries: Vec<ListChoice>,
     selected: i32,
     generate: Option<Box<dyn Fn(&[u16]) -> Vec<ListChoice>>>,
-    layout: DialogLayout,
+    layout: DialogFrame,
 }
 
 impl ChoicePrompt {
@@ -102,7 +102,7 @@ impl ChoicePrompt {
             entries,
             selected,
             generate: None,
-            layout: DialogLayout::default(),
+            layout: DialogFrame::default(),
         }
     }
 
@@ -795,7 +795,7 @@ const LIST_SASH: i32 = 40;
 const PREVIEW_SASH: i32 = 41;
 #[derive(Copy, Clone, Default)]
 struct InspectorColumns {
-    pub frame: DialogLayout,
+    pub frame: DialogFrame,
     pub compact: bool,
     pub list_width: i32,
     pub preview_width: i32,

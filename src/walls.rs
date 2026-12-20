@@ -4035,7 +4035,7 @@ fn changing_wall_length_keeps_the_chosen_point_fixed() {
 // Only the modal registration owns a reference to this draft. A list selection
 // is an index, never a pointer into an array that can be compacted or replaced.
 struct TypeEditor {
-    layout: DialogLayout,
+    layout: DialogFrame,
     host: *mut c_void,
     list: *mut c_void,
     grid: *mut c_void,
@@ -4167,7 +4167,7 @@ impl TypeEditor {
             layer: 0,
             headline_dirty: false,
             original_width: [0; 80],
-            layout: DialogLayout::default(),
+            layout: DialogFrame::default(),
             host: null_mut(),
             list: null_mut(),
             grid: null_mut(),

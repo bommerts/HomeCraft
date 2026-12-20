@@ -2167,7 +2167,7 @@ pub unsafe extern "C" fn room_summary() -> *mut Json {
 }
 
 struct AreaReport {
-    layout: DialogLayout,
+    layout: DialogFrame,
     summary: json::Owned,
     labels: std::collections::HashMap<CString, CString>,
     units: i32,
@@ -2247,7 +2247,7 @@ impl AreaReport {
         }
         Self {
             summary,
-            layout: DialogLayout::default(),
+            layout: DialogFrame::default(),
             units: plan_units(drawing),
             labels,
             level,
@@ -5385,7 +5385,7 @@ impl TypeForm {
 }
 
 struct RoomTypePanel {
-    layout: DialogLayout,
+    layout: DialogFrame,
     // A room inspector lends its private model by value. A top-level
     // editor reads the live plan afresh for each accepted undo step.
     draft: Option<json::Owned>,
@@ -5850,7 +5850,7 @@ unsafe fn type_editor(
         return (draft, None);
     };
     let panel = RoomTypePanel {
-        layout: DialogLayout::default(),
+        layout: DialogFrame::default(),
         draft,
         types: json::Owned::empty_array(),
         initial: initial.map(CStr::to_owned),

@@ -1102,7 +1102,7 @@ impl CadLayers {
             draft,
             mode,
             targets: Vec::new(),
-            layout: DialogLayout::default(),
+            layout: DialogFrame::default(),
         }
     }
 }
@@ -1112,7 +1112,7 @@ pub(crate) struct LayerForm {
     draft: json::Owned,
     mode: CadMapping,
     targets: Vec<Target>,
-    layout: DialogLayout,
+    layout: DialogFrame,
 }
 
 /// A plan layer that imported layers can be mapped to.

@@ -1978,7 +1978,7 @@ struct DeleteDialog {
     pub rows: *mut Json,
     pub keys: *mut Json,
     pub updating: bool,
-    pub layout: DialogLayout,
+    pub layout: DialogFrame,
 }
 static delete_controls: [DialogAnchor; 7] = [
     DialogAnchor {

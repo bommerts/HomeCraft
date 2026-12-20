@@ -489,7 +489,7 @@ impl PlantEntry {
 }
 
 struct PlantChooser {
-    layout: DialogLayout,
+    layout: DialogFrame,
     criteria: Vec<Criterion>,
     entries: Vec<PlantEntry>,
     selected: Option<usize>,
@@ -532,7 +532,7 @@ impl PlantChooser {
             });
         }
         Self {
-            layout: DialogLayout::default(),
+            layout: DialogFrame::default(),
             criteria: criteria_for(lib),
             entries,
             selected: current,

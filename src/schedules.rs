@@ -2196,7 +2196,7 @@ fn schedule_edits_keep_row_limits_only_for_the_same_schedule() {
 struct ScheduleDialog {
     pub table: *mut Json,
     pub index: i32,
-    pub layout: DialogLayout,
+    pub layout: DialogFrame,
     pub sources: *mut Json,
     pub locate: *mut Json,
 }

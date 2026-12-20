@@ -3216,7 +3216,7 @@ fn a_draft_keeps_the_last_accepted_point_as_the_short_leg_anchor() {
 /// A dialog owns each editable path and all samples for the active row.
 /// An edit can replace the whole row without invalidating the other rows.
 struct PathForm {
-    layout: DialogLayout,
+    layout: DialogFrame,
     paths: Vec<Owned>,
     index: Option<usize>,
     generation: u32,
@@ -3669,7 +3669,7 @@ unsafe fn choose_path(cmd: i32) -> Option<Owned> {
         .or_else(|| paths.children().position(|p| p.is(c"levelId", floor)))
         .or(Some(0));
     let form = PathForm {
-        layout: DialogLayout::default(),
+        layout: DialogFrame::default(),
         paths: paths
             .children()
             .map(PlanRef::duplicate)

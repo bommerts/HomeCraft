@@ -2034,7 +2034,7 @@ struct DeviceTable {
     rows: Vec<DeviceRow>,
     generation: u32,
     preview: CatalogPreview,
-    layout: DialogLayout,
+    layout: DialogFrame,
 }
 
 impl DeviceTable {
@@ -2047,7 +2047,7 @@ impl DeviceTable {
             rows: Vec::new(),
             generation: 0,
             preview: CatalogPreview::default(),
-            layout: DialogLayout::default(),
+            layout: DialogFrame::default(),
         }
     }
 

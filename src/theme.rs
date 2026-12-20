@@ -1126,6 +1126,10 @@ mod dialogs {
         }
     }
 
+    pub(super) fn ticket(h: *mut c_void) -> Option<i64> {
+        lookup(h, 0, 0).map(|entry| entry.ticket)
+    }
+
     // Never hold a borrow of the stack over a system call or client handler.
     fn lookup(h: *mut c_void, msg: u32, arg: i64) -> Option<Rc<Dialog>> {
         if h.is_null() {
@@ -1295,11 +1299,15 @@ mod dialogs {
             assert!(first.window().is_none());
             let held = lookup(h, 272, first.registration.0.ticket).unwrap();
             let old = first.window().unwrap();
+            let frame = FrameOwner::capture(h);
+            assert!(frame.current());
             assert!(old.is_live());
             lookup(h, 130, 0).unwrap();
             let second = ModelessDialog::new(234, |_, _, _, _| 0).unwrap();
             lookup(h, 272, second.registration.0.ticket).unwrap();
             assert!(second.window().unwrap().is_live());
+            assert!(FrameOwner::capture(h).current());
+            assert!(!frame.current());
             assert!(!old.is_live());
             assert!(first.window().is_none() && held.binding.get() == Binding::Closed);
             lookup(h, 130, 0).unwrap();
@@ -3734,37 +3742,96 @@ fn cell_editor_stays_below_the_header_and_inside_the_list() {
     .is_none());
 }
 
-/// Measure a dialog using anchors that outlive every window message.
-/// The native caller of measure_layout has to provide this lifetime itself.
+/// Dialog handles can be reused while a child processes WM_SIZE.
+/// Tie a measured frame to the registration which supplied the handle.
+#[derive(Clone, Copy, Default)]
+struct FrameOwner {
+    handle: *mut c_void,
+    ticket: Option<i64>,
+}
+
+impl FrameOwner {
+    fn capture(handle: *mut c_void) -> Self {
+        Self {
+            handle,
+            ticket: dialogs::ticket(handle),
+        }
+    }
+    fn current(self) -> bool {
+        if self.handle.is_null() {
+            return false;
+        }
+        if let Some(ticket) = self.ticket {
+            return dialogs::ticket(self.handle) == Some(ticket);
+        }
+        // SAFETY: foreign native dialogs have no registered ticket. This
+        // handle check does not access a window procedure or client data.
+        dialogs::ticket(self.handle).is_none() && unsafe { IsWindow(self.handle) } != 0
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AnchoredDialog<'a> {
+    owner: FrameOwner,
+    pub(crate) size: tagSIZE,
+    pub(crate) dpi: i32,
+    anchors: Option<&'a [DialogAnchor]>,
+    base: [tagRECT; 32],
+}
+
+/// Rust dialog resources keep static anchor tables. A borrowed native
+/// table is copied into a local array for a single dispatch instead.
+pub(crate) type DialogFrame = AnchoredDialog<'static>;
+
+impl<'a> AnchoredDialog<'a> {
+    fn empty(owner: FrameOwner, anchors: &'a [DialogAnchor]) -> Self {
+        let mut result = Self {
+            owner,
+            ..Self::default()
+        };
+        result.anchors = Some(&anchors[..anchors.len().min(result.base.len())]);
+        result
+    }
+
+    /// # Safety
+    /// The caller owns the dialog on this UI thread. Capture the child
+    /// positions before any resize, without borrowing the caller's form.
+    unsafe fn measure(h: *mut c_void, anchors: &'a [DialogAnchor]) -> Self {
+        let owner = FrameOwner::capture(h);
+        let mut result = Self::empty(owner, anchors);
+        let mut client = tagRECT::default();
+        if !owner.current() || unsafe { GetClientRect(h, &mut client) } == 0 {
+            return result;
+        }
+        result.size = tagSIZE {
+            cx: client.right,
+            cy: client.bottom,
+        };
+        result.dpi = unsafe { window_dpi(h) };
+        for (anchor, rect) in anchors.iter().zip(&mut result.base) {
+            if !owner.current() {
+                break;
+            }
+            // SAFETY: each output is a local RECT. Its two POINTs are
+            // mapped together while the original dialog is still live.
+            unsafe {
+                let child = GetDlgItem(h, anchor.id);
+                if !child.is_null() && GetWindowRect(child, rect) != 0 {
+                    MapWindowPoints(null_mut(), h, std::ptr::from_mut(rect).cast(), 2);
+                }
+            }
+        }
+        result
+    }
+}
+
+/// # Safety
+/// The editor thread supplies a live dialog for this resource.
 pub(crate) unsafe fn dialog_layout(
     h: *mut c_void,
     anchors: &'static [DialogAnchor],
-) -> DialogLayout {
-    // SAFETY: static table and a live dialog on the current UI thread.
-    unsafe { measure_layout(h, anchors) }
-}
-
-unsafe fn measure_layout(h: *mut c_void, anchors: &[DialogAnchor]) -> DialogLayout {
-    let mut r = tagRECT::default();
-    let mut layout = DialogLayout::default();
-    let count = anchors.len().min(layout.base.len());
-    // SAFETY: all output rectangles are local. No dialog state is borrowed
-    // while asking Windows for a child window's coordinates.
-    unsafe {
-        GetClientRect(h, &mut r);
-        layout.size = tagSIZE {
-            cx: r.right,
-            cy: r.bottom,
-        };
-        layout.dpi = window_dpi(h);
-        layout.anchors = anchors.as_ptr();
-        layout.count = count as i32;
-        for (anchor, rect) in anchors.iter().zip(&mut layout.base) {
-            GetWindowRect(GetDlgItem(h, anchor.id), rect);
-            MapWindowPoints(null_mut(), h, std::ptr::from_mut(rect).cast(), 2);
-        }
-    }
-    layout
+) -> DialogFrame {
+    unsafe { DialogFrame::measure(h, anchors) }
 }
 
 /// # Safety
@@ -3781,16 +3848,24 @@ pub unsafe extern "C" fn init_dialog_layout(
         return;
     }
     let count = (count.max(0) as usize).min(DialogLayout::default().base.len());
-    // SAFETY: validated nonempty range under the caller's lifetime contract.
     let items = if count == 0 || anchors.is_null() {
         &[][..]
     } else {
+        // SAFETY: bounded by the native table contract above.
         unsafe { std::slice::from_raw_parts(anchors, count) }
     };
-    // SAFETY: write the complete value after all synchronous calls return.
+    let frame = unsafe { AnchoredDialog::measure(h, items) };
+    // SAFETY: the native host keeps its own table and receives a complete
+    // record with the original field order and capacity.
     unsafe {
-        layout.write(measure_layout(h, items));
-    }
+        layout.write(DialogLayout {
+            size: frame.size,
+            dpi: frame.dpi,
+            anchors: items.as_ptr(),
+            count: items.len() as i32,
+            base: frame.base,
+        })
+    };
 }
 
 fn anchored_rect(
@@ -3842,34 +3917,53 @@ pub unsafe extern "C" fn size_dialog(
     if layout.is_null() || !matches!(msg, 5 | 36) {
         return false;
     }
-    // SAFETY: the host provides a readable layout. Copy it before reentry.
-    unsafe { resize_dialog(h, layout.read(), msg, wp, lp) }
+    // SAFETY: the host provides a readable layout. Copy every input
+    // before moving a child, which can destroy the owning window.
+    let native = unsafe { layout.read() };
+    let Ok(count) = usize::try_from(native.count) else {
+        return false;
+    };
+    if count > native.base.len() || (count != 0 && native.anchors.is_null()) {
+        return false;
+    }
+    let mut anchors = [DialogAnchor { id: 0, flags: 0 }; 32];
+    if count != 0 {
+        // SAFETY: the host contract keeps this checked prefix readable.
+        anchors[..count]
+            .copy_from_slice(unsafe { std::slice::from_raw_parts(native.anchors, count) });
+    }
+    let frame = AnchoredDialog {
+        owner: FrameOwner::capture(h),
+        size: native.size,
+        dpi: native.dpi,
+        anchors: Some(&anchors[..count]),
+        base: native.base,
+    };
+    unsafe { resize_dialog(h, frame, msg, wp, lp) }
 }
 
+/// # Safety
+/// The UI thread forwards this dialog's actual WM_SIZE or WM_GETMINMAXINFO
+/// message. The latter supplies a writable MINMAXINFO for this callback.
 pub(crate) unsafe fn resize_dialog(
     h: *mut c_void,
-    layout: DialogLayout,
+    layout: AnchoredDialog<'_>,
     msg: u32,
     wp: u64,
     lp: i64,
 ) -> bool {
-    if !matches!(msg, 5 | 36) || layout.size.cx <= 0 || layout.dpi <= 0 || (msg == 5 && wp == 1) {
+    if !matches!(msg, 5 | 36)
+        || layout.size.cx <= 0
+        || layout.dpi <= 0
+        || (msg == 5 && wp == 1)
+        || h != layout.owner.handle
+        || !layout.owner.current()
+    {
         return false;
     }
-    let Ok(count) = usize::try_from(layout.count) else {
+    let Some(anchors) = layout.anchors else {
         return false;
     };
-    if count > layout.base.len() || (count != 0 && layout.anchors.is_null()) {
-        return false;
-    }
-    // MoveWindow may send messages that close the dialog or replace its
-    // layout. Finish reading *all* caller-owned data before calling Windows.
-    let mut anchors = [DialogAnchor { id: 0, flags: 0 }; 32];
-    if count > 0 {
-        // SAFETY: init_dialog_layout's table contract, bounded above.
-        anchors[..count]
-            .copy_from_slice(unsafe { std::slice::from_raw_parts(layout.anchors, count) });
-    }
     // SAFETY: the callback supplies a live dialog and native message arguments.
     let dpi = unsafe { window_dpi(h) };
     let width = MulDiv(layout.size.cx, dpi, layout.dpi);
@@ -3906,7 +4000,10 @@ pub(crate) unsafe fn resize_dialog(
     }
     let dx = client.right.saturating_sub(width);
     let dy = client.bottom.saturating_sub(height);
-    for (anchor, base) in anchors[..count].iter().zip(layout.base) {
+    for (anchor, base) in anchors.iter().zip(layout.base) {
+        if !layout.owner.current() {
+            break;
+        }
         let r = anchored_rect(base, anchor.flags, dpi, layout.dpi, dx, dy);
         // SAFETY: obtain each child immediately before use. No pointers to
         // the original layout or its owner are used after MoveWindow.
@@ -3948,6 +4045,20 @@ fn anchor_resizing_preserves_dpi_rounding_and_move_flags() {
 }
 
 #[test]
+fn borrowed_dialog_anchors_use_only_the_native_control_capacity() {
+    let anchors = [DialogAnchor {
+        id: 2,
+        flags: GROW_X,
+    }; 40];
+    let owner = FrameOwner::default();
+    let frame = AnchoredDialog::empty(owner, &anchors);
+    assert_eq!(frame.anchors.unwrap().len(), 32);
+    assert_eq!(frame.base.len(), 32);
+    let empty = AnchoredDialog::empty(owner, &[]);
+    assert!(empty.anchors.unwrap().is_empty());
+}
+
+#[test]
 fn invalid_anchor_counts_do_not_dereference_the_table() {
     let mut layout = DialogLayout {
         size: tagSIZE { cx: 12, cy: 12 },
@@ -3958,6 +4069,6 @@ fn invalid_anchor_counts_do_not_dereference_the_table() {
         layout.count = count;
         // SAFETY: no table is present and the counts must be rejected before
         // touching the handle or reading any items.
-        assert!(!unsafe { resize_dialog(null_mut(), layout, 5, 0, 0) });
+        assert!(!unsafe { size_dialog(null_mut(), &layout, 5, 0, 0) });
     }
 }

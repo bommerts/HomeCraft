@@ -4816,7 +4816,7 @@ pub unsafe extern "C" fn cabinet_rows(p: *mut Json, o: *mut Json) -> *mut Json {
 struct FaceEditor {
     pub host: *mut c_void,
     pub list: *mut c_void,
-    pub layout: DialogLayout,
+    pub layout: DialogFrame,
     pub draft: *mut Json,
     pub rows: *mut Json,
     pub c: Cabinet,

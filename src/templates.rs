@@ -2734,7 +2734,7 @@ impl TemplateSelection {
 
 #[derive(Default)]
 struct TemplateDialog {
-    layout: DialogLayout,
+    layout: DialogFrame,
     rows: Vec<TemplateRow>,
     displayed: Option<TemplateKey>,
     generation: u32,

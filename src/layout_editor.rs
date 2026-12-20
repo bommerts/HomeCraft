@@ -678,7 +678,7 @@ struct SheetPreview {
     page: i32,
     quick: bool,
     fit: bool,
-    controls: DialogLayout,
+    controls: DialogFrame,
 }
 
 impl SheetPreview {
@@ -911,7 +911,7 @@ unsafe fn open_preview(owner: *mut c_void, layout: Option<json::Owned>, page: i3
         layout: layout.unwrap_or_else(json::Owned::empty_object),
         page: page.clamp(0, (count - 1).max(0)),
         fit: false,
-        controls: DialogLayout::default(),
+        controls: DialogFrame::default(),
     };
     unsafe { run_form(owner, 211, preview, SheetPreview::message) };
 }
@@ -1041,7 +1041,7 @@ struct SheetEditor {
     draft_stamp: u64,
     document_stamp: u64,
     drawing: Option<DrawingMark>,
-    frame: DialogLayout,
+    frame: DialogFrame,
     refresh_panels: bool,
 }
 
@@ -1080,7 +1080,7 @@ impl SheetEditor {
             draft_stamp: 0,
             document_stamp: 0,
             drawing: None,
-            frame: DialogLayout::default(),
+            frame: DialogFrame::default(),
             refresh_panels: false,
         };
         switch_sheet(&mut editor, page);

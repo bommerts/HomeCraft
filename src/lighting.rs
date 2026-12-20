@@ -1656,7 +1656,7 @@ impl SourceRows {
 
 struct SourceTable {
     rows: RefCell<SourceRows>,
-    layout: Cell<DialogLayout>,
+    layout: Cell<DialogFrame>,
     dispatching: Cell<bool>,
 }
 
@@ -3509,7 +3509,7 @@ impl SetChange {
 struct LightTable {
     changes: RefCell<LightEdit>,
     view: RefCell<Option<Rc<LightView>>>,
-    layout: Cell<DialogLayout>,
+    layout: Cell<DialogFrame>,
     editing: RefCell<Option<Rc<CellEditor>>>,
     dispatching: Cell<bool>,
 }

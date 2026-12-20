@@ -869,7 +869,7 @@ struct TreeRow {
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct DefaultTree {
-    pub layout: DialogLayout,
+    pub layout: DialogFrame,
     pub tree: *mut c_void,
     pub rows: [TreeRow; 128],
     pub n: i32,

@@ -2041,7 +2041,7 @@ unsafe fn profile_shape(
 }
 
 struct ProfilePicker {
-    layout: DialogLayout,
+    layout: DialogFrame,
     profiles: json::Owned,
     folders: Vec<CString>,
     tips: Vec<Vec<u16>>,
@@ -2074,7 +2074,7 @@ impl ProfilePicker {
             tips.push(tip);
         }
         Some(Self {
-            layout: DialogLayout::default(),
+            layout: DialogFrame::default(),
             profiles,
             folders,
             tips,
@@ -2928,7 +2928,7 @@ impl ProfileView<'_> {
 }
 
 struct TrimEditor {
-    layout: DialogLayout,
+    layout: DialogFrame,
     items: json::Owned,
     index: i32,
     covering: bool,
@@ -3298,7 +3298,7 @@ pub(crate) unsafe fn edit_trim_items(
         .field(c"moldings")
         .number(c"chairRailHeight", 34.);
     let state = TrimEditor {
-        layout: DialogLayout::default(),
+        layout: DialogFrame::default(),
         items,
         index: -1,
         covering,
@@ -3691,7 +3691,7 @@ unsafe fn rooms_dialog(covers: bool, reset: bool) {
 }
 
 struct EdgeSelection {
-    layout: DialogLayout,
+    layout: DialogFrame,
     points: std::rc::Rc<[V]>,
     hidden: Vec<bool>,
     units: LengthFormat,
@@ -3706,7 +3706,7 @@ impl EdgeSelection {
             count.saturating_sub(1)
         };
         Self {
-            layout: DialogLayout::default(),
+            layout: DialogFrame::default(),
             points,
             hidden: edge_mask(skip, i32::try_from(edges).unwrap_or(0)),
             units,
@@ -5057,7 +5057,7 @@ mod tests {
     #[test]
     fn trim_moves_check_both_rows_and_keep_copies_independent() {
         let mut editor = TrimEditor {
-            layout: DialogLayout::default(),
+            layout: DialogFrame::default(),
             items: json::Owned::from_bytes(br#"[{"height":5},{"height":9}]"#).unwrap(),
             index: 0,
             covering: false,

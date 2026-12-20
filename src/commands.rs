@@ -1634,7 +1634,7 @@ impl KeyRow {
 
 #[derive(Default)]
 struct KeyDialog {
-    layout: DialogLayout,
+    layout: DialogFrame,
     sort: Option<usize>,
     reverse: bool,
     rows: Vec<KeyRow>,

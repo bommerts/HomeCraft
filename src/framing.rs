@@ -3424,7 +3424,7 @@ impl HeaderTable {
 struct HeaderEdit {
     table: HeaderTable,
     grid: *mut c_void,
-    layout: DialogLayout,
+    layout: DialogFrame,
     generation: u32,
 }
 
@@ -3789,7 +3789,7 @@ unsafe fn header_table(owner: *mut c_void, prepared: Option<HeaderTable>) -> Opt
     let state = Rc::new(RefCell::new(HeaderEdit {
         table,
         grid: null_mut(),
-        layout: DialogLayout::default(),
+        layout: DialogFrame::default(),
         generation: 0,
     }));
     let callback = state.clone();
@@ -3871,7 +3871,7 @@ mod header_tests {
         let state = HeaderEdit {
             table,
             grid: null_mut(),
-            layout: DialogLayout::default(),
+            layout: DialogFrame::default(),
             generation: 2,
         };
         assert_eq!(state.valid_selection(control_tag(2, 0).unwrap()), Some(0));
