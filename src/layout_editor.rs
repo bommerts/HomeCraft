@@ -33,60 +33,42 @@ unsafe fn warning(h: *mut c_void, s: *mut u16) {
     native_prompt(h, s, wide_ptr!("Layout Sheets"), (0 | 48) as u32);
 }
 
-unsafe fn choose_page(
-    h: *mut c_void,
-    layout: *mut Json,
-    current: i32,
-    include_master: bool,
-) -> i32 {
-    let a: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-    let rows: *mut Json = node(ARRAY);
+fn page_prompt(layout: PlanRef<'_>, current: i32, include_master: bool) -> ChoicePrompt {
+    let mut rows = Vec::new();
     if include_master {
-        list_row(
-            rows,
-            c"0   Page Template".as_ptr().cast_mut(),
-            c"Items repeated on each page".as_ptr().cast_mut(),
-        );
+        rows.push(ListChoice::new(
+            c"0   Page Template",
+            c"Items repeated on each page",
+            0,
+            true,
+        ))
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(a) {
-            {
-                let s: *mut Json = at(a, i);
-                let mut title: [i8; 1280] = [0; 1280];
-                snprintf(
-                    &raw mut title as *mut i8,
-                    size_of::<[i8; 1280]>(),
-                    c"%s   %s".as_ptr().cast_mut(),
-                    text(s, c"number".as_ptr().cast_mut()),
-                    text(s, c"name".as_ptr().cast_mut()),
-                );
-                list_row(
-                    rows,
-                    &raw mut title as *mut i8,
-                    text(s, c"description".as_ptr().cast_mut()),
-                );
-            }
-            i += 1;
+    for page in layout.field(c"sheets").children() {
+        let mut text = [0; 1280];
+        let parts = [
+            page.text(c"number").to_bytes(),
+            b"   ",
+            page.text(c"name").to_bytes(),
+        ];
+        for (ch, &byte) in text[..1279].iter_mut().zip(parts.into_iter().flatten()) {
+            *ch = byte as i8
         }
+        rows.push(ListChoice::new(
+            fixed_cstr(&text),
+            page.text(c"description"),
+            rows.len() as i32,
+            true,
+        ))
     }
-    let index: i32 = ChoicePrompt::read(
-        if (include_master as i32) != 0 {
-            wide_str!("Go To Layout Page")
-        } else {
-            wide_str!("Choose Layout Page")
-        },
-        PlanRef::from_raw(rows),
-        clamp(
-            (current + (include_master as i32)) as f64,
-            0.0f64,
-            (count(rows) - 1) as f64,
-        ) as i32,
-        wide_str!("Choose"),
-    )
-    .show(h);
-    drop(rows);
-    return index - (include_master as i32);
+    let title: &[u16] = if include_master {
+        wide_str!("Go To Layout Page")
+    } else {
+        wide_str!("Choose Layout Page")
+    };
+    let index = current
+        .saturating_add(i32::from(include_master))
+        .clamp(0, rows.len().saturating_sub(1) as i32);
+    ChoicePrompt::new(title, rows, index, wide_str!("Choose"))
 }
 
 thread_local! {static OUTPUT_STYLE:std::cell::Cell<SheetStyle>=std::cell::Cell::default();}
@@ -366,7 +348,7 @@ pub unsafe extern "C" fn sheet_output(
         return;
     }
     if ((current as i32) != 0 && page < 0) {
-        page = choose_page(h, layout, 0, false);
+        page = page_prompt(PlanRef::from_raw(layout), 0, false).show(h);
     }
     if (current as i32) != 0 && at(a, page).is_null() {
         return;
@@ -3754,7 +3736,14 @@ unsafe fn send_layout_view(owner: *mut c_void, cmd: i32, editing: Option<&mut Sh
             atoi(text(options, c"page".as_ptr().cast_mut()))
         };
         let s: *mut Json = if (add as i32) != 0 {
-            insert_sheet(layout, index, at(sheets, index - 1), false)
+            let view = PlanRef::from_raw(layout);
+            let seed = PageSeed::capture(view, view.field(c"sheets").at(index - 1), false);
+            let mut edit = PlanEdit::from_raw(layout);
+            if seed.is_some_and(|seed| seed.insert(&mut edit, index)) {
+                edit.field(c"sheets").at(index).as_mut_ptr()
+            } else {
+                null_mut()
+            }
         } else {
             at(sheets, index)
         };
@@ -4257,68 +4246,44 @@ refresh();
 reload_sheet(e);
 return;
 },
-LY_NEW => {
-if   count(a) != 0  ||  count(get(layout, c"master".as_ptr().cast_mut())) != 0   {
-let choice: i32 = native_prompt(h, wide_ptr!("Replace this layout with a blank page? Choose No to keep the current pages."), wide_ptr!("New Layout"),  ((3 | 32) | 256) as u32 );
-if  choice != 6  {
-return;
+LY_NEW=>{
+    let mut draft=e.layout.edit();
+    if draft.view().field(c"sheets").count()!=0 || draft.view().field(c"master").count()!=0{
+        if native_prompt(h,wide_ptr!("Replace this layout with a blank page? Choose No to keep the current pages."),wide_ptr!("New Layout"),3|32|256)!=6 || e.closed.get(){return}
+        for key in [c"sheets",c"revisions",c"master"]{draft.replace(key,json::Owned::empty_array())}
+    }
+    append_page(&mut draft,c"Sheet");
+    switch_sheet(e,0);
 }
-put(layout, c"sheets".as_ptr().cast_mut(), node(ARRAY));
-put(layout, c"revisions".as_ptr().cast_mut(), node(ARRAY));
-put(layout, c"master".as_ptr().cast_mut(), node(ARRAY));
+LY_AFTER | LY_BEFORE | LY_COPY=>{
+    let sheets=e.layout.view().field(c"sheets");
+    let dest=if index<0{if cmd==LY_BEFORE{0}else{sheets.count()}}else{index+i32::from(cmd!=LY_BEFORE)};
+    let source=sheets.at(if cmd==LY_BEFORE{dest}else{index});
+    let Some(seed)=PageSeed::capture(e.layout.view(),source,cmd==LY_COPY)else{return};
+    if !seed.insert(&mut e.layout.edit(),dest){
+        warning(h,wide_ptr!("This layout already has 128 pages."));
+        return
+    }
+    switch_sheet(e,dest);
 }
-new_sheet(layout, false);
-switch_sheet(e, 0);
-},
-LY_AFTER | LY_BEFORE | LY_COPY => {
-{
-if   index < 0  &&  cmd == LY_COPY   {
-return;
+LY_DELETE=>{
+    if index>=0 && native_prompt(h,wide_ptr!("Remove this page, its items and its page-specific revisions?"),wide_ptr!("Remove Page"),4|256|32)==6 && !e.closed.get() && remove_sheet(&mut e.layout.edit(),index){switch_sheet(e,index)}
 }
-let dest: i32 = (if  index < 0  { (if  cmd == LY_BEFORE  { 0 } else { count(a) }) } else { (index + ((cmd != LY_BEFORE) as i32)) });
-let reference: *mut Json = at(a,  if  cmd == LY_BEFORE  { dest } else { index } );
-if  insert_sheet(layout, dest, reference,  cmd == LY_COPY ) .is_null() {
-warning(h, wide_ptr!("This layout already has 128 pages."));
-return;
+LY_UP | LY_DOWN=>{
+    let to=index+if cmd==LY_UP{-1}else{1};
+    if move_sheet(e.layout.edit(),index,to){switch_sheet(e,to)}
 }
-switch_sheet(e, dest);
-break 'cases1;
+LY_CHANGE=>{
+    let next=page_prompt(e.layout.view(),e.page,true).show(h);
+    if next>=0{switch_sheet(e,next-1)}
 }
-},
-LY_DELETE => {
-if    index >= 0  &&  native_prompt(h, wide_ptr!("Remove this page, its items and its page-specific revisions?"), wide_ptr!("Remove Page"),  ((4 | 256) | 32) as u32 ) == 6   &&  (delete_sheet(layout, index) as i32) != 0   {
-switch_sheet(e, index);
+LY_MASTER=>switch_sheet(e,if index>=0{-1}else{0}),
+LY_PREV|LY_NEXT=>switch_sheet(e,index+if cmd==LY_PREV{-1}else{1}),
+LY_RENUMBER=>{
+    if native_prompt(h,wide_ptr!("Renumber all pages in order using the first page prefix? This also resets custom page numbers."),wide_ptr!("Renumber Pages"),4|32|256)==6{
+        number_pages(e.layout.edit().field(c"sheets"));
+    }
 }
-},
-LY_UP | LY_DOWN => {
-{
-let to: i32 =  index + (if  cmd == LY_UP  { (-1i32) } else { 1 }) ;
-if move_sheet(PlanEdit::from_raw(layout), index, to) {
-switch_sheet(e, to);
-}
-break 'cases1;
-}
-},
-LY_CHANGE => {
-{
-let next: i32 = choose_page(h, layout, e.page, true);
-if  next >= (-1i32)  {
-switch_sheet(e, next);
-}
-break 'cases1;
-}
-},
-LY_MASTER => {
-switch_sheet(e,  if  index >= 0  { (-1i32) } else { 0 } );
-},
-LY_PREV | LY_NEXT => {
-switch_sheet(e,  index + (if  cmd == LY_PREV  { (-1i32) } else { 1 }) );
-},
-LY_RENUMBER => {
-if  native_prompt(h, wide_ptr!("Renumber all pages in order using the first page prefix? This also resets custom page numbers."), wide_ptr!("Renumber Pages"),  ((4 | 32) | 256) as u32 ) == 6  {
-number_all(a);
-}
-},
 LY_DEFAULTS => {
 {
 let choice: i32 =  if  count(a) != 0  { native_prompt(h, wide_ptr!("Replace existing pages and revisions with the default set? Choose No to append the set."), wide_ptr!("Create Default Pages"),  ((3 | 256) | 32) as u32 ) } else { 6 } ;
@@ -5830,7 +5795,7 @@ unsafe fn sheet_dialog(
             && e.initial != LY_CHANGE
             && e.initial != LY_DISPLAY
         {
-            new_sheet(e.layout.as_mut_ptr(), false);
+            append_page(&mut e.layout.edit(), c"Sheet");
             switch_sheet(e, 0);
             remember_sheet(e);
         }

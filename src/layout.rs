@@ -188,9 +188,7 @@ fn require_kind(target: &mut PlanEdit<'_>, name: &CStr, kind: i32) {
 }
 
 fn new_key(item: &mut PlanEdit<'_>) {
-    // SAFETY: the item is exclusively borrowed. The collection name only
-    // supplies the prefix of the new ID.
-    unsafe { assign_entity_id(item.as_mut_ptr(), key(c"items")) }
+    item.set_text(c"id", &entity_name(b'i'))
 }
 
 /// Copy text and its terminator into a native buffer, cutting it to fit.
@@ -498,29 +496,52 @@ fn orientation_name(portrait: bool) -> &'static CStr {
     }
 }
 
+/// Create a page, returning a checked position rather than borrowing a
+/// row across renumbering or a later append.
+pub(crate) fn append_page(layout: &mut PlanEdit<'_>, label: &CStr) -> Option<i32> {
+    let defaults = layout.view().field(c"defaults");
+    let paper_id = defaults.text(c"paper");
+    let paper_id = if paper_id.is_empty() {
+        c"arch-d"
+    } else {
+        paper_id
+    }
+    .to_owned();
+    let orientation = orientation_name(defaults.is(c"orientation", c"portrait"));
+    let index = layout.view().field(c"sheets").count();
+    let mut sheet = layout.append_entity(c"sheets", None);
+    if sheet.view().is_null() {
+        return None;
+    }
+    sheet.set_text(c"paper", &paper_id);
+    sheet.set_text(c"orientation", orientation);
+    sheet.set_text(c"name", label);
+    sheet.replace(c"items", json::Owned::empty_array());
+    renumber_sheets(&mut layout.field(c"sheets"));
+    Some(index)
+}
+
+/// # Safety
+/// The layout must be editable. Adding a plan reads the active floor
+/// and its drawing on the editor thread. The result belongs to the layout.
 #[no_mangle]
 pub unsafe extern "C" fn new_sheet(layout: *mut Json, with_plan: bool) -> *mut Json {
-    let defaults = PlanRef::from_raw(layout).field(c"defaults");
-    let mut size = defaults.text(c"paper").to_owned();
-    if size.is_empty() {
-        size = c"arch-d".to_owned();
-    }
-    let portrait = defaults.is(c"orientation", c"portrait");
-    let s = create(layout, key(c"sheets"), null_mut());
-    let mut sheet = PlanEdit::from_raw(s);
-    sheet.set_text(c"paper", &size);
-    sheet.set_text(c"orientation", orientation_name(portrait));
-    if with_plan {
-        sheet.set_text(c"name", PlanRef::from_raw(floor_data()).text(c"name"));
+    let label = if with_plan {
+        unsafe { PlanRef::from_raw(floor_data()) }
+            .text(c"name")
+            .to_owned()
     } else {
-        sheet.set_text(c"name", c"Sheet");
-    }
-    put_tree(&mut sheet, c"items", OwnedTree::new(ARRAY));
-    renumber_sheets(&mut PlanEdit::from_raw(layout).field(c"sheets"));
+        c"Sheet".to_owned()
+    };
+    let mut edit = unsafe { PlanEdit::from_raw(layout) };
+    let Some(index) = append_page(&mut edit, &label) else {
+        return null_mut();
+    };
+    let page = edit.field(c"sheets").at(index).as_mut_ptr();
     if with_plan {
-        add_plan(layout, s);
+        unsafe { add_plan(layout, page) };
     }
-    s
+    page
 }
 
 /// Check for letters and digits with a hyphen between them.
@@ -946,6 +967,68 @@ pub unsafe extern "C" fn exchange_sheet(layout: *mut Json, index: i32, dest: i32
     move_sheet(unsafe { PlanEdit::from_raw(layout) }, index, dest)
 }
 
+/// The source is commonly another page in this same array. Copy just
+/// the fields required by Insert or Duplicate before growing that array.
+pub(crate) struct PageSeed(json::Owned);
+
+impl PageSeed {
+    pub(crate) fn capture(
+        layout: PlanRef<'_>,
+        from: PlanRef<'_>,
+        copy_items: bool,
+    ) -> Option<Self> {
+        let mut seed = json::Owned::empty_object();
+        if from.is_null() {
+            return (!copy_items).then_some(Self(seed));
+        }
+        let mut out = seed.edit();
+        for key in [c"paper", c"orientation", c"number"] {
+            out.set_text(key, from.text(key))
+        }
+        if copy_items {
+            let name = join_text(&[cut(from.text(c"name"), 1000), b" (copy)"]);
+            out.set_text(c"name", &name);
+            if from.has(c"description") {
+                out.set_text(c"description", from.text(c"description"))
+            }
+            if from.has(c"inTable") {
+                out.set_flag(c"inTable", from.flag(c"inTable"))
+            }
+            if from.flag(c"noMaster") {
+                out.set_flag(c"noMaster", true)
+            }
+            if let Some(items) = page_items(layout, from).duplicate() {
+                out.replace(c"items", items)
+            }
+        }
+        Some(Self(seed))
+    }
+
+    pub(crate) fn insert(self, layout: &mut PlanEdit<'_>, at: i32) -> bool {
+        let rows = layout.ensure_array(c"sheets");
+        let count = rows.view().count();
+        if rows.view().is_null() || count >= MAX_SHEETS || !(0..=count).contains(&at) {
+            return false;
+        }
+        let Some(index) = append_page(layout, c"Sheet") else {
+            return false;
+        };
+        let mut sheets = layout.field(c"sheets");
+        let mut sheet = sheets.at(index);
+        sheet.merge(self.0);
+        let mut items = sheet.field(c"items");
+        for i in 0..items.view().count() {
+            new_key(&mut items.at(i))
+        }
+        sheets.move_slot(index, at);
+        renumber_sheets(&mut sheets);
+        true
+    }
+}
+
+/// # Safety
+/// The layout is exclusively editable. The optional source must be
+/// readable during capture. The returned page is borrowed from the layout.
 #[no_mangle]
 pub unsafe extern "C" fn insert_sheet(
     layout: *mut Json,
@@ -953,55 +1036,18 @@ pub unsafe extern "C" fn insert_sheet(
     source: *mut Json,
     duplicate: bool,
 ) -> *mut Json {
-    let a = ensure(layout, key(c"sheets"), ARRAY);
-    if a.is_null()
-        || count(a) >= MAX_SHEETS
-        || at0 < 0
-        || at0 > count(a)
-        || (duplicate && source.is_null())
-    {
+    let (layout_view, source) = unsafe { (PlanRef::from_raw(layout), PlanRef::from_raw(source)) };
+    let Some(seed) = PageSeed::capture(layout_view, source, duplicate) else {
+        return null_mut();
+    };
+    let mut layout = unsafe { PlanEdit::from_raw(layout) };
+    if !seed.insert(&mut layout, at0) {
         return null_mut();
     }
-    let s = new_sheet(layout, false);
-    // SAFETY: the source may be another sheet in this layout. Its node stays
-    // in place when the list grows, and only the new sheet is edited while
-    // this view is in use.
-    let from = PlanRef::from_raw(source);
-    let mut sheet = PlanEdit::from_raw(s);
-    if !from.is_null() {
-        for name in [c"paper", c"orientation", c"number"] {
-            sheet.set_text(name, from.text(name));
-        }
-    }
-    if duplicate {
-        let name = join_text(&[cut(from.text(c"name"), 1000), b" (copy)"]);
-        sheet.set_text(c"name", &name);
-        if !from.field(c"description").is_null() {
-            sheet.set_text(c"description", from.text(c"description"));
-        }
-        if !from.field(c"inTable").is_null() {
-            sheet.set_flag(c"inTable", from.flag(c"inTable"));
-        }
-        if from.flag(c"noMaster") {
-            sheet.set_flag(c"noMaster", true);
-        }
-        let items = OwnedTree::copy(sheet_items(layout, source));
-        put_tree(&mut sheet, c"items", items);
-        let mut items = sheet.field(c"items");
-        for i in 0..items.view().count() {
-            new_key(&mut items.at(i));
-        }
-    }
-    let last = count(a) - 1;
-    if at0 == last {
-        renumber(a);
-    } else {
-        exchange_sheet(layout, last, at0);
-    }
-    s
+    layout.field(c"sheets").at(at0).as_mut_ptr()
 }
 
-fn remove_sheet(layout: &mut PlanEdit<'_>, index: i32) -> bool {
+pub(crate) fn remove_sheet(layout: &mut PlanEdit<'_>, index: i32) -> bool {
     let sheet = layout.view().field(c"sheets").at(index);
     if sheet.is_null() {
         return false;
@@ -2189,7 +2235,10 @@ fn fit_elevation(o: &mut PlanEdit<'_>, drawn: Bounds, size: V, metric: bool) {
 
 #[no_mangle]
 pub unsafe extern "C" fn number_all(a: *mut Json) {
-    let mut sheets = PlanEdit::from_raw(a);
+    number_pages(unsafe { PlanEdit::from_raw(a) })
+}
+
+pub(crate) fn number_pages(mut sheets: PlanEdit<'_>) {
     let number = sheet_number(sheets.view().at(0).text(c"number"), 1);
     for i in 0..sheets.view().count() {
         let mut sheet = sheets.at(i);
@@ -3429,6 +3478,32 @@ mod tests {
         let mut images = tree(r#"{"used":"data","other":"data","bad":1}"#);
         remove_unused_pictures(&mut images.edit(), &used);
         assert_eq!(images.view().count(), 1);
+    }
+
+    #[test]
+    fn page_insert_copies_only_the_requested_fields_before_the_array_grows() {
+        let mut layout = tree(
+            r#"{"sheets":[{"id":"original","number":"A-1","name":"Site","description":"North","customNumber":true,"paper":"a3","orientation":"portrait","items":[{"id":"source","text":"gate"}]}]}"#,
+        );
+        let capture = |layout: &OwnedTree, copy| {
+            PageSeed::capture(layout.view(), layout.view().field(c"sheets").at(0), copy).unwrap()
+        };
+        let duplicate = capture(&layout, true);
+        let blank = capture(&layout, false);
+        assert!(!capture(&layout, false).insert(&mut layout.edit(), 2));
+        assert!(blank.insert(&mut layout.edit(), 1));
+        assert!(duplicate.insert(&mut layout.edit(), 0));
+        let rows = layout.view().field(c"sheets");
+        assert!(rows.at(0).is(c"name", c"Site (copy)"));
+        assert!(rows.at(0).is(c"description", c"North"));
+        assert!(rows.at(1).is(c"id", c"original"));
+        let item = rows.at(0).field(c"items").at(0);
+        assert_ne!(item.id(), c"source");
+        assert_eq!(item.text(c"text"), c"gate");
+        assert!(rows.at(2).is(c"orientation", c"portrait"));
+        assert_eq!(rows.at(2).field(c"items").count(), 0);
+        assert!(!rows.at(2).has(c"description"));
+        assert!(PageSeed::capture(layout.view(), PlanRef::empty(), true).is_none());
     }
 
     #[test]
