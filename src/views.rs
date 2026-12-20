@@ -3180,20 +3180,36 @@ pub extern "C" fn workspace_active() -> *mut c_void {
     return book.entries[view_active() as usize].get().editor;
 }
 
+/// # Safety
+/// Called from the editor thread with a null or terminated UTF-8 name.
 #[no_mangle]
 pub unsafe extern "C" fn workspace_label(editor: *mut c_void, name: *mut i8) {
+    let name = if name.is_null() {
+        c""
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(name) }
+    };
+    unsafe { set_workspace_label(editor, name) }
+}
+
+/// # Safety
+/// The editor and tab book are initialized on this thread.
+pub(crate) unsafe fn set_workspace_label(editor: *mut c_void, name: &std::ffi::CStr) {
     let book = BOOK.with(Rc::clone);
-    let Some(entry) = book.slot(find_workspace(0, editor)) else {
+    let Some(entry) = book.slot(unsafe { find_workspace(0, editor) }) else {
         return;
     };
     let view = entry.get();
     let mut label = [0; 180];
-    wide_source(&mut label, name);
+    write_wide(&mut label, name);
     if !entry.set_label(&view, label) {
         return;
     }
-    view_sync();
-    update_ui();
+    // SAFETY: the copied label is installed before refreshing other tabs.
+    unsafe {
+        view_sync();
+        update_ui();
+    }
 }
 
 #[no_mangle]

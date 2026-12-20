@@ -1875,17 +1875,6 @@ fn list_source_with_defaults(mut source: json::Owned, prefs: PlanRef<'_>) -> jso
     source
 }
 
-unsafe fn saved_list(e: &mut ListEditor) -> *mut Json {
-    return (if (*id(e.src.as_mut_ptr()) as i32) != 0 {
-        find_id(
-            get(plan(), c"materialsLists".as_ptr().cast_mut()),
-            id(e.src.as_mut_ptr()),
-        )
-    } else {
-        null_mut::<Json>()
-    });
-}
-
 fn saved_source(drawing: PlanRef<'_>, source: PlanRef<'_>) -> Option<json::Owned> {
     if source.id().is_empty() {
         return None;
@@ -1910,19 +1899,6 @@ unsafe fn commit_list(e: &mut ListEditor) {
             e.replace_source(source)
         }
     }
-}
-
-unsafe fn active_spec(e: &mut ListEditor) -> *mut Json {
-    let spec: *mut Json = if (e.master as i32) != 0 {
-        e.master_spec.as_mut_ptr()
-    } else {
-        get(e.src.as_mut_ptr(), c"spec".as_ptr().cast_mut())
-    };
-    return if !spec.is_null() && (*spec).kind == OBJECT {
-        spec
-    } else {
-        null_mut::<Json>()
-    };
 }
 
 const PRICE_BOOK: &CStr = c"estimatingMasterList";
@@ -3974,438 +3950,267 @@ unsafe fn print_materials(window: DialogWindow<'_>, e: &ListEditor) {
     }
 }
 
-unsafe fn list_status(h: *mut c_void, e: &mut ListEditor) {
-    let r: *mut Json = raw_row(h, e, -1i32);
-    EnableWindow(
-        GetDlgItem(h, 13),
-        ((r != (null_mut::<c_void>() as *mut Json)) as i32),
-    );
-    EnableWindow(
-        GetDlgItem(h, 15),
-        ((r != (null_mut::<c_void>() as *mut Json)) as i32),
-    );
-    let grid: *mut c_void = GetDlgItem(h, 10);
-    let mut find: bool = false;
-    if !e.master {
-        {
-            let mut i: i32 = (SendMessageW(
-                grid,
-                (4096 + 12) as u32,
-                -1i32 as u64,
-                (((((((2u64 & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as i64),
-            ) as i32);
-            while i >= 0 && !find {
-                find = count(get(raw_row(h, e, i), c"refs".as_ptr().cast_mut())) > 0;
-                i = (SendMessageW(
-                    grid,
-                    (4096 + 12) as u32,
-                    i as u64,
-                    (((((((2u64 & 65535u64) as u16) as u32)
-                        | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                        as i32) as u32) as i64),
-                ) as i32);
+#[derive(Clone, Copy)]
+struct CostGroup<'a> {
+    category: &'a CStr,
+    subtotal: f64,
+}
+
+fn cost_groups(rows: PlanRef<'_>, reverse: bool) -> Vec<CostGroup<'_>> {
+    let mut groups = Vec::new();
+    let mut by_name = std::collections::HashMap::new();
+    for row in rows.children() {
+        let category = row.text(c"category");
+        let index = *by_name.entry(category).or_insert_with(|| {
+            groups.push(CostGroup {
+                category,
+                subtotal: 0.,
+            });
+            groups.len() - 1
+        });
+        groups[index].subtotal += row.num(c"subtotal");
+    }
+    crt_sort(&mut groups, |a, b| {
+        cost_category_order(a.category, b.category)
+    });
+    if reverse {
+        groups.reverse()
+    }
+    groups
+}
+
+impl ListEditor {
+    fn headlines(&self, saved_prices: i32) -> ([u16; 512], [u16; 640]) {
+        let mut title = [0; 512];
+        let mut summary = [0; 640];
+        let data = self.shown.view();
+        let count = data.field(c"rows").count();
+        if self.master {
+            write_units(&mut title, wide_str!("Master List"));
+            append_wide(&mut summary,&format!("{saved_prices} saved prices. Showing {count} entries from the master list, this plan, and built-in prices.\nPrice edits apply to all plans. Explicit prices in a plan take precedence."));
+        } else {
+            let mut name = [0u16; 320];
+            write_wide(&mut name, self.src.view().text(c"name"));
+            let lead = if self.src.view().is(c"kind", c"report") {
+                "Materials Report - "
+            } else {
+                "Materials List - "
+            };
+            append_wide(&mut title, lead);
+            write_units(&mut title[lead.len()..], &name);
+            let [materials, markup, labor, equipment, tax, total] =
+                SUMMARY_KEYS.map(|key| data.num(key));
+            let limit = if data.flag(c"limited") {
+                "Plan limit reached. List incomplete.  "
+            } else {
+                ""
+            };
+            let hidden = data.num(c"hidden");
+            let missing = data.num(c"missing");
+            let label=format!("Materials ${materials:.2}     Markup ${markup:.2}     Labor ${labor:.2}     Equipment ${equipment:.2}     Tax ${tax:.2}     Total ${total:.2}\n{limit}{count} rows. {hidden:.0} hidden. {missing:.0} missing prices. Check quantities before ordering.");
+            if !append_wide(&mut summary, &label) {
+                append_wide(&mut summary, "Plan limit reached. List incomplete.");
             }
         }
+        (title, summary)
     }
-    EnableWindow(GetDlgItem(h, 29), find as i32);
-    let mut value: [u16; 256] = [0; 256];
-    write_wide(&mut value, PlanRef::from_raw(r).text(c"source"));
-    if (e.master as i32) != 0 && !get(r, c"_planPrice".as_ptr().cast_mut()).is_null() {
-        let (label, factor) = display_unit(PlanRef::from_raw(r), units(plan()) >= MM);
-        let mut unit = [0u16; 32];
-        write_wide(&mut unit, label);
-        swprintf(
-            &raw mut value as *mut u16,
-            (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("This plan uses $%.2f per %ls"),
-            num(r, c"_planPrice".as_ptr().cast_mut()) / factor,
-            &raw mut unit as *mut u16,
-        );
-    }
-    SetDlgItemTextW(
-        h,
-        30,
-        if !r.is_null() {
-            (&raw mut value as *mut u16)
-        } else {
-            wide_ptr!("Select rows to act on those items only")
-        },
-    );
-}
 
-unsafe fn style_list(h: *mut c_void, e: &mut ListEditor) {
-    let list: *mut c_void = GetDlgItem(h, 10);
-    let spec: *mut Json = active_spec(e);
-    let font: *mut c_void = SendMessageW(h, 49u32, 0u64, 0i64) as *mut c_void;
-    SendMessageW(list, 48u32, font as u64, 0i64);
-    e.font = None;
-    let mut lf: tagLOGFONTW = tagLOGFONTW::default();
-    if (GetObjectW(
-        font,
-        (size_of::<tagLOGFONTW>() as i32),
-        &raw mut lf as *mut c_void,
-    ) != 0
-        && !is(
-            spec,
-            c"fontSize".as_ptr().cast_mut(),
-            c"normal".as_ptr().cast_mut(),
-        )
-        && (*text(spec, c"fontSize".as_ptr().cast_mut()) as i32) != 0)
-    {
-        lf.lfHeight = MulDiv(
-            lf.lfHeight,
-            if (is(
-                spec,
-                c"fontSize".as_ptr().cast_mut(),
-                c"large".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                125
+    fn update_buttons(&self, window: DialogWindow<'_>) {
+        let report = self.src.view().is(c"kind", c"report");
+        if self.master {
+            for id in [11, 18, 19, 20] {
+                window.hide_child(id)
+            }
+            window.show_child(33);
+            window.child_text(21, wide_str!("Back to list"));
+            window.child_text(24, wide_str!("Import prices..."));
+            window.child_text(25, wide_str!("Reset master..."));
+            window.child_text(17, wide_str!("Export CSV..."));
+        } else {
+            window.child_text(21, wide_str!("Master list..."));
+            window.child_text(24, wide_str!("Update from master"));
+            window.child_text(25, wide_str!("Update to master"));
+            window.child_text(17, wide_str!("Export..."));
+        }
+        for id in [11, 18, 19, 28] {
+            window.enable_child(id, !self.master)
+        }
+        for id in [20, 34, 27] {
+            window.enable_child(id, !self.master && !report)
+        }
+        window.enable_child(24, self.master || !report);
+        window.enable_child(26, !self.master && !self.shown.view().flag(c"limited"));
+        window.check(27, self.sum);
+        window.check(28, self.group);
+    }
+
+    fn status(&self, window: DialogWindow<'_>, list: ReportList<'_>, metric: bool) {
+        let row = list
+            .selected()
+            .map_or_else(PlanRef::empty, |i| self.row_view(i));
+        let find = !self.master
+            && list
+                .selections()
+                .take(self.shown.view().field(c"rows").count() as usize)
+                .any(|i| self.row_view(i).field(c"refs").count() > 0);
+        window.enable_child(13, !row.is_null());
+        window.enable_child(15, !row.is_null());
+        window.enable_child(29, find);
+        if row.is_null() {
+            window.child_text(30, wide_str!("Select rows to act on those items only"));
+        } else {
+            let mut value = [0u16; 256];
+            if self.master && row.has(c"_planPrice") {
+                let (unit, factor) = display_unit(row, metric);
+                let price = row.num(c"_planPrice") / factor;
+                let mut label = [0u16; 32];
+                write_wide(&mut label, unit);
+                let prefix = format!("This plan uses ${price:.2} per ");
+                if append_wide(&mut value, &prefix) {
+                    write_units(&mut value[prefix.len()..], &label);
+                }
             } else {
-                85
-            },
-            100,
-        );
-        e.font = crate::gdi::DrawingObject::from_logfont(lf);
-        if let Some(font) = &e.font {
-            SendMessageW(list, 48, font.raw() as u64, 0);
+                write_wide(&mut value, row.text(c"source"));
+            }
+            window.child_text(30, &value);
         }
     }
-    (SendMessageW(
-        list,
-        (4096 + 54) as u32,
-        0u64,
-        (((32 | 65536) | 16) | 16384) as i64,
-    ) as u32);
+
+    fn configure_columns(&mut self, list: ReportList<'_>) -> bool {
+        let next = shown_columns(self.spec(), false);
+        if next != self.order {
+            let headers: Vec<_> = next
+                .iter()
+                .map(|c| ReportColumn {
+                    title: if self.master && c.id == c"category" {
+                        c"Source"
+                    } else {
+                        c.label
+                    },
+                    width: c.width,
+                    right: c.numeric,
+                })
+                .collect();
+            if !list.replace_columns(&headers) {
+                self.order.clear();
+                return false;
+            }
+            self.order = next;
+        }
+        for (i, &col) in self.order.iter().enumerate() {
+            list.sort_indicator(i, (self.sort == Some(col)).then_some(self.reverse));
+        }
+        list.live()
+    }
+
+    fn populate(&self, list: ReportList<'_>, metric: bool) -> bool {
+        let rows = self.shown.view().field(c"rows");
+        let grouped = self.group && !self.master;
+        list.group_view(grouped);
+        let mut ids = std::collections::HashMap::new();
+        if grouped {
+            let reverse = self.reverse && self.sort.is_some_and(|c| c.id == c"category");
+            for (i, group) in cost_groups(rows, reverse).into_iter().enumerate() {
+                let mut label = [0u16; 256];
+                let mut title = [0u16; 384];
+                write_wide(&mut label, group.category);
+                write_units(&mut title, &label);
+                append_wide(&mut title, &format!("     ${:.2}", group.subtotal));
+                let id = i as i32 + 1;
+                if !list.group(id, &title) {
+                    return false;
+                }
+                ids.insert(group.category, id);
+            }
+        }
+        for (i, row) in rows.children().enumerate() {
+            let group = ids.get(row.text(c"category")).copied();
+            let mut position = None;
+            for (j, &column) in self.order.iter().enumerate() {
+                let text = cell_text(row, column, metric);
+                let mut value = [0u16; 4096];
+                write_wide_label(&mut value, &text);
+                if let Some(index) = position {
+                    list.set_cell(index, j as i32, &value)
+                } else {
+                    position = list.insert_row(i as i32, &value, group);
+                    if position != Some(i as i32) {
+                        return false;
+                    }
+                }
+            }
+            if !list.live() {
+                return false;
+            }
+        }
+        list.live()
+    }
 }
 
-unsafe fn fill_list(h: *mut c_void, e: &mut ListEditor, recalculate: bool) {
-    let list: *mut c_void = GetDlgItem(h, 10);
-    e.updating = true;
-    SendMessageW(list, 11u32, 0u64, 0i64);
-    (SendMessageW(list, (4096 + 9) as u32, 0u64, 0i64) as i32);
-    SendMessageW(list, (4096 + 160) as u32, 0u64, 0i64);
-    let groups: bool = (e.group as i32) != 0 && !e.master;
-    SendMessageW(list, (4096 + 157) as u32, groups as u64, 0i64);
-    let metric: bool = units(plan()) >= MM;
+/// # Safety
+/// Control 10 belongs to this tab. Query the live plan only before
+/// updating the controls, which can send more messages.
+unsafe fn list_status(window: DialogWindow<'_>, e: &ListEditor) {
+    if let Some(list) = unsafe { ReportList::attach(window, 10) } {
+        let metric = plan_units(unsafe { PlanRef::from_raw(plan()) }) >= MM;
+        e.status(window, list, metric)
+    }
+}
+
+/// # Safety
+/// The current tab owns its Unicode list at 10 and retains its font
+/// until replacement or destruction. The model and catalog are live
+/// on this thread when calculating the new report.
+unsafe fn fill_list(window: DialogWindow<'_>, e: &mut ListEditor, recalculate: bool) {
+    let Some(list) = (unsafe { ReportList::attach(window, 10) }) else {
+        return;
+    };
     if recalculate {
         e.raw = if e.master {
-            master_table(e.show)
+            unsafe { master_table(e.show) }
         } else {
-            json::Owned::take_root(materials_list(plan(), e.src.as_mut_ptr(), e.sum))
+            unsafe { json::Owned::take_root(materials_list(plan(), e.src.as_mut_ptr(), e.sum)) }
                 .unwrap_or_else(json::Owned::empty_object)
         };
-        e.revision = ListRevision::read();
-        style_list(h, e);
-        let next = shown_columns(e.spec(), false);
-        if next != e.order {
-            'cycle1: while (SendMessageW(
-                SendMessageW(list, (4096 + 31) as u32, 0u64, 0i64) as *mut c_void,
-                (4608 + 0) as u32,
-                0u64,
-                0i64,
-            ) as i32)
-                > 0
-            {
-                if (SendMessageW(list, (4096 + 28) as u32, 0u64, 0i64) as i32) == 0 {
-                    break 'cycle1;
-                }
-            }
-            e.order = next;
-            {
-                let mut i: i32 = 0;
-                while i < (e.order.len() as i32) {
-                    {
-                        let c: CostColumn = e.order[i as usize];
-                        let mut name: [u16; 120] = [0; 120];
-                        write_wide(
-                            &mut name,
-                            if e.master && c.id == c"category" {
-                                c"Source"
-                            } else {
-                                c.label
-                            },
-                        );
-                        let mut col: tagLVCOLUMNW = tagLVCOLUMNW {
-                            mask: ((4 | 2) | 1) as u32,
-                            fmt: if (c.numeric as i32) != 0 { 1 } else { 0 },
-                            cx: MulDiv(c.width, GetDpiForWindow(h) as i32, 96),
-                            pszText: &raw mut name as *mut u16,
-                            ..Default::default()
-                        };
-                        (SendMessageW(list, (4096 + 97) as u32, i as u64, &raw mut col as i64)
-                            as i32);
-                    }
-                    i += 1;
-                }
-            }
-        }
+        e.revision = unsafe { ListRevision::read() };
     }
-    let header: *mut c_void = SendMessageW(list, (4096 + 31) as u32, 0u64, 0i64) as *mut c_void;
-    {
-        let mut k: i32 = 0;
-        while k < (e.order.len() as i32) {
-            {
-                let mut item: _HD_ITEMW = _HD_ITEMW {
-                    mask: 4u32,
-                    ..Default::default()
-                };
-                if (SendMessageW(header, (4608 + 11) as u32, k as u64, &raw mut item as i64) as i32)
-                    != 0
-                {
-                    item.fmt &= !(1024 | 512);
-                    if e.sort == Some(e.order[k as usize]) {
-                        item.fmt |= if (e.reverse as i32) != 0 { 512 } else { 1024 };
-                    }
-                    (SendMessageW(header, (4608 + 12) as u32, k as u64, &raw mut item as i64)
-                        as i32);
-                }
-            }
-            k += 1;
-        }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let metric = plan_units(drawing) >= MM;
+    e.shown = e.filtered(drawing.field(c"levels"), ListOutput::Screen);
+    let count = unsafe { PlanRef::from_raw(app().prefs.get()) }
+        .field(PRICE_BOOK)
+        .count();
+    let (title, summary) = e.headlines(count);
+    let Some(redraw) = list.refill() else { return };
+    if recalculate {
+        let scale = match e.spec().text(c"fontSize").to_bytes() {
+            b"" | b"normal" => 100,
+            b"large" => 125,
+            _ => 85,
+        };
+        unsafe { list.style_report(scale, &mut e.font) };
     }
-    e.shown = e.filtered(
-        PlanRef::from_raw(plan()).field(c"levels"),
-        ListOutput::Screen,
-    );
-    let rows: *mut Json = get(e.shown.as_mut_ptr(), c"rows".as_ptr().cast_mut());
-    let by_cat: *mut Json = node(ARRAY);
-    if groups {
-        {
-            let mut i: i32 = 0;
-            while i < count(rows) {
-                {
-                    let r: *mut Json = at(rows, i);
-                    let cat: *mut i8 = text(r, c"category".as_ptr().cast_mut());
-                    let mut g: *mut Json = find_id(by_cat, cat);
-                    if g.is_null() {
-                        g = push(by_cat, node(OBJECT));
-                        setstr(g, c"id".as_ptr().cast_mut(), cat);
-                        setnum(g, c"index".as_ptr().cast_mut(), count(by_cat) as f64);
-                    }
-                    setnum(
-                        g,
-                        c"cost".as_ptr().cast_mut(),
-                        num(g, c"cost".as_ptr().cast_mut())
-                            + num(r, c"subtotal".as_ptr().cast_mut()),
-                    );
-                }
-                i += 1;
-            }
-        }
-        // SAFETY: the group list was made above and nothing else holds it.
-        PlanEdit::from_raw(by_cat).sort_rows(|a, b| cost_category_order(a.id(), b.id()));
-        let reverse = e.reverse && e.sort.is_some_and(|c| c.id == c"category");
-        {
-            let mut i: i32 = 0;
-            while i < count(by_cat) {
-                {
-                    let g: *mut Json = at(
-                        by_cat,
-                        if (reverse as i32) != 0 {
-                            (count(by_cat) - i - 1)
-                        } else {
-                            i
-                        },
-                    );
-                    setnum(g, c"index".as_ptr().cast_mut(), (i + 1) as f64);
-                    let mut label: [u16; 256] = [0; 256];
-                    let mut title: [u16; 384] = [0; 384];
-                    wide_source(&mut label, id(g));
-                    swprintf(
-                        &raw mut title as *mut u16,
-                        (((size_of::<[u16; 384]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("%ls     $%.2f"),
-                        &raw mut label as *mut u16,
-                        num(g, c"cost".as_ptr().cast_mut()),
-                    );
-                    let mut lg: tagLVGROUP = tagLVGROUP {
-                        cbSize: (size_of::<tagLVGROUP>() as u32),
-                        mask: ((1 | 16) | 4) as u32,
-                        pszHeader: &raw mut title as *mut u16,
-                        iGroupId: i + 1,
-                        stateMask: 8u32,
-                        state: 8u32,
-                        ..Default::default()
-                    };
-                    SendMessageW(list, (4096 + 145) as u32, -1i32 as u64, &raw mut lg as i64);
-                }
-                i += 1;
-            }
-        }
+    if !e.configure_columns(list) || !e.populate(list, metric) {
+        e.revision = None;
+        return;
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            {
-                let r: *mut Json = at(rows, i);
-                let mut pos: i32 = -1i32;
-                {
-                    let mut j: i32 = 0;
-                    while j < (e.order.len() as i32) {
-                        {
-                            let mut value = [0u16; 4096];
-                            let value_text =
-                                cell_text(PlanRef::from_raw(r), e.order[j as usize], metric);
-                            write_wide_label(&mut value, &value_text);
-                            if j == 0 {
-                                let mut li: tagLVITEMW = tagLVITEMW {
-                                    mask: 1u32,
-                                    iItem: i,
-                                    pszText: &raw mut value as *mut u16,
-                                    ..Default::default()
-                                };
-                                if groups {
-                                    li.mask |= 256u32;
-                                    li.iGroupId = num(
-                                        find_id(by_cat, text(r, c"category".as_ptr().cast_mut())),
-                                        c"index".as_ptr().cast_mut(),
-                                    ) as i32;
-                                }
-                                pos = SendMessageW(
-                                    list,
-                                    (4096 + 77) as u32,
-                                    0u64,
-                                    &raw mut li as i64,
-                                ) as i32;
-                            } else if pos >= 0 {
-                                let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                                _macro_lvi.iSubItem = j;
-                                _macro_lvi.pszText = &raw mut value as *mut u16;
-                                SendMessageW(
-                                    list,
-                                    (4096 + 116) as u32,
-                                    pos as u64,
-                                    &raw mut _macro_lvi as i64,
-                                );
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
+    std::mem::drop(redraw);
+    window.title(&title);
+    if !window.is_live() {
+        return;
     }
-    drop(by_cat);
-    SendMessageW(list, 11u32, 1u64, 0i64);
-    InvalidateRect(list, null_mut::<tagRECT>(), 1);
-    let mut title: [u16; 512] = [0; 512];
-    let mut summary: [u16; 640] = [0; 640];
-    let mut name: [u16; 320] = [0; 320];
-    let report: bool = is(
-        e.src.as_mut_ptr(),
-        c"kind".as_ptr().cast_mut(),
-        c"report".as_ptr().cast_mut(),
-    );
-    write_wide(
-        &mut name,
-        PlanRef::from_raw(e.src.as_mut_ptr()).text(c"name"),
-    );
-    swprintf(
-        &raw mut title as *mut u16,
-        (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("%ls%ls"),
-        if (e.master as i32) != 0 {
-            wide_ptr!("Master List")
-        } else {
-            (if (report as i32) != 0 {
-                wide_ptr!("Materials Report - ")
-            } else {
-                wide_ptr!("Materials List - ")
-            })
-        },
-        if (e.master as i32) != 0 {
-            wide_ptr!("")
-        } else {
-            (&raw mut name as *mut u16)
-        },
-    );
-    SetWindowTextW(h, &raw mut title as *mut u16);
-    workspace_label(
-        h,
-        if (e.master as i32) != 0 {
-            c"".as_ptr().cast_mut()
-        } else {
-            text(e.src.as_mut_ptr(), c"name".as_ptr().cast_mut())
-        },
-    );
-    let s: *mut Json = e.shown.as_mut_ptr();
-    if e.master {
-        swprintf(  &raw mut summary  as *mut u16 , (((size_of::<[u16; 640]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%d saved prices. Showing %d entries from the master list, this plan, and built-in prices.\nPrice edits apply to all plans. Explicit prices in a plan take precedence."), count(get( app().prefs.get(), c"estimatingMasterList".as_ptr().cast_mut())), count(rows));
+    let name = if e.master {
+        c""
     } else {
-        swprintf(  &raw mut summary  as *mut u16 , (((size_of::<[u16; 640]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("Materials $%.2f     Markup $%.2f     Labor $%.2f     Equipment $%.2f     Tax $%.2f     Total $%.2f\n%ls%d rows. %.0f hidden. %.0f missing prices. Check quantities before ordering."), num(s, c"material".as_ptr().cast_mut()), num(s, c"markupAmount".as_ptr().cast_mut()), num(s, c"laborAmount".as_ptr().cast_mut()), num(s, c"equipmentAmount".as_ptr().cast_mut()), num(s, c"tax".as_ptr().cast_mut()), num(s, c"total".as_ptr().cast_mut()),  if  (flag(s, c"limited".as_ptr().cast_mut()) as i32) != 0  { wide_ptr!("Plan limit reached. List incomplete.  ") } else { wide_ptr!("") } , count(rows), num(s, c"hidden".as_ptr().cast_mut()), num(s, c"missing".as_ptr().cast_mut()));
+        e.src.view().text(c"name")
+    };
+    unsafe { set_workspace_label(window.handle, name) };
+    if !window.is_live() {
+        return;
     }
-    SetDlgItemTextW(h, 12, &raw mut summary as *mut u16);
-    EnableWindow(GetDlgItem(h, 11), !e.master as i32);
-    if e.master {
-        {
-            let mut i: i32 = 18;
-            while i <= 20 {
-                ShowWindow(GetDlgItem(h, i), 0);
-                i += 1;
-            }
-        }
-        ShowWindow(GetDlgItem(h, 11), 0);
-        ShowWindow(GetDlgItem(h, 33), 8);
-    }
-    EnableWindow(GetDlgItem(h, 18), !e.master as i32);
-    SetDlgItemTextW(
-        h,
-        21,
-        if (e.master as i32) != 0 {
-            wide_ptr!("Back to list")
-        } else {
-            wide_ptr!("Master list...")
-        },
-    );
-    SetDlgItemTextW(
-        h,
-        24,
-        if (e.master as i32) != 0 {
-            wide_ptr!("Import prices...")
-        } else {
-            wide_ptr!("Update from master")
-        },
-    );
-    SetDlgItemTextW(
-        h,
-        25,
-        if (e.master as i32) != 0 {
-            wide_ptr!("Reset master...")
-        } else {
-            wide_ptr!("Update to master")
-        },
-    );
-    SetDlgItemTextW(
-        h,
-        17,
-        if (e.master as i32) != 0 {
-            wide_ptr!("Export CSV...")
-        } else {
-            wide_ptr!("Export...")
-        },
-    );
-    EnableWindow(GetDlgItem(h, 19), !e.master as i32);
-    EnableWindow(GetDlgItem(h, 20), (!e.master && !report) as i32);
-    EnableWindow(GetDlgItem(h, 34), (!e.master && !report) as i32);
-    EnableWindow(
-        GetDlgItem(h, 24),
-        ((e.master as i32) != 0 || !report) as i32,
-    );
-    EnableWindow(
-        GetDlgItem(h, 26),
-        (!e.master && !flag(s, c"limited".as_ptr().cast_mut())) as i32,
-    );
-    EnableWindow(GetDlgItem(h, 27), (!e.master && !report) as i32);
-    EnableWindow(GetDlgItem(h, 28), !e.master as i32);
-    CheckDlgButton(h, 27, (if (e.sum as i32) != 0 { 1 } else { 0 }) as u32);
-    CheckDlgButton(h, 28, (if (e.group as i32) != 0 { 1 } else { 0 }) as u32);
-    e.updating = false;
-    list_status(h, e);
+    window.child_text(12, &summary);
+    e.update_buttons(window);
+    e.status(window, list, metric);
 }
 
 /// The identity of a report belongs to a drawing and undo step. A
@@ -5013,7 +4818,7 @@ unsafe fn end_cost_edit(
                 if unsafe { apply_cost_edit(window.handle, e, source.view(), column, value) }
                     && list.live()
                 {
-                    unsafe { fill_list(window.handle, e, true) }
+                    unsafe { fill_list(window, e, true) }
                     if !list.live() {
                         return;
                     }
@@ -5164,66 +4969,63 @@ pub unsafe extern "C" fn materials_input(msg: *mut tagMSG) -> bool {
     false
 }
 
-unsafe fn draw_grid(h: *mut c_void, e: &mut ListEditor, draw: *mut tagNMLVCUSTOMDRAW) -> i64 {
-    let mut result: i64 = 0i64;
-    if (*draw).nmcd.dwDrawStage == 1u32 {
-        result = 32i64;
-    } else if (*draw).nmcd.dwDrawStage == ((65536 | 1) as u32) {
-        result = 16i64;
-    } else if (*draw).nmcd.dwDrawStage == ((65536 | 2) as u32) {
-        let grid: *mut Json = get(active_spec(e), c"grid".as_ptr().cast_mut());
-        let dc: *mut c_void = (*draw).nmcd.hdc;
-        let pen: *mut c_void = CreatePen(
-            if (option(grid, c"solid".as_ptr().cast_mut(), true) as i32) != 0 {
-                0
+/// # Safety
+/// The sender has been checked against the registered list. Windows lends
+/// the NM_CUSTOMDRAW fields and paint DC for just this notification.
+unsafe fn draw_grid(
+    window: DialogWindow<'_>,
+    list: ReportList<'_>,
+    e: &ListEditor,
+    lp: i64,
+) -> i64 {
+    let draw = lp as *const tagNMCUSTOMDRAWINFO;
+    let stage = unsafe { (&raw const (*draw).dwDrawStage).read_unaligned() };
+    let result = match stage {
+        1 => 32,
+        0x10001 => 16,
+        0x10002 => {
+            let (dc, r) = unsafe {
+                (
+                    (&raw const (*draw).hdc).read_unaligned(),
+                    (&raw const (*draw).rc).read_unaligned(),
+                )
+            };
+            let grid = e.spec().field(c"grid");
+            let edges: Vec<_> = if grid.flag(c"vertical") {
+                (0..e.order.len())
+                    .filter_map(|i| list.column_edge(i))
+                    .collect()
             } else {
-                2
-            },
-            1,
-            GetSysColor(22),
-        );
-        let old: *mut c_void = SelectObject(dc, pen);
-        let r: tagRECT = (*draw).nmcd.rc;
-        if option(grid, c"horizontal".as_ptr().cast_mut(), true) {
-            MoveToEx(dc, r.left, r.bottom - 1, null_mut::<tagPOINT>());
-            LineTo(dc, r.right, r.bottom - 1);
-        }
-        if flag(grid, c"vertical".as_ptr().cast_mut()) {
-            let header: *mut c_void =
-                SendMessageW((*draw).nmcd.hdr.hwndFrom, (4096 + 31) as u32, 0u64, 0i64)
-                    as *mut c_void;
-            {
-                let mut i: i32 = 0;
-                'cycle1: while i < (e.order.len() as i32) {
-                    {
-                        let mut cell: tagRECT = tagRECT::default();
-                        if (SendMessageW(header, (4608 + 7) as u32, i as u64, &raw mut cell as i64)
-                            as i32)
-                            == 0
-                        {
-                            {
-                                i += 1;
-                                continue 'cycle1;
-                            }
-                        }
-                        MapWindowPoints(
-                            header,
-                            (*draw).nmcd.hdr.hwndFrom,
-                            &raw mut cell as *mut tagPOINT,
-                            2u32,
-                        );
-                        MoveToEx(dc, cell.right - 1, r.top, null_mut::<tagPOINT>());
-                        LineTo(dc, cell.right - 1, r.bottom);
+                Vec::new()
+            };
+            if !list.live() {
+                return 0;
+            }
+            let color = GetSysColor(22);
+            let pen = if grid.option(c"solid", true) {
+                crate::gdi::Pen::solid(1, color)
+            } else {
+                crate::gdi::Pen::dashed(true, color)
+            };
+            if let Some(pen) = pen {
+                // SAFETY: no more window messages while this DC is borrowed.
+                if let Some(stroke) = unsafe { pen.select(dc) } {
+                    if grid.option(c"horizontal", true) {
+                        let y = r.bottom.saturating_sub(1);
+                        stroke.segment(tagPOINT { x: r.left, y }, tagPOINT { x: r.right, y });
                     }
-                    i += 1;
+                    for edge in edges {
+                        let x = edge.saturating_sub(1);
+                        stroke.segment(tagPOINT { x, y: r.top }, tagPOINT { x, y: r.bottom });
+                    }
                 }
             }
+            0
         }
-        SelectObject(dc, old);
-        DeleteObject(pen);
-    }
-    SetWindowLongPtrW(h, 0, result);
-    return 1i64;
+        _ => 0,
+    };
+    window.reply(result);
+    1
 }
 
 /// # Safety
@@ -5402,7 +5204,10 @@ unsafe fn list_dialog(
             );
             SendDlgItemMessageW(h, 33, 334u32, e.show as u64, 0i64);
         }
-        fill_list(h, e, true);
+        fill_list(window, e, true);
+        if !window.is_live() {
+            return 1;
+        }
         list_controls(h, e);
         let command: i32 = list_action(e.initial);
         if command != 0 {
@@ -5452,7 +5257,7 @@ unsafe fn list_dialog(
         if let Some(source) = saved_source(PlanRef::from_raw(plan()), e.src.view()) {
             e.replace_source(source);
         }
-        fill_list(h, e, true);
+        fill_list(window, e, true);
         return 1i64;
     }
     if msg == ((32768 + 51) as u32) {
@@ -5467,7 +5272,7 @@ unsafe fn list_dialog(
             || wp == (FIT as u64)
             || wp == (ROTATE_ITEM as u64)
         {
-            SetWindowLongPtrW(h, 0, 1i64);
+            window.reply(1);
             return 1i64;
         }
         if (e.master as i32) != 0
@@ -5490,7 +5295,7 @@ unsafe fn list_dialog(
                 );
             }
             e.updating = false;
-            list_status(h, e);
+            list_status(window, e);
         } else if command != 0 {
             if IsWindowEnabled(GetDlgItem(h, command)) != 0 {
                 list_dialog(e, window, 273, command as u64, 0);
@@ -5498,7 +5303,7 @@ unsafe fn list_dialog(
         } else {
             return 0i64;
         }
-        SetWindowLongPtrW(h, 0, 1i64);
+        window.reply(1);
         return 1i64;
     }
     if msg == 16u32 {
@@ -5510,87 +5315,75 @@ unsafe fn list_dialog(
         if lp == 0 {
             return 0;
         }
-        let n: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*n).hwndFrom
-            == (SendMessageW(GetDlgItem(h, 10), (4096 + 31) as u32, 0u64, 0i64) as *mut c_void)
-            && (*n).code == (-311i32 as u32)
-        {
-            PostMessageW(h, 273u32, 31u64, 0i64);
-        }
-        if (*n).idFrom != 10u64 {
-            return 0i64;
-        }
-        if (*n).code == (-12i32 as u32) {
-            return draw_grid(h, e, lp as *mut tagNMLVCUSTOMDRAW);
-        }
-        if (*n).code == (-101i32 as u32) {
-            list_status(h, e);
-            return 0i64;
-        }
-        if (*n).code == (-2i32 as u32) {
-            let click: *mut tagNMITEMACTIVATE = lp as *mut tagNMITEMACTIVATE;
-            if ((*click).uKeyFlags & (((2 | 4) | 1) as u32)) == 0 {
-                start_cost_edit(window, e, (*click).iItem, (*click).iSubItem);
+        // SAFETY: WM_NOTIFY lends a potentially packed NMHDR. Check its
+        // sender before reading any fields specific to a control.
+        let header = (lp as *const tagNMHDR).read_unaligned();
+        let Some(list) = ReportList::attach(window, 10) else {
+            return 0;
+        };
+        if header.code as i32 == -311 && list.from_header(header.hwndFrom) {
+            if window.is_live() {
+                PostMessageW(h, 273, 31, 0);
             }
-            return 1i64;
+            return 0;
         }
-        if (*n).code == (-3i32 as u32) {
-            cmd = if !e.master && count(get(raw_row(h, e, -1i32), c"refs".as_ptr().cast_mut())) != 0
-            {
-                29
-            } else {
-                13
-            };
+        if header.idFrom != 10 || !list.from_grid(header.hwndFrom) {
+            return 0;
         }
-        if (*n).code == (-108i32 as u32) {
-            let k: i32 = (*(lp as *mut tagNMLISTVIEW)).iSubItem;
-            if k >= 0 && k < (e.order.len() as i32) {
-                if e.edit.is_some() {
-                    end_cost_edit(window, e, 0, false, true);
+        match header.code as i32 {
+            -12 => return draw_grid(window, list, e, lp),
+            -101 => {
+                list_status(window, e);
+                return 0;
+            }
+            -2 => {
+                let click = lp as *const tagNMITEMACTIVATE;
+                let (keys, row, col) = ((*click).uKeyFlags, (*click).iItem, (*click).iSubItem);
+                if keys & 7 == 0 {
+                    start_cost_edit(window, e, row, col);
                 }
-                if !window.is_live() {
-                    return 1;
+                return 1;
+            }
+            -3 => {
+                let locate = !e.master
+                    && list
+                        .selected()
+                        .is_some_and(|i| e.row_view(i).field(c"refs").count() > 0);
+                cmd = if locate { 29 } else { 13 }
+            }
+            -108 => {
+                let k = (*(lp as *const tagNMLISTVIEW)).iSubItem;
+                if let Some(&column) = e.order.get(k as usize) {
+                    if e.edit.is_some() {
+                        end_cost_edit(window, e, 0, false, true);
+                    }
+                    if !list.live() {
+                        return 1;
+                    }
+                    e.change_sort(column);
+                    if !e.master {
+                        e.write_sort(PlanEdit::from_raw(app().prefs.get()));
+                        preferences_save();
+                    }
+                    fill_list(window, e, false);
                 }
-                let Some(&column) = e.order.get(k as usize) else {
-                    return 1;
-                };
-                e.change_sort(column);
-                if !e.master {
-                    e.write_sort(PlanEdit::from_raw(app().prefs.get()));
-                    preferences_save();
+                return 1;
+            }
+            -155 => {
+                let key = (&raw const (*(lp as *const tagLVKEYDOWN)).wVKey).read_unaligned();
+                cmd = match key {
+                    46 | 8 => 15,
+                    45 => 14,
+                    13 | 113 => 13,
+                    65 if GetKeyState(17) < 0 => {
+                        list.mark_all(true);
+                        list_status(window, e);
+                        return 1;
+                    }
+                    _ => 0,
                 }
-                fill_list(h, e, false);
             }
-            return 1i64;
-        }
-        if (*n).code == (-155i32 as u32) {
-            let key: i32 = (*(lp as *mut tagLVKEYDOWN)).wVKey as i32;
-            if key == 46 || key == 8 {
-                cmd = 15;
-            }
-            if key == 45 {
-                cmd = 14;
-            }
-            if key == 13 || key == 113 {
-                cmd = 13;
-            }
-            if (key == 65 && (GetKeyState(17) as i32) < 0) {
-                e.updating = true;
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.stateMask = 2u32;
-                    _macro_lvi.state = 2u32;
-                    SendMessageW(
-                        (*n).hwndFrom,
-                        (4096 + 43) as u32,
-                        -1i32 as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                e.updating = false;
-                list_status(h, e);
-                return 1i64;
-            }
+            _ => (),
         }
     } else if msg == 273u32 {
         cmd = ((wp & 65535u64) as u16) as i32;
@@ -5617,7 +5410,7 @@ unsafe fn list_dialog(
             );
         }
         e.updating = false;
-        list_status(h, e);
+        list_status(window, e);
         SetFocus(GetDlgItem(h, 10));
         return 1i64;
     }
@@ -5644,7 +5437,7 @@ unsafe fn list_dialog(
                 null_mut::<i8>(),
                 null_mut::<i32>(),
             );
-            fill_list(h, e, false);
+            fill_list(window, e, false);
         }
         return 1i64;
     }
@@ -5811,7 +5604,7 @@ unsafe fn list_dialog(
         }
     }
     if window.is_live() {
-        fill_list(h, e, true);
+        fill_list(window, e, true);
     }
     return 1i64;
 }
@@ -6007,7 +5800,7 @@ pub unsafe extern "C" fn costs_command(cmd: i32) -> bool {
             ))
         };
     } else if kind == ESTIMATE && !host.closed.get() {
-        unsafe { workspace_label(workspace_find(kind), label.as_ptr().cast_mut()) };
+        unsafe { set_workspace_label(workspace_find(kind), &label) };
     }
     true
 }
@@ -6467,6 +6260,38 @@ mod order_tests {
             prefs.view().field(PRICE_BOOK).field(c"y").num(c"unitCost"),
             7.
         );
+    }
+
+    #[test]
+    fn grouped_subtotals_keep_the_category_order_in_both_directions() {
+        let rows=json::Owned::from_bytes(br#"[{"category":"Flooring","subtotal":7},{"category":"Framing","subtotal":20},{"category":"Flooring","subtotal":2.25},{"category":"Framing","subtotal":-2}]"#).unwrap();
+        let totals = |reverse| {
+            cost_groups(rows.view(), reverse)
+                .into_iter()
+                .map(|g| (g.category, g.subtotal))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(totals(false), [(c"Framing", 18.), (c"Flooring", 9.25)]);
+        assert_eq!(totals(true), [(c"Flooring", 9.25), (c"Framing", 18.)]);
+        assert!(cost_groups(PlanRef::empty(), false).is_empty());
+    }
+
+    #[test]
+    fn report_headings_keep_totals_and_limit_warnings() {
+        let mut editor = ListEditor::new(all_floors(), PlanRef::empty(), ESTIMATE);
+        editor.src = json::Owned::from_bytes(br#"{"kind":"report","name":"First floor"}"#).unwrap();
+        editor.shown=json::Owned::from_bytes(br#"{"limited":true,"rows":[{},{}],"material":200,"markupAmount":12.5,"tax":3,"total":215.5,"hidden":1,"missing":2}"#).unwrap();
+        let (title, summary) = editor.headlines(0);
+        assert_eq!(
+            String::from_utf16_lossy(wide_content(&title)),
+            "Materials Report - First floor"
+        );
+        assert_eq!(String::from_utf16_lossy(wide_content(&summary)),"Materials $200.00     Markup $12.50     Labor $0.00     Equipment $0.00     Tax $3.00     Total $215.50\nPlan limit reached. List incomplete.  2 rows. 1 hidden. 2 missing prices. Check quantities before ordering.");
+        editor.master = true;
+        let (title, summary) = editor.headlines(5);
+        assert_eq!(wide_content(&title), wide_content(wide_str!("Master List")));
+        assert!(String::from_utf16_lossy(wide_content(&summary))
+            .starts_with("5 saved prices. Showing 2 entries"));
     }
 
     #[test]

@@ -15840,6 +15840,16 @@ static void replace_list_defaults_in_prompt(void) {
     setstr(spec, "fontSize", "small");
     setstr(spec, "other", "newer");
 }
+static LRESULT CALLBACK close_list_during_refill(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+    if (msg == LVM_DELETEALLITEMS) {
+        RemoveWindowSubclass(h, close_list_during_refill, id);
+        *(bool *)data = true;
+        workspace_close(GetParent(h));
+        return TRUE;
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
 static void damaged_list_commands(void) {
     command(NEW_PLAN);
     Json *saved = copy(get(app.prefs, "estimatingListSpec"));
@@ -15878,8 +15888,17 @@ static void damaged_list_commands(void) {
             before_prompt_answer = replace_list_defaults_in_prompt;
             SendMessageW(h, WM_COMMAND, 23, 0);
             CHECK(!before_prompt_answer && is(get(app.prefs, "estimatingListSpec"), "other", "newer"));
+            bool closed = false;
+            CHECK(SetWindowSubclass(GetDlgItem(h, 10), close_list_during_refill, 560, (DWORD_PTR)&closed));
+            SetDlgItemTextW(h, 22, L"Group 0");
+            CHECK(closed && !workspace_find(ESTIMATE));
+            if (!closed) {
+                RemoveWindowSubclass(GetDlgItem(h, 10), close_list_during_refill, 560);
+                workspace_close(h);
+            }
+        } else {
+            workspace_close(h);
         }
-        workspace_close(h);
     }
     if (saved)
         put(app.prefs, "estimatingListSpec", saved);

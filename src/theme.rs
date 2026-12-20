@@ -1451,6 +1451,196 @@ pub(crate) struct ReportList<'a> {
     grid: *mut c_void,
 }
 
+/// Width at the dialog's original 96 DPI.
+pub(crate) struct ReportColumn<'a> {
+    pub(crate) title: &'a std::ffi::CStr,
+    pub(crate) width: i32,
+    pub(crate) right: bool,
+}
+
+impl ReportList<'_> {
+    fn header(self) -> Option<*mut c_void> {
+        if !self.live() {
+            return None;
+        }
+        // SAFETY: LVM_GETHEADER returns the child header for this report.
+        let header = unsafe { SendMessageW(self.grid, 4096 + 31, 0, 0) } as *mut c_void;
+        (!header.is_null() && self.live()).then_some(header)
+    }
+
+    pub(crate) fn from_header(self, source: *mut c_void) -> bool {
+        self.header() == Some(source)
+    }
+    pub(crate) fn from_grid(self, source: *mut c_void) -> bool {
+        self.grid == source && self.live()
+    }
+
+    pub(crate) fn replace_columns(self, columns: &[ReportColumn<'_>]) -> bool {
+        let Some(header) = self.header() else {
+            return false;
+        };
+        // SAFETY: HDM_GETITEMCOUNT and LVM_DELETECOLUMN take no pointers.
+        let count = unsafe { SendMessageW(header, 4608, 0, 0) };
+        if count < 0 || columns.len() > i32::MAX as usize {
+            return false;
+        }
+        for _ in 0..count {
+            if !self.live() || unsafe { SendMessageW(self.grid, 4096 + 28, 0, 0) } == 0 {
+                return false;
+            }
+        }
+        if !self.live() {
+            return false;
+        }
+        let dpi = unsafe { GetDpiForWindow(self.window.handle) } as i32;
+        for (i, col) in columns.iter().enumerate() {
+            if !self.live() {
+                return false;
+            }
+            let mut caption = [0u16; 120];
+            write_wide(&mut caption, col.title);
+            let mut item = tagLVCOLUMNW {
+                mask: 7,
+                fmt: i32::from(col.right),
+                cx: MulDiv(col.width, dpi, 96),
+                pszText: caption.as_mut_ptr(),
+                ..Default::default()
+            };
+            // SAFETY: the list copies the local column and string synchronously.
+            if unsafe { SendMessageW(self.grid, 4096 + 97, i as u64, &raw mut item as i64) } < 0 {
+                return false;
+            }
+        }
+        self.live()
+    }
+
+    pub(crate) fn sort_indicator(self, index: usize, reverse: Option<bool>) {
+        let Some(header) = self.header() else { return };
+        let mut item = _HD_ITEMW {
+            mask: 4,
+            ..Default::default()
+        };
+        // SAFETY: HDM_GETITEMW fills only the requested format flags.
+        // Verify the header again before restoring the changed flags.
+        if unsafe { SendMessageW(header, 4608 + 11, index as u64, &raw mut item as i64) } != 0
+            && self.from_header(header)
+        {
+            item.fmt &= !(1024 | 512);
+            item.fmt |= match reverse {
+                Some(true) => 512,
+                Some(false) => 1024,
+                None => 0,
+            };
+            unsafe { SendMessageW(header, 4608 + 12, index as u64, &raw mut item as i64) };
+        }
+    }
+
+    pub(crate) fn column_edge(self, index: usize) -> Option<i32> {
+        let header = self.header()?;
+        let mut cell = tagRECT::default();
+        // SAFETY: HDM_GETITEMRECT writes a RECT. MapWindowPoints treats
+        // its two corners as POINTs in the header and report coordinates.
+        if unsafe { SendMessageW(header, 4608 + 7, index as u64, &raw mut cell as i64) } == 0
+            || !self.from_header(header)
+        {
+            return None;
+        }
+        unsafe { MapWindowPoints(header, self.grid, (&raw mut cell).cast(), 2) };
+        Some(cell.right)
+    }
+
+    pub(crate) fn group_view(self, enabled: bool) {
+        // SAFETY: both group operations only take numeric flags.
+        if self.live() {
+            unsafe { SendMessageW(self.grid, 4096 + 160, 0, 0) };
+        }
+        if self.live() {
+            unsafe { SendMessageW(self.grid, 4096 + 157, u64::from(enabled), 0) };
+        }
+    }
+
+    pub(crate) fn group(self, id: i32, caption: &[u16]) -> bool {
+        if !caption.contains(&0) || !self.live() {
+            return false;
+        }
+        let mut group = tagLVGROUP {
+            cbSize: size_of::<tagLVGROUP>() as u32,
+            mask: 1 | 16 | 4,
+            pszHeader: caption.as_ptr().cast_mut(),
+            iGroupId: id,
+            stateMask: 8,
+            state: 8,
+            ..Default::default()
+        };
+        // SAFETY: LVM_INSERTGROUP consumes the header and terminated caption now.
+        (unsafe { SendMessageW(self.grid, 4096 + 145, u64::MAX, &raw mut group as i64) }) >= 0
+            && self.live()
+    }
+
+    pub(crate) fn insert_row(self, index: i32, text: &[u16], group: Option<i32>) -> Option<i32> {
+        if index < 0 || !text.contains(&0) || !self.live() {
+            return None;
+        }
+        let mut item = tagLVITEMW {
+            mask: 1,
+            iItem: index,
+            pszText: text.as_ptr().cast_mut(),
+            ..Default::default()
+        };
+        if let Some(group) = group {
+            item.mask |= 256;
+            item.iGroupId = group
+        }
+        // SAFETY: LVM_INSERTITEMW copies the value and optional group ID.
+        let row = unsafe { SendMessageW(self.grid, 4096 + 77, 0, &raw mut item as i64) } as i32;
+        (row >= 0 && self.live()).then_some(row)
+    }
+
+    /// # Safety
+    /// The caller retains the selected font until the list is destroyed
+    /// or this operation replaces it. The dialog supplies a live base font.
+    pub(crate) unsafe fn style_report(
+        self,
+        scale: i32,
+        owned: &mut Option<crate::gdi::DrawingObject>,
+    ) {
+        if !self.live() {
+            return;
+        }
+        let base = unsafe { SendMessageW(self.window.handle, 49, 0, 0) } as *mut c_void;
+        if !self.live() {
+            return;
+        }
+        // Return to the dialog font before releasing the previous one.
+        unsafe { SendMessageW(self.grid, 48, base as u64, 0) };
+        *owned = None;
+        if !self.live() {
+            return;
+        }
+        let mut font = tagLOGFONTW::default();
+        if scale != 100
+            && !base.is_null()
+            && unsafe {
+                GetObjectW(
+                    base,
+                    size_of::<tagLOGFONTW>() as i32,
+                    (&raw mut font).cast(),
+                )
+            } != 0
+        {
+            font.lfHeight = MulDiv(font.lfHeight, scale, 100);
+            *owned = crate::gdi::DrawingObject::from_logfont(font);
+            if let Some(handle) = owned {
+                unsafe { SendMessageW(self.grid, 48, handle.raw() as u64, 0) };
+            }
+        }
+        if self.live() {
+            // Full row selection, double buffering, drag headers and infotips.
+            unsafe { SendMessageW(self.grid, 4096 + 54, 0, 32 | 65536 | 16 | 16384) };
+        }
+    }
+}
+
 pub(crate) struct ReportRedraw<'a>(ReportList<'a>);
 
 impl Drop for ReportRedraw<'_> {
@@ -2204,6 +2394,24 @@ impl DialogWindow<'_> {
             return None;
         }
         buf.get(..usize::try_from(len).ok()?)
+    }
+
+    pub(crate) fn show_child(self, id: i32) {
+        if !self.is_live() {
+            return;
+        }
+        // SAFETY: Show this dialog's child without activating the window.
+        let child = unsafe { GetDlgItem(self.handle, id) };
+        if !child.is_null() {
+            unsafe { ShowWindow(child, 8) };
+        }
+    }
+
+    pub(crate) fn reply(self, result: i64) {
+        if self.is_live() {
+            // SAFETY: DWLP_MSGRESULT belongs to the currently registered dialog.
+            unsafe { SetWindowLongPtrW(self.handle, 0, result) };
+        }
     }
 
     pub(crate) fn hide_child(self, id: i32) {
