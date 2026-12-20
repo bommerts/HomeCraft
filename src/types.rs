@@ -800,7 +800,7 @@ pub struct AppPart0 {
     pub height: f64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq)]
 pub struct AppPart1 {
     pub pitch: f64,
     pub overhang: f64,

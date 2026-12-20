@@ -6925,6 +6925,34 @@ static int concurrent_slope(HWND h) {
     inspector_change(h, 4, L"110 in");
     return IDOK;
 }
+
+static int edit_plane_preset(HWND h) {
+    inspector_page(h, L"Plane");
+    inspector_change(h, 0, L"7");
+    inspector_change(h, 1, L"23 in");
+    return IDOK;
+}
+static int supersede_plane_preset(HWND h) {
+    inspector_page(h, L"Plane");
+    inspector_change(h, 0, L"8");
+    inspector_change(h, 1, L"26 in");
+    app.roof_preset.pitch = 10;
+    app.roof_preset.pitch_set = true;
+    return IDOK;
+}
+static int supersede_roof_tool(HWND h) {
+    inspector_page(h, L"Plane");
+    inspector_change(h, 0, L"11");
+    // A new activation of the same tool still invalidates the old dialog.
+    start_variant(LINE_TOOL, ROOF_PLANE, node(OBJECT));
+    return IDOK;
+}
+static int edit_sky_preset(HWND h) {
+    inspector_page(h, L"Opening");
+    inspector_choose(h, 0, L"Oval");
+    inspector_check(h, 1, true);
+    return IDOK;
+}
 static void ceiling_slope_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -6936,6 +6964,16 @@ static void ceiling_slope_commands(void) {
     changed(true);
     int step = app.doc.current;
     command(ROOF_PLANE);
+    expect_inspector(L"New Roof Planes", edit_plane_preset);
+    command(NEW_ROOF_OPTIONS);
+    CHECK(plane_pitch() == 7 && plane_overhang() == 23);
+    expect_inspector(L"New Roof Planes", supersede_plane_preset);
+    command(NEW_ROOF_OPTIONS);
+    CHECK(plane_pitch() == 10 && plane_overhang() == 23);
+    expect_inspector(L"New Roof Planes", supersede_roof_tool);
+    command(NEW_ROOF_OPTIONS);
+    CHECK(app.variant == ROOF_PLANE && plane_pitch() == 10 && plane_overhang() == 23);
+    CHECK(app.doc.current == step);
     type_property("prop:pitch", L"9");
     type_property("prop:overhang", L"21 in");
     command(CEILING_PLANE);
@@ -7213,6 +7251,11 @@ static void roof_opening_commands(void) {
     CHECK(SAME(exterior_finish(app.lib, p, &app.faces), "paint-blue"));
     command(SKY_LIGHT);
     command(RESET_ROOF_OPTIONS);
+    expect_inspector(L"New Skylights", edit_sky_preset);
+    command(NEW_ROOF_OPTIONS);
+    CHECK(SAME(app.roof_preset.shape, "oval") && app.roof_preset.shaft);
+    command(RESET_ROOF_OPTIONS);
+    CHECK(!app.roof_preset.shape[0] && !app.roof_preset.shaft);
     CHECK(roof_draw(v(170, 110), v(194, 170)));
     Json *sky = app.sel;
     CHECK(is(sky, "planeId", id(r)) && count(get(r, "holes")) == 1);
@@ -12038,6 +12081,11 @@ static void clipboard_links(void) {
     changed(true);
     command(SKY_LIGHT);
     command(RESET_ROOF_OPTIONS);
+    expect_inspector(L"New Skylights", edit_sky_preset);
+    command(NEW_ROOF_OPTIONS);
+    CHECK(SAME(app.roof_preset.shape, "oval") && app.roof_preset.shaft);
+    command(RESET_ROOF_OPTIONS);
+    CHECK(!app.roof_preset.shape[0] && !app.roof_preset.shaft);
     CHECK(roof_draw(v(170, 110), v(194, 170)));
     Json *sky = app.sel;
     V old_center = pt(sky, "center");

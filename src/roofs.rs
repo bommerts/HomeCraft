@@ -5161,216 +5161,149 @@ pub extern "C" fn roof_placement() -> bool {
         || app().variant.get() == CEILING_PLANE;
 }
 
+#[derive(Clone, Copy)]
+enum PlacementOptions {
+    Roof,
+    Ceiling,
+    Opening,
+}
+impl PlacementOptions {
+    fn reset(self, mut state: AppPart1) -> AppPart1 {
+        match self {
+            Self::Roof => {
+                state.pitch_set = false;
+                state.overhang_set = false;
+            }
+            Self::Ceiling => state.ceiling_pitch_set = false,
+            Self::Opening => {
+                state.shape.fill(0);
+                state.shaft = false;
+            }
+        }
+        state
+    }
+
+    fn fields(self, drawing: PlanRef<'_>, state: AppPart1) -> (InspectorFields, json::Owned) {
+        let mut fields = InspectorFields::default();
+        let mut values = json::Owned::empty_object();
+        match self {
+            Self::Roof | Self::Ceiling => {
+                let ceiling = matches!(self, Self::Ceiling);
+                fields
+                    .add(wide_str!("Plane"), c"pitch", wide_str!("Pitch"), ROOF_PITCH)
+                    .range(
+                        plane_pitch_for(drawing, state, ceiling),
+                        0.,
+                        if ceiling { 24. } else { 120. },
+                    );
+                if !ceiling {
+                    fields
+                        .add(
+                            wide_str!("Plane"),
+                            c"overhang",
+                            wide_str!("Eave overhang"),
+                            DISTANCE,
+                        )
+                        .range(plane_overhang_for(drawing, state), 0., 1200.);
+                }
+            }
+            Self::Opening => {
+                fields
+                    .add(wide_str!("Opening"), c"shape", wide_str!("Shape"), CHOICE)
+                    .options(c"rect=Rectangular|circle=Circular|oval=Oval");
+                fields
+                    .add(
+                        wide_str!("Opening"),
+                        c"shaft",
+                        wide_str!("Create shaft to room below"),
+                        CHECK_BOX,
+                    )
+                    .initial(if state.shaft { 1. } else { 0. });
+                let shape = fixed_cstr(&state.shape);
+                if !shape.is_empty() {
+                    values.edit().set_text(c"shape", shape);
+                }
+            }
+        }
+        (fields, values)
+    }
+
+    fn apply(self, mut state: AppPart1, values: PlanRef<'_>) -> AppPart1 {
+        match self {
+            Self::Roof => {
+                if values.has(c"pitch") {
+                    state.pitch = values.num(c"pitch");
+                    state.pitch_set = true;
+                }
+                if values.has(c"overhang") {
+                    state.overhang = values.num(c"overhang");
+                    state.overhang_set = true;
+                }
+            }
+            Self::Ceiling => {
+                if values.has(c"pitch") {
+                    state.ceiling_pitch = values.num(c"pitch");
+                    state.ceiling_pitch_set = true;
+                }
+            }
+            Self::Opening => {
+                if values.has(c"shape") {
+                    state.shape = fixed_text(values.text(c"shape"));
+                }
+                if values.has(c"shaft") {
+                    state.shaft = values.flag(c"shaft");
+                }
+            }
+        }
+        state
+    }
+}
+
 unsafe fn edit_roof_preset(reset: bool) {
-    let plane: bool = app().variant.get() == ROOF_PLANE || app().variant.get() == CEILING_PLANE;
-    let dormer: bool = app().variant.get() == DORMER || app().variant.get() == FLOAT_DORMER;
-    if dormer {
-        if !reset {
-            plan_defaults(wide_ptr!("Dormer"));
+    let editor = app();
+    let variant = editor.variant.get();
+    let (options, title): (_, &[u16]) = match variant {
+        ROOF_PLANE => (PlacementOptions::Roof, wide_str!("New Roof Planes")),
+        CEILING_PLANE => (PlacementOptions::Ceiling, wide_str!("New Ceiling Planes")),
+        SKY_LIGHT => (PlacementOptions::Opening, wide_str!("New Skylights")),
+        ROOF_HOLE => (PlacementOptions::Opening, wide_str!("New Roof Holes")),
+        DORMER | FLOAT_DORMER => {
+            if !reset {
+                unsafe {
+                    plan_defaults(wide_ptr!("Dormer"));
+                }
+            }
+            return;
         }
-        return;
-    }
-    if !roof_placement() {
-        return;
-    }
+        _ => return,
+    };
+    let state = editor.roof_preset.get();
     if reset {
-        if app().variant.get() == CEILING_PLANE {
-            {
-                let value = false;
-                app().roof_preset.update(|mut state| {
-                    state.ceiling_pitch_set = value;
-                    state
-                });
-            };
-        } else if plane {
-            {
-                let value = false;
-                app().roof_preset.update(|mut state| {
-                    state.pitch_set = value;
-                    state
-                });
-            };
-            {
-                let value = false;
-                app().roof_preset.update(|mut state| {
-                    state.overhang_set = value;
-                    state
-                });
-            };
-        } else {
-            app().roof_preset.update(|mut preset| {
-                preset.shape[0] = 0;
-                preset
-            });
-            {
-                let value = false;
-                app().roof_preset.update(|mut state| {
-                    state.shaft = value;
-                    state
-                });
-            };
-        }
+        editor.roof_preset.set(options.reset(state));
     } else {
-        let o: *mut Json = node(OBJECT);
-        let mut pf: [Setting; 2] = [
-            Setting {
-                page: wide_ptr!("Plane"),
-                path: c"pitch".as_ptr().cast_mut(),
-                label: wide_ptr!("Pitch"),
-                type_: ROOF_PITCH,
-                initial: plane_pitch(),
-                min: 0.0f64,
-                max: (if app().variant.get() == CEILING_PLANE {
-                    24
-                } else {
-                    120
-                }) as f64,
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("Plane"),
-                path: c"overhang".as_ptr().cast_mut(),
-                label: wide_ptr!("Eave overhang"),
-                type_: DISTANCE,
-                initial: plane_overhang(),
-                min: 0.0f64,
-                max: 1200.0f64,
-                ..Default::default()
-            },
-        ];
-        let mut sf: [Setting; 2] = [
-            Setting {
-                page: wide_ptr!("Opening"),
-                path: c"shape".as_ptr().cast_mut(),
-                label: wide_ptr!("Shape"),
-                type_: CHOICE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: c"rect=Rectangular|circle=Circular|oval=Oval"
-                    .as_ptr()
-                    .cast_mut(),
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("Opening"),
-                path: c"shaft".as_ptr().cast_mut(),
-                label: wide_ptr!("Create shaft to room below"),
-                type_: CHECK_BOX,
-                initial: app().roof_preset.get().shaft as i32 as f64,
-                ..Default::default()
-            },
-        ];
-        if !plane && (*(&raw mut (*app().roof_preset.as_ptr()).shape as *mut i8) as i32) != 0 {
-            setstr(
-                o,
-                c"shape".as_ptr().cast_mut(),
-                &raw mut (*app().roof_preset.as_ptr()).shape as *mut i8,
-            );
-        }
-        let mut ui: Inspector = Inspector {
-            title: if app().variant.get() == ROOF_PLANE {
-                wide_ptr!("New Roof Planes")
-            } else {
-                (if app().variant.get() == CEILING_PLANE {
-                    wide_ptr!("New Ceiling Planes")
-                } else {
-                    (if app().variant.get() == SKY_LIGHT {
-                        wide_ptr!("New Skylights")
-                    } else {
-                        wide_ptr!("New Roof Holes")
-                    })
-                })
-            },
-            target: o,
-            fields: if (plane as i32) != 0 {
-                (&raw mut pf as *mut Setting)
-            } else {
-                (&raw mut sf as *mut Setting)
-            },
-            count: (if (plane as i32) != 0 {
-                (if app().variant.get() == ROOF_PLANE {
-                    ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32)
-                } else {
-                    1
-                })
-            } else {
-                ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32)
-            }),
-            ..Default::default()
+        let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+            return;
         };
-        if inspect_settings(&raw mut ui) {
-            if !get(o, c"pitch".as_ptr().cast_mut()).is_null()
-                && app().variant.get() == CEILING_PLANE
-            {
-                {
-                    let value = num(o, c"pitch".as_ptr().cast_mut());
-                    app().roof_preset.update(|mut state| {
-                        state.ceiling_pitch = value;
-                        state
-                    });
-                };
-                {
-                    let value = true;
-                    app().roof_preset.update(|mut state| {
-                        state.ceiling_pitch_set = value;
-                        state
-                    });
-                };
-            } else if !get(o, c"pitch".as_ptr().cast_mut()).is_null() {
-                {
-                    let value = num(o, c"pitch".as_ptr().cast_mut());
-                    app().roof_preset.update(|mut state| {
-                        state.pitch = value;
-                        state
-                    });
-                };
-                {
-                    let value = true;
-                    app().roof_preset.update(|mut state| {
-                        state.pitch_set = value;
-                        state
-                    });
-                };
-            }
-            if !get(o, c"overhang".as_ptr().cast_mut()).is_null() {
-                {
-                    let value = num(o, c"overhang".as_ptr().cast_mut());
-                    app().roof_preset.update(|mut state| {
-                        state.overhang = value;
-                        state
-                    });
-                };
-                {
-                    let value = true;
-                    app().roof_preset.update(|mut state| {
-                        state.overhang_set = value;
-                        state
-                    });
-                };
-            }
-            if !get(o, c"shape".as_ptr().cast_mut()).is_null() {
-                snprintf(
-                    &raw mut (*app().roof_preset.as_ptr()).shape as *mut i8,
-                    size_of::<[i8; 12]>(),
-                    c"%s".as_ptr().cast_mut(),
-                    text(o, c"shape".as_ptr().cast_mut()),
-                );
-            }
-            if !get(o, c"shaft".as_ptr().cast_mut()).is_null() {
-                {
-                    let value = flag(o, c"shaft".as_ptr().cast_mut());
-                    app().roof_preset.update(|mut state| {
-                        state.shaft = value;
-                        state
-                    });
-                };
-            }
+        let generation = tool_generation();
+        let (mut fields, mut draft) = options.fields(unsafe { PlanRef::from_raw(plan()) }, state);
+        // Only the private draft is lent to the inspector. A callback may
+        // start a new instance of the same tool or edit a preset directly.
+        let accepted = unsafe { fields.edit(title, &mut draft) };
+        if generation != tool_generation()
+            || editor.variant.get() != variant
+            || editor.roof_preset.get() != state
+            || !unsafe { mark.current() }
+        {
+            return;
         }
-        drop(o);
+        if accepted {
+            editor.roof_preset.set(options.apply(state, draft.view()));
+        }
     }
-    update_ui();
-    redraw();
+    unsafe {
+        update_ui();
+        redraw();
+    }
 }
 
 pub(crate) struct OpeningDraft<'a> {
