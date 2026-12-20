@@ -7537,7 +7537,7 @@ static SectionCheck sample_cut(Json *cam) {
 }
 typedef struct {
     double area;
-    int count;
+    int count, parts;
     bool seen[8];
     V spots[8];
 } CapProbe;
@@ -7576,7 +7576,166 @@ static void cap_fixture(Scene *s) {
     } else
         cap_box(s, kind == 1 ? 6 : 0, 0, 0, 4, 6, kind == 3 ? .25 : kind == 4 ? 2 : 0);
 }
+// The context of every callback below.
+typedef struct CutCaller {
+    int solid, glass, hidden, caps, parts;
+    double low, area, first;
+    Json *owner;
+    // Draw once more from the first plain face or from the first cap.
+    enum { NEST_NEVER, NEST_SOLID, NEST_CAP } nest;
+    // Use this context and a plane of its own, or the active section if null.
+    struct CutCaller *other;
+} CutCaller;
+static Scene *cut_view;
+// The context which the active scene was given. A callback compares addresses
+// before it reads anything, as a wrong context can be some other record.
+static const void *cut_context;
+static void cut_again(CutCaller *q);
+static CutCaller *cut_caller(void *arg, V3 a, V3 b, V3 c) {
+    CHECK(arg == cut_context);
+    CutCaller *q = arg;
+    CHECK(fmin(a.x, fmin(b.x, c.x)) > q->low - 1e-9);
+    return q;
+}
+static void caller_solid(void *arg, V3 a, V3 b, V3 c, uint32_t color) {
+    CutCaller *q = cut_caller(arg, a, b, c);
+    bool cap = (color & CUT_FACE) != 0;
+    if (cap) {
+        q->caps++;
+        q->area += fabs(cross(v(b.z - a.z, b.y - a.y), v(c.z - a.z, c.y - a.y))) * .5;
+    } else
+        q->solid++;
+    if (q->nest == (cap ? NEST_CAP : NEST_SOLID)) {
+        q->nest = NEST_NEVER;
+        cut_again(q);
+    }
+}
+static void caller_glass(void *arg, V3 a, V3 b, V3 c, uint32_t color) {
+    (void)color;
+    cut_caller(arg, a, b, c)->glass++;
+}
+static void caller_hidden(void *arg, V3 a, V3 b, V3 c, uint32_t color) {
+    (void)color;
+    cut_caller(arg, a, b, c)->hidden++;
+}
+static void caller_part(void *arg, Json *level, Json *owner, const char *layer) {
+    CHECK(arg == cut_context);
+    CutCaller *q = arg;
+    CHECK(!strcmp(layer, "walls"));
+    CHECK(!level && (!owner || owner == q->owner));
+    if (owner && ++q->parts == 2)
+        q->first = q->area;
+}
+// Solids of 24 and 12 in parts of their own, a pane, and a hidden solid of 50.
+static void cut_fixture(Scene *s) {
+    cut_view = s;
+    s->section_solid = true;
+    scene_part(s, s->plan, "walls");
+    s->cut_index++;
+    cap_box(s, 0, 0, 0, 4, 6, 0);
+    scene_part(s, s->plan, "walls");
+    s->cut_index++;
+    cap_box(s, 0, 0, 20, 4, 23, 0);
+    Triangle solid = s->triangle;
+    s->section_solid = false;
+    s->triangle = s->glass;
+    cap_box(s, 0, 0, 30, 4, 33, 0);
+    s->section_solid = true;
+    s->cut_index++;
+    s->triangle = s->cut_only;
+    cap_box(s, 0, 0, 40, 5, 50, 0);
+    s->triangle = solid;
+    s->section_solid = false;
+    s->turning_plants = true;
+}
+// This can run inside another scene, which gets its view and context back.
+static Scene slice_caller(CutCaller *q, Json *p, Json *camera) {
+    Scene *view = cut_view;
+    const void *context = cut_context;
+    q->owner = p;
+    Scene scene = {.plan = p,
+                   .triangle = caller_solid,
+                   .glass = caller_glass,
+                   .cut_only = caller_hidden,
+                   .part = caller_part,
+                   .user = q};
+    cut_context = q;
+    slice_model(&scene, camera, cut_fixture);
+    CHECK(cut_context == q);
+    cut_context = context;
+    cut_view = view;
+    return scene;
+}
+static void cut_again(CutCaller *q) {
+    if (q->other) {
+        Json *plane = json("{\"clip\":{\"normal\":{\"x\":1},\"constant\":-8}}");
+        slice_caller(q->other, q->owner, plane);
+        drop(plane);
+    } else {
+        // A box of 24 in another part, from a scene record of its own. The
+        // active section passes it on to the same context.
+        Scene scene = *cut_view;
+        scene.section_solid = true;
+        scene.cut_index++;
+        scene_part(&scene, NULL, "walls");
+        cap_box(&scene, 0, 0, 100, 4, 106, 0);
+    }
+}
+static void test_section_callbacks(void) {
+    static const struct {
+        const char *camera;
+        double area, first;
+        bool hidden;
+    } views[] = {
+        {"{\"clip\":{\"normal\":{\"x\":1},\"constant\":-5}}", 36, 24, true},
+        {"{\"view\":\"wall-elevation\",\"poche\":false,"
+         "\"section\":{\"a\":{\"x\":5,\"y\":0},\"b\":{\"x\":5,\"y\":100},\"look\":-1}}",
+         0, 0, true},
+        {"{\"view\":\"wall-elevation\","
+         "\"section\":{\"a\":{\"x\":5,\"y\":0},\"b\":{\"x\":5,\"y\":100},\"look\":-1}}",
+         86, 24, false},
+    };
+    Json *input = node(OBJECT);
+    for (int i = 0; i < COUNT(views); i++) {
+        Json *camera = json(views[i].camera);
+        CutCaller plain = {.low = 5};
+        Scene scene = slice_caller(&plain, input, camera);
+        CHECK(scene.turning_plants && scene.user == &plain && scene.part == caller_part);
+        CHECK(plain.solid > 0 && plain.glass > 0 && plain.parts == 2);
+        CHECK((plain.hidden > 0) == views[i].hidden);
+        CLOSE_TO(plain.area, views[i].area);
+        CLOSE_TO(plain.first, views[i].first);
+        for (int nest = NEST_SOLID; nest <= NEST_CAP; nest++) {
+            bool runs = nest == NEST_SOLID || plain.caps > 0;
+            // The same section caps the extra box along with the rest.
+            CutCaller again = {.low = 5, .nest = nest};
+            slice_caller(&again, input, camera);
+            CHECK(again.parts == 2 && again.glass == plain.glass && again.hidden == plain.hidden);
+            CHECK((again.solid > plain.solid) == runs);
+            CLOSE_TO(again.area, plain.area + (plain.caps > 0 ? 24 : 0));
+            // Another scene keeps its own plane, context and caps.
+            CutCaller inner = {.low = 8}, outer = {.low = 5, .nest = nest, .other = &inner};
+            slice_caller(&outer, input, camera);
+            CHECK(outer.solid == plain.solid && outer.glass == plain.glass && outer.parts == 2);
+            CHECK(outer.hidden == plain.hidden && outer.caps == plain.caps);
+            CLOSE_TO(outer.area, plain.area);
+            CHECK(inner.parts == (runs ? 2 : 0) && (inner.hidden > 0) == runs);
+            CLOSE_TO(inner.area, runs ? 36 : 0);
+        }
+        drop(camera);
+    }
+    CHECK(!cut_view && !cut_context);
+    drop(input);
+}
+static void count_part(void *arg, Json *level, Json *owner, const char *layer) {
+    (void)level;
+    (void)owner;
+    CHECK(arg == cut_context && layer);
+    CapProbe *probe = arg;
+    probe->parts++;
+}
 static void test_section_material(void) {
+    test_section_callbacks();
     Json *plane = json("{\"clip\":{\"normal\":{\"x\":1},\"constant\":-5}}"), *input = node(OBJECT);
     const double areas[] = {24, 0, 84, 24, 0, 24 * 600};
     for (int i = 0; i < COUNT(areas); i++) {
@@ -7622,6 +7781,14 @@ static void test_section_material(void) {
         CHECK(result.seen[2] && result.seen[3]);
         CHECK(result.seen[4] == (i > 0) && result.seen[5] == (i > 1) && !result.seen[6]);
         CHECK(result.seen[7]);
+        // Announcing the parts leaves the caps as they are.
+        CapProbe parts = {0};
+        scene = (Scene){.plan = p, .lib = app.lib, .triangle = probe_cap, .part = count_part, .user = &parts};
+        cut_context = &parts;
+        build_view(&scene, section);
+        cut_context = NULL;
+        CHECK(parts.parts > 0 && parts.count == result.count);
+        CLOSE_TO(parts.area, result.area);
     }
     free_faces(&app.faces);
     select_one(NULL);
