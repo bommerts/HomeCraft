@@ -790,45 +790,6 @@ unsafe fn segment(d: *mut Draw, a: V, b: V, ink: u32, width: i32) {
     path(d, &q, false, ink, 4294967295u32, width);
 }
 
-/// # Safety
-/// The draw pass must be exclusively available for this call. The
-/// terminated label is readable and separate from editable samples.
-unsafe fn styled_caption(
-    d: *mut Draw,
-    at: V,
-    s: *mut i8,
-    size: i32,
-    ink: u32,
-    angle: f64,
-    bold: bool,
-    italic: bool,
-    fill: bool,
-) {
-    if s.is_null() {
-        return;
-    }
-    let mut canvas = unsafe { PlanCanvas::bind(&mut *d) };
-    canvas.caption(
-        at,
-        unsafe { CStr::from_ptr(s) },
-        size,
-        ink,
-        angle,
-        bold,
-        italic,
-        fill,
-        6,
-    );
-}
-
-unsafe fn rotated_caption(d: *mut Draw, at0: V, s: *mut i8, size: i32, ink: u32, angle: f64) {
-    styled_caption(d, at0, s, size, ink, angle, false, false, false);
-}
-
-unsafe fn caption(d: *mut Draw, at0: V, s: *mut i8, size: i32, ink: u32) {
-    rotated_caption(d, at0, s, size, ink, 0.0f64);
-}
-
 // The new clipboard is private until capture succeeds. Index the IDs once
 // so that tracing a selection need not read the previous editor clipboard.
 #[derive(Default)]
@@ -3083,6 +3044,10 @@ mod canvas {
                 group,
                 row: self.0.field(group).field(key),
             }
+        }
+
+        pub(super) fn stored(self, group: &'static CStr, item: PlanRef<'_>) -> StoredRow<'a> {
+            self.resolve(group, item.as_ptr().cast_mut())
         }
 
         /// A stale face index must not put its former tag into a new hit.
@@ -8399,174 +8364,98 @@ fn cabinet_plan<'a>(canvas: &mut PlanCanvas<'a, '_>, row: StoredRow<'a>, cab: Ca
     }
 }
 
-unsafe fn kitchen_plan(d: *mut Draw) {
-    let mut k: Kitchen = counter_runs(plan(), floor_data());
-    let edge: u32 =
-        ((((105u8 as i32) | (((95u8 as u16) as i32) << 8)) as u32) | ((81u8 as u32) << 16));
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < k.nf {
-            {
-                let f: Filler = *k.fill.offset(i as isize);
-                if !object_visible(plan(), f.owner, c"cabinets".as_ptr().cast_mut(), false) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                owner(
-                    d,
-                    (if ((*d).selecting as i32) != 0 {
-                        null_mut::<Json>()
-                    } else {
-                        f.owner
-                    }),
-                );
-                path(
-                    d,
-                    vertex_prefix(&f.pts, 4),
-                    true,
-                    edge,
-                    ((((214u8 as i32) | (((205u8 as u16) as i32) << 8)) as u32)
-                        | ((191u8 as u32) << 16)),
-                    1,
-                );
+fn kitchen_plan<'a>(canvas: &mut PlanCanvas<'a, '_>, source: FloorPlan<'a>) {
+    let drawing = source.stored;
+    let kitchen = kitchen_layout(source.surfaces(), source.level());
+    let edge = rgb(0x695f51);
+    for f in &kitchen.fill {
+        let row = drawing.stored(c"objects", f.owner);
+        if !row.visible(c"cabinets") {
+            continue;
+        }
+        if canvas.selecting() {
+            canvas.clear_owner(None);
+        } else {
+            canvas.own(row, None);
+        }
+        canvas.polygon(&f.pts, edge, rgb(0xd6cdbf));
+    }
+    for t in &kitchen.tops {
+        let automatic = !cabinet_spec(source.library, t.owner).is_null();
+        let group = if automatic {
+            c"objects"
+        } else {
+            c"countertops"
+        };
+        let row = drawing.stored(group, t.owner);
+        if !row.visible(c"cabinets") {
+            continue;
+        }
+        if automatic {
+            canvas.clear_owner(None);
+        } else {
+            canvas.own(row, None);
+        }
+        let pts = outline_points(t.outline.view());
+        let fill = if !canvas.on_dc() && !automatic {
+            rgb(0xfaf6ee)
+        } else {
+            u32::MAX
+        };
+        canvas.polygon(&pts, edge, fill);
+        for (a, b) in t.drops() {
+            canvas.line(a, b, edge, 3);
+        }
+        let label = t.owner.text(c"label");
+        if !automatic && !label.is_empty() {
+            let mut bounds = Bounds::default();
+            for &pt in &pts {
+                grow(&mut bounds, pt);
             }
-            i += 1;
+            canvas.caption(
+                mul(add(bounds.lo, bounds.hi), 0.5),
+                label,
+                12,
+                edge,
+                0.,
+                false,
+                false,
+                false,
+                6,
+            );
         }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < k.n {
-            {
-                let t: *mut Counter = k.tops.offset(i as isize);
-                let o: *mut Json = (*t).owner;
-                if !object_visible(plan(), o, c"cabinets".as_ptr().cast_mut(), false) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let automatic: bool = (cabinet_type(o) != (null_mut::<c_void>() as *mut Json));
-                owner(
-                    d,
-                    (if (automatic as i32) != 0 {
-                        null_mut::<Json>()
-                    } else {
-                        o
-                    }),
-                );
-                let q = outline_points(PlanRef::from_raw((*t).outline));
-                let n: i32 = count((*t).outline);
-                path(
-                    d,
-                    vertex_prefix(&q, n),
-                    true,
-                    edge,
-                    (if (*d).dc.is_null() && !automatic {
-                        ((((250u8 as i32) | (((246u8 as u16) as i32) << 8)) as u32)
-                            | ((238u8 as u32) << 16))
-                    } else {
-                        4294967295u32
-                    }),
-                    1,
-                );
-                {
-                    let mut j: i32 = 0;
-                    while !(*t).waterfall.is_null() && j < n {
-                        if *(*t).waterfall.offset(j as isize) {
-                            segment(d, q[j as usize], q[((j + 1) % n) as usize], edge, 3);
-                        }
-                        j += 1;
-                    }
-                }
-                if !automatic && (*text(o, c"label".as_ptr().cast_mut()) as i32) != 0 {
-                    let mut box_: Bounds = Bounds::default();
-                    {
-                        let mut j: i32 = 0;
-                        while j < n {
-                            include(&raw mut box_, q[j as usize]);
-                            j += 1;
-                        }
-                    }
-                    caption(
-                        d,
-                        mul(add(box_.lo, box_.hi), 0.5f64),
-                        text(o, c"label".as_ptr().cast_mut()),
-                        12,
-                        edge,
-                    );
-                }
-            }
-            i += 1;
+    for row in drawing.rows(c"countertops") {
+        let o = row.view();
+        if !o.is(c"levelId", source.level().id()) || !o.flag(c"hole") || !row.visible(c"cabinets") {
+            continue;
         }
+        canvas.own(row, None);
+        canvas.polygon(&outline_points(o.field(c"pts")), edge, rgb(0xffffff));
     }
-    let custom: *mut Json = get(plan(), c"countertops".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle5: while i < count(custom) {
-            {
-                let o: *mut Json = at(custom, i);
-                if !here(o)
-                    || !flag(o, c"hole".as_ptr().cast_mut())
-                    || !object_visible(plan(), o, c"cabinets".as_ptr().cast_mut(), false)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle5;
-                    }
-                }
-                owner(d, o);
-                let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                let q = outline_points(PlanRef::from_raw(pts));
-                path(
-                    d,
-                    vertex_prefix(&q, count(pts)),
-                    true,
-                    edge,
-                    ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                        | ((255u8 as u32) << 16)),
-                    1,
-                );
-            }
-            i += 1;
+    for sp in &kitchen.splash {
+        let automatic = !cabinet_spec(source.library, sp.owner).is_null();
+        let group = if automatic {
+            c"objects"
+        } else {
+            c"backsplashes"
+        };
+        let row = drawing.stored(group, sp.owner);
+        if !row.visible(c"cabinets") {
+            continue;
         }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle6: while i < k.ns {
-            {
-                let sp: Splash = *k.splash.offset(i as isize);
-                if !object_visible(plan(), sp.owner, c"cabinets".as_ptr().cast_mut(), false) {
-                    {
-                        i += 1;
-                        continue 'cycle6;
-                    }
-                }
-                owner(
-                    d,
-                    if !cabinet_type(sp.owner).is_null() {
-                        null_mut::<Json>()
-                    } else {
-                        sp.owner
-                    },
-                );
-                let shift: V = mul(sp.n, -sp.thickness);
-                let pts: [V; 4] = [sp.a, sp.b, add(sp.b, shift), add(sp.a, shift)];
-                path(
-                    d,
-                    &pts,
-                    true,
-                    edge,
-                    ((((214u8 as i32) | (((208u8 as u16) as i32) << 8)) as u32)
-                        | ((196u8 as u32) << 16)),
-                    1,
-                );
-            }
-            i += 1;
+        if automatic {
+            canvas.clear_owner(None);
+        } else {
+            canvas.own(row, None);
         }
+        let shift = mul(sp.n, -sp.thickness);
+        canvas.polygon(
+            &[sp.a, sp.b, add(sp.b, shift), add(sp.a, shift)],
+            edge,
+            rgb(0xd6d0c4),
+        );
     }
-    free_kitchen(&raw mut k);
 }
 
 fn molding_outline(edge: &MoldingEdge, depth: f64) -> [V; 4] {
@@ -9820,10 +9709,7 @@ unsafe fn draw_all(draw: &mut Draw) {
         source.room_fills(&mut canvas, prefs, temporary);
         walls_and_openings(&mut canvas, source, desktop, prefs, options);
         object_symbols(&mut canvas, source);
-    }
-    // SAFETY: the counter pass shares the same borrowed draw and plan.
-    unsafe {
-        kitchen_plan(draw);
+        kitchen_plan(&mut canvas, source);
     }
     let stored = source.stored;
     let level = source.level().id();

@@ -2370,31 +2370,126 @@ fn cabinet_costs(rows: &mut PlanEdit<'_>, lookup: SurfaceLookup<'_>, level: Opti
     }
 }
 
-unsafe fn counter_price(mat: *mut i8) -> f64 {
-    let codes: [*mut i8; 9] = [
-        c"counter-quartz-white".as_ptr().cast_mut(),
-        c"counter-quartz-gray".as_ptr().cast_mut(),
-        c"counter-granite-black".as_ptr().cast_mut(),
-        c"counter-granite-brown".as_ptr().cast_mut(),
-        c"counter-marble".as_ptr().cast_mut(),
-        c"counter-butcher-block".as_ptr().cast_mut(),
-        c"counter-laminate".as_ptr().cast_mut(),
-        c"counter-concrete".as_ptr().cast_mut(),
-        c"counter-soapstone".as_ptr().cast_mut(),
-    ];
-    let price: [f64; 9] = [
-        75.0f64, 75.0f64, 62.0f64, 58.0f64, 95.0f64, 48.0f64, 28.0f64, 85.0f64, 90.0f64,
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(mat, codes[i as usize]) == 0 {
-                return price[i as usize];
-            }
-            i += 1;
+fn counter_price(mat: &CStr) -> f64 {
+    match mat.to_bytes() {
+        b"counter-quartz-white" | b"counter-quartz-gray" => 75.,
+        b"counter-granite-black" => 62.,
+        b"counter-granite-brown" => 58.,
+        b"counter-marble" => 95.,
+        b"counter-butcher-block" => 48.,
+        b"counter-laminate" => 28.,
+        b"counter-concrete" => 85.,
+        b"counter-soapstone" => 90.,
+        _ => 60.,
+    }
+}
+
+enum CounterPart {
+    Top,
+    Splash,
+}
+
+fn counter_area_cost<'a>(
+    rows: &mut PlanEdit<'_>,
+    lookup: SurfaceLookup<'a>,
+    owner: PlanRef<'a>,
+    material: &'a CStr,
+    part: CounterPart,
+    area: f64,
+) {
+    let custom = cabinet_spec(lookup.loaded, owner).is_null();
+    let (prefix, title, price) = match part {
+        CounterPart::Top => (
+            c"countertop-",
+            if custom {
+                c"Custom countertop, "
+            } else {
+                c"Countertop, "
+            },
+            if custom { 75. } else { counter_price(material) },
+        ),
+        CounterPart::Splash => (
+            c"backsplash-",
+            if custom {
+                c"Custom backsplash, "
+            } else {
+                c"Backsplash, "
+            },
+            if !custom && material.to_bytes().starts_with(b"counter-") {
+                counter_price(material)
+            } else {
+                22.
+            },
+        ),
+    };
+    let code = bounded_label(
+        &[prefix, if custom { c"custom-" } else { c"" }, material],
+        511,
+    );
+    let name = bounded_label(&[title, lookup.cabinet_finish(material)], 511);
+    if let Some(mut row) = priced_quantity(
+        rows,
+        c"Countertops",
+        &code,
+        &name,
+        c"sf",
+        area / 144.,
+        price,
+    ) {
+        reference_item(&mut row, owner);
+        if custom {
+            alias_for(&mut row, &bounded_label(&[prefix, material], 511));
         }
     }
-    return 60.0f64;
+}
+
+fn kitchen_costs(rows: &mut PlanEdit<'_>, lookup: SurfaceLookup<'_>, level: Option<&CStr>) {
+    cabinet_costs(rows, lookup, level);
+    for floor in lookup.plan.field(c"levels").children() {
+        if level.is_some_and(|id| floor.id() != id) {
+            continue;
+        }
+        let kitchen = kitchen_layout(lookup, floor);
+        for t in &kitchen.tops {
+            let mut area = t.area;
+            for (a, b) in t.drops() {
+                area += dist(a, b) * t.bottom;
+            }
+            counter_area_cost(rows, lookup, t.owner, t.material, CounterPart::Top, area);
+        }
+        for sp in &kitchen.splash {
+            counter_area_cost(
+                rows,
+                lookup,
+                sp.owner,
+                sp.material,
+                CounterPart::Splash,
+                (sp.top - sp.bottom) * dist(sp.a, sp.b),
+            );
+        }
+        for f in &kitchen.fill {
+            let family = cabinet_spec(lookup.loaded, f.owner).text(c"family");
+            let (code, name) = match family.to_bytes() {
+                b"wall" => (c"cabinet-filler-wall", c"Cabinet filler (wall, automatic)"),
+                b"tall" => (
+                    c"cabinet-filler-tall",
+                    c"Cabinet filler (full height, automatic)",
+                ),
+                _ => (c"cabinet-filler-base", c"Cabinet filler (base, automatic)"),
+            };
+            if let Some(mut row) = add_quantity(rows, c"Cabinets", code, name, c"ea", 1.) {
+                reference_item(&mut row, f.owner);
+                row.set_number(c"unitCost", 45.);
+            }
+        }
+    }
+    // Round once per material after combining all levels and waterfall ends.
+    for i in 0..rows.view().count() {
+        let mut row = rows.at(i);
+        if row.view().is(c"category", c"Countertops") && row.view().is(c"unit", c"sf") {
+            row.set_number(c"qty", round(row.view().num(c"qty") * 10.) / 10.);
+        }
+    }
 }
 
 /// # Safety
@@ -2404,235 +2499,7 @@ unsafe fn counter_price(mat: *mut i8) -> f64 {
 pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *mut i8) {
     let lookup = unsafe { SurfaceLookup::active(p) };
     let filter = (!level.is_null()).then(|| unsafe { CStr::from_ptr(level) });
-    cabinet_costs(&mut unsafe { PlanEdit::from_raw(rows) }, lookup, filter);
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let mut code: [i8; 512] = [0; 512];
-    let mut name: [i8; 512] = [0; 512];
-    {
-        let mut j: i32 = 0;
-        'cycle4: while j < count(levels) {
-            {
-                let l: *mut Json = at(levels, j);
-                if !level.is_null() && !(strcmp(id(l), level) == 0) {
-                    {
-                        j += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let mut kit: Kitchen = counter_runs(p, l);
-                {
-                    let mut i: i32 = 0;
-                    while i < kit.n {
-                        {
-                            let t: Counter = *kit.tops.offset(i as isize);
-                            let m: *mut i8 = t.material;
-                            let mut area: f64 = t.area;
-                            let edges: i32 = count(t.outline);
-                            {
-                                let mut x: i32 = 0;
-                                while !t.waterfall.is_null() && x < edges {
-                                    if *t.waterfall.offset(x as isize) {
-                                        area += dist(
-                                            xy(at(t.outline, x)),
-                                            xy(at(t.outline, (x + 1) % edges)),
-                                        ) * t.bottom;
-                                    }
-                                    x += 1;
-                                }
-                            }
-                            let custom: bool = cabinet_type(t.owner).is_null();
-                            snprintf(
-                                &raw mut code as *mut i8,
-                                size_of::<[i8; 512]>(),
-                                if (custom as i32) != 0 {
-                                    c"countertop-custom-%s".as_ptr().cast_mut()
-                                } else {
-                                    c"countertop-%s".as_ptr().cast_mut()
-                                },
-                                m,
-                            );
-                            snprintf(
-                                &raw mut name as *mut i8,
-                                size_of::<[i8; 512]>(),
-                                c"%sountertop, %s".as_ptr().cast_mut(),
-                                if (custom as i32) != 0 {
-                                    c"Custom c".as_ptr().cast_mut()
-                                } else {
-                                    c"C".as_ptr().cast_mut()
-                                },
-                                value(
-                                    material_def(scene_library(), p, m),
-                                    c"name".as_ptr().cast_mut(),
-                                    m,
-                                ),
-                            );
-                            let row: *mut Json = quantity(
-                                rows,
-                                c"Countertops".as_ptr().cast_mut(),
-                                &raw mut code as *mut i8,
-                                &raw mut name as *mut i8,
-                                c"sf".as_ptr().cast_mut(),
-                                area / 144.0f64,
-                            );
-                            rate(
-                                row,
-                                if (custom as i32) != 0 {
-                                    75.0f64
-                                } else {
-                                    counter_price(m)
-                                },
-                            );
-                            cost_ref(row, t.owner);
-                            if custom {
-                                snprintf(
-                                    &raw mut code as *mut i8,
-                                    size_of::<[i8; 512]>(),
-                                    c"countertop-%s".as_ptr().cast_mut(),
-                                    m,
-                                );
-                                cost_alias(row, &raw mut code as *mut i8);
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                {
-                    let mut i: i32 = 0;
-                    while i < kit.ns {
-                        {
-                            let sp: Splash = *kit.splash.offset(i as isize);
-                            let m: *mut i8 = sp.material;
-                            let custom: bool = cabinet_type(sp.owner).is_null();
-                            snprintf(
-                                &raw mut code as *mut i8,
-                                size_of::<[i8; 512]>(),
-                                if (custom as i32) != 0 {
-                                    c"backsplash-custom-%s".as_ptr().cast_mut()
-                                } else {
-                                    c"backsplash-%s".as_ptr().cast_mut()
-                                },
-                                m,
-                            );
-                            snprintf(
-                                &raw mut name as *mut i8,
-                                size_of::<[i8; 512]>(),
-                                c"%sacksplash, %s".as_ptr().cast_mut(),
-                                if (custom as i32) != 0 {
-                                    c"Custom b".as_ptr().cast_mut()
-                                } else {
-                                    c"B".as_ptr().cast_mut()
-                                },
-                                value(
-                                    material_def(scene_library(), p, m),
-                                    c"name".as_ptr().cast_mut(),
-                                    m,
-                                ),
-                            );
-                            let row: *mut Json = quantity(
-                                rows,
-                                c"Countertops".as_ptr().cast_mut(),
-                                &raw mut code as *mut i8,
-                                &raw mut name as *mut i8,
-                                c"sf".as_ptr().cast_mut(),
-                                ((sp.top - sp.bottom) * dist(sp.a, sp.b)) / 144.0f64,
-                            );
-                            rate(
-                                row,
-                                if !custom
-                                    && strncmp(m, c"counter-".as_ptr().cast_mut(), 8usize) == 0
-                                {
-                                    counter_price(m)
-                                } else {
-                                    22.0f64
-                                },
-                            );
-                            cost_ref(row, sp.owner);
-                            if custom {
-                                snprintf(
-                                    &raw mut code as *mut i8,
-                                    size_of::<[i8; 512]>(),
-                                    c"backsplash-%s".as_ptr().cast_mut(),
-                                    m,
-                                );
-                                cost_alias(row, &raw mut code as *mut i8);
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                {
-                    let mut i: i32 = 0;
-                    while i < kit.nf {
-                        {
-                            let owner: *mut Json = (*kit.fill.offset(i as isize)).owner;
-                            let box_: Cabinet = cabinet(p, owner);
-                            let family: *mut i8 = if (box_.wall as i32) != 0 {
-                                c"wall".as_ptr().cast_mut()
-                            } else {
-                                (if strcmp(box_.family, c"tall".as_ptr().cast_mut()) == 0 {
-                                    c"tall".as_ptr().cast_mut()
-                                } else {
-                                    c"base".as_ptr().cast_mut()
-                                })
-                            };
-                            snprintf(
-                                &raw mut code as *mut i8,
-                                size_of::<[i8; 512]>(),
-                                c"cabinet-filler-%s".as_ptr().cast_mut(),
-                                family,
-                            );
-                            snprintf(
-                                &raw mut name as *mut i8,
-                                size_of::<[i8; 512]>(),
-                                c"Cabinet filler (%s, automatic)".as_ptr().cast_mut(),
-                                if strcmp(family, c"tall".as_ptr().cast_mut()) == 0 {
-                                    c"full height".as_ptr().cast_mut()
-                                } else {
-                                    family
-                                },
-                            );
-                            let row: *mut Json = quantity(
-                                rows,
-                                c"Cabinets".as_ptr().cast_mut(),
-                                &raw mut code as *mut i8,
-                                &raw mut name as *mut i8,
-                                c"ea".as_ptr().cast_mut(),
-                                1.0f64,
-                            );
-                            cost_ref(row, owner);
-                            rate(row, 45.0f64);
-                        }
-                        i += 1;
-                    }
-                }
-                free_kitchen(&raw mut kit);
-            }
-            j += 1;
-        }
-    }
-    {
-        let mut k: i32 = 0;
-        while k < count(rows) {
-            {
-                let r: *mut Json = at(rows, k);
-                if (is(
-                    r,
-                    c"category".as_ptr().cast_mut(),
-                    c"Countertops".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    && (is(r, c"unit".as_ptr().cast_mut(), c"sf".as_ptr().cast_mut()) as i32) != 0
-                {
-                    setnum(
-                        r,
-                        c"qty".as_ptr().cast_mut(),
-                        round(num(r, c"qty".as_ptr().cast_mut()) * 10.0f64) / 10.0f64,
-                    );
-                }
-            }
-            k += 1;
-        }
-    }
+    kitchen_costs(&mut unsafe { PlanEdit::from_raw(rows) }, lookup, filter);
 }
 
 unsafe fn landscape_description(p: *mut Json, r: *mut Json) {
@@ -3571,7 +3438,9 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
     let mut soffit: f64 = 0.0f64;
     let mut gravel: bool = false;
     roof_supplies(p, rows, level);
-    cabinet_takeoff(p, rows, level);
+    let lookup = SurfaceLookup::active(p);
+    let filter = (!level.is_null()).then(|| CStr::from_ptr(level));
+    kitchen_costs(&mut PlanEdit::from_raw(rows), lookup, filter);
     plant_costs(
         &mut PlanEdit::from_raw(rows),
         PlanRef::from_raw(scene_library().data),
