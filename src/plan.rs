@@ -2096,7 +2096,15 @@ fn opening_plan(
 
 unsafe fn symbol(d: *mut Draw, w: *mut Json, o: *mut Json) {
     let mut def: *mut Json = definition(scene_library(), o);
-    let variant: *mut Json = item_variant(def, o);
+    // SAFETY: the pass lends the catalog and both placement nodes.
+    let (style, item, wall) = unsafe {
+        (
+            PlanRef::from_raw(def),
+            PlanRef::from_raw(o),
+            PlanRef::from_raw(w),
+        )
+    };
+    let variant = catalog_variant(style, item).as_ptr().cast_mut();
     let mut prims: *mut Json = get(variant, c"symbol".as_ptr().cast_mut());
     let plant: *mut Json = get(def, c"plant".as_ptr().cast_mut());
     if !plant.is_null() && w.is_null() {
@@ -2108,11 +2116,12 @@ unsafe fn symbol(d: *mut Draw, w: *mut Json, o: *mut Json) {
     } else {
         def = variant;
     }
-    let mut r: f64 = 0.0;
-    let mut sx: f64 = 0.0;
-    let mut sy: f64 = 0.0;
-    let mut p: V = V::default();
-    model_symbol(w, o, def, &raw mut p, &raw mut r, &raw mut sx, &raw mut sy);
+    let SymbolTransform {
+        center: p,
+        rotation: r,
+        sx,
+        sy,
+    } = SymbolTransform::read(wall, item, unsafe { PlanRef::from_raw(def) });
     let axis: V = rotate(v(1.0f64, 0.0f64), r);
     let normal: V = perp(axis);
     let mut corners: [V; 4] = [V::default(); 4];

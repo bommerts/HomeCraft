@@ -97,52 +97,86 @@ pub unsafe extern "C" fn footprint(p: V, angle: f64, w: f64, d: f64, corners: *m
     };
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn item_variant(def: *mut Json, o: *mut Json) -> *mut Json {
-    let variants: *mut Json = get(def, c"variants".as_ptr().cast_mut());
-    let props: *mut Json = get(o, c"props".as_ptr().cast_mut());
+/// A variant can override either the mesh, the 2D symbol, or both.
+/// Conditions compare scalar payloads with no string or bool coercion.
+pub(crate) fn catalog_variant<'a>(definition: PlanRef<'a>, item: PlanRef<'_>) -> PlanRef<'a> {
+    let props = item.field(c"props");
     if props.is_null() {
-        return def;
+        return definition;
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(variants) {
-            {
-                let variant: *mut Json = at(variants, i);
-                let when: *mut Json = get(variant, c"when".as_ptr().cast_mut());
-                let mut match_: bool = true;
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(when) {
-                        {
-                            let want: *mut Json = at(when, j);
-                            let mut actual: *mut Json = get(props, (*want).key);
-                            if actual.is_null() {
-                                actual =
-                                    get(get(def, c"defaultProps".as_ptr().cast_mut()), (*want).key);
-                            }
-                            if actual.is_null()
-                                || (*want).kind != (*actual).kind
-                                || !(strcmp(str(want), str(actual)) == 0)
-                                || (*want).number != (*actual).number
-                            {
-                                match_ = false;
-                                break 'cycle2;
-                            }
-                        }
-                        j += 1;
-                    }
+    let defaults = definition.field(c"defaultProps");
+    definition
+        .field(c"variants")
+        .children()
+        .find(|variant| {
+            variant.field(c"when").children().all(|expected| {
+                let Some(key) = expected.key() else {
+                    return false;
+                };
+                let mut actual = props.field(key);
+                if actual.is_null() {
+                    actual = defaults.field(key);
                 }
-                if match_ {
-                    return variant;
-                }
-            }
-            i += 1;
-        }
-    }
-    return def;
+                !actual.is_null()
+                    && actual.kind() == expected.kind()
+                    && actual.as_text() == expected.as_text()
+                    && actual.scalar_number() == expected.scalar_number()
+            })
+        })
+        .unwrap_or(definition)
 }
 
+/// # Safety
+/// Both nodes are null or readable. The result belongs to the definition.
+#[no_mangle]
+pub unsafe extern "C" fn item_variant(def: *mut Json, o: *mut Json) -> *mut Json {
+    unsafe { catalog_variant(PlanRef::from_raw(def), PlanRef::from_raw(o)) }
+        .as_ptr()
+        .cast_mut()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SymbolTransform {
+    pub(crate) center: V,
+    pub(crate) rotation: f64,
+    pub(crate) sx: f64,
+    pub(crate) sy: f64,
+}
+
+impl SymbolTransform {
+    pub(crate) fn read(wall: PlanRef<'_>, item: PlanRef<'_>, definition: PlanRef<'_>) -> Self {
+        let width = item.num(c"width");
+        if wall.is_null() {
+            let mirror = if item.flag(c"mirrored") { -1. } else { 1. };
+            return Self {
+                center: item.xy(),
+                rotation: item.num(c"rotation"),
+                sx: width / definition.num(c"width").max(0.01) * mirror,
+                sy: item.num(c"depth") / definition.num(c"depth").max(0.01),
+            };
+        }
+        let axis = wall.direction();
+        let mirror = if item.flag(c"hingeAtB") { -1. } else { 1. };
+        let sx = width / definition.field(c"defaults").num(c"width").max(1.) * mirror;
+        let sign = if item.flag(c"swingRight") { -1. } else { 1. };
+        let sy = sign
+            * if item.is(c"kind", c"door") {
+                sx.abs()
+            } else {
+                wall.num(c"thickness") / 6.
+            };
+        Self {
+            center: wall.along(item.num(c"offset")),
+            rotation: atan2(axis.y, axis.x),
+            sx,
+            sy,
+        }
+    }
+}
+
+/// # Safety
+/// The optional wall, item and definition must be readable. The four
+/// independent output slots must be writable and properly aligned.
 #[no_mangle]
 pub unsafe extern "C" fn model_symbol(
     w: *mut Json,
@@ -153,45 +187,65 @@ pub unsafe extern "C" fn model_symbol(
     sx: *mut f64,
     sy: *mut f64,
 ) {
-    if !w.is_null() {
-        (*center) = along(w, num(o, c"offset".as_ptr().cast_mut()));
-        (*rot) = atan2(vec(w).y, vec(w).x);
-        (*sx) = (num(o, c"width".as_ptr().cast_mut())
-            / fmax(
-                1.0f64,
-                num(
-                    get(def, c"defaults".as_ptr().cast_mut()),
-                    c"width".as_ptr().cast_mut(),
-                ),
-            ))
-            * ((if (flag(o, c"hingeAtB".as_ptr().cast_mut()) as i32) != 0 {
-                (-1i32)
-            } else {
-                1
-            }) as f64);
-        (*sy) = ((if (flag(o, c"swingRight".as_ptr().cast_mut()) as i32) != 0 {
-            (-1i32)
-        } else {
-            1
-        }) as f64)
-            * (if (is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut()) as i32) != 0 {
-                fabs(*sx)
-            } else {
-                (num(w, c"thickness".as_ptr().cast_mut()) / 6.0f64)
-            });
-    } else {
-        (*center) = xy(o);
-        (*rot) = num(o, c"rotation".as_ptr().cast_mut());
-        (*sx) = (num(o, c"width".as_ptr().cast_mut())
-            / fmax(0.01f64, num(def, c"width".as_ptr().cast_mut())))
-            * ((if (flag(o, c"mirrored".as_ptr().cast_mut()) as i32) != 0 {
-                (-1i32)
-            } else {
-                1
-            }) as f64);
-        (*sy) = num(o, c"depth".as_ptr().cast_mut())
-            / fmax(0.01f64, num(def, c"depth".as_ptr().cast_mut()));
+    if center.is_null() || rot.is_null() || sx.is_null() || sy.is_null() {
+        return;
     }
+    let symbol = unsafe {
+        SymbolTransform::read(
+            PlanRef::from_raw(w),
+            PlanRef::from_raw(o),
+            PlanRef::from_raw(def),
+        )
+    };
+    // SAFETY: all input reads have finished and each output receives one value.
+    unsafe {
+        center.write(symbol.center);
+        rot.write(symbol.rotation);
+        sx.write(symbol.sx);
+        sy.write(symbol.sy);
+    }
+}
+
+#[test]
+fn symbol_variant_requires_exact_values_and_uses_missing_defaults() {
+    let def = json::Owned::from_bytes(
+        br#"{"defaultProps":{"open":true},"variants":[
+      {"id":"first","when":{"open":true,"size":"2","hand":"L"}},
+      {"id":"second","when":{"open":false,"size":2}},
+      {"id":"third","when":{"open":true,"size":2}}]}"#,
+    )
+    .unwrap();
+    for (props, expected) in [
+        (r#"{}"#, c""),
+        (r#"{"props":{"size":"2","hand":"L"}}"#, c"first"),
+        (r#"{"props":{"size":2,"open":false}}"#, c"second"),
+        (r#"{"props":{"size":2,"hand":"L"}}"#, c"third"),
+        (r#"{"props":{"size":2,"open":1}}"#, c""),
+        (r#"{"props":{"size":2,"open":null}}"#, c""),
+    ] {
+        let item = json::Owned::from_bytes(props.as_bytes()).unwrap();
+        assert_eq!(catalog_variant(def.view(), item.view()).id(), expected);
+    }
+}
+
+#[test]
+fn symbol_scales_keep_hosted_swing_and_mirroring_distinct() {
+    let wall =
+        json::Owned::from_bytes(br#"{"a":{"x":7,"y":20},"b":{"x":127,"y":20},"thickness":4.5}"#)
+            .unwrap();
+    let def =
+        json::Owned::from_bytes(br#"{"width":18,"depth":4,"defaults":{"width":24}}"#).unwrap();
+    let mut item=json::Owned::from_bytes(br#"{"kind":"door","width":48,"depth":12,"offset":17,"hingeAtB":true,"swingRight":true,"mirrored":true}"#).unwrap();
+    let door = SymbolTransform::read(wall.view(), item.view(), def.view());
+    assert_eq!(
+        (door.center.x, door.center.y, door.sx, door.sy),
+        (24., 20., -2., -2.)
+    );
+    item.edit().set_text(c"kind", c"window");
+    let window = SymbolTransform::read(wall.view(), item.view(), def.view());
+    assert_eq!((window.sx, window.sy), (-2., -0.75));
+    let object = SymbolTransform::read(PlanRef::empty(), item.view(), def.view());
+    assert_eq!((object.sx, object.sy), (-48. / 18., 3.));
 }
 
 unsafe fn finish(s: *mut Scene, o: *mut Json, slot: *mut i8, fallback: u32) -> u32 {
@@ -572,7 +626,16 @@ pub unsafe extern "C" fn object_model(s: *mut Scene, o: *mut Json, base: f64) {
 #[no_mangle]
 pub unsafe extern "C" fn catalog_mesh(s: *mut Scene, o: *mut Json, w: *mut Json, mut base: f64) {
     let def: *mut Json = definition((*s).lib, o);
-    let variant: *mut Json = item_variant(def, o);
+    // SAFETY: the catalog, object and optional host are readable for this pass.
+    let (item, wall, style) = unsafe {
+        (
+            PlanRef::from_raw(o),
+            PlanRef::from_raw(w),
+            PlanRef::from_raw(def),
+        )
+    };
+    let selected = catalog_variant(style, item);
+    let variant = selected.as_ptr().cast_mut();
     let m: *mut Json = get(variant, c"mesh".as_ptr().cast_mut());
     let slots: *mut Json = get(m, c"slots".as_ptr().cast_mut());
     if w.is_null()
@@ -650,19 +713,12 @@ pub unsafe extern "C" fn catalog_mesh(s: *mut Scene, o: *mut Json, w: *mut Json,
         }
         return;
     }
-    let mut center: V = V::default();
-    let mut r: f64 = 0.0;
-    let mut sx: f64 = 0.0;
-    let mut sy: f64 = 0.0;
-    model_symbol(
-        w,
-        o,
-        variant,
-        &raw mut center,
-        &raw mut r,
-        &raw mut sx,
-        &raw mut sy,
-    );
+    let SymbolTransform {
+        center,
+        rotation: r,
+        sx,
+        mut sy,
+    } = SymbolTransform::read(wall, item, selected);
     let sz: f64 = num(o, c"height".as_ptr().cast_mut())
         / fmax(
             0.01f64,
