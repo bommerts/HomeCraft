@@ -18506,6 +18506,15 @@ static int input_parcel(HWND h) {
     CheckDlgButton(h, 305, BST_UNCHECKED);
     return IDOK;
 }
+static int remove_parcel_while_editing(HWND h) {
+    inspector_page(h, L"Parcel");
+    inspector_change(h, 3, L"Retired");
+    select_one(NULL);
+    remove_at(get(plan(), "propertyLines"), 0);
+    inspector_page(h, L"Legs 1 to 4");
+    CHECK(parcel_hash(h) != 0);
+    return IDOK;
+}
 static int rename_parcel(HWND h) {
     inspector_page(h, L"Parcel");
     inspector_change(h, 3, L"North parcel");
@@ -18739,6 +18748,12 @@ static void test_survey_panel(void) {
     setbool(lot, "showBearings", true);
     frame_box(p, floor_data(), 300, 180);
     test_drawing();
+    int before_removed = app.doc.current;
+    select_one(lot);
+    expected_dialog = 207;
+    dialog_test = remove_parcel_while_editing;
+    edit_command(SPEC);
+    CHECK(!dialog_test && !app.sel && !count(get(p, "propertyLines")) && app.doc.current == before_removed);
     select_one(NULL);
     release_doc(&app.doc);
 }

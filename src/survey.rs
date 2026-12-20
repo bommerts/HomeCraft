@@ -292,26 +292,36 @@ pub unsafe extern "C" fn format_bearing(d: V, north: f64, out: *mut i8) {
     unsafe { write_text(out, &bearing_text(d, north)) }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn survey_distance(s: *mut i8, metric: bool, length0: *mut f64) -> bool {
-    if s.is_null() {
-        return false;
-    }
-    // SAFETY: callers pass a terminated string.
-    let bare = unsafe { CStr::from_ptr(s) }
-        .to_bytes()
+fn survey_inches(text: &[u8], metric: bool) -> Option<f64> {
+    let bare = text
         .iter()
         .all(|&b| b.is_ascii_digit() || is_space(b) || matches!(b, b'.' | b','));
-    // SAFETY: the same string; a null result is refused here.
-    if !unsafe { read_length(s, if metric { METERS } else { INCHES }, length0) } {
+    let inches = length_inches(text, if metric { METERS } else { INCHES })?;
+    // A bare imperial survey distance is in feet. Preserve the parser's
+    // original output on inputs already beyond its range.
+    Some(if !metric && bare && inches.abs() < 1e7 {
+        inches * 12.
+    } else {
+        inches
+    })
+}
+
+fn valid_leg_length(d: f64) -> bool {
+    d > 0. && d < 1e7
+}
+
+/// # Safety
+/// Input must be terminated or null and a non-null output writable.
+#[no_mangle]
+pub unsafe extern "C" fn survey_distance(s: *mut i8, metric: bool, out: *mut f64) -> bool {
+    if s.is_null() || out.is_null() {
         return false;
     }
-    // SAFETY: `read_length` succeeded, so it wrote through this pointer.
-    let inches = unsafe { &mut *length0 };
-    if !metric && bare {
-        *inches *= 12.0;
-    }
-    *inches > 0.0 && *inches < 10000000.0
+    let Some(inches) = survey_inches(unsafe { CStr::from_ptr(s) }.to_bytes(), metric) else {
+        return false;
+    };
+    unsafe { out.write(inches) };
+    valid_leg_length(inches)
 }
 
 const SURVEY_COLUMNS: usize = 64;
@@ -1359,725 +1369,581 @@ unsafe fn import_data() {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct ParcelLeg {
-    pub labels: [[u16; 56]; 2],
-    pub page: [u16; 48],
-    pub keys: [[i8; 28]; 2],
-    pub bearing: [i8; 64],
-    pub length: [i8; 64],
-    pub delta: V,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Traverse {
-    pub legs: *mut ParcelLeg,
-    pub slots: i32,
-    pub metric: bool,
-    pub north: f64,
-}
-#[no_mangle]
-pub unsafe extern "C" fn parcel_area(out: *mut i8, area: f64, u: i32) {
-    if u >= MM {
-        snprintf(
-            out,
-            64usize,
-            c"%.3f ha".as_ptr().cast_mut(),
-            (fabs(area) * 0.0254f64 * 0.0254f64) / 10000.0f64,
-        );
+pub(crate) fn parcel_area_text(area: f64, metric: bool) -> String {
+    if metric {
+        format!("{:.3} ha", area.abs() * 0.0254 * 0.0254 / 10000.)
     } else {
-        snprintf(
-            out,
-            64usize,
-            c"%.3f ac".as_ptr().cast_mut(),
-            fabs(area) / 144.0f64 / 43560.0f64,
-        );
+        format!("{:.3} ac", area.abs() / 144. / 43560.)
     }
 }
 
-unsafe fn traverse_points(
-    tr: *mut Traverse,
-    draft: *mut Json,
-    closure: *mut f64,
-    error: *mut i32,
-) -> *mut Json {
-    let out: *mut Json = node(ARRAY);
-    let mut q: V = xy(draft);
-    push(out, point(q));
-    (*error) = -1i32;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*tr).slots {
-            {
-                let leg: *mut ParcelLeg = (*tr).legs.offset(i as isize);
-                let az: *mut i8 = text(
-                    draft,
-                    (&raw mut (*leg).keys as *mut [i8; 28]).offset(0isize) as *mut i8,
-                );
-                let len: *mut i8 = text(
-                    draft,
-                    (&raw mut (*leg).keys as *mut [i8; 28]).offset(1isize) as *mut i8,
-                );
-                if (*az) == 0 && (*len) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut delta: V = V::default();
-                if strcmp(az, &raw mut (*leg).bearing as *mut i8) == 0
-                    && strcmp(len, &raw mut (*leg).length as *mut i8) == 0
-                {
-                    delta = (*leg).delta;
-                } else {
-                    let mut angle: f64 = 0.0;
-                    let mut d: f64 = 0.0;
-                    if !read_bearing(az, &raw mut angle)
-                        || !survey_distance(len, (*tr).metric, &raw mut d)
-                    {
-                        (*error) = i;
-                        break 'cycle1;
-                    }
-                    if (*(&raw mut (*leg).length as *mut i8) as i32) != 0
-                        && strcmp(len, &raw mut (*leg).length as *mut i8) == 0
-                    {
-                        d = length((*leg).delta);
-                    }
-                    delta = if (*(&raw mut (*leg).bearing as *mut i8) as i32) != 0
-                        && strcmp(az, &raw mut (*leg).bearing as *mut i8) == 0
-                    {
-                        mul(unit((*leg).delta), d)
-                    } else {
-                        survey_leg(angle, d, (*tr).north)
-                    };
-                }
-                q = add(q, delta);
-                if (!(fpclassify(2, 1, -1i32, -2i32, 0, (q.x + q.y) as f64) <= 0)
-                    || fabs(q.x) > 10000000.0f64
-                    || fabs(q.y) > 10000000.0f64
-                    || length(delta) < 0.5f64)
-                {
-                    (*error) = i;
-                    break 'cycle1;
-                }
-                push(out, point(q));
-            }
-            i += 1;
+/// # Safety
+/// The output buffer must hold at least 64 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn parcel_area(out: *mut i8, area: f64, u: i32) {
+    if !out.is_null() {
+        unsafe { write_text(out, &parcel_area_text(area, u >= MM)) };
+    }
+}
+
+fn parcel_units(metric: bool) -> (f64, &'static str) {
+    if metric {
+        (0.0254, "m")
+    } else {
+        (1. / 12., "ft")
+    }
+}
+
+struct ParcelLeg {
+    bearing_key: CString,
+    distance_key: CString,
+    bearing: CString,
+    distance: CString,
+    delta: V,
+}
+
+impl ParcelLeg {
+    fn new(index: usize, delta: Option<V>, north: f64, metric: bool) -> Self {
+        let bearing = delta.map(|d| bearing_text(d, north)).unwrap_or_default();
+        let distance = delta
+            .map(|d| significant_text(length(d) * parcel_units(metric).0, 9))
+            .unwrap_or_default();
+        Self {
+            bearing_key: CString::new(format!("bearing{index}")).unwrap_or_default(),
+            distance_key: CString::new(format!("distance{index}")).unwrap_or_default(),
+            bearing: CString::new(bearing).unwrap_or_default(),
+            distance: CString::new(distance).unwrap_or_default(),
+            delta: delta.unwrap_or_default(),
         }
     }
-    (*closure) = dist(q, xy(draft));
-    if ((flag(draft, c"closed".as_ptr().cast_mut()) as i32) != 0
-        && count(out) > 1
-        && (*closure) < 0.5f64)
-    {
-        remove_at(out, count(out) - 1);
+
+    /// A label-only edit must not round the path to the displayed
+    /// bearing or distance. Preserve each unchanged component separately.
+    fn displacement(&self, draft: PlanRef<'_>, metric: bool, north: f64) -> Result<Option<V>, ()> {
+        let az = draft.text(&self.bearing_key);
+        let len = draft.text(&self.distance_key);
+        if az.is_empty() && len.is_empty() {
+            return Ok(None);
+        }
+        let same_angle = az == self.bearing.as_c_str();
+        let same_distance = len == self.distance.as_c_str();
+        if same_angle && same_distance {
+            return Ok(Some(self.delta));
+        }
+        if az.to_bytes().len() >= ANGLE_CAPACITY {
+            return Err(());
+        }
+        let angle = parse_bearing(&az.to_bytes().to_ascii_uppercase()).ok_or(())?;
+        let mut d = survey_inches(len.to_bytes(), metric)
+            .filter(|&d| valid_leg_length(d))
+            .ok_or(())?;
+        if same_distance && !len.is_empty() {
+            d = length(self.delta);
+        }
+        Ok(Some(if same_angle && !az.is_empty() {
+            mul(unit(self.delta), d)
+        } else {
+            survey_leg(angle, d, north)
+        }))
     }
-    return out;
+}
+
+struct Traverse {
+    legs: Vec<ParcelLeg>,
+    metric: bool,
+    north: f64,
+}
+
+struct Boundary {
+    points: Vec<V>,
+    closure: f64,
+    error: Option<usize>,
+}
+
+fn parcel_page(index: usize) -> Vec<u16> {
+    let group = index / 4 * 4;
+    format!("Legs {} to {}", group + 1, group + 4)
+        .encode_utf16()
+        .chain([0])
+        .collect()
+}
+
+impl Traverse {
+    fn prepare(
+        drawing: PlanRef<'_>,
+        source: PlanRef<'_>,
+        start: V,
+    ) -> Option<(Self, json::Owned, InspectorFields)> {
+        let points = source.field(c"pts");
+        let n = (points.count() as usize).saturating_sub(usize::from(!source.flag(c"closed")));
+        if n > 1024 {
+            return None;
+        }
+        let metric = plan_units(drawing) >= MM;
+        let north = drawing.settings().num(c"northAngle");
+        let mut draft = json::Owned::empty_object();
+        let mut target = draft.edit();
+        target.set_xy(start);
+        target.set_flag(c"closed", source.option(c"closed", true));
+        target.set_text(c"label", source.text(c"label"));
+        target.set_flag(c"showBearings", source.option(c"showBearings", true));
+        target.set_number(c"setback", source.num(c"setback"));
+        let mut fields = InspectorFields::default();
+        let page = wide_str!("Parcel");
+        fields
+            .add(page, c"x", wide_str!("Starting X"), DISTANCE)
+            .range(start.x, -1e7, 1e7);
+        fields
+            .add(page, c"y", wide_str!("Starting Y"), DISTANCE)
+            .range(start.y, -1e7, 1e7);
+        fields
+            .add(page, c"closed", wide_str!("Close parcel"), CHECK_BOX)
+            .initial(1.);
+        fields.add(page, c"label", wide_str!("Label"), LABEL);
+        fields
+            .add(page, c"setback", wide_str!("Setback"), DISTANCE)
+            .range(0., 0., 2400.);
+        fields
+            .add(page, c"showBearings", wide_str!("Show bearings"), CHECK_BOX)
+            .initial(1.);
+        let mut legs = Vec::with_capacity(n + 16);
+        for i in 0..n + 16 {
+            let delta = (i < n).then(|| {
+                sub(
+                    points.at((i as i32 + 1) % points.count()).xy(),
+                    points.at(i as i32).xy(),
+                )
+            });
+            let leg = ParcelLeg::new(i, delta, north, metric);
+            let page = parcel_page(i);
+            let bearing: Vec<_> = format!("{}. Bearing or azimuth", i + 1)
+                .encode_utf16()
+                .collect();
+            let distance: Vec<_> = format!("{}. Distance ({})", i + 1, parcel_units(metric).1)
+                .encode_utf16()
+                .collect();
+            fields.add(&page, &leg.bearing_key, &bearing, LABEL);
+            fields.add(&page, &leg.distance_key, &distance, LABEL);
+            if delta.is_some() {
+                target.set_text(&leg.bearing_key, &leg.bearing);
+                target.set_text(&leg.distance_key, &leg.distance);
+            }
+            legs.push(leg);
+        }
+        Some((
+            Self {
+                legs,
+                metric,
+                north,
+            },
+            draft,
+            fields,
+        ))
+    }
+
+    fn trace(&self, draft: PlanRef<'_>) -> Boundary {
+        let start = draft.xy();
+        let mut q = start;
+        let mut points = vec![start];
+        let mut error = None;
+        for (i, leg) in self.legs.iter().enumerate() {
+            let delta = match leg.displacement(draft, self.metric, self.north) {
+                Ok(None) => continue,
+                Ok(Some(delta)) => delta,
+                Err(()) => {
+                    error = Some(i);
+                    break;
+                }
+            };
+            q = add(q, delta);
+            if !(q.x + q.y).is_finite() || q.x.abs() > 1e7 || q.y.abs() > 1e7 || length(delta) < 0.5
+            {
+                error = Some(i);
+                break;
+            }
+            points.push(q);
+        }
+        let closure = dist(q, start);
+        if draft.flag(c"closed") && points.len() > 1 && closure < 0.5 {
+            points.pop();
+        }
+        Boundary {
+            points,
+            closure,
+            error,
+        }
+    }
+}
+
+impl Boundary {
+    fn apply(&self, mut row: PlanEdit<'_>, draft: PlanRef<'_>) {
+        let original = row.view().field(c"pts");
+        if original.count() as usize != self.points.len()
+            || self
+                .points
+                .iter()
+                .enumerate()
+                .any(|(i, &p)| dist(p, original.at(i as i32).xy()) > 1e-8)
+        {
+            row.replace(c"pts", owned_ring(self.points.iter().copied()));
+        }
+        row.set_flag(c"closed", draft.flag(c"closed"));
+        row.set_flag(c"showBearings", draft.flag(c"showBearings"));
+        row.set_text(c"label", draft.text(c"label"));
+        row.set_number(c"setback", draft.num(c"setback"));
+    }
+
+    fn summary(&self, closed: bool, metric: bool) -> String {
+        if let Some(error) = self.error {
+            return format!("Check the bearing and distance for leg {}.", error + 1);
+        }
+        if self.points.len() < 2 {
+            return "Enter a bearing and distance.".into();
+        }
+        let (scale, unit) = parcel_units(metric);
+        let total = path_length(self.points.len(), closed, |i| self.points[i]) * scale;
+        if !closed {
+            return format!("Length {total:.2} {unit}");
+        }
+        let area = outline_area(&self.points).abs();
+        let closing = if self.closure < 0.5 {
+            "Closes at the starting point.".into()
+        } else {
+            format!("Closing segment {:.3} {unit}", self.closure * scale)
+        };
+        format!(
+            "Perimeter {total:.2} {unit}\n{} ({})\n{closing}",
+            area_text(area, metric),
+            parcel_area_text(area, metric)
+        )
+    }
+
+    fn project(&self, width: i32, height: i32) -> Vec<tagPOINT> {
+        let bounds = ring_bounds(&self.points);
+        let center = mul(add(bounds.lo, bounds.hi), 0.5);
+        let span = sub(bounds.hi, bounds.lo);
+        let zoom =
+            (f64::from(width - 42) / span.x.max(1.)).min(f64::from(height - 34) / span.y.max(1.));
+        let origin = v(f64::from(width) * 0.5, f64::from(height) * 0.5);
+        self.points
+            .iter()
+            .map(|&p| {
+                let q = add(origin, mul(sub(p, center), zoom));
+                tagPOINT {
+                    x: round(q.x) as i32,
+                    y: round(q.y) as i32,
+                }
+            })
+            .collect()
+    }
+
+    fn draw(&self, canvas: &mut SavedDc, r: tagRECT, traverse: &Traverse, closed: bool) {
+        const INK: u32 = 0x2a3b8c;
+        const FILL: u32 = 0xebeff6;
+        const ERROR: u32 = 0x2833a7;
+        let closed = closed && self.points.len() >= 3;
+        canvas.clear_window(r);
+        let (text, background) = canvas.window_colors();
+        let line = canvas.text_height().saturating_add(3);
+        let bottom = r
+            .bottom
+            .saturating_sub(line.saturating_mul(3))
+            .saturating_sub(5);
+        let area = tagRECT {
+            left: 4,
+            right: r.right.saturating_sub(4),
+            top: bottom,
+            bottom: r.bottom.saturating_sub(2),
+        };
+        let label: Vec<_> = self
+            .summary(closed, traverse.metric)
+            .encode_utf16()
+            .collect();
+        canvas.diagram_caption(
+            area,
+            if self.error.is_some() { ERROR } else { text },
+            &label,
+            false,
+        );
+        if self.points.len() < 2 || bottom <= 36 || r.right < 50 {
+            return;
+        }
+        let points = self.project(r.right, bottom);
+        let first = points[0];
+        let last = points[points.len() - 1];
+        if closed {
+            if let Some(pen) = Pen::invisible(1) {
+                if let Some(stroke) = canvas.pen(&pen) {
+                    stroke.polygon(&points, Some(FILL));
+                }
+            }
+        }
+        let Some(pen) = Pen::solid(2, INK) else {
+            return;
+        };
+        if let Some(stroke) = canvas.pen(&pen) {
+            stroke.line(&points);
+        }
+        if closed {
+            let dash = (self.closure >= 0.5)
+                .then(|| Pen::dashed(false, INK))
+                .flatten();
+            if let Some(stroke) = canvas.pen(dash.as_ref().unwrap_or(&pen)) {
+                stroke.line(&[last, first]);
+            };
+        }
+        let n = survey_leg(0., 14., traverse.north);
+        let (dx, dy) = (round(n.x) as i32, round(n.y) as i32);
+        let x = r.right - 20;
+        if let Some(stroke) = canvas.pen(&pen) {
+            let dots: Vec<_> = points
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let radius = if i == 0 { 5 } else { 3 };
+                    tagRECT {
+                        left: p.x.saturating_sub(radius),
+                        top: p.y.saturating_sub(radius),
+                        right: p.x.saturating_add(radius + 1),
+                        bottom: p.y.saturating_add(radius + 1),
+                    }
+                })
+                .collect();
+            stroke.ellipses(&dots, background);
+        }
+        canvas.text_at(
+            tagPOINT {
+                x: first.x + 5,
+                y: first.y - line,
+            },
+            INK,
+            wide_str!("1"),
+        );
+        let head = tagPOINT {
+            x: x + dx,
+            y: 23 + dy,
+        };
+        if let Some(stroke) = canvas.pen(&pen) {
+            stroke.segment(
+                tagPOINT {
+                    x: x - dx,
+                    y: 23 - dy,
+                },
+                head,
+            );
+        }
+        canvas.text_at(
+            tagPOINT {
+                x: head.x - 4,
+                y: head.y - line / 2,
+            },
+            INK,
+            wide_str!("N"),
+        );
+    }
 }
 
 unsafe extern "C" fn parcel_diagram(
     dc: *mut c_void,
-    mut r: tagRECT,
+    r: tagRECT,
     draft: *mut Json,
-    context: *mut c_void,
+    token: *mut c_void,
 ) {
-    let tr: *mut Traverse = context as *mut Traverse;
-    let mut closure: f64 = 0.0;
-    let mut error: i32 = 0;
-    let pts: *mut Json = traverse_points(tr, draft, &raw mut closure, &raw mut error);
-    let n: i32 = count(pts);
-    let closed: bool = (flag(draft, c"closed".as_ptr().cast_mut()) as i32) != 0 && n >= 3;
-    FillRect(dc, &raw mut r, GetSysColorBrush(5));
-    SetBkMode(dc, 1);
-    SetTextColor(dc, GetSysColor(8));
-    let mut metrics: tagTEXTMETRICW = tagTEXTMETRICW::default();
-    GetTextMetricsW(dc, &raw mut metrics);
-    let line: i32 = metrics.tmHeight + 3;
-    let mut summary: tagRECT = tagRECT {
-        left: 4,
-        top: r.bottom - 3 * line - 5,
-        right: r.right - 4,
-        bottom: r.bottom - 2,
-    };
-    let mut label: [u16; 256] = [0; 256];
-    let length0: f64 = site_path_length(pts, closed);
-    let scale: f64 = if ((*tr).metric as i32) != 0 {
-        0.0254f64
-    } else {
-        (1.0f64 / 12.0f64)
-    };
-    let unit0: *mut u16 = if ((*tr).metric as i32) != 0 {
-        wide_ptr!("m")
-    } else {
-        wide_ptr!("ft")
-    };
-    if error >= 0 {
-        SetTextColor(
-            dc,
-            ((((167u8 as i32) | (((51u8 as u16) as i32) << 8)) as u32) | ((40u8 as u32) << 16)),
-        );
-        swprintf(
-            &raw mut label as *mut u16,
-            (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("Check the bearing and distance for leg %d."),
-            error + 1,
-        );
-    } else if n < 2 {
-        wcscpy(
-            &raw mut label as *mut u16,
-            wide_ptr!("Enter a bearing and distance."),
-        );
-    } else if closed {
-        let mut area: [i8; 64] = [0; 64];
-        let mut land: [i8; 64] = [0; 64];
-        let mut buf: [i8; 256] = [0; 256];
-        let total: f64 = fabs(polygon_signed_area(pts));
-        format_area(&raw mut area as *mut i8, total, units(plan()));
-        parcel_area(&raw mut land as *mut i8, total, units(plan()));
-        snprintf(
-            &raw mut buf as *mut i8,
-            size_of::<[i8; 256]>(),
-            c"Perimeter %.2f %s\n%s (%s)\n".as_ptr().cast_mut(),
-            length0 * scale,
-            if ((*tr).metric as i32) != 0 {
-                c"m".as_ptr().cast_mut()
-            } else {
-                c"ft".as_ptr().cast_mut()
-            },
-            &raw mut area as *mut i8,
-            &raw mut land as *mut i8,
-        );
-        write_wide(&mut label, fixed_cstr(&buf));
-        let l: usize = wcslen(&raw mut label as *mut u16);
-        if closure < 0.5f64 {
-            wcscat(
-                &raw mut label as *mut u16,
-                wide_ptr!("Closes at the starting point."),
-            );
-        } else {
-            swprintf(
-                (&raw mut label as *mut u16).offset(l as isize),
-                ((((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize) - l),
-                wide_ptr!("Closing segment %.3f %ls"),
-                closure * scale,
-                unit0,
-            );
-        }
-    } else {
-        swprintf(
-            &raw mut label as *mut u16,
-            (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("Length %.2f %ls"),
-            length0 * scale,
-            unit0,
-        );
-    }
-    DrawTextW(
-        dc,
-        &raw mut label as *mut u16,
-        -1i32,
-        &raw mut summary,
-        (((1 | 0) | 2048) | 16) as u32,
-    );
-    if n >= 2 && summary.top > 36 && r.right >= 50 {
-        let mut box_: Bounds = Bounds::default();
-        {
-            let mut i: i32 = 0;
-            while i < count(pts) {
-                include(&raw mut box_, xy(at(pts, i)));
-                i += 1;
-            }
-        }
-        let center: V = mul(add(box_.lo, box_.hi), 0.5f64);
-        let span: V = sub(box_.hi, box_.lo);
-        let zoom: f64 = fmin(
-            ((r.right - 42) as f64) / fmax(1.0f64, span.x),
-            ((summary.top - 34) as f64) / fmax(1.0f64, span.y),
-        );
-        let q: *mut tagPOINT = (resize(
-            null_mut::<c_void>(),
-            (((n as usize) + 1usize) * size_of::<tagPOINT>()),
-        ) as *mut tagPOINT);
-        {
-            let mut i: i32 = 0;
-            while i < count(pts) {
-                {
-                    let at0: V = add(
-                        v((r.right as f64) * 0.5f64, (summary.top as f64) * 0.5f64),
-                        mul(sub(xy(at(pts, i)), center), zoom),
-                    );
-                    (*q.offset(i as isize)) = tagPOINT {
-                        x: round(at0.x) as i32,
-                        y: round(at0.y) as i32,
-                    };
-                }
-                i += 1;
-            }
-        }
-        (*q.offset(n as isize)) = *q.offset(0isize);
-        let ink: u32 =
-            ((((140u8 as i32) | (((59u8 as u16) as i32) << 8)) as u32) | ((42u8 as u32) << 16));
-        let pen: *mut c_void = CreatePen(0, 2, ink);
-        let dash: *mut c_void = CreatePen(1, 1, ink);
-        let fill: *mut c_void = CreateSolidBrush(
-            ((((246u8 as i32) | (((239u8 as u16) as i32) << 8)) as u32) | ((235u8 as u32) << 16)),
-        );
-        let old: *mut c_void = SelectObject(dc, GetStockObject(8));
-        let brush: *mut c_void = SelectObject(dc, fill);
-        if closed {
-            Polygon(dc, q, n);
-        }
-        SelectObject(dc, pen);
-        Polyline(dc, q, n);
-        if closed {
-            if closure >= 0.5f64 {
-                SelectObject(dc, dash);
-            }
-            Polyline(dc, q.offset(n as isize).offset(-1isize), 2);
-            SelectObject(dc, pen);
-        }
-        SelectObject(dc, GetSysColorBrush(5));
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    let radius: i32 = if i != 0 { 3 } else { 5 };
-                    Ellipse(
-                        dc,
-                        (*q.offset(i as isize)).x - radius,
-                        (*q.offset(i as isize)).y - radius,
-                        (*q.offset(i as isize)).x + radius + 1,
-                        (*q.offset(i as isize)).y + radius + 1,
-                    );
-                }
-                i += 1;
-            }
-        }
-        SetTextColor(dc, ink);
-        TextOutW(
-            dc,
-            (*q.offset(0isize)).x + 5,
-            (*q.offset(0isize)).y - line,
-            wide_ptr!("1"),
-            1,
-        );
-        let north: V = survey_leg(0.0f64, 14.0f64, (*tr).north);
-        let x: i32 = r.right - 20;
-        let y: i32 = 23;
-        MoveToEx(
-            dc,
-            x - (round(north.x) as i32),
-            y - (round(north.y) as i32),
-            null_mut::<tagPOINT>(),
-        );
-        LineTo(dc, x + (round(north.x) as i32), y + (round(north.y) as i32));
-        TextOutW(
-            dc,
-            (x + (round(north.x) as i32)) - 4,
-            (y + (round(north.y) as i32)) - line / 2,
-            wide_ptr!("N"),
-            1,
-        );
-        SelectObject(dc, old);
-        SelectObject(dc, brush);
-        DeleteObject(pen);
-        DeleteObject(dash);
-        DeleteObject(fill);
-        free(q as *mut c_void);
-    }
-    drop(pts);
-}
-
-unsafe fn bearings(start: V, mut o: *mut Json, details: bool) {
-    let draft: *mut Json = node(OBJECT);
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    let metric: bool = units(plan()) >= MM;
-    let north: f64 = num(settings(plan()), c"northAngle".as_ptr().cast_mut());
-    let mut legs: i32 = count(pts)
-        - (if (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0 {
-            0
-        } else {
-            1
-        });
-    if legs < 0 {
-        legs = 0;
-    }
-    if legs > 1024 {
-        drop(draft);
-        notice(wide_ptr!(
-            "This boundary has too many survey legs to edit as a table."
-        ));
+    let Some(traverse) = InspectorContext::<Traverse>::lookup(token) else {
         return;
+    };
+    let draft = unsafe { PlanRef::from_raw(draft) };
+    let closed = draft.flag(c"closed");
+    let path = traverse.trace(draft);
+    if let Some(mut canvas) = unsafe { SavedDc::save(dc) } {
+        path.draw(&mut canvas, r, &traverse, closed);
     }
-    let slots: i32 = legs + 16;
-    let info: *mut ParcelLeg = (resize(
-        null_mut::<c_void>(),
-        ((slots as usize) * size_of::<ParcelLeg>()),
-    ) as *mut ParcelLeg);
-    memset(
-        info as *mut c_void,
-        0,
-        ((slots as usize) * size_of::<ParcelLeg>()),
-    );
-    let fields: *mut Setting = (resize(
-        null_mut::<c_void>(),
-        (((slots as usize) * 2usize + 6usize) * size_of::<Setting>()),
-    ) as *mut Setting);
-    let mut n: i32 = 0;
-    setxy(draft, start);
-    setbool(
-        draft,
-        c"closed".as_ptr().cast_mut(),
-        option(o, c"closed".as_ptr().cast_mut(), true),
-    );
-    setstr(
-        draft,
-        c"label".as_ptr().cast_mut(),
-        text(o, c"label".as_ptr().cast_mut()),
-    );
-    setbool(
-        draft,
-        c"showBearings".as_ptr().cast_mut(),
-        option(o, c"showBearings".as_ptr().cast_mut(), true),
-    );
-    setnum(
-        draft,
-        c"setback".as_ptr().cast_mut(),
-        num(o, c"setback".as_ptr().cast_mut()),
-    );
-    (*fields.offset({
-        let old = n;
-        n += 1;
-        old
-    } as isize)) = Setting {
-        page: wide_ptr!("Parcel"),
-        path: c"x".as_ptr().cast_mut(),
-        label: wide_ptr!("Starting X"),
-        type_: DISTANCE,
-        initial: start.x,
-        min: -10000000.0f64,
-        max: 10000000.0f64,
-        ..Default::default()
-    };
-    (*fields.offset({
-        let old = n;
-        n += 1;
-        old
-    } as isize)) = Setting {
-        page: wide_ptr!("Parcel"),
-        path: c"y".as_ptr().cast_mut(),
-        label: wide_ptr!("Starting Y"),
-        type_: DISTANCE,
-        initial: start.y,
-        min: -10000000.0f64,
-        max: 10000000.0f64,
-        ..Default::default()
-    };
-    (*fields.offset({
-        let old = n;
-        n += 1;
-        old
-    } as isize)) = Setting {
-        page: wide_ptr!("Parcel"),
-        path: c"closed".as_ptr().cast_mut(),
-        label: wide_ptr!("Close parcel"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Default::default()
-    };
-    (*fields.offset({
-        let old = n;
-        n += 1;
-        old
-    } as isize)) = Setting {
-        page: wide_ptr!("Parcel"),
-        path: c"label".as_ptr().cast_mut(),
-        label: wide_ptr!("Label"),
-        type_: LABEL,
-        ..Default::default()
-    };
-    (*fields.offset({
-        let old = n;
-        n += 1;
-        old
-    } as isize)) = Setting {
-        page: wide_ptr!("Parcel"),
-        path: c"setback".as_ptr().cast_mut(),
-        label: wide_ptr!("Setback"),
-        type_: DISTANCE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 2400.0f64,
-        ..Default::default()
-    };
-    (*fields.offset({
-        let old = n;
-        n += 1;
-        old
-    } as isize)) = Setting {
-        page: wide_ptr!("Parcel"),
-        path: c"showBearings".as_ptr().cast_mut(),
-        label: wide_ptr!("Show bearings"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Default::default()
-    };
-    {
-        let mut i: i32 = 0;
-        while i < slots {
-            {
-                let leg: *mut ParcelLeg = info.offset(i as isize);
-                let page: i32 = (i / 4) * 4;
-                swprintf(
-                    &raw mut (*leg).page as *mut u16,
-                    (((size_of::<[u16; 48]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("Legs %d to %d"),
-                    page + 1,
-                    page + 4,
-                );
-                {
-                    let mut j: i32 = 0;
-                    while j < 2 {
-                        {
-                            snprintf(
-                                (&raw mut (*leg).keys as *mut [i8; 28]).offset(j as isize)
-                                    as *mut i8,
-                                size_of::<[i8; 28]>(),
-                                c"%s%d".as_ptr().cast_mut(),
-                                if j != 0 {
-                                    c"distance".as_ptr().cast_mut()
-                                } else {
-                                    c"bearing".as_ptr().cast_mut()
-                                },
-                                i,
-                            );
-                            swprintf(
-                                (&raw mut (*leg).labels as *mut [u16; 56]).offset(j as isize)
-                                    as *mut u16,
-                                (((size_of::<[u16; 56]>() / size_of::<u16>()) as i32) as usize),
-                                wide_ptr!("%d. %ls"),
-                                i + 1,
-                                if j == 0 {
-                                    wide_ptr!("Bearing or azimuth")
-                                } else {
-                                    (if (metric as i32) != 0 {
-                                        wide_ptr!("Distance (m)")
-                                    } else {
-                                        wide_ptr!("Distance (ft)")
-                                    })
-                                },
-                            );
-                            (*fields.offset({
-                                let old = n;
-                                n += 1;
-                                old
-                            } as isize)) = Setting {
-                                page: &raw mut (*leg).page as *mut u16,
-                                path: (&raw mut (*leg).keys as *mut [i8; 28]).offset(j as isize)
-                                    as *mut i8,
-                                label: (&raw mut (*leg).labels as *mut [u16; 56]).offset(j as isize)
-                                    as *mut u16,
-                                type_: LABEL,
-                                ..Default::default()
-                            };
-                        }
-                        j += 1;
-                    }
-                }
-                if i < legs {
-                    let d: V = sub(xy(at(pts, (i + 1) % count(pts))), xy(at(pts, i)));
-                    (*leg).delta = d;
-                    format_bearing(d, north, &raw mut (*leg).bearing as *mut i8);
-                    setstr(
-                        draft,
-                        (&raw mut (*leg).keys as *mut [i8; 28]).offset(0isize) as *mut i8,
-                        &raw mut (*leg).bearing as *mut i8,
-                    );
-                    snprintf(
-                        &raw mut (*leg).length as *mut i8,
-                        size_of::<[i8; 64]>(),
-                        c"%.9g".as_ptr().cast_mut(),
-                        length(d)
-                            * (if (metric as i32) != 0 {
-                                0.0254f64
-                            } else {
-                                (1.0f64 / 12.0f64)
-                            }),
-                    );
-                    setstr(
-                        draft,
-                        (&raw mut (*leg).keys as *mut [i8; 28]).offset(1isize) as *mut i8,
-                        &raw mut (*leg).length as *mut i8,
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    let mut tr: Traverse = Traverse {
-        legs: info,
-        slots: slots,
-        metric: metric,
-        north: north,
-    };
-    let mut ui: Inspector = Inspector {
-        title: if (details as i32) != 0 {
-            wide_ptr!("Property Line Specification")
-        } else {
-            wide_ptr!("Property Line by Bearings")
-        },
-        target: draft,
-        fields: fields,
-        count: n,
-        owner: null_mut::<c_void>(),
-        initial_page: if (details as i32) != 0 {
-            wide_ptr!("Parcel")
-        } else {
-            (&raw mut (*info.offset(0isize)).page as *mut u16)
-        },
-        ..Default::default()
-    };
-    ui.diagram = Some(parcel_diagram);
-    ui.context = &raw mut tr as *mut c_void;
-    'cycle3: while inspect_settings(&raw mut ui) {
-        let mut error: i32 = 0;
-        let mut closure: f64 = 0.0;
-        let out: *mut Json = traverse_points(&raw mut tr, draft, &raw mut closure, &raw mut error);
-        let closed: bool = flag(draft, c"closed".as_ptr().cast_mut());
-        if error >= 0 {
-            let mut msg: [u16; 256] = [0; 256];
-            swprintf(  &raw mut msg  as *mut u16 , (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("Check leg %d. Use a bearing like N 35 20 10 E or an azimuth like 125.5, plus a positive distance."),  error + 1 );
-            notice(&raw mut msg as *mut u16);
-            ui.initial_page = &raw mut (*info.offset(error as isize)).page as *mut u16;
-            drop(out);
-            {
-                continue 'cycle3;
-            }
-        }
-        if (count(out) < (if (closed as i32) != 0 { 3 } else { 2 })) {
-            notice(wide_ptr!(
-                "Enter at least two legs for a closed parcel or one leg for an open boundary."
-            ));
-            drop(out);
-            {
-                continue 'cycle3;
-            }
-        }
-        if o.is_null() {
-            o = create(
-                plan(),
-                c"propertyLines".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            );
-        }
-        let mut unchanged: bool = !pts.is_null() && count(out) == count(pts);
-        {
-            let mut i: i32 = 0;
-            while ((unchanged as i32) != 0 && i < count(out)) {
-                if dist(xy(at(out, i)), xy(at(pts, i))) > 1e-08f64 {
-                    unchanged = false;
-                }
-                i += 1;
-            }
-        }
-        if unchanged {
-            drop(out);
-        } else {
-            put(o, c"pts".as_ptr().cast_mut(), out);
-        }
-        setbool(o, c"closed".as_ptr().cast_mut(), closed);
-        setbool(
-            o,
-            c"showBearings".as_ptr().cast_mut(),
-            flag(draft, c"showBearings".as_ptr().cast_mut()),
-        );
-        setstr(
-            o,
-            c"label".as_ptr().cast_mut(),
-            text(draft, c"label".as_ptr().cast_mut()),
-        );
-        setnum(
-            o,
-            c"setback".as_ptr().cast_mut(),
-            num(draft, c"setback".as_ptr().cast_mut()),
-        );
-        select_one(o);
-        changed(true);
-        if (closed as i32) != 0 && closure >= 0.5f64 {
-            let mut msg: [u16; 180] = [0; 180];
-            swprintf(
-                &raw mut msg as *mut u16,
-                (((size_of::<[u16; 180]>() / size_of::<u16>()) as i32) as usize),
-                wide_ptr!(
-                    "The final point was %.2f %ls from the start. A closing segment was added."
-                ),
-                closure
-                    * (if (metric as i32) != 0 {
-                        0.0254f64
-                    } else {
-                        (1.0f64 / 12.0f64)
-                    }),
-                if (metric as i32) != 0 {
-                    wide_ptr!("m")
-                } else {
-                    wide_ptr!("ft")
-                },
-            );
-            notice(&raw mut msg as *mut u16);
-        }
-        break 'cycle3;
-    }
-    drop(draft);
-    free(info as *mut c_void);
-    free(fields as *mut c_void);
 }
 
+enum ParcelTarget {
+    Existing(DrawingRow),
+    New(V),
+}
+
+impl ParcelTarget {
+    fn source<'a>(&self, drawing: PlanRef<'a>) -> Option<(PlanRef<'a>, V)> {
+        match self {
+            Self::New(start) => Some((PlanRef::empty(), *start)),
+            Self::Existing(target) => {
+                let row = drawing.field(c"propertyLines").at(target.locate(drawing)?);
+                Some((row, row.field(c"pts").at(0).xy()))
+            }
+        }
+    }
+
+    fn install(
+        &self,
+        mut drawing: PlanEdit<'_>,
+        draft: PlanRef<'_>,
+        outline: &Boundary,
+    ) -> Option<PlacedRow> {
+        let group = c"propertyLines";
+        let index = match self {
+            Self::Existing(target) => target.locate(drawing.view())?,
+            Self::New(_) => {
+                let index = drawing.view().field(group).count();
+                if drawing.append_entity(group, None).view().is_null() {
+                    return None;
+                }
+                index
+            }
+        };
+        let row = PlacedRow { group, index };
+        outline.apply(row.edit(drawing), draft);
+        Some(row)
+    }
+}
+
+/// All field names, original values, and vertices belong to the modal
+/// editor. Only the final apply step resolves the live destination again.
+unsafe fn bearings(target: ParcelTarget, details: bool) {
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
+    };
+    let generation = tool_generation();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some((row, start)) = target.source(drawing) else {
+        return;
+    };
+    let Some((traverse, mut draft, mut fields)) = Traverse::prepare(drawing, row, start) else {
+        unsafe {
+            notice(wide_ptr!(
+                "This boundary has too many survey legs to edit as a table."
+            ))
+        };
+        return;
+    };
+    let title: &[u16] = if details {
+        wide_str!("Property Line Specification")
+    } else {
+        wide_str!("Property Line by Bearings")
+    };
+    let mut page = if details {
+        "Parcel".encode_utf16().chain([0]).collect()
+    } else {
+        parcel_page(0)
+    };
+    let traverse = std::rc::Rc::new(traverse);
+    let Some(callback) = InspectorContext::register(traverse.clone()) else {
+        return;
+    };
+    let outline = loop {
+        let options = Inspector {
+            initial_page: page.as_mut_ptr(),
+            diagram: Some(parcel_diagram),
+            context: callback.token(),
+            ..Default::default()
+        };
+        if !unsafe { fields.edit_using(title, &mut draft, options) }
+            || generation != tool_generation()
+            || !unsafe { mark.current() }
+        {
+            return;
+        }
+        let path = traverse.trace(draft.view());
+        if let Some(error) = path.error {
+            let mut message:Vec<_>=format!("Check leg {}. Use a bearing like N 35 20 10 E or an azimuth like 125.5, plus a positive distance.",error+1)
+                .encode_utf16().chain([0]).collect();
+            unsafe { notice(message.as_mut_ptr()) };
+            page = parcel_page(error);
+        } else if path.points.len() < (sketch_minimum(draft.view().flag(c"closed")) as usize) {
+            unsafe {
+                notice(wide_ptr!(
+                    "Enter at least two legs for a closed parcel or one leg for an open boundary."
+                ))
+            };
+        } else {
+            break path;
+        }
+        if generation != tool_generation() || !unsafe { mark.current() } {
+            return;
+        }
+    };
+    let Some(original) = DrawingMark::capture() else {
+        return;
+    };
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let Some(row) = target.install(drawing.reborrow(), draft.view(), &outline) else {
+        return;
+    };
+    unsafe {
+        select_one(row.edit(drawing).as_mut_ptr());
+        changed(true);
+    }
+    if original.same_drawing() && draft.view().flag(c"closed") && outline.closure >= 0.5 {
+        let (scale, unit) = parcel_units(traverse.metric);
+        let mut message: Vec<_> = format!(
+            "The final point was {:.2} {unit} from the start. A closing segment was added.",
+            outline.closure * scale
+        )
+        .encode_utf16()
+        .chain([0])
+        .collect();
+        unsafe { notice(message.as_mut_ptr()) };
+    }
+}
+
+/// # Safety
+/// Run on the active desktop thread. The identity is looked up within
+/// the drawing before it can be read, including after modal callbacks.
 #[no_mangle]
 pub unsafe extern "C" fn survey_parcel(o: *mut Json) {
-    bearings(xy(at(get(o, c"pts".as_ptr().cast_mut()), 0)), o, true);
+    if !editor_available() {
+        return;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if let Some(row) = DrawingRow::capture(drawing, c"propertyLines", o) {
+        unsafe { bearings(ParcelTarget::Existing(row), true) };
+    }
 }
 
+/// # Safety
+/// Requires live editor controls and snap state on the desktop thread.
 #[no_mangle]
 pub unsafe extern "C" fn survey_click(p: V) -> bool {
-    if app().variant.get() != SITE_BEARINGS {
+    if !editor_available() || app().variant.get() != SITE_BEARINGS {
         return false;
     }
-    set_tool(SELECT_TOOL);
-    bearings(
-        snap_position(p, false, false, false, false),
-        null_mut::<Json>(),
-        false,
-    );
-    return true;
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn survey_command(cmd: i32) -> bool {
-    if cmd == SITE_IMPORT {
-        if unsafe { navigate_site() } {
-            unsafe { import_data() };
-        }
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return true;
+    };
+    if !unsafe { switch_tool(SELECT_TOOL) && mark.current() } {
         return true;
     }
-    if cmd != SITE_BEARINGS {
+    let dispatch = PointerDispatch::current();
+    let start = unsafe { snap_position(p, false, false, false, false) };
+    if dispatch == PointerDispatch::current() && unsafe { mark.current() } {
+        unsafe { bearings(ParcelTarget::New(start), false) };
+    }
+    true
+}
+
+/// # Safety
+/// Requires an active document and desktop on the editor thread.
+#[no_mangle]
+pub unsafe extern "C" fn survey_command(cmd: i32) -> bool {
+    if !editor_available() || !matches!(cmd, SITE_IMPORT | SITE_BEARINGS) {
         return false;
     }
-    show_site();
-    if strcmp(
-        entity_group(plan(), app().sel.get()),
-        c"propertyLines".as_ptr().cast_mut(),
-    ) == 0
-    {
-        bearings(
-            xy(at(get(app().sel.get(), c"pts".as_ptr().cast_mut()), 0)),
-            app().sel.get(),
-            false,
-        );
-    } else {
-        begin_variant(SITE_POINT, SITE_BEARINGS, None);
+    if !unsafe { navigate_site() } {
+        return true;
     }
-    return true;
+    if cmd == SITE_IMPORT {
+        unsafe { import_data() };
+    } else {
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        if let Some(row) = DrawingRow::capture(drawing, c"propertyLines", app().sel.get()) {
+            unsafe { bearings(ParcelTarget::Existing(row), false) };
+        } else {
+            unsafe { begin_variant(SITE_POINT, SITE_BEARINGS, None) };
+        }
+    }
+    true
 }
 
 #[cfg(test)]

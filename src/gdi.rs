@@ -796,6 +796,16 @@ impl Stroke<'_> {
         })
     }
 
+    pub(crate) fn ellipses(&self, bounds: &[tagRECT], fill: u32) -> bool {
+        self.with_brush(Some(fill), |dc| {
+            // SAFETY: each call consumes only the coordinates of the
+            // current rectangle, with one live brush for the whole group.
+            bounds
+                .iter()
+                .all(|r| unsafe { Ellipse(dc, r.left, r.top, r.right, r.bottom) != 0 })
+        })
+    }
+
     pub(crate) fn ellipse(&self, a: tagPOINT, b: tagPOINT, fill: Option<u32>) -> bool {
         self.with_brush(fill, |dc| {
             // SAFETY: only scalar bounds and the currently selected DC.
@@ -1658,6 +1668,27 @@ impl SavedDc {
 
     pub(crate) fn wrapped_caption(&mut self, bounds: tagRECT, text: &[u16]) {
         self.draw_window_text(bounds, text, 16)
+    }
+
+    pub(crate) fn window_colors(&self) -> (u32, u32) {
+        // SAFETY: both indices name process-independent system colors.
+        unsafe { (GetSysColor(8), GetSysColor(5)) }
+    }
+
+    pub(crate) fn text_at(&mut self, at: tagPOINT, ink: u32, text: &[u16]) -> bool {
+        let text = wide_content(text);
+        let Ok(n) = i32::try_from(text.len()) else {
+            return false;
+        };
+        if n == 0 {
+            return true;
+        }
+        self.transparent();
+        // SAFETY: TextOutW reads the counted slice during this call only.
+        unsafe {
+            SetTextColor(self.dc(), ink);
+            TextOutW(self.dc(), at.x, at.y, text.as_ptr().cast_mut(), n) != 0
+        }
     }
 
     pub(crate) fn gray_text(&self) -> u32 {
