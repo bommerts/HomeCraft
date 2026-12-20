@@ -1145,10 +1145,6 @@ pub unsafe extern "C" fn edit_saved_plan_view(key: *mut i8, remove: bool) {
     change_set(if (remove as i32) != 0 { 3 } else { 1 }, false, key);
 }
 
-unsafe fn layer_of(group: *mut i8, o: *mut Json) -> *mut i8 {
-    return object_layer(plan(), o, group_layer(group, o));
-}
-
 pub(crate) fn owner_group(group: &CStr) -> &CStr {
     group
         .to_bytes_with_nul()
@@ -1196,22 +1192,6 @@ fn layer_floor<'a>(
         return first_site_floor(drawing).id();
     }
     drawing.field(c"levels").at(current).id()
-}
-
-/// # Safety
-/// The active drawing, group and item are readable until the caller
-/// finishes using the returned level ID.
-unsafe fn floor_of(group: *mut i8, item: *mut Json) -> *mut i8 {
-    unsafe {
-        layer_floor(
-            PlanRef::from_raw(plan()),
-            app().level.get(),
-            CStr::from_ptr(group),
-            PlanRef::from_raw(item),
-        )
-    }
-    .as_ptr()
-    .cast_mut()
 }
 
 pub(crate) fn opening_label_key(library: PlanRef<'_>, item: PlanRef<'_>) -> &'static CStr {
@@ -1822,15 +1802,6 @@ unsafe fn have_room() -> bool {
     return false;
 }
 
-unsafe fn within_room(o: *mut Json) -> bool {
-    let b: Bounds = item_bounds(o);
-    if !b.valid {
-        return false;
-    }
-    let q: V = mul(add(b.lo, b.hi), 0.5f64);
-    return room_selected(room_at(app().faces.as_ptr(), q));
-}
-
 /// Locked attachments protect their hosts too. Visit wires before
 /// devices so that a locked connection can protect its supporting wall.
 fn locked_hosts(library: PlanRef<'_>, drawing: PlanRef<'_>) -> json::Owned {
@@ -1951,156 +1922,281 @@ fn a_retired_selection_prevents_an_edit_even_when_the_plan_has_no_locks() {
     });
 }
 
-unsafe fn deletable(group: *mut i8, o: *mut Json, scope: i32, keep: *mut Json) -> *mut i8 {
-    if o.is_null()
-        || strcmp(group, c"roomTags".as_ptr().cast_mut()) == 0
-        || (flag(keep, id(o)) as i32) != 0
-    {
-        return null_mut::<i8>();
-    }
-    if scope != SCOPE_PLAN && !(strcmp(floor_of(group, o), level_id()) == 0) {
-        return null_mut::<i8>();
-    }
-    let key: *mut i8 = layer_of(group, o);
-    if (*key) == 0 || (layer_locked(key) as i32) != 0 || (scope == SCOPE_ROOMS && !within_room(o)) {
-        return null_mut::<i8>();
-    }
-    return key;
+/// Only the room filter needs to measure scene geometry. The layer
+/// name always belongs to a still-readable drawing or catalog.
+struct Deletion<'a> {
+    library: PlanRef<'a>,
+    level: i32,
+    scope: i32,
+    protected: json::Owned,
+    within: &'a dyn Fn(PlanRef<'_>, PlanRef<'_>) -> bool,
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn delete_categories(scope: i32) -> *mut Json {
-    let rows: *mut Json = node(ARRAY);
-    let keep: *mut Json = protected_hosts();
-    let mut group: *mut i8 = null_mut::<i8>();
-    {
-        let mut k: i32 = 0;
-        while ({
-            let value = object_group_name(k);
-            group = value;
-            value
-        } != (null_mut::<c_void>() as *mut i8))
+impl Deletion<'_> {
+    fn eligible<'a>(
+        &'a self,
+        drawing: PlanRef<'a>,
+        group: &'static CStr,
+        item: PlanRef<'a>,
+    ) -> Option<&'a CStr> {
+        if item.is_null() || group == c"roomTags" || self.protected.view().flag(item.id()) {
+            return None;
+        }
+        if self.scope != SCOPE_PLAN
+            && layer_floor(drawing, self.level, group, item)
+                != drawing.field(c"levels").at(self.level).id()
         {
-            {
-                let items: *mut Json = property(plan(), group);
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(items) {
-                        {
-                            let key: *mut i8 = deletable(group, at(items, i), scope, keep);
-                            if key.is_null() {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let mut row: *mut Json = find_id(rows, key);
-                            if row.is_null() {
-                                let entry: *mut Json = layer_entry(key);
-                                row = push(rows, node(OBJECT));
-                                setstr(row, c"id".as_ptr().cast_mut(), key);
-                                setstr(
-                                    row,
-                                    c"group".as_ptr().cast_mut(),
-                                    if strncmp(key, c"user:".as_ptr().cast_mut(), 5usize) == 0 {
-                                        c"User Defined".as_ptr().cast_mut()
-                                    } else {
-                                        (if (*text(entry, c"group".as_ptr().cast_mut()) as i32) != 0
-                                        {
-                                            text(entry, c"group".as_ptr().cast_mut())
-                                        } else {
-                                            c"Other".as_ptr().cast_mut()
-                                        })
-                                    },
-                                );
-                                setstr(
-                                    row,
-                                    c"name".as_ptr().cast_mut(),
-                                    if (*text(entry, c"name".as_ptr().cast_mut()) as i32) != 0 {
-                                        text(entry, c"name".as_ptr().cast_mut())
-                                    } else {
-                                        key
-                                    },
-                                );
-                            }
-                            setnum(
-                                row,
-                                c"total".as_ptr().cast_mut(),
-                                num(row, c"total".as_ptr().cast_mut()) + 1.0f64,
-                            );
+            return None;
+        }
+        let base = group_layer_name(self.library, drawing, group, item);
+        let key = display_layer(drawing, group, item, base);
+        if key.is_empty()
+            || drawing.field(c"layerLocks").flag(key)
+            || (self.scope == SCOPE_ROOMS && !(self.within)(drawing, item))
+        {
+            return None;
+        }
+        Some(key)
+    }
+
+    fn categories(&self, drawing: PlanRef<'_>) -> json::Owned {
+        let mut rows = json::Owned::empty_array();
+        for group in DRAWING_GROUPS {
+            for item in drawing.property(group).children() {
+                let Some(key) = self.eligible(drawing, group, item) else {
+                    continue;
+                };
+                let index = match rows.view().id_index(key) {
+                    Some(i) => i,
+                    None => {
+                        let entry = layer_definition(self.library, drawing, key);
+                        let category = if key.to_bytes().starts_with(b"user:") {
+                            c"User Defined"
+                        } else if !entry.text(c"group").is_empty() {
+                            entry.text(c"group")
+                        } else {
+                            c"Other"
+                        };
+                        let name = entry.text(c"name");
+                        let mut row = json::Owned::empty_object();
+                        row.edit().set_text(c"id", key);
+                        row.edit().set_text(c"group", category);
+                        row.edit()
+                            .set_text(c"name", if name.is_empty() { key } else { name });
+                        let i = rows.view().count();
+                        if !rows.edit().append_owned(row) {
+                            return json::Owned::empty_array();
                         }
-                        i += 1;
+                        i
+                    }
+                };
+                add_count(rows.edit().at(index), c"total", 1.);
+            }
+        }
+        rows.edit().sort_rows(|a, b| {
+            compare_names(a.text(c"group"), b.text(c"group"))
+                .then_with(|| compare_names(a.text(c"name"), b.text(c"name")))
+        });
+        rows
+    }
+
+    fn remove(
+        &self,
+        mut drawing: PlanEdit<'_>,
+        keys: PlanRef<'_>,
+        mut retiring: impl FnMut(PlanRef<'_>),
+    ) -> i32 {
+        let mut count: i32 = 0;
+        for group in DRAWING_GROUPS.into_iter().rev() {
+            for index in (0..drawing.view().property(group).count()).rev() {
+                let row = drawing.view().property(group).at(index);
+                if self
+                    .eligible(drawing.view(), group, row)
+                    .is_some_and(|key| keys.flag(key))
+                {
+                    retiring(row);
+                    if erase_group_row(self.library, &mut drawing, group, index) {
+                        count = count.saturating_add(1);
                     }
                 }
             }
-            k += 1;
         }
+        count
     }
-    if count(rows) > 1 {
-        PlanEdit::from_raw(rows).sort_rows(|x, y| {
-            compare_names(x.text(c"group"), y.text(c"group"))
-                .then_with(|| compare_names(x.text(c"name"), y.text(c"name")))
+}
+
+/// # Safety
+/// The editor owns the active room graph, schedule cache, catalog and
+/// drawing. The operation may remove drawing rows, but must not replace
+/// any of these owners or dispatch UI messages while they are borrowed.
+unsafe fn with_deletion<R>(scope: i32, run: impl FnOnce(Deletion<'_>) -> R) -> R {
+    let editor = app();
+    let level = editor.level.get();
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    let protected = locked_hosts(library, drawing);
+    if scope != SCOPE_ROOMS {
+        return run(Deletion {
+            level,
+            scope,
+            library,
+            protected,
+            within: &|_, _| false,
         });
     }
-    drop(keep);
-    return rows;
+    // The room tags survive deletion. Capture which rooms are selected
+    // before detaching any of the other selection entries.
+    let faces = unsafe { FaceView::from_raw(editor.faces.as_ptr()) };
+    let rooms = RoomSelection {
+        faces,
+        temporary: unsafe { PlanRef::from_raw(editor.room_refs.get()) },
+        level: drawing.field(c"levels").at(level).id(),
+    };
+    let picked: Vec<_> = (0..faces.rooms().len())
+        .map(|i| rooms.picked(i as i32))
+        .collect();
+    let within = |drawing: PlanRef<'_>, item: PlanRef<'_>| {
+        let bounds = unsafe { active_extent(library, drawing, item) };
+        if !bounds.valid {
+            return false;
+        }
+        let index = faces.room_at(mul(add(bounds.lo, bounds.hi), 0.5));
+        picked.get(index as usize).copied().unwrap_or(false)
+    };
+    run(Deletion {
+        level,
+        scope,
+        library,
+        protected,
+        within: &within,
+    })
 }
 
+/// # Safety
+/// The editor's plan, caches and layer definitions remain readable.
+unsafe fn category_list(scope: i32) -> json::Owned {
+    if !on_editor_thread() || !(SCOPE_ROOMS..=SCOPE_PLAN).contains(&scope) {
+        return json::Owned::empty_array();
+    }
+    unsafe { with_deletion(scope, |op| op.categories(PlanRef::from_raw(plan()))) }
+}
+
+/// # Safety
+/// The active scene is readable. The caller owns the returned array.
 #[no_mangle]
-pub unsafe extern "C" fn delete_categories_apply(scope: i32, keys: *mut Json) -> i32 {
-    if scope < SCOPE_ROOMS || scope > SCOPE_PLAN || count(keys) == 0 {
+pub unsafe extern "C" fn delete_categories(scope: i32) -> *mut Json {
+    unsafe { category_list(scope) }.into_raw()
+}
+
+/// # Safety
+/// Only the editor may change the drawing and selection. The keys are
+/// separate from the drawing and remain readable during removal.
+unsafe fn apply_categories(scope: i32, keys: PlanRef<'_>) -> i32 {
+    if !on_editor_thread() || !(SCOPE_ROOMS..=SCOPE_PLAN).contains(&scope) || keys.count() == 0 {
         return 0;
     }
-    let keep: *mut Json = protected_hosts();
-    let mut total: i32 = 0;
-    let mut n: i32 = 0;
-    while !object_group_name(n).is_null() {
-        n += 1;
-    }
-    while {
-        let old = n;
-        n -= 1;
-        old
-    } > 0
-    {
-        let group: *mut i8 = object_group_name(n);
-        let items: *mut Json = property(plan(), group);
-        {
-            let mut i: i32 = count(items) - 1;
-            'cycle3: while i >= 0 {
-                {
-                    let o: *mut Json = at(items, i);
-                    let key: *mut i8 = deletable(group, o, scope, keep);
-                    if key.is_null() || !flag(keys, key) {
-                        {
-                            i -= 1;
-                            continue 'cycle3;
-                        }
-                    }
-                    if selected(o) {
-                        toggle_selection(o);
-                    }
-                    erase_group_item(group, o);
-                    total += 1;
-                }
-                i -= 1;
-            }
-        }
-    }
-    {
-        let mut i: i32 = selection_count() - 1;
-        while i >= 0 {
+    let editor = app();
+    let mut order: Vec<_> = (0..editor.selection_len())
+        .map(|i| editor.selection_at(i as i32))
+        .collect();
+    let before = order.len();
+    let total = unsafe {
+        with_deletion(scope, |op| {
+            // Keep only detached identities during the cascade. Restore the
+            // same order as toggle_selection, which promotes the last slot.
+            editor.sel.set(null_mut());
+            editor.others_count.set(0);
+            for slot in editor
+                .others
+                .as_array_of_cells()
+                .iter()
+                .take(before.saturating_sub(1))
             {
-                let o: *mut Json = selected_at(i);
-                if (*entity_group(plan(), o)) == 0 {
-                    toggle_selection(o);
-                }
+                slot.set(null_mut());
             }
-            i -= 1;
+            op.remove(PlanEdit::from_raw(plan()), keys, |row| {
+                if let Some(i) = order.iter().position(|&p| p == row.as_ptr().cast_mut()) {
+                    order.swap_remove(i);
+                }
+            })
+        })
+    };
+    // A parent may also have retired an opening, light, wire or roof
+    // attachment. Resolve survivors through their current owners.
+    let (drawing, temporary) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(editor.room_refs.get()),
+        )
+    };
+    let mut survivors = resolve_selection(drawing, temporary, PlanRef::empty(), &order);
+    for i in (0..survivors.len()).rev() {
+        if survivors[i].is_none() {
+            survivors.swap_remove(i);
         }
     }
-    drop(keep);
-    return total;
+    if survivors.len() != before {
+        editor.context_selection.set(false);
+        editor.dim_extensions.set(false);
+    }
+    for item in survivors.into_iter().flatten() {
+        let key = item.row.as_ptr().cast_mut();
+        if editor.sel.get().is_null() {
+            editor.sel.set(key);
+        } else {
+            editor.add_secondary(key);
+        }
+    }
+    total
+}
+
+/// # Safety
+/// Lend a readable key table. It may be a child of the active drawing,
+/// so detach it before removing any of the requested rows.
+#[no_mangle]
+pub unsafe extern "C" fn delete_categories_apply(scope: i32, keys: *mut Json) -> i32 {
+    if !on_editor_thread() {
+        return 0;
+    }
+    let Some(keys) = unsafe { PlanRef::from_raw(keys) }.duplicate() else {
+        return 0;
+    };
+    unsafe { apply_categories(scope, keys.view()) }
+}
+
+#[test]
+fn category_preview_and_deletion_agree_on_rooms_floors_and_protected_hosts() {
+    let mut plan=json::Owned::from_bytes(br#"{
+        "levels":[{"id":"f"},{"id":"u"}],
+        "walls":[{"id":"a","levelId":"f"},{"id":"b","levelId":"f","chosen":true},{"id":"c","levelId":"u","chosen":true},{"id":"d","levelId":"f"}],
+        "openings":[{"id":"o","wallId":"a","kind":"window"}],
+        "layerLocks":{"windows":true},"roomTags":[{"id":"tag","levelId":"f","chosen":true}]
+    }"#).unwrap();
+    let mut rule = Deletion {
+        library: PlanRef::empty(),
+        level: 0,
+        scope: SCOPE_PLAN,
+        protected: locked_hosts(PlanRef::empty(), plan.view()),
+        within: &|_, item| item.flag(c"chosen"),
+    };
+    for (scope, expected) in [(SCOPE_PLAN, 3.), (SCOPE_FLOOR, 2.), (SCOPE_ROOMS, 1.)] {
+        rule.scope = scope;
+        let rows = rule.categories(plan.view());
+        assert_eq!(rows.view().count(), 1);
+        assert_eq!(rows.view().find_id(c"walls").num(c"total"), expected);
+    }
+    let keys = json::Owned::from_bytes(br#"{"walls":true}"#).unwrap();
+    assert_eq!(
+        rule.remove(plan.edit(), keys.view(), |row| assert_eq!(row.id(), c"b")),
+        1
+    );
+    assert_eq!(plan.view().field(c"walls").count(), 3);
+    assert_eq!(plan.view().field(c"openings").count(), 1);
+    assert_eq!(plan.view().field(c"roomTags").count(), 1);
 }
 
 #[repr(C)]

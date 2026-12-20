@@ -211,7 +211,11 @@ fn item_extent(
 /// # Safety
 /// Measure against the current drawing on the editor thread. Its graph
 /// and schedule cache must be available for these synchronous queries.
-unsafe fn active_extent(library: PlanRef<'_>, drawing: PlanRef<'_>, row: PlanRef<'_>) -> Bounds {
+pub(crate) unsafe fn active_extent(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    row: PlanRef<'_>,
+) -> Bounds {
     item_extent(
         library,
         drawing,
@@ -318,7 +322,7 @@ impl<'a> SelectedRow<'a> {
 
 /// Keep one slot per identity in selection order, including missing and
 /// repeated rows. Measurements use valid rows even in a stale selection.
-fn resolve_selection<'a>(
+pub(crate) fn resolve_selection<'a>(
     drawing: PlanRef<'a>,
     temporary: PlanRef<'a>,
     preview: PlanRef<'a>,
