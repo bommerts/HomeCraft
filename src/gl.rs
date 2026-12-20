@@ -357,7 +357,7 @@ impl Stack {
 
 pub(crate) struct LayerPass {
     context: Rc<Context>,
-    matrices: bool,
+    layer: Layer,
     _access: Access,
 }
 
@@ -398,9 +398,80 @@ impl LayerPass {
         }
         Some(Self {
             context,
-            matrices,
+            layer,
             _access: access,
         })
+    }
+}
+
+impl LayerPass {
+    fn active(&self) -> bool {
+        ACTIVITY.get() == Activity::Overlay && self.context.is_current()
+    }
+
+    // A lines pass saves less driver state than a scene pass. Keep the
+    // two separate so blend settings, culling and depth writes cannot leak.
+    fn scene(&self) -> bool {
+        matches!(self.layer, Layer::Scene) && self.active()
+    }
+
+    pub(crate) fn placement(&self, ink: u32, preview: bool) {
+        if !self.scene() {
+            return;
+        }
+        glDisable(2896);
+        glDisable(3553);
+        glDisable(2884);
+        alpha_blend();
+        glDepthMask(0);
+        let [r, g, b, _] = ink.to_le_bytes();
+        glColor4ub(r, g, b, if preview { 96 } else { 245 });
+    }
+
+    pub(crate) fn place_marker(&self) {
+        if !self.scene() {
+            return;
+        }
+        glDisable(2929);
+        glLineWidth(2.);
+    }
+
+    pub(crate) fn wall_highlight(&self, ink: u32) {
+        if !self.scene() {
+            return;
+        }
+        glDisable(2929);
+        glDisable(2896);
+        glDisable(3553);
+        glDisable(2884);
+        alpha_blend();
+        let [r, g, b, _] = ink.to_le_bytes();
+        glColor4ub(r, g, b, 90);
+    }
+
+    pub(crate) fn lamp_markers(&self) {
+        if !matches!(self.layer, Layer::Lines) || !self.active() {
+            return;
+        }
+        glDisable(2896);
+        glDisable(2929);
+        glDisable(3553);
+        glColor3ub(255, 140, 0);
+        glLineWidth(1.5);
+    }
+
+    pub(crate) fn controller_ray(&self, valid: bool) {
+        if !matches!(self.layer, Layer::Lines) || !self.active() {
+            return;
+        }
+        glDisable(2896);
+        glDisable(3553);
+        glLineWidth(2.);
+        if valid {
+            glColor3ub(36, 190, 255);
+        } else {
+            glColor3ub(220, 220, 220);
+        }
     }
 }
 
@@ -409,7 +480,7 @@ impl Drop for LayerPass {
         if !self.context.is_current() {
             return;
         }
-        if self.matrices {
+        if self.layer.matrices() {
             glMatrixMode(5888);
             glPopMatrix();
             glMatrixMode(5889);
@@ -541,11 +612,7 @@ impl LayerPass {
             return false;
         }
         let list = DisplayList::Model.name(&self.context);
-        if ACTIVITY.get() != Activity::Overlay
-            || !is_current()
-            || !Stack::Model.space()
-            || !Stack::Attributes.space()
-        {
+        if !self.scene() || !Stack::Model.space() || !Stack::Attributes.space() {
             return false;
         }
         glMatrixMode(5888);
@@ -854,6 +921,13 @@ impl Frame {
         })
     }
 
+    pub(crate) fn flush(&self) -> bool {
+        let Some(_access) = self.commands() else {
+            return false;
+        };
+        glFlush();
+        true
+    }
     pub(crate) fn present(&self) {
         if let Some(_access) = self.commands() {
             // SAFETY: the DC belongs to this frame and is still bound.
@@ -1322,7 +1396,7 @@ impl<'a> CameraTarget<'a> {
         for y in (0..h).step_by(band_height as usize) {
             let rows = (h - y).min(band_height);
             let count = pixel_count(w, rows)?;
-            if !read_color(0, y, w, rows, &mut band[..count]) || glGetError() != 0 {
+            if !read_output(y, w, rows, &mut band[..count]) {
                 return None;
             }
             let start = y as usize * w as usize;
@@ -1845,6 +1919,23 @@ impl Drop for Transfer {
 }
 
 pub(crate) fn read_color(x: i32, y: i32, width: i32, height: i32, pixels: &mut [u32]) -> bool {
+    color_pixels(x, y, width, height, pixels, false)
+}
+
+/// Exported frames must include the entire row, and a driver error cannot
+/// be treated as a black frame. Check while the transfer still owns GL.
+pub(crate) fn read_output(y: i32, width: i32, height: i32, pixels: &mut [u32]) -> bool {
+    color_pixels(0, y, width, height, pixels, true)
+}
+
+fn color_pixels(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    pixels: &mut [u32],
+    check_errors: bool,
+) -> bool {
     if pixel_count(width, height) != Some(pixels.len()) {
         return false;
     }
@@ -1866,7 +1957,8 @@ pub(crate) fn read_color(x: i32, y: i32, width: i32, height: i32, pixels: &mut [
             pixels.as_mut_ptr().cast(),
         );
     }
-    true
+    std::mem::drop(_pack);
+    !check_errors || glGetError() == 0
 }
 
 pub(crate) fn read_depth(x: i32, y: i32, width: i32, height: i32, depth: &mut [f32]) -> bool {
@@ -2461,4 +2553,43 @@ fn material_state_copies_emission_and_respects_depth_and_blending() {
     assert!(textured.write_depth && textured.blend);
     assert_eq!(solid.texture, 0);
     assert_eq!(textured.texture, 9);
+}
+
+#[test]
+fn layer_state_and_frame_output_are_only_available_between_primitives() {
+    with_bitmap_editor(32, || {
+        let frame = Frame::begin().unwrap();
+        assert!(frame.flush());
+        let mut pixels = [0x11223344; 32];
+        draw_layer(Layer::Lines, |lines| {
+            assert!(lines.active());
+            assert!(!lines.scene());
+            lines.controller_ray(true);
+            lines.vertices(Primitive::Lines, |v| {
+                assert!(!lines.active());
+                assert!(!frame.flush());
+                assert!(!read_output(0, 32, 1, &mut pixels));
+                lines.lamp_markers();
+                v.line(
+                    V3::default(),
+                    V3 {
+                        y: 10.,
+                        ..Default::default()
+                    },
+                );
+            });
+            assert!(lines.active());
+        })
+        .unwrap();
+        assert_eq!(pixels, [0x11223344; 32]);
+        draw_layer(Layer::Scene, |scene| {
+            assert!(scene.scene());
+            scene.placement(0x123456, true);
+            scene.place_marker();
+            scene.wall_highlight(0xabcdef);
+        })
+        .unwrap();
+        assert!(!read_output(0, 32, 2, &mut pixels));
+        assert!(read_output(0, 32, 1, &mut pixels));
+    });
 }

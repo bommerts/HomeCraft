@@ -1,4 +1,4 @@
-use crate::gl::{self, fixed::*};
+use crate::gl;
 use crate::*;
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
@@ -967,8 +967,7 @@ pub extern "C" fn recording_draw() {
             return false;
         }
         pixels.resize(n, 0);
-        let ok = gl::read_color(0, 0, width, height, &mut pixels)
-            && glGetError() == 0
+        let ok = gl::read_output(0, width, height, &mut pixels)
             && video.submit(&pixels, width, height, true, now);
         video.readback = pixels;
         video.clock.failed |= !ok;

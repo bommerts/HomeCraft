@@ -1,4 +1,4 @@
-use crate::gl::{self, fixed::*};
+use crate::gl;
 use crate::*;
 use std::{
     cell::{Cell, RefCell},
@@ -1063,11 +1063,7 @@ pub extern "C" fn draw_light_positions() {
         return;
     }
     gl::draw_layer(gl::Layer::Lines, |pass| {
-        glDisable(2896);
-        glDisable(2929);
-        glDisable(3553);
-        glColor3ub(255, 140, 0);
-        glLineWidth(1.5);
+        pass.lamp_markers();
         pass.vertices(gl::Primitive::Lines, |vertices| {
             for &q in &data.marks {
                 vertices.position(q.x - 3., q.y, q.z);

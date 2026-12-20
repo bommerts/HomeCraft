@@ -1,4 +1,4 @@
-use crate::gl::{self, fixed::*};
+use crate::gl;
 use crate::*;
 use std::ffi::CStr;
 use std::mem::transmute;
@@ -1260,21 +1260,12 @@ unsafe fn poll_hands(vr: &mut Viewer, time: i64, head: V3) {
 
 fn marker(vr: &Viewer) {
     gl::draw_layer(gl::Layer::Lines, |pass| {
-        glDisable(2896u32);
-        glDisable(3553u32);
-        glLineWidth(2.0f32);
         for hand in &vr.hands {
-            if !hand.selecting || dot3(hand.ray, hand.ray) < 0.001f64 {
-                {
-                    continue;
-                }
+            if !hand.selecting || dot3(hand.ray, hand.ray) < 0.001 {
+                continue;
             }
-            let p: V3 = hand.target;
-            if hand.valid {
-                glColor3ub(36u8, 190u8, 255u8);
-            } else {
-                glColor3ub(220u8, 220u8, 220u8);
-            }
+            let p = hand.target;
+            pass.controller_ray(hand.valid);
             pass.vertices(gl::Primitive::Lines, |vertices| vertices.line(hand.ray, p));
             if hand.valid {
                 pass.vertices(gl::Primitive::LineLoop, |vertices| {
@@ -1314,7 +1305,9 @@ unsafe fn submit_eye(
         let head = eye_view(vr.origin, view, eye.width, eye.height);
         unsafe { draw_view(&bound.frame, Some(head)) };
         marker(vr);
-        glFlush();
+        if !bound.frame.flush() {
+            return None;
+        }
     }
     if !image.release() {
         return None;

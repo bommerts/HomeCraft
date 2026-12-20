@@ -1,4 +1,4 @@
-use crate::gl::{self, fixed::*};
+use crate::gl;
 use crate::*;
 fn horizontal() -> V {
     return v(-sin(app().yaw.get()), -cos(app().yaw.get()));
@@ -940,8 +940,7 @@ fn place_marker(pass: &gl::LayerPass, hit: PaintHit) {
         },
         times(n, 0.2f64),
     );
-    glDisable(2929);
-    glLineWidth(2.);
+    pass.place_marker();
     for (primitive, radius) in [
         (gl::Primitive::LineLoop, 4.),
         (gl::Primitive::TriangleFan, 1.),
@@ -991,18 +990,7 @@ unsafe fn draw_placement(hit: PaintHit, pos: V, index: i32) {
         } else {
             188 | 45 << 8 | 31 << 16
         };
-        glDisable(2896);
-        glDisable(3553);
-        glDisable(2884);
-        glEnable(3042);
-        glBlendFunc(770, 771);
-        glDepthMask(0);
-        glColor4ub(
-            color as u8,
-            (color >> 8) as u8,
-            (color >> 16) as u8,
-            if preview.is_some() { 96 } else { 245 },
-        );
+        pass.placement(color, preview.is_some());
         let Some(mut preview) = preview else {
             place_marker(pass, hit);
             return;
