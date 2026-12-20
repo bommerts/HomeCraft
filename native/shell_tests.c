@@ -969,6 +969,12 @@ static void svg_commands(const wchar_t *dir) {
     expect_file(false, NULL, path);
     choose_popup(GetDlgItem(workspace_find(SHEETS), 25), L"Replace picture");
     CHECK(count(get(plan(), "layoutImages")) == 1 && num(drawing(0), "w") == 4 && num(drawing(0), "h") == 8);
+    uint64_t before_image = json_stamp(0, get(plan(), "layout"));
+    expect_file(false, NULL, path);
+    before_file_answer = edit_during_file_selection;
+    command(LY_IMAGE);
+    CHECK(!before_file_answer && is(plan(), "fileEdit", "new history step"));
+    CHECK(json_stamp(0, get(plan(), "layout")) == before_image && count(page_items(0)) == 1);
     CHECK(save_bytes(path,
                      "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2in\" height=\"25.4mm\" "
                      "viewBox=\"0 0 2048 1024\"><rect width=\"2048\" height=\"1024\" fill=\"blue\"/></svg>"));

@@ -4179,25 +4179,68 @@ unsafe fn change_table(e: &mut SheetEditor, fit: bool) -> bool {
     e.items_edit().exchange(index, draft).is_some()
 }
 
-unsafe fn add_picture(e: &mut SheetEditor) {
-    let path: *mut u16 = select_path(false, null_mut::<u16>(), picture_filter());
-    if path.is_null() {
+/// # Safety
+/// The file dialog and decoder run on the UI thread. Both can call out,
+/// so verify the editing session and drawing again before any changes.
+unsafe fn picture_action(e: &mut SheetEditor, replace: bool) {
+    if replace && !e.item_view().is(c"kind", c"image") {
         return;
     }
-    let added: bool = layout_picture(e.layout.as_mut_ptr(), page_of(e), path, v(1.0f64, 1.0f64));
-    free(path as *mut c_void);
-    if !added {
-        warning(
-            e.owner,
-            wide_ptr!(
-                "Could not load the picture. Check the format and the 12 MB layout picture limit."
-            ),
-        );
+    let Some(start) = (unsafe { DocumentMark::capture() }) else {
+        return;
+    };
+    let Some(path) = (unsafe { choose_file(&[], false, "", PICTURE_FILTER) }) else {
+        return;
+    };
+    if !e.current() || !unsafe { start.current() } {
         return;
     }
-    let last = e.items().count() - 1;
-    choose_one(e, last);
-    free_position(e.layout.as_mut_ptr(), page_of(e), primary(e));
+    let image = {
+        let _busy = EditorGuard::enter();
+        picture_from_file(&path, 2048, false)
+    };
+    if !e.current() || !unsafe { start.current() } {
+        return;
+    }
+    let store = unsafe { PlanRef::from_raw(plan()) }.field(c"layoutImages");
+    if let Some((image, _)) = image {
+        if replace {
+            let slot = SheetItem {
+                page: e.page,
+                index: e.item,
+            };
+            if slot.replace_image(e.layout.edit(), store, image.view()) {
+                return;
+            }
+        } else if let Some(slot) =
+            SheetItem::add_image(e.layout.edit(), e.page, store, image.view(), v(1., 1.))
+        {
+            choose_one(e, slot.index);
+            // SAFETY: measuring other items uses the current schedule cache.
+            let space = unsafe {
+                PageSpace::measure(e.layout.view(), e.page_view(), e.item_view().as_ptr())
+            };
+            if e.items().count() > 1 {
+                let area = area_of(e.layout.view(), e.page_view());
+                if let Some((position, size)) = free_placement(&space, area, e.item_view()) {
+                    let mut item = slot.edit(e.layout.edit());
+                    item.set_xy(position);
+                    set_span(&mut item, size);
+                }
+            }
+            return;
+        }
+    }
+    let message = if replace {
+        wide_ptr!(
+            "Could not replace the picture. Check the format and the 12 MB layout picture limit."
+        )
+    } else {
+        wide_ptr!(
+            "Could not load the picture. Check the format and the 12 MB layout picture limit."
+        )
+    };
+    unsafe { warning(e.owner, message) }
 }
 
 unsafe fn zoom_at(e: &mut SheetEditor, factor: f64, pos: V) {
@@ -4347,19 +4390,7 @@ return;
 LY_RELINK => {
 relink_view(e);
 },
-LY_IMAGE => {
-add_picture(e);
-},
-LY_REPLACE => {
-{
-let path: *mut u16 = (if  (is(o, c"kind".as_ptr().cast_mut(), c"image".as_ptr().cast_mut()) as i32) != 0  { select_path(false, null_mut::<u16>(), picture_filter()) } else { null_mut::<u16>() });
-if  ! path .is_null() && !replace_layout_picture(layout, o, path)  {
-warning(h, wide_ptr!("Could not replace the picture. Check the format and the 12 MB layout picture limit."));
-}
-free( path as *mut c_void );
-break 'cases1;
-}
-},
+LY_IMAGE|LY_REPLACE=>picture_action(e,cmd==LY_REPLACE),
 LY_TABLE_CONTENT|LY_TABLE_FIT=>{
     if !change_table(e,cmd==LY_TABLE_FIT){return}
 }

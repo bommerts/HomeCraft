@@ -1228,7 +1228,7 @@ fn span(o: PlanRef<'_>) -> V {
     v(o.num(c"w"), o.num(c"h"))
 }
 
-fn set_span(o: &mut PlanEdit<'_>, d: V) {
+pub(crate) fn set_span(o: &mut PlanEdit<'_>, d: V) {
     o.set_number(c"w", d.x);
     o.set_number(c"h", d.y);
 }
@@ -2039,36 +2039,145 @@ fn unused_picture(layout: PlanRef<'_>, o: PlanRef<'_>) -> Option<CString> {
     (!name.is_empty() && !shared).then(|| name.to_owned())
 }
 
-/// Embed the data of a picture file or camera. Return its name.
-///
-/// # Safety
-/// The layout must be live with no views in use, and `o` one of its items.
-unsafe fn embed_picture(
-    layout: *mut Json,
-    o: *mut Json,
-    image: PlanRef<'_>,
-    replace: bool,
-) -> Option<CString> {
-    let item = PlanRef::from_raw(o);
-    let name = picture_name(item);
-    let mut added = PlanEdit::from_raw(ensure(layout, key(c"_pictures"), OBJECT));
-    let previous = if replace {
-        unused_picture(PlanRef::from_raw(layout), item)
-    } else {
-        None
-    };
-    let store = PlanRef::from_raw(plan()).field(c"layoutImages");
-    let data = image.text(c"dataUrl");
-    let stored = store_picture(store, &mut added, &name, data, previous.as_deref());
-    if let (Some(stored), Some(previous)) = (&stored, &previous) {
-        if stored != previous {
-            added.unset(previous);
+/// Identify an item in the detached sheet draft by checked positions.
+/// Page -1 is the separate master list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SheetItem {
+    pub(crate) page: i32,
+    pub(crate) index: i32,
+}
+
+impl SheetItem {
+    fn rows(layout: PlanRef<'_>, page: i32) -> PlanRef<'_> {
+        if page == -1 {
+            layout.field(c"master")
+        } else {
+            layout.field(c"sheets").at(page).field(c"items")
         }
     }
-    if !added.view().is_null() && added.view().count() == 0 {
-        PlanEdit::from_raw(layout).unset(c"_pictures");
+    fn rows_edit(layout: PlanEdit<'_>, page: i32) -> PlanEdit<'_> {
+        if page == -1 {
+            layout.into_field(c"master")
+        } else {
+            layout
+                .into_field(c"sheets")
+                .into_at(page)
+                .into_field(c"items")
+        }
     }
-    stored
+    fn find(layout: PlanRef<'_>, item: *const Json) -> Option<Self> {
+        if item.is_null() {
+            return None;
+        }
+        (-1..layout.field(c"sheets").count()).find_map(|page| {
+            let index = Self::rows(layout, page)
+                .children()
+                .position(|row| row.as_ptr() == item)?;
+            Some(Self {
+                page,
+                index: index as i32,
+            })
+        })
+    }
+    pub(crate) fn view(self, layout: PlanRef<'_>) -> PlanRef<'_> {
+        Self::rows(layout, self.page).at(self.index)
+    }
+    pub(crate) fn edit(self, layout: PlanEdit<'_>) -> PlanEdit<'_> {
+        Self::rows_edit(layout, self.page).into_at(self.index)
+    }
+
+    /// Finish the picture copy before editing the item. No name borrowed
+    /// from the drawing or draft is carried across a property replacement.
+    fn embed(
+        self,
+        mut layout: PlanEdit<'_>,
+        store: PlanRef<'_>,
+        image: PlanRef<'_>,
+        replace: bool,
+    ) -> Option<CString> {
+        let item = self.view(layout.view());
+        if item.kind() != OBJECT {
+            return None;
+        }
+        let name = picture_name(item);
+        let previous = if replace {
+            unused_picture(layout.view(), item)
+        } else {
+            None
+        };
+        let mut added = layout.ensure_object(c"_pictures");
+        let stored = store_picture(
+            store,
+            &mut added,
+            &name,
+            image.text(c"dataUrl"),
+            previous.as_deref(),
+        );
+        if let (Some(stored), Some(previous)) = (&stored, &previous) {
+            if stored != previous {
+                added.unset(previous)
+            }
+        }
+        if !added.view().is_null() && added.view().count() == 0 {
+            layout.unset(c"_pictures")
+        }
+        stored
+    }
+
+    pub(crate) fn replace_image(
+        self,
+        mut layout: PlanEdit<'_>,
+        store: PlanRef<'_>,
+        image: PlanRef<'_>,
+    ) -> bool {
+        if !self.view(layout.view()).is(c"kind", c"image")
+            || !(image.num(c"width") > 0. && image.num(c"height") > 0.)
+        {
+            return false;
+        }
+        let Some(name) = self.embed(layout.reborrow(), store, image, true) else {
+            return false;
+        };
+        let mut item = self.edit(layout);
+        item.set_text(c"imageId", &name);
+        size_picture(&mut item, image);
+        item.set_text(c"title", image.text(c"name"));
+        true
+    }
+
+    pub(crate) fn add_image(
+        mut layout: PlanEdit<'_>,
+        page: i32,
+        store: PlanRef<'_>,
+        image: PlanRef<'_>,
+        position: V,
+    ) -> Option<Self> {
+        let rows = Self::rows(layout.view(), page);
+        let index = rows.count();
+        if index >= MAX_ITEMS || (!rows.is_null() && rows.kind() != ARRAY) {
+            return None;
+        }
+        let mut row = if page == -1 {
+            layout.reborrow().into_new_entity(c"master", None)
+        } else {
+            layout
+                .reborrow()
+                .into_field(c"sheets")
+                .into_at(page)
+                .into_new_entity(c"items", None)
+        };
+        if row.view().is_null() {
+            return None;
+        }
+        row.set_text(c"kind", c"image");
+        let slot = Self { page, index };
+        if !slot.replace_image(layout.reborrow(), store, image) {
+            Self::rows_edit(layout, page).remove(index);
+            return None;
+        }
+        slot.edit(layout).set_xy(position);
+        Some(slot)
+    }
 }
 
 /// Keep the width of a replaced picture, or fit a new one in four inches.
@@ -2083,37 +2192,45 @@ fn size_picture(o: &mut PlanEdit<'_>, image: PlanRef<'_>) {
     set_span(o, v(w * k, clamp(h * k, 0.05, 5000.0)));
 }
 
+/// # Safety
+/// The draft and its items must stay live through image decoding. The
+/// optional path is terminated. This legacy caller owns the layout.
 #[no_mangle]
 pub unsafe extern "C" fn replace_layout_picture(
     layout: *mut Json,
     o: *mut Json,
     path: *mut u16,
 ) -> bool {
-    if !PlanRef::from_raw(o).is(c"kind", c"image") {
+    if !on_editor_thread() {
         return false;
     }
-    let image = OwnedTree::new(OBJECT);
-    if !import_picture(path, image.raw(), 2048, null_mut()) {
-        return false;
-    }
-    let image = image.view();
-    let Some(name) = embed_picture(layout, o, image, true) else {
+    let Some(path) = (unsafe { DrawingPath::from_native(path) }) else {
         return false;
     };
-    let mut item = PlanEdit::from_raw(o);
-    item.set_text(c"imageId", &name);
-    size_picture(&mut item, image);
-    item.set_text(c"title", image.text(c"name"));
-    true
+    let _busy = EditorGuard::enter();
+    let Some((image, _)) = picture_from_file(&path, 2048, false) else {
+        return false;
+    };
+    let Some(slot) = SheetItem::find(unsafe { PlanRef::from_raw(layout) }, o) else {
+        return false;
+    };
+    let store = unsafe { PlanRef::from_raw(plan()) }.field(c"layoutImages");
+    slot.replace_image(unsafe { PlanEdit::from_raw(layout) }, store, image.view())
 }
 
 /// # Safety
 /// The layout and sheet must be live with no views in use.
 unsafe fn remove_last_item(layout: *mut Json, s: *mut Json) {
-    let items = sheet_items(layout, s);
-    remove_at(items, count(items) - 1);
+    let mut items = unsafe { PlanEdit::from_raw(sheet_items(layout, s)) };
+    let last = items.view().count() - 1;
+    if last >= 0 {
+        items.remove(last)
+    }
 }
 
+/// # Safety
+/// The caller lends a live, exclusively editable draft and a sheet
+/// belonging to it (or the master template) for the entire import.
 #[no_mangle]
 pub unsafe extern "C" fn layout_picture(
     layout: *mut Json,
@@ -2121,16 +2238,37 @@ pub unsafe extern "C" fn layout_picture(
     path: *mut u16,
     at0: V,
 ) -> bool {
-    let o = create_item(layout, s, c"image");
-    if o.is_null() {
+    if !on_editor_thread() || s.is_null() {
         return false;
     }
-    if !replace_layout_picture(layout, o, path) {
-        remove_last_item(layout, s);
+    let Some(path) = (unsafe { DrawingPath::from_native(path) }) else {
         return false;
-    }
-    setxy(o, at0);
-    true
+    };
+    let _busy = EditorGuard::enter();
+    let Some((image, _)) = picture_from_file(&path, 2048, false) else {
+        return false;
+    };
+    let page = if is_master(unsafe { PlanRef::from_raw(s) }) {
+        -1
+    } else {
+        let Some(index) = unsafe { PlanRef::from_raw(layout) }
+            .field(c"sheets")
+            .children()
+            .position(|row| row.as_ptr() == s)
+        else {
+            return false;
+        };
+        index as i32
+    };
+    let store = unsafe { PlanRef::from_raw(plan()) }.field(c"layoutImages");
+    SheetItem::add_image(
+        unsafe { PlanEdit::from_raw(layout) },
+        page,
+        store,
+        image.view(),
+        at0,
+    )
+    .is_some()
 }
 
 fn side_title(side: &CStr) -> &'static CStr {
@@ -2707,10 +2845,15 @@ unsafe fn static_picture(layout: *mut Json, o: *mut Json, camera: *mut Json) -> 
     if !unsafe { encode_camera(image.edit(), request, w, h) } {
         return false;
     }
-    let Some(name) = embed_picture(layout, o, image.view(), false) else {
+    let Some(slot) = SheetItem::find(PlanRef::from_raw(layout), o) else {
         return false;
     };
-    let mut item = PlanEdit::from_raw(o);
+    let store = PlanRef::from_raw(plan()).field(c"layoutImages");
+    let mut layout = PlanEdit::from_raw(layout);
+    let Some(name) = slot.embed(layout.reborrow(), store, image.view(), false) else {
+        return false;
+    };
+    let mut item = slot.edit(layout);
     item.set_text(c"kind", c"image");
     item.set_text(c"imageId", &name);
     for field in [c"style", c"pose", c"cameraId", c"showTitle"] {
@@ -3632,6 +3775,39 @@ mod tests {
             json::Owned::empty_array()
         ));
         assert_eq!(drawing.view().stamp(0), stamp);
+    }
+
+    #[test]
+    fn checked_sheet_images_keep_shared_data_and_preserve_display_width() {
+        let mut layout = tree(r#"{"master":[],"sheets":[{"items":[]}]}"#);
+        let mut image = tree(r#"{"width":40,"height":20,"dataUrl":"one","name":"drawing"}"#);
+        let store = PlanRef::empty();
+        let pos = v(2., 3.);
+        let one = SheetItem::add_image(layout.edit(), 0, store, image.view(), pos).unwrap();
+        let two = SheetItem::add_image(layout.edit(), -1, store, image.view(), pos).unwrap();
+        assert_eq!(layout.view().field(c"_pictures").count(), 1);
+        assert_eq!(
+            SheetItem::find(layout.view(), two.view(layout.view()).as_ptr()),
+            Some(two)
+        );
+        image.edit().set_text(c"dataUrl", c"two");
+        image.edit().set_number(c"height", 80.);
+        assert!(one.replace_image(layout.edit(), store, image.view()));
+        let replaced = one.view(layout.view());
+        assert_eq!(replaced.num(c"w"), 4.);
+        assert_eq!(replaced.num(c"h"), 8.);
+        assert_eq!(two.view(layout.view()).num(c"h"), 2.);
+        assert_eq!(layout.view().field(c"_pictures").count(), 2);
+        let stamp = layout.view().stamp(0);
+        assert!(SheetItem::add_image(layout.edit(), 5, store, image.view(), pos).is_none());
+        assert!(!SheetItem { page: 0, index: 99 }.replace_image(
+            layout.edit(),
+            store,
+            image.view()
+        ));
+        image.edit().set_number(c"height", 0.);
+        assert!(!one.replace_image(layout.edit(), store, image.view()));
+        assert_eq!(layout.view().stamp(0), stamp);
     }
 
     #[test]
