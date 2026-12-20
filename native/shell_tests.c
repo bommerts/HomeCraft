@@ -6443,6 +6443,12 @@ static int preset_fence(HWND h) {
     inspector_change(h, 1, L"40 in");
     return IDOK;
 }
+static int newer_fence_height(HWND h) {
+    inspector_page(h, L"New fences");
+    inspector_change(h, 1, L"65 in");
+    app.site_preset.height = 77;
+    return IDOK;
+}
 static int preset_path(HWND h) {
     inspector_page(h, L"New paving");
     check_dimension(h, 0, 36);
@@ -6464,7 +6470,9 @@ static void site_tool_commands(void) {
     uint64_t stamp = json_stamp(0, cfg);
     command(SITE_FENCE);
     choose_property("prop:style", L"Picket");
-    type_property("prop:height", L"77 in");
+    type_property("prop:height", L"70 in");
+    expect_inspector(L"New Fence Settings", newer_fence_height);
+    command(NEW_SITE_OPTIONS);
     CHECK(app.site_preset.height == 77 && SAME(app.site_preset.style, "picket"));
     expect_inspector(L"New Fence Settings", preset_fence);
     command(NEW_SITE_OPTIONS);

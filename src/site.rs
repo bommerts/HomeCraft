@@ -326,14 +326,6 @@ fn terrain_defaults(plan: PlanRef<'_>, site: PlanRef<'_>) -> json::Owned {
     result
 }
 
-unsafe fn initial_terrain(p: *mut Json) -> *mut Json {
-    terrain_defaults(
-        PlanRef::from_raw(p),
-        PlanRef::from_raw(scene_library().data).field(c"site"),
-    )
-    .into_raw()
-}
-
 /// # Safety
 /// Called with exclusive access to the active drawing. The returned
 /// terrain remains a child of that drawing.
@@ -777,139 +769,79 @@ pub extern "C" fn site_spline(cmd: i32) -> bool {
         || cmd == SITE_CURB_CURVE;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn site_shape(cmd: i32, a: V, b: V) -> *mut Json {
-    let kidney: bool = cmd == SITE_KIDNEY || cmd == SITE_BED_KIDNEY || cmd == SITE_POND_KIDNEY;
-    let metric: bool = units(plan()) >= MM;
-    let size: f64 = if cmd == SITE_ELEVATION {
-        (if (metric as i32) != 0 {
-            (600.0f64 / 25.4f64)
-        } else {
-            96.0f64
-        })
-    } else {
-        (if cmd == SITE_DRIVE_LINE {
-            144.0f64
-        } else {
-            (if cmd == SITE_WALK_LINE {
-                48.0f64
-            } else {
-                (if cmd == SITE_STEP {
-                    24.0f64
-                } else {
-                    (if (metric as i32) != 0 {
-                        (4000.0f64 / 25.4f64)
-                    } else {
-                        120.0f64
-                    })
-                })
-            })
-        })
+fn site_shape_points(cmd: i32, a: V, b: V, metric: bool, zoom: f64) -> json::Owned {
+    let kidney = matches!(cmd, SITE_KIDNEY | SITE_BED_KIDNEY | SITE_POND_KIDNEY);
+    let size = match cmd {
+        SITE_ELEVATION if metric => 600. / 25.4,
+        SITE_ELEVATION => 96.,
+        SITE_DRIVE_LINE => 144.,
+        SITE_WALK_LINE => 48.,
+        SITE_STEP => 24.,
+        _ if metric => 4000. / 25.4,
+        _ => 120.,
     };
-    let mut center: V = mul(add(a, b), 0.5f64);
-    let mut r: V = v(fabs(b.x - a.x) / 2.0f64, fabs(b.y - a.y) / 2.0f64);
-    if r.x < 3.0f64 || r.y < 3.0f64 || dist(a, b) * fmax(0.002f64, tool_zoom()) < 6.0f64 {
-        let area: f64 = if (metric as i32) != 0 {
-            ((if (kidney as i32) != 0 {
-                6.0f64
-            } else {
-                13.6f64
-            }) / 0.00064516f64)
-        } else {
-            (((if (kidney as i32) != 0 { 67 } else { 150 }) * 144) as f64)
+    let mut center = mul(add(a, b), 0.5);
+    let mut radius = v((b.x - a.x).abs() / 2., (b.y - a.y).abs() / 2.);
+    if radius.x < 3. || radius.y < 3. || dist(a, b) * zoom.max(0.002) < 6. {
+        let area = match (metric, kidney) {
+            (true, true) => 6. / 0.00064516,
+            (true, false) => 13.6 / 0.00064516,
+            (false, true) => 67. * 144.,
+            (false, false) => 150. * 144.,
         };
-        let h: f64 = if (curved_shape(cmd) as i32) != 0 {
-            sqrt(
-                area / (if (kidney as i32) != 0 {
-                    2.6f64
-                } else {
-                    3.141592653589793f64
-                }),
-            )
+        let h = if curved_shape(cmd) {
+            (area / if kidney { 2.6 } else { std::f64::consts::PI }).sqrt()
         } else {
-            (size / 2.0f64)
+            size / 2.
         };
-        r = v(h, h);
+        radius = v(h, h);
         center = a;
     }
     if !curved_shape(cmd) {
-        let box_: *mut Json = node(ARRAY);
-        push(box_, point(sub(center, r)));
-        push(box_, point(add(center, v(r.x, -r.y))));
-        push(box_, point(add(center, r)));
-        push(box_, point(add(center, v(-r.x, r.y))));
-        return box_;
+        return owned_ring([
+            sub(center, radius),
+            add(center, v(radius.x, -radius.y)),
+            add(center, radius),
+            add(center, v(-radius.x, radius.y)),
+        ]);
     }
-    let mut curve: [V; 9] = [
-        V {
-            x: -1i32 as f64,
-            y: -1i32 as f64,
-        },
-        V {
-            x: 0.1f64,
-            y: -1i32 as f64,
-        },
-        V {
-            x: 1.0f64,
-            y: -0.85f64,
-        },
-        V {
-            x: 1.0f64,
-            y: 0.35f64,
-        },
-        V {
-            x: 0.55f64,
-            y: 1.0f64,
-        },
-        V {
-            x: -0.15f64,
-            y: 0.9f64,
-        },
-        V {
-            x: -0.2f64,
-            y: 0.15f64,
-        },
-        V {
-            x: -0.75f64,
-            y: 0.1f64,
-        },
-        V {
-            x: -1i32 as f64,
-            y: -0.3f64,
-        },
+    const CURVE: [(f64, f64); 9] = [
+        (-1., -1.),
+        (0.1, -1.),
+        (1., -0.85),
+        (1., 0.35),
+        (0.55, 1.),
+        (-0.15, 0.9),
+        (-0.2, 0.15),
+        (-0.75, 0.1),
+        (-1., -0.3),
     ];
-    let ring: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while (i
-            < (if (kidney as i32) != 0 {
-                ((size_of::<[V; 9]>() / size_of::<V>()) as i32)
-            } else {
-                8
-            }))
-        {
-            {
-                let dir: V = if (kidney as i32) != 0 {
-                    curve[i as usize]
-                } else {
-                    rotate(
-                        v(1.0f64, 0.0f64),
-                        (3.141592653589793f64 * (i as f64)) / 4.0f64,
-                    )
-                };
-                let q: V = add(center, v(dir.x * r.x * 1.1f64, dir.y * r.y * 1.1f64));
-                push(
-                    ring,
-                    point(v(
-                        floor(q.x * 100.0f64 + 0.5f64) / 100.0f64,
-                        floor(q.y * 100.0f64 + 0.5f64) / 100.0f64,
-                    )),
-                );
-            }
-            i += 1;
-        }
+    let corner = |dir: V| {
+        let q = add(center, v(dir.x * radius.x * 1.1, dir.y * radius.y * 1.1));
+        v(
+            (q.x * 100. + 0.5).floor() / 100.,
+            (q.y * 100. + 0.5).floor() / 100.,
+        )
+    };
+    if kidney {
+        owned_ring(CURVE.into_iter().map(|(x, y)| corner(v(x, y))))
+    } else {
+        owned_ring(
+            (0..8).map(|i| corner(rotate(v(1., 0.), std::f64::consts::PI * f64::from(i) / 4.))),
+        )
     }
-    return ring;
+}
+
+/// # Safety
+/// The active plan supplies the display units. The caller takes
+/// ownership of the returned independent point list.
+#[no_mangle]
+pub unsafe extern "C" fn site_shape(cmd: i32, a: V, b: V) -> *mut Json {
+    if !editor_available() {
+        return null_mut();
+    }
+    let metric = plan_units(unsafe { PlanRef::from_raw(plan()) }) >= MM;
+    site_shape_points(cmd, a, b, metric, tool_zoom()).into_raw()
 }
 
 pub(crate) fn site_material<'a>(
@@ -954,119 +886,89 @@ pub unsafe extern "C" fn site_run_length(o: *mut Json) -> f64 {
     site_distance(unsafe { PlanRef::from_raw(o) })
 }
 
-unsafe fn join_section(p: *mut Json, o: *mut Json) -> *mut Json {
-    let list: *mut Json = get(p, c"paved".as_ptr().cast_mut());
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    if (!is(o, c"shape".as_ptr().cast_mut(), c"line".as_ptr().cast_mut())
-        || (flag(o, c"spline".as_ptr().cast_mut()) as i32) != 0
-        || count(pts) < 2)
+#[derive(Clone, Copy)]
+struct PavingJoin {
+    index: i32,
+    prepend: bool,
+    reverse: bool,
+}
+
+fn matching_section(library: PlanRef<'_>, drawing: PlanRef<'_>, added: i32) -> Option<PavingJoin> {
+    let rows = drawing.field(c"paved");
+    let section = rows.at(added);
+    let path = section.field(c"pts");
+    if !section.is(c"shape", c"line")
+        || section.flag(c"spline")
+        || path.kind() != ARRAY
+        || !(2..=4094).contains(&path.count())
     {
-        return o;
+        return None;
     }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(list) {
-            {
-                let other: *mut Json = at(list, i);
-                let q: *mut Json = get(other, c"pts".as_ptr().cast_mut());
-                if (other == o
-                    || !is(
-                        other,
-                        c"shape".as_ptr().cast_mut(),
-                        c"line".as_ptr().cast_mut(),
-                    )
-                    || !is(
-                        other,
-                        c"kind".as_ptr().cast_mut(),
-                        text(o, c"kind".as_ptr().cast_mut()),
-                    )
-                    || (flag(other, c"spline".as_ptr().cast_mut()) as i32) != 0
-                    || !(strcmp(site_surface(p, other), site_surface(p, o)) == 0)
-                    || fabs(
-                        num(o, c"width".as_ptr().cast_mut())
-                            - num(other, c"width".as_ptr().cast_mut()),
-                    ) > 0.5f64
-                    || (flag(other, c"curb".as_ptr().cast_mut()) as i32)
-                        != (flag(o, c"curb".as_ptr().cast_mut()) as i32)
-                    || count(q) < 2
-                    || count(q) + count(pts) > 4096)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut a: i32 = 0;
-                    while a < 2 {
-                        {
-                            let mut b: i32 = 0;
-                            'cycle3: while b < 2 {
-                                {
-                                    let end: V = xy(at(q, if a != 0 { 0 } else { (count(q) - 1) }));
-                                    let start: V =
-                                        xy(at(pts, if b != 0 { (count(pts) - 1) } else { 0 }));
-                                    if dist(end, start) >= 1.0f64 {
-                                        {
-                                            b += 1;
-                                            continue 'cycle3;
-                                        }
-                                    }
-                                    let joined: *mut Json = node(ARRAY);
-                                    if a == 0 {
-                                        {
-                                            let mut j: i32 = 0;
-                                            while j < count(q) {
-                                                push(joined, copy(at(q, j)));
-                                                j += 1;
-                                            }
-                                        }
-                                    }
-                                    {
-                                        let mut j: i32 = 1;
-                                        while j < count(pts) {
-                                            {
-                                                let k: i32 =
-                                                    if a != 0 { (count(pts) - j) } else { j };
-                                                push(
-                                                    joined,
-                                                    copy(at(
-                                                        pts,
-                                                        if b != 0 {
-                                                            (count(pts) - k - 1)
-                                                        } else {
-                                                            k
-                                                        },
-                                                    )),
-                                                );
-                                            }
-                                            j += 1;
-                                        }
-                                    }
-                                    if a != 0 {
-                                        {
-                                            let mut j: i32 = 0;
-                                            while j < count(q) {
-                                                push(joined, copy(at(q, j)));
-                                                j += 1;
-                                            }
-                                        }
-                                    }
-                                    put(other, c"pts".as_ptr().cast_mut(), joined);
-                                    remove_at(list, count(list) - 1);
-                                    return other;
-                                }
-                                b += 1;
-                            }
-                        }
-                        a += 1;
-                    }
+    let lookup = SurfaceLookup {
+        plan: drawing,
+        library,
+        loaded: library,
+    };
+    let material = site_material(lookup, section);
+    for i in 0..added {
+        let other = rows.at(i);
+        let old = other.field(c"pts");
+        if !other.is(c"shape", c"line")
+            || !other.is(c"kind", section.text(c"kind"))
+            || other.flag(c"spline")
+            || site_material(lookup, other) != material
+            || (section.num(c"width") - other.num(c"width")).abs() > 0.5
+            || other.flag(c"curb") != section.flag(c"curb")
+            || old.kind() != ARRAY
+            || old.count() < 2
+            || old.count() > 4096 - path.count()
+        {
+            continue;
+        }
+        for prepend in [false, true] {
+            let end = old.at(if prepend { 0 } else { old.count() - 1 }).xy();
+            for reverse in [false, true] {
+                let start = path.at(if reverse { path.count() - 1 } else { 0 }).xy();
+                if dist(end, start) < 1. {
+                    return Some(PavingJoin {
+                        index: i,
+                        prepend,
+                        reverse,
+                    });
                 }
             }
-            i += 1;
         }
     }
-    return o;
+    None
+}
+
+/// The new path is the last row. Keep the earlier row's ID and common
+/// endpoint, moving the remaining vertices with their original attributes.
+fn join_section(library: PlanRef<'_>, drawing: &mut PlanEdit<'_>, added: i32) -> i32 {
+    let Some(join) = matching_section(library, drawing.view(), added) else {
+        return added;
+    };
+    let mut rows = drawing.field(c"paved");
+    let mut next = rows.at(added).field(c"pts").take_rows();
+    let old = rows.at(join.index).field(c"pts").take_rows();
+    if join.reverse {
+        next.reverse();
+    }
+    let mut path = json::Owned::empty_array();
+    let mut output = path.edit();
+    let extra = next.into_iter().skip(1);
+    if join.prepend {
+        for point in extra.rev().chain(old) {
+            output.append_owned(point);
+        }
+    } else {
+        for point in old.into_iter().chain(extra) {
+            output.append_owned(point);
+        }
+    }
+    rows.at(join.index).replace(c"pts", path);
+    rows.remove(added);
+    join.index
 }
 
 fn paved_kind(cmd: i32) -> &'static CStr {
@@ -1110,585 +1012,478 @@ pub extern "C" fn site_placement(cmd: i32) -> bool {
         || (cmd >= SITE_DRIVE_CURVE && cmd <= SITE_FENCE);
 }
 
-unsafe fn paving_override(kind: *mut i8) -> *mut i8 {
-    let mut names: [*mut i8; 6] = [
-        c"path".as_ptr().cast_mut(),
-        c"patio".as_ptr().cast_mut(),
-        c"garden-bed".as_ptr().cast_mut(),
-        c"pond".as_ptr().cast_mut(),
-        c"grass".as_ptr().cast_mut(),
-        c"stepping".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(kind, names[i as usize]) == 0 {
-                return (&raw mut (*app().site_preset.as_ptr()).material as *mut [i8; 64])
-                    .offset(i as isize) as *mut i8;
-            }
-            i += 1;
+const SESSION_PAVING: [&CStr; 6] = [
+    c"path",
+    c"patio",
+    c"garden-bed",
+    c"pond",
+    c"grass",
+    c"stepping",
+];
+
+fn paving_slot(kind: &CStr) -> Option<usize> {
+    SESSION_PAVING.iter().position(|&name| name == kind)
+}
+fn width_key(kind: &CStr) -> &'static CStr {
+    match kind.to_bytes() {
+        b"driveway" => c"drivewayWidth",
+        b"sidewalk" => c"sidewalkWidth",
+        _ => c"pathWidth",
+    }
+}
+fn material_key(kind: &CStr) -> &'static CStr {
+    if kind == c"driveway" {
+        c"drivewayMaterial"
+    } else {
+        c"sidewalkMaterial"
+    }
+}
+fn paving_material<'a>(
+    site: PlanRef<'a>,
+    values: PlanRef<'a>,
+    preset: &'a AppPart0,
+    kind: &CStr,
+) -> &'a CStr {
+    if let Some(index) = paving_slot(kind) {
+        let key = fixed_cstr(&preset.material[index]);
+        if !key.is_empty() {
+            return key;
         }
     }
-    return null_mut::<i8>();
-}
-
-unsafe fn new_paving_material(cfg: *mut Json, kind: *mut i8) -> *mut i8 {
-    let custom: *mut i8 = paving_override(kind);
-    if !custom.is_null() && (*custom as i32) != 0 {
-        return custom;
-    }
-    if strcmp(kind, c"driveway".as_ptr().cast_mut()) == 0 {
-        return text(cfg, c"drivewayMaterial".as_ptr().cast_mut());
-    }
-    if strcmp(kind, c"sidewalk".as_ptr().cast_mut()) == 0 {
-        return text(cfg, c"sidewalkMaterial".as_ptr().cast_mut());
-    }
-    return text(
-        get(
-            property(scene_library().data, c"site.paved".as_ptr().cast_mut()),
-            kind,
-        ),
-        c"material".as_ptr().cast_mut(),
-    );
-}
-
-unsafe fn new_fence_style(cfg: *mut Json) -> *mut i8 {
-    return if (*(&raw mut (*app().site_preset.as_ptr()).style as *mut i8) as i32) != 0 {
-        (&raw mut (*app().site_preset.as_ptr()).style as *mut i8)
+    if kind == c"driveway" || kind == c"sidewalk" {
+        values.text(material_key(kind))
     } else {
-        text(cfg, c"fenceStyle".as_ptr().cast_mut())
-    };
+        site.field(c"paved").field(kind).text(c"material")
+    }
 }
 
-unsafe fn default_fence_height(cfg: *mut Json, style: *mut i8) -> f64 {
-    let type_: *mut Json = get(
-        property(scene_library().data, c"site.styles".as_ptr().cast_mut()),
-        style,
-    );
-    let height: f64 = number(type_, c"height".as_ptr().cast_mut(), 72.0f64);
-    return if (is(cfg, c"fenceStyle".as_ptr().cast_mut(), style) as i32) != 0 {
-        number(cfg, c"fenceHeight".as_ptr().cast_mut(), height)
+fn preset_fence_style<'a>(values: PlanRef<'a>, preset: &'a AppPart0) -> &'a CStr {
+    let selected = fixed_cstr(&preset.style);
+    if selected.is_empty() {
+        values.text(c"fenceStyle")
+    } else {
+        selected
+    }
+}
+
+fn fence_height(styles: PlanRef<'_>, values: PlanRef<'_>, style: &CStr) -> f64 {
+    let height = styles.field(style).number(c"height", 72.);
+    if values.is(c"fenceStyle", style) {
+        values.number(c"fenceHeight", height)
     } else {
         height
-    };
-}
-
-unsafe fn new_fence_height(cfg: *mut Json) -> f64 {
-    if app().site_preset.get().height > 0.0f64 {
-        return app().site_preset.get().height;
     }
-    return default_fence_height(cfg, new_fence_style(cfg));
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct NewFence {
-    pub cfg: *mut Json,
-    pub height: f64,
-    pub previous: f64,
-    pub style: [i8; 32],
+fn preset_height(site: PlanRef<'_>, values: PlanRef<'_>, preset: &AppPart0) -> f64 {
+    if preset.height > 0. {
+        preset.height
+    } else {
+        fence_height(
+            site.field(c"styles"),
+            values,
+            preset_fence_style(values, preset),
+        )
+    }
 }
-unsafe extern "C" fn new_fence_changed(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    let d: *mut NewFence = context as *mut NewFence;
-    let style: *mut i8 = text(changes, c"style".as_ptr().cast_mut());
-    if (*style as i32) != 0 && !(strcmp(style, &raw mut (*d).style as *mut i8) == 0) {
-        snprintf(
-            &raw mut (*d).style as *mut i8,
-            size_of::<[i8; 32]>(),
-            c"%s".as_ptr().cast_mut(),
-            style,
-        );
-        (*d).height = default_fence_height((*d).cfg, style);
-        inspector_number_default(h, c"height", (*d).height, None);
-        if get(changes, c"height".as_ptr().cast_mut()).is_null()
-            || num(changes, c"height".as_ptr().cast_mut()) == (*d).previous
-        {
-            unset(changes, c"height".as_ptr().cast_mut());
-            refresh_inspector_field(h, c"height".as_ptr().cast_mut());
+
+fn reset_site_preset(mut preset: AppPart0, cmd: i32) -> AppPart0 {
+    if cmd == SITE_FENCE {
+        preset.style[0] = 0;
+        preset.height = 0.;
+    } else if let Some(index) = paving_slot(paved_kind(cmd)) {
+        preset.material[index][0] = 0;
+    }
+    preset
+}
+
+struct FenceDefaults {
+    styles: json::Owned,
+    values: json::Owned,
+    style: std::cell::Cell<[i8; 32]>,
+    height: std::cell::Cell<f64>,
+    previous: std::cell::Cell<f64>,
+}
+
+impl FenceDefaults {
+    fn change(&self, mut edits: PlanEdit<'_>) -> Option<(f64, bool)> {
+        let style = edits.view().text(c"style");
+        let mut update = None;
+        if !style.is_empty() && style != fixed_cstr(&self.style.get()) {
+            self.style.set(fixed_text(style));
+            let height = fence_height(self.styles.view(), self.values.view(), style);
+            self.height.set(height);
+            let reset =
+                !edits.view().has(c"height") || edits.view().num(c"height") == self.previous.get();
+            if reset {
+                edits.unset(c"height");
+            }
+            update = Some((height, reset));
+        }
+        self.previous
+            .set(edits.view().number(c"height", self.height.get()));
+        update
+    }
+}
+
+unsafe extern "C" fn new_fence_changed(h: *mut c_void, changes: *mut Json, token: *mut c_void) {
+    let Some(state) = InspectorContext::<FenceDefaults>::lookup(token) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, changes, token) else {
+        return;
+    };
+    if let Some(Some((height, refresh))) = ui.edit(|edits| state.change(edits)) {
+        inspector_number_default(h, c"height", height, None);
+        if refresh {
+            ui.refresh(c"height");
         }
     }
-    (*d).previous = number(changes, c"height".as_ptr().cast_mut(), (*d).height);
+}
+
+fn fence_fields(height: f64) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    let page = wide_str!("New fences");
+    fields
+        .add(page, c"style", wide_str!("Style"), CHOICE)
+        .options(fixed_cstr(&fence_styles));
+    fields
+        .add(page, c"height", wide_str!("Height"), POSITIVE)
+        .range(height, 12., 144.);
+    fields
+        .add(page, c"_scope", wide_str!("Applies to"), READ_FIELD)
+        .options(c"New fences this session");
+    fields
+}
+
+fn paving_fields(site: PlanRef<'_>, values: PlanRef<'_>, cmd: i32) -> InspectorFields {
+    let page = wide_str!("New paving");
+    let kind = paved_kind(cmd);
+    let mut fields = InspectorFields::default();
+    if path_tool(cmd) {
+        let (lo, hi) = if kind == c"driveway" {
+            (24., 600.)
+        } else {
+            (12., 240.)
+        };
+        fields
+            .add(page, c"width", wide_str!("Width"), POSITIVE)
+            .range(values.num(width_key(kind)), lo, hi);
+    }
+    let material = fields.add(page, c"material", wide_str!("Material"), CHOICE);
+    if let Some(items) = site.field(c"materials").duplicate() {
+        material.items(items);
+    }
+    fields
+        .add(page, c"_scope", wide_str!("Applies to"), READ_FIELD)
+        .options(if paving_slot(kind).is_none() {
+            c"Plan defaults"
+        } else if path_tool(cmd) {
+            c"Plan width, session material"
+        } else {
+            c"New objects this session"
+        });
+    fields
+}
+
+fn same_preset(a: AppPart0, b: AppPart0) -> bool {
+    a.style == b.style && a.material == b.material && a.height.to_bits() == b.height.to_bits()
 }
 
 unsafe fn new_site_options(cmd: i32, reset: bool) {
-    if !site_placement(cmd) {
+    if !site_placement(cmd) || !on_editor_thread() {
         return;
     }
-    let fence: bool = cmd == SITE_FENCE;
-    let kind = paved_kind(cmd).as_ptr().cast_mut();
-    let custom: *mut i8 = (if (fence as i32) != 0 {
-        null_mut::<i8>()
-    } else {
-        paving_override(kind)
-    });
+    let editor = app();
+    let preset = editor.site_preset.get();
     if reset {
-        if fence {
-            app().site_preset.update(|mut preset| {
-                preset.style[0] = 0;
-                preset
-            });
-            {
-                let value = 0.0f64;
-                app().site_preset.update(|mut state| {
-                    state.height = value;
-                    state
-                });
-            };
-        } else if !custom.is_null() {
-            (*custom) = 0 as i8;
-        }
+        editor.site_preset.set(reset_site_preset(preset, cmd));
         return;
     }
-    let cfg: *mut Json = site_prefs(plan());
-    let draft: *mut Json = node(OBJECT);
-    let style: *mut i8 = new_fence_style(cfg);
-    let height: f64 = new_fence_height(cfg);
-    let drive: bool = strcmp(kind, c"driveway".as_ptr().cast_mut()) == 0;
-    let walk: bool = strcmp(kind, c"sidewalk".as_ptr().cast_mut()) == 0;
-    let width_key: *mut i8 = if (drive as i32) != 0 {
-        c"drivewayWidth".as_ptr().cast_mut()
-    } else {
-        (if (walk as i32) != 0 {
-            c"sidewalkWidth".as_ptr().cast_mut()
-        } else {
-            c"pathWidth".as_ptr().cast_mut()
-        })
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
     };
-    let material_key: *mut i8 = if (drive as i32) != 0 {
-        c"drivewayMaterial".as_ptr().cast_mut()
-    } else {
-        c"sidewalkMaterial".as_ptr().cast_mut()
+    let (site, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data).field(c"site"),
+            PlanRef::from_raw(plan()),
+        )
     };
-    let mut f: [Setting; 4] = [Setting::default(); 4];
-    let mut n: i32 = 0;
-    if fence {
-        setstr(draft, c"style".as_ptr().cast_mut(), style);
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("New fences"),
-            path: c"style".as_ptr().cast_mut(),
-            label: wide_ptr!("Style"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: fence_styles.as_ptr().cast_mut(),
+    let values = site_preferences(drawing, site);
+    let mut draft = json::Owned::empty_object();
+    let mut next = preset;
+    if cmd == SITE_FENCE {
+        let style = preset_fence_style(values.view(), &preset).to_owned();
+        let height = preset_height(site, values.view(), &preset);
+        draft.edit().set_text(c"style", &style);
+        let data = FenceDefaults {
+            styles: site
+                .field(c"styles")
+                .duplicate()
+                .unwrap_or_else(json::Owned::empty_object),
+            values,
+            style: std::cell::Cell::new(fixed_text(&style)),
+            height: std::cell::Cell::new(height),
+            previous: std::cell::Cell::new(height),
+        };
+        let Some(callback) = InspectorContext::register(std::rc::Rc::new(data)) else {
+            return;
+        };
+        let options = Inspector {
+            context: callback.token(),
+            on_edit: Some(new_fence_changed),
             ..Default::default()
         };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("New fences"),
-            path: c"height".as_ptr().cast_mut(),
-            label: wide_ptr!("Height"),
-            type_: POSITIVE,
-            initial: height,
-            min: 12.0f64,
-            max: 144.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("New fences"),
-            path: c"_scope".as_ptr().cast_mut(),
-            label: wide_ptr!("Applies to"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"New fences this session".as_ptr().cast_mut(),
-            ..Default::default()
-        };
-    } else {
-        if path_tool(cmd) {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("New paving"),
-                path: c"width".as_ptr().cast_mut(),
-                label: wide_ptr!("Width"),
-                type_: POSITIVE,
-                initial: num(cfg, width_key),
-                min: (if (drive as i32) != 0 { 24 } else { 12 }) as f64,
-                max: (if (drive as i32) != 0 { 600 } else { 240 }) as f64,
-                ..Default::default()
-            };
+        if !unsafe {
+            fence_fields(height).edit_using(wide_str!("New Fence Settings"), &mut draft, options)
+        } || !unsafe { mark.current() }
+            || editor.variant.get() != cmd
+            || !same_preset(preset, editor.site_preset.get())
+        {
+            return;
         }
-        setstr(
-            draft,
-            c"material".as_ptr().cast_mut(),
-            new_paving_material(cfg, kind),
-        );
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("New paving"),
-            path: c"material".as_ptr().cast_mut(),
-            label: wide_ptr!("Material"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: property(scene_library().data, c"site.materials".as_ptr().cast_mut()),
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("New paving"),
-            path: c"_scope".as_ptr().cast_mut(),
-            label: wide_ptr!("Applies to"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: if custom.is_null() {
-                c"Plan defaults".as_ptr().cast_mut()
-            } else {
-                (if (path_tool(cmd) as i32) != 0 {
-                    c"Plan width, session material".as_ptr().cast_mut()
-                } else {
-                    c"New objects this session".as_ptr().cast_mut()
-                })
-            },
-            ..Default::default()
-        };
-    }
-    let mut ui: Inspector = Inspector {
-        title: if (fence as i32) != 0 {
-            wide_ptr!("New Fence Settings")
-        } else {
-            wide_ptr!("New Paving Settings")
-        },
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: n,
-        ..Default::default()
-    };
-    let mut d: NewFence = NewFence {
-        cfg: cfg,
-        height: f[1].initial,
-        previous: height,
-        ..Default::default()
-    };
-    if fence {
-        snprintf(
-            &raw mut d.style as *mut i8,
-            size_of::<[i8; 32]>(),
-            c"%s".as_ptr().cast_mut(),
-            style,
-        );
-        ui.on_edit = Some(new_fence_changed);
-        ui.context = &raw mut d as *mut c_void;
-    }
-    if inspect_settings(&raw mut ui) {
-        if fence {
-            if !is(draft, c"style".as_ptr().cast_mut(), style) {
-                snprintf(
-                    &raw mut (*app().site_preset.as_ptr()).style as *mut i8,
-                    size_of::<[i8; 32]>(),
-                    c"%s".as_ptr().cast_mut(),
-                    text(draft, c"style".as_ptr().cast_mut()),
-                );
-                {
-                    let value = 0.0f64;
-                    app().site_preset.update(|mut state| {
-                        state.height = value;
-                        state
-                    });
-                };
+        if !draft.view().is(c"style", &style) {
+            next.style = fixed_text(draft.view().text(c"style"));
+            next.height = 0.;
+        }
+        if draft.view().has(c"height") {
+            next.height = draft.view().num(c"height");
+        }
+        editor.site_preset.set(next);
+    } else {
+        let kind = paved_kind(cmd);
+        let material = paving_material(site, values.view(), &preset, kind).to_owned();
+        let mut fields = paving_fields(site, values.view(), cmd);
+        draft.edit().set_text(c"material", &material);
+        if !unsafe { fields.edit(wide_str!("New Paving Settings"), &mut draft) }
+            || !unsafe { mark.current() }
+            || editor.variant.get() != cmd
+            || !same_preset(preset, editor.site_preset.get())
+        {
+            return;
+        }
+        let width = width_key(kind);
+        let edit = draft.view();
+        let resized =
+            edit.has(c"width") && (values.view().num(width) - edit.num(c"width")).abs() > 1e-6;
+        let painted = !edit.is(c"material", &material);
+        let index = paving_slot(kind);
+        if let Some(index) = index.filter(|_| painted) {
+            next.material[index] = fixed_text(edit.text(c"material"));
+            editor.site_preset.set(next);
+        }
+        if resized || (painted && index.is_none()) {
+            let mut settings = unsafe { PlanEdit::from_raw(plan()) }.into_field(c"settings");
+            let mut site = settings.ensure_object(c"site");
+            if resized {
+                site.set_number(width, edit.num(c"width"));
             }
-            if !get(draft, c"height".as_ptr().cast_mut()).is_null() {
-                {
-                    let value = num(draft, c"height".as_ptr().cast_mut());
-                    app().site_preset.update(|mut state| {
-                        state.height = value;
-                        state
-                    });
-                };
+            if index.is_none() && painted {
+                site.set_text(material_key(kind), edit.text(c"material"));
             }
-        } else {
-            let width: bool = !get(draft, c"width".as_ptr().cast_mut()).is_null()
-                && fabs(num(cfg, width_key) - num(draft, c"width".as_ptr().cast_mut())) > 1e-06f64;
-            let material: bool = !is(
-                draft,
-                c"material".as_ptr().cast_mut(),
-                new_paving_material(cfg, kind),
-            );
-            if !custom.is_null() && (material as i32) != 0 {
-                snprintf(
-                    custom,
-                    size_of::<[i8; 64]>(),
-                    c"%s".as_ptr().cast_mut(),
-                    text(draft, c"material".as_ptr().cast_mut()),
-                );
-            }
-            if (width as i32) != 0 || (custom.is_null() && (material as i32) != 0) {
-                let site: *mut Json = ensure(settings(plan()), c"site".as_ptr().cast_mut(), OBJECT);
-                if width {
-                    setnum(site, width_key, num(draft, c"width".as_ptr().cast_mut()));
-                }
-                if custom.is_null() && (material as i32) != 0 {
-                    setstr(
-                        site,
-                        material_key,
-                        text(draft, c"material".as_ptr().cast_mut()),
-                    );
-                }
-                changed(true);
-            }
+            unsafe { changed(true) };
         }
     }
-    drop(cfg);
-    drop(draft);
 }
 
+fn open_site_path(cmd: i32) -> bool {
+    path_tool(cmd)
+        || matches!(
+            cmd,
+            SITE_LINE | SITE_SPLINE | SITE_BREAK | SITE_FENCE | SITE_PROPERTY | SITE_WALL
+                ..=SITE_CURB_CURVE
+        )
+}
+
+fn site_collection(cmd: i32) -> &'static CStr {
+    match cmd {
+        SITE_BOUNDARY => c"terrain",
+        SITE_BREAK => c"breaks",
+        SITE_SPLINE | SITE_LINE | SITE_ELEVATION => c"lines",
+        SITE_HILL | SITE_VALLEY | SITE_FLAT..=SITE_HOLE => c"modifiers",
+        SITE_PROPERTY => c"propertyLines",
+        SITE_FENCE => c"fences",
+        SITE_WALL..=SITE_CURB_CURVE => c"terrainWalls",
+        _ => c"paved",
+    }
+}
+
+fn set_modifier(row: &mut PlanEdit<'_>, values: PlanRef<'_>, cmd: i32) {
+    let (kind, height) = match cmd {
+        SITE_HILL => (c"hill", c"hillHeight"),
+        SITE_VALLEY => (c"valley", c"valleyDepth"),
+        SITE_FLAT => (c"flat", c""),
+        SITE_RAISED => (c"raised", c"raisedHeight"),
+        SITE_LOWERED => (c"lowered", c"loweredDepth"),
+        _ => (c"hole", c""),
+    };
+    row.set_text(c"kind", kind);
+    row.set_number(c"height", values.num(height));
+    if site_spline(cmd) {
+        row.set_flag(c"spline", true);
+    }
+}
+
+fn set_wall_defaults(row: &mut PlanEdit<'_>, site: PlanRef<'_>, values: PlanRef<'_>, cmd: i32) {
+    let curb = cmd >= SITE_CURB;
+    let kind = if curb {
+        c"curb"
+    } else if cmd >= SITE_RETAIN {
+        c"retaining"
+    } else {
+        c"wall"
+    };
+    let definition = site.field(c"walls").field(kind);
+    row.set_text(c"kind", kind);
+    row.set_number(
+        c"height",
+        values.num(if curb {
+            c"curbHeight"
+        } else {
+            c"terrainWallHeight"
+        }),
+    );
+    row.set_number(c"thickness", definition.num(c"thickness"));
+    row.set_text(c"material", definition.text(c"material"));
+    row.set_flag(c"spline", site_spline(cmd));
+}
+
+fn set_paving(
+    row: &mut PlanEdit<'_>,
+    site: PlanRef<'_>,
+    values: PlanRef<'_>,
+    preset: &AppPart0,
+    cmd: i32,
+) {
+    let kind = paved_kind(cmd);
+    let definition = site.field(c"paved").field(kind);
+    let thickness = match kind.to_bytes() {
+        b"driveway" => values.num(c"drivewayThickness"),
+        b"sidewalk" => values.num(c"sidewalkThickness"),
+        _ if path_tool(cmd) => values.num(c"pavingThickness"),
+        _ => definition.num(c"thickness"),
+    };
+    row.set_text(c"kind", kind);
+    row.set_text(c"shape", if path_tool(cmd) { c"line" } else { c"area" });
+    row.set_text(c"material", paving_material(site, values, preset, kind));
+    row.set_number(c"width", values.num(width_key(kind)));
+    row.set_number(c"raise", definition.num(c"raise"));
+    row.set_number(c"thickness", thickness);
+    row.set_flag(c"curb", kind == c"driveway" && values.flag(c"drivewayCurb"));
+    row.set_number(c"curbHeight", values.num(c"curbHeight"));
+    row.set_flag(c"spline", site_spline(cmd));
+}
+
+#[derive(Clone, Copy)]
+enum SiteTarget {
+    Terrain,
+    Item(PlacedRow),
+}
+
+impl SiteTarget {
+    fn edit(self, drawing: PlanEdit<'_>) -> PlanEdit<'_> {
+        match self {
+            Self::Terrain => drawing.into_field(c"terrain"),
+            Self::Item(row) => row.edit(drawing),
+        }
+    }
+}
+
+fn add_site_item(
+    library: PlanRef<'_>,
+    mut drawing: PlanEdit<'_>,
+    preset: &AppPart0,
+    cmd: i32,
+    points: json::Owned,
+) -> Option<SiteTarget> {
+    let n = points.view().count();
+    if n < sketch_minimum(!open_site_path(cmd)) {
+        return None;
+    }
+    let site = library.field(c"site");
+    let settings = site_preferences(drawing.view(), site);
+    let values = settings.view();
+    let group = site_collection(cmd);
+    let mut parent = if cmd == SITE_BOUNDARY || terrain_group(group) {
+        if drawing.view().field(c"terrain").kind() != OBJECT {
+            let initial = terrain_defaults(drawing.view(), site);
+            drawing.replace(c"terrain", initial);
+        }
+        let mut terrain = drawing.field(c"terrain");
+        terrain.set_flag(c"cleared", false);
+        if cmd == SITE_BOUNDARY {
+            terrain.replace(c"perimeter", points);
+            return Some(SiteTarget::Terrain);
+        }
+        terrain
+    } else {
+        drawing.reborrow()
+    };
+    let index = parent.view().field(group).count();
+    let mut row = parent.append_entity(group, None);
+    if row.view().is_null() {
+        return None;
+    }
+    match group.to_bytes() {
+        b"breaks" => {}
+        b"lines" => {
+            row.set_number(c"z", 0.);
+            row.set_flag(c"closed", cmd == SITE_ELEVATION);
+            row.set_flag(c"spline", cmd == SITE_SPLINE);
+        }
+        b"modifiers" => set_modifier(&mut row, values, cmd),
+        b"propertyLines" => {
+            row.set_flag(c"closed", n > 2);
+            row.set_flag(c"showBearings", true);
+        }
+        b"fences" => {
+            row.set_text(c"style", preset_fence_style(values, preset));
+            row.set_number(c"height", preset_height(site, values, preset));
+            row.set_number(c"postSpacing", values.number(c"postSpacing", 96.));
+        }
+        b"terrainWalls" => set_wall_defaults(&mut row, site, values, cmd),
+        _ => set_paving(&mut row, site, values, preset, cmd),
+    }
+    let closed = matches!(cmd, SITE_FENCE | SITE_PROPERTY | SITE_LINE | SITE_SPLINE)
+        && n >= 4
+        && dist(points.view().at(0).xy(), points.view().at(n - 1).xy()) < 0.5;
+    row.replace(c"pts", points);
+    if closed {
+        row.set_flag(c"closed", true);
+        row.field(c"pts").remove(n - 1);
+    }
+    let index = if matches!(cmd, DRIVE | SIDEWALK) {
+        join_section(library, &mut drawing, index)
+    } else {
+        index
+    };
+    Some(SiteTarget::Item(PlacedRow { group, index }))
+}
+
+/// # Safety
+/// The host lends an editable plan and readable path on the editor thread.
+/// Copy the path first as the input may belong to the plan. The returned
+/// address remains valid only until the next edit to that plan.
 #[no_mangle]
 pub unsafe extern "C" fn site_create(p: *mut Json, cmd: i32, pts: *mut Json) -> *mut Json {
-    let line: bool = path_tool(cmd);
-    let open: bool = ((line as i32) != 0
-        || cmd == SITE_LINE
-        || cmd == SITE_SPLINE
-        || cmd == SITE_BREAK
-        || cmd == SITE_FENCE
-        || cmd == SITE_PROPERTY
-        || (cmd >= SITE_WALL && cmd <= SITE_CURB_CURVE));
-    if (count(pts) < (if (open as i32) != 0 { 2 } else { 3 })) {
-        return null_mut::<Json>();
+    if !editor_available() || p.is_null() {
+        return null_mut();
     }
-    let cfg: *mut Json = site_prefs(p);
-    let mut o: *mut Json = null_mut::<Json>();
-    let mut t: *mut Json = get(p, c"terrain".as_ptr().cast_mut());
-    if cmd == SITE_BOUNDARY
-        || cmd == SITE_LINE
-        || cmd == SITE_HILL
-        || cmd == SITE_VALLEY
-        || (cmd >= SITE_SPLINE && cmd <= SITE_HOLE)
-    {
-        if t.is_null() || (*t).kind != OBJECT {
-            t = put(p, c"terrain".as_ptr().cast_mut(), initial_terrain(p));
-        }
-        setbool(t, c"cleared".as_ptr().cast_mut(), false);
-        if cmd == SITE_BOUNDARY {
-            put(t, c"perimeter".as_ptr().cast_mut(), copy(pts));
-            drop(cfg);
-            return t;
-        }
-        if cmd == SITE_BREAK {
-            o = create(t, c"breaks".as_ptr().cast_mut(), null_mut::<i8>());
-        } else if cmd == SITE_SPLINE || cmd == SITE_LINE || cmd == SITE_ELEVATION {
-            o = create(t, c"lines".as_ptr().cast_mut(), null_mut::<i8>());
-            setnum(o, c"z".as_ptr().cast_mut(), 0.0f64);
-            setbool(o, c"closed".as_ptr().cast_mut(), cmd == SITE_ELEVATION);
-            setbool(o, c"spline".as_ptr().cast_mut(), cmd == SITE_SPLINE);
-        } else {
-            o = create(t, c"modifiers".as_ptr().cast_mut(), null_mut::<i8>());
-            let k: *mut i8 = if cmd == SITE_HILL {
-                c"hill".as_ptr().cast_mut()
-            } else {
-                (if cmd == SITE_VALLEY {
-                    c"valley".as_ptr().cast_mut()
-                } else {
-                    (if cmd == SITE_FLAT {
-                        c"flat".as_ptr().cast_mut()
-                    } else {
-                        (if cmd == SITE_RAISED {
-                            c"raised".as_ptr().cast_mut()
-                        } else {
-                            (if cmd == SITE_LOWERED {
-                                c"lowered".as_ptr().cast_mut()
-                            } else {
-                                c"hole".as_ptr().cast_mut()
-                            })
-                        })
-                    })
-                })
-            };
-            setstr(o, c"kind".as_ptr().cast_mut(), k);
-            let attr: *mut i8 = if cmd == SITE_HILL {
-                c"hillHeight".as_ptr().cast_mut()
-            } else {
-                (if cmd == SITE_VALLEY {
-                    c"valleyDepth".as_ptr().cast_mut()
-                } else {
-                    (if cmd == SITE_RAISED {
-                        c"raisedHeight".as_ptr().cast_mut()
-                    } else {
-                        (if cmd == SITE_LOWERED {
-                            c"loweredDepth".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        })
-                    })
-                })
-            };
-            setnum(o, c"height".as_ptr().cast_mut(), num(cfg, attr));
-            if site_spline(cmd) {
-                setbool(o, c"spline".as_ptr().cast_mut(), true);
-            }
-        }
-    } else if cmd == SITE_PROPERTY {
-        o = create(p, c"propertyLines".as_ptr().cast_mut(), null_mut::<i8>());
-        setbool(o, c"closed".as_ptr().cast_mut(), count(pts) > 2);
-        setbool(o, c"showBearings".as_ptr().cast_mut(), true);
-    } else if cmd == SITE_FENCE {
-        o = create(p, c"fences".as_ptr().cast_mut(), null_mut::<i8>());
-        setstr(o, c"style".as_ptr().cast_mut(), new_fence_style(cfg));
-        setnum(o, c"height".as_ptr().cast_mut(), new_fence_height(cfg));
-        setnum(
-            o,
-            c"postSpacing".as_ptr().cast_mut(),
-            number(cfg, c"postSpacing".as_ptr().cast_mut(), 96.0f64),
-        );
-    } else if cmd >= SITE_WALL && cmd <= SITE_CURB_CURVE {
-        let curb: bool = cmd >= SITE_CURB;
-        let kind: *mut i8 = if (curb as i32) != 0 {
-            c"curb".as_ptr().cast_mut()
-        } else {
-            (if cmd >= SITE_RETAIN {
-                c"retaining".as_ptr().cast_mut()
-            } else {
-                c"wall".as_ptr().cast_mut()
-            })
-        };
-        o = create(p, c"terrainWalls".as_ptr().cast_mut(), null_mut::<i8>());
-        let type_: *mut Json = get(
-            property(scene_library().data, c"site.walls".as_ptr().cast_mut()),
-            kind,
-        );
-        setstr(o, c"kind".as_ptr().cast_mut(), kind);
-        setnum(
-            o,
-            c"height".as_ptr().cast_mut(),
-            num(
-                cfg,
-                if (curb as i32) != 0 {
-                    c"curbHeight".as_ptr().cast_mut()
-                } else {
-                    c"terrainWallHeight".as_ptr().cast_mut()
-                },
-            ),
-        );
-        setnum(
-            o,
-            c"thickness".as_ptr().cast_mut(),
-            num(type_, c"thickness".as_ptr().cast_mut()),
-        );
-        setstr(
-            o,
-            c"material".as_ptr().cast_mut(),
-            text(type_, c"material".as_ptr().cast_mut()),
-        );
-        setbool(
-            o,
-            c"spline".as_ptr().cast_mut(),
-            cmd == SITE_WALL_CURVE || cmd == SITE_RETAIN_CURVE || cmd == SITE_CURB_CURVE,
-        );
-    } else {
-        o = create(p, c"paved".as_ptr().cast_mut(), null_mut::<i8>());
-        let kind = paved_kind(cmd).as_ptr().cast_mut();
-        let type_: *mut Json = get(
-            property(scene_library().data, c"site.paved".as_ptr().cast_mut()),
-            kind,
-        );
-        let drive: bool = strcmp(kind, c"driveway".as_ptr().cast_mut()) == 0;
-        let walk: bool = strcmp(kind, c"sidewalk".as_ptr().cast_mut()) == 0;
-        setstr(o, c"kind".as_ptr().cast_mut(), kind);
-        setstr(
-            o,
-            c"shape".as_ptr().cast_mut(),
-            if (line as i32) != 0 {
-                c"line".as_ptr().cast_mut()
-            } else {
-                c"area".as_ptr().cast_mut()
-            },
-        );
-        setstr(
-            o,
-            c"material".as_ptr().cast_mut(),
-            new_paving_material(cfg, kind),
-        );
-        setnum(
-            o,
-            c"width".as_ptr().cast_mut(),
-            num(
-                cfg,
-                if (drive as i32) != 0 {
-                    c"drivewayWidth".as_ptr().cast_mut()
-                } else {
-                    (if (walk as i32) != 0 {
-                        c"sidewalkWidth".as_ptr().cast_mut()
-                    } else {
-                        c"pathWidth".as_ptr().cast_mut()
-                    })
-                },
-            ),
-        );
-        setnum(
-            o,
-            c"raise".as_ptr().cast_mut(),
-            num(type_, c"raise".as_ptr().cast_mut()),
-        );
-        setnum(
-            o,
-            c"thickness".as_ptr().cast_mut(),
-            if (drive as i32) != 0 || (walk as i32) != 0 || (line as i32) != 0 {
-                num(
-                    cfg,
-                    if (drive as i32) != 0 {
-                        c"drivewayThickness".as_ptr().cast_mut()
-                    } else {
-                        (if (walk as i32) != 0 {
-                            c"sidewalkThickness".as_ptr().cast_mut()
-                        } else {
-                            c"pavingThickness".as_ptr().cast_mut()
-                        })
-                    },
-                )
-            } else {
-                num(type_, c"thickness".as_ptr().cast_mut())
-            },
-        );
-        setbool(
-            o,
-            c"curb".as_ptr().cast_mut(),
-            (drive as i32) != 0 && (flag(cfg, c"drivewayCurb".as_ptr().cast_mut()) as i32) != 0,
-        );
-        setnum(
-            o,
-            c"curbHeight".as_ptr().cast_mut(),
-            num(cfg, c"curbHeight".as_ptr().cast_mut()),
-        );
-        setbool(o, c"spline".as_ptr().cast_mut(), site_spline(cmd));
-    }
-    put(o, c"pts".as_ptr().cast_mut(), copy(pts));
-    drop(cfg);
-    if (cmd == SITE_FENCE || cmd == SITE_PROPERTY || cmd == SITE_LINE || cmd == SITE_SPLINE)
-        && count(pts) >= 4
-        && dist(xy(at(pts, 0)), xy(at(pts, count(pts) - 1))) < 0.5f64
-    {
-        setbool(o, c"closed".as_ptr().cast_mut(), true);
-        remove_at(get(o, c"pts".as_ptr().cast_mut()), count(pts) - 1);
-    }
-    return if cmd == DRIVE || cmd == SIDEWALK {
-        join_section(p, o)
-    } else {
-        o
+    let Some(points) = unsafe { PlanRef::from_raw(pts) }.duplicate() else {
+        return null_mut();
     };
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let mut drawing = unsafe { PlanEdit::from_raw(p) };
+    let Some(target) = add_site_item(
+        library,
+        drawing.reborrow(),
+        &app().site_preset.get(),
+        cmd,
+        points,
+    ) else {
+        return null_mut();
+    };
+    target.edit(drawing).as_mut_ptr()
 }
 
 unsafe extern "C" fn finish_site(pts: *mut Json) {
@@ -4490,6 +4285,50 @@ pub unsafe extern "C" fn site_specification(o: *mut Json) -> bool {
 #[cfg(test)]
 mod site_tests {
     use super::*;
+
+    #[test]
+    fn paving_join_preserves_the_shared_point_and_moved_vertices() {
+        let mut plan=json::Owned::from_bytes(br#"{"paved":[
+            {"id":"keep","shape":"line","kind":"sidewalk","pts":[{"x":10,"z":9},{"x":20}]},
+            {"id":"new","shape":"line","kind":"sidewalk","pts":[{"x":1,"note":"first"},{"x":5,"z":3},{"x":10.1,"z":7}]}
+        ]}"#).unwrap();
+        assert_eq!(join_section(PlanRef::empty(), &mut plan.edit(), 1), 0);
+        let rows = plan.view().field(c"paved");
+        assert_eq!(rows.count(), 1);
+        assert!(rows.at(0).is(c"id", c"keep"));
+        let path = rows.at(0).field(c"pts");
+        assert_eq!(path.count(), 4);
+        assert!(path.at(0).is(c"note", c"first"));
+        assert_eq!(path.at(1).num(c"z"), 3.);
+        assert_eq!(path.at(2).num(c"z"), 9.);
+        assert_eq!(path.at(3).num(c"x"), 20.);
+    }
+
+    #[test]
+    fn paving_join_checks_the_total_before_taking_either_path() {
+        let mut plan = json::Owned::from_bytes(
+            br#"{"paved":[
+            {"shape":"line","pts":[{"x":-1},{"x":0}]},
+            {"shape":"line","pts":[{"x":0},{"x":1}]}
+        ]}"#,
+        )
+        .unwrap();
+        let append = owned_ring((0..4093).map(|_| v(0., 0.)));
+        plan.edit()
+            .field(c"paved")
+            .at(0)
+            .field(c"pts")
+            .append_rows(append);
+        let before = plan.view().duplicate().unwrap();
+        assert_eq!(join_section(PlanRef::empty(), &mut plan.edit(), 1), 1);
+        assert!(before.view().same_value(plan.view()));
+        plan.edit().field(c"paved").at(0).field(c"pts").remove(4094);
+        assert_eq!(join_section(PlanRef::empty(), &mut plan.edit(), 1), 0);
+        assert_eq!(
+            plan.view().field(c"paved").at(0).field(c"pts").count(),
+            4095
+        );
+    }
 
     #[test]
     fn terrain_form_keeps_cleared_state_and_does_not_save_measurements() {
