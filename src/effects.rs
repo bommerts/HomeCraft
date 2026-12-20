@@ -1456,20 +1456,7 @@ pub unsafe extern "C" fn show_pixels(pixels: *mut u32, width: i32, height: i32, 
 }
 
 pub(crate) fn show_image(pixels: &[u32], width: i32, height: i32, sx: f64, sy: f64) -> bool {
-    if !gl::is_current() || gl::pixel_count(width, height) != Some(pixels.len()) {
-        return false;
-    }
-    gl::draw_layer(gl::Layer::Image, |_| {
-        glDisable(2929);
-        glDisable(2896);
-        glDisable(3042);
-        glDisable(3008);
-        glDisable(3553);
-        glRasterPos2d(-1., if sy < 0. { 1. } else { -1. });
-        glPixelZoom(sx as f32, sy as f32);
-        gl::draw_pixels(width, height, pixels)
-    })
-    .unwrap_or(false)
+    gl::Raster::new(width, height, pixels).is_some_and(|image| image.show(sx, sy))
 }
 
 /// # Safety

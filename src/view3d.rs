@@ -1,4 +1,4 @@
-use crate::gl::{self, fixed::*};
+use crate::gl;
 use crate::*;
 use std::ffi::CStr;
 
@@ -1477,59 +1477,21 @@ fn draw_minimap(map: Option<&WalkMap>, delta: V, inset: i32, factor: f64) {
     let locked = walker_locked();
     let yaw = app().yaw.get();
     gl::draw_layer(gl::Layer::Map { width, height }, |pass| {
-        glDisable(2896);
-        glDisable(2929);
-        glDisable(2884);
-        glDisable(3553);
-        glDisable(3042);
-        glDisable(2912);
-        glPolygonMode(1032, 6914);
-        if let Some(map) = map {
-            let (w, h) = (map.request.width, map.request.height);
-            glEnable(3089u32);
-            glScissor(inset, inset, w, h);
-            glRasterPos2i(inset, height - inset);
-            gl::draw_pixels(w, h, &map.pixels);
-            glTranslated(
-                (inset as f64) + (w as f64) * 0.5f64 + delta.x,
-                (((height - inset) as f64) - (h as f64) * 0.5f64) + delta.y,
-                0.0f64,
-            );
-            glScaled(factor, factor, 1.0f64);
-            glRotated(
-                ((-yaw) * 180.0f64) / 3.141592653589793f64,
-                0.0f64,
-                0.0f64,
-                1.0f64,
-            );
-            glEnable(3042u32);
-            glBlendFunc(770u32, 771u32);
-            glColor4ub(224u8, 85u8, 47u8, 46u8);
+        pass.map_base();
+        if map
+            .and_then(|map| gl::Raster::new(map.request.width, map.request.height, &map.pixels))
+            .is_some_and(|image| pass.map_image(image, inset, delta, factor, yaw))
+        {
             pass.vertices(gl::Primitive::TriangleFan, |vertices| {
                 vertices.pixel(0, 0);
                 for i in -12..=12 {
                     vertices.screen(60. * sin(i as f64 / 24.), -60. * cos(i as f64 / 24.));
                 }
             });
-            glDisable(3042);
-            glColor3ub(224, 85, 47);
-            pass.vertices(gl::Primitive::Triangles, |vertices| {
-                vertices.pixel(0, -10);
-                vertices.pixel(-6, 6);
-                vertices.pixel(6, 6);
-            });
-            glDisable(3089u32);
+            pass.map_arrow();
         }
         if locked {
-            glLoadIdentity();
-            glTranslated((width as f64) * 0.5f64, (height as f64) * 0.5f64, 0.0f64);
-            glScaled(factor, factor, 1.0f64);
-            glColor3ub(35u8, 35u8, 35u8);
-            glRecti(-6i32, -2i32, 6, 2);
-            glRecti(-2i32, -6i32, 2, 6);
-            glColor3ub(255u8, 255u8, 255u8);
-            glRecti(-5i32, -1i32, 5, 1);
-            glRecti(-1i32, -5i32, 1, 5);
+            pass.crosshair(factor);
         }
     });
 }
@@ -1806,53 +1768,27 @@ fn draw_room_cards(walk: bool) {
         z: m[9],
     };
     gl::draw_layer(gl::Layer::Scene, |pass| {
-        glDisable(2896u32);
-        glDisable(2884u32);
-        glDepthMask(0u8);
-        glEnable(3553u32);
-        glEnable(3042u32);
-        glBlendFunc(770u32, 771u32);
-        glColor4ub(255u8, 255u8, 255u8, 255u8);
-        for index in (0..count).rev() {
-            let Some(mut card) = gl::card(index) else {
-                continue;
-            };
-            card.screen = Bounds::default();
-            card.through = !walk && app().level.get() == card.floor;
-            if card.through {
-                glDisable(2929);
-            } else {
-                glEnable(2929);
-            }
-            glBindTexture(3553, card.texture);
-            let a = times(u, card.half.x);
-            let b = times(v0, card.half.y);
-            let left = plus(card.center, times(a, -1.0));
-            let right = plus(card.center, a);
-            let q = [
-                plus(left, b),
-                plus(right, b),
-                plus(right, times(b, -1.0)),
-                plus(left, times(b, -1.0)),
-            ];
-            pass.vertices(gl::Primitive::Quads, |vertices| {
-                for (i, &point) in q.iter().enumerate() {
-                    vertices.mapped(point, i32::from(i == 1 || i == 2), i32::from(i >= 2));
-                }
-            });
-            for point in [q[0], q[2]] {
-                if let Some(screen) = gl::project(point, &m, &p, &viewport) {
-                    if (0.0..=1.0).contains(&screen.z) {
-                        card.depth = screen.z;
-                        geometry::grow(
-                            &mut card.screen,
-                            v(screen.x, f64::from(viewport[3]) - screen.y),
-                        );
-                    }
-                }
-            }
-            gl::update_card(index, card);
-        }
+        let floor = (!walk).then(|| app().level.get());
+        pass.room_cards(
+            floor,
+            |center, half| {
+                let a = times(u, half.x);
+                let b = times(v0, half.y);
+                let left = plus(center, times(a, -1.));
+                let right = plus(center, a);
+                [
+                    plus(left, b),
+                    plus(right, b),
+                    plus(right, times(b, -1.)),
+                    plus(left, times(b, -1.)),
+                ]
+            },
+            |point| {
+                let mut screen = gl::project(point, &m, &p, &viewport)?;
+                screen.y = f64::from(viewport[3]) - screen.y;
+                Some(screen)
+            },
+        );
     });
 }
 
@@ -1931,20 +1867,17 @@ pub(crate) fn overlay_image(pixels: &mut [u32], w: i32, h: i32, left: i32, botto
     if width <= 0 || height <= 0 {
         return;
     }
-    gl::draw_layer(gl::Layer::Label, |_| {
+    gl::draw_layer(gl::Layer::Label, |pass| {
         for pixel in pixels.iter_mut().filter(|c| **c != 0) {
             *pixel = swap_red_blue(*pixel) | 0xff000000;
         }
-        glDisable(2929);
-        glDisable(2896);
-        glDisable(3553);
-        glEnable(3008);
-        glAlphaFunc(516, 0.5);
-        glRasterPos2d(
+        let pos = v(
             2. * left as f64 / width as f64 - 1.,
             2. * bottom as f64 / height as f64 - 1.,
         );
-        gl::draw_pixels(w, h, pixels);
+        if let Some(image) = gl::Raster::new(w, h, pixels) {
+            pass.label(pos, image);
+        }
     });
 }
 
@@ -2115,18 +2048,10 @@ fn coordinate_axes(preferences: PlanRef<'_>) {
     ];
     const COLORS: [[u8; 3]; 3] = [[224, 60, 49], [46, 157, 58], [47, 111, 224]];
     gl::draw_layer(gl::Layer::Axes { width, height }, |pass| {
-        glDisable(2896);
-        glDisable(3553);
-        glDisable(2929);
         for ((u, glyph), color) in axes.into_iter().zip(GLYPHS).zip(COLORS) {
             let wing = mul(perp(unit(u)), 2.5);
             let base = mul(u, 21.);
-            glLoadIdentity();
-            glScalef(factor, factor, 1.);
-            glTranslated(44., 44., 0.);
-            let [r, g, b] = color;
-            glColor3ub(r, g, b);
-            glLineWidth(2. * factor);
+            pass.axis(factor, color);
             pass.vertices(gl::Primitive::Lines, |vertices| {
                 vertices.pixel(0, 0);
                 vertices.screen(base.x, base.y);
@@ -2136,16 +2061,7 @@ fn coordinate_axes(preferences: PlanRef<'_>) {
                     vertices.screen(point.x, point.y);
                 }
             });
-            glTranslated(round(33. * u.x), round(33. * u.y), 0.);
-            for (weight, [r, g, b]) in [(3.5, [255; 3]), (1.5, color)] {
-                glLineWidth(factor * weight);
-                glColor3ub(r, g, b);
-                pass.vertices(gl::Primitive::Lines, |vertices| {
-                    for &(x, y) in glyph {
-                        vertices.screen(x, y)
-                    }
-                });
-            }
+            pass.axis_label(v(round(33. * u.x), round(33. * u.y)), factor, color, glyph);
         }
     });
 }

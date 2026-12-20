@@ -570,7 +570,7 @@ impl<'a> Vertices<'a> {
     pub(crate) fn pixel(&self, x: i32, y: i32) {
         glVertex2i(x, y);
     }
-    pub(crate) fn mapped(&self, p: V3, u: i32, v: i32) {
+    fn mapped(&self, p: V3, u: i32, v: i32) {
         glTexCoord2i(u, v);
         self.point(p);
     }
@@ -1443,7 +1443,10 @@ fn new_texture() -> u32 {
 }
 
 pub(crate) fn set_cards(source: PlanRef<'_>, mut cards: Vec<RoomCard>) {
-    let Some(context) = active() else { return };
+    if ACTIVITY.get() != Activity::Drawing {
+        return;
+    }
+    let Some(context) = current() else { return };
     cards.truncate(512);
     app().room_cards.set(if cards.is_empty() {
         null_mut()
@@ -1472,14 +1475,56 @@ pub(crate) fn card_count() -> usize {
     active().map_or(0, |context| context.scene.borrow().cards.len())
 }
 
-pub(crate) fn card(index: usize) -> Option<RoomCard> {
-    active()?.scene.borrow().cards.get(index).copied()
-}
-
-pub(crate) fn update_card(index: usize, card: RoomCard) {
-    if let Some(context) = active() {
-        if let Some(item) = context.scene.borrow_mut().cards.get_mut(index) {
-            *item = card;
+impl LayerPass {
+    /// Card texture names and geometry belong to this pass's scene.
+    /// Take one copy at a time so driver callbacks never encounter a
+    /// borrowed scene. Only hit-test fields change while drawing.
+    pub(crate) fn room_cards(
+        &self,
+        through_floor: Option<i32>,
+        place: impl Fn(V3, V) -> [V3; 4],
+        project: impl Fn(V3) -> Option<V3>,
+    ) {
+        if !self.scene() {
+            return;
+        }
+        glDisable(2896);
+        glDisable(2884);
+        glDepthMask(0);
+        glEnable(3553);
+        alpha_blend();
+        glColor4ub(255, 255, 255, 255);
+        let count = self.context.scene.borrow().cards.len();
+        for index in (0..count).rev() {
+            let Some(card) = self.context.scene.borrow().cards.get(index).copied() else {
+                continue;
+            };
+            let through = through_floor == Some(card.floor);
+            if through {
+                glDisable(2929);
+            } else {
+                glEnable(2929);
+            }
+            glBindTexture(3553, card.texture);
+            let q = place(card.center, card.half);
+            self.vertices(Primitive::Quads, |vertices| {
+                for (i, &point) in q.iter().enumerate() {
+                    vertices.mapped(point, i32::from(i == 1 || i == 2), i32::from(i >= 2));
+                }
+            });
+            let mut depth = card.depth;
+            let mut screen = Bounds::default();
+            for point in [q[0], q[2]] {
+                if let Some(pos) = project(point).filter(|p| (0.0..=1.0).contains(&p.z)) {
+                    depth = pos.z;
+                    geometry::grow(&mut screen, v(pos.x, pos.y));
+                }
+            }
+            if let Some(hit) = self.context.scene.borrow_mut().cards.get_mut(index) {
+                hit.through = through;
+                hit.screen = screen;
+                hit.depth = depth;
+            }
         }
     }
 }
@@ -1986,21 +2031,193 @@ pub(crate) fn read_depth(x: i32, y: i32, width: i32, height: i32, depth: &mut [f
     true
 }
 
-pub(crate) fn draw_pixels(width: i32, height: i32, pixels: &[u32]) -> bool {
-    if pixel_count(width, height) != Some(pixels.len()) {
-        return false;
+/// A tightly packed four-channel image. Keep the slice tied to its exact
+/// extent for the duration of placement and transfer.
+#[derive(Clone, Copy)]
+pub(crate) struct Raster<'a> {
+    width: i32,
+    height: i32,
+    pixels: &'a [u32],
+}
+
+impl<'a> Raster<'a> {
+    pub(crate) fn new(width: i32, height: i32, pixels: &'a [u32]) -> Option<Self> {
+        (pixel_count(width, height)? == pixels.len()).then_some(Self {
+            width,
+            height,
+            pixels,
+        })
     }
-    let Some(access) = Access::begin(Activity::Transfer) else {
-        return false;
-    };
-    let Some(_unpack) = Transfer::begin(Direction::Unpack, &access) else {
-        return false;
-    };
-    // SAFETY: GL reads only these tightly packed RGBA8 pixels during the call.
-    unsafe {
-        glDrawPixels(width, height, 0x1908, 0x1401, pixels.as_ptr().cast());
+
+    fn draw(self) -> bool {
+        let Some(access) = Access::begin(Activity::Transfer) else {
+            return false;
+        };
+        let Some(_unpack) = Transfer::begin(Direction::Unpack, &access) else {
+            return false;
+        };
+        // SAFETY: construction checked the entire slice. GL reads only
+        // these tightly packed RGBA8 pixels during the synchronous call.
+        unsafe {
+            glDrawPixels(
+                self.width,
+                self.height,
+                0x1908,
+                0x1401,
+                self.pixels.as_ptr().cast(),
+            );
+        }
+        true
     }
-    true
+
+    pub(crate) fn show(self, sx: f64, sy: f64) -> bool {
+        draw_layer(Layer::Image, |_| {
+            glDisable(2929);
+            glDisable(2896);
+            glDisable(3042);
+            glDisable(3008);
+            glDisable(3553);
+            glRasterPos2d(-1., if sy < 0. { 1. } else { -1. });
+            glPixelZoom(sx as f32, sy as f32);
+            self.draw()
+        })
+        .unwrap_or(false)
+    }
+}
+
+impl LayerPass {
+    pub(crate) fn label(&self, lower_left: V, image: Raster<'_>) -> bool {
+        if !matches!(self.layer, Layer::Label) || !self.active() {
+            return false;
+        }
+        glDisable(2929);
+        glDisable(2896);
+        glDisable(3553);
+        glEnable(3008);
+        glAlphaFunc(516, 0.5);
+        glRasterPos2d(lower_left.x, lower_left.y);
+        image.draw()
+    }
+
+    pub(crate) fn map_base(&self) {
+        if !matches!(self.layer, Layer::Map { .. }) || !self.active() {
+            return;
+        }
+        glDisable(2896);
+        glDisable(2929);
+        glDisable(2884);
+        glDisable(3553);
+        glDisable(3042);
+        glDisable(2912);
+        glPolygonMode(1032, 6914);
+    }
+
+    /// Draw the retained map image and place the heading marker at the
+    /// camera offset. The layer restores the scissor and both matrices.
+    pub(crate) fn map_image(
+        &self,
+        image: Raster<'_>,
+        inset: i32,
+        delta: V,
+        factor: f64,
+        yaw: f64,
+    ) -> bool {
+        let Layer::Map { height, .. } = self.layer else {
+            return false;
+        };
+        let Some(bottom) = height.checked_sub(inset) else {
+            return false;
+        };
+        if !self.active() {
+            return false;
+        }
+        let (w, h) = (image.width, image.height);
+        glEnable(3089);
+        glScissor(inset, inset, w, h);
+        glRasterPos2i(inset, bottom);
+        if !image.draw() {
+            glDisable(3089);
+            return false;
+        }
+        glTranslated(
+            inset as f64 + w as f64 * 0.5 + delta.x,
+            bottom as f64 - h as f64 * 0.5 + delta.y,
+            0.,
+        );
+        glScaled(factor, factor, 1.);
+        glRotated(-yaw * 180. / std::f64::consts::PI, 0., 0., 1.);
+        alpha_blend();
+        glColor4ub(224, 85, 47, 46);
+        true
+    }
+
+    pub(crate) fn map_arrow(&self) {
+        if !matches!(self.layer, Layer::Map { .. }) || !self.active() {
+            return;
+        }
+        glDisable(3042);
+        glColor3ub(224, 85, 47);
+        self.vertices(Primitive::Triangles, |vertices| {
+            vertices.pixel(0, -10);
+            vertices.pixel(-6, 6);
+            vertices.pixel(6, 6);
+        });
+        glDisable(3089);
+    }
+
+    pub(crate) fn crosshair(&self, factor: f64) {
+        let Layer::Map { width, height } = self.layer else {
+            return;
+        };
+        if !self.active() {
+            return;
+        }
+        glLoadIdentity();
+        glTranslated(width as f64 * 0.5, height as f64 * 0.5, 0.);
+        glScaled(factor, factor, 1.);
+        glColor3ub(35, 35, 35);
+        glRecti(-6, -2, 6, 2);
+        glRecti(-2, -6, 2, 6);
+        glColor3ub(255, 255, 255);
+        glRecti(-5, -1, 5, 1);
+        glRecti(-1, -5, 1, 5);
+    }
+
+    pub(crate) fn axis(&self, factor: f32, [r, g, b]: [u8; 3]) {
+        if !matches!(self.layer, Layer::Axes { .. }) || !self.active() {
+            return;
+        }
+        glDisable(2896);
+        glDisable(3553);
+        glDisable(2929);
+        glLoadIdentity();
+        glScalef(factor, factor, 1.);
+        glTranslated(44., 44., 0.);
+        glColor3ub(r, g, b);
+        glLineWidth(2. * factor);
+    }
+
+    pub(crate) fn axis_label(
+        &self,
+        position: V,
+        factor: f32,
+        color: [u8; 3],
+        glyph: &[(f64, f64)],
+    ) {
+        if !matches!(self.layer, Layer::Axes { .. }) || !self.active() {
+            return;
+        }
+        glTranslated(position.x, position.y, 0.);
+        for (weight, [r, g, b]) in [(3.5, [255; 3]), (1.5, color)] {
+            glLineWidth(factor * weight);
+            glColor3ub(r, g, b);
+            self.vertices(Primitive::Lines, |vertices| {
+                for &(x, y) in glyph {
+                    vertices.screen(x, y)
+                }
+            });
+        }
+    }
 }
 
 pub(crate) enum TextureUpload {
@@ -2141,7 +2358,7 @@ fn overlays_restore_the_incoming_view_and_reject_nested_draws() {
         assert_ne!(projection(), original.1);
         let pixels = [0x11223344];
         assert_eq!(
-            draw_layer(Layer::Image, |_| draw_pixels(1, 1, &pixels)),
+            draw_layer(Layer::Image, |_| Raster::new(1, 1, &pixels).unwrap().draw()),
             Some(true)
         );
         assert_eq!(glGetError(), 0);
@@ -2380,7 +2597,7 @@ fn invalid_transfers_do_not_touch_memory_or_need_a_context() {
     assert!(!read_color(0, 0, 2, 2, &mut dest));
     assert!(!read_color(0, 0, 3, 1, &mut dest));
     assert!(!read_depth(0, 0, 3, 1, &mut [0.0; 2]));
-    assert!(!draw_pixels(2, 1, &dest));
+    assert!(Raster::new(2, 1, &dest).is_none());
     assert!(upload_bgra(TextureUpload::New, 2, 2, &mut dest).is_none());
     assert_eq!(dest, [0xfeedcafe; 3]);
 }
@@ -2591,5 +2808,74 @@ fn layer_state_and_frame_output_are_only_available_between_primitives() {
         .unwrap();
         assert!(!read_output(0, 32, 2, &mut pixels));
         assert!(read_output(0, 32, 1, &mut pixels));
+    });
+}
+
+#[test]
+fn overlay_images_require_exact_dimensions_and_the_right_pass() {
+    let pixels = [0xff00ffff; 4];
+    assert!(Raster::new(2, 1, &pixels).is_none());
+    assert!(Raster::new(2, 3, &pixels).is_none());
+    assert!(Raster::new(0, 1, &[]).is_none());
+    let image = Raster::new(2, 2, &pixels).unwrap();
+    with_bitmap_editor(32, || {
+        assert!(image.show(1., -1.));
+        draw_layer(Layer::Label, |pass| {
+            assert!(pass.label(v(0., 0.), image));
+            assert!(!image.show(1., 1.));
+            assert!(!pass.map_image(image, 0, V::default(), 1., 0.));
+        })
+        .unwrap();
+        draw_layer(
+            Layer::Map {
+                width: 32,
+                height: 32,
+            },
+            |pass| {
+                pass.map_base();
+                assert!(!pass.label(v(0., 0.), image));
+                assert!(!pass.map_image(image, i32::MIN, V::default(), 1., 0.));
+                assert!(pass.map_image(image, 2, V::default(), 1., 0.));
+                pass.map_arrow();
+                pass.crosshair(1.);
+            },
+        )
+        .unwrap();
+        assert_eq!(glGetError(), 0);
+    });
+}
+
+#[test]
+fn card_projection_cannot_replace_the_scene_during_drawing() {
+    with_bitmap_editor(32, || {
+        let _frame = Frame::begin().unwrap();
+        let card = RoomCard {
+            floor: 4,
+            texture: new_texture(),
+            ..Default::default()
+        };
+        set_cards(PlanRef::empty(), vec![card]);
+        draw_layer(Layer::Scene, |pass| {
+            pass.room_cards(
+                Some(4),
+                |_, _| {
+                    set_cards(PlanRef::empty(), Vec::new());
+                    assert_eq!(card_count(), 1);
+                    [V3 {
+                        x: 10.,
+                        y: 20.,
+                        z: 0.4,
+                    }; 4]
+                },
+                Some,
+            );
+        })
+        .unwrap();
+        let context = current().unwrap();
+        let drawn = context.scene.borrow().cards[0];
+        assert!(drawn.through);
+        assert_eq!(drawn.depth, 0.4);
+        assert_eq!(drawn.texture, card.texture);
+        assert_eq!(glGetError(), 0);
     });
 }
