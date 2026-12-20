@@ -13394,45 +13394,43 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         }
     }
     if app().tool.get() == PLACE && !app().item.get().is_null() {
-        if (app().variant.get() >= EL_OUTLET && app().variant.get() <= EL_ADD_LIGHT)
-            || !get(app().item.get(), c"electrical".as_ptr().cast_mut()).is_null()
-        {
-            if let Some(preview) = editor_device(app().mouse.get(), true) {
-                d.selected = true;
-                catalog_symbol(&mut PlanCanvas::bind(&mut d), library, preview.view());
+        let item = PlanRef::from_raw(app().item.get());
+        let mouse = app().mouse.get();
+        let mut canvas = PlanCanvas::bind(&mut d);
+        if (EL_OUTLET..=EL_ADD_LIGHT).contains(&app().variant.get()) || item.has(c"electrical") {
+            if let Some(preview) = editor_device(mouse, true) {
+                canvas.with_selection(true, |canvas| {
+                    catalog_symbol(canvas, library, preview.view())
+                });
             }
-            return;
-        }
-        let mut ok: bool = false;
-        let preview: *mut Json = placement_preview(app().mouse.get(), &raw mut ok);
-        if !preview.is_null() {
-            let color: u32 = (if (ok as i32) != 0 {
+        } else if let Some(preview) = placement_draft(mouse) {
+            let color = if preview.fits {
                 PALETTE.get().line
             } else {
-                ((((188u8 as i32) | (((45u8 as u16) as i32) << 8)) as u32) | ((31u8 as u32) << 16))
-            });
-            if !cabinet_type(preview).is_null() {
-                let fp: Footprint = cabinet_outline(cabinet(plan(), preview), false);
-                path(
-                    &raw mut d,
-                    vertex_prefix(&fp.pt, fp.n),
-                    true,
+                rgb(0xbc2d1f)
+            };
+            let row = preview.row.view();
+            if !cabinet_spec(library, row).is_null() {
+                let lookup = SurfaceLookup {
+                    plan: drawing,
+                    library,
+                    loaded: library,
+                };
+                canvas.closed(
+                    cabinet_boundary(lookup, row, false).corners(),
                     color,
-                    4294967295u32,
+                    u32::MAX,
                     2,
                 );
             } else {
-                let mut q: [V; 4] = [V::default(); 4];
-                footprint(
-                    xy(preview),
-                    num(preview, c"rotation".as_ptr().cast_mut()),
-                    num(preview, c"width".as_ptr().cast_mut()),
-                    num(preview, c"depth".as_ptr().cast_mut()),
-                    &raw mut q as *mut V,
+                let q = footprint_points(
+                    row.xy(),
+                    row.num(c"rotation"),
+                    row.num(c"width"),
+                    row.num(c"depth"),
                 );
-                path(&raw mut d, &q, true, color, 4294967295u32, 1);
+                canvas.closed(&q, color, u32::MAX, 1);
             }
-            drop(preview);
         }
     }
 }

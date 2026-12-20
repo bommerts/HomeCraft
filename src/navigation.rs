@@ -997,17 +997,18 @@ unsafe fn draw_placement(hit: PaintHit, pos: V, index: i32) {
             return;
         }
         let item = unsafe { PlanRef::from_raw(editor.item.get()) };
-        let mut fits = true;
-        let preview = if editor.tool.get() == PLACE
+        let draft = if editor.tool.get() == PLACE
             && !item.is_null()
             && !item.has(c"electrical")
             && !(EL_OUTLET..=EL_ADD_LIGHT).contains(&editor.variant.get())
         {
-            // SAFETY: placement_preview returns an independent root or null.
-            unsafe { json::Owned::take_root(placement_preview(pos, &mut fits)) }
+            // SAFETY: the editor keeps all inputs alive until this independent draft is ready.
+            unsafe { placement_draft(pos) }
         } else {
             None
         };
+        let fits = draft.as_ref().is_none_or(|preview| preview.fits);
+        let preview = draft.map(|preview| preview.row);
         let color = if fits {
             plan_palette(unsafe { PlanRef::from_raw(editor.prefs.get()) }).line
         } else {

@@ -948,117 +948,217 @@ pub unsafe extern "C" fn fixture_command(cmd: i32) -> bool {
     }
 }
 
-/* Share the exact footprint, rotation, surface and fit rules between both views and the saved object. */
-
-#[no_mangle]
-pub unsafe extern "C" fn placement_preview(pos: V, fits: *mut bool) -> *mut Json {
-    let item: *mut Json = app().item.get();
-    let p: *mut Json = plan();
-    (*fits) = true;
-    if item.is_null() {
-        return null_mut::<Json>();
-    }
-    if !cabinet_type(item).is_null() {
-        return cabinet_preview(item, pos, fits);
-    }
-    let sits: bool =
-        (get(item, c"special".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
-    let fx: bool = (get(item, c"fx".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
-    let free0: bool = keydown(17);
-    let range: f64 = if app().view.get() == PLAN_VIEW {
-        (14.0f64 / fmax(0.05f64, tool_zoom()))
-    } else {
-        8.0f64
-    };
-    let wall: *mut Json = (if (sits as i32) != 0 {
-        null_mut::<Json>()
-    } else {
-        nearest_wall(
-            pos,
-            fmax(
-                if (fx as i32) != 0 {
-                    (num(item, c"depth".as_ptr().cast_mut()) * 0.5f64 + 5.0f64)
-                } else {
-                    8.0f64
-                },
-                range,
-            ),
-            null_mut::<Json>(),
-        )
-    });
-    let (q, angle) = placement_at(PlanRef::from_raw(item), pos, PlanRef::from_raw(wall));
-    let Some(mut draft) = catalog_object(
-        PlanRef::from_raw(p),
-        PlanRef::from_raw(floor_data()),
-        PlanRef::from_raw(item),
-        q,
-        angle,
-        true,
-    ) else {
-        return null_mut();
-    };
-    if sits {
-        let preview = draft.edit();
-        if free0 {
-            Placement::read(preview.view()).detached().apply(preview);
-        } else {
-            let mount = Mount::read(unsafe { SurfaceLookup::active(p) }, preview.view());
-            if let Some(change) = mount.land(pos) {
-                change.apply(preview)
-            }
-        }
-    } else if fx {
-        if !free0 && (is_appliance(item) as i32) != 0 {
-            (*fits) = cabinet_fit(
-                p,
-                draft.as_mut_ptr(),
-                pos,
-                clamp(12.0f64 / fmax(tool_zoom(), 0.05f64), 2.0f64, 8.0f64),
-                false,
-            );
-        } else if free0 {
-            draft.edit().field(c"props").unset(c"_wall");
-        }
-    }
-    let options = PlanRef::from_raw(app().tool_options.get());
-    if PlanRef::from_raw(item).has(c"plant") && options.has(c"render") {
-        draft
-            .edit()
-            .ensure_object(c"props")
-            .set_text(c"render", options.text(c"render"));
-    }
-    draft.into_raw()
+/// All inputs for one placement, shared by the plan, model and final edit.
+/// The tentative objects are independent of the drawing and catalog.
+#[derive(Clone, Copy)]
+pub(crate) struct PlacementContext<'a> {
+    pub(crate) lookup: SurfaceLookup<'a>,
+    pub(crate) floor: PlanRef<'a>,
+    pub(crate) options: PlanRef<'a>,
+    pub(crate) free: bool,
+    pub(crate) zoom: f64,
+    pub(crate) angle: f64,
+    pub(crate) three: bool,
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn place_item(pos: V) -> *mut Json {
-    let mut fits: bool = false;
-    let draft: *mut Json = placement_preview(pos, &raw mut fits);
-    let mut o: *mut Json = null_mut::<Json>();
-    if (fits as i32) != 0 && !draft.is_null() {
-        let p: *mut Json = plan();
-        o = create(p, c"objects".as_ptr().cast_mut(), level_id());
-        merge_fields(o, draft);
-        let surfaces = unsafe { SurfaceLookup::active(p) };
-        let mount = Mount::read(surfaces, unsafe { PlanRef::from_raw(o) });
-        if mount.counter() {
-            let objects = surfaces.plan.field(c"objects");
-            let host = mount.item.field(c"host").id();
-            if let Some(i) = (0..objects.count()).find(|&i| objects.at(i).is(c"id", host)) {
-                if let Some(change) = mount.builtin(objects.at(i)) {
-                    change.apply(unsafe { PlanEdit::from_raw(p) }.field(c"objects").at(i));
+pub(crate) struct PlacementDraft {
+    pub(crate) row: json::Owned,
+    pub(crate) fits: bool,
+}
+
+impl<'a> PlacementContext<'a> {
+    /// # Safety
+    /// The caller pins the current plan, catalog and tool options on
+    /// the editor thread for this calculation.
+    pub(crate) unsafe fn active() -> Self {
+        let editor = app();
+        // SAFETY: these inputs remain read-only until the draft is detached.
+        let lookup = unsafe { SurfaceLookup::active(plan()) };
+        Self {
+            lookup,
+            floor: lookup.plan.field(c"levels").at(editor.level.get()),
+            options: unsafe { PlanRef::from_raw(editor.tool_options.get()) },
+            free: keydown(17),
+            zoom: tool_zoom(),
+            angle: editor.placement_angle.get(),
+            three: editor.view.get() != PLAN_VIEW,
+        }
+    }
+
+    pub(crate) fn wall(self, cursor: V, minimum: f64) -> PlanRef<'a> {
+        let range = if self.three {
+            8.
+        } else {
+            14. / fmax(self.zoom, 0.05)
+        };
+        let p = self.lookup.plan;
+        nearest_wall_slot(
+            p,
+            self.floor.id(),
+            self.three,
+            cursor,
+            fmax(minimum, range),
+            None,
+        )
+        .map_or_else(PlanRef::empty, |i| p.field(c"walls").at(i))
+    }
+}
+
+// Use the same placement result for the plan, 3D preview and final edit.
+// Only native callers take ownership of a detached JSON root.
+impl PlacementContext<'_> {
+    fn draft(
+        self,
+        item: PlanRef<'_>,
+        pos: V,
+        locate: impl FnOnce(PlanRef<'_>) -> (V, f64),
+    ) -> Option<PlacementDraft> {
+        if item.is_null() {
+            return None;
+        }
+        if let Some(cabinet) = self.cabinet(item, pos) {
+            return Some(cabinet);
+        }
+        let sits = item.has(c"special");
+        let fixture = item.has(c"fx");
+        let wall = if sits {
+            PlanRef::empty()
+        } else {
+            self.wall(
+                pos,
+                if fixture {
+                    item.num(c"depth") * 0.5 + 5.
+                } else {
+                    8.
+                },
+            )
+        };
+        let (point, angle) = locate(wall);
+        let mut row = catalog_object(self.lookup.plan, self.floor, item, point, angle, true)?;
+        let mut fits = true;
+        if sits {
+            let change = if self.free {
+                Some(Placement::read(row.view()).detached())
+            } else {
+                Mount::read(self.lookup, row.view()).land(pos)
+            };
+            if let Some(change) = change {
+                change.apply(row.edit());
+            }
+        } else if fixture {
+            if self.free {
+                row.edit().field(c"props").unset(c"_wall");
+            } else if appliance(item) {
+                let tolerance = clamp(12. / fmax(self.zoom, 0.05), 2., 8.);
+                let fit = CabinetUnit::read(self.lookup, row.view()).fit(pos, tolerance, false);
+                if let Some(fit) = fit {
+                    fit.apply(row.edit());
+                } else {
+                    fits = false;
                 }
             }
         }
-    } else if !cabinet_type(app().item.get()).is_null() {
-        notice(wide_ptr!("There is not enough room here for this cabinet. Hold Ctrl to place it without snapping."));
-    } else {
-        notice(wide_ptr!(
-            "This appliance needs more space. Hold Ctrl to place it freely."
-        ));
+        if item.has(c"plant") && self.options.has(c"render") {
+            row.edit()
+                .ensure_object(c"props")
+                .set_text(c"render", self.options.text(c"render"));
+        }
+        Some(PlacementDraft { row, fits })
     }
-    drop(draft);
-    return o;
+}
+
+/// # Safety
+/// The editor owns its drawing, snap data, active item and options through
+/// the lookup. No borrow of these inputs escapes in the returned draft.
+pub(crate) unsafe fn placement_draft(pos: V) -> Option<PlacementDraft> {
+    if !editor_available() {
+        return None;
+    }
+    let context = unsafe { PlacementContext::active() };
+    let item = unsafe { PlanRef::from_raw(app().item.get()) };
+    // SAFETY: the wall is from the same active drawing as the snap data.
+    context.draft(item, pos, |wall| unsafe { placement_at(item, pos, wall) })
+}
+
+/// # Safety
+/// Run on the editor thread with live placement inputs. A non-null fit
+/// output must be writable. The caller owns the resulting draft.
+#[no_mangle]
+pub unsafe extern "C" fn placement_preview(pos: V, fits: *mut bool) -> *mut Json {
+    let draft = unsafe { placement_draft(pos) };
+    if !fits.is_null() {
+        // SAFETY: the independent status output is written after all input reads.
+        unsafe { fits.write(draft.as_ref().is_none_or(|d| d.fits)) };
+    }
+    draft.map_or(null_mut(), |draft| draft.row.into_raw())
+}
+
+fn commit_placement(
+    mut plan: PlanEdit<'_>,
+    lib: PlanRef<'_>,
+    draft: PlacementDraft,
+) -> Option<i32> {
+    if !draft.fits {
+        return None;
+    }
+    let level = draft.row.view().text(c"levelId");
+    let index = plan.view().field(c"objects").count();
+    let mut placed = plan.append_entity(c"objects", Some(level));
+    if placed.view().is_null() {
+        return None;
+    }
+    placed.merge(draft.row);
+    // Inserting a fixture can replace the sink or cooktop supplied by
+    // its host. Resolve the owner after appending, then edit just its slot.
+    let builtin = {
+        let objects = plan.view().field(c"objects");
+        let lookup = SurfaceLookup {
+            plan: plan.view(),
+            library: lib,
+            loaded: lib,
+        };
+        let mount = Mount::read(lookup, objects.at(index));
+        if mount.counter() {
+            let host = mount.item.field(c"host").id();
+            objects
+                .id_index(host)
+                .and_then(|slot| mount.builtin(objects.at(slot)).map(|change| (slot, change)))
+        } else {
+            None
+        }
+    };
+    if let Some((slot, change)) = builtin {
+        change.apply(plan.field(c"objects").at(slot));
+    }
+    Some(index)
+}
+
+/// # Safety
+/// Own the active drawing on the editor thread. The new row belongs
+/// to the drawing. No plan or draft reference crosses a modal notice.
+#[no_mangle]
+pub unsafe extern "C" fn place_item(pos: V) -> *mut Json {
+    if !editor_available() {
+        return null_mut();
+    }
+    let draft = unsafe { placement_draft(pos) };
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    if let Some(draft) = draft.filter(|draft| draft.fits) {
+        let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+        let Some(index) = commit_placement(drawing.reborrow(), library, draft) else {
+            return null_mut();
+        };
+        return drawing.field(c"objects").at(index).as_mut_ptr();
+    }
+    let item = unsafe { PlanRef::from_raw(app().item.get()) };
+    let message = if !cabinet_spec(library, item).is_null() {
+        wide_ptr!("There is not enough room here for this cabinet. Hold Ctrl to place it without snapping.")
+    } else {
+        wide_ptr!("This appliance needs more space. Hold Ctrl to place it freely.")
+    };
+    // SAFETY: only static text remains in use during this dialog.
+    unsafe { notice(message) };
+    null_mut()
 }
 
 fn fixture_types(lib: PlanRef<'_>, fx: PlanRef<'_>) -> json::Owned {
@@ -2389,6 +2489,52 @@ fn furniture_seating_and_hearth_edits_keep_dimensions_consistent() {
     fixture_sizes(PlanRef::empty(), fireplace.edit(), draft.view());
     assert_eq!(fireplace.view().num(c"depth"), 40.);
     assert_eq!(fireplace.view().num(c"y"), 47.);
+}
+
+#[test]
+fn a_placement_draft_owns_the_preview_until_the_host_update_is_committed() {
+    let lib=json::Owned::from_bytes(br#"{
+        "items":{"sink":{"id":"sink","width":14,"depth":16,"special":"counter","fx":{"family":"bath-sink","counter":"in","cutout":true}}},
+        "cabinets":{"types":{"cab":{"family":"vanity","type":"vanity-double"}}}}"#).unwrap();
+    let mut plan=json::Owned::from_bytes(br#"{"levels":[{"id":"A"}],"objects":[
+        {"id":"cabinet","catalogId":"cab","levelId":"A","width":60,"depth":24,"height":34,"props":{"vanitySink":"double"}}]}"#).unwrap();
+    let original = plan.view().stamp(0);
+    let make = |drawing: PlanRef<'_>| {
+        let setup = PlacementContext {
+            floor: drawing.field(c"levels").at(0),
+            options: PlanRef::empty(),
+            zoom: 1.,
+            free: false,
+            three: false,
+            angle: 0.,
+            lookup: SurfaceLookup {
+                plan: drawing,
+                library: lib.view(),
+                loaded: lib.view(),
+            },
+        };
+        let pos = v(-10., 0.);
+        setup
+            .draft(lib.view().field(c"items").field(c"sink"), pos, |wall| {
+                assert!(wall.is_null());
+                (pos, 0.)
+            })
+            .unwrap()
+    };
+    let mut rejected = make(plan.view());
+    rejected.fits = false;
+    assert!(commit_placement(plan.edit(), lib.view(), rejected).is_none());
+    assert_eq!(original, plan.view().stamp(0));
+    let preview = make(plan.view());
+    assert!(preview.fits);
+    assert_eq!(preview.row.view().field(c"host").id(), c"cabinet");
+    assert_eq!(original, plan.view().stamp(0));
+    assert_eq!(commit_placement(plan.edit(), lib.view(), preview), Some(1));
+    let rows = plan.view().field(c"objects");
+    assert_eq!(rows.at(0).field(c"props").text(c"vanitySink"), c"none");
+    assert_eq!(rows.at(1).text(c"levelId"), c"A");
+    assert_eq!(rows.at(1).field(c"host").id(), c"cabinet");
+    assert!(!rows.at(1).id().is_empty());
 }
 
 #[test]

@@ -1300,218 +1300,141 @@ pub unsafe extern "C" fn blind_widths(p: *mut Json, c: Cabinet) -> V {
     unsafe { CabinetUnit::supplied(SurfaceLookup::active(p), c) }.blind()
 }
 
-unsafe fn preview_at(item: *mut Json, cursor: V, w: *mut Json, ok: *mut bool) -> *mut Json {
-    let o: *mut Json = node(OBJECT);
-    setstr(o, c"levelId".as_ptr().cast_mut(), level_id());
-    setstr(o, c"catalogId".as_ptr().cast_mut(), id(item));
-    if !get(item, c"defaultProps".as_ptr().cast_mut()).is_null() {
-        put(
-            o,
-            c"props".as_ptr().cast_mut(),
-            copy(get(item, c"defaultProps".as_ptr().cast_mut())),
-        );
-    }
-    unset(
-        get(o, c"props".as_ptr().cast_mut()),
-        c"_place".as_ptr().cast_mut(),
-    );
-    if let Some(size) = ObjectDimensions::for_item(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(plan()),
-        PlanRef::from_raw(o),
-    ) {
-        size.apply(PlanEdit::from_raw(o));
-    }
-    if !get(app().tool_options.get(), c"width".as_ptr().cast_mut()).is_null() {
-        setnum(
-            o,
-            c"width".as_ptr().cast_mut(),
-            clamp(
-                num(app().tool_options.get(), c"width".as_ptr().cast_mut()),
-                0.25f64,
-                600.0f64,
-            ),
-        );
-    }
-    let island: bool = is(
-        o,
-        c"catalogId".as_ptr().cast_mut(),
-        c"cab-island".as_ptr().cast_mut(),
-    );
-    let free0: bool = keydown(17);
-    let mut angle: f64 = app().placement_angle.get();
-    let mut q: V = cursor;
-    if !w.is_null() && !island && !free0 {
-        let mut normal: V = perp(unit(vec(w)));
-        let on: V = closest(
-            cursor,
-            pt(w, c"a".as_ptr().cast_mut()),
-            pt(w, c"b".as_ptr().cast_mut()),
-        );
-        if dot(normal, sub(cursor, on)) < 0.0f64 {
-            normal = mul(normal, -1i32 as f64);
+impl PlacementContext<'_> {
+    fn cabinet_at(self, item: PlanRef<'_>, cursor: V, wall: PlanRef<'_>) -> PlacementDraft {
+        let mut draft = json::Owned::empty_object();
+        let mut edit = draft.edit();
+        edit.set_text(c"levelId", self.floor.id());
+        edit.set_text(c"catalogId", item.id());
+        if let Some(defaults) = item.field(c"defaultProps").duplicate() {
+            edit.replace(c"props", defaults);
         }
-        let d: f64 = fabs(cos(angle)) * num(o, c"depth".as_ptr().cast_mut())
-            + fabs(sin(angle)) * num(o, c"width".as_ptr().cast_mut());
-        q = add(
-            on,
-            mul(
-                normal,
-                (num(w, c"thickness".as_ptr().cast_mut()) + d) * 0.5f64,
-            ),
-        );
-        angle += atan2(-normal.x, normal.y);
-    } else if !free0 {
-        q = v(round(q.x), round(q.y));
-    }
-    setxy(o, q);
-    setnum(o, c"rotation".as_ptr().cast_mut(), angle);
-    let tol: f64 = clamp(12.0f64 / fmax(0.05f64, tool_zoom()), 3.0f64, 10.0f64);
-    (*ok) = (free0 as i32) != 0 || (cabinet_fit(plan(), o, cursor, tol, true) as i32) != 0;
-    if (*ok as i32) != 0
-        && ((is(
-            o,
-            c"catalogId".as_ptr().cast_mut(),
-            c"cab-corner-base".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                o,
-                c"catalogId".as_ptr().cast_mut(),
-                c"cab-wall-corner".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            || (is(
-                o,
-                c"catalogId".as_ptr().cast_mut(),
-                c"cab-end-base".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            || (is(
-                o,
-                c"catalogId".as_ptr().cast_mut(),
-                c"cab-shelf-end".as_ptr().cast_mut(),
-            ) as i32)
-                != 0)
-    {
-        // SAFETY: the draft is separate from the active drawing.
-        let unit =
-            unsafe { CabinetUnit::read(SurfaceLookup::active(plan()), PlanRef::from_raw(o)) };
-        let corner = unit.kind.to_bytes().windows(6).any(|s| s == b"corner");
-        let c = unit.body;
-        if unit
-            .contacts()
-            .iter()
-            .any(|b| b.in_band(c) && corner == b.wall() && fabs(b.left - c.width * 0.5) < 0.5)
+        edit.field(c"props").unset(c"_place");
+        if let Some(size) =
+            ObjectDimensions::for_item(self.lookup.loaded, self.lookup.plan, edit.view())
         {
-            setbool(o, c"mirrored".as_ptr().cast_mut(), true);
+            size.apply(edit.reborrow());
         }
+        if self.options.has(c"width") {
+            edit.set_number(c"width", clamp(self.options.num(c"width"), 0.25, 600.));
+        }
+        let mut angle = self.angle;
+        let mut point = cursor;
+        if !wall.is_null() && !edit.view().is(c"catalogId", c"cab-island") && !self.free {
+            let mut normal = perp(unit(wall.direction()));
+            let on = closest(cursor, wall.point(c"a"), wall.point(c"b"));
+            if dot(normal, sub(cursor, on)) < 0. {
+                normal = mul(normal, -1.);
+            }
+            let depth = fabs(cos(angle)) * edit.view().num(c"depth")
+                + fabs(sin(angle)) * edit.view().num(c"width");
+            point = add(on, mul(normal, (wall.num(c"thickness") + depth) * 0.5));
+            angle += atan2(-normal.x, normal.y);
+        } else if !self.free {
+            point = v(round(point.x), round(point.y));
+        }
+        edit.set_xy(point);
+        edit.set_number(c"rotation", angle);
+        let fits = if self.free {
+            true
+        } else {
+            let tolerance = clamp(12. / fmax(0.05, self.zoom), 3., 10.);
+            let fit = CabinetUnit::read(self.lookup, edit.view()).fit(cursor, tolerance, true);
+            if let Some(fit) = fit {
+                fit.apply(edit.reborrow());
+                true
+            } else {
+                false
+            }
+        };
+        if fits
+            && matches!(
+                edit.view().text(c"catalogId").to_bytes(),
+                b"cab-corner-base" | b"cab-wall-corner" | b"cab-end-base" | b"cab-shelf-end"
+            )
+        {
+            let unit = CabinetUnit::read(self.lookup, edit.view());
+            let corner = unit.kind.to_bytes().windows(6).any(|s| s == b"corner");
+            let c = unit.body;
+            let mirror = unit
+                .contacts()
+                .iter()
+                .any(|b| b.in_band(c) && corner == b.wall() && fabs(b.left - c.width * 0.5) < 0.5);
+            if mirror {
+                edit.set_flag(c"mirrored", true);
+            }
+        }
+        PlacementDraft { row: draft, fits }
     }
-    return o;
+
+    pub(crate) fn cabinet(self, item: PlanRef<'_>, cursor: V) -> Option<PlacementDraft> {
+        if cabinet_spec(self.lookup.loaded, item).is_null() {
+            return None;
+        }
+        let wall = self.wall(cursor, item.num(c"depth") * 0.5 + 6.);
+        let straight = self.cabinet_at(item, cursor, wall);
+        let upper = item.is(c"id", c"cab-wall");
+        if wall.is_null()
+            || !upper && !item.is(c"id", c"cab-base")
+            || self.options.has(c"width")
+            || self.free
+        {
+            return Some(straight);
+        }
+        let walls = self.lookup.plan.field(c"walls");
+        let direction = unit(wall.direction());
+        let range = if upper { 16. } else { 23. };
+        let key = if upper {
+            c"cab-wall-corner"
+        } else {
+            c"cab-corner-base"
+        };
+        let mut candidate = None;
+        for other in walls.children() {
+            if other.same_node(wall)
+                || !other.is(c"levelId", self.floor.id())
+                || other.is(c"kind", c"divider")
+                || fabs(dot(direction, unit(other.direction()))) > 0.02
+                || dist(
+                    cursor,
+                    closest(cursor, other.point(c"a"), other.point(c"b")),
+                ) > range
+            {
+                continue;
+            }
+            // Every candidate wall uses the same draft against the main wall.
+            let corner = candidate.get_or_insert_with(|| {
+                self.cabinet_at(self.lookup.loaded.field(c"items").field(key), cursor, wall)
+            });
+            if !corner.fits {
+                break;
+            }
+            let body = cabinet_dimensions(self.lookup, corner.row.view());
+            let edge = Contact::measure(body, &WallSet::all(walls).outline(other), None, false);
+            if fabs(edge.left - body.width * 0.5) < 0.5 || fabs(edge.right + body.width * 0.5) < 0.5
+            {
+                return candidate;
+            }
+        }
+        Some(straight)
+    }
 }
 
+/// # Safety
+/// The item and active placement inputs stay readable during the query.
+/// A non-null status output is writable. The caller owns the returned root.
 #[no_mangle]
 pub unsafe extern "C" fn cabinet_preview(item: *mut Json, cursor: V, ok: *mut bool) -> *mut Json {
-    (*ok) = false;
-    if cabinet_type(item).is_null() {
-        return null_mut::<Json>();
+    let draft = if editor_available() {
+        unsafe { PlacementContext::active().cabinet(PlanRef::from_raw(item), cursor) }
+    } else {
+        None
+    };
+    if !ok.is_null() {
+        // SAFETY: the output is independent of the borrowed inputs.
+        unsafe { ok.write(draft.as_ref().is_some_and(|value| value.fits)) };
     }
-    let w: *mut Json = nearest_wall(
-        cursor,
-        fmax(
-            num(item, c"depth".as_ptr().cast_mut()) * 0.5f64 + 6.0f64,
-            if app().view.get() == PLAN_VIEW {
-                (14.0f64 / fmax(tool_zoom(), 0.05f64))
-            } else {
-                8.0f64
-            },
-        ),
-        null_mut::<Json>(),
-    );
-    let o: *mut Json = preview_at(item, cursor, w, ok);
-    let wall: bool = is(
-        item,
-        c"id".as_ptr().cast_mut(),
-        c"cab-wall".as_ptr().cast_mut(),
-    );
-    if w.is_null()
-        || (!wall
-            && !is(
-                item,
-                c"id".as_ptr().cast_mut(),
-                c"cab-base".as_ptr().cast_mut(),
-            ))
-        || !get(app().tool_options.get(), c"width".as_ptr().cast_mut()).is_null()
-        || (keydown(17) as i32) != 0
-    {
-        return o;
-    }
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    let u: V = unit(vec(w));
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let other: *mut Json = at(walls, i);
-                if w == other
-                    || !here(other)
-                    || (is(
-                        other,
-                        c"kind".as_ptr().cast_mut(),
-                        c"divider".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || fabs(dot(u, unit(vec(other)))) > 0.02f64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if dist(
-                    cursor,
-                    closest(
-                        cursor,
-                        pt(other, c"a".as_ptr().cast_mut()),
-                        pt(other, c"b".as_ptr().cast_mut()),
-                    ),
-                ) > ((if (wall as i32) != 0 { 16 } else { 23 }) as f64)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut fits: bool = false;
-                let corner: *mut Json = preview_at(
-                    item_by_id(if (wall as i32) != 0 {
-                        c"cab-wall-corner".as_ptr().cast_mut()
-                    } else {
-                        c"cab-corner-base".as_ptr().cast_mut()
-                    }),
-                    cursor,
-                    w,
-                    &raw mut fits,
-                );
-                if fits {
-                    let c: Cabinet = cabinet(plan(), corner);
-                    let mut pts: [V; 4] = [V::default(); 4];
-                    outline(walls, other, &raw mut pts as *mut V);
-                    let edge = Contact::measure(c, &pts, None, false);
-                    if fabs(edge.left - c.width * 0.5f64) < 0.5f64
-                        || fabs(edge.right + c.width * 0.5f64) < 0.5f64
-                    {
-                        drop(o);
-                        (*ok) = true;
-                        return corner;
-                    }
-                }
-                drop(corner);
-            }
-            i += 1;
-        }
-    }
-    return o;
+    draft.map_or(null_mut(), |value| value.row.into_raw())
 }
 
 unsafe fn migrate_cabinet_settings(p: *mut Json) {
