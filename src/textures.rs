@@ -4070,47 +4070,105 @@ fn decode_hdr(url: &[u8]) -> Option<DecodedPicture> {
 }
 
 use std::sync::Arc;
-struct Backdrop {
+pub(crate) struct Backdrop {
     source: Box<[u8]>,
     hdr: bool,
     picture: Option<DecodedPicture>,
 }
 
-thread_local! {
-    static BACKDROP: std::cell::RefCell<Option<Arc<Backdrop>>> = const {std::cell::RefCell::new(None)};
+impl Backdrop {
+    pub(crate) fn image(&self) -> Option<(&[u32], i32, i32, bool)> {
+        let picture = self.picture.as_ref()?;
+        Some((&picture.pixels, picture.width, picture.height, self.hdr))
+    }
+
+    /// Transfer one reference to the C caller. Only sky_free takes it back.
+    pub(crate) fn native(self: Arc<Self>, mut sky: Sky) -> Sky {
+        sky.hdr = self.hdr;
+        (sky.pixels, sky.w, sky.h) = self
+            .image()
+            .map_or((null_mut(), 0, 0), |(pixels, w, h, _)| {
+                (pixels.as_ptr().cast_mut(), w, h)
+            });
+        sky.image = Arc::into_raw(self).cast_mut().cast();
+        sky
+    }
 }
 
-fn load_backdrop(source: &[u8], hdr: bool) -> Option<Arc<Backdrop>> {
-    if source.is_empty() || source.len() > 16 * 1024 * 1024 {
-        return None;
+thread_local! {
+    static BACKDROP: std::cell::RefCell<Option<Arc<Backdrop>>> = const {std::cell::RefCell::new(None)};
+    static BACKDROP_REVISION:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};
+}
+
+/// Finish reading the drawing before entering a decoder that can dispatch
+/// Windows messages. A cache hit just acquires another immutable reference.
+pub(crate) struct BackdropRequest(BackdropSource);
+enum BackdropSource {
+    Cached(Arc<Backdrop>),
+    Bytes { source: Box<[u8]>, hdr: bool },
+}
+
+impl BackdropRequest {
+    pub(crate) fn capture(asset: PlanRef<'_>) -> Option<Self> {
+        Self::read(asset.text(c"src").to_bytes(), asset.flag(c"hdr"))
     }
-    if let Some(active) = BACKDROP.with_borrow(|slot| {
-        slot.as_ref()
-            .filter(|v| v.hdr == hdr && v.source.as_ref() == source)
-            .cloned()
-    }) {
-        return Some(active);
+
+    fn read(source: &[u8], hdr: bool) -> Option<Self> {
+        if source.is_empty() || source.len() > 16 * 1024 * 1024 {
+            return None;
+        }
+        let active = BACKDROP.with_borrow(|slot| {
+            slot.as_ref()
+                .filter(|v| v.hdr == hdr && v.source.as_ref() == source)
+                .cloned()
+        });
+        Some(Self(match active {
+            Some(data) => BackdropSource::Cached(data),
+            None => BackdropSource::Bytes {
+                source: source.into(),
+                hdr,
+            },
+        }))
     }
-    // Decoding can enter COM and pump messages. Copy the key first and do
-    // not hold a cache borrow or a reference into the drawing during the call.
-    let source: Box<[u8]> = source.into();
-    clear_backdrop();
-    let picture = if hdr {
-        decode_hdr(&source)
-    } else {
-        decode_url(&source, 4096)
-    };
-    let loaded = Arc::new(Backdrop {
-        source,
-        hdr,
-        picture,
-    });
-    BACKDROP.set(Some(Arc::clone(&loaded)));
-    Some(loaded)
+
+    pub(crate) fn load(self) -> Arc<Backdrop> {
+        self.decode_with(|source, hdr| {
+            if hdr {
+                decode_hdr(source)
+            } else {
+                decode_url(source, 4096)
+            }
+        })
+    }
+
+    fn decode_with(
+        self,
+        decode: impl FnOnce(&[u8], bool) -> Option<DecodedPicture>,
+    ) -> Arc<Backdrop> {
+        let (source, hdr) = match self.0 {
+            BackdropSource::Cached(data) => return data,
+            BackdropSource::Bytes { source, hdr } => (source, hdr),
+        };
+        clear_backdrop();
+        let revision = BACKDROP_REVISION.get();
+        let picture = decode(&source, hdr);
+        let loaded = Arc::new(Backdrop {
+            source,
+            hdr,
+            picture,
+        });
+        // A nested request or invalidation takes precedence. The outer
+        // frame still owns its result, without evicting the newer image.
+        if BACKDROP_REVISION.get() == revision {
+            BACKDROP.set(Some(Arc::clone(&loaded)));
+        }
+        loaded
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn clear_backdrop() {
+    BACKDROP_REVISION.set(BACKDROP_REVISION.get().wrapping_add(1));
     BACKDROP.take();
 }
 
@@ -4139,34 +4197,32 @@ pub unsafe extern "C" fn backdrop_image(s: *mut Sky, asset: *mut Json) {
     if s.is_null() {
         return;
     }
-    let asset = unsafe { PlanRef::from_raw(asset) };
-    let hdr = asset.flag(c"hdr");
-    let Some(data) = load_backdrop(asset.text(c"src").to_bytes(), hdr) else {
+    // SAFETY: the source is read only while copying the request.
+    let Some(request) = BackdropRequest::capture(unsafe { PlanRef::from_raw(asset) }) else {
         return;
     };
-    let (pixels, w, h) = data.picture.as_ref().map_or((null_mut(), 0, 0), |image| {
-        (image.pixels.as_ptr().cast_mut(), image.width, image.height)
-    });
-    // SAFETY: write only the backdrop fields, even for a failed decode.
+    let loaded = request.load().native(Sky::default());
+    // SAFETY: only these fields are initialized by the native image API.
+    // Transfer the one strong reference even when the decode failed.
     unsafe {
-        (*s).image = Arc::into_raw(data).cast_mut().cast();
-        (*s).pixels = pixels;
-        (*s).w = w;
-        (*s).h = h;
-        (*s).hdr = hdr;
+        (*s).image = loaded.image;
+        (*s).pixels = loaded.pixels;
+        (*s).w = loaded.w;
+        (*s).h = loaded.h;
+        (*s).hdr = loaded.hdr;
     }
 }
 
 #[test]
 fn backdrop_replacement_does_not_release_a_worker_reference() {
-    let first = load_backdrop(b"invalid", true).unwrap();
+    let first = BackdropRequest::read(b"invalid", true).unwrap().load();
     assert!(first.picture.is_none());
     assert!(Arc::ptr_eq(
         &first,
-        &load_backdrop(b"invalid", true).unwrap()
+        &BackdropRequest::read(b"invalid", true).unwrap().load()
     ));
     let weak = Arc::downgrade(&first);
-    let next = load_backdrop(b"second", true).unwrap();
+    let next = BackdropRequest::read(b"second", true).unwrap().load();
     assert!(!Arc::ptr_eq(&first, &next));
     clear_backdrop();
     assert_eq!(weak.strong_count(), 1);
@@ -4444,4 +4500,54 @@ mod encoding_tests {
         std::fs::remove_file(dest).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
+}
+
+#[test]
+fn nested_backdrop_decodes_preserve_the_newer_entry_and_invalidation() {
+    clear_backdrop();
+    let outer = BackdropRequest::read(b"first", false).unwrap();
+    let result = outer.decode_with(|_, _| {
+        let second = BackdropRequest::read(b"second", true)
+            .unwrap()
+            .decode_with(|_, _| None);
+        assert_eq!(&*second.source, b"second");
+        DecodedPicture::blank(2, 1)
+    });
+    let cached = BackdropRequest::read(b"second", true)
+        .unwrap()
+        .decode_with(|_, _| panic!("evicted nested request"));
+    assert_eq!(&*cached.source, b"second");
+    assert_eq!(result.image().unwrap().0.len(), 2);
+    let request = BackdropRequest::read(b"third", false).unwrap();
+    let _image = request.decode_with(|_, _| {
+        clear_backdrop();
+        None
+    });
+    assert!(BACKDROP.with_borrow(Option::is_none));
+    assert!(BackdropRequest::read(&[], true).is_none());
+}
+
+#[test]
+fn native_sky_retains_one_reference_until_released() {
+    clear_backdrop();
+    let request = BackdropRequest::read(b"green", false).unwrap();
+    let data = request.decode_with(|_, _| {
+        let mut picture = DecodedPicture::blank(1, 1)?;
+        picture.pixels[0] = 0x00ff00;
+        Some(picture)
+    });
+    let weak = Arc::downgrade(&data);
+    let mut native = data.native(Sky::default());
+    clear_backdrop();
+    assert_eq!(weak.strong_count(), 1);
+    assert_eq!((native.w, native.h), (1, 1));
+    // SAFETY: native owns the reference transferred above. Its sole
+    // pixel is readable until the first release clears the sky.
+    unsafe {
+        assert_eq!(*native.pixels, 0x00ff00);
+        sky_free(&mut native);
+        assert!(native.image.is_null() && native.pixels.is_null());
+        sky_free(&mut native);
+    }
+    assert!(weak.upgrade().is_none());
 }
