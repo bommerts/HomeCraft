@@ -1882,12 +1882,12 @@ fn picture_name(o: PlanRef<'_>) -> CString {
 
 /// The pictures used by some items, or none if one is missing or they are
 /// too large to copy.
-fn gather_pictures(
+pub(crate) fn gather_pictures(
     pending: PlanRef<'_>,
     store: PlanRef<'_>,
     items: PlanRef<'_>,
-) -> Option<OwnedTree> {
-    let mut pictures = OwnedTree::new(OBJECT);
+) -> Option<json::Owned> {
+    let mut pictures = json::Owned::empty_object();
     let mut bytes = 0;
     for item in items.children() {
         let name = item.text(c"imageId");
@@ -1908,51 +1908,78 @@ fn gather_pictures(
     Some(pictures)
 }
 
+/// # Safety
+/// The plan's picture store and the detached source layout must be
+/// readable. Return an independently owned set of pictures.
 #[no_mangle]
 pub unsafe extern "C" fn copy_sheet_pictures(layout: *mut Json, items: *mut Json) -> *mut Json {
-    let pending = PlanRef::from_raw(layout).field(c"_pictures");
-    let store = PlanRef::from_raw(plan()).field(c"layoutImages");
-    gather_pictures(pending, store, PlanRef::from_raw(items))
-        .map_or(null_mut(), OwnedTree::into_raw)
+    let pending = unsafe { PlanRef::from_raw(layout) }.field(c"_pictures");
+    let store = unsafe { PlanRef::from_raw(plan()) }.field(c"layoutImages");
+    gather_pictures(pending, store, unsafe { PlanRef::from_raw(items) })
+        .map_or(null_mut(), json::Owned::into_raw)
 }
 
+/// Check all names and sizes in a detached copy before changing either
+/// the destination layout or the image references on the pasted items.
+pub(crate) fn transfer_pictures(
+    mut layout: PlanEdit<'_>,
+    store: PlanRef<'_>,
+    mut items: PlanEdit<'_>,
+    pictures: PlanRef<'_>,
+) -> bool {
+    if pictures.count() == 0 {
+        return true;
+    }
+    if layout.view().kind() != OBJECT {
+        return false;
+    }
+    let extra = layout.view().field(c"_pictures");
+    let mut added = if extra.is_null() {
+        json::Owned::empty_object()
+    } else if let Some(copy) = extra.duplicate() {
+        copy
+    } else {
+        return false;
+    };
+    let mut names = HashMap::new();
+    for picture in pictures.children() {
+        let key = picture.key().unwrap_or_default();
+        let Some(name) = store_picture(store, &mut added.edit(), key, picture.as_text(), None)
+        else {
+            return false;
+        };
+        names.insert(key, name);
+    }
+    for i in 0..items.view().count() {
+        let mut row = items.at(i);
+        if let Some(name) = names.get(row.view().text(c"imageId")) {
+            row.set_text(c"imageId", name)
+        }
+    }
+    if added.view().count() != 0 {
+        layout.replace(c"_pictures", added)
+    }
+    true
+}
+
+/// # Safety
+/// The destination layout and detached items are separately editable.
+/// The pictures and current drawing's image store remain readable.
 #[no_mangle]
 pub unsafe extern "C" fn paste_sheet_pictures(
     layout: *mut Json,
     items: *mut Json,
     pictures: *mut Json,
 ) -> bool {
-    let pictures = PlanRef::from_raw(pictures);
-    if pictures.count() == 0 {
-        return true;
-    }
-    let extra = get(layout, key(c"_pictures"));
-    let mut added = if extra.is_null() {
-        OwnedTree::new(OBJECT)
-    } else {
-        OwnedTree::copy(extra)
+    let (layout, store, items, pictures) = unsafe {
+        (
+            PlanEdit::from_raw(layout),
+            PlanRef::from_raw(plan()).field(c"layoutImages"),
+            PlanEdit::from_raw(items),
+            PlanRef::from_raw(pictures),
+        )
     };
-    let store = PlanRef::from_raw(plan()).field(c"layoutImages");
-    let mut names = HashMap::new();
-    for picture in pictures.children() {
-        let name = picture.key().unwrap_or_default();
-        let data = picture.as_text();
-        let Some(stored) = store_picture(store, &mut added.edit(), name, data, None) else {
-            return false;
-        };
-        names.insert(name, stored);
-    }
-    let mut items = PlanEdit::from_raw(items);
-    for i in 0..items.view().count() {
-        let mut o = items.at(i);
-        if let Some(name) = names.get(o.view().text(c"imageId")) {
-            o.set_text(c"imageId", name);
-        }
-    }
-    if added.view().count() != 0 {
-        put_tree(&mut PlanEdit::from_raw(layout), c"_pictures", added);
-    }
-    true
+    transfer_pictures(layout, store, items, pictures)
 }
 
 /// The picture of an item, if nothing else in the layout uses it.

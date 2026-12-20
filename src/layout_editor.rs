@@ -2916,250 +2916,272 @@ fn refresh_primary(e: &mut SheetEditor) {
         .map_or(-1, |i| i as i32);
 }
 
+#[derive(PartialEq, Eq, Debug)]
+enum PasteError {
+    Full,
+    Pictures,
+}
+
+impl SheetEditor {
+    fn copy_rows(&mut self, store: PlanRef<'_>) -> bool {
+        let mut rows = json::Owned::empty_array();
+        for (item, &selected) in self.items().children().zip(&self.selected) {
+            if !selected {
+                continue;
+            }
+            let Some(row) = item.duplicate() else {
+                return false;
+            };
+            if !rows.edit().append_owned(row) {
+                return false;
+            }
+        }
+        let Some(pictures) =
+            gather_pictures(self.layout.view().field(c"_pictures"), store, rows.view())
+        else {
+            return false;
+        };
+        self.clipboard = rows;
+        self.clip_images = pictures;
+        true
+    }
+    fn paste_rows(&mut self, store: PlanRef<'_>, hold: bool) -> Result<(), PasteError> {
+        let count = self.items().count();
+        let clip = self.clipboard.view();
+        if self.items().kind() != ARRAY || clip.count() == 0 {
+            return Ok(());
+        }
+        if clip.count() > self.selected.len() as i32 - count {
+            return Err(PasteError::Full);
+        }
+        let shift = !hold && !self.items().find_id(clip.at(0).id()).is_null();
+        let delta = if shift { v(0.25, 0.25) } else { v(0., 0.) };
+        let Some(mut items) = clip.duplicate() else {
+            return Err(PasteError::Full);
+        };
+        if !transfer_pictures(
+            self.layout.edit(),
+            store,
+            items.edit(),
+            self.clip_images.view(),
+        ) {
+            return Err(PasteError::Pictures);
+        }
+        choose_one(self, -1);
+        let prefix = if self.page < 0 { b'm' } else { b'i' };
+        for (slot, mut row) in items.edit().take_rows().into_iter().enumerate() {
+            let index = count + slot as i32;
+            row.edit().unset(c"id");
+            let mut list = self.items_edit();
+            let mut added = list.append_object();
+            added.set_text(c"id", &entity_name(prefix));
+            added.merge(row);
+            let position = add(added.view().xy(), delta);
+            added.set_xy(position);
+            self.item = index;
+            self.selected[index as usize] = true;
+        }
+        Ok(())
+    }
+    fn stack_items(&mut self, front: bool) {
+        let items = self.items();
+        let n = items.count() as usize;
+        if items.kind() != ARRAY || n > self.selected.len() {
+            return;
+        }
+        let selected: std::collections::HashSet<_> = items
+            .children()
+            .zip(&self.selected)
+            .filter_map(|(row, &on)| on.then_some(row.as_ptr()))
+            .collect();
+        let total = selected.len();
+        if total == 0 {
+            return;
+        }
+        // Retain the order within both groups. An item's identity does
+        // not depend on the array slot in which it currently appears.
+        self.items_edit()
+            .stable_order_by(|item| selected.contains(&item.as_ptr()) == front);
+        let index = if front { n - total } else { 0 };
+        choose_one(self, index as i32);
+        self.selected[index..index + total].fill(true);
+    }
+}
+
+/// # Safety
+/// Read picture data from the current drawing. Failure leaves the
+/// previous clipboard intact, including the pictures that belong to it.
 unsafe fn copy_items(e: &mut SheetEditor) -> bool {
     if selected_count0(e) == 0 {
         return false;
     }
-    let a: *mut Json = items_of(e);
-    let items: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < count(a) {
-            if (i < 2048 && (e.selected[i as usize] as i32) != 0) {
-                push(items, copy(at(a, i)));
-            }
-            i += 1;
+    let store = unsafe { PlanRef::from_raw(plan()) }.field(c"layoutImages");
+    if !e.copy_rows(store) {
+        unsafe {
+            warning(e.owner,wide_ptr!("Could not copy the selection. Check for missing pictures or more than 12 MB of pictures."))
         }
-    }
-    let pictures: *mut Json = copy_sheet_pictures(e.layout.as_mut_ptr(), items);
-    if pictures.is_null() {
-        drop(items);
-        warning(e.owner, wide_ptr!("Could not copy the selection. Check for missing pictures or more than 12 MB of pictures."));
         return false;
     }
-    // SAFETY: the selection and its pictures were freshly copied.
-    let items = json::Owned::take_root(items);
-    let pictures = json::Owned::take_root(pictures);
-    let (Some(items), Some(pictures)) = (items, pictures) else {
-        return false;
-    };
-    e.clipboard = items;
-    e.clip_images = pictures;
-    return true;
+    true
 }
 
+/// # Safety
+/// The tab and live plan are on the UI thread. The model borrow ends
+/// before any message box runs.
 unsafe fn paste_items(e: &mut SheetEditor, hold: bool) {
-    let a: *mut Json = items_of(e);
-    if a.is_null() || (*a).kind != ARRAY || count(e.clipboard.as_mut_ptr()) == 0 {
-        return;
-    }
-    if count(a) + count(e.clipboard.as_mut_ptr()) > 2048 {
-        warning(e.owner, wide_ptr!("A page can hold up to 2,048 items."));
-        return;
-    }
-    let items: *mut Json = copy(e.clipboard.as_mut_ptr());
-    if !paste_sheet_pictures(e.layout.as_mut_ptr(), items, e.clip_images.as_mut_ptr()) {
-        drop(items);
-        warning(
-            e.owner,
-            wide_ptr!("These pictures would exceed the layout limit of 256 pictures or 12 MB."),
-        );
-        return;
-    }
-    let mut delta: V = v(0.0f64, 0.0f64);
-    if !hold && !find_id(a, id(at(items, 0))).is_null() {
-        delta = v(0.25f64, 0.25f64);
-    }
-    choose_one(e, -1i32);
-    let mut next: i32 = count(a);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(items) {
-            {
-                let o: *mut Json = create(
-                    if e.page < 0 {
-                        e.layout.as_mut_ptr()
-                    } else {
-                        page_of(e)
-                    },
-                    if e.page < 0 {
-                        c"master".as_ptr().cast_mut()
-                    } else {
-                        c"items".as_ptr().cast_mut()
-                    },
-                    null_mut::<i8>(),
-                );
-                if o.is_null() || next >= 2048 {
-                    break 'cycle1;
-                }
-                unset(at(items, i), c"id".as_ptr().cast_mut());
-                merge_fields(o, at(items, i));
-                setxy(o, add(xy(o), delta));
-                e.item = {
-                    let old = next;
-                    next += 1;
-                    old
-                };
-                e.selected[e.item as usize] = true;
-            }
-            i += 1;
+    let store = unsafe { PlanRef::from_raw(plan()) }.field(c"layoutImages");
+    let message = match e.paste_rows(store, hold) {
+        Ok(()) => return,
+        Err(PasteError::Full) => wide_ptr!("A page can hold up to 2,048 items."),
+        Err(PasteError::Pictures) => {
+            wide_ptr!("These pictures would exceed the layout limit of 256 pictures or 12 MB.")
         }
-    }
-    drop(items);
+    };
+    unsafe { warning(e.owner, message) }
 }
 
+fn align_items(mut items: PlanEdit<'_>, mut selected: Vec<(i32, Bounds)>, cmd: i32) {
+    if selected.len() < 2 {
+        return;
+    }
+    let vertical = cmd == LY_SPREAD_V;
+    let axis = |p: V| if vertical { p.y } else { p.x };
+    let mut all = Bounds::default();
+    let mut size = 0.;
+    for &(_, b) in &selected {
+        grow(&mut all, b.lo);
+        grow(&mut all, b.hi);
+        size += axis(b.hi) - axis(b.lo)
+    }
+    selected.sort_by(|a, b| {
+        axis(a.1.lo)
+            .partial_cmp(&axis(b.1.lo))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut pos = axis(all.lo);
+    let gap = (axis(all.hi) - pos - size) / (selected.len() - 1) as f64;
+    for (index, b) in selected {
+        let mut d = V::default();
+        match cmd {
+            LY_LEFT_ALIGN => d.x = all.lo.x - b.lo.x,
+            LY_RIGHT_ALIGN => d.x = all.hi.x - b.hi.x,
+            LY_TOP_ALIGN => d.y = all.lo.y - b.lo.y,
+            LY_BOTTOM_ALIGN => d.y = all.hi.y - b.hi.y,
+            LY_CENTER_H => d.x = ((all.lo.x + all.hi.x) - b.lo.x - b.hi.x) * 0.5,
+            LY_CENTER_V => d.y = ((all.lo.y + all.hi.y) - b.lo.y - b.hi.y) * 0.5,
+            LY_SPREAD_H => {
+                d.x = pos - b.lo.x;
+                pos += (gap + b.hi.x) - b.lo.x
+            }
+            LY_SPREAD_V => {
+                d.y = pos - b.lo.y;
+                pos += (gap + b.hi.y) - b.lo.y
+            }
+            _ => return,
+        }
+        let mut item = items.at(index);
+        let next = add(item.view().xy(), d);
+        item.set_xy(next)
+    }
+}
+
+/// # Safety
+/// Text and schedule bounds use the editor's drawing and measurement
+/// context. Finish all measurements before changing the draft.
 unsafe fn arrange_items(e: &mut SheetEditor, cmd: i32) {
-    let a: *mut Json = items_of(e);
-    let n: i32 = count(a);
-    let total: i32 = selected_count0(e);
-    if a.is_null() || (*a).kind != ARRAY || total == 0 || total > n || n > 2048 {
+    if matches!(cmd, LY_FRONT | LY_BACK) {
+        e.stack_items(cmd == LY_FRONT);
         return;
     }
-    if cmd == LY_FRONT || cmd == LY_BACK {
-        let reorder: *mut *mut Json =
-            (calloc(n as usize, size_of::<*mut Json>()) as *mut *mut Json);
-        if reorder.is_null() {
-            return;
-        }
-        let mut pos: i32 = 0;
-        {
-            let mut pass: i32 = 0;
-            while pass < 2 {
-                {
-                    let sel: bool = ((cmd == LY_FRONT) as i32) == ((pass != 0) as i32);
-                    {
-                        let mut i: i32 = 0;
-                        while i < count(a) {
-                            if (e.selected[i as usize] as i32) == (sel as i32) {
-                                (*reorder.offset(pos as isize)) = at(a, i);
-                                pos += 1;
-                            }
-                            i += 1;
-                        }
-                    }
-                }
-                pass += 1;
-            }
-        }
-        memcpy(
-            (*a).child as *mut c_void,
-            reorder as *mut c_void,
-            ((n as usize) * size_of::<*mut Json>()),
-        );
-        free(reorder as *mut c_void);
-        let index: i32 = if cmd == LY_BACK { 0 } else { (n - total) };
-        choose_one(e, index);
-        {
-            let mut i: i32 = 1;
-            while i < total {
-                e.selected[(index + i) as usize] = true;
-                i += 1;
-            }
-        }
+    let n = e.items().count() as usize;
+    if n > e.selected.len() || selected_count0(e) < 2 {
         return;
     }
-    if total < 2 {
-        return;
-    }
-    let mut all: Bounds = Bounds::default();
-    let rects: *mut Bounds = (calloc(n as usize, size_of::<Bounds>()) as *mut Bounds);
-    if rects.is_null() {
-        return;
-    }
-    let vertical: bool = cmd == LY_SPREAD_V;
-    let mut order: [i32; 2048] = [0; 2048];
-    let mut k: i32 = 0;
-    let mut size: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < count(a) {
-            if e.selected[i as usize] {
-                let b: Bounds = sheet_bounds(e.layout.as_mut_ptr(), page_of(e), at(a, i));
-                (*rects.offset(i as isize)) = b;
-                include(&raw mut all, b.lo);
-                include(&raw mut all, b.hi);
-                size += if (vertical as i32) != 0 {
-                    (b.hi.y - b.lo.y)
-                } else {
-                    (b.hi.x - b.lo.x)
-                };
-                let mut j: i32 = {
-                    let old = k;
-                    k += 1;
-                    old
-                };
-                while j > 0
-                    && (if (vertical as i32) != 0 {
-                        (((*rects.offset(order[(j - 1) as usize] as isize)).lo.y > b.lo.y) as i32)
-                    } else {
-                        (((*rects.offset(order[(j - 1) as usize] as isize)).lo.x > b.lo.x) as i32)
-                    }) != 0
-                {
-                    order[j as usize] = order[(j - 1) as usize];
-                    j -= 1;
-                }
-                order[j as usize] = i;
-            }
-            i += 1;
-        }
-    }
-    let mut pos: f64 = if (vertical as i32) != 0 {
-        all.lo.y
-    } else {
-        all.lo.x
-    };
-    let gap: f64 = ((if (vertical as i32) != 0 {
-        all.hi.y
-    } else {
-        all.hi.x
-    }) - pos
-        - size)
-        / ((total - 1) as f64);
-    {
-        let mut j: i32 = 0;
-        while j < k {
+    let layout = e.layout.as_mut_ptr();
+    let page = page_of(e);
+    let rows = items_of(e);
+    let mut selected = Vec::new();
+    for (index, &on) in e.selected.iter().take(n).enumerate() {
+        if on {
+            let i = index as i32;
+            let bounds = unsafe { sheet_bounds(layout, page, at(rows, i)) };
+            if ![bounds.lo.x, bounds.lo.y, bounds.hi.x, bounds.hi.y]
+                .into_iter()
+                .all(f64::is_finite)
             {
-                let i: i32 = order[j as usize];
-                let o: *mut Json = at(a, i);
-                let b: Bounds = *rects.offset(i as isize);
-                let mut d: V = v(0.0f64, 0.0f64);
-                'cases7: {
-                    match cmd {
-                        LY_LEFT_ALIGN => {
-                            d.x = all.lo.x - b.lo.x;
-                        }
-                        LY_RIGHT_ALIGN => {
-                            d.x = all.hi.x - b.hi.x;
-                        }
-                        LY_TOP_ALIGN => {
-                            d.y = all.lo.y - b.lo.y;
-                        }
-                        LY_BOTTOM_ALIGN => {
-                            d.y = all.hi.y - b.hi.y;
-                        }
-                        LY_CENTER_H => {
-                            d.x = ((all.lo.x + all.hi.x) - b.lo.x - b.hi.x) * 0.5f64;
-                        }
-                        LY_CENTER_V => {
-                            d.y = ((all.lo.y + all.hi.y) - b.lo.y - b.hi.y) * 0.5f64;
-                        }
-                        LY_SPREAD_H => {
-                            d.x = pos - b.lo.x;
-                            pos += (gap + b.hi.x) - b.lo.x;
-                        }
-                        LY_SPREAD_V => {
-                            d.y = pos - b.lo.y;
-                            pos += (gap + b.hi.y) - b.lo.y;
-                        }
-                        _ => {}
-                    }
-                }
-                setxy(o, add(xy(o), d));
+                return;
             }
-            j += 1;
+            selected.push((i, bounds))
         }
     }
-    free(rects as *mut c_void);
+    align_items(e.items_edit(), selected, cmd)
+}
+
+#[test]
+fn sheet_stack_and_spacing_keep_item_identity_and_selection_order() {
+    let saved = ACTIVE_SHEET.get();
+    let layout = json::Owned::from_bytes(
+        br#"{"master":[{"id":"a","x":9},{"id":"b","x":4},{"id":"c","x":0},{"id":"d","x":3}]}"#,
+    )
+    .unwrap();
+    let mut e = SheetEditor::new(layout, SHEETS, -1);
+    let bounds = |left: f64| Bounds {
+        valid: true,
+        lo: v(left, 0.),
+        hi: v(left + 1., 1.),
+    };
+    align_items(
+        e.items_edit(),
+        vec![(0, bounds(9.)), (3, bounds(3.)), (2, bounds(0.))],
+        LY_SPREAD_H,
+    );
+    assert_eq!(e.items().at(3).xy().x, 4.5);
+    e.selected[1] = true;
+    e.selected[3] = true;
+    e.stack_items(true);
+    assert_eq!(&e.selected[..4], &[false, false, true, true]);
+    assert_eq!(e.item, 2);
+    let ids = |e: &SheetEditor| {
+        e.items()
+            .children()
+            .map(|item| item.id().to_bytes()[0])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&e), b"acbd");
+    e.stack_items(false);
+    assert_eq!(ids(&e), b"bdac");
+    assert_eq!(&e.selected[..4], &[true, true, false, false]);
+    ACTIVE_SHEET.set(saved)
+}
+
+#[test]
+fn sheet_clipboard_keeps_the_last_good_copy_and_relinks_colliding_pictures() {
+    let saved = ACTIVE_SHEET.get();
+    let layout=json::Owned::from_bytes(br#"{"master":[{"id":"a","kind":"image","imageId":"one","x":2},{"id":"b","kind":"image","imageId":"missing"}]}"#).unwrap();
+    let mut e = SheetEditor::new(layout, SHEETS, -1);
+    let mut store = json::Owned::from_bytes(br#"{"one":"ABC"}"#).unwrap();
+    choose_one(&mut e, 0);
+    assert!(e.copy_rows(store.view()));
+    choose_one(&mut e, 1);
+    assert!(!e.copy_rows(store.view()));
+    assert!(e.clipboard.view().at(0).is(c"id", c"a"));
+    store.edit().set_text(c"one", c"XYZ");
+    e.paste_rows(store.view(), false).unwrap();
+    assert_eq!(e.item, 2);
+    assert_eq!(e.item_view().xy().x, 2.25);
+    assert!(!e.item_view().is(c"id", c"a"));
+    let picture = e.item_view().text(c"imageId");
+    assert_ne!(picture, c"one");
+    assert!(e.layout.view().field(c"_pictures").is(picture, c"ABC"));
+    e.paste_rows(store.view(), true).unwrap();
+    assert_eq!(e.item_view().xy().x, 2.);
+    assert_eq!(e.layout.view().field(c"_pictures").count(), 1);
+    let stamp = e.layout.view().stamp(0);
+    e.clip_images.edit().set_text(c"bad", c"");
+    assert_eq!(e.paste_rows(store.view(), true), Err(PasteError::Pictures));
+    assert_eq!(stamp, e.layout.view().stamp(0));
+    assert_eq!(e.item, 3);
+    ACTIVE_SHEET.set(saved)
 }
 
 #[repr(C)]
@@ -4684,7 +4706,7 @@ unsafe fn popup(e: &mut SheetEditor, button: i32, mut point0: tagPOINT) {
             menu,
             LY_PASTE,
             wide_ptr!("Paste\tCtrl+V"),
-            count(e.clipboard.as_mut_ptr()) > 0,
+            e.clipboard.view().count() > 0,
         );
         pop_command(menu, LY_DUP_ITEMS, wide_ptr!("Duplicate"), n > 0);
         pop_command(menu, LY_REMOVE, wide_ptr!("Remove\tDel"), n > 0);
