@@ -1,4 +1,5 @@
 use crate::*;
+use std::cell::Cell;
 use std::ffi::{CStr, CString};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -589,435 +590,421 @@ pub unsafe extern "C" fn category_defaults(first: *mut i8) {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+const TREE_ID: i32 = 10;
+const SEARCH_ID: i32 = 11;
+
 struct TreeRow {
-    pub item: *mut Json,
-    pub node: *mut c_void,
-    pub parent: i32,
-    pub visible: bool,
-    pub chosen: bool,
-    pub expanded: bool,
+    choice: DefaultChoice,
+    title: Vec<u16>,
+    keywords: Vec<u16>,
+    parent: Option<usize>,
+    visible: Cell<bool>,
+    chosen: Cell<bool>,
+    expanded: Cell<bool>,
+    node: Cell<Option<TreeNode>>,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct DefaultTree {
-    pub layout: DialogFrame,
-    pub tree: *mut c_void,
-    pub rows: [TreeRow; 128],
-    pub n: i32,
-    pub anchor: i32,
-    pub updating: bool,
-    pub search: bool,
-    pub first: *mut i8,
+
+fn search_text<const N: usize>(text: &CStr) -> Vec<u16> {
+    let mut buf = [0; N];
+    write_wide(&mut buf, text);
+    wide_content(&buf).to_vec()
 }
-impl Default for DefaultTree {
-    fn default() -> Self {
+
+impl TreeRow {
+    fn new(item: PlanRef<'_>, parent: Option<usize>) -> Self {
         Self {
-            layout: Default::default(),
-            tree: null_mut(),
-            rows: [Default::default(); 128],
-            n: 0,
-            anchor: 0,
-            updating: false,
-            search: false,
-            first: null_mut(),
+            choice: DefaultChoice::from_entry(item),
+            title: search_text::<256>(item.text(c"label")),
+            keywords: search_text::<4096>(item.text(c"keywords")),
+            parent,
+            visible: Cell::new(false),
+            chosen: Cell::new(false),
+            expanded: Cell::new(false),
+            node: Cell::new(None),
         }
+    }
+
+    fn matches(&self, words: &[&[u16]]) -> bool {
+        words.iter().all(|word| {
+            SearchLocale::User.contains(&self.title, word)
+                || SearchLocale::User.contains(&self.keywords, word)
+        })
     }
 }
 
-unsafe fn row_index(d: *mut DefaultTree, node0: *mut c_void) -> i32 {
-    if node0.is_null() {
-        return -1i32;
+#[derive(Default)]
+struct DefaultRows {
+    items: Vec<TreeRow>,
+    anchor: Cell<Option<usize>>,
+    searching: Cell<bool>,
+}
+
+impl DefaultRows {
+    fn read(sections: PlanRef<'_>) -> Self {
+        let mut rows = Self::default();
+        for group in sections.children() {
+            let parent = rows.items.len();
+            rows.items.push(TreeRow::new(group, None));
+            rows.items.extend(
+                group
+                    .field(c"children")
+                    .children()
+                    .map(|item| TreeRow::new(item, Some(parent))),
+            );
+        }
+        rows
     }
-    {
-        let mut i: i32 = 0;
-        while i < (*d).n {
-            if (*d).rows[i as usize].node == node0 {
-                return i;
+
+    fn parent(&self, row: &TreeRow) -> Option<&TreeRow> {
+        self.items.get(row.parent?)
+    }
+
+    fn filter(&self, query: &[u16]) -> Option<usize> {
+        let words: Vec<_> = query
+            .split(|ch| matches!(*ch, 9 | 10 | 13 | 32))
+            .filter(|word| !word.is_empty())
+            .collect();
+        let searching = !words.is_empty();
+        self.searching.set(searching);
+        self.anchor.set(None);
+        let mut group_match = false;
+        let mut first = None;
+        let mut best = None;
+        for (i, row) in self.items.iter().enumerate() {
+            row.chosen.set(false);
+            row.node.set(None);
+            if row.parent.is_none() {
+                group_match = row.matches(&words);
             }
-            i += 1;
-        }
-    }
-    return -1i32;
-}
-
-unsafe fn tree_cursor(d: *mut DefaultTree) -> i32 {
-    return row_index(
-        d,
-        (SendMessageW(
-            (*d).tree,
-            (4352 + 10) as u32,
-            9u64,
-            (null_mut::<c_void>() as i64),
-        ) as *mut c_void),
-    );
-}
-
-unsafe fn unfolded(d: *mut DefaultTree, i: i32) -> bool {
-    let parent: i32 = (*d).rows[i as usize].parent;
-    return (((*d).rows[i as usize].visible as i32) != 0
-        && (parent < 0
-            || ((SendMessageW(
-                (*d).tree,
-                (4352 + 39) as u32,
-                (*d).rows[parent as usize].node as u64,
-                32i64,
-            ) as u32)
-                & 32u32)
-                != 0));
-}
-
-unsafe fn selected_entries(d: *mut DefaultTree, entries: *mut *mut Json) -> i32 {
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < (*d).n {
-            {
-                let r: *mut TreeRow = (&raw mut (*d).rows as *mut TreeRow).offset(i as isize);
-                if ((*r).visible as i32) != 0
-                    && (*id((*r).item) as i32) != 0
-                    && ((((*r).chosen as i32) != 0 && (unfolded(d, i) as i32) != 0)
-                        || ((*r).parent >= 0
-                            && ((*d).rows[(*r).parent as usize].chosen as i32) != 0))
-                {
-                    if !entries.is_null() {
-                        (*entries.offset(n as isize)) = (*r).item;
-                    }
-                    n += 1;
-                }
+            let show = group_match || (row.parent.is_some() && row.matches(&words));
+            row.visible.set(show);
+            if !show {
+                continue;
             }
-            i += 1;
+            if let Some(parent) = self.parent(row) {
+                parent.visible.set(true);
+            }
+            if (!searching && row.parent.is_some()) || (searching && row.choice.id.is_empty()) {
+                continue;
+            }
+            let exact = words.len() == 1
+                && words[0].len() == row.title.len()
+                && SearchLocale::User.contains(&row.title, words[0]);
+            let score = if exact {
+                2
+            } else if searching && row.parent.is_some() && group_match {
+                1
+            } else {
+                0
+            };
+            if best.is_none_or(|prior| score > prior) {
+                first = Some(i);
+                best = Some(score);
+            }
         }
+        first
     }
-    return n;
-}
 
-unsafe fn tree_detail(h: *mut c_void, d: *mut DefaultTree) {
-    let n: i32 = selected_entries(d, null_mut::<*mut Json>());
-    EnableWindow(GetDlgItem(h, 1), (n > 0) as i32);
-    let mut label: [u16; 256] = [0; 256];
-    if (SendMessageW((*d).tree, (4352 + 5) as u32, 0u64, 0i64) as u32) == 0 {
-        wcscpy(
-            &raw mut label as *mut u16,
-            wide_ptr!("No default settings match your search."),
-        );
-    } else if n > 1 {
-        swprintf(
-            &raw mut label as *mut u16,
-            (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%d sections selected"),
-            n,
-        );
-    } else {
-        wcscpy(
-            &raw mut label as *mut u16,
-            wide_ptr!("Use Ctrl or Shift to select multiple sections."),
-        );
+    fn locate(&self, node: TreeNode) -> Option<usize> {
+        self.items.iter().position(|r| r.node.get() == Some(node))
     }
-    SetDlgItemTextW(h, 12, &raw mut label as *mut u16);
-    InvalidateRect((*d).tree, null_mut::<tagRECT>(), 0);
-}
 
-unsafe fn tree_select(h: *mut c_void, d: *mut DefaultTree, i: i32, ctrl: bool, shift: bool) {
-    if i < 0 || i >= (*d).n {
-        return;
-    }
-    if !ctrl {
+    fn choose(&self, index: usize, ctrl: bool, shift: bool, unfolded: impl Fn(&TreeRow) -> bool) {
+        let Some(row) = self.items.get(index).filter(|row| row.visible.get()) else {
+            return;
+        };
+        if !ctrl {
+            for entry in &self.items {
+                entry.chosen.set(false);
+            }
+        }
+        if let Some(anchor) = self
+            .anchor
+            .get()
+            .filter(|&i| shift && self.items.get(i).is_some_and(&unfolded))
         {
-            let mut k: i32 = 0;
-            while k < (*d).n {
-                (*d).rows[k as usize].chosen = false;
-                k += 1;
-            }
-        }
-    }
-    if (shift as i32) != 0 && (*d).anchor >= 0 && (unfolded(d, (*d).anchor) as i32) != 0 {
-        {
-            let mut k: i32 = if (*d).anchor < i { (*d).anchor } else { i };
-            while k <= (if (*d).anchor > i { (*d).anchor } else { i }) {
-                if unfolded(d, k) {
-                    (*d).rows[k as usize].chosen = true;
+            for entry in &self.items[anchor.min(index)..=anchor.max(index)] {
+                if unfolded(entry) {
+                    entry.chosen.set(true);
                 }
-                k += 1;
             }
+        } else {
+            row.chosen.set(!ctrl || !row.chosen.get());
+            self.anchor.set(Some(index));
         }
-    } else {
-        (*d).rows[i as usize].chosen = !ctrl || !(*d).rows[i as usize].chosen;
-        (*d).anchor = i;
     }
-    (*d).updating = true;
-    (SendMessageW(
-        (*d).tree,
-        (4352 + 11) as u32,
-        9u64,
-        (*d).rows[i as usize].node as i64,
-    ) as i32);
-    (SendMessageW(
-        (*d).tree,
-        (4352 + 20) as u32,
-        0u64,
-        (*d).rows[i as usize].node as i64,
-    ) as i32);
-    (*d).updating = false;
-    tree_detail(h, d);
+
+    fn selected(
+        &self,
+        unfolded: impl Fn(&TreeRow) -> bool,
+    ) -> impl Iterator<Item = &DefaultChoice> {
+        self.items
+            .iter()
+            .filter(move |row| {
+                row.visible.get()
+                    && !row.choice.id.is_empty()
+                    && ((row.chosen.get() && unfolded(row))
+                        || self.parent(row).is_some_and(|p| p.chosen.get()))
+            })
+            .map(|row| &row.choice)
+    }
 }
 
-unsafe fn contains_words(item: *mut Json, words: *mut *mut u16, n: i32) -> bool {
-    if n == 0 {
-        return true;
-    }
-    let mut name: [u16; 256] = [0; 256];
-    let mut terms: [u16; 4096] = [0; 4096];
-    write_wide(&mut name, PlanRef::from_raw(item).text(c"label"));
-    write_wide(&mut terms, PlanRef::from_raw(item).text(c"keywords"));
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            if StrStrIW(&raw mut name as *mut u16, *words.offset(i as isize)).is_null()
-                && StrStrIW(&raw mut terms as *mut u16, *words.offset(i as isize)).is_null()
-            {
-                return false;
-            }
-            i += 1;
-        }
-    }
-    return true;
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TreeNode(i64);
+
+/// The only native tree used here is the SysTreeView32 child of dialog
+/// 222. Its subclass retires the handle before destruction. Keep both the
+/// dialog registration and the child identity in every control operation.
+struct DefaultControl {
+    owner: DialogLink,
+    handle: Cell<*mut c_void>,
 }
 
-unsafe fn tree_filter(h: *mut c_void, d: *mut DefaultTree) {
-    let mut query: [u16; 256] = [0; 256];
-    let mut words: [*mut u16; 128] = [null_mut::<u16>(); 128];
-    let mut ctx: *mut u16 = null_mut::<u16>();
-    GetDlgItemTextW(
-        h,
-        11,
-        &raw mut query as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-    );
-    let mut n: i32 = 0;
-    {
-        let mut word: *mut u16 = wcstok_s(
-            &raw mut query as *mut u16,
-            wide_ptr!(" \t\r\n"),
-            &raw mut ctx,
-        );
-        while (!word.is_null()
-            && n < ((size_of::<[*mut u16; 128]>() / size_of::<*mut u16>()) as i32))
-        {
-            words[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = word;
-            word = wcstok_s(null_mut::<u16>(), wide_ptr!(" \t\r\n"), &raw mut ctx);
-        }
+impl DefaultControl {
+    fn live(&self) -> Option<*mut c_void> {
+        let window = self.owner.window()?;
+        let h = self.handle.get();
+        // SAFETY: the live modal registration owns the tree control.
+        (!h.is_null() && unsafe { GetDlgItem(window.handle, TREE_ID) } == h).then_some(h)
     }
-    (*d).search = n > 0;
-    (*d).updating = true;
-    SendMessageW((*d).tree, 11u32, 0u64, 0i64);
-    (SendMessageW(
-        (*d).tree,
-        (4352 + 1) as u32,
-        0u64,
-        ((-65536i32 as u64) as *mut c_void) as i64,
-    ) as i32);
-    let mut show_group: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < (*d).n {
-            {
-                let r: *mut TreeRow = (&raw mut (*d).rows as *mut TreeRow).offset(i as isize);
-                (*r).node = null_mut::<c_void>();
-                (*r).chosen = false;
-                if (*r).parent < 0 {
-                    show_group = contains_words((*r).item, &raw mut words as *mut *mut u16, n);
-                }
-                (*r).visible = (show_group as i32) != 0
-                    || (contains_words((*r).item, &raw mut words as *mut *mut u16, n) as i32) != 0;
-                if (*r).parent >= 0 && ((*r).visible as i32) != 0 {
-                    (*d).rows[(*r).parent as usize].visible = true;
-                }
+
+    fn selected(&self) -> Option<TreeNode> {
+        let tree = self.live()?;
+        // SAFETY: TVM_GETNEXTITEM with TVGN_CARET needs no input item.
+        let node = unsafe { SendMessageW(tree, 4352 + 10, 9, 0) };
+        (node != 0 && self.live().is_some()).then_some(TreeNode(node))
+    }
+
+    fn expanded(&self, node: TreeNode) -> bool {
+        let Some(tree) = self.live() else {
+            return false;
+        };
+        // SAFETY: TVM_GETITEMSTATE uses the current population's item token.
+        unsafe { SendMessageW(tree, 4352 + 39, node.0 as u64, 32) & 32 != 0 }
+    }
+
+    fn select(&self, node: TreeNode) {
+        if let Some(tree) = self.live() {
+            // SAFETY: select and scroll use only an opaque HTREEITEM.
+            unsafe { SendMessageW(tree, 4352 + 11, 9, node.0) };
+            if self.live() == Some(tree) {
+                unsafe { SendMessageW(tree, 4352 + 20, 0, node.0) };
             }
-            i += 1;
         }
     }
-    let mut first: i32 = -1i32;
-    let mut best: i32 = -1i32;
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < (*d).n {
-            {
-                let r: *mut TreeRow = (&raw mut (*d).rows as *mut TreeRow).offset(i as isize);
-                if !(*r).visible {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let mut text0: [u16; 256] = [0; 256];
-                write_wide(&mut text0, PlanRef::from_raw((*r).item).text(c"label"));
-                let parent: *mut c_void = if (*r).parent >= 0 {
-                    (*d).rows[(*r).parent as usize].node
-                } else {
-                    ((-65536i32 as u64) as *mut c_void)
-                };
-                let mut insert: tagTVINSERTSTRUCTW = tagTVINSERTSTRUCTW {
-                    hParent: parent,
-                    hInsertAfter: (-65534i32 as u64) as *mut c_void,
-                    ..zeroed()
-                };
-                insert.anon.item = tagTVITEMW {
-                    mask: (1 | 4) as u32,
-                    pszText: &raw mut text0 as *mut u16,
-                    lParam: i as i64,
+
+    fn expand(&self, node: TreeNode) {
+        if let Some(tree) = self.live() {
+            // SAFETY: TVM_EXPAND on a row of the active tree.
+            unsafe { SendMessageW(tree, 4352 + 2, 2, node.0) };
+        }
+    }
+
+    fn clear(&self) {
+        if let Some(tree) = self.live() {
+            // SAFETY: TVI_ROOT removes all rows, without an item pointer.
+            unsafe { SendMessageW(tree, 4352 + 1, 0, -65536) };
+        }
+    }
+
+    fn insert(&self, parent: Option<TreeNode>, text: &[u16], tag: i64) -> Option<TreeNode> {
+        let tree = self.live()?;
+        let mut title: Vec<_> = text.iter().copied().chain([0]).collect();
+        let mut insert = tagTVINSERTSTRUCTW {
+            hParent: parent.map_or(-65536, |node| node.0) as *mut c_void,
+            hInsertAfter: -65534i64 as *mut c_void,
+            anon: tagTVINSERTSTRUCTWPart0 {
+                item: tagTVITEMW {
+                    mask: 1 | 4,
+                    pszText: title.as_mut_ptr(),
+                    lParam: tag,
                     ..Default::default()
-                };
-                (*r).node =
-                    SendMessageW((*d).tree, (4352 + 50) as u32, 0u64, &raw mut insert as i64)
-                        as *mut c_void;
-                if (((*r).parent < 0 || ((*d).search as i32) != 0)
-                    && (!(*d).search || (*id((*r).item) as i32) != 0))
-                {
-                    let mut score: i32 = 0;
-                    if ((*d).search as i32) != 0
-                        && (*r).parent >= 0
-                        && (contains_words(
-                            (*d).rows[(*r).parent as usize].item,
-                            &raw mut words as *mut *mut u16,
-                            n,
-                        ) as i32)
-                            != 0
-                    {
-                        score = 1;
-                    }
-                    if ((*d).search as i32) != 0
-                        && n == 1
-                        && _wcsicmp(words[0], &raw mut text0 as *mut u16) == 0
-                    {
-                        score = 2;
-                    }
-                    if score > best {
-                        first = i;
-                        best = score;
-                    }
-                }
-            }
-            i += 1;
-        }
+                },
+            },
+        };
+        // SAFETY: TVM_INSERTITEMW copies the terminated title synchronously.
+        // Its user data is a checked generation and row, never an address.
+        let node = unsafe { SendMessageW(tree, 4352 + 50, 0, &raw mut insert as i64) };
+        (node != 0 && self.live() == Some(tree)).then_some(TreeNode(node))
     }
-    {
-        let mut i: i32 = 0;
-        while i < (*d).n {
-            {
-                let r: *mut TreeRow = (&raw mut (*d).rows as *mut TreeRow).offset(i as isize);
-                if (!(*r).node.is_null()
-                    && (*r).parent < 0
-                    && (((*r).expanded as i32) != 0 || ((*d).search as i32) != 0))
-                {
-                    (SendMessageW((*d).tree, (4352 + 2) as u32, 2u64, (*r).node as i64) as i32);
-                }
-            }
-            i += 1;
-        }
-    }
-    (*d).anchor = -1i32;
-    (*d).updating = false;
-    tree_select(h, d, first, false, false);
-    SendMessageW((*d).tree, 11u32, 1u64, 0i64);
-    tree_detail(h, d);
-}
 
-unsafe fn edit_selected(h: *mut c_void, d: *mut DefaultTree) {
-    let mut wanted: [*mut Json; 128] = [null_mut::<Json>(); 128];
-    let n: i32 = selected_entries(d, &raw mut wanted as *mut *mut Json);
-    if n == 0 {
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            if strcmp(id(wanted[i as usize]), c"layers".as_ptr().cast_mut()) == 0 {
-                EndDialog(h, 1i64);
-                panel(P_LAYERS);
-                return;
-            }
-            i += 1;
-        }
-    }
-    let choices: Vec<_> = wanted
-        .iter()
-        .take(n as usize)
-        .map(|&item| DefaultChoice::from_entry(PlanRef::from_raw(item)))
-        .collect();
-    if let [choice] = choices.as_slice() {
-        edit_default_section(&choice.id);
-    } else {
-        batch_defaults(h, &choices);
-    }
-    SetFocus((*d).tree);
-}
-
-unsafe extern "C" fn defaults_tree_input(
-    tree: *mut c_void,
-    msg: u32,
-    wp: u64,
-    lp: i64,
-    sid: u64,
-    data: u64,
-) -> i64 {
-    let d: *mut DefaultTree = data as *mut DefaultTree;
-    if msg == 130u32 {
-        RemoveWindowSubclass(tree, defaults_tree_input, sid);
-    }
-    if msg == 513u32 {
-        let mut ht: tagTVHITTESTINFO = tagTVHITTESTINFO {
+    fn hit(&self, position: i64) -> Option<TreeNode> {
+        let tree = self.live()?;
+        let mut hit = tagTVHITTESTINFO {
             pt: tagPOINT {
-                x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
-                y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
+                x: position as i16 as i32,
+                y: (position >> 16) as i16 as i32,
             },
             ..Default::default()
         };
-        (SendMessageW(tree, (4352 + 17) as u32, 0u64, &raw mut ht as i64) as *mut c_void);
-        if !ht.hItem.is_null() && (ht.flags & (((4 | 2) | 32) as u32)) != 0 {
-            SetFocus(tree);
-            tree_select(
-                GetParent(tree),
-                d,
-                row_index(d, ht.hItem),
-                (wp & 8u64) != 0u64,
-                (wp & 4u64) != 0u64,
-            );
-            return 0i64;
+        // SAFETY: the hit test writes one complete, local TVHITTESTINFO.
+        unsafe { SendMessageW(tree, 4352 + 17, 0, &raw mut hit as i64) };
+        (!hit.hItem.is_null() && hit.flags & (4 | 2 | 32) != 0 && self.live() == Some(tree))
+            .then_some(TreeNode(hit.hItem as i64))
+    }
+
+    fn redraw(&self, enabled: bool) {
+        if let Some(tree) = self.live() {
+            // SAFETY: WM_SETREDRAW takes only a boolean.
+            unsafe { SendMessageW(tree, 11, u64::from(enabled), 0) };
         }
     }
-    if msg == 256u32 {
-        if (wp == 70u64 && (GetKeyState(17) as i32) < 0) {
-            SetFocus(GetDlgItem(GetParent(tree), 11));
-            SendDlgItemMessageW(GetParent(tree), 11, 177u32, 0u64, -1i32 as i64);
-            return 0i64;
-        }
-        if wp == 32u64 {
-            tree_select(GetParent(tree), d, tree_cursor(d), true, false);
-            return 0i64;
-        }
-    }
-    return DefSubclassProc(tree, msg, wp, lp);
 }
 
-unsafe extern "C" fn defaults_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut d: *mut DefaultTree = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut DefaultTree);
-    if msg == 272u32 {
-        static anchors: [DialogAnchor; 6] = [
+struct RedrawTree<'a>(&'a DefaultControl);
+impl Drop for RedrawTree<'_> {
+    fn drop(&mut self) {
+        self.0.redraw(true);
+    }
+}
+
+struct DefaultTree {
+    initial: Option<CString>,
+    rows: DefaultRows,
+    control: std::cell::OnceCell<DefaultControl>,
+    layout: Cell<DialogFrame>,
+    generation: Cell<u32>,
+    busy: Cell<bool>,
+    pending_filter: Cell<bool>,
+}
+
+impl DefaultTree {
+    fn new(items: PlanRef<'_>, initial: Option<CString>) -> Self {
+        Self {
+            initial,
+            rows: DefaultRows::read(items),
+            control: Default::default(),
+            layout: Default::default(),
+            generation: Cell::new(0),
+            busy: Cell::new(false),
+            pending_filter: Cell::new(false),
+        }
+    }
+
+    fn unfolded(&self, row: &TreeRow) -> bool {
+        if !row.visible.get() {
+            return false;
+        }
+        let Some(parent) = self.rows.parent(row) else {
+            return true;
+        };
+        self.control
+            .get()
+            .zip(parent.node.get())
+            .is_some_and(|(tree, node)| tree.expanded(node))
+    }
+
+    fn detail(&self, window: DialogWindow<'_>) {
+        let count = self.rows.selected(|row| self.unfolded(row)).count();
+        window.enable_child(1, count > 0);
+        if !self.rows.items.iter().any(|row| row.node.get().is_some()) {
+            window.child_text(12, wide_str!("No default settings match your search."));
+        } else if count > 1 {
+            let text: Vec<_> = format!("{count} sections selected")
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            window.child_text(12, &text);
+        } else {
+            window.child_text(
+                12,
+                wide_str!("Use Ctrl or Shift to select multiple sections."),
+            );
+        }
+        window.invalidate_child(TREE_ID);
+    }
+
+    fn select(&self, window: DialogWindow<'_>, index: usize, ctrl: bool, shift: bool) {
+        let Some(tree) = self.control.get() else {
+            return;
+        };
+        let Some(node) = self.rows.items.get(index).and_then(|r| r.node.get()) else {
+            return;
+        };
+        self.rows
+            .choose(index, ctrl, shift, |row| self.unfolded(row));
+        tree.select(node);
+        self.detail(window);
+    }
+
+    fn filter(&self, window: DialogWindow<'_>, query: &[u16]) {
+        let Some(tree) = self.control.get() else {
+            return;
+        };
+        let Some(generation) = self.generation.get().checked_add(1) else {
+            return;
+        };
+        self.generation.set(generation);
+        let first = self.rows.filter(query);
+        tree.redraw(false);
+        {
+            let _redraw = RedrawTree(tree);
+            tree.clear();
+            for (index, row) in self.rows.items.iter().enumerate() {
+                if !row.visible.get() {
+                    continue;
+                }
+                if tree.live().is_none() {
+                    return;
+                }
+                let parent = self.rows.parent(row).and_then(|p| p.node.get());
+                if row.parent.is_some() && parent.is_none() {
+                    continue;
+                }
+                let Some(tag) = control_tag(generation, index) else {
+                    break;
+                };
+                row.node.set(tree.insert(parent, &row.title, tag));
+            }
+            for row in &self.rows.items {
+                if row.parent.is_none() && (row.expanded.get() || self.rows.searching.get()) {
+                    if let Some(node) = row.node.get() {
+                        tree.expand(node);
+                    }
+                }
+            }
+            if let Some(first) = first {
+                self.select(window, first, false, false);
+            }
+        }
+        self.detail(window);
+    }
+
+    // A synchronous control message can trigger another search. Finish
+    // the current dispatch before reading the latest requested text.
+    fn dispatch(&self, window: DialogWindow<'_>, action: impl FnOnce() -> i64) -> i64 {
+        if self.busy.get() || !window.is_live() {
+            return 0;
+        }
+        let _busy = TemporaryCell::new(&self.busy, true);
+        let result = action();
+        let mut previous: Option<Vec<u16>> = None;
+        while self.pending_filter.replace(false) && window.is_live() {
+            let mut buf = [0; 256];
+            let Some(text) = window.read_child(SEARCH_ID, &mut buf) else {
+                break;
+            };
+            if previous.as_deref() == Some(text) {
+                break;
+            }
+            previous = Some(text.to_vec());
+            self.filter(window, text);
+        }
+        result
+    }
+
+    /// # Safety
+    /// Use the defaults dialog template on the editor thread. The ticket
+    /// is registered until the native modal dispatch has returned.
+    unsafe fn initialize(&self, window: DialogWindow<'_>, ticket: u64) {
+        static ANCHORS: [DialogAnchor; 6] = [
             DialogAnchor {
-                id: 10,
+                id: TREE_ID,
                 flags: GROW_X | GROW_Y,
             },
             DialogAnchor {
-                id: 11,
+                id: SEARCH_ID,
                 flags: GROW_X,
             },
             DialogAnchor {
@@ -1037,189 +1024,378 @@ unsafe extern "C" fn defaults_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
                 flags: MOVE_X | MOVE_Y,
             },
         ];
-        d = lp as *mut DefaultTree;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        (*d).layout = dialog_layout(h, &anchors);
-        SendDlgItemMessageW(h, 11, 197u32, 255u64, 0i64);
-        SendDlgItemMessageW(
-            h,
-            11,
-            (5376 + 1) as u32,
-            1u64,
-            wide_ptr!("Search default settings") as i64,
-        );
-        (*d).tree = GetDlgItem(h, 10);
-        (SendMessageW((*d).tree, (4352 + 44) as u32, 4u64, 4i64) as u32);
-        SetWindowSubclass((*d).tree, defaults_tree_input, 1u64, d as u64);
-        let items: *mut Json = get(scene_library().data, c"defaultSections".as_ptr().cast_mut());
+        self.layout
+            .set(unsafe { dialog_layout(window.handle, &ANCHORS) });
+        if !window.is_live() {
+            return;
+        }
+        window.edit_limit(SEARCH_ID, 255);
+        // SAFETY: the edit control displays this static cue even on focus.
+        if !window.is_live() {
+            return;
+        }
+        unsafe {
+            SendDlgItemMessageW(
+                window.handle,
+                SEARCH_ID,
+                5376 + 1,
+                1,
+                wide_ptr!("Search default settings") as i64,
+            )
+        };
+        if !window.is_live() {
+            return;
+        }
+        let handle = unsafe { GetDlgItem(window.handle, TREE_ID) };
+        if handle.is_null()
+            || self
+                .control
+                .set(DefaultControl {
+                    owner: window.link(),
+                    handle: Cell::new(handle),
+                })
+                .is_err()
         {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(items) {
-                {
-                    let parent: i32 = (*d).n;
-                    if parent == 128 {
-                        break 'cycle1;
-                    }
-                    let entry: *mut Json = at(items, i);
-                    let children: *mut Json = get(entry, c"children".as_ptr().cast_mut());
-                    (*d).rows[{
-                        let old = (*d).n;
-                        (*d).n += 1;
-                        old
-                    } as usize] = TreeRow {
-                        item: entry,
-                        parent: -1i32,
-                        ..Default::default()
-                    };
-                    {
-                        let mut j: i32 = 0;
-                        'cycle2: while j < count(children) {
-                            {
-                                if (*d).n == 128 {
-                                    break 'cycle2;
-                                }
-                                (*d).rows[{
-                                    let old = (*d).n;
-                                    (*d).n += 1;
-                                    old
-                                } as usize] = TreeRow {
-                                    item: at(children, j),
-                                    parent: parent,
-                                    ..Default::default()
-                                };
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                i += 1;
-            }
+            window.end(false);
+            return;
         }
-        tree_filter(h, d);
-        if !(*d).first.is_null() {
+        // SAFETY: no Rust address is stored on the tree. The subclass
+        // uses this thread's registration and retires it on WM_NCDESTROY.
+        if unsafe { SetWindowSubclass(handle, defaults_tree_input, 1, ticket) } == 0 {
+            window.end(false);
+            return;
+        }
+        let Some(tree) = self.control.get() else {
+            return;
+        };
+        if tree.live().is_none() {
+            return;
+        }
+        unsafe { SendMessageW(handle, 4352 + 44, 4, 4) };
+        let mut query = [0; 256];
+        let Some(text) = window.read_child(SEARCH_ID, &mut query) else {
+            return;
+        };
+        self.filter(window, text);
+        if let Some(key) = &self.initial {
+            if let Some((index, row)) = self
+                .rows
+                .items
+                .iter()
+                .enumerate()
+                .find(|(_, r)| &r.choice.id == key)
             {
-                let mut i: i32 = 0;
-                'cycle3: while i < (*d).n {
-                    {
-                        let row: *mut TreeRow =
-                            (&raw mut (*d).rows as *mut TreeRow).offset(i as isize);
-                        if !is((*row).item, c"id".as_ptr().cast_mut(), (*d).first) {
-                            {
-                                i += 1;
-                                continue 'cycle3;
-                            }
-                        }
-                        if (*row).parent >= 0 {
-                            (SendMessageW(
-                                (*d).tree,
-                                (4352 + 2) as u32,
-                                2u64,
-                                (*d).rows[(*row).parent as usize].node as i64,
-                            ) as i32);
-                        }
-                        tree_select(h, d, i, false, false);
-                        (SendMessageW((*d).tree, (4352 + 20) as u32, 0u64, (*row).node as i64)
-                            as i32);
-                        break 'cycle3;
+                if let Some(parent) = self.rows.parent(row) {
+                    parent.expanded.set(true);
+                    if let Some(node) = parent.node.get() {
+                        tree.expand(node);
                     }
-                    i += 1;
                 }
+                self.select(window, index, false, false);
             }
         }
-        SetFocus(GetDlgItem(h, 11));
-        return 0i64;
+        window.focus_child(SEARCH_ID);
     }
-    if d.is_null() {
-        return 0i64;
-    }
-    if resize_dialog(h, (*d).layout, msg, wp, lp) {
-        return 1i64;
-    }
-    if msg == 78u32 && wp == 10u64 && !(*d).updating {
-        let n: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*n).code == (-451i32 as u32) {
-            tree_select(
-                h,
-                d,
-                tree_cursor(d),
-                ((GetKeyState(17) as i32) < 0),
-                ((GetKeyState(16) as i32) < 0),
-            );
-        } else if (*n).code == (-455i32 as u32) {
-            let ev: *mut tagNMTREEVIEWW = n as *mut tagNMTREEVIEWW;
-            let i: i32 = row_index(d, (*ev).itemNew.hItem);
-            if i >= 0 && !(*d).search {
-                (*d).rows[i as usize].expanded = (*ev).action == 2u32;
-            }
-            tree_detail(h, d);
-        } else if (*n).code == (-12i32 as u32) {
-            let ev: *mut tagNMTVCUSTOMDRAW = n as *mut tagNMTVCUSTOMDRAW;
-            let mut result: i64 = 0i64;
-            if (*ev).nmcd.dwDrawStage == 1u32 {
-                result = 32i64;
-            } else if (*ev).nmcd.dwDrawStage == ((65536 | 1) as u32) {
-                let i: i32 = (*ev).nmcd.lItemlParam as i32;
-                if i >= 0 && i < (*d).n {
-                    (*ev).nmcd.uItemState &= !1 as u32;
-                    (*ev).clrText = ui_colors().text;
-                    (*ev).clrTextBk = if ((*d).rows[i as usize].chosen as i32) != 0 {
-                        ui_colors().pressed
-                    } else {
-                        ui_colors().field
-                    };
-                    result = 2i64;
-                }
-            }
-            SetWindowLongPtrW(h, 0, result);
-            return 1i64;
-        } else if (*n).code == (-3i32 as u32) || (*n).code == (-4i32 as u32) {
-            let i: i32 = tree_cursor(d);
-            if (i < 0 || ((*n).code == (-3i32 as u32) && (*id((*d).rows[i as usize].item)) == 0)) {
-                return 0i64;
-            }
-            if (*n).code == (-3i32 as u32) {
-                tree_select(h, d, i, false, false);
-            }
-            edit_selected(h, d);
-            SetWindowLongPtrW(h, 0, 1i64);
+
+    /// # Safety
+    /// Called by the registered modal dispatcher on the editor thread.
+    unsafe fn edit(&self, window: DialogWindow<'_>) {
+        let wanted: Vec<_> = self
+            .rows
+            .selected(|row| self.unfolded(row))
+            .cloned()
+            .collect();
+        if wanted.is_empty() || !window.is_live() || self.pending_filter.get() {
+            return;
+        }
+        if wanted.iter().any(|entry| entry.id.as_c_str() == c"layers") {
+            window.end(true);
+            unsafe { panel(P_LAYERS) };
+            return;
+        }
+        if let [choice] = wanted.as_slice() {
+            unsafe { edit_default_section(&choice.id) };
         } else {
-            return 0i64;
+            unsafe { batch_defaults(window.handle, &wanted) };
         }
-        return 1i64;
+        if self.control.get().and_then(DefaultControl::live).is_some() {
+            window.focus_child(TREE_ID);
+        }
     }
-    if msg != 273u32 {
-        return 0i64;
+
+    fn input(&self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> bool {
+        let Some(tree) = self.control.get() else {
+            return false;
+        };
+        if self.busy.get() {
+            return false;
+        }
+        if msg == 513 {
+            return self.dispatch(window, || {
+                let Some(index) = tree.hit(lp).and_then(|node| self.rows.locate(node)) else {
+                    return 0;
+                };
+                window.focus_child(TREE_ID);
+                self.select(window, index, wp & 8 != 0, wp & 4 != 0);
+                1
+            }) != 0;
+        }
+        if msg == 256 && wp == 70 && unsafe { GetKeyState(17) } < 0 {
+            window.focus_edit(SEARCH_ID, true);
+            return true;
+        }
+        if msg == 256 && wp == 32 {
+            self.dispatch(window, || {
+                if let Some(index) = tree.selected().and_then(|node| self.rows.locate(node)) {
+                    self.select(window, index, true, false);
+                }
+                0
+            });
+            return true;
+        }
+        false
     }
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    if cmd == 11 && ((((wp >> 16) & 65535u64) as u16) as i32) == 768 {
-        tree_filter(h, d);
-    } else if cmd == 1 {
-        edit_selected(h, d);
-    } else if cmd == 2 {
-        EndDialog(h, 2i64);
-    } else if cmd == 13 {
-        native_prompt(h, wide_ptr!("Search by category, setting or field name. Select a category to edit its sections together, or hold Ctrl or Shift to select several sections. Use OK in the editor to save changes in the plan. Manage room types, text styles and note types individually."), wide_ptr!("Default Settings"),  (0 | 64) as u32 );
-    } else {
-        return 0i64;
+
+    fn notification_result(&self, window: DialogWindow<'_>, result: i64) -> i64 {
+        if window.is_live() {
+            // SAFETY: offset zero is DWLP_MSGRESULT for this modal dialog.
+            unsafe { SetWindowLongPtrW(window.handle, 0, result) };
+        }
+        1
     }
-    return 1i64;
+
+    fn event_row(&self, node: *mut c_void, tag: i64) -> Option<usize> {
+        let index = control_index(tag, self.generation.get(), self.rows.items.len())?;
+        (self.rows.items[index].node.get() == Some(TreeNode(node as i64))).then_some(index)
+    }
+
+    /// # Safety
+    /// lp is the current WM_NOTIFY payload. The sending tree supplies
+    /// TVN notifications as NMTREEVIEWW and NM_CUSTOMDRAW as writable
+    /// NMTVCUSTOMDRAW. Do not retain these addresses across messages.
+    unsafe fn notify(&self, window: DialogWindow<'_>, lp: i64) -> i64 {
+        if lp == 0 {
+            return 0;
+        }
+        let Some(tree) = self.control.get() else {
+            return 0;
+        };
+        let Some(handle) = tree.live() else {
+            return 0;
+        };
+        let header = unsafe { (lp as *const tagNMHDR).read() };
+        if header.hwndFrom != handle || header.idFrom != TREE_ID as u64 {
+            return 0;
+        }
+        match header.code as i32 {
+            -451 | -455 => {
+                let event = lp as *const tagNMTREEVIEWW;
+                let (node, tag) = unsafe { ((*event).itemNew.hItem, (*event).itemNew.lParam) };
+                let Some(index) = self.event_row(node, tag) else {
+                    return 0;
+                };
+                if header.code as i32 == -451 {
+                    if tree.selected() == Some(TreeNode(node as i64)) {
+                        // SAFETY: read the command's current keyboard modifiers.
+                        let (ctrl, shift) = unsafe { (GetKeyState(17) < 0, GetKeyState(16) < 0) };
+                        self.select(window, index, ctrl, shift);
+                    }
+                } else {
+                    if !self.rows.searching.get() {
+                        self.rows.items[index]
+                            .expanded
+                            .set(unsafe { (*event).action } == 2);
+                    }
+                    self.detail(window);
+                }
+                1
+            }
+            -12 => {
+                let event = lp as *mut tagNMTVCUSTOMDRAW;
+                let result = match unsafe { (*event).nmcd.dwDrawStage } {
+                    1 => 32,
+                    65537 => {
+                        let (node, tag) = unsafe {
+                            (
+                                (*event).nmcd.dwItemSpec as *mut c_void,
+                                (*event).nmcd.lItemlParam,
+                            )
+                        };
+                        let Some(index) = self.event_row(node, tag) else {
+                            return self.notification_result(window, 0);
+                        };
+                        let chosen = self.rows.items[index].chosen.get();
+                        let colors = ui_colors();
+                        // SAFETY: only update the colors and selection flag
+                        // for the validated item in this drawing notification.
+                        unsafe {
+                            (*event).nmcd.uItemState &= !1;
+                            (*event).clrText = colors.text;
+                            (*event).clrTextBk = if chosen { colors.pressed } else { colors.field };
+                        }
+                        2
+                    }
+                    _ => 0,
+                };
+                self.notification_result(window, result)
+            }
+            -3 | -4 => {
+                let Some(index) = tree.selected().and_then(|node| self.rows.locate(node)) else {
+                    return 0;
+                };
+                if header.code as i32 == -3 {
+                    if self.rows.items[index].choice.id.is_empty() {
+                        return 0;
+                    }
+                    self.select(window, index, false, false);
+                }
+                unsafe { self.edit(window) };
+                self.notification_result(window, 1)
+            }
+            _ => 0,
+        }
+    }
+
+    /// # Safety
+    /// The registered Windows dialog dispatcher lends native payloads
+    /// for this message only.
+    unsafe fn message(
+        &self,
+        window: DialogWindow<'_>,
+        ticket: u64,
+        msg: u32,
+        wp: u64,
+        lp: i64,
+    ) -> i64 {
+        if msg == 273 && wp as u16 == 2 {
+            window.end(false);
+            return 1;
+        }
+        if msg == 273 && wp as u16 == SEARCH_ID as u16 && (wp >> 16) as u16 == 768 {
+            self.pending_filter.set(true);
+            self.dispatch(window, || 0);
+            return 1;
+        }
+        self.dispatch(window,||{
+            if msg==272 {
+                unsafe{self.initialize(window,ticket)};
+                return 0;
+            }
+            if unsafe{resize_dialog(window.handle,self.layout.get(),msg,wp,lp)} {return 1;}
+            if msg==78 && wp==TREE_ID as u64 {
+                return unsafe{self.notify(window,lp)};
+            }
+            if msg!=273 {return 0;}
+            match wp as u16 {
+                1=>unsafe{self.edit(window)},
+                13=>{
+                    unsafe{native_prompt(window.handle,wide_ptr!("Search by category, setting or field name. Select a category to edit its sections together, or hold Ctrl or Shift to select several sections. Use OK in the editor to save changes in the plan. Manage room types, text styles and note types individually."),wide_ptr!("Default Settings"),64)};
+                }
+                _=>return 0,
+            }
+            1
+        })
+    }
 }
 
+/// # Safety
+/// Windows invokes this subclass on the creating thread. A retired or
+/// foreign ticket can only continue with the original control procedure.
+unsafe extern "C" fn defaults_tree_input(
+    tree: *mut c_void,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+    sid: u64,
+    ticket: u64,
+) -> i64 {
+    let state =
+        InspectorContext::<DefaultTree>::lookup(std::ptr::without_provenance_mut(ticket as usize));
+    let control = state.as_ref().and_then(|d| d.control.get());
+    if msg == 130 {
+        if let Some(control) = control.filter(|c| c.handle.get() == tree) {
+            control.handle.set(null_mut());
+        }
+        unsafe { RemoveWindowSubclass(tree, defaults_tree_input, sid) };
+    } else if matches!(msg, 513 | 256) {
+        if let (Some(state), Some(control)) = (&state, control.filter(|c| c.live() == Some(tree))) {
+            if let Some(window) = control.owner.window() {
+                if state.input(window, msg, wp, lp) || control.live() != Some(tree) {
+                    return 0;
+                }
+            }
+        }
+    }
+    unsafe { DefSubclassProc(tree, msg, wp, lp) }
+}
+
+/// # Safety
+/// Run with the editor UI and its scene library on the editor thread.
+/// An optional initial section must be a readable terminated key.
 #[no_mangle]
 pub unsafe extern "C" fn default_settings(first: *mut i8) {
-    let mut d: DefaultTree = DefaultTree {
-        first: first,
-        ..Default::default()
+    if !on_editor_thread() {
+        return;
+    }
+    let initial = (!first.is_null()).then(|| unsafe { CStr::from_ptr(first) }.to_owned());
+    let items = unsafe { PlanRef::from_raw(scene_library().data) }.field(c"defaultSections");
+    let state = std::rc::Rc::new(DefaultTree::new(items, initial));
+    let Some(callback) = InspectorContext::register(state.clone()) else {
+        return;
     };
-    native_dialog(
-        app().instance.get(),
-        (222u16 as u64) as *mut u16,
-        app().main.get(),
-        defaults_proc,
-        &raw mut d as i64,
+    let ticket = callback.token().addr() as u64;
+    // SAFETY: the ticket stays registered until the modal call returns.
+    // Nested calls pin the Rust state independently of window destruction.
+    unsafe {
+        run_dialog(app().main.get(), 222, move |window, msg, wp, lp| {
+            state.message(window, ticket, msg, wp, lp)
+        })
+    };
+}
+
+#[test]
+fn default_search_preserves_ranking_group_visibility_and_ranges() {
+    let items=json::Owned::from_bytes(br#"[
+        {"label":"Doors","children":[{"id":"a","label":"Interior door","keywords":"room"},{"id":"b","label":"Doorway"}]},
+        {"label":"Floors","children":[{"id":"c","label":"Height","keywords":"ceiling bedroom"}]},
+        {"id":"d","label":"Doors"}
+    ]"#).unwrap();
+    let rows = DefaultRows::read(items.view());
+    std::mem::drop(items);
+    let query = |s: &str| rows.filter(&s.encode_utf16().collect::<Vec<_>>());
+    assert_eq!(query("DoOrS"), Some(5));
+    assert!(rows.items[2].visible.get());
+    assert_eq!(query(" \t ceiLING   bedRoom"), Some(4));
+    assert!(rows.items[3].visible.get());
+    assert!(!rows.items[0].visible.get());
+    assert_eq!(query("unknown"), None);
+    assert_eq!(query(""), Some(0));
+    rows.choose(1, false, false, |_| true);
+    rows.choose(4, false, true, |_| true);
+    let selected = |row: &TreeRow| row.parent != Some(0);
+    assert_eq!(
+        rows.selected(selected)
+            .map(|r| r.id.as_c_str())
+            .collect::<Vec<_>>(),
+        [c"c"]
     );
+    rows.choose(0, true, false, selected);
+    assert_eq!(
+        rows.selected(selected)
+            .map(|r| r.id.as_c_str())
+            .collect::<Vec<_>>(),
+        [c"a", c"b", c"c"]
+    );
+}
+
+#[test]
+fn stale_tree_tags_cannot_target_a_reused_tree_handle() {
+    let sections = json::Owned::from_bytes(br#"[{"id":"first"},{"id":"second"}]"#).unwrap();
+    let tree = DefaultTree::new(sections.view(), None);
+    tree.generation.set(2);
+    let handle = std::ptr::without_provenance_mut(40);
+    tree.rows.items[1].node.set(Some(TreeNode(40)));
+    assert_eq!(tree.event_row(handle, control_tag(1, 1).unwrap()), None);
+    assert_eq!(tree.event_row(handle, control_tag(2, 0).unwrap()), None);
+    assert_eq!(tree.event_row(handle, control_tag(2, 1).unwrap()), Some(1));
 }

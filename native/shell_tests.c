@@ -2828,9 +2828,26 @@ static void tree_click_row(HWND tree, HTREEITEM item, WPARAM keys) {
     SendMessageW(tree, WM_LBUTTONDOWN, keys | MK_LBUTTON, MAKELPARAM(r.left + 2, (r.bottom + r.top) / 2));
     SendMessageW(tree, WM_LBUTTONUP, keys, MAKELPARAM(r.left + 2, (r.bottom + r.top) / 2));
 }
+static LRESULT CALLBACK defaults_nested_search(HWND tree, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id0,
+                                               DWORD_PTR data) {
+    if (id0 == 86 && msg == TVM_INSERTITEMW && !*(bool *)data) {
+        *(bool *)data = true;
+        CHECK(SetDlgItemTextW(GetParent(tree), 11, L"pocket"));
+    }
+    return DefSubclassProc(tree, msg, wp, lp);
+}
+
 static int browse_defaults(HWND h) {
     HWND tree = GetDlgItem(h, 10);
     CHECK(tree && TreeView_GetCount(tree) > 77);
+    bool nested_search = false;
+    CHECK(SetWindowSubclass(tree, defaults_nested_search, 86, (DWORD_PTR)&nested_search));
+    CHECK(SetDlgItemTextW(h, 11, L"cabinets"));
+    CHECK(nested_search && RemoveWindowSubclass(tree, defaults_nested_search, 86));
+    wchar_t nested_result[128] = {0};
+    TVITEMW nested_row = {.mask = TVIF_TEXT, .hItem = TreeView_GetSelection(tree),
+                          .pszText = nested_result, .cchTextMax = COUNT(nested_result)};
+    CHECK(nested_row.hItem && TreeView_GetItem(tree, &nested_row) && !wcscmp(nested_result, L"Pocket Door"));
     CHECK(SetDlgItemTextW(h, 11, L"nonexistent-name-834"));
     CHECK(!TreeView_GetCount(tree) && !IsWindowEnabled(GetDlgItem(h, IDOK)));
     default_query(h, L"ceiLing HEIGHT", L"Floor Defaults");
