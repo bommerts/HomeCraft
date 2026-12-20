@@ -354,6 +354,10 @@ impl DrawingObject {
 pub(crate) struct UiFont(DrawingObject);
 
 impl UiFont {
+    pub(crate) fn from_logfont(font: tagLOGFONTW) -> Option<Self> {
+        DrawingObject::from_logfont(font).map(Self)
+    }
+
     pub(crate) fn new(
         height: i32,
         rotation: i32,
@@ -568,6 +572,26 @@ impl TextRun<'_> {
                 &mut bounds,
                 4 | 32 | 2048 | 32768,
             ) > 0
+        }
+    }
+
+    pub(crate) fn clipped(&self, at: tagPOINT, mut clip: tagRECT, text: &[u16]) -> bool {
+        let Ok(n) = u32::try_from(text.len()) else {
+            return false;
+        };
+        // SAFETY: ETO_CLIPPED reads only this local rectangle, the
+        // supplied UTF-16 run and the font selected by this guard.
+        unsafe {
+            ExtTextOutW(
+                self.saved.dc(),
+                at.x,
+                at.y,
+                4,
+                &mut clip,
+                text.as_ptr().cast_mut(),
+                n,
+                null_mut(),
+            ) != 0
         }
     }
 
@@ -1839,6 +1863,14 @@ impl SavedDc {
 
     pub(crate) fn centered(&mut self, rect: tagRECT, ink: u32, text: &[u16]) {
         draw_centered(self, rect, ink, text, false);
+    }
+
+    pub(crate) fn focus_rectangle(&mut self, mut bounds: tagRECT) {
+        // SAFETY: the saved DC is live and the local rectangle is
+        // borrowed only for this synchronous drawing operation.
+        unsafe {
+            DrawFocusRect(self.dc(), &mut bounds);
+        }
     }
 
     pub(crate) fn frame(&mut self, mut bounds: tagRECT, color: u32) {

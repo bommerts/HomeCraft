@@ -684,35 +684,69 @@ pub unsafe extern "C" fn action_bitmap(key: *mut i8, px: i32, dark: bool) -> *mu
         .map_or(null_mut(), |surface| surface.finish().into_raw().0)
 }
 
+/// A private icon tile. Preparing its pixels may enter a nested window
+/// message. Blending the finished tile has no dependency on the editor.
+pub(crate) struct ActionIcon {
+    image: MemorySurface,
+    size: i32,
+}
+
+impl ActionIcon {
+    /// # Safety
+    /// Use on the editor thread with its active icon library. Check
+    /// the destination again before drawing when loading may dispatch.
+    pub(crate) unsafe fn load(key: &CStr) -> Option<Self> {
+        if !editor_available() {
+            return None;
+        }
+        let size = ui_px(16).min(96);
+        let index = icon_number(unsafe { PlanRef::from_raw(scene_library().data) }, key);
+        let image = unsafe { action_surface(index, size, ui_colors().dark) }?;
+        Some(Self { image, size })
+    }
+
+    pub(crate) fn draw(&self, target: &mut gdi::SavedDc, x: i32, y: i32) {
+        // SAFETY: the borrowed saved DC remains live through this blit.
+        unsafe { self.blit(target.dc(), x, y) };
+    }
+
+    unsafe fn blit(&self, dc: *mut c_void, x: i32, y: i32) {
+        let px = self.size;
+        // SAFETY: the source owns the selected square, premultiplied
+        // bitmap for the entire call. Both extents match its dimensions.
+        unsafe {
+            AlphaBlend(
+                dc,
+                x,
+                y,
+                px,
+                px,
+                self.image.dc(),
+                0,
+                0,
+                px,
+                px,
+                _BLENDFUNCTION {
+                    BlendOp: 0,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: 1,
+                },
+            );
+        }
+    }
+}
+
 /// # Safety
-/// The destination must be a valid drawing DC on this thread. The key must
-/// remain readable while the action is looked up.
+/// Supply a valid drawing DC for the call and a terminated icon key
+/// readable on the editor thread until lookup finishes.
 #[no_mangle]
 pub unsafe extern "C" fn draw_action_icon(dc: *mut c_void, x: i32, y: i32, key: *mut i8) {
-    let px = ui_px(16).min(96);
-    if key.is_null() || !editor_available() {
+    if dc.is_null() || key.is_null() || !on_editor_thread() {
         return;
     }
-    let index = icon_number(PlanRef::from_raw(scene_library().data), CStr::from_ptr(key));
-    if let Some(surface) = action_surface(index, px, ui_colors().dark) {
-        AlphaBlend(
-            dc,
-            x,
-            y,
-            px,
-            px,
-            surface.dc(),
-            0,
-            0,
-            px,
-            px,
-            _BLENDFUNCTION {
-                BlendOp: 0,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: 1,
-            },
-        );
+    if let Some(icon) = unsafe { ActionIcon::load(CStr::from_ptr(key)) } {
+        unsafe { icon.blit(dc, x, y) };
     }
 }
 

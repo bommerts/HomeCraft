@@ -4,73 +4,72 @@ use std::{
     ffi::CStr,
     rc::Rc,
 };
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct PanelInfo {
-    pub id: &'static CStr,
-    pub title: *mut u16,
-    pub label: *mut u16,
+    id: &'static CStr,
+    title: &'static [u16],
+    label: &'static [u16],
 }
 const PANELS: [PanelInfo; 12] = [
     PanelInfo {
         id: c"library-browser",
-        title: wide_ptr!("Library Browser"),
-        label: wide_ptr!("Library"),
+        title: wide_str!("Library Browser"),
+        label: wide_str!("Library"),
     },
     PanelInfo {
         id: c"materials",
-        title: wide_ptr!("Materials"),
-        label: wide_ptr!("Materials"),
+        title: wide_str!("Materials"),
+        label: wide_str!("Materials"),
     },
     PanelInfo {
         id: c"layers",
-        title: wide_ptr!("Active Layer Display Options"),
-        label: wide_ptr!("Layers"),
+        title: wide_str!("Active Layer Display Options"),
+        label: wide_str!("Layers"),
     },
     PanelInfo {
         id: c"project-browser",
-        title: wide_ptr!("Project Browser"),
-        label: wide_ptr!("Project"),
+        title: wide_str!("Project Browser"),
+        label: wide_str!("Project"),
     },
     PanelInfo {
         id: c"tool-palette",
-        title: wide_ptr!("Child Tool Palette"),
-        label: wide_ptr!("Tool Palette"),
+        title: wide_str!("Child Tool Palette"),
+        label: wide_str!("Tool Palette"),
     },
     PanelInfo {
         id: c"properties",
-        title: wide_ptr!("Object Properties"),
-        label: wide_ptr!("Properties"),
+        title: wide_str!("Object Properties"),
+        label: wide_str!("Properties"),
     },
     PanelInfo {
         id: c"action-history",
-        title: wide_ptr!("Action History"),
-        label: wide_ptr!("History"),
+        title: wide_str!("Action History"),
+        label: wide_str!("History"),
     },
     PanelInfo {
         id: c"walkthrough-preview",
-        title: wide_ptr!("Walkthrough Preview"),
-        label: wide_ptr!("Walkthrough"),
+        title: wide_str!("Walkthrough Preview"),
+        label: wide_str!("Walkthrough"),
     },
     PanelInfo {
         id: c"cameras",
-        title: wide_ptr!("Cameras"),
-        label: wide_ptr!("Cameras"),
+        title: wide_str!("Cameras"),
+        label: wide_str!("Cameras"),
     },
     PanelInfo {
         id: c"estimate",
-        title: wide_ptr!("Estimate"),
-        label: wide_ptr!("Estimate"),
+        title: wide_str!("Estimate"),
+        label: wide_str!("Estimate"),
     },
     PanelInfo {
         id: c"library",
-        title: wide_ptr!("Library"),
-        label: wide_ptr!("Catalog"),
+        title: wide_str!("Library"),
+        label: wide_str!("Catalog"),
     },
     PanelInfo {
         id: c"openings-library",
-        title: wide_ptr!("Doors & Windows"),
-        label: wide_ptr!("Doors && Windows"),
+        title: wide_str!("Doors & Windows"),
+        label: wide_str!("Doors && Windows"),
     },
 ];
 
@@ -83,11 +82,15 @@ pub extern "C" fn panel_id(index: i32) -> *mut i8 {
     panel_key(index).as_ptr().cast_mut()
 }
 
-#[no_mangle]
-pub extern "C" fn panel_title(index: i32) -> *mut u16 {
+pub(crate) fn panel_name(index: i32) -> &'static [u16] {
     PANELS
         .get(index as usize)
-        .map_or(wide_ptr!(""), |p| p.title)
+        .map_or(wide_str!(""), |p| p.title)
+}
+
+#[no_mangle]
+pub extern "C" fn panel_title(index: i32) -> *mut u16 {
+    panel_name(index).as_ptr().cast_mut()
 }
 
 fn panel_number(key: &CStr) -> Option<i32> {
@@ -1299,105 +1302,142 @@ unsafe extern "C" fn dock_drag(
 }
 
 const RAIL_TAB: i32 = 20;
-unsafe fn label_font(side: i32) -> Option<gdi::DrawingObject> {
-    let mut font: tagLOGFONTW = tagLOGFONTW::default();
-    GetObjectW(
-        app().font.get(),
-        (size_of::<tagLOGFONTW>() as i32),
-        &raw mut font as *mut c_void,
-    );
-    font.lfEscapement = {
-        let value = if side != 0 { (-900i32) } else { 900 };
-        font.lfOrientation = value;
-        value
-    };
+/// # Safety
+/// Read the live desktop font on the editor thread.
+unsafe fn label_font(right: bool) -> Option<gdi::UiFont> {
+    let mut font = tagLOGFONTW::default();
+    // SAFETY: this is the complete writable LOGFONTW descriptor for
+    // the current HFONT. GDI retains neither the output nor its address.
+    unsafe {
+        GetObjectW(
+            app().font.get(),
+            size_of::<tagLOGFONTW>() as i32,
+            (&raw mut font).cast(),
+        );
+    }
+    font.lfEscapement = if right { -900 } else { 900 };
+    font.lfOrientation = font.lfEscapement;
     font.lfHeight = -ui_px(12);
-    gdi::DrawingObject::from_logfont(font)
+    gdi::UiFont::from_logfont(font)
 }
 
-unsafe fn draw_rail(f: Frame, p: i32, d: &tagDRAWITEMSTRUCT) {
+struct RailTab {
+    right: bool,
+    hot: bool,
+    pressed: bool,
+    focus: bool,
+    label: &'static [u16],
+    font: Option<gdi::UiFont>,
+    icon: Option<ActionIcon>,
+}
+
+impl RailTab {
+    fn draw(&self, dc: &mut gdi::SavedDc, r: tagRECT) {
+        let colors = ui_colors();
+        dc.fill(r, colors.border);
+        let pad = ui_px(1);
+        let r = tagRECT {
+            left: r.left.saturating_add(pad),
+            top: r.top.saturating_add(pad),
+            right: r.right.saturating_sub(pad),
+            bottom: r.bottom.saturating_sub(pad),
+        };
+        dc.fill(
+            r,
+            if self.pressed {
+                colors.pressed
+            } else if self.hot {
+                colors.hover
+            } else {
+                colors.inactive
+            },
+        );
+        if self.focus {
+            dc.focus_rectangle(r);
+        }
+        let height = r.bottom.saturating_sub(r.top);
+        let center =
+            |extra: i32| ((i64::from(r.left) + i64::from(r.right) + i64::from(extra)) / 2) as i32;
+        if let Some(icon) = &self.icon {
+            let y = if height < ui_px(32) {
+                ((i64::from(r.top) + i64::from(r.bottom) - i64::from(ui_px(16))) / 2) as i32
+            } else if self.right {
+                r.top.saturating_add(ui_px(5))
+            } else {
+                r.bottom.saturating_sub(ui_px(21))
+            };
+            icon.draw(dc, center(-ui_px(16)), y);
+        }
+        let Some(font) = &self.font else {
+            return;
+        };
+        dc.transparent();
+        let Some(mut line) = dc.font(font) else {
+            return;
+        };
+        line.style(colors.text, 0, None);
+        let Some(extent) = line.measure(self.label) else {
+            return;
+        };
+        let x = center(if self.right {
+            extent.cy
+        } else {
+            extent.cy.saturating_neg()
+        });
+        let y = if self.right {
+            r.top.saturating_add(ui_px(25))
+        } else {
+            r.bottom.saturating_sub(ui_px(25))
+        };
+        line.clipped(tagPOINT { x, y }, r, self.label);
+    }
+}
+
+unsafe fn draw_rail(ticket: u64, f: Frame, p: i32, d: tagDRAWITEMSTRUCT) {
     let dock = DOCK.with(Rc::clone);
-    let mut r: tagRECT = d.rcItem;
-    let dc: *mut c_void = d.hDC;
-    // Declare the selected font first, so it outlives the DC restoration.
-    let font;
-    let Some(_saved) = gdi::SavedDc::save(dc) else {
+    let Some(panel) = PANELS.get(p as usize) else {
         return;
     };
-    SetDCBrushColor(dc, ui_colors().border);
-    FillRect(dc, &raw mut r, GetStockObject(18));
-    InflateRect(&raw mut r, -ui_px(1), -ui_px(1));
-    SetDCBrushColor(
-        dc,
-        if (d.itemState & 1u32) != 0 {
-            ui_colors().pressed
+    let height = d
+        .rcItem
+        .bottom
+        .saturating_sub(d.rcItem.top)
+        .saturating_sub(2 * ui_px(1));
+    let icon = if height >= ui_px(16) {
+        let key = bounded_label(&[c"window.side.", panel.id], 79);
+        unsafe { ActionIcon::load(&key) }
+    } else {
+        None
+    };
+    // Loading the icon can dispatch. Ignore a paint for a retired frame.
+    if dock
+        .frame(ticket, |now| {
+            now.host == f.host && now.buttons.get(p as usize) == Some(&d.hwndItem)
+        })
+        .is_none()
+    {
+        return;
+    }
+    let right = f.side != 0;
+    let tab = RailTab {
+        right,
+        hot: d.hwndItem == dock.hot.get(),
+        pressed: d.itemState & 1 != 0,
+        focus: d.itemState & 16 != 0,
+        label: wide_content(panel.title),
+        icon,
+        font: if height >= ui_px(40) {
+            unsafe { label_font(right) }
         } else {
-            (if d.hwndItem == dock.hot.get() {
-                ui_colors().hover
-            } else {
-                ui_colors().inactive
-            })
+            None
         },
-    );
-    FillRect(dc, &raw mut r, GetStockObject(18));
-    if (d.itemState & 16u32) != 0 {
-        DrawFocusRect(dc, &raw mut r);
-    }
-    let height: i32 = r.bottom - r.top;
-    if height >= ui_px(16) {
-        let mut key: [i8; 80] = [0; 80];
-        snprintf(
-            &raw mut key as *mut i8,
-            size_of::<[i8; 80]>(),
-            c"window.side.%s".as_ptr().cast_mut(),
-            panel_id(p),
-        );
-        let y: i32 = if height < ui_px(32) {
-            (((r.top + r.bottom) - ui_px(16)) / 2)
-        } else {
-            (if f.side != 0 {
-                (r.top + ui_px(5))
-            } else {
-                (r.bottom - ui_px(21))
-            })
-        };
-        draw_action_icon(
-            dc,
-            ((r.left + r.right) - ui_px(16)) / 2,
-            y,
-            &raw mut key as *mut i8,
-        );
-    }
-    if height >= ui_px(40) {
-        font = label_font(f.side);
-        if let Some(ref font) = font {
-            SelectObject(dc, font.raw());
-            SetBkMode(dc, 1);
-            SetTextColor(dc, ui_colors().text);
-            SetTextAlign(dc, (0 | 0) as u32);
-            let label: *mut u16 = panel_title(p);
-            let mut extent: tagSIZE = tagSIZE::default();
-            let n: i32 = lstrlenW(label);
-            GetTextExtentPoint32W(dc, label, n, &raw mut extent);
-            let x: i32 =
-                (r.left + r.right + (if f.side != 0 { extent.cy } else { (-extent.cy) })) / 2;
-            let y: i32 = if f.side != 0 {
-                (r.top + ui_px(25))
-            } else {
-                (r.bottom - ui_px(25))
-            };
-            ExtTextOutW(
-                dc,
-                x,
-                y,
-                4u32,
-                &raw mut r,
-                label,
-                n as u32,
-                null_mut::<i32>(),
-            );
-        }
-    }
+    };
+    // SAFETY: the control lends its DC until WM_DRAWITEM returns. The
+    // saved level and text selection drop before the custom font.
+    let Some(mut state) = (unsafe { gdi::SavedDc::save(d.hDC) }) else {
+        return;
+    };
+    tab.draw(&mut state, d.rcItem);
 }
 
 unsafe extern "C" fn rail_proc(
@@ -1481,10 +1521,10 @@ unsafe extern "C" fn dock_host(
     };
     if msg == 43 && (RAIL_TAB as u64..(RAIL_TAB + PANEL_COUNT) as u64).contains(&wp) && lp != 0 {
         // SAFETY: WM_DRAWITEM supplies a DRAWITEMSTRUCT for this dispatch.
-        let draw = &*(lp as *const tagDRAWITEMSTRUCT);
+        let draw = unsafe { (lp as *const tagDRAWITEMSTRUCT).read_unaligned() };
         let p = wp as i32 - RAIL_TAB;
-        if !draw.hwndItem.is_null() && draw.hwndItem == f.buttons[p as usize] {
-            draw_rail(f, p, draw);
+        if !draw.hwndItem.is_null() && f.buttons.get(p as usize) == Some(&draw.hwndItem) {
+            unsafe { draw_rail(ticket, f, p, draw) };
             return 1;
         }
     }
@@ -1610,7 +1650,7 @@ impl Arrangement<'_> {
             if i >= prev || f.ids[i] != p {
                 let mut item = tagTCITEMW {
                     mask: 1,
-                    pszText: PANELS[p as usize].label,
+                    pszText: PANELS[p as usize].label.as_ptr().cast_mut(),
                     ..Default::default()
                 };
                 SendMessageW(
@@ -1665,8 +1705,8 @@ impl Arrangement<'_> {
                     theme_control(button);
                     control_tip(f.tips, f.host, button, panel_title(p));
                 }
-                let span =
-                    ui_px(36 + 7 * lstrlenW(panel_title(p))).min((h - top) / (f.n - i as i32));
+                let span = ui_px(36 + 7 * wide_content(panel_name(p)).len() as i32)
+                    .min((h - top) / (f.n - i as i32));
                 self.position(
                     button,
                     ui_px(1),

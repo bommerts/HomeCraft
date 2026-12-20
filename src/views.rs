@@ -837,111 +837,152 @@ unsafe fn window_caption(slot: i32, name: &mut [u16; 576]) {
     }
 }
 
-fn tab_icon(slot: i32) -> *mut i8 {
-    let book = BOOK.with(Rc::clone);
-    let entry = book.snapshot(slot).unwrap_or_default();
+fn tab_icon(slot: i32, view: &View) -> &'static std::ffi::CStr {
     if slot == 0 {
-        return c"view.plan".as_ptr().cast_mut();
+        c"view.plan"
+    } else if view.kind == SHEETS {
+        c"view.layout"
+    } else if !view.editor.is_null() {
+        c"window.side.estimate"
+    } else if view.walker {
+        c"view.walk"
+    } else if !view.pose.view().id().is_empty() {
+        c"camera.openView"
+    } else {
+        c"view.3d"
     }
-    if entry.kind == SHEETS {
-        return c"view.layout".as_ptr().cast_mut();
-    }
-    if !entry.editor.is_null() {
-        return c"window.side.estimate".as_ptr().cast_mut();
-    }
-    if entry.walker {
-        return c"view.walk".as_ptr().cast_mut();
-    }
-    if !entry.pose.view().id().is_empty() {
-        return c"camera.openView".as_ptr().cast_mut();
-    }
-    return c"view.3d".as_ptr().cast_mut();
 }
 
-unsafe fn draw_caption(dc: *mut c_void, mut r: tagRECT, slot: i32, head: bool) {
-    let book = BOOK.with(Rc::clone);
-    let saved: i32 = SaveDC(dc);
-    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
-    SelectObject(dc, app().font.get());
-    SetBkMode(dc, 1);
-    let active: bool = view_active() == slot;
-    let hot: bool = !head && slot == book.hot.get();
-    theme_fill(
-        dc,
-        &raw mut r,
-        if (active as i32) != 0 {
-            ui_colors().active
-        } else {
-            (if (hot as i32) != 0 {
-                ui_colors().hover
-            } else {
-                ui_colors().inactive
-            })
-        },
-    );
-    if active {
-        let mut line: tagRECT = r;
-        line.bottom = line.top + ui_px(2);
-        theme_fill(dc, &raw mut line, ui_colors().accent);
-    }
-    if !head && slot == book.drop.get() {
-        let mut line: tagRECT = r;
-        if book.after.get() {
-            line.left = line.right - ui_px(3);
-        } else {
-            line.right = line.left + ui_px(3);
+struct TabCaption {
+    active: bool,
+    hot: bool,
+    close_hover: bool,
+    drop_after: Option<bool>,
+    head: bool,
+    closable: bool,
+    name: [u16; 576],
+    icon: Option<ActionIcon>,
+}
+
+impl TabCaption {
+    fn draw(&self, dc: &mut gdi::SavedDc, mut r: tagRECT) {
+        if !dc.clip(r) {
+            return;
         }
-        theme_fill(dc, &raw mut line, ui_colors().accent);
-    }
-    draw_action_icon(
-        dc,
-        r.left + ui_px(5),
-        ((r.top + r.bottom) - ui_px(16)) / 2,
-        tab_icon(slot),
-    );
-    r.left += ui_px(26);
-    if head {
-        r.right -= ui_px(if slot != 0 { 49 } else { 26 });
-    } else if slot != 0 {
-        let mut close: tagRECT = tagRECT {
-            left: r.right - ui_px(21),
-            top: r.top + ui_px(2),
-            right: r.right - ui_px(3),
-            bottom: r.bottom - ui_px(2),
+        dc.transparent();
+        let colors = ui_colors();
+        let fill = if self.active {
+            colors.active
+        } else if self.hot {
+            colors.hover
+        } else {
+            colors.inactive
         };
-        if (hot as i32) != 0 && (book.hot_close.get() as i32) != 0 {
-            theme_fill(dc, &raw mut close, ui_colors().pressed);
+        dc.fill(r, fill);
+        if self.active {
+            dc.fill(
+                tagRECT {
+                    bottom: r.top.saturating_add(ui_px(2)),
+                    ..r
+                },
+                colors.accent,
+            );
         }
-        SetTextColor(
-            dc,
-            if (hot as i32) != 0 && (book.hot_close.get() as i32) != 0 {
-                ui_colors().text
+        if let Some(after) = self.drop_after {
+            let mut line = r;
+            if after {
+                line.left = line.right.saturating_sub(ui_px(3));
             } else {
-                ui_colors().muted
-            },
-        );
-        DrawTextW(dc, wide_ptr!("×"), 1, &raw mut close, ((1 | 4) | 32) as u32);
-        r.right = close.left;
+                line.right = line.left.saturating_add(ui_px(3));
+            }
+            dc.fill(line, colors.accent);
+        }
+        if let Some(icon) = &self.icon {
+            let y = (i64::from(r.top) + i64::from(r.bottom) - i64::from(ui_px(16))) / 2;
+            icon.draw(dc, r.left.saturating_add(ui_px(5)), y as i32);
+        }
+        r.left = r.left.saturating_add(ui_px(26));
+        if self.head {
+            r.right = r
+                .right
+                .saturating_sub(ui_px(if self.closable { 49 } else { 26 }));
+        } else if self.closable {
+            let close = tagRECT {
+                left: r.right.saturating_sub(ui_px(21)),
+                top: r.top.saturating_add(ui_px(2)),
+                right: r.right.saturating_sub(ui_px(3)),
+                bottom: r.bottom.saturating_sub(ui_px(2)),
+            };
+            if self.close_hover {
+                dc.fill(close, colors.pressed);
+            }
+            let ink = if self.close_hover {
+                colors.text
+            } else {
+                colors.muted
+            };
+            dc.label(
+                close,
+                ink,
+                wide_str!("×"),
+                gdi::LabelAlignment::Center,
+                false,
+            );
+            r.right = close.left;
+        }
+        r.right = r.right.saturating_sub(ui_px(3));
+        dc.label(r, colors.text, &self.name, gdi::LabelAlignment::Left, true);
     }
-    r.right -= ui_px(3);
-    SetTextColor(dc, ui_colors().text);
-    let mut name: [u16; 576] = [0; 576];
-    window_caption(slot, &mut name);
-    DrawTextW(
-        dc,
-        &raw mut name as *mut u16,
-        -1i32,
-        &raw mut r,
-        (((32 | 32768) | 2048) | 4) as u32,
-    );
-    RestoreDC(dc, saved);
+}
+
+/// # Safety
+/// The owner-draw or paint handler lends its DC on the editor thread
+/// and keeps the desktop font live through the drawing operation.
+unsafe fn draw_caption(dc: *mut c_void, r: tagRECT, slot: i32, head: bool) {
+    let book = BOOK.with(Rc::clone);
+    let Some(target) = book.target(slot) else {
+        return;
+    };
+    let Some(view) = book.snapshot(slot) else {
+        return;
+    };
+    let index = book.tabs.get().position(slot);
+    let icon = unsafe { ActionIcon::load(tab_icon(slot, &view)) };
+    if !target.current(&book)
+        || book.tabs.get().position(slot) != index
+        || (head && !book.snapshot(slot).is_some_and(|now| now.head == view.head))
+    {
+        return;
+    }
+    let mut name = [0; 576];
+    unsafe { window_caption(slot, &mut name) };
+    let hot = !head && slot == book.hot.get();
+    let caption = TabCaption {
+        active: view_active() == slot,
+        hot,
+        close_hover: hot && book.hot_close.get(),
+        drop_after: (!head && slot == book.drop.get()).then(|| book.after.get()),
+        head,
+        closable: slot != 0,
+        name,
+        icon,
+    };
+    // SAFETY: no further message dispatch. A failed SaveDC leaves the
+    // caller's selections and clip unchanged.
+    let Some(mut saved) = (unsafe { gdi::SavedDc::save(dc) }) else {
+        return;
+    };
+    unsafe {
+        SelectObject(saved.dc(), app().font.get());
+    }
+    caption.draw(&mut saved, r);
 }
 
 /// # Safety
 /// Windows lends the owner draw record and DC on the tab control thread.
 #[no_mangle]
 pub unsafe extern "C" fn draw_view_tab(d: *mut tagDRAWITEMSTRUCT) {
-    let Some(item) = (unsafe { d.as_ref() }) else {
+    let Some(item) = (unsafe { d.as_ref() }).copied() else {
         return;
     };
     if !on_editor_thread() {
