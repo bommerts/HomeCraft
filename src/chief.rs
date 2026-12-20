@@ -3262,9 +3262,7 @@ impl ChiefImport {
                 needs_roof,
             } = import(data, &mut report, library)?;
             if needs_roof {
-                // SAFETY: the roof builder edits only the detached drawing.
-                // No borrowed fields remain and both optional arguments are absent.
-                unsafe { rebuild_roofs(drawing.as_mut_ptr(), null_mut(), null_mut()) };
+                rebuild_planes(library, drawing.edit(), c"keep");
                 report.rebuilt_roofs = drawing.view().field(c"roofPlanes").count();
             }
             Ok(drawing)

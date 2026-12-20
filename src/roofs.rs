@@ -1606,13 +1606,14 @@ fn nest_rings(rings: &mut [RegionRing], ordered: &[Border], q: &mut [V]) {
     }
 }
 
-unsafe fn build_level_roofs(
-    p: *mut Json,
-    l: *mut Json,
-    above: *mut Json,
-    out: *mut Json,
-    style: *mut i8,
-    fallback: *mut bool,
+fn build_level_roofs(
+    library: PlanRef<'_>,
+    mut drawing: PlanEdit<'_>,
+    index: i32,
+    has_above: bool,
+    mut out: PlanEdit<'_>,
+    style: &CStr,
+    fallback: &mut bool,
 ) -> bool {
     let mut all = Boundary::new();
     let mut result = Boundary::new();
@@ -1620,13 +1621,19 @@ unsafe fn build_level_roofs(
     let mut ok = true;
     {
         // The graph is local and retired before any wall settings change.
-        let library = PlanRef::from_raw(scene_library().data);
-        let drawing = PlanRef::from_raw(p);
-        if !footprint_borders(library, drawing, PlanRef::from_raw(l), false, &mut all) {
+        let drawing = drawing.view();
+        let levels = drawing.field(c"levels");
+        let level = levels.at(index);
+        let above = if has_above {
+            levels.at(index + 1)
+        } else {
+            PlanRef::empty()
+        };
+        if !footprint_borders(library, drawing, level, false, &mut all) {
             return false;
         }
-        gable_bumps(drawing, PlanRef::from_raw(l), &mut all);
-        if !footprint_borders(library, drawing, PlanRef::from_raw(above), true, &mut all)
+        gable_bumps(drawing, level, &mut all);
+        if !footprint_borders(library, drawing, above, true, &mut all)
             || !difference(&all, &mut result)
         {
             return false;
@@ -1638,7 +1645,6 @@ unsafe fn build_level_roofs(
     let mut ordered: Vec<Border> = Vec::new();
     let mut q: Vec<V> = vec![V::default(); ROOF_EDGES as usize];
 
-    let style = (!style.is_null()).then(|| CStr::from_ptr(style).to_owned());
     for i in 0..result.edge.len() {
         if result.edge[i].used {
             continue;
@@ -1649,7 +1655,7 @@ unsafe fn build_level_roofs(
         if ring.len() < 3 || rings.len() >= ROOF_EDGES as usize {
             return false;
         }
-        clean_loop(&mut ring, PlanRef::from_raw(p));
+        clean_loop(&mut ring, drawing.view());
         let n = ring.len() as i32;
         for (p, e) in q.iter_mut().zip(&ring) {
             *p = e.a;
@@ -1658,10 +1664,9 @@ unsafe fn build_level_roofs(
         if fabs(area) < 1. {
             continue;
         }
-        if area > 0. {
-            if let Some(name) = style.as_deref() {
-                set_style(PlanEdit::from_raw(p), &ring, name, &all);
-            }
+
+        if area > 0. && style != c"keep" {
+            set_style(drawing.reborrow(), &ring, style, &all);
         }
         rings.push(RegionRing {
             start: ordered.len() as i32,
@@ -1672,9 +1677,10 @@ unsafe fn build_level_roofs(
         ordered.extend(ring);
     }
     nest_rings(&mut rings, &ordered, &mut q);
+    let level = drawing.view().field(c"levels").at(index);
     let mut d = Draft {
-        drawing: PlanRef::from_raw(p),
-        level: PlanRef::from_raw(l),
+        drawing: drawing.view(),
+        level,
         edges: Vec::with_capacity(ROOF_EDGES as usize),
         sources: Vec::with_capacity(ROOF_EDGES as usize),
     };
@@ -1686,7 +1692,7 @@ unsafe fn build_level_roofs(
         if rings[i].area <= 0. {
             continue;
         }
-        let before = count(out);
+        let before = out.view().count();
         let start = rings[i].start as usize;
         let n = rings[i].n as usize;
         let original = ordered[start..start + n].to_vec();
@@ -1694,28 +1700,21 @@ unsafe fn build_level_roofs(
         let extensions = collapse_bays(d.drawing, &mut collapsed);
         ordered[start..start + collapsed.len()].copy_from_slice(&collapsed);
         rings[i].n = collapsed.len() as i32;
-        ok = generate_region(&mut d, PlanEdit::from_raw(out), &ordered, &rings, i, false);
+        ok = generate_region(&mut d, out.reborrow(), &ordered, &rings, i, false);
         if ok {
             ok = extensions.iter().all(|x| {
-                x.extend_plane(
-                    d.drawing,
-                    PlanRef::from_raw(l),
-                    PlanEdit::from_raw(out),
-                    before,
-                )
-                .is_some()
+                x.extend_plane(d.drawing, level, out.reborrow(), before)
+                    .is_some()
             });
         }
         rings[i].n = n as i32;
         ordered[start..start + n].copy_from_slice(&original);
         if !ok {
-            while count(out) > before {
-                remove_at(out, count(out) - 1);
+            while out.view().count() > before {
+                out.remove(out.view().count() - 1);
             }
-            if !fallback.is_null() {
-                *fallback = true;
-            }
-            ok = generate_region(&mut d, PlanEdit::from_raw(out), &ordered, &rings, i, true);
+            *fallback = true;
+            ok = generate_region(&mut d, out.reborrow(), &ordered, &rings, i, true);
         }
     }
     return ok;
@@ -1798,217 +1797,163 @@ fn retained(s: PlanRef<'_>, r: PlanRef<'_>) -> bool {
     !r.flag(c"auto") && (!r.field(c"dormerId").is_null() || s.option(key, true))
 }
 
-unsafe fn masked(s: *mut Json, r: *mut Json, planes: *mut Json) -> bool {
-    let ring: *mut Json = get(r, c"outline".as_ptr().cast_mut());
-    let mut center: V = V::default();
-    {
-        let mut i: i32 = 0;
-        while i < count(ring) {
-            center = add(center, xy(at(ring, i)));
-            i += 1;
+fn masked(settings: PlanRef<'_>, draft: PlanRef<'_>, planes: PlanRef<'_>) -> bool {
+    let ring = draft.field(c"outline");
+    let sum = ring
+        .children()
+        .map(PlanRef::xy)
+        .fold(V::default(), |v, p| add(v, p));
+    let center = mul(sum, 1. / fmax(1., ring.count() as f64));
+    planes.children().any(|other| {
+        if !retained(settings, other) || !other.is(c"levelId", draft.text(c"levelId")) {
+            return false;
         }
-    }
-    center = mul(center, 1.0f64 / fmax(1.0f64, count(ring) as f64));
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(planes) {
-            {
-                let o: *mut Json = at(planes, i);
-                if !retained(PlanRef::from_raw(s), PlanRef::from_raw(o))
-                    || !is(
-                        o,
-                        c"levelId".as_ptr().cast_mut(),
-                        text(r, c"levelId".as_ptr().cast_mut()),
-                    )
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if strcmp(id(o), id(r)) == 0 {
-                    return true;
-                }
-                if fabs(num(o, c"pitch".as_ptr().cast_mut()) - num(r, c"pitch".as_ptr().cast_mut()))
-                    > 1e-06f64
-                    || dist(
-                        pt(o, c"up".as_ptr().cast_mut()),
-                        pt(r, c"up".as_ptr().cast_mut()),
-                    ) > 0.0001f64
-                    || fabs(roof_z(o, center) - roof_z(r, center)) > 0.01f64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if in_outline(get(o, c"outline".as_ptr().cast_mut()), center) {
-                    return true;
-                }
-            }
-            i += 1;
+        if other.id() == draft.id() {
+            return true;
         }
-    }
-    return false;
+        if fabs(other.num(c"pitch") - draft.num(c"pitch")) > 1e-6
+            || dist(other.point(c"up"), draft.point(c"up")) > 0.0001
+            || fabs(roof_elevation(other, center) - roof_elevation(draft, center)) > 0.01
+        {
+            return false;
+        }
+        inside_ring(other.field(c"outline"), center)
+    })
 }
 
+fn last_roof_level(drawing: PlanRef<'_>) -> i32 {
+    let levels = drawing.field(c"levels");
+    let last = levels.count() - 1;
+    if drawing.settings().flag(c"roofIgnoreTopFloor") {
+        let mut top = None;
+        for i in (0..=last).rev() {
+            let level = levels.at(i);
+            if level.is(c"kind", c"floor")
+                && !DetectedFaces::new(drawing, level.id()).rooms().is_empty()
+            {
+                if let Some(index) = top {
+                    return index - 1;
+                }
+                top = Some(i);
+            }
+        }
+    }
+    last
+}
+
+fn apply_planes(library: PlanRef<'_>, mut drawing: PlanEdit<'_>, mut drafts: json::Owned) {
+    let group = c"roofPlanes";
+    let planes = drawing.view().field(group);
+    let count = planes.count();
+    let settings = drawing.view().settings();
+    // Preserve the old ID for equivalent automatic geometry so surface
+    // overrides keep following a plane when its source wall changes.
+    for i in (0..drafts.view().count()).rev() {
+        let draft = drafts.view().at(i);
+        if masked(settings, draft, planes) {
+            drafts.edit().remove(i);
+        } else if planes.find_id(draft.id()).is_null() {
+            let old = planes.children().find(|row| {
+                row.flag(c"auto")
+                    && drafts.view().find_id(row.id()).is_null()
+                    && same_plane(draft, *row)
+            });
+            if let Some(old) = old {
+                drafts.edit().at(i).set_text(c"id", old.id());
+            }
+        }
+    }
+    for i in (0..count).rev() {
+        let plane = drawing.view().field(group).at(i);
+        if retained(drawing.view().settings(), plane) {
+            continue;
+        }
+        let draft = drafts.view().find_id(plane.id());
+        if draft.is_null() {
+            erase_row(library, &mut drawing, group, i);
+            continue;
+        }
+        let mut target = drawing.reborrow().into_field(group).into_at(i);
+        for key in [c"clipWalls", c"cutouts", c"returnOf"] {
+            if !draft.has(key) {
+                target.unset(key);
+            }
+        }
+        target.merge_from(draft);
+    }
+    let mut planes = drawing.field(group);
+    for draft in drafts.edit().take_rows() {
+        if planes.view().find_id(draft.view().id()).is_null() {
+            planes.append_owned(draft);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RoofBuild {
+    pub(crate) built: bool,
+    pub(crate) fallback: bool,
+}
+
+pub(crate) fn rebuild_planes(
+    library: PlanRef<'_>,
+    mut drawing: PlanEdit<'_>,
+    style: &CStr,
+) -> RoofBuild {
+    let mut status = RoofBuild::default();
+    if drawing.view().is_null() {
+        return status;
+    }
+    let mut drafts = json::Owned::empty_array();
+    let last = last_roof_level(drawing.view());
+    for index in 0..=last {
+        if drawing
+            .view()
+            .field(c"levels")
+            .at(index)
+            .is(c"kind", c"basement")
+        {
+            continue;
+        }
+        if !build_level_roofs(
+            library,
+            drawing.reborrow(),
+            index,
+            index < last,
+            drafts.edit(),
+            style,
+            &mut status.fallback,
+        ) {
+            return status;
+        }
+    }
+    apply_planes(library, drawing, drafts);
+    status.built = true;
+    status
+}
+
+/// # Safety
+/// The caller must own the drawing exclusively, keep the scene library
+/// readable and supply optional terminated style text and a writable
+/// fallback flag outside the drawing.
 #[no_mangle]
 pub unsafe extern "C" fn rebuild_roofs(p: *mut Json, style: *mut i8, fallback: *mut bool) -> bool {
-    let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
-    let out: *mut Json = node(ARRAY);
-    let s: *mut Json = settings(p);
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
+    let mut status = RoofBuild::default();
+    if !p.is_null() && (editor_available() || rendering_copy()) {
+        // The requested style can belong to a wall being changed.
+        let name = (!style.is_null()).then(|| unsafe { CStr::from_ptr(style) }.to_owned());
+        status = unsafe {
+            rebuild_planes(
+                PlanRef::from_raw(scene_library().data),
+                PlanEdit::from_raw(p),
+                name.as_deref().unwrap_or(c"keep"),
+            )
+        };
+    }
     if !fallback.is_null() {
-        (*fallback) = false;
+        unsafe { fallback.write(status.fallback) };
     }
-    let mut last: i32 = count(levels) - 1;
-    if flag(s, c"roofIgnoreTopFloor".as_ptr().cast_mut()) {
-        let mut top: i32 = -1i32;
-        {
-            let mut i: i32 = last;
-            'cycle1: while i >= 0 {
-                {
-                    let l: *mut Json = at(levels, i);
-                    if !is(l, c"kind".as_ptr().cast_mut(), c"floor".as_ptr().cast_mut()) {
-                        {
-                            i -= 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let mut f: Faces = detect(p, id(l));
-                    let built: bool = f.n > 0;
-                    free_faces(&raw mut f);
-                    if built {
-                        if top >= 0 {
-                            last = top - 1;
-                            break 'cycle1;
-                        }
-                        top = i;
-                    }
-                }
-                i -= 1;
-            }
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i <= last {
-            {
-                let l: *mut Json = at(levels, i);
-                if is(
-                    l,
-                    c"kind".as_ptr().cast_mut(),
-                    c"basement".as_ptr().cast_mut(),
-                ) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if !build_level_roofs(
-                    p,
-                    l,
-                    if i == last {
-                        null_mut::<Json>()
-                    } else {
-                        at(levels, i + 1)
-                    },
-                    out,
-                    style,
-                    fallback,
-                ) {
-                    drop(out);
-                    return false;
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = count(out) - 1;
-        'cycle3: while i >= 0 {
-            {
-                let o: *mut Json = at(out, i);
-                if masked(s, o, planes) {
-                    remove_at(out, i);
-                    {
-                        i -= 1;
-                        continue 'cycle3;
-                    }
-                }
-                if find_id(planes, id(o)).is_null() {
-                    {
-                        let mut j: i32 = 0;
-                        'cycle4: while j < count(planes) {
-                            {
-                                let r: *mut Json = at(planes, j);
-                                if (flag(r, c"auto".as_ptr().cast_mut()) as i32) != 0
-                                    && find_id(out, id(r)).is_null()
-                                    && (same_plane(PlanRef::from_raw(o), PlanRef::from_raw(r))
-                                        as i32)
-                                        != 0
-                                {
-                                    setstr(o, c"id".as_ptr().cast_mut(), id(r));
-                                    break 'cycle4;
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-            }
-            i -= 1;
-        }
-    }
-    {
-        let mut i: i32 = count(planes) - 1;
-        'cycle5: while i >= 0 {
-            {
-                let r: *mut Json = at(planes, i);
-                if retained(PlanRef::from_raw(s), PlanRef::from_raw(r)) {
-                    {
-                        i -= 1;
-                        continue 'cycle5;
-                    }
-                }
-                let draft: *mut Json = find_id(out, id(r));
-                if draft.is_null() {
-                    erase(p, r);
-                    {
-                        i -= 1;
-                        continue 'cycle5;
-                    }
-                }
-                let generated: [*mut i8; 3] = [
-                    c"clipWalls".as_ptr().cast_mut(),
-                    c"cutouts".as_ptr().cast_mut(),
-                    c"returnOf".as_ptr().cast_mut(),
-                ];
-                {
-                    let mut j: i32 = 0;
-                    while (j < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                        if get(draft, generated[j as usize]).is_null() {
-                            unset(r, generated[j as usize]);
-                        }
-                        j += 1;
-                    }
-                }
-                merge_fields(r, draft);
-            }
-            i -= 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(out) {
-            if find_id(planes, id(at(out, i))).is_null() {
-                push(planes, copy(at(out, i)));
-            }
-            i += 1;
-        }
-    }
-    drop(out);
-    return true;
+    status.built
 }
 
 /// Returns true if the drawing's automatic rebuild setting also needs
@@ -2037,8 +1982,16 @@ pub unsafe extern "C" fn mark_plane(p: *mut Json, r: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn roof_update(p: *mut Json) -> bool {
-    if ((flag(settings(p), c"autoRoof".as_ptr().cast_mut()) as i32) != 0
-        && !rebuild_roofs(p, null_mut::<i8>(), null_mut::<bool>()))
+    if p.is_null() || (!editor_available() && !rendering_copy()) {
+        return false;
+    }
+    if PlanRef::from_raw(p).settings().flag(c"autoRoof")
+        && !rebuild_planes(
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(p),
+            c"keep",
+        )
+        .built
     {
         return false;
     }
@@ -3066,12 +3019,18 @@ pub unsafe extern "C" fn refresh_children(p: *mut Json) -> bool {
     return true;
 }
 
-unsafe fn generate_now(style: *mut i8) {
-    select_one(null_mut::<Json>());
-    let mut fallback: bool = false;
-    let ok: bool = rebuild_roofs(plan(), style, &raw mut fallback);
-    changed(ok);
-    if (ok as i32) != 0 && (fallback as i32) != 0 {
+unsafe fn generate_now(style: &CStr) {
+    app().clear_selection();
+    let result = unsafe {
+        rebuild_planes(
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(plan()),
+            style,
+        )
+    };
+    let drawing = DrawingMark::capture();
+    changed(result.built);
+    if result.built && result.fallback && drawing.is_some_and(|mark| mark.same_drawing()) {
         notice(wide_ptr!("Some roof sections needed a regular hip roof. Check the wall pitches and gable settings."));
     }
 }
@@ -3191,10 +3150,10 @@ unsafe extern "C" fn roof_example(
 ) {
     let e: *mut BuildRoof = context as *mut BuildRoof;
     let build: bool = flag(options, c"_build".as_ptr().cast_mut());
-    let style: *mut i8 = if (build as i32) != 0 {
-        text(options, c"style".as_ptr().cast_mut())
+    let style = if build {
+        PlanRef::from_raw(options).text(c"style")
     } else {
-        c"keep".as_ptr().cast_mut()
+        c"keep"
     };
     let stamp: u64 = json_stamp(0u64, options);
     if (*e).draft.is_null() || stamp != (*e).stamp {
@@ -3237,8 +3196,13 @@ unsafe extern "C" fn roof_example(
                 number(settings(plan()), c"roofPitch".as_ptr().cast_mut(), 6.0f64),
             );
         }
-        (*e).valid = (rebuild_roofs(work, style, &raw mut (*e).fallback) as i32) != 0
-            && (refresh_children(work) as i32) != 0;
+        let result = rebuild_planes(
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(work),
+            style,
+        );
+        (*e).fallback = result.fallback;
+        (*e).valid = result.built && refresh_children(work);
     }
     let save: i32 = SaveDC(dc);
     theme_fill(dc, &raw mut r, ui_colors().field);
@@ -3438,7 +3402,7 @@ unsafe fn build_options() {
             apply_roof_height_rule(temp);
             merge_fields(s, temp);
             if build {
-                generate_now(&raw mut style as *mut i8);
+                generate_now(fixed_cstr(&style));
             } else {
                 changed(true);
             }
@@ -6464,7 +6428,7 @@ pub unsafe extern "C" fn roof_command(cmd: i32) -> bool {
             unsafe { build_options() };
         }
         REBUILD_ROOF => {
-            unsafe { generate_now(null_mut()) };
+            unsafe { generate_now(c"keep") };
         }
         AUTO_ROOF => {
             let mut settings = unsafe { PlanEdit::from_raw(plan()) }.into_field(c"settings");
@@ -7039,6 +7003,74 @@ pub unsafe extern "C" fn roof_covered(p: *mut Json, index: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regenerated_geometry_keeps_appearance_identity_and_clears_old_generated_fields() {
+        let mut plan=json::Owned::from_bytes(br#"{
+            "roofPlanes":[
+                {"id":"original","levelId":"L","auto":true,"pitch":4,"baseHeight":12,
+                "up":{"y":1},"outline":[{},{"x":20},{"y":20}],"cutouts":[{}],"clipWalls":["x"],"returnOf":"x","note":"mine"},
+                {"id":"manual","levelId":"L","material":"red"},
+                {"id":"gone","auto":true}],
+            "materials":{"original:surface":"painted","gone:surface":"old"}}"#).unwrap();
+        let drafts = json::Owned::from_bytes(
+            br#"[
+            {"id":"replacement","levelId":"L","auto":true,"pitch":4,"baseHeight":12,
+                "up":{"y":1},"outline":[{"x":20},{"y":20},{}],"material":"tile"},
+            {"id":"manual","levelId":"L","auto":true,"material":"wrong"},
+            {"id":"added","levelId":"upper","auto":true}]"#,
+        )
+        .unwrap();
+        let original = plan.view().field(c"roofPlanes").at(0).as_ptr();
+        apply_planes(PlanRef::empty(), plan.edit(), drafts);
+        let planes = plan.view().field(c"roofPlanes");
+        assert_eq!(planes.count(), 3);
+        let row = planes.at(0);
+        assert_eq!(row.as_ptr(), original);
+        assert_eq!(row.id(), c"original");
+        assert_eq!(row.text(c"note"), c"mine");
+        assert_eq!(row.text(c"material"), c"tile");
+        for key in [c"cutouts", c"clipWalls", c"returnOf"] {
+            assert!(!row.has(key));
+        }
+        assert_eq!(planes.at(1).text(c"material"), c"red");
+        assert_eq!(planes.at(2).id(), c"added");
+        let paints = plan.view().field(c"materials");
+        assert_eq!(paints.text(c"original:surface"), c"painted");
+        assert!(!paints.has(c"gone:surface"));
+    }
+
+    #[test]
+    fn native_style_can_be_part_of_the_wall_being_replaced() {
+        let mut drawing = json::Owned::from_bytes(
+            br#"{
+          "levels":[{"id":"L","kind":"floor","height":96}],"roofPlanes":[],"settings":{},"walls":[
+          {"id":"A","levelId":"L","a":{},"b":{"x":140},"roof":{"style":"flat"}},
+          {"id":"B","levelId":"L","a":{"x":140},"b":{"x":140,"y":80}},
+          {"id":"C","levelId":"L","a":{"x":140,"y":80},"b":{"y":80}},
+          {"id":"D","levelId":"L","a":{"y":80},"b":{}}]}"#,
+        )
+        .unwrap();
+        let name = drawing
+            .view()
+            .field(c"walls")
+            .at(0)
+            .field(c"roof")
+            .text(c"style")
+            .as_ptr()
+            .cast_mut();
+        let mut fallback = true;
+        // The native contract permits reading the style before the first edit.
+        assert!(unsafe { rebuild_roofs(drawing.as_mut_ptr(), name, &mut fallback) });
+        assert!(!fallback);
+        let rows = drawing.view().field(c"roofPlanes");
+        assert_eq!(rows.count(), 1);
+        assert_eq!(rows.at(0).number(c"pitch", -1.), 0.);
+        let copy = rows.duplicate().unwrap();
+        let status = rebuild_planes(PlanRef::empty(), drawing.edit(), c"keep");
+        assert!(status.built && !status.fallback);
+        assert!(drawing.view().field(c"roofPlanes").same_value(copy.view()));
+    }
 
     #[test]
     fn generated_plane_keys_keep_byte_limits_stage_and_collision_suffixes() {

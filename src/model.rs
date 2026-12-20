@@ -636,10 +636,15 @@ unsafe fn migrate(p: *mut Json) -> bool {
     if !sync_foundation(p, false) {
         return false;
     }
-    if ((flag(s, c"autoRoof".as_ptr().cast_mut()) as i32) != 0
-        && !rebuild_roofs(p, null_mut::<i8>(), null_mut::<bool>()))
+    if PlanRef::from_raw(s).flag(c"autoRoof")
+        && !rebuild_planes(
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(p),
+            c"keep",
+        )
+        .built
     {
-        setbool(s, c"autoRoof".as_ptr().cast_mut(), false);
+        PlanEdit::from_raw(s).set_flag(c"autoRoof", false);
     }
     if !refresh_children(p) {
         return false;
