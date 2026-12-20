@@ -75,7 +75,7 @@ fn sheet_scale(items: PlanRef<'_>) -> std::ffi::CString {
     scale.unwrap_or_default()
 }
 
-fn local_calendar_date() -> String {
+pub(crate) fn local_calendar_date() -> String {
     let mut t = _SYSTEMTIME::default();
     // SAFETY: Windows fills this one local SYSTEMTIME synchronously.
     unsafe { GetLocalTime(&mut t) };

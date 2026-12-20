@@ -2147,311 +2147,242 @@ fn custom_page_numbers_and_empty_titles_follow_the_edited_page() {
     assert!(!draft.view().flag(c"customNumber"));
 }
 
-unsafe fn layer_display(e: &mut SheetEditor) {
-    let mut fields: [Setting; 6] = [
-        Setting {
-            page: wide_ptr!("Layers"),
-            path: c"views".as_ptr().cast_mut(),
-            label: wide_ptr!("Layout boxes (views)"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Setting::EMPTY
-        },
-        Setting {
-            page: wide_ptr!("Layers"),
-            path: c"schedules".as_ptr().cast_mut(),
-            label: wide_ptr!("Schedules and tables"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Setting::EMPTY
-        },
-        Setting {
-            page: wide_ptr!("Layers"),
-            path: c"text".as_ptr().cast_mut(),
-            label: wide_ptr!("Text and callouts"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Setting::EMPTY
-        },
-        Setting {
-            page: wide_ptr!("Layers"),
-            path: c"dims".as_ptr().cast_mut(),
-            label: wide_ptr!("Dimensions"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Setting::EMPTY
-        },
-        Setting {
-            page: wide_ptr!("Layers"),
-            path: c"cad".as_ptr().cast_mut(),
-            label: wide_ptr!("CAD lines and shapes"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Setting::EMPTY
-        },
-        Setting {
-            page: wide_ptr!("Layers"),
-            path: c"pictures".as_ptr().cast_mut(),
-            label: wide_ptr!("Pictures"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Setting::EMPTY
-        },
-    ];
-    let draft: *mut Json = node(OBJECT);
-    let hidden: *mut Json = get(e.layout.as_mut_ptr(), c"hidden".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(hidden) {
-            setbool(draft, str(at(hidden, i)), false);
-            i += 1;
+const SHEET_LAYERS: [(&CStr, &[u16]); 6] = [
+    (c"views", wide_str!("Layout boxes (views)")),
+    (c"schedules", wide_str!("Schedules and tables")),
+    (c"text", wide_str!("Text and callouts")),
+    (c"dims", wide_str!("Dimensions")),
+    (c"cad", wide_str!("CAD lines and shapes")),
+    (c"pictures", wide_str!("Pictures")),
+];
+
+fn apply_sheet_layers(mut layout: PlanEdit<'_>, draft: PlanRef<'_>) {
+    let mut hidden = json::Owned::empty_array();
+    // Keep layer values that were added by other versions, in file order.
+    for entry in layout.view().field(c"hidden").children() {
+        let key = entry.as_text();
+        if !key.is_empty() && !SHEET_LAYERS.iter().any(|&(known, _)| known == key) {
+            hidden.edit().append_owned(json::Owned::text(key));
         }
     }
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Layout Page Display Options"),
-        target: draft,
-        fields: fields.as_mut_ptr(),
-        count: ((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32),
-        owner: e.owner,
-        ..Default::default()
-    };
-    if inspect_settings(&raw mut ui) {
-        let next: *mut Json = node(ARRAY);
-        {
-            let mut i: i32 = 0;
-            while i < count(hidden) {
-                {
-                    let key: *mut i8 = str(at(hidden, i));
-                    let mut known: bool = false;
-                    {
-                        let mut j: i32 = 0;
-                        while (j < ((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32)) {
-                            {
-                                let place = &raw mut known;
-                                *place = ((*place as i32)
-                                    | ((strcmp(key, fields[j as usize].path) == 0) as i32))
-                                    != 0;
-                                *place
-                            };
-                            j += 1;
-                        }
-                    }
-                    if (*key as i32) != 0 && !known {
-                        push(next, string_value(key));
-                    }
-                }
-                i += 1;
-            }
-        }
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32)) {
-                if !option(draft, fields[i as usize].path, true) {
-                    push(next, string_value(fields[i as usize].path));
-                }
-                i += 1;
-            }
-        }
-        if count(next) != 0 {
-            put(e.layout.as_mut_ptr(), c"hidden".as_ptr().cast_mut(), next);
-        } else {
-            unset(e.layout.as_mut_ptr(), c"hidden".as_ptr().cast_mut());
-            drop(next);
+    for (key, _) in SHEET_LAYERS {
+        if !draft.option(key, true) {
+            hidden.edit().append_owned(json::Owned::text(key));
         }
     }
-    drop(draft);
+    if hidden.view().count() == 0 {
+        layout.unset(c"hidden");
+    } else {
+        layout.replace(c"hidden", hidden);
+    }
 }
 
-unsafe fn edit_revision(e: &mut SheetEditor, choose: bool) {
-    let a: *mut Json = get(e.layout.as_mut_ptr(), c"revisions".as_ptr().cast_mut());
-    let sheets: *mut Json = get(e.layout.as_mut_ptr(), c"sheets".as_ptr().cast_mut());
-    let mut index: i32 = -1i32;
-    if choose {
-        let rows: *mut Json = node(ARRAY);
-        list_row(rows, c"Add revision".as_ptr().cast_mut(), null_mut::<i8>());
-        {
-            let mut i: i32 = 0;
-            while i < count(a) {
-                {
-                    let r: *mut Json = at(a, i);
-                    let mut label: [i8; 1024] = [0; 1024];
-                    snprintf(
-                        &raw mut label as *mut i8,
-                        size_of::<[i8; 1024]>(),
-                        c"%s   %s   %s".as_ptr().cast_mut(),
-                        text(r, c"number".as_ptr().cast_mut()),
-                        text(r, c"date".as_ptr().cast_mut()),
-                        text(r, c"description".as_ptr().cast_mut()),
-                    );
-                    let s: *mut Json = find_id(sheets, text(r, c"sheetId".as_ptr().cast_mut()));
-                    list_row(
-                        rows,
-                        &raw mut label as *mut i8,
-                        if !s.is_null() {
-                            text(s, c"name".as_ptr().cast_mut())
-                        } else {
-                            c"All pages".as_ptr().cast_mut()
-                        },
-                    );
-                }
-                i += 1;
-            }
-        }
-        index = ChoicePrompt::read(
-            wide_str!("Layout Revisions"),
-            PlanRef::from_raw(rows),
-            0,
-            wide_str!("Edit"),
+/// # Safety
+/// Called on the editor thread under the sheet host's edit guard.
+unsafe fn layer_display(e: &mut SheetEditor) {
+    let mut fields = InspectorFields::default();
+    for (key, label) in SHEET_LAYERS {
+        fields
+            .add(wide_str!("Layers"), key, label, CHECK_BOX)
+            .initial(1.);
+    }
+    let mut draft = json::Owned::empty_object();
+    for entry in e.layout.view().field(c"hidden").children() {
+        draft.edit().set_flag(entry.as_text(), false);
+    }
+    if unsafe {
+        inspect_sheet_fields(
+            e.owner,
+            wide_str!("Layout Page Display Options"),
+            fields,
+            &mut draft,
         )
-        .show(e.owner)
-            - 1;
-        drop(rows);
-        if index < (-1i32) {
-            return;
-        }
-    }
-    let mut r: *mut Json = at(a, index);
-    let draft: *mut Json = if !r.is_null() { copy(r) } else { node(OBJECT) };
-    if r.is_null() {
-        if count(a) >= 2048 {
-            warning(
-                e.owner,
-                wide_ptr!("This layout already has 2,048 revisions."),
-            );
-            drop(draft);
-            return;
-        }
-        let mut time0: _SYSTEMTIME = _SYSTEMTIME::default();
-        GetLocalTime(&raw mut time0);
-        let mut buf: [i8; 32] = [0; 32];
-        snprintf(
-            &raw mut buf as *mut i8,
-            size_of::<[i8; 32]>(),
-            c"%04u-%02u-%02u".as_ptr().cast_mut(),
-            time0.wYear as i32,
-            time0.wMonth as i32,
-            time0.wDay as i32,
-        );
-        setstr(draft, c"date".as_ptr().cast_mut(), &raw mut buf as *mut i8);
-        snprintf(
-            &raw mut buf as *mut i8,
-            size_of::<[i8; 32]>(),
-            c"%d".as_ptr().cast_mut(),
-            count(a) + 1,
-        );
-        setstr(
-            draft,
-            c"number".as_ptr().cast_mut(),
-            &raw mut buf as *mut i8,
-        );
-        if e.page >= 0 {
-            setstr(draft, c"sheetId".as_ptr().cast_mut(), id(page_of(e)));
-        }
-    }
-    let pages: *mut Json = node(ARRAY);
-    let all: *mut Json = push(pages, node(OBJECT));
-    setstr(all, c"id".as_ptr().cast_mut(), c"".as_ptr().cast_mut());
-    setstr(
-        all,
-        c"label".as_ptr().cast_mut(),
-        c"All pages".as_ptr().cast_mut(),
-    );
+    } && e.current()
     {
-        let mut i: i32 = 0;
-        while i < count(sheets) {
-            {
-                let item: *mut Json = push(pages, node(OBJECT));
-                setstr(item, c"id".as_ptr().cast_mut(), id(at(sheets, i)));
-                setstr(
-                    item,
-                    c"name".as_ptr().cast_mut(),
-                    text(at(sheets, i), c"name".as_ptr().cast_mut()),
-                );
-            }
-            i += 1;
-        }
+        apply_sheet_layers(e.layout.edit(), draft.view());
     }
-    let mut fields: [Setting; 6] = [
-        Setting {
-            page: wide_ptr!("Revision"),
-            path: c"number".as_ptr().cast_mut(),
-            label: wide_ptr!("Revision number"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Revision"),
-            path: c"date".as_ptr().cast_mut(),
-            label: wide_ptr!("Date"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Revision"),
-            path: c"description".as_ptr().cast_mut(),
-            label: wide_ptr!("Description"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Revision"),
-            path: c"by".as_ptr().cast_mut(),
-            label: wide_ptr!("By"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Revision"),
-            path: c"sheetId".as_ptr().cast_mut(),
-            label: wide_ptr!("Applies to"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: pages,
-        },
-        Setting {
-            page: wide_ptr!("Revision"),
-            path: c"remove".as_ptr().cast_mut(),
-            label: wide_ptr!("Delete revision"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Layout Revision"),
-        target: draft,
-        fields: &raw mut fields as *mut Setting,
-        count: (((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32)
-            - ((r == (null_mut::<c_void>() as *mut Json)) as i32)),
-        owner: e.owner,
-        ..Default::default()
-    };
-    if inspect_settings(&raw mut ui) {
-        if !r.is_null() && (flag(draft, c"remove".as_ptr().cast_mut()) as i32) != 0 {
-            remove_at(a, index);
+}
+
+fn revision_prompt(layout: PlanRef<'_>) -> ChoicePrompt {
+    let mut rows = vec![ListChoice::new(c"Add revision", c"", 0, true)];
+    let sheets = layout.field(c"sheets");
+    for revision in layout.field(c"revisions").children() {
+        let sheet = sheets.find_id(revision.text(c"sheetId"));
+        let hint = if sheet.is_null() {
+            c"All pages"
         } else {
-            if r.is_null() {
-                r = create(
-                    e.layout.as_mut_ptr(),
-                    c"revisions".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                );
-            }
-            merge_fields(r, draft);
-            if (*text(r, c"sheetId".as_ptr().cast_mut())) == 0 {
-                unset(r, c"sheetId".as_ptr().cast_mut());
-            }
-            setstr(
-                get(e.layout.as_mut_ptr(), c"titleBlock".as_ptr().cast_mut()),
-                c"revision".as_ptr().cast_mut(),
-                text(r, c"number".as_ptr().cast_mut()),
-            );
+            sheet.text(c"name")
+        };
+        let mut label = [0; 1024];
+        let parts = [
+            revision.text(c"number").to_bytes(),
+            b"   ",
+            revision.text(c"date").to_bytes(),
+            b"   ",
+            revision.text(c"description").to_bytes(),
+        ];
+        for (dst, &byte) in label[..1023].iter_mut().zip(parts.into_iter().flatten()) {
+            *dst = byte as i8;
         }
+        rows.push(ListChoice::new(
+            fixed_cstr(&label),
+            hint,
+            rows.len() as i32,
+            true,
+        ));
     }
-    drop(pages);
-    drop(draft);
+    ChoicePrompt::new(wide_str!("Layout Revisions"), rows, 0, wide_str!("Edit"))
+}
+
+fn revision_fields(layout: PlanRef<'_>, existing: bool) -> InspectorFields {
+    let mut pages = json::Owned::empty_array();
+    pages.edit().append_owned(named_choice(c"", c"All pages"));
+    for sheet in layout.field(c"sheets").children() {
+        pages
+            .edit()
+            .append_owned(named_choice(sheet.id(), sheet.text(c"name")));
+    }
+    let mut fields = InspectorFields::default();
+    fields.add(
+        wide_str!("Revision"),
+        c"number",
+        wide_str!("Revision number"),
+        LABEL,
+    );
+    fields.add(wide_str!("Revision"), c"date", wide_str!("Date"), LABEL);
+    fields.add(
+        wide_str!("Revision"),
+        c"description",
+        wide_str!("Description"),
+        LABEL,
+    );
+    fields.add(wide_str!("Revision"), c"by", wide_str!("By"), LABEL);
+    fields
+        .add(
+            wide_str!("Revision"),
+            c"sheetId",
+            wide_str!("Applies to"),
+            CHOICE,
+        )
+        .items(pages);
+    if existing {
+        fields.add(
+            wide_str!("Revision"),
+            c"remove",
+            wide_str!("Delete revision"),
+            CHECK_BOX,
+        );
+    }
+    fields
+}
+
+fn save_revision(mut layout: PlanEdit<'_>, index: Option<i32>, draft: json::Owned) {
+    let mut revision = if let Some(index) = index {
+        let mut entries = layout.reborrow().into_field(c"revisions");
+        if draft.view().flag(c"remove") {
+            entries.remove(index);
+            return;
+        }
+        entries.into_at(index)
+    } else {
+        if layout.view().field(c"revisions").count() >= 2048 {
+            return;
+        }
+        layout.append_entity(c"revisions", None)
+    };
+    if revision.view().is_null() {
+        return;
+    }
+    revision.merge(draft);
+    if revision.view().text(c"sheetId").is_empty() {
+        revision.unset(c"sheetId");
+    }
+    let number = revision.view().text(c"number").to_owned();
+    layout.field(c"titleBlock").set_text(c"revision", &number);
+}
+
+/// # Safety
+/// The caller has exclusive access to this sheet session on the editor
+/// thread. Both the picker and the inspector can change the active tab.
+unsafe fn edit_revision(e: &mut SheetEditor, choose: bool) {
+    let index = if choose {
+        let Some(document) = (unsafe { DocumentMark::capture() }) else {
+            return;
+        };
+        let view = ViewMark::capture();
+        let picked = unsafe { revision_prompt(e.layout.view()).show(e.owner) };
+        if picked < 0 || !e.current() || !view.current() || !unsafe { document.current() } {
+            return;
+        }
+        (picked > 0).then_some(picked - 1)
+    } else {
+        None
+    };
+    let revisions = e.layout.view().field(c"revisions");
+    let mut draft = if let Some(i) = index {
+        let Some(row) = revisions.at(i).duplicate() else {
+            return;
+        };
+        row
+    } else {
+        if revisions.count() >= 2048 {
+            unsafe {
+                warning(
+                    e.owner,
+                    wide_ptr!("This layout already has 2,048 revisions."),
+                )
+            };
+            return;
+        }
+        let mut draft = json::Owned::empty_object();
+        let date = CString::new(local_calendar_date()).unwrap();
+        let number = CString::new((revisions.count() + 1).to_string()).unwrap();
+        draft.edit().set_text(c"date", &date);
+        draft.edit().set_text(c"number", &number);
+        if e.page >= 0 {
+            draft.edit().set_text(c"sheetId", e.page_view().id());
+        }
+        draft
+    };
+    let fields = revision_fields(e.layout.view(), index.is_some());
+    if unsafe { inspect_sheet_fields(e.owner, wide_str!("Layout Revision"), fields, &mut draft) }
+        && e.current()
+    {
+        save_revision(e.layout.edit(), index, draft);
+    }
+}
+
+#[test]
+fn sheet_visibility_preserves_other_layers_and_omits_an_empty_list() {
+    let mut layout = json::Owned::from_bytes(br#"{"hidden":["text","other","cad",""]}"#).unwrap();
+    let draft = json::Owned::from_bytes(br#"{"text":true,"pictures":false,"dims":false}"#).unwrap();
+    apply_sheet_layers(layout.edit(), draft.view());
+    let hidden = layout.view().field(c"hidden");
+    assert_eq!(hidden.count(), 3);
+    assert_eq!(hidden.at(0).as_text(), c"other");
+    assert_eq!(hidden.at(1).as_text(), c"dims");
+    assert_eq!(hidden.at(2).as_text(), c"pictures");
+    layout.edit().field(c"hidden").remove(0);
+    apply_sheet_layers(layout.edit(), PlanRef::empty());
+    assert!(!layout.view().has(c"hidden"));
+}
+
+#[test]
+fn sheet_revisions_preserve_identity_and_ignore_stale_rows() {
+    let mut layout = json::Owned::from_bytes(
+        br#"{"revisions":[{"id":"r","sheetId":"a","number":"1"}],"titleBlock":{"revision":"1"}}"#,
+    )
+    .unwrap();
+    let draft = json::Owned::from_bytes(br#"{"sheetId":"","number":"2"}"#).unwrap();
+    save_revision(layout.edit(), Some(0), draft);
+    let row = layout.view().field(c"revisions").at(0);
+    assert_eq!(row.id(), c"r");
+    assert!(!row.has(c"sheetId"));
+    let remove = json::Owned::from_bytes(br#"{"remove":true}"#).unwrap();
+    save_revision(layout.edit(), Some(0), remove);
+    save_revision(layout.edit(), Some(0), json::Owned::empty_object());
+    assert_eq!(layout.view().field(c"revisions").count(), 0);
+    assert_eq!(layout.view().field(c"titleBlock").text(c"revision"), c"2");
 }
 
 /* Layer sets are shared across undo steps. Keep the drawing's original
