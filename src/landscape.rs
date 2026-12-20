@@ -1230,6 +1230,13 @@ pub unsafe extern "C" fn walk_base_at(p: *mut Json, level: *mut Json, pos: V) ->
         return f64::NEG_INFINITY;
     }
     let (plan, floor) = unsafe { (PlanRef::from_raw(p), PlanRef::from_raw(level)) };
+    unsafe { walking_height(plan, floor, pos) }
+}
+
+/// # Safety
+/// The scene thread keeps the library and any active face and terrain
+/// caches live for this query. No reference to them leaves this function.
+pub(crate) unsafe fn walking_height(plan: PlanRef<'_>, floor: PlanRef<'_>, pos: V) -> f64 {
     let base = floor.num(c"elevation");
     enum Ground {
         Platform(f64),

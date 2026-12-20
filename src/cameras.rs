@@ -828,16 +828,21 @@ unsafe fn placed_camera(
     b: V,
     aspect: f64,
 ) -> Option<CameraDraft> {
+    let (drawing, floor) = unsafe { (PlanRef::from_raw(p), PlanRef::from_raw(level)) };
     let ground = if cmd == CAM_PLACE && dist(a, b) >= 12. {
-        unsafe { walk_base_at(p, level, a) }
+        if editor_available() || rendering_copy() {
+            unsafe { walking_height(drawing, floor, a) }
+        } else {
+            f64::NEG_INFINITY
+        }
     } else {
         0.
     };
     let placement = unsafe {
         CameraPlacement {
             lib: PlanRef::from_raw(scene_library().data),
-            drawing: PlanRef::from_raw(p),
-            level: PlanRef::from_raw(level),
+            drawing,
+            level: floor,
             faces: FaceView::from_raw(if cmd == CAM_WALL {
                 faces
             } else {
@@ -1182,6 +1187,19 @@ impl CameraPaste {
         }
         self.label.apply(cam);
     }
+}
+
+/// A clipboard camera belongs to a separate tree. Copy its saved look
+/// before applying its level offset and unique label.
+pub(crate) fn paste_camera(mut drawing: PlanEdit<'_>, index: i32, source: PlanRef<'_>) {
+    let dest = drawing.view().field(c"cameras").at(index);
+    if dest.is_null() {
+        return;
+    }
+    let paste = CameraPaste::read(drawing.view(), dest, source);
+    let id = dest.id().to_owned();
+    copy_camera_look(drawing.reborrow(), &id, source.id(), PlanRef::empty());
+    paste.apply(drawing.field(c"cameras").at(index));
 }
 
 /// # Safety
@@ -1629,37 +1647,27 @@ impl CameraMove {
         }
     }
 
-    /// # Safety
-    /// The current drawing, library and walking cache are live on the
-    /// editor thread. Lend a readable camera that becomes editable only
-    /// after gathering the scene information.
-    pub(crate) unsafe fn commit(self, cam: *mut Json) {
+    /// Sample the scene at both positions before taking a mutable view.
+    /// The adjustment owns only numbers, so no scene or camera loan survives.
+    pub(crate) fn prepare(
+        self,
+        library: PlanRef<'_>,
+        drawing: PlanRef<'_>,
+        row: PlanRef<'_>,
+        aspect: f64,
+        mut height: impl FnMut(PlanRef<'_>, PlanRef<'_>, V) -> f64,
+    ) -> CameraAdjustment {
         match self {
             Self::Section {
                 first,
                 last,
                 fit: true,
-            } => {
-                let extent = unsafe {
-                    model_extent(
-                        PlanRef::from_raw(scene_library().data),
-                        PlanRef::from_raw(plan()),
-                    )
-                };
-                let aspect = if app().height.get() != 0 {
-                    f64::from(app().width.get()) / f64::from(app().height.get())
-                } else {
-                    1.5
-                };
-                move_section(
-                    unsafe { PlanEdit::from_raw(cam) },
-                    mul(add(first, last), 0.5),
-                    sub(last, first),
-                    dist(first, last),
-                    aspect,
-                    Some(extent),
-                );
-            }
+            } => CameraAdjustment::Fit {
+                first,
+                last,
+                aspect,
+                extent: model_extent(library, drawing),
+            },
             Self::Lens {
                 a,
                 b,
@@ -1667,23 +1675,97 @@ impl CameraMove {
                 y1,
                 follow: true,
             } => {
-                let (row, drawing) = unsafe { (PlanRef::from_raw(cam), PlanRef::from_raw(plan())) };
                 let level = drawing.field(c"levels").find_id(row.text(c"levelId"));
                 if level.is_null() {
-                    self.preview(unsafe { PlanEdit::from_raw(cam) });
-                    return;
+                    return CameraAdjustment::Move(self);
                 }
                 let old = camera_plan_point(row, c"position");
-                let base = level.num(c"elevation");
-                let floor = level.as_ptr().cast_mut();
-                let change =
-                    unsafe { walk_base_at(plan(), floor, a) - walk_base_at(plan(), floor, old) };
-                let mut cam = unsafe { PlanEdit::from_raw(cam) };
-                cam.set_number(c"eyeHeight", y0 + change - base);
-                set_camera_point(&mut cam, c"position", a, y0 + change);
-                set_camera_point(&mut cam, c"target", b, y1 + change);
+                let change = height(drawing, level, a) - height(drawing, level, old);
+                CameraAdjustment::Follow {
+                    a,
+                    b,
+                    y0: y0 + change,
+                    y1: y1 + change,
+                    eye: y0 + change - level.num(c"elevation"),
+                }
             }
-            _ => self.preview(unsafe { PlanEdit::from_raw(cam) }),
+            _ => CameraAdjustment::Move(self),
+        }
+    }
+
+    /// # Safety
+    /// The current drawing, library and walking cache are live on the
+    /// editor thread. Lend a readable camera that becomes editable only
+    /// after gathering the scene information.
+    pub(crate) unsafe fn commit(self, cam: *mut Json) {
+        if !on_editor_thread() {
+            return;
+        }
+        let (library, drawing, row) = unsafe {
+            (
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(cam),
+            )
+        };
+        let adjustment = self.prepare(
+            library,
+            drawing,
+            row,
+            camera_aspect(),
+            |drawing, floor, pos| unsafe { walking_height(drawing, floor, pos) },
+        );
+        adjustment.apply(unsafe { PlanEdit::from_raw(cam) });
+    }
+}
+
+pub(crate) fn camera_aspect() -> f64 {
+    if editor_available() && app().height.get() != 0 {
+        f64::from(app().width.get()) / f64::from(app().height.get())
+    } else {
+        1.5
+    }
+}
+
+pub(crate) enum CameraAdjustment {
+    Fit {
+        first: V,
+        last: V,
+        aspect: f64,
+        extent: ModelExtent,
+    },
+    Follow {
+        a: V,
+        b: V,
+        y0: f64,
+        y1: f64,
+        eye: f64,
+    },
+    Move(CameraMove),
+}
+
+impl CameraAdjustment {
+    pub(crate) fn apply(self, mut cam: PlanEdit<'_>) {
+        match self {
+            Self::Fit {
+                first,
+                last,
+                aspect,
+                extent,
+            } => move_section(
+                cam,
+                mul(add(first, last), 0.5),
+                sub(last, first),
+                dist(first, last),
+                aspect,
+                Some(extent),
+            ),
+            Self::Follow { a, b, y0, y1, eye } => {
+                cam.set_number(c"eyeHeight", eye);
+                set_camera_point(&mut cam, c"position", a, y0);
+                set_camera_point(&mut cam, c"target", b, y1);
+            }
+            Self::Move(change) => change.preview(cam),
         }
     }
 }
@@ -1902,6 +1984,48 @@ mod extent_tests {
         change.preview(preview.edit());
         assert_eq!(preview.view().field(c"target").num(c"y"), 28.);
         assert_eq!(cam.view().stamp(0), old);
+    }
+
+    #[test]
+    fn terrain_following_finishes_reading_the_scene_before_moving_a_camera() {
+        let mut drawing=json::Owned::from_bytes(br#"{"levels":[{"id":"floor","elevation":120}],"cameras":[{"levelId":"floor","view":"camera","position":{"x":10,"y":170,"z":14},"target":{"x":60,"y":180,"z":14}}]}"#).unwrap();
+        let row = drawing.view().field(c"cameras").at(0);
+        let movement = CameraMove::between(row, 0, V::default(), v(20., 5.), false).unwrap();
+        let mut samples = Vec::new();
+        let adjustment = movement.prepare(
+            PlanRef::empty(),
+            drawing.view(),
+            row,
+            1.5,
+            |plan, floor, p| {
+                assert!(plan.field(c"cameras").at(0).same_node(row));
+                assert_eq!(floor.id(), c"floor");
+                samples.push(p.x);
+                p.x * 0.5
+            },
+        );
+        assert_eq!(samples, vec![30., 10.]);
+        drawing.edit().unset(c"levels");
+        adjustment.apply(drawing.edit().field(c"cameras").at(0));
+        let camera = drawing.view().field(c"cameras").at(0);
+        assert_eq!(camera.num(c"eyeHeight"), 60.);
+        assert_eq!(camera.field(c"position").num(c"y"), 180.);
+        assert_eq!(camera.field(c"target").num(c"y"), 190.);
+    }
+
+    #[test]
+    fn clipboard_camera_keeps_an_independent_copy_of_its_saved_render_settings() {
+        let mut drawing = json::Owned::from_bytes(
+            br#"{"cameras":[{"id":"d"}],"renderViews":{"s":{"light":{"gain":3}}}}"#,
+        )
+        .unwrap();
+        let src = json::Owned::from_bytes(br#"{"id":"s"}"#).unwrap();
+        paste_camera(drawing.edit(), 0, src.view());
+        drawing.edit().field(c"renderViews").unset(c"s");
+        assert_eq!(
+            drawing.view().property(c"renderViews.d.light").num(c"gain"),
+            3.
+        );
     }
 
     #[test]
