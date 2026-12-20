@@ -3762,6 +3762,26 @@ mod canvas {
             paint(&mut PlanCanvas(&mut faded));
         }
 
+        // The transparent band leaves doors, grid lines and intersections
+        // visible through the preview. Fall back to a solid tint without a DC.
+        pub(super) fn wall_band(&mut self, band: &[V]) {
+            if !(3..=722).contains(&band.len()) {
+                return;
+            }
+            let line = PALETTE.get().line;
+            let pixels: Vec<_> = band.iter().copied().map(pixel).collect();
+            // SAFETY: restore the canvas clip before the outline is stroked,
+            // including when Windows cannot allocate the translucent fill.
+            let filled = unsafe { SavedDc::save(self.0.dc) }
+                .is_some_and(|mut dc| dc.blend_polygon(&pixels, line, 89));
+            let fill = if filled {
+                u32::MAX
+            } else {
+                blend_color(PALETTE.get().background, line, 0.35)
+            };
+            self.closed(band, line, fill, 1);
+        }
+
         pub(super) fn paste_strokes(&mut self, segments: &[[V; 2]], delta: V, color: u32) {
             let Some(pen) = Pen::solid(1, color) else {
                 return;
@@ -10904,98 +10924,147 @@ fn draft_walk(canvas: &mut PlanCanvas<'_, '_>, drawing: PlanRef<'_>, walk: PlanR
     draw_walk(canvas, drawing, draft.view(), true, PlanRef::empty());
 }
 
-unsafe fn plan_axes(d: *mut Draw, base: V) {
-    {
-        let mut k: i32 = 0;
-        while k < 2 {
-            {
-                let ink: u32 = (if k != 0 {
-                    ((((46u8 as i32) | (((154u8 as u16) as i32) << 8)) as u32)
-                        | ((58u8 as u32) << 16))
-                } else {
-                    ((((216u8 as i32) | (((57u8 as u16) as i32) << 8)) as u32)
-                        | ((43u8 as u32) << 16))
-                });
-                let u: V = if k != 0 {
-                    v(0.0f64, 1.0f64 / tool_zoom())
-                } else {
-                    v(1.0f64 / tool_zoom(), 0.0f64)
-                };
-                let tip: V = add(base, mul(u, 40.0f64));
-                let a: V = sub(tip, mul(u, 7.0f64));
-                let n: V = mul(perp(u), 3.5f64);
-                let pts: [V; 3] = [tip, add(a, n), sub(a, n)];
-                segment(d, base, tip, ink, 2);
-                path(d, &pts, true, ink, ink, 1);
-                styled_caption(
-                    d,
-                    add(tip, mul(u, 10.0f64)),
-                    if k != 0 {
-                        c"Y".as_ptr().cast_mut()
-                    } else {
-                        c"X".as_ptr().cast_mut()
-                    },
-                    11,
-                    ink,
-                    0.0f64,
-                    true,
-                    false,
-                    false,
-                );
+fn plan_axes(canvas: &mut PlanCanvas<'_, '_>, base: V) {
+    let step = 1. / tool_zoom();
+    for (axis, ink, name) in [
+        (v(step, 0.), rgb(0xd8392b), c"X"),
+        (v(0., step), rgb(0x2e9a3a), c"Y"),
+    ] {
+        let tip = add(base, mul(axis, 40.));
+        let back = sub(tip, mul(axis, 7.));
+        let n = mul(perp(axis), 3.5);
+        canvas.line(base, tip, ink, 2);
+        canvas.polygon(&[tip, add(back, n), sub(back, n)], ink, ink);
+        canvas.caption(
+            add(tip, mul(axis, 10.)),
+            name,
+            11,
+            ink,
+            0.,
+            true,
+            false,
+            false,
+            6,
+        );
+    }
+}
+
+fn snap_marker(canvas: &mut PlanCanvas<'_, '_>, at: V, kind: i32) {
+    let r = 5. / tool_zoom();
+    let ink = PALETTE.get().snap;
+    let point = |x, y| add(at, v(x * r, y * r));
+    match kind {
+        SNAP_MID => canvas.closed(
+            &[point(0., -1.2), point(1.1, 0.8), point(-1.1, 0.8)],
+            ink,
+            u32::MAX,
+            2,
+        ),
+        SNAP_CENTER => canvas.disk(at, r, ink, u32::MAX, 2),
+        SNAP_QUAD => canvas.closed(
+            &footprint_points(at, std::f64::consts::FRAC_PI_4, 1.7 * r, 1.7 * r),
+            ink,
+            u32::MAX,
+            2,
+        ),
+        SNAP_CROSS => {
+            for x in [-1., 1.] {
+                canvas.line(point(-x, -1.), point(x, 1.), ink, 2);
             }
-            k += 1;
+        }
+        SNAP_PERP => {
+            canvas.line(point(-1., 1.), point(1., 1.), ink, 2);
+            canvas.line(point(0., -1.), point(0., 1.), ink, 2);
+        }
+        _ => {
+            if kind == SNAP_NEAR {
+                canvas.disk(at, 0.45 * r, ink, ink, 1);
+            }
+            canvas.closed(&footprint_points(at, 0., 2. * r, 2. * r), ink, u32::MAX, 2);
         }
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn sheet_outline(dc: *mut c_void) {
-    if (app().printing.get() as i32) != 0
-        || !flag(app().prefs.get(), c"layoutDrawingSheet".as_ptr().cast_mut())
-        || !visible(plan(), c"drawing-sheet".as_ptr().cast_mut(), false)
+fn plan_guides(canvas: &mut PlanCanvas<'_, '_>, prefs: PlanRef<'_>) {
+    let editor = app();
+    if prefs.option(c"axesFloating", true) {
+        plan_axes(
+            canvas,
+            world(v(16.5, f64::from(editor.height.get()) - 58.5)),
+        );
+    }
+    if prefs.flag(c"axesFixed") {
+        plan_axes(canvas, V::default());
+    }
+    if prefs.flag(c"axesOrigin") {
+        let arm = 10. / tool_zoom();
+        for axis in [v(arm, 0.), v(0., arm)] {
+            canvas.line(mul(axis, -1.), axis, PALETTE.get().line, 1);
+        }
+    }
+    if editor.crosshairs.get() {
+        let size = clamp(prefs.number(c"crosshairSize", 100.), 1., 100.) / 100.;
+        let arm = |n: i32| f64::from(n) * size / editor.zoom.get();
+        let mouse = editor.mouse.get();
+        for axis in [
+            v(arm(editor.width.get()), 0.),
+            v(0., arm(editor.height.get())),
+        ] {
+            canvas.line(
+                sub(mouse, axis),
+                add(mouse, axis),
+                PALETTE.get().crosshair,
+                1,
+            );
+        }
+    }
+    if editor.snap_active.get() {
+        snap_marker(canvas, editor.snapped.get(), editor.snap_kind.get());
+    }
+}
+
+fn draw_sheet_outline(canvas: &mut PlanCanvas<'_, '_>, drawing: PlanRef<'_>, prefs: PlanRef<'_>) {
+    if app().printing.get()
+        || !prefs.flag(c"layoutDrawingSheet")
+        || !layer_visible(drawing, c"drawing-sheet", false)
     {
         return;
     }
-    let drawing = PlanRef::from_raw(plan());
     let level = drawing.field(c"levels").at(app().level.get());
     let Some((outer, printable, name)) = sheet_guide(drawing, level.id()) else {
         return;
     };
-    let mut d: Draw = Draw {
-        dc: dc,
+    let ink = rgb(0x2f6fd6);
+    for (bounds, dash, width) in [(outer, 0, 2), (printable, 1, 1)] {
+        let lo = bounds.lo;
+        let hi = bounds.hi;
+        let ring = [lo, v(hi.x, lo.y), hi, v(lo.x, hi.y)];
+        canvas.with_dash(dash, |canvas| canvas.closed(&ring, ink, u32::MAX, width));
+    }
+    let at = v(
+        (outer.lo.x + outer.hi.x) * 0.5,
+        outer.lo.y - 11. / tool_zoom(),
+    );
+    canvas.label(at, &name, 11, ink);
+}
+
+/// # Safety
+/// The editor thread lends a live drawing DC, preferences and current plan.
+#[no_mangle]
+pub unsafe extern "C" fn sheet_outline(dc: *mut c_void) {
+    let mut draw = Draw {
+        dc,
         ..Default::default()
     };
-    let color0: u32 =
-        ((((47u8 as i32) | (((111u8 as u16) as i32) << 8)) as u32) | ((214u8 as u32) << 16));
-    {
-        let mut i: i32 = 0;
-        while i < 2 {
-            {
-                let b: Bounds = if i != 0 { printable } else { outer };
-                let q: [V; 4] = [b.lo, v(b.hi.x, b.lo.y), b.hi, v(b.lo.x, b.hi.y)];
-                d.dash = i;
-                path(
-                    &raw mut d,
-                    &q,
-                    true,
-                    color0,
-                    4294967295u32,
-                    if i != 0 { 1 } else { 2 },
-                );
-            }
-            i += 1;
-        }
-    }
-    caption(
-        &raw mut d,
-        v(
-            (outer.lo.x + outer.hi.x) * 0.5f64,
-            outer.lo.y - 11.0f64 / tool_zoom(),
-        ),
-        name.as_ptr().cast_mut(),
-        11,
-        color0,
-    );
+    // SAFETY: the canvas cannot outlive this draw pass.
+    let mut canvas = unsafe { PlanCanvas::bind(&mut draw) };
+    let (drawing, prefs) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().prefs.get()),
+        )
+    };
+    draw_sheet_outline(&mut canvas, drawing, prefs);
 }
 
 fn ghost_wall(canvas: &mut PlanCanvas<'_, '_>, ghost: WallGhost) {
@@ -11214,115 +11283,88 @@ unsafe fn group_preview(d: *mut Draw, c: V, start: V, end: V) {
     }
 }
 
-unsafe fn arc_readout(d: *mut Draw, center: V, first: V, sweep: f64, width: f64) {
-    let unit0: f64 = 1.0f64 / fmax(0.02f64, tool_zoom());
-    let radius: f64 = dist(first, center);
-    if radius <= 0.0f64 || fabs(sweep) < 1e-06f64 {
+fn arc_label(format: LengthFormat, radius: f64, sweep: f64) -> CString {
+    let r = format.text(radius);
+    let length = format.text(radius * fabs(sweep));
+    CString::new(format!("R {r}   Arc {length}")).unwrap_or_default()
+}
+
+fn arc_readout(
+    canvas: &mut PlanCanvas<'_, '_>,
+    drawing: PlanRef<'_>,
+    center: V,
+    first: V,
+    sweep: f64,
+    width: f64,
+) {
+    let radius = dist(first, center);
+    if radius <= 0. || fabs(sweep) < 1e-6 {
         return;
     }
-    let axis: V = rotate(unit(sub(first, center)), sweep * 0.5f64);
-    let on: V = add(center, mul(axis, radius));
-    segment(
-        d,
-        sub(center, v(6.0f64 * unit0, 0.0f64)),
-        add(center, v(6.0f64 * unit0, 0.0f64)),
-        PALETTE.get().line,
-        1,
-    );
-    segment(
-        d,
-        sub(center, v(0.0f64, 6.0f64 * unit0)),
-        add(center, v(0.0f64, 6.0f64 * unit0)),
-        PALETTE.get().line,
-        1,
-    );
-    dashed(d, center, on, PALETTE.get().line);
-    let mut r: [i8; 64] = [0; 64];
-    let mut len: [i8; 64] = [0; 64];
-    let mut result: [i8; 160] = [0; 160];
-    plan_length(&raw mut r as *mut i8, radius, plan());
-    plan_length(&raw mut len as *mut i8, radius * fabs(sweep), plan());
-    snprintf(
-        &raw mut result as *mut i8,
-        size_of::<[i8; 160]>(),
-        c"R %s   Arc %s".as_ptr().cast_mut(),
-        &raw mut r as *mut i8,
-        &raw mut len as *mut i8,
-    );
-    styled_caption(
-        d,
-        add(on, mul(axis, width * 0.5f64 + 22.0f64 * unit0)),
-        &raw mut result as *mut i8,
+    let spacing = 1. / fmax(0.02, tool_zoom());
+    let axis = rotate(unit(sub(first, center)), sweep * 0.5);
+    let on = add(center, mul(axis, radius));
+    let ink = PALETTE.get().line;
+    for arm in [v(6. * spacing, 0.), v(0., 6. * spacing)] {
+        canvas.line(sub(center, arm), add(center, arm), ink, 1);
+    }
+    canvas.dash(center, on, ink);
+    let label = arc_label(LengthFormat::of(drawing), radius, sweep);
+    canvas.caption(
+        add(on, mul(axis, width * 0.5 + 22. * spacing)),
+        &label,
         12,
-        PALETTE.get().line,
-        0.0f64,
+        ink,
+        0.,
         true,
         false,
         true,
+        6,
     );
 }
 
-// Limit the translucent fill to the band. Content under the wall, including
-// doors, grid lines and intersections, stays visible during a drag.
-
-/// # Safety
-/// The plan canvas and its DC remain valid on this thread during drawing.
-unsafe fn preview_wall_band(d: *mut Draw, band: &[V]) {
-    if !(3..=722).contains(&band.len()) {
-        return;
-    }
-    let line = PALETTE.get().line;
-    let pixels: Vec<_> = band.iter().copied().map(pixel).collect();
-    // SAFETY: the drawing keeps its DC alive. Restore the caller's clip
-    // before stroking the outline, including on an allocation failure.
-    let filled = unsafe { SavedDc::save((*d).dc) }
-        .is_some_and(|mut state| state.blend_polygon(&pixels, line, 89));
-    let fill = if filled {
-        u32::MAX
-    } else {
-        blend_color(PALETTE.get().background, line, 0.35)
-    };
-    unsafe { path(d, band, true, line, fill, 1) };
+#[test]
+fn wall_arc_labels_measure_the_same_length_in_both_directions() {
+    let plan = json::Owned::from_bytes(br#"{"settings":{"unitDisplay":{"units":"mm"}}}"#).unwrap();
+    let format = LengthFormat::of(plan.view());
+    let label = arc_label(format, 30., -1.25);
+    assert_eq!(label, arc_label(format, 30., 1.25));
+    assert_eq!(
+        label.to_str().unwrap(),
+        format!("R {}   Arc {}", format.text(30.), format.text(37.5))
+    );
 }
 
-unsafe fn pending_wall(d: *mut Draw, a: V, b: V, chord: bool) {
-    if dist(a, b) < 0.5f64 {
+fn pending_wall(canvas: &mut PlanCanvas<'_, '_>, drawing: PlanRef<'_>, a: V, b: V, chord: bool) {
+    let len = dist(a, b);
+    if len < 0.5 {
         return;
     }
-    let width: f64 = WallTool::current().width(PlanRef::from_raw(plan()));
-    let n: V = mul(perp(unit(sub(b, a))), width / 2.0f64);
-    if (chord as i32) != 0 || WallTool::current().kind() == DIVIDER {
-        dashed(d, a, b, PALETTE.get().line);
+    let tool = WallTool::current();
+    let width = tool.width(drawing);
+    if chord || tool.kind() == DIVIDER {
+        canvas.dash(a, b, PALETTE.get().line);
     } else {
-        let band = [add(a, n), add(b, n), sub(b, n), sub(a, n)];
-        preview_wall_band(d, &band);
+        let n = mul(perp(unit(sub(b, a))), width / 2.);
+        canvas.wall_band(&[add(a, n), add(b, n), sub(b, n), sub(a, n)]);
     }
-    if dist(a, b) >= 1.0f64 {
-        PlanCanvas::bind(&mut *d).dimension(
-            PlanRef::from_raw(plan()),
-            a,
-            b,
-            width / 2.0f64 + 18.0f64 / fmax(0.02f64, tool_zoom()),
-        );
+    if len >= 1. {
+        canvas.dimension(drawing, a, b, width / 2. + 18. / fmax(0.02, tool_zoom()));
     }
 }
 
-/// # Safety
-/// Draw on the active plan canvas on its owning thread.
-unsafe fn bending_wall(d: *mut Draw) {
+fn bending_wall(canvas: &mut PlanCanvas<'_, '_>, drawing: PlanRef<'_>) {
     let a = app().bend_a.get();
     let b = app().bend_b.get();
     let Some(arc) =
         WallArc::through(a, b, app().mouse.get(), 2.).filter(|arc| dist(a, arc.center) <= 100_000.)
     else {
-        unsafe { pending_wall(d, a, b, false) };
+        pending_wall(canvas, drawing, a, b, false);
         return;
     };
-    let width = WallTool::current().width(unsafe { PlanRef::from_raw(plan()) });
-    unsafe {
-        preview_wall_band(d, &arc.band(width));
-        arc_readout(d, arc.center, a, arc.sweep, width);
-    }
+    let width = WallTool::current().width(drawing);
+    canvas.wall_band(&arc.band(width));
+    arc_readout(canvas, drawing, arc.center, a, arc.sweep, width);
 }
 
 fn stair_label(
@@ -11928,128 +11970,10 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             d.selected = false;
         }
     }
-    if option(app().prefs.get(), c"axesFloating".as_ptr().cast_mut(), true) {
-        plan_axes(
-            &raw mut d,
-            world(v(16.5f64, (app().height.get() as f64) - 58.5f64)),
-        );
-    }
-    if flag(app().prefs.get(), c"axesFixed".as_ptr().cast_mut()) {
-        plan_axes(&raw mut d, v(0.0f64, 0.0f64));
-    }
-    if flag(app().prefs.get(), c"axesOrigin".as_ptr().cast_mut()) {
-        let arm: f64 = 10.0f64 / tool_zoom();
-        segment(
-            &raw mut d,
-            v(-arm, 0.0f64),
-            v(arm, 0.0f64),
-            PALETTE.get().line,
-            1,
-        );
-        segment(
-            &raw mut d,
-            v(0.0f64, -arm),
-            v(0.0f64, arm),
-            PALETTE.get().line,
-            1,
-        );
-    }
-    if app().crosshairs.get() {
-        let size: f64 = clamp(
-            number(
-                app().prefs.get(),
-                c"crosshairSize".as_ptr().cast_mut(),
-                100.0f64,
-            ),
-            1.0f64,
-            100.0f64,
-        ) / 100.0f64;
-        let a: V = v(
-            ((app().width.get() as f64) * size) / app().zoom.get(),
-            0.0f64,
-        );
-        let b: V = v(
-            0.0f64,
-            ((app().height.get() as f64) * size) / app().zoom.get(),
-        );
-        segment(
-            &raw mut d,
-            sub(app().mouse.get(), a),
-            add(app().mouse.get(), a),
-            PALETTE.get().crosshair,
-            1,
-        );
-        segment(
-            &raw mut d,
-            sub(app().mouse.get(), b),
-            add(app().mouse.get(), b),
-            PALETTE.get().crosshair,
-            1,
-        );
-    }
-    if app().snap_active.get() {
-        let c: V = app().snapped.get();
-        let mut box_: [V; 4] = [V::default(); 4];
-        let r: f64 = 5.0f64 / tool_zoom();
-        let ink: u32 = PALETTE.get().snap;
-        'cases7: {
-            match app().snap_kind.get() {
-                SNAP_MID => {
-                    box_[0] = add(c, v(0.0f64, (-1.2f64) * r));
-                    box_[1] = add(c, v(1.1f64 * r, 0.8f64 * r));
-                    box_[2] = add(c, v((-1.1f64) * r, 0.8f64 * r));
-                    path(
-                        &raw mut d,
-                        vertex_prefix(&box_, 3),
-                        true,
-                        ink,
-                        4294967295u32,
-                        2,
-                    );
-                }
-                SNAP_CENTER => {
-                    disk_plan(&raw mut d, c, r, ink, 4294967295u32, 2);
-                }
-                SNAP_QUAD => {
-                    footprint(
-                        c,
-                        3.141592653589793f64 / 4.0f64,
-                        1.7f64 * r,
-                        1.7f64 * r,
-                        &raw mut box_ as *mut V,
-                    );
-                    path(&raw mut d, &box_, true, ink, 4294967295u32, 2);
-                }
-                SNAP_CROSS => {
-                    let mut i: i32 = -1i32;
-                    while i <= 1 {
-                        {
-                            let offset: V = v(r * (i as f64), r);
-                            segment(&raw mut d, sub(c, offset), add(c, offset), ink, 2);
-                        }
-                        i += 2;
-                    }
-                }
-                SNAP_PERP => {
-                    segment(&raw mut d, add(c, v(-r, r)), add(c, v(r, r)), ink, 2);
-                    segment(
-                        &raw mut d,
-                        add(c, v(0.0f64, -r)),
-                        add(c, v(0.0f64, r)),
-                        ink,
-                        2,
-                    );
-                }
-                _ => {
-                    if app().snap_kind.get() == SNAP_NEAR {
-                        disk_plan(&raw mut d, c, 0.45f64 * r, ink, ink, 1);
-                    }
-                    footprint(c, 0.0f64, 2.0f64 * r, 2.0f64 * r, &raw mut box_ as *mut V);
-                    path(&raw mut d, &box_, true, ink, 4294967295u32, 2);
-                }
-            }
-        }
-    }
+    plan_guides(
+        &mut PlanCanvas::bind(&mut d),
+        PlanRef::from_raw(app().prefs.get()),
+    );
     if (app().drag.get() == 1 || app().variant.get() == CAM_WALL)
         && app().variant.get() >= CAM_PLACE
         && app().variant.get() <= CAM_WALL
@@ -12412,7 +12336,8 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         let wall = walls.resolve_child(app().sel.get());
         if let Some(curve) = WallChain::read(walls, wall) {
             arc_readout(
-                &mut d,
+                &mut PlanCanvas::bind(&mut d),
+                drawing,
                 curve.center,
                 curve.points[0],
                 curve.sweep,
@@ -12448,7 +12373,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         canvas.label(pos, &label, 10, PALETTE.get().line);
     }
     if app().bending.get() {
-        bending_wall(&raw mut d);
+        bending_wall(&mut PlanCanvas::bind(&mut d), drawing);
     }
     if app().edit_mode.get() == POSITION_PASTE {
         let outline = app().paste.get();
@@ -13164,7 +13089,8 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             d.selected = false;
         } else if app().tool.get() >= EXTERIOR && app().tool.get() <= FOUNDATION {
             pending_wall(
-                &raw mut d,
+                &mut PlanCanvas::bind(&mut d),
+                drawing,
                 a,
                 b,
                 app().variant.get() >= CURVE_EXT && app().variant.get() <= CURVE_PONY,
