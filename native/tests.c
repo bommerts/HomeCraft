@@ -18506,6 +18506,22 @@ static int input_parcel(HWND h) {
     CheckDlgButton(h, 305, BST_UNCHECKED);
     return IDOK;
 }
+static int move_survey_point(HWND h) {
+    inspector_page(h, L"Elevation");
+    inspector_change(h, 0, L"36 in");
+    inspector_change(h, 1, L"48 in");
+    return IDOK;
+}
+
+static int remove_survey_point(HWND h) {
+    inspector_page(h, L"Elevation");
+    inspector_change(h, 0, L"60 in");
+    select_one(NULL);
+    remove_at(get(get(plan(), "terrain"), "points"), 0);
+    inspector_change(h, 1, L"72 in");
+    return IDOK;
+}
+
 static int remove_parcel_while_editing(HWND h) {
     inspector_page(h, L"Parcel");
     inspector_change(h, 3, L"Retired");
@@ -18754,6 +18770,22 @@ static void test_survey_panel(void) {
     dialog_test = remove_parcel_while_editing;
     edit_command(SPEC);
     CHECK(!dialog_test && !app.sel && !count(get(p, "propertyLines")) && app.doc.current == before_removed);
+    Json *survey = terrain_edit();
+    const V3 samples_to_edit[] = {{24, 24, 6}, {120, 120, 12}};
+    field_samples(survey, samples_to_edit, COUNT(samples_to_edit));
+    Json *samples_list = get(survey, "points"), *sample = at(samples_list, 0), *anchor = get(sample, "p");
+    select_one(sample);
+    expected_dialog = 207;
+    dialog_test = move_survey_point;
+    CHECK(site_specification(sample));
+    CHECK(!dialog_test && get(sample, "p") == anchor && num(anchor, "x") == 48 && num(anchor, "y") == 24);
+    CHECK(num(sample, "z") == 36);
+    int step = app.doc.current;
+    expected_dialog = 207;
+    dialog_test = remove_survey_point;
+    CHECK(site_specification(sample));
+    CHECK(!dialog_test && !app.sel && count(samples_list) == 1 && app.doc.current == step);
+    CHECK(num(at(samples_list, 0), "z") == 12 && num(get(at(samples_list, 0), "p"), "x") == 120);
     select_one(NULL);
     release_doc(&app.doc);
 }

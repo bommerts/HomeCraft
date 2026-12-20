@@ -6557,6 +6557,17 @@ static void site_tool_commands(void) {
     command(NEW_PLAN);
     check_ui_idle();
 }
+static int repainted_drive(HWND h) {
+    inspector_page(h, L"General");
+    inspector_choose(h, 4, L"Brick pavers");
+    Json *drive = at(get(plan(), "paved"), 0);
+    char key[256];
+    snprintf(key, sizeof key, "%s:surface", id(drive));
+    setstr(get(plan(), "materials"), key, "concrete");
+    inspector_page(h, L"Measurements");
+    check_dimension(h, 1, 120);
+    return IDOK;
+}
 static int featured_path(HWND h) {
     inspector_page(h, L"General");
     check_combo_value(h, 0, L"Driveway");
@@ -6628,6 +6639,12 @@ static void paving_commands(void) {
     drop(shape);
     changed(true);
     select_one(drive);
+    int step_before_repaint = app.doc.current;
+    expect_inspector(L"Terrain Feature Specification", repainted_drive);
+    command(SPEC);
+    CHECK(app.doc.current == step_before_repaint && is(get(p, "materials"), key, "concrete"));
+    CHECK(is(drive, "kind", "driveway") && !is(drive, "material", "pavers-brick"));
+    setstr(get(p, "materials"), key, "asphalt");
     expect_inspector(L"Terrain Feature Specification", featured_path);
     command(SPEC);
     CHECK(is(drive, "kind", "sidewalk") && is(drive, "label", "Front walk") && num(drive, "width") == 60);

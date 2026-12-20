@@ -3377,806 +3377,529 @@ unsafe fn edit_fence(o: *mut Json) {
     unsafe { changed(true) };
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
 struct SiteFeature {
-    pub item: *mut Json,
-    pub cfg: *mut Json,
-    pub vertical: *mut Setting,
-    pub wall: bool,
-    pub line: bool,
-    pub kind: [i8; 64],
-    pub area: [i8; 64],
-    pub length0: [i8; 64],
-    pub grade: [i8; 128],
-    pub last: f64,
-}
-unsafe fn feature_level(e: *mut SiteFeature, kind: *mut i8) -> f64 {
-    if (*e).wall {
-        return num(
-            (*e).cfg,
-            if strcmp(kind, c"curb".as_ptr().cast_mut()) == 0 {
-                c"curbHeight".as_ptr().cast_mut()
-            } else {
-                c"terrainWallHeight".as_ptr().cast_mut()
-            },
-        );
-    }
-    let def: *mut Json = get(
-        property(scene_library().data, c"site.paved".as_ptr().cast_mut()),
-        kind,
-    );
-    return fabs(num(def, c"raise".as_ptr().cast_mut()));
+    original: json::Owned,
+    paved: json::Owned,
+    settings: json::Owned,
+    wall: bool,
+    line: bool,
+    format: LengthFormat,
+    metric: bool,
 }
 
-unsafe extern "C" fn site_feature_changed(
-    h: *mut c_void,
-    changes: *mut Json,
-    context: *mut c_void,
-) {
-    let e: *mut SiteFeature = context as *mut SiteFeature;
-    let kind: *mut i8 = if !get(changes, c"kind".as_ptr().cast_mut()).is_null() {
-        text(changes, c"kind".as_ptr().cast_mut())
-    } else {
-        text((*e).item, c"kind".as_ptr().cast_mut())
-    };
-    let pond: bool = strcmp(kind, c"pond".as_ptr().cast_mut()) == 0;
-    let drive: bool = strcmp(kind, c"driveway".as_ptr().cast_mut()) == 0
-        || strcmp(kind, c"sidewalk".as_ptr().cast_mut()) == 0;
-    let key: *mut i8 = (*(*e).vertical).path;
-    if !(strcmp(kind, &raw mut (*e).kind as *mut i8) == 0) {
-        snprintf(
-            &raw mut (*e).kind as *mut i8,
-            size_of::<[i8; 64]>(),
-            c"%s".as_ptr().cast_mut(),
-            kind,
-        );
-        let level: f64 = feature_level(e, kind);
-        if get(changes, key).is_null() || num(changes, key) == (*e).last {
-            setnum(changes, key, level);
-            refresh_inspector_field(h, key);
+struct FeatureSelection {
+    kind: CString,
+    last: f64,
+}
+
+struct FeatureUpdate {
+    key: &'static CStr,
+    refresh: bool,
+    pond: bool,
+    drive: bool,
+    curb: bool,
+    length: Option<CString>,
+    area: Option<CString>,
+    grade: &'static CStr,
+}
+
+impl FeatureUpdate {
+    fn show(self, ui: &InspectorUpdate) {
+        ui.minimum(self.key, if self.pond { 6. } else { 0. });
+        if self.refresh {
+            ui.refresh(self.key);
+        }
+        ui.enable(c"curb", self.drive);
+        ui.enable(c"curbHeight", self.drive && self.curb);
+        if let Some(length) = self.length {
+            ui.readout(c"_length", &length);
+        }
+        if let Some(area) = self.area {
+            ui.readout(c"_area", &area);
+        }
+        ui.readout(c"_grade", self.grade);
+    }
+}
+
+struct FeatureDialog {
+    feature: SiteFeature,
+    selected: std::cell::RefCell<FeatureSelection>,
+}
+
+impl SiteFeature {
+    fn new(lookup: SurfaceLookup<'_>, item: PlanRef<'_>, wall: bool) -> Option<Self> {
+        let site = lookup.library.field(c"site");
+        Some(Self {
+            original: item.duplicate()?,
+            paved: site
+                .field(c"paved")
+                .duplicate()
+                .unwrap_or_else(json::Owned::empty_object),
+            settings: site_preferences(lookup.plan, site),
+            wall,
+            line: !wall && item.is(c"shape", c"line"),
+            format: LengthFormat::of(lookup.plan),
+            metric: plan_units(lookup.plan) >= MM,
+        })
+    }
+
+    fn key(&self) -> &'static CStr {
+        if self.wall {
+            c"height"
+        } else {
+            c"_height"
         }
     }
-    (*e).last = number(changes, key, (*e).last);
-    (*(*e).vertical).min = (if (pond as i32) != 0 { 6 } else { 0 }) as f64;
-    let curb: bool = option(
-        changes,
-        c"curb".as_ptr().cast_mut(),
-        flag((*e).item, c"curb".as_ptr().cast_mut()),
-    );
-    enable_inspector_field(h, c"curb".as_ptr().cast_mut(), drive);
-    enable_inspector_field(
-        h,
-        c"curbHeight".as_ptr().cast_mut(),
-        (drive as i32) != 0 && (curb as i32) != 0,
-    );
-    let feature: *mut Json = copy((*e).item);
-    merge_fields(feature, changes);
-    if ((*e).line as i32) != 0 || ((*e).wall as i32) != 0 {
-        plan_length(
-            &raw mut (*e).length0 as *mut i8,
-            site_run_length(feature),
-            plan(),
-        );
-        refresh_inspector_field(h, c"_length".as_ptr().cast_mut());
-    }
-    if !(*e).wall {
-        let ring: *mut Json = site_polygon(feature);
-        format_area(
-            &raw mut (*e).area as *mut i8,
-            fabs(polygon_signed_area(ring)),
-            units(plan()),
-        );
-        refresh_inspector_field(h, c"_area".as_ptr().cast_mut());
-        drop(ring);
-    }
-    strcpy(
-        &raw mut (*e).grade as *mut i8,
-        if ((*e).wall as i32) != 0 {
-            (if strcmp(kind, c"retaining".as_ptr().cast_mut()) == 0 {
-                c"Height above the high side".as_ptr().cast_mut()
+
+    fn level(&self, kind: &CStr) -> f64 {
+        if self.wall {
+            self.settings.view().num(if kind == c"curb" {
+                c"curbHeight"
             } else {
-                c"Height above terrain".as_ptr().cast_mut()
+                c"terrainWallHeight"
             })
         } else {
-            (if (pond as i32) != 0 {
-                c"Depth below water".as_ptr().cast_mut()
-            } else {
-                (if (drive as i32) != 0 && ((*e).line as i32) != 0 {
-                    c"Level across its width".as_ptr().cast_mut()
-                } else {
-                    c"Height above terrain".as_ptr().cast_mut()
-                })
-            })
-        },
-    );
-    refresh_inspector_field(h, c"_grade".as_ptr().cast_mut());
-    drop(feature);
-}
+            self.paved.view().field(kind).num(c"raise").abs()
+        }
+    }
 
-unsafe fn site_feature_editor(o: *mut Json, wall: bool) {
-    let defs: *mut Json = property(scene_library().data, c"site.paved".as_ptr().cast_mut());
-    let def: *mut Json = get(defs, text(o, c"kind".as_ptr().cast_mut()));
-    let feature: bool = flag(def, c"feature".as_ptr().cast_mut());
-    let line: bool =
-        !wall && (is(o, c"shape".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) as i32) != 0;
-    let options: *mut Json = node(ARRAY);
-    let materials: *mut Json = copy(property(
-        scene_library().data,
-        c"site.materials".as_ptr().cast_mut(),
-    ));
-    if !wall {
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(defs) {
-                {
-                    let type_: *mut Json = at(defs, i);
-                    if (if (feature as i32) != 0 {
-                        (!flag(type_, c"feature".as_ptr().cast_mut()) as i32)
-                    } else {
-                        (if (line as i32) != 0 {
-                            (flag(type_, c"feature".as_ptr().cast_mut()) as i32)
-                        } else {
-                            ((strcmp((*type_).key, c"path".as_ptr().cast_mut()) == 0) as i32)
-                        })
-                    }) != 0
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    setstr(
-                        list_row(
-                            options,
-                            text(type_, c"label".as_ptr().cast_mut()),
-                            null_mut::<i8>(),
-                        ),
-                        c"id".as_ptr().cast_mut(),
-                        (*type_).key,
-                    );
-                }
-                i += 1;
+    fn kinds(&self, kind: &CStr) -> json::Owned {
+        let definitions = self.paved.view();
+        let feature = definitions.field(kind).flag(c"feature");
+        let mut choices = json::Owned::empty_array();
+        for entry in definitions.children() {
+            let Some(key) = entry.key() else {
+                continue;
+            };
+            let show = if feature {
+                entry.flag(c"feature")
+            } else if self.line {
+                !entry.flag(c"feature")
+            } else {
+                key != c"path"
+            };
+            if show {
+                choices
+                    .edit()
+                    .append_owned(named_choice(key, entry.text(c"label")));
             }
         }
+        choices
     }
-    let mat: *mut i8 = site_surface(plan(), o);
-    if find_id(materials, mat).is_null() {
-        let m: *mut Json = material_def(scene_library(), plan(), mat);
-        setstr(
-            list_row(
-                materials,
-                if (*text(m, c"name".as_ptr().cast_mut()) as i32) != 0 {
-                    text(m, c"name".as_ptr().cast_mut())
-                } else {
-                    mat
-                },
-                null_mut::<i8>(),
-            ),
-            c"id".as_ptr().cast_mut(),
-            mat,
+
+    fn form(
+        &self,
+        lookup: SurfaceLookup<'_>,
+    ) -> Option<(InspectorFields, json::Owned, FeatureSelection)> {
+        let item = self.original.view();
+        let kind = item.text(c"kind");
+        let pond = kind == c"pond";
+        let mut level = if self.wall {
+            item.num(c"height")
+        } else {
+            item.number(c"raise", self.paved.view().field(kind).num(c"raise"))
+        };
+        if pond {
+            level = level.abs();
+        }
+        let material = site_material(lookup, item);
+        let mut materials = lookup
+            .library
+            .field(c"site")
+            .field(c"materials")
+            .duplicate()
+            .unwrap_or_else(json::Owned::empty_array);
+        if materials.view().find_id(material).is_null() {
+            let name = material_named(lookup.library, lookup.plan, material).text(c"name");
+            materials.edit().append_owned(named_choice(
+                material,
+                if name.is_empty() { material } else { name },
+            ));
+        }
+        let mut initial = item.duplicate()?;
+        initial.edit().set_text(c"material", material);
+        if !self.wall {
+            initial.edit().set_number(c"_height", level);
+        }
+        let mut fields = InspectorFields::default();
+        let page = wide_str!("General");
+        let choices = fields.add(page, c"kind", wide_str!("Type"), CHOICE);
+        if self.wall {
+            choices.options(c"wall=Wall|curb=Curb|retaining=Retaining wall");
+        } else {
+            choices.items(self.kinds(kind));
+        }
+        let label: &[u16] = if self.wall {
+            wide_str!("Height")
+        } else {
+            wide_str!("Height or pond depth")
+        };
+        fields.add(page, self.key(), label, DISTANCE).range(
+            level,
+            if pond { 6. } else { 0. },
+            if self.wall { 2400. } else { 120. },
         );
-    }
-    let initial: *mut Json = copy(o);
-    let draft: *mut Json = node(OBJECT);
-    let cfg: *mut Json = site_prefs(plan());
-    setstr(initial, c"material".as_ptr().cast_mut(), mat);
-    let pond: bool = is(o, c"kind".as_ptr().cast_mut(), c"pond".as_ptr().cast_mut());
-    let mut level: f64 = if (wall as i32) != 0 {
-        num(o, c"height".as_ptr().cast_mut())
-    } else {
-        number(
-            o,
-            c"raise".as_ptr().cast_mut(),
-            num(def, c"raise".as_ptr().cast_mut()),
-        )
-    };
-    if pond {
-        level = fabs(level);
-    }
-    if !wall {
-        setnum(initial, c"_height".as_ptr().cast_mut(), level);
-    }
-    let mut f: [Setting; 13] = [Setting::default(); 13];
-    let mut n: i32 = 0;
-    if wall {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"kind".as_ptr().cast_mut(),
-            label: wide_ptr!("Type"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"wall=Wall|curb=Curb|retaining=Retaining wall"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        };
-    } else {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"kind".as_ptr().cast_mut(),
-            label: wide_ptr!("Type"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: options,
-        };
-    }
-    let mut edit: SiteFeature = SiteFeature {
-        item: o,
-        cfg: cfg,
-        vertical: (&raw mut f as *mut Setting).offset(n as isize),
-        wall: wall,
-        line: line,
-        last: level,
-        ..zeroed()
-    };
-    snprintf(
-        &raw mut edit.kind as *mut i8,
-        size_of::<[i8; 64]>(),
-        c"%s".as_ptr().cast_mut(),
-        text(o, c"kind".as_ptr().cast_mut()),
-    );
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("General"),
-        path: if (wall as i32) != 0 {
-            c"height".as_ptr().cast_mut()
+        if self.line {
+            fields
+                .add(page, c"width", wide_str!("Width"), POSITIVE)
+                .range(48., 6., 1200.);
+        }
+        fields
+            .add(page, c"thickness", wide_str!("Thickness"), POSITIVE)
+            .range(
+                4.,
+                if self.wall { 2. } else { 0.5 },
+                if self.wall { 48. } else { 24. },
+            );
+        fields
+            .add(page, c"material", wide_str!("Material"), CHOICE)
+            .items(materials);
+        let smooth: &[u16] = if self.line {
+            wide_str!("Smooth centerline")
+        } else if self.wall {
+            wide_str!("Smooth curve")
         } else {
-            c"_height".as_ptr().cast_mut()
-        },
-        label: if (wall as i32) != 0 {
-            wide_ptr!("Height")
+            wide_str!("Smooth outline")
+        };
+        fields.add(page, c"spline", smooth, CHECK_BOX);
+        if !self.wall {
+            fields.add(page, c"label", wide_str!("Label"), LABEL);
+        }
+        if self.line {
+            fields.add(page, c"curb", wide_str!("Curbs"), CHECK_BOX);
+            fields
+                .add(page, c"curbHeight", wide_str!("Curb height"), POSITIVE)
+                .range(6., 1., 24.);
+        }
+        let page = wide_str!("Measurements");
+        if !self.wall {
+            fields
+                .add(page, c"_area", wide_str!("Area"), READ_FIELD)
+                .options(c"");
+        }
+        if self.wall || self.line {
+            fields
+                .add(page, c"_length", wide_str!("Length"), READ_FIELD)
+                .options(c"");
+        }
+        fields
+            .add(page, c"_grade", wide_str!("Elevation"), READ_FIELD)
+            .options(c"");
+        Some((
+            fields,
+            initial,
+            FeatureSelection {
+                kind: kind.to_owned(),
+                last: level,
+            },
+        ))
+    }
+
+    fn update(
+        &self,
+        selected: &mut FeatureSelection,
+        mut edits: PlanEdit<'_>,
+    ) -> Option<FeatureUpdate> {
+        let initial = self.original.view();
+        let values = edits.view();
+        let kind = if values.has(c"kind") {
+            values.text(c"kind")
         } else {
-            wide_ptr!("Height or pond depth")
-        },
-        type_: DISTANCE,
-        initial: level,
-        min: (if (pond as i32) != 0 { 6 } else { 0 }) as f64,
-        max: (if (wall as i32) != 0 { 2400 } else { 120 }) as f64,
-        ..Default::default()
-    };
-    if line {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"width".as_ptr().cast_mut(),
-            label: wide_ptr!("Width"),
-            type_: POSITIVE,
-            initial: 48.0f64,
-            min: 6.0f64,
-            max: 1200.0f64,
-            ..Default::default()
+            initial.text(c"kind")
         };
-    }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("General"),
-        path: c"thickness".as_ptr().cast_mut(),
-        label: wide_ptr!("Thickness"),
-        type_: POSITIVE,
-        initial: 4.0f64,
-        min: if (wall as i32) != 0 { 2.0f64 } else { 0.5f64 },
-        max: (if (wall as i32) != 0 { 48 } else { 24 }) as f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("General"),
-        path: c"material".as_ptr().cast_mut(),
-        label: wide_ptr!("Material"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: null_mut::<i8>(),
-        items: materials,
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("General"),
-        path: c"spline".as_ptr().cast_mut(),
-        label: if (line as i32) != 0 {
-            wide_ptr!("Smooth centerline")
+        let pond = kind == c"pond";
+        let drive = kind == c"driveway" || kind == c"sidewalk";
+        let curb = values.option(c"curb", initial.flag(c"curb"));
+        let grade = if self.wall && kind == c"retaining" {
+            c"Height above the high side"
+        } else if !self.wall && pond {
+            c"Depth below water"
+        } else if drive && self.line {
+            c"Level across its width"
         } else {
-            (if (wall as i32) != 0 {
-                wide_ptr!("Smooth curve")
-            } else {
-                wide_ptr!("Smooth outline")
-            })
-        },
-        type_: CHECK_BOX,
-        ..Default::default()
-    };
-    if !wall {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"label".as_ptr().cast_mut(),
-            label: wide_ptr!("Label"),
-            type_: LABEL,
-            ..Default::default()
+            c"Height above terrain"
         };
+        let key = self.key();
+        let refresh = kind != selected.kind.as_c_str()
+            && (!values.has(key) || values.num(key) == selected.last);
+        if kind != selected.kind.as_c_str() {
+            selected.kind = kind.to_owned();
+        }
+        if refresh {
+            edits.set_number(key, self.level(&selected.kind));
+        }
+        selected.last = edits.view().number(key, selected.last);
+        let mut preview = initial.duplicate()?;
+        preview.edit().merge_from(edits.view());
+        let length = (self.line || self.wall).then(|| {
+            CString::new(self.format.text(site_distance(preview.view())).as_bytes()).unwrap()
+        });
+        let area = (!self.wall).then(|| {
+            let ring = paving_polygon(preview.view());
+            let size = ring_signed_area(ring.view()).abs();
+            CString::new(area_text(size, self.metric).as_bytes()).unwrap()
+        });
+        Some(FeatureUpdate {
+            key,
+            refresh,
+            pond,
+            drive,
+            curb,
+            length,
+            area,
+            grade,
+        })
     }
-    if line {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"curb".as_ptr().cast_mut(),
-            label: wide_ptr!("Curbs"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"curbHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Curb height"),
-            type_: POSITIVE,
-            initial: 6.0f64,
-            min: 1.0f64,
-            max: 24.0f64,
-            ..Default::default()
-        };
-    }
-    if !wall {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Measurements"),
-            path: c"_area".as_ptr().cast_mut(),
-            label: wide_ptr!("Area"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut edit.area as *mut i8,
-            ..Default::default()
-        };
-    }
-    if (wall as i32) != 0 || (line as i32) != 0 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Measurements"),
-            path: c"_length".as_ptr().cast_mut(),
-            label: wide_ptr!("Length"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut edit.length0 as *mut i8,
-            ..Default::default()
-        };
-    }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Measurements"),
-        path: c"_grade".as_ptr().cast_mut(),
-        label: wide_ptr!("Elevation"),
-        type_: READ_FIELD,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: &raw mut edit.grade as *mut i8,
-        ..Default::default()
-    };
-    let mut ui: Inspector = Inspector {
-        title: if (wall as i32) != 0 {
-            wide_ptr!("Terrain Wall Specification")
+
+    fn finish(&self, mut draft: PlanEdit<'_>, material: &CStr) -> Option<CString> {
+        let item = self.original.view();
+        let values = draft.view();
+        let kind = if values.has(c"kind") {
+            values.text(c"kind")
         } else {
-            wide_ptr!("Terrain Feature Specification")
-        },
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: n,
-        defaults: initial,
-        context: &raw mut edit as *mut c_void,
+            item.text(c"kind")
+        };
+        let pond = kind == c"pond";
+        let key = self.key();
+        if !item.is(c"kind", kind) && !values.has(key) {
+            let level = self.level(kind);
+            draft.set_number(key, level);
+        }
+        if !self.wall && draft.view().has(c"_height") {
+            let x = draft.view().num(c"_height");
+            draft.set_number(c"raise", if pond { -x.abs() } else { x });
+            draft.unset(c"_height");
+        }
+        if draft.view().has(c"material") && !draft.view().is(c"material", material) {
+            paint_key(item.id(), c"surface")
+        } else {
+            None
+        }
+    }
+}
+
+unsafe extern "C" fn site_feature_changed(h: *mut c_void, changes: *mut Json, token: *mut c_void) {
+    let Some(form) = InspectorContext::<FeatureDialog>::lookup(token) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, changes, token) else {
+        return;
+    };
+    let update = ui.edit(|changes| {
+        let mut selected = form.selected.try_borrow_mut().ok()?;
+        form.feature.update(&mut selected, changes)
+    });
+    if let Some(Some(update)) = update {
+        update.show(&ui);
+    }
+}
+
+/// # Safety
+/// Run on the editor thread with live plan and library roots. Only the
+/// private snapshot, field descriptors and callback ticket cross the dialog.
+unsafe fn site_feature_editor(o: *mut Json, wall: bool) {
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
+    };
+    let lookup = unsafe { SurfaceLookup::active(plan()) };
+    let group = if wall { c"terrainWalls" } else { c"paved" };
+    let Some(target) = DrawingRow::capture(lookup.plan, group, o) else {
+        return;
+    };
+    let item = lookup.plan.field(group).resolve_child(o);
+    let Some(feature) = SiteFeature::new(lookup, item, wall) else {
+        return;
+    };
+    let Some((mut fields, mut initial, selected)) = feature.form(lookup) else {
+        return;
+    };
+    let form = std::rc::Rc::new(FeatureDialog {
+        feature,
+        selected: std::cell::RefCell::new(selected),
+    });
+    let Some(callback) = InspectorContext::register(form.clone()) else {
+        return;
+    };
+    let options = Inspector {
+        defaults: initial.as_mut_ptr(),
+        context: callback.token(),
         on_edit: Some(site_feature_changed),
         ..Default::default()
     };
-    if inspect_settings(&raw mut ui) {
-        let kind: *mut i8 = if !get(draft, c"kind".as_ptr().cast_mut()).is_null() {
-            text(draft, c"kind".as_ptr().cast_mut())
-        } else {
-            text(o, c"kind".as_ptr().cast_mut())
-        };
-        if !is(o, c"kind".as_ptr().cast_mut(), kind)
-            && get(
-                draft,
-                if (wall as i32) != 0 {
-                    c"height".as_ptr().cast_mut()
-                } else {
-                    c"_height".as_ptr().cast_mut()
-                },
-            )
-            .is_null()
-        {
-            setnum(
-                draft,
-                if (wall as i32) != 0 {
-                    c"height".as_ptr().cast_mut()
-                } else {
-                    c"_height".as_ptr().cast_mut()
-                },
-                feature_level(&raw mut edit, kind),
-            );
-        }
-        if !wall && !get(draft, c"_height".as_ptr().cast_mut()).is_null() {
-            let x: f64 = num(draft, c"_height".as_ptr().cast_mut());
-            setnum(
-                draft,
-                c"raise".as_ptr().cast_mut(),
-                if strcmp(kind, c"pond".as_ptr().cast_mut()) == 0 {
-                    (-fabs(x))
-                } else {
-                    x
-                },
-            );
-            unset(draft, c"_height".as_ptr().cast_mut());
-        }
-        if !get(draft, c"material".as_ptr().cast_mut()).is_null()
-            && !is(draft, c"material".as_ptr().cast_mut(), mat)
-        {
-            let mut key: [i8; 768] = [0; 768];
-            let written: i32 = snprintf(
-                &raw mut key as *mut i8,
-                size_of::<[i8; 768]>(),
-                c"%s:surface".as_ptr().cast_mut(),
-                id(o),
-            );
-            if (written > 0 && written < ((size_of::<[i8; 768]>() / size_of::<i8>()) as i32)) {
-                unset(
-                    get(plan(), c"materials".as_ptr().cast_mut()),
-                    &raw mut key as *mut i8,
-                );
-            }
-        }
-        merge_fields(o, draft);
-        if (line as i32) != 0
-            && (is(o, c"kind".as_ptr().cast_mut(), c"path".as_ptr().cast_mut()) as i32) != 0
-        {
-            unset(o, c"curb".as_ptr().cast_mut());
-        }
-        changed(true);
+    let title: &[u16] = if wall {
+        wide_str!("Terrain Wall Specification")
+    } else {
+        wide_str!("Terrain Feature Specification")
+    };
+    let mut draft = json::Owned::empty_object();
+    // SAFETY: initial and callback remain live until edit_using returns.
+    if !unsafe { fields.edit_using(title, &mut draft, options) } || !unsafe { mark.current() } {
+        return;
     }
-    drop(options);
-    drop(materials);
-    drop(initial);
-    drop(draft);
-    drop(cfg);
+    let remove = form
+        .feature
+        .finish(draft.edit(), initial.view().text(c"material"));
+    // Both the material override and the feature belong to this exact row.
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let Some(index) = target.locate(drawing.view()) else {
+        return;
+    };
+    if let Some(key) = remove {
+        drawing.field(c"materials").unset(&key);
+    }
+    let mut item = drawing.into_field(group).into_at(index);
+    item.merge(draft);
+    if form.feature.line && item.view().is(c"kind", c"path") {
+        item.unset(c"curb");
+    }
+    unsafe { changed(true) };
 }
 
+fn site_fields(group: &CStr, item: PlanRef<'_>) -> Option<(&'static [u16], InspectorFields)> {
+    let mut fields = InspectorFields::default();
+    let points = item.field(c"pts").count();
+    let title: &[u16] = if group == c"propertyLines" {
+        let page = wide_str!("Property");
+        fields.add(page, c"label", wide_str!("Label"), LABEL);
+        if points >= 3 {
+            fields
+                .add(page, c"closed", wide_str!("Closed parcel"), CHECK_BOX)
+                .initial(1.);
+        }
+        fields
+            .add(page, c"showBearings", wide_str!("Show bearings"), CHECK_BOX)
+            .initial(1.);
+        fields
+            .add(page, c"setback", wide_str!("Setback"), DISTANCE)
+            .range(0., 0., 2400.);
+        wide_str!("Property Line Specification")
+    } else if group == c"points" || group == c"lines" {
+        let page = wide_str!("Elevation");
+        fields
+            .add(page, c"z", wide_str!("Elevation"), DISTANCE)
+            .range(0., -10000000., 10000000.);
+        if group == c"lines" {
+            if points >= 3 {
+                fields.add(page, c"closed", wide_str!("Level region"), CHECK_BOX);
+            }
+            fields.add(page, c"spline", wide_str!("Smooth curve"), CHECK_BOX);
+        } else {
+            fields
+                .add(page, c"p.x", wide_str!("X"), DISTANCE)
+                .range(0., -10000000., 10000000.);
+            fields
+                .add(page, c"p.y", wide_str!("Y"), DISTANCE)
+                .range(0., -10000000., 10000000.);
+        }
+        wide_str!("Elevation Specification")
+    } else if group == c"modifiers" {
+        let page = wide_str!("Region");
+        fields
+            .add(page, c"kind", wide_str!("Type"), CHOICE)
+            .options(c"hill=Hill|valley=Valley|flat=Flat|raised=Raised|lowered=Lowered|hole=Hole");
+        fields
+            .add(page, c"height", wide_str!("Height or depth"), DISTANCE)
+            .range(0., 0., 1000000.);
+        if item.has(c"c") {
+            fields
+                .add(page, c"r", wide_str!("Radius"), POSITIVE)
+                .range(12., 0.1, 1000000.);
+        } else {
+            fields.add(page, c"spline", wide_str!("Smooth curve"), CHECK_BOX);
+        }
+        fields
+            .add(
+                page,
+                c"autoLevel",
+                wide_str!("Use average when flat"),
+                CHECK_BOX,
+            )
+            .initial(if item.field(c"elevation").kind() == NIL {
+                1.
+            } else {
+                0.
+            });
+        fields
+            .add(page, c"elevation", wide_str!("Flat elevation"), DISTANCE)
+            .range(0., -10000000., 10000000.);
+        wide_str!("Terrain Region Specification")
+    } else if group == c"breaks" {
+        fields.add(
+            wide_str!("Break"),
+            c"spline",
+            wide_str!("Smooth curve"),
+            CHECK_BOX,
+        );
+        wide_str!("Terrain Break Specification")
+    } else {
+        return None;
+    };
+    Some((title, fields))
+}
+
+fn apply_site_fields(fields: &InspectorFields, draft: PlanRef<'_>, mut item: PlanEdit<'_>) {
+    // Preserve point and path identities, including unchanged coordinates
+    // and any extra data carried by imported items.
+    for key in fields.paths() {
+        let value = draft.property(key);
+        if !item.view().property(key).same_value(value) {
+            item.copy_property(key, value);
+        }
+    }
+    if item.view().has(c"autoLevel") {
+        if item.view().flag(c"autoLevel") {
+            item.unset(c"elevation");
+        } else if !item.view().number(c"elevation", f64::NAN).is_finite() {
+            item.set_number(c"elevation", 0.);
+        }
+        item.unset(c"autoLevel");
+    }
+}
+
+/// # Safety
+/// Run on the editor thread with the editor's drawing and library live.
+/// The supplied identity may already have been removed by another command.
 #[no_mangle]
 pub unsafe extern "C" fn site_specification(o: *mut Json) -> bool {
-    if o.is_null() {
+    if !on_editor_thread() || o.is_null() {
         return false;
     }
-    let group: *mut i8 = entity_group(plan(), o);
-    if strcmp(group, c"terrain".as_ptr().cast_mut()) == 0 {
-        if terrain_settings() {
-            changed(true);
-        }
-        return true;
-    }
-    if strcmp(group, c"fences".as_ptr().cast_mut()) == 0 {
-        edit_fence(o);
-        return true;
-    }
-    if strcmp(group, c"paved".as_ptr().cast_mut()) == 0
-        || strcmp(group, c"terrainWalls".as_ptr().cast_mut()) == 0
-    {
-        site_feature_editor(o, strcmp(group, c"terrainWalls".as_ptr().cast_mut()) == 0);
-        return true;
-    }
-    let mut f: [Setting; 12] = [Setting::default(); 12];
-    let mut n: i32 = 0;
-    let mut title: *mut u16 = wide_ptr!("Site Specification");
-    if strcmp(group, c"propertyLines".as_ptr().cast_mut()) == 0 {
-        if !visiting_specs() && count(get(o, c"pts".as_ptr().cast_mut())) <= 1024 {
-            survey_parcel(o);
-            return true;
-        }
-        title = wide_ptr!("Property Line Specification");
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Property"),
-            path: c"label".as_ptr().cast_mut(),
-            label: wide_ptr!("Label"),
-            type_: LABEL,
-            ..Default::default()
-        };
-        if count(get(o, c"pts".as_ptr().cast_mut())) >= 3 {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Property"),
-                path: c"closed".as_ptr().cast_mut(),
-                label: wide_ptr!("Closed parcel"),
-                type_: CHECK_BOX,
-                initial: 1.0f64,
-                ..Default::default()
-            };
-        }
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Property"),
-            path: c"showBearings".as_ptr().cast_mut(),
-            label: wide_ptr!("Show bearings"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Property"),
-            path: c"setback".as_ptr().cast_mut(),
-            label: wide_ptr!("Setback"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 2400.0f64,
-            ..Default::default()
-        };
-    } else if strcmp(group, c"points".as_ptr().cast_mut()) == 0
-        || strcmp(group, c"lines".as_ptr().cast_mut()) == 0
-    {
-        title = wide_ptr!("Elevation Specification");
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Elevation"),
-            path: c"z".as_ptr().cast_mut(),
-            label: wide_ptr!("Elevation"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -10000000.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        };
-        if strcmp(group, c"lines".as_ptr().cast_mut()) == 0 {
-            if count(get(o, c"pts".as_ptr().cast_mut())) >= 3 {
-                f[{
-                    let old = n;
-                    n += 1;
-                    old
-                } as usize] = Setting {
-                    page: wide_ptr!("Elevation"),
-                    path: c"closed".as_ptr().cast_mut(),
-                    label: wide_ptr!("Level region"),
-                    type_: CHECK_BOX,
-                    ..Default::default()
-                };
-            }
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Elevation"),
-                path: c"spline".as_ptr().cast_mut(),
-                label: wide_ptr!("Smooth curve"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            };
-        } else {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Elevation"),
-                path: c"p.x".as_ptr().cast_mut(),
-                label: wide_ptr!("X"),
-                type_: DISTANCE,
-                initial: 0.0f64,
-                min: -10000000.0f64,
-                max: 10000000.0f64,
-                ..Default::default()
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Elevation"),
-                path: c"p.y".as_ptr().cast_mut(),
-                label: wide_ptr!("Y"),
-                type_: DISTANCE,
-                initial: 0.0f64,
-                min: -10000000.0f64,
-                max: 10000000.0f64,
-                ..Default::default()
-            };
-        }
-    } else if strcmp(group, c"modifiers".as_ptr().cast_mut()) == 0 {
-        title = wide_ptr!("Terrain Region Specification");
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Region"),
-            path: c"kind".as_ptr().cast_mut(),
-            label: wide_ptr!("Type"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"hill=Hill|valley=Valley|flat=Flat|raised=Raised|lowered=Lowered|hole=Hole"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Region"),
-            path: c"height".as_ptr().cast_mut(),
-            label: wide_ptr!("Height or depth"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        };
-        if !get(o, c"c".as_ptr().cast_mut()).is_null() {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Region"),
-                path: c"r".as_ptr().cast_mut(),
-                label: wide_ptr!("Radius"),
-                type_: POSITIVE,
-                initial: 12.0f64,
-                min: 0.1f64,
-                max: 1000000.0f64,
-                ..Default::default()
-            };
-        } else {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Region"),
-                path: c"spline".as_ptr().cast_mut(),
-                label: wide_ptr!("Smooth curve"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            };
-        }
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Region"),
-            path: c"autoLevel".as_ptr().cast_mut(),
-            label: wide_ptr!("Use average when flat"),
-            type_: CHECK_BOX,
-            initial: ((get(o, c"elevation".as_ptr().cast_mut()).is_null()
-                || (*get(o, c"elevation".as_ptr().cast_mut())).kind == NIL)
-                as i32) as f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Region"),
-            path: c"elevation".as_ptr().cast_mut(),
-            label: wide_ptr!("Flat elevation"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -10000000.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        };
-    } else if strcmp(group, c"breaks".as_ptr().cast_mut()) == 0 {
-        title = wide_ptr!("Terrain Break Specification");
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Break"),
-            path: c"spline".as_ptr().cast_mut(),
-            label: wide_ptr!("Smooth curve"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-    } else {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some((group, index, item)) = stored_entity(drawing, o) else {
         return false;
-    }
-    let mut ui: Inspector = Inspector {
-        title: title,
-        target: o,
-        fields: &raw mut f as *mut Setting,
-        count: n,
-        ..Default::default()
     };
-    if inspect_settings(&raw mut ui) {
-        if !get(o, c"autoLevel".as_ptr().cast_mut()).is_null() {
-            if flag(o, c"autoLevel".as_ptr().cast_mut()) {
-                unset(o, c"elevation".as_ptr().cast_mut());
-            } else if !(fpclassify(
-                2,
-                1,
-                -1i32,
-                -2i32,
-                0,
-                number(o, c"elevation".as_ptr().cast_mut(), f32::NAN as f64) as f64,
-            ) <= 0)
-            {
-                setnum(o, c"elevation".as_ptr().cast_mut(), 0.0f64);
-            }
-            unset(o, c"autoLevel".as_ptr().cast_mut());
+    if group == c"terrain" {
+        if unsafe { terrain_settings() } {
+            unsafe { changed(true) };
         }
-        changed(true);
+    } else if group == c"fences" {
+        unsafe { edit_fence(o) };
+    } else if group == c"paved" || group == c"terrainWalls" {
+        unsafe { site_feature_editor(o, group == c"terrainWalls") };
+    } else if group == c"propertyLines" && !visiting_specs() && item.field(c"pts").count() <= 1024 {
+        unsafe { survey_parcel(o) };
+    } else {
+        let Some((title, mut fields)) = site_fields(group, item) else {
+            return false;
+        };
+        let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+            return true;
+        };
+        let target = PlacedRow { group, index };
+        let Some(mut draft) = item.duplicate() else {
+            return true;
+        };
+        // SAFETY: the inspector borrows only the private draft. Recheck
+        // both the drawing and the nested terrain row after it returns.
+        if unsafe { fields.edit(title, &mut draft) } && unsafe { mark.current() } {
+            let drawing = unsafe { PlanEdit::from_raw(plan()) };
+            if target.view(drawing.view()).as_ptr().cast_mut() == o {
+                apply_site_fields(&fields, draft.view(), target.edit(drawing));
+                unsafe { changed(true) };
+            }
+        }
     }
-    return true;
+    true
 }
 
 #[cfg(test)]

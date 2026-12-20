@@ -1132,6 +1132,23 @@ impl InspectorUpdate {
         self.refresh(key);
     }
 
+    /// Update the registered copy. A pointer into the caller's field
+    /// table would not address the active row after changing pages.
+    pub(crate) fn minimum(&self, key: &CStr, minimum: f64) {
+        if !self.active() {
+            return;
+        }
+        let Some(index) = self.0.fixed_paths.iter().position(|p| p.as_c_str() == key) else {
+            return;
+        };
+        let Ok(mut fields) = self.0.fields.try_borrow_mut() else {
+            return;
+        };
+        if let Some(field) = fields.get_mut(index) {
+            field.min = minimum;
+        }
+    }
+
     pub(crate) fn readout(&self, key: &CStr, text: &CStr) {
         if self.active() && self.0.fixed_paths.iter().any(|name| name.as_c_str() == key) {
             self.0
