@@ -5850,23 +5850,22 @@ pub unsafe extern "C" fn roof_click(p: V) -> bool {
     return false;
 }
 
-#[repr(C)]
 #[derive(Copy, Clone)]
-struct GableSpan {
-    pub opening: *mut Json,
-    pub wall: *mut Json,
-    pub outside: V,
-    pub lo: f64,
-    pub hi: f64,
+struct GableSpan<'a> {
+    opening: &'a CStr,
+    wall: PlanRef<'a>,
+    outside: V,
+    lo: f64,
+    hi: f64,
 }
 
 /// Consume consecutive openings on the same side with at most 30 inches between them.
-fn joined_openings(spans: &[GableSpan]) -> Option<(GableSpan, usize)> {
+fn joined_openings<'a>(spans: &[GableSpan<'a>]) -> Option<(GableSpan<'a>, usize)> {
     let (first, rest) = spans.split_first()?;
     let mut part = *first;
     let mut used = 1;
     for next in rest {
-        if !(part.wall == next.wall
+        if !(part.wall.same_node(next.wall)
             && dot(part.outside, next.outside) > 0.99
             && (next.lo - part.hi) + 24.0 <= 30.0)
         {
@@ -5878,224 +5877,285 @@ fn joined_openings(spans: &[GableSpan]) -> Option<(GableSpan, usize)> {
     Some((part, used))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn gable_openings(remove: bool) -> bool {
-    if !remove && (layer_locked(c"roof-gable-lines".as_ptr().cast_mut()) as i32) != 0 {
-        return false;
-    }
-    let p: *mut Json = plan();
-    let lines: *mut Json = get(p, c"gableLines".as_ptr().cast_mut());
-    let covered: *mut Json = node(OBJECT);
-    let mut spans = Vec::with_capacity(selection_count().max(0) as usize);
-    for i in 0..selection_count() {
-        let o = selected_at(i);
-        let w = host(p, o);
-        if w.is_null()
-            || find_id(get(p, c"openings".as_ptr().cast_mut()), id(o)) != o
-            || item_locked(o)
-        {
-            continue;
+struct GableLineDraft {
+    level: CString,
+    openings: Vec<CString>,
+    a: V,
+    b: V,
+}
+
+#[derive(Default)]
+struct GableChanges {
+    remove: Vec<i32>,
+    create: Vec<GableLineDraft>,
+}
+
+impl GableChanges {
+    fn collect(
+        library: PlanRef<'_>,
+        drawing: PlanRef<'_>,
+        sides: &RoofSides<'_>,
+        selection: &[Option<SelectedRow<'_>>],
+        remove: bool,
+    ) -> Self {
+        let mut result = Self::default();
+        if !remove && drawing.field(c"layerLocks").flag(c"roof-gable-lines") {
+            return result;
         }
-        let mut normal = V::default();
-        let x = num(o, c"offset".as_ptr().cast_mut());
-        if !remove
-            && (flag(
-                get(w, c"roof".as_ptr().cast_mut()),
-                c"gable".as_ptr().cast_mut(),
-            ) || length(vec(w)) < 1.0
-                || !roof_edge(w, x, &raw mut normal))
+        let mut spans = Vec::with_capacity(selection.len());
+        let mut covered = std::collections::HashSet::new();
+        let openings = drawing.field(c"openings");
+        let walls = drawing.field(c"walls");
+        for selected in selection
+            .iter()
+            .flatten()
+            .filter(|s| s.group == c"openings")
         {
-            continue;
-        }
-        let margin = num(o, c"width".as_ptr().cast_mut()) * 0.5 + 12.0;
-        spans.push(GableSpan {
-            opening: o,
-            wall: w,
-            outside: normal,
-            lo: x - margin,
-            hi: x + margin,
-        });
-        setbool(covered, id(o), true);
-    }
-    let mut edited: bool = false;
-    for j in (0..count(lines)).rev() {
-        let g = at(lines, j);
-        let view = PlanRef::from_raw(g);
-        let selected = PlanRef::from_raw(covered);
-        if !selected.flag(view.text(c"openingId"))
-            && !view
-                .field(c"otherOpeningIds")
-                .children()
-                .any(|v| selected.flag(v.as_text()))
-        {
-            continue;
-        }
-        if item_locked(g) {
-            for span in &mut spans {
-                if !span.opening.is_null() && gable_covers(g, id(span.opening)) {
-                    span.opening = null_mut();
-                }
+            let item = selected.row;
+            if !openings.find_id(item.id()).same_node(item)
+                || group_locked(library, drawing, c"openings", item)
+            {
+                continue;
             }
-        } else {
-            erase(p, g);
-            edited = true;
+            let wall = walls.find_id(item.text(c"wallId"));
+            if wall.is_null() {
+                continue;
+            }
+            let x = item.num(c"offset");
+            let outside = if remove {
+                V::default()
+            } else {
+                if wall.field(c"roof").flag(c"gable") || length(wall.direction()) < 1. {
+                    continue;
+                }
+                let Some(side) = sides.normal(wall, x) else {
+                    continue;
+                };
+                side
+            };
+            let margin = item.num(c"width") * 0.5 + 12.;
+            spans.push(GableSpan {
+                opening: item.id(),
+                wall,
+                outside,
+                lo: x - margin,
+                hi: x + margin,
+            });
+            covered.insert(item.id());
         }
-    }
-    if !remove {
-        spans.retain(|span| !span.opening.is_null());
+        let lines = drawing.field(c"gableLines");
+        for index in (0..lines.count()).rev() {
+            let line = lines.at(index);
+            if !covered.contains(line.text(c"openingId"))
+                && !line
+                    .field(c"otherOpeningIds")
+                    .children()
+                    .any(|item| covered.contains(item.as_text()))
+            {
+                continue;
+            }
+            if group_locked(library, drawing, c"gableLines", line) {
+                spans.retain(|span| !covers_opening(line, span.opening));
+            } else {
+                result.remove.push(index);
+            }
+        }
+        if remove {
+            return result;
+        }
         crt_sort(&mut spans, |a, b| {
-            PlanRef::from_raw(a.wall)
+            a.wall
                 .id()
-                .cmp(PlanRef::from_raw(b.wall).id())
+                .cmp(b.wall.id())
                 .then_with(|| a.lo.partial_cmp(&b.lo).unwrap_or(std::cmp::Ordering::Equal))
         });
         let mut remaining = spans.as_slice();
-        while let Some((part, used)) = joined_openings(remaining) {
-            let shift: V = mul(
-                part.outside,
-                num(part.wall, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 1.0f64,
-            );
-            let line: *mut Json = create(
-                p,
-                c"gableLines".as_ptr().cast_mut(),
-                text(part.wall, c"levelId".as_ptr().cast_mut()),
-            );
-            setstr(line, c"openingId".as_ptr().cast_mut(), id(part.opening));
-            if used > 1 {
-                let others = put(line, c"otherOpeningIds".as_ptr().cast_mut(), node(ARRAY));
-                for other in &remaining[1..used] {
-                    push(others, string_value(id(other.opening)));
+        while let Some((part, n)) = joined_openings(remaining) {
+            let (group, rest) = remaining.split_at(n);
+            let shift = mul(part.outside, part.wall.num(c"thickness") * 0.5 + 1.);
+            let point = |offset| rounded_point(add(part.wall.along(offset), shift));
+            result.create.push(GableLineDraft {
+                level: part.wall.text(c"levelId").to_owned(),
+                openings: group.iter().map(|item| item.opening.to_owned()).collect(),
+                a: point(part.lo),
+                b: point(part.hi),
+            });
+            remaining = rest;
+        }
+        result
+    }
+
+    // Collect before editing, so removing a gable cannot invalidate the
+    // current selection or any of the names needed for its replacement.
+    fn apply(self, library: PlanRef<'_>, mut drawing: PlanEdit<'_>) -> bool {
+        let mut edited = false;
+        for index in self.remove {
+            edited |= erase_row(library, &mut drawing, c"gableLines", index);
+        }
+        for draft in self.create {
+            let Some((first, others)) = draft.openings.split_first() else {
+                continue;
+            };
+            let mut line = drawing.append_entity(c"gableLines", Some(&draft.level));
+            if line.view().is_null() {
+                continue;
+            }
+            line.set_text(c"openingId", first);
+            if !others.is_empty() {
+                let mut ids = line.require_array(c"otherOpeningIds");
+                for id in others {
+                    ids.append_owned(json::Owned::text(id));
                 }
             }
-            remaining = &remaining[used..];
-            setpt(
-                line,
-                c"a".as_ptr().cast_mut(),
-                rounded_point(add(along(part.wall, part.lo), shift)),
-            );
-            setpt(
-                line,
-                c"b".as_ptr().cast_mut(),
-                rounded_point(add(along(part.wall, part.hi), shift)),
-            );
+            line.set_point(c"a", draft.a);
+            line.set_point(c"b", draft.b);
             edited = true;
         }
+        edited
     }
-    drop(covered);
-    return edited;
 }
 
-/* A wall split for a joint or opening can still carry a single gable. */
+/// A wall split at a joint or opening can still carry one continuous gable.
+fn connected_wall(a: PlanRef<'_>, b: PlanRef<'_>) -> bool {
+    let start = a.point(c"a");
+    let end = a.point(c"b");
+    let c = b.point(c"a");
+    let d = b.point(c"b");
+    if dist(start, c) >= 0.5 && dist(start, d) >= 0.5 && dist(end, c) >= 0.5 && dist(end, d) >= 0.5
+    {
+        return false;
+    }
+    let axis = unit(a.direction());
+    fabs(cross(axis, unit(b.direction()))) < 0.01
+        && fabs(cross(axis, sub(c, start))) < 0.5
+        && fabs(cross(axis, sub(d, start))) < 0.5
+}
 
-unsafe fn set_gable_run(gable: bool) -> bool {
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    if count(walls) == 0 || selection_count() == 0 {
-        return false;
+fn gable_run(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    sides: &RoofSides<'_>,
+    selection: &[Option<SelectedRow<'_>>],
+) -> Option<Vec<i32>> {
+    if selection.is_empty() {
+        return None;
     }
-    let mut n: i32 = 0;
-    let list: *mut *mut Json = (resize(
-        null_mut::<c_void>(),
-        ((count(walls) as usize) * size_of::<*mut Json>()),
-    ) as *mut *mut Json);
-    let seen: *mut u8 = (resize(null_mut::<c_void>(), count(walls) as usize) as *mut u8);
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                (*seen.offset(i as isize)) =
-                    ((!here(w) || (item_locked(w) as i32) != 0) as i32) as u8;
-                if ((*seen.offset(i as isize)) == 0
-                    && (selected(w) as i32) != 0
-                    && (roof_edge(w, -1i32 as f64, null_mut::<V>()) as i32) != 0)
-                {
-                    (*list.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = w;
-                    (*seen.offset(i as isize)) = 1u8;
-                }
+    let selected: std::collections::HashSet<_> = selection
+        .iter()
+        .flatten()
+        .filter(|item| item.group == c"walls")
+        .map(|item| item.index)
+        .collect();
+    if selected.len() != selection.len() {
+        return None;
+    }
+    let walls = drawing.field(c"walls");
+    let mut run = Vec::new();
+    let mut visited = Vec::new();
+    for i in 0..walls.count() {
+        let wall = walls.at(i);
+        let blocked = !sides.here(wall) || group_locked(library, drawing, c"walls", wall);
+        let start = selected.contains(&i);
+        if start {
+            if blocked || sides.normal(wall, -1.).is_none() {
+                return None;
             }
-            i += 1;
+            run.push(i);
+        }
+        visited.push(blocked || start);
+    }
+    if run.len() != selected.len() {
+        return None;
+    }
+    // Mark each stretch as it enters the queue. The queue cannot grow
+    // beyond the number of live walls, including around a closed loop.
+    let mut next = 0;
+    while let Some(&slot) = run.get(next) {
+        let wall = walls.at(slot);
+        next += 1;
+        for (i, seen) in visited.iter_mut().enumerate() {
+            if *seen {
+                continue;
+            }
+            let candidate = walls.at(i as i32);
+            if connected_wall(wall, candidate) && sides.normal(candidate, -1.).is_some() {
+                *seen = true;
+                run.push(i as i32);
+            }
         }
     }
-    if n != selection_count() {
-        free(list as *mut c_void);
-        free(seen as *mut c_void);
-        return false;
-    }
-    {
-        let mut j: i32 = 0;
-        while j < n {
-            {
-                let w: *mut Json = *list.offset(j as isize);
-                let r: *mut Json = ensure(w, c"roof".as_ptr().cast_mut(), OBJECT);
-                let a: V = pt(w, c"a".as_ptr().cast_mut());
-                let b: V = pt(w, c"b".as_ptr().cast_mut());
-                let axis: V = unit(vec(w));
-                unset(r, c"dutch".as_ptr().cast_mut());
-                unset(r, c"shedHigh".as_ptr().cast_mut());
-                unset(r, c"extendDown".as_ptr().cast_mut());
-                if gable {
-                    setbool(r, c"gable".as_ptr().cast_mut(), true);
-                } else {
-                    unset(r, c"gable".as_ptr().cast_mut());
-                    unset(r, c"roofReturn".as_ptr().cast_mut());
-                }
-                if count(r) == 0 {
-                    unset(w, c"roof".as_ptr().cast_mut());
-                }
-                {
-                    let mut i: i32 = 0;
-                    'cycle3: while i < count(walls) {
-                        {
-                            if (*seen.offset(i as isize)) != 0 {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let t: *mut Json = at(walls, i);
-                            let c: V = pt(t, c"a".as_ptr().cast_mut());
-                            let d: V = pt(t, c"b".as_ptr().cast_mut());
-                            if dist(a, c) >= 0.5f64
-                                && dist(a, d) >= 0.5f64
-                                && dist(b, c) >= 0.5f64
-                                && dist(b, d) >= 0.5f64
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            if (fabs(cross(axis, unit(vec(t)))) >= 0.01f64
-                                || fabs(cross(axis, sub(c, a))) >= 0.5f64
-                                || fabs(cross(axis, sub(d, a))) >= 0.5f64
-                                || !roof_edge(t, -1i32 as f64, null_mut::<V>()))
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            (*list.offset({
-                                let old = n;
-                                n += 1;
-                                old
-                            } as isize)) = t;
-                            (*seen.offset(i as isize)) = 1u8;
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            j += 1;
+    Some(run)
+}
+
+fn set_gable_run(mut walls: PlanEdit<'_>, run: &[i32], gable: bool) {
+    for &index in run {
+        let mut wall = walls.at(index);
+        let mut roof = wall.ensure_object(c"roof");
+        for key in [c"dutch", c"shedHigh", c"extendDown"] {
+            roof.unset(key);
+        }
+        if gable {
+            roof.set_flag(c"gable", true);
+        } else {
+            roof.unset(c"gable");
+            roof.unset(c"roofReturn");
+        }
+        if roof.view().count() == 0 {
+            wall.unset(c"roof");
         }
     }
-    free(seen as *mut c_void);
-    free(list as *mut c_void);
-    return true;
+}
+
+enum GableAction {
+    Openings { remove: bool },
+    Walls { gable: bool },
+}
+
+/// # Safety
+/// Keep the current drawing, face graph and selection stores live on
+/// the editor thread. No editor callbacks are made until the edit ends.
+unsafe fn edit_gables(action: GableAction) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
+    let editor = app();
+    let (library, mut drawing, temporary, graph) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(plan()),
+            PlanRef::from_raw(editor.room_refs.get()),
+            FaceView::from_raw(editor.faces.as_ptr()),
+        )
+    };
+    let sides = RoofSides::new(
+        library,
+        drawing.view(),
+        temporary,
+        graph,
+        editor.level.get(),
+    );
+    let selection = unsafe { selection_slots(drawing.view(), &editor) };
+    match action {
+        GableAction::Openings { remove } => {
+            let changes =
+                GableChanges::collect(library, drawing.view(), &sides, &selection, remove);
+            changes.apply(library, drawing)
+        }
+        GableAction::Walls { gable } => {
+            let Some(run) = gable_run(library, drawing.view(), &sides, &selection) else {
+                return false;
+            };
+            set_gable_run(drawing.field(c"walls"), &run, gable);
+            true
+        }
+    }
+}
+
+/// # Safety
+/// The calling editor owns the active drawing and detected rooms.
+#[no_mangle]
+pub unsafe extern "C" fn gable_openings(remove: bool) -> bool {
+    unsafe { edit_gables(GableAction::Openings { remove }) }
 }
 
 pub(crate) fn first_editable_roof(
@@ -6304,14 +6364,22 @@ pub unsafe extern "C" fn roof_command(cmd: i32) -> bool {
             unsafe { begin_variant(RECT_TOOL, cmd, None) };
         }
         GABLE_WINDOW | REMOVE_GABLE => {
-            if unsafe { gable_openings(cmd == REMOVE_GABLE) } {
+            if unsafe {
+                edit_gables(GableAction::Openings {
+                    remove: cmd == REMOVE_GABLE,
+                })
+            } {
                 unsafe { changed(true) };
             } else {
                 unsafe { notice(wide_ptr!("Select a door or window on an exterior wall.")) };
             }
         }
         GABLE_WALLS | HIP_WALLS => {
-            if unsafe { set_gable_run(cmd == GABLE_WALLS) } {
+            if unsafe {
+                edit_gables(GableAction::Walls {
+                    gable: cmd == GABLE_WALLS,
+                })
+            } {
                 unsafe { changed(true) };
             } else {
                 unsafe { notice(wide_ptr!("Select one or more exterior walls.")) };
@@ -8008,10 +8076,24 @@ mod tests {
     }
 
     #[test]
+    fn gable_runs_only_change_the_checked_sections_and_keep_local_pitch() {
+        let mut walls=json::Owned::from_bytes(br#"[{"a":{},"b":{"x":24},"roof":{"pitch":8,"extendDown":true}},{"a":{"x":48},"b":{"x":24},"roof":{"shedHigh":true}},{"a":{"x":24},"b":{"x":24,"y":8}}]"#).unwrap();
+        assert!(connected_wall(walls.view().at(0), walls.view().at(1)));
+        assert!(!connected_wall(walls.view().at(0), walls.view().at(2)));
+        set_gable_run(walls.edit(), &[0, 1], true);
+        assert!(walls.view().at(1).field(c"roof").flag(c"gable"));
+        assert!(!walls.view().at(0).field(c"roof").has(c"extendDown"));
+        assert!(!walls.view().at(2).has(c"roof"));
+        set_gable_run(walls.edit(), &[0, 1], false);
+        assert!(!walls.view().at(1).has(c"roof"));
+        assert_eq!(walls.view().at(0).field(c"roof").num(c"pitch"), 8.);
+    }
+
+    #[test]
     fn joined_gables_use_the_farthest_end_and_keep_opposite_sides_separate() {
         let span = |lo, hi, side| GableSpan {
-            wall: null_mut(),
-            opening: null_mut(),
+            wall: PlanRef::empty(),
+            opening: c"window",
             outside: v(0.0, side),
             lo,
             hi,

@@ -2465,31 +2465,79 @@ fn roof_normal(
     None
 }
 
-/// # Safety
-/// The active face graph and all its room tags must remain valid on this
-/// thread. The calculation never sends messages or changes the selection.
-unsafe fn current_roof_normal(wall: PlanRef<'_>, offset: f64) -> Option<V> {
-    if wall.is_null() || !here(wall.as_ptr().cast_mut()) {
-        return None;
+/// Resolve face tags against the current owners. Replacing a room tag
+/// between detection and a roof operation must not leave a dangling read.
+pub(crate) struct RoofSides<'a> {
+    graph: FaceView<'a>,
+    level: &'a CStr,
+    profiles: RoomProfiles<'a>,
+    stored: PlanRef<'a>,
+    temporary: PlanRef<'a>,
+}
+
+impl<'a> RoofSides<'a> {
+    pub(crate) fn new(
+        library: PlanRef<'a>,
+        drawing: PlanRef<'a>,
+        temporary: PlanRef<'a>,
+        graph: FaceView<'a>,
+        level: i32,
+    ) -> Self {
+        Self {
+            graph,
+            level: drawing.field(c"levels").at(level).id(),
+            profiles: RoomProfiles::new(library, library, drawing),
+            stored: drawing.field(c"roomTags"),
+            temporary: temporary.field(c"roomTags"),
+        }
     }
-    let faces = app().faces.get();
-    let library = PlanRef::from_raw(scene_library().data);
-    let profiles = RoomProfiles::new(library, library, PlanRef::from_raw(plan()));
-    roof_normal(FaceView::from_raw(&faces), wall, offset, |room| {
-        // SAFETY: room tags belong to this live graph.
-        building_kind(profiles.kind(unsafe { PlanRef::from_raw(room.tag) }))
-    })
+
+    pub(crate) fn here(&self, wall: PlanRef<'_>) -> bool {
+        !wall.is_null() && wall.is(c"levelId", self.level)
+    }
+
+    pub(crate) fn normal(&self, wall: PlanRef<'_>, offset: f64) -> Option<V> {
+        if !self.here(wall) {
+            return None;
+        }
+        roof_normal(self.graph, wall, offset, |room| {
+            let tag = self.stored.resolve_child(room.tag);
+            let tag = if tag.is_null() {
+                self.temporary.resolve_child(room.tag)
+            } else {
+                tag
+            };
+            building_kind(self.profiles.kind(tag))
+        })
+    }
 }
 
 /// # Safety
-/// Supply a live editor wall (or null) and, if requested, space for a
+/// Keep the detected face arrays, room stores and current plan available
+/// for this short query. Room tags and walls are only compared by identity.
+unsafe fn current_roof_normal(identity: *mut Json, offset: f64) -> Option<V> {
+    let editor = app();
+    let (drawing, library, temporary, graph) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(editor.room_refs.get()),
+            FaceView::from_raw(editor.faces.as_ptr()),
+        )
+    };
+    let wall = drawing.field(c"walls").resolve_child(identity);
+    RoofSides::new(library, drawing, temporary, graph, editor.level.get()).normal(wall, offset)
+}
+
+/// # Safety
+/// Supply an editor wall identity and, if requested, space for a
 /// single direction. The active face graph must remain unchanged.
 #[no_mangle]
 pub unsafe extern "C" fn roof_edge(w: *mut Json, offset: f64, outside: *mut V) -> bool {
     if !editor_available() {
         return false;
     }
-    let Some(normal) = (unsafe { current_roof_normal(PlanRef::from_raw(w), offset) }) else {
+    let Some(normal) = (unsafe { current_roof_normal(w, offset) }) else {
         return false;
     };
     if !outside.is_null() {
@@ -2505,10 +2553,10 @@ unsafe fn describe<'a>(drawing: PlanRef<'a>, selected: SelectedRow<'a>) -> Subje
     let group = selected.group;
     let object = selected.row;
     let exterior = match kind_for_object(group, object).to_bytes() {
-        b"wall" => current_roof_normal(object, -1.).is_some(),
+        b"wall" => current_roof_normal(object.as_ptr().cast_mut(), -1.).is_some(),
         b"opening" => {
             let wall = drawing.field(c"walls").find_id(object.text(c"wallId"));
-            current_roof_normal(wall, object.num(c"offset")).is_some()
+            current_roof_normal(wall.as_ptr().cast_mut(), object.num(c"offset")).is_some()
                 && !wall.field(c"roof").flag(c"gable")
         }
         _ => false,
@@ -4418,6 +4466,27 @@ mod selection_action_tests {
         assert!(normal(&graph, 5.).is_none());
         edge.left = -1;
         assert!(dist(normal(&graph, 5.).unwrap(), v(0., 1.)) < 1e-9);
+        let rooms = json::Owned::from_bytes(br#"{"roomTags":[{"type":"porch"}]}"#).unwrap();
+        // Supply a live face array with an identity outside either tag store.
+        // No attempt to read through this retired identity is valid.
+        room.tag = std::ptr::dangling_mut();
+        let graph = Faces {
+            room: &raw mut room,
+            ..graph
+        };
+        let side = |graph: &Faces, temporary| {
+            // SAFETY: both graph arrays and this room's ring are live above.
+            let faces = unsafe { FaceView::from_raw(graph) };
+            RoofSides::new(PlanRef::empty(), PlanRef::empty(), temporary, faces, 0)
+                .normal(wall.view(), 5.)
+        };
+        assert!(side(&graph, rooms.view()).is_some());
+        room.tag = rooms.view().field(c"roomTags").at(0).as_ptr().cast_mut();
+        let graph = Faces {
+            room: &raw mut room,
+            ..graph
+        };
+        assert!(side(&graph, rooms.view()).is_none());
     }
 }
 
