@@ -1533,6 +1533,51 @@ static void draw_test_layer(HWND h) {
     SelectObject(dc, old);
     CHECK(DeleteObject(bitmap) && DeleteDC(dc));
 }
+static HWND retiring_grid;
+static void close_layer_popup(void) {
+    CHECK(retiring_grid && DestroyWindow(retiring_grid));
+    retiring_grid = NULL;
+}
+static LRESULT CALLBACK close_layer_list(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+    if (msg == LVM_DELETEALLITEMS) {
+        RemoveWindowSubclass(h, close_layer_list, id);
+        *(bool *)data = true;
+        CHECK(DestroyWindow(GetParent(h)));
+        return TRUE;
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+static void layer_lifetime_commands(void) {
+    command(NEW_PLAN);
+    uint64_t before = json_stamp(0, plan());
+    HWND h = create_layer_panel(app.main);
+    CHECK(h);
+    refresh_layer_panel(h);
+    HWND list = GetDlgItem(h, 10);
+    int walls = grid_row(h, L"Name", L"Walls");
+    CHECK(walls >= 0);
+    ListView_SetItemState(list, walls, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    retiring_grid = h;
+    before_popup_answer = close_layer_popup;
+    choose_popup(list, L"Hide in Plan");
+    CHECK(!retiring_grid && !IsWindow(h) && json_stamp(0, plan()) == before);
+    refresh_layer_panel(h);
+    CHECK(!layer_panel_key(h, NULL));
+
+    h = create_layer_panel(app.main);
+    CHECK(h);
+    list = GetDlgItem(h, 10);
+    bool closed = false;
+    CHECK(SetWindowSubclass(list, close_layer_list, 119, (DWORD_PTR)&closed));
+    refresh_layer_panel(h);
+    CHECK(closed && !IsWindow(h));
+    h = create_layer_panel(app.main);
+    CHECK(h);
+    refresh_layer_panel(h);
+    CHECK(grid_row(h, L"Name", L"Walls") >= 0 && json_stamp(0, plan()) == before);
+    CHECK(DestroyWindow(h));
+    check_ui_idle();
+}
 static void layer_commands(void) {
     command(NEW_PLAN);
     Json *p = plan(), *sets = get(p, "layerSets");
@@ -16577,6 +16622,7 @@ int main(int argc, char **argv) {
     RUN_TEST(svg_commands(dir));
     RUN_TEST(materials_commands(dir));
     RUN_TEST(saved_list_commands(dir));
+    RUN_TEST(layer_lifetime_commands());
     RUN_TEST(layer_commands());
     RUN_TEST(delete_commands());
     RUN_TEST(catalog_commands());

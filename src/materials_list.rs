@@ -4074,7 +4074,11 @@ impl ListEditor {
                         c.label
                     },
                     width: c.width,
-                    right: c.numeric,
+                    align: if c.numeric {
+                        ColumnAlign::Right
+                    } else {
+                        ColumnAlign::Left
+                    },
                 })
                 .collect();
             if !list.replace_columns(&headers) {

@@ -2454,237 +2454,78 @@ const LC_TEXT: i32 = 8;
 const LC_3D: i32 = 9;
 const LC_TYPE: i32 = 10;
 const LC_SET: i32 = 11;
-#[repr(C)]
 #[derive(Copy, Clone)]
-struct LayersRecord1003 {
-    pub key: *mut i8,
-    pub label: *mut u16,
-    pub width: i32,
+struct LayerField {
+    key: &'static CStr,
+    label: &'static CStr,
+    width: i32,
 }
-const LAYER_FIELDS: [LayersRecord1003; 12] = [
-    LayersRecord1003 {
-        key: c"name".as_ptr().cast_mut(),
-        label: wide_ptr!("Name"),
+const LAYER_FIELDS: [LayerField; 12] = [
+    LayerField {
+        key: c"name",
+        label: c"Name",
         width: 170,
     },
-    LayersRecord1003 {
-        key: c"used".as_ptr().cast_mut(),
-        label: wide_ptr!("Used"),
+    LayerField {
+        key: c"used",
+        label: c"Used",
         width: 52,
     },
-    LayersRecord1003 {
-        key: c"plan".as_ptr().cast_mut(),
-        label: wide_ptr!("Plan"),
+    LayerField {
+        key: c"plan",
+        label: c"Plan",
         width: 49,
     },
-    LayersRecord1003 {
-        key: c"locked".as_ptr().cast_mut(),
-        label: wide_ptr!("Lock"),
+    LayerField {
+        key: c"locked",
+        label: c"Lock",
         width: 49,
     },
-    LayersRecord1003 {
-        key: c"color".as_ptr().cast_mut(),
-        label: wide_ptr!("Color"),
+    LayerField {
+        key: c"color",
+        label: c"Color",
         width: 112,
     },
-    LayersRecord1003 {
-        key: c"fill".as_ptr().cast_mut(),
-        label: wide_ptr!("Fill"),
+    LayerField {
+        key: c"fill",
+        label: c"Fill",
         width: 138,
     },
-    LayersRecord1003 {
-        key: c"lineStyle".as_ptr().cast_mut(),
-        label: wide_ptr!("Line Style"),
+    LayerField {
+        key: c"lineStyle",
+        label: c"Line Style",
         width: 82,
     },
-    LayersRecord1003 {
-        key: c"weight".as_ptr().cast_mut(),
-        label: wide_ptr!("Line Wt"),
+    LayerField {
+        key: c"weight",
+        label: c"Line Wt",
         width: 72,
     },
-    LayersRecord1003 {
-        key: c"textSize".as_ptr().cast_mut(),
-        label: wide_ptr!("Text Style"),
+    LayerField {
+        key: c"textSize",
+        label: c"Text Style",
         width: 91,
     },
-    LayersRecord1003 {
-        key: c"d3".as_ptr().cast_mut(),
-        label: wide_ptr!("3D"),
+    LayerField {
+        key: c"d3",
+        label: c"3D",
         width: 48,
     },
-    LayersRecord1003 {
-        key: c"type".as_ptr().cast_mut(),
-        label: wide_ptr!("Type"),
+    LayerField {
+        key: c"type",
+        label: c"Type",
         width: 100,
     },
-    LayersRecord1003 {
-        key: c"set".as_ptr().cast_mut(),
-        label: wide_ptr!("Layer Set"),
+    LayerField {
+        key: c"set",
+        label: c"Layer Set",
         width: 156,
     },
 ];
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct LayerPanel {
-    pub rows: *mut Json,
-    pub styles: *mut Json,
-    pub doc: *mut Json,
-    pub room_uses: *mut Json,
-    pub stamp: u64,
-    pub columns: [i32; 12],
-    pub n: i32,
-    pub key: i32,
-    pub updating: bool,
-    pub layout: bool,
-    pub reverse: bool,
-}
-unsafe fn layer_column(k: i32) -> bool {
-    let hidden: *mut Json = get(app().prefs.get(), c"layerColumns".as_ptr().cast_mut());
-    if k < LC_COLOR || k > LC_3D {
-        return true;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(hidden) {
-            if strcmp(
-                str(at(hidden, i)),
-                if k == LC_TEXT {
-                    c"textStyle".as_ptr().cast_mut()
-                } else {
-                    LAYER_FIELDS[k as usize].key
-                },
-            ) == 0
-            {
-                return false;
-            }
-            i += 1;
-        }
-    }
-    return true;
-}
-
-unsafe fn toggle_column(k: i32) {
-    let hidden: *mut Json = ensure(
-        app().prefs.get(),
-        c"layerColumns".as_ptr().cast_mut(),
-        ARRAY,
-    );
-    let key: *mut i8 = if k == LC_TEXT {
-        c"textStyle".as_ptr().cast_mut()
-    } else {
-        LAYER_FIELDS[k as usize].key
-    };
-    {
-        let mut i: i32 = 0;
-        while i < count(hidden) {
-            if strcmp(str(at(hidden, i)), key) == 0 {
-                remove_at(hidden, i);
-                return;
-            }
-            i += 1;
-        }
-    }
-    push(hidden, string_value(key));
-}
-
-unsafe fn layer_columns(list: *mut c_void, p: *mut LayerPanel) {
-    let mut cols: [i32; 12] = [0; 12];
-    let mut n: i32 = 0;
-    if (*p).layout {
-        cols[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = LC_NAME;
-        cols[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = LC_TYPE;
-        cols[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = LC_SET;
-    } else {
-        {
-            let mut i: i32 = 0;
-            while i <= LC_3D {
-                if layer_column(i) {
-                    cols[{
-                        let old = n;
-                        n += 1;
-                        old
-                    } as usize] = i;
-                }
-                i += 1;
-            }
-        }
-    }
-    let header: *mut c_void = SendMessageW(list, (4096 + 31) as u32, 0u64, 0i64) as *mut c_void;
-    let rebuild: bool = ((*p).n != n
-        || memcmp(
-            (&raw mut cols as *mut i32) as *mut c_void,
-            (&raw mut (*p).columns as *mut i32) as *mut c_void,
-            ((n as usize) * size_of::<i32>()),
-        ) != 0);
-    if rebuild {
-        'cycle2: while (SendMessageW(header, (4608 + 0) as u32, 0u64, 0i64) as i32) > 0 {
-            if (SendMessageW(list, (4096 + 28) as u32, 0u64, 0i64) as i32) == 0 {
-                break 'cycle2;
-            }
-        }
-        memcpy(
-            (&raw mut (*p).columns as *mut i32) as *mut c_void,
-            (&raw mut cols as *mut i32) as *mut c_void,
-            ((n as usize) * size_of::<i32>()),
-        );
-        (*p).n = n;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let k: i32 = cols[i as usize];
-                if rebuild {
-                    let mut c: tagLVCOLUMNW = tagLVCOLUMNW {
-                        mask: ((2 | 4) | 1) as u32,
-                        fmt: if i == 0 || k >= LC_TYPE { 0 } else { 2 },
-                        cx: MulDiv(
-                            LAYER_FIELDS[k as usize].width,
-                            GetDpiForWindow(list) as i32,
-                            96,
-                        ),
-                        pszText: if ((*p).layout as i32) != 0 && i == 0 {
-                            wide_ptr!("Layout View")
-                        } else {
-                            LAYER_FIELDS[k as usize].label
-                        },
-                        ..Default::default()
-                    };
-                    (SendMessageW(list, (4096 + 97) as u32, i as u64, &raw mut c as i64) as i32);
-                }
-                let mut f: _HD_ITEMW = _HD_ITEMW {
-                    mask: 4u32,
-                    ..Default::default()
-                };
-                if (SendMessageW(header, (4608 + 11) as u32, i as u64, &raw mut f as i64) as i32)
-                    != 0
-                {
-                    f.fmt &= !(1024 | 512);
-                    if !(*p).layout && (*p).key == k {
-                        f.fmt |= if ((*p).reverse as i32) != 0 {
-                            512
-                        } else {
-                            1024
-                        };
-                    }
-                    (SendMessageW(header, (4608 + 12) as u32, i as u64, &raw mut f as i64) as i32);
-                }
-            }
-            i += 1;
-        }
-    }
+fn layer_match(query: &[u16], name: &std::ffi::CStr) -> bool {
+    let mut label = [0; 1024];
+    write_wide(&mut label, name);
+    SearchLocale::User.contains(&label, query)
 }
 
 fn layer_compare(
@@ -2701,250 +2542,6 @@ fn layer_compare(
         _ => compare_names(x.text(key), y.text(key)),
     };
     primary.then_with(|| compare_names(x.text(c"name"), y.text(c"name")))
-}
-
-unsafe fn layer_selection(h: *mut c_void, p: *mut LayerPanel) -> *mut Json {
-    let list: *mut c_void = GetDlgItem(h, 10);
-    let keys: *mut Json = node(OBJECT);
-    {
-        let mut i: i32 = (SendMessageW(
-            list,
-            (4096 + 12) as u32,
-            -1i32 as u64,
-            (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
-        while i >= 0 {
-            {
-                let r: *mut Json = at((*p).rows, i);
-                if (*id(r)) != 0 {
-                    setbool(keys, id(r), true);
-                }
-            }
-            i = (SendMessageW(
-                list,
-                (4096 + 12) as u32,
-                i as u64,
-                (((((((2u64 & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as i64),
-            ) as i32);
-        }
-    }
-    return keys;
-}
-
-unsafe fn layer_value(row: *mut Json, k: i32, buf: *mut i8) -> *mut i8 {
-    let key: *mut i8 = LAYER_FIELDS[k as usize].key;
-    if get(row, key).is_null() {
-        return c"".as_ptr().cast_mut();
-    }
-    'cases1: {
-        match k {
-            LC_USED => {
-                if num(row, key) == 0.0 {
-                    return c"".as_ptr().cast_mut();
-                }
-                snprintf(
-                    buf,
-                    128usize,
-                    c"%d".as_ptr().cast_mut(),
-                    num(row, key) as i32,
-                );
-                return buf;
-            }
-            LC_PLAN | LC_LOCK | LC_3D => {
-                return if num(row, key) != 0.0 {
-                    c"On".as_ptr().cast_mut()
-                } else {
-                    c"Off".as_ptr().cast_mut()
-                };
-            }
-            LC_WEIGHT => {
-                snprintf(
-                    buf,
-                    128usize,
-                    c"%.0f".as_ptr().cast_mut(),
-                    num(row, key) * 10.0f64,
-                );
-                return buf;
-            }
-            LC_TEXT => {
-                plan_length(buf, num(row, key), plan());
-                return buf;
-            }
-            _ => {
-                return text(row, key);
-            }
-        }
-    }
-}
-
-fn layer_match(query: &[u16], name: &std::ffi::CStr) -> bool {
-    let mut label = [0; 1024];
-    write_wide(&mut label, name);
-    SearchLocale::User.contains(&label, query)
-}
-
-unsafe fn layer_grid_data(h: *mut c_void, p: *mut LayerPanel, query: &[u16]) {
-    let created: *mut Json = import_layers(plan());
-    let selected0: bool = selection_count() != 0 && IsDlgButtonChecked(h, 14) != 1u32;
-    let stamp: u64 = layer_style_revision(app().doc.as_ptr());
-    if (*p).styles.is_null() || (*p).doc != plan() || (*p).stamp != stamp {
-        let mut rooms = json::Owned::empty_object();
-        let styles = sample_layer_styles(rooms.edit());
-        drop(std::mem::replace(&mut (*p).room_uses, rooms.into_raw()));
-        drop(std::mem::replace(&mut (*p).styles, styles.into_raw()));
-        (*p).doc = plan();
-        (*p).stamp = stamp;
-    }
-    let stats: *mut Json = layer_counts((*p).room_uses);
-    {
-        let mut pass: i32 = 0;
-        while pass < 3 {
-            {
-                let items: *mut Json = if pass == 2 {
-                    created
-                } else {
-                    (if pass != 0 {
-                        get(plan(), c"userLayers".as_ptr().cast_mut())
-                    } else {
-                        get(scene_library().data, c"layers".as_ptr().cast_mut())
-                    })
-                };
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(items) {
-                        {
-                            let o: *mut Json = at(items, i);
-                            let mut key = fixed_text::<512>(&layer_name(
-                                PlanRef::from_raw(o),
-                                pass == 1,
-                                512,
-                            ));
-                            let name: *mut i8 = text(o, c"name".as_ptr().cast_mut());
-                            let group: *mut i8 = if pass == 1 {
-                                c"User Defined".as_ptr().cast_mut()
-                            } else {
-                                text(o, c"group".as_ptr().cast_mut())
-                            };
-                            let use_: *mut Json = get(stats, &raw mut key as *mut i8);
-                            let style: *mut Json = get((*p).styles, &raw mut key as *mut i8);
-                            if !layer_match(query, std::ffi::CStr::from_ptr(name))
-                                || ((selected0 as i32) != 0
-                                    && num(use_, c"selected".as_ptr().cast_mut()) == 0.0)
-                                || ((flag(app().prefs.get(), c"layersUsedOnly".as_ptr().cast_mut())
-                                    as i32)
-                                    != 0
-                                    && num(use_, c"total".as_ptr().cast_mut()) == 0.0
-                                    && count(style) == 0)
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let r: *mut Json = push((*p).rows, node(OBJECT));
-                            setstr(r, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
-                            setstr(
-                                r,
-                                c"name".as_ptr().cast_mut(),
-                                if (*name as i32) != 0 {
-                                    name
-                                } else {
-                                    (&raw mut key as *mut i8)
-                                },
-                            );
-                            setstr(
-                                r,
-                                c"group".as_ptr().cast_mut(),
-                                if (*group as i32) != 0 {
-                                    group
-                                } else {
-                                    c"Other".as_ptr().cast_mut()
-                                },
-                            );
-                            setnum(
-                                r,
-                                c"used".as_ptr().cast_mut(),
-                                num(use_, c"total".as_ptr().cast_mut()),
-                            );
-                            setnum(
-                                r,
-                                c"here".as_ptr().cast_mut(),
-                                num(use_, c"here".as_ptr().cast_mut()),
-                            );
-                            setnum(
-                                r,
-                                c"plan".as_ptr().cast_mut(),
-                                visible(plan(), &raw mut key as *mut i8, false) as i32 as f64,
-                            );
-                            setnum(
-                                r,
-                                c"locked".as_ptr().cast_mut(),
-                                layer_locked(&raw mut key as *mut i8) as i32 as f64,
-                            );
-                            if pass == 1 || (flag(o, c"has3d".as_ptr().cast_mut()) as i32) != 0 {
-                                setnum(
-                                    r,
-                                    c"d3".as_ptr().cast_mut(),
-                                    visible(plan(), &raw mut key as *mut i8, true) as i32 as f64,
-                                );
-                            }
-                            if !style.is_null() {
-                                merge_fields(r, style);
-                                if (*text(style, c"fill".as_ptr().cast_mut())) != 0 {
-                                    setstr(
-                                        r,
-                                        c"fillColor".as_ptr().cast_mut(),
-                                        text(style, c"fill".as_ptr().cast_mut()),
-                                    );
-                                }
-                                setstr(
-                                    r,
-                                    c"fill".as_ptr().cast_mut(),
-                                    if (flag(style, c"hatch".as_ptr().cast_mut()) as i32) != 0 {
-                                        (if (*text(style, c"fill".as_ptr().cast_mut()) as i32) != 0
-                                        {
-                                            c"Pattern + solid".as_ptr().cast_mut()
-                                        } else {
-                                            c"Pattern".as_ptr().cast_mut()
-                                        })
-                                    } else {
-                                        (if (*text(style, c"fill".as_ptr().cast_mut()) as i32) != 0
-                                        {
-                                            c"Solid".as_ptr().cast_mut()
-                                        } else {
-                                            c"".as_ptr().cast_mut()
-                                        })
-                                    },
-                                );
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            pass += 1;
-        }
-    }
-    drop(created);
-    drop(stats);
-    if count((*p).rows) > 1 {
-        let k = (*p).key;
-        let reverse = (*p).reverse;
-        if let Some(field) = LAYER_FIELDS.get(k as usize) {
-            let key = std::ffi::CStr::from_ptr(field.key);
-            PlanEdit::from_raw((*p).rows).sort_rows(|x, y| {
-                let order = layer_compare(k, key, x, y);
-                if reverse {
-                    order.reverse()
-                } else {
-                    order
-                }
-            });
-        }
-    }
 }
 
 fn sheet_layer_rows(
@@ -2987,1109 +2584,1493 @@ fn sheet_layer_rows(
     }
 }
 
-/// # Safety
-/// The panel owns the output rows and the separate selection tree.
-/// Take a scoped read of the page before drawing or sending any messages.
-unsafe fn sheet_grid_data(p: *mut LayerPanel, selection: *mut Json, query: &[u16]) {
-    let (rows, selected) =
-        unsafe { (PlanEdit::from_raw((*p).rows), PlanEdit::from_raw(selection)) };
-    let sets = unsafe { PlanRef::from_raw(plan()) }.field(c"layerSets");
-    unsafe {
-        with_sheet_layers(|items, active| {
-            sheet_layer_rows(rows, selected, query, items, active, sets)
-        })
+use std::{
+    cell::{Cell, RefCell},
+    ffi::CString,
+    rc::Rc,
+};
+
+impl LayerField {
+    fn column(&self, index: usize, layout: bool) -> ReportColumn<'_> {
+        ReportColumn {
+            title: if layout && index == 0 {
+                c"Layout View"
+            } else {
+                self.label
+            },
+            width: self.width,
+            align: if layout || index == 0 {
+                ColumnAlign::Left
+            } else {
+                ColumnAlign::Center
+            },
+        }
+    }
+}
+
+fn column_key(column: i32) -> Option<&'static CStr> {
+    if !(LC_COLOR..=LC_3D).contains(&column) {
+        return None;
+    }
+    Some(if column == LC_TEXT {
+        c"textStyle"
+    } else {
+        LAYER_FIELDS.get(column as usize)?.key
+    })
+}
+fn layer_column(prefs: PlanRef<'_>, column: i32) -> bool {
+    let Some(key) = column_key(column) else {
+        return true;
     };
+    !prefs
+        .field(c"layerColumns")
+        .children()
+        .any(|item| item.as_text() == key)
 }
 
-unsafe fn selected_layer_row(h: *mut c_void, p: *mut LayerPanel) -> *mut Json {
-    let list: *mut c_void = GetDlgItem(h, 10);
-    return (if (SendMessageW(list, (4096 + 50) as u32, 0u64, 0i64) as u32) == 1u32 {
-        at(
-            (*p).rows,
-            (SendMessageW(
-                list,
-                (4096 + 12) as u32,
-                -1i32 as u64,
-                (((((((2u64 & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as i64),
-            ) as i32),
-        )
+fn toggle_column(mut prefs: PlanEdit<'_>, column: i32) {
+    let Some(key) = column_key(column) else {
+        return;
+    };
+    let mut hidden = prefs.ensure_array(c"layerColumns");
+    let index = hidden
+        .view()
+        .children()
+        .position(|item| item.as_text() == key);
+    if let Some(i) = index {
+        hidden.take_slot(i as i32);
     } else {
-        null_mut::<Json>()
-    });
+        hidden.append_owned(json::Owned::text(key));
+    }
 }
 
-unsafe fn layer_grid_status(h: *mut c_void, p: *mut LayerPanel) {
-    let list: *mut c_void = GetDlgItem(h, 10);
-    let sets: *mut c_void = GetDlgItem(h, 11);
-    let r: *mut Json = selected_layer_row(h, p);
-    let all: *mut Json = get(plan(), c"layerSets".as_ptr().cast_mut());
-    let n: i32 = (SendMessageW(list, (4096 + 50) as u32, 0u64, 0i64) as u32) as i32;
-    EnableWindow(GetDlgItem(h, 20), (n > 0) as i32);
-    EnableWindow(GetDlgItem(h, 19), (count(all) > 1) as i32);
-    let mut message: [i8; 1100] = [0; 1100];
-    if (*p).layout {
-        let mut selected_set: i32 = 0;
-        {
-            let mut i: i32 = 0;
-            while i < count(all) {
-                if is(r, c"setId".as_ptr().cast_mut(), id(at(all, i))) {
-                    selected_set = i + 1;
-                }
-                i += 1;
-            }
-        }
-        SendMessageW(sets, 334u32, selected_set as u64, 0i64);
-        EnableWindow(
-            sets,
-            (!r.is_null() && !get(r, c"set".as_ptr().cast_mut()).is_null()) as i32,
-        );
-        snprintf(
-            &raw mut message as *mut i8,
-            size_of::<[i8; 1100]>(),
-            c"%s".as_ptr().cast_mut(),
-            if count((*p).rows) == 0 {
-                c"No layout views to show.".as_ptr().cast_mut()
-            } else {
-                (if !r.is_null() && !get(r, c"set".as_ptr().cast_mut()).is_null() {
-                    c"Choose a layer set for the selected plan view."
-                        .as_ptr()
-                        .cast_mut()
-                } else {
-                    c"Select a floor plan view on this page to change its layer set."
-                        .as_ptr()
-                        .cast_mut()
-                })
-            },
-        );
-    } else if !r.is_null() {
-        let mut a: [i8; 128] = [0; 128];
-        let mut b: [i8; 128] = [0; 128];
-        snprintf(
-            &raw mut message as *mut i8,
-            size_of::<[i8; 1100]>(),
-            c"%s / %s\n%d objects, %d here. %s. %s.\n%s  %s  %s  %s  %s"
-                .as_ptr()
-                .cast_mut(),
-            text(r, c"group".as_ptr().cast_mut()),
-            text(r, c"name".as_ptr().cast_mut()),
-            num(r, c"used".as_ptr().cast_mut()) as i32,
-            num(r, c"here".as_ptr().cast_mut()) as i32,
-            if num(r, c"plan".as_ptr().cast_mut()) != 0.0 {
-                c"Shown".as_ptr().cast_mut()
-            } else {
-                c"Hidden".as_ptr().cast_mut()
-            },
-            if num(r, c"locked".as_ptr().cast_mut()) != 0.0 {
-                c"Locked".as_ptr().cast_mut()
-            } else {
-                c"Unlocked".as_ptr().cast_mut()
-            },
-            text(r, c"color".as_ptr().cast_mut()),
-            text(r, c"fill".as_ptr().cast_mut()),
-            text(r, c"lineStyle".as_ptr().cast_mut()),
-            layer_value(r, LC_WEIGHT, &raw mut a as *mut i8),
-            layer_value(r, LC_TEXT, &raw mut b as *mut i8),
-        );
-    } else if n != 0 {
-        snprintf(
-            &raw mut message as *mut i8,
-            size_of::<[i8; 1100]>(),
-            c"%d layers selected.".as_ptr().cast_mut(),
-            n,
-        );
-    } else if count((*p).rows) == 0 {
-        strcpy(
-            &raw mut message as *mut i8,
-            c"No layers match.".as_ptr().cast_mut(),
-        );
-    } else {
-        snprintf(
-            &raw mut message as *mut i8,
-            size_of::<[i8; 1100]>(),
-            c"%d layers. Double-click a layer name to find its objects."
-                .as_ptr()
-                .cast_mut(),
-            count((*p).rows),
-        );
+fn layer_value(row: PlanRef<'_>, column: i32, units: LengthFormat) -> CString {
+    let Some(field) = LAYER_FIELDS.get(column as usize) else {
+        return CString::default();
+    };
+    let key = field.key;
+    if !row.has(key) {
+        return CString::default();
     }
-    let mut label: [u16; 1100] = [0; 1100];
-    write_wide(&mut label, fixed_cstr(&message));
-    SetDlgItemTextW(h, 21, &raw mut label as *mut u16);
+    match column {
+        LC_USED if row.num(key) == 0. => CString::default(),
+        LC_USED => CString::new((row.num(key) as i32).to_string()).unwrap_or_default(),
+        LC_PLAN | LC_LOCK | LC_3D => if row.num(key) != 0. { c"On" } else { c"Off" }.to_owned(),
+        LC_WEIGHT => CString::new(format!("{:.0}", row.num(key) * 10.)).unwrap_or_default(),
+        LC_TEXT => CString::new(units.text(row.num(key)).as_bytes()).unwrap_or_default(),
+        _ => row.text(key).to_owned(),
+    }
 }
 
-unsafe fn grid_size(h: *mut c_void, p: *mut LayerPanel) {
-    let mut r: tagRECT = tagRECT::default();
-    GetClientRect(h, &raw mut r);
-    let w: i32 = fmax(40.0f64, (r.right - 8) as f64) as i32;
-    let mut bottom: i32 = r.bottom - 4;
-    let row: i32 = MulDiv(25, GetDpiForWindow(h) as i32, 96);
-    let mut y: i32 = 4;
-    let controls: bool = bottom >= 3 * row;
-    let follow: bool =
-        (controls as i32) != 0 && !(*p).layout && selection_count() != 0 && bottom >= row * 5;
-    let details: bool = bottom >= row * 8;
-    let buttons: bool = !(*p).layout && bottom >= row * 6;
-    let button_rows: i32 = if w >= row * 13 { 1 } else { 2 };
-    {
-        let mut i: i32 = 11;
-        while i <= 21 {
-            {
-                let show: bool = (if i == 14 {
-                    (follow as i32)
+#[derive(Default)]
+struct LayerTable {
+    rows: Option<json::Owned>,
+    sampling: Option<LayerSampling>,
+    drawing: Option<DrawingMark>,
+    columns: Vec<i32>,
+    set_ids: Vec<CString>,
+    lengths: Option<LengthFormat>,
+    sort: i32,
+    reverse: bool,
+    layout: bool,
+}
+
+struct LayerSampling {
+    drawing: DrawingMark,
+    stamp: u64,
+    styles: json::Owned,
+    room_uses: json::Owned,
+}
+
+struct LayerRows<'a> {
+    drawing: PlanRef<'a>,
+    library: PlanRef<'a>,
+    stats: PlanRef<'a>,
+    styles: PlanRef<'a>,
+    only_selected: bool,
+    only_used: bool,
+    query: &'a [u16],
+}
+
+impl LayerRows<'_> {
+    fn collect(&self, sort: i32, reverse: bool) -> json::Owned {
+        let imported = imported_layer_rows(self.drawing);
+        let mut rows = json::Owned::empty_array();
+        let mut out = rows.edit();
+        for (items, custom) in [
+            (self.library.field(c"layers"), false),
+            (self.drawing.field(c"userLayers"), true),
+            (imported.view(), false),
+        ] {
+            for entry in items.children() {
+                let key = layer_name(entry, custom, 512);
+                let name = entry.text(c"name");
+                let group = if custom {
+                    c"User Defined"
                 } else {
-                    (if i == 21 {
-                        (details as i32)
-                    } else {
-                        (if i >= 15 {
-                            (buttons as i32)
-                        } else {
-                            (controls as i32)
-                        })
-                    })
-                }) != 0;
-                ShowWindow(GetDlgItem(h, i), if (show as i32) != 0 { 8 } else { 0 });
-            }
-            i += 1;
-        }
-    }
-    if controls {
-        MoveWindow(GetDlgItem(h, 11), 4, y, w - row - 3, row * 10, 1);
-        MoveWindow(GetDlgItem(h, 12), (4 + w) - row, y, row, row, 1);
-        y += row + 3;
-        MoveWindow(GetDlgItem(h, 13), 4, y, w, row, 1);
-        y += row + 3;
-    }
-    if follow {
-        MoveWindow(GetDlgItem(h, 14), 4, y, w, row, 1);
-        y += row + 2;
-    }
-    if details {
-        let height: i32 = fmin((row * 3) as f64, (bottom / 4) as f64) as i32;
-        bottom -= height;
-        MoveWindow(GetDlgItem(h, 21), 4, bottom, w, height, 1);
-        bottom -= 3;
-    }
-    if buttons {
-        let n: i32 = 6 / button_rows;
-        bottom -= (row + 3) * button_rows;
-        {
-            let mut i: i32 = 0;
-            while i < 6 {
+                    entry.text(c"group")
+                };
+                let usage = self.stats.field(&key);
+                let style = self.styles.field(&key);
+                if !layer_match(self.query, name)
+                    || (self.only_selected && usage.num(c"selected") == 0.)
+                    || (self.only_used && usage.num(c"total") == 0. && style.count() == 0)
                 {
-                    let left: i32 = (w * (i % n)) / n;
-                    MoveWindow(
-                        GetDlgItem(h, 15 + i),
-                        4 + left,
-                        bottom + (row + 3) * (i / n),
-                        (w * ((i % n) + 1)) / n - left - 2,
-                        row,
-                        1,
+                    continue;
+                }
+                let mut row = out.append_object();
+                row.set_text(c"id", &key);
+                row.set_text(c"name", if name.is_empty() { &key } else { name });
+                row.set_text(c"group", if group.is_empty() { c"Other" } else { group });
+                row.set_number(c"used", usage.num(c"total"));
+                row.set_number(c"here", usage.num(c"here"));
+                row.set_number(c"plan", f64::from(layer_visible(self.drawing, &key, false)));
+                row.set_number(
+                    c"locked",
+                    f64::from(!key.is_empty() && self.drawing.field(c"layerLocks").flag(&key)),
+                );
+                if custom || entry.flag(c"has3d") {
+                    row.set_number(c"d3", f64::from(layer_visible(self.drawing, &key, true)));
+                }
+                if !style.is_null() {
+                    row.merge_from(style);
+                    let solid = style.text(c"fill");
+                    if !solid.is_empty() {
+                        row.set_text(c"fillColor", solid);
+                    }
+                    let fill = match (style.flag(c"hatch"), !solid.is_empty()) {
+                        (true, true) => c"Pattern + solid",
+                        (true, false) => c"Pattern",
+                        (false, true) => c"Solid",
+                        _ => c"",
+                    };
+                    row.set_text(c"fill", fill);
+                }
+            }
+        }
+        if let Some(field) = LAYER_FIELDS.get(sort as usize) {
+            out.sort_rows(|x, y| {
+                let order = layer_compare(sort, field.key, x, y);
+                if reverse {
+                    order.reverse()
+                } else {
+                    order
+                }
+            });
+        }
+        rows
+    }
+}
+
+fn layer_details(row: PlanRef<'_>, units: LengthFormat) -> CString {
+    let summary = CString::new(format!(
+        "{} objects, {} here. {}. {}.",
+        row.num(c"used") as i32,
+        row.num(c"here") as i32,
+        if row.num(c"plan") != 0. {
+            "Shown"
+        } else {
+            "Hidden"
+        },
+        if row.num(c"locked") != 0. {
+            "Locked"
+        } else {
+            "Unlocked"
+        }
+    ))
+    .unwrap_or_default();
+    bounded_label(
+        &[
+            row.text(c"group"),
+            c" / ",
+            row.text(c"name"),
+            c"\n",
+            &summary,
+            c"\n",
+            row.text(c"color"),
+            c"  ",
+            row.text(c"fill"),
+            c"  ",
+            row.text(c"lineStyle"),
+            c"  ",
+            &layer_value(row, LC_WEIGHT, units),
+            c"  ",
+            &layer_value(row, LC_TEXT, units),
+        ],
+        1099,
+    )
+}
+
+impl LayerTable {
+    fn data(&self) -> PlanRef<'_> {
+        self.rows
+            .as_ref()
+            .map_or(PlanRef::empty(), json::Owned::view)
+    }
+
+    fn selection(&self, list: ReportList<'_>) -> json::Owned {
+        let mut keys = json::Owned::empty_object();
+        let rows = self.data();
+        let mut selected = keys.edit();
+        for index in list.selections().take(rows.count() as usize) {
+            let id = rows.at(index).id();
+            if !id.is_empty() {
+                selected.set_flag(id, true);
+            }
+        }
+        keys
+    }
+
+    fn single(&self, list: ReportList<'_>) -> PlanRef<'_> {
+        let mut selection = list.selections();
+        match (selection.next(), selection.next()) {
+            (Some(index), None) => self.data().at(index),
+            _ => PlanRef::empty(),
+        }
+    }
+
+    fn configure(&mut self, list: ReportList<'_>, cols: Vec<i32>) -> bool {
+        if self.columns != cols {
+            let titles: Vec<_> = cols
+                .iter()
+                .enumerate()
+                .map(|(i, &column)| LAYER_FIELDS[column as usize].column(i, self.layout))
+                .collect();
+            if !list.replace_columns(&titles) {
+                self.columns.clear();
+                return false;
+            }
+            self.columns = cols;
+        }
+        for (i, &column) in self.columns.iter().enumerate() {
+            list.sort_indicator(
+                i,
+                (!self.layout && self.sort == column).then_some(self.reverse),
+            );
+        }
+        list.live()
+    }
+
+    /// # Safety
+    /// Collect counts and styles while the editor has a live drawing.
+    /// No borrowed live rows are kept in the table or across control calls.
+    unsafe fn plan_data(
+        &mut self,
+        mark: DrawingMark,
+        follow: bool,
+        query: &[u16],
+    ) -> Option<json::Owned> {
+        let stamp = unsafe { layer_style_revision(app().doc.as_ptr()) };
+        if !self
+            .sampling
+            .as_ref()
+            .is_some_and(|s| s.drawing.same_drawing() && s.stamp == stamp)
+        {
+            let mut room_uses = json::Owned::empty_object();
+            let styles = unsafe { sample_layer_styles(room_uses.edit()) };
+            if !mark.current() {
+                return None;
+            }
+            self.sampling = Some(LayerSampling {
+                drawing: mark,
+                stamp,
+                styles,
+                room_uses,
+            });
+        }
+        let sampling = self.sampling.as_mut()?;
+        let stats =
+            unsafe { json::Owned::take_root(layer_counts(sampling.room_uses.as_mut_ptr())) }?;
+        if !mark.current() {
+            return None;
+        }
+        let data = LayerRows {
+            drawing: unsafe { PlanRef::from_raw(plan()) },
+            library: unsafe { PlanRef::from_raw(scene_library().data) },
+            stats: stats.view(),
+            styles: sampling.styles.view(),
+            query,
+            only_selected: follow && selection_count() != 0,
+            only_used: unsafe { PlanRef::from_raw(app().prefs.get()) }.flag(c"layersUsedOnly"),
+        };
+        Some(data.collect(self.sort, self.reverse))
+    }
+
+    fn details(&self, list: ReportList<'_>, window: DialogWindow<'_>) {
+        let Some(units) = self.lengths else {
+            return;
+        };
+        let mut selected = list.selections().take(self.data().count() as usize);
+        let first = selected.next();
+        let n = usize::from(first.is_some()) + selected.count();
+        let row = if n == 1 {
+            self.data().at(first.unwrap_or(-1))
+        } else {
+            PlanRef::empty()
+        };
+        window.enable_child(20, n > 0);
+        window.enable_child(19, self.set_ids.len() > 1);
+        let label = if self.layout {
+            let selected = self
+                .set_ids
+                .iter()
+                .rposition(|id| id.as_c_str() == row.text(c"setId"))
+                .map_or(0, |index| index as i32 + 1);
+            window.select_combo(11, selected);
+            window.enable_child(11, row.has(c"set"));
+            if self.data().count() == 0 {
+                c"No layout views to show."
+            } else if row.has(c"set") {
+                c"Choose a layer set for the selected plan view."
+            } else {
+                c"Select a floor plan view on this page to change its layer set."
+            }
+            .to_owned()
+        } else if !row.is_null() {
+            layer_details(row, units)
+        } else if n != 0 {
+            CString::new(format!("{n} layers selected.")).unwrap_or_default()
+        } else if self.data().count() == 0 {
+            c"No layers match.".to_owned()
+        } else {
+            CString::new(format!(
+                "{} layers. Double-click a layer name to find its objects.",
+                self.data().count()
+            ))
+            .unwrap_or_default()
+        };
+        let mut text = [0; 1100];
+        write_wide(&mut text, &label);
+        window.child_text(21, &text);
+    }
+
+    fn showing_layout() -> bool {
+        let workspace = workspace_active();
+        !workspace.is_null() && workspace == workspace_find(SHEETS)
+    }
+
+    fn current(&self) -> bool {
+        self.drawing.is_some_and(DrawingMark::current) && self.layout == Self::showing_layout()
+    }
+
+    /// # Safety
+    /// The active document and resource 220 are owned by this thread.
+    /// This is the only update of this table until the method returns.
+    unsafe fn rebuild(&mut self, window: DialogWindow<'_>) -> Option<()> {
+        let list = unsafe { ReportList::attach(window, 10) }?;
+        let mark = DrawingMark::capture()?;
+        let layout = Self::showing_layout();
+        let keep_selection =
+            !layout && !self.layout && self.drawing.is_some_and(DrawingMark::same_drawing);
+        self.drawing = None;
+        let mut keep = if keep_selection {
+            self.selection(list)
+        } else {
+            json::Owned::empty_object()
+        };
+        let top = list.top_index().unwrap_or(0);
+        let mut input = [0; 256];
+        let query = window.read_child(13, &mut input)?;
+        let follow = !window.checked(14);
+        if !window.is_live() || !mark.current() {
+            return None;
+        }
+        let next = if layout {
+            let mut rows = json::Owned::empty_array();
+            unsafe {
+                with_sheet_layers(|items, active| {
+                    let sets = PlanRef::from_raw(plan()).field(c"layerSets");
+                    sheet_layer_rows(rows.edit(), keep.edit(), query, items, active, sets)
+                })
+            }?;
+            rows
+        } else {
+            unsafe { self.plan_data(mark, follow, query) }?
+        };
+        if !window.is_live() || !mark.current() || layout != Self::showing_layout() {
+            return None;
+        }
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) };
+        let cols = if layout {
+            vec![LC_NAME, LC_TYPE, LC_SET]
+        } else {
+            (LC_NAME..=LC_3D)
+                .filter(|&k| layer_column(prefs, k))
+                .collect()
+        };
+        let lengths = LengthFormat::of(drawing);
+        let mut set_names = Vec::new();
+        let mut set_ids = Vec::new();
+        let mut selected_set = -1;
+        if layout {
+            set_names.push(utf16::<512>("Active layer set"));
+        }
+        for set in drawing.field(c"layerSets").children() {
+            let mut label = [0; 512];
+            write_wide(&mut label, set.text(c"name"));
+            if !layout && drawing.is(c"activeLayerSet", set.id()) {
+                selected_set = set_ids.len() as i32;
+            }
+            set_ids.push(set.id().to_owned());
+            set_names.push(label);
+        }
+        // The remaining rows and labels belong to this update. Deleting
+        // the previous list can close this dialog and replace the drawing.
+        let _redraw = list.refill()?;
+        self.layout = layout;
+        list.single_selection(layout);
+        if !self.configure(list, cols) {
+            return None;
+        }
+        window.combo(11, set_names.iter().map(|s| s.as_slice()), selected_set)?;
+        window.enable_child(11, true);
+        let mut selected = None;
+        for (i, row) in next.view().children().enumerate() {
+            let index = i as i32;
+            for (j, &column) in self.columns.iter().enumerate() {
+                let mut label = [0; 1024];
+                if !matches!(column, LC_PLAN | LC_LOCK | LC_3D) {
+                    write_wide(&mut label, &layer_value(row, column, lengths));
+                }
+                if j == 0 {
+                    if list.insert_row(index, &label, None) != Some(index) {
+                        return None;
+                    }
+                } else {
+                    list.set_cell(index, j as i32, &label);
+                }
+            }
+            if !list.live() {
+                return None;
+            }
+            if keep.view().has(row.id()) {
+                list.mark(index);
+                if selected.is_none() {
+                    list.focus_row(index);
+                    selected = Some(index);
+                }
+            }
+        }
+        if !mark.current() || !window.is_live() || layout != Self::showing_layout() {
+            return None;
+        }
+        self.rows = Some(next);
+        self.lengths = Some(lengths);
+        self.set_ids = set_ids;
+        self.drawing = Some(mark);
+        self.details(list, window);
+        self.size(window);
+        if top > 0 && top < self.data().count() {
+            list.scroll_rows(top);
+        }
+        if let Some(index) = selected.filter(|_| layout) {
+            list.ensure_visible(index);
+        }
+        Some(())
+    }
+
+    fn size(&self, window: DialogWindow<'_>) {
+        if !window.is_live() {
+            return;
+        }
+        let mut r = tagRECT::default();
+        // SAFETY: dialog coordinates and DPI are copied before resizing.
+        if unsafe { GetClientRect(window.handle, &mut r) } == 0 {
+            return;
+        }
+        let row = MulDiv(25, unsafe { GetDpiForWindow(window.handle) } as i32, 96).max(1);
+        let w = (r.right - 8).max(40);
+        let mut bottom = r.bottom - 4;
+        let mut y = 4;
+        let controls = bottom >= 3 * row;
+        let follow = controls && !self.layout && selection_count() != 0 && bottom >= 5 * row;
+        let details = bottom >= 8 * row;
+        let buttons = !self.layout && bottom >= 6 * row;
+        let button_rows = if w >= 13 * row { 1 } else { 2 };
+        for id in 11..=21 {
+            let show = match id {
+                14 => follow,
+                21 => details,
+                15..=20 => buttons,
+                _ => controls,
+            };
+            if show {
+                window.show_child(id);
+            } else {
+                window.hide_child(id);
+            }
+        }
+        let place = |id, x, y, width, height| {
+            if window.is_live() {
+                // SAFETY: the child is looked up again after every move.
+                unsafe {
+                    MoveWindow(GetDlgItem(window.handle, id), x, y, width, height, 1);
+                }
+            }
+        };
+        if controls {
+            place(11, 4, y, w - row - 3, row * 10);
+            place(12, 4 + w - row, y, row, row);
+            y += row + 3;
+            place(13, 4, y, w, row);
+            y += row + 3;
+        }
+        if follow {
+            place(14, 4, y, w, row);
+            y += row + 2;
+        }
+        if details {
+            let height = (row * 3).min(bottom / 4);
+            bottom -= height;
+            place(21, 4, bottom, w, height);
+            bottom -= 3;
+        }
+        if buttons {
+            let n = 6 / button_rows;
+            bottom -= (row + 3) * button_rows;
+            for i in 0..6 {
+                let left = w * (i % n) / n;
+                place(
+                    15 + i,
+                    4 + left,
+                    bottom + (row + 3) * (i / n),
+                    w * ((i % n) + 1) / n - left - 2,
+                    row,
+                );
+            }
+        }
+        place(10, 4, y, w, (bottom - y).max(15));
+    }
+
+    /// # Safety
+    /// The drawing must be readable on the editor thread. The key object
+    /// is a separate copy and remains live throughout selection.
+    unsafe fn find(&self, list: ReportList<'_>) {
+        let mut wanted = self.selection(list);
+        if !self.current() || !list.live() {
+            return;
+        }
+        let keys = wanted.view();
+        let off = keys.count() == 1
+            && keys.at(0).key().is_some_and(|key| {
+                !layer_visible(unsafe { PlanRef::from_raw(plan()) }, key, false)
+            });
+        let n = unsafe { find_layers(wanted.as_mut_ptr()) };
+        if n <= 0 {
+            unsafe {
+                notice(if n != 0 {
+                    wide_ptr!("More than 4,096 objects are on these layers.")
+                } else {
+                    wide_ptr!("No unlocked objects were found on these layers.")
+                });
+            }
+        } else {
+            unsafe {
+                zoom_to_selection();
+            }
+            if off && list.live() {
+                unsafe {
+                    SetWindowTextW(
+                        app().status.get(),
+                        wide_ptr!("The selected layer is hidden in plan view."),
                     );
                 }
-                i += 1;
             }
         }
     }
-    MoveWindow(
-        GetDlgItem(h, 10),
-        4,
-        y,
-        w,
-        fmax(15.0f64, (bottom - y) as f64) as i32,
-        1,
-    );
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn refresh_layer_panel(h: *mut c_void) {
-    let p: *mut LayerPanel = (if !h.is_null() {
-        (GetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-        ) as *mut LayerPanel)
-    } else {
-        null_mut::<LayerPanel>()
-    });
-    if p.is_null()
-        || ((*p).updating as i32) != 0
-        || plan().is_null()
-        || (app().printing.get() as i32) != 0
-    {
-        return;
-    }
-    (*p).updating = true;
-    let list: *mut c_void = GetDlgItem(h, 10);
-    let combo: *mut c_void = GetDlgItem(h, 11);
-    let layout: bool =
-        !workspace_active().is_null() && workspace_find(SHEETS) == workspace_active();
-    let keep: *mut Json = if (layout as i32) != 0 || ((*p).layout as i32) != 0 || (*p).doc != plan()
-    {
-        node(OBJECT)
-    } else {
-        layer_selection(h, p)
-    };
-    (*p).layout = layout;
-    let top: i32 = SendMessageW(list, (4096 + 39) as u32, 0u64, 0i64) as i32;
-    SendMessageW(list, 11u32, 0u64, 0i64);
-    (SendMessageW(list, (4096 + 9) as u32, 0u64, 0i64) as i32);
-    let style: i64 = GetWindowLongPtrW(list, -16i32);
-    SetWindowLongPtrW(
-        list,
-        -16i32,
-        if (layout as i32) != 0 {
-            (style | 4i64)
+    /// # Safety
+    /// Supply independent keys and the live editor thread's active plan.
+    unsafe fn toggle(keys: PlanRef<'_>, column: i32, on: bool) {
+        if keys.count() == 0 {
+            return;
+        }
+        for key in keys.children().filter_map(PlanRef::key) {
+            if column == LC_LOCK {
+                unsafe {
+                    set_layer_locked(key.as_ptr().cast_mut(), on);
+                }
+                continue;
+            }
+            let three = column == LC_3D;
+            let drawing = unsafe { PlanRef::from_raw(plan()) };
+            if three
+                && !key.to_bytes().starts_with(b"user:")
+                && !layer_definition(
+                    unsafe { PlanRef::from_raw(scene_library().data) },
+                    drawing,
+                    key,
+                )
+                .flag(c"has3d")
+            {
+                continue;
+            }
+            let active = drawing
+                .field(c"layerSets")
+                .id_index(drawing.text(c"activeLayerSet"));
+            let edit = unsafe { PlanEdit::from_raw(plan()) };
+            if three {
+                edit.into_field(c"layers3d").set_flag(key, on);
+            } else if column == LC_PLAN {
+                if let Some(index) = active {
+                    edit.into_field(c"layerSets")
+                        .into_at(index)
+                        .into_field(c"overrides")
+                        .set_flag(key, on);
+                }
+            }
+        }
+        app().action.set(fixed_text(if column == LC_LOCK {
+            c"Change layer lock"
         } else {
-            (style & (!4 as i64))
-        },
-    );
-    layer_columns(list, p);
-    SendMessageW(combo, 331u32, 0u64, 0i64);
-    let all: *mut Json = get(plan(), c"layerSets".as_ptr().cast_mut());
-    if layout {
-        SendMessageW(combo, 323u32, 0u64, wide_ptr!("Active layer set") as i64);
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(all) {
-            {
-                let mut name: [u16; 512] = [0; 512];
-                write_wide(&mut name, PlanRef::from_raw(at(all, i)).text(c"name"));
-                SendMessageW(combo, 323u32, 0u64, (&raw mut name as *mut u16) as i64);
-                if !layout
-                    && (is(
-                        plan(),
-                        c"activeLayerSet".as_ptr().cast_mut(),
-                        id(at(all, i)),
-                    ) as i32)
-                        != 0
-                {
-                    SendMessageW(combo, 334u32, i as u64, 0i64);
-                }
-            }
-            i += 1;
+            c"Change layer visibility"
+        }));
+        unsafe {
+            changed(true);
         }
     }
-    EnableWindow(combo, 1);
-    let mut query: [u16; 256] = [0; 256];
-    GetDlgItemTextW(
-        h,
-        13,
-        &raw mut query as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-    );
-    drop((*p).rows);
-    (*p).rows = node(ARRAY);
-    if layout {
-        sheet_grid_data(p, keep, &query);
-    } else {
-        layer_grid_data(h, p, &query);
-    }
-    let mut selected0: i32 = -1i32;
-    {
-        let mut i: i32 = 0;
-        while i < count((*p).rows) {
-            {
-                let row: *mut Json = at((*p).rows, i);
-                {
-                    let mut j: i32 = 0;
-                    while j < (*p).n {
-                        {
-                            let mut value: [u16; 1024] = [0; 1024];
-                            let mut buf: [i8; 128] = [0; 128];
-                            let field: i32 = (*p).columns[j as usize];
-                            let check: bool =
-                                field == LC_PLAN || field == LC_3D || field == LC_LOCK;
-                            wide_source(
-                                &mut value,
-                                if (check as i32) != 0 {
-                                    c"".as_ptr().cast_mut()
-                                } else {
-                                    layer_value(row, field, &raw mut buf as *mut i8)
-                                },
-                            );
-                            if j == 0 {
-                                let mut entry: tagLVITEMW = tagLVITEMW {
-                                    mask: 1u32,
-                                    iItem: i,
-                                    pszText: &raw mut value as *mut u16,
-                                    ..Default::default()
-                                };
-                                (SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut entry as i64)
-                                    as i32);
-                            } else {
-                                let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                                _macro_lvi.iSubItem = j;
-                                _macro_lvi.pszText = &raw mut value as *mut u16;
-                                SendMessageW(
-                                    list,
-                                    (4096 + 116) as u32,
-                                    i as u64,
-                                    &raw mut _macro_lvi as i64,
-                                );
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if !get(keep, id(row)).is_null() {
-                    {
-                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                        _macro_lvi.stateMask = (2 | 1) as u32;
-                        _macro_lvi.state = ((2 | (if selected0 < 0 { 1 } else { 0 })) as u32);
-                        SendMessageW(
-                            list,
-                            (4096 + 43) as u32,
-                            i as u64,
-                            &raw mut _macro_lvi as i64,
-                        );
-                    }
-                    if selected0 < 0 {
-                        selected0 = i;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    drop(keep);
-    layer_grid_status(h, p);
-    grid_size(h, p);
-    if top > 0 && top < count((*p).rows) {
-        let mut row: tagRECT = tagRECT::default();
-        if ((SendMessageW(
-            list,
-            (4096 + 14) as u32,
-            0u64,
-            (if !(&raw mut row).is_null() {
-                {
-                    (*(&raw mut row)).left = 0;
-                    (&raw mut row as i64)
-                }
-            } else {
-                ((null_mut::<c_void>() as *mut tagRECT) as i64)
-            }),
-        ) as i32)
-            != 0)
-        {
-            (SendMessageW(
-                list,
-                (4096 + 20) as u32,
-                0u64,
-                ((row.bottom - row.top) * top) as i64,
-            ) as i32);
-        }
-    }
-    if selected0 >= 0 && (layout as i32) != 0 {
-        (SendMessageW(
-            list,
-            (4096 + 19) as u32,
-            selected0 as u64,
-            (((((((0u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
-    }
-    (*p).updating = false;
-    SendMessageW(list, 11u32, 1u64, 0i64);
-    InvalidateRect(list, null_mut::<tagRECT>(), 1);
-}
 
-unsafe fn find_grid_rows(h: *mut c_void, p: *mut LayerPanel) {
-    let wanted: *mut Json = layer_selection(h, p);
-    let off: bool = count(wanted) == 1 && !visible(plan(), (*at(wanted, 0)).key, false);
-    let n: i32 = find_layers(wanted);
-    drop(wanted);
-    if n <= 0 {
-        notice(if n != 0 {
-            wide_ptr!("More than 4,096 objects are on these layers.")
-        } else {
-            wide_ptr!("No unlocked objects were found on these layers.")
-        });
-    } else {
-        zoom_to_selection();
-        if off {
-            SetWindowTextW(
-                app().status.get(),
-                wide_ptr!("The selected layer is hidden in plan view."),
+    fn context_menu(
+        &self,
+        keys: PlanRef<'_>,
+        single: bool,
+        follow: bool,
+        prefs: PlanRef<'_>,
+    ) -> Option<ToolMenu> {
+        let menu = ToolMenu::new()?;
+        if !self.layout {
+            if keys.count() != 0 {
+                menu.command(1, wide_str!("Find Objects on Selected Layers"), true);
+                menu.command(2, wide_str!("Show in Plan"), true);
+                menu.command(3, wide_str!("Hide in Plan"), true);
+                menu.command(4, wide_str!("Show in 3D"), true);
+                menu.command(5, wide_str!("Hide in 3D"), true);
+                menu.command(6, wide_str!("Lock Selected Layers"), true);
+                menu.command(7, wide_str!("Unlock Selected Layers"), true);
+                if single {
+                    menu.command(8, wide_str!("Layer Properties..."), true);
+                    if !app().sel.get().is_null() {
+                        menu.command(9, wide_str!("Move Selection to This Layer"), true);
+                    }
+                }
+                menu.separator();
+            }
+            menu.command(10, wide_str!("New Layer..."), true);
+            menu.command(11, wide_str!("Manage Layer Sets..."), true);
+            menu.checked_command(
+                12,
+                wide_str!("Only Layers in Use"),
+                true,
+                prefs.flag(c"layersUsedOnly"),
             );
-        }
-    }
-}
-
-unsafe fn grid_toggle(keys: *mut Json, k: i32, on: bool) {
-    {
-        let mut i: i32 = 0;
-        while i < count(keys) {
-            {
-                let key: *mut i8 = (*at(keys, i)).key;
-                if k == LC_LOCK {
-                    set_layer_locked(key, on);
-                } else if k == LC_3D {
-                    if (flag(layer_entry(key), c"has3d".as_ptr().cast_mut()) as i32) != 0
-                        || strncmp(key, c"user:".as_ptr().cast_mut(), 5usize) == 0
-                    {
-                        setbool(visibility(plan(), true), key, on);
-                    }
-                } else if k == LC_PLAN {
-                    setbool(visibility(plan(), false), key, on);
+            menu.checked_command(13, wide_str!("Follow Selection"), true, follow);
+            if let Some(cols) = ToolMenu::new() {
+                for column in LC_COLOR..=LC_3D {
+                    let mut label = [0; 64];
+                    write_wide(&mut label, LAYER_FIELDS[column as usize].label);
+                    cols.checked_command(100 + column, &label, true, layer_column(prefs, column));
                 }
+                menu.submenu(cols, wide_str!("Columns"));
             }
-            i += 1;
         }
+        menu.command(14, wide_str!("Group Layers in a Tree"), true);
+        Some(menu)
     }
-    if count(keys) != 0 {
-        snprintf(
-            app().action.as_ptr().cast::<i8>(),
-            size_of::<[i8; 128]>(),
-            c"Change layer %s".as_ptr().cast_mut(),
-            if k == LC_LOCK {
-                c"lock".as_ptr().cast_mut()
-            } else {
-                c"visibility".as_ptr().cast_mut()
-            },
-        );
-        changed(true);
-    }
-}
 
-unsafe fn grid_popup(h: *mut c_void, p: *mut LayerPanel, mut at0: tagPOINT) {
-    let list: *mut c_void = GetDlgItem(h, 10);
-    if at0.x == (-1i32) && at0.y == (-1i32) {
-        let row: i32 = (SendMessageW(
-            list,
-            (4096 + 12) as u32,
-            -1i32 as u64,
-            (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
-        let mut cell: tagRECT = tagRECT::default();
-        if (row >= 0
-            && (SendMessageW(
-                list,
-                (4096 + 14) as u32,
-                row as u64,
-                (if !(&raw mut cell).is_null() {
-                    {
-                        (*(&raw mut cell)).left = 2;
-                        (&raw mut cell as i64)
-                    }
-                } else {
-                    ((null_mut::<c_void>() as *mut tagRECT) as i64)
-                }),
-            ) as i32)
-                != 0)
-        {
-            at0.x = cell.left;
-            at0.y = cell.bottom;
-            ClientToScreen(list, &raw mut at0);
-        } else {
-            GetWindowRect(GetDlgItem(h, 12), &raw mut cell);
-            at0.x = cell.left;
-            at0.y = cell.bottom;
+    /// # Safety
+    /// The modal menu uses the current live dialog and editor. Selection
+    /// keys are private copies and no original JSON borrow crosses it.
+    unsafe fn popup(&self, window: DialogWindow<'_>, list: ReportList<'_>, mut point: tagPOINT) {
+        if point.x == -1 && point.y == -1 {
+            let anchor = list
+                .selected()
+                .and_then(|index| list.row_menu_point(index))
+                .or_else(|| {
+                    window.child_screen_rect(12).map(|r| tagPOINT {
+                        x: r.left,
+                        y: r.bottom,
+                    })
+                });
+            let Some(position) = anchor else {
+                return;
+            };
+            point = position;
         }
-    }
-    let menu: *mut c_void = CreatePopupMenu();
-    let r: *mut Json = selected_layer_row(h, p);
-    let keys: *mut Json = layer_selection(h, p);
-    if !(*p).layout {
-        if count(keys) != 0 {
-            AppendMenuW(
-                menu,
-                0u32,
-                1u64,
-                wide_ptr!("Find Objects on Selected Layers"),
-            );
-            AppendMenuW(menu, 0u32, 2u64, wide_ptr!("Show in Plan"));
-            AppendMenuW(menu, 0u32, 3u64, wide_ptr!("Hide in Plan"));
-            AppendMenuW(menu, 0u32, 4u64, wide_ptr!("Show in 3D"));
-            AppendMenuW(menu, 0u32, 5u64, wide_ptr!("Hide in 3D"));
-            AppendMenuW(menu, 0u32, 6u64, wide_ptr!("Lock Selected Layers"));
-            AppendMenuW(menu, 0u32, 7u64, wide_ptr!("Unlock Selected Layers"));
-            if !r.is_null() {
-                AppendMenuW(menu, 0u32, 8u64, wide_ptr!("Layer Properties..."));
-                if !app().sel.get().is_null() {
-                    AppendMenuW(menu, 0u32, 9u64, wide_ptr!("Move Selection to This Layer"));
-                }
-            }
-            AppendMenuW(menu, 2048u32, 0u64, null_mut::<u16>());
+        let keys = self.selection(list);
+        let single = !self.single(list).is_null();
+        let follow = !window.checked(14);
+        let Some(target) = (unsafe { PropertyMark::capture() }) else {
+            return;
+        };
+        let Some(menu) = self.context_menu(keys.view(), single, follow, unsafe {
+            PlanRef::from_raw(app().prefs.get())
+        }) else {
+            return;
+        };
+        if !self.current() || !list.live() {
+            return;
         }
-        AppendMenuW(menu, 0u32, 10u64, wide_ptr!("New Layer..."));
-        AppendMenuW(menu, 0u32, 11u64, wide_ptr!("Manage Layer Sets..."));
-        AppendMenuW(
-            menu,
-            (0 | (if (flag(app().prefs.get(), c"layersUsedOnly".as_ptr().cast_mut()) as i32) != 0 {
-                8
-            } else {
-                0
-            })) as u32,
-            12u64,
-            wide_ptr!("Only Layers in Use"),
-        );
-        AppendMenuW(
-            menu,
-            (0 | (if IsDlgButtonChecked(h, 14) != 1u32 {
-                8
-            } else {
-                0
-            })) as u32,
-            13u64,
-            wide_ptr!("Follow Selection"),
-        );
-        let cols: *mut c_void = CreatePopupMenu();
-        {
-            let mut i: i32 = LC_COLOR;
-            while i <= LC_3D {
-                AppendMenuW(
-                    cols,
-                    (0 | (if (layer_column(i) as i32) != 0 { 8 } else { 0 })) as u32,
-                    (100 + i) as u64,
-                    LAYER_FIELDS[i as usize].label,
-                );
-                i += 1;
-            }
+        let cmd = unsafe { menu.choose(window.handle, point) };
+        if cmd == 0 || !list.live() || !self.current() || !unsafe { target.current() } {
+            return;
         }
-        AppendMenuW(menu, 16u32, cols as u64, wide_ptr!("Columns"));
-    }
-    AppendMenuW(menu, 0u32, 14u64, wide_ptr!("Group Layers in a Tree"));
-    let cmd: i32 = native_popup(menu, (256 | 2) as u32, at0.x, at0.y, h);
-    DestroyMenu(menu);
-    'cases2: {
+        let now = self.selection(list);
+        if !list.live() || !keys.view().same_value(now.view()) || !unsafe { target.current() } {
+            return;
+        }
+        let single_key = (keys.view().count() == 1)
+            .then(|| keys.view().at(0).key())
+            .flatten();
         match cmd {
-            1 => {
-                find_grid_rows(h, p);
-            }
-            2 | 3 | 4 | 5 | 6 | 7 => {
-                grid_toggle(
-                    keys,
-                    if cmd <= 3 {
-                        LC_PLAN
-                    } else {
-                        (if cmd <= 5 { LC_3D } else { LC_LOCK })
-                    },
-                    (cmd & 1) == 0,
-                );
+            1 => unsafe { self.find(list) },
+            2..=7 => {
+                let column = match cmd {
+                    2 | 3 => LC_PLAN,
+                    4 | 5 => LC_3D,
+                    _ => LC_LOCK,
+                };
+                unsafe {
+                    Self::toggle(keys.view(), column, cmd & 1 == 0);
+                }
             }
             8 => {
-                if count(keys) == 1 {
-                    layer_properties((*at(keys, 0)).key);
+                if let Some(key) = single_key {
+                    unsafe {
+                        layer_properties(key.as_ptr().cast_mut());
+                    }
                 }
             }
             9 => {
-                if count(keys) == 1 && !app().sel.get().is_null() {
-                    {
-                        let mut i: i32 = 0;
-                        while i < selection_count() {
-                            assign_layer(selected_at(i), (*at(keys, 0)).key);
-                            i += 1;
+                if let Some(key) = single_key.filter(|_| selection_count() != 0) {
+                    for index in 0..selection_count() {
+                        unsafe {
+                            assign_layer(selected_at(index), key.as_ptr().cast_mut());
                         }
                     }
-                    changed(true);
+                    unsafe {
+                        changed(true);
+                    }
                 }
             }
-            10 => {
+            10 => unsafe {
                 new_layer(false);
-            }
-            11 => {
+            },
+            11 => unsafe {
                 layer_presets();
-            }
+            },
             12 => {
-                setbool(
-                    app().prefs.get(),
-                    c"layersUsedOnly".as_ptr().cast_mut(),
-                    !flag(app().prefs.get(), c"layersUsedOnly".as_ptr().cast_mut()),
-                );
+                let mut prefs = unsafe { PlanEdit::from_raw(app().prefs.get()) };
+                let used = prefs.view().flag(c"layersUsedOnly");
+                prefs.set_flag(c"layersUsedOnly", !used);
             }
             13 => {
-                CheckDlgButton(
-                    h,
-                    14,
-                    (if IsDlgButtonChecked(h, 14) == 1u32 {
-                        0
-                    } else {
-                        1
-                    }) as u32,
-                );
-                setbool(
-                    app().prefs.get(),
-                    c"layersSelectedOnly".as_ptr().cast_mut(),
-                    IsDlgButtonChecked(h, 14) != 1u32,
-                );
+                if window.checked(14) == follow {
+                    return;
+                }
+                window.check(14, follow);
+                if !window.is_live() {
+                    return;
+                }
+                unsafe { PlanEdit::from_raw(app().prefs.get()) }
+                    .set_flag(c"layersSelectedOnly", !follow);
             }
-            14 => {
-                SendMessageW(GetParent(h), (32768 + 55) as u32, 1u64, 0i64);
+            14 => unsafe {
+                SendMessageW(GetParent(window.handle), 32768 + 55, 1, 0);
+            },
+            _ if (100 + LC_COLOR..=100 + LC_3D).contains(&cmd) => {
+                toggle_column(unsafe { PlanEdit::from_raw(app().prefs.get()) }, cmd - 100)
             }
-            _ => {
-                if cmd >= 100 + LC_COLOR && cmd <= 100 + LC_3D {
-                    toggle_column(cmd - 100);
+            _ => return,
+        }
+        if (matches!(cmd, 12 | 13) || cmd >= 100) && window.is_live() {
+            unsafe {
+                preferences_save();
+                refresh_layer_panel(window.handle);
+            }
+        }
+    }
+
+    /// # Safety
+    /// Verify the row still names this specific sheet item. A page change
+    /// can reuse the same list index without changing the drawing history.
+    unsafe fn sheet_choice(&self, row: PlanRef<'_>, set: Option<&CStr>) -> bool {
+        if !self.layout || !self.current() || row.is_null() {
+            return false;
+        }
+        let index = row.num(c"index") as i32;
+        let found = unsafe {
+            with_sheet_layers(|items, _| {
+                let item = items.at(index);
+                !item.is_null()
+                    && item.id() == row.id()
+                    && sheet_item_label(item) == row.text(c"type")
+            })
+        };
+        found == Some(true) && self.current() && unsafe { select_sheet_layer(index, set) }
+    }
+
+    unsafe fn click(
+        &self,
+        window: DialogWindow<'_>,
+        list: ReportList<'_>,
+        index: i32,
+        column: i32,
+        twice: bool,
+    ) {
+        let Some(&k) = self.columns.get(column as usize) else {
+            return;
+        };
+        let row = self.data().at(index);
+        if row.is_null() || !self.current() {
+            return;
+        }
+        if self.layout {
+            if unsafe { self.sheet_choice(row, None) } && k == LC_SET && window.child_enabled(11) {
+                window.focus_child(11);
+            }
+        } else if matches!(k, LC_PLAN | LC_LOCK | LC_3D) {
+            let field = LAYER_FIELDS[k as usize].key;
+            if !twice && row.has(field) {
+                let mut keys = json::Owned::empty_object();
+                keys.edit().set_flag(row.id(), true);
+                unsafe {
+                    Self::toggle(keys.view(), k, row.num(field) == 0.);
+                }
+            }
+        } else if twice && matches!(k, LC_NAME | LC_USED) {
+            unsafe {
+                self.find(list);
+            }
+        } else if twice {
+            unsafe {
+                layer_properties(row.id().as_ptr().cast_mut());
+            }
+        }
+    }
+
+    unsafe fn choose_set(&self, window: DialogWindow<'_>, list: ReportList<'_>) {
+        let Some(i) = window.combo_index(11) else {
+            return;
+        };
+        if !self.current() {
+            return;
+        }
+        if self.layout {
+            let row = self.single(list);
+            if !list.live() || !row.has(c"set") {
+                return;
+            }
+            let name = if i == 0 {
+                c""
+            } else if let Some(set) = self.set_ids.get((i - 1) as usize) {
+                set.as_c_str()
+            } else {
+                return;
+            };
+            unsafe {
+                self.sheet_choice(row, Some(name));
+            }
+        } else if let Some(id) = self.set_ids.get(i as usize) {
+            let sets = unsafe { PlanRef::from_raw(plan()) }.field(c"layerSets");
+            if sets.at(i).id() == id.as_c_str() && !sets.at(i).is_null() {
+                unsafe {
+                    layer_set_action(i + 4, false);
                 }
             }
         }
     }
-    drop(keys);
-    if cmd == 12 || cmd == 13 || cmd >= 100 {
-        preferences_save();
-        refresh_layer_panel(h);
-    }
-}
 
-unsafe fn draw_layer_cells(
-    h: *mut c_void,
-    p: *mut LayerPanel,
-    draw: *mut tagNMLVCUSTOMDRAW,
-) -> i64 {
-    let mut result: i64 = 0i64;
-    if (*draw).nmcd.dwDrawStage == 1u32 {
-        result = 32i64;
-    } else if (*draw).nmcd.dwDrawStage == ((65536 | 1) as u32) {
-        result = 16i64;
-    } else if (*draw).nmcd.dwDrawStage == ((65536 | 2) as u32) {
-        let list: *mut c_void = (*draw).nmcd.hdr.hwndFrom;
-        let dc: *mut c_void = (*draw).nmcd.hdc;
-        let i: i32 = (*draw).nmcd.dwItemSpec as i32;
-        let r: *mut Json = at((*p).rows, i);
-        let side: i32 = MulDiv(13, GetDpiForWindow(h) as i32, 96);
-        let theme: *mut c_void = OpenThemeData(list, wide_ptr!("Button"));
-        {
-            let mut j: i32 = 1;
-            'cycle1: while j < (*p).n {
-                {
-                    let k: i32 = (*p).columns[j as usize];
-                    let field: *mut i8 = LAYER_FIELDS[k as usize].key;
-                    let mut rect: tagRECT = tagRECT::default();
-                    if (get(r, field).is_null()
-                        || (SendMessageW(
+    /// # Safety
+    /// Only dispatch verified messages for the layer grid resource.
+    unsafe fn command(&mut self, window: DialogWindow<'_>, list: ReportList<'_>, wp: u64) -> i64 {
+        let cmd = wp as u16 as i32;
+        let event = (wp >> 16) as u16;
+        match (cmd, event) {
+            (13, 768) => unsafe {
+                refresh_layer_panel(window.handle);
+            },
+            (11, 1) => unsafe {
+                self.choose_set(window, list);
+            },
+            (12, 0) => {
+                if let Some(r) = window.child_screen_rect(12) {
+                    unsafe {
+                        self.popup(
+                            window,
                             list,
-                            (4096 + 56) as u32,
-                            i as u64,
-                            (if !(&raw mut rect).is_null() {
-                                {
-                                    {
-                                        (*(&raw mut rect)).top = j;
-                                        (*(&raw mut rect)).left = 0
-                                    };
-                                    (&raw mut rect as i64)
-                                }
-                            } else {
-                                ((null_mut::<c_void>() as *mut tagRECT) as i64)
-                            }),
-                        ) as i32)
-                            == 0)
-                    {
-                        {
-                            j += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let mut size: i32 = fmin(
-                        side as f64,
-                        fmin(
-                            (rect.bottom - rect.top - 2) as f64,
-                            (rect.right - rect.left - 2) as f64,
-                        ),
-                    ) as i32;
-                    if size <= 0 {
-                        {
-                            j += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let left: i32 = ((rect.left + rect.right) - size) / 2;
-                    let top: i32 = ((rect.top + rect.bottom) - size) / 2;
-                    let mut box_: tagRECT = tagRECT {
-                        left: left,
-                        top: top,
-                        right: left + size,
-                        bottom: top + size,
-                    };
-                    if k == LC_PLAN || k == LC_LOCK || k == LC_3D {
-                        let checked: bool = num(r, field) != 0.0f64;
-                        if (theme.is_null()
-                            || DrawThemeBackground(
-                                theme,
-                                dc,
-                                3,
-                                if (checked as i32) != 0 { 5 } else { 1 },
-                                &raw mut box_,
-                                null_mut::<tagRECT>(),
-                            ) < 0)
-                        {
-                            DrawFrameControl(
-                                dc,
-                                &raw mut box_,
-                                4u32,
-                                (0 | (if (checked as i32) != 0 { 1024 } else { 0 })) as u32,
-                            );
-                        }
-                    } else if k == LC_COLOR || k == LC_FILL {
-                        let hex: *mut i8 = text(
-                            r,
-                            if k == LC_COLOR {
-                                c"color".as_ptr().cast_mut()
-                            } else {
-                                c"fillColor".as_ptr().cast_mut()
+                            tagPOINT {
+                                x: r.left,
+                                y: r.bottom,
                             },
                         );
-                        if (*hex) == 0 && !flag(r, c"hatch".as_ptr().cast_mut()) {
-                            {
-                                j += 1;
-                                continue 'cycle1;
-                            }
-                        }
-                        size = fmin(size as f64, (rect.right - rect.left - 4) as f64) as i32;
-                        if size < 2 {
-                            {
-                                j += 1;
-                                continue 'cycle1;
-                            }
-                        }
-                        box_.left = rect.left + 2;
-                        box_.right = box_.left + size;
-                        let rgb0: u32 = color(hex, 13684944u32);
-                        let ink: u32 = ((((((rgb0 >> 16) as u8) as i32)
-                            | (((((rgb0 >> 8) as u8) as u16) as i32) << 8))
-                            as u32)
-                            | (((rgb0 as u8) as u32) << 16));
-                        let brush: *mut c_void = if k == LC_FILL
-                            && (flag(r, c"hatch".as_ptr().cast_mut()) as i32) != 0
-                        {
-                            CreateHatchBrush(2, ink)
-                        } else {
-                            CreateSolidBrush(ink)
-                        };
-                        FillRect(dc, &raw mut box_, brush);
-                        FrameRect(dc, &raw mut box_, GetSysColorBrush(6));
-                        DeleteObject(brush);
                     }
                 }
-                j += 1;
             }
-        }
-        if !theme.is_null() {
-            CloseThemeData(theme);
-        }
-    }
-    SetWindowLongPtrW(h, 0, result);
-    return 1i64;
-}
-
-unsafe fn layer_cell(h: *mut c_void, p: *mut LayerPanel, e: *mut tagNMITEMACTIVATE) {
-    let r: *mut Json = at((*p).rows, (*e).iItem);
-    if r.is_null() || (*e).iSubItem < 0 || (*e).iSubItem >= (*p).n {
-        return;
-    }
-    let k: i32 = (*p).columns[(*e).iSubItem as usize];
-    let twice: bool = (*e).hdr.code == (-3i32 as u32);
-    if (*p).layout {
-        let index: i32 = num(r, c"index".as_ptr().cast_mut()) as i32;
-        if ((select_sheet_layer(index, None) as i32) != 0
-            && k == LC_SET
-            && IsWindowEnabled(GetDlgItem(h, 11)) != 0)
-        {
-            SetFocus(GetDlgItem(h, 11));
-        }
-    } else if k == LC_PLAN || k == LC_LOCK || k == LC_3D {
-        if !twice && !get(r, LAYER_FIELDS[k as usize].key).is_null() {
-            let keys: *mut Json = node(OBJECT);
-            setbool(keys, id(r), true);
-            grid_toggle(keys, k, num(r, LAYER_FIELDS[k as usize].key) == 0.0);
-            drop(keys);
-        }
-    } else if (twice as i32) != 0 && (k == LC_NAME || k == LC_USED) {
-        find_grid_rows(h, p);
-    } else if twice {
-        layer_properties(id(r));
-    }
-}
-
-unsafe extern "C" fn layer_grid_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut p: *mut LayerPanel = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut LayerPanel);
-    if msg == 272u32 {
-        p = lp as *mut LayerPanel;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        (*p).updating = true;
-        SendDlgItemMessageW(h, 13, 197u32, 255u64, 0i64);
-        SendDlgItemMessageW(
-            h,
-            13,
-            (5376 + 1) as u32,
-            1u64,
-            wide_ptr!("Filter by name") as i64,
-        );
-        (SendMessageW(
-            GetDlgItem(h, 10),
-            (4096 + 54) as u32,
-            0u64,
-            ((32 | 16384) | 65536) as i64,
-        ) as u32);
-        CheckDlgButton(
-            h,
-            14,
-            (if (option(
-                app().prefs.get(),
-                c"layersSelectedOnly".as_ptr().cast_mut(),
-                true,
-            ) as i32)
-                != 0
-            {
-                0
-            } else {
-                1
-            }) as u32,
-        );
-        (*p).updating = false;
-        return 1i64;
-    }
-    if p.is_null() {
-        return 0i64;
-    }
-    if msg == 2u32 {
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            0i64,
-        );
-        drop((*p).styles);
-        drop((*p).room_uses);
-        drop((*p).rows);
-        free(p as *mut c_void);
-        return 1i64;
-    }
-    if (*p).updating {
-        return 0i64;
-    }
-    if msg == 5u32 {
-        grid_size(h, p);
-        return 1i64;
-    }
-    if msg == 123u32 {
-        if (wp as *mut c_void) == GetDlgItem(h, 13) || (wp as *mut c_void) == GetDlgItem(h, 11) {
-            return 0i64;
-        }
-        grid_popup(
-            h,
-            p,
-            tagPOINT {
-                x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
-                y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
-            },
-        );
-        return 1i64;
-    }
-    if msg == 78u32 {
-        let n: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*n).idFrom != 10u64 {
-            return 0i64;
-        }
-        if (*n).code == (-12i32 as u32) && !(*p).layout {
-            return draw_layer_cells(h, p, lp as *mut tagNMLVCUSTOMDRAW);
-        }
-        if (*n).code == (-101i32 as u32) {
-            layer_grid_status(h, p);
-        } else if (*n).code == (-108i32 as u32) && !(*p).layout {
-            let col: i32 = (*(lp as *mut tagNMLISTVIEW)).iSubItem;
-            if col >= 0 && col < (*p).n {
-                (*p).reverse = (*p).key == (*p).columns[col as usize] && !(*p).reverse;
-                (*p).key = (*p).columns[col as usize];
-                refresh_layer_panel(h);
-            }
-        } else if (*n).code == (-2i32 as u32) || (*n).code == (-3i32 as u32) {
-            layer_cell(h, p, lp as *mut tagNMITEMACTIVATE);
-        } else {
-            return 0i64;
-        }
-        return 1i64;
-    }
-    if msg != 273u32 {
-        return 0i64;
-    }
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    let event: i32 = (((wp >> 16) & 65535u64) as u16) as i32;
-    if cmd == 13 && event == 768 {
-        refresh_layer_panel(h);
-    } else if cmd == 11 && event == 1 {
-        let i: i32 = SendDlgItemMessageW(h, 11, 327u32, 0u64, 0i64) as i32;
-        let all: *mut Json = get(plan(), c"layerSets".as_ptr().cast_mut());
-        if (*p).layout {
-            let r: *mut Json = selected_layer_row(h, p);
-            if !r.is_null()
-                && !get(r, c"set".as_ptr().cast_mut()).is_null()
-                && i >= 0
-                && i <= count(all)
-            {
-                let set = if i != 0 {
-                    PlanRef::from_raw(all).at(i - 1).id()
-                } else {
-                    c""
+            (14, 0) => {
+                let follow = !window.checked(14);
+                if window.is_live() {
+                    unsafe { PlanEdit::from_raw(app().prefs.get()) }
+                        .set_flag(c"layersSelectedOnly", follow);
+                    unsafe {
+                        preferences_save();
+                        refresh_layer_panel(window.handle);
+                    }
                 }
-                .to_owned();
-                let index = PlanRef::from_raw(r).num(c"index") as i32;
-                select_sheet_layer(index, Some(&set));
             }
-        } else if !at(all, i).is_null() {
-            layer_set_action(i + 4, false);
-        }
-    } else if cmd == 12 && event == 0 {
-        let mut button: tagRECT = tagRECT::default();
-        GetWindowRect(GetDlgItem(h, 12), &raw mut button);
-        grid_popup(
-            h,
-            p,
-            tagPOINT {
-                x: button.left,
-                y: button.bottom,
-            },
-        );
-    } else if cmd == 14 && event == 0 {
-        setbool(
-            app().prefs.get(),
-            c"layersSelectedOnly".as_ptr().cast_mut(),
-            IsDlgButtonChecked(h, 14) != 1u32,
-        );
-        preferences_save();
-        refresh_layer_panel(h);
-    } else if cmd >= 15 && cmd <= 20 && !(*p).layout && event == 0 {
-        if cmd == 15 {
-            (*p).updating = true;
-            {
-                let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                _macro_lvi.stateMask = 2u32;
-                _macro_lvi.state = 2u32;
-                SendMessageW(
-                    GetDlgItem(h, 10),
-                    (4096 + 43) as u32,
-                    -1i32 as u64,
-                    &raw mut _macro_lvi as i64,
-                );
-            }
-            (*p).updating = false;
-            layer_grid_status(h, p);
-        } else if cmd == 20 {
-            find_grid_rows(h, p);
-        } else {
-            layer_set_action(
-                if cmd <= 17 {
-                    0
-                } else {
-                    (if cmd == 18 { 1 } else { 3 })
+            (15..=20, 0) if !self.layout && self.current() => match cmd {
+                15 => {
+                    list.mark_all(true);
+                    self.details(list, window);
+                }
+                20 => unsafe {
+                    self.find(list);
                 },
-                cmd == 17,
-            );
+                _ => unsafe {
+                    layer_set_action(
+                        match cmd {
+                            16 | 17 => 0,
+                            18 => 1,
+                            _ => 3,
+                        },
+                        cmd == 17,
+                    );
+                },
+            },
+            _ => return 0,
         }
-    } else {
-        return 0i64;
+        1
     }
-    return 1i64;
+
+    /// # Safety
+    /// Copy the header and the fields specific to the reported code while
+    /// the control owns the notification. Never retain the message pointer.
+    unsafe fn notify(
+        &mut self,
+        window: DialogWindow<'_>,
+        list: ReportList<'_>,
+        wp: u64,
+        lp: i64,
+    ) -> i64 {
+        if wp != 10 || lp == 0 {
+            return 0;
+        }
+        let hdr = unsafe { (lp as *const tagNMHDR).read_unaligned() };
+        if hdr.idFrom != 10 || !list.from_grid(hdr.hwndFrom) {
+            return 0;
+        }
+        match hdr.code as i32 {
+            -12 if !self.layout => {
+                let draw = lp as *const tagNMLVCUSTOMDRAW;
+                // dwItemSpec is defined only for an item notification.
+                let stage = unsafe { (&raw const (*draw).nmcd.dwDrawStage).read_unaligned() };
+                let result = match stage {
+                    1 => 32,
+                    65537 => 16,
+                    65538 => {
+                        let (dc, index) = unsafe {
+                            (
+                                (&raw const (*draw).nmcd.hdc).read_unaligned(),
+                                (&raw const (*draw).nmcd.dwItemSpec).read_unaligned(),
+                            )
+                        };
+                        if let Ok(index) = i32::try_from(index) {
+                            if !dc.is_null() {
+                                unsafe {
+                                    self.paint_cells(window, list, hdr.hwndFrom, index, dc);
+                                }
+                            }
+                        }
+                        0
+                    }
+                    _ => 0,
+                };
+                if window.is_live() {
+                    unsafe {
+                        SetWindowLongPtrW(window.handle, 0, result);
+                    }
+                }
+            }
+            -108 if !self.layout => {
+                let column = unsafe {
+                    (&raw const (*(lp as *const tagNMLISTVIEW)).iSubItem).read_unaligned()
+                };
+                if let Some(&index) = self.columns.get(column as usize) {
+                    self.reverse = self.sort == index && !self.reverse;
+                    self.sort = index;
+                    unsafe {
+                        refresh_layer_panel(window.handle);
+                    }
+                }
+            }
+            _ => match unsafe { list.event(wp, lp) } {
+                Some(ReportEvent::Changed) => self.details(list, window),
+                Some(ReportEvent::Click { row, column, twice }) => unsafe {
+                    self.click(window, list, row, column, twice);
+                },
+                _ => return 0,
+            },
+        }
+        1
+    }
+
+    /// # Safety
+    /// The list owns this custom-draw DC through the post-paint call.
+    /// Do not retain it between messages or select the temporary brushes.
+    unsafe fn paint_cells(
+        &self,
+        window: DialogWindow<'_>,
+        list: ReportList<'_>,
+        handle: *mut c_void,
+        index: i32,
+        dc: *mut c_void,
+    ) {
+        let row = self.data().at(index);
+        if row.is_null() || !list.live() {
+            return;
+        }
+        let side = MulDiv(13, unsafe { GetDpiForWindow(window.handle) } as i32, 96);
+        let theme = ButtonTheme(std::ptr::NonNull::new(unsafe {
+            OpenThemeData(handle, wide_ptr!("Button"))
+        }));
+        for (i, &column) in self.columns.iter().enumerate().skip(1) {
+            let Some(field) = LAYER_FIELDS.get(column as usize) else {
+                continue;
+            };
+            if !row.has(field.key) {
+                continue;
+            }
+            let Some(rect) = list.cell_rect(index, i as i32) else {
+                continue;
+            };
+            let size = side
+                .min(rect.bottom - rect.top - 2)
+                .min(rect.right - rect.left - 2);
+            if size <= 0 {
+                continue;
+            }
+            let left = (rect.left + rect.right - size) / 2;
+            let top = (rect.top + rect.bottom - size) / 2;
+            let mut area = tagRECT {
+                left,
+                top,
+                right: left + size,
+                bottom: top + size,
+            };
+            if matches!(column, LC_PLAN | LC_LOCK | LC_3D) {
+                let checked = row.num(field.key) != 0.;
+                let drawn = theme.0.is_some_and(|t| unsafe {
+                    DrawThemeBackground(
+                        t.as_ptr(),
+                        dc,
+                        3,
+                        if checked { 5 } else { 1 },
+                        &mut area,
+                        null_mut(),
+                    ) >= 0
+                });
+                if !drawn && list.live() {
+                    unsafe {
+                        DrawFrameControl(dc, &mut area, 4, if checked { 1024 } else { 0 });
+                    }
+                }
+            } else if matches!(column, LC_COLOR | LC_FILL) {
+                let hex = row.text(if column == LC_COLOR {
+                    c"color"
+                } else {
+                    c"fillColor"
+                });
+                let hatch = row.flag(c"hatch");
+                let width = size.min(rect.right - rect.left - 4);
+                if width < 2 || hex.is_empty() && !hatch {
+                    continue;
+                }
+                area.left = rect.left + 2;
+                area.right = area.left + width;
+                let rgb = parse_color(hex.to_bytes(), true).unwrap_or(13684944);
+                let ink = rgb.swap_bytes() >> 8;
+                let brush = if column == LC_FILL && hatch {
+                    DrawingObject::hatch_brush(2, ink)
+                } else {
+                    DrawingObject::solid_brush(ink)
+                };
+                if let Some(brush) = brush {
+                    unsafe {
+                        FillRect(dc, &mut area, brush.raw());
+                    }
+                }
+                unsafe {
+                    FrameRect(dc, &mut area, GetSysColorBrush(6));
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    /// Only the registered dialog procedure may supply notification data.
+    unsafe fn message(&mut self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        if !window.is_live() {
+            return 0;
+        }
+        if msg == 5 {
+            self.size(window);
+            return 1;
+        }
+        if !matches!(msg, 272 | 123 | 78 | 273) {
+            return 0;
+        }
+        let Some(list) = (unsafe { ReportList::attach(window, 10) }) else {
+            return 0;
+        };
+        match msg {
+            272 => {
+                window.edit_limit(13, 255);
+                if window.is_live() {
+                    unsafe {
+                        SendDlgItemMessageW(
+                            window.handle,
+                            13,
+                            5377,
+                            1,
+                            wide_ptr!("Filter by name") as i64,
+                        );
+                    }
+                }
+                list.configure_grid(false);
+                let follow = unsafe { PlanRef::from_raw(app().prefs.get()) }
+                    .option(c"layersSelectedOnly", true);
+                window.check(14, !follow);
+                1
+            }
+            123 => {
+                if [11, 13]
+                    .into_iter()
+                    .any(|id| unsafe { GetDlgItem(window.handle, id) } == wp as *mut c_void)
+                {
+                    return 0;
+                }
+                let point = tagPOINT {
+                    x: lp as i16 as i32,
+                    y: (lp >> 16) as i16 as i32,
+                };
+                unsafe {
+                    self.popup(window, list, point);
+                }
+                1
+            }
+            78 => unsafe { self.notify(window, list, wp, lp) },
+            273 => unsafe { self.command(window, list, wp) },
+            _ => 0,
+        }
+    }
+
+    unsafe fn key(&mut self, window: DialogWindow<'_>, msg: &tagMSG) -> PanelKey {
+        let Some(list) = (unsafe { ReportList::attach(window, 10) }) else {
+            return PanelKey::Forward;
+        };
+        let ctrl = GetKeyState(17) < 0;
+        let shift = GetKeyState(16) < 0;
+        let search = unsafe { GetDlgItem(window.handle, 13) } == msg.hwnd;
+        let in_list = list.from_grid(msg.hwnd);
+        match msg.wParam as i32 {
+            27 => {
+                let mut query = [0; 256];
+                if search
+                    && window
+                        .read_child(13, &mut query)
+                        .is_some_and(|s| !s.is_empty())
+                {
+                    window.child_text(13, wide_str!(""));
+                    unsafe {
+                        refresh_layer_panel(window.handle);
+                    }
+                } else if window.is_live() {
+                    let active = workspace_active();
+                    let target = if !active.is_null() {
+                        active
+                    } else if app().view.get() == PLAN_VIEW {
+                        app().canvas.get()
+                    } else {
+                        app().gl.get()
+                    };
+                    unsafe {
+                        SetFocus(target);
+                    }
+                }
+            }
+            116 => {
+                self.sampling = None;
+                unsafe {
+                    refresh_layer_panel(window.handle);
+                }
+            }
+            70 if ctrl => window.focus_edit(13, true),
+            65 if ctrl && search => window.focus_edit(13, true),
+            65 if ctrl && !self.layout && in_list => {
+                list.mark_all(true);
+                self.details(list, window);
+            }
+            13 if search => list.focus(),
+            13 if in_list => {
+                if self.layout {
+                    let row = self.single(list);
+                    if list.live() {
+                        unsafe {
+                            self.sheet_choice(row, None);
+                        }
+                    }
+                } else if list.selected().is_some() {
+                    unsafe {
+                        self.find(list);
+                    }
+                }
+            }
+            32 if in_list && !self.layout => {
+                let column = if ctrl {
+                    LC_LOCK
+                } else if shift {
+                    LC_3D
+                } else {
+                    LC_PLAN
+                };
+                let row = self.data().at(list.selected().unwrap_or(-1));
+                let keys = self.selection(list);
+                if !row.is_null() && msg.lParam & (1 << 30) == 0 && list.live() && self.current() {
+                    unsafe {
+                        Self::toggle(
+                            keys.view(),
+                            column,
+                            row.num(LAYER_FIELDS[column as usize].key) == 0.,
+                        );
+                    }
+                }
+            }
+            83 if ctrl => return PanelKey::Forward,
+            _ => return PanelKey::Dialog,
+        }
+        PanelKey::Handled
+    }
 }
 
+struct ButtonTheme(Option<std::ptr::NonNull<c_void>>);
+
+impl Drop for ButtonTheme {
+    fn drop(&mut self) {
+        if let Some(theme) = self.0.take() {
+            // SAFETY: every successful OpenThemeData call transfers one handle.
+            unsafe {
+                CloseThemeData(theme.as_ptr());
+            }
+        }
+    }
+}
+
+enum PanelKey {
+    Handled,
+    Dialog,
+    Forward,
+}
+
+#[derive(Default)]
+struct LayerSession {
+    table: RefCell<LayerTable>,
+    pending: Cell<bool>,
+}
+
+struct LayerHost {
+    dialog: ModelessDialog,
+    session: Rc<LayerSession>,
+}
+
+thread_local! {
+    static PANELS:RefCell<Vec<Rc<LayerHost>>>=const{RefCell::new(Vec::new())};
+}
+
+impl LayerHost {
+    fn lookup(h: *mut c_void) -> Option<Rc<Self>> {
+        if !on_editor_thread() || h.is_null() {
+            return None;
+        }
+        PANELS.with_borrow(|panels| {
+            panels
+                .iter()
+                .find(|p| p.dialog.window().is_some_and(|w| w.handle == h))
+                .cloned()
+        })
+    }
+
+    fn retire(session: &Rc<LayerSession>) {
+        let retired = PANELS.with_borrow_mut(|panels| {
+            let i = panels
+                .iter()
+                .position(|p| Rc::ptr_eq(&p.session, session))?;
+            Some(panels.swap_remove(i))
+        });
+        std::mem::drop(retired);
+    }
+}
+
+impl LayerSession {
+    /// # Safety
+    /// This registered panel and the editor are live on the same thread.
+    /// Callers may retire the registration while running a nested callback.
+    unsafe fn update<T>(
+        &self,
+        window: DialogWindow<'_>,
+        run: impl FnOnce(&mut LayerTable) -> T,
+    ) -> Option<T> {
+        let mut table = self.table.try_borrow_mut().ok()?;
+        let answer = run(&mut table);
+        // Nested refreshes are coalesced. A notification during list
+        // replacement cannot borrow the table or free its active rows.
+        for _ in 0..2 {
+            if !window.is_live()
+                || !self.pending.replace(false)
+                || plan().is_null()
+                || app().printing.get()
+            {
+                break;
+            }
+            unsafe { table.rebuild(window) };
+        }
+        Some(answer)
+    }
+}
+
+/// # Safety
+/// The drawing and catalog must be readable by the registered editor.
+/// Stale handles and calls from other threads are ignored.
 #[no_mangle]
-pub unsafe extern "C" fn create_layer_panel(host: *mut c_void) -> *mut c_void {
-    let p: *mut LayerPanel = (calloc(1usize, size_of::<LayerPanel>()) as *mut LayerPanel);
-    if p.is_null() {
-        return null_mut::<c_void>();
+pub unsafe extern "C" fn refresh_layer_panel(h: *mut c_void) {
+    let Some(host) = LayerHost::lookup(h) else {
+        return;
+    };
+    let Some(window) = host.dialog.window() else {
+        return;
+    };
+    host.session.pending.set(true);
+    unsafe {
+        host.session.update(window, |_| ());
     }
-    let h: *mut c_void = CreateDialogParamW(
-        app().instance.get(),
-        (220u16 as u64) as *mut u16,
-        host,
-        layer_grid_proc,
-        p as i64,
-    );
-    if h.is_null() {
-        free(p as *mut c_void);
-    } else {
-        SetWindowLongPtrW(h, -12i32, 220i64);
-        theme_apply(h);
-    }
-    return h;
 }
 
+/// # Safety
+/// The owning editor supplies a live parent for the modeless layer panel.
+#[no_mangle]
+pub unsafe extern "C" fn create_layer_panel(parent: *mut c_void) -> *mut c_void {
+    if parent.is_null() || !on_editor_thread() {
+        return null_mut();
+    }
+    let session = Rc::new(LayerSession::default());
+    let listener = Rc::clone(&session);
+    let Some(dialog) = ModelessDialog::new(220, move |window, msg, wp, lp| {
+        if msg == 130 {
+            LayerHost::retire(&listener);
+            return 0;
+        }
+        // SAFETY: registration 220 routes only its own window messages.
+        unsafe { listener.update(window, |table| table.message(window, msg, wp, lp)) }.unwrap_or(0)
+    }) else {
+        return null_mut();
+    };
+    let host = Rc::new(LayerHost { dialog, session });
+    if !unsafe { host.dialog.open(parent) } {
+        return null_mut();
+    }
+    let Some(window) = host.dialog.window() else {
+        return null_mut();
+    };
+    PANELS.with_borrow_mut(|panels| panels.push(Rc::clone(&host)));
+    unsafe {
+        SetWindowLongPtrW(window.handle, -12, 220);
+    }
+    if window.is_live() {
+        unsafe {
+            theme_apply(window.handle);
+        }
+    }
+    host.dialog.window().map_or(null_mut(), |w| w.handle)
+}
+
+/// # Safety
+/// Supply a writable live Windows message on the editor thread. Windows
+/// may process and modify it during dialog keyboard navigation.
 #[no_mangle]
 pub unsafe extern "C" fn layer_panel_key(h: *mut c_void, m: *mut tagMSG) -> bool {
-    let p: *mut LayerPanel = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut LayerPanel);
-    if p.is_null() || (*m).message != 256u32 || IsChild(h, (*m).hwnd) == 0 {
+    let Some(host) = LayerHost::lookup(h) else {
+        return false;
+    };
+    let Some(window) = host.dialog.window() else {
+        return false;
+    };
+    let Some(msg) = (unsafe { m.as_ref() }) else {
+        return false;
+    };
+    if msg.message != 256 || unsafe { IsChild(h, msg.hwnd) } == 0 {
         return false;
     }
-    let ctrl: bool = ((GetKeyState(17) as i32) < 0);
-    let shift: bool = ((GetKeyState(16) as i32) < 0);
-    let search: *mut c_void = GetDlgItem(h, 13);
-    let list: *mut c_void = GetDlgItem(h, 10);
-    let key: i32 = (*m).wParam as i32;
-    if key == 27 {
-        if (*m).hwnd == search && GetWindowTextLengthW(search) != 0 {
-            SetWindowTextW(search, wide_ptr!(""));
-        } else {
-            SetFocus(if !workspace_active().is_null() {
-                workspace_active()
-            } else {
-                (if app().view.get() == PLAN_VIEW {
-                    app().canvas.get()
-                } else {
-                    app().gl.get()
-                })
-            });
-        }
-    } else if key == 116 {
-        drop((*p).styles);
-        (*p).styles = null_mut::<Json>();
-        refresh_layer_panel(h);
-    } else if (ctrl as i32) != 0 && key == 70 {
-        SetFocus(search);
-        SendMessageW(search, 177u32, 0u64, -1i32 as i64);
-    } else if (ctrl as i32) != 0 && key == 65 && (*m).hwnd == search {
-        SendMessageW(search, 177u32, 0u64, -1i32 as i64);
-    } else if (ctrl as i32) != 0 && key == 65 && !(*p).layout && (*m).hwnd == list {
-        SendMessageW(h, 273u32, 15u64, 0i64);
-    } else if key == 13 && (*m).hwnd == search {
-        SetFocus(list);
-    } else if key == 13 && (*m).hwnd == list {
-        if (*p).layout {
-            let r: *mut Json = selected_layer_row(h, p);
-            if !r.is_null() {
-                select_sheet_layer(PlanRef::from_raw(r).num(c"index") as i32, None);
+    let action = unsafe { host.session.update(window, |table| table.key(window, msg)) };
+    match action {
+        Some(PanelKey::Forward) | None => false,
+        Some(PanelKey::Handled) => true,
+        Some(PanelKey::Dialog) => {
+            // Release the table borrow before dispatching a key. Editing
+            // the filter emits synchronous EN_CHANGE notifications.
+            if window.is_live() && unsafe { IsDialogMessageW(h, m) } == 0 && window.is_live() {
+                unsafe {
+                    TranslateMessage(m);
+                    DispatchMessageW(m);
+                }
             }
-        } else if (SendMessageW(list, (4096 + 50) as u32, 0u64, 0i64) as u32) != 0 {
-            find_grid_rows(h, p);
+            true
         }
-    } else if (*m).hwnd == list && !(*p).layout && key == 32 {
-        let k: i32 = if (ctrl as i32) != 0 {
-            LC_LOCK
-        } else {
-            (if (shift as i32) != 0 { LC_3D } else { LC_PLAN })
-        };
-        let r: *mut Json = at(
-            (*p).rows,
-            (SendMessageW(
-                list,
-                (4096 + 12) as u32,
-                -1i32 as u64,
-                (((((((2u64 & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as i64),
-            ) as i32),
-        );
-        let keys: *mut Json = layer_selection(h, p);
-        if (!r.is_null() && ((*m).lParam & ((1 << 30) as i64)) == 0) {
-            grid_toggle(keys, k, num(r, LAYER_FIELDS[k as usize].key) == 0.0);
-        }
-        drop(keys);
-    } else if (ctrl as i32) != 0 && key == 83 {
-        return false;
-    } else if IsDialogMessageW(h, m) == 0 {
-        TranslateMessage(m);
-        DispatchMessageW(m);
     }
-    return true;
+}
+
+#[test]
+fn layer_grid_rows_keep_custom_style_text_and_checked_indices() {
+    let mut prefs = json::Owned::empty_object();
+    toggle_column(prefs.edit(), LC_TEXT);
+    assert!(!layer_column(prefs.view(), LC_TEXT));
+    assert_eq!(
+        prefs.view().field(c"layerColumns").at(0).as_text(),
+        c"textStyle"
+    );
+    toggle_column(prefs.edit(), LC_TEXT);
+    toggle_column(prefs.edit(), -1);
+    toggle_column(prefs.edit(), i32::MAX);
+    assert_eq!(prefs.view().field(c"layerColumns").count(), 0);
+    let rows = {
+        let plan =
+            json::Owned::from_bytes(br#"{"userLayers":[{"name":"Deck","id":"a"}]}"#).unwrap();
+        let stats =
+            json::Owned::from_bytes(br#"{"user:a":{"selected":1,"total":4,"here":2}}"#).unwrap();
+        let styles = json::Owned::from_bytes(
+            br##"{"user:a":{"weight":1.5,"fill":"#11ffaf","hatch":true}}"##,
+        )
+        .unwrap();
+        LayerRows {
+            library: PlanRef::empty(),
+            drawing: plan.view(),
+            stats: stats.view(),
+            styles: styles.view(),
+            only_selected: true,
+            only_used: true,
+            query: &[],
+        }
+        .collect(LC_NAME, false)
+    };
+    let row = rows.view().at(0);
+    let units = LengthFormat::of(PlanRef::empty());
+    assert_eq!(row.id(), c"user:a");
+    assert_eq!(row.text(c"fillColor"), c"#11ffaf");
+    assert_eq!(
+        layer_value(row, LC_FILL, units).as_c_str(),
+        c"Pattern + solid"
+    );
+    assert_eq!(layer_value(row, LC_WEIGHT, units).as_c_str(), c"15");
+    assert!(layer_value(row, -1, units).is_empty());
+    assert!(layer_value(row, i32::MAX, units).is_empty());
 }
 
 #[test]

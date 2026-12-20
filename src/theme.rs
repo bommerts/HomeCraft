@@ -1489,7 +1489,14 @@ pub(crate) struct ReportList<'a> {
 pub(crate) struct ReportColumn<'a> {
     pub(crate) title: &'a std::ffi::CStr,
     pub(crate) width: i32,
-    pub(crate) right: bool,
+    pub(crate) align: ColumnAlign,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ColumnAlign {
+    Left,
+    Right,
+    Center,
 }
 
 impl ReportList<'_> {
@@ -1500,6 +1507,85 @@ impl ReportList<'_> {
         // SAFETY: LVM_GETHEADER returns the child header for this report.
         let header = unsafe { SendMessageW(self.grid, 4096 + 31, 0, 0) } as *mut c_void;
         (!header.is_null() && self.live()).then_some(header)
+    }
+
+    pub(crate) fn single_selection(self, only_one: bool) {
+        if !self.live() {
+            return;
+        }
+        // SAFETY: only change LVS_SINGLESEL on this registered list.
+        let style = unsafe { GetWindowLongPtrW(self.grid, -16) };
+        let updated = if only_one { style | 4 } else { style & !4 };
+        if updated != style && self.live() {
+            unsafe {
+                SetWindowLongPtrW(self.grid, -16, updated);
+            }
+        }
+    }
+
+    pub(crate) fn top_index(self) -> Option<i32> {
+        if !self.live() {
+            return None;
+        }
+        // SAFETY: LVM_GETTOPINDEX takes no pointer data.
+        let top = unsafe { SendMessageW(self.grid, 4096 + 39, 0, 0) } as i32;
+        (top >= 0 && self.live()).then_some(top)
+    }
+
+    fn item_rect(self, row: i32, part: i32) -> Option<tagRECT> {
+        if row < 0 || !self.live() {
+            return None;
+        }
+        let mut rect = tagRECT {
+            left: part,
+            ..Default::default()
+        };
+        // SAFETY: LVM_GETITEMRECT writes one local RECT synchronously.
+        let ok = unsafe { SendMessageW(self.grid, 4096 + 14, row as u64, &raw mut rect as i64) };
+        (ok != 0 && self.live()).then_some(rect)
+    }
+
+    pub(crate) fn cell_rect(self, row: i32, column: i32) -> Option<tagRECT> {
+        if row < 0 || column < 0 || !self.live() {
+            return None;
+        }
+        let mut rect = tagRECT {
+            top: column,
+            ..Default::default()
+        };
+        // SAFETY: LVM_GETSUBITEMRECT copies the requested cell bounds.
+        let ok = unsafe { SendMessageW(self.grid, 4096 + 56, row as u64, &raw mut rect as i64) };
+        (ok != 0 && self.live()).then_some(rect)
+    }
+
+    pub(crate) fn row_menu_point(self, row: i32) -> Option<tagPOINT> {
+        let rect = self.item_rect(row, 2)?;
+        let mut at = tagPOINT {
+            x: rect.left,
+            y: rect.bottom,
+        };
+        // SAFETY: Windows converts one local point in place.
+        (unsafe { ClientToScreen(self.grid, &mut at) } != 0 && self.live()).then_some(at)
+    }
+
+    pub(crate) fn scroll_rows(self, count: i32) {
+        let Some(rect) = self.item_rect(0, 0) else {
+            return;
+        };
+        let amount = rect.bottom.saturating_sub(rect.top).saturating_mul(count);
+        // SAFETY: LVM_SCROLL takes horizontal and vertical distances.
+        unsafe {
+            SendMessageW(self.grid, 4096 + 20, 0, amount as i64);
+        }
+    }
+
+    pub(crate) fn ensure_visible(self, row: i32) {
+        if row >= 0 && self.live() {
+            // SAFETY: LVM_ENSUREVISIBLE takes a row number and a flag.
+            unsafe {
+                SendMessageW(self.grid, 4096 + 19, row as u64, 0);
+            }
+        }
     }
 
     pub(crate) fn from_header(self, source: *mut c_void) -> bool {
@@ -1535,7 +1621,11 @@ impl ReportList<'_> {
             write_wide(&mut caption, col.title);
             let mut item = tagLVCOLUMNW {
                 mask: 7,
-                fmt: i32::from(col.right),
+                fmt: match col.align {
+                    ColumnAlign::Left => 0,
+                    ColumnAlign::Right => 1,
+                    ColumnAlign::Center => 2,
+                },
                 cx: MulDiv(col.width, dpi, 96),
                 pszText: caption.as_mut_ptr(),
                 ..Default::default()
