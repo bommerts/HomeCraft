@@ -215,22 +215,6 @@ unsafe fn rate(r: *mut Json, amount: f64) {
     }
 }
 
-unsafe fn finish_name(p: *mut Json, a: *mut Json, slot: *mut i8, fallback: *mut i8) -> *mut i8 {
-    let mut key: [i8; 512] = [0; 512];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 512]>(),
-        c"%s:%s".as_ptr().cast_mut(),
-        id(a),
-        slot,
-    );
-    return value(
-        get(p, c"materials".as_ptr().cast_mut()),
-        &raw mut key as *mut i8,
-        fallback,
-    );
-}
-
 fn polygon_area(pts: PlanRef<'_>) -> f64 {
     let mut a: f64 = 0.0f64;
     {
@@ -243,28 +227,8 @@ fn polygon_area(pts: PlanRef<'_>) -> f64 {
     return fabs(a) * 0.5f64;
 }
 
-unsafe fn paint_finish(p: *mut Json, mat: *mut i8) -> bool {
-    let def: *mut Json = material_def(scene_library(), p, mat);
-    return (prefix(mat, c"paint".as_ptr().cast_mut()) as i32) != 0
-        || (prefix(
-            text(def, c"basedOn".as_ptr().cast_mut()),
-            c"paint".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (prefix(
-            text(def, c"category".as_ptr().cast_mut()),
-            c"Paint".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (!def.is_null()
-            && (*text(def, c"texture".as_ptr().cast_mut())) == 0
-            && strncmp(mat, c"custom:".as_ptr().cast_mut(), 7usize) == 0);
-}
-
 struct CostDetails {
     parts: json::Owned,
-    level: *mut Json,
-    room: i32,
     used: i32,
     limited: bool,
 }
@@ -273,182 +237,146 @@ impl CostDetails {
     fn new() -> Self {
         Self {
             parts: json::Owned::empty_object(),
-            level: null_mut(),
-            room: 0,
             used: 0,
             limited: false,
         }
     }
-}
 
-unsafe fn record_part(
-    d: *mut CostDetails,
-    p: *mut Json,
-    code: *mut i8,
-    tag: *mut Json,
-    item: *mut Json,
-    qty: f64,
-    area: f64,
-    mut label: *mut i8,
-) {
-    if d.is_null() || !(qty > 1e-08f64) {
-        return;
-    }
-    if label.is_null() {
-        label = if (*d).room >= 0 {
-            room_name(scene_library(), p, tag)
-        } else {
-            c"Exterior".as_ptr().cast_mut()
-        };
-    }
-    let list: *mut Json = ensure((*d).parts.as_mut_ptr(), code, ARRAY);
-    let mut part: *mut Json = null_mut::<Json>();
-    {
-        let mut k: i32 = 0;
-        'cycle1: while k < count(list) {
-            {
-                let test: *mut Json = at(list, k);
-                if (is(test, c"levelId".as_ptr().cast_mut(), id((*d).level)) as i32) != 0
-                    && num(test, c"index".as_ptr().cast_mut()) == ((*d).room as f64)
-                    && (is(test, c"label".as_ptr().cast_mut(), label) as i32) != 0
-                {
-                    part = test;
-                    break 'cycle1;
-                }
-            }
-            k += 1;
-        }
-    }
-    if part.is_null() {
-        if (*d).used >= 4096 {
-            (*d).limited = true;
+    fn record(&mut self, code: &CStr, room: CostRoom<'_>, item: PlanRef<'_>, qty: f64, area: f64) {
+        if !qty.is_finite() || qty <= 1e-8 {
             return;
         }
-        part = push(list, node(OBJECT));
-        setstr(part, c"levelId".as_ptr().cast_mut(), id((*d).level));
-        setstr(
-            part,
-            c"floor".as_ptr().cast_mut(),
-            text((*d).level, c"name".as_ptr().cast_mut()),
-        );
-        setnum(part, c"index".as_ptr().cast_mut(), (*d).room as f64);
-        setstr(part, c"label".as_ptr().cast_mut(), label);
-        if (*id(tag)) != 0 {
-            setstr(part, c"roomId".as_ptr().cast_mut(), id(tag));
+        let level = room.floor;
+        let mut parts = self.parts.edit();
+        let mut group = parts.ensure_array(code);
+        let existing = group.view().children().position(|part| {
+            part.is(c"levelId", level.id())
+                && part.num(c"index") == f64::from(room.index)
+                && part.is(c"label", room.label)
+        });
+        let mut part = match existing {
+            Some(i) => group.at(i as i32),
+            None => {
+                if self.used >= REPORT_LIMIT {
+                    self.limited = true;
+                    return;
+                }
+                let mut part = group.append_object();
+                part.set_text(c"levelId", level.id());
+                part.set_text(c"floor", level.text(c"name"));
+                part.set_number(c"index", f64::from(room.index));
+                part.set_text(c"label", room.label);
+                if !room.tag.id().is_empty() {
+                    part.set_text(c"roomId", room.tag.id());
+                }
+                self.used += 1;
+                part
+            }
+        };
+        part.set_number(c"qty", part.view().num(c"qty") + qty);
+        if area > 0. {
+            part.set_number(c"area", part.view().num(c"area") + area);
         }
-        (*d).used += 1;
-    }
-    setnum(
-        part,
-        c"qty".as_ptr().cast_mut(),
-        num(part, c"qty".as_ptr().cast_mut()) + qty,
-    );
-    if area > 0.0f64 {
-        setnum(
-            part,
-            c"area".as_ptr().cast_mut(),
-            num(part, c"area".as_ptr().cast_mut()) + area,
-        );
-    }
-    cost_ref(part, item);
-    if !prefix(code, c"object/".as_ptr().cast_mut()) {
-        cost_ref(part, tag);
+        reference_item(&mut part, item);
+        if !code_prefix(code, c"object/") {
+            reference_item(&mut part, room.tag);
+        }
     }
 }
 
-unsafe fn object_parts(d: *mut CostDetails, p: *mut Json, scope: *mut Json, faces: *mut Faces) {
-    if d.is_null() {
-        return;
+#[derive(Clone, Copy)]
+struct CostRoom<'a> {
+    floor: PlanRef<'a>,
+    index: i32,
+    tag: PlanRef<'a>,
+    label: &'a CStr,
+}
+
+/// Each room and object is read from the same floor snapshot. A room
+/// number cannot carry over to the next object or the next floor.
+#[derive(Clone, Copy)]
+struct FloorTakeoff<'a> {
+    drawing: PlanRef<'a>,
+    library: PlanRef<'a>,
+    level: PlanRef<'a>,
+    profiles: RoomProfiles<'a>,
+    heights: &'a [f64],
+    graph: FaceView<'a>,
+    scope: PlanRef<'a>,
+}
+
+fn cost_text<'a>(row: PlanRef<'a>, key: &CStr, fallback: &'a CStr) -> &'a CStr {
+    match row.text(key) {
+        s if s.is_empty() => fallback,
+        s => s,
     }
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                if !is(o, c"levelId".as_ptr().cast_mut(), id((*d).level))
-                    || (*text(o, c"catalogId".as_ptr().cast_mut())) == 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let item: *mut Json = definition(scene_library(), o);
-                if !cabinet_type(o).is_null()
-                    || !get(item, c"plant".as_ptr().cast_mut()).is_null()
-                    || !get(item, c"fx".as_ptr().cast_mut()).is_null()
-                    || !get(item, c"mep".as_ptr().cast_mut()).is_null()
-                    || !get(item, c"electrical".as_ptr().cast_mut()).is_null()
-                    || structure_kind(o) != 0
-                    || (prefix(
-                        text(item, c"category".as_ptr().cast_mut()),
-                        c"Shapes".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let index: i32 = room_at(faces, xy(o));
-                let tag: *mut Json = (if index >= 0 {
-                    (*(*faces).room.offset(index as isize)).tag
-                } else {
-                    null_mut::<Json>()
-                });
-                if !scope.is_null()
-                    && !includes_item(
-                        scope,
-                        if (is(
-                            scope,
-                            c"kind".as_ptr().cast_mut(),
-                            c"room".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        {
-                            tag
-                        } else {
-                            o
-                        },
-                    )
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                (*d).room = index;
-                let mut code: [i8; 256] = [0; 256];
-                snprintf(
-                    &raw mut code as *mut i8,
-                    size_of::<[i8; 256]>(),
-                    c"object/%s".as_ptr().cast_mut(),
-                    text(o, c"catalogId".as_ptr().cast_mut()),
-                );
-                let label: *mut i8 = value(
-                    o,
-                    c"label".as_ptr().cast_mut(),
-                    if !tag.is_null() {
-                        room_name(scene_library(), p, tag)
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                );
-                record_part(
-                    d,
-                    p,
-                    &raw mut code as *mut i8,
-                    tag,
-                    o,
-                    1.0f64,
-                    0.0f64,
-                    label,
-                );
-            }
-            i += 1;
+}
+
+impl<'a> FloorTakeoff<'a> {
+    fn room(self, index: i32) -> CostRoom<'a> {
+        let tag = self.graph.room(index).map_or(PlanRef::empty(), |r| {
+            self.drawing.field(c"roomTags").resolve_child(r.tag)
+        });
+        CostRoom {
+            floor: self.level,
+            index,
+            tag,
+            label: if index < 0 {
+                c"Exterior"
+            } else {
+                self.profiles.room_name(tag)
+            },
         }
+    }
+
+    fn object_parts(self, details: &mut CostDetails) {
+        for object in self.drawing.field(c"objects").children() {
+            let key = object.text(c"catalogId");
+            if !object.is(c"levelId", self.level.id()) || key.is_empty() {
+                continue;
+            }
+            let item = catalog_definition(self.library, object);
+            if !cabinet_spec(self.library, object).is_null()
+                || [c"plant", c"fx", c"mep", c"electrical"]
+                    .iter()
+                    .any(|key| item.has(key))
+                || structural_item(object) != 0
+                || code_prefix(item.text(c"category"), c"Shapes")
+            {
+                continue;
+            }
+            let mut room = self.room(self.graph.room_at(object.xy()));
+            let target = if self.scope.is(c"kind", c"room") {
+                room.tag
+            } else {
+                object
+            };
+            if !self.scope.is_null() && !scope_includes(self.scope, target) {
+                continue;
+            }
+            let code = bounded_label(&[c"object/", key], 255);
+            room.label = cost_text(
+                object,
+                c"label",
+                if room.tag.is_null() { c"" } else { room.label },
+            );
+            details.record(&code, room, object, 1., 0.);
+        }
+    }
+
+    fn finish(self, owner: PlanRef<'_>, slot: &CStr, fallback: &'a CStr) -> &'a CStr {
+        let key = bounded_label(&[owner.id(), c":", slot], 511);
+        cost_text(self.drawing.field(c"materials"), &key, fallback)
+    }
+
+    fn paint_finish(self, material: &CStr) -> bool {
+        let def = material_named(self.library, self.drawing, material);
+        code_prefix(material, c"paint")
+            || code_prefix(def.text(c"basedOn"), c"paint")
+            || code_prefix(def.text(c"category"), c"Paint")
+            || (!def.is_null()
+                && def.text(c"texture").is_empty()
+                && material.to_bytes().starts_with(b"custom:"))
     }
 }
 
@@ -480,340 +408,218 @@ fn paint_note(plan: PlanRef<'_>, mut row: PlanEdit<'_>, total: f64) {
     );
 }
 
-unsafe fn paint_line(
-    d: *mut CostDetails,
-    p: *mut Json,
-    rows: *mut Json,
-    wall: *mut Json,
-    tag: *mut Json,
-    mat: *mut i8,
-    where_: *mut i8,
-    area: f64,
-) {
-    if area <= 0.0f64 || !paint_finish(p, mat) {
-        return;
-    }
-    let s: *mut Json = get(p, c"estimateSettings".as_ptr().cast_mut());
-    let exterior: bool = strcmp(where_, c"exterior".as_ptr().cast_mut()) == 0;
-    let ceiling: bool = strcmp(where_, c"ceiling".as_ptr().cast_mut()) == 0;
-    let prime: bool = !exterior && (option(s, c"primer".as_ptr().cast_mut(), true) as i32) != 0;
-    {
-        let mut pass: i32 = 0;
-        'cycle1: while (pass <= (prime as i32)) {
-            {
-                let mut code: [i8; 384] = [0; 384];
-                let mut desc: [i8; 512] = [0; 512];
-                let (coverage, coats) = paint_quantities(PlanRef::from_raw(s), pass != 0);
+#[derive(Clone, Copy, PartialEq)]
+enum PaintArea {
+    Exterior,
+    Interior,
+    Ceiling,
+}
 
-                if pass != 0 {
-                    strcpy(
-                        &raw mut code as *mut i8,
-                        c"primer/interior".as_ptr().cast_mut(),
-                    );
-                    strcpy(
-                        &raw mut desc as *mut i8,
-                        c"Drywall primer (PVA)".as_ptr().cast_mut(),
-                    );
-                } else {
-                    snprintf(
-                        &raw mut code as *mut i8,
-                        size_of::<[i8; 384]>(),
-                        c"paint/%s/%s".as_ptr().cast_mut(),
-                        where_,
-                        mat,
-                    );
-                    snprintf(
-                        &raw mut desc as *mut i8,
-                        size_of::<[i8; 512]>(),
-                        c"%s - %s".as_ptr().cast_mut(),
-                        value(
-                            material_def(scene_library(), p, mat),
-                            c"name".as_ptr().cast_mut(),
-                            mat,
-                        ),
-                        if (ceiling as i32) != 0 {
-                            c"ceilings".as_ptr().cast_mut()
-                        } else {
-                            (if (exterior as i32) != 0 {
-                                c"exterior walls".as_ptr().cast_mut()
-                            } else {
-                                c"interior walls".as_ptr().cast_mut()
-                            })
-                        },
-                    );
-                }
-                let r: *mut Json = quantity(
-                    rows,
-                    if (exterior as i32) != 0 {
-                        c"Siding".as_ptr().cast_mut()
-                    } else {
-                        c"Interior Trim".as_ptr().cast_mut()
-                    },
-                    &raw mut code as *mut i8,
-                    &raw mut desc as *mut i8,
-                    c"gal".as_ptr().cast_mut(),
-                    (area * coats) / coverage,
-                );
-                if r.is_null() {
-                    {
-                        pass += 1;
-                        continue 'cycle1;
-                    }
-                }
-                cost_ref(r, wall);
-                cost_ref(r, tag);
-                setstr(
-                    r,
-                    c"subcategory".as_ptr().cast_mut(),
-                    c"Paint".as_ptr().cast_mut(),
-                );
-                let total = num(r, c"area".as_ptr().cast_mut()) + area;
-                paint_note(PlanRef::from_raw(p), PlanEdit::from_raw(r), total);
-                record_part(
-                    d,
-                    p,
-                    &raw mut code as *mut i8,
-                    (if (exterior as i32) != 0 {
-                        null_mut::<Json>()
-                    } else {
-                        tag
-                    }),
-                    wall,
-                    (area * coats) / coverage,
-                    area,
-                    null_mut::<i8>(),
-                );
-            }
-            pass += 1;
+impl PaintArea {
+    fn names(self) -> (&'static CStr, &'static CStr) {
+        match self {
+            Self::Exterior => (c"exterior", c"exterior walls"),
+            Self::Interior => (c"interior", c"interior walls"),
+            Self::Ceiling => (c"ceiling", c"ceilings"),
         }
     }
 }
 
-unsafe fn room_lines(
-    d: *mut CostDetails,
-    p: *mut Json,
-    rows: *mut Json,
-    room: Room,
-    measured: RoomMeasure,
-    construction: bool,
-) {
-    let tag: *mut Json = room.tag;
-    let s: *mut Json = get(p, c"estimateSettings".as_ptr().cast_mut());
-    let kind: *mut i8 = room_kind(scene_library(), p, tag);
-    if strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
-        || ((flag(tag, c"foundationAuto".as_ptr().cast_mut()) as i32) != 0
-            && (is(
-                tag,
-                c"name".as_ptr().cast_mut(),
-                c"Garage Slab".as_ptr().cast_mut(),
-            ) as i32)
-                != 0)
-    {
-        return;
-    }
-    let mut sf: f64 = measured.floor / 144.0f64;
-    let mut code: [i8; 256] = [0; 256];
-    let mut mat: *mut i8 = finish_name(
-        p,
-        tag,
-        c"floor".as_ptr().cast_mut(),
-        value(
-            get(tag, c"typeApplied".as_ptr().cast_mut()),
-            c"floor".as_ptr().cast_mut(),
-            c"floor-oak".as_ptr().cast_mut(),
-        ),
-    );
-    let mut exclude: [*mut i8; 11] = [
-        c"concrete".as_ptr().cast_mut(),
-        c"asphalt".as_ptr().cast_mut(),
-        c"gravel".as_ptr().cast_mut(),
-        c"mulch".as_ptr().cast_mut(),
-        c"dirt".as_ptr().cast_mut(),
-        c"sand".as_ptr().cast_mut(),
-        c"ground".as_ptr().cast_mut(),
-        c"water".as_ptr().cast_mut(),
-        c"pavers".as_ptr().cast_mut(),
-        c"flagstone".as_ptr().cast_mut(),
-        c"block".as_ptr().cast_mut(),
-    ];
-    let mut floor: bool = !(strcmp(kind, c"open-below".as_ptr().cast_mut()) == 0);
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 11]>() / size_of::<*mut i8>()) as i32)) {
-            if prefix(mat, exclude[i as usize]) {
-                floor = false;
-            }
-            i += 1;
-        }
-    }
-    if (floor as i32) != 0 && !construction {
-        snprintf(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 256]>(),
-            c"flooring/%s".as_ptr().cast_mut(),
+impl<'a> FloorTakeoff<'a> {
+    fn material_name(self, mat: &'a CStr) -> &'a CStr {
+        cost_text(
+            material_named(self.library, self.drawing, mat),
+            c"name",
             mat,
-        );
-        let r: *mut Json = quantity(
-            rows,
-            c"Flooring".as_ptr().cast_mut(),
-            &raw mut code as *mut i8,
-            value(
-                material_def(scene_library(), p, mat),
-                c"name".as_ptr().cast_mut(),
-                mat,
-            ),
-            c"sf".as_ptr().cast_mut(),
-            sf,
-        );
-        cost_ref(r, tag);
-        if !r.is_null() {
-            record_part(
-                d,
-                p,
-                &raw mut code as *mut i8,
-                tag,
-                null_mut::<Json>(),
-                sf,
-                0.0f64,
-                null_mut::<i8>(),
-            );
-        }
-        if !r.is_null() {
-            setnum(
-                r,
-                c"waste".as_ptr().cast_mut(),
-                estimate_setting(
-                    PlanRef::from_raw(s),
-                    c"flooringWaste",
-                    10.0f64,
-                    0.0f64,
-                    100.0f64,
-                ),
-            );
-        }
+        )
     }
-    if strcmp(kind, c"attic".as_ptr().cast_mut()) == 0 || measured.ceiling <= 0.0f64 {
-        return;
-    }
-    sf = measured.ceiling / 144.0f64;
-    let type_: *mut i8 = value(
-        get(tag, c"ceiling".as_ptr().cast_mut()),
-        c"type".as_ptr().cast_mut(),
-        c"flat".as_ptr().cast_mut(),
-    );
-    let price: f64 = if strcmp(type_, c"flat".as_ptr().cast_mut()) == 0 {
-        1.9f64
-    } else {
-        (if strcmp(type_, c"coffered".as_ptr().cast_mut()) == 0 {
-            3.1f64
+
+    fn paint(
+        self,
+        rows: &mut PlanEdit<'_>,
+        mut detail: Option<&mut CostDetails>,
+        wall: PlanRef<'_>,
+        room: CostRoom<'_>,
+        material: &'a CStr,
+        surface: PaintArea,
+        area: f64,
+    ) {
+        if area <= 0. || !self.paint_finish(material) {
+            return;
+        }
+        let settings = self.drawing.field(c"estimateSettings");
+        let exterior = surface == PaintArea::Exterior;
+        let category = if exterior {
+            c"Siding"
         } else {
-            (if strcmp(type_, c"tray".as_ptr().cast_mut()) == 0 {
-                2.7f64
+            c"Interior Trim"
+        };
+        let prime = !exterior && settings.option(c"primer", true);
+        let (where_, what) = surface.names();
+        let paint_code = bounded_label(&[c"paint/", where_, c"/", material], 383);
+        let desc = bounded_label(&[self.material_name(material), c" - ", what], 511);
+        for primer in [false, true] {
+            if primer && !prime {
+                break;
+            }
+            let (coverage, coats) = paint_quantities(settings, primer);
+            let (code, name) = if primer {
+                (c"primer/interior", c"Drywall primer (PVA)")
             } else {
-                2.4f64
-            })
-        })
-    };
-    snprintf(
-        &raw mut code as *mut i8,
-        size_of::<[i8; 256]>(),
-        c"drywall-ceiling-%s".as_ptr().cast_mut(),
-        type_,
-    );
-    let mut label: [i8; 192] = [0; 192];
-    snprintf(
-        &raw mut label as *mut i8,
-        size_of::<[i8; 192]>(),
-        c"Ceiling drywall 1/2 in, %s".as_ptr().cast_mut(),
-        type_,
-    );
-    rate(
-        quantity(
-            rows,
-            c"Wallboard".as_ptr().cast_mut(),
-            &raw mut code as *mut i8,
-            &raw mut label as *mut i8,
-            c"sf".as_ptr().cast_mut(),
-            measured.board / 144.0f64,
-        ),
-        price,
-    );
-    cost_ref(get(rows, &raw mut code as *mut i8), tag);
-    rate(
-        quantity(
-            rows,
-            c"Interior Trim".as_ptr().cast_mut(),
-            c"crown-tray".as_ptr().cast_mut(),
-            c"Crown molding, tray ceilings".as_ptr().cast_mut(),
-            c"lf".as_ptr().cast_mut(),
-            measured.crown / 12.0f64,
-        ),
-        4.5f64,
-    );
-    rate(
-        quantity(
-            rows,
-            c"Interior Trim".as_ptr().cast_mut(),
-            c"coffer-beam".as_ptr().cast_mut(),
-            c"Coffer box beams".as_ptr().cast_mut(),
-            c"lf".as_ptr().cast_mut(),
-            measured.beams / 12.0f64,
-        ),
-        28.0f64,
-    );
-    if construction {
-        return;
+                (paint_code.as_c_str(), desc.as_c_str())
+            };
+            let qty = area * coats / coverage;
+            let Some(mut line) = add_quantity(rows, category, code, name, c"gal", qty) else {
+                continue;
+            };
+            reference_item(&mut line, wall);
+            reference_item(&mut line, room.tag);
+            line.set_text(c"subcategory", c"Paint");
+            let total = line.view().num(c"area") + area;
+            paint_note(self.drawing, line, total);
+            if let Some(d) = detail.as_deref_mut() {
+                d.record(code, room, wall, qty, area);
+            }
+        }
     }
-    mat = finish_name(
-        p,
-        tag,
-        c"ceiling".as_ptr().cast_mut(),
-        c"paint-ceiling".as_ptr().cast_mut(),
-    );
-    if paint_finish(p, mat) {
-        paint_line(
-            d,
-            p,
-            rows,
-            null_mut::<Json>(),
+
+    fn room_lines(
+        self,
+        mut rows: PlanEdit<'_>,
+        mut detail: Option<&mut CostDetails>,
+        room: CostRoom<'a>,
+        measured: RoomMeasure,
+        construction: bool,
+    ) {
+        let tag = room.tag;
+        let kind = self.profiles.kind(tag);
+        if kind == c"exterior" || garage_slab(tag) {
+            return;
+        }
+        let mat = self.finish(
             tag,
-            mat,
-            c"ceiling".as_ptr().cast_mut(),
-            sf,
+            c"floor",
+            cost_text(tag.field(c"typeApplied"), c"floor", c"floor-oak"),
         );
-    } else {
-        snprintf(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 256]>(),
-            c"ceiling-finish/%s".as_ptr().cast_mut(),
-            mat,
+        let exclude = [
+            c"concrete",
+            c"asphalt",
+            c"gravel",
+            c"mulch",
+            c"dirt",
+            c"sand",
+            c"ground",
+            c"water",
+            c"pavers",
+            c"flagstone",
+            c"block",
+        ];
+        if !construction
+            && kind != c"open-below"
+            && !exclude.iter().any(|key| code_prefix(mat, key))
+        {
+            let code = bounded_label(&[c"flooring/", mat], 255);
+            let area = measured.floor / 144.;
+            if let Some(mut row) = add_quantity(
+                &mut rows,
+                c"Flooring",
+                &code,
+                self.material_name(mat),
+                c"sf",
+                area,
+            ) {
+                reference_item(&mut row, tag);
+                if let Some(d) = detail.as_deref_mut() {
+                    d.record(&code, room, PlanRef::empty(), area, 0.);
+                }
+                row.set_number(
+                    c"waste",
+                    estimate_setting(
+                        self.drawing.field(c"estimateSettings"),
+                        c"flooringWaste",
+                        10.,
+                        0.,
+                        100.,
+                    ),
+                );
+            }
+        }
+        if kind == c"attic" || measured.ceiling <= 0. {
+            return;
+        }
+        let style = cost_text(tag.field(c"ceiling"), c"type", c"flat");
+        let price = match style.to_bytes() {
+            b"flat" => 1.9,
+            b"coffered" => 3.1,
+            b"tray" => 2.7,
+            _ => 2.4,
+        };
+        let code = bounded_label(&[c"drywall-ceiling-", style], 255);
+        let label = bounded_label(&[c"Ceiling drywall 1/2 in, ", style], 191);
+        priced_quantity(
+            &mut rows,
+            c"Wallboard",
+            &code,
+            &label,
+            c"sf",
+            measured.board / 144.,
+            price,
         );
-        cost_ref(
-            quantity(
-                rows,
-                c"Wallboard".as_ptr().cast_mut(),
-                &raw mut code as *mut i8,
-                value(
-                    material_def(scene_library(), p, mat),
-                    c"name".as_ptr().cast_mut(),
-                    mat,
-                ),
-                c"sf".as_ptr().cast_mut(),
-                sf,
-            ),
-            tag,
+        reference_item(&mut rows.field(&code), tag);
+        priced_quantity(
+            &mut rows,
+            c"Interior Trim",
+            c"crown-tray",
+            c"Crown molding, tray ceilings",
+            c"lf",
+            measured.crown / 12.,
+            4.5,
         );
-        record_part(
-            d,
-            p,
-            &raw mut code as *mut i8,
-            tag,
-            null_mut::<Json>(),
-            sf,
-            0.0f64,
-            null_mut::<i8>(),
+        priced_quantity(
+            &mut rows,
+            c"Interior Trim",
+            c"coffer-beam",
+            c"Coffer box beams",
+            c"lf",
+            measured.beams / 12.,
+            28.,
         );
+        if construction {
+            return;
+        }
+        let mat = self.finish(tag, c"ceiling", c"paint-ceiling");
+        let area = measured.ceiling / 144.;
+        if self.paint_finish(mat) {
+            self.paint(
+                &mut rows,
+                detail,
+                PlanRef::empty(),
+                room,
+                mat,
+                PaintArea::Ceiling,
+                area,
+            );
+        } else {
+            let code = bounded_label(&[c"ceiling-finish/", mat], 255);
+            if let Some(mut row) = add_quantity(
+                &mut rows,
+                c"Wallboard",
+                &code,
+                self.material_name(mat),
+                c"sf",
+                area,
+            ) {
+                reference_item(&mut row, tag);
+            }
+            if let Some(d) = detail {
+                d.record(&code, room, PlanRef::empty(), area, 0.);
+            }
+        }
     }
+}
+
+fn garage_slab(tag: PlanRef<'_>) -> bool {
+    tag.flag(c"foundationAuto") && tag.is(c"name", c"Garage Slab")
 }
 
 fn priced_quantity<'a>(
@@ -5317,322 +5123,357 @@ fn paint_span_area(
     fmax(0.0, area) / 144.0
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+/// A selected room may cover only part of a wall. Keep the selected
+/// stretches and their openings together so layer joins stay local.
 struct FinishRooms {
-    pub plan: *mut Json,
-    pub ceilings: *mut Json,
-    pub facing: f64,
-    pub interior: f64,
-    pub floor_area: f64,
-    pub other_floor_area: f64,
+    plan: json::Owned,
+    ceilings: json::Owned,
+    facing: f64,
+    interior: f64,
+    floor_area: f64,
+    other_floor_area: f64,
 }
-/* A shared wall can adjoin several rooms along its length. Recreate only
-the stretches that touch a selected room so layer joins stay local. */
 
-unsafe fn finish_piece(
-    room: *mut FinishRooms,
-    p: *mut Json,
-    w: *mut Json,
-    a: f64,
-    b: f64,
-    first: bool,
-) {
-    if b <= a + 0.001f64 {
-        return;
-    }
-    let walls: *mut Json = ensure((*room).plan, c"walls".as_ptr().cast_mut(), ARRAY);
-    let ops: *mut Json = ensure((*room).plan, c"openings".as_ptr().cast_mut(), ARRAY);
-    let piece: *mut Json = push(walls, node(OBJECT));
-    let mut keys: [*mut i8; 8] = [
-        c"levelId".as_ptr().cast_mut(),
-        c"thickness".as_ptr().cast_mut(),
-        c"kind".as_ptr().cast_mut(),
-        c"typeId".as_ptr().cast_mut(),
-        c"extSide".as_ptr().cast_mut(),
-        c"reverseLayers".as_ptr().cast_mut(),
-        c"pony".as_ptr().cast_mut(),
-        c"mainLayer".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-            if !get(w, keys[i as usize]).is_null() {
-                put(piece, keys[i as usize], copy(get(w, keys[i as usize])));
-            }
-            i += 1;
+impl FinishRooms {
+    fn new() -> Self {
+        Self {
+            plan: json::Owned::empty_object(),
+            ceilings: json::Owned::empty_object(),
+            facing: 0.,
+            interior: 0.,
+            floor_area: 0.,
+            other_floor_area: 0.,
         }
     }
-    let mut key: [i8; 40] = [0; 40];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 40]>(),
-        c"face-%d".as_ptr().cast_mut(),
-        count(walls),
-    );
-    setstr(piece, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
-    let u: V = unit(vec(w));
-    let origin: V = pt(w, c"a".as_ptr().cast_mut());
-    setpt(piece, c"a".as_ptr().cast_mut(), add(origin, mul(u, a)));
-    setpt(piece, c"b".as_ptr().cast_mut(), add(origin, mul(u, b)));
-    let h: f64 = wall_top(w, a);
-    let end: f64 = wall_top(w, b);
-    setnum(piece, c"height".as_ptr().cast_mut(), h);
-    if fabs(end - h) > 0.01f64 {
-        setnum(piece, c"heightB".as_ptr().cast_mut(), end);
-    }
-    let openings: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(openings) {
+
+    fn piece(&mut self, openings: PlanRef<'_>, wall: PlanRef<'_>, a: f64, b: f64, first: bool) {
+        if b <= a + 0.001 {
+            return;
+        }
+        let mut plan = self.plan.edit();
+        let mut walls = plan.ensure_array(c"walls");
+        let key =
+            CString::new(format!("face-{}", walls.view().count() + 1)).expect("numeric wall index");
+        let mut piece = walls.append_object();
+        for name in [
+            c"levelId",
+            c"thickness",
+            c"kind",
+            c"typeId",
+            c"extSide",
+            c"reverseLayers",
+            c"pony",
+            c"mainLayer",
+        ] {
+            piece.copy_field(wall, name);
+        }
+        piece.set_text(c"id", &key);
+        piece.set_point(c"a", wall.along(a));
+        piece.set_point(c"b", wall.along(b));
+        let h = wall_height_at(wall, a);
+        let end = wall_height_at(wall, b);
+        piece.set_number(c"height", h);
+        if (end - h).abs() > 0.01 {
+            piece.set_number(c"heightB", end);
+        }
+        let mut cuts = plan.ensure_array(c"openings");
+        for o in openings.children() {
+            let x = o.num(c"offset");
+            if !o.is(c"wallId", wall.id())
+                || x < a - 1e-6
+                || x > b + 1e-6
+                || (!first && x <= a + 1e-6)
             {
-                let o: *mut Json = at(openings, i);
-                let x: f64 = num(o, c"offset".as_ptr().cast_mut());
-                if !is(o, c"wallId".as_ptr().cast_mut(), id(w))
-                    || x < a - 1e-06f64
-                    || x > b + 1e-06f64
-                    || (!first && x <= a + 1e-06f64)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let cut: *mut Json = push(ops, node(OBJECT));
-                setstr(cut, c"wallId".as_ptr().cast_mut(), &raw mut key as *mut i8);
-                setnum(cut, c"offset".as_ptr().cast_mut(), x - a);
-                setnum(
-                    cut,
-                    c"sill".as_ptr().cast_mut(),
-                    num(o, c"sill".as_ptr().cast_mut()),
-                );
-                setnum(
-                    cut,
-                    c"height".as_ptr().cast_mut(),
-                    num(o, c"height".as_ptr().cast_mut()),
-                );
-                setnum(
-                    cut,
-                    c"width".as_ptr().cast_mut(),
-                    num(o, c"width".as_ptr().cast_mut()),
-                );
+                continue;
             }
-            i += 1;
+            let mut cut = cuts.append_object();
+            cut.set_text(c"wallId", &key);
+            cut.set_number(c"offset", x - a);
+            for field in [c"sill", c"height", c"width"] {
+                cut.set_number(field, o.num(field));
+            }
         }
     }
-}
 
-unsafe fn finish_sheets(room: *mut FinishRooms, p: *mut Json, rows: *mut Json, scope: *mut Json) {
-    if (*room).plan.is_null() || (*room).facing <= 0.0f64 || (*room).interior <= 0.0f64 {
-        return;
-    }
-    let parts: *mut Json = node(OBJECT);
-    let walls: *mut Json = get((*room).plan, c"walls".as_ptr().cast_mut());
-    if !get(p, c"wallTypes".as_ptr().cast_mut()).is_null() {
-        put(
-            (*room).plan,
-            c"wallTypes".as_ptr().cast_mut(),
-            copy(get(p, c"wallTypes".as_ptr().cast_mut())),
-        );
-    }
-    let mut index = WallSearch::new(PlanRef::from_raw(walls));
-    let geometry = PlanRef::from_raw((*room).plan);
-    let mut bill = PlanEdit::from_raw(parts);
-    for wall in index.walls().children() {
-        wall_quantities(
-            &mut bill,
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(p),
-            geometry,
-            index.nearby(wall),
-            wall,
-        );
-    }
-    finish_wall_counts(bill);
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(parts) {
-            {
-                let line: *mut Json = at(parts, i);
-                if !is(
-                    line,
-                    c"category".as_ptr().cast_mut(),
-                    c"Wallboard".as_ptr().cast_mut(),
-                ) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let r: *mut Json = quantity(
-                    rows,
-                    c"Wallboard".as_ptr().cast_mut(),
-                    text(line, c"code".as_ptr().cast_mut()),
-                    text(line, c"description".as_ptr().cast_mut()),
-                    text(line, c"unit".as_ptr().cast_mut()),
-                    (num(line, c"qty".as_ptr().cast_mut()) * (*room).facing) / (*room).interior,
-                );
-                if r.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                rate(r, num(line, c"unitCost".as_ptr().cast_mut()));
-                setstr(
-                    r,
-                    c"notes".as_ptr().cast_mut(),
-                    text(line, c"notes".as_ptr().cast_mut()),
-                );
-                let tags: *mut Json = get(p, c"roomTags".as_ptr().cast_mut());
-                {
-                    let mut k: i32 = 0;
-                    while k < count(tags) {
-                        if includes_item(scope, at(tags, k)) {
-                            cost_ref(r, at(tags, k));
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
+    fn wall_sheets(
+        &mut self,
+        library: PlanRef<'_>,
+        drawing: PlanRef<'_>,
+        rows: &mut PlanEdit<'_>,
+        scope: PlanRef<'_>,
+    ) {
+        if self.facing <= 0. || self.interior <= 0. {
+            return;
         }
-    }
-    drop(parts);
-}
-
-unsafe fn room_share(
-    room: *mut FinishRooms,
-    rows: *mut Json,
-    p: *mut Json,
-    scope: *mut Json,
-    w: *mut Json,
-    f: *mut Faces,
-    spans: &[WallFinishSpan],
-    level: *mut Json,
-) {
-    if (*room).plan.is_null() || spans.is_empty() {
-        return;
-    }
-    let faces = FaceView::from_raw(f);
-    let Some(start) = spans.iter().map(|s| s.edge).min() else {
-        return;
-    };
-    let Some(last) = spans.iter().map(|s| s.edge).max() else {
-        return;
-    };
-    if start < 0 || last as usize >= faces.edges().len() {
-        return;
-    }
-    #[derive(Copy, Clone, Default)]
-    struct Share {
-        a: f64,
-        b: f64,
-        selected: f64,
-        area: f64,
-    }
-    let mut shares = vec![Share::default(); (last - start) as usize + 1];
-    let wall = PlanRef::from_raw(w);
-    let plan = PlanRef::from_raw(p);
-    let openings = plan.field(c"openings");
-    for (i, span) in spans.iter().enumerate() {
-        let Some(r) = faces.room(span.room) else {
-            continue;
-        };
-        let tag = r.tag;
-        let kind = room_kind(scene_library(), p, tag);
-        if strcmp(kind, c"attic".as_ptr().cast_mut()) == 0
-            || strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
+        self.plan.edit().copy_field(drawing, c"wallTypes");
+        let geometry = self.plan.view();
+        let mut index = WallSearch::new(geometry.field(c"walls"));
+        let mut parts = json::Owned::empty_object();
+        for wall in index.walls().children() {
+            wall_quantities(
+                &mut parts.edit(),
+                library,
+                drawing,
+                geometry,
+                index.nearby(wall),
+                wall,
+            );
+        }
+        finish_wall_counts(parts.edit());
+        for line in parts
+            .view()
+            .children()
+            .filter(|row| row.is(c"category", c"Wallboard"))
         {
-            continue;
-        }
-        let height = fmin(
-            wall_top(w, span.start),
-            room_wall_height(f, span.room, num(level, c"height".as_ptr().cast_mut())),
-        );
-        let area = paint_span_area(wall, openings, spans, i, 0.0, height);
-        if area < 1.0 / 144.0 {
-            continue;
-        }
-        let part = &mut shares[(span.edge - start) as usize];
-        part.a = span.start;
-        part.b = span.stop;
-        part.area += area;
-        if includes_item(scope, tag) {
-            part.selected += area
+            let Some(mut row) = priced_quantity(
+                rows,
+                c"Wallboard",
+                line.text(c"code"),
+                line.text(c"description"),
+                line.text(c"unit"),
+                line.num(c"qty") * self.facing / self.interior,
+                line.num(c"unitCost"),
+            ) else {
+                continue;
+            };
+            row.set_text(c"notes", line.text(c"notes"));
+            for tag in drawing
+                .field(c"roomTags")
+                .children()
+                .filter(|&tag| scope_includes(scope, tag))
+            {
+                reference_item(&mut row, tag);
+            }
         }
     }
-    let typed = plan
-        .field(c"wallTypes")
-        .find_id(wall.text(c"typeId"))
-        .field(c"layers")
-        .count()
-        > 0;
-    let mut previous = -1.0;
-    for part in shares {
-        if part.selected <= 0.0 {
-            continue;
+
+    fn ceiling_share(&mut self, tag: PlanRef<'_>, m: RoomMeasure) {
+        if m.ceiling <= 0. || garage_slab(tag) {
+            return;
         }
-        if typed {
-            (*room).facing += part.selected;
-            (*room).interior += part.area;
-            finish_piece(room, p, w, part.a, part.b, previous < part.a - 1e-6);
-            previous = part.b;
-        } else if let Some(mut row) = add_quantity(
-            &mut PlanEdit::from_raw(rows),
-            c"Wallboard",
-            c"drywall",
-            c"Wall drywall",
-            c"sf",
-            part.selected,
-        ) {
-            reference_item(&mut row, wall);
+        let style = cost_text(tag.field(c"ceiling"), c"type", c"flat");
+        let code = bounded_label(&[c"drywall-ceiling-", style], 255);
+        let mut ceilings = self.ceilings.edit();
+        for (key, qty) in [
+            (code.as_c_str(), m.board / 144.),
+            (c"crown-tray", m.crown / 12.),
+            (c"coffer-beam", m.beams / 12.),
+        ] {
+            ceilings.set_number(key, ceilings.view().num(key) + qty);
+        }
+    }
+
+    /// A room contributes the reduction in the combined order. Fractional
+    /// leftovers should not charge every room for a whole sheet.
+    fn finish(
+        mut self,
+        library: PlanRef<'_>,
+        drawing: PlanRef<'_>,
+        mut rows: PlanEdit<'_>,
+        scope: PlanRef<'_>,
+    ) {
+        priced_quantity(
+            &mut rows,
+            c"Subfloor",
+            c"subfloor-osb-3-4",
+            c"3/4\" T&G OSB subfloor, 4x8 sheet",
+            c"ea",
+            sheets(self.floor_area) - sheets(self.other_floor_area),
+            38.,
+        );
+        self.wall_sheets(library, drawing, &mut rows, scope);
+        for item in self.ceilings.view().children() {
+            let Some(key) = item.key() else {
+                continue;
+            };
+            let mut row = rows.field(key);
+            if row.view().is_null() {
+                continue;
+            }
+            let full = item.as_number(0.);
+            let qty =
+                (full - 1e-7).ceil() - ((full - row.view().num(c"qty")).max(0.) - 1e-7).ceil();
+            if qty > 0. {
+                row.set_number(c"qty", qty);
+            } else {
+                rows.unset(key);
+            }
         }
     }
 }
 
-/* A room's contribution is the reduction in the combined purchase order.
-This keeps fractional leftovers from adding a sheet to every room. */
-
-unsafe fn ceiling_share(room: *mut FinishRooms, tag: *mut Json, m: RoomMeasure) {
-    if ((*room).ceilings.is_null()
-        || m.ceiling <= 0.0f64
-        || ((flag(tag, c"foundationAuto".as_ptr().cast_mut()) as i32) != 0
-            && (is(
-                tag,
-                c"name".as_ptr().cast_mut(),
-                c"Garage Slab".as_ptr().cast_mut(),
-            ) as i32)
-                != 0))
-    {
-        return;
+impl<'a> FloorTakeoff<'a> {
+    fn room_height(self, index: i32) -> f64 {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| self.heights.get(i))
+            .copied()
+            .unwrap_or_else(|| self.level.num(c"height"))
     }
-    let mut key: [i8; 256] = [0; 256];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 256]>(),
-        c"drywall-ceiling-%s".as_ptr().cast_mut(),
-        value(
-            get(tag, c"ceiling".as_ptr().cast_mut()),
-            c"type".as_ptr().cast_mut(),
-            c"flat".as_ptr().cast_mut(),
-        ),
-    );
-    setnum(
-        (*room).ceilings,
-        &raw mut key as *mut i8,
-        num((*room).ceilings, &raw mut key as *mut i8) + m.board / 144.0f64,
-    );
-    setnum(
-        (*room).ceilings,
-        c"crown-tray".as_ptr().cast_mut(),
-        num((*room).ceilings, c"crown-tray".as_ptr().cast_mut()) + m.crown / 12.0f64,
-    );
-    setnum(
-        (*room).ceilings,
-        c"coffer-beam".as_ptr().cast_mut(),
-        num((*room).ceilings, c"coffer-beam".as_ptr().cast_mut()) + m.beams / 12.0f64,
-    );
+
+    fn room_share(
+        self,
+        room: &mut FinishRooms,
+        rows: &mut PlanEdit<'_>,
+        wall: PlanRef<'_>,
+        spans: &[WallFinishSpan],
+    ) {
+        let Some(first) = spans.iter().map(|s| s.edge).min() else {
+            return;
+        };
+        let Some(last) = spans.iter().map(|s| s.edge).max() else {
+            return;
+        };
+        if first < 0 || last as usize >= self.graph.edges().len() {
+            return;
+        }
+        #[derive(Clone, Copy, Default)]
+        struct Share {
+            a: f64,
+            b: f64,
+            selected: f64,
+            area: f64,
+        }
+        let mut shares = vec![Share::default(); (last - first) as usize + 1];
+        let openings = self.drawing.field(c"openings");
+        for (i, span) in spans.iter().enumerate() {
+            if self.graph.room(span.room).is_none() {
+                continue;
+            }
+            let tag = self.room(span.room).tag;
+            if matches!(self.profiles.kind(tag).to_bytes(), b"attic" | b"exterior") {
+                continue;
+            }
+            let height = wall_height_at(wall, span.start).min(self.room_height(span.room));
+            let area = paint_span_area(wall, openings, spans, i, 0., height);
+            if area < 1. / 144. {
+                continue;
+            }
+            let part = &mut shares[(span.edge - first) as usize];
+            part.a = span.start;
+            part.b = span.stop;
+            part.area += area;
+            if scope_includes(self.scope, tag) {
+                part.selected += area;
+            }
+        }
+        let typed = self
+            .drawing
+            .field(c"wallTypes")
+            .find_id(wall.text(c"typeId"))
+            .field(c"layers")
+            .count()
+            > 0;
+        let mut previous = -1.;
+        for part in shares {
+            if part.selected <= 0. {
+                continue;
+            }
+            if typed {
+                room.facing += part.selected;
+                room.interior += part.area;
+                room.piece(openings, wall, part.a, part.b, previous < part.a - 1e-6);
+                previous = part.b;
+            } else if let Some(mut row) = add_quantity(
+                rows,
+                c"Wallboard",
+                c"drywall",
+                c"Wall drywall",
+                c"sf",
+                part.selected,
+            ) {
+                reference_item(&mut row, wall);
+            }
+        }
+    }
+
+    fn wall_paint(
+        self,
+        mut rows: PlanEdit<'_>,
+        mut detail: Option<&mut CostDetails>,
+        selected: Option<&mut FinishRooms>,
+        neighbors: WallSet<'_>,
+        wall: PlanRef<'a>,
+        below: bool,
+        include: bool,
+    ) {
+        if !is_region_wall(wall)
+            || matches!(
+                wall.text(c"kind").to_bytes(),
+                b"foundation" | b"slab-footing"
+            )
+        {
+            return;
+        }
+        let spans = wall_finishes(neighbors, wall, self.graph.edges());
+        if !include {
+            if let Some(selection) = selected {
+                self.room_share(selection, &mut rows, wall, &spans);
+            }
+        }
+        let openings = self.drawing.field(c"openings");
+        let split = wall.field(c"pony").num(c"height");
+        let lookup = SurfaceLookup {
+            plan: self.drawing,
+            library: self.library,
+            loaded: self.library,
+        };
+        for (i, span) in spans.iter().enumerate() {
+            let room = self.room(span.room);
+            let kind = self.profiles.kind(room.tag);
+            let exterior = span.room < 0 || kind == c"exterior";
+            if kind == c"attic" || (!include && (exterior || !scope_includes(self.scope, room.tag)))
+            {
+                continue;
+            }
+            let mut top = wall_height_at(wall, span.start);
+            let (paint_room, surface) = if exterior {
+                if below {
+                    top += self.level.num(c"floorThickness");
+                }
+                (self.room(-1), PaintArea::Exterior)
+            } else {
+                top = top.min(self.room_height(span.room));
+                (room, PaintArea::Interior)
+            };
+            for lower in [false, true] {
+                if lower && split <= 0. {
+                    break;
+                }
+                let slot = match (lower, span.left) {
+                    (false, true) => c"left",
+                    (false, false) => c"right",
+                    (true, true) => c"lower-left",
+                    (true, false) => c"lower-right",
+                };
+                let initial = self.finish(wall, slot, lookup.default_for(wall, slot));
+                let side = if span.room < 0 {
+                    c"outside"
+                } else {
+                    room.tag.id()
+                };
+                let key = bounded_label(&[slot, c"@", side], 299);
+                let mat = self.finish(wall, &key, initial);
+                let (bottom, upper) = if lower {
+                    (0., split.min(top))
+                } else {
+                    (split, top)
+                };
+                let area = paint_span_area(wall, openings, &spans, i, bottom, upper);
+                if area >= 1. / 144. {
+                    self.paint(
+                        &mut rows,
+                        detail.as_deref_mut(),
+                        wall,
+                        paint_room,
+                        mat,
+                        surface,
+                        area,
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn sheets(area: f64) -> f64 {
@@ -5659,137 +5500,6 @@ fn subfloor_share(
             || selected_perimeter(plan, scope, graph, i as i32)
         {
             room.other_floor_area += area;
-        }
-    }
-}
-
-unsafe fn wall_paint(
-    d: *mut CostDetails,
-    room: *mut FinishRooms,
-    p: *mut Json,
-    rows: *mut Json,
-    neighbors: WallSet<'_>,
-    w: *mut Json,
-    f: *mut Faces,
-    level: *mut Json,
-    below: bool,
-    scope: *mut Json,
-    include: bool,
-) {
-    let wall = PlanRef::from_raw(w);
-    if !is_region_wall(wall)
-        || matches!(
-            wall.text(c"kind").to_bytes(),
-            b"foundation" | b"slab-footing"
-        )
-    {
-        return;
-    }
-    let graph = FaceView::from_raw(f);
-    let spans = wall_finishes(neighbors, wall, graph.edges());
-    if !include {
-        room_share(room, rows, p, scope, w, f, &spans, level);
-    }
-    let ops = PlanRef::from_raw(p).field(c"openings");
-    for (i, span) in spans.iter().enumerate() {
-        let tag = graph.room(span.room).map_or(null_mut(), |r| r.tag);
-        let kind: *mut i8 = room_kind(scene_library(), p, tag);
-        let exterior: bool = span.room < 0 || strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0;
-        if strcmp(kind, c"attic".as_ptr().cast_mut()) == 0
-            || (!include && ((exterior as i32) != 0 || !includes_item(scope, tag)))
-        {
-            {
-                continue;
-            }
-        }
-        let mut top: f64 = wall_top(w, span.start);
-        let split: f64 = num(
-            get(w, c"pony".as_ptr().cast_mut()),
-            c"height".as_ptr().cast_mut(),
-        );
-        if exterior {
-            top += if (below as i32) != 0 {
-                num(level, c"floorThickness".as_ptr().cast_mut())
-            } else {
-                0.0f64
-            };
-        } else {
-            top = fmin(
-                top,
-                room_wall_height(f, span.room, num(level, c"height".as_ptr().cast_mut())),
-            );
-        }
-        let where_: *mut i8 = if (exterior as i32) != 0 {
-            c"exterior".as_ptr().cast_mut()
-        } else {
-            c"interior".as_ptr().cast_mut()
-        };
-        {
-            let mut pass: i32 = 0;
-            while (pass <= ((split > 0.0f64) as i32)) {
-                {
-                    let slot: *mut i8 = if pass != 0 {
-                        (if (span.left as i32) != 0 {
-                            c"lower-left".as_ptr().cast_mut()
-                        } else {
-                            c"lower-right".as_ptr().cast_mut()
-                        })
-                    } else {
-                        (if (span.left as i32) != 0 {
-                            c"left".as_ptr().cast_mut()
-                        } else {
-                            c"right".as_ptr().cast_mut()
-                        })
-                    };
-                    let material0: *mut i8 =
-                        finish_name(p, w, slot, surface_default(scene_library(), p, w, slot));
-                    let mut key: [i8; 300] = [0; 300];
-                    snprintf(
-                        &raw mut key as *mut i8,
-                        size_of::<[i8; 300]>(),
-                        c"%s@%s".as_ptr().cast_mut(),
-                        slot,
-                        if span.room < 0 {
-                            c"outside".as_ptr().cast_mut()
-                        } else {
-                            id(tag)
-                        },
-                    );
-                    let mat: *mut i8 = finish_name(p, w, &raw mut key as *mut i8, material0);
-                    let area: f64 = paint_span_area(
-                        wall,
-                        ops,
-                        &spans,
-                        i,
-                        if pass != 0 { 0.0f64 } else { split },
-                        if pass != 0 { fmin(split, top) } else { top },
-                    );
-                    if !d.is_null() {
-                        (*d).room = if (exterior as i32) != 0 {
-                            (-1i32)
-                        } else {
-                            span.room
-                        };
-                    }
-                    if area >= 1.0f64 / 144.0f64 {
-                        paint_line(
-                            d,
-                            p,
-                            rows,
-                            w,
-                            (if (exterior as i32) != 0 {
-                                null_mut::<Json>()
-                            } else {
-                                tag
-                            }),
-                            mat,
-                            where_,
-                            area,
-                        );
-                    }
-                }
-                pass += 1;
-            }
         }
     }
 }
@@ -6174,7 +5884,6 @@ unsafe fn calculate(
     let p = drawing.as_ptr().cast_mut();
     let level = floor.map_or(null_mut(), |id| id.as_ptr().cast_mut());
     let scope = selection.as_ptr().cast_mut();
-    let details = detail.as_deref_mut().map_or(null_mut(), std::ptr::from_mut);
     let mut result = json::Owned::empty_object();
     let report = result.as_mut_ptr();
 
@@ -6214,11 +5923,15 @@ unsafe fn calculate(
         }
     }
     let mut index = WallSearch::new(PlanRef::from_raw(walls));
-    let mut room: FinishRooms = FinishRooms::default();
-    if has_rooms {
-        room.plan = node(OBJECT);
-        room.ceilings = node(OBJECT);
-    }
+    let mut room = has_rooms.then(FinishRooms::new);
+    // Resolve boundary identities only against this drawing. A wall may
+    // contribute to multiple rooms and either side of many finish spans.
+    let wall_nodes: std::collections::HashMap<_, _> = drawing
+        .field(c"walls")
+        .children()
+        .map(|wall| (wall.as_ptr(), wall))
+        .collect();
+
     let mut slab_area: f64 = 0.0f64;
     let mut crawl_area: f64 = 0.0f64;
     {
@@ -6236,10 +5949,7 @@ unsafe fn calculate(
                 if faces.limited {
                     setbool(report, c"limited".as_ptr().cast_mut(), true);
                 }
-                if !details.is_null() {
-                    (*details).level = at(levels, i);
-                }
-                object_parts(details, p, scope, &raw mut faces);
+
                 // SAFETY: this detection pass and its plan rows stay live
                 // through the read-only takeoff for this floor.
                 let (plan, catalog, selection, graph) = unsafe {
@@ -6250,13 +5960,37 @@ unsafe fn calculate(
                         FaceView::from_raw(&faces),
                     )
                 };
+                let level_node = drawing.field(c"levels").at(i);
+                let heights: Vec<_> = (0..graph.rooms().len())
+                    .map(|j| {
+                        height_along_boundary(graph, j as i32, level_node.num(c"height"), |wall| {
+                            wall_nodes
+                                .get(&wall.cast_const())
+                                .copied()
+                                .unwrap_or_else(PlanRef::empty)
+                        })
+                    })
+                    .collect();
+                let costs = FloorTakeoff {
+                    drawing,
+                    library: catalog,
+                    level: level_node,
+                    profiles: RoomProfiles::new(catalog, catalog, drawing),
+                    graph,
+                    scope: selection,
+                    heights: &heights,
+                };
+                if let Some(details) = detail.as_deref_mut() {
+                    costs.object_parts(details);
+                }
                 let measures = unsafe { room_measures(scene_library(), plan, i, &raw mut faces) };
+
                 for (j, (&r, &measure)) in graph.rooms().iter().zip(&measures).enumerate() {
                     let j = j as i32;
                     let tag = plan.field(c"roomTags").resolve_child(r.tag);
                     let platform = room_platform_kind(catalog, plan, tag).is_some();
-                    if has_rooms && !platform {
-                        ceiling_share(&raw mut room, r.tag, measure);
+                    if let Some(selected) = room.as_mut().filter(|_| !platform) {
+                        selected.ceiling_share(tag, measure);
                     }
                     let included = scope_includes(selection, tag);
                     let perimeter = selected_perimeter(plan, selection, graph, j);
@@ -6317,15 +6051,19 @@ unsafe fn calculate(
                             deck_cost(lib, plan, &mut PlanEdit::from_raw(rows), &deck);
                         }
                     } else {
-                        if !details.is_null() {
-                            (*details).room = j;
-                        }
-                        room_lines(details, p, rows, r, measure, !included);
+                        costs.room_lines(
+                            PlanEdit::from_raw(rows),
+                            detail.as_deref_mut(),
+                            costs.room(j),
+                            measure,
+                            !included,
+                        );
                     }
                 }
-                if has_rooms {
-                    subfloor_share(&mut room, catalog, plan, i, graph, selection);
+                if let Some(selected) = room.as_mut() {
+                    subfloor_share(selected, catalog, plan, i, graph, selection);
                 }
+
                 if !level.is_null() && !(strcmp(level, l) == 0) {
                     free_faces(&raw mut faces);
                     {
@@ -6350,19 +6088,16 @@ unsafe fn calculate(
                                         != 0
                                     && (is(base, c"levelId".as_ptr().cast_mut(), l) as i32) != 0);
                             let neighbors = index.nearby(PlanRef::from_raw(w));
-                            wall_paint(
-                                details,
-                                &raw mut room,
-                                p,
-                                rows,
+                            costs.wall_paint(
+                                PlanEdit::from_raw(rows),
+                                detail.as_deref_mut(),
+                                room.as_mut(),
                                 neighbors,
-                                w,
-                                &raw mut faces,
-                                at(levels, i),
+                                PlanRef::from_raw(w),
                                 i > 0,
-                                scope,
                                 include,
                             );
+
                             if !include {
                                 {
                                     k += 1;
@@ -6447,46 +6182,15 @@ unsafe fn calculate(
         }
     }
     finish_wall_counts(PlanEdit::from_raw(rows));
-    if has_rooms {
-        rate(
-            quantity(
-                rows,
-                c"Subfloor".as_ptr().cast_mut(),
-                c"subfloor-osb-3-4".as_ptr().cast_mut(),
-                c"3/4\" T&G OSB subfloor, 4x8 sheet".as_ptr().cast_mut(),
-                c"ea".as_ptr().cast_mut(),
-                sheets(room.floor_area) - sheets(room.other_floor_area),
-            ),
-            38.0f64,
+    if let Some(selected) = room {
+        selected.finish(
+            PlanRef::from_raw(scene_library().data),
+            drawing,
+            PlanEdit::from_raw(rows),
+            selection,
         );
     }
-    finish_sheets(&raw mut room, p, rows, scope);
-    drop(room.plan);
-    {
-        let mut k: i32 = 0;
-        'cycle6: while k < count(room.ceilings) {
-            {
-                let key: *mut i8 = (*at(room.ceilings, k)).key;
-                let r: *mut Json = get(rows, key);
-                if r.is_null() {
-                    {
-                        k += 1;
-                        continue 'cycle6;
-                    }
-                }
-                let full: f64 = num(room.ceilings, key);
-                let qty: f64 = ceil(full - 1e-07f64)
-                    - ceil(fmax(0.0f64, full - num(r, c"qty".as_ptr().cast_mut())) - 1e-07f64);
-                if qty > 0.0f64 {
-                    setnum(r, c"qty".as_ptr().cast_mut(), qty);
-                } else {
-                    unset(rows, key);
-                }
-            }
-            k += 1;
-        }
-    }
-    drop(room.ceilings);
+
     // SAFETY: the output rows are separate from the read-only scope,
     // drawing and catalog for the duration of this calculation.
     unsafe {

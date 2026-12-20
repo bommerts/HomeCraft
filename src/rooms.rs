@@ -1156,7 +1156,7 @@ fn is_low_wall(w: PlanRef<'_>) -> bool {
     choice_listed(c"divider|railing|deck-railing", w.text(c"kind"))
 }
 
-fn height_along_boundary<'a>(
+pub(crate) fn height_along_boundary<'a>(
     faces: FaceView<'_>,
     index: i32,
     fallback: f64,
