@@ -20,7 +20,7 @@ struct MarqueeEntry {
 struct Draw {
     pub dc: *mut c_void,
     pub writer: *mut DxfWriter,
-    pub capture: *mut PasteOutline,
+    capture: Option<PasteTrace>,
     pub trace_attached: bool,
     pub samples: *mut Json,
     pub sample: *mut Json,
@@ -532,39 +532,96 @@ fn marquee_geometry(d: &mut Draw, points: &[V], closed: bool) {
     }
 }
 
-// Store at most 1 MiB of linework. Larger selections use their full bounds.
-unsafe fn trace_path(outline: *mut PasteOutline, points: &[V], closed: bool) {
-    let outline = &mut *outline;
-    if outline.limited || points.len() < 2 {
-        return;
-    }
+// A paste keeps at most 1 MiB of linework. No native pointer is retained
+// while measuring, even when another caller asks to extend a previous trace.
+#[derive(Clone, Default)]
+struct PasteTrace {
+    segments: Vec<[V; 2]>,
+    prior: usize,
+    limited: bool,
+    links: PasteLinks,
+}
+
+impl PasteTrace {
     const LIMIT: usize = 65_536;
-    let lines = points.len() - 1 + usize::from(closed);
-    let start = outline.n as usize;
-    if lines > LIMIT.saturating_sub(start) / 2 {
-        outline.limited = true;
-        return;
+
+    fn start(outline: &PasteOutline) -> Option<Self> {
+        let prior = usize::try_from(outline.n).ok()?;
+        (prior <= Self::LIMIT
+            && prior % 2 == 0
+            && outline.n <= outline.capacity
+            && (outline.capacity == 0 || !outline.points.is_null()))
+        .then_some(Self {
+            prior,
+            limited: outline.limited,
+            ..Default::default()
+        })
     }
-    let end = start + lines * 2;
-    if end > outline.capacity as usize {
-        let cap = end.next_power_of_two().max(64);
-        outline.points = resize(outline.points.cast(), cap * size_of::<V>()).cast();
-        outline.capacity = cap as i32;
+
+    fn path(&mut self, points: &[V], closed: bool) {
+        if self.limited || points.len() < 2 {
+            return;
+        }
+        let count = points.len() - 1 + usize::from(closed);
+        let available = (Self::LIMIT - self.prior) / 2 - self.segments.len();
+        if count > available {
+            self.limited = true;
+            return;
+        }
+        self.segments
+            .extend(points.windows(2).map(|pair| [pair[0], pair[1]]));
+        if closed {
+            self.segments.push([points[points.len() - 1], points[0]]);
+        }
     }
-    // SAFETY: the range is reserved above. Only the new slots may be uninitialized.
-    let tail = unsafe {
-        std::slice::from_raw_parts_mut(
-            outline
-                .points
-                .add(start)
-                .cast::<std::mem::MaybeUninit<[V; 2]>>(),
-            lines,
-        )
-    };
-    for (i, pair) in tail.iter_mut().enumerate() {
-        pair.write([points[i], points[(i + 1) % points.len()]]);
+
+    /// # Safety
+    /// The destination is still the exclusively owned CRT buffer supplied
+    /// to start, or an empty outline for a newly captured selection.
+    unsafe fn finish(self, outline: &mut PasteOutline) {
+        outline.limited = self.limited;
+        let points = self.segments.as_flattened();
+        if points.is_empty() {
+            return;
+        }
+        let end = self.prior + points.len();
+        let grow = end.next_power_of_two().max(64);
+        if outline.points.is_null() {
+            outline.points = json::crt_copy_with_capacity(points, grow);
+            outline.capacity = grow as i32;
+        } else {
+            if end > outline.capacity as usize {
+                // SAFETY: the caller owns the prefix and grow is bounded by LIMIT.
+                outline.points =
+                    unsafe { resize(outline.points.cast(), grow * size_of::<V>()) }.cast();
+                outline.capacity = grow as i32;
+            }
+            // SAFETY: the buffer has space for end points and cannot overlap
+            // the fresh vector. Publish the new count only after this copy.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    points.as_ptr(),
+                    outline.points.add(self.prior),
+                    points.len(),
+                )
+            };
+        }
+        outline.n = end as i32;
     }
-    outline.n = end as i32;
+
+    /// # Safety
+    /// The editor still owns the stated initialized prefix. Copy it before
+    /// calling Windows so that a replacement cannot free an active borrow.
+    unsafe fn snapshot(outline: &PasteOutline) -> Vec<[V; 2]> {
+        if outline.limited || outline.n == 0 || Self::start(outline).is_none() {
+            return Vec::new();
+        }
+        // SAFETY: non-null, even count within capacity and the trace limit.
+        unsafe { raw_slice(outline.points, outline.n) }
+            .as_chunks::<2>()
+            .0
+            .to_vec()
+    }
 }
 
 /// Some shapes fill only part of a fixed array. Reject a corrupt count
@@ -661,8 +718,10 @@ unsafe fn path(
         sample_stroke(PlanEdit::from_raw((*d).sample), (*d).dash, ink, fill, width);
     }
     if (*d).measuring {
-        if !(*d).capture.is_null() && (!(*d).skip_owner || ((*d).trace_attached as i32) != 0) {
-            trace_path((*d).capture, points, closed);
+        if !(*d).skip_owner || (*d).trace_attached {
+            if let Some(trace) = &mut (*d).capture {
+                trace.path(points, closed);
+            }
         }
         if (*d).skip_owner {
             return;
@@ -813,18 +872,56 @@ unsafe fn caption(d: *mut Draw, at0: V, s: *mut i8, size: i32, ink: u32) {
     rotated_caption(d, at0, s, size, ink, 0.0f64);
 }
 
+// The new clipboard is private until capture succeeds. Index the IDs once
+// so that tracing a selection need not read the previous editor clipboard.
+#[derive(Clone, Default)]
+struct PasteLinks {
+    groups: std::collections::HashMap<&'static CStr, std::collections::HashSet<CString>>,
+    external: std::collections::HashSet<CString>,
+}
+
+impl PasteLinks {
+    fn read(clip: PlanRef<'_>) -> Self {
+        let groups = [c"walls", c"objects", c"skylights", c"dormers", c"wires"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name,
+                    clip.field(name)
+                        .children()
+                        .map(|row| row.id().to_owned())
+                        .collect(),
+                )
+            })
+            .collect();
+        let flags = clip.field(c"externalDevices");
+        let external = flags
+            .children()
+            .filter_map(|row| row.key())
+            .filter(|name| flags.flag(name))
+            .map(CStr::to_owned)
+            .collect();
+        Self { groups, external }
+    }
+}
+
 /// Find attachments that travel with a copied object. A wire connected
 /// to an external device does not travel with the selected geometry.
 fn trace_attachment(
     drawing: PlanRef<'_>,
-    clipboard: PlanRef<'_>,
+    clipboard: &PasteLinks,
     item: PlanRef<'_>,
     chosen: impl Fn(PlanRef<'_>) -> bool,
 ) -> bool {
     if item.is_null() {
         return false;
     }
-    let copied = |group: &CStr, id: &CStr| !clipboard.field(group).find_id(id).is_null();
+    let copied = |group: &CStr, id: &CStr| {
+        clipboard
+            .groups
+            .get(group)
+            .is_some_and(|rows| rows.contains(id))
+    };
     let id = item.id();
     if item.has(c"wallId") && copied(c"walls", item.text(c"wallId"))
         || item.has(c"a") && item.has(c"thickness") && copied(c"walls", id)
@@ -834,8 +931,8 @@ fn trace_attachment(
         return true;
     }
     if item.has(c"from") && item.has(c"to") && copied(c"wires", id) {
-        let external = clipboard.field(c"externalDevices");
-        if !external.flag(item.text(c"from")) && !external.flag(item.text(c"to")) {
+        let external = &clipboard.external;
+        if !external.contains(item.text(c"from")) && !external.contains(item.text(c"to")) {
             return true;
         }
     }
@@ -951,13 +1048,9 @@ unsafe fn owner_layer(d: *mut Draw, o: *mut Json, layer: Option<&CStr>) {
     if d.selection_only {
         d.skip_owner = !primary;
         d.trace_attached = d.skip_owner
-            && !d.capture.is_null()
-            && trace_attachment(
-                drawing,
-                unsafe { PlanRef::from_raw(editor.clipboard.get()) },
-                item,
-                chosen,
-            );
+            && d.capture
+                .as_ref()
+                .is_some_and(|trace| trace_attachment(drawing, &trace.links, item, chosen));
     }
     d.selected = !d.selecting
         && !editor.printing.get()
@@ -979,9 +1072,12 @@ fn copied_attachments_distinguish_hosts_and_external_endpoints() {
     let clip=json::Owned::from_bytes(br#"{"walls":[{"id":"W"}],"wires":[{"id":"wire"}],"externalDevices":{"B":true},"skylights":[{"id":"sky"}]}"#).unwrap();
     let traced = |s: &str| {
         let item = json::Owned::from_bytes(s.as_bytes()).unwrap();
-        trace_attachment(drawing.view(), clip.view(), item.view(), |row| {
-            row.id() == c"host"
-        })
+        trace_attachment(
+            drawing.view(),
+            &PasteLinks::read(clip.view()),
+            item.view(),
+            |row| row.id() == c"host",
+        )
     };
     assert!(traced(r#"{"wallId":"W"}"#));
     assert!(!traced(r#"{"wallId":"gone"}"#));
@@ -3642,6 +3738,22 @@ mod canvas {
             paint(&mut PlanCanvas(&mut faded));
         }
 
+        pub(super) fn paste_strokes(&mut self, segments: &[[V; 2]], delta: V, color: u32) {
+            let Some(pen) = Pen::solid(1, color) else {
+                return;
+            };
+            // SAFETY: the canvas owns this DC until the stroke is restored.
+            let Some(stroke) = (unsafe { pen.select(self.0.dc) }) else {
+                return;
+            };
+            let mut lines = [[tagPOINT::default(); 2]; 256];
+            for chunk in segments.chunks(lines.len()) {
+                for (line, pair) in lines.iter_mut().zip(chunk) {
+                    *line = pair.map(|point| pixel(add(point, delta)));
+                }
+                stroke.segments(&lines[..chunk.len()]);
+            }
+        }
         pub(super) fn on_dc(&self) -> bool {
             !self.0.dc.is_null()
         }
@@ -11447,39 +11559,17 @@ unsafe fn paint_overlay(d: *mut Draw) {
     );
 }
 
-unsafe fn draw_paste(d: *mut Draw) {
-    let outline = app().paste.get();
-    if !outline.placed || !outline.box_.valid || app().drag.get() != 0 || app().chorded.get() {
-        return;
-    }
-    if outline.n == 0 || outline.limited {
-        let size = sub(outline.box_.hi, outline.box_.lo);
-        let center = add(
-            mul(add(outline.box_.lo, outline.box_.hi), 0.5),
-            outline.delta,
-        );
+fn draw_paste(canvas: &mut PlanCanvas<'_>, bounds: Bounds, delta: V, segments: &[[V; 2]]) {
+    let color = PALETTE.get().line;
+    if segments.is_empty() {
+        let size = sub(bounds.hi, bounds.lo);
+        let center = add(mul(add(bounds.lo, bounds.hi), 0.5), delta);
         let corners = footprint_points(center, 0., size.x, size.y);
         for (i, &a) in corners.iter().enumerate() {
-            dashed(d, a, corners[(i + 1) % 4], PALETTE.get().line);
+            canvas.dash(a, corners[(i + 1) % 4], color);
         }
-        return;
-    }
-    let Some(pen) = Pen::solid(1, PALETTE.get().line) else {
-        return;
-    };
-    // SAFETY: the paste trace and draw DC stay live for this synchronous
-    // stroke. The editor keeps the trace buffer until the next paste.
-    let Some(stroke) = (unsafe { pen.select((*d).dc) }) else {
-        return;
-    };
-    let points = unsafe { raw_slice(outline.points, outline.n) };
-    let mut lines = [[tagPOINT::default(); 2]; 256];
-    for chunk in points.chunks(512) {
-        let (pairs, _) = chunk.as_chunks::<2>();
-        for (line, pair) in lines.iter_mut().zip(pairs) {
-            *line = pair.map(|point| pixel(add(point, outline.delta)));
-        }
-        stroke.segments(&lines[..pairs.len()]);
+    } else {
+        canvas.paste_strokes(segments, delta, color);
     }
 }
 
@@ -12303,7 +12393,17 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         bending_wall(&raw mut d);
     }
     if app().edit_mode.get() == POSITION_PASTE {
-        draw_paste(&raw mut d);
+        let outline = app().paste.get();
+        if outline.placed && outline.box_.valid && app().drag.get() == 0 && !app().chorded.get() {
+            // SAFETY: the editor owns the trace until the next clipboard change.
+            let segments = unsafe { PasteTrace::snapshot(&outline) };
+            draw_paste(
+                &mut PlanCanvas::bind(&mut d),
+                outline.box_,
+                outline.delta,
+                &segments,
+            );
+        }
     } else if app().variant.get() == FRAME_REF
         && app().drag.get() == 0
         && app().edit_mode.get() == 0
@@ -13254,64 +13354,99 @@ fn fit_region(b: Bounds, padding: f64, minimum: f64) {
     ));
 }
 
-unsafe fn fit_geometry(selection_only: bool, capture: *mut PasteOutline) -> Bounds {
-    let zoom: f64 = app().zoom.get();
-    let center: V = app().center.get();
-    app().zoom.set(if (app().printing.get() as i32) != 0 {
-        1.0f64
+/// # Safety
+/// The editor thread owns the active plan and its selection for this pass.
+unsafe fn fit_geometry(
+    selection_only: bool,
+    capture: Option<PasteTrace>,
+) -> (Bounds, Option<PasteTrace>) {
+    let editor = app();
+    let scale = if editor.printing.get() {
+        1.
     } else {
-        ((ui_dpi() as f64) / 96.0f64)
-    });
-    app().center.set(v(0.0f64, 0.0f64));
-    let dc: *mut c_void = CreateCompatibleDC(null_mut::<c_void>());
-    let mut d: Draw = Draw {
-        dc: dc,
-        capture: capture,
+        f64::from(ui_dpi()) / 96.
+    };
+    let _zoom = TemporaryCell::new(&editor.zoom, scale);
+    let _center = TemporaryCell::new(&editor.center, V::default());
+    let dc = MemoryDc::screen();
+    let mut draw = Draw {
+        dc: dc.as_ref().map_or(null_mut(), MemoryDc::raw),
+        capture,
         selecting: true,
         measuring: true,
         fitting: true,
-        selection_only: selection_only,
+        selection_only,
         skip_owner: selection_only,
         ..Default::default()
     };
-    draw_all(&mut d);
-    if !dc.is_null() {
-        DeleteDC(dc);
-    }
-    app().zoom.set(zoom);
-    app().center.set(center);
-    return d.extent;
+    // SAFETY: the memory DC remains owned here through measurement.
+    unsafe { draw_all(&mut draw) };
+    (draw.extent, draw.capture)
 }
 
+/// # Safety
+/// The current drawing, selection and destination allocation stay live and
+/// unchanged during measurement. The caller owns the resulting CRT buffer.
 #[no_mangle]
 pub unsafe extern "C" fn trace_clipboard(outline: *mut PasteOutline) {
-    (*outline).box_ = fit_geometry(true, outline);
-    if !(*outline).box_.valid {
-        (*outline).box_ = selection_bounds();
-    }
+    // SAFETY: read the initial sizes without holding a mutable borrow
+    // through measurement. An invalid prefix cannot be safely extended.
+    let Some(mut trace) = (unsafe { outline.as_ref() }).and_then(PasteTrace::start) else {
+        return;
+    };
+    // SAFETY: snapshot the published clipboard before measuring the drawing.
+    trace.links = PasteLinks::read(unsafe { PlanRef::from_raw(app().clipboard.get()) });
+    let (bounds, trace) = unsafe { measure_selection(trace) };
+    // SAFETY: the same native caller still owns this buffer exclusively.
+    let out = unsafe { &mut *outline };
+    out.box_ = bounds;
+    unsafe { trace.finish(out) };
 }
 
-unsafe fn wall_limits(local: bool) -> Bounds {
-    let mut b: Bounds = Bounds::default();
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if (local as i32) != 0 && !here(w) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                include(&raw mut b, pt(w, c"a".as_ptr().cast_mut()));
-                include(&raw mut b, pt(w, c"b".as_ptr().cast_mut()));
-            }
-            i += 1;
+/// # Safety
+/// The editor thread owns a live drawing and selection.
+unsafe fn measure_selection(trace: PasteTrace) -> (Bounds, PasteTrace) {
+    // SAFETY: both passes read the same active selection.
+    let (mut bounds, trace) = unsafe { fit_geometry(true, Some(trace)) };
+    if !bounds.valid {
+        bounds = unsafe { selection_bounds() };
+    }
+    (
+        bounds,
+        trace.expect("capture stays with the measurement pass"),
+    )
+}
+
+/// # Safety
+/// The editor thread owns a live drawing and selection. The caller must
+/// transfer the resulting buffer to the editor or free it with the CRT.
+pub(crate) unsafe fn traced_selection(clip: PlanRef<'_>) -> PasteOutline {
+    // SAFETY: the trace starts empty and is private until the pass returns.
+    let (box_, trace) = unsafe {
+        measure_selection(PasteTrace {
+            links: PasteLinks::read(clip),
+            ..Default::default()
+        })
+    };
+    let mut outline = PasteOutline {
+        box_,
+        ..Default::default()
+    };
+    unsafe { trace.finish(&mut outline) };
+    outline
+}
+
+fn wall_limits(drawing: PlanRef<'_>, level: Option<&CStr>) -> Bounds {
+    let mut bounds = Bounds::default();
+    for wall in drawing.field(c"walls").children() {
+        if level.is_some_and(|id| !wall.is(c"levelId", id)) {
+            continue;
+        }
+        for end in [c"a", c"b"] {
+            crate::geometry::grow(&mut bounds, wall.point(end));
         }
     }
-    return b;
+    bounds
 }
 
 #[no_mangle]
@@ -13319,9 +13454,9 @@ pub unsafe extern "C" fn fit_plan() {
     if app().width.get() <= 0 || app().height.get() <= 0 {
         return;
     }
-    let mut b: Bounds = fit_geometry(false, null_mut::<PasteOutline>());
+    let mut b: Bounds = fit_geometry(false, None).0;
     if !b.valid {
-        b = wall_limits(false);
+        b = wall_limits(PlanRef::from_raw(plan()), None);
     }
     if b.valid {
         fit_region(b, 48.0f64, 60.0f64);
@@ -13341,7 +13476,11 @@ pub unsafe extern "C" fn fit_plan() {
 
 #[no_mangle]
 pub unsafe extern "C" fn fit_building() {
-    let b: Bounds = wall_limits(true);
+    let drawing = PlanRef::from_raw(plan());
+    let b = wall_limits(
+        drawing,
+        Some(drawing.field(c"levels").at(app().level.get()).id()),
+    );
     if (b.valid as i32) != 0 && app().width.get() > 0 && app().height.get() > 0 {
         fit_region(b, 40.0f64, 60.0f64);
     } else {
@@ -13373,7 +13512,7 @@ pub unsafe extern "C" fn zoom_to_selection() {
     if app().sel.get().is_null() || app().width.get() <= 0 || app().height.get() <= 0 {
         return;
     }
-    let mut b: Bounds = fit_geometry(true, null_mut::<PasteOutline>());
+    let mut b: Bounds = fit_geometry(true, None).0;
     if !b.valid {
         b = selection_bounds();
     }
@@ -13387,6 +13526,75 @@ pub unsafe extern "C" fn zoom_to_selection() {
 #[cfg(test)]
 mod path_tests {
     use super::*;
+
+    #[test]
+    fn paste_trace_accepts_only_complete_paths_up_to_one_mib() {
+        let mut trace = PasteTrace::default();
+        let p = [v(1., 2.), v(3., 4.), v(-1., 0.)];
+        trace.path(&[], true);
+        trace.path(&p[..1], true);
+        trace.path(&p, true);
+        assert_eq!(trace.segments.len(), 3);
+        assert_eq!(trace.segments[2].map(|a| a.x), [-1., 1.]);
+        trace.path(&vec![p[0]; PasteTrace::LIMIT / 2 - 2], false);
+        assert_eq!(trace.segments.len(), PasteTrace::LIMIT / 2);
+        assert!(!trace.limited);
+        trace.path(&p, false);
+        assert!(trace.limited);
+        assert_eq!(trace.segments.len(), PasteTrace::LIMIT / 2);
+        let mut partial = PasteTrace {
+            prior: PasteTrace::LIMIT - 2,
+            ..Default::default()
+        };
+        partial.path(&p, false);
+        partial.path(&p[..2], false);
+        assert!(partial.limited && partial.segments.is_empty());
+    }
+
+    #[test]
+    fn native_paste_prefix_is_checked_and_an_append_preserves_old_points() {
+        let mut out = PasteOutline::default();
+        for (n, capacity) in [(-1, 0), (0, -1), (1, 1), (4, 2), (2, 2), (0, 64)] {
+            assert!(PasteTrace::start(&PasteOutline {
+                n,
+                capacity,
+                ..Default::default()
+            })
+            .is_none());
+        }
+        for i in 0..34 {
+            let mut trace = PasteTrace::start(&out).unwrap();
+            trace.path(&[v(i as f64, 7.), v(0., 2.)], false);
+            // SAFETY: this test exclusively owns the allocation throughout.
+            unsafe { trace.finish(&mut out) };
+            assert_eq!(out.n, (i + 1) * 2);
+        }
+        assert_eq!(out.capacity, 128);
+        // SAFETY: finish initialized every segment. The snapshot owns a copy.
+        let segments = unsafe { PasteTrace::snapshot(&out) };
+        unsafe { free(out.points.cast()) };
+        assert_eq!(segments.len(), 34);
+        for (i, [a, b]) in segments.iter().enumerate() {
+            assert_eq!((a.x, a.y, b.x, b.y), (i as f64, 7., 0., 2.));
+        }
+    }
+
+    #[test]
+    fn fit_bounds_can_target_one_floor_or_every_wall() {
+        let plan=json::Owned::from_bytes(br#"{"walls":[{"levelId":"A","a":{"x":3,"y":6},"b":{"x":1,"y":7}},{"levelId":"B","a":{"x":12,"y":43},"b":{"x":-1,"y":5}}]}"#).unwrap();
+        let all = wall_limits(plan.view(), None);
+        let floor = wall_limits(plan.view(), Some(c"A"));
+        assert_eq!(
+            (all.lo.x, all.lo.y, all.hi.x, all.hi.y),
+            (-1., 5., 12., 43.)
+        );
+        assert_eq!(
+            (floor.lo.x, floor.lo.y, floor.hi.x, floor.hi.y),
+            (1., 6., 3., 7.)
+        );
+        assert!(!wall_limits(plan.view(), Some(c"C")).valid);
+    }
+
     #[test]
     fn roof_preview_filters_the_level_and_preserves_legacy_openings() {
         let plan = json::Owned::from_bytes(

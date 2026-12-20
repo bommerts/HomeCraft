@@ -1063,21 +1063,34 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
     unsafe { copied_selection(cutting) }.map_or(null_mut(), json::Owned::into_raw)
 }
 
+/// # Safety
+/// Both clipboard allocations belong exclusively to the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn clear_clipboard() {
-    drop(app().clipboard.take());
-    free(app().paste.take().points.cast());
+    let editor = app();
+    let old = editor.clipboard.take();
+    let trace = editor.paste.take();
+    // SAFETY: both owners have been detached before releasing either.
+    unsafe {
+        drop(old);
+        free(trace.points.cast());
+    }
 }
 
+/// # Safety
+/// The editor thread owns the current clipboard and a stable selection.
 #[no_mangle]
 pub unsafe extern "C" fn copy_selection(cutting: bool) -> bool {
     let Some(clip) = (unsafe { copied_selection(cutting) }) else {
         return false;
     };
-    clear_clipboard();
-    app().clipboard.set(clip.into_raw());
-    trace_clipboard(app().paste.as_ptr());
-    return true;
+    // SAFETY: finish the private trace before publishing either half.
+    let outline = unsafe { crate::plan::traced_selection(clip.view()) };
+    unsafe { clear_clipboard() };
+    let editor = app();
+    editor.clipboard.set(clip.into_raw());
+    editor.paste.set(outline);
+    true
 }
 
 #[no_mangle]
