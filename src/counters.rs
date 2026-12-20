@@ -327,20 +327,15 @@ fn local_box(center: V, u: V, d: V, pts: &[V]) -> Bounds {
     box_
 }
 
+/// # Safety
+/// The native cabinet holds readable properties and a terminated type.
 #[no_mangle]
 pub unsafe extern "C" fn filler_box(c: Cabinet) -> bool {
-    if c.kind.is_null() || c.island {
+    if c.kind.is_null() || c.island || c.type_.is_null() {
         return false;
     }
-    let excluded = [
-        c"corner",
-        c"wall-corner",
-        c"shelf-end",
-        c"end",
-        c"shelf",
-        c"partition",
-    ];
-    !excluded.contains(&borrowed(c.type_)) && !flag(c.props, key(c"noAutoFillers"))
+    // SAFETY: these borrows end with the immediate filler check.
+    unsafe { filler_allowed(CStr::from_ptr(c.type_), PlanRef::from_raw(c.props)) }
 }
 
 unsafe fn fits_gap(

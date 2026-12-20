@@ -664,45 +664,287 @@ pub unsafe extern "C" fn cabinet_outline(c: Cabinet, counter: bool) -> Footprint
     cabinet_footprint(c, kind, unsafe { PlanRef::from_raw(c.props) }, counter)
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Contact {
-    pub left: f64,
-    pub right: f64,
-    pub back: f64,
-    pub front: f64,
-    pub owner: *mut Json,
-    pub wall: bool,
-    pub align: bool,
+/// Borrow the catalog settings and the instance for geometry queries together.
+/// Only the native adapter reads the pointer fields of a supplied Cabinet.
+#[derive(Clone, Copy)]
+pub(crate) struct CabinetUnit<'a> {
+    pub(crate) lookup: SurfaceLookup<'a>,
+    pub(crate) item: PlanRef<'a>,
+    pub(crate) spec: PlanRef<'a>,
+    pub(crate) props: PlanRef<'a>,
+    pub(crate) kind: &'a CStr,
+    pub(crate) body: Cabinet,
 }
-unsafe fn extent(c: Cabinet, pts: *mut V, n: i32) -> Contact {
-    let mut b: Contact = Contact {
-        left: f64::INFINITY,
-        right: -(1e+300f64 as f32) as f64,
-        back: f64::INFINITY,
-        front: -(1e+300f64 as f32) as f64,
-        ..Default::default()
-    };
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let pt0: V = sub(*pts.offset(i as isize), c.center);
-                let x: f64 = dot(pt0, c.u);
-                let y: f64 = dot(pt0, c.d);
-                b.left = fmin(x, b.left);
-                b.right = fmax(x, b.right);
-                b.back = fmin(y, b.back);
-                b.front = fmax(y, b.front);
-            }
-            i += 1;
+
+impl<'a> CabinetUnit<'a> {
+    pub(crate) fn read(lookup: SurfaceLookup<'a>, item: PlanRef<'a>) -> Self {
+        let spec = cabinet_spec(lookup.loaded, item);
+        Self {
+            lookup,
+            item,
+            spec,
+            props: item.field(c"props"),
+            kind: spec.text(c"type"),
+            body: cabinet_dimensions(lookup, item),
         }
     }
-    return b;
+
+    /// # Safety
+    /// The supplied record borrows its item, catalog entry, property tree
+    /// and terminated type name for the entire lookup.
+    pub(crate) unsafe fn supplied(lookup: SurfaceLookup<'a>, body: Cabinet) -> Self {
+        // SAFETY: optional fields come from the caller's live record.
+        let (item, spec, props) = unsafe {
+            (
+                PlanRef::from_raw(body.owner),
+                PlanRef::from_raw(body.kind),
+                PlanRef::from_raw(body.props),
+            )
+        };
+        let kind = if body.type_.is_null() {
+            c""
+        } else {
+            unsafe { CStr::from_ptr(body.type_) }
+        };
+        Self {
+            lookup,
+            item,
+            spec,
+            props,
+            kind,
+            body,
+        }
+    }
+
+    pub(crate) fn outline(self, counter: bool) -> Footprint {
+        cabinet_footprint(self.body, self.kind, self.props, counter)
+    }
+
+    fn neighbors(self) -> impl Iterator<Item = PlanRef<'a>> {
+        let id = self.item.id();
+        let level = self.item.text(c"levelId");
+        self.lookup
+            .plan
+            .field(c"objects")
+            .children()
+            .filter(move |&other| {
+                !other.same_node(self.item)
+                    && (id.is_empty() || !other.is(c"id", id))
+                    && other.is(c"levelId", level)
+            })
+    }
+
+    fn contacts(self) -> Vec<Contact<'a>> {
+        let c = self.body;
+        let mut blocks = Vec::new();
+        let fridge = |item: PlanRef<'_>| {
+            item.text(c"catalogId")
+                .to_bytes()
+                .windows(6)
+                .any(|s| s == b"fridge")
+        };
+        let appliance = fridge(self.item);
+        for item in self.neighbors() {
+            if appliance && item.is(c"catalogId", c"cab-fridge")
+                || self.kind == c"fridge" && fridge(item)
+            {
+                continue;
+            }
+            let other = Self::read(self.lookup, item);
+            if tier_matches(c, other.body) {
+                let align = !other.spec.is_null() && fabs(cross(c.u, other.body.u)) < 0.01;
+                blocks.push(Contact::measure(
+                    c,
+                    other.outline(false).corners(),
+                    Some(item),
+                    align,
+                ));
+            }
+        }
+        let walls = self.lookup.plan.field(c"walls");
+        let level = self.item.text(c"levelId");
+        let joined = WallSet::all(walls);
+        for wall in walls.children() {
+            if wall.is(c"levelId", level) && !wall.is(c"kind", c"divider") {
+                blocks.push(Contact::measure(c, &joined.outline(wall), None, false));
+            }
+        }
+        blocks
+    }
+
+    fn can_fill(self) -> bool {
+        !self.spec.is_null() && !self.body.island && filler_allowed(self.kind, self.props)
+    }
+
+    pub(crate) fn exposed(self) -> CabinetEnds {
+        let c = self.body;
+        let mut ends = CabinetEnds {
+            left: true,
+            right: true,
+        };
+        let half = c.width * 0.5;
+        let fill = self
+            .lookup
+            .plan
+            .settings()
+            .field(c"cabinets")
+            .option(c"autoFillers", true)
+            && self.can_fill();
+        for b in self.contacts() {
+            if !ends.left && !ends.right {
+                break;
+            }
+            if !b.in_band(c) {
+                continue;
+            }
+            let left = -half - b.right;
+            let right = b.left - half;
+            if fmin(fabs(left), fabs(right)) > 3.001 {
+                continue;
+            }
+            if fabs(left) <= 0.3 {
+                ends.left = false;
+            }
+            if fabs(right) <= 0.3 {
+                ends.right = false;
+            }
+            if !fill {
+                continue;
+            }
+            let (along, across) = if let Some(row) = b.item {
+                let other = Self::read(self.lookup, row);
+                let body = other.body;
+                if !other.can_fill()
+                    || body.wall != c.wall
+                    || fabs(body.z - c.z) > 0.1
+                    || fabs(body.height - c.height) > 0.1
+                {
+                    continue;
+                }
+                let along = dot(c.d, body.d);
+                if fabs(along) >= 0.0001 && (along < 0.9999 || fabs(b.front - c.depth * 0.5) > 0.5)
+                {
+                    continue;
+                }
+                (along, dot(c.u, body.d))
+            } else {
+                (0., 0.)
+            };
+            if left > 0.3 && left <= 3.001 && (b.wall() || along > 0.9999 || across > 0.) {
+                ends.left = false;
+            }
+            if right > 0.3 && right <= 3.001 && (b.wall() || along > 0.9999 || across < 0.) {
+                ends.right = false;
+            }
+        }
+        ends
+    }
+
+    pub(crate) fn blind(self) -> V {
+        let c = self.body;
+        let mut widths = V::default();
+        if !self
+            .lookup
+            .plan
+            .settings()
+            .field(c"cabinets")
+            .option(c"autoBlind", true)
+            || self.spec.is_null()
+            || c.island
+            || c.filler
+            || matches!(
+                self.kind.to_bytes(),
+                b"oven" | b"fridge" | b"corner" | b"wall-corner" | b"shelf" | b"partition"
+            )
+        {
+            return widths;
+        }
+        let half = c.width * 0.5;
+        for item in self.neighbors() {
+            if cabinet_spec(self.lookup.loaded, item).is_null() {
+                continue;
+            }
+            let other = Self::read(self.lookup, item);
+            let b = other.body;
+            if c.wall != b.wall || !tier_matches(c, b) || fabs(dot(c.u, b.u)) > 0.01 || b.island {
+                continue;
+            }
+            let edge = Contact::measure(c, other.outline(false).corners(), Some(item), false);
+            let gap = edge.back - c.depth * 0.5;
+            if gap < -0.25 || gap > 3.01 || fmin(half, edge.right) - fmax(-half, edge.left) < 1. {
+                continue;
+            }
+            if edge.left <= -half + 0.5 {
+                widths.x = fmax(widths.x, edge.right + half);
+            } else if edge.right >= half - 0.5 {
+                widths.y = fmax(widths.y, half - edge.left);
+            }
+        }
+        widths.x = clamp(widths.x, 0., c.width);
+        widths.y = clamp(widths.y, 0., c.width - widths.x);
+        widths
+    }
+}
+
+pub(crate) fn filler_allowed(kind: &CStr, props: PlanRef<'_>) -> bool {
+    !matches!(
+        kind.to_bytes(),
+        b"corner" | b"wall-corner" | b"shelf-end" | b"end" | b"shelf" | b"partition"
+    ) && !props.flag(c"noAutoFillers")
+}
+
+/// The projection of one neighbor into a cabinet's local axes. A wall
+/// has no object settings. Contact rows never outlive the source plan.
+#[derive(Clone, Copy)]
+struct Contact<'a> {
+    left: f64,
+    right: f64,
+    back: f64,
+    front: f64,
+    item: Option<PlanRef<'a>>,
+    align: bool,
+}
+
+impl<'a> Contact<'a> {
+    fn measure(c: Cabinet, points: &[V], item: Option<PlanRef<'a>>, align: bool) -> Self {
+        let mut contact = Self {
+            left: f64::INFINITY,
+            right: f64::NEG_INFINITY,
+            back: f64::INFINITY,
+            front: f64::NEG_INFINITY,
+            item,
+            align,
+        };
+        for &point in points {
+            let local = sub(point, c.center);
+            let x = dot(local, c.u);
+            let y = dot(local, c.d);
+            contact.left = fmin(x, contact.left);
+            contact.right = fmax(x, contact.right);
+            contact.back = fmin(y, contact.back);
+            contact.front = fmax(y, contact.front);
+        }
+        contact
+    }
+
+    fn wall(self) -> bool {
+        self.item.is_none()
+    }
+
+    fn in_band(self, c: Cabinet) -> bool {
+        fmin(c.depth * 0.5, self.front) - fmax(-c.depth * 0.5, self.back) > 1.
+    }
 }
 
 fn tier_matches(a: Cabinet, b: Cabinet) -> bool {
-    return fmin(a.z + a.height + a.thick, b.z + b.height + b.thick) - fmax(a.z, b.z) > 1.0f64;
+    fmin(a.z + a.height + a.thick, b.z + b.height + b.thick) - fmax(a.z, b.z) > 1.
+}
+
+fn overlaps(c: Cabinet, blocks: &[Contact<'_>], dx: f64) -> bool {
+    let half = c.width * 0.5;
+    blocks
+        .iter()
+        .any(|b| b.in_band(c) && fmin(half + dx, b.right) - fmax(-half + dx, b.left) > 0.25)
 }
 
 #[no_mangle]
@@ -761,230 +1003,163 @@ pub unsafe extern "C" fn drag_kitchen_item(
             != 0;
 }
 
-unsafe fn is_fridge(o: *mut Json) -> bool {
-    return (strstr(
-        text(o, c"catalogId".as_ptr().cast_mut()),
-        c"fridge".as_ptr().cast_mut(),
-    ) != (null_mut::<c_void>() as *mut i8));
+#[derive(Clone, Copy)]
+pub(crate) struct CabinetFit {
+    center: V,
+    width: Option<f64>,
 }
 
-unsafe fn contacts(p: *mut Json, c: Cabinet, result: *mut *mut Contact) -> i32 {
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let items: *mut Contact = (resize(
-        null_mut::<c_void>(),
-        (((count(objects) as usize) + (count(walls) as usize) + 1usize) * size_of::<Contact>()),
-    ) as *mut Contact);
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                if o == c.owner
-                    || ((*id(o) as i32) != 0 && strcmp(id(o), id(c.owner)) == 0)
-                    || !is(
-                        o,
-                        c"levelId".as_ptr().cast_mut(),
-                        text(c.owner, c"levelId".as_ptr().cast_mut()),
-                    )
-                    || ((*id(c.owner) as i32) != 0
-                        && (is(o, c"id".as_ptr().cast_mut(), id(c.owner)) as i32) != 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if ((is_fridge(c.owner) as i32) != 0
-                    && (is(
-                        o,
-                        c"catalogId".as_ptr().cast_mut(),
-                        c"cab-fridge".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0)
-                    || (strcmp(c.type_, c"fridge".as_ptr().cast_mut()) == 0
-                        && (is_fridge(o) as i32) != 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let b: Cabinet = cabinet(p, o);
-                if !tier_matches(c, b) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut fp: Footprint = cabinet_outline(b, false);
-                (*items.offset(n as isize)) = extent(c, &raw mut fp.pt as *mut V, fp.n);
-                (*items.offset(n as isize)).owner = o;
-                (*items.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize))
-                .align = !b.kind.is_null() && fabs(cross(c.u, b.u)) < 0.01f64;
-            }
-            i += 1;
+impl CabinetFit {
+    pub(crate) fn apply(self, mut item: PlanEdit<'_>) {
+        if let Some(width) = self.width {
+            item.set_number(c"width", width);
         }
+        item.set_xy(self.center);
     }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !is(
-                    w,
-                    c"levelId".as_ptr().cast_mut(),
-                    text(c.owner, c"levelId".as_ptr().cast_mut()),
-                ) || (is(
-                    w,
-                    c"kind".as_ptr().cast_mut(),
-                    c"divider".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut q: [V; 4] = [V::default(); 4];
-                outline(walls, w, &raw mut q as *mut V);
-                (*items.offset(n as isize)) = extent(c, &raw mut q as *mut V, 4);
-                (*items.offset(n as isize)).owner = w;
-                (*items.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize))
-                .wall = true;
-            }
-            i += 1;
-        }
-    }
-    (*result) = items;
-    return n;
-}
-
-fn band(c: Cabinet, b: Contact) -> bool {
-    return fmin(c.depth * 0.5f64, b.front) - fmax((-c.depth) * 0.5f64, b.back) > 1.0f64;
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn exposed_ends(p: *mut Json, c: Cabinet) -> CabinetEnds {
-    let mut ends: CabinetEnds = CabinetEnds {
-        left: true,
-        right: true,
-    };
-    let mut list: *mut Contact = null_mut::<Contact>();
-    let n: i32 = contacts(p, c, &raw mut list);
-    let half: f64 = c.width * 0.5f64;
-    let fill: bool = (option(cfg(p), c"autoFillers".as_ptr().cast_mut(), true) as i32) != 0
-        && (filler_box(c) as i32) != 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < n && ((ends.left as i32) != 0 || (ends.right as i32) != 0)) {
-            {
-                let b: Contact = *list.offset(i as isize);
-                if !band(c, b) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let l: f64 = (-half) - b.right;
-                let r: f64 = b.left - half;
-                if fmin(fabs(l), fabs(r)) > 3.001f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if fabs(l) <= 0.3f64 {
-                    ends.left = false;
-                }
-                if fabs(r) <= 0.3f64 {
-                    ends.right = false;
-                }
-                if !fill {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut across: f64 = 0.0f64;
-                let mut along: f64 = 0.0f64;
-                if !b.wall {
-                    let other: Cabinet = cabinet(p, b.owner);
-                    if !filler_box(other)
-                        || (other.wall as i32) != (c.wall as i32)
-                        || fabs(other.z - c.z) > 0.1f64
-                        || fabs(other.height - c.height) > 0.1f64
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    along = dot(c.d, other.d);
-                    across = dot(c.u, other.d);
-                    if fabs(along) >= 0.0001f64
-                        && (along < 0.9999f64 || fabs(b.front - c.depth * 0.5f64) > 0.5f64)
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                }
-                if (l > 0.3f64
-                    && l <= 3.001f64
-                    && ((b.wall as i32) != 0 || along > 0.9999f64 || across > 0.0f64))
-                {
-                    ends.left = false;
-                }
-                if (r > 0.3f64
-                    && r <= 3.001f64
-                    && ((b.wall as i32) != 0 || along > 0.9999f64 || across < 0.0f64))
-                {
-                    ends.right = false;
-                }
-            }
-            i += 1;
-        }
-    }
-    free(list as *mut c_void);
-    return ends;
-}
-
-unsafe fn overlaps(c: Cabinet, b: *mut Contact, n: i32, dx: f64) -> bool {
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            if (band(c, *b.offset(i as isize)) as i32) != 0
-                && fmin(c.width * 0.5f64 + dx, (*b.offset(i as isize)).right)
-                    - fmax((-c.width) * 0.5f64 + dx, (*b.offset(i as isize)).left)
-                    > 0.25f64
-            {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
 }
 
 fn rounded_point(pos: V) -> V {
-    return v(
-        round(pos.x * 1000.0f64) / 1000.0f64,
-        round(pos.y * 1000.0f64) / 1000.0f64,
-    );
+    v(round(pos.x * 1000.) / 1000., round(pos.y * 1000.) / 1000.)
 }
 
+// Fit a new width only in a bounded gap containing the pointer. Preserve
+// which end the pointer is nearest when rounding to the cabinet increment.
+fn fit_gap(
+    c: Cabinet,
+    blocks: &[Contact<'_>],
+    cursor: V,
+    settings: PlanRef<'_>,
+) -> Option<(f64, f64)> {
+    let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+    let x = dot(sub(cursor, c.center), c.u);
+    for &b in blocks {
+        if !b.in_band(c) {
+            continue;
+        }
+        if b.right <= x + 1e-6 {
+            lo = fmax(lo, b.right);
+        } else if b.left >= x - 1e-6 {
+            hi = fmin(hi, b.left);
+        } else {
+            return None;
+        }
+    }
+    if !(lo + hi).is_finite() {
+        return None;
+    }
+    let step = clamp(settings.number(c"resizeIncrement", 3.), 0.0625, 120.);
+    let available = if c.filler {
+        hi - lo
+    } else {
+        floor((hi - lo + 1e-6) / step) * step
+    };
+    let width = fmin(c.width, available);
+    let min = if c.filler {
+        0.25
+    } else {
+        fmax(0.25, settings.number(c"minWidth", 9.))
+    };
+    if width < min {
+        return None;
+    }
+    let dx = if width < c.width {
+        if x - lo <= hi - x {
+            lo + width * 0.5
+        } else {
+            hi - width * 0.5
+        }
+    } else {
+        clamp(0., lo + width * 0.5, hi - width * 0.5)
+    };
+    Some((width, dx))
+}
+
+impl CabinetUnit<'_> {
+    /// Compute the complete adjustment before editing an object, including
+    /// when the object is itself a member of the drawing we are checking.
+    pub(crate) fn fit(self, cursor: V, tolerance: f64, adjust_width: bool) -> Option<CabinetFit> {
+        let mut c = self.body;
+        let mut blocks = self.contacts();
+        let half = c.width * 0.5;
+        let mut seat = f64::INFINITY;
+        for &b in &blocks {
+            if !b.wall() || fmin(half, b.right) - fmax(-half, b.left) <= 1. {
+                continue;
+            }
+            let shift = b.front + c.depth * 0.5;
+            if fabs(shift) <= tolerance && fabs(shift) < fabs(seat) {
+                seat = shift;
+            }
+        }
+        if seat.is_finite() {
+            c.center = add(c.center, mul(c.d, seat));
+            for b in &mut blocks {
+                b.front -= seat;
+                b.back -= seat;
+            }
+        }
+
+        let inside = overlaps(c, &blocks, 0.);
+        let limit = tolerance + if inside { c.width } else { 0. };
+        let mut side = None;
+        for &b in &blocks {
+            if !b.in_band(c) {
+                continue;
+            }
+            for x in [b.left - half, b.right + half] {
+                if fabs(x) > limit
+                    || side.is_some_and(|dx| fabs(x) >= fabs(dx))
+                    || overlaps(c, &blocks, x)
+                {
+                    continue;
+                }
+                side = Some(x);
+            }
+        }
+        let (dx, width) = if inside && side.is_none() {
+            if !adjust_width || self.spec.is_null() {
+                return None;
+            }
+            let settings = self.lookup.plan.settings().field(c"cabinets");
+            let (width, dx) = fit_gap(c, &blocks, cursor, settings)?;
+            c.width = width;
+            if overlaps(c, &blocks, dx) {
+                return None;
+            }
+            (dx, Some(width))
+        } else {
+            (side.unwrap_or(0.), None)
+        };
+
+        let mut depth = None;
+        let (left, right) = (dx - c.width * 0.5, dx + c.width * 0.5);
+        for &b in &blocks {
+            if b.wall() {
+                if fmin(right, b.right) - fmax(left, b.left) <= 1. {
+                    continue;
+                }
+            } else if !b.align || fabs(b.left - right) > 0.05 && fabs(b.right - left) > 0.05 {
+                continue;
+            }
+            let back = if b.wall() { b.front } else { b.back };
+            let options = [back + c.depth * 0.5, b.front - c.depth * 0.5];
+            for &y in &options[..if b.wall() { 1 } else { 2 }] {
+                if fabs(y) > tolerance || depth.is_some_and(|dy| fabs(y) >= fabs(dy)) {
+                    continue;
+                }
+                depth = Some(y);
+            }
+        }
+        Some(CabinetFit {
+            center: rounded_point(cabinet_xy(c, dx, depth.unwrap_or(0.))),
+            width,
+        })
+    }
+}
+
+/// # Safety
+/// The plan and catalog are readable. The item can be part of the plan
+/// but must be writable after the read-only fit completes.
 #[no_mangle]
 pub unsafe extern "C" fn cabinet_fit(
     p: *mut Json,
@@ -993,298 +1168,30 @@ pub unsafe extern "C" fn cabinet_fit(
     tolerance: f64,
     adjust_width: bool,
 ) -> bool {
-    let mut c: Cabinet = cabinet(p, o);
-    let mut blocks: *mut Contact = null_mut::<Contact>();
-    let n: i32 = contacts(p, c, &raw mut blocks);
-    let mut seat: f64 = f64::INFINITY;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                let b: Contact = *blocks.offset(i as isize);
-                if !b.wall
-                    || fmin(c.width * 0.5f64, b.right) - fmax((-c.width) * 0.5f64, b.left) <= 1.0f64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let shift: f64 = b.front + c.depth * 0.5f64;
-                if fabs(shift) <= tolerance && fabs(shift) < fabs(seat) {
-                    seat = shift;
-                }
-            }
-            i += 1;
-        }
+    if o.is_null() {
+        return false;
     }
-    if (fpclassify(2, 1, -1i32, -2i32, 0, seat as f64) <= 0) {
-        c.center = add(c.center, mul(c.d, seat));
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    (*blocks.offset(i as isize)).front -= seat;
-                    (*blocks.offset(i as isize)).back -= seat;
-                }
-                i += 1;
-            }
-        }
-    }
-    let inside0: bool = overlaps(c, blocks, n, 0.0f64);
-    let limit: f64 = tolerance
-        + (if (inside0 as i32) != 0 {
-            c.width
-        } else {
-            0.0f64
-        });
-    let mut dx: f64 = 0.0f64;
-    let mut dy: f64 = 0.0f64;
-    let mut clear: bool = !inside0;
-    let mut along_side: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < n {
-            {
-                let b: Contact = *blocks.offset(i as isize);
-                if !band(c, b) {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let shift: [f64; 2] = [b.left - c.width * 0.5f64, b.right + c.width * 0.5f64];
-                {
-                    let mut k: i32 = 0;
-                    'cycle4: while k < 2 {
-                        {
-                            let x: f64 = shift[k as usize];
-                            if fabs(x) > limit
-                                || ((along_side as i32) != 0 && fabs(x) >= fabs(dx))
-                                || (overlaps(c, blocks, n, x) as i32) != 0
-                            {
-                                {
-                                    k += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            dx = x;
-                            along_side = true;
-                            clear = true;
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    if !clear && (adjust_width as i32) != 0 && !c.kind.is_null() {
-        let mut lo: f64 = -(1e+300f64 as f32) as f64;
-        let mut hi: f64 = f64::INFINITY;
-        let x: f64 = dot(sub(cursor, c.center), c.u);
-        {
-            let mut i: i32 = 0;
-            'cycle5: while i < n {
-                {
-                    let b: Contact = *blocks.offset(i as isize);
-                    if !band(c, b) {
-                        {
-                            i += 1;
-                            continue 'cycle5;
-                        }
-                    }
-                    if b.right <= x + 1e-06f64 {
-                        lo = fmax(lo, b.right);
-                    } else if b.left >= x - 1e-06f64 {
-                        hi = fmin(hi, b.left);
-                    } else {
-                        lo = {
-                            let value = 0.0f64;
-                            hi = value;
-                            value
-                        };
-                        break 'cycle5;
-                    }
-                }
-                i += 1;
-            }
-        }
-        if (fpclassify(2, 1, -1i32, -2i32, 0, (lo + hi) as f64) <= 0) {
-            let step: f64 = clamp(
-                number(cfg(p), c"resizeIncrement".as_ptr().cast_mut(), 3.0f64),
-                0.0625f64,
-                120.0f64,
-            );
-            let width: f64 = fmin(
-                c.width,
-                if (c.filler as i32) != 0 {
-                    (hi - lo)
-                } else {
-                    (floor(((hi - lo) + 1e-06f64) / step) * step)
-                },
-            );
-            if width
-                >= (if (c.filler as i32) != 0 {
-                    0.25f64
-                } else {
-                    fmax(
-                        0.25f64,
-                        number(cfg(p), c"minWidth".as_ptr().cast_mut(), 9.0f64),
-                    )
-                })
-            {
-                dx = if width < c.width {
-                    (if x - lo <= hi - x {
-                        (lo + width * 0.5f64)
-                    } else {
-                        (hi - width * 0.5f64)
-                    })
-                } else {
-                    clamp(0.0f64, lo + width * 0.5f64, hi - width * 0.5f64)
-                };
-                c.width = width;
-                clear = !overlaps(c, blocks, n, dx);
-                if clear {
-                    setnum(o, c"width".as_ptr().cast_mut(), width);
-                }
-            }
-        }
-    }
-    let mut aligned: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle6: while i < n {
-            {
-                let b: Contact = *blocks.offset(i as isize);
-                if !b.wall && !b.align {
-                    {
-                        i += 1;
-                        continue 'cycle6;
-                    }
-                }
-                let l: f64 = dx - c.width * 0.5f64;
-                let r: f64 = dx + c.width * 0.5f64;
-                if ((if (b.wall as i32) != 0 {
-                    ((fmin(r, b.right) - fmax(l, b.left) <= 1.0f64) as i32)
-                } else {
-                    ((fabs(b.left - r) > 0.05f64 && fabs(b.right - l) > 0.05f64) as i32)
-                }) != 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle6;
-                    }
-                }
-                let options: [f64; 2] = [
-                    if (b.wall as i32) != 0 {
-                        (b.front + c.depth * 0.5f64)
-                    } else {
-                        (b.back + c.depth * 0.5f64)
-                    },
-                    b.front - c.depth * 0.5f64,
-                ];
-                {
-                    let mut k: i32 = 0;
-                    'cycle7: while (k < (if (b.wall as i32) != 0 { 1 } else { 2 })) {
-                        {
-                            if fabs(options[k as usize]) > tolerance
-                                || ((aligned as i32) != 0 && fabs(options[k as usize]) >= fabs(dy))
-                            {
-                                {
-                                    k += 1;
-                                    continue 'cycle7;
-                                }
-                            }
-                            dy = options[k as usize];
-                            aligned = true;
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    free(blocks as *mut c_void);
-    if clear {
-        setxy(o, rounded_point(cabinet_xy(c, dx, dy)));
-    }
-    return clear;
+    // SAFETY: no plan or neighbor borrows are retained in the adjustment.
+    let unit = unsafe { CabinetUnit::read(SurfaceLookup::active(p), PlanRef::from_raw(o)) };
+    let Some(fit) = unit.fit(cursor, tolerance, adjust_width) else {
+        return false;
+    };
+    fit.apply(unsafe { PlanEdit::from_raw(o) });
+    true
 }
 
+/// # Safety
+/// The current catalog, drawing and cabinet's borrowed fields are live.
+#[no_mangle]
+pub unsafe extern "C" fn exposed_ends(p: *mut Json, c: Cabinet) -> CabinetEnds {
+    unsafe { CabinetUnit::supplied(SurfaceLookup::active(p), c) }.exposed()
+}
+
+/// # Safety
+/// The current catalog, drawing and cabinet's borrowed fields are live.
 #[no_mangle]
 pub unsafe extern "C" fn blind_widths(p: *mut Json, c: Cabinet) -> V {
-    let mut widths: V = V::default();
-    if !option(cfg(p), c"autoBlind".as_ptr().cast_mut(), true)
-        || c.kind.is_null()
-        || (c.island as i32) != 0
-        || (c.filler as i32) != 0
-        || strcmp(c.type_, c"oven".as_ptr().cast_mut()) == 0
-        || strcmp(c.type_, c"fridge".as_ptr().cast_mut()) == 0
-        || strcmp(c.type_, c"corner".as_ptr().cast_mut()) == 0
-        || strcmp(c.type_, c"wall-corner".as_ptr().cast_mut()) == 0
-        || strcmp(c.type_, c"shelf".as_ptr().cast_mut()) == 0
-        || strcmp(c.type_, c"partition".as_ptr().cast_mut()) == 0
-    {
-        return widths;
-    }
-    let list: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let half: f64 = c.width * 0.5f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(list) {
-            {
-                let o: *mut Json = at(list, i);
-                if o == c.owner
-                    || ((*id(o) as i32) != 0 && strcmp(id(o), id(c.owner)) == 0)
-                    || !is(
-                        o,
-                        c"levelId".as_ptr().cast_mut(),
-                        text(c.owner, c"levelId".as_ptr().cast_mut()),
-                    )
-                    || cabinet_type(o).is_null()
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let b: Cabinet = cabinet(p, o);
-                if (c.wall as i32) != (b.wall as i32)
-                    || !tier_matches(c, b)
-                    || fabs(dot(c.u, b.u)) > 0.01f64
-                    || (b.island as i32) != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut fp: Footprint = cabinet_outline(b, false);
-                let k: Contact = extent(c, &raw mut fp.pt as *mut V, fp.n);
-                let gap: f64 = k.back - c.depth * 0.5f64;
-                if gap < (-0.25f64)
-                    || gap > 3.01f64
-                    || fmin(half, k.right) - fmax(-half, k.left) < 1.0f64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if k.left <= (-half) + 0.5f64 {
-                    widths.x = fmax(widths.x, k.right + half);
-                } else if k.right >= half - 0.5f64 {
-                    widths.y = fmax(widths.y, half - k.left);
-                }
-            }
-            i += 1;
-        }
-    }
-    widths.x = clamp(widths.x, 0.0f64, c.width);
-    widths.y = clamp(widths.y, 0.0f64, c.width - widths.x);
-    return widths;
+    unsafe { CabinetUnit::supplied(SurfaceLookup::active(p), c) }.blind()
 }
 
 unsafe fn preview_at(item: *mut Json, cursor: V, w: *mut Json, ok: *mut bool) -> *mut Json {
@@ -1381,32 +1288,18 @@ unsafe fn preview_at(item: *mut Json, cursor: V, w: *mut Json, ok: *mut bool) ->
             ) as i32)
                 != 0)
     {
-        let c: Cabinet = cabinet(plan(), o);
-        let mut blocks: *mut Contact = null_mut::<Contact>();
-        let n: i32 = contacts(plan(), c, &raw mut blocks);
-        let corner: bool =
-            (strstr(c.type_, c"corner".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut i8));
+        // SAFETY: the draft is separate from the active drawing.
+        let unit =
+            unsafe { CabinetUnit::read(SurfaceLookup::active(plan()), PlanRef::from_raw(o)) };
+        let corner = unit.kind.to_bytes().windows(6).any(|s| s == b"corner");
+        let c = unit.body;
+        if unit
+            .contacts()
+            .iter()
+            .any(|b| b.in_band(c) && corner == b.wall() && fabs(b.left - c.width * 0.5) < 0.5)
         {
-            let mut i: i32 = 0;
-            'cycle1: while i < n {
-                {
-                    if !band(c, *blocks.offset(i as isize))
-                        || (corner as i32) != ((*blocks.offset(i as isize)).wall as i32)
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    if (fabs((*blocks.offset(i as isize)).left - c.width * 0.5f64) < 0.5f64) {
-                        setbool(o, c"mirrored".as_ptr().cast_mut(), true);
-                        break 'cycle1;
-                    }
-                }
-                i += 1;
-            }
+            setbool(o, c"mirrored".as_ptr().cast_mut(), true);
         }
-        free(blocks as *mut c_void);
     }
     return o;
 }
@@ -1498,7 +1391,7 @@ pub unsafe extern "C" fn cabinet_preview(item: *mut Json, cursor: V, ok: *mut bo
                     let c: Cabinet = cabinet(plan(), corner);
                     let mut pts: [V; 4] = [V::default(); 4];
                     outline(walls, other, &raw mut pts as *mut V);
-                    let edge: Contact = extent(c, &raw mut pts as *mut V, 4);
+                    let edge = Contact::measure(c, &pts, None, false);
                     if fabs(edge.left - c.width * 0.5f64) < 0.5f64
                         || fabs(edge.right + c.width * 0.5f64) < 0.5f64
                     {
@@ -3509,58 +3402,60 @@ pub unsafe extern "C" fn cabinet_defaults_for(n: i32) {
     drop(draft);
 }
 
-unsafe fn fix_anchor(old: Cabinet, o: *mut Json, changes: *mut Json) {
-    if get(changes, c"width".as_ptr().cast_mut()).is_null()
-        && get(changes, c"depth".as_ptr().cast_mut()).is_null()
-    {
-        return;
+fn anchored_center(unit: CabinetUnit<'_>, changes: PlanRef<'_>) -> Option<V> {
+    if !changes.has(c"width") && !changes.has(c"depth") {
+        return None;
     }
-    let mut items: *mut Contact = null_mut::<Contact>();
-    let n: i32 = contacts(plan(), old, &raw mut items);
-    let mut edge: f64 = ((if cross(old.u, old.d) < 0.0f64 {
-        (-1i32)
+    let old = unit.body;
+    let mut edge = if cross(old.u, old.d) < 0. { -1. } else { 1. };
+    if matches!(
+        unit.kind.to_bytes(),
+        b"corner" | b"wall-corner" | b"end" | b"shelf-end"
+    ) {
+        edge = 1.;
     } else {
-        1
-    }) as f64);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                if !band(old, *items.offset(i as isize)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (fabs((*items.offset(i as isize)).right + old.width * 0.5f64) < 0.3f64) {
-                    edge = 1.0f64;
-                    break 'cycle1;
-                }
-                if (fabs((*items.offset(i as isize)).left - old.width * 0.5f64) < 0.3f64) {
-                    edge = -1i32 as f64;
-                }
+        for b in unit.contacts() {
+            if !b.in_band(old) {
+                continue;
             }
-            i += 1;
+            if fabs(b.right + old.width * 0.5) < 0.3 {
+                edge = 1.;
+                break;
+            }
+            if fabs(b.left - old.width * 0.5) < 0.3 {
+                edge = -1.;
+            }
         }
     }
-    free(items as *mut c_void);
-    if strcmp(old.type_, c"corner".as_ptr().cast_mut()) == 0
-        || strcmp(old.type_, c"wall-corner".as_ptr().cast_mut()) == 0
-        || strcmp(old.type_, c"end".as_ptr().cast_mut()) == 0
-        || strcmp(old.type_, c"shelf-end".as_ptr().cast_mut()) == 0
-    {
-        edge = 1.0f64;
-    }
-    let center: V = rounded_point(cabinet_xy(
+    Some(rounded_point(cabinet_xy(
         old,
-        (num(o, c"width".as_ptr().cast_mut()) - old.width) * edge * 0.5f64,
-        (num(o, c"depth".as_ptr().cast_mut()) - old.depth) * 0.5f64,
-    ));
-    if get(changes, c"x".as_ptr().cast_mut()).is_null() {
-        setnum(o, c"x".as_ptr().cast_mut(), center.x);
+        (unit.item.num(c"width") - old.width) * edge * 0.5,
+        (unit.item.num(c"depth") - old.depth) * 0.5,
+    )))
+}
+
+/// # Safety
+/// Only the old dimensions and catalog type are retained from before
+/// the edit. The current owner and independent change list are live.
+unsafe fn fix_anchor(old: Cabinet, o: *mut Json, changes: *mut Json) {
+    // SAFETY: reacquire current properties after the item was changed.
+    let mut unit =
+        unsafe { CabinetUnit::read(SurfaceLookup::active(plan()), PlanRef::from_raw(o)) };
+    unit.body = old;
+    if !old.type_.is_null() {
+        unit.kind = unsafe { CStr::from_ptr(old.type_) };
     }
-    if get(changes, c"y".as_ptr().cast_mut()).is_null() {
-        setnum(o, c"y".as_ptr().cast_mut(), center.y);
+    let changes = unsafe { PlanRef::from_raw(changes) };
+    let Some(center) = anchored_center(unit, changes) else {
+        return;
+    };
+    // SAFETY: the read-only fit has completed before this edit.
+    let mut edit = unsafe { PlanEdit::from_raw(o) };
+    if !changes.has(c"x") {
+        edit.set_number(c"x", center.x);
+    }
+    if !changes.has(c"y") {
+        edit.set_number(c"y", center.y);
     }
 }
 
@@ -6336,6 +6231,91 @@ pub unsafe extern "C" fn cabinet_draw(a: V, b: V) -> bool {
 #[cfg(test)]
 mod cabinet_code_tests {
     use super::*;
+
+    fn fit_body() -> Cabinet {
+        Cabinet {
+            width: 30.,
+            depth: 24.,
+            height: 36.,
+            u: v(1., 0.),
+            d: v(0., 1.),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cabinet_gaps_use_increments_and_respect_the_nearest_end() {
+        let c = fit_body();
+        let left = Contact::measure(c, &[v(-50., -12.), v(-10., 12.)], None, false);
+        let right = Contact::measure(c, &[v(10., -12.), v(60., 12.)], None, false);
+        let prefs = PlanRef::empty();
+        assert_eq!(
+            fit_gap(c, &[left, right], v(-2., 0.), prefs),
+            Some((18., -1.))
+        );
+        assert_eq!(
+            fit_gap(c, &[left, right], v(3., 0.), prefs),
+            Some((18., 1.))
+        );
+        assert!(fit_gap(c, &[left], V::default(), prefs).is_none());
+        assert!(fit_gap(c, &[left, right], v(20., 0.), prefs).is_none());
+        let narrow = Contact { left: -9., ..right };
+        assert!(fit_gap(c, &[left, narrow], v(-9.5, 0.), prefs).is_none());
+        assert_eq!(
+            fit_gap(
+                Cabinet { filler: true, ..c },
+                &[left, narrow],
+                v(-9.5, 0.),
+                prefs
+            ),
+            Some((1., -9.5))
+        );
+    }
+
+    #[test]
+    fn mirrored_neighbor_projection_observes_overlap_tolerance() {
+        let c = Cabinet {
+            u: v(0., -1.),
+            d: v(-1., 0.),
+            center: v(40., 10.),
+            ..fit_body()
+        };
+        let touch = Contact::measure(c, &[v(32., -4.75), v(45., -20.)], None, false);
+        assert_eq!(
+            (touch.left, touch.right, touch.back, touch.front),
+            (14.75, 30., -5., 8.)
+        );
+        assert!(!overlaps(c, &[touch], 0.));
+        assert!(overlaps(c, &[touch], 0.001));
+        assert!(!overlaps(c, &[], 3.));
+    }
+
+    #[test]
+    fn a_cabinet_draft_skips_its_source_other_levels_and_upper_units() {
+        let plan=json::Owned::from_bytes(br#"{"objects":[
+          {"levelId":"A","id":"me","catalogId":"base","width":30,"height":36,"depth":24},
+          {"levelId":"A","id":"side","catalogId":"base","width":30,"height":36,"depth":24,"x":30},
+          {"levelId":"A","id":"upper","catalogId":"base","width":30,"height":36,"depth":24,"elevation":48},
+          {"levelId":"B","id":"other","catalogId":"base","width":30,"height":36,"depth":24}
+        ]}"#).unwrap();
+        let lib = json::Owned::from_bytes(
+            br#"{"cabinets":{"types":{"base":{"type":"base","family":"base"}}}}"#,
+        )
+        .unwrap();
+        let lookup = SurfaceLookup {
+            plan: plan.view(),
+            loaded: lib.view(),
+            library: lib.view(),
+        };
+        let draft = plan.view().field(c"objects").at(0).duplicate().unwrap();
+        let unit = CabinetUnit::read(lookup, draft.view());
+        let neighbors = unit.contacts();
+        assert_eq!(neighbors.len(), 1);
+        assert_eq!(neighbors[0].item.unwrap().id(), c"side");
+        let ends = unit.exposed();
+        assert!(ends.left && !ends.right);
+    }
+
     #[test]
     fn undersized_cooktop_reports_zero_with_the_attempted_native_dimensions() {
         let mut props = json::Owned::from_bytes(br#"{"fixture":"cooktop"}"#).unwrap();
