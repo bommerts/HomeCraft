@@ -2392,6 +2392,28 @@ static LRESULT CALLBACK reject_history_tree(int code, WPARAM wp, LPARAM lp) {
     }
     return CallNextHookEx(NULL, code, wp, lp);
 }
+static LRESULT CALLBACK nested_panel_resize(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR tag,
+                                             DWORD_PTR data) {
+    if (msg == WM_WINDOWPOSCHANGED) {
+        CHECK(RemoveWindowSubclass(h, nested_panel_resize, tag));
+        *(bool *)data = true;
+        CHECK(MoveWindow(GetParent(h), 17, 21, ui_px(223), ui_px(232), FALSE));
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+static void resize_history(HWND h) {
+    RECT before;
+    CHECK(GetWindowRect(h, &before));
+    MapWindowPoints(NULL, GetParent(h), (POINT *)&before, 2);
+    bool fired = false;
+    CHECK(SetWindowSubclass(GetDlgItem(h, 1), nested_panel_resize, 803, (DWORD_PTR)&fired));
+    CHECK(MoveWindow(h, 9, 15, ui_px(675), ui_px(620), FALSE));
+    RECT more, host;
+    CHECK(fired && GetClientRect(h, &host) && GetWindowRect(GetDlgItem(h, 8), &more));
+    MapWindowPoints(NULL, h, (POINT *)&more, 2);
+    CHECK(host.right == ui_px(223) && more.left == ui_px(ui_units(host.right) - 29));
+    browser_position(P_HISTORY, before, true);
+}
 static void history_commands(void) {
     command(NEW_PLAN);
     HWND previous = browser_control(P_HISTORY, 0);
@@ -2410,6 +2432,7 @@ static void history_commands(void) {
     CHECK(DestroyWindow(retry) && !browser_control(P_HISTORY, 0));
     panel(P_HISTORY);
     HWND h = browser_control(P_HISTORY, 0), tree = GetDlgItem(h, 2);
+    resize_history(h);
     CHECK(tree && !IsWindowEnabled(GetDlgItem(h, 5)) && !IsWindowEnabled(GetDlgItem(h, 9)));
     CHECK(wall_add(plan(), level_id(), v(0, 0), v(144, 0), 6, "wall"));
     changed(true);

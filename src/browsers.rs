@@ -1117,6 +1117,7 @@ struct Browser {
     query: Cell<[u16; 512]>,
     rows: PanelTable,
     tree_generation: Cell<u32>,
+    layout_revision: Cell<u64>,
     history: Cell<Option<HistoryPosition>>,
     handles: RefCell<Vec<*mut c_void>>,
     ticket: u64,
@@ -1181,6 +1182,7 @@ impl Default for Browser {
             query: Cell::new([0; 512]),
             rows: Default::default(),
             tree_generation: Cell::new(0),
+            layout_revision: Cell::new(0),
             history: Cell::new(None),
             handles: Default::default(),
             ticket: Default::default(),
@@ -3898,18 +3900,18 @@ impl Browser {
             .duplicate()
     }
 
-    fn input_for(&self, row: PlanRef<'_>) -> *mut c_void {
+    fn input_id(&self, row: PlanRef<'_>) -> Option<i32> {
+        if row.num(c"type") as i32 != NODE_FIELD {
+            return None;
+        }
         let fields = self.fields.snapshot();
         let field = fields.view().field(row.text(c"field"));
-        if row.num(c"type") as i32 != NODE_FIELD {
-            return null_mut();
-        }
         if field.is_null() {
-            null_mut()
+            None
         } else if matches!(field.num(c"type") as i32, CHECK_BOX | CHOICE) {
-            self.option.get()
+            Some(B_OPTION)
         } else {
-            self.value.get()
+            Some(B_VALUE)
         }
     }
 }
@@ -7300,32 +7302,6 @@ fn terminated(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-unsafe fn catalog_width(b: &Browser) {
-    // SAFETY: the callback retains this pane even during nested resizes.
-    unsafe {
-        let Some(c) = b.catalog.get().cloned() else {
-            return;
-        };
-        if c.tiles.get() {
-            return;
-        }
-        let mut bounds = tagRECT::default();
-        GetClientRect(c.list, &raw mut bounds);
-        let each = if bounds.right > ui_px(345) {
-            ui_px(145)
-        } else {
-            0
-        };
-        let name = bounds
-            .right
-            .saturating_sub(each)
-            .saturating_sub(ui_px(2))
-            .max(ui_px(52));
-        SendMessageW(c.list, 4096 + 30, 0, i64::from(name as u16));
-        SendMessageW(c.list, 4096 + 30, 1, i64::from(each as u16));
-    }
-}
-
 unsafe fn catalog_buttons(b: &Browser, count: i32) {
     // SAFETY: all dynamic button text is independent of editor data and
     // of the navigation borrow by the time Windows can send a notification.
@@ -8571,7 +8547,7 @@ unsafe fn activate(b: &Browser, selection: &RowSnapshot) {
         NODE_COST => unsafe { cost_action(row) },
         NODE_FIELD => {
             if let Some(ui) = PropertyControls::capture(b, false) {
-                unsafe { ui.focus(b.input_for(row) == ui.combo) };
+                unsafe { ui.focus(b.input_id(row) == Some(B_OPTION)) };
             }
         }
         NODE_INFO if panel == P_ESTIMATE => unsafe { cost_action(row) },
@@ -9999,107 +9975,6 @@ impl BrowserPopup {
     }
 }
 
-unsafe fn place_pixels(h: *mut c_void, x: i32, y: i32, w: i32, cy: i32, show: bool) {
-    if h.is_null() {
-        return;
-    }
-    if show {
-        MoveWindow(
-            h,
-            x,
-            y,
-            fmax(1.0f64, w as f64) as i32,
-            fmax(1.0f64, cy as f64) as i32,
-            1,
-        );
-    }
-    ShowWindow(h, if (show as i32) != 0 { 8 } else { 0 });
-}
-
-unsafe fn place_control(h: *mut c_void, x: i32, y: i32, w: i32, cy: i32, show: bool) {
-    if h.is_null() {
-        return;
-    }
-    let left: i32 = ui_px(x);
-    let top: i32 = ui_px(y);
-    place_pixels(h, left, top, ui_px(x + w) - left, ui_px(y + cy) - top, show);
-}
-
-unsafe fn size_strip(f: &FinishStrip, w: i32, top: &mut i32, bottom: &mut i32) {
-    let h: i32 = (*bottom) - (*top);
-    let room: bool = h >= 235 && w >= 160;
-    let active: bool = (room as i32) != 0 && h >= 270;
-    let wide0: bool = w >= 240;
-    let mut y: i32 = *top;
-    let j: i32 = (w - 6) / 3;
-    place_control(f.active, 4, y, w - 71, 23, active);
-    place_control(f.restore, w - 64, y, 68, 23, active);
-    if active {
-        y += 26;
-    }
-    place_control(f.paint, 4, y, j, 25, room);
-    place_control(f.pick, 7 + j, y, j, 25, room);
-    place_control(f.edit, 10 + j * 2, y, w - 2 * j - 6, 25, room);
-    if room {
-        y += 28;
-    }
-    place_control(f.scope, 4, y, w - 72, 174, room);
-    place_control(f.only, w - 64, y, 68, 24, room);
-    if room {
-        y += 27;
-    }
-    place_control(f.match_, 4, y, w - 72, 23, room);
-    place_control(f.blend, w - 64, y, 68, 23, room);
-    if room {
-        y += 26;
-    }
-    let n: i32 = if (active as i32) != 0 && h >= 325 {
-        (fmin(f.count.get() as f64, (w / 30) as f64) as i32)
-    } else {
-        0
-    };
-    {
-        let mut i: i32 = 0;
-        while i < RECENT_SWATCHES {
-            place_control(f.recent[i as usize], 4 + 30 * i, y, 29, 29, i < n);
-            i += 1;
-        }
-    }
-    if n != 0 {
-        y += 32;
-    }
-    (*top) = y;
-    let foot: bool = h >= 185 && w >= 160;
-    if foot {
-        *bottom -= 28;
-    }
-    place_control(f.make, 4, *bottom, j, 25, foot);
-    place_control(f.load, 7 + j, *bottom, j, 25, foot);
-    place_control(f.plan0, 10 + j * 2, *bottom, w - 2 * j - 6, 25, foot);
-    if room {
-        SetWindowTextW(
-            f.pick,
-            if app().variant.get() == PAINT_PICK && app().tool.get() == PAINT_TOOL {
-                wide_ptr!("Picking")
-            } else {
-                (if (wide0 as i32) != 0 {
-                    wide_ptr!("Pick up")
-                } else {
-                    wide_ptr!("Pick")
-                })
-            },
-        );
-        SetWindowTextW(
-            f.match_,
-            if (wide0 as i32) != 0 {
-                wide_ptr!("Match clicked material")
-            } else {
-                wide_ptr!("Match only")
-            },
-        );
-    }
-}
-
 unsafe fn strip_command(b: &Browser, wp: u64) -> bool {
     let cmd: i32 = ((wp & 65535u64) as u16) as i32;
     if cmd < B_PAINT || cmd >= B_RECENT + RECENT_SWATCHES {
@@ -10214,151 +10089,6 @@ unsafe fn draw_swatch(b: &Browser, item: tagDRAWITEMSTRUCT, i: i32) {
     if item.itemState & 16 != 0 {
         canvas.focus_rectangle(rect);
     }
-}
-
-unsafe fn catalog_position(b: &Browser, w: i32, h: i32) {
-    let Some(c) = b.catalog.get().cloned() else {
-        return;
-    };
-    let search: bool = h >= 88;
-    let nav: bool = (search as i32) != 0 && w >= 164;
-    let full: bool = (search as i32) != 0 && w >= 211;
-    let bar: bool = h >= 157;
-    let mut top: i32 = if (search as i32) != 0 { 33 } else { 2 };
-    let mut bottom: i32 = h - 4;
-    place_control(c.previous, 4, 4, 25, 25, nav);
-    place_control(c.forward, 31, 4, 25, 25, nav);
-    place_control(b.home.get(), 58, 4, 25, 25, full);
-    let mut left: i32 = if (full as i32) != 0 {
-        85
-    } else {
-        (if (nav as i32) != 0 { 58 } else { 4 })
-    };
-    place_control(
-        b.search.get(),
-        left,
-        4,
-        (w + 4) - left - (if (full as i32) != 0 { 54 } else { 27 }),
-        25,
-        search,
-    );
-    place_control(c.starred, w - 48, 4, 25, 25, full);
-    place_control(b.more.get(), w - 21, 4, 25, 25, search);
-    let filters: bool = (bar as i32) != 0
-        && (c.term_count() != 0 || b.filter_path.get()[0] != 0 || (b.favorites.get() as i32) != 0);
-    let term: bool =
-        (filters as i32) != 0 && (c.term_count() != 0 || b.filter_path.get()[0] != 0) && w > 168;
-    place_control(c.parameter, 4, top, w - 88, 24, term);
-    place_control(
-        c.terms,
-        if (term as i32) != 0 { (w - 81) } else { 4 },
-        top,
-        if (term as i32) != 0 { 85 } else { w },
-        24,
-        filters,
-    );
-    if filters {
-        top += 28;
-    }
-    if bar {
-        bottom -= 26;
-    }
-    let trees: bool = (bar as i32) != 0 && w >= 232;
-    place_control(c.plants, 4, bottom, 52, 25, trees);
-    left = if (trees as i32) != 0 { 59 } else { 4 };
-    place_control(
-        b.status.get(),
-        left,
-        bottom,
-        w - left - 94,
-        25,
-        (bar as i32) != 0 && w > left + 100,
-    );
-    place_control(b.favorite.get(), w - 93, bottom, 27, 25, bar);
-    place_control(b.use_.get(), w - 63, bottom, 67, 25, bar);
-    if bar {
-        bottom -= 4;
-    }
-    let layout = PaneLayout::calculate(
-        top,
-        bottom,
-        [c.folders.get(), c.results.get(), b.show_preview.get()],
-        c.size.get(),
-    );
-    let sizes = layout.sizes;
-    let offset = layout.offsets;
-    let enabled = sizes.map(|n| n > 0);
-    c.sizes.set(sizes);
-    for (splitter, y) in c.split.into_iter().zip(layout.splitters) {
-        if let Some(y) = y {
-            place_control(splitter, 4, y, w, PaneLayout::GAP, true);
-        } else {
-            ShowWindow(splitter, 0);
-        }
-    }
-    let mut title: i32 = if sizes[0] >= 92 { 22 } else { 0 };
-    place_control(c.folders_title, 4, offset[0], w, title, title > 0);
-    place_control(
-        b.tree.get(),
-        4,
-        offset[0] + title,
-        w,
-        sizes[0] - title,
-        enabled[0],
-    );
-    title = if sizes[1] >= 75 { 27 } else { 0 };
-    let buttons: i32 = if w > 256 { 140 } else { 54 };
-    place_control(c.results_title, 4, offset[1], w - buttons, title, title > 0);
-    place_control(
-        c.subfolders,
-        w - 134,
-        offset[1],
-        83,
-        24,
-        title > 0 && w > 256,
-    );
-    place_control(c.mode, w - 48, offset[1], 52, 24, title > 0);
-    place_control(
-        c.list,
-        4,
-        offset[1] + title,
-        w,
-        sizes[1] - title,
-        enabled[1],
-    );
-    if enabled[1] {
-        catalog_width(b);
-    }
-    let preview: i32 = sizes[2];
-    let side: bool = w >= 335 && preview >= 85;
-    let info: i32 = if (b.show_details.get() as i32) != 0 && preview >= 100 {
-        (clamp((preview as f64) * 0.39f64, 45.0f64, 72.0f64) as i32)
-    } else {
-        0
-    };
-    if (side as i32) != 0 && (b.show_details.get() as i32) != 0 {
-        let image: i32 = fmin(preview as f64, (w as f64) * 0.48f64) as i32;
-        place_control(b.preview.get(), 4, offset[2], image, preview, true);
-        place_control(
-            b.info.get(),
-            8 + image,
-            offset[2],
-            w - image - 4,
-            preview,
-            true,
-        );
-    } else {
-        place_control(b.preview.get(), 4, offset[2], w, preview - info, enabled[2]);
-        place_control(
-            b.info.get(),
-            4,
-            ((offset[2] + preview) - info) + 1,
-            w,
-            info - 1,
-            info > 0,
-        );
-    }
-    b.preview_shown.set(enabled[2]);
 }
 
 unsafe extern "C" fn catalog_sash(
@@ -10545,268 +10275,632 @@ unsafe fn browser_scale(b: &Browser) {
     }
 }
 
-unsafe fn size_browser(b: &Browser) {
-    if b.tree.get().is_null() {
-        return;
+/// Compute the layout before moving any controls. Windows may synchronously
+/// lay the panel out again during any move, visibility or caption change.
+#[derive(Default)]
+struct PanelLayout(Vec<PanelStep>);
+
+enum PanelStep {
+    Move(i32, tagRECT),
+    Hide(i32),
+    Caption(i32, &'static [u16]),
+    Columns,
+    PaletteWidth,
+    Preview(bool),
+    CatalogPanes([i32; 3]),
+}
+
+struct PanelOptions {
+    family: bool,
+    layer_table: bool,
+    input: Option<i32>,
+    picking: bool,
+}
+
+impl PanelLayout {
+    fn hide(&mut self, id: i32) {
+        self.0.push(PanelStep::Hide(id));
     }
-    let mut r: tagRECT = tagRECT::default();
-    GetClientRect(b.host.get(), &raw mut r);
-    let w: i32 = fmax(1.0f64, (ui_units(r.right) - 8) as f64) as i32;
-    let h: i32 = ui_units(r.bottom);
-    if b.catalog.get().is_some() {
-        catalog_position(b, w, h);
-        return;
-    }
-    if !b.layer_grid.get().is_null() {
-        let table: bool = !flag(app().prefs.get(), c"layersTree".as_ptr().cast_mut());
-        place_pixels(b.layer_grid.get(), 0, 0, r.right, r.bottom, table);
-        if table {
-            let controls: [*mut c_void; 6] = [
-                b.tree.get(),
-                b.search.get(),
-                b.more.get(),
-                b.use_.get(),
-                b.status.get(),
-                b.info.get(),
-            ];
-            {
-                let mut i: i32 = 0;
-                while (i < ((size_of::<[*mut c_void; 6]>() / size_of::<*mut c_void>()) as i32)) {
-                    ShowWindow(controls[i as usize], 0);
-                    i += 1;
-                }
-            }
-            return;
+    fn place(&mut self, id: i32, x: i32, y: i32, w: i32, h: i32, visible: bool) {
+        if visible {
+            self.0.push(PanelStep::Move(
+                id,
+                tagRECT {
+                    left: ui_px(x),
+                    top: ui_px(y),
+                    right: ui_px(x.saturating_add(w)),
+                    bottom: ui_px(y.saturating_add(h)),
+                },
+            ));
+        } else {
+            self.hide(id);
         }
     }
-    let mut bottom: i32 = h - 4;
-    let asset: bool = asset_panel(b.index);
-    let search: bool = h >= (if !b.value.get().is_null() { 98 } else { 88 });
-    let mut top: i32 = if (search as i32) != 0 { 33 } else { 2 };
-    place_control(
-        b.home.get(),
-        4,
-        4,
-        25,
-        25,
-        (search as i32) != 0 && (asset as i32) != 0,
-    );
-    place_control(
-        b.search.get(),
-        if (asset as i32) != 0 { 32 } else { 4 },
-        4,
-        w - (if (asset as i32) != 0 { 57 } else { 29 }),
-        25,
-        search,
-    );
-    place_control(b.more.get(), w - 21, 4, 25, 25, search);
-    if !b.child_list.get().is_null() {
-        let tools: bool = b.query.get()[0] == 0;
-        if tools {
-            ShowWindow(b.tree.get(), 0);
-            ShowWindow(b.use_.get(), 0);
-            let family = read_palette(|p| !p.current(PaletteContext::current()).is_null());
-            let title: i32 = if h > 115 { 24 } else { 0 };
-            place_control(b.status.get(), 4, top, w, title, title != 0);
-            top += title;
-            let info: i32 = if (family as i32) != 0 {
-                (if (b.show_details.get() as i32) != 0 && h - top > 145 {
+
+    fn finish_strip(&mut self, count: i32, picking: bool, w: i32, top: &mut i32, bottom: &mut i32) {
+        let h = *bottom - *top;
+        let room = h >= 235 && w >= 160;
+        let active = room && h >= 270;
+        let wide = w >= 240;
+        let mut y = *top;
+        let col = (w - 6) / 3;
+        self.place(B_ACTIVE, 4, y, w - 71, 23, active);
+        self.place(B_DEFAULT, w - 64, y, 68, 23, active);
+        if active {
+            y += 26;
+        }
+        self.place(B_PAINT, 4, y, col, 25, room);
+        self.place(B_PICK, 7 + col, y, col, 25, room);
+        self.place(B_COPY, 10 + col * 2, y, w - 2 * col - 6, 25, room);
+        if room {
+            y += 28;
+        }
+        self.place(B_SCOPE, 4, y, w - 72, 174, room);
+        self.place(B_ONLY, w - 64, y, 68, 24, room);
+        if room {
+            y += 27;
+        }
+        self.place(B_MATCH, 4, y, w - 72, 23, room);
+        self.place(B_BLEND, w - 64, y, 68, 23, room);
+        if room {
+            y += 26;
+        }
+        let n = if active && h >= 325 {
+            count.min(w / 30)
+        } else {
+            0
+        };
+        for i in 0..RECENT_SWATCHES {
+            self.place(B_RECENT + i, 4 + 30 * i, y, 29, 29, i < n);
+        }
+        *top = y + if n != 0 { 32 } else { 0 };
+        let foot = h >= 185 && w >= 160;
+        if foot {
+            *bottom -= 28;
+        }
+        self.place(B_NEW, 4, *bottom, col, 25, foot);
+        self.place(B_IMPORT, 7 + col, *bottom, col, 25, foot);
+        self.place(B_PLAN, 10 + col * 2, *bottom, w - 2 * col - 6, 25, foot);
+        if room {
+            self.0.push(PanelStep::Caption(
+                B_PICK,
+                if picking {
+                    wide_str!("Picking")
+                } else if wide {
+                    wide_str!("Pick up")
+                } else {
+                    wide_str!("Pick")
+                },
+            ));
+            self.0.push(PanelStep::Caption(
+                B_MATCH,
+                if wide {
+                    wide_str!("Match clicked material")
+                } else {
+                    wide_str!("Match only")
+                },
+            ));
+        }
+    }
+
+    fn catalog(&mut self, b: &Browser, c: &CatalogPane, w: i32, h: i32) {
+        let search = h >= 88;
+        let nav = search && w >= 164;
+        let full = search && w >= 211;
+        let bar = h >= 157;
+        let mut top = if search { 33 } else { 2 };
+        let mut bottom = h - 4;
+        self.place(B_PREVIOUS, 4, 4, 25, 25, nav);
+        self.place(B_FORWARD, 31, 4, 25, 25, nav);
+        self.place(B_HOME, 58, 4, 25, 25, full);
+        let left = if full {
+            85
+        } else if nav {
+            58
+        } else {
+            4
+        };
+        self.place(
+            B_SEARCH,
+            left,
+            4,
+            w + 4 - left - if full { 54 } else { 27 },
+            25,
+            search,
+        );
+        self.place(B_STARRED, w - 48, 4, 25, 25, full);
+        self.place(B_MORE, w - 21, 4, 25, 25, search);
+        let narrowed = c.term_count() != 0 || b.filter_path.get()[0] != 0;
+        let filters = bar && (narrowed || b.favorites.get());
+        let term = filters && narrowed && w > 168;
+        self.place(B_PARAMETER, 4, top, w - 88, 24, term);
+        self.place(
+            B_TERMS,
+            if term { w - 81 } else { 4 },
+            top,
+            if term { 85 } else { w },
+            24,
+            filters,
+        );
+        if filters {
+            top += 28;
+        }
+        if bar {
+            bottom -= 26;
+        }
+        let trees = bar && w >= 232;
+        self.place(B_PLANTS, 4, bottom, 52, 25, trees);
+        let left = if trees { 59 } else { 4 };
+        self.place(
+            B_STATUS,
+            left,
+            bottom,
+            w - left - 94,
+            25,
+            bar && w > left + 100,
+        );
+        self.place(B_FAV, w - 93, bottom, 27, 25, bar);
+        self.place(B_USE, w - 63, bottom, 67, 25, bar);
+        if bar {
+            bottom -= 4;
+        }
+        let layout = PaneLayout::calculate(
+            top,
+            bottom,
+            [c.folders.get(), c.results.get(), b.show_preview.get()],
+            c.size.get(),
+        );
+        let sizes = layout.sizes;
+        let offset = layout.offsets;
+        let enabled = sizes.map(|n| n > 0);
+        self.0.push(PanelStep::CatalogPanes(sizes));
+        for (id, y) in [B_SPLIT0, B_SPLIT1].into_iter().zip(layout.splitters) {
+            self.place(id, 4, y.unwrap_or(0), w, PaneLayout::GAP, y.is_some());
+        }
+        let title = if sizes[0] >= 92 { 22 } else { 0 };
+        self.place(B_FOLDERS_TITLE, 4, offset[0], w, title, title > 0);
+        self.place(
+            B_TREE,
+            4,
+            offset[0] + title,
+            w,
+            sizes[0] - title,
+            enabled[0],
+        );
+        let title = if sizes[1] >= 75 { 27 } else { 0 };
+        let buttons = if w > 256 { 140 } else { 54 };
+        self.place(B_RESULTS_TITLE, 4, offset[1], w - buttons, title, title > 0);
+        self.place(
+            B_SUBFOLDERS,
+            w - 134,
+            offset[1],
+            83,
+            24,
+            title > 0 && w > 256,
+        );
+        self.place(B_MODE, w - 48, offset[1], 52, 24, title > 0);
+        self.place(
+            B_RESULTS,
+            4,
+            offset[1] + title,
+            w,
+            sizes[1] - title,
+            enabled[1],
+        );
+        if enabled[1] {
+            self.0.push(PanelStep::Columns);
+        }
+        let preview = sizes[2];
+        let side = w >= 335 && preview >= 85;
+        let info = if b.show_details.get() && preview >= 100 {
+            (f64::from(preview) * 0.39).clamp(45., 72.) as i32
+        } else {
+            0
+        };
+        if side && b.show_details.get() {
+            let image = preview.min((f64::from(w) * 0.48) as i32);
+            self.place(B_PREVIEW, 4, offset[2], image, preview, true);
+            self.place(B_INFO, 8 + image, offset[2], w - image - 4, preview, true);
+        } else {
+            self.place(B_PREVIEW, 4, offset[2], w, preview - info, enabled[2]);
+            self.place(
+                B_INFO,
+                4,
+                offset[2] + preview - info + 1,
+                w,
+                info - 1,
+                info > 0,
+            );
+        }
+        self.0.push(PanelStep::Preview(enabled[2]));
+    }
+
+    fn keys(&mut self, w: i32, bottom: &mut i32, rows: i32) {
+        let full = rows == 3;
+        if full {
+            *bottom -= 29;
+        }
+        let button = 77.min((f64::from(w) * 0.35) as i32);
+        self.place(B_KEY_LIST, 4, *bottom, w - button - 3, 200, full);
+        self.place(B_EDIT_KEY, 4 + w - button, *bottom, button, 25, full);
+        if full {
+            *bottom -= 29;
+        }
+        for i in 0..3 {
+            let x = w * i / 3;
+            self.place(
+                B_DEFINE + i,
+                4 + x,
+                *bottom,
+                w * (i + 1) / 3 - x - 2,
+                25,
+                full,
+            );
+        }
+        if rows != 0 {
+            *bottom -= 29;
+        }
+        let small = ((w - 58) / 5).clamp(16, 44);
+        for i in 0..6 {
+            self.place(
+                B_PREV_KEY + i,
+                4 + i * small,
+                *bottom,
+                if i == 5 { w - small * 5 } else { small - 1 },
+                25,
+                rows > 0,
+            );
+        }
+    }
+
+    fn arrange(&mut self, b: &Browser, rect: tagRECT, options: PanelOptions) {
+        // Windows client extents fit signed screen coordinates. Bound
+        // synthetic sizes as well so the multi-column products fit i32.
+        let w = ui_units(rect.right)
+            .saturating_sub(8)
+            .clamp(1, i32::MAX / 8);
+        let h = ui_units(rect.bottom).clamp(0, i32::MAX / 8);
+        if let Some(c) = b.catalog.get() {
+            self.catalog(b, c, w, h);
+            return;
+        }
+        if b.index == P_LAYERS {
+            if options.layer_table {
+                self.0.push(PanelStep::Move(220, rect));
+                for id in [B_TREE, B_SEARCH, B_MORE, B_USE, B_STATUS, B_INFO] {
+                    self.hide(id);
+                }
+                return;
+            }
+            self.hide(220);
+        }
+        let mut bottom = h - 4;
+        let asset = asset_panel(b.index);
+        let properties = b.index == P_PROPERTIES;
+        let search = h >= if properties { 98 } else { 88 };
+        let mut top = if search { 33 } else { 2 };
+        self.place(B_HOME, 4, 4, 25, 25, search && asset);
+        self.place(
+            B_SEARCH,
+            if asset { 32 } else { 4 },
+            4,
+            w - if asset { 57 } else { 29 },
+            25,
+            search,
+        );
+        self.place(B_MORE, w - 21, 4, 25, 25, search);
+        if b.index == P_PALETTE {
+            if b.query.get()[0] == 0 {
+                self.hide(B_TREE);
+                self.hide(B_USE);
+                let title = if h > 115 { 24 } else { 0 };
+                self.place(B_STATUS, 4, top, w, title, title != 0);
+                top += title;
+                let info = if !options.family {
+                    bottom - top
+                } else if b.show_details.get() && h - top > 145 {
                     64
                 } else {
                     0
-                })
-            } else {
-                (bottom - top)
-            };
-            place_control(b.info.get(), 4, bottom - info, w, info, info > 0);
-            place_control(
-                b.child_list.get(),
-                4,
-                top,
-                w,
-                bottom - top - info - 3,
-                family,
-            );
-            palette_width(b);
-            return;
+                };
+                self.place(B_INFO, 4, bottom - info, w, info, info > 0);
+                self.place(
+                    B_CHILD_LIST,
+                    4,
+                    top,
+                    w,
+                    bottom - top - info - 3,
+                    options.family,
+                );
+                self.0.push(PanelStep::PaletteWidth);
+                return;
+            }
+            self.hide(B_CHILD_LIST);
         }
-        ShowWindow(b.child_list.get(), 0);
-    }
-    let input = if !b.value.get().is_null() {
-        let selected = current_row(b);
-        b.input_for(selected.view())
-    } else {
-        null_mut()
-    };
-    if b.index == P_ESTIMATE {
-        let scope: bool = h >= 115;
-        let half: i32 = (w - 3) / 2;
-        place_control(
-            GetDlgItem(b.host.get(), B_PLAN_TOTAL),
-            4,
-            top,
-            half,
-            25,
-            scope,
-        );
-        place_control(
-            GetDlgItem(b.host.get(), B_FLOOR_TOTAL),
-            7 + half,
-            top,
-            w - half - 3,
-            25,
-            scope,
-        );
-        if scope {
+        if b.index == P_ESTIMATE {
+            let scope = h >= 115;
+            let half = (w - 3) / 2;
+            self.place(B_PLAN_TOTAL, 4, top, half, 25, scope);
+            self.place(B_FLOOR_TOTAL, 7 + half, top, w - half - 3, 25, scope);
+            if scope {
+                top += 29;
+            }
+        }
+        let input = options.input;
+        if h >= 136 || (input.is_some() && h >= 42) {
+            bottom -= 27;
+            let controls = if asset { 96 } else { 70 };
+            self.place(B_STATUS, 4, bottom, w - controls, 25, input.is_none());
+            if properties {
+                self.place(B_VALUE, 4, bottom, w - controls, 25, input == Some(B_VALUE));
+                self.place(
+                    B_OPTION,
+                    4,
+                    bottom,
+                    w - controls,
+                    240,
+                    input == Some(B_OPTION),
+                );
+            }
+            self.place(B_USE, w - 60, bottom, 64, 25, true);
+            self.place(B_FAV, w - 89, bottom, 26, 25, asset);
+            bottom -= 4;
+        } else {
+            self.hide(B_USE);
+            self.hide(B_STATUS);
+            if properties {
+                self.hide(B_VALUE);
+                self.hide(B_OPTION);
+            }
+            self.hide(B_FAV);
+        }
+        if b.index == P_HISTORY && h >= 112 {
+            let half = (w - 3) / 2;
+            self.place(B_HOME, 4, top, half, 25, true);
+            self.place(B_FAV, 7 + half, top, w - half - 3, 25, true);
             top += 29;
         }
-    }
-    if h >= 136 || (!input.is_null() && h >= 42) {
-        bottom -= 27;
-        let controls: i32 = if (asset as i32) != 0 { 96 } else { 70 };
-        place_control(b.status.get(), 4, bottom, w - controls, 25, input.is_null());
-        if !b.value.get().is_null() {
-            place_control(
-                b.value.get(),
-                4,
-                bottom,
-                w - controls,
-                25,
-                input == b.value.get(),
-            );
-            place_control(
-                b.option.get(),
-                4,
-                bottom,
-                w - controls,
-                240,
-                input == b.option.get(),
-            );
+        if let Some(f) = b.strip.get() {
+            self.finish_strip(f.count.get(), options.picking, w, &mut top, &mut bottom);
         }
-        place_control(b.use_.get(), w - 60, bottom, 64, 25, true);
-        place_control(b.favorite.get(), w - 89, bottom, 26, 25, asset);
-        bottom -= 4;
-    } else {
-        ShowWindow(b.use_.get(), 0);
-        ShowWindow(b.status.get(), 0);
-        if !b.value.get().is_null() {
-            ShowWindow(b.value.get(), 0);
-            ShowWindow(b.option.get(), 0);
-        }
-        if !b.favorite.get().is_null() {
-            ShowWindow(b.favorite.get(), 0);
-        }
-    }
-    if b.index == P_HISTORY && h >= 112 {
-        let half: i32 = (w - 3) / 2;
-        place_control(b.home.get(), 4, top, half, 25, true);
-        place_control(b.favorite.get(), 7 + half, top, w - half - 3, 25, true);
-        top += 29;
-    }
-    if let Some(f) = b.strip.get().cloned() {
-        size_strip(&f, w, &mut top, &mut bottom);
-    }
-    let route: bool = panel_route(b).is_some() && b.preview_mode.get() == SHOW_ROUTE;
-    let controls: bool = (route as i32) != 0 && b.index == P_WALK;
-    let available: i32 = bottom - top;
-    let info: i32 = if (b.show_details.get() as i32) != 0 && available > 118 {
-        (if (route as i32) != 0 { 23 } else { 46 })
-    } else {
-        0
-    };
-    let show: bool = (b.show_preview.get() as i32) != 0
-        && (b.index != P_PROPERTIES || b.preview_mode.get() == SHOW_MODEL)
-        && available - info > (if (controls as i32) != 0 { 172 } else { 195 });
-    let rows: i32 = if (show as i32) != 0 && (controls as i32) != 0 {
-        (if available - info > 234 { 3 } else { 1 })
-    } else {
-        0
-    };
-    let slider: i32 = if (show as i32) != 0 && (route as i32) != 0 {
-        (if (controls as i32) != 0 { 30 } else { 24 })
-    } else {
-        0
-    };
-    let space: i32 = available - info - rows * 29 - slider;
-    let preview: i32 = if (show as i32) != 0 {
-        ((if (controls as i32) != 0 {
-            fmin((space - 50) as f64, fmax((space as f64) * 0.72f64, 60.0f64))
+        let route = panel_route(b).is_some() && b.preview_mode.get() == SHOW_ROUTE;
+        let controls = route && b.index == P_WALK;
+        let available = bottom - top;
+        let info = if !b.show_details.get() || available <= 118 {
+            0
+        } else if route {
+            23
         } else {
-            fmin(245.0f64, (space as f64) * 0.37f64)
-        }) as i32)
-    } else {
-        0
-    };
-    if (b.preview_shown.get() as i32) != ((preview > 0) as i32) {
-        b.preview_shown.set(preview > 0);
-        if !b.preview_shown.get() {
-            stop_route(b);
+            46
+        };
+        let show = b.show_preview.get()
+            && (!properties || b.preview_mode.get() == SHOW_MODEL)
+            && available - info > if controls { 172 } else { 195 };
+        let rows = if !show || !controls {
+            0
+        } else if available - info > 234 {
+            3
+        } else {
+            1
+        };
+        let slider = if !show || !route {
+            0
+        } else if controls {
+            30
+        } else {
+            24
+        };
+        let space = available - info - rows * 29 - slider;
+        let preview = if !show {
+            0
+        } else if controls {
+            (space - 50).min((f64::from(space) * 0.72).max(60.) as i32)
+        } else {
+            245.min((f64::from(space) * 0.37) as i32)
+        };
+        self.0.push(PanelStep::Preview(preview > 0));
+        bottom -= info;
+        self.place(B_INFO, 4, bottom, w, info, info > 0);
+        if b.index == P_WALK {
+            self.keys(w, &mut bottom, rows);
         }
-        if b.index == P_WALK && !app().canvas.get().is_null() {
-            InvalidateRect(app().canvas.get(), null_mut::<tagRECT>(), 0);
+        bottom -= slider;
+        self.place(B_SLIDER, 4, bottom, w, slider, slider > 0);
+        bottom -= preview;
+        self.place(B_PREVIEW, 4, bottom, w, preview, preview > 0);
+        self.place(B_TREE, 4, top, w, bottom - top - 3, true);
+    }
+}
+
+struct PanelResize<'a> {
+    panel: &'a Browser,
+    revision: u64,
+    dpi: i32,
+}
+impl<'a> PanelResize<'a> {
+    fn start(panel: &'a Browser) -> Self {
+        let revision = panel.layout_revision.get().wrapping_add(1);
+        panel.layout_revision.set(revision);
+        Self {
+            panel,
+            revision,
+            dpi: ui_dpi(),
         }
     }
-    bottom -= info;
-    place_control(b.info.get(), 4, bottom, w, info, info > 0);
-    if !b.key_list.get().is_null() {
-        let full: bool = rows == 3;
-        if full {
-            bottom -= 29;
+    fn current(&self) -> bool {
+        self.panel.layout_revision.get() == self.revision
+            && ui_dpi() == self.dpi
+            && self.panel.attached()
+    }
+    fn child(&self, id: i32) -> Option<*mut c_void> {
+        if !self.current() {
+            return None;
         }
-        let button: i32 = fmin(77.0f64, (w as f64) * 0.35f64) as i32;
-        place_control(b.key_list.get(), 4, bottom, w - button - 3, 200, full);
-        place_control(
-            GetDlgItem(b.host.get(), B_EDIT_KEY),
-            (4 + w) - button,
-            bottom,
-            button,
-            25,
-            full,
-        );
-        if full {
-            bottom -= 29;
+        // SAFETY: look up the child of this registered window by number.
+        let window = unsafe { GetDlgItem(self.panel.host.get(), id) };
+        (!window.is_null()).then_some(window)
+    }
+
+    fn columns(&self) {
+        let Some(c) = self.panel.catalog.get().filter(|c| !c.tiles.get()) else {
+            return;
+        };
+        if self.child(B_RESULTS) != Some(c.list) {
+            return;
         }
-        {
-            let mut i: i32 = 0;
-            while i < 3 {
-                {
-                    let x: i32 = (w * i) / 3;
-                    place_control(
-                        GetDlgItem(b.host.get(), B_DEFINE + i),
-                        4 + x,
-                        bottom,
-                        (w * (i + 1)) / 3 - x - 2,
-                        25,
-                        full,
-                    );
+        let mut bounds = tagRECT::default();
+        // SAFETY: this list still belongs to the active panel. Each width
+        // is passed by value. The first change may trigger another layout.
+        if unsafe { GetClientRect(c.list, &mut bounds) } == 0 {
+            return;
+        }
+        let each = if bounds.right > ui_px(345) {
+            ui_px(145)
+        } else {
+            0
+        };
+        let name = bounds
+            .right
+            .saturating_sub(each)
+            .saturating_sub(ui_px(2))
+            .max(ui_px(52));
+        for (id, width) in [name, each].into_iter().enumerate() {
+            if self.child(B_RESULTS) != Some(c.list) {
+                return;
+            }
+            unsafe { SendMessageW(c.list, 4096 + 30, id as u64, i64::from(width as u16)) };
+        }
+    }
+
+    /// # Safety
+    /// The editor is available on the owning window thread. Native paint
+    /// and route callbacks may enter a new layout and retire this one.
+    unsafe fn apply(&self, layout: PanelLayout) {
+        let b = self.panel;
+        for step in layout.0 {
+            if !self.current() {
+                return;
+            }
+            match step {
+                PanelStep::Move(id, r) => {
+                    let Some(control) = self.child(id) else {
+                        continue;
+                    };
+                    let width = r.right.saturating_sub(r.left).max(1);
+                    let height = r.bottom.saturating_sub(r.top).max(1);
+                    // SAFETY: an active child is moved with scalar dimensions.
+                    unsafe { MoveWindow(control, r.left, r.top, width, height, 1) };
+                    if self.child(id) == Some(control) {
+                        unsafe { ShowWindow(control, 8) };
+                    }
                 }
-                i += 1;
-            }
-        }
-        if rows != 0 {
-            bottom -= 29;
-        }
-        let small: i32 = fmax(16.0f64, fmin(44.0f64, ((w - 58) as f64) / 5.0f64)) as i32;
-        {
-            let mut i: i32 = 0;
-            while i < 6 {
-                place_control(
-                    GetDlgItem(b.host.get(), B_PREV_KEY + i),
-                    4 + i * small,
-                    bottom,
-                    if i == 5 { (w - small * 5) } else { (small - 1) },
-                    25,
-                    rows > 0,
-                );
-                i += 1;
+                PanelStep::Hide(id) => {
+                    if let Some(control) = self.child(id) {
+                        unsafe { ShowWindow(control, 0) };
+                    }
+                }
+                PanelStep::Caption(id, text) => {
+                    if let Some(control) = self.child(id) {
+                        if text.last() == Some(&0) {
+                            // SAFETY: the static label stays live across WM_SETTEXT.
+                            unsafe { SetWindowTextW(control, text.as_ptr().cast_mut()) };
+                        }
+                    }
+                }
+                PanelStep::Columns => self.columns(),
+                PanelStep::PaletteWidth => unsafe { palette_width(b) },
+                PanelStep::CatalogPanes(sizes) => {
+                    if let Some(c) = b.catalog.get() {
+                        c.sizes.set(sizes);
+                    }
+                }
+                PanelStep::Preview(show) => {
+                    if b.preview_shown.replace(show) != show && b.catalog.get().is_none() {
+                        if !show {
+                            stop_route(b);
+                        }
+                        if self.current() && b.index == P_WALK && !app().canvas.get().is_null() {
+                            unsafe { InvalidateRect(app().canvas.get(), null_mut(), 0) };
+                        }
+                    }
+                }
             }
         }
     }
-    bottom -= slider;
-    place_control(b.slider.get(), 4, bottom, w, slider, slider > 0);
-    bottom -= preview;
-    place_control(b.preview.get(), 4, bottom, w, preview, preview > 0);
-    place_control(b.tree.get(), 4, top, w, bottom - top - 3, true);
+}
+
+/// # Safety
+/// Read editor data on the window thread. Control messages never run
+/// while a plan value or palette entry is borrowed.
+unsafe fn size_browser(b: &Browser) {
+    if b.tree.get().is_null() || !b.attached() {
+        return;
+    }
+    let pass = PanelResize::start(b);
+    let mut bounds = tagRECT::default();
+    if unsafe { GetClientRect(b.host.get(), &mut bounds) } == 0 {
+        return;
+    }
+    let input = if b.index == P_PROPERTIES {
+        let row = unsafe { current_row(b) };
+        b.input_id(row.view())
+    } else {
+        None
+    };
+    if !pass.current() {
+        return;
+    }
+    let family = b.index == P_PALETTE
+        && b.query.get()[0] == 0
+        && unsafe { read_palette(|p| !p.current(PaletteContext::current()).is_null()) };
+    let layer_table =
+        b.index == P_LAYERS && !unsafe { PlanRef::from_raw(app().prefs.get()) }.flag(c"layersTree");
+    let picking = app().variant.get() == PAINT_PICK && app().tool.get() == PAINT_TOOL;
+    let mut layout = PanelLayout::default();
+    layout.arrange(
+        b,
+        bounds,
+        PanelOptions {
+            family,
+            layer_table,
+            input,
+            picking,
+        },
+    );
+    unsafe { pass.apply(layout) };
+}
+
+#[test]
+fn browser_layout_uses_original_height_thresholds_and_last_key_column() {
+    let mut layout = PanelLayout::default();
+    let mut top = 33;
+    let mut bottom = 358;
+    layout.finish_strip(9, false, 240, &mut top, &mut bottom);
+    assert_eq!((top, bottom), (172, 330));
+    let shown = |id| {
+        layout
+            .0
+            .iter()
+            .any(|s| matches!(s,PanelStep::Move(i,_)if *i==id))
+    };
+    assert!(shown(B_RECENT + 7) && !shown(B_RECENT + 8));
+    let mut keys = PanelLayout::default();
+    keys.keys(241, &mut bottom, 3);
+    assert_eq!(bottom, 243);
+    assert!(keys
+        .0
+        .iter()
+        .any(|s| matches!(s,PanelStep::Move(B_PLAY,r) if r.right==ui_px(245))));
+}
+
+#[test]
+fn repeated_layouts_expire_the_previous_measurements() {
+    let b = Browser::default();
+    let first = PanelResize::start(&b);
+    let second = PanelResize::start(&b);
+    assert_ne!(first.revision, second.revision);
+    assert!(!first.current());
+    assert_eq!(b.layout_revision.get(), second.revision);
 }
 
 unsafe fn catalog_pop(b: &Browser, index: i32) {
