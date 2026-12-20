@@ -1,9 +1,85 @@
 use crate::*;
 use std::cmp::Ordering;
 use std::ffi::{CStr, CString};
-unsafe fn value(o: *mut Json, key: *mut i8, def: *mut i8) -> *mut i8 {
-    let s: *mut i8 = text(o, key);
-    return if (*s as i32) != 0 { s } else { def };
+
+/// Read an optional native label.
+///
+/// # Safety
+/// The pointer is null, or it names terminated text that stays readable
+/// and unchanged while the result is in use.
+unsafe fn native_label<'a>(s: *const i8) -> Option<&'a CStr> {
+    // SAFETY: a non-null pointer is readable, terminated text.
+    (!s.is_null()).then(|| unsafe { CStr::from_ptr(s) })
+}
+
+/// The catalog, open drawing and preferences that one estimate reads.
+/// Holding this value is the proof that all three are live on this thread
+/// and stay as they are. Its pointers keep it from moving to a worker.
+#[derive(Clone, Copy)]
+struct CostInputs<'a> {
+    header: Library,
+    library: PlanRef<'a>,
+    active: PlanRef<'a>,
+    prefs: PlanRef<'a>,
+}
+
+impl<'a> CostInputs<'a> {
+    /// Only the thread that owns the editor can price a drawing. Any other
+    /// thread gets nothing, before a single editor field is read.
+    ///
+    /// # Safety
+    /// While the result or anything read through it is in use, nothing may
+    /// edit or release the open drawing, the catalog or the preferences, or
+    /// keep a borrow of the terrain cache of the open drawing.
+    unsafe fn active() -> Option<Self> {
+        if !editor_available() {
+            return None;
+        }
+        let header = scene_library();
+        // SAFETY: this is the editor thread, and the caller keeps all three
+        // trees readable and unchanged for the lifetime of the result.
+        let (library, active, prefs) = unsafe {
+            (
+                PlanRef::from_raw(header.data),
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(app().prefs.get()),
+            )
+        };
+        Some(Self {
+            header,
+            library,
+            active,
+            prefs,
+        })
+    }
+
+    /// Detect and measure one floor together, so that the room graph always
+    /// belongs to the drawing it is measured against.
+    fn floor(self, drawing: PlanRef<'_>, index: i32) -> (DetectedFaces, Vec<RoomMeasure>) {
+        let level = drawing.field(c"levels").at(index);
+        let mut faces = DetectedFaces::new(drawing, level.id());
+        // SAFETY: the graph was just read from this borrowed drawing. These
+        // inputs keep the catalog stable, and no pointer outlives the call.
+        let measures =
+            unsafe { room_measures(self.header, drawing, index, faces.as_ptr_for_read()) };
+        (faces, measures)
+    }
+
+    /// Frame a drawing with the stock of this catalog.
+    fn framing<'p>(self, drawing: PlanRef<'p>, groups: i32) -> FrameParts<'p>
+    where
+        'a: 'p,
+    {
+        // SAFETY: the drawing and the catalog of these inputs both stay
+        // readable and unchanged for as long as the members borrow them.
+        unsafe { FrameParts::build(drawing, groups as u32, false, None) }
+    }
+
+    fn terrain(self, drawing: PlanRef<'_>) -> Option<TerrainOwner> {
+        // SAFETY: these inputs exist only on the editor thread, where the
+        // trees are stable and nobody else has borrowed the terrain cache.
+        unsafe { acquire_terrain(drawing) }
+    }
 }
 
 fn estimate_setting(settings: PlanRef<'_>, key: &CStr, initial: f64, lo: f64, hi: f64) -> f64 {
@@ -41,10 +117,6 @@ fn code_prefix(code: &CStr, key: &CStr) -> bool {
         && (rest.is_empty()
             || separators.contains(&rest[0])
             || separators.contains(&key[key.len() - 1]))
-}
-
-unsafe fn prefix(s: *mut i8, key: *mut i8) -> bool {
-    !s.is_null() && !key.is_null() && code_prefix(CStr::from_ptr(s), CStr::from_ptr(key))
 }
 
 /// Match at ASCII word starts, including multi-word keywords and the
@@ -162,17 +234,20 @@ pub unsafe extern "C" fn quantity(
     unit: *mut i8,
     q: f64,
 ) -> *mut Json {
-    if rows.is_null() || code.is_null() {
+    // SAFETY: the caller keeps every label readable until this returns.
+    let [category, code, name, unit] =
+        [category, code, name, unit].map(|s| unsafe { native_label(s) });
+    let Some(code) = code else {
         return null_mut();
-    }
-    let text = |s: *mut i8| if s.is_null() { c"" } else { CStr::from_ptr(s) };
-    let mut rows = PlanEdit::from_raw(rows);
+    };
+    // SAFETY: the caller lends the table, or null, to this call alone.
+    let mut rows = unsafe { PlanEdit::from_raw(rows) };
     add_quantity(
         &mut rows,
-        text(category),
-        text(code),
-        text(name),
-        text(unit),
+        category.unwrap_or_default(),
+        code,
+        name.unwrap_or_default(),
+        unit.unwrap_or_default(),
         q,
     )
     .map_or(null_mut(), |mut row| row.as_mut_ptr())
@@ -212,9 +287,13 @@ pub(crate) fn add_quantity<'a>(
 /// readable node, or null.
 #[no_mangle]
 pub unsafe extern "C" fn cost_ref(line: *mut Json, o: *mut Json) {
-    if !line.is_null() && line != o {
-        reference_item(&mut PlanEdit::from_raw(line), PlanRef::from_raw(o));
+    if line.is_null() || line == o {
+        return;
     }
+    // SAFETY: the caller lends two separate nodes, and the second can be
+    // null. Neither view is kept after the reference has been copied.
+    let (mut line, object) = unsafe { (PlanEdit::from_raw(line), PlanRef::from_raw(o)) };
+    reference_item(&mut line, object);
 }
 
 pub(crate) fn reference_item(line: &mut PlanEdit<'_>, object: PlanRef<'_>) {
@@ -234,12 +313,6 @@ pub(crate) fn reference_item(line: &mut PlanEdit<'_>, object: PlanRef<'_>) {
     let label = object.text(c"label");
     if !label.is_empty() && line.view().text(c"label").is_empty() {
         line.set_text(c"label", label);
-    }
-}
-
-unsafe fn rate(r: *mut Json, amount: f64) {
-    if !r.is_null() {
-        setnum(r, c"unitCost".as_ptr().cast_mut(), amount);
     }
 }
 
@@ -1463,288 +1536,212 @@ fn wall_lines(
     }
 }
 
-unsafe fn roof_supplies(p: *mut Json, rows: *mut Json, level: *mut i8) {
-    let s: *mut Json = settings(p);
-    let sup: *mut Json = get(s, c"roofSupply".as_ptr().cast_mut());
-    let drawing = PlanRef::from_raw(p);
-    let only = (!level.is_null()).then(|| std::ffi::CStr::from_ptr(level));
-    let mut len: [f64; 8] = [0.0; 8];
-    let mut shadow: f64 = 0.0f64;
-    let mut frieze: f64 = 0.0f64;
-    let mut gutter: f64 = 0.0f64;
-    let mut cap: f64 = 0.0f64;
-    let mut soffit: f64 = 0.0f64;
-    let mut spouts: i32 = 0;
-    for (i, floor) in drawing.field(c"levels").children().enumerate() {
-        if only.is_some_and(|key| key != floor.id()) {
+/// Lengths in feet, soffit in square feet, and the number of downspouts.
+#[derive(Default)]
+struct RoofTotals {
+    edges: [f64; EDGE_KINDS as usize],
+    shadow: f64,
+    frieze: f64,
+    gutter: f64,
+    cap: f64,
+    soffit: f64,
+    spouts: i32,
+}
+
+impl RoofTotals {
+    fn measure(library: PlanRef<'_>, drawing: PlanRef<'_>, level: Option<&CStr>) -> Self {
+        let mut total = Self::default();
+        for (i, floor) in drawing.field(c"levels").children().enumerate() {
+            if level.is_some_and(|id| id != floor.id()) {
+                continue;
+            }
+            for edge in roof_segments(drawing, floor) {
+                total.edge(drawing, edge);
+            }
+            let mut area = 0.;
+            for plane in drawing.field(c"roofPlanes").children() {
+                if plane.is(c"levelId", floor.id()) && !plane.has(c"dormerId") {
+                    area += polygon_area(plane.field(c"outline"));
+                }
+            }
+            if area > 0. {
+                let covered = roof_coverage(library, drawing, i as i32);
+                total.soffit += fmax(0., area - covered) / 144.;
+            }
+        }
+        total
+    }
+
+    fn edge(&mut self, drawing: PlanRef<'_>, edge: RoofSegment<'_>) {
+        use RoofBoundary::*;
+        let feet = edge.span / 12.;
+        self.edges[edge.kind as usize] += feet;
+        if edge.gutter {
+            self.gutter += feet;
+            self.spouts += i32::from(edge.down_a) + i32::from(edge.down_b);
+        }
+        let feature = |key| roof_feature(drawing.settings(), edge.plane, key);
+        if matches!(edge.kind, Hip | Ridge) && feature(c"ridgeCaps") {
+            self.cap += feet;
+        }
+        if matches!(edge.kind, Eave | Rake) && feature(c"shadowBoards") {
+            self.shadow += feet;
+        }
+        if edge.kind == Eave
+            && feature(c"frieze")
+            && !edge.plane.has(c"dormerId")
+            && !edge.wall.field(c"roof").flag(c"noFrieze")
+        {
+            self.frieze += feet;
+        }
+    }
+
+    fn run(&self, kind: RoofBoundary) -> f64 {
+        self.edges[kind as usize]
+    }
+}
+
+fn roof_supplies(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    rows: &mut PlanEdit<'_>,
+    level: Option<&CStr>,
+) {
+    use RoofBoundary::*;
+    let settings = drawing.settings();
+    let supply = settings.field(c"roofSupply");
+    let total = RoofTotals::measure(library, drawing, level);
+    let (roof, trim) = (c"Roofing", c"Exterior Trim");
+    let whole = |amount: f64| ceil(amount - 1e-9);
+    let mut add = |category: &CStr, code: &CStr, name: &CStr, unit: &CStr, qty, price| {
+        priced_quantity(rows, category, code, name, unit, qty, price);
+    };
+    let drip_edge = |key, kind| {
+        if supply.option(key, true) {
+            total.run(kind)
+        } else {
+            0.
+        }
+    };
+    let drip = drip_edge(c"dripEdgeEave", Eave) + drip_edge(c"dripEdgeGable", Rake);
+    add(
+        roof,
+        c"roof-drip-edge-lf",
+        c"Metal drip edge",
+        c"lf",
+        whole(drip * 1.05),
+        1.35,
+    );
+    add(
+        roof,
+        c"roof-ridge-cap-lf",
+        c"Ridge and hip cap",
+        c"lf",
+        whole(total.cap),
+        3.25,
+    );
+    if supply.flag(c"ridgeVent") {
+        add(
+            roof,
+            c"roof-ridge-vent-lf",
+            c"Ridge vent",
+            c"lf",
+            whole(total.run(Ridge)),
+            4.75,
+        );
+    }
+    if supply.option(c"valleyFlashing", true) {
+        add(
+            roof,
+            c"roof-valley-lf",
+            c"Valley flashing",
+            c"lf",
+            whole(total.run(Valley)),
+            4.5,
+        );
+    }
+    if supply.option(c"edgeFlashing", true) {
+        add(
+            roof,
+            c"roof-wall-flashing-lf",
+            c"Step and wall flashing",
+            c"lf",
+            whole(total.run(Wall)),
+            3.,
+        );
+    }
+    let (code, name, price) = if settings.is(c"roofGutterStyle", c"half-round") {
+        (c"gutter-hr6-lf", c"Half-round gutter, 6 in", 11.)
+    } else {
+        (c"gutter-k5-lf", c"K-style gutter, 5 in", 7.5)
+    };
+    add(trim, code, name, c"lf", whole(total.gutter), price);
+    add(
+        trim,
+        c"downspout-ea",
+        c"Downspout with elbows",
+        c"ea",
+        f64::from(total.spouts),
+        55.,
+    );
+    add(
+        trim,
+        c"fascia-lf",
+        c"Fascia board",
+        c"lf",
+        whole((total.run(Eave) + total.run(Rake) + total.run(Top)) * 1.05),
+        4.25,
+    );
+    add(
+        trim,
+        c"shadow-board-lf",
+        c"Shadow board",
+        c"lf",
+        whole(total.shadow * 1.05),
+        3.1,
+    );
+    add(
+        trim,
+        c"frieze-lf",
+        c"Frieze board",
+        c"lf",
+        whole(total.frieze),
+        3.6,
+    );
+    let name = if settings.is(c"soffit", c"sloped") {
+        c"Sloped soffit, vented"
+    } else {
+        c"Boxed soffit, vented"
+    };
+    add(trim, c"soffit-sf", name, c"sf", whole(total.soffit), 5.5);
+    roof_openings(drawing, rows, level);
+}
+
+fn roof_openings(drawing: PlanRef<'_>, rows: &mut PlanEdit<'_>, level: Option<&CStr>) {
+    let elsewhere = |item: PlanRef<'_>| level.is_some_and(|id| !item.is(c"levelId", id));
+    let mut add = |code: &CStr, name: &CStr, price| {
+        priced_quantity(rows, c"Roofing", code, name, c"ea", 1., price);
+    };
+    for skylight in drawing.field(c"skylights").children() {
+        if skylight.flag(c"hole") || elsewhere(skylight) {
             continue;
         }
-        for edge in roof_segments(drawing, floor) {
-            let feet = edge.span / 12.;
-            len[edge.kind as usize] += feet;
-            if edge.gutter {
-                gutter += feet;
-                spouts += i32::from(edge.down_a) + i32::from(edge.down_b);
-            }
-            let feature = |key| roof_feature(drawing.settings(), edge.plane, key);
-            if matches!(edge.kind, RoofBoundary::Hip | RoofBoundary::Ridge) && feature(c"ridgeCaps")
-            {
-                cap += feet;
-            }
-            if matches!(edge.kind, RoofBoundary::Eave | RoofBoundary::Rake)
-                && feature(c"shadowBoards")
-            {
-                shadow += feet;
-            }
-            if edge.kind == RoofBoundary::Eave
-                && feature(c"frieze")
-                && !edge.plane.has(c"dormerId")
-                && !edge.wall.field(c"roof").flag(c"noFrieze")
-            {
-                frieze += feet;
-            }
-        }
-        let mut area = 0.;
-        for plane in drawing.field(c"roofPlanes").children() {
-            if plane.is(c"levelId", floor.id()) && !plane.has(c"dormerId") {
-                area += polygon_area(plane.field(c"outline"));
-            }
-        }
-        if area > 0. {
-            soffit += fmax(
-                0.,
-                area - roof_coverage(PlanRef::from_raw(scene_library().data), drawing, i as i32),
-            ) / 144.;
+        add(c"skylight-ea", c"Skylight with flashing kit", 680.);
+        if skylight.flag(c"shaft") {
+            add(
+                c"skylight-shaft-ea",
+                c"Light shaft framing and drywall",
+                450.,
+            );
         }
     }
-    let drip: f64 = (if (option(sup, c"dripEdgeEave".as_ptr().cast_mut(), true) as i32) != 0 {
-        len[EDGE_EAVE as usize]
-    } else {
-        0.0f64
-    }) + (if (option(sup, c"dripEdgeGable".as_ptr().cast_mut(), true) as i32) != 0 {
-        len[EDGE_RAKE as usize]
-    } else {
-        0.0f64
-    });
-    let roof: *mut i8 = c"Roofing".as_ptr().cast_mut();
-    let trim: *mut i8 = c"Exterior Trim".as_ptr().cast_mut();
-    rate(
-        quantity(
-            rows,
-            roof,
-            c"roof-drip-edge-lf".as_ptr().cast_mut(),
-            c"Metal drip edge".as_ptr().cast_mut(),
-            c"lf".as_ptr().cast_mut(),
-            ceil(drip * 1.05f64 - 1e-09f64),
-        ),
-        1.35f64,
-    );
-    rate(
-        quantity(
-            rows,
-            roof,
-            c"roof-ridge-cap-lf".as_ptr().cast_mut(),
-            c"Ridge and hip cap".as_ptr().cast_mut(),
-            c"lf".as_ptr().cast_mut(),
-            ceil(cap - 1e-09f64),
-        ),
-        3.25f64,
-    );
-    if flag(sup, c"ridgeVent".as_ptr().cast_mut()) {
-        rate(
-            quantity(
-                rows,
-                roof,
-                c"roof-ridge-vent-lf".as_ptr().cast_mut(),
-                c"Ridge vent".as_ptr().cast_mut(),
-                c"lf".as_ptr().cast_mut(),
-                ceil(len[EDGE_RIDGE as usize] - 1e-09f64),
-            ),
-            4.75f64,
-        );
-    }
-    if option(sup, c"valleyFlashing".as_ptr().cast_mut(), true) {
-        rate(
-            quantity(
-                rows,
-                roof,
-                c"roof-valley-lf".as_ptr().cast_mut(),
-                c"Valley flashing".as_ptr().cast_mut(),
-                c"lf".as_ptr().cast_mut(),
-                ceil(len[EDGE_VALLEY as usize] - 1e-09f64),
-            ),
-            4.5f64,
-        );
-    }
-    if option(sup, c"edgeFlashing".as_ptr().cast_mut(), true) {
-        rate(
-            quantity(
-                rows,
-                roof,
-                c"roof-wall-flashing-lf".as_ptr().cast_mut(),
-                c"Step and wall flashing".as_ptr().cast_mut(),
-                c"lf".as_ptr().cast_mut(),
-                ceil(len[EDGE_WALL as usize] - 1e-09f64),
-            ),
-            3.0f64,
-        );
-    }
-    let half: bool = is(
-        s,
-        c"roofGutterStyle".as_ptr().cast_mut(),
-        c"half-round".as_ptr().cast_mut(),
-    );
-    rate(
-        quantity(
-            rows,
-            trim,
-            if (half as i32) != 0 {
-                c"gutter-hr6-lf".as_ptr().cast_mut()
-            } else {
-                c"gutter-k5-lf".as_ptr().cast_mut()
-            },
-            if (half as i32) != 0 {
-                c"Half-round gutter, 6 in".as_ptr().cast_mut()
-            } else {
-                c"K-style gutter, 5 in".as_ptr().cast_mut()
-            },
-            c"lf".as_ptr().cast_mut(),
-            ceil(gutter - 1e-09f64),
-        ),
-        if (half as i32) != 0 { 11.0f64 } else { 7.5f64 },
-    );
-    rate(
-        quantity(
-            rows,
-            trim,
-            c"downspout-ea".as_ptr().cast_mut(),
-            c"Downspout with elbows".as_ptr().cast_mut(),
-            c"ea".as_ptr().cast_mut(),
-            spouts as f64,
-        ),
-        55.0f64,
-    );
-    rate(
-        quantity(
-            rows,
-            trim,
-            c"fascia-lf".as_ptr().cast_mut(),
-            c"Fascia board".as_ptr().cast_mut(),
-            c"lf".as_ptr().cast_mut(),
-            ceil(
-                (len[EDGE_EAVE as usize] + len[EDGE_RAKE as usize] + len[EDGE_TOP as usize])
-                    * 1.05f64
-                    - 1e-09f64,
-            ),
-        ),
-        4.25f64,
-    );
-    rate(
-        quantity(
-            rows,
-            trim,
-            c"shadow-board-lf".as_ptr().cast_mut(),
-            c"Shadow board".as_ptr().cast_mut(),
-            c"lf".as_ptr().cast_mut(),
-            ceil(shadow * 1.05f64 - 1e-09f64),
-        ),
-        3.1f64,
-    );
-    rate(
-        quantity(
-            rows,
-            trim,
-            c"frieze-lf".as_ptr().cast_mut(),
-            c"Frieze board".as_ptr().cast_mut(),
-            c"lf".as_ptr().cast_mut(),
-            ceil(frieze - 1e-09f64),
-        ),
-        3.6f64,
-    );
-    rate(
-        quantity(
-            rows,
-            trim,
-            c"soffit-sf".as_ptr().cast_mut(),
-            if (is(
-                s,
-                c"soffit".as_ptr().cast_mut(),
-                c"sloped".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"Sloped soffit, vented".as_ptr().cast_mut()
-            } else {
-                c"Boxed soffit, vented".as_ptr().cast_mut()
-            },
-            c"sf".as_ptr().cast_mut(),
-            ceil(soffit - 1e-09f64),
-        ),
-        5.5f64,
-    );
-    let sky: *mut Json = get(p, c"skylights".as_ptr().cast_mut());
-    let dm: *mut Json = get(p, c"dormers".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < count(sky) {
-            {
-                let o: *mut Json = at(sky, i);
-                if (flag(o, c"hole".as_ptr().cast_mut()) as i32) != 0
-                    || (!level.is_null() && !is(o, c"levelId".as_ptr().cast_mut(), level))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                rate(
-                    quantity(
-                        rows,
-                        roof,
-                        c"skylight-ea".as_ptr().cast_mut(),
-                        c"Skylight with flashing kit".as_ptr().cast_mut(),
-                        c"ea".as_ptr().cast_mut(),
-                        1.0f64,
-                    ),
-                    680.0f64,
-                );
-                if flag(o, c"shaft".as_ptr().cast_mut()) {
-                    rate(
-                        quantity(
-                            rows,
-                            roof,
-                            c"skylight-shaft-ea".as_ptr().cast_mut(),
-                            c"Light shaft framing and drywall".as_ptr().cast_mut(),
-                            c"ea".as_ptr().cast_mut(),
-                            1.0f64,
-                        ),
-                        450.0f64,
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(dm) {
-            if level.is_null() || (is(at(dm, i), c"levelId".as_ptr().cast_mut(), level) as i32) != 0
-            {
-                rate(
-                    quantity(
-                        rows,
-                        roof,
-                        c"dormer-ea".as_ptr().cast_mut(),
-                        c"Dormer framing, sheathing and flashing"
-                            .as_ptr()
-                            .cast_mut(),
-                        c"ea".as_ptr().cast_mut(),
-                        1.0f64,
-                    ),
-                    2400.0f64,
-                );
-            }
-            i += 1;
+    for dormer in drawing.field(c"dormers").children() {
+        if !elsewhere(dormer) {
+            add(
+                c"dormer-ea",
+                c"Dormer framing, sheathing and flashing",
+                2400.,
+            );
         }
     }
 }
@@ -2024,171 +2021,107 @@ fn deck_cost(
     }
 }
 
-unsafe fn cost_code(out: *mut i8, cap: usize, key: *mut i8) {
-    let mut n: usize = 0usize;
-    {
-        let mut p: *mut u8 = key as *mut u8;
-        while ((*p as i32) != 0 && n + 1usize < cap) {
-            {
-                if isalnum(*p as i32) != 0 {
-                    (*out.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = tolower(*p as i32) as i8;
-                } else if n == 0 || (*out.offset((n - 1usize) as isize) as i32) != 45 {
-                    (*out.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = 45 as i8;
-                }
-            }
-            p = p.add(1);
+/// Lower the ASCII letters of a label, as the C locale does.
+fn lower_label(label: CString) -> CString {
+    let mut bytes = label.into_bytes();
+    bytes.make_ascii_lowercase();
+    CString::new(bytes).unwrap_or_default()
+}
+
+/// End formatted text where a native buffer of this capacity would.
+fn formatted_label(text: String, capacity: usize) -> CString {
+    let mut bytes = text.into_bytes();
+    bytes.truncate(capacity - 1);
+    CString::new(bytes).unwrap_or_default()
+}
+
+/// A price key of lower case letters and digits, with a single dash for
+/// anything between them. The capacity includes a terminator.
+fn cost_code(key: &CStr, capacity: usize) -> CString {
+    let mut code = Vec::new();
+    for b in key.to_bytes() {
+        if code.len() + 1 >= capacity {
+            break;
+        }
+        if b.is_ascii_alphanumeric() {
+            code.push(b.to_ascii_lowercase());
+        } else if code.last() != Some(&b'-') {
+            code.push(b'-');
         }
     }
-    (*out.offset(n as isize)) = 0 as i8;
+    CString::new(code).unwrap_or_default()
 }
 
-unsafe fn cost_alias(line: *mut Json, key: *mut i8) {
-    if !line.is_null() && !is(line, c"code".as_ptr().cast_mut(), key) {
-        setstr(line, c"legacyCode".as_ptr().cast_mut(), key);
+/// List the ratings of one piece of equipment. Empty when it has none.
+fn equipment_rating(object: PlanRef<'_>, item: PlanRef<'_>) -> CString {
+    let mut rating = json::Owned::empty_object();
+    // SAFETY: the new row is not shared. Both sources stay borrowed for the
+    // call, which only reads them and keeps none of the three pointers.
+    unsafe {
+        mep_capacity(
+            rating.as_mut_ptr(),
+            object.as_ptr().cast_mut(),
+            item.as_ptr().cast_mut(),
+        );
+    }
+    match rating.view().text(c"rating") {
+        missing if missing == c"-" => CString::default(),
+        known => known.to_owned(),
     }
 }
 
-unsafe fn equipment_cost(rows: *mut Json, o: *mut Json, item: *mut Json) {
-    let def: *mut Json = get(item, c"mep".as_ptr().cast_mut());
-    if num(def, c"cost".as_ptr().cast_mut()) <= 0.0f64 {
+/// Keep only the ratings that the catalog title does not already mention.
+fn unnamed_ratings(title: &CStr, ratings: &CStr) -> CString {
+    const CAPACITY: usize = 384;
+    let title = title.to_bytes();
+    let mut extra: Vec<u8> = Vec::new();
+    let mut rest = ratings.to_bytes();
+    while !rest.is_empty() {
+        let end = rest.windows(2).position(|pair| pair == b", ");
+        let part = &rest[..end.unwrap_or(rest.len())];
+        let shown = (0..title.len()).any(|i| {
+            title[i..]
+                .get(..part.len())
+                .is_some_and(|text| text.eq_ignore_ascii_case(part))
+        });
+        if !shown && extra.len() + part.len() + 3 <= CAPACITY {
+            if !extra.is_empty() {
+                extra.extend(b", ");
+            }
+            // A rating cut inside a character loses only that character.
+            extra.extend(part.utf8_chunks().flat_map(|chunk| chunk.valid().bytes()));
+        }
+        let Some(end) = end else {
+            break;
+        };
+        rest = &rest[end + 2..];
+    }
+    CString::new(extra).unwrap_or_default()
+}
+
+fn equipment_cost(rows: &mut PlanEdit<'_>, object: PlanRef<'_>, item: PlanRef<'_>) {
+    let cost = item.field(c"mep").num(c"cost");
+    if cost <= 0. {
         return;
     }
-    let rating: *mut Json = node(OBJECT);
-    mep_capacity(rating, o, item);
-    let cap: *mut i8 = if (is(
-        rating,
-        c"rating".as_ptr().cast_mut(),
-        c"-".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        c"".as_ptr().cast_mut()
+    let rating = equipment_rating(object, item);
+    let code = cost_code(&bounded_label(&[item.id(), c"|", &rating], 639), 512);
+    let title = item.text(c"name");
+    let extra = unnamed_ratings(title, &rating);
+    let name = if extra.is_empty() {
+        bounded_label(&[title], 639)
     } else {
-        text(rating, c"rating".as_ptr().cast_mut())
+        bounded_label(&[title, c" (", &extra, c")"], 639)
     };
-    let mut code: [i8; 512] = [0; 512];
-    let mut name: [i8; 640] = [0; 640];
-    let mut key: [i8; 640] = [0; 640];
-    let mut extra: [i8; 384] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let mut old: [i8; 256] = [0; 256];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 640]>(),
-        c"%s|%s".as_ptr().cast_mut(),
-        id(item),
-        cap,
-    );
-    cost_code(
-        &raw mut code as *mut i8,
-        size_of::<[i8; 512]>(),
-        &raw mut key as *mut i8,
-    );
-    let title: *mut i8 = text(item, c"name".as_ptr().cast_mut());
-    {
-        let mut part: *mut i8 = cap;
-        'cycle1: while (*part) != 0 {
-            let end: *mut i8 = strstr(part, c", ".as_ptr().cast_mut());
-            let len: usize = if !end.is_null() {
-                (end.offset_from(part) as usize)
-            } else {
-                strlen(part)
-            };
-            let mut shown: bool = false;
-            {
-                let mut p: *mut i8 = title;
-                while (*p as i32) != 0 && !shown {
-                    shown = _strnicmp(p, part, len) == 0;
-                    p = p.add(1);
-                }
-            }
-            let n: usize = strlen(&raw mut extra as *mut i8);
-            if !shown && n + len + 3usize <= size_of::<[i8; 384]>() {
-                format_utf8!(
-                    ((&raw mut extra) as *mut i8).offset((n as isize)),
-                    (size_of::<[i8; 384]>() - n),
-                    c"%s%.*s".as_ptr().cast_mut(),
-                    (if (n != 0) {
-                        c", ".as_ptr().cast_mut()
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    }),
-                    (len as i32),
-                    part
-                );
-            }
-            if end.is_null() {
-                break 'cycle1;
-            }
-            part = end.offset(2isize);
-        }
+    let category = if code_prefix(item.text(c"category"), c"Mechanical/HVAC") {
+        c"HVAC"
+    } else {
+        c"Plumbing"
+    };
+    if let Some(mut line) = priced_quantity(rows, category, &code, &name, c"ea", 1., cost) {
+        reference_item(&mut line, object);
+        alias_for(&mut line, &bounded_label(&[c"equipment-", item.id()], 255));
     }
-    snprintf(
-        &raw mut name as *mut i8,
-        size_of::<[i8; 640]>(),
-        c"%s%s%s%s".as_ptr().cast_mut(),
-        title,
-        if (*(&raw mut extra as *mut i8) as i32) != 0 {
-            c" (".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        &raw mut extra as *mut i8,
-        if (*(&raw mut extra as *mut i8) as i32) != 0 {
-            c")".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-    );
-    let category: *mut i8 = if (prefix(
-        text(item, c"category".as_ptr().cast_mut()),
-        c"Mechanical/HVAC".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        c"HVAC".as_ptr().cast_mut()
-    } else {
-        c"Plumbing".as_ptr().cast_mut()
-    };
-    let line: *mut Json = quantity(
-        rows,
-        category,
-        &raw mut code as *mut i8,
-        &raw mut name as *mut i8,
-        c"ea".as_ptr().cast_mut(),
-        1.0f64,
-    );
-    rate(line, num(def, c"cost".as_ptr().cast_mut()));
-    cost_ref(line, o);
-    snprintf(
-        &raw mut old as *mut i8,
-        size_of::<[i8; 256]>(),
-        c"equipment-%s".as_ptr().cast_mut(),
-        id(item),
-    );
-    cost_alias(line, &raw mut old as *mut i8);
-    drop(rating);
 }
 
 fn cabinet_price(unit: CabinetUnit<'_>) -> f64 {
@@ -2492,1407 +2425,813 @@ fn kitchen_costs(rows: &mut PlanEdit<'_>, lookup: SurfaceLookup<'_>, level: Opti
     }
 }
 
+/// A render worker prices with its own frozen catalog. Any other thread
+/// outside the editor has no catalog, and leaves the table as it is.
+///
 /// # Safety
 /// The drawing and active catalog stay readable. The optional level is
 /// terminated. The editable cost table must be separate from these inputs.
 #[no_mangle]
 pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *mut i8) {
-    let lookup = unsafe { SurfaceLookup::active(p) };
-    let filter = (!level.is_null()).then(|| unsafe { CStr::from_ptr(level) });
-    kitchen_costs(&mut unsafe { PlanEdit::from_raw(rows) }, lookup, filter);
+    if !editor_available() && !rendering_copy() {
+        return;
+    }
+    // SAFETY: the drawing, catalog and level stay readable for this call.
+    // The table is separate from all three, and lent to this call alone.
+    let (lookup, level, mut rows) = unsafe {
+        (
+            SurfaceLookup::active(p),
+            native_label(level),
+            PlanEdit::from_raw(rows),
+        )
+    };
+    kitchen_costs(&mut rows, lookup, level);
 }
 
-unsafe fn landscape_description(p: *mut Json, r: *mut Json) {
-    let mut note: [i8; 640] = [0; 640];
-    let mut name: [i8; 384] = [0; 384];
-    let code: *mut i8 = text(r, c"code".as_ptr().cast_mut());
-    let n: i32 = num(r, c"areas".as_ptr().cast_mut()) as i32;
-    if n != 0 {
-        let mut count0: [i8; 56] = [0; 56];
-        snprintf(
-            &raw mut count0 as *mut i8,
-            size_of::<[i8; 56]>(),
-            c"%d area%s".as_ptr().cast_mut(),
-            n,
-            if n == 1 {
-                c"".as_ptr().cast_mut()
-            } else {
-                c"s".as_ptr().cast_mut()
-            },
-        );
-        if strcmp(code, c"mulch-beds".as_ptr().cast_mut()) == 0 {
-            snprintf(
-                &raw mut note as *mut i8,
-                size_of::<[i8; 640]>(),
-                c"%s, %.0f sf, includes 10%% settlement".as_ptr().cast_mut(),
-                &raw mut count0 as *mut i8,
-                round(num(r, c"area".as_ptr().cast_mut()) / 144.0f64),
-            );
-        } else if strcmp(code, c"pond-lined".as_ptr().cast_mut()) == 0
-            || strcmp(code, c"sod-region".as_ptr().cast_mut()) == 0
-        {
-            snprintf(
-                &raw mut note as *mut i8,
-                size_of::<[i8; 640]>(),
-                c"%s".as_ptr().cast_mut(),
-                &raw mut count0 as *mut i8,
-            );
+/// Describe the paved areas that share one line.
+fn paving_note(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    row: PlanRef<'_>,
+    areas: i32,
+) -> CString {
+    let plural = if areas == 1 { "" } else { "s" };
+    let count = format!("{areas} area{plural}");
+    let code = row.text(c"code");
+    if code == c"mulch-beds" {
+        let feet = round(row.num(c"area") / 144.);
+        let note = format!("{count}, {feet:.0} sf, includes 10% settlement");
+        return formatted_label(note, 640);
+    }
+    let count = formatted_label(count, 56);
+    if code == c"pond-lined" || code == c"sod-region" {
+        return count;
+    }
+    let surface = row.text(c"surface");
+    let names = library.property(c"site.paved");
+    let mut kinds: Vec<u8> = Vec::new();
+    for kind in row.field(c"kinds").children() {
+        let key = kind.key().unwrap_or_default();
+        if !kinds.is_empty() {
+            kinds.extend(b", ");
+        }
+        kinds.extend(cost_text(names.field(key), c"label", key).to_bytes());
+    }
+    kinds.truncate(383);
+    let kinds = lower_label(CString::new(kinds).unwrap_or_default());
+    let mut volume = CString::default();
+    if code_prefix(surface, c"concrete") || surface == c"gravel" || surface == c"asphalt" {
+        let waste = if surface == c"gravel" { 1.1 } else { 1.05 };
+        let inches = row.num(c"volume") * waste;
+        let (amount, unit) = if plan_units(drawing) >= MM {
+            (inches * pow(0.0254, 3.), "m\u{b3}")
         } else {
-            let mat: *mut i8 = text(r, c"surface".as_ptr().cast_mut());
-            let mut kinds: [i8; 384] = [
-                0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ];
-            let mut volume: [i8; 100] = [
-                0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ];
-            let types: *mut Json = get(r, c"kinds".as_ptr().cast_mut());
-            let defs: *mut Json = property(scene_library().data, c"site.paved".as_ptr().cast_mut());
-            {
-                let mut k: i32 = 0;
-                while k < count(types) {
-                    {
-                        let label: *mut i8 = value(
-                            get(defs, (*at(types, k)).key),
-                            c"label".as_ptr().cast_mut(),
-                            (*at(types, k)).key,
-                        );
-                        let used: usize = strlen(&raw mut kinds as *mut i8);
-                        snprintf(
-                            (&raw mut kinds as *mut i8).offset(used as isize),
-                            size_of::<[i8; 384]>() - used,
-                            c"%s%s".as_ptr().cast_mut(),
-                            if used != 0 {
-                                c", ".as_ptr().cast_mut()
-                            } else {
-                                c"".as_ptr().cast_mut()
-                            },
-                            label,
-                        );
-                    }
-                    k += 1;
-                }
-            }
-            {
-                let mut q: *mut i8 = &raw mut kinds as *mut i8;
-                while (*q) != 0 {
-                    (*q) = tolower((*q as u8) as i32) as i8;
-                    q = q.add(1);
-                }
-            }
-            if (prefix(mat, c"concrete".as_ptr().cast_mut()) as i32) != 0
-                || strcmp(mat, c"gravel".as_ptr().cast_mut()) == 0
-                || strcmp(mat, c"asphalt".as_ptr().cast_mut()) == 0
-            {
-                let inches: f64 = num(r, c"volume".as_ptr().cast_mut())
-                    * (if strcmp(mat, c"gravel".as_ptr().cast_mut()) == 0 {
-                        1.1f64
-                    } else {
-                        1.05f64
-                    });
-                let metric: bool = units(p) >= MM;
-                snprintf(
-                    &raw mut volume as *mut i8,
-                    size_of::<[i8; 100]>(),
-                    c", about %.2f %s".as_ptr().cast_mut(),
-                    if (metric as i32) != 0 {
-                        (inches * pow(0.0254f64, 3.0f64))
-                    } else {
-                        (inches / 46656.0f64)
-                    },
-                    if (metric as i32) != 0 {
-                        c"m\xc2\xb3".as_ptr().cast_mut()
-                    } else {
-                        c"cu yd".as_ptr().cast_mut()
-                    },
-                );
-            }
-            snprintf(
-                &raw mut note as *mut i8,
-                size_of::<[i8; 640]>(),
-                c"%s, %s%s".as_ptr().cast_mut(),
-                &raw mut count0 as *mut i8,
-                &raw mut kinds as *mut i8,
-                &raw mut volume as *mut i8,
-            );
-        }
-        setstr(r, c"notes".as_ptr().cast_mut(), &raw mut note as *mut i8);
-        unset(r, c"areas".as_ptr().cast_mut());
-        unset(r, c"surface".as_ptr().cast_mut());
-        unset(r, c"kinds".as_ptr().cast_mut());
-        unset(r, c"area".as_ptr().cast_mut());
-        unset(r, c"volume".as_ptr().cast_mut());
-    } else if !get(r, c"posts".as_ptr().cast_mut()).is_null() {
-        snprintf(
-            &raw mut note as *mut i8,
-            size_of::<[i8; 640]>(),
-            c"%.0f posts included".as_ptr().cast_mut(),
-            num(r, c"posts".as_ptr().cast_mut()),
-        );
-        setstr(r, c"notes".as_ptr().cast_mut(), &raw mut note as *mut i8);
-        snprintf(
-            &raw mut name as *mut i8,
-            size_of::<[i8; 384]>(),
-            c"Fence, %s, %.0f\" high (installed)".as_ptr().cast_mut(),
-            text(r, c"style".as_ptr().cast_mut()),
-            round(num(r, c"height".as_ptr().cast_mut())),
-        );
-        setstr(
-            r,
-            c"description".as_ptr().cast_mut(),
-            &raw mut name as *mut i8,
-        );
-        unset(r, c"style".as_ptr().cast_mut());
-        unset(r, c"height".as_ptr().cast_mut());
-    } else if !get(r, c"run".as_ptr().cast_mut()).is_null() {
-        snprintf(
-            &raw mut note as *mut i8,
-            size_of::<[i8; 640]>(),
-            c"%g lf".as_ptr().cast_mut(),
-            round((num(r, c"run".as_ptr().cast_mut()) * 100.0f64) / 12.0f64) / 100.0f64,
-        );
-        setstr(r, c"notes".as_ptr().cast_mut(), &raw mut note as *mut i8);
-        unset(r, c"run".as_ptr().cast_mut());
+            (inches / 46656., "cu yd")
+        };
+        volume = formatted_label(format!(", about {amount:.2} {unit}"), 100);
     }
-    if !get(r, c"unitCost".as_ptr().cast_mut()).is_null() {
-        setnum(r, c"labor".as_ptr().cast_mut(), 0.0f64);
-    }
-    setnum(
-        r,
-        c"qty".as_ptr().cast_mut(),
-        round(num(r, c"qty".as_ptr().cast_mut()) * 100.0f64) / 100.0f64,
-    );
+    bounded_label(&[&count, c", ", &kinds, &volume], 639)
 }
 
-unsafe fn selected_landscape(p: *mut Json, rows: *mut Json, scope: *mut Json) {
-    let paved: *mut Json = get(p, c"paved".as_ptr().cast_mut());
-    let fences: *mut Json = get(p, c"fences".as_ptr().cast_mut());
-    let walls: *mut Json = get(p, c"terrainWalls".as_ptr().cast_mut());
-    let t: *mut Json = get(p, c"terrain".as_ptr().cast_mut());
-    let refs: *mut Json = get(scope, c"refs".as_ptr().cast_mut());
-    let mut terrain: bool = scope.is_null();
-    {
-        let mut i: i32 = 0;
-        while i < count(refs) {
-            if is(
-                at(refs, i),
-                c"type".as_ptr().cast_mut(),
-                c"terrain".as_ptr().cast_mut(),
+/// Replace the totals gathered on a landscaping line with its final notes.
+fn landscape_description(library: PlanRef<'_>, drawing: PlanRef<'_>, mut row: PlanEdit<'_>) {
+    let line = row.view();
+    let areas = line.num(c"areas") as i32;
+    if areas != 0 {
+        let note = paving_note(library, drawing, line, areas);
+        row.set_text(c"notes", &note);
+        for key in [c"areas", c"surface", c"kinds", c"area", c"volume"] {
+            row.unset(key);
+        }
+    } else if line.has(c"posts") {
+        let note = format!("{:.0} posts included", line.num(c"posts"));
+        let height = format!(", {:.0}\" high (installed)", round(line.num(c"height")));
+        let name = bounded_label(
+            &[
+                c"Fence, ",
+                line.text(c"style"),
+                &formatted_label(height, 384),
+            ],
+            383,
+        );
+        row.set_text(c"notes", &formatted_label(note, 640));
+        row.set_text(c"description", &name);
+        row.unset(c"style");
+        row.unset(c"height");
+    } else if line.has(c"run") {
+        let feet = round((line.num(c"run") * 100.) / 12.) / 100.;
+        row.set_text(c"notes", &bounded_label(&[&six_digits(feet), c" lf"], 639));
+        row.unset(c"run");
+    }
+    if row.view().has(c"unitCost") {
+        row.set_number(c"labor", 0.);
+    }
+    let qty = round(row.view().num(c"qty") * 100.) / 100.;
+    row.set_number(c"qty", qty);
+}
+
+fn paving_price(material: &CStr) -> f64 {
+    match material.to_bytes() {
+        b"concrete-broom" => 8.5,
+        b"concrete-stamped" => 14.,
+        b"asphalt" => 5.,
+        b"pavers-brick" => 20.,
+        b"pavers-gray" => 17.,
+        b"gravel" => 2.5,
+        b"flagstone" => 24.,
+        b"sand" => 2.,
+        b"dirt" => 1.5,
+        _ => 8.,
+    }
+}
+
+/// Price the selected paving. With the terrain, return the part of the
+/// site that all paving covers, selected or not.
+fn paving_costs(
+    rows: &mut PlanEdit<'_>,
+    lookup: SurfaceLookup<'_>,
+    scope: PlanRef<'_>,
+    terrain: bool,
+) -> f64 {
+    let category = c"Landscaping";
+    let perimeter = lookup.plan.field(c"terrain").field(c"perimeter");
+    let mut covered = 0.;
+    for object in lookup.plan.field(c"paved").children() {
+        let selected = scope_includes(scope, object);
+        if !selected && !terrain {
+            continue;
+        }
+        let area = outline_area(&paving_points(object)).abs();
+        let sf = area / 144.;
+        if terrain
+            && (perimeter.count() < 3
+                || object
+                    .field(c"pts")
+                    .children()
+                    .any(|p| inside_ring(perimeter, p.xy())))
+        {
+            covered += area;
+        }
+        if !selected {
+            continue;
+        }
+        let volume = area * object.number(c"thickness", 3.);
+        let material = site_material(lookup, object);
+        let line = if object.is(c"kind", c"pond") || material == c"water" {
+            priced_quantity(
+                rows,
+                category,
+                c"pond-lined",
+                c"Pond, excavated and lined",
+                c"sf",
+                sf,
+                14.,
+            )
+        } else if object.is(c"kind", c"grass") || material == c"ground-grass" {
+            add_quantity(
+                rows,
+                category,
+                c"sod-region",
+                c"Sod (grass regions)",
+                c"sf",
+                sf,
+            )
+        } else if material == c"mulch" {
+            add_quantity(
+                rows,
+                category,
+                c"mulch-beds",
+                c"Mulch (garden beds and paths)",
+                c"cy",
+                (volume * 1.1) / 46656.,
+            )
+        } else {
+            let known = lookup.library.property(c"site.materials").find_id(material);
+            let label = cost_text(known, c"label", material);
+            priced_quantity(
+                rows,
+                category,
+                &bounded_label(&[c"paving-", material], 255),
+                &bounded_label(&[label, c" paving (installed)"], 255),
+                c"sf",
+                sf,
+                paving_price(material),
+            )
+        };
+        if let Some(mut line) = line {
+            reference_item(&mut line, object);
+            for (key, amount) in [(c"areas", 1.), (c"area", area), (c"volume", volume)] {
+                line.set_number(key, line.view().num(key) + amount);
+            }
+            line.set_text(c"surface", material);
+            line.ensure_object(c"kinds")
+                .set_flag(object.text(c"kind"), true);
+        }
+        if object.is(c"shape", c"line") && object.flag(c"curb") {
+            if let Some(mut curb) = priced_quantity(
+                rows,
+                category,
+                c"curb-6",
+                c"Concrete curb, 6\" (installed)",
+                c"lf",
+                (2. * site_distance(object)) / 12.,
+                22.,
             ) {
-                terrain = true;
+                reference_item(&mut curb, object);
             }
-            i += 1;
         }
     }
-    terrain = (terrain as i32) != 0 && !t.is_null() && (*t).kind == OBJECT;
-    let cat: *mut i8 = c"Landscaping".as_ptr().cast_mut();
-    let mut name: [i8; 256] = [0; 256];
-    let mut code: [i8; 256] = [0; 256];
-    let mut covered: f64 = 0.0f64;
-    let start: i32 = count(rows);
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(paved) {
-            {
-                let o: *mut Json = at(paved, i);
-                let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                let selected: bool = includes_item(scope, o);
-                if !selected && !terrain {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let ring = paving_points(PlanRef::from_raw(o));
-                let area = outline_area(&ring).abs();
-                let sf = area / 144.;
-                if terrain {
-                    let mut within: bool = count(get(t, c"perimeter".as_ptr().cast_mut())) < 3;
-                    {
-                        let mut j: i32 = 0;
-                        'cycle3: while j < count(pts) {
-                            if in_outline(get(t, c"perimeter".as_ptr().cast_mut()), xy(at(pts, j)))
-                            {
-                                within = true;
-                                break 'cycle3;
-                            }
-                            j += 1;
-                        }
-                    }
-                    if within {
-                        covered += area;
-                    }
-                }
-                if !selected {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let volume: f64 = area * number(o, c"thickness".as_ptr().cast_mut(), 3.0f64);
-                let mat: *mut i8 = site_surface(p, o);
-                let mut r: *mut Json = null_mut::<Json>();
-                if (is(o, c"kind".as_ptr().cast_mut(), c"pond".as_ptr().cast_mut()) as i32) != 0
-                    || strcmp(mat, c"water".as_ptr().cast_mut()) == 0
-                {
-                    r = quantity(
-                        rows,
-                        cat,
-                        c"pond-lined".as_ptr().cast_mut(),
-                        c"Pond, excavated and lined".as_ptr().cast_mut(),
-                        c"sf".as_ptr().cast_mut(),
-                        sf,
-                    );
-                    rate(r, 14.0f64);
-                } else if (is(o, c"kind".as_ptr().cast_mut(), c"grass".as_ptr().cast_mut()) as i32)
-                    != 0
-                    || strcmp(mat, c"ground-grass".as_ptr().cast_mut()) == 0
-                {
-                    r = quantity(
-                        rows,
-                        cat,
-                        c"sod-region".as_ptr().cast_mut(),
-                        c"Sod (grass regions)".as_ptr().cast_mut(),
-                        c"sf".as_ptr().cast_mut(),
-                        sf,
-                    );
-                } else if strcmp(mat, c"mulch".as_ptr().cast_mut()) == 0 {
-                    r = quantity(
-                        rows,
-                        cat,
-                        c"mulch-beds".as_ptr().cast_mut(),
-                        c"Mulch (garden beds and paths)".as_ptr().cast_mut(),
-                        c"cy".as_ptr().cast_mut(),
-                        (volume * 1.1f64) / 46656.0f64,
-                    );
-                } else {
-                    let cost: f64 = if strcmp(mat, c"concrete-broom".as_ptr().cast_mut()) == 0 {
-                        8.5f64
-                    } else {
-                        (if strcmp(mat, c"concrete-stamped".as_ptr().cast_mut()) == 0 {
-                            14.0f64
-                        } else {
-                            (if strcmp(mat, c"asphalt".as_ptr().cast_mut()) == 0 {
-                                5.0f64
-                            } else {
-                                (if strcmp(mat, c"pavers-brick".as_ptr().cast_mut()) == 0 {
-                                    20.0f64
-                                } else {
-                                    (if strcmp(mat, c"pavers-gray".as_ptr().cast_mut()) == 0 {
-                                        17.0f64
-                                    } else {
-                                        (if strcmp(mat, c"gravel".as_ptr().cast_mut()) == 0 {
-                                            2.5f64
-                                        } else {
-                                            (if strcmp(mat, c"flagstone".as_ptr().cast_mut()) == 0 {
-                                                24.0f64
-                                            } else {
-                                                (if strcmp(mat, c"sand".as_ptr().cast_mut()) == 0 {
-                                                    2.0f64
-                                                } else {
-                                                    (if strcmp(mat, c"dirt".as_ptr().cast_mut())
-                                                        == 0
-                                                    {
-                                                        1.5f64
-                                                    } else {
-                                                        8.0f64
-                                                    })
-                                                })
-                                            })
-                                        })
-                                    })
-                                })
-                            })
-                        })
-                    };
-                    let label: *mut i8 = value(
-                        find_id(
-                            property(scene_library().data, c"site.materials".as_ptr().cast_mut()),
-                            mat,
-                        ),
-                        c"label".as_ptr().cast_mut(),
-                        mat,
-                    );
-                    snprintf(
-                        &raw mut name as *mut i8,
-                        size_of::<[i8; 256]>(),
-                        c"%s paving (installed)".as_ptr().cast_mut(),
-                        label,
-                    );
-                    snprintf(
-                        &raw mut code as *mut i8,
-                        size_of::<[i8; 256]>(),
-                        c"paving-%s".as_ptr().cast_mut(),
-                        mat,
-                    );
-                    r = quantity(
-                        rows,
-                        cat,
-                        &raw mut code as *mut i8,
-                        &raw mut name as *mut i8,
-                        c"sf".as_ptr().cast_mut(),
-                        sf,
-                    );
-                    rate(r, cost);
-                }
-                if !r.is_null() {
-                    cost_ref(r, o);
-                    setnum(
-                        r,
-                        c"areas".as_ptr().cast_mut(),
-                        num(r, c"areas".as_ptr().cast_mut()) + 1.0f64,
-                    );
-                    setnum(
-                        r,
-                        c"area".as_ptr().cast_mut(),
-                        num(r, c"area".as_ptr().cast_mut()) + area,
-                    );
-                    setnum(
-                        r,
-                        c"volume".as_ptr().cast_mut(),
-                        num(r, c"volume".as_ptr().cast_mut()) + volume,
-                    );
-                    setstr(r, c"surface".as_ptr().cast_mut(), mat);
-                    setbool(
-                        ensure(r, c"kinds".as_ptr().cast_mut(), OBJECT),
-                        text(o, c"kind".as_ptr().cast_mut()),
-                        true,
-                    );
-                }
-                if (is(o, c"shape".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) as i32) != 0
-                    && (flag(o, c"curb".as_ptr().cast_mut()) as i32) != 0
-                {
-                    let curb: *mut Json = quantity(
-                        rows,
-                        cat,
-                        c"curb-6".as_ptr().cast_mut(),
-                        c"Concrete curb, 6\" (installed)".as_ptr().cast_mut(),
-                        c"lf".as_ptr().cast_mut(),
-                        (2.0f64 * site_distance(PlanRef::from_raw(o))) / 12.0f64,
-                    );
-                    rate(curb, 22.0f64);
-                    cost_ref(curb, o);
-                }
-            }
-            i += 1;
+    covered
+}
+
+fn fence_costs(rows: &mut PlanEdit<'_>, lookup: SurfaceLookup<'_>, scope: PlanRef<'_>) {
+    let category = c"Landscaping";
+    let styles = lookup.library.property(c"site.styles");
+    for fence in lookup.plan.field(c"fences").children() {
+        if !scope_includes(scope, fence) {
+            continue;
+        }
+        let style = fence.text(c"style");
+        let path = FencePath::new(fence);
+        let price = match style.to_bytes() {
+            b"picket" => 30.,
+            b"horizontal" => 55.,
+            b"split-rail" => 18.,
+            b"chain-link" => 20.,
+            b"wrought-iron" => 60.,
+            _ => 38.,
+        };
+        let label = cost_text(styles.field(style), c"label", style);
+        let label = lower_label(bounded_label(&[label], 111));
+        if let Some(mut line) = priced_quantity(
+            rows,
+            category,
+            &bounded_label(&[c"fence-", style], 255),
+            &label,
+            c"lf",
+            path.length / 12.,
+            price,
+        ) {
+            let posts = line.view().num(c"posts") + path.posts.len() as f64;
+            let height = fmax(line.view().num(c"height"), fence.num(c"height"));
+            line.set_number(c"posts", posts);
+            line.set_number(c"height", height);
+            line.set_text(c"style", &label);
+            reference_item(&mut line, fence);
+        }
+        if let Some(mut gate) = priced_quantity(
+            rows,
+            category,
+            &bounded_label(&[c"fence-gate-", style], 255),
+            &bounded_label(&[c"Gate (", &label, c", installed)"], 255),
+            c"ea",
+            f64::from(fence.field(c"gates").count()),
+            350.,
+        ) {
+            reference_item(&mut gate, fence);
         }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < count(fences) {
-            {
-                let o: *mut Json = at(fences, i);
-                if !includes_item(scope, o) {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let style: *mut i8 = text(o, c"style".as_ptr().cast_mut());
-                let type_: *mut Json = get(
-                    property(scene_library().data, c"site.styles".as_ptr().cast_mut()),
-                    style,
-                );
-                let mut f: FenceLayout = fence_layout(o);
-                let cost: f64 = (if strcmp(style, c"picket".as_ptr().cast_mut()) == 0 {
-                    30
-                } else {
-                    (if strcmp(style, c"horizontal".as_ptr().cast_mut()) == 0 {
-                        55
-                    } else {
-                        (if strcmp(style, c"split-rail".as_ptr().cast_mut()) == 0 {
-                            18
-                        } else {
-                            (if strcmp(style, c"chain-link".as_ptr().cast_mut()) == 0 {
-                                20
-                            } else {
-                                (if strcmp(style, c"wrought-iron".as_ptr().cast_mut()) == 0 {
-                                    60
-                                } else {
-                                    38
-                                })
-                            })
-                        })
-                    })
-                }) as f64;
-                let mut label: [i8; 112] = [0; 112];
-                snprintf(
-                    &raw mut label as *mut i8,
-                    size_of::<[i8; 112]>(),
-                    c"%s".as_ptr().cast_mut(),
-                    value(type_, c"label".as_ptr().cast_mut(), style),
-                );
-                {
-                    let mut q: *mut i8 = &raw mut label as *mut i8;
-                    while (*q) != 0 {
-                        (*q) = tolower((*q as u8) as i32) as i8;
-                        q = q.add(1);
-                    }
-                }
-                snprintf(
-                    &raw mut code as *mut i8,
-                    size_of::<[i8; 256]>(),
-                    c"fence-%s".as_ptr().cast_mut(),
-                    style,
-                );
-                let line: *mut Json = quantity(
-                    rows,
-                    cat,
-                    &raw mut code as *mut i8,
-                    &raw mut label as *mut i8,
-                    c"lf".as_ptr().cast_mut(),
-                    f.length / 12.0f64,
-                );
-                rate(line, cost);
-                if !line.is_null() {
-                    setnum(
-                        line,
-                        c"posts".as_ptr().cast_mut(),
-                        num(line, c"posts".as_ptr().cast_mut()) + (f.n as f64),
-                    );
-                    setnum(
-                        line,
-                        c"height".as_ptr().cast_mut(),
-                        fmax(
-                            num(line, c"height".as_ptr().cast_mut()),
-                            num(o, c"height".as_ptr().cast_mut()),
-                        ),
-                    );
-                    setstr(
-                        line,
-                        c"style".as_ptr().cast_mut(),
-                        &raw mut label as *mut i8,
-                    );
-                    cost_ref(line, o);
-                }
-                snprintf(
-                    &raw mut code as *mut i8,
-                    size_of::<[i8; 256]>(),
-                    c"fence-gate-%s".as_ptr().cast_mut(),
-                    style,
-                );
-                snprintf(
-                    &raw mut name as *mut i8,
-                    size_of::<[i8; 256]>(),
-                    c"Gate (%s, installed)".as_ptr().cast_mut(),
-                    &raw mut label as *mut i8,
-                );
-                let gate: *mut Json = quantity(
-                    rows,
-                    cat,
-                    &raw mut code as *mut i8,
-                    &raw mut name as *mut i8,
-                    c"ea".as_ptr().cast_mut(),
-                    count(get(o, c"gates".as_ptr().cast_mut())) as f64,
-                );
-                rate(gate, 350.0f64);
-                cost_ref(gate, o);
-                free_fence(&raw mut f);
-            }
-            i += 1;
-        }
-    }
-    let held = if terrain && count(walls) != 0 {
-        acquire_terrain(PlanRef::from_raw(p))
+}
+
+/// The exposed face of a terrain wall, in square feet. Without a survey
+/// the ground is level.
+fn wall_face(ground: Option<&TerrainOwner>, wall: PlanRef<'_>, grade: f64) -> f64 {
+    let field = ground.map_or(null_mut(), TerrainOwner::as_ptr);
+    // SAFETY: no scene is supplied, so this only measures. The survey and
+    // wall stay borrowed for the call, which reads both and keeps neither.
+    let area = unsafe { terrain_wall(null_mut(), field, wall.as_ptr().cast_mut(), grade) };
+    area / 144.
+}
+
+/// An unselected retaining wall still adds what the graded site needs
+/// beyond its level face. The survey is only read if there is a wall.
+fn terrain_wall_costs(
+    rows: &mut PlanEdit<'_>,
+    drawing: PlanRef<'_>,
+    scope: PlanRef<'_>,
+    terrain: bool,
+    survey: impl FnOnce() -> Option<TerrainOwner>,
+) {
+    let category = c"Landscaping";
+    let walls = drawing.field(c"terrainWalls");
+    let ground = if terrain && walls.count() != 0 {
+        survey()
     } else {
         None
     };
-    let field = held.as_ref().map_or(null_mut(), TerrainOwner::as_ptr);
-    {
-        let mut i: i32 = 0;
-        'cycle6: while i < count(walls) {
-            {
-                let o: *mut Json = at(walls, i);
-                let selected: bool = includes_item(scope, o);
-                let retaining: bool = is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"retaining".as_ptr().cast_mut(),
-                );
-                if !selected && !((terrain as i32) != 0 && (retaining as i32) != 0) {
-                    {
-                        i += 1;
-                        continue 'cycle6;
-                    }
-                }
-                let run: f64 = site_distance(PlanRef::from_raw(o));
-                let mut r: *mut Json = null_mut::<Json>();
-                if is(o, c"kind".as_ptr().cast_mut(), c"curb".as_ptr().cast_mut()) {
-                    r = quantity(
-                        rows,
-                        cat,
-                        c"curb-landscape".as_ptr().cast_mut(),
-                        c"Landscape curb, concrete (installed)".as_ptr().cast_mut(),
-                        c"lf".as_ptr().cast_mut(),
-                        run / 12.0f64,
-                    );
-                    rate(r, 18.0f64);
-                } else {
-                    let mut sf: f64 =
-                        terrain_wall(null_mut::<Scene>(), field, o, grade_height(p)) / 144.0f64;
-                    if !selected {
-                        sf = round(sf * 100.0f64) / 100.0f64
-                            - round(
-                                (terrain_wall(
-                                    null_mut::<Scene>(),
-                                    null_mut::<TerrainField>(),
-                                    o,
-                                    grade_height(p),
-                                ) / 144.0f64)
-                                    * 100.0f64,
-                            ) / 100.0f64;
-                    }
-                    if retaining {
-                        r = quantity(
-                            rows,
-                            cat,
-                            c"retaining-wall".as_ptr().cast_mut(),
-                            c"Retaining wall".as_ptr().cast_mut(),
-                            c"sf".as_ptr().cast_mut(),
-                            sf,
-                        );
-                    } else {
-                        r = quantity(
-                            rows,
-                            cat,
-                            c"terrain-wall".as_ptr().cast_mut(),
-                            c"Terrain Wall, concrete (installed)".as_ptr().cast_mut(),
-                            c"sf".as_ptr().cast_mut(),
-                            sf,
-                        );
-                        rate(r, 32.0f64);
-                    }
-                    if !r.is_null() {
-                        setnum(
-                            r,
-                            c"run".as_ptr().cast_mut(),
-                            num(r, c"run".as_ptr().cast_mut()) + run,
-                        );
-                    }
-                }
-                cost_ref(r, o);
-            }
-            i += 1;
+    let grade = site_grade(drawing);
+    for wall in walls.children() {
+        let selected = scope_includes(scope, wall);
+        let retaining = wall.is(c"kind", c"retaining");
+        if !selected && !(terrain && retaining) {
+            continue;
         }
-    }
-    if terrain {
-        let b: Bounds = site_bounds(p);
-        let wh: V = sub(b.hi, b.lo);
-        let mut area: f64 = if count(get(t, c"perimeter".as_ptr().cast_mut())) >= 3 {
-            polygon_area(PlanRef::from_raw(get(t, c"perimeter".as_ptr().cast_mut())))
-        } else {
-            (wh.x * wh.y)
-        };
-        let library = unsafe { PlanRef::from_raw(scene_library().data) };
-        for ring in building_footprints(library, unsafe { PlanRef::from_raw(p) }) {
-            area -= outline_area(&ring).abs();
-        }
-        rate(
-            quantity(
+        let run = site_distance(wall);
+        let line = if wall.is(c"kind", c"curb") {
+            priced_quantity(
                 rows,
-                cat,
-                c"grading-rough".as_ptr().cast_mut(),
-                c"Rough grading".as_ptr().cast_mut(),
-                c"sf".as_ptr().cast_mut(),
-                area / 144.0f64,
-            ),
-            0.6f64,
-        );
-        let soil: *mut Json = quantity(
-            rows,
-            cat,
-            c"topsoil-4in".as_ptr().cast_mut(),
-            c"Topsoil, 4\"".as_ptr().cast_mut(),
-            c"cy".as_ptr().cast_mut(),
-            ((area - covered) * 4.0f64 * 1.1f64) / 46656.0f64,
-        );
-        if !soil.is_null() {
-            setstr(
-                soil,
-                c"notes".as_ptr().cast_mut(),
-                c"Includes 10% settlement".as_ptr().cast_mut(),
-            );
-        }
-        quantity(
-            rows,
-            cat,
-            c"lawn-sod".as_ptr().cast_mut(),
-            c"Sod / seeded lawn".as_ptr().cast_mut(),
-            c"sf".as_ptr().cast_mut(),
-            (area - covered) / 144.0f64,
-        );
-    }
-    {
-        let mut i: i32 = count(rows) - 1;
-        while i >= start {
-            {
-                landscape_description(p, at(rows, i));
-                if num(at(rows, i), c"qty".as_ptr().cast_mut()) <= 0.0f64 {
-                    remove_at(rows, i);
-                }
+                category,
+                c"curb-landscape",
+                c"Landscape curb, concrete (installed)",
+                c"lf",
+                run / 12.,
+                18.,
+            )
+        } else {
+            let mut sf = wall_face(ground.as_ref(), wall, grade);
+            if !selected {
+                let level = wall_face(None, wall, grade);
+                sf = round(sf * 100.) / 100. - round(level * 100.) / 100.;
             }
-            i -= 1;
+            let mut line = if retaining {
+                add_quantity(
+                    rows,
+                    category,
+                    c"retaining-wall",
+                    c"Retaining wall",
+                    c"sf",
+                    sf,
+                )
+            } else {
+                priced_quantity(
+                    rows,
+                    category,
+                    c"terrain-wall",
+                    c"Terrain Wall, concrete (installed)",
+                    c"sf",
+                    sf,
+                    32.,
+                )
+            };
+            if let Some(line) = line.as_mut() {
+                line.set_number(c"run", line.view().num(c"run") + run);
+            }
+            line
+        };
+        if let Some(mut line) = line {
+            reference_item(&mut line, wall);
         }
     }
 }
 
-unsafe fn run_cost(p: *mut Json, rows: *mut Json, o: *mut Json, tees: i32) {
-    let info: *mut Json = run_info(o);
-    let mat: *mut Json = run_material(o);
-    let duct: bool = is(
-        info,
-        c"family".as_ptr().cast_mut(),
-        c"duct".as_ptr().cast_mut(),
-    );
-    let rect: bool = (duct as i32) != 0
-        && (is(o, c"shape".as_ptr().cast_mut(), c"rect".as_ptr().cast_mut()) as i32) != 0
-        && !is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"flex-duct".as_ptr().cast_mut(),
-        );
-    let cat: *mut i8 = if (duct as i32) != 0 {
-        c"HVAC".as_ptr().cast_mut()
+fn grading_costs(
+    rows: &mut PlanEdit<'_>,
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    covered: f64,
+) {
+    let category = c"Landscaping";
+    let perimeter = drawing.field(c"terrain").field(c"perimeter");
+    let mut area = if perimeter.count() >= 3 {
+        polygon_area(perimeter)
     } else {
-        c"Plumbing".as_ptr().cast_mut()
+        let site = site_extent(library, drawing, false);
+        let size = sub(site.hi, site.lo);
+        size.x * size.y
     };
-    let material: *mut i8 = text(mat, c"label".as_ptr().cast_mut());
-    let size: f64 = num(o, c"size".as_ptr().cast_mut());
-    let height: f64 = number(o, c"ductHeight".as_ptr().cast_mut(), 8.0f64);
-    if info.is_null() || mat.is_null() || size <= 0.0f64 {
+    for ring in building_footprints(library, drawing) {
+        area -= outline_area(&ring).abs();
+    }
+    priced_quantity(
+        rows,
+        category,
+        c"grading-rough",
+        c"Rough grading",
+        c"sf",
+        area / 144.,
+        0.6,
+    );
+    if let Some(mut soil) = add_quantity(
+        rows,
+        category,
+        c"topsoil-4in",
+        c"Topsoil, 4\"",
+        c"cy",
+        ((area - covered) * 4. * 1.1) / 46656.,
+    ) {
+        soil.set_text(c"notes", c"Includes 10% settlement");
+    }
+    add_quantity(
+        rows,
+        category,
+        c"lawn-sod",
+        c"Sod / seeded lawn",
+        c"sf",
+        (area - covered) / 144.,
+    );
+}
+
+fn selected_landscape(
+    inputs: CostInputs<'_>,
+    drawing: PlanRef<'_>,
+    rows: &mut PlanEdit<'_>,
+    scope: PlanRef<'_>,
+) {
+    let library = inputs.library;
+    let terrain = drawing.field(c"terrain").kind() == OBJECT
+        && (scope.is_null()
+            || scope
+                .field(c"refs")
+                .children()
+                .any(|row| row.is(c"type", c"terrain")));
+    let lookup = SurfaceLookup {
+        plan: drawing,
+        library,
+        loaded: library,
+    };
+    let start = rows.view().count();
+    let covered = paving_costs(rows, lookup, scope, terrain);
+    fence_costs(rows, lookup, scope);
+    terrain_wall_costs(rows, drawing, scope, terrain, || inputs.terrain(drawing));
+    if terrain {
+        grading_costs(rows, library, drawing, covered);
+    }
+    for i in (start..rows.view().count()).rev() {
+        landscape_description(library, drawing, rows.at(i));
+        if rows.view().at(i).num(c"qty") <= 0. {
+            rows.remove(i);
+        }
+    }
+}
+
+fn run_cost(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    rows: &mut PlanEdit<'_>,
+    run: PlanRef<'_>,
+    tees: i32,
+) {
+    let info = run_definition(library, run);
+    let stock = pipe_material_spec(library, run);
+    let size = run.num(c"size");
+    if info.is_null() || stock.is_null() || size <= 0. {
         return;
     }
-    let scale: f64 = if (rect as i32) != 0 {
-        ((run_width(o) + height) / 14.0f64)
+    let duct = info.is(c"family", c"duct");
+    let rect = duct && run.is(c"shape", c"rect") && !run.is(c"kind", c"flex-duct");
+    let category = if duct { c"HVAC" } else { c"Plumbing" };
+    let material = stock.text(c"label");
+    let system = info.text(c"label");
+    let display = bounded_label(&[&run_size_text(library, run, false)], 79);
+    let (scale, nominal) = if rect {
+        let width = outside_width(library, run);
+        let height = run.number(c"ductHeight", 8.);
+        let nominal = bounded_label(&[&six_digits(width), c"x", &six_digits(height)], 63);
+        ((width + height) / 14., nominal)
+    } else if duct {
+        (size / 6., six_digits(size))
     } else {
-        (if (duct as i32) != 0 {
-            (size / 6.0f64)
-        } else {
-            pow(size / 0.5f64, 0.85f64)
-        })
+        (pow(size / 0.5, 0.85), six_digits(size))
     };
-    let mut nominal: [i8; 64] = [0; 64];
-    let mut display: [i8; 80] = [0; 80];
-    let mut name: [i8; 512] = [0; 512];
-    let mut raw: [i8; 320] = [0; 320];
-    let mut legacy: [i8; 320] = [0; 320];
-    let mut code: [i8; 320] = [0; 320];
-    let mut fitting: [i8; 384] = [0; 384];
-    copy_label(
-        &mut display,
-        &run_size_text(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(o),
-            false,
-        ),
-    );
-    if rect {
-        snprintf(
-            &raw mut nominal as *mut i8,
-            size_of::<[i8; 64]>(),
-            c"%.6gx%.6g".as_ptr().cast_mut(),
-            run_width(o),
-            height,
-        );
+    let cents = |price: f64| round(price * 100.) / 100.;
+
+    let (code, name, legacy) = if duct {
+        let key = bounded_label(&[c"duct|", info.id(), c"|", &display], 319);
+        let title = lower_label(bounded_label(&[info.text(c"title")], 127));
+        (
+            cost_code(&key, 320),
+            bounded_label(&[&display, c" ", &title, c" (", material, c")"], 511),
+            bounded_label(
+                &[c"duct-", info.id(), c"-", stock.id(), c"-", &nominal],
+                319,
+            ),
+        )
     } else {
-        snprintf(
-            &raw mut nominal as *mut i8,
-            size_of::<[i8; 64]>(),
-            c"%.6g".as_ptr().cast_mut(),
-            size,
-        );
-    }
-    if duct {
-        snprintf(
-            &raw mut raw as *mut i8,
-            size_of::<[i8; 320]>(),
-            c"duct|%s|%s".as_ptr().cast_mut(),
-            id(info),
-            &raw mut display as *mut i8,
-        );
-        cost_code(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 320]>(),
-            &raw mut raw as *mut i8,
-        );
-        let mut title: [i8; 128] = [0; 128];
-        snprintf(
-            &raw mut title as *mut i8,
-            size_of::<[i8; 128]>(),
-            c"%s".as_ptr().cast_mut(),
-            text(info, c"title".as_ptr().cast_mut()),
-        );
-        {
-            let mut s: *mut i8 = &raw mut title as *mut i8;
-            while (*s) != 0 {
-                (*s) = tolower((*s as u8) as i32) as i8;
-                s = s.add(1);
-            }
-        }
-        snprintf(
-            &raw mut name as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"%s %s (%s)".as_ptr().cast_mut(),
-            &raw mut display as *mut i8,
-            &raw mut title as *mut i8,
-            material,
-        );
-        snprintf(
-            &raw mut legacy as *mut i8,
-            size_of::<[i8; 320]>(),
-            c"duct-%s-%s-%s".as_ptr().cast_mut(),
-            id(info),
-            id(mat),
-            &raw mut nominal as *mut i8,
-        );
-    } else {
-        snprintf(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 320]>(),
-            c"pipe-%s-%s-%s".as_ptr().cast_mut(),
-            id(info),
-            id(mat),
-            &raw mut nominal as *mut i8,
-        );
-        snprintf(
-            &raw mut name as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"%s %s pipe - %s".as_ptr().cast_mut(),
-            &raw mut display as *mut i8,
-            material,
-            text(info, c"label".as_ptr().cast_mut()),
-        );
-        snprintf(
-            &raw mut legacy as *mut i8,
-            size_of::<[i8; 320]>(),
-            c"pipe-%s-%.4g".as_ptr().cast_mut(),
-            id(info),
-            size,
-        );
-    }
-    let line: *mut Json = quantity(
-        rows,
-        cat,
-        &raw mut code as *mut i8,
-        &raw mut name as *mut i8,
-        c"lf".as_ptr().cast_mut(),
-        run_length(p, o) / 12.0f64,
-    );
-    if !line.is_null() {
-        setbool(line, c"roundRun".as_ptr().cast_mut(), true);
-        cost_alias(line, &raw mut legacy as *mut i8);
+        (
+            bounded_label(
+                &[c"pipe-", info.id(), c"-", stock.id(), c"-", &nominal],
+                319,
+            ),
+            bounded_label(&[&display, c" ", material, c" pipe - ", system], 511),
+            bounded_label(&[c"pipe-", info.id(), c"-", &four_digits(size)], 319),
+        )
+    };
+    let feet = run_distance(drawing, run) / 12.;
+    if let Some(mut line) = add_quantity(rows, category, &code, &name, c"lf", feet) {
+        line.set_flag(c"roundRun", true);
+        alias_for(&mut line, &legacy);
         if duct {
-            snprintf(
-                &raw mut legacy as *mut i8,
-                size_of::<[i8; 320]>(),
-                c"duct-%s-%.4g".as_ptr().cast_mut(),
-                id(info),
-                size,
-            );
-            setstr(
-                line,
-                c"olderCode".as_ptr().cast_mut(),
-                &raw mut legacy as *mut i8,
-            );
+            let older = bounded_label(&[c"duct-", info.id(), c"-", &four_digits(size)], 319);
+            line.set_text(c"olderCode", &older);
         }
-        cost_ref(line, o);
-        rate(
-            line,
-            round(num(mat, c"costPerFt".as_ptr().cast_mut()) * scale * 100.0f64) / 100.0f64,
-        );
+        reference_item(&mut line, run);
+        line.set_number(c"unitCost", cents(stock.num(c"costPerFt") * scale));
     }
-    snprintf(
-        &raw mut legacy as *mut i8,
-        size_of::<[i8; 320]>(),
-        c"elbow-%s-%s".as_ptr().cast_mut(),
-        id(mat),
-        &raw mut nominal as *mut i8,
-    );
+
+    let mut fitting = |code: &CStr, name: &CStr, legacy: &CStr, count: i32, price: f64| {
+        if let Some(mut line) = add_quantity(rows, category, code, name, c"ea", f64::from(count)) {
+            alias_for(&mut line, legacy);
+            reference_item(&mut line, run);
+            line.set_number(c"unitCost", price);
+        }
+    };
+    // SAFETY: the run stays borrowed for the call, which only reads it.
+    let elbows = unsafe { run_elbows(run.as_ptr().cast_mut()) };
+    let legacy = bounded_label(&[c"elbow-", stock.id(), c"-", &nominal], 319);
     if duct {
-        snprintf(
-            &raw mut fitting as *mut i8,
-            size_of::<[i8; 384]>(),
-            c"%s-elbow".as_ptr().cast_mut(),
-            &raw mut code as *mut i8,
-        );
-        snprintf(
-            &raw mut name as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"%s duct elbow".as_ptr().cast_mut(),
-            &raw mut display as *mut i8,
+        fitting(
+            &bounded_label(&[&code, c"-elbow"], 383),
+            &bounded_label(&[&display, c" duct elbow"], 511),
+            &legacy,
+            elbows,
+            cents(if rect { 22. } else { 9. } * scale),
         );
     } else {
-        strcpy(&raw mut fitting as *mut i8, &raw mut legacy as *mut i8);
-        snprintf(
-            &raw mut name as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"%s %s 90\xc2\xb0 elbow - %s".as_ptr().cast_mut(),
-            &raw mut display as *mut i8,
-            material,
-            text(info, c"label".as_ptr().cast_mut()),
+        fitting(
+            &legacy,
+            &bounded_label(
+                &[&display, c" ", material, c" 90\u{b0} elbow - ", system],
+                511,
+            ),
+            &legacy,
+            elbows,
+            cents(1.6 * pow(size / 0.5, 1.1)),
         );
     }
-    let elbow: *mut Json = quantity(
-        rows,
-        cat,
-        &raw mut fitting as *mut i8,
-        &raw mut name as *mut i8,
-        c"ea".as_ptr().cast_mut(),
-        run_elbows(o) as f64,
-    );
-    cost_alias(elbow, &raw mut legacy as *mut i8);
-    cost_ref(elbow, o);
-    rate(
-        elbow,
-        round(
-            (if (duct as i32) != 0 {
-                (((if (rect as i32) != 0 { 22 } else { 9 }) as f64) * scale)
-            } else {
-                (1.6f64 * pow(size / 0.5f64, 1.1f64))
-            }) * 100.0f64,
-        ) / 100.0f64,
-    );
-    snprintf(
-        &raw mut legacy as *mut i8,
-        size_of::<[i8; 320]>(),
-        c"tee-%s-%s".as_ptr().cast_mut(),
-        id(mat),
-        &raw mut nominal as *mut i8,
-    );
+    let legacy = bounded_label(&[c"tee-", stock.id(), c"-", &nominal], 319);
     if duct {
-        snprintf(
-            &raw mut raw as *mut i8,
-            size_of::<[i8; 320]>(),
-            c"duct-tee-%s".as_ptr().cast_mut(),
-            &raw mut display as *mut i8,
-        );
-        cost_code(
-            &raw mut fitting as *mut i8,
-            size_of::<[i8; 384]>(),
-            &raw mut raw as *mut i8,
-        );
-        snprintf(
-            &raw mut name as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"%s duct takeoff / tee".as_ptr().cast_mut(),
-            &raw mut display as *mut i8,
+        fitting(
+            &cost_code(&bounded_label(&[c"duct-tee-", &display], 319), 384),
+            &bounded_label(&[&display, c" duct takeoff / tee"], 511),
+            &legacy,
+            tees,
+            14.,
         );
     } else {
-        strcpy(&raw mut fitting as *mut i8, &raw mut legacy as *mut i8);
-        snprintf(
-            &raw mut name as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"%s %s tee".as_ptr().cast_mut(),
-            &raw mut display as *mut i8,
-            material,
+        fitting(
+            &legacy,
+            &bounded_label(&[&display, c" ", material, c" tee"], 511),
+            &legacy,
+            tees,
+            round(240. * pow(size / 0.5, 1.1)) / 100.,
         );
     }
-    let tee: *mut Json = quantity(
-        rows,
-        cat,
-        &raw mut fitting as *mut i8,
-        &raw mut name as *mut i8,
-        c"ea".as_ptr().cast_mut(),
-        tees as f64,
-    );
-    cost_alias(tee, &raw mut legacy as *mut i8);
-    cost_ref(tee, o);
-    rate(
-        tee,
-        if (duct as i32) != 0 {
-            14.0f64
-        } else {
-            (round(240.0f64 * pow(size / 0.5f64, 1.1f64)) / 100.0f64)
-        },
-    );
 }
 
-unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
-    let groups: [*mut i8; 7] = [
-        c"objects".as_ptr().cast_mut(),
-        c"roofPlanes".as_ptr().cast_mut(),
-        c"stairs".as_ptr().cast_mut(),
-        c"beams".as_ptr().cast_mut(),
-        c"mepRuns".as_ptr().cast_mut(),
-        c"decks".as_ptr().cast_mut(),
-        c"slabs".as_ptr().cast_mut(),
-    ];
-    let mut steep: f64 = 0.0f64;
-    let mut low: f64 = 0.0f64;
-    let mut wrap: f64 = 0.0f64;
-    let mut soffit: f64 = 0.0f64;
-    let mut gravel: bool = false;
-    roof_supplies(p, rows, level);
-    let lookup = SurfaceLookup::active(p);
-    let filter = (!level.is_null()).then(|| CStr::from_ptr(level));
-    kitchen_costs(&mut PlanEdit::from_raw(rows), lookup, filter);
-    plant_costs(
-        &mut PlanEdit::from_raw(rows),
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(p),
-        (!level.is_null()).then(|| CStr::from_ptr(level)),
-    );
-    let (junctions, _) = run_connections(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(p),
-        (!level.is_null()).then(|| std::ffi::CStr::from_ptr(level)),
-        PlanRef::empty(),
-    );
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let a: *mut Json = get(p, groups[k as usize]);
-                {
-                    let mut i: i32 = 0;
-                    'cycle3: while i < count(a) {
-                        {
-                            let o: *mut Json = at(a, i);
-                            if !level.is_null() && !is(o, c"levelId".as_ptr().cast_mut(), level) {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let mut code: [i8; 256] = [0; 256];
-                            let mut name: [i8; 256] = [0; 256];
-                            'cases4: {
-                                match k {
-                                    0 => {
-                                        if !cabinet_type(o).is_null() {
-                                            break 'cases4;
-                                        }
-                                        let item: *mut Json = definition(scene_library(), o);
-                                        let cost: *mut Json =
-                                            get(item, c"price".as_ptr().cast_mut());
-                                        if !get(item, c"plant".as_ptr().cast_mut()).is_null()
-                                            || !get(item, c"electrical".as_ptr().cast_mut())
-                                                .is_null()
-                                        {
-                                            break 'cases4;
-                                        }
-                                        let cat: *mut i8 =
-                                            text(item, c"category".as_ptr().cast_mut());
-                                        if !get(item, c"fx".as_ptr().cast_mut()).is_null() {
-                                            let fx: *mut Json =
-                                                get(item, c"fx".as_ptr().cast_mut());
-                                            let category: *mut i8 = if (is(
-                                                fx,
-                                                c"kind".as_ptr().cast_mut(),
-                                                c"Appliance".as_ptr().cast_mut(),
-                                            )
-                                                as i32)
-                                                != 0
-                                            {
-                                                c"Appliance".as_ptr().cast_mut()
-                                            } else {
-                                                (if (is(
-                                                    fx,
-                                                    c"kind".as_ptr().cast_mut(),
-                                                    c"Lighting".as_ptr().cast_mut(),
-                                                )
-                                                    as i32)
-                                                    != 0
-                                                {
-                                                    c"Electrical".as_ptr().cast_mut()
-                                                } else {
-                                                    c"Fixtures".as_ptr().cast_mut()
-                                                })
-                                            };
-                                            let line: *mut Json = quantity(
-                                                rows,
-                                                category,
-                                                id(item),
-                                                text(item, c"name".as_ptr().cast_mut()),
-                                                c"ea".as_ptr().cast_mut(),
-                                                1.0f64,
-                                            );
-                                            cost_ref(line, o);
-                                            rate(line, num(fx, c"cost".as_ptr().cast_mut()));
-                                            if !line.is_null() {
-                                                setstr(
-                                                    line,
-                                                    c"notes".as_ptr().cast_mut(),
-                                                    text(fx, c"spec".as_ptr().cast_mut()),
-                                                );
-                                            }
-                                            break 'cases4;
-                                        }
-                                        if !get(item, c"mep".as_ptr().cast_mut()).is_null() {
-                                            equipment_cost(rows, o, item);
-                                            break 'cases4;
-                                        }
-                                        if structure_kind(o) == 2 {
-                                            soffit += fmax(
-                                                num(o, c"width".as_ptr().cast_mut()),
-                                                num(o, c"depth".as_ptr().cast_mut()),
-                                            );
-                                            break 'cases4;
-                                        }
-                                        if structure_kind(o) == 1 {
-                                            let key: *mut i8 =
-                                                text(o, c"catalogId".as_ptr().cast_mut());
-                                            let cost0: f64 = (if strcmp(
-                                                key,
-                                                c"col-square-post".as_ptr().cast_mut(),
-                                            ) == 0
-                                            {
-                                                48
-                                            } else {
-                                                (if strcmp(key, c"col-round".as_ptr().cast_mut())
-                                                    == 0
-                                                {
-                                                    185
-                                                } else {
-                                                    (if strcmp(
-                                                        key,
-                                                        c"col-craftsman".as_ptr().cast_mut(),
-                                                    ) == 0
-                                                    {
-                                                        340
-                                                    } else {
-                                                        (if strcmp(
-                                                            key,
-                                                            c"col-tuscan".as_ptr().cast_mut(),
-                                                        ) == 0
-                                                        {
-                                                            420
-                                                        } else {
-                                                            150
-                                                        })
-                                                    })
-                                                })
-                                            })
-                                                as f64;
-                                            let mut height: [i8; 64] = [0; 64];
-                                            plan_length(
-                                                &raw mut height as *mut i8,
-                                                num(o, c"height".as_ptr().cast_mut()),
-                                                p,
-                                            );
-                                            format_utf8!(
-                                                ((&raw mut name) as *mut i8),
-                                                size_of::<[i8; 256]>(),
-                                                c"%.164s, %s tall".as_ptr().cast_mut(),
-                                                value(
-                                                    item,
-                                                    c"name".as_ptr().cast_mut(),
-                                                    c"Column".as_ptr().cast_mut()
-                                                ),
-                                                ((&raw mut height) as *mut i8)
-                                            );
-                                            format_utf8!(
-                                                ((&raw mut code) as *mut i8),
-                                                size_of::<[i8; 256]>(),
-                                                c"column-%.204s".as_ptr().cast_mut(),
-                                                key
-                                            );
-                                            rate(
-                                                quantity(
-                                                    rows,
-                                                    c"Structure".as_ptr().cast_mut(),
-                                                    &raw mut code as *mut i8,
-                                                    &raw mut name as *mut i8,
-                                                    c"ea".as_ptr().cast_mut(),
-                                                    1.0f64,
-                                                ),
-                                                cost0,
-                                            );
-                                            break 'cases4;
-                                        }
-                                        format_utf8!(
-                                            ((&raw mut name) as *mut i8),
-                                            size_of::<[i8; 256]>(),
-                                            c"%.*s".as_ptr().cast_mut(),
-                                            (clamp(
-                                                (strcspn(cat, c"/".as_ptr().cast_mut()) as f64),
-                                                0.0f64,
-                                                240.0f64
-                                            ) as i32),
-                                            cat
-                                        );
-                                        if strcmp(
-                                            &raw mut name as *mut i8,
-                                            c"Shapes".as_ptr().cast_mut(),
-                                        ) == 0
-                                        {
-                                            {
-                                                i += 1;
-                                                continue 'cycle3;
-                                            }
-                                        }
-                                        snprintf(
-                                            &raw mut code as *mut i8,
-                                            size_of::<[i8; 256]>(),
-                                            c"object/%s".as_ptr().cast_mut(),
-                                            text(o, c"catalogId".as_ptr().cast_mut()),
-                                        );
-                                        let r: *mut Json = quantity(
-                                            rows,
-                                            if (*(&raw mut name as *mut i8) as i32) != 0 {
-                                                (&raw mut name as *mut i8)
-                                            } else {
-                                                c"Objects".as_ptr().cast_mut()
-                                            },
-                                            &raw mut code as *mut i8,
-                                            value(
-                                                item,
-                                                c"name".as_ptr().cast_mut(),
-                                                text(o, c"catalogId".as_ptr().cast_mut()),
-                                            ),
-                                            c"ea".as_ptr().cast_mut(),
-                                            1.0f64,
-                                        );
-                                        cost_ref(r, o);
-                                        if !r.is_null() && !cost.is_null() {
-                                            rate(r, num(cost, c"unitCost".as_ptr().cast_mut()));
-                                            setnum(
-                                                r,
-                                                c"labor".as_ptr().cast_mut(),
-                                                num(cost, c"labor".as_ptr().cast_mut()),
-                                            );
-                                        }
-                                        break 'cases4;
-                                    }
-                                    1 => {
-                                        let pitch: f64 = num(o, c"pitch".as_ptr().cast_mut());
-                                        let sq: f64 =
-                                            ((plane_footprint_area(PlanRef::from_raw(o))
-                                                * hypot(1.0f64, pitch / 12.0f64))
-                                                / 14400.0f64)
-                                                * 1.1f64;
-                                        if pitch < 2.0f64 {
-                                            low += sq;
-                                            {
-                                                let place = &raw mut gravel;
-                                                *place = ((*place as i32)
-                                                    | (is(
-                                                        o,
-                                                        c"material".as_ptr().cast_mut(),
-                                                        c"roof-gravel".as_ptr().cast_mut(),
-                                                    )
-                                                        as i32))
-                                                    != 0;
-                                                *place
-                                            };
-                                        } else {
-                                            steep += sq;
-                                        }
-                                        break 'cases4;
-                                    }
-                                    2 => {
-                                        stair_cost(
-                                            &mut PlanEdit::from_raw(rows),
-                                            PlanRef::from_raw(p),
-                                            PlanRef::from_raw(o),
-                                        );
-                                        break 'cases4;
-                                    }
-                                    3 => {
-                                        let d: f64 = num(o, c"depth".as_ptr().cast_mut());
-                                        let plies: f64 = num(o, c"plies".as_ptr().cast_mut());
-                                        let beam = PlanRef::from_raw(o);
-                                        let size = nominal_beam_size(beam);
-                                        let price: [f64; 5] =
-                                            [0.7f64, 1.05f64, 1.35f64, 1.75f64, 2.4f64];
-                                        if size != 0 {
-                                            snprintf(
-                                                &raw mut code as *mut i8,
-                                                size_of::<[i8; 256]>(),
-                                                c"beam-%.0f-2x%d".as_ptr().cast_mut(),
-                                                plies,
-                                                size,
-                                            );
-                                        } else {
-                                            snprintf(
-                                                &raw mut code as *mut i8,
-                                                size_of::<[i8; 256]>(),
-                                                c"beam-%.6gx%.6g".as_ptr().cast_mut(),
-                                                num(o, c"width".as_ptr().cast_mut()),
-                                                d,
-                                            );
-                                        }
-                                        copy_label(&mut name, &beam_description(beam, false));
-                                        rate(
-                                            quantity(
-                                                rows,
-                                                c"Framing".as_ptr().cast_mut(),
-                                                &raw mut code as *mut i8,
-                                                &raw mut name as *mut i8,
-                                                c"lf".as_ptr().cast_mut(),
-                                                ceil(length(vec(o)) / 12.0f64 - 1e-06f64),
-                                            ),
-                                            if size != 0 {
-                                                (plies * price[(size / 2 - 2) as usize])
-                                            } else {
-                                                (round(
-                                                    num(o, c"width".as_ptr().cast_mut())
-                                                        * d
-                                                        * 7.5f64,
-                                                ) / 100.0f64)
-                                            },
-                                        );
-                                        if is(
-                                            o,
-                                            c"material".as_ptr().cast_mut(),
-                                            c"drywall".as_ptr().cast_mut(),
-                                        ) {
-                                            wrap += (length(vec(o))
-                                                * (num(o, c"width".as_ptr().cast_mut())
-                                                    + 2.0f64 * d))
-                                                / 144.0f64;
-                                        }
-                                        break 'cases4;
-                                    }
-                                    4 => {
-                                        run_cost(
-                                            p,
-                                            rows,
-                                            o,
-                                            tee_count(
-                                                junctions
-                                                    .get(i as usize)
-                                                    .copied()
-                                                    .unwrap_or_default(),
-                                            ),
-                                        );
-                                    }
-                                    5 => {
-                                        let (lib, plan) = (
-                                            PlanRef::from_raw(scene_library().data),
-                                            PlanRef::from_raw(p),
-                                        );
-                                        let deck = deck_shape(
-                                            lib,
-                                            plan,
-                                            PlanRef::from_raw(o),
-                                            None,
-                                            -1,
-                                            false,
-                                        );
-                                        deck_cost(lib, plan, &mut PlanEdit::from_raw(rows), &deck);
-                                    }
-                                    6 => {
-                                        let (plan, piece) =
-                                            unsafe { (PlanRef::from_raw(p), PlanRef::from_raw(o)) };
-                                        let volume = slab_measures(plan, piece).volume;
-                                        let mut table = unsafe { PlanEdit::from_raw(rows) };
-                                        base_cost(
-                                            &mut table,
-                                            piece,
-                                            c"concrete-slab-custom",
-                                            c"Concrete, slabs and slab footings",
-                                            c"cy",
-                                            volume / 46656.,
-                                            150.,
-                                        );
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            k += 1;
+/// Amounts that span several objects and are rounded once at the end.
+/// Roofing is in squares, beam wrap in square feet and soffit in inches.
+#[derive(Default)]
+struct SharedTotals {
+    steep: f64,
+    low: f64,
+    gravel: bool,
+    wrap: f64,
+    soffit: f64,
+}
+
+impl SharedTotals {
+    fn roof(&mut self, plane: PlanRef<'_>) {
+        let pitch = plane.num(c"pitch");
+        let squares = ((plane_footprint_area(plane) * hypot(1., pitch / 12.)) / 14400.) * 1.1;
+        if pitch < 2. {
+            self.low += squares;
+            self.gravel |= plane.is(c"material", c"roof-gravel");
+        } else {
+            self.steep += squares;
         }
     }
-    {
-        let mut k: i32 = 0;
-        while k < count(rows) {
-            {
-                let r: *mut Json = at(rows, k);
-                if flag(r, c"roundRun".as_ptr().cast_mut()) {
-                    setnum(
-                        r,
-                        c"qty".as_ptr().cast_mut(),
-                        ceil(num(r, c"qty".as_ptr().cast_mut()) * 10.0f64 - 1e-09f64) / 10.0f64,
-                    );
-                    unset(r, c"roundRun".as_ptr().cast_mut());
-                }
-            }
-            k += 1;
+
+    fn finish(self, rows: &mut PlanEdit<'_>) {
+        // Shingles are sold in thirds of a square.
+        let bundles = |squares: f64| round((ceil(squares * 3. - 1e-7) * 100.) / 3.) / 100.;
+        let (low, price) = if self.gravel {
+            (c"Built-up gravel roofing incl. 10% waste", 260.)
+        } else {
+            (c"Low slope roofing incl. 10% waste", 190.)
+        };
+        let mut add = |category: &CStr, code: &CStr, name: &CStr, unit: &CStr, qty, price| {
+            priced_quantity(rows, category, code, name, unit, qty, price);
+        };
+        add(
+            c"Drywall",
+            c"drywall-beam-wrap",
+            c"Drywall wrap on beams",
+            c"sf",
+            ceil(self.wrap),
+            2.6,
+        );
+        add(
+            c"Drywall",
+            c"soffit-drywall",
+            c"Framed drywall soffit",
+            c"lf",
+            ceil(self.soffit / 12.),
+            24.,
+        );
+        add(
+            c"Roofing",
+            c"roofing-sq",
+            c"Roofing incl. 10% waste",
+            c"sq",
+            bundles(self.steep),
+            135.,
+        );
+        add(
+            c"Roofing",
+            c"roof-underlayment-sq",
+            c"Synthetic underlayment incl. 10% waste",
+            c"sq",
+            bundles(self.steep),
+            28.,
+        );
+        add(
+            c"Roofing",
+            c"roofing-low-slope-sq",
+            low,
+            c"sq",
+            bundles(self.low),
+            price,
+        );
+    }
+}
+
+fn column_cost(
+    rows: &mut PlanEdit<'_>,
+    drawing: PlanRef<'_>,
+    object: PlanRef<'_>,
+    item: PlanRef<'_>,
+) {
+    let key = object.text(c"catalogId");
+    let price = match key.to_bytes() {
+        b"col-square-post" => 48.,
+        b"col-round" => 185.,
+        b"col-craftsman" => 340.,
+        b"col-tuscan" => 420.,
+        _ => 150.,
+    };
+    let height = plan_length_text(drawing, object.num(c"height"));
+    let title = utf8_prefix(cost_text(item, c"name", c"Column"), 164);
+    let name = formatted_label(format!("{title}, {height} tall"), 256);
+    let code = formatted_label(format!("column-{}", utf8_prefix(key, 204)), 256);
+    priced_quantity(rows, c"Structure", &code, &name, c"ea", 1., price);
+}
+
+fn fixture_cost(rows: &mut PlanEdit<'_>, object: PlanRef<'_>, item: PlanRef<'_>) {
+    let fixture = item.field(c"fx");
+    let category = match fixture.text(c"kind").to_bytes() {
+        b"Appliance" => c"Appliance",
+        b"Lighting" => c"Electrical",
+        _ => c"Fixtures",
+    };
+    if let Some(mut line) = add_quantity(rows, category, item.id(), item.text(c"name"), c"ea", 1.) {
+        reference_item(&mut line, object);
+        line.set_number(c"unitCost", fixture.num(c"cost"));
+        line.set_text(c"notes", fixture.text(c"spec"));
+    }
+}
+
+/// Cabinets, plants and electrical devices have takeoffs of their own.
+fn object_cost(
+    rows: &mut PlanEdit<'_>,
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    object: PlanRef<'_>,
+    totals: &mut SharedTotals,
+) {
+    if !cabinet_spec(library, object).is_null() {
+        return;
+    }
+    let item = catalog_definition(library, object);
+    if item.has(c"plant") || item.has(c"electrical") {
+        return;
+    }
+    if item.has(c"fx") {
+        return fixture_cost(rows, object, item);
+    }
+    if item.has(c"mep") {
+        return equipment_cost(rows, object, item);
+    }
+    match structural_item(object) {
+        1 => return column_cost(rows, drawing, object, item),
+        2 => {
+            totals.soffit += fmax(object.num(c"width"), object.num(c"depth"));
+            return;
+        }
+        _ => {}
+    }
+    let path = item.text(c"category");
+    let end = path.to_bytes().iter().position(|&b| b == b'/');
+    let category = utf8_prefix(path, end.unwrap_or(usize::MAX).min(240));
+    if category == "Shapes" {
+        return;
+    }
+    let category = if category.is_empty() {
+        c"Objects".to_owned()
+    } else {
+        CString::new(category).unwrap_or_default()
+    };
+    let key = object.text(c"catalogId");
+    let code = bounded_label(&[c"object/", key], 255);
+    let name = cost_text(item, c"name", key);
+    if let Some(mut line) = add_quantity(rows, &category, &code, name, c"ea", 1.) {
+        reference_item(&mut line, object);
+        let price = item.field(c"price");
+        if !price.is_null() {
+            line.set_number(c"unitCost", price.num(c"unitCost"));
+            line.set_number(c"labor", price.num(c"labor"));
         }
     }
-    rate(
-        quantity(
-            rows,
-            c"Drywall".as_ptr().cast_mut(),
-            c"drywall-beam-wrap".as_ptr().cast_mut(),
-            c"Drywall wrap on beams".as_ptr().cast_mut(),
-            c"sf".as_ptr().cast_mut(),
-            ceil(wrap),
-        ),
-        2.6f64,
+}
+
+fn beam_cost(rows: &mut PlanEdit<'_>, beam: PlanRef<'_>, totals: &mut SharedTotals) {
+    const PLY_PRICES: [f64; 5] = [0.7, 1.05, 1.35, 1.75, 2.4];
+    let (width, depth) = (beam.num(c"width"), beam.num(c"depth"));
+    let length = length(beam.direction());
+    let nominal = nominal_beam_size(beam);
+    let (code, price) = if nominal != 0 {
+        let plies = beam.num(c"plies");
+        (
+            formatted_label(format!("beam-{plies:.0}-2x{nominal}"), 256),
+            plies * PLY_PRICES[(nominal / 2 - 2) as usize],
+        )
+    } else {
+        (
+            bounded_label(
+                &[c"beam-", &six_digits(width), c"x", &six_digits(depth)],
+                255,
+            ),
+            round(width * depth * 7.5) / 100.,
+        )
+    };
+    priced_quantity(
+        rows,
+        c"Framing",
+        &code,
+        &bounded_label(&[&beam_description(beam, false)], 255),
+        c"lf",
+        ceil(length / 12. - 1e-6),
+        price,
     );
-    rate(
-        quantity(
+    if beam.is(c"material", c"drywall") {
+        totals.wrap += (length * (width + 2. * depth)) / 144.;
+    }
+}
+
+fn other_lines(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    rows: &mut PlanEdit<'_>,
+    level: Option<&CStr>,
+) {
+    // The table order breaks ties when it is sorted, so keep these groups
+    // and the rows within them in drawing order.
+    let here = |group: &CStr| {
+        drawing
+            .field(group)
+            .children()
+            .enumerate()
+            .filter(move |(_, item)| level.is_none_or(|id| item.is(c"levelId", id)))
+    };
+    let lookup = SurfaceLookup {
+        plan: drawing,
+        library,
+        loaded: library,
+    };
+    let mut totals = SharedTotals::default();
+    roof_supplies(library, drawing, rows, level);
+    kitchen_costs(rows, lookup, level);
+    plant_costs(rows, library, drawing, level);
+    let (junctions, _) = run_connections(library, drawing, level, PlanRef::empty());
+    for (_, object) in here(c"objects") {
+        object_cost(rows, library, drawing, object, &mut totals);
+    }
+    for (_, plane) in here(c"roofPlanes") {
+        totals.roof(plane);
+    }
+    for (_, stair) in here(c"stairs") {
+        stair_cost(rows, drawing, stair);
+    }
+    for (_, beam) in here(c"beams") {
+        beam_cost(rows, beam, &mut totals);
+    }
+    for (i, run) in here(c"mepRuns") {
+        let tees = tee_count(junctions.get(i).copied().unwrap_or_default());
+        run_cost(library, drawing, rows, run, tees);
+    }
+    for (_, object) in here(c"decks") {
+        let deck = deck_shape(library, drawing, object, None, -1, false);
+        deck_cost(library, drawing, rows, &deck);
+    }
+    for (_, slab) in here(c"slabs") {
+        base_cost(
             rows,
-            c"Drywall".as_ptr().cast_mut(),
-            c"soffit-drywall".as_ptr().cast_mut(),
-            c"Framed drywall soffit".as_ptr().cast_mut(),
-            c"lf".as_ptr().cast_mut(),
-            ceil(soffit / 12.0f64),
-        ),
-        24.0f64,
-    );
-    rate(
-        quantity(
-            rows,
-            c"Roofing".as_ptr().cast_mut(),
-            c"roofing-sq".as_ptr().cast_mut(),
-            c"Roofing incl. 10% waste".as_ptr().cast_mut(),
-            c"sq".as_ptr().cast_mut(),
-            round((ceil(steep * 3.0f64 - 1e-07f64) * 100.0f64) / 3.0f64) / 100.0f64,
-        ),
-        135.0f64,
-    );
-    rate(
-        quantity(
-            rows,
-            c"Roofing".as_ptr().cast_mut(),
-            c"roof-underlayment-sq".as_ptr().cast_mut(),
-            c"Synthetic underlayment incl. 10% waste"
-                .as_ptr()
-                .cast_mut(),
-            c"sq".as_ptr().cast_mut(),
-            round((ceil(steep * 3.0f64 - 1e-07f64) * 100.0f64) / 3.0f64) / 100.0f64,
-        ),
-        28.0f64,
-    );
-    rate(
-        quantity(
-            rows,
-            c"Roofing".as_ptr().cast_mut(),
-            c"roofing-low-slope-sq".as_ptr().cast_mut(),
-            if (gravel as i32) != 0 {
-                c"Built-up gravel roofing incl. 10% waste"
-                    .as_ptr()
-                    .cast_mut()
-            } else {
-                c"Low slope roofing incl. 10% waste".as_ptr().cast_mut()
-            },
-            c"sq".as_ptr().cast_mut(),
-            round((ceil(low * 3.0f64 - 1e-07f64) * 100.0f64) / 3.0f64) / 100.0f64,
-        ),
-        (if (gravel as i32) != 0 { 260 } else { 190 }) as f64,
-    );
+            slab,
+            c"concrete-slab-custom",
+            c"Concrete, slabs and slab footings",
+            c"cy",
+            slab_measures(drawing, slab).volume / 46656.,
+            150.,
+        );
+    }
+    for i in 0..rows.view().count() {
+        let mut row = rows.at(i);
+        if row.view().flag(c"roundRun") {
+            let qty = ceil(row.view().num(c"qty") * 10. - 1e-9) / 10.;
+            row.set_number(c"qty", qty);
+            row.unset(c"roundRun");
+        }
+    }
+    totals.finish(rows);
 }
 
 const AMOUNT_KEYS: [&std::ffi::CStr; 5] = [
@@ -3919,9 +3258,12 @@ pub(crate) fn price_row(row: &mut PlanEdit<'_>) {
     }
 }
 
+/// # Safety
+/// The line is null, or editable and not borrowed elsewhere.
 #[no_mangle]
 pub unsafe extern "C" fn line_amounts(r: *mut Json) {
-    price_row(&mut PlanEdit::from_raw(r));
+    // SAFETY: the caller lends this one line for the call.
+    price_row(&mut unsafe { PlanEdit::from_raw(r) });
 }
 
 const CATEGORIES: [&CStr; 22] = [
@@ -4195,9 +3537,12 @@ pub(crate) fn summarize(report: &mut PlanEdit<'_>, tax: f64) {
     }
 }
 
+/// # Safety
+/// The report is null, or editable and not borrowed elsewhere.
 #[no_mangle]
 pub unsafe extern "C" fn list_summary(report: *mut Json, tax: f64) {
-    summarize(&mut PlanEdit::from_raw(report), tax);
+    // SAFETY: the caller lends the whole report for the call.
+    summarize(&mut unsafe { PlanEdit::from_raw(report) }, tax);
 }
 
 /// Report order: built-in categories first in their fixed order, then by
@@ -4475,12 +3820,6 @@ fn scope_includes(scope: PlanRef<'_>, item: PlanRef<'_>) -> bool {
     }
 }
 
-/// # Safety
-/// Both inputs are null or live nodes for this query.
-unsafe fn includes_item(scope: *mut Json, o: *mut Json) -> bool {
-    unsafe { scope_includes(PlanRef::from_raw(scope), PlanRef::from_raw(o)) }
-}
-
 fn all_walls_selected(
     scope: PlanRef<'_>,
     graph: FaceView<'_>,
@@ -4523,6 +3862,7 @@ pub unsafe extern "C" fn selected_room_walls(
     // SAFETY: the scope, graph and wall links are borrowed together.
     let (scope, graph) = unsafe { (PlanRef::from_raw(scope), FaceView::from_raw(faces)) };
     all_walls_selected(scope, graph, room, |wall| {
+        // SAFETY: the edges of a live graph name null or live walls.
         scope_includes(scope, unsafe { PlanRef::from_raw(wall) })
     })
 }
@@ -5067,10 +4407,12 @@ fn takeoff_subset(drawing: PlanRef<'_>, scope: PlanRef<'_>) -> json::Owned {
 
 /// An opening selected without its host contributes only the additional
 /// stock needed for the header, jacks and short studs.
-///
-/// # Safety
-/// Framing uses the editor's catalog. Keep it live during both passes.
-unsafe fn opening_frame_costs(mut report: PlanEdit<'_>, drawing: PlanRef<'_>, work: PlanRef<'_>) {
+fn opening_frame_costs(
+    inputs: CostInputs<'_>,
+    mut report: PlanEdit<'_>,
+    drawing: PlanRef<'_>,
+    work: PlanRef<'_>,
+) {
     let walls = work.field(c"walls");
     let openings: Vec<_> = work
         .field(c"openings")
@@ -5105,9 +4447,7 @@ unsafe fn opening_frame_costs(mut report: PlanEdit<'_>, drawing: PlanRef<'_>, wo
         return;
     };
     let mut stock = |plan: PlanRef<'_>| {
-        // SAFETY: the private plan and active library stay in scope while
-        // reading the members. Only the independent bill escapes this pass.
-        let frame = unsafe { FrameParts::build(plan, FRAME_WALL as u32, false, None) };
+        let frame = inputs.framing(plan, FRAME_WALL);
         if frame.limited() {
             report.set_flag(c"limited", true);
         }
@@ -5386,10 +4726,10 @@ fn label_floor(mut row: PlanEdit<'_>, levels: PlanRef<'_>, floor: Option<&CStr>)
     }
 }
 
-/// # Safety
-/// The editor thread must keep the drawing, catalog and estimating
-/// preferences readable until this synchronous calculation completes.
-unsafe fn calculate(
+/// The drawing can be a temporary copy. Opening defaults still come from
+/// the open drawing, and stock and prices from the shared catalog.
+fn calculate(
+    inputs: CostInputs<'_>,
     drawing: PlanRef<'_>,
     floor: Option<&CStr>,
     selection: PlanRef<'_>,
@@ -5397,10 +4737,7 @@ unsafe fn calculate(
     frame: Option<&FrameParts<'_>>,
     catalog: bool,
 ) -> json::Owned {
-    // SAFETY: the supplied drawing can be a temporary copy. Opening
-    // defaults still come from the active drawing and shared catalog.
-    let (lib, active) = unsafe { (scene_library(), PlanRef::from_raw(plan())) };
-    let library = unsafe { PlanRef::from_raw(lib.data) };
+    let (library, active) = (inputs.library, inputs.active);
     let levels = drawing.field(c"levels");
     let first = first_site_floor(drawing);
     let single = selection.is(c"kind", c"room");
@@ -5427,14 +4764,10 @@ unsafe fn calculate(
         if !has_rooms && !requested {
             continue;
         }
-        let mut faces = DetectedFaces::new(drawing, level.id());
+        let (faces, measures) = inputs.floor(drawing, i);
         if faces.limited() {
             report.set_flag(c"limited", true);
         }
-        // SAFETY: these room and boundary arrays belong to this floor.
-        // The native ceiling reader finishes before the checked graph is
-        // borrowed and no array or drawing pointer escapes the calculation.
-        let measures = unsafe { room_measures(lib, drawing, i, faces.as_ptr_for_read()) };
         let graph = FaceView::detected(&faces);
         let heights: Vec<_> = (0..graph.rooms().len())
             .map(|j| {
@@ -5502,41 +4835,21 @@ unsafe fn calculate(
     });
     let work = subset.as_ref().map_or(drawing, json::Owned::view);
     if !single && floor.is_none_or(|id| id == first.id()) {
-        // SAFETY: the estimate table is disjoint from both source trees.
-        unsafe {
-            selected_landscape(
-                drawing.as_ptr().cast_mut(),
-                report.field(c"rows").as_mut_ptr(),
-                selection.as_ptr().cast_mut(),
-            );
-        }
+        selected_landscape(inputs, drawing, &mut report.field(c"rows"), selection);
     }
-    // SAFETY: the private selection, if any, stays alive until every
-    // calculation below has finished. No source tree is edited.
-    unsafe {
-        other_lines(
-            work.as_ptr().cast_mut(),
-            report.field(c"rows").as_mut_ptr(),
-            floor.map_or(null_mut(), |id| id.as_ptr().cast_mut()),
-        );
-    }
+    other_lines(library, work, &mut report.field(c"rows"), floor);
     electrical_bill(library, work, floor, report.reborrow());
     let generated;
     let frame = match frame {
         Some(frame) => frame,
         None => {
-            // SAFETY: the editor catalog and selected drawing remain live
-            // until all borrowed frame members have been consumed.
-            generated = unsafe { FrameParts::build(work, FRAME_EVERY as u32, false, None) };
+            generated = inputs.framing(work, FRAME_EVERY);
             &generated
         }
     };
     frame_costs(report.reborrow(), work, floor, selection.is_null(), frame);
     if selection.is(c"kind", c"selection") {
-        // SAFETY: both drawings and the active catalog stay in scope.
-        unsafe {
-            opening_frame_costs(report.reborrow(), drawing, work);
-        }
+        opening_frame_costs(inputs, report.reborrow(), drawing, work);
     }
     let mut rows = report.field(c"rows");
     pier_costs(work, floor, &mut rows);
@@ -5557,13 +4870,7 @@ unsafe fn calculate(
     if rows.view().count() >= REPORT_LIMIT {
         report.set_flag(c"limited", true);
     }
-    // SAFETY: the editor holds preferences stable through pricing.
-    let prefs = if catalog {
-        PlanRef::empty()
-    } else {
-        unsafe { PlanRef::from_raw(app().prefs.get()) }
-    };
-    let prices = PriceBooks::new(drawing, library, prefs, catalog);
+    let prices = PriceBooks::new(drawing, library, inputs.prefs, catalog);
     let mut rows = report.field(c"rows");
     for index in 0..rows.view().count() {
         let mut row = rows.at(index);
@@ -5575,37 +4882,62 @@ unsafe fn calculate(
     result
 }
 
+/// Price every row of one floor, or of the whole drawing.
+fn drawing_estimate(
+    inputs: CostInputs<'_>,
+    drawing: PlanRef<'_>,
+    floor: Option<&CStr>,
+) -> json::Owned {
+    calculate(inputs, drawing, floor, PlanRef::empty(), None, None, false)
+}
+
+/// Returns null when called from any thread but the editor's.
+///
 /// # Safety
-/// Read the supplied drawing, optional terminated level ID and active
-/// catalog on the editor thread. The caller owns the returned report.
+/// Keep the drawing, the optional terminated level ID and the active
+/// catalog readable for this call. The caller owns the returned report.
 #[no_mangle]
 pub unsafe extern "C" fn estimate(p: *mut Json, level: *mut i8) -> *mut Json {
-    unsafe {
-        let level = (!level.is_null()).then(|| CStr::from_ptr(level));
-        calculate(
-            PlanRef::from_raw(p),
-            level,
-            PlanRef::empty(),
-            None,
-            None,
-            false,
-        )
-        .into_raw()
-    }
+    // SAFETY: the calculation edits none of the trees the caller keeps
+    // stable, and the editor has no other borrow of its terrain cache.
+    let Some(inputs) = (unsafe { CostInputs::active() }) else {
+        return null_mut();
+    };
+    // SAFETY: the caller keeps the drawing and level readable.
+    let (drawing, floor) = unsafe { (PlanRef::from_raw(p), native_label(level)) };
+    drawing_estimate(inputs, drawing, floor).into_raw()
 }
 
+/// Price the drawing from the built-in list alone.
+fn catalog_costs(inputs: CostInputs<'_>, drawing: PlanRef<'_>) -> json::Owned {
+    calculate(inputs, drawing, None, PlanRef::empty(), None, None, true)
+}
+
+/// The report is an empty object on any thread but the editor's.
+///
 /// # Safety
-/// Use only on the editor thread with the scene and preferences live.
+/// Keep the scene catalog and preferences live and unchanged for this call.
 pub(crate) unsafe fn catalog_report(drawing: PlanRef<'_>) -> json::Owned {
-    unsafe { calculate(drawing, None, PlanRef::empty(), None, None, true) }
+    // SAFETY: the caller keeps the editor stable, and the calculation reads
+    // it without dispatching messages or borrowing its terrain cache twice.
+    unsafe { CostInputs::active() }.map_or_else(json::Owned::empty_object, |inputs| {
+        catalog_costs(inputs, drawing)
+    })
 }
 
+/// Returns null when called from any thread but the editor's.
+///
 /// # Safety
-/// The plan and catalog must be readable on the editor thread. The
-/// caller owns the returned report.
+/// The plan and catalog must stay readable for this call. The caller owns
+/// the returned report.
 #[no_mangle]
 pub unsafe extern "C" fn catalog_estimate(p: *mut Json) -> *mut Json {
-    unsafe { catalog_report(PlanRef::from_raw(p)).into_raw() }
+    // SAFETY: as for estimate. Nothing read here outlives the call.
+    let Some(inputs) = (unsafe { CostInputs::active() }) else {
+        return null_mut();
+    };
+    // SAFETY: the caller keeps the plan readable.
+    catalog_costs(inputs, unsafe { PlanRef::from_raw(p) }).into_raw()
 }
 
 const REPORT_LIMIT: i32 = 4096;
@@ -5786,10 +5118,9 @@ fn floor_share(mut shares: PlanEdit<'_>, level: PlanRef<'_>, line: PlanRef<'_>) 
     part.copy_field(line, c"refs");
 }
 
-/// # Safety
-/// The active catalog and preferences must remain readable across each
-/// synchronous calculation, as for a whole-plan estimate.
-unsafe fn floor_orders(
+/// Measure each floor on its own, to share out the whole-plan order.
+fn floor_orders(
+    inputs: CostInputs<'_>,
     drawing: PlanRef<'_>,
     report: &mut PlanEdit<'_>,
     frame: &FrameParts<'_>,
@@ -5797,18 +5128,15 @@ unsafe fn floor_orders(
     let mut orders = json::Owned::empty_object();
     let mut allocated = 0;
     for level in drawing.field(c"levels").children() {
-        // SAFETY: the borrowed frame covers this drawing and no callback
-        // occurs while calculating or copying the independent report.
-        let part = unsafe {
-            calculate(
-                drawing,
-                Some(level.id()),
-                PlanRef::empty(),
-                None,
-                Some(frame),
-                false,
-            )
-        };
+        let part = calculate(
+            inputs,
+            drawing,
+            Some(level.id()),
+            PlanRef::empty(),
+            None,
+            Some(frame),
+            false,
+        );
         if part.view().flag(c"limited") {
             report.set_flag(c"limited", true);
         }
@@ -5931,10 +5259,12 @@ impl ListOrders {
     }
 }
 
-/// # Safety
-/// As for estimate_list, read the current catalog and preferences only
-/// on the editor thread, without pumping messages.
-unsafe fn build_list(drawing: PlanRef<'_>, source: PlanRef<'_>, sum: bool) -> Option<json::Owned> {
+fn build_list(
+    inputs: CostInputs<'_>,
+    drawing: PlanRef<'_>,
+    source: PlanRef<'_>,
+    sum: bool,
+) -> Option<json::Owned> {
     if source.is(c"kind", c"report") {
         return report_copy(drawing, source);
     }
@@ -5956,26 +5286,21 @@ unsafe fn build_list(drawing: PlanRef<'_>, source: PlanRef<'_>, sum: bool) -> Op
         return report_copy(drawing, PlanRef::empty());
     }
 
-    let frame = (!selected && levels.count() > 1)
-        .then(|| FrameParts::build(drawing, FRAME_EVERY as u32, false, None));
+    let frame = (!selected && levels.count() > 1).then(|| inputs.framing(drawing, FRAME_EVERY));
     let mut detail = (!sum).then(CostDetails::new);
     let scope = if selected { scope } else { PlanRef::empty() };
-    // SAFETY: the stack-owned detail and framing work belong to this
-    // drawing. The calculation uses the scene only during this call.
-    let mut report = unsafe {
-        calculate(
-            drawing,
-            level,
-            scope,
-            detail.as_mut(),
-            frame.as_ref(),
-            false,
-        )
-    };
-    // SAFETY: same read-only catalog and drawing as the whole-plan run.
+    let mut report = calculate(
+        inputs,
+        drawing,
+        level,
+        scope,
+        detail.as_mut(),
+        frame.as_ref(),
+        false,
+    );
     let floors = frame
         .as_ref()
-        .map(|frame| unsafe { floor_orders(drawing, &mut report.edit(), frame) });
+        .map(|frame| floor_orders(inputs, drawing, &mut report.edit(), frame));
     let limited = detail.as_ref().is_some_and(|d| d.limited);
     let mut orders = ListOrders {
         floors,
@@ -6075,37 +5400,57 @@ impl ListRooms {
     }
 }
 
+/// Rooms picked by a point are tagged in a short-lived view of the drawing.
+/// The report never borrows from that view, the drawing or the source.
+fn list_report(
+    inputs: CostInputs<'_>,
+    drawing: PlanRef<'_>,
+    source: PlanRef<'_>,
+    sum: bool,
+) -> Option<json::Owned> {
+    let Some(rooms) = ListRooms::resolve(drawing, source) else {
+        return build_list(inputs, drawing, source, sum);
+    };
+    let mut local = json::Owned::empty_object();
+    local.edit().replace(c"scope", rooms.scope);
+    drawing
+        .with_field(&rooms.tags, |view| {
+            build_list(inputs, view, local.view(), sum)
+        })
+        .flatten()
+}
+
+/// There is no report on any thread but the editor's.
+///
 /// # Safety
-/// The editor thread supplies the active estimate settings and catalog.
-/// The cost calculator reads both trees synchronously. Its report is an
-/// independent allocation, never a borrowed subtree of either input.
+/// Keep the active estimate settings and catalog live and unchanged for
+/// this synchronous call. The report is an independent allocation.
 pub(crate) unsafe fn estimate_list(
     drawing: PlanRef<'_>,
     source: PlanRef<'_>,
     sum: bool,
 ) -> Option<json::Owned> {
-    // SAFETY: the caller keeps the catalog and settings live for both
-    // the stored drawing and the short-lived replacement below.
-    let calculate =
-        |drawing: PlanRef<'_>, source: PlanRef<'_>| unsafe { build_list(drawing, source, sum) };
-
-    let Some(rooms) = ListRooms::resolve(drawing, source) else {
-        return calculate(drawing, source);
-    };
-    let mut local = json::Owned::empty_object();
-    local.edit().replace(c"scope", rooms.scope);
-    drawing
-        .with_field(&rooms.tags, |view| calculate(view, local.view()))
-        .flatten()
+    // SAFETY: the caller keeps the editor stable, and the calculation reads
+    // it without dispatching messages or borrowing its terrain cache twice.
+    let inputs = unsafe { CostInputs::active() }?;
+    list_report(inputs, drawing, source, sum)
 }
 
+/// Returns null when called from any thread but the editor's.
+///
 /// # Safety
-/// Both optional input trees must be live for this call. The caller
-/// takes ownership of the resulting report and must release it once.
+/// Both optional input trees and the active catalog must stay readable for
+/// this call. The caller takes ownership of the resulting report and must
+/// release it once.
 #[no_mangle]
 pub unsafe extern "C" fn materials_list(p: *mut Json, source: *mut Json, sum: bool) -> *mut Json {
-    unsafe { estimate_list(PlanRef::from_raw(p), PlanRef::from_raw(source), sum) }
-        .map_or(null_mut(), json::Owned::into_raw)
+    // SAFETY: as for estimate. Nothing read here outlives the call.
+    let Some(inputs) = (unsafe { CostInputs::active() }) else {
+        return null_mut();
+    };
+    // SAFETY: the caller keeps both trees readable.
+    let (drawing, source) = unsafe { (PlanRef::from_raw(p), PlanRef::from_raw(source)) };
+    list_report(inputs, drawing, source, sum).map_or(null_mut(), json::Owned::into_raw)
 }
 
 #[test]
@@ -6211,28 +5556,34 @@ fn estimate_rows(out: &mut impl std::io::Write, report: PlanRef<'_>) -> std::io:
     Ok(())
 }
 
-/// # Safety
-/// Run on the editor thread with a live drawing and the estimate database.
-pub(crate) unsafe fn export_estimate(mut out: &NativeOutput) -> bool {
-    // SAFETY: export reads the active drawing without dispatching messages.
-    let report = unsafe {
-        calculate(
-            PlanRef::from_raw(plan()),
-            None,
-            PlanRef::empty(),
-            None,
-            None,
-            false,
-        )
-    };
+/// Write the whole drawing as a spreadsheet. A report that reached a size
+/// limit is incomplete, so nothing is written for it.
+fn write_estimate(inputs: CostInputs<'_>, mut out: &NativeOutput) -> bool {
+    let report = drawing_estimate(inputs, inputs.active, None);
     !report.view().flag(c"limited") && estimate_rows(&mut out, report.view()).is_ok() && out.ok()
 }
 
+/// Fails before writing on any thread but the editor's.
+///
 /// # Safety
-/// The caller supplies an exclusively writable stream for this drawing.
+/// Keep the open drawing and the estimate database live and unchanged.
+pub(crate) unsafe fn export_estimate(out: &NativeOutput) -> bool {
+    // SAFETY: the export reads the editor without dispatching messages.
+    unsafe { CostInputs::active() }.is_some_and(|inputs| write_estimate(inputs, out))
+}
+
+/// Leaves the stream alone on any thread but the editor's.
+///
+/// # Safety
+/// The caller supplies null, or an exclusively writable stream that stays
+/// open for this call, and keeps the open drawing unchanged.
 #[no_mangle]
 pub unsafe extern "C" fn estimate_csv(f: *mut c_void) -> bool {
-    on_editor_thread() && unsafe { NativeOutput::with(f, |out| export_estimate(out)) } == Some(true)
+    if !editor_available() {
+        return false;
+    }
+    // SAFETY: the caller lends the stream and keeps the editor stable.
+    unsafe { NativeOutput::with(f, |out| export_estimate(out)) }.unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -6688,5 +6039,538 @@ mod order_tests {
         let mut none = tree("[]");
         share_order(&mut none.edit(), line.view());
         assert_eq!(none.view().count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod takeoff_tests {
+    use super::*;
+
+    extern "C" {
+        fn tmpfile() -> *mut c_void;
+        fn fread(p: *mut c_void, size: usize, count: usize, file: *mut c_void) -> usize;
+        fn fclose(file: *mut c_void) -> i32;
+    }
+
+    fn tree(input: &str) -> json::Owned {
+        json::Owned::from_bytes(input.as_bytes()).unwrap()
+    }
+
+    fn lookup<'a>(plan: PlanRef<'a>, library: PlanRef<'a>) -> SurfaceLookup<'a> {
+        SurfaceLookup {
+            plan,
+            library,
+            loaded: library,
+        }
+    }
+
+    fn codes(rows: PlanRef<'_>) -> Vec<&CStr> {
+        rows.children().filter_map(PlanRef::key).collect()
+    }
+
+    #[test]
+    fn null_labels_and_tables_leave_native_callers_unharmed() {
+        let mut table = json::Owned::empty_object();
+        let code = c"nail".as_ptr().cast_mut();
+        let none = null_mut();
+        // SAFETY: each label is null or static text. The test owns both trees
+        // and takes no other borrow of them during a call.
+        unsafe {
+            let rows = table.as_mut_ptr();
+            assert!(quantity(null_mut(), none, code, none, none, 1.).is_null());
+            assert!(quantity(rows, none, none, none, none, 1.).is_null());
+            assert!(quantity(rows, none, code, none, none, f64::NAN).is_null());
+            let line = quantity(rows, none, code, none, none, 1.5);
+            assert_eq!(quantity(rows, none, code, none, none, 2.), line);
+
+            cost_ref(null_mut(), null_mut());
+            cost_ref(line, null_mut());
+            cost_ref(line, line);
+            line_amounts(null_mut());
+            line_amounts(line);
+            list_summary(null_mut(), 5.);
+            cabinet_takeoff(null_mut(), null_mut(), none);
+            cabinet_takeoff(null_mut(), rows, none);
+            assert!(!selected_room_walls(null_mut(), null_mut(), 0));
+            assert!(!selected_room_walls(null_mut(), null_mut(), -1));
+            assert!(!estimate_csv(null_mut()));
+        }
+        let line = table.view().field(c"nail");
+        assert_eq!(table.view().count(), 1);
+        assert_eq!(line.num(c"qty"), 3.5);
+        assert_eq!(line.text(c"category"), c"");
+        assert!(!line.has(c"refs"));
+        assert!(line.has(c"subtotal"));
+    }
+
+    #[test]
+    fn empty_drawings_give_owned_empty_reports() {
+        // SAFETY: this test thread owns a separate editor. Every report comes
+        // from a native allocation that is taken back exactly once.
+        let reports = unsafe {
+            [
+                estimate(null_mut(), null_mut()),
+                estimate(null_mut(), c"missing".as_ptr().cast_mut()),
+                catalog_estimate(null_mut()),
+                materials_list(null_mut(), null_mut(), false),
+                materials_list(null_mut(), null_mut(), true),
+            ]
+            .map(|report| json::Owned::take_root(report).expect("a report"))
+        };
+        for report in &reports {
+            assert!(!report.view().field(c"rows").is_null());
+            assert_eq!(report.view().num(c"missing"), 0.);
+            assert_eq!(report.view().num(c"total"), 0.);
+            assert!(!report.view().flag(c"limited"));
+        }
+        let list = tree(r#"{"kind":"report","rows":[{"item":"Saved","qty":2,"unitCost":3}]}"#);
+        // SAFETY: as above, and the saved list outlives the call.
+        let copy = unsafe { estimate_list(PlanRef::empty(), list.view(), true) }.unwrap();
+        assert_eq!(copy.view().num(c"total"), 6.);
+    }
+
+    #[test]
+    fn the_spreadsheet_export_ends_with_a_total_for_an_empty_drawing() {
+        // SAFETY: the stream is open and used by this test alone until it is
+        // closed. This thread owns a separate, empty editor.
+        let text = unsafe {
+            let file = tmpfile();
+            assert!(!file.is_null());
+            assert!(estimate_csv(file));
+            let mut bytes = vec![0; ftell(file) as usize];
+            assert_eq!(fseek(file, 0, 0), 0);
+            let n = fread(bytes.as_mut_ptr().cast(), 1, bytes.len(), file);
+            assert_eq!(n, bytes.len());
+            fclose(file);
+            String::from_utf8(bytes).unwrap()
+        };
+        assert!(text.starts_with("\u{feff}Category,Code,Item,"));
+        assert!(text.ends_with("\r\nTotal (USD),,,,,,,,,,,,,,,0.00\r\n"));
+    }
+
+    #[test]
+    fn spreadsheet_cells_escape_quotes_and_keep_every_status_column() {
+        let report = tree(
+            r#"{"rows":[{"category":"=1+1","code":"a\"b","description":"2x4, 8'","qty":-0.5},
+            {"category":"Trim","missing":true}],"subtotal":1234567.891}"#,
+        );
+        let mut out = Vec::new();
+        estimate_rows(&mut out, report.view()).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = text.split("\r\n").collect();
+        assert_eq!(lines.len(), 7);
+        assert!(lines[1].starts_with(r#""'=1+1","a""b","2x4, 8'","","",-0.500000,0.000000,"#));
+        assert!(lines[1].ends_with(",0.00,"));
+        assert!(lines[2].ends_with(",0.00,Missing price"));
+        assert_eq!(lines[3], "Subtotal,,,,,,,,,,,,,,,1234567.89");
+        // Only the two quoted commas add to the sixteen separators.
+        assert_eq!(lines[1].matches(',').count(), 17);
+        assert_eq!(lines[2].matches(',').count(), 16);
+    }
+
+    #[test]
+    fn price_keys_fold_punctuation_and_stop_at_their_capacity() {
+        assert_eq!(
+            cost_code(c"Duct|Supply|12x8", 320).as_c_str(),
+            c"duct-supply-12x8"
+        );
+        assert_eq!(cost_code(c"--A  b--", 64).as_c_str(), c"-a-b-");
+        assert_eq!(cost_code(c"", 64).as_c_str(), c"");
+        // Each byte of a longer character is punctuation, so one dash remains.
+        assert_eq!(cost_code(c"90\u{b0} Elbow", 64).as_c_str(), c"90-elbow");
+        assert_eq!(cost_code(c"abcdef", 4).as_c_str(), c"abc");
+        assert_eq!(cost_code(c"abcdef", 1).as_c_str(), c"");
+        assert_eq!(formatted_label("abcdef".to_owned(), 4).as_c_str(), c"abc");
+        assert_eq!(formatted_label("abc".to_owned(), 4).as_c_str(), c"abc");
+        let label = lower_label(c"Wrought \u{c9} IRON".to_owned());
+        assert_eq!(label.as_c_str(), c"wrought \u{c9} iron");
+    }
+
+    #[test]
+    fn equipment_names_list_only_the_ratings_missing_from_the_title() {
+        let extra = |title, ratings| unnamed_ratings(title, ratings);
+        assert_eq!(extra(c"Heater, 50 GAL", c"50 gal, Gas").as_c_str(), c"Gas");
+        assert_eq!(extra(c"Heater", c"50 gal, Gas").as_c_str(), c"50 gal, Gas");
+        assert_eq!(extra(c"Heater", c"").as_c_str(), c"");
+        assert_eq!(extra(c"", c"Gas").as_c_str(), c"Gas");
+        // A rating that does not fit is skipped, and a shorter one can follow.
+        let long = CString::new(format!("{}, Gas", "9".repeat(382))).unwrap();
+        assert_eq!(extra(c"Heater", &long).as_c_str(), c"Gas");
+
+        let item = tree(
+            r#"{"id":"wh-50","name":"Water heater, 50 gal","category":"Mechanical/Plumbing",
+            "mep":{"cost":900},"defaultProps":{"gallons":50,"fuel":"gas","btu":40000}}"#,
+        );
+        let object = tree(r#"{"id":"o1","props":{"btu":36000}}"#);
+        let mut table = json::Owned::empty_object();
+        let mut rows = table.edit();
+        equipment_cost(&mut rows, object.view(), item.view());
+        equipment_cost(&mut rows, PlanRef::empty(), PlanRef::empty());
+        assert_eq!(table.view().count(), 1);
+        let line = table.view().at(0);
+        assert_eq!(line.text(c"code"), c"wh-50-50-gal-gas-36-000-btu-h");
+        assert_eq!(
+            line.text(c"description"),
+            c"Water heater, 50 gal (Gas, 36,000 BTU/h)"
+        );
+        assert_eq!(line.text(c"category"), c"Plumbing");
+        assert_eq!(line.text(c"legacyCode"), c"equipment-wh-50");
+        assert_eq!(line.num(c"unitCost"), 900.);
+    }
+
+    #[test]
+    fn landscape_notes_replace_the_gathered_totals() {
+        let library = tree(r#"{"site":{"paved":{"patio":{"label":"Patio"}}}}"#);
+        let plan = tree(r#"{"settings":{"units":"in"}}"#);
+        let describe = |input: &str| {
+            let mut row = tree(input);
+            landscape_description(library.view(), plan.view(), row.edit());
+            row
+        };
+        let mulch = describe(r#"{"code":"mulch-beds","areas":1,"area":28800,"qty":2.344}"#);
+        assert_eq!(
+            mulch.view().text(c"notes"),
+            c"1 area, 200 sf, includes 10% settlement"
+        );
+        assert_eq!(mulch.view().num(c"qty"), 2.34);
+        assert!(!mulch.view().has(c"areas") && !mulch.view().has(c"area"));
+        let sod = describe(r#"{"code":"sod-region","areas":2}"#);
+        assert_eq!(sod.view().text(c"notes"), c"2 areas");
+        let gravel = describe(
+            r#"{"code":"paving-gravel","areas":2,"surface":"gravel","volume":46656,
+            "kinds":{"patio":true,"Path":true},"unitCost":2.5}"#,
+        );
+        assert_eq!(
+            gravel.view().text(c"notes"),
+            c"2 areas, patio, path, about 1.10 cu yd"
+        );
+        assert_eq!(gravel.view().num(c"labor"), 0.);
+        assert!(!gravel.view().has(c"kinds") && !gravel.view().has(c"surface"));
+        let wall = describe(r#"{"code":"retaining-wall","run":125}"#);
+        assert_eq!(wall.view().text(c"notes"), c"10.42 lf");
+        assert!(!wall.view().has(c"run") && !wall.view().has(c"labor"));
+        let fence = describe(r#"{"style":"cedar","posts":5,"height":71.6,"qty":32}"#);
+        assert_eq!(fence.view().text(c"notes"), c"5 posts included");
+        assert_eq!(
+            fence.view().text(c"description"),
+            c"Fence, cedar, 72\" high (installed)"
+        );
+        assert!(!fence.view().has(c"style") && !fence.view().has(c"height"));
+    }
+
+    const YARD: &str = r#"{"levels":[{"id":"L"}],
+        "paved":[
+        {"id":"walk","kind":"walk","material":"flagstone","pts":[{"x":0,"y":0},{"x":120,"y":0},{"x":120,"y":120},{"x":0,"y":120}]},
+        {"id":"pond","kind":"pond","material":"water","pts":[{"x":0,"y":0},{"x":24,"y":0},{"x":24,"y":24},{"x":0,"y":24}]},
+        {"id":"drive","kind":"drive","shape":"line","width":120,"curb":true,"material":"asphalt","pts":[{"x":0,"y":0},{"x":240,"y":0}]}],
+        "fences":[{"id":"f","style":"picket","height":48,"pts":[{"x":0,"y":0},{"x":192,"y":0}],
+        "gates":[{"id":"g","offset":96,"width":36}]}]}"#;
+
+    #[test]
+    fn paving_is_priced_by_surface_and_only_for_the_selected_areas() {
+        let plan = tree(YARD);
+        let library = tree(
+            r#"{"site":{"materials":[{"id":"flagstone","label":"Flagstone"}],"styles":{"picket":{"label":"Picket WOOD"}}}}"#,
+        );
+        let find = lookup(plan.view(), library.view());
+        let mut table = json::Owned::empty_object();
+        let covered = paving_costs(&mut table.edit(), find, PlanRef::empty(), true);
+        assert_eq!(covered, 14400. + 576. + 28800.);
+        let rows = table.view();
+        assert_eq!(
+            codes(rows),
+            [
+                c"paving-flagstone",
+                c"pond-lined",
+                c"paving-asphalt",
+                c"curb-6"
+            ]
+        );
+        let walk = rows.at(0);
+        assert_eq!(walk.text(c"description"), c"Flagstone paving (installed)");
+        assert_eq!((walk.num(c"qty"), walk.num(c"unitCost")), (100., 24.));
+        assert_eq!(rows.at(1).num(c"qty"), 4.);
+        // A material without a catalog entry keeps its own name.
+        assert_eq!(
+            rows.at(2).text(c"description"),
+            c"asphalt paving (installed)"
+        );
+        assert_eq!(rows.at(3).num(c"qty"), 40.);
+
+        let scope = tree(r#"{"kind":"selection","refs":[{"id":"pond","type":"paved"}]}"#);
+        let mut some = json::Owned::empty_object();
+        let covered = paving_costs(&mut some.edit(), find, scope.view(), false);
+        assert_eq!(covered, 0.);
+        assert_eq!(codes(some.view()), [c"pond-lined"]);
+    }
+
+    #[test]
+    fn fences_count_posts_and_gates_under_a_lower_case_style() {
+        let plan = tree(YARD);
+        let library = tree(r#"{"site":{"styles":{"picket":{"label":"Picket WOOD"}}}}"#);
+        let find = lookup(plan.view(), library.view());
+        let mut table = json::Owned::empty_object();
+        fence_costs(&mut table.edit(), find, PlanRef::empty());
+        assert_eq!(codes(table.view()), [c"fence-picket", c"fence-gate-picket"]);
+        let fence = table.view().at(0);
+        assert_eq!((fence.num(c"qty"), fence.num(c"unitCost")), (16., 30.));
+        assert_eq!(fence.num(c"height"), 48.);
+        assert!(fence.num(c"posts") >= 3.);
+        assert_eq!(fence.text(c"style"), c"picket wood");
+        let gate = table.view().at(1);
+        assert_eq!(gate.text(c"description"), c"Gate (picket wood, installed)");
+        assert_eq!((gate.num(c"qty"), gate.num(c"unitCost")), (1., 350.));
+        let scope = tree(r#"{"kind":"selection","refs":[{"id":"walk"}]}"#);
+        let mut none = json::Owned::empty_object();
+        fence_costs(&mut none.edit(), find, scope.view());
+        assert_eq!(none.view().count(), 0);
+    }
+
+    #[test]
+    fn unselected_retaining_walls_add_nothing_without_the_terrain() {
+        let plan = tree(
+            r#"{"levels":[{"id":"L"}],"terrainWalls":[
+            {"id":"c","kind":"curb","pts":[{"x":0,"y":0},{"x":60,"y":0}]},
+            {"id":"r","kind":"retaining","height":24,"pts":[{"x":0,"y":0},{"x":60,"y":0}]}]}"#,
+        );
+        let scope = tree(r#"{"kind":"selection","refs":[{"id":"c"}]}"#);
+        let mut table = json::Owned::empty_object();
+        let survey = || panic!("the survey is only for a graded site");
+        terrain_wall_costs(&mut table.edit(), plan.view(), scope.view(), false, survey);
+        assert_eq!(codes(table.view()), [c"curb-landscape"]);
+        assert_eq!(table.view().at(0).num(c"qty"), 5.);
+
+        // On a level site the graded face equals the level face.
+        let mut level = json::Owned::empty_object();
+        terrain_wall_costs(&mut level.edit(), plan.view(), scope.view(), true, || None);
+        assert_eq!(codes(level.view()), [c"curb-landscape"]);
+        let wall = plan.view().field(c"terrainWalls").at(1);
+        assert!(wall_face(None, wall, 0.) > 0.);
+    }
+
+    #[test]
+    fn roof_openings_skip_holes_and_other_floors() {
+        let plan = tree(
+            r#"{"skylights":[{"levelId":"a"},{"levelId":"a","hole":true},{"levelId":"b","shaft":true}],
+            "dormers":[{"levelId":"a"},{"levelId":"a"}]}"#,
+        );
+        let count = |level, code: &CStr| {
+            let mut table = json::Owned::empty_object();
+            roof_openings(plan.view(), &mut table.edit(), level);
+            table.view().field(code).num(c"qty")
+        };
+        assert_eq!(count(None, c"skylight-ea"), 2.);
+        assert_eq!(count(Some(c"a"), c"skylight-ea"), 1.);
+        assert_eq!(count(Some(c"a"), c"skylight-shaft-ea"), 0.);
+        assert_eq!(count(Some(c"b"), c"skylight-shaft-ea"), 1.);
+        assert_eq!(count(Some(c"b"), c"dormer-ea"), 0.);
+        assert_eq!(count(None, c"dormer-ea"), 2.);
+    }
+
+    #[test]
+    fn roofs_without_planes_order_no_supplies() {
+        let plan = tree(r#"{"levels":[{"id":"L"}]}"#);
+        let mut table = json::Owned::empty_object();
+        roof_supplies(PlanRef::empty(), plan.view(), &mut table.edit(), None);
+        assert_eq!(table.view().count(), 0);
+    }
+
+    #[test]
+    fn pipes_and_ducts_keep_their_older_price_keys() {
+        let library = tree(
+            r#"{"mep":{"kinds":{
+            "supply":{"id":"supply","family":"duct","label":"Supply","title":"Supply AIR","defaultMaterial":"steel"},
+            "cold":{"id":"cold","family":"pipe","label":"Cold water","defaultMaterial":"pex"}},
+            "materials":[{"id":"steel","label":"Steel","kinds":["supply"],"costPerFt":7},
+            {"id":"pex","label":"PEX","kinds":["cold"],"costPerFt":0.6}]}}"#,
+        );
+        let plan = tree(
+            r#"{"levels":[{"id":"L","height":96}],"mepRuns":[
+            {"id":"d","kind":"supply","levelId":"L","shape":"rect","size":6,"ductWidth":12,"ductHeight":9,
+              "pts":[{"x":0,"y":0},{"x":120,"y":0},{"x":120,"y":60}]},
+            {"id":"p","kind":"cold","levelId":"L","size":0.5,"pts":[{"x":0,"y":0},{"x":90,"y":0}]},
+            {"id":"zero","kind":"cold","levelId":"L","size":0,"pts":[{"x":0,"y":0},{"x":90,"y":0}]},
+            {"id":"odd","kind":"steam","levelId":"L","size":1,"pts":[{"x":0,"y":0},{"x":90,"y":0}]}]}"#,
+        );
+        let runs = plan.view().field(c"mepRuns");
+        let mut table = json::Owned::empty_object();
+        for (i, tees) in [(0, 2), (1, 1), (2, 5), (3, 5)] {
+            run_cost(
+                library.view(),
+                plan.view(),
+                &mut table.edit(),
+                runs.at(i),
+                tees,
+            );
+        }
+        let rows = table.view();
+        assert_eq!(
+            codes(rows),
+            [
+                c"duct-supply-12x9",
+                c"duct-supply-12x9-elbow",
+                c"duct-tee-12x9",
+                c"pipe-cold-pex-0.5",
+                c"tee-pex-0.5"
+            ]
+        );
+        let duct = rows.at(0);
+        assert_eq!(duct.text(c"category"), c"HVAC");
+        assert_eq!(duct.text(c"description"), c"12x9 supply air (Steel)");
+        assert_eq!(duct.text(c"legacyCode"), c"duct-supply-steel-12x9");
+        assert_eq!(duct.text(c"olderCode"), c"duct-supply-6");
+        assert_eq!((duct.num(c"qty"), duct.num(c"unitCost")), (15., 10.5));
+        let elbow = rows.at(1);
+        assert_eq!(elbow.text(c"legacyCode"), c"elbow-steel-12x9");
+        assert_eq!((elbow.num(c"qty"), elbow.num(c"unitCost")), (1., 33.));
+        assert_eq!(
+            (rows.at(2).num(c"qty"), rows.at(2).num(c"unitCost")),
+            (2., 14.)
+        );
+        let pipe = rows.at(3);
+        assert_eq!(pipe.text(c"category"), c"Plumbing");
+        assert_eq!(pipe.text(c"description"), c"1/2\" PEX pipe - Cold water");
+        assert_eq!(pipe.text(c"legacyCode"), c"pipe-cold-0.5");
+        assert_eq!((pipe.num(c"qty"), pipe.num(c"unitCost")), (7.5, 0.6));
+        // A tee is keyed the same way in old drawings, so it has no alias.
+        assert!(!rows.at(4).has(c"legacyCode"));
+        assert_eq!(rows.at(4).num(c"unitCost"), 2.4);
+    }
+
+    #[test]
+    fn beams_use_lumber_sizes_where_they_match() {
+        let beam = |input: &str| {
+            let mut table = json::Owned::empty_object();
+            let mut totals = SharedTotals::default();
+            let owner = tree(input);
+            beam_cost(&mut table.edit(), owner.view(), &mut totals);
+            let row = table.view().at(0);
+            let code = row.text(c"code").to_owned();
+            (code, row.num(c"qty"), row.num(c"unitCost"), totals.wrap)
+        };
+        assert_eq!(
+            beam(r#"{"a":{"x":0,"y":0},"b":{"x":120,"y":0},"plies":2,"width":3,"depth":9.25}"#),
+            (c"beam-2-2x10".to_owned(), 10., 3.5, 0.)
+        );
+        assert_eq!(
+            beam(
+                r#"{"a":{"x":0,"y":0},"b":{"x":121,"y":0},"width":5.25,"depth":14,"material":"drywall"}"#
+            ),
+            (
+                c"beam-5.25x14".to_owned(),
+                11.,
+                5.51,
+                121. * (5.25 + 28.) / 144.
+            )
+        );
+    }
+
+    #[test]
+    fn objects_are_sorted_into_lines_by_their_catalog_entry() {
+        let library = tree(
+            r#"{"items":{
+            "col-round":{"name":"Round column"},
+            "soffit-a":{"name":"Soffit"},
+            "cube":{"name":"Cube","category":"Shapes/Solid"},
+            "bush":{"name":"Bush","plant":{}},
+            "lamp":{"id":"lamp","name":"Lamp","fx":{"kind":"Lighting","cost":85,"spec":"LED"}},
+            "sofa":{"name":"Sofa","category":"Furniture/Seating","price":{"unitCost":700,"labor":20}}}}"#,
+        );
+        let plan = tree(r#"{"settings":{"units":"in"}}"#);
+        let mut table = json::Owned::empty_object();
+        let mut totals = SharedTotals::default();
+        for input in [
+            r#"{"id":"1","catalogId":"col-round","height":96}"#,
+            r#"{"id":"2","catalogId":"soffit-a","width":40,"depth":100}"#,
+            r#"{"id":"3","catalogId":"cube"}"#,
+            r#"{"id":"4","catalogId":"bush"}"#,
+            r#"{"id":"5","catalogId":"lamp"}"#,
+            r#"{"id":"6","catalogId":"sofa"}"#,
+            r#"{"id":"7","catalogId":"sofa"}"#,
+            r#"{"id":"8","catalogId":"gone"}"#,
+        ] {
+            let object = tree(input);
+            object_cost(
+                &mut table.edit(),
+                library.view(),
+                plan.view(),
+                object.view(),
+                &mut totals,
+            );
+        }
+        let rows = table.view();
+        assert_eq!(
+            codes(rows),
+            [c"column-col-round", c"lamp", c"object/sofa", c"object/gone"]
+        );
+        let column = rows.at(0);
+        assert_eq!(column.num(c"unitCost"), 185.);
+        assert!(column
+            .text(c"description")
+            .to_bytes()
+            .starts_with(b"Round column, "));
+        assert!(column.text(c"description").to_bytes().ends_with(b" tall"));
+        let lamp = rows.at(1);
+        assert_eq!(lamp.text(c"category"), c"Electrical");
+        assert_eq!((lamp.text(c"notes"), lamp.num(c"unitCost")), (c"LED", 85.));
+        let sofa = rows.at(2);
+        assert_eq!(sofa.text(c"category"), c"Furniture");
+        assert_eq!((sofa.num(c"qty"), sofa.num(c"labor")), (2., 20.));
+        assert_eq!(sofa.field(c"refs").count(), 2);
+        let gone = rows.at(3);
+        assert_eq!(gone.text(c"category"), c"Objects");
+        assert_eq!(gone.text(c"description"), c"gone");
+        assert!(!gone.has(c"unitCost"));
+        assert_eq!(totals.soffit, 100.);
+    }
+
+    #[test]
+    fn shared_totals_round_once_after_every_object() {
+        let mut table = json::Owned::empty_object();
+        let totals = SharedTotals {
+            steep: 1.1,
+            low: 2.,
+            gravel: true,
+            wrap: 10.2,
+            soffit: 121.,
+        };
+        totals.finish(&mut table.edit());
+        let rows = table.view();
+        // Four bundles, at three to the square.
+        assert_eq!(rows.field(c"roofing-sq").num(c"qty"), 1.33);
+        assert_eq!(rows.field(c"roof-underlayment-sq").num(c"qty"), 1.33);
+        let low = rows.field(c"roofing-low-slope-sq");
+        assert_eq!((low.num(c"qty"), low.num(c"unitCost")), (2., 260.));
+        assert_eq!(rows.field(c"drywall-beam-wrap").num(c"qty"), 11.);
+        assert_eq!(rows.field(c"soffit-drywall").num(c"qty"), 11.);
+
+        let mut none = json::Owned::empty_object();
+        SharedTotals::default().finish(&mut none.edit());
+        assert_eq!(none.view().count(), 0);
+    }
+
+    #[test]
+    fn scopes_match_rooms_by_id_and_selections_by_reference() {
+        let item = tree(r#"{"id":"den"}"#);
+        let room = tree(r#"{"kind":"room","roomId":"den"}"#);
+        let other = tree(r#"{"kind":"room","roomId":"hall","refs":[{"id":"den"}]}"#);
+        let picked = tree(r#"{"kind":"selection","refs":[{"id":"hall"},{"id":"den"}]}"#);
+        assert!(scope_includes(PlanRef::empty(), PlanRef::empty()));
+        assert!(!scope_includes(room.view(), PlanRef::empty()));
+        assert!(scope_includes(room.view(), item.view()));
+        assert!(!scope_includes(other.view(), item.view()));
+        assert!(scope_includes(picked.view(), item.view()));
+    }
+
+    #[test]
+    fn totals_that_overflow_mark_the_report_as_limited() {
+        let mut report = tree(r#"{"rows":[{"qty":1e200,"unitCost":1e200}]}"#);
+        price_row(&mut report.edit().field(c"rows").at(0));
+        summarize(&mut report.edit(), 0.);
+        assert!(report.view().flag(c"limited"));
+        let mut missing = PlanEdit::missing();
+        price_row(&mut missing);
+        summarize(&mut missing, 5.);
+        assert!(missing.view().is_null());
     }
 }

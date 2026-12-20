@@ -1,18 +1,85 @@
+//! Split, trim, extend, offset, join, convert and stretch CAD shapes.
+//!
+//! Every edit works on a slot of the live `cadShapes` list. An address from
+//! the host, the pointer or the selection is an identity only. It is looked
+//! up in the drawing that is open now and never read.
+//!
+//! The drawing is reached through a `PlanRef` or a `PlanEdit` made in a small
+//! unsafe block. Its contract rules out other edits while it is in use, so no
+//! view may be alive when one of the functions that opens a form, publishes
+//! an edit or picks a tool is called. Each of those takes what it needs by
+//! value and looks the drawing up again afterwards.
+#![deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+
 use crate::*;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::{CStr, CString};
+use std::rc::Rc;
+
+const SHAPES: &CStr = c"cadShapes";
+
+/// A joined path has at most this many points, and a search for hits visits
+/// at most this many edges of a boundary.
+const MAX_POINTS: i32 = 65_536;
+
+/// Everything that makes a shape more than an open path.
+const CURVE_KEYS: [&CStr; 12] = [
+    c"r",
+    c"rx",
+    c"ry",
+    c"rot",
+    c"rect",
+    c"box",
+    c"oval",
+    c"closed",
+    c"fill",
+    c"infinite",
+    c"arrowStart",
+    c"arrowEnd",
+];
+
+/// What a piece of a shape takes over from it, in the stored order.
+const PEN_KEYS: [&CStr; 8] = [
+    c"color",
+    c"weight",
+    c"dash",
+    c"layer",
+    c"construction",
+    c"label",
+    c"arrowStart",
+    c"arrowEnd",
+];
+
+const CONTROL_KEY: i32 = 17;
+const SUSPEND_KEY: i32 = 83;
+/// The Ctrl bit of a mouse message.
+const CONTROL_HELD: u64 = 8;
+
 fn vertex(o: PlanRef<'_>, i: i32) -> V {
-    return o.field(c"pts").at(i).xy();
+    o.field(c"pts").at(i).xy()
 }
 
 fn open_line(o: PlanRef<'_>) -> bool {
-    return ((o.is(c"kind", c"line") as i32) != 0 || (o.is(c"kind", c"polyline") as i32) != 0)
+    (o.is(c"kind", c"line") || o.is(c"kind", c"polyline"))
         && !o.flag(c"closed")
-        && o.field(c"pts").count() >= 2;
+        && o.field(c"pts").count() >= 2
+}
+
+fn straight_line(o: PlanRef<'_>) -> bool {
+    open_line(o) && o.field(c"pts").count() == 2
+}
+
+/// The slot of a shape that still belongs to this drawing. The address is
+/// compared and never read, so a retired shape or a foreign tree is refused.
+fn shape_slot(drawing: PlanRef<'_>, identity: *mut Json) -> Option<i32> {
+    drawing.field(SHAPES).child_index(identity)
 }
 
 pub(crate) fn selected_cad(drawing: PlanRef<'_>, level: i32, row: PlanRef<'_>) -> bool {
     !row.is_null()
         && row.is(c"levelId", drawing.field(c"levels").at(level).id())
-        && drawing.field(c"cadShapes").find_id(row.id()).same_node(row)
+        && drawing.field(SHAPES).find_id(row.id()).same_node(row)
 }
 
 /// # Safety
@@ -22,9 +89,64 @@ pub unsafe extern "C" fn cad_selected(o: *mut Json) -> bool {
     if !editor_available() {
         return false;
     }
+    // SAFETY: this thread owns the drawing, which is only read here.
     let drawing = unsafe { PlanRef::from_raw(plan()) };
-    let row = drawing.field(c"cadShapes").resolve_child(o);
+    let row = drawing.field(SHAPES).resolve_child(o);
     selected_cad(drawing, app().level.get(), row)
+}
+
+/// Make one row the whole selection. An empty view clears it.
+fn select_row(row: PlanRef<'_>) {
+    if !editor_available() {
+        return;
+    }
+    // SAFETY: on the editor thread. Selecting stores the address of the row
+    // and reads nothing through it.
+    unsafe { select_one(row.as_ptr().cast_mut()) };
+}
+
+/// Add a row to the selection, or take it out again.
+fn toggle_row(row: PlanRef<'_>) {
+    // SAFETY: the call checks its own thread. The address is only stored and
+    // compared.
+    unsafe { toggle_selection(row.as_ptr().cast_mut()) };
+}
+
+/// Select these shapes in order. Without any, the selection stays as it is.
+fn select_shapes(drawing: PlanRef<'_>, slots: impl IntoIterator<Item = i32>) {
+    for (i, slot) in slots.into_iter().enumerate() {
+        let row = drawing.field(SHAPES).at(slot);
+        if i == 0 {
+            select_row(row);
+        } else {
+            toggle_row(row);
+        }
+    }
+}
+
+/// The addresses of the selected items, as identities only.
+fn selected_rows() -> Vec<*mut Json> {
+    (0..selection_count()).map(|i| selected_at(i)).collect()
+}
+
+/// The layer a shape is drawn on. An override in the drawing comes first.
+fn shape_layer<'a>(drawing: PlanRef<'a>, shape: PlanRef<'a>) -> &'a CStr {
+    let own = shape.text(c"layer");
+    assigned_layer(drawing, SHAPES, shape, Some(own)).unwrap_or(own)
+}
+
+fn shape_locked(drawing: PlanRef<'_>, shape: PlanRef<'_>) -> bool {
+    // Only catalog objects and notes take a layer from the library.
+    group_locked(PlanRef::empty(), drawing, SHAPES, shape)
+}
+
+/// Remove shapes with their layer and paint overrides.
+fn erase_shapes(drawing: &mut PlanEdit<'_>, mut slots: Vec<i32>) {
+    // From the back, so that the slots still to be removed stay valid.
+    slots.sort_unstable_by(|a, b| b.cmp(a));
+    for slot in slots {
+        erase_row(PlanRef::empty(), drawing, SHAPES, slot);
+    }
 }
 
 fn intersect(a: V, u: V, b: V, w: V) -> Option<(f64, f64)> {
@@ -56,321 +178,362 @@ fn closest_edge(pts: PlanRef<'_>, closed: bool, p: V) -> Option<(i32, V)> {
     edge
 }
 
-unsafe fn clear_shape(o: *mut Json) {
-    let keys: [*mut i8; 12] = [
-        c"r".as_ptr().cast_mut(),
-        c"rx".as_ptr().cast_mut(),
-        c"ry".as_ptr().cast_mut(),
-        c"rot".as_ptr().cast_mut(),
-        c"rect".as_ptr().cast_mut(),
-        c"box".as_ptr().cast_mut(),
-        c"oval".as_ptr().cast_mut(),
-        c"closed".as_ptr().cast_mut(),
-        c"fill".as_ptr().cast_mut(),
-        c"infinite".as_ptr().cast_mut(),
-        c"arrowStart".as_ptr().cast_mut(),
-        c"arrowEnd".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 12]>() / size_of::<*mut i8>()) as i32)) {
-            unset(o, keys[i as usize]);
-            i += 1;
-        }
+fn clear_shape(shape: &mut PlanEdit<'_>) {
+    for key in CURVE_KEYS {
+        shape.unset(key);
     }
 }
 
-unsafe fn piece(
-    src: *mut Json,
-    kind: *mut i8,
-    pts: *mut Json,
+/// Append a shape drawn with the pen of the shape in `source`, and return its
+/// slot. An arrow is copied only if the piece keeps that end of the source.
+/// Without a kind it is a line or a polyline, depending on its points.
+fn piece(
+    drawing: &mut PlanEdit<'_>,
+    source: i32,
+    kind: Option<&CStr>,
+    pts: json::Owned,
     first: bool,
     last: bool,
-) -> *mut Json {
-    let o: *mut Json = create(
-        plan(),
-        c"cadShapes".as_ptr().cast_mut(),
-        text(src, c"levelId".as_ptr().cast_mut()),
-    );
-    let keys: [*mut i8; 8] = [
-        c"color".as_ptr().cast_mut(),
-        c"weight".as_ptr().cast_mut(),
-        c"dash".as_ptr().cast_mut(),
-        c"layer".as_ptr().cast_mut(),
-        c"construction".as_ptr().cast_mut(),
-        c"label".as_ptr().cast_mut(),
-        c"arrowStart".as_ptr().cast_mut(),
-        c"arrowEnd".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                if (!first && strcmp(keys[i as usize], c"arrowStart".as_ptr().cast_mut()) == 0)
-                    || (!last && strcmp(keys[i as usize], c"arrowEnd".as_ptr().cast_mut()) == 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !get(src, keys[i as usize]).is_null() {
-                    put(o, keys[i as usize], copy(get(src, keys[i as usize])));
-                }
-            }
-            i += 1;
+) -> Option<i32> {
+    // Finish reading the source before the list grows.
+    let view = drawing.view();
+    let shape = view.field(SHAPES).at(source);
+    let level = shape.text(c"levelId").to_owned();
+    let layer = shape_layer(view, shape).to_owned();
+    let pen: Vec<_> = PEN_KEYS
+        .into_iter()
+        .filter(|&key| (first || key != c"arrowStart") && (last || key != c"arrowEnd"))
+        .filter_map(|key| Some((key, shape.field(key).duplicate()?)))
+        .collect();
+    let mut row = drawing.append_entity(SHAPES, Some(&level));
+    if row.view().is_null() {
+        return None;
+    }
+    for (key, value) in pen {
+        row.replace(key, value);
+    }
+    if !layer.is_empty() {
+        row.set_text(c"layer", &layer);
+    }
+    let simple = if pts.view().count() == 2 {
+        c"line"
+    } else {
+        c"polyline"
+    };
+    row.set_text(c"kind", kind.unwrap_or(simple));
+    row.replace(c"pts", pts);
+    drawing.view().field(SHAPES).count().checked_sub(1)
+}
+
+/// Append copies of stored points with everything that is kept on them.
+fn copy_points(path: &mut json::Owned, pts: PlanRef<'_>, order: impl Iterator<Item = i32>) {
+    let mut path = path.edit();
+    for i in order {
+        if let Some(point) = pts.at(i).duplicate() {
+            path.append_owned(point);
         }
     }
-    let layer: *mut i8 = object_layer(plan(), src, text(src, c"layer".as_ptr().cast_mut()));
-    if (*layer) != 0 {
-        setstr(o, c"layer".as_ptr().cast_mut(), layer);
-    }
-    setstr(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        if !kind.is_null() {
-            kind
-        } else {
-            (if count(pts) == 2 {
-                c"line".as_ptr().cast_mut()
-            } else {
-                c"polyline".as_ptr().cast_mut()
-            })
-        },
-    );
-    put(o, c"pts".as_ptr().cast_mut(), pts);
-    return o;
 }
 
-unsafe fn segment_pts(a: V, b: V) -> *mut Json {
-    let r: *mut Json = node(ARRAY);
-    push(r, point(a));
-    push(r, point(b));
-    return r;
-}
-
-unsafe fn arc_pts(first: V, middle: V, last: V) -> *mut Json {
-    let r: *mut Json = segment_pts(first, middle);
-    push(r, point(last));
-    return r;
-}
-
+/// How far along a sweep a point lies, from 0 at its start to 1 at its end.
 fn arc_position(start: V, center: V, sweep: f64, q: V) -> f64 {
-    let u: V = sub(start, center);
-    let v0: V = sub(q, center);
-    let mut a: f64 = atan2(cross(u, v0), dot(u, v0));
-    if a * sweep < 0.0f64 && fabs(a) > 1e-09f64 {
-        a += if sweep > 0.0f64 {
-            (2.0f64 * 3.141592653589793f64)
+    let u = sub(start, center);
+    let w = sub(q, center);
+    let mut a = atan2(cross(u, w), dot(u, w));
+    if a * sweep < 0.0 && fabs(a) > 1e-09 {
+        a += if sweep > 0.0 {
+            2.0 * std::f64::consts::PI
         } else {
-            ((-2i32 as f64) * 3.141592653589793f64)
+            -2.0 * std::f64::consts::PI
         };
     }
-    return a / sweep;
+    a / sweep
 }
 
-unsafe fn replace_segments(o: *mut Json, i: i32, keep_a: bool, a: V, keep_b: bool, b: V) -> bool {
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    let mut one: *mut Json = null_mut::<Json>();
-    let mut two: *mut Json = null_mut::<Json>();
-    if keep_a {
-        let q: *mut Json = node(ARRAY);
-        {
-            let mut j: i32 = 0;
-            while j <= i {
-                push(q, copy(at(pts, j)));
-                j += 1;
-            }
+/// What stays of an open path that is cut within one of its edges. The head
+/// runs from the start to the first point, the tail from the second point to
+/// the end. Either can be dropped.
+#[derive(Clone, Copy)]
+struct Cut {
+    edge: i32,
+    head: Option<V>,
+    tail: Option<V>,
+}
+
+impl Cut {
+    fn head_path(self, pts: PlanRef<'_>) -> Option<json::Owned> {
+        let end = self.head?;
+        let mut path = json::Owned::empty_array();
+        copy_points(&mut path, pts, 0..=self.edge);
+        if dist(pts.at(self.edge).xy(), end) > 0.001 {
+            path.edit().append_owned(owned_point(end));
         }
-        if dist(xy(at(pts, i)), a) > 0.001f64 {
-            push(q, point(a));
-        }
-        if count(q) >= 2 {
-            one = piece(o, null_mut::<i8>(), q, true, false);
-        } else {
-            drop(q);
-        }
+        (path.view().count() >= 2).then_some(path)
     }
-    if keep_b {
-        let q: *mut Json = node(ARRAY);
-        if dist(xy(at(pts, i + 1)), b) > 0.001f64 {
-            push(q, point(b));
+
+    fn tail_path(self, pts: PlanRef<'_>) -> Option<json::Owned> {
+        let start = self.tail?;
+        let mut path = json::Owned::empty_array();
+        if dist(pts.at(self.edge + 1).xy(), start) > 0.001 {
+            path.edit().append_owned(owned_point(start));
         }
-        {
-            let mut j: i32 = i + 1;
-            while j < count(pts) {
-                push(q, copy(at(pts, j)));
-                j += 1;
-            }
-        }
-        if count(q) >= 2 {
-            two = piece(o, null_mut::<i8>(), q, false, true);
-        } else {
-            drop(q);
-        }
+        copy_points(&mut path, pts, self.edge + 1..pts.count());
+        (path.view().count() >= 2).then_some(path)
     }
-    if one.is_null() && two.is_null() {
+}
+
+/// Replace a shape by what is left of it and select that.
+fn replace_segments(drawing: &mut PlanEdit<'_>, index: i32, cut: Cut) -> bool {
+    let (head, tail) = {
+        let pts = drawing.view().field(SHAPES).at(index).field(c"pts");
+        (cut.head_path(pts), cut.tail_path(pts))
+    };
+    let one = head.and_then(|path| piece(drawing, index, None, path, true, false));
+    let two = tail.and_then(|path| piece(drawing, index, None, path, false, true));
+    if one.is_none() && two.is_none() {
         return false;
     }
-    select_one(if !one.is_null() { one } else { two });
-    if !one.is_null() && !two.is_null() {
-        toggle_selection(two);
-    }
-    erase(plan(), o);
-    return true;
+    select_shapes(drawing.view(), one.into_iter().chain(two));
+    erase_shapes(drawing, vec![index]);
+    true
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn cad_split(o: *mut Json, q: V) -> bool {
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    let n: i32 = count(pts);
+/// Turn a shape into this open path without moving it in the list.
+fn open_shape(drawing: &mut PlanEdit<'_>, index: i32, kind: Option<&CStr>, pts: json::Owned) {
+    let mut row = drawing.field(SHAPES).into_at(index);
+    clear_shape(&mut row);
+    if let Some(kind) = kind {
+        row.set_text(c"kind", kind);
+    }
+    row.replace(c"pts", pts);
+    select_row(row.view());
+}
+
+/// Cut a shape at the point nearest to `q`. A closed shape opens there.
+fn split_shape(drawing: &mut PlanEdit<'_>, index: i32, q: V) -> bool {
+    let shape = drawing.view().field(SHAPES).at(index);
+    let n = shape.field(c"pts").count();
     if n == 0 {
         return false;
     }
-    let a: V = vertex(PlanRef::from_raw(o), 0);
-    if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"circle".as_ptr().cast_mut(),
-    ) {
-        let r: f64 = num(o, c"r".as_ptr().cast_mut());
-        if r <= 0.05f64 || dist(q, a) < 1e-08f64 {
-            return false;
-        }
-        let u: V = mul(unit(sub(q, a)), r);
-        clear_shape(o);
-        setstr(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut());
-        put(
-            o,
-            c"pts".as_ptr().cast_mut(),
-            arc_pts(
-                add(a, rotate(u, 0.001f64)),
-                sub(a, u),
-                add(a, rotate(u, -0.001f64)),
-            ),
-        );
-        select_one(o);
-        return true;
+    if shape.is(c"kind", c"circle") {
+        split_circle(drawing, index, q)
+    } else if shape.is(c"kind", c"arc") && n == 3 {
+        split_arc(drawing, index, q)
+    } else if shape.is(c"kind", c"line") || shape.is(c"kind", c"polyline") {
+        split_path(drawing, index, q)
+    } else {
+        false
     }
-    if (is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) as i32) != 0 && n == 3 {
-        let mut c: V = V::default();
-        let b: V = vertex(PlanRef::from_raw(o), 2);
-        let mut sweep: f64 = 0.0;
-        if !arc_geometry(
-            a,
-            vertex(PlanRef::from_raw(o), 1),
-            b,
-            &raw mut c,
-            &raw mut sweep,
-        ) || dist(q, c) < 1e-06f64
-        {
-            return false;
-        }
-        let t: f64 = arc_position(a, c, sweep, q);
-        let radial: V = sub(a, c);
-        let x: V = add(c, rotate(radial, t * sweep));
-        if t <= 0.0f64 || t >= 1.0f64 || dist(x, a) < 0.05f64 || dist(x, b) < 0.05f64 {
-            return false;
-        }
-        let one: *mut Json = piece(
-            o,
-            c"arc".as_ptr().cast_mut(),
-            arc_pts(a, add(c, rotate(radial, t * sweep * 0.5f64)), x),
-            true,
-            false,
-        );
-        let two: *mut Json = piece(
-            o,
-            c"arc".as_ptr().cast_mut(),
-            arc_pts(x, add(c, rotate(radial, (1.0f64 + t) * sweep * 0.5f64)), b),
-            false,
-            true,
-        );
-        select_one(one);
-        toggle_selection(two);
-        erase(plan(), o);
-        return true;
-    }
-    if !is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut())
-        && !is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"polyline".as_ptr().cast_mut(),
-        )
-    {
+}
+
+fn split_circle(drawing: &mut PlanEdit<'_>, index: i32, q: V) -> bool {
+    let shape = drawing.view().field(SHAPES).at(index);
+    let center = vertex(shape, 0);
+    let r = shape.num(c"r");
+    if r <= 0.05 || dist(q, center) < 1e-08 {
         return false;
     }
-    let closed: bool = flag(o, c"closed".as_ptr().cast_mut());
-    let Some((k, split0)) = closest_edge(PlanRef::from_raw(pts), closed, q) else {
+    let u = mul(unit(sub(q, center)), r);
+    let arc = owned_ring([
+        add(center, rotate(u, 0.001)),
+        sub(center, u),
+        add(center, rotate(u, -0.001)),
+    ]);
+    open_shape(drawing, index, Some(c"arc"), arc);
+    true
+}
+
+fn split_arc(drawing: &mut PlanEdit<'_>, index: i32, q: V) -> bool {
+    let shape = drawing.view().field(SHAPES).at(index);
+    let (a, b) = (vertex(shape, 0), vertex(shape, 2));
+    let Some((center, sweep)) = arc_through(a, vertex(shape, 1), b) else {
         return false;
     };
-    if is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) {
-        let fraction: f64 = dist(a, split0) / dist(a, vertex(PlanRef::from_raw(o), 1));
-        if fraction < 0.01f64 || fraction > 0.99f64 {
+    if dist(q, center) < 1e-06 {
+        return false;
+    }
+    let t = arc_position(a, center, sweep, q);
+    let radial = sub(a, center);
+    let x = add(center, rotate(radial, t * sweep));
+    if t <= 0.0 || t >= 1.0 || dist(x, a) < 0.05 || dist(x, b) < 0.05 {
+        return false;
+    }
+    let before = add(center, rotate(radial, t * sweep * 0.5));
+    let after = add(center, rotate(radial, (1.0 + t) * sweep * 0.5));
+    let one = owned_ring([a, before, x]);
+    let two = owned_ring([x, after, b]);
+    let one = piece(drawing, index, Some(c"arc"), one, true, false);
+    let two = piece(drawing, index, Some(c"arc"), two, false, true);
+    select_shapes(drawing.view(), one.into_iter().chain(two));
+    erase_shapes(drawing, vec![index]);
+    true
+}
+
+fn split_path(drawing: &mut PlanEdit<'_>, index: i32, q: V) -> bool {
+    let shape = drawing.view().field(SHAPES).at(index);
+    let pts = shape.field(c"pts");
+    let n = pts.count();
+    let a = vertex(shape, 0);
+    let closed = shape.flag(c"closed");
+    let Some((edge, at)) = closest_edge(pts, closed, q) else {
+        return false;
+    };
+    if shape.is(c"kind", c"line") {
+        let fraction = dist(a, at) / dist(a, vertex(shape, 1));
+        if fraction < 0.01 || fraction > 0.99 {
             return false;
         }
     }
     if closed {
-        let ring: *mut Json = node(ARRAY);
-        push(ring, point(split0));
-        {
-            let mut j: i32 = 1;
-            while j <= n {
-                {
-                    let v0: V = xy(at(pts, (k + j) % n));
-                    if dist(v0, split0) > 0.001f64 {
-                        push(ring, point(v0));
-                    }
-                }
-                j += 1;
-            }
-        }
-        push(ring, point(split0));
-        clear_shape(o);
-        put(o, c"pts".as_ptr().cast_mut(), ring);
-        select_one(o);
+        // Walk once around, starting and ending at the new opening.
+        let corners = (1..=n)
+            .map(|j| pts.at((edge + j) % n).xy())
+            .filter(|&corner| dist(corner, at) > 0.001);
+        let ring = owned_ring(std::iter::once(at).chain(corners).chain([at]));
+        open_shape(drawing, index, None, ring);
         return true;
     }
-    if (k == 0 && dist(split0, a) < 0.05f64)
-        || (k == n - 2 && dist(split0, vertex(PlanRef::from_raw(o), n - 1)) < 0.05f64)
+    if (edge == 0 && dist(at, a) < 0.05) || (edge == n - 2 && dist(at, vertex(shape, n - 1)) < 0.05)
     {
         return false;
     }
-    return replace_segments(o, k, true, split0, true, split0);
+    let cut = Cut {
+        edge,
+        head: Some(at),
+        tail: Some(at),
+    };
+    replace_segments(drawing, index, cut)
 }
 
-unsafe fn keep_end(line: *mut Json, x: V, click: V) -> V {
-    let a: V = vertex(PlanRef::from_raw(line), 0);
-    let b: V = vertex(PlanRef::from_raw(line), 1);
-    let d: V = unit(sub(b, a));
-    let p: f64 = dot(sub(a, x), d);
-    let q: f64 = dot(sub(b, x), d);
-    let side: f64 = dot(sub(click, x), d);
-    if fabs(side) < 1e-06f64 || p * q >= 0.0f64 {
-        return if fabs(p) >= fabs(q) { a } else { b };
+/// # Safety
+/// Call with nothing borrowed from the drawing, which the editor lends for
+/// the edit. The shape is an identity only. No callback runs.
+#[no_mangle]
+pub unsafe extern "C" fn cad_split(o: *mut Json, q: V) -> bool {
+    if !editor_available() {
+        return false;
     }
-    return if p * side > 0.0f64 { a } else { b };
+    // SAFETY: this thread owns the drawing and nothing else borrows it.
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let Some(index) = shape_slot(drawing.view(), o) else {
+        return false;
+    };
+    split_shape(&mut drawing, index, q)
 }
 
-unsafe fn same_pen(a: *mut Json, b: *mut Json) -> bool {
-    return strcmp(
-        text(a, c"color".as_ptr().cast_mut()),
-        text(b, c"color".as_ptr().cast_mut()),
-    ) == 0
-        && strcmp(
-            text(a, c"dash".as_ptr().cast_mut()),
-            text(b, c"dash".as_ptr().cast_mut()),
-        ) == 0
-        && strcmp(
-            object_layer(plan(), a, text(a, c"layer".as_ptr().cast_mut())),
-            object_layer(plan(), b, text(b, c"layer".as_ptr().cast_mut())),
-        ) == 0
-        && number(a, c"weight".as_ptr().cast_mut(), 1.0f64)
-            == number(b, c"weight".as_ptr().cast_mut(), 1.0f64)
-        && (flag(a, c"construction".as_ptr().cast_mut()) as i32)
-            == (flag(b, c"construction".as_ptr().cast_mut()) as i32);
+/// The end of a line that stays when it is cut or extended to `x`.
+fn keep_end(line: PlanRef<'_>, x: V, click: V) -> V {
+    let a = vertex(line, 0);
+    let b = vertex(line, 1);
+    let d = unit(sub(b, a));
+    let p = dot(sub(a, x), d);
+    let q = dot(sub(b, x), d);
+    let side = dot(sub(click, x), d);
+    let first = if fabs(side) < 1e-06 || p * q >= 0.0 {
+        fabs(p) >= fabs(q)
+    } else {
+        p * side > 0.0
+    };
+    if first {
+        a
+    } else {
+        b
+    }
 }
 
+fn same_pen(drawing: PlanRef<'_>, a: PlanRef<'_>, b: PlanRef<'_>) -> bool {
+    a.text(c"color") == b.text(c"color")
+        && a.text(c"dash") == b.text(c"dash")
+        && shape_layer(drawing, a) == shape_layer(drawing, b)
+        && a.number(c"weight", 1.0) == b.number(c"weight", 1.0)
+        && a.flag(c"construction") == b.flag(c"construction")
+}
+
+/// A line of a corner, and the point on it that was picked to say which side
+/// of the corner to keep.
+#[derive(Clone, Copy)]
+struct CornerLine {
+    slot: i32,
+    pick: V,
+}
+
+/// Trim or extend two straight lines to a common corner. Leave it sharp,
+/// round it off with this radius, or cut it off at this distance.
+fn join_corner(
+    drawing: &mut PlanEdit<'_>,
+    a: CornerLine,
+    b: CornerLine,
+    op: i32,
+    amount: f64,
+) -> bool {
+    let rows = drawing.view().field(SHAPES);
+    let (first, second) = (rows.at(a.slot), rows.at(b.slot));
+    if a.slot == b.slot || !straight_line(first) || !straight_line(second) || amount < 0.0 {
+        return false;
+    }
+    let p = vertex(first, 0);
+    let q = vertex(second, 0);
+    let u = sub(vertex(first, 1), p);
+    let w = sub(vertex(second, 1), q);
+    let Some((t, _)) = intersect(p, u, q, w) else {
+        return false;
+    };
+    let x = add(p, mul(u, t));
+    let k1 = keep_end(first, x, a.pick);
+    let k2 = keep_end(second, x, b.pick);
+    if dist(k1, x) <= 0.05 || dist(k2, x) <= 0.05 {
+        return false;
+    }
+    let d1 = unit(sub(k1, x));
+    let d2 = unit(sub(k2, x));
+    let theta = acos(clamp(dot(d1, d2), -1.0, 1.0));
+    if theta < 1e-06 || theta > std::f64::consts::PI - 1e-06 {
+        return false;
+    }
+    let cut = match op {
+        CAD_JOIN => 0.0,
+        CAD_FILLET => amount / tan(theta * 0.5),
+        _ => amount,
+    };
+    if cut > dist(k1, x) - 0.05 || cut > dist(k2, x) - 0.05 {
+        return false;
+    }
+    let l = add(x, mul(d1, cut));
+    let r = add(x, mul(d2, cut));
+    let curved = op == CAD_FILLET && cut > 1e-06;
+    let single = !curved && same_pen(drawing.view(), first, second);
+    let mut add_piece = |slot: i32, kind: &CStr, points: &[V]| {
+        let path = owned_ring(points.iter().copied());
+        piece(drawing, slot, Some(kind), path, false, false)
+    };
+    let mut pieces = Vec::with_capacity(3);
+    if single {
+        let points: &[V] = if cut > 1e-06 {
+            &[k1, l, r, k2]
+        } else {
+            &[k1, l, k2]
+        };
+        pieces.push(add_piece(a.slot, c"polyline", points));
+    } else {
+        pieces.push(add_piece(a.slot, c"line", &[k1, l]));
+        if curved {
+            let bulge = amount / sin(theta * 0.5) - amount;
+            let middle = add(x, mul(unit(add(d1, d2)), bulge));
+            pieces.push(add_piece(a.slot, c"arc", &[l, middle, r]));
+        } else if cut > 1e-06 {
+            pieces.push(add_piece(a.slot, c"line", &[l, r]));
+        }
+        pieces.push(add_piece(b.slot, c"line", &[k2, r]));
+    }
+    select_shapes(drawing.view(), pieces.into_iter().flatten());
+    erase_shapes(drawing, vec![a.slot, b.slot]);
+    true
+}
+
+/// # Safety
+/// Call with nothing borrowed from the drawing, which the editor lends for
+/// the edit. Both shapes are identities only. No callback runs.
 #[no_mangle]
 pub unsafe extern "C" fn cad_edit(
     a: *mut Json,
@@ -380,104 +543,19 @@ pub unsafe extern "C" fn cad_edit(
     op: i32,
     amount: f64,
 ) -> bool {
-    if a.is_null()
-        || b.is_null()
-        || a == b
-        || !open_line(PlanRef::from_raw(a))
-        || !open_line(PlanRef::from_raw(b))
-        || count(get(a, c"pts".as_ptr().cast_mut())) != 2
-        || count(get(b, c"pts".as_ptr().cast_mut())) != 2
-        || amount < 0.0f64
-    {
+    if !editor_available() {
         return false;
     }
-    let p: V = vertex(PlanRef::from_raw(a), 0);
-    let q: V = vertex(PlanRef::from_raw(b), 0);
-    let u: V = sub(vertex(PlanRef::from_raw(a), 1), p);
-    let v0: V = sub(vertex(PlanRef::from_raw(b), 1), q);
-    let Some((t, _)) = intersect(p, u, q, v0) else {
+    // SAFETY: this thread owns the drawing and nothing else borrows it.
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let corner = |identity, pick| {
+        let slot = shape_slot(drawing.view(), identity)?;
+        Some(CornerLine { slot, pick })
+    };
+    let (Some(first), Some(second)) = (corner(a, pick_a), corner(b, pick_b)) else {
         return false;
     };
-    let x: V = add(p, mul(u, t));
-    let k1: V = keep_end(a, x, pick_a);
-    let k2: V = keep_end(b, x, pick_b);
-    if dist(k1, x) <= 0.05f64 || dist(k2, x) <= 0.05f64 {
-        return false;
-    }
-    let d1: V = unit(sub(k1, x));
-    let d2: V = unit(sub(k2, x));
-    let theta: f64 = acos(clamp(dot(d1, d2), -1i32 as f64, 1.0f64));
-    if theta < 1e-06f64 || theta > 3.141592653589793f64 - 1e-06f64 {
-        return false;
-    }
-    let cut: f64 = if op == CAD_JOIN {
-        0.0f64
-    } else {
-        (if op == CAD_FILLET {
-            (amount / tan(theta * 0.5f64))
-        } else {
-            amount
-        })
-    };
-    if cut > dist(k1, x) - 0.05f64 || cut > dist(k2, x) - 0.05f64 {
-        return false;
-    }
-    let l: V = add(x, mul(d1, cut));
-    let r: V = add(x, mul(d2, cut));
-    let curved: bool = op == CAD_FILLET && cut > 1e-06f64;
-    if (same_pen(a, b) as i32) != 0 && !curved {
-        let points: *mut Json = segment_pts(k1, l);
-        if cut > 1e-06f64 {
-            push(points, point(r));
-        }
-        push(points, point(k2));
-        select_one(piece(
-            a,
-            c"polyline".as_ptr().cast_mut(),
-            points,
-            false,
-            false,
-        ));
-    } else {
-        select_one(piece(
-            a,
-            c"line".as_ptr().cast_mut(),
-            segment_pts(k1, l),
-            false,
-            false,
-        ));
-        if curved {
-            let mid: V = add(
-                x,
-                mul(unit(add(d1, d2)), amount / sin(theta * 0.5f64) - amount),
-            );
-            toggle_selection(piece(
-                a,
-                c"arc".as_ptr().cast_mut(),
-                arc_pts(l, mid, r),
-                false,
-                false,
-            ));
-        } else if cut > 1e-06f64 {
-            toggle_selection(piece(
-                a,
-                c"line".as_ptr().cast_mut(),
-                segment_pts(l, r),
-                false,
-                false,
-            ));
-        }
-        toggle_selection(piece(
-            b,
-            c"line".as_ptr().cast_mut(),
-            segment_pts(k2, r),
-            false,
-            false,
-        ));
-    }
-    erase(plan(), a);
-    erase(plan(), b);
-    return true;
+    join_corner(&mut drawing, first, second, op, amount)
 }
 
 /// Analytic intersections keep the trimmed ends exactly on a curved boundary.
@@ -579,25 +657,126 @@ pub unsafe extern "C" fn cad_line_hits(
     let out = unsafe {
         std::slice::from_raw_parts_mut(
             hits.cast::<std::mem::MaybeUninit<V>>(),
-            cap.min(65_536) as usize,
+            cap.min(MAX_POINTS) as usize,
         )
     };
-    let mut used = 0;
     // SAFETY: the boundary stays live and unmodified while visiting its edges.
-    line_hits(
-        unsafe { PlanRef::from_raw(boundary) },
-        a,
-        b,
-        ray,
-        out.len(),
-        |hit| {
-            out[used].write(hit);
-            used += 1;
-        },
-    );
+    let boundary = unsafe { PlanRef::from_raw(boundary) };
+    let mut used = 0;
+    line_hits(boundary, a, b, ray, out.len(), |hit| {
+        out[used].write(hit);
+        used += 1;
+    });
     used as i32
 }
 
+/// The outcome of a trim, worked out before anything is changed.
+#[derive(Clone, Copy)]
+enum TrimEdit {
+    /// Move one end of the path out to the boundary.
+    Extend { end: i32, to: V },
+    /// Cut away the part between two boundaries.
+    Remove(Cut),
+}
+
+/// Find the boundaries on either side of the picked point, or the next one
+/// beyond the nearer end. A boundary without points names a shape by its ID.
+fn plan_trim(
+    drawing: PlanRef<'_>,
+    index: i32,
+    pick: V,
+    boundaries: PlanRef<'_>,
+    extend: bool,
+) -> Option<TrimEdit> {
+    let shapes = drawing.field(SHAPES);
+    let shape = shapes.at(index);
+    if !open_line(shape) || boundaries.count() == 0 {
+        return None;
+    }
+    let pts = shape.field(c"pts");
+    let n = pts.count();
+    let last = dist(pick, vertex(shape, n - 1)) <= dist(pick, vertex(shape, 0));
+    let edge = if !extend {
+        closest_edge(pts, false, pick)?.0
+    } else if last {
+        n - 2
+    } else {
+        0
+    };
+    let mut a = vertex(shape, edge);
+    let mut b = vertex(shape, edge + 1);
+    if extend && !last {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let u = sub(b, a);
+    let len2 = dot(u, u);
+    if len2 < 1e-08 {
+        return None;
+    }
+    let tp = dot(sub(pick, a), u) / len2;
+    let mut lo = 0.0;
+    let mut hi = if extend { 1e+30 } else { 1.0 };
+    for row in boundaries.children() {
+        let bound = if row.has(c"pts") {
+            row
+        } else {
+            shapes.find_id(row.id())
+        };
+        let same_id = !shape.id().is_empty() && shape.id() == bound.id();
+        if bound.is_null() || bound.same_node(shape) || same_id {
+            continue;
+        }
+        let cap = bound
+            .field(c"pts")
+            .count()
+            .saturating_mul(12)
+            .clamp(128, MAX_POINTS);
+        line_hits(bound, a, b, extend, cap as usize, |hit| {
+            let t = dot(sub(hit, a), u) / len2;
+            if extend {
+                if t > 1.0 + 1e-6 && t < hi {
+                    hi = t;
+                }
+            } else if t > 1e-6 && t < 1.0 - 1e-6 {
+                if t <= tp {
+                    lo = fmax(lo, t);
+                } else {
+                    hi = fmin(hi, t);
+                }
+            }
+        });
+    }
+    if extend {
+        return (hi <= 1e+29).then(|| TrimEdit::Extend {
+            end: if last { n - 1 } else { 0 },
+            to: add(a, mul(u, hi)),
+        });
+    }
+    if lo == 0.0 && hi == 1.0 {
+        return None;
+    }
+    Some(TrimEdit::Remove(Cut {
+        edge,
+        head: (lo > 0.0).then(|| add(a, mul(u, lo))),
+        tail: (hi < 1.0).then(|| add(a, mul(u, hi))),
+    }))
+}
+
+fn apply_trim(drawing: &mut PlanEdit<'_>, index: i32, edit: TrimEdit) -> bool {
+    match edit {
+        TrimEdit::Extend { end, to } => {
+            let pts = drawing.field(SHAPES).into_at(index).into_field(c"pts");
+            pts.into_at(end).set_xy(to);
+            true
+        }
+        TrimEdit::Remove(cut) => replace_segments(drawing, index, cut),
+    }
+}
+
+/// # Safety
+/// Call with nothing borrowed from the drawing, which the editor lends for
+/// the edit. The shape is an identity only. The boundaries are null or a
+/// readable list, which is not used after the edit begins. No callback runs.
 #[no_mangle]
 pub unsafe extern "C" fn cad_trim(
     o: *mut Json,
@@ -605,280 +784,140 @@ pub unsafe extern "C" fn cad_trim(
     boundaries: *mut Json,
     extend: bool,
 ) -> bool {
-    if !open_line(PlanRef::from_raw(o)) || count(boundaries) == 0 {
+    if !editor_available() {
         return false;
     }
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    let n: i32 = count(pts);
-    let last: bool = dist(pick0, vertex(PlanRef::from_raw(o), n - 1))
-        <= dist(pick0, vertex(PlanRef::from_raw(o), 0));
-    let k = if extend {
-        if last {
-            n - 2
-        } else {
-            0
-        }
-    } else if let Some((k, _)) = closest_edge(PlanRef::from_raw(pts), false, pick0) {
-        k
-    } else {
+    let planned = {
+        // SAFETY: this thread owns the drawing and the caller lends the
+        // list. Both are only read, and both views end with this block.
+        let (drawing, boundaries) =
+            unsafe { (PlanRef::from_raw(plan()), PlanRef::from_raw(boundaries)) };
+        shape_slot(drawing, o)
+            .and_then(|index| Some((index, plan_trim(drawing, index, pick0, boundaries, extend)?)))
+    };
+    let Some((index, edit)) = planned else {
         return false;
     };
-    let mut a: V = vertex(PlanRef::from_raw(o), k);
-    let mut b: V = vertex(PlanRef::from_raw(o), k + 1);
-    if (extend as i32) != 0 && !last {
-        let tmp: V = a;
-        a = b;
-        b = tmp;
-    }
-    let u: V = sub(b, a);
-    let len2: f64 = dot(u, u);
-    if len2 < 1e-08f64 {
-        return false;
-    }
-    let tp: f64 = dot(sub(pick0, a), u) / len2;
-    let mut lo: f64 = 0.0f64;
-    let mut hi: f64 = if (extend as i32) != 0 {
-        1e+30f64
-    } else {
-        1.0f64
-    };
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(boundaries) {
-            {
-                let mut bound: *mut Json = at(boundaries, i);
-                if get(bound, c"pts".as_ptr().cast_mut()).is_null() {
-                    bound = find_id(get(plan(), c"cadShapes".as_ptr().cast_mut()), id(bound));
-                }
-                if bound.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if bound == o || ((*id(o) as i32) != 0 && strcmp(id(o), id(bound)) == 0) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let shape = PlanRef::from_raw(bound);
-                let cap = shape
-                    .field(c"pts")
-                    .count()
-                    .saturating_mul(12)
-                    .clamp(128, 65536);
-                line_hits(shape, a, b, extend, cap as usize, |hit| {
-                    let t = dot(sub(hit, a), u) / len2;
-                    if extend {
-                        if t > 1.0 + 1e-6 && t < hi {
-                            hi = t;
-                        }
-                    } else if t > 1e-6 && t < 1.0 - 1e-6 {
-                        if t <= tp {
-                            lo = fmax(lo, t);
-                        } else {
-                            hi = fmin(hi, t);
-                        }
-                    }
-                });
-            }
-            i += 1;
-        }
-    }
-    if extend {
-        if hi > 1e+29f64 {
-            return false;
-        }
-        setxy(
-            at(pts, if (last as i32) != 0 { (n - 1) } else { 0 }),
-            add(a, mul(u, hi)),
-        );
-        return true;
-    }
-    if lo == 0.0 && hi == 1.0f64 {
-        return false;
-    }
-    return replace_segments(
-        o,
-        k,
-        lo > 0.0f64,
-        add(a, mul(u, lo)),
-        hi < 1.0f64,
-        add(a, mul(u, hi)),
-    );
+    // SAFETY: this thread owns the drawing and nothing else borrows it.
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    apply_trim(&mut drawing, index, edit)
 }
 
-unsafe fn offset_copy(o: *mut Json, mut amount: f64) -> *mut Json {
-    let points: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    let n: i32 = count(points);
-    if (n == 0
-        || fabs(amount) < 1e-06f64
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, amount as f64) <= 0))
-    {
-        return null_mut::<Json>();
+/// Move every edge of a line or polyline sideways. A ring grows with a
+/// positive distance. Refuse one that would turn inside out.
+fn offset_path(shape: PlanRef<'_>, mut amount: f64) -> Option<json::Owned> {
+    let points = shape.field(c"pts");
+    let n = points.count();
+    let closed = shape.flag(c"closed");
+    if n < 2 {
+        return None;
     }
-    let mut new_pts: *mut Json = null_mut::<Json>();
-    if (is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) as i32) != 0
-        || (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"polyline".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        let closed: bool = flag(o, c"closed".as_ptr().cast_mut());
-        if n < 2 {
-            return null_mut::<Json>();
-        }
-        if (closed as i32) != 0 && polygon_signed_area(points) > 0.0f64 {
-            amount = -amount;
-        }
-        new_pts = node(ARRAY);
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    let p: V = vertex(PlanRef::from_raw(o), i);
-                    let u: V = unit(sub(p, vertex(PlanRef::from_raw(o), ((i + n) - 1) % n)));
-                    let w: V = unit(sub(vertex(PlanRef::from_raw(o), (i + 1) % n), p));
-                    let x: V = add(p, mul(perp(u), amount));
-                    let y: V = add(p, mul(perp(w), amount));
-                    let mut result = y;
-                    if !closed && i == n - 1 {
-                        result = x;
-                    } else if closed || i != 0 {
-                        if let Some((t, _)) = intersect(x, u, y, w) {
-                            if t.abs() > 1e6 {
-                                drop(new_pts);
-                                return null_mut::<Json>();
-                            }
-                            result = add(x, mul(u, t));
-                        }
-                    }
-                    push(new_pts, point(result));
+    let before = ring_signed_area(points);
+    if closed && before > 0.0 {
+        amount = -amount;
+    }
+    let mut moved = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let p = vertex(shape, i);
+        let u = unit(sub(p, vertex(shape, (i + n - 1) % n)));
+        let w = unit(sub(vertex(shape, (i + 1) % n), p));
+        let x = add(p, mul(perp(u), amount));
+        let y = add(p, mul(perp(w), amount));
+        let mut result = y;
+        if !closed && i == n - 1 {
+            result = x;
+        } else if closed || i != 0 {
+            if let Some((t, _)) = intersect(x, u, y, w) {
+                if t.abs() > 1e6 {
+                    return None;
                 }
-                i += 1;
+                result = add(x, mul(u, t));
             }
         }
-        if closed {
-            let before: f64 = polygon_signed_area(points);
-            let after: f64 = polygon_signed_area(new_pts);
-            if before * after <= 0.0f64 {
-                drop(new_pts);
-                return null_mut::<Json>();
-            }
-            {
-                let mut j: i32 = 0;
-                while j < n {
-                    {
-                        let old: V = sub(
-                            vertex(PlanRef::from_raw(o), (j + 1) % n),
-                            vertex(PlanRef::from_raw(o), j),
-                        );
-                        let new0: V = sub(xy(at(new_pts, (j + 1) % n)), xy(at(new_pts, j)));
-                        if dot(old, new0) <= 0.0f64 {
-                            drop(new_pts);
-                            return null_mut::<Json>();
-                        }
-                    }
-                    j += 1;
-                }
+        moved.push(result);
+    }
+    let path = owned_ring(moved.iter().copied());
+    if closed {
+        if before * ring_signed_area(path.view()) <= 0.0 {
+            return None;
+        }
+        let sides = moved.iter().zip(moved.iter().cycle().skip(1));
+        for (i, (&a, &b)) in (0..n).zip(sides) {
+            let old = sub(vertex(shape, (i + 1) % n), vertex(shape, i));
+            if dot(old, sub(b, a)) <= 0.0 {
+                return None;
             }
         }
-    } else if is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) {
-        let mut c: V = V::default();
-        let mut sweep: f64 = 0.0;
-        if !arc_geometry(
-            vertex(PlanRef::from_raw(o), 0),
-            vertex(PlanRef::from_raw(o), 1),
-            vertex(PlanRef::from_raw(o), 2),
-            &raw mut c,
-            &raw mut sweep,
-        ) {
-            return null_mut::<Json>();
-        }
-        let r: f64 = dist(c, vertex(PlanRef::from_raw(o), 0)) + amount;
-        if r < 0.1f64 {
-            return null_mut::<Json>();
-        }
-        new_pts = node(ARRAY);
-        {
-            let mut i: i32 = 0;
-            while i < 3 {
-                push(
-                    new_pts,
-                    point(add(
-                        c,
-                        mul(unit(sub(vertex(PlanRef::from_raw(o), i), c)), r),
-                    )),
-                );
-                i += 1;
+    }
+    Some(path)
+}
+
+fn offset_arc(shape: PlanRef<'_>, amount: f64) -> Option<json::Owned> {
+    let points = [0, 1, 2].map(|i| vertex(shape, i));
+    let (center, _) = arc_through(points[0], points[1], points[2])?;
+    let r = dist(center, points[0]) + amount;
+    if r < 0.1 {
+        return None;
+    }
+    Some(owned_ring(
+        points.map(|p| add(center, mul(unit(sub(p, center)), r))),
+    ))
+}
+
+/// A detached copy of a shape at this distance, without an ID of its own.
+fn offset_copy(drawing: PlanRef<'_>, shape: PlanRef<'_>, amount: f64) -> Option<json::Owned> {
+    if shape.field(c"pts").count() == 0 || fabs(amount) < 1e-06 || !amount.is_finite() {
+        return None;
+    }
+    let grown = |key| shape.num(key) + amount;
+    let kind = shape.text(c"kind").to_bytes();
+    let pts = match kind {
+        b"line" | b"polyline" => Some(offset_path(shape, amount)?),
+        b"arc" => Some(offset_arc(shape, amount)?),
+        b"circle" => {
+            if grown(c"r") < 0.1 {
+                return None;
             }
+            None
         }
-    } else if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"circle".as_ptr().cast_mut(),
-    ) {
-        if num(o, c"r".as_ptr().cast_mut()) + amount < 0.1f64 {
-            return null_mut::<Json>();
+        b"ellipse" => {
+            if fmin(shape.num(c"rx"), shape.num(c"ry")) + amount < 0.1 {
+                return None;
+            }
+            None
         }
-    } else if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"ellipse".as_ptr().cast_mut(),
-    ) {
-        if fmin(
-            num(o, c"rx".as_ptr().cast_mut()),
-            num(o, c"ry".as_ptr().cast_mut()),
-        ) + amount
-            < 0.1f64
-        {
-            return null_mut::<Json>();
+        _ => return None,
+    };
+    let mut copy = json::Owned::empty_object();
+    let mut row = copy.edit();
+    for field in shape.children() {
+        if let Some(key) = field.key().filter(|&key| key != c"id") {
+            row.copy_value(key, field);
         }
+    }
+    if let Some(pts) = pts {
+        row.replace(c"pts", pts);
+    } else if kind == b"circle" {
+        row.set_number(c"r", grown(c"r"));
     } else {
-        return null_mut::<Json>();
+        row.set_number(c"rx", grown(c"rx"));
+        row.set_number(c"ry", grown(c"ry"));
     }
-    let r: *mut Json = node(OBJECT);
-    {
-        let mut i: i32 = 0;
-        while i < count(o) {
-            if !(strcmp((*at(o, i)).key, c"id".as_ptr().cast_mut()) == 0) {
-                put(r, (*at(o, i)).key, copy(at(o, i)));
-            }
-            i += 1;
-        }
+    let layer = shape_layer(drawing, shape);
+    if !layer.is_empty() {
+        row.set_text(c"layer", layer);
     }
-    if !new_pts.is_null() {
-        put(r, c"pts".as_ptr().cast_mut(), new_pts);
-    } else if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"circle".as_ptr().cast_mut(),
-    ) {
-        setnum(
-            r,
-            c"r".as_ptr().cast_mut(),
-            num(o, c"r".as_ptr().cast_mut()) + amount,
-        );
-    } else {
-        setnum(
-            r,
-            c"rx".as_ptr().cast_mut(),
-            num(o, c"rx".as_ptr().cast_mut()) + amount,
-        );
-        setnum(
-            r,
-            c"ry".as_ptr().cast_mut(),
-            num(o, c"ry".as_ptr().cast_mut()) + amount,
-        );
+    Some(copy)
+}
+
+/// Add a detached shape to the drawing under a new ID, and return its slot.
+fn add_shape(drawing: &mut PlanEdit<'_>, mut shape: json::Owned) -> Option<i32> {
+    shape.edit().set_text(c"id", &entity_name(b'c'));
+    let mut rows = drawing.field(SHAPES);
+    if !rows.append_owned(shape) {
+        return None;
     }
-    let layer: *mut i8 = object_layer(plan(), o, text(o, c"layer".as_ptr().cast_mut()));
-    if (*layer) != 0 {
-        setstr(r, c"layer".as_ptr().cast_mut(), layer);
-    }
-    return r;
+    rows.view().count().checked_sub(1)
 }
 
 /* Keep direction changes, including retraced edges. A distance-only test
@@ -924,183 +963,197 @@ fn simplify(mut o: PlanEdit<'_>, duplicates: bool) {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+/// An open path that can be linked with others at its ends.
+#[derive(Clone, Copy)]
 struct JoinPart {
-    pub pts: *mut Json,
-    pub start: V,
-    pub end: V,
-    pub used: bool,
-}
-#[no_mangle]
-pub unsafe extern "C" fn cad_join_selection() -> *mut Json {
-    let n: i32 = selection_count();
-    if (n < 2
-        || !open_line(PlanRef::from_raw(app().sel.get()))
-        || !cad_selected(app().sel.get())
-        || (item_locked(app().sel.get()) as i32) != 0)
-    {
-        return null_mut::<Json>();
-    }
-    let parts: *mut JoinPart =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<JoinPart>())) as *mut JoinPart);
-    let order: *mut i32 = (resize(
-        null_mut::<c_void>(),
-        (((2 * n - 1) as usize) * size_of::<i32>()),
-    ) as *mut i32);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let o: *mut Json = selected_at(i);
-                let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                (*parts.offset(i as isize)) = JoinPart::default();
-                if (cad_selected(o) as i32) != 0
-                    && (open_line(PlanRef::from_raw(o)) as i32) != 0
-                    && !item_locked(o)
-                {
-                    (*parts.offset(i as isize)) = JoinPart {
-                        pts: pts,
-                        start: vertex(PlanRef::from_raw(o), 0),
-                        end: vertex(PlanRef::from_raw(o), count(pts) - 1),
-                        used: i == 0,
-                    };
-                }
-            }
-            i += 1;
-        }
-    }
-    let mut head: i32 = n - 1;
-    let mut tail: i32 = n;
-    let mut total: i32 = count((*parts.offset(0isize)).pts);
-    (*order.offset(head as isize)) = 1;
-    let mut a: V = (*parts.offset(0isize)).start;
-    let mut b: V = (*parts.offset(0isize)).end;
-    'cycle2: loop {
-        let before: i32 = tail - head;
-        {
-            let mut j: i32 = 1;
-            'cycle3: while j < n {
-                {
-                    let part: *mut JoinPart = parts.offset(j as isize);
-                    let len: i32 = count((*part).pts);
-                    if ((*part).used as i32) != 0 || len == 0 || len - 1 > 65536 - total {
-                        {
-                            j += 1;
-                            continue 'cycle3;
-                        }
-                    }
-                    if dist((*part).start, b) <= 0.5f64 {
-                        (*order.offset({
-                            let old = tail;
-                            tail += 1;
-                            old
-                        } as isize)) = j + 1;
-                        b = (*part).end;
-                    } else if dist((*part).end, b) <= 0.5f64 {
-                        (*order.offset({
-                            let old = tail;
-                            tail += 1;
-                            old
-                        } as isize)) = -(j + 1);
-                        b = (*part).start;
-                    } else if dist((*part).end, a) <= 0.5f64 {
-                        (*order.offset({
-                            head -= 1;
-                            head
-                        } as isize)) = j + 1;
-                        a = (*part).start;
-                    } else if dist((*part).start, a) <= 0.5f64 {
-                        (*order.offset({
-                            head -= 1;
-                            head
-                        } as isize)) = -(j + 1);
-                        a = (*part).end;
-                    } else {
-                        {
-                            j += 1;
-                            continue 'cycle3;
-                        }
-                    }
-                    (*part).used = true;
-                    total += len - 1;
-                }
-                j += 1;
-            }
-        }
-        if tail - head == before {
-            break 'cycle2;
-        }
-    }
-    let mut out: *mut Json = null_mut::<Json>();
-    if tail - head > 1 {
-        let chain: *mut Json = node(ARRAY);
-        {
-            let mut i: i32 = head;
-            while i < tail {
-                {
-                    let pts: *mut Json =
-                        (*parts.offset((abs(*order.offset(i as isize)) - 1) as isize)).pts;
-                    {
-                        let mut k: i32 = if i == head { 0 } else { 1 };
-                        while k < count(pts) {
-                            push(
-                                chain,
-                                copy(at(
-                                    pts,
-                                    (if ((*order.offset(i as isize)) < 0) {
-                                        (count(pts) - 1 - k)
-                                    } else {
-                                        k
-                                    }),
-                                )),
-                            );
-                            k += 1;
-                        }
-                    }
-                }
-                i += 1;
-            }
-        }
-        let closed: bool = total > 3 && dist(a, b) < 0.5f64;
-        if closed {
-            remove_at(chain, count(chain) - 1);
-        }
-        out = piece(
-            app().sel.get(),
-            c"polyline".as_ptr().cast_mut(),
-            chain,
-            false,
-            false,
-        );
-        if closed {
-            setbool(out, c"closed".as_ptr().cast_mut(), true);
-        }
-        simplify(PlanEdit::from_raw(out), false);
-        {
-            let mut i: i32 = n - 1;
-            while i >= 0 {
-                if (*parts.offset(i as isize)).used {
-                    erase(plan(), selected_at(i));
-                }
-                i -= 1;
-            }
-        }
-        select_one(out);
-    }
-    free(parts as *mut c_void);
-    free(order as *mut c_void);
-    return out;
+    slot: i32,
+    count: i32,
+    start: V,
+    end: V,
+    used: bool,
 }
 
+impl JoinPart {
+    /// Nothing for a stale address, another floor, a locked layer or a shape
+    /// without loose ends.
+    fn read(drawing: PlanRef<'_>, level: i32, identity: *mut Json) -> Option<Self> {
+        let slot = shape_slot(drawing, identity)?;
+        let shape = drawing.field(SHAPES).at(slot);
+        if !open_line(shape) || !selected_cad(drawing, level, shape) || shape_locked(drawing, shape)
+        {
+            return None;
+        }
+        let count = shape.field(c"pts").count();
+        Some(Self {
+            slot,
+            count,
+            start: vertex(shape, 0),
+            end: vertex(shape, count - 1),
+            used: false,
+        })
+    }
+}
+
+/// One path of a chain. A reversed path is followed from its end.
+#[derive(Clone, Copy)]
+struct Link {
+    part: usize,
+    reversed: bool,
+}
+
+struct Chain {
+    links: VecDeque<Link>,
+    /// The number of points, counting each shared end once.
+    total: i32,
+    start: V,
+    end: V,
+}
+
+impl Chain {
+    /// Add one path where it meets the chain. The end of the chain is tried
+    /// before its start.
+    fn attach(&mut self, part: usize, path: &mut JoinPart) {
+        if path.used || path.count - 1 > MAX_POINTS - self.total {
+            return;
+        }
+        let meets = |a, b| dist(a, b) <= 0.5;
+        let link = |reversed| Link { part, reversed };
+        if meets(path.start, self.end) {
+            self.links.push_back(link(false));
+            self.end = path.end;
+        } else if meets(path.end, self.end) {
+            self.links.push_back(link(true));
+            self.end = path.start;
+        } else if meets(path.end, self.start) {
+            self.links.push_front(link(false));
+            self.start = path.start;
+        } else if meets(path.start, self.start) {
+            self.links.push_front(link(true));
+            self.start = path.end;
+        } else {
+            return;
+        }
+        path.used = true;
+        self.total += path.count - 1;
+    }
+
+    /// Grow a chain from the first path until no other path meets its ends.
+    fn grow(parts: &mut [Option<JoinPart>]) -> Option<Self> {
+        let first = parts.first_mut()?.as_mut()?;
+        first.used = true;
+        let mut chain = Self {
+            links: VecDeque::from([Link {
+                part: 0,
+                reversed: false,
+            }]),
+            total: first.count,
+            start: first.start,
+            end: first.end,
+        };
+        loop {
+            let before = chain.links.len();
+            for (i, part) in parts.iter_mut().enumerate().skip(1) {
+                if let Some(path) = part {
+                    chain.attach(i, path);
+                }
+            }
+            if chain.links.len() == before {
+                return Some(chain);
+            }
+        }
+    }
+}
+
+/// Join the first selected path with the others that meet it. The result is
+/// selected and its slot returned. The paths that were used are removed.
+fn join_shapes(drawing: &mut PlanEdit<'_>, level: i32, selected: &[*mut Json]) -> Option<i32> {
+    if selected.len() < 2 {
+        return None;
+    }
+    let mut parts: Vec<_> = selected
+        .iter()
+        .map(|&identity| JoinPart::read(drawing.view(), level, identity))
+        .collect();
+    let chain = Chain::grow(&mut parts)?;
+    if chain.links.len() < 2 {
+        return None;
+    }
+    let source = parts.first().copied().flatten()?.slot;
+    let mut path = json::Owned::empty_array();
+    for (i, link) in chain.links.iter().enumerate() {
+        let Some(part) = parts[link.part] else {
+            continue;
+        };
+        let pts = drawing.view().field(SHAPES).at(part.slot).field(c"pts");
+        // Two linked paths share the point where they meet.
+        let order = i32::from(i != 0)..part.count;
+        if link.reversed {
+            copy_points(&mut path, pts, order.map(|k| part.count - 1 - k));
+        } else {
+            copy_points(&mut path, pts, order);
+        }
+    }
+    let closed = chain.total > 3 && dist(chain.start, chain.end) < 0.5;
+    if closed {
+        let last = path.view().count() - 1;
+        path.edit().remove(last);
+    }
+    let added = piece(drawing, source, Some(c"polyline"), path, false, false)?;
+    let mut row = drawing.field(SHAPES).into_at(added);
+    if closed {
+        row.set_flag(c"closed", true);
+    }
+    simplify(row, false);
+    let used: Vec<_> = parts
+        .iter()
+        .flatten()
+        .filter(|part| part.used)
+        .map(|part| part.slot)
+        .collect();
+    // The new shape is the last one, behind all that are removed.
+    let slot = added - used.len() as i32;
+    erase_shapes(drawing, used);
+    select_shapes(drawing.view(), [slot]);
+    Some(slot)
+}
+
+/// # Safety
+/// Call with nothing borrowed from the drawing, which the editor lends for
+/// the edit. The result is null or a shape that belongs to the drawing.
+#[no_mangle]
+pub unsafe extern "C" fn cad_join_selection() -> *mut Json {
+    if !editor_available() {
+        return null_mut();
+    }
+    let selected = selected_rows();
+    // SAFETY: this thread owns the drawing and nothing else borrows it. The
+    // selected addresses are only compared with its rows.
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let Some(slot) = join_shapes(&mut drawing, app().level.get(), &selected) else {
+        return null_mut();
+    };
+    drawing.field(SHAPES).into_at(slot).as_mut_ptr()
+}
+
+/// # Safety
+/// Call with nothing borrowed from the drawing, which the editor lends for
+/// the edit. The shape is an identity only. The result is null or a shape
+/// that belongs to the drawing.
 #[no_mangle]
 pub unsafe extern "C" fn cad_offset(o: *mut Json, amount: f64) -> *mut Json {
-    let r: *mut Json = offset_copy(o, amount);
-    if r.is_null() {
-        return null_mut::<Json>();
+    if !editor_available() {
+        return null_mut();
     }
-    assign_entity_id(r, c"cadShapes".as_ptr().cast_mut());
-    return push(get(plan(), c"cadShapes".as_ptr().cast_mut()), r);
+    // SAFETY: this thread owns the drawing and nothing else borrows it.
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let shape = drawing.view().field(SHAPES).resolve_child(o);
+    let Some(copy) = offset_copy(drawing.view(), shape, amount) else {
+        return null_mut();
+    };
+    let Some(slot) = add_shape(&mut drawing, copy) else {
+        return null_mut();
+    };
+    drawing.field(SHAPES).into_at(slot).as_mut_ptr()
 }
 
 fn conversion_path(shape: PlanRef<'_>, detail: i32) -> CadPolyline {
@@ -1171,181 +1224,161 @@ fn conversion_path(shape: PlanRef<'_>, detail: i32) -> CadPolyline {
     cad_polyline(shape, segments)
 }
 
+/// Replace a straight line by a shallow arc over the same ends.
+fn bow_points(a: V, b: V) -> json::Owned {
+    let mid = sub(mul(add(a, b), 0.5), mul(perp(sub(b, a)), 0.2));
+    let mid = v(
+        floor(mid.x * 1000.0 + 0.5) / 1000.0,
+        floor(mid.y * 1000.0 + 0.5) / 1000.0,
+    );
+    owned_ring([a, mid, b])
+}
+
+/// Change the kind of a shape. False if that is not possible for this shape,
+/// or if its layer is locked.
+fn convert_shape(drawing: &mut PlanEdit<'_>, index: i32, target: &CStr, detail: i32) -> bool {
+    let shape = drawing.view().field(SHAPES).at(index);
+    let n = shape.field(c"pts").count();
+    if n == 0 || shape_locked(drawing.view(), shape) {
+        return false;
+    }
+    let target = target.to_bytes();
+    match target {
+        b"polyline" => return flatten_shape(drawing, index, detail),
+        b"cloud" => return cloud_shape(drawing, index, detail),
+        b"segments" => return explode_shape(drawing, index, detail),
+        _ => {}
+    }
+    let line = shape.is(c"kind", c"line");
+    let arc = shape.is(c"kind", c"arc");
+    let polyline = shape.is(c"kind", c"polyline");
+    let spline = shape.is(c"kind", c"spline");
+    let closed = shape.flag(c"closed");
+    let (a, b) = (vertex(shape, 0), vertex(shape, n - 1));
+    let mut row = drawing.field(SHAPES).into_at(index);
+    match target {
+        b"flip" if line => {
+            row.set_text(c"kind", c"arc");
+            row.replace(c"pts", bow_points(a, b));
+        }
+        b"flip" if arc => {
+            row.set_text(c"kind", c"line");
+            row.replace(c"pts", owned_ring([a, b]));
+        }
+        b"close" if n >= 3 && (polyline || spline) => {
+            if closed {
+                for key in [c"closed", c"rect", c"box", c"fill"] {
+                    row.unset(key);
+                }
+            } else {
+                row.set_flag(c"closed", true);
+            }
+        }
+        b"simplify" if polyline => simplify(row, true),
+        b"spline" if polyline && n > 2 => {
+            row.unset(c"rect");
+            row.unset(c"box");
+            row.set_text(c"kind", c"spline");
+        }
+        b"unspline" if spline => row.set_text(c"kind", c"polyline"),
+        b"construction" | b"line" if line => {
+            let guide = target == b"construction";
+            row.set_flag(c"construction", guide);
+            row.unset(c"infinite");
+            let layer = if guide { c"cad-construction" } else { c"cad" };
+            row.set_text(c"layer", layer);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Turn a shape into a polyline along its outline.
+fn flatten_shape(drawing: &mut PlanEdit<'_>, index: i32, detail: i32) -> bool {
+    let path = conversion_path(drawing.view().field(SHAPES).at(index), detail);
+    if path.points.len() < 2 {
+        return false;
+    }
+    let mut row = drawing.field(SHAPES).into_at(index);
+    for key in [c"r", c"rx", c"ry", c"rot", c"oval"] {
+        row.unset(key);
+    }
+    row.set_text(c"kind", c"polyline");
+    row.replace(c"pts", owned_ring(path.points));
+    if path.closed {
+        row.set_flag(c"closed", true);
+    }
+    true
+}
+
+/// Replace a closed shape by a revision cloud, which is a note.
+fn cloud_shape(drawing: &mut PlanEdit<'_>, index: i32, detail: i32) -> bool {
+    let shape = drawing.view().field(SHAPES).at(index);
+    let path = conversion_path(shape, detail);
+    if path.points.len() < 2 || !path.closed {
+        return false;
+    }
+    let level = shape.text(c"levelId").to_owned();
+    let mut mark = drawing.append_entity(c"annotations", Some(&level));
+    mark.set_text(c"kind", c"cloud");
+    mark.set_number(c"arc", 15.0);
+    mark.replace(c"pts", owned_ring(path.points));
+    select_row(mark.view());
+    erase_shapes(drawing, vec![index]);
+    true
+}
+
+/// Replace a shape by a separate line for each edge, and select them all.
+/// The selection is cleared even if every edge is too short to keep.
+fn explode_shape(drawing: &mut PlanEdit<'_>, index: i32, detail: i32) -> bool {
+    let path = conversion_path(drawing.view().field(SHAPES).at(index), detail);
+    let n = path.points.len();
+    if !(2..=4096).contains(&n) {
+        return false;
+    }
+    select_row(PlanRef::empty());
+    let mut added = false;
+    for (i, (a, b)) in (usize::from(!path.closed)..n).zip(path.segments()) {
+        if dist(a, b) > 0.05 {
+            let (first, last) = (i == 1, i == n - 1);
+            let edge = owned_ring([a, b]);
+            if let Some(slot) = piece(drawing, index, Some(c"line"), edge, first, last) {
+                toggle_row(drawing.view().field(SHAPES).at(slot));
+                added = true;
+            }
+        }
+    }
+    if added {
+        erase_shapes(drawing, vec![index]);
+    }
+    added
+}
+
+/// # Safety
+/// Call with nothing borrowed from the drawing, which the editor lends for
+/// the edit. The shape is an identity only. The target is null or terminated.
+/// No callback runs.
 #[no_mangle]
 pub unsafe extern "C" fn cad_convert(o: *mut Json, target: *mut i8, detail: i32) -> bool {
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    if o.is_null() || count(pts) == 0 || (item_locked(o) as i32) != 0 {
+    if target.is_null() || !editor_available() {
         return false;
     }
-    if strcmp(target, c"flip".as_ptr().cast_mut()) == 0 {
-        let a: V = vertex(PlanRef::from_raw(o), 0);
-        let b: V = vertex(PlanRef::from_raw(o), count(pts) - 1);
-        if is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) {
-            let mut mid: V = sub(mul(add(a, b), 0.5f64), mul(perp(sub(b, a)), 0.2f64));
-            mid = v(
-                floor(mid.x * 1000.0f64 + 0.5f64) / 1000.0f64,
-                floor(mid.y * 1000.0f64 + 0.5f64) / 1000.0f64,
-            );
-            setstr(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut());
-            put(o, c"pts".as_ptr().cast_mut(), arc_pts(a, mid, b));
-        } else if is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) {
-            setstr(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut());
-            put(o, c"pts".as_ptr().cast_mut(), segment_pts(a, b));
-        } else {
-            return false;
-        }
-    } else if strcmp(target, c"close".as_ptr().cast_mut()) == 0 {
-        if count(pts) < 3
-            || (!is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"polyline".as_ptr().cast_mut(),
-            ) && !is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"spline".as_ptr().cast_mut(),
-            ))
-        {
-            return false;
-        }
-        if flag(o, c"closed".as_ptr().cast_mut()) {
-            unset(o, c"closed".as_ptr().cast_mut());
-            unset(o, c"rect".as_ptr().cast_mut());
-            unset(o, c"box".as_ptr().cast_mut());
-            unset(o, c"fill".as_ptr().cast_mut());
-        } else {
-            setbool(o, c"closed".as_ptr().cast_mut(), true);
-        }
-    } else if strcmp(target, c"simplify".as_ptr().cast_mut()) == 0
-        && (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"polyline".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        simplify(PlanEdit::from_raw(o), true);
-    } else if strcmp(target, c"spline".as_ptr().cast_mut()) == 0
-        && (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"polyline".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        && count(pts) > 2
-    {
-        unset(o, c"rect".as_ptr().cast_mut());
-        unset(o, c"box".as_ptr().cast_mut());
-        setstr(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"spline".as_ptr().cast_mut(),
-        );
-    } else if strcmp(target, c"unspline".as_ptr().cast_mut()) == 0
-        && (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"spline".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        setstr(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"polyline".as_ptr().cast_mut(),
-        );
-    } else if (strcmp(target, c"construction".as_ptr().cast_mut()) == 0
-        || strcmp(target, c"line".as_ptr().cast_mut()) == 0)
-        && (is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) as i32) != 0
-    {
-        let guide: bool = strcmp(target, c"construction".as_ptr().cast_mut()) == 0;
-        setbool(o, c"construction".as_ptr().cast_mut(), guide);
-        unset(o, c"infinite".as_ptr().cast_mut());
-        setstr(
-            o,
-            c"layer".as_ptr().cast_mut(),
-            if (guide as i32) != 0 {
-                c"cad-construction".as_ptr().cast_mut()
-            } else {
-                c"cad".as_ptr().cast_mut()
-            },
-        );
-    } else if strcmp(target, c"polyline".as_ptr().cast_mut()) == 0
-        || strcmp(target, c"cloud".as_ptr().cast_mut()) == 0
-        || strcmp(target, c"segments".as_ptr().cast_mut()) == 0
-    {
-        let path0 = conversion_path(PlanRef::from_raw(o), detail);
-        let cloud = strcmp(target, c"cloud".as_ptr().cast_mut()) == 0;
-        let split = strcmp(target, c"segments".as_ptr().cast_mut()) == 0;
-        let n = path0.points.len();
-        if n < 2 || (cloud && !path0.closed) || (split && n > 4096) {
-            return false;
-        }
-        if split {
-            select_one(null_mut());
-            for (i, (a, b)) in (usize::from(!path0.closed)..n).zip(path0.segments()) {
-                if dist(a, b) > 0.05 {
-                    toggle_selection(piece(
-                        o,
-                        c"line".as_ptr().cast_mut(),
-                        segment_pts(a, b),
-                        i == 1,
-                        i == n - 1,
-                    ));
-                }
-            }
-            if selection_count() == 0 {
-                return false;
-            }
-            erase(plan(), o);
-            return true;
-        }
-        let points = node(ARRAY);
-        for vertex in path0.points {
-            push(points, point(vertex));
-        }
-        if cloud {
-            let mark: *mut Json = create(
-                plan(),
-                c"annotations".as_ptr().cast_mut(),
-                text(o, c"levelId".as_ptr().cast_mut()),
-            );
-            setstr(
-                mark,
-                c"kind".as_ptr().cast_mut(),
-                c"cloud".as_ptr().cast_mut(),
-            );
-            setnum(mark, c"arc".as_ptr().cast_mut(), 15.0f64);
-            put(mark, c"pts".as_ptr().cast_mut(), points);
-            select_one(mark);
-            erase(plan(), o);
-            return true;
-        }
-        unset(o, c"r".as_ptr().cast_mut());
-        unset(o, c"rx".as_ptr().cast_mut());
-        unset(o, c"ry".as_ptr().cast_mut());
-        unset(o, c"rot".as_ptr().cast_mut());
-        unset(o, c"oval".as_ptr().cast_mut());
-        setstr(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"polyline".as_ptr().cast_mut(),
-        );
-        put(o, c"pts".as_ptr().cast_mut(), points);
-        if path0.closed {
-            setbool(o, c"closed".as_ptr().cast_mut(), true);
-        }
-    } else {
+    // SAFETY: the caller lends terminated text. Copy it first, as it could
+    // belong to the shape that is about to change.
+    let target = unsafe { CStr::from_ptr(target) }.to_owned();
+    // SAFETY: this thread owns the drawing and nothing else borrows it.
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let Some(index) = shape_slot(drawing.view(), o) else {
         return false;
-    }
-    return true;
+    };
+    convert_shape(&mut drawing, index, &target, detail)
 }
 
 fn in_box(p: V, a: V, b: V) -> bool {
-    return p.x >= fmin(a.x, b.x) - 1e-06f64
-        && p.x <= fmax(a.x, b.x) + 1e-06f64
-        && p.y >= fmin(a.y, b.y) - 1e-06f64
-        && p.y <= fmax(a.y, b.y) + 1e-06f64;
+    p.x >= fmin(a.x, b.x) - 1e-06
+        && p.x <= fmax(a.x, b.x) + 1e-06
+        && p.y >= fmin(a.y, b.y) - 1e-06
+        && p.y <= fmax(a.y, b.y) + 1e-06
 }
 
 #[derive(Clone, Copy)]
@@ -1380,8 +1413,8 @@ impl CadStretch {
         self,
         lib: PlanRef<'_>,
         drawing: PlanRef<'_>,
-        level: &std::ffi::CStr,
-        group: &std::ffi::CStr,
+        level: &CStr,
+        group: &CStr,
         row: PlanRef<'_>,
     ) -> Option<ItemTransform> {
         if !row.is(c"levelId", level) {
@@ -1468,7 +1501,7 @@ impl CadStretch {
         }
         let level = plan.view().field(c"levels").at(floor).id().to_owned();
         let mut edited = false;
-        for group in [c"cadShapes", c"annotations", c"cadBlocks"] {
+        for group in [SHAPES, c"annotations", c"cadBlocks"] {
             for i in 0..plan.view().field(group).count() {
                 let drawing = plan.view();
                 let Some(change) =
@@ -1492,6 +1525,8 @@ pub unsafe extern "C" fn cad_stretch(a: V, b: V, delta: V) -> bool {
     if !editor_available() {
         return false;
     }
+    // SAFETY: this thread owns both trees. The catalog is separate from the
+    // drawing, and nothing else borrows the drawing.
     let (lib, drawing) = unsafe {
         (
             PlanRef::from_raw(scene_library().data),
@@ -1514,11 +1549,14 @@ pub unsafe extern "C" fn cad_stretch_preview(o: *mut Json) -> *mut Json {
     {
         return null_mut();
     }
+    // SAFETY: this thread owns the tool options, which are only read here.
     let options = unsafe { PlanRef::from_raw(editor.tool_options.get()) };
     let Some(stretch) = CadStretch::from_box(options, sub(editor.end.get(), editor.start.get()))
     else {
         return null_mut();
     };
+    // SAFETY: this thread owns the catalog and the drawing, and the caller
+    // lends the row. Nothing here edits them or calls back.
     let (lib, drawing, row) = unsafe {
         (
             PlanRef::from_raw(scene_library().data),
@@ -1540,6 +1578,8 @@ pub unsafe extern "C" fn cad_stretch_start(q: V) {
     if !editor_available() {
         return;
     }
+    // SAFETY: this thread owns the tool options and nothing else uses them
+    // during this call.
     let mut options = unsafe { PlanEdit::from_raw(app().tool_options.get()) };
     if !options.view().has(c"a")
         || !in_box(q, options.view().point(c"a"), options.view().point(c"b"))
@@ -1547,6 +1587,31 @@ pub unsafe extern "C" fn cad_stretch_start(q: V) {
         options.unset(c"a");
         options.unset(c"b");
     }
+}
+
+/// Draw the selection box with the first drag, then move what it holds and
+/// the box itself. True if the drawing changed.
+fn release_stretch(
+    lib: PlanRef<'_>,
+    drawing: PlanEdit<'_>,
+    mut options: PlanEdit<'_>,
+    level: i32,
+    start: V,
+    end: V,
+) -> bool {
+    let Some(stretch) = CadStretch::from_box(options.view(), sub(end, start)) else {
+        if (start.x - end.x).abs() >= 1. && (start.y - end.y).abs() >= 1. {
+            options.set_point(c"a", start);
+            options.set_point(c"b", end);
+        }
+        return false;
+    };
+    if !stretch.update(lib, drawing, level) {
+        return false;
+    }
+    options.set_point(c"a", add(stretch.a, stretch.delta));
+    options.set_point(c"b", add(stretch.b, stretch.delta));
+    true
 }
 
 /// # Safety
@@ -1557,26 +1622,21 @@ pub unsafe extern "C" fn cad_stretch_release(start: V, end: V) {
     if !editor_available() {
         return;
     }
-    let mut options = unsafe { PlanEdit::from_raw(app().tool_options.get()) };
-    let Some(stretch) = CadStretch::from_box(options.view(), sub(end, start)) else {
-        if (start.x - end.x).abs() >= 1. && (start.y - end.y).abs() >= 1. {
-            options.set_point(c"a", start);
-            options.set_point(c"b", end);
-        }
-        return;
+    let editor = app();
+    let edited = {
+        // SAFETY: three separate trees of this thread with nothing else
+        // borrowed. No callback runs before these borrows end.
+        let (lib, drawing, options) = unsafe {
+            (
+                PlanRef::from_raw(scene_library().data),
+                PlanEdit::from_raw(plan()),
+                PlanEdit::from_raw(editor.tool_options.get()),
+            )
+        };
+        release_stretch(lib, drawing, options, editor.level.get(), start, end)
     };
-    let (lib, drawing) = unsafe {
-        (
-            PlanRef::from_raw(scene_library().data),
-            PlanEdit::from_raw(plan()),
-        )
-    };
-    if stretch.update(lib, drawing, app().level.get()) {
-        options.set_point(c"a", add(stretch.a, stretch.delta));
-        options.set_point(c"b", add(stretch.b, stretch.delta));
-        unsafe {
-            changed(true);
-        }
+    if edited {
+        publish_shapes();
     }
 }
 
@@ -1605,561 +1665,652 @@ fn stretch_preview_and_commit_agree_and_preserve_label_leaders() {
 
 #[no_mangle]
 pub extern "C" fn cad_picking() -> bool {
-    if !editor_available() {
-        return false;
-    }
-    let cmd: i32 = app().variant.get();
-    return cmd == CAD_PICK
-        || cmd == CAD_BREAK
-        || cmd == CAD_JOIN
-        || cmd == CAD_FILLET
-        || cmd == CAD_CHAMFER
-        || cmd == CAD_TRIM
-        || cmd == CAD_EXTEND;
+    editor_available()
+        && matches!(
+            app().variant.get(),
+            CAD_PICK | CAD_BREAK | CAD_JOIN | CAD_FILLET | CAD_CHAMFER | CAD_TRIM | CAD_EXTEND
+        )
 }
 
+/// Record a finished edit and refresh the windows. It can replace the
+/// drawing, so call it with nothing borrowed from it.
+fn publish_shapes() {
+    if !on_editor_thread() {
+        return;
+    }
+    // SAFETY: on the editor thread with no view of the drawing alive.
+    unsafe { changed(true) };
+}
+
+/// Show a message box. Call it with nothing borrowed from the drawing.
+fn tell(message: &'static [u16]) {
+    if !on_editor_thread() || !message.contains(&0) {
+        return;
+    }
+    // SAFETY: on the editor thread. The text is static and has the terminator
+    // that was just found.
+    unsafe { notice(message.as_ptr().cast_mut()) };
+}
+
+/// Go back to the ordinary pointer. This can refresh the windows, so call it
+/// with nothing borrowed from the drawing or the tool options.
+fn finish_tool() {
+    if !on_editor_thread() {
+        return;
+    }
+    // SAFETY: on the editor thread with no view of the drawing alive.
+    unsafe { set_tool(SELECT_TOOL) };
+}
+
+fn repaint() {
+    if !on_editor_thread() {
+        return;
+    }
+    // SAFETY: on the editor thread. The call only marks the windows.
+    unsafe { redraw() };
+}
+
+/// Remember the shape under the pointer, so that it is drawn highlighted.
+fn mark_hover(mut options: PlanEdit<'_>, shape: PlanRef<'_>) {
+    if shape.is_null() {
+        options.unset(c"hover");
+    } else {
+        options.set_text(c"hover", shape.id());
+    }
+}
+
+/// # Safety
+/// Call with nothing borrowed from the drawing or the tool options. Both
+/// belong to the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn cad_edit_motion(p: V, keys: u64) {
-    app().snap_active.set(false);
-    if app().variant.get() == CAD_BREAK {
-        snap_position(
-            p,
-            false,
-            (keys & 8u64) != 0 || (keydown(17) as i32) != 0,
-            keydown(83),
-            false,
-        );
+    if !editor_available() {
+        return;
+    }
+    let editor = app();
+    editor.snap_active.set(false);
+    if editor.variant.get() == CAD_BREAK {
+        let control = (keys & CONTROL_HELD) != 0 || keydown(CONTROL_KEY);
+        // SAFETY: the query reads the drawing of this thread and only moves
+        // the snap marker.
+        unsafe { snap_position(p, false, control, keydown(SUSPEND_KEY), false) };
     } else {
-        let hit: *mut Json = cad_target(p);
-        if !hit.is_null() {
-            setstr(
-                app().tool_options.get(),
-                c"hover".as_ptr().cast_mut(),
-                id(hit),
-            );
-        } else {
-            unset(app().tool_options.get(), c"hover".as_ptr().cast_mut());
+        // SAFETY: the hit test only reads, and its result is looked up in the
+        // live drawing. The tool options are a separate tree that nothing
+        // else uses during this block.
+        unsafe {
+            let hit = cad_target(p);
+            let shape = PlanRef::from_raw(plan()).field(SHAPES).resolve_child(hit);
+            mark_hover(PlanEdit::from_raw(editor.tool_options.get()), shape);
         }
     }
-    redraw();
+    repaint();
 }
 
-unsafe fn restore_boundaries(ids: *mut Json) {
-    let shapes: *mut Json = get(plan(), c"cadShapes".as_ptr().cast_mut());
-    select_one(null_mut::<Json>());
-    {
-        let mut i: i32 = 0;
-        while i < count(ids) {
-            {
-                let target: *mut Json = find_id(shapes, id(at(ids, i)));
-                if (cad_selected(target) as i32) != 0 && !item_locked(target) {
-                    toggle_selection(target);
-                }
-            }
-            i += 1;
+/// Select the cutting boundaries again after the trimmed shape was selected.
+fn restore_boundaries(drawing: PlanRef<'_>, level: i32, ids: PlanRef<'_>) {
+    select_row(PlanRef::empty());
+    for row in ids.children() {
+        let target = drawing.field(SHAPES).find_id(row.id());
+        if selected_cad(drawing, level, target) && !shape_locked(drawing, target) {
+            toggle_row(target);
         }
     }
 }
 
+/// What a click with one of the editing tools leads to.
+#[derive(Debug, PartialEq)]
+enum Click {
+    Ignored,
+    /// The selection or the tool options changed, but not the drawing.
+    Picked,
+    /// A shape was chosen, which is all that this tool does.
+    Chosen,
+    /// The drawing changed and the tool stays active.
+    Trimmed,
+    /// The drawing changed and the tool is done.
+    Finished,
+    Refused(&'static [u16]),
+}
+
+/// The shape the Break tool was started with, or else the one that was hit.
+fn break_source(drawing: PlanRef<'_>, options: PlanRef<'_>, hit: Option<i32>) -> Option<i32> {
+    let shapes = drawing.field(SHAPES);
+    let slot = shapes.id_index(options.text(c"target")).or(hit)?;
+    (!shape_locked(drawing, shapes.at(slot))).then_some(slot)
+}
+
+fn break_click(hit: *mut Json, p: V) -> Click {
+    let source = {
+        // SAFETY: this thread owns both trees. They are only read, and the
+        // views end with this block.
+        let (drawing, options) = unsafe {
+            (
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(app().tool_options.get()),
+            )
+        };
+        break_source(drawing, options, shape_slot(drawing, hit))
+    };
+    let split = source.is_some_and(|slot| {
+        let (control, suspend) = (keydown(CONTROL_KEY), keydown(SUSPEND_KEY));
+        // SAFETY: the query reads the drawing of this thread and only moves
+        // the snap marker, so the slot still names the same shape.
+        let at = unsafe { snap_position(p, false, control, suspend, false) };
+        // SAFETY: this thread owns the drawing and nothing else borrows it.
+        let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+        split_shape(&mut drawing, slot, at)
+    });
+    if split {
+        Click::Finished
+    } else {
+        Click::Refused(wide_str!(
+            "Click between the endpoints of a CAD line, arc, circle or polyline."
+        ))
+    }
+}
+
+fn trim_click(
+    drawing: &mut PlanEdit<'_>,
+    mut options: PlanEdit<'_>,
+    level: i32,
+    hit: Option<i32>,
+    p: V,
+    extend: bool,
+) -> Click {
+    let Some(slot) = hit else {
+        return Click::Ignored;
+    };
+    if options.view().field(c"boundaries").count() == 0 {
+        let shape = drawing.view().field(SHAPES).at(slot);
+        options
+            .ensure_array(c"boundaries")
+            .append_object()
+            .set_text(c"id", shape.id());
+        select_row(shape);
+        return Click::Picked;
+    }
+    let boundaries = options.view().field(c"boundaries");
+    let edited = plan_trim(drawing.view(), slot, p, boundaries, extend)
+        .is_some_and(|edit| apply_trim(drawing, slot, edit));
+    if !edited {
+        return Click::Refused(wide_str!(
+            "Select a line or open polyline that can meet the cutting boundary."
+        ));
+    }
+    restore_boundaries(drawing.view(), level, boundaries);
+    options.unset(c"hover");
+    Click::Trimmed
+}
+
+fn corner_click(
+    drawing: &mut PlanEdit<'_>,
+    mut options: PlanEdit<'_>,
+    hit: Option<i32>,
+    p: V,
+    cmd: i32,
+) -> Click {
+    let refused = Click::Refused(wide_str!(
+        "Choose two intersecting line directions with enough room for the corner."
+    ));
+    let Some(slot) = hit else {
+        return refused;
+    };
+    let shapes = drawing.view().field(SHAPES);
+    let Some(first) = shapes.id_index(options.view().text(c"first")) else {
+        let shape = shapes.at(slot);
+        if !straight_line(shape) {
+            return Click::Refused(wide_str!("Choose a straight CAD line."));
+        }
+        options.set_text(c"first", shape.id());
+        options.set_point(c"pick", p);
+        select_row(shape);
+        return Click::Picked;
+    };
+    let defaults = drawing.view().settings().field(c"cadDefaults");
+    let amount = if cmd == CAD_CHAMFER {
+        defaults.number(c"chamfer", 6.0)
+    } else {
+        defaults.number(c"filletRadius", 12.0)
+    };
+    let first = CornerLine {
+        slot: first,
+        pick: options.view().point(c"pick"),
+    };
+    let second = CornerLine { slot, pick: p };
+    if join_corner(drawing, first, second, cmd, amount) {
+        Click::Finished
+    } else {
+        refused
+    }
+}
+
+fn edit_click(cmd: i32, p: V) -> Click {
+    let editor = app();
+    // SAFETY: the hit test reads the drawing of this thread. Its result is
+    // used as an identity only.
+    let hit = unsafe { cad_target(p) };
+    if cmd == CAD_BREAK {
+        return break_click(hit, p);
+    }
+    // SAFETY: two separate trees of this thread with nothing else borrowed.
+    // No callback runs until both edits have ended.
+    let (mut drawing, options) = unsafe {
+        (
+            PlanEdit::from_raw(plan()),
+            PlanEdit::from_raw(editor.tool_options.get()),
+        )
+    };
+    let slot = shape_slot(drawing.view(), hit);
+    match cmd {
+        CAD_PICK => {
+            select_row(drawing.view().field(SHAPES).resolve_child(hit));
+            Click::Chosen
+        }
+        CAD_TRIM | CAD_EXTEND => {
+            let level = editor.level.get();
+            trim_click(&mut drawing, options, level, slot, p, cmd == CAD_EXTEND)
+        }
+        _ => corner_click(&mut drawing, options, slot, p, cmd),
+    }
+}
+
+/// # Safety
+/// Call with nothing borrowed from the drawing or the tool options. Both
+/// belong to the editor thread. The call can show a message and replace the
+/// drawing.
 #[no_mangle]
 pub unsafe extern "C" fn cad_edit_click(p: V) -> bool {
-    let cmd: i32 = app().variant.get();
+    // This also refuses any other thread.
     if !cad_picking() {
         return false;
     }
-    let ops: *mut Json = app().tool_options.get();
-    let o: *mut Json = cad_target(p);
-    let shapes: *mut Json = get(plan(), c"cadShapes".as_ptr().cast_mut());
-    if cmd == CAD_PICK {
-        select_one(o);
-        set_tool(SELECT_TOOL);
-        return true;
+    match edit_click(app().variant.get(), p) {
+        Click::Ignored => {}
+        Click::Picked => repaint(),
+        Click::Chosen => finish_tool(),
+        Click::Trimmed => publish_shapes(),
+        Click::Finished => {
+            finish_tool();
+            publish_shapes();
+        }
+        Click::Refused(message) => tell(message),
     }
-    let mut ok: bool = false;
-    if cmd == CAD_BREAK {
-        let mut src: *mut Json = find_id(shapes, text(ops, c"target".as_ptr().cast_mut()));
-        if src.is_null() {
-            src = o;
-        }
-        if !src.is_null() && !item_locked(src) {
-            ok = cad_split(
-                src,
-                snap_position(p, false, keydown(17), keydown(83), false),
-            );
-        }
-    } else if cmd == CAD_TRIM || cmd == CAD_EXTEND {
-        let boundaries: *mut Json = get(ops, c"boundaries".as_ptr().cast_mut());
-        if count(boundaries) == 0 && !o.is_null() {
-            setstr(
-                push(
-                    ensure(ops, c"boundaries".as_ptr().cast_mut(), ARRAY),
-                    node(OBJECT),
-                ),
-                c"id".as_ptr().cast_mut(),
-                id(o),
-            );
-            select_one(o);
-            redraw();
-            return true;
-        }
-        if o.is_null() {
-            return true;
-        }
-        if cad_trim(o, p, boundaries, cmd == CAD_EXTEND) {
-            restore_boundaries(boundaries);
-            unset(ops, c"hover".as_ptr().cast_mut());
-            changed(true);
-            return true;
-        }
-    } else if !o.is_null() {
-        let first: *mut Json = find_id(shapes, text(ops, c"first".as_ptr().cast_mut()));
-        if first.is_null() {
-            if !open_line(PlanRef::from_raw(o)) || count(get(o, c"pts".as_ptr().cast_mut())) != 2 {
-                notice(wide_ptr!("Choose a straight CAD line."));
-                return true;
-            }
-            setstr(ops, c"first".as_ptr().cast_mut(), id(o));
-            setpt(ops, c"pick".as_ptr().cast_mut(), p);
-            select_one(o);
-            redraw();
-            return true;
-        }
-        let cfg: *mut Json = get(settings(plan()), c"cadDefaults".as_ptr().cast_mut());
-        let amount: f64 = if cmd == CAD_CHAMFER {
-            number(cfg, c"chamfer".as_ptr().cast_mut(), 6.0f64)
-        } else {
-            number(cfg, c"filletRadius".as_ptr().cast_mut(), 12.0f64)
-        };
-        ok = cad_edit(
-            first,
-            pt(ops, c"pick".as_ptr().cast_mut()),
-            o,
-            p,
-            cmd,
-            amount,
-        );
-    }
-    if !ok {
-        notice(if cmd == CAD_BREAK {
-            wide_ptr!("Click between the endpoints of a CAD line, arc, circle or polyline.")
-        } else {
-            (if cmd == CAD_TRIM || cmd == CAD_EXTEND {
-                wide_ptr!("Select a line or open polyline that can meet the cutting boundary.")
-            } else {
-                wide_ptr!(
-                    "Choose two intersecting line directions with enough room for the corner."
-                )
-            })
-        });
-        return true;
-    }
-    set_tool(SELECT_TOOL);
-    changed(true);
-    return true;
+    true
 }
 
-unsafe fn set_radius() {
-    let mut f: [Setting; 2] = [
-        Setting {
-            page: wide_ptr!("Corner"),
-            path: c"filletRadius".as_ptr().cast_mut(),
-            label: wide_ptr!("Fillet radius"),
-            type_: DISTANCE,
-            initial: 12.0f64,
-            min: 0.0f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Corner"),
-            path: c"chamfer".as_ptr().cast_mut(),
-            label: wide_ptr!("Chamfer distance"),
-            type_: DISTANCE,
-            initial: 6.0f64,
-            min: 0.0f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-    ];
-    let cfg: *mut Json = get(settings(plan()), c"cadDefaults".as_ptr().cast_mut());
-    let draft: *mut Json = if !cfg.is_null() {
-        copy(cfg)
-    } else {
-        node(OBJECT)
-    };
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Fillet and Chamfer"),
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32),
-        ..Default::default()
-    };
-    if inspect_settings(&raw mut ui) {
-        put(
-            settings(plan()),
-            c"cadDefaults".as_ptr().cast_mut(),
-            copy(draft),
-        );
-        changed(true);
-    }
-    drop(draft);
+/// The drawing, floor and selection that a form was opened for. A message
+/// handled while it is open can change any of them. The addresses are only
+/// compared.
+struct FormOrigin {
+    mark: DrawingMark,
+    level: i32,
+    selection: Vec<*mut Json>,
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct OffsetEdit {
-    pub ui: *mut Inspector,
-    pub copies: *mut Json,
-    pub distance: f64,
-    pub side: i32,
-    pub count: [i8; 80],
-}
-impl Default for OffsetEdit {
-    fn default() -> Self {
-        Self {
-            ui: null_mut(),
-            copies: null_mut(),
-            distance: 0.0,
-            side: 0,
-            count: [0; 80],
-        }
-    }
-}
-
-unsafe extern "C" fn offset_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    let state: *mut OffsetEdit = context as *mut OffsetEdit;
-    let side: i32 = if (is(
-        edits,
-        c"side".as_ptr().cast_mut(),
-        c"both".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        2
-    } else {
-        (if (is(
-            edits,
-            c"side".as_ptr().cast_mut(),
-            c"in".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            (-1i32)
-        } else {
-            1
+impl FormOrigin {
+    fn capture() -> Option<Self> {
+        Some(Self {
+            mark: DrawingMark::capture()?,
+            level: app().level.get(),
+            selection: selected_rows(),
         })
+    }
+
+    fn current(&self) -> bool {
+        self.mark.current() && selected_rows() == self.selection
+    }
+}
+
+fn corner_fields() -> InspectorFields {
+    let page = wide_str!("Corner");
+    let mut fields = InspectorFields::default();
+    fields
+        .add(page, c"filletRadius", wide_str!("Fillet radius"), DISTANCE)
+        .range(12.0, 0.0, 12000.0);
+    fields
+        .add(page, c"chamfer", wide_str!("Chamfer distance"), DISTANCE)
+        .range(6.0, 0.0, 12000.0);
+    fields
+}
+
+/// Edit the corner sizes of this drawing in a form. `show` runs it and tells
+/// if it was accepted. True if the settings were stored.
+fn set_radius(show: impl FnOnce(&mut InspectorFields, &mut json::Owned) -> bool) -> bool {
+    let Some(mark) = DrawingMark::capture() else {
+        return false;
     };
-    let distance: f64 = number(
-        edits,
-        c"distance".as_ptr().cast_mut(),
-        (*(*(*state).ui).fields.offset(0isize)).initial,
-    );
-    if !(*state).copies.is_null() && distance == (*state).distance && side == (*state).side {
+    // SAFETY: this thread owns the drawing. The copy is made at once and no
+    // view of the drawing is left when the form opens.
+    let saved = unsafe { PlanRef::from_raw(plan()) }
+        .settings()
+        .field(c"cadDefaults")
+        .duplicate();
+    let mut draft = saved.unwrap_or_else(json::Owned::empty_object);
+    if !show(&mut corner_fields(), &mut draft) || !mark.current() {
+        return false;
+    }
+    // SAFETY: the same drawing is still open and nothing borrows it.
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    drawing.field(c"settings").replace(c"cadDefaults", draft);
+    true
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum OffsetSide {
+    Out,
+    In,
+    Both,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct OffsetRequest {
+    distance: f64,
+    side: OffsetSide,
+}
+
+impl OffsetRequest {
+    /// The form only reports the values that were changed.
+    fn read(changes: PlanRef<'_>, initial: f64) -> Self {
+        let side = match changes.text(c"side").to_bytes() {
+            b"both" => OffsetSide::Both,
+            b"in" => OffsetSide::In,
+            _ => OffsetSide::Out,
+        };
+        Self {
+            distance: changes.number(c"distance", initial),
+            side,
+        }
+    }
+
+    fn amounts(self) -> &'static [f64] {
+        match self.side {
+            OffsetSide::Out => &[1.0],
+            OffsetSide::In => &[-1.0],
+            OffsetSide::Both => &[1.0, -1.0],
+        }
+    }
+}
+
+/// The copies for one request, or the reason why there are none.
+struct OffsetResult {
+    request: OffsetRequest,
+    copies: Result<Vec<json::Owned>, &'static [u16]>,
+}
+
+/// What an open Offset form keeps between two edits.
+struct OffsetForm {
+    origin: FormOrigin,
+    initial: f64,
+    result: RefCell<Option<OffsetResult>>,
+}
+
+impl OffsetForm {
+    /// Offset every selected shape. Each address is looked up again.
+    fn copies(
+        &self,
+        drawing: PlanRef<'_>,
+        request: OffsetRequest,
+    ) -> Result<Vec<json::Owned>, &'static [u16]> {
+        let selection = &self.origin.selection;
+        if request.side == OffsetSide::Both && selection.len() > 2048 {
+            return Err(wide_str!(
+                "Select up to 2,048 shapes for a two-sided offset."
+            ));
+        }
+        let mut copies = Vec::new();
+        for &identity in selection {
+            let shape = drawing.field(SHAPES).resolve_child(identity);
+            if !selected_cad(drawing, self.origin.level, shape) {
+                return Err(wide_str!(
+                    "Select CAD lines, polylines, arcs, circles or ellipses."
+                ));
+            }
+            for side in request.amounts() {
+                let Some(copy) = offset_copy(drawing, shape, side * request.distance) else {
+                    return Err(wide_str!("Cannot offset every selected shape. Choose a smaller distance or a different side."));
+                };
+                copies.push(copy);
+            }
+        }
+        Ok(copies)
+    }
+
+    /// Follow an edit of the form. Nothing if the copies are up to date, or
+    /// else the new problem with them and the text that describes them.
+    fn update(
+        &self,
+        drawing: PlanRef<'_>,
+        request: OffsetRequest,
+    ) -> Option<(Option<&'static [u16]>, CString)> {
+        let known = self.result.borrow().as_ref().map(|last| last.request);
+        if known == Some(request) {
+            return None;
+        }
+        let copies = self.copies(drawing, request);
+        let text = match &copies {
+            Ok(copies) => {
+                let plural = if copies.len() == 1 { "copy" } else { "copies" };
+                let selected = self.origin.selection.len();
+                format!("{selected} selected, {} {plural}", copies.len())
+            }
+            Err(_) => "No copies".to_owned(),
+        };
+        let problem = copies.as_ref().err().copied();
+        self.result.replace(Some(OffsetResult { request, copies }));
+        Some((problem, CString::new(text).unwrap_or_default()))
+    }
+}
+
+/// The form calls this after each edit. The context is a ticket, which is
+/// looked up and never followed as an address.
+extern "C" fn offset_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
+    let Some(form) = InspectorContext::<OffsetForm>::lookup(context) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, context) else {
+        return;
+    };
+    let Some(request) = ui.edit(|edits| OffsetRequest::read(edits.view(), form.initial)) else {
+        return;
+    };
+    if !form.origin.current() {
         return;
     }
-    (*state).distance = distance;
-    (*state).side = side;
-    drop((*state).copies);
-    (*state).copies = node(ARRAY);
-    (*(*state).ui).validation_error = null_mut::<u16>();
-    if side == 2 && selection_count() > 2048 {
-        (*(*state).ui).validation_error =
-            wide_ptr!("Select up to 2,048 shapes for a two-sided offset.");
+    let update = {
+        // SAFETY: this thread owns the drawing, which is only read here. The
+        // view ends with this block, before any control is refreshed.
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        form.update(drawing, request)
+    };
+    if let Some((problem, text)) = update {
+        ui.validation(problem);
+        ui.readout(c"_count", &text);
     }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < selection_count() && (*(*state).ui).validation_error.is_null() {
-            {
-                let o: *mut Json = selected_at(i);
-                if !cad_selected(o) {
-                    (*(*state).ui).validation_error =
-                        wide_ptr!("Select CAD lines, polylines, arcs, circles or ellipses.");
-                    break 'cycle1;
-                }
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while k < (if side == 2 { 2 } else { 1 }) {
-                        {
-                            let r: *mut Json = offset_copy(
-                                o,
-                                if side < 0 || k != 0 {
-                                    (-distance)
-                                } else {
-                                    distance
-                                },
-                            );
-                            if r.is_null() {
-                                (*(*state).ui).validation_error = wide_ptr!("Cannot offset every selected shape. Choose a smaller distance or a different side.");
-                                break 'cycle2;
-                            }
-                            push((*state).copies, r);
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    if !(*(*state).ui).validation_error.is_null() {
-        strcpy(
-            &raw mut (*state).count as *mut i8,
-            c"No copies".as_ptr().cast_mut(),
-        );
-    } else {
-        snprintf(
-            &raw mut (*state).count as *mut i8,
-            size_of::<[i8; 80]>(),
-            if count((*state).copies) == 1 {
-                c"%d selected, %d copy".as_ptr().cast_mut()
-            } else {
-                c"%d selected, %d copies".as_ptr().cast_mut()
-            },
-            selection_count(),
-            count((*state).copies),
-        );
-    }
-    refresh_inspector_field(h, c"_count".as_ptr().cast_mut());
 }
 
-unsafe fn make_offset() {
-    let opts: *mut Json = node(OBJECT);
-    let cfg: *mut Json = get(settings(plan()), c"cadDefaults".as_ptr().cast_mut());
-    let mut state: OffsetEdit = OffsetEdit::default();
-    let mut f: [Setting; 3] = [
-        Setting {
-            page: wide_ptr!("Offset"),
-            path: c"distance".as_ptr().cast_mut(),
-            label: wide_ptr!("Distance"),
-            type_: POSITIVE,
-            initial: number(cfg, c"offset".as_ptr().cast_mut(), 12.0f64),
-            min: 0.1f64,
-            max: 100000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Offset"),
-            path: c"side".as_ptr().cast_mut(),
-            label: wide_ptr!("Side"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"out=Outside or left|in=Inside or right|both=Both sides"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Offset"),
-            path: c"_count".as_ptr().cast_mut(),
-            label: wide_ptr!("Result"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut state.count as *mut i8,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Offset"),
-        target: opts,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 3]>() / size_of::<Setting>()) as i32),
-        context: &raw mut state as *mut c_void,
+fn offset_fields(initial: f64) -> InspectorFields {
+    let page = wide_str!("Offset");
+    let mut fields = InspectorFields::default();
+    fields
+        .add(page, c"distance", wide_str!("Distance"), POSITIVE)
+        .range(initial, 0.1, 100000.0);
+    fields
+        .add(page, c"side", wide_str!("Side"), CHOICE)
+        .options(c"out=Outside or left|in=Inside or right|both=Both sides");
+    fields
+        .add(page, c"_count", wide_str!("Result"), READ_FIELD)
+        .options(c"");
+    fields
+}
+
+/// Remember the distance and add the copies, which become the selection.
+fn add_copies(mut drawing: PlanEdit<'_>, distance: f64, copies: Vec<json::Owned>) {
+    drawing
+        .field(c"settings")
+        .ensure_object(c"cadDefaults")
+        .set_number(c"offset", distance);
+    select_row(PlanRef::empty());
+    for copy in copies {
+        if let Some(slot) = add_shape(&mut drawing, copy) {
+            toggle_row(drawing.view().field(SHAPES).at(slot));
+        }
+    }
+}
+
+/// Offset the selected shapes with a form. `show` runs it and tells if it was
+/// accepted. True if copies were added.
+fn make_offset(
+    show: impl FnOnce(&mut InspectorFields, &mut json::Owned, &Rc<OffsetForm>) -> bool,
+) -> bool {
+    let Some(origin) = FormOrigin::capture() else {
+        return false;
+    };
+    // SAFETY: this thread owns the drawing. Only a number is read, and no
+    // view of the drawing is left when the form opens.
+    let initial = unsafe { PlanRef::from_raw(plan()) }
+        .settings()
+        .field(c"cadDefaults")
+        .number(c"offset", 12.0);
+    let form = Rc::new(OffsetForm {
+        origin,
+        initial,
+        result: RefCell::new(None),
+    });
+    let mut draft = json::Owned::empty_object();
+    if !show(&mut offset_fields(initial), &mut draft, &form) || !form.origin.current() {
+        return false;
+    }
+    let Some(OffsetResult {
+        request,
+        copies: Ok(copies),
+    }) = form.result.take()
+    else {
+        return false;
+    };
+    if copies.is_empty() {
+        return false;
+    }
+    // SAFETY: the same drawing is still open, nothing borrows it and no
+    // callback runs during the edit.
+    let drawing = unsafe { PlanEdit::from_raw(plan()) };
+    add_copies(drawing, request.distance, copies);
+    true
+}
+
+fn show_offset(
+    fields: &mut InspectorFields,
+    draft: &mut json::Owned,
+    form: &Rc<OffsetForm>,
+) -> bool {
+    let Some(callback) = InspectorContext::register(form.clone()) else {
+        return false;
+    };
+    let options = Inspector {
+        context: callback.token(),
         on_edit: Some(offset_changed),
         ..Default::default()
     };
-    state.ui = &raw mut ui;
-    if (inspect_settings(&raw mut ui) as i32) != 0 && count(state.copies) != 0 {
-        setnum(
-            ensure(settings(plan()), c"cadDefaults".as_ptr().cast_mut(), OBJECT),
-            c"offset".as_ptr().cast_mut(),
-            state.distance,
-        );
-        select_one(null_mut::<Json>());
-        let list: *mut Json = get(plan(), c"cadShapes".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while i < count(state.copies) {
-                {
-                    let o: *mut Json = at(state.copies, i);
-                    assign_entity_id(o, c"cadShapes".as_ptr().cast_mut());
-                    push(list, o);
-                    toggle_selection(o);
-                }
-                i += 1;
-            }
-        }
-        (*state.copies).n = 0;
-        changed(true);
-    }
-    drop(state.copies);
-    drop(opts);
+    // SAFETY: registering has confirmed the editor thread. The form edits a
+    // private draft, and its callback finds its state through a ticket that
+    // stays registered until the form has closed.
+    unsafe { fields.edit_using(wide_str!("Offset"), draft, options) }
 }
 
-unsafe fn convert_dialog(o: *mut Json) -> bool {
-    let rows: *mut Json = node(ARRAY);
-    if !is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"polyline".as_ptr().cast_mut(),
-    ) {
-        setstr(
-            list_row(rows, c"Polyline".as_ptr().cast_mut(), null_mut::<i8>()),
-            c"id".as_ptr().cast_mut(),
-            c"polyline".as_ptr().cast_mut(),
-        );
-    }
-    if (is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"polyline".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && count(get(o, c"pts".as_ptr().cast_mut())) > 2
-    {
-        setstr(
-            list_row(rows, c"Spline".as_ptr().cast_mut(), null_mut::<i8>()),
-            c"id".as_ptr().cast_mut(),
-            c"spline".as_ptr().cast_mut(),
-        );
-    }
-    if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"spline".as_ptr().cast_mut(),
-    ) {
-        setstr(
-            list_row(
-                rows,
-                c"Polyline through control points".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            ),
-            c"id".as_ptr().cast_mut(),
-            c"unspline".as_ptr().cast_mut(),
-        );
-    }
-    if is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) {
-        setstr(
-            list_row(
-                rows,
-                if (flag(o, c"construction".as_ptr().cast_mut()) as i32) != 0 {
-                    c"Plain line".as_ptr().cast_mut()
-                } else {
-                    c"Construction line".as_ptr().cast_mut()
-                },
-                null_mut::<i8>(),
-            ),
-            c"id".as_ptr().cast_mut(),
-            if (flag(o, c"construction".as_ptr().cast_mut()) as i32) != 0 {
-                c"line".as_ptr().cast_mut()
-            } else {
-                c"construction".as_ptr().cast_mut()
-            },
-        );
-    }
-    if (is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"circle".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"ellipse".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0
-    {
-        setstr(
-            list_row(
-                rows,
-                c"Revision cloud".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            ),
-            c"id".as_ptr().cast_mut(),
-            c"cloud".as_ptr().cast_mut(),
-        );
-    }
-    setstr(
-        list_row(
-            rows,
-            c"Separate line segments".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-        ),
-        c"id".as_ptr().cast_mut(),
-        c"segments".as_ptr().cast_mut(),
-    );
-    let curve: bool = (is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) as i32) != 0
-        || (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"circle".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"ellipse".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    let draft: *mut Json = node(OBJECT);
-    setstr(draft, c"target".as_ptr().cast_mut(), id(at(rows, 0)));
-    let mut f: [Setting; 2] = [
-        Setting {
-            page: wide_ptr!("Polyline"),
-            path: c"target".as_ptr().cast_mut(),
-            label: wide_ptr!("Convert to"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: rows,
-        },
-        Setting {
-            page: wide_ptr!("Polyline"),
-            path: c"sides".as_ptr().cast_mut(),
-            label: if (is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) as i32) != 0 {
-                wide_ptr!("Number of segments")
-            } else {
-                wide_ptr!("Number of sides")
-            },
-            type_: INTEGER,
-            initial: 24.0f64,
-            min: 3.0f64,
-            max: 1024.0f64,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Convert Polyline"),
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: if (curve as i32) != 0 { 2 } else { 1 },
-        ..Default::default()
+/// What this shape can be turned into. The first choice is the default.
+fn conversion_choices(shape: PlanRef<'_>) -> json::Owned {
+    let kind = shape.text(c"kind").to_bytes();
+    let mut rows = json::Owned::empty_array();
+    let mut offer = |id: &CStr, label: &CStr| {
+        rows.edit().append_owned(named_choice(id, label));
     };
-    let mut ok: bool = false;
-    if inspect_settings(&raw mut ui) {
-        ok = cad_convert(
-            o,
-            text(draft, c"target".as_ptr().cast_mut()),
-            if (curve as i32) != 0 {
-                (number(draft, c"sides".as_ptr().cast_mut(), 24.0f64) as i32)
-            } else {
-                96
-            },
-        );
-        if !ok {
-            notice(wide_ptr!("This shape cannot be converted. Check the shape and the requested number of segments."));
+    if kind != b"polyline" {
+        offer(c"polyline", c"Polyline");
+    } else if shape.field(c"pts").count() > 2 {
+        offer(c"spline", c"Spline");
+    }
+    if kind == b"spline" {
+        offer(c"unspline", c"Polyline through control points");
+    }
+    if kind == b"line" {
+        if shape.flag(c"construction") {
+            offer(c"line", c"Plain line");
+        } else {
+            offer(c"construction", c"Construction line");
         }
     }
-    drop(draft);
-    drop(rows);
-    return ok;
+    if matches!(kind, b"circle" | b"ellipse") || shape.flag(c"closed") {
+        offer(c"cloud", c"Revision cloud");
+    }
+    offer(c"segments", c"Separate line segments");
+    rows
+}
+
+/// Only a curve has a number of segments to choose.
+fn conversion_fields(choices: json::Owned, kind: &CStr) -> InspectorFields {
+    let page = wide_str!("Polyline");
+    let mut fields = InspectorFields::default();
+    fields
+        .add(page, c"target", wide_str!("Convert to"), CHOICE)
+        .items(choices);
+    if curved(kind) {
+        let label: &[u16] = if kind == c"arc" {
+            wide_str!("Number of segments")
+        } else {
+            wide_str!("Number of sides")
+        };
+        fields
+            .add(page, c"sides", label, INTEGER)
+            .range(24.0, 3.0, 1024.0);
+    }
+    fields
+}
+
+fn curved(kind: &CStr) -> bool {
+    matches!(kind.to_bytes(), b"arc" | b"circle" | b"ellipse")
+}
+
+/// Convert one shape with a form. `show` runs it and tells if it was
+/// accepted. Nothing if it was cancelled or the shape has changed since, or
+/// else whether the conversion was possible.
+fn convert_dialog(
+    identity: *mut Json,
+    show: impl FnOnce(&mut InspectorFields, &mut json::Owned) -> bool,
+) -> Option<bool> {
+    let origin = FormOrigin::capture()?;
+    let (row, kind, choices) = {
+        // SAFETY: this thread owns the drawing, which is only read here. The
+        // view ends with this block, before the form opens.
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let row = DrawingRow::capture(drawing, SHAPES, identity)?;
+        let shape = drawing.field(SHAPES).resolve_child(identity);
+        (
+            row,
+            shape.text(c"kind").to_owned(),
+            conversion_choices(shape),
+        )
+    };
+    let mut draft = json::Owned::empty_object();
+    draft.edit().set_text(c"target", choices.view().at(0).id());
+    if !show(&mut conversion_fields(choices, &kind), &mut draft) || !origin.current() {
+        return None;
+    }
+    // SAFETY: the same drawing is still open, nothing borrows it and no
+    // callback runs during the edit.
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let index = row.locate(drawing.view())?;
+    let options = draft.view();
+    let detail = if curved(&kind) {
+        options.number(c"sides", 24.0) as i32
+    } else {
+        96
+    };
+    Some(convert_shape(
+        &mut drawing,
+        index,
+        options.text(c"target"),
+        detail,
+    ))
 }
 
 fn cad_edit_options(
@@ -2171,7 +2322,7 @@ fn cad_edit_options(
     zoom: f64,
 ) -> json::Owned {
     let mut options = json::Owned::empty_object();
-    let rows = drawing.field(c"cadShapes");
+    let rows = drawing.field(SHAPES);
     let editable = selected
         .iter()
         .map(|&id| rows.resolve_child(id))
@@ -2187,10 +2338,7 @@ fn cad_edit_options(
         if selected_cad(drawing, level, row) {
             if cmd == CAD_BREAK {
                 options.edit().set_text(c"target", row.id());
-            } else if matches!(cmd, CAD_JOIN | CAD_FILLET | CAD_CHAMFER)
-                && open_line(row)
-                && row.field(c"pts").count() == 2
-            {
+            } else if matches!(cmd, CAD_JOIN | CAD_FILLET | CAD_CHAMFER) && straight_line(row) {
                 let (a, b) = (vertex(row, 0), vertex(row, 1));
                 let q = click
                     .filter(|&at| dist(closest(at, a, b), at) * zoom < 12.)
@@ -2227,110 +2375,151 @@ fn cad_edit_keeps_valid_boundaries_without_substituting_for_a_stale_first_pick()
     assert_eq!(opts(CAD_JOIN, 2).view().point(c"pick").x, 5.);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn cad_edit_command(cmd: i32) -> bool {
-    if cmd == CAD_SET_RADIUS {
-        set_radius();
-        return true;
-    }
-    if cmd == CAD_STRETCH {
-        begin_variant(RECT_TOOL, cmd, Some(json::Owned::empty_object()));
-        return true;
-    }
-    if cmd == CAD_PICK
-        || cmd == CAD_BREAK
-        || cmd == CAD_TRIM
-        || cmd == CAD_EXTEND
-        || cmd == CAD_JOIN
-        || cmd == CAD_FILLET
-        || cmd == CAD_CHAMFER
-    {
-        let editor = app();
-        let ids: Vec<_> = (0..selection_count()).map(|i| selected_at(i)).collect();
-        let options = cad_edit_options(
-            cmd,
-            unsafe { PlanRef::from_raw(plan()) },
-            editor.level.get(),
-            &ids,
-            editor.have_click.get().then(|| editor.last_click.get()),
-            tool_zoom(),
-        );
-        unsafe { begin_variant(SELECT_TOOL, cmd, Some(options)) };
-        return true;
-    }
-    if cmd != CAD_LINE_ARC
-        && cmd != CAD_CLOSE
-        && cmd != CAD_SIMPLIFY
-        && cmd != CAD_CONVERT
-        && cmd != CAD_OFFSET
-        && cmd != CAD_JOIN_CHAINS
-        && cmd != CAD_SPLIT_LINES
-    {
+/// Start one of the tools that picks shapes. What is selected now becomes
+/// its first pick or its boundaries.
+fn start_picking(cmd: i32) {
+    let editor = app();
+    let click = editor.have_click.get().then(|| editor.last_click.get());
+    let options = {
+        // SAFETY: this thread owns the drawing, which is only read here. The
+        // view ends with this block, before the tool changes.
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let level = editor.level.get();
+        cad_edit_options(cmd, drawing, level, &selected_rows(), click, tool_zoom())
+    };
+    // SAFETY: on the editor thread with no view of the drawing or of the
+    // selection alive.
+    unsafe { begin_variant(SELECT_TOOL, cmd, Some(options)) };
+}
+
+/// Whether the first selected item is a CAD shape of this floor.
+fn cad_shape_selected(selected: &[*mut Json]) -> bool {
+    let Some(&first) = selected.first() else {
         return false;
+    };
+    // SAFETY: this thread owns the drawing, which is only read here.
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let row = drawing.field(SHAPES).resolve_child(first);
+    selected_cad(drawing, app().level.get(), row)
+}
+
+/// Whether any selected item of any kind is on a locked layer. A stale
+/// address is skipped.
+fn selection_locked() -> bool {
+    let editor = app();
+    // SAFETY: this thread owns the drawing and the temporary owners of a
+    // selected row. Each row is found in one of them by its address. Nothing
+    // here edits them or calls back.
+    unsafe {
+        selection_slots(PlanRef::from_raw(plan()), &editor)
+            .into_iter()
+            .flatten()
+            .any(|item| item_locked(item.row.as_ptr().cast_mut()))
     }
-    if !cad_selected(app().sel.get()) {
-        notice(wide_ptr!("Select a CAD object first."));
-        return true;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < selection_count() {
-            if item_locked(selected_at(i)) {
-                return true;
-            }
-            i += 1;
+}
+
+/// Run a command that needs no form on the selected shapes. True if it
+/// changed any of them.
+fn edit_selected(cmd: i32, drawing: &mut PlanEdit<'_>, level: i32, selected: &[*mut Json]) -> bool {
+    let target = match cmd {
+        CAD_JOIN_CHAINS => return join_shapes(drawing, level, selected).is_some(),
+        CAD_SPLIT_LINES => {
+            let first = selected.first().copied().unwrap_or(null_mut());
+            return shape_slot(drawing.view(), first)
+                .is_some_and(|slot| convert_shape(drawing, slot, c"segments", 96));
         }
+        CAD_LINE_ARC => c"flip",
+        CAD_CLOSE => c"close",
+        _ => c"simplify",
+    };
+    let mut edited = false;
+    for &identity in selected {
+        let Some(slot) = shape_slot(drawing.view(), identity) else {
+            continue;
+        };
+        let shape = drawing.view().field(SHAPES).at(slot);
+        if selected_cad(drawing.view(), level, shape) {
+            edited |= convert_shape(drawing, slot, target, 0);
+        }
+    }
+    edited
+}
+
+/// Run a command on the selected shapes. Every form or message opens with
+/// nothing borrowed from the drawing.
+fn selection_command(cmd: i32) {
+    let selected = selected_rows();
+    if !cad_shape_selected(&selected) {
+        tell(wide_str!("Select a CAD object first."));
+        return;
+    }
+    if selection_locked() {
+        return;
     }
     if cmd == CAD_OFFSET {
-        make_offset();
-        return true;
+        if make_offset(show_offset) {
+            publish_shapes();
+        }
+        return;
     }
     if cmd == CAD_CONVERT {
-        if convert_dialog(app().sel.get()) {
-            changed(true);
+        let converted = convert_dialog(selected[0], |fields, draft| {
+            // SAFETY: on the editor thread, over a private draft.
+            unsafe { fields.edit(wide_str!("Convert Polyline"), draft) }
+        });
+        match converted {
+            Some(true) => publish_shapes(),
+            Some(false) => tell(wide_str!("This shape cannot be converted. Check the shape and the requested number of segments.")),
+            None => {}
         }
-        return true;
+        return;
     }
-    let mut ok: bool = false;
-    if cmd == CAD_JOIN_CHAINS {
-        ok = (cad_join_selection() != (null_mut::<c_void>() as *mut Json));
-    } else if cmd == CAD_SPLIT_LINES {
-        ok = cad_convert(app().sel.get(), c"segments".as_ptr().cast_mut(), 96);
+    let edited = {
+        // SAFETY: this thread owns the drawing and nothing else borrows it.
+        // The edit ends with this block and no callback runs before that.
+        let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+        edit_selected(cmd, &mut drawing, app().level.get(), &selected)
+    };
+    if edited {
+        publish_shapes();
     } else {
-        {
-            let mut i: i32 = 0;
-            while i < selection_count() {
-                {
-                    let o: *mut Json = selected_at(i);
-                    if (cad_selected(o) as i32) != 0
-                        && (cad_convert(
-                            o,
-                            if cmd == CAD_LINE_ARC {
-                                c"flip".as_ptr().cast_mut()
-                            } else {
-                                (if cmd == CAD_CLOSE {
-                                    c"close".as_ptr().cast_mut()
-                                } else {
-                                    c"simplify".as_ptr().cast_mut()
-                                })
-                            },
-                            0,
-                        ) as i32)
-                            != 0
-                    {
-                        ok = true;
-                    }
-                }
-                i += 1;
+        tell(wide_str!("Select a compatible CAD shape. Joining needs open lines or polylines with matching endpoints."));
+    }
+}
+
+/// # Safety
+/// Call with nothing borrowed from the drawing, the selection or the tool
+/// options. They belong to the editor thread, and the command can open a form
+/// or replace the drawing.
+#[no_mangle]
+pub unsafe extern "C" fn cad_edit_command(cmd: i32) -> bool {
+    if !editor_available() {
+        return false;
+    }
+    match cmd {
+        CAD_SET_RADIUS => {
+            let stored = set_radius(|fields, draft| {
+                // SAFETY: on the editor thread, over a private draft.
+                unsafe { fields.edit(wide_str!("Fillet and Chamfer"), draft) }
+            });
+            if stored {
+                publish_shapes();
             }
         }
+        CAD_STRETCH => {
+            let options = json::Owned::empty_object();
+            // SAFETY: on the editor thread with no view of the drawing or of
+            // the selection alive.
+            unsafe { begin_variant(RECT_TOOL, cmd, Some(options)) };
+        }
+        CAD_PICK | CAD_BREAK | CAD_TRIM | CAD_EXTEND | CAD_JOIN | CAD_FILLET | CAD_CHAMFER => {
+            start_picking(cmd)
+        }
+        CAD_LINE_ARC | CAD_CLOSE | CAD_SIMPLIFY | CAD_CONVERT | CAD_OFFSET | CAD_JOIN_CHAINS
+        | CAD_SPLIT_LINES => selection_command(cmd),
+        _ => return false,
     }
-    if ok {
-        changed(true);
-    } else {
-        notice(wide_ptr!("Select a compatible CAD shape. Joining needs open lines or polylines with matching endpoints."));
-    }
-    return true;
+    true
 }
 
 #[cfg(test)]
@@ -2411,5 +2600,918 @@ mod intersection_tests {
         assert_eq!(path.points.len(), 13);
         let circle = json::Owned::from_bytes(br#"{"kind":"circle","pts":[{}],"r":2}"#).unwrap();
         assert_eq!(conversion_path(circle.view(), 3).points.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    /// A drawing with one floor and these shapes on it.
+    fn sheet(shapes: &str) -> json::Owned {
+        let text = format!(
+            r#"{{"levels":[{{"id":"L"}},{{"id":"M"}}],"settings":{{}},"annotations":[],"cadShapes":[{shapes}]}}"#
+        );
+        json::Owned::from_bytes(text.as_bytes()).unwrap()
+    }
+
+    fn line(id: &str, a: V, b: V) -> String {
+        path(id, "line", &[a, b], "")
+    }
+
+    fn path(id: &str, kind: &str, points: &[V], more: &str) -> String {
+        let points: Vec<_> = points
+            .iter()
+            .map(|p| format!(r#"{{"x":{},"y":{}}}"#, p.x, p.y))
+            .collect();
+        let points = points.join(",");
+        format!(r#"{{"id":"{id}","levelId":"L","kind":"{kind}"{more},"pts":[{points}]}}"#)
+    }
+
+    fn shape(drawing: &json::Owned, slot: i32) -> PlanRef<'_> {
+        drawing.view().field(SHAPES).at(slot)
+    }
+
+    fn count(drawing: &json::Owned) -> i32 {
+        drawing.view().field(SHAPES).count()
+    }
+
+    fn points(shape: PlanRef<'_>) -> Vec<(f64, f64)> {
+        let pts = shape.field(c"pts");
+        pts.children().map(|p| (p.xy().x, p.xy().y)).collect()
+    }
+
+    fn address(drawing: &json::Owned, slot: i32) -> *mut Json {
+        shape(drawing, slot).as_ptr().cast_mut()
+    }
+
+    /// The slots of the selected shapes, in order.
+    fn picked(drawing: &json::Owned) -> Vec<Option<i32>> {
+        selected_rows()
+            .into_iter()
+            .map(|id| shape_slot(drawing.view(), id))
+            .collect()
+    }
+
+    /// Make a drawing the open document of this test thread for one test.
+    fn with_document<R>(drawing: &mut json::Owned, run: impl FnOnce() -> R) -> R {
+        let editor = app();
+        let doc = Document {
+            plan: drawing.as_mut_ptr(),
+            ..editor.doc.get()
+        };
+        let _document = TemporaryCell::new(&editor.doc, doc);
+        let _floor = TemporaryCell::new(&editor.level, 0);
+        editor.clear_selection();
+        let result = run();
+        editor.clear_selection();
+        result
+    }
+
+    #[test]
+    fn a_split_keeps_the_pen_and_gives_each_half_its_own_arrow() {
+        let mut drawing = sheet(&path(
+            "a",
+            "line",
+            &[v(0., 0.), v(100., 0.)],
+            r#","color":"red","arrowStart":"dot","arrowEnd":"arrow","note":"dropped""#,
+        ));
+        assert!(!split_shape(&mut drawing.edit(), 0, v(0.2, 0.)));
+        assert_eq!(count(&drawing), 1);
+        assert!(split_shape(&mut drawing.edit(), 0, v(40., 2.)));
+        assert_eq!(count(&drawing), 2);
+        assert_eq!(picked(&drawing), [Some(0), Some(1)]);
+        let (one, two) = (shape(&drawing, 0), shape(&drawing, 1));
+        assert_eq!(points(one), [(0., 0.), (40., 0.)]);
+        assert_eq!(points(two), [(40., 0.), (100., 0.)]);
+        let keys = |row: PlanRef<'_>| {
+            let names = row.children().filter_map(PlanRef::key);
+            names.map(|key| key.to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys(one),
+            [c"id", c"levelId", c"color", c"arrowStart", c"kind", c"pts"].map(CStr::to_owned)
+        );
+        assert_eq!(
+            keys(two),
+            [c"id", c"levelId", c"color", c"arrowEnd", c"kind", c"pts"].map(CStr::to_owned)
+        );
+        assert_ne!(one.id(), two.id());
+    }
+
+    #[test]
+    fn a_split_opens_closed_shapes_in_place() {
+        let square = [v(0., 0.), v(10., 0.), v(10., 10.), v(0., 10.)];
+        let mut drawing = sheet(
+            &[
+                path("a", "polyline", &square, r#","closed":true,"fill":"red""#),
+                r#"{"id":"c","levelId":"L","kind":"circle","pts":[{"x":5,"y":5}],"r":2}"#
+                    .to_owned(),
+            ]
+            .join(","),
+        );
+        let before = address(&drawing, 0);
+        assert!(split_shape(&mut drawing.edit(), 0, v(4., -1.)));
+        let row = shape(&drawing, 0);
+        assert_eq!(address(&drawing, 0), before);
+        assert!(!row.has(c"closed") && !row.has(c"fill"));
+        assert_eq!(
+            points(row),
+            [
+                (4., 0.),
+                (10., 0.),
+                (10., 10.),
+                (0., 10.),
+                (0., 0.),
+                (4., 0.)
+            ]
+        );
+        assert_eq!(picked(&drawing), [Some(0)]);
+        assert!(!split_shape(&mut drawing.edit(), 1, v(5., 5.)));
+        assert!(split_shape(&mut drawing.edit(), 1, v(9., 5.)));
+        let arc = shape(&drawing, 1);
+        assert!(arc.is(c"kind", c"arc") && !arc.has(c"r"));
+        let (center, sweep) = arc_through(vertex(arc, 0), vertex(arc, 1), vertex(arc, 2)).unwrap();
+        assert!(dist(center, v(5., 5.)) < 1e-9);
+        assert!((sweep.abs() - (std::f64::consts::TAU - 0.002)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_split_arc_keeps_its_center_and_sweep() {
+        let mut drawing = sheet(&path(
+            "a",
+            "arc",
+            &[v(-50., 0.), v(0., -50.), v(50., 0.)],
+            "",
+        ));
+        assert!(!split_shape(&mut drawing.edit(), 0, v(0., 50.)));
+        assert!(split_shape(&mut drawing.edit(), 0, v(0., -90.)));
+        assert_eq!(count(&drawing), 2);
+        for i in 0..2 {
+            let arc = shape(&drawing, i);
+            let (center, sweep) =
+                arc_through(vertex(arc, 0), vertex(arc, 1), vertex(arc, 2)).unwrap();
+            assert!(length(center) < 1e-9);
+            assert!((sweep.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_trim_cuts_between_the_nearest_boundaries() {
+        let mut drawing = sheet(
+            &[
+                line("b", v(30., -50.), v(30., 50.)),
+                line("c", v(70., -50.), v(70., 50.)),
+                line("a", v(0., 0.), v(100., 0.)),
+            ]
+            .join(","),
+        );
+        let edges = json::Owned::from_bytes(br#"[{"id":"b"},{"id":"gone"},{"id":"c"},{"id":"a"}]"#)
+            .unwrap();
+        let edit = plan_trim(drawing.view(), 2, v(50., 0.), edges.view(), false).unwrap();
+        assert!(apply_trim(&mut drawing.edit(), 2, edit));
+        assert_eq!(count(&drawing), 4);
+        assert_eq!(picked(&drawing), [Some(2), Some(3)]);
+        assert_eq!(points(shape(&drawing, 2)), [(0., 0.), (30., 0.)]);
+        assert_eq!(points(shape(&drawing, 3)), [(70., 0.), (100., 0.)]);
+        // Only one boundary is left in reach, so one end stays.
+        let edit = plan_trim(drawing.view(), 0, v(30., 40.), edges.view(), false);
+        assert!(edit.is_none());
+    }
+
+    #[test]
+    fn an_extension_moves_only_the_nearer_end_and_keeps_the_rest_of_the_path() {
+        let mut drawing = sheet(
+            &[
+                line("b", v(70., -50.), v(70., 50.)),
+                path("a", "polyline", &[v(0., 0.), v(0., 20.), v(50., 20.)], ""),
+            ]
+            .join(","),
+        );
+        let edges = json::Owned::from_bytes(br#"[{"id":"b"}]"#).unwrap();
+        let near_start = plan_trim(drawing.view(), 1, v(0., 1.), edges.view(), true);
+        assert!(near_start.is_none());
+        let row = address(&drawing, 1);
+        let edit = plan_trim(drawing.view(), 1, v(48., 20.), edges.view(), true).unwrap();
+        assert!(apply_trim(&mut drawing.edit(), 1, edit));
+        assert_eq!(address(&drawing, 1), row);
+        assert_eq!(
+            points(shape(&drawing, 1)),
+            [(0., 0.), (0., 20.), (70., 20.)]
+        );
+    }
+
+    #[test]
+    fn corners_are_joined_rounded_or_cut_off() {
+        let lines = [
+            line("a", v(0., 0.), v(80., 0.)),
+            line("b", v(100., 20.), v(100., 120.)),
+        ]
+        .join(",");
+        let first = CornerLine {
+            slot: 0,
+            pick: v(10., 0.),
+        };
+        let second = CornerLine {
+            slot: 1,
+            pick: v(100., 100.),
+        };
+        let corner = |op, amount| {
+            let mut drawing = sheet(&lines);
+            join_corner(&mut drawing.edit(), first, second, op, amount).then_some(drawing)
+        };
+        assert!(corner(CAD_FILLET, 1000.).is_none());
+        assert!(corner(CAD_FILLET, -1.).is_none());
+        let sharp = corner(CAD_JOIN, 12.).unwrap();
+        assert_eq!(
+            points(shape(&sharp, 0)),
+            [(0., 0.), (100., 0.), (100., 120.)]
+        );
+        let cut = corner(CAD_CHAMFER, 6.).unwrap();
+        assert_eq!(
+            points(shape(&cut, 0)),
+            [(0., 0.), (94., 0.), (100., 6.), (100., 120.)]
+        );
+        let round = corner(CAD_FILLET, 12.).unwrap();
+        assert_eq!(count(&round), 3);
+        assert_eq!(picked(&round), [Some(0), Some(1), Some(2)]);
+        let arc = shape(&round, 1);
+        assert!(arc.is(c"kind", c"arc"));
+        let (center, _) = arc_through(vertex(arc, 0), vertex(arc, 1), vertex(arc, 2)).unwrap();
+        assert!(dist(center, v(88., 12.)) < 1e-9);
+        // A line cannot make a corner with itself.
+        let mut drawing = sheet(&lines);
+        assert!(!join_corner(
+            &mut drawing.edit(),
+            first,
+            CornerLine { slot: 0, ..second },
+            CAD_JOIN,
+            0.,
+        ));
+    }
+
+    #[test]
+    fn different_pens_stay_separate_at_a_chamfer() {
+        let mut drawing = sheet(
+            &[
+                line("a", v(0., 0.), v(80., 0.)),
+                path(
+                    "b",
+                    "line",
+                    &[v(100., 20.), v(100., 120.)],
+                    r#","weight":3"#,
+                ),
+            ]
+            .join(","),
+        );
+        let corner = |slot, pick| CornerLine { slot, pick };
+        assert!(join_corner(
+            &mut drawing.edit(),
+            corner(1, v(100., 100.)),
+            corner(0, v(10., 0.)),
+            CAD_CHAMFER,
+            6.,
+        ));
+        assert_eq!(count(&drawing), 3);
+        assert_eq!(shape(&drawing, 0).num(c"weight"), 3.);
+        assert_eq!(shape(&drawing, 1).num(c"weight"), 3.);
+        assert!(!shape(&drawing, 2).has(c"weight"));
+        assert_eq!(points(shape(&drawing, 2)), [(0., 0.), (94., 0.)]);
+    }
+
+    #[test]
+    fn an_offset_copies_everything_but_the_id_and_refuses_to_turn_inside_out() {
+        let square = [v(0., 0.), v(120., 0.), v(120., 90.), v(0., 90.)];
+        let mut drawing = sheet(&path(
+            "a",
+            "polyline",
+            &square,
+            r#","closed":true,"box":true,"mark":7"#,
+        ));
+        let mut plan = drawing.edit();
+        plan.ensure_object(c"objectLayers")
+            .set_text(c"cadShape:a", c"walls-new");
+        let layer = shape_layer(drawing.view(), shape(&drawing, 0)).to_owned();
+        let copy = offset_copy(drawing.view(), shape(&drawing, 0), 10.).unwrap();
+        let row = copy.view();
+        assert!(!row.has(c"id") && row.flag(c"box"));
+        assert_eq!(row.num(c"mark"), 7.);
+        assert_eq!(row.text(c"layer"), layer.as_c_str());
+        assert_eq!(ring_signed_area(row.field(c"pts")).abs(), 140. * 110.);
+        for amount in [-51., 0., 1e-7, f64::NAN, f64::INFINITY] {
+            assert!(offset_copy(drawing.view(), shape(&drawing, 0), amount).is_none());
+        }
+        assert_eq!(count(&drawing), 1);
+    }
+
+    #[test]
+    fn curves_offset_by_radius_until_they_vanish() {
+        let drawing = sheet(
+            r#"{"id":"c","kind":"circle","pts":[{}],"r":2},
+            {"id":"e","kind":"ellipse","pts":[{}],"rx":6,"ry":3},
+            {"id":"a","kind":"arc","pts":[{"x":2},{"y":2},{"x":-2}]},
+            {"id":"s","kind":"spline","pts":[{},{"x":3},{"y":3}]}"#,
+        );
+        let offset = |slot, amount| offset_copy(drawing.view(), shape(&drawing, slot), amount);
+        assert_eq!(offset(0, 1.5).unwrap().view().num(c"r"), 3.5);
+        assert!(offset(0, -1.95).is_none());
+        let ellipse = offset(1, -1.).unwrap();
+        assert_eq!(ellipse.view().num(c"rx"), 5.);
+        assert_eq!(ellipse.view().num(c"ry"), 2.);
+        assert!(offset(1, -2.95).is_none());
+        let arc = offset(2, 1.).unwrap();
+        assert!(dist(vertex(arc.view(), 1), v(0., 3.)) < 1e-9);
+        assert!(offset(2, -2.).is_none());
+        assert!(offset(3, 1.).is_none());
+    }
+
+    #[test]
+    fn joining_links_paths_in_any_order_and_direction() {
+        let mut drawing = sheet(
+            &[
+                line("a", v(10., 0.), v(20., 0.)),
+                line("far", v(500., 0.), v(600., 0.)),
+                line("b", v(20., 10.), v(20., 0.1)),
+                line("c", v(10., 0.), v(0., 5.)),
+                line("d", v(0., 5.), v(0., 90.)),
+            ]
+            .join(","),
+        );
+        let ids: Vec<_> = (0..5).map(|i| address(&drawing, i)).collect();
+        assert!(join_shapes(&mut drawing.edit(), 0, &ids[..1]).is_none());
+        assert!(join_shapes(&mut drawing.edit(), 0, &ids[..2]).is_none());
+        assert!(join_shapes(&mut drawing.edit(), 1, &ids).is_none());
+        assert_eq!(count(&drawing), 5);
+        assert_eq!(join_shapes(&mut drawing.edit(), 0, &ids), Some(1));
+        assert_eq!(count(&drawing), 2);
+        assert_eq!(shape(&drawing, 0).id(), c"far");
+        assert_eq!(picked(&drawing), [Some(1)]);
+        assert_eq!(
+            points(shape(&drawing, 1)),
+            [(0., 90.), (0., 5.), (10., 0.), (20., 0.), (20., 10.)]
+        );
+        assert!(!shape(&drawing, 1).has(c"closed"));
+    }
+
+    #[test]
+    fn joining_closes_a_ring_and_skips_locked_or_retired_shapes() {
+        let mut drawing = sheet(
+            &[
+                path(
+                    "a",
+                    "polyline",
+                    &[v(0., 0.), v(5., 0.), v(10., 0.), v(10., 10.)],
+                    "",
+                ),
+                path("b", "polyline", &[v(10., 10.), v(0., 10.), v(0., 0.)], ""),
+                path("x", "line", &[v(0., 0.), v(-9., 0.)], r#","layer":"held""#),
+            ]
+            .join(","),
+        );
+        let mut plan = drawing.edit();
+        plan.ensure_object(c"layerLocks").set_flag(c"held", true);
+        let retired = json::Owned::from_bytes(line("a", v(0., 0.), v(1., 1.)).as_bytes()).unwrap();
+        let retired = retired.view().as_ptr().cast_mut();
+        let ids = [
+            address(&drawing, 0),
+            address(&drawing, 2),
+            retired,
+            address(&drawing, 1),
+        ];
+        assert!(join_shapes(&mut drawing.edit(), 0, &[retired, ids[0]]).is_none());
+        assert!(join_shapes(&mut drawing.edit(), 0, &[ids[1], ids[0]]).is_none());
+        assert_eq!(join_shapes(&mut drawing.edit(), 0, &ids), Some(1));
+        assert_eq!(shape(&drawing, 0).id(), c"x");
+        let ring = shape(&drawing, 1);
+        assert!(ring.flag(c"closed"));
+        assert_eq!(points(ring), [(0., 0.), (10., 0.), (10., 10.), (0., 10.)]);
+    }
+
+    #[test]
+    fn conversions_change_only_what_the_target_needs() {
+        let convert = |source: &str, target: &CStr, detail| {
+            let mut drawing = sheet(source);
+            convert_shape(&mut drawing.edit(), 0, target, detail).then_some(drawing)
+        };
+        let segment = line("a", v(0., 0.), v(100., 0.));
+        let bow = convert(&segment, c"flip", 0).unwrap();
+        assert!(shape(&bow, 0).is(c"kind", c"arc"));
+        assert_eq!(points(shape(&bow, 0)), [(0., 0.), (50., -20.), (100., 0.)]);
+        let guide = convert(&segment, c"construction", 0).unwrap();
+        assert!(shape(&guide, 0).flag(c"construction"));
+        assert_eq!(shape(&guide, 0).text(c"layer"), c"cad-construction");
+        assert!(convert(&segment, c"close", 0).is_none());
+        assert!(convert(&segment, c"simplify", 0).is_none());
+        assert!(convert(&segment, c"cloud", 96).is_none());
+        assert!(convert(&segment, c"", 96).is_none());
+
+        let corner = [v(0., 0.), v(10., 0.), v(10., 10.)];
+        let open = path("a", "polyline", &corner, r#","box":true"#);
+        assert!(shape(&convert(&open, c"close", 0).unwrap(), 0).flag(c"closed"));
+        let spline = convert(&open, c"spline", 0).unwrap();
+        assert!(shape(&spline, 0).is(c"kind", c"spline") && !shape(&spline, 0).has(c"box"));
+        let ring = path("a", "polyline", &corner, r#","closed":true,"fill":"x""#);
+        let opened = convert(&ring, c"close", 0).unwrap();
+        assert!(!shape(&opened, 0).has(c"closed") && !shape(&opened, 0).has(c"fill"));
+
+        let disk = r#"{"id":"a","levelId":"L","kind":"circle","pts":[{}],"r":2}"#;
+        let flat = convert(disk, c"polyline", 8).unwrap();
+        assert_eq!(shape(&flat, 0).field(c"pts").count(), 8);
+        assert!(shape(&flat, 0).flag(c"closed") && !shape(&flat, 0).has(c"r"));
+        let cloud = convert(disk, c"cloud", 8).unwrap();
+        assert_eq!(count(&cloud), 0);
+        let mark = cloud.view().field(c"annotations").at(0);
+        assert!(mark.is(c"kind", c"cloud") && mark.is(c"levelId", c"L"));
+        assert_eq!(mark.num(c"arc"), 15.);
+        assert_eq!(selected_rows(), [mark.as_ptr().cast_mut()]);
+    }
+
+    #[test]
+    fn separate_segments_keep_the_outer_arrows_and_skip_short_edges() {
+        let corners = [v(0., 0.), v(10., 0.), v(10., 0.01), v(10., 10.)];
+        let arrows = r#","arrowStart":"dot","arrowEnd":"arrow""#;
+        let mut drawing = sheet(&path("a", "polyline", &corners, arrows));
+        assert!(convert_shape(&mut drawing.edit(), 0, c"segments", 96));
+        assert_eq!(count(&drawing), 2);
+        assert_eq!(picked(&drawing), [Some(0), Some(1)]);
+        let (one, two) = (shape(&drawing, 0), shape(&drawing, 1));
+        assert!(one.is(c"arrowStart", c"dot") && !one.has(c"arrowEnd"));
+        assert!(two.is(c"arrowEnd", c"arrow") && !two.has(c"arrowStart"));
+        let mut tiny = sheet(&path("a", "line", &[v(0., 0.), v(0.01, 0.)], ""));
+        assert!(!convert_shape(&mut tiny.edit(), 0, c"segments", 96));
+        assert_eq!(count(&tiny), 1);
+        assert!(selected_rows().is_empty());
+    }
+
+    #[test]
+    fn a_locked_layer_blocks_conversion() {
+        let mut drawing = sheet(&line("a", v(0., 0.), v(100., 0.)));
+        drawing
+            .edit()
+            .ensure_object(c"layerLocks")
+            .set_flag(c"cad", true);
+        let before = drawing.view().stamp(0);
+        for target in [c"flip", c"polyline", c"segments", c"construction"] {
+            assert!(!convert_shape(&mut drawing.edit(), 0, target, 96));
+        }
+        assert_eq!(drawing.view().stamp(0), before);
+    }
+
+    #[test]
+    fn a_stretch_moves_the_box_with_the_points_inside_it() {
+        let square = [v(100., 80.), v(240., 80.), v(240., 120.), v(100., 120.)];
+        let mut drawing = sheet(&path(
+            "a",
+            "polyline",
+            &square,
+            r#","closed":true,"box":true"#,
+        ));
+        let mut options = json::Owned::empty_object();
+        let mut drag = |drawing: &mut json::Owned, a, b| {
+            release_stretch(PlanRef::empty(), drawing.edit(), options.edit(), 0, a, b)
+                .then(|| options.view().point(c"a").x)
+        };
+        // The first drag draws the box. A thin one is ignored.
+        assert_eq!(drag(&mut drawing, v(220., 70.), v(220.5, 130.)), None);
+        assert_eq!(drag(&mut drawing, v(220., 70.), v(260., 130.)), None);
+        assert_eq!(drag(&mut drawing, v(240., 100.), v(290., 100.)), Some(270.));
+        assert_eq!(vertex(shape(&drawing, 0), 1).x, 290.);
+        assert_eq!(vertex(shape(&drawing, 0), 0).x, 100.);
+        assert!(shape(&drawing, 0).flag(c"box"));
+        // Moving one side along itself leaves a shape that is no longer a box.
+        assert_eq!(drag(&mut drawing, v(290., 100.), v(290., 110.)), Some(270.));
+        assert!(!shape(&drawing, 0).has(c"box"));
+        assert_eq!(drag(&mut drawing, v(290., 100.), v(290., 100.)), None);
+    }
+
+    #[test]
+    fn native_calls_refuse_null_stale_and_foreign_shapes() {
+        let mut drawing = sheet(&line("a", v(0., 0.), v(100., 0.)));
+        let mut other = sheet(&line("a", v(0., 0.), v(100., 0.)));
+        let foreign = address(&other, 0);
+        let before = drawing.view().stamp(0);
+        with_document(&mut drawing, || {
+            let q = v(40., 0.);
+            let target = c"flip".as_ptr().cast_mut();
+            let live = first_shape();
+            for shape in [null_mut(), std::ptr::dangling_mut(), foreign] {
+                // SAFETY: the drawing is live and not borrowed. The shapes
+                // are identities, and the other arguments are null or live.
+                unsafe {
+                    assert!(!cad_selected(shape));
+                    assert!(!cad_split(shape, q));
+                    assert!(!cad_trim(shape, q, plan(), false));
+                    assert!(!cad_trim(live, q, null_mut(), false));
+                    assert!(!cad_edit(shape, q, live, q, CAD_JOIN, 0.));
+                    assert!(!cad_edit(live, q, shape, q, CAD_JOIN, 0.));
+                    assert!(!cad_convert(shape, target, 0));
+                    assert!(!cad_convert(live, null_mut(), 0));
+                    assert!(cad_offset(shape, 1.).is_null());
+                }
+            }
+            app().sel.set(foreign);
+            app().add_secondary(std::ptr::dangling_mut());
+            // SAFETY: the drawing is live and not borrowed.
+            unsafe {
+                assert!(cad_join_selection().is_null());
+                assert!(cad_edit_command(CAD_JOIN_CHAINS));
+                assert!(cad_edit_command(CAD_OFFSET));
+                assert!(cad_edit_command(CAD_CONVERT));
+                assert!(!cad_edit_command(0));
+            }
+            assert!(!selection_locked());
+        });
+        assert_eq!(drawing.view().stamp(0), before);
+        assert_eq!(other.edit().view().field(SHAPES).count(), 1);
+        // An editor without a drawing has nothing to edit either.
+        // SAFETY: no document is open and the shape is an identity only.
+        unsafe {
+            assert!(!cad_split(foreign, v(40., 0.)));
+            assert!(cad_offset(foreign, 1.).is_null());
+            assert!(cad_join_selection().is_null());
+            assert!(!cad_stretch(v(0., 0.), v(9., 9.), v(1., 1.)));
+            assert!(cad_stretch_preview(null_mut()).is_null());
+        }
+    }
+
+    /// The first shape of the open document, as an identity.
+    fn first_shape() -> *mut Json {
+        // SAFETY: the document is live, and the view ends at once.
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        drawing.field(SHAPES).at(0).as_ptr().cast_mut()
+    }
+
+    #[test]
+    fn native_calls_edit_the_open_drawing() {
+        let mut drawing = sheet(&line("a", v(0., 0.), v(100., 0.)));
+        with_document(&mut drawing, || {
+            // SAFETY: the drawing is live and not borrowed across a call.
+            unsafe {
+                assert!(cad_split(first_shape(), v(40., 0.)));
+                assert_eq!(selection_count(), 2);
+                let joined = cad_join_selection();
+                assert!(!joined.is_null() && app().sel.get() == joined);
+                let copy = cad_offset(joined, 5.);
+                assert!(!copy.is_null());
+                let flip = c"flip".as_ptr().cast_mut();
+                assert!(!cad_convert(copy, flip, 0));
+                let segments = c"segments".as_ptr().cast_mut();
+                assert!(cad_convert(copy, segments, 96));
+                app().sel.set(first_shape());
+                assert!(cad_edit_command(CAD_CLOSE));
+            }
+        });
+        assert_eq!(count(&drawing), 2);
+        assert_eq!(points(shape(&drawing, 0)), [(0., 0.), (100., 0.)]);
+        assert_eq!(points(shape(&drawing, 1)), [(0., 5.), (100., 5.)]);
+    }
+
+    #[test]
+    fn corner_clicks_pick_one_line_and_then_join_the_next() {
+        let mut drawing = sheet(
+            &[
+                line("a", v(0., 0.), v(80., 0.)),
+                line("b", v(100., 20.), v(100., 120.)),
+                path("c", "polyline", &[v(0., 0.), v(1., 0.), v(2., 5.)], ""),
+            ]
+            .join(","),
+        );
+        let mut options = json::Owned::empty_object();
+        let mut click = |drawing: &mut json::Owned, hit, p| {
+            let options = options.edit();
+            corner_click(&mut drawing.edit(), options, hit, p, CAD_CHAMFER)
+        };
+        let refused = |click| matches!(click, Click::Refused(_));
+        assert!(refused(click(&mut drawing, None, v(0., 0.))));
+        assert!(refused(click(&mut drawing, Some(2), v(0., 0.))));
+        assert_eq!(click(&mut drawing, Some(0), v(10., 0.)), Click::Picked);
+        assert_eq!(picked(&drawing), [Some(0)]);
+        assert!(refused(click(&mut drawing, Some(0), v(10., 0.))));
+        assert_eq!(click(&mut drawing, Some(1), v(100., 90.)), Click::Finished);
+        assert_eq!(count(&drawing), 2);
+        assert_eq!(points(shape(&drawing, 1))[1], (94., 0.));
+        assert_eq!(options.view().text(c"first"), c"a");
+    }
+
+    #[test]
+    fn trim_clicks_choose_a_boundary_first_and_select_it_again() {
+        let mut drawing = sheet(
+            &[
+                line("b", v(30., -50.), v(30., 50.)),
+                line("a", v(0., 0.), v(100., 0.)),
+            ]
+            .join(","),
+        );
+        let mut options = json::Owned::from_bytes(br#"{"hover":"a"}"#).unwrap();
+        let mut click = |drawing: &mut json::Owned, hit, p, extend| {
+            let options = options.edit();
+            trim_click(&mut drawing.edit(), options, 0, hit, p, extend)
+        };
+        let p = v(90., 0.);
+        assert_eq!(click(&mut drawing, None, p, false), Click::Ignored);
+        assert_eq!(click(&mut drawing, Some(0), p, false), Click::Picked);
+        assert_eq!(click(&mut drawing, None, p, false), Click::Ignored);
+        let again = click(&mut drawing, Some(1), p, true);
+        assert!(matches!(again, Click::Refused(_)));
+        assert_eq!(click(&mut drawing, Some(1), p, false), Click::Trimmed);
+        assert_eq!(points(shape(&drawing, 1)), [(0., 0.), (30., 0.)]);
+        assert_eq!(picked(&drawing), [Some(0)]);
+        assert!(!options.view().has(c"hover"));
+    }
+
+    #[test]
+    fn a_break_falls_back_to_the_shape_under_the_pointer() {
+        let mut drawing = sheet(
+            &[
+                line("a", v(0., 0.), v(80., 0.)),
+                path("b", "line", &[v(0., 9.), v(80., 9.)], r#","layer":"held""#),
+            ]
+            .join(","),
+        );
+        let mut plan = drawing.edit();
+        plan.ensure_object(c"layerLocks").set_flag(c"held", true);
+        let tool = |text: &[u8]| json::Owned::from_bytes(text).unwrap();
+        let source = |options: &json::Owned, hit| break_source(drawing.view(), options.view(), hit);
+        assert_eq!(source(&tool(br#"{"target":"a"}"#), Some(1)), Some(0));
+        assert_eq!(source(&tool(br#"{"target":"gone"}"#), Some(0)), Some(0));
+        assert_eq!(source(&tool(br#"{"target":"gone"}"#), Some(1)), None);
+        assert_eq!(source(&tool(b"{}"), None), None);
+    }
+
+    /// Open a form over a document on the editor thread of this test.
+    fn with_form<R>(drawing: &mut json::Owned, run: impl FnOnce() -> R) -> R {
+        with_test_editor(|| with_document(drawing, run))
+    }
+
+    /// What a message handled by an open form can do to the document.
+    fn interruptions() -> [fn(&json::Owned); 4] {
+        [
+            |next| {
+                let editor = app();
+                let doc = editor.doc.get();
+                let plan = next.as_ptr().cast_mut();
+                editor.doc.set(Document { plan, ..doc });
+            },
+            |_| {
+                let editor = app();
+                let doc = editor.doc.get();
+                let revision = doc.revision + 1;
+                editor.doc.set(Document { revision, ..doc });
+            },
+            |_| app().clear_selection(),
+            |_| app().level.set(1),
+        ]
+    }
+
+    #[test]
+    fn corner_settings_are_stored_only_in_the_drawing_they_came_from() {
+        let mut drawing = sheet("");
+        drawing
+            .edit()
+            .field(c"settings")
+            .ensure_object(c"cadDefaults")
+            .set_number(c"offset", 3.);
+        let stored = with_form(&mut drawing, || {
+            set_radius(|fields, draft| {
+                assert!(fields.paths().eq([c"filletRadius", c"chamfer"]));
+                assert_eq!(draft.view().num(c"offset"), 3.);
+                draft.edit().set_number(c"chamfer", 4.);
+                true
+            })
+        });
+        assert!(stored);
+        let defaults = |drawing: &json::Owned| {
+            let saved = drawing.view().settings().field(c"cadDefaults");
+            (saved.num(c"offset"), saved.number(c"chamfer", -1.))
+        };
+        assert_eq!(defaults(&drawing), (3., 4.));
+        let cancelled = with_form(&mut drawing, || set_radius(|_, _| false));
+        assert!(!cancelled);
+        // The first drawing is closed and released while the form is open.
+        let next = sheet("");
+        let before = next.view().stamp(0);
+        let mut first = Some(sheet(""));
+        let address = first.as_mut().unwrap().as_mut_ptr();
+        let stale = with_form(&mut drawing, || {
+            let editor = app();
+            let doc = editor.doc.get();
+            editor.doc.set(Document {
+                plan: address,
+                ..doc
+            });
+            set_radius(|_, draft| {
+                editor.doc.set(Document {
+                    plan: next.as_ptr().cast_mut(),
+                    ..doc
+                });
+                first.take();
+                draft.edit().set_number(c"chamfer", 9.);
+                true
+            })
+        });
+        assert!(!stale);
+        assert_eq!(next.view().stamp(0), before);
+    }
+
+    #[test]
+    fn a_conversion_is_dropped_if_the_shape_changes_under_the_form() {
+        let source = line("a", v(0., 0.), v(100., 0.));
+        let mut drawing = sheet(&source);
+        let identity = address(&drawing, 0);
+        let converted = with_form(&mut drawing, || {
+            app().sel.set(identity);
+            convert_dialog(identity, |fields, draft| {
+                assert!(fields.paths().eq([c"target"]));
+                assert_eq!(draft.view().text(c"target"), c"polyline");
+                draft.edit().set_text(c"target", c"construction");
+                true
+            })
+        });
+        assert_eq!(converted, Some(true));
+        assert!(shape(&drawing, 0).flag(c"construction"));
+        for interrupt in interruptions() {
+            let mut drawing = sheet(&source);
+            let next = sheet(&source);
+            let before = (drawing.view().stamp(0), next.view().stamp(0));
+            let identity = address(&drawing, 0);
+            let converted = with_form(&mut drawing, || {
+                app().sel.set(identity);
+                convert_dialog(identity, |_, _| {
+                    interrupt(&next);
+                    true
+                })
+            });
+            assert_eq!(converted, None);
+            assert_eq!((drawing.view().stamp(0), next.view().stamp(0)), before);
+        }
+        // The same slot with a new shape, or an edit that has no revision.
+        for replace in [false, true] {
+            let mut drawing = sheet(&source);
+            let identity = address(&drawing, 0);
+            let converted = with_form(&mut drawing, || {
+                app().sel.set(identity);
+                convert_dialog(identity, |_, _| {
+                    // SAFETY: the form holds no view of the drawing.
+                    let mut plan = unsafe { PlanEdit::from_raw(plan()) };
+                    if replace {
+                        erase_shapes(&mut plan, vec![0]);
+                    } else {
+                        plan.field(SHAPES).at(0).set_number(c"weight", 2.);
+                    }
+                    true
+                })
+            });
+            assert_eq!(converted, None);
+        }
+        let missing = with_form(&mut drawing, || {
+            convert_dialog(std::ptr::dangling_mut(), |_, _| unreachable!())
+        });
+        assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn curves_ask_for_a_number_of_segments() {
+        let disk = r#"{"id":"a","levelId":"L","kind":"circle","pts":[{}],"r":2}"#;
+        let mut drawing = sheet(disk);
+        let identity = address(&drawing, 0);
+        let converted = with_form(&mut drawing, || {
+            convert_dialog(identity, |fields, draft| {
+                assert!(fields.paths().eq([c"target", c"sides"]));
+                draft.edit().set_number(c"sides", 5.);
+                true
+            })
+        });
+        assert_eq!(converted, Some(true));
+        assert_eq!(shape(&drawing, 0).field(c"pts").count(), 5);
+        let ids = |source: &str| -> Vec<CString> {
+            let drawing = sheet(source);
+            let choices = conversion_choices(shape(&drawing, 0));
+            let rows = choices.view().children();
+            rows.map(|row| row.id().to_owned()).collect()
+        };
+        let expect = |names: &[&CStr]| -> Vec<CString> {
+            names.iter().map(|&name| name.to_owned()).collect()
+        };
+        assert_eq!(ids(disk), expect(&[c"polyline", c"cloud", c"segments"]));
+        let spline = path("s", "spline", &[v(0., 0.), v(9., 0.), v(9., 9.)], "");
+        assert_eq!(
+            ids(&spline),
+            expect(&[c"polyline", c"unspline", c"segments"])
+        );
+        let ring = spline.replace("\"spline\"", "\"polyline\",\"closed\":true");
+        assert_eq!(ids(&ring), expect(&[c"spline", c"cloud", c"segments"]));
+    }
+
+    fn offset_request(changes: &[u8]) -> OffsetRequest {
+        OffsetRequest::read(json::Owned::from_bytes(changes).unwrap().view(), 12.)
+    }
+
+    /// Follow an edit the way the callback of an open form does.
+    fn edit_offset(form: &OffsetForm, changes: &[u8]) -> Option<(bool, CString)> {
+        // SAFETY: the open document is live and only read by this call.
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let (problem, text) = form.update(drawing, offset_request(changes))?;
+        Some((problem.is_some(), text))
+    }
+
+    #[test]
+    fn an_offset_form_counts_its_copies_and_adds_them_once_accepted() {
+        let mut drawing = sheet(
+            &[
+                line("a", v(0., 0.), v(100., 0.)),
+                r#"{"id":"c","levelId":"L","kind":"circle","pts":[{"x":5,"y":5}],"r":2}"#
+                    .to_owned(),
+            ]
+            .join(","),
+        );
+        let ids = [address(&drawing, 0), address(&drawing, 1)];
+        let added = with_form(&mut drawing, || {
+            app().sel.set(ids[0]);
+            app().add_secondary(ids[1]);
+            make_offset(|fields, draft, form| {
+                assert!(fields.paths().eq([c"distance", c"side", c"_count"]));
+                assert_eq!(draft.view().count(), 0);
+                let text = |text: &CStr| text.to_owned();
+                assert_eq!(
+                    edit_offset(form, b"{}"),
+                    Some((false, text(c"2 selected, 2 copies")))
+                );
+                assert_eq!(edit_offset(form, br#"{"side":"out"}"#), None);
+                assert_eq!(
+                    edit_offset(form, br#"{"side":"both"}"#),
+                    Some((true, text(c"No copies")))
+                );
+                assert_eq!(
+                    edit_offset(form, br#"{"side":"both","distance":1}"#),
+                    Some((false, text(c"2 selected, 4 copies")))
+                );
+                true
+            })
+        });
+        assert!(added);
+        assert_eq!(count(&drawing), 6);
+        assert_eq!(points(shape(&drawing, 2)), [(0., 1.), (100., 1.)]);
+        assert_eq!(points(shape(&drawing, 3)), [(0., -1.), (100., -1.)]);
+        assert_eq!(shape(&drawing, 4).num(c"r"), 3.);
+        assert_eq!(shape(&drawing, 5).num(c"r"), 1.);
+        let saved = drawing.view().settings().field(c"cadDefaults");
+        assert_eq!(saved.num(c"offset"), 1.);
+        // One shape has one copy, and the last distance is offered again.
+        with_form(&mut drawing, || {
+            app().sel.set(ids[0]);
+            let refused = make_offset(|_, _, form| {
+                assert_eq!(form.initial, 1.);
+                let (_, text) = edit_offset(form, b"{}").unwrap();
+                assert_eq!(text.as_c_str(), c"1 selected, 1 copy");
+                edit_offset(form, br#"{"distance":0}"#);
+                true
+            });
+            assert!(!refused);
+            // A form that never reported an edit has nothing to add.
+            assert!(!make_offset(|_, _, _| true));
+        });
+        assert_eq!(count(&drawing), 6);
+    }
+
+    #[test]
+    fn offset_copies_are_dropped_if_the_document_or_selection_changes() {
+        let source = line("a", v(0., 0.), v(100., 0.));
+        for interrupt in interruptions() {
+            let mut drawing = sheet(&source);
+            let next = sheet(&source);
+            let before = (drawing.view().stamp(0), next.view().stamp(0));
+            let identity = address(&drawing, 0);
+            let added = with_form(&mut drawing, || {
+                app().sel.set(identity);
+                make_offset(|_, _, form| {
+                    assert!(edit_offset(form, b"{}").is_some());
+                    interrupt(&next);
+                    assert!(!form.origin.current());
+                    true
+                })
+            });
+            assert!(!added);
+            assert_eq!((drawing.view().stamp(0), next.view().stamp(0)), before);
+        }
+        // A selected shape that is no longer in the drawing is never read.
+        let mut drawing = sheet(&source);
+        with_form(&mut drawing, || {
+            app().sel.set(std::ptr::dangling_mut());
+            assert!(!make_offset(|_, _, form| {
+                let (problem, _) = edit_offset(form, b"{}").unwrap();
+                assert!(problem);
+                true
+            }));
+        });
+    }
+
+    #[test]
+    fn hover_follows_the_shape_under_the_pointer() {
+        let drawing = sheet(&line("a", v(0., 0.), v(100., 0.)));
+        let mut options = json::Owned::empty_object();
+        mark_hover(options.edit(), shape(&drawing, 0));
+        assert_eq!(options.view().text(c"hover"), c"a");
+        mark_hover(options.edit(), PlanRef::empty());
+        assert!(!options.view().has(c"hover"));
     }
 }

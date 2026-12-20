@@ -27,30 +27,42 @@ fn reconcile_edit(editor: &App, drawing: PlanRef<'_>, rooms: PlanRef<'_>, active
 /// # Safety
 /// The native host must supply a live editor and exclusively editable
 /// drawing. Finish every drawing borrow before invoking another callback.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe fn publish_edit(ok: bool) {
     if !on_editor_thread() || spec_result(ok) || ASKING_HEIGHT.get() {
         return;
     }
     let label = app().action.get();
     if ok {
+        // SAFETY: the prompt runs with nothing borrowed. The flag holds back
+        // any edit that is published while it is showing.
         match scoped_value(&ASKING_HEIGHT, true, || unsafe { confirm_floor_height() }) {
             HeightDecision::Continue => {}
             HeightDecision::Superseded => return,
             HeightDecision::Cancel => {
+                // SAFETY: the document belongs to this editor, and no view of its
+                // drawing is alive while history restores it.
                 unsafe { travel(app().doc.as_ptr(), 0) };
                 app().clear_selection();
+                // SAFETY: refreshes with nothing borrowed.
                 unsafe { refresh() };
                 return;
             }
         }
     }
+    // SAFETY: the drawing is live. Only the address of the current floor
+    // is kept, as an identity.
     let active = unsafe { PlanRef::from_raw(plan()) }
         .field(c"levels")
         .at(app().level.get())
         .as_ptr()
         .cast_mut();
+    // SAFETY: the document belongs to this editor, no view of its drawing
+    // is alive, and the label is a local copy.
     if !ok || !unsafe { commit_labeled(app().doc.as_ptr(), fixed_cstr(&label)) } {
         if !ok {
+            // SAFETY: the document belongs to this editor, and no view of its
+            // drawing is alive while history restores it.
             unsafe { travel(app().doc.as_ptr(), 0) };
         }
         let error = app().doc.get().edit_error;
@@ -61,12 +73,17 @@ pub unsafe fn publish_edit(ok: bool) {
             wide_ptr!("The edit does not fit this plan. Check the dimensions, walls and openings.")
         };
         app().clear_selection();
+        // SAFETY: both run with nothing borrowed. The message is static
+        // text, or text that the document keeps for its last error.
         unsafe {
             refresh();
             notice(message);
         }
         return;
     }
+    // SAFETY: the drawing and the room list are live and only read while
+    // the selection is reconciled. The refresh then runs with nothing
+    // borrowed.
     unsafe {
         reconcile_edit(
             &app(),
@@ -129,6 +146,7 @@ fn refresh_levels(editor: &App, drawing: PlanRef<'_>) -> DetectedFaces {
 /// # Safety
 /// Called by the native UI owner with a live drawing, editable preferences
 /// and an owned room graph. The host may send nested Windows messages.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe fn refresh_editor() {
     if !on_editor_thread() {
         return;
@@ -145,7 +163,10 @@ pub unsafe fn refresh_editor() {
             clear_room_references();
         }
         let editor = app();
+        // SAFETY: the drawing is live and only read while the rooms of
+        // each floor are found. The editor then takes the new graph.
         let graph = refresh_levels(&editor, unsafe { PlanRef::from_raw(plan()) });
+        // SAFETY: no control reads the old graph during this pass.
         unsafe { replace_editor_faces(&editor, Some(graph)) };
         editor.rebuild.set(true);
         reset_wiring();
@@ -397,6 +418,7 @@ impl<'a> PropertyForm<'a> {
     /// # Safety
     /// Run on the editor thread. The optional owner remains a valid window
     /// until this synchronous modal call returns.
+    #[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
     pub(crate) unsafe fn show(&mut self, owner: *mut c_void) -> bool {
         self.accepted = false;
         if self.fields.is_empty() {
@@ -432,7 +454,9 @@ impl<'a> PropertyForm<'a> {
     /// # Safety
     /// Only for a private draft which is not accessible to modal callbacks.
     /// Live drawing objects are reacquired after show returns instead.
+    #[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
     pub(crate) unsafe fn edit_private(mut self, target: PlanEdit<'_>) -> bool {
+        // SAFETY: the form owns everything it shows and has no owner.
         if !unsafe { self.show(null_mut()) } {
             return false;
         }
@@ -461,6 +485,7 @@ impl<'a> PropertyForm<'a> {
 /// The native caller supplies an initialized writable Form and lends each
 /// label, key and object until the matching ask call has returned.
 #[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe extern "C" fn field(
     f: *mut Form,
     o: *mut Json,
@@ -496,8 +521,10 @@ pub unsafe extern "C" fn field(
 /// must remain available through the synchronous dialog. Only this call
 /// may update the destination fields until it returns.
 #[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe extern "C" fn ask(form: *mut Form) -> bool {
-    if form.is_null() {
+    // Only the editor thread has the windows a dialog needs.
+    if form.is_null() || !editor_available() {
         return false;
     }
     // SAFETY: reject an invalid counter before accessing any fields.
@@ -1017,150 +1044,120 @@ fn property_fields(
     (f, scratch)
 }
 
+/// Open the specification of the selection, or one of the other forms
+/// that share this entry.
+///
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing. Each
+/// form runs a message loop.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 unsafe fn properties(command: i32) {
     let editor = app();
     let _mode = TemporaryCell::new(
         &editor.spec_edit,
         command == SPEC && !editor.sel.get().is_null(),
     );
-    if command == SPEC && selection_count() > 1 {
-        inspect_selection();
-    } else {
-        single_properties(command);
+    // SAFETY: both forms find the selection through its live owners.
+    unsafe {
+        if command == SPEC && selection_count() > 1 {
+            inspect_selection();
+        } else {
+            single_properties(command);
+        }
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn single_properties(command: i32) {
-    if command == SPEC && !app().sel.get().is_null() && app().sel.get() == living_label() {
-        let mut fields: [Setting; 2] = [
-            Setting {
-                page: wide_ptr!("Label"),
-                path: c"dx".as_ptr().cast_mut(),
-                label: wide_ptr!("Horizontal offset"),
-                type_: DISTANCE,
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("Label"),
-                path: c"dy".as_ptr().cast_mut(),
-                label: wide_ptr!("Vertical offset"),
-                type_: DISTANCE,
-                ..Default::default()
-            },
-        ];
-        let mut ui: Inspector = Inspector {
-            title: wide_ptr!("Living Area Label"),
-            target: app().sel.get(),
-            fields: &raw mut fields as *mut Setting,
-            count: ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32),
-            owner: app().main.get(),
-            ..Default::default()
-        };
-        if inspect_settings(&raw mut ui) {
-            changed(true);
+/// The open document: its root and the count of documents opened before
+/// it. A reused address alone never names the same document.
+fn document_identity() -> Option<(*mut Json, u32)> {
+    DrawingMark::capture().map(|mark| (mark.root, mark.instance))
+}
+
+/// The turn a stair form names.
+fn stair_turn(text: &CStr) -> Option<&'static CStr> {
+    let text = text.to_bytes();
+    if text.eq_ignore_ascii_case(b"left") {
+        Some(c"left")
+    } else if text.eq_ignore_ascii_case(b"right") {
+        Some(c"right")
+    } else {
+        None
+    }
+}
+
+/// Whether a stair can have this many risers.
+fn riser_count_valid(risers: f64) -> bool {
+    !(risers < 2.0 || risers > 512.0 || floor(risers) != risers)
+}
+
+/// Copy the stair values of the general form to the item: its turn and
+/// whichever of the rise and the riser count was changed. A turn that is
+/// neither left nor right is refused.
+fn apply_stair_values(
+    mut item: PlanEdit<'_>,
+    form: &PropertyForm<'_>,
+    values: PlanRef<'_>,
+) -> bool {
+    let mut ok = true;
+    if values.has(c"turn") {
+        match stair_turn(values.text(c"turn")) {
+            Some(turn) => item.set_text(c"turn", turn),
+            None => ok = false,
         }
-        return;
     }
-    if command == SPEC
-        && !app().sel.get().is_null()
-        && ((solar_specification(app().sel.get()) as i32) != 0
-            || (walk_specification(app().sel.get()) as i32) != 0
-            || (camera_specification(app().sel.get()) as i32) != 0
-            || edit_plan_schedule(app().sel.get())
-            || (dim_specification(app().sel.get()) as i32) != 0
-            || (note_spec(app().sel.get()) as i32) != 0
-            || (cad_specification(app().sel.get()) as i32) != 0
-            || (plant_specification(app().sel.get()) as i32) != 0
-            || (site_specification(app().sel.get()) as i32) != 0
-            || (mep_specification(app().sel.get()) as i32) != 0
-            || (electrical_specification(app().sel.get()) as i32) != 0
-            || (trim_specification(app().sel.get()) as i32) != 0
-            || (corner_specification(app().sel.get()) as i32) != 0
-            || (fixture_specification(app().sel.get()) as i32) != 0
-            || edit_cabinet(app().sel.get())
-            || edit_counter(app().sel.get())
-            || (frame_specification(app().sel.get()) as i32) != 0
-            || (deck_specification(app().sel.get()) as i32) != 0
-            || (stair_specification(app().sel.get()) as i32) != 0
-            || (wall_specification(app().sel.get()) as i32) != 0
-            || (opening_specification(app().sel.get()) as i32) != 0
-            || (room_specification(app().sel.get(), -1i32) as i32) != 0
-            || (foundation_specification(app().sel.get()) as i32) != 0
-            || (roof_specification(app().sel.get()) as i32) != 0
-            || (structure_spec(app().sel.get()) as i32) != 0)
-    {
-        return;
-    }
-    let o = app().sel.get();
-    let p = plan();
-    let (mut f, mut scratch) = property_fields(
-        command,
-        PlanRef::from_raw(o),
-        PlanRef::from_raw(settings(p)),
-        || stair_layout(p, o, None, null_mut()),
-    );
-    if !f.show(null_mut()) || p != plan() || (command == SPEC && app().sel.get() != o) {
-        return;
-    }
-    f.apply(PropertyTarget::Temporary, scratch.edit());
-    if command == DEFAULTS {
-        let current = settings(p);
-        f.apply(PropertyTarget::Defaults, PlanEdit::from_raw(current));
-        let mut settings = PlanEdit::from_raw(current);
-        f.apply(PropertyTarget::Door, settings.field(c"door"));
-        f.apply(PropertyTarget::Window, settings.field(c"window"));
-    } else if command != SAVE_CAMERA {
-        f.apply(PropertyTarget::Item, PlanEdit::from_raw(o));
-    }
-    let mut ok: bool = true;
-    if command == SAVE_CAMERA {
-        let pose = unsafe { CapturedView::capture() };
-        let mut drawing = unsafe { PlanEdit::from_raw(p) };
-        let mut cam = drawing.append_entity(c"cameras", None);
-        cam.set_text(c"name", scratch.view().text(c"name"));
-        pose.write_to(cam);
-    } else if command == SPEC {
-        let values = scratch.view();
-        if !values.field(c"turn").is_null() {
-            let turn = values.text(c"turn").to_bytes();
-            if turn.eq_ignore_ascii_case(b"left") {
-                PlanEdit::from_raw(o).set_text(c"turn", c"left");
-            } else if turn.eq_ignore_ascii_case(b"right") {
-                PlanEdit::from_raw(o).set_text(c"turn", c"right");
-            } else {
-                ok = false;
+    for field in &form.fields {
+        if field.target == PropertyTarget::Temporary
+            && matches!(field.key.to_bytes(), b"rise" | b"risers")
+        {
+            if let Some(number) = field.changed {
+                item.set_number(&field.key, number);
             }
         }
-        for field in &f.fields {
-            if field.target == PropertyTarget::Temporary
-                && matches!(field.key.to_bytes(), b"rise" | b"risers")
-            {
-                if let Some(number) = field.changed {
-                    PlanEdit::from_raw(o).set_number(&field.key, number);
-                }
-            }
-        }
-        if (!get(o, c"risers".as_ptr().cast_mut()).is_null()
-            && num(o, c"risers".as_ptr().cast_mut())
-                != (stair_layout(p, o, None, null_mut::<c_void>()).risers as f64))
+    }
+    ok
+}
+
+/// Apply the values of the general form that are more than plain fields
+/// of the item. Returns false when the result is not a valid item, so
+/// that the whole edit is discarded.
+///
+/// # Safety
+/// Run on the editor thread with exclusive access to the live drawing
+/// `p`. The item `o` is null or a live row of it. Nothing here dispatches.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn apply_specification(
+    editor: &App,
+    p: *mut Json,
+    o: *mut Json,
+    form: &PropertyForm<'_>,
+    values: PlanRef<'_>,
+) -> bool {
+    // SAFETY: the item is null or live. Each view or edit of it ends
+    // before the next begins. The two edits of the whole drawing find the
+    // item again by address, and it is used afterwards only if it is
+    // still a live row.
+    unsafe {
+        let mut ok = apply_stair_values(PlanEdit::from_raw(o), form, values);
+        let item = PlanRef::from_raw(o);
+        if item.has(c"risers")
+            && item.num(c"risers") != stair_layout(p, o, None, null_mut()).risers as f64
         {
             ok = false;
         }
-        if !get(o, c"wallId".as_ptr().cast_mut()).is_null() {
-            let item = PlanRef::from_raw(o);
-            let w = PlanRef::from_raw(p)
-                .field(c"walls")
-                .find_id(item.text(c"wallId"))
-                .as_ptr()
-                .cast_mut();
+        if item.has(c"wallId") {
+            let walls = PlanRef::from_raw(p).field(c"walls");
+            let wall = walls.find_id(item.text(c"wallId")).as_ptr().cast_mut();
             let offset = item.num(c"offset");
-            ok = position_saved_opening(PlanEdit::from_raw(p), w, o, offset);
+            ok = position_saved_opening(PlanEdit::from_raw(p), wall, o, offset);
+            if !pick_is_live(editor, o) {
+                return ok;
+            }
         }
-        if !values.field(c"length").is_null() {
-            let end: V = along(o, values.num(c"length"));
-            if !get(o, c"thickness".as_ptr().cast_mut()).is_null() {
-                let start = PlanRef::from_raw(o).point(c"a");
+        if values.has(c"length") {
+            let item = PlanRef::from_raw(o);
+            let end = item.along(values.num(c"length"));
+            if item.has(c"thickness") {
+                let start = item.point(c"a");
                 ok = reposition_wall(
                     PlanEdit::from_raw(p),
                     PlanRef::from_raw(scene_library().data),
@@ -1168,26 +1165,185 @@ pub unsafe extern "C" fn single_properties(command: i32) {
                     start,
                     end,
                 );
+                if !pick_is_live(editor, o) {
+                    return ok;
+                }
             } else {
-                setpt(o, c"b".as_ptr().cast_mut(), end);
+                PlanEdit::from_raw(o).set_point(c"b", end);
             }
         }
-        if !values.field(c"angle").is_null() {
+        if values.has(c"angle") {
             PlanEdit::from_raw(o).set_number(
                 c"rotation",
-                (values.num(c"angle") * 3.141592653589793f64) / 180.0f64,
+                values.num(c"angle") * std::f64::consts::PI / 180.0,
             );
         }
-        if !get(o, c"risers".as_ptr().cast_mut()).is_null()
-            && (num(o, c"risers".as_ptr().cast_mut()) < 2.0f64
-                || num(o, c"risers".as_ptr().cast_mut()) > 512.0f64
-                || floor(num(o, c"risers".as_ptr().cast_mut()))
-                    != num(o, c"risers".as_ptr().cast_mut()))
-        {
+        let item = PlanRef::from_raw(o);
+        if item.has(c"risers") && !riser_count_valid(item.num(c"risers")) {
             ok = false;
         }
+        ok
     }
-    changed(ok);
+}
+
+/// Edit where the living area label sits. Returns whether it changed.
+///
+/// # Safety
+/// Run on the editor thread while the selection is the live label of the
+/// current floor, with nothing borrowed from the drawing.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn edit_living_label(editor: &App) -> bool {
+    let mut fields = [
+        Setting {
+            page: wide_ptr!("Label"),
+            path: c"dx".as_ptr().cast_mut(),
+            label: wide_ptr!("Horizontal offset"),
+            type_: DISTANCE,
+            ..Default::default()
+        },
+        Setting {
+            page: wide_ptr!("Label"),
+            path: c"dy".as_ptr().cast_mut(),
+            label: wide_ptr!("Vertical offset"),
+            type_: DISTANCE,
+            ..Default::default()
+        },
+    ];
+    let mut ui = Inspector {
+        title: wide_ptr!("Living Area Label"),
+        target: editor.sel.get(),
+        fields: fields.as_mut_ptr(),
+        count: fields.len() as i32,
+        owner: editor.main.get(),
+        ..Default::default()
+    };
+    // SAFETY: the descriptor, its two fields and their static text live
+    // through the call, and the target is the live label.
+    unsafe { inspect_settings(&mut ui) }
+}
+
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing. A
+/// form runs a message loop, so the document and the selection are both
+/// checked again before anything is written.
+#[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+pub unsafe extern "C" fn single_properties(command: i32) {
+    if !editor_available() {
+        return;
+    }
+    let editor = app();
+    let item = || editor.sel.get();
+    if command == SPEC && !item().is_null() {
+        // SAFETY: the label is a live row, compared by address. Its form
+        // edits it in place and the edit is published with nothing
+        // borrowed.
+        unsafe {
+            if item() == living_label() {
+                if edit_living_label(&editor) {
+                    changed(true);
+                }
+                return;
+            }
+        }
+        // SAFETY: each form compares the address with the live rows of
+        // its own kind and never reads through it. One that opens runs a
+        // message loop, so the address is read again for the next.
+        let handled = unsafe {
+            solar_specification(item())
+                || walk_specification(item())
+                || camera_specification(item())
+                || edit_plan_schedule(item())
+                || dim_specification(item())
+                || note_spec(item())
+                || cad_specification(item())
+                || plant_specification(item())
+                || site_specification(item())
+                || mep_specification(item())
+                || electrical_specification(item())
+                || trim_specification(item())
+                || corner_specification(item())
+                || fixture_specification(item())
+                || edit_cabinet(item())
+                || edit_counter(item())
+                || frame_specification(item())
+                || deck_specification(item())
+                || stair_specification(item())
+                || wall_specification(item())
+                || opening_specification(item())
+                || room_specification(item(), -1)
+                || foundation_specification(item())
+                || roof_specification(item())
+                || structure_spec(item())
+        };
+        if handled {
+            return;
+        }
+    }
+    let mut o = item();
+    // SAFETY: the owners are only searched for the address.
+    if !unsafe { pick_is_live(&editor, o) } {
+        // An earlier command already removed the selected item.
+        editor.clear_selection();
+        if command == SPEC {
+            return;
+        }
+        o = null_mut();
+    }
+    let p = plan();
+    let document = document_identity();
+    // SAFETY: the item is null or live. The form copies what it shows,
+    // so nothing of the drawing is borrowed once it is built.
+    let (mut f, mut scratch) = unsafe {
+        property_fields(
+            command,
+            PlanRef::from_raw(o),
+            PlanRef::from_raw(p).settings(),
+            || stair_layout(p, o, None, null_mut()),
+        )
+    };
+    // SAFETY: the form owns its values and has no owner window to keep.
+    if !unsafe { f.show(null_mut()) } {
+        return;
+    }
+    let uses_item = command != DEFAULTS && command != SAVE_CAMERA;
+    // SAFETY: the owners are only searched for the address.
+    if p != plan()
+        || document != document_identity()
+        || (command == SPEC && item() != o)
+        || (uses_item && !unsafe { pick_is_live(&editor, o) })
+    {
+        return;
+    }
+    f.apply(PropertyTarget::Temporary, scratch.edit());
+    // SAFETY: the same document is still open, so its root is live, and
+    // the item is null or was found live just above. Each edit ends
+    // before the next begins and nothing here dispatches.
+    let ok = unsafe {
+        if command == DEFAULTS {
+            let mut drawing = PlanEdit::from_raw(p);
+            let mut defaults = drawing.field(c"settings");
+            f.apply(PropertyTarget::Defaults, defaults.reborrow());
+            f.apply(PropertyTarget::Door, defaults.field(c"door"));
+            f.apply(PropertyTarget::Window, defaults.field(c"window"));
+        } else if uses_item {
+            f.apply(PropertyTarget::Item, PlanEdit::from_raw(o));
+        }
+        if command == SAVE_CAMERA {
+            let pose = CapturedView::capture();
+            let mut drawing = PlanEdit::from_raw(p);
+            let mut cam = drawing.append_entity(c"cameras", None);
+            cam.set_text(c"name", scratch.view().text(c"name"));
+            pose.write_to(cam);
+            true
+        } else if command == SPEC {
+            apply_specification(&editor, p, o, &f, scratch.view())
+        } else {
+            true
+        }
+    };
+    // SAFETY: the edit is complete and no view of the drawing is alive.
+    unsafe { changed(ok) };
 }
 
 /// A move calculated from immutable geometry. No endpoint, host or
@@ -1335,14 +1491,21 @@ pub(crate) fn shift_living_label(mut label: PlanEdit<'_>, delta: V) {
 /// items are allowed. Geometry queries finish before the item or its
 /// parent drawing is edited, including when a preview is materialized.
 #[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest: V) -> bool {
     if !on_editor_thread() || o.is_null() {
         return false;
     }
+    let editor = app();
+    // SAFETY: the label is a live row, compared by address. The caller
+    // lends the item for editing.
     if o == unsafe { living_label() } {
         shift_living_label(unsafe { PlanEdit::from_raw(o) }, delta);
         return true;
     }
+    // SAFETY: the caller lends a live item, and the drawing and the
+    // catalog are live roots. These views are read only until the item
+    // or the drawing is next edited.
     let (drawing, row, library) = unsafe {
         (
             PlanRef::from_raw(plan()),
@@ -1352,10 +1515,11 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
     };
     if row.has(c"position") && row.has(c"target") {
         let Some(change) =
-            CameraMove::between(row, handle, sub(dest, delta), dest, app().drag_shift.get())
+            CameraMove::between(row, handle, sub(dest, delta), dest, editor.drag_shift.get())
         else {
             return false;
         };
+        // SAFETY: the move owns only numbers, and the camera is live.
         unsafe { change.commit(o) };
         return true;
     }
@@ -1363,43 +1527,66 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
         let Some(bow) = wire_bow(library, drawing, row, dest) else {
             return false;
         };
+        // SAFETY: the bow is a number, so no view of the wire is in use.
         unsafe { PlanEdit::from_raw(o) }.set_number(c"bow", bow);
         return true;
     }
     if row.has(c"a") && row.has(c"offset") && drawing.field(c"dimensions").child_index(o).is_some()
     {
+        // SAFETY: the dimension is found again by address and edited
+        // with no view of it in use.
         return unsafe { move_dimension(o, handle, delta, dest) };
     }
     if handle >= 100 {
+        // SAFETY: the caller lends the item whose vertex moves.
         return unsafe { edit_ring_vertex(o, handle, dest) };
     }
-    if o == app().preview_member.get() {
-        if !selected(o) || !unsafe { resolve_frame_edit() } {
-            return false;
-        }
-        o = app().sel.get();
-    }
-    // Materializing a framing preview may have replaced the old row.
-    let (drawing, item) = unsafe { (PlanRef::from_raw(plan()), PlanRef::from_raw(o)) };
-    match ItemShift::resolve(drawing, item, delta, handle, dest) {
-        None => return false,
-        Some(ItemShift::Wall(a, b)) => {
-            return reposition_wall(unsafe { PlanEdit::from_raw(plan()) }, library, o, a, b)
-        }
-        Some(ItemShift::Detach) => {
-            unsafe { PlanEdit::from_raw(o) }.unset(c"wallId");
-            unsafe { translate_body(o, delta) };
-            return true;
-        }
-        Some(ItemShift::Body) => {}
-        Some(change) => return change.apply(unsafe { PlanEdit::from_raw(o) }),
-    }
-    if (delta.x != 0. || delta.y != 0.) && unsafe { automatic_room(o) } {
-        o = unsafe { stored_room(room_index(o)) };
+    if o == editor.preview_member.get() {
+        // SAFETY: the preview is live and selected. Storing it replaces
+        // the selection, which is then found through its live owners.
+        o = unsafe {
+            if !selected(o) || !resolve_frame_edit() {
+                return false;
+            }
+            live_selected(&editor)
+        };
         if o.is_null() {
             return false;
         }
     }
+    // Materializing a framing preview may have replaced the old row.
+    // SAFETY: the item is the one the caller lent or the live selection.
+    let (drawing, item) = unsafe { (PlanRef::from_raw(plan()), PlanRef::from_raw(o)) };
+    match ItemShift::resolve(drawing, item, delta, handle, dest) {
+        None => return false,
+        Some(ItemShift::Wall(a, b)) => {
+            // SAFETY: the shift owns only points. The wall is found again
+            // by address during the exclusive edit of the drawing.
+            return reposition_wall(unsafe { PlanEdit::from_raw(plan()) }, library, o, a, b);
+        }
+        Some(ItemShift::Detach) => {
+            // SAFETY: no view of the item is in use while it is edited.
+            unsafe {
+                PlanEdit::from_raw(o).unset(c"wallId");
+                translate_body(o, delta);
+            }
+            return true;
+        }
+        Some(ItemShift::Body) => {}
+        // SAFETY: the shift owns its geometry, so the item is free to edit.
+        Some(change) => return change.apply(unsafe { PlanEdit::from_raw(o) }),
+    }
+    // SAFETY: a temporary room label is known by its address alone. The
+    // stored label that replaces it is a live row of the drawing.
+    unsafe {
+        if (delta.x != 0. || delta.y != 0.) && automatic_room(o) {
+            o = stored_room(room_index(o));
+            if o.is_null() {
+                return false;
+            }
+        }
+    }
+    // SAFETY: the item is live, as lent or as just stored in the drawing.
     let (drawing, item) = unsafe { (PlanRef::from_raw(plan()), PlanRef::from_raw(o)) };
     if item.has(c"at")
         && drawing
@@ -1409,6 +1596,7 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
     {
         // SAFETY: measure with the plan unchanged, then end all reads before editing.
         let change = unsafe { room_label_move(item, delta) };
+        // SAFETY: the move owns its numbers, so the label is free to edit.
         change.apply(unsafe { PlanEdit::from_raw(o) });
         return true;
     }
@@ -1417,11 +1605,14 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
             delta,
             ..Default::default()
         };
+        // SAFETY: the roof plane is a live row and no view of it is in
+        // use while it and its children move.
         unsafe {
             mark_plane(plan(), o);
             transform_roof_children(o, t);
         }
     }
+    // SAFETY: no view of the item is in use while it moves.
     unsafe { translate_body(o, delta) };
     true
 }
@@ -1468,8 +1659,16 @@ pub extern "C" fn selected(o: *mut Json) -> bool {
     app().contains_item(o)
 }
 
+/// Add an item to the selection, or take it out again.
+///
+/// # Safety
+/// Run on the editor thread. The address is only stored and compared.
 #[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe extern "C" fn toggle_selection(o: *mut Json) -> bool {
+    if !editor_available() {
+        return false;
+    }
     let editor = app();
     editor.context_selection.set(false);
     editor.dim_extensions.set(false);
@@ -1477,7 +1676,8 @@ pub unsafe extern "C" fn toggle_selection(o: *mut Json) -> bool {
         return false;
     }
     if editor.sel.get().is_null() {
-        select_one(o);
+        // SAFETY: selecting stores the address and reads nothing.
+        unsafe { select_one(o) };
         return true;
     }
     editor.toggle_item(o)
@@ -1507,363 +1707,465 @@ fn toggling_preserves_order_and_clears_unused_slots() {
     assert!(editor.sel.get().is_null() && selection_count() == 0);
 }
 
+/// Move the whole selection, or turn it a quarter about its middle.
+///
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing. The
+/// selection is measured and moved through its live owners.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 unsafe fn move_selection(delta: V, turn: bool) -> bool {
-    let b: Bounds = selection_bounds();
-    return (b.valid as i32) != 0
-        && (transform_selection(
-            delta,
-            if (turn as i32) != 0 {
-                (3.141592653589793f64 / 2.0f64)
-            } else {
-                0.0f64
-            },
-            mul(add(b.lo, b.hi), 0.5f64),
-            false,
-        ) as i32)
-            != 0;
+    let angle = if turn {
+        std::f64::consts::PI / 2.0
+    } else {
+        0.0
+    };
+    // SAFETY: measuring keeps no view, so the transform edits freely.
+    unsafe {
+        let bounds = selection_bounds();
+        bounds.valid
+            && transform_selection(delta, angle, mul(add(bounds.lo, bounds.hi), 0.5), false)
+    }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn edit_command(command: i32) {
-    if !on_editor_thread() {
-        return;
+/// Flip an item from the catalog. Nothing else has a mirror image.
+fn toggle_mirror(mut item: PlanEdit<'_>) -> bool {
+    if !item.view().has(c"catalogId") {
+        return false;
     }
-    if matches!(command, DELETE_ITEM | CUT) && unsafe { removal_blocked() } {
-        status();
-        return;
+    let mirrored = item.view().flag(c"mirrored");
+    item.set_flag(c"mirrored", !mirrored);
+    true
+}
+
+/// The flag each toggle command flips.
+fn toggle_key(command: i32) -> &'static CStr {
+    match command {
+        REVERSE_WALL => c"reverseLayers",
+        ROOM_BOUNDARY => c"noRoomDef",
+        HINGE => c"hingeAtB",
+        _ => c"swingRight",
     }
-    if (command == DELETE_ITEM || command == CUT) && !resolve_frame_edit() {
-        changed(false);
-        return;
+}
+
+/// Whether a toggle command applies to a row. The wall commands take a
+/// straight wall, which must have layers to reverse. The door commands
+/// take a door.
+fn toggle_applies(command: i32, drawing: PlanRef<'_>, row: PlanRef<'_>) -> bool {
+    if matches!(command, REVERSE_WALL | ROOM_BOUNDARY) {
+        row.has(c"a")
+            && row.has(c"thickness")
+            && !row.has(c"n")
+            && (command != REVERSE_WALL || wall_has_layers(drawing, row))
+    } else {
+        row.is(c"kind", c"door")
     }
-    let mut o: *mut Json = app().sel.get();
-    let p: *mut Json = plan();
-    let mut ok: bool = true;
-    'cases2: {
+}
+
+/// Flip the flag of a toggle command on one row.
+fn apply_toggle(command: i32, mut row: PlanEdit<'_>) {
+    let key = toggle_key(command);
+    if matches!(command, REVERSE_WALL | ROOM_BOUNDARY) {
+        let on = row.view().flag(key);
+        row.set_flag(key, !on);
+    } else {
+        reverse_opening(row, key, true);
+    }
+}
+
+/// Make a saved layer set the active one.
+fn activate_layer_set(mut drawing: PlanEdit<'_>, index: i32) -> bool {
+    let set = drawing.view().field(c"layerSets").at(index);
+    if set.is_null() {
+        return false;
+    }
+    let key = set.id().to_owned();
+    drawing.set_text(c"activeLayerSet", &key);
+    true
+}
+
+/// The step an arrow key takes across the plan.
+fn arrow_delta(key: i32, step: f64) -> V {
+    match key {
+        37 => v(-step, 0.0),
+        38 => v(0.0, -step),
+        39 => v(step, 0.0),
+        40 => v(0.0, step),
+        _ => v(0.0, 0.0),
+    }
+}
+
+/// How far an arrow key pans the view while nothing is selected.
+fn scroll_distance(prefs: PlanRef<'_>, metric: bool) -> f64 {
+    let fallback = if metric { 300.0 / 25.4 } else { 12.0 };
+    clamp(prefs.number(c"scrollDistance", fallback), 0.001, 12000.0)
+}
+
+/// The selected address, after dropping a selection that an earlier
+/// command retired.
+///
+/// # Safety
+/// Run on the editor thread with the drawing, the temporary room list
+/// and the framing preview live.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn checked_selection(editor: &App) -> *mut Json {
+    // SAFETY: the owners are only searched for the address.
+    let item = unsafe { live_selected(editor) };
+    if item.is_null() && !editor.sel.get().is_null() {
+        editor.clear_selection();
+    }
+    item
+}
+
+/// Flip a wall or door flag on every selected row it applies to. Returns
+/// whether anything changed.
+///
+/// # Safety
+/// Run on the editor thread with exclusive access to the drawing and
+/// nothing borrowed from it.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn toggle_selected(editor: &App, command: i32) -> bool {
+    let mut edited = false;
+    for i in 0..selection_count() {
+        let target = selected_at(i);
+        // SAFETY: the row is found live by its address before the lock
+        // lookup or anything else reads it. A retired row is skipped.
+        let applies = unsafe {
+            read_scene(editor, |scene| {
+                toggle_applies(command, scene.drawing, scene.row(target))
+            }) && !item_locked(target)
+        };
+        if applies {
+            // SAFETY: the row was found live just above and nothing has
+            // run since. No view of it is in use.
+            apply_toggle(command, unsafe { PlanEdit::from_raw(target) });
+            edited = true;
+        }
+    }
+    edited
+}
+
+/// Delete the current floor after asking. Returns whether to publish an
+/// edit and whether it worked.
+///
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing. The
+/// prompt runs a message loop.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn remove_current_floor(editor: &App) -> Option<bool> {
+    let mark = DrawingMark::capture()?;
+    let index = editor.level.get();
+    // SAFETY: the drawing is live. Only two answers leave this read.
+    let (stamp, foundation) = unsafe {
+        let drawing = PlanRef::from_raw(plan());
+        let levels = drawing.field(c"levels");
+        if !removable_level(levels, index) {
+            return None;
+        }
+        (
+            drawing.stamp(0),
+            drawing
+                .field(c"foundation")
+                .is(c"levelId", levels.at(index).id()),
+        )
+    };
+    if foundation {
+        // SAFETY: the foundation command asks and edits on its own, with
+        // nothing borrowed here.
+        unsafe { delete_foundation(false) };
+        return None;
+    }
+    // SAFETY: the owner is this editor's window or null, and the text is
+    // static. Nothing is borrowed while the prompt runs.
+    let answer = unsafe {
+        native_prompt(
+            editor.main.get(),
+            wide_ptr!("Delete this floor and the items on it?"),
+            wide_ptr!("Delete Current Floor"),
+            4 | 48 | 256,
+        )
+    };
+    if answer != 6 {
+        return None;
+    }
+    // The modal prompt can replace the document, change floors
+    // or add items that were not part of the confirmation.
+    // SAFETY: the open drawing is live, whichever one it now is.
+    if !mark.current() || unsafe { PlanRef::from_raw(plan()) }.stamp(0) != stamp {
+        return None;
+    }
+    // SAFETY: the same drawing is open and unchanged. It is edited
+    // exclusively, and the catalog is a root apart from it.
+    let ok = unsafe {
+        remove_floor(
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(plan()),
+            index,
+        )
+    };
+    editor.clear_selection();
+    Some(ok)
+}
+
+/// Give the selected room, or the room under the pointer, one of the
+/// listed room types.
+///
+/// # Safety
+/// Run on the editor thread with exclusive access to the drawing and
+/// nothing borrowed from it.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn choose_room_type(editor: &App, index: i32) -> Option<bool> {
+    // SAFETY: the list is copied out of the live catalog and drawing.
+    let types = unsafe {
+        read_scene(editor, |scene| {
+            available_room_types(scene.library, scene.drawing)
+        })
+    };
+    let kind = types.view().at(index);
+    if kind.is_null() {
+        return None;
+    }
+    // SAFETY: the selection is found through its live owners. A room
+    // label that is not yet stored is known by its address alone, and
+    // storing it yields a live row of the drawing. The type key is owned
+    // by the copied list, which outlives the call that reads it.
+    unsafe {
+        let mut room = checked_selection(editor);
+        let stored = read_scene(editor, |scene| {
+            let row = scene.row(room);
+            !row.is_null()
+                && scene
+                    .drawing
+                    .field(c"roomTags")
+                    .find_id(row.id())
+                    .same_node(row)
+        });
+        if !stored {
+            room = stored_room(if automatic_room(room) {
+                room_index(room)
+            } else {
+                room_at(editor.faces.as_ptr(), editor.mouse.get())
+            });
+        }
+        if room.is_null() {
+            return None;
+        }
+        assign_room_type(room, kind.id().as_ptr().cast_mut());
+        select_one(room);
+    }
+    Some(true)
+}
+
+/// An arrow key nudges the selection, or pans the view when nothing is
+/// selected.
+///
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn arrow_key(editor: &App, key: i32) -> Option<bool> {
+    let coarse = keydown(VK_SHIFT);
+    // SAFETY: the selection is found through its live owners.
+    let item = unsafe { checked_selection(editor) };
+    // SAFETY: the roots are live and only numbers and a test leave the read.
+    let (step, scroll, foundation) = unsafe {
+        read_scene(editor, |scene| {
+            let metric = plan_units(scene.drawing) >= MM;
+            (
+                grid_step(scene.prefs, metric, coarse),
+                scroll_distance(scene.prefs, metric),
+                scene.drawing.field(c"foundation").as_ptr() == item.cast_const(),
+            )
+        })
+    };
+    let mut delta = arrow_delta(key, step);
+    if item.is_null() {
+        // SAFETY: the view is saved and repainted with nothing borrowed.
+        unsafe {
+            remember_zoom();
+            editor
+                .center
+                .set(add(editor.center.get(), mul(unit(delta), scroll)));
+            redraw();
+        }
+        return None;
+    }
+    if editor.selection_len() == 1 && foundation {
+        return None;
+    }
+    if editor.view.get() != PLAN_VIEW {
+        // SAFETY: the nudge reads the live view and preferences.
+        delta = unsafe { model_nudge(key, coarse) };
+        if length(delta) < 1e-6 {
+            return None;
+        }
+    }
+    // SAFETY: the item was found live above and nothing is borrowed
+    // while the selection moves.
+    Some(unsafe {
+        if editor.selection_len() > 1 {
+            move_selection(delta, false)
+        } else {
+            translate(item, delta, 0, v(0.0, 0.0))
+        }
+    })
+}
+
+/// Run one editing command. `None` means there is no edit to publish.
+/// Otherwise the answer says whether the edit worked.
+///
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing. Many
+/// commands open dialogs or refresh the interface, so each one reads the
+/// editor again and resolves the selection through its live owners.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn run_edit_command(command: i32) -> Option<bool> {
+    let editor = app();
+    if matches!(command, DELETE_ITEM | CUT) {
+        // SAFETY: the lock lookup finds each selected row through its
+        // live owner. Storing a framing preview edits the drawing with
+        // nothing borrowed here.
+        unsafe {
+            if removal_blocked() {
+                status();
+                return None;
+            }
+            if !resolve_frame_edit() {
+                return Some(false);
+            }
+        }
+    }
+    let p = plan();
+    // SAFETY: each arm hands over to one command with nothing borrowed
+    // here. The drawing root is the open document, read on this thread
+    // just above, and no arm keeps a view across a call that dispatches.
+    unsafe {
         match command {
             CAD_TERRAIN | SITE_BUILD | SITE_SETUP | SITE_CLEAR | SITE_UNDO_POINT => {
-                if !unsafe { edit_terrain(command) } {
-                    return;
-                }
+                edit_terrain(command).then_some(true)
             }
-            CAD_WALLS => {
-                if !convert_cad_walls() {
-                    return;
-                }
-            }
+            CAD_WALLS => convert_cad_walls().then_some(true),
             SPEC | DEFAULTS | SAVE_CAMERA => {
                 properties(command);
-                return;
+                None
             }
             SELECT_ALL => {
                 set_tool(SELECT_TOOL);
-                select_region(
-                    v(-100000000.0f64, -100000000.0f64),
-                    v(100000000.0f64, 100000000.0f64),
-                );
-                return;
+                select_region(v(-100000000.0, -100000000.0), v(100000000.0, 100000000.0));
+                None
             }
             CUT | COPY_ITEM => {
-                if !CopyAccess::capture().allows(command) {
-                    return;
-                }
-                if !copy_selection(command == CUT) {
-                    return;
+                if !CopyAccess::capture().allows(command) || !copy_selection(command == CUT) {
+                    return None;
                 }
                 if command == COPY_ITEM {
                     update_ui();
-                    return;
+                    return None;
                 }
                 erase_selection();
+                Some(true)
             }
             PASTE => {
-                if !app().clipboard.get().is_null() {
-                    if app().view.get() != PLAN_VIEW {
+                if !editor.clipboard.get().is_null() {
+                    if editor.view.get() != PLAN_VIEW {
                         show_view(PLAN_VIEW);
                     }
                     edit_mode(POSITION_PASTE);
                 }
-                return;
+                None
             }
             DELETE_ITEM => {
-                if o.is_null() {
-                    return;
+                if editor.sel.get().is_null() {
+                    return None;
                 }
-                if selected(get(p, c"foundation".as_ptr().cast_mut())) {
+                let foundation = PlanRef::from_raw(p).field(c"foundation").as_ptr();
+                if selected(foundation.cast_mut()) {
                     delete_foundation(true);
-                    return;
+                    return None;
                 }
                 erase_selection();
+                Some(true)
             }
-            ROTATE_ITEM => {
-                if !can_rotate_items() {
-                    return;
-                }
-                ok = move_selection(v(0.0f64, 0.0f64), true);
-            }
+            ROTATE_ITEM => can_rotate_items().then(|| move_selection(v(0.0, 0.0), true)),
             MIRROR => {
-                if get(o, c"catalogId".as_ptr().cast_mut()).is_null() {
-                    return;
-                }
-                setbool(
-                    o,
-                    c"mirrored".as_ptr().cast_mut(),
-                    !flag(o, c"mirrored".as_ptr().cast_mut()),
-                );
+                checked_selection(&editor);
+                edit_selected(&editor, toggle_mirror)
+                    .unwrap_or(false)
+                    .then_some(true)
             }
             REVERSE_WALL | ROOM_BOUNDARY | HINGE | SWING => {
-                let key = match command {
-                    REVERSE_WALL => c"reverseLayers",
-                    ROOM_BOUNDARY => c"noRoomDef",
-                    HINGE => c"hingeAtB",
-                    _ => c"swingRight",
-                };
-                let wall: bool = command == REVERSE_WALL || command == ROOM_BOUNDARY;
-                let mut edited: bool = false;
-                {
-                    let mut i: i32 = 0;
-                    'cycle3: while i < selection_count() {
-                        {
-                            let target: *mut Json = selected_at(i);
-                            if item_locked(target) {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            if (if (wall as i32) != 0 {
-                                ((get(target, c"a".as_ptr().cast_mut()).is_null()
-                                    || get(target, c"thickness".as_ptr().cast_mut()).is_null()
-                                    || !get(target, c"n".as_ptr().cast_mut()).is_null())
-                                    as i32)
-                            } else {
-                                (!is(
-                                    target,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"door".as_ptr().cast_mut(),
-                                ) as i32)
-                            }) != 0
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            if command == REVERSE_WALL && !has_wall_layers(p, target) {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            if wall {
-                                let mut wall = PlanEdit::from_raw(target);
-                                wall.set_flag(key, !wall.view().flag(key));
-                            } else {
-                                reverse_opening(PlanEdit::from_raw(target), key, true);
-                            }
-                            edited = true;
-                        }
-                        i += 1;
-                    }
-                }
-                if !edited {
-                    return;
-                }
-                break 'cases2;
+                toggle_selected(&editor, command).then_some(true)
             }
-            REMOVE_LEVEL => {
-                let Some(mark) = DrawingMark::capture() else {
-                    return;
-                };
-                let index = app().level.get();
-                let drawing = PlanRef::from_raw(p);
-                let levels = drawing.field(c"levels");
-                if !removable_level(levels, index) {
-                    return;
-                }
-                let stamp = drawing.stamp(0);
-                if drawing
-                    .field(c"foundation")
-                    .is(c"levelId", levels.at(index).id())
-                {
-                    delete_foundation(false);
-                    return;
-                }
-                if native_prompt(
-                    app().main.get(),
-                    wide_ptr!("Delete this floor and the items on it?"),
-                    wide_ptr!("Delete Current Floor"),
-                    ((4 | 48) | 256) as u32,
-                ) != 6
-                {
-                    return;
-                }
-                // The modal prompt can replace the document, change floors
-                // or add items that were not part of the confirmation.
-                if !mark.current() || PlanRef::from_raw(plan()).stamp(0) != stamp {
-                    return;
-                }
-                ok = remove_floor(
-                    PlanRef::from_raw(scene_library().data),
-                    PlanEdit::from_raw(plan()),
-                    index,
-                );
-                select_one(null_mut::<Json>());
-            }
+            REMOVE_LEVEL => remove_current_floor(&editor),
             SWAP_UP | SWAP_DOWN => {
-                let next: i32 = app().level.get() + (if command == SWAP_UP { 1 } else { (-1i32) });
-                if !can_exchange_levels(p, app().level.get(), next) {
-                    return;
+                let level = editor.level.get();
+                let next = level + if command == SWAP_UP { 1 } else { -1 };
+                if !can_exchange_levels_for(PlanRef::from_raw(p), level, next) {
+                    return None;
                 }
-                ok = exchange_levels(p, app().level.get(), next);
+                let ok = exchange_levels(p, level, next);
                 if ok {
-                    app().level.set(next);
+                    editor.level.set(next);
                 }
-                select_one(null_mut::<Json>());
-                break 'cases2;
+                editor.clear_selection();
+                Some(ok)
             }
             AUTO_DIM => {
-                select_one(null_mut::<Json>());
-                ok = automatic_dimensions(
-                    PlanRef::from_raw(scene_library().data),
-                    PlanEdit::from_raw(p),
-                    app().level.get(),
-                    false,
-                    PlanRef::empty(),
-                ) >= 0;
-            }
-            _ => {
-                if command >= LAYER_SETS && command < RECENT_PLAN {
-                    let set: *mut Json = at(
-                        get(p, c"layerSets".as_ptr().cast_mut()),
-                        command - LAYER_SETS,
-                    );
-                    if set.is_null() {
-                        return;
-                    }
-                    setstr(p, c"activeLayerSet".as_ptr().cast_mut(), id(set));
-                    select_one(null_mut::<Json>());
-                } else if command >= WALL_TYPES && command < LAYER_SETS {
-                    ok &= assign_wall_type(
+                editor.clear_selection();
+                Some(
+                    automatic_dimensions(
                         PlanRef::from_raw(scene_library().data),
                         PlanEdit::from_raw(p),
-                        command - WALL_TYPES,
-                        (0..selection_count()).map(|i| selected_at(i)),
-                    );
-                } else if command >= ROOM_TYPES && command < WALL_TYPES {
-                    let types: *mut Json = room_types();
-                    let type_: *mut Json = at(types, command - ROOM_TYPES);
-                    if type_.is_null() {
-                        drop(types);
-                        return;
-                    }
-                    if o.is_null() || find_id(get(p, c"roomTags".as_ptr().cast_mut()), id(o)) != o {
-                        o = stored_room(if (automatic_room(o) as i32) != 0 {
-                            room_index(o)
-                        } else {
-                            room_at(app().faces.as_ptr(), app().mouse.get())
-                        });
-                    }
-                    if o.is_null() {
-                        drop(types);
-                        return;
-                    }
-                    assign_room_type(o, id(type_));
-                    select_one(o);
-                    drop(types);
-                } else if command >= UNITS_MENU && command < UNITS_MENU + 5 {
-                    setstr(
-                        get(settings(p), c"unitDisplay".as_ptr().cast_mut()),
-                        c"units".as_ptr().cast_mut(),
-                        unit_name((command - UNITS_MENU)).as_ptr().cast_mut(),
-                    );
-                } else if command >= 37 && command <= 40 {
-                    let step: f64 = if (keydown(16) as i32) != 0 {
-                        clamp(
-                            number(
-                                app().prefs.get(),
-                                c"displayGrid".as_ptr().cast_mut(),
-                                if units(p) >= MM {
-                                    (1000.0f64 / 25.4f64)
-                                } else {
-                                    48.0f64
-                                },
-                            ),
-                            0.01f64,
-                            12000.0f64,
-                        )
-                    } else {
-                        clamp(
-                            number(
-                                app().prefs.get(),
-                                c"grid".as_ptr().cast_mut(),
-                                if units(p) >= MM {
-                                    (10.0f64 / 25.4f64)
-                                } else {
-                                    1.0f64
-                                },
-                            ),
-                            0.001f64,
-                            12000.0f64,
-                        )
-                    };
-                    let mut delta: V = v(
-                        if command == 37 {
-                            (-step)
-                        } else {
-                            (if command == 39 { step } else { 0.0f64 })
-                        },
-                        if command == 38 {
-                            (-step)
-                        } else {
-                            (if command == 40 { step } else { 0.0f64 })
-                        },
-                    );
-                    if o.is_null() {
-                        remember_zoom();
-                        app().center.set(add(
-                            app().center.get(),
-                            mul(
-                                unit(delta),
-                                clamp(
-                                    number(
-                                        app().prefs.get(),
-                                        c"scrollDistance".as_ptr().cast_mut(),
-                                        if units(p) >= MM {
-                                            (300.0f64 / 25.4f64)
-                                        } else {
-                                            12.0f64
-                                        },
-                                    ),
-                                    0.001f64,
-                                    12000.0f64,
-                                ),
-                            ),
-                        ));
-                        redraw();
-                        return;
-                    }
-                    if selection_count() == 1 && o == get(p, c"foundation".as_ptr().cast_mut()) {
-                        return;
-                    }
-                    if app().view.get() != PLAN_VIEW {
-                        delta = model_nudge(command, keydown(16));
-                        if length(delta) < 1e-06f64 {
-                            return;
-                        }
-                    }
-                    ok = (if selection_count() > 1 {
-                        (move_selection(delta, false) as i32)
-                    } else {
-                        (translate(o, delta, 0, v(0.0f64, 0.0f64)) as i32)
-                    }) != 0;
-                } else {
-                    return;
-                }
+                        editor.level.get(),
+                        false,
+                        PlanRef::empty(),
+                    ) >= 0,
+                )
             }
+            _ if (LAYER_SETS..RECENT_PLAN).contains(&command) => {
+                if !activate_layer_set(PlanEdit::from_raw(p), command - LAYER_SETS) {
+                    return None;
+                }
+                editor.clear_selection();
+                Some(true)
+            }
+            _ if (WALL_TYPES..LAYER_SETS).contains(&command) => Some(assign_wall_type(
+                PlanRef::from_raw(scene_library().data),
+                PlanEdit::from_raw(p),
+                command - WALL_TYPES,
+                (0..selection_count()).map(|i| selected_at(i)),
+            )),
+            _ if (ROOM_TYPES..WALL_TYPES).contains(&command) => {
+                choose_room_type(&editor, command - ROOM_TYPES)
+            }
+            _ if (UNITS_MENU..UNITS_MENU + 5).contains(&command) => {
+                PlanEdit::from_raw(p)
+                    .field(c"settings")
+                    .field(c"unitDisplay")
+                    .set_text(c"units", unit_name(command - UNITS_MENU));
+                Some(true)
+            }
+            37..=40 => arrow_key(&editor, command),
+            _ => None,
         }
     }
-    changed(ok);
+}
+
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing. A
+/// command edits the drawing and its edit is then published, which
+/// refreshes the interface.
+#[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+pub unsafe extern "C" fn edit_command(command: i32) {
+    if !on_editor_thread() {
+        return;
+    }
+    // SAFETY: the command runs with nothing borrowed, and its edit is
+    // published only after it has finished.
+    unsafe {
+        if let Some(ok) = run_edit_command(command) {
+            changed(ok);
+        }
+    }
 }
 
 #[derive(Copy, Clone, Default)]
@@ -2918,27 +3220,26 @@ unsafe fn snap(p: V, drawing: bool) -> V {
     }
 }
 
-unsafe fn append_points(o: *mut Json, a: V, b: V, rect: bool, arc: bool) {
-    let pts: *mut Json = put(o, c"pts".as_ptr().cast_mut(), node(ARRAY));
-    push(pts, point(a));
+/// Give a new item its points: the two ends of a drag, the four corners
+/// of the box they span, or three points of an arc that bows between
+/// them. A circle keeps only its center.
+fn append_points(mut item: PlanEdit<'_>, a: V, b: V, rect: bool, arc: bool) {
+    let mut points = Vec::with_capacity(4);
+    points.push(a);
     if rect {
-        push(pts, point(v(b.x, a.y)));
+        points.push(v(b.x, a.y));
     } else if arc {
-        push(
-            pts,
-            point(add(mul(add(a, b), 0.5f64), mul(perp(sub(b, a)), 0.25f64))),
-        );
+        points.push(add(mul(add(a, b), 0.5), mul(perp(sub(b, a)), 0.25)));
     }
-    if !is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"circle".as_ptr().cast_mut(),
-    ) {
-        push(pts, point(b));
+    if !item.view().is(c"kind", c"circle") {
+        points.push(b);
     }
     if rect {
-        push(pts, point(v(a.x, b.y)));
-        setbool(o, c"closed".as_ptr().cast_mut(), true);
+        points.push(v(a.x, b.y));
+    }
+    item.replace(c"pts", owned_ring(points));
+    if rect {
+        item.set_flag(c"closed", true);
     }
 }
 
@@ -2946,6 +3247,7 @@ unsafe fn append_points(o: *mut Json, a: V, b: V, rect: bool, arc: bool) {
 /// The editor thread takes ownership of the detached options root or
 /// null. The callback can borrow the point list only until it returns.
 #[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe extern "C" fn start_sketch(
     base: i32,
     cmd: i32,
@@ -2953,7 +3255,13 @@ pub unsafe extern "C" fn start_sketch(
     done: Option<SketchDone>,
     options: *mut Json,
 ) {
+    // SAFETY: the caller hands over the detached root, or null.
     let options = unsafe { json::Owned::take_root(options) };
+    if !editor_available() {
+        // No other thread has a sketch to start. The options are released.
+        return;
+    }
+    // SAFETY: the editor thread owns the sketch that this starts.
     unsafe { begin_sketch(base, cmd, closed, done, options) };
 }
 
@@ -3000,6 +3308,7 @@ pub(crate) fn previous_corner(mut points: PlanEdit<'_>) -> Option<V> {
 /// Run on the editor thread with a live sketch callback. The callback
 /// borrows the detached list only for the duration of this invocation.
 #[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe extern "C" fn sketch_key(key: i32) -> bool {
     if !editor_available() {
         return false;
@@ -3011,27 +3320,37 @@ pub unsafe extern "C" fn sketch_key(key: i32) -> bool {
     if editor.sketch.get().is_null() {
         return false;
     }
+    // SAFETY: the run and site tools take the key by value and edit only
+    // their own sketches.
     if unsafe { run_key(key) || site_key(key) } {
         return true;
     }
     match key {
         8 => {
+            // SAFETY: the editor owns the detached sketch, which is not
+            // null, and nothing else reads it during the edit.
             let points = unsafe { PlanEdit::from_raw(editor.sketch.get()) };
             if let Some(p) = previous_corner(points) {
                 editor.start.set(p);
             } else {
+                // SAFETY: the editor owns the gesture and nothing is borrowed.
                 unsafe { cancel_drag() };
             }
+            // SAFETY: refreshes with nothing borrowed.
             unsafe { redraw() };
         }
+        // SAFETY: the editor owns the gesture and nothing is borrowed.
         27 => unsafe { cancel_drag() },
         13 => {
             let closed = editor.sketch_closed.get();
+            // SAFETY: as for removing a corner.
             let pts = unsafe { PlanEdit::from_raw(editor.sketch.get()) };
             if pts.view().count() < sketch_minimum(closed) {
                 return true;
             }
             if closed && !normalize_ring(pts) {
+                // SAFETY: the message is static text and the edit of the
+                // sketch has ended.
                 unsafe {
                     notice(wide_ptr!("Use a closed shape with no crossing edges. Press Backspace to remove a corner."))
                 };
@@ -3039,13 +3358,17 @@ pub unsafe extern "C" fn sketch_key(key: i32) -> bool {
             }
             // A nested command may immediately start another sketch. The
             // active slot is empty before lending the old points to finish.
+            // SAFETY: the editor owned the root it just gave up.
             let Some(mut completed) = (unsafe { json::Owned::take_root(editor.sketch.take()) })
             else {
                 return true;
             };
             editor.clear_typed();
+            // SAFETY: the callback was registered with this sketch and
+            // borrows the points only until it returns.
             unsafe { finish(completed.as_mut_ptr()) };
             std::mem::drop(completed);
+            // SAFETY: refreshes with nothing borrowed.
             unsafe { redraw() };
         }
         _ => return false,
@@ -3056,53 +3379,74 @@ pub unsafe extern "C" fn sketch_key(key: i32) -> bool {
 /// # Safety
 /// The editor owns the active sketch and its optional finish callback.
 #[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe extern "C" fn sketch_point(p: V) {
     if !editor_available() || app().sketch_done.get().is_none() {
         return;
     }
     let editor = app();
     if (COLD..=DUCT).contains(&editor.tool.get()) {
-        unsafe { run_point(p, keydown(16), keydown(17)) };
+        // SAFETY: the run tool takes the point by value and edits only
+        // its own sketch.
+        unsafe { run_point(p, keydown(VK_SHIFT), keydown(VK_CONTROL)) };
         return;
     }
+    // SAFETY: the editor owns the detached sketch, or it is null. The
+    // view is last read before the sketch is edited or finished.
     let points = unsafe { PlanRef::from_raw(editor.sketch.get()) };
     match next_corner(points, p, editor.sketch_closed.get(), tool_zoom()) {
         SketchStep::Finish => {
+            // SAFETY: the decision is made and the view is no longer read.
             unsafe { sketch_key(13) };
         }
         SketchStep::Ignore => {}
         SketchStep::Add => {
             if points.is_null() {
                 editor.sketch.set(owned_ring([p]).into_raw());
-            } else if !unsafe { PlanEdit::from_raw(editor.sketch.get()) }
-                .append_owned(owned_point(p))
-            {
-                return;
+            } else {
+                // SAFETY: the sketch is not null, and its view is no
+                // longer read.
+                let mut sketch = unsafe { PlanEdit::from_raw(editor.sketch.get()) };
+                if !sketch.append_owned(owned_point(p)) {
+                    return;
+                }
             }
             editor.start.set(p);
+            // SAFETY: refreshes with nothing borrowed.
             unsafe { redraw() };
         }
     }
 }
 
+/// End a drag of a sketching tool: one more corner, a whole box, or a
+/// two point line.
+///
+/// # Safety
+/// Run on the editor thread while a sketch callback is registered. Each
+/// step can finish the sketch and start another command, so the press is
+/// checked again before the next step.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 unsafe fn finish_sketch_line(a: V, b: V) {
     let editor = app();
     let closed = editor.sketch_closed.get();
     let dragged = dist(a, b) * tool_zoom() >= 4.;
-    if !editor.sketch.get().is_null() {
-        unsafe { sketch_point(b) };
-    } else if closed && (b.x - a.x).abs() > 0.01 && (b.y - a.y).abs() > 0.01 && dragged {
-        let points = owned_ring([a, v(b.x, a.y), b, v(a.x, b.y)]);
-        editor.sketch.set(points.into_raw());
-        unsafe { sketch_key(13) };
-    } else {
-        let mut press = PointerDispatch::current();
-        unsafe { sketch_point(a) };
-        press.sketch = editor.sketch.get();
-        if !closed && dragged && press == PointerDispatch::current() {
-            unsafe { sketch_point(b) };
-            if press == PointerDispatch::current() {
-                unsafe { sketch_key(13) };
+    // SAFETY: each step takes its point by value and borrows the sketch
+    // only while it runs.
+    unsafe {
+        if !editor.sketch.get().is_null() {
+            sketch_point(b);
+        } else if closed && (b.x - a.x).abs() > 0.01 && (b.y - a.y).abs() > 0.01 && dragged {
+            editor.sketch.set(owned_ring(box_corners(a, b)).into_raw());
+            sketch_key(13);
+        } else {
+            let mut press = PointerDispatch::current();
+            sketch_point(a);
+            press.sketch = editor.sketch.get();
+            if !closed && dragged && press == PointerDispatch::current() {
+                sketch_point(b);
+                if press == PointerDispatch::current() {
+                    sketch_key(13);
+                }
             }
         }
     }
@@ -3128,464 +3472,709 @@ fn sketch_cap_allows_closure_and_removing_a_corner_recovers_the_endpoint() {
     );
 }
 
+/// What releasing a drag of the select tool does. The rules are tried in
+/// the order listed here and the first that applies wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectDrag {
+    /// Too short to count, or a grip that does not apply to the selection.
+    Idle,
+    /// The selection was retired before the release.
+    Stale,
+    /// Nothing is selected, so the drag selects what it spans.
+    Region,
+    /// Move a sun arrow. The shadow it casts only repaints.
+    Sun {
+        own: bool,
+    },
+    Camera,
+    Note,
+    Cad,
+    /// Turn the whole selection about its middle.
+    RotateAll,
+    RotateWall,
+    /// Reshape the one selected item by the grip that was dragged.
+    Shape,
+    Copy,
+    Wall,
+    Opening,
+    Run,
+    Device,
+    /// Move the selection: a cabinet that must fit, a dimension grip, or
+    /// any other item.
+    Body,
+}
+
+/// Decide what a release of the select tool does. Only the borrowed
+/// views and copied editor values are read.
+fn select_drag(editor: &App, scene: &Scene<'_>, copying: bool, a: V, b: V) -> SelectDrag {
+    // Written this way so that a distance that is not a number is idle.
+    if !(dist(a, b) * tool_zoom() >= 2.0) {
+        return SelectDrag::Idle;
+    }
+    let selected = editor.sel.get();
+    if selected.is_null() {
+        return SelectDrag::Region;
+    }
+    let row = scene.row(selected);
+    if row.is_null() {
+        return SelectDrag::Stale;
+    }
+    let drawing = scene.drawing;
+    let handle = editor.handle.get();
+    let single = editor.selection_len() == 1;
+    let alone = single && !copying;
+    let sun = source_angle(drawing, selected);
+    let listed = |group: &CStr| drawing.field(group).find_id(row.id()).same_node(row);
+    if alone && !sun.is_null() {
+        SelectDrag::Sun {
+            own: sun.as_ptr() == selected.cast_const(),
+        }
+    } else if alone && row.has(c"position") && row.has(c"target") {
+        SelectDrag::Camera
+    } else if alone && movable_annotation(drawing, selected).is_some() {
+        SelectDrag::Note
+    } else if alone && selected_cad(drawing, editor.level.get(), row) {
+        SelectDrag::Cad
+    } else if handle > GRIP_MOVE && handle < GRIP_END {
+        if handle == GRIP_ROTATE && !single {
+            SelectDrag::RotateAll
+        } else if handle == GRIP_ROTATE && row.has(c"thickness") && row.has(c"a") {
+            SelectDrag::RotateWall
+        } else if single {
+            SelectDrag::Shape
+        } else {
+            SelectDrag::Idle
+        }
+    } else if copying && editor.copy_mode.get() != 0 {
+        SelectDrag::Copy
+    } else if single && row.has(c"a") && row.has(c"thickness") && listed(c"walls") {
+        SelectDrag::Wall
+    } else if single && row.has(c"wallId") && listed(c"openings") {
+        SelectDrag::Opening
+    } else if single && handle >= 100 && !run_definition(scene.library, row).is_null() {
+        SelectDrag::Run
+    } else if single
+        && catalog_definition(scene.library, row)
+            .field(c"electrical")
+            .is(c"mount", c"wall")
+        && !editor.drag_ctrl.get()
+    {
+        SelectDrag::Device
+    } else {
+        SelectDrag::Body
+    }
+}
+
+/// How a finished gesture is reported once its edit is complete and no
+/// view of the drawing is left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Finish {
+    Nothing,
+    Redraw,
+    /// Publish the edit, or discard it when it failed.
+    Changed(bool),
+}
+
+impl Finish {
+    fn when(done: bool) -> Self {
+        if done {
+            Self::Changed(true)
+        } else {
+            Self::Nothing
+        }
+    }
+}
+
+/// Apply a drag to the selected CAD shape.
+fn drag_cad_shape(
+    mut drawing: PlanEdit<'_>,
+    library: PlanRef<'_>,
+    prefs: PlanRef<'_>,
+    selected: *mut Json,
+    drag: ShapeDrag,
+) -> bool {
+    let Some(index) = drawing.view().field(c"cadShapes").child_index(selected) else {
+        return false;
+    };
+    let edit = CadDrag::new(
+        library,
+        drawing.view(),
+        prefs,
+        drawing.view().field(c"cadShapes").at(index),
+        drag,
+    );
+    edit.apply(drawing.field(c"cadShapes").at(index))
+}
+
+/// Move a sun arrow, or change its length by its far grip.
+fn drag_sun(mut drawing: PlanEdit<'_>, selected: *mut Json, a: V, b: V, handle: i32) -> bool {
+    let (mut angles, settings) = drawing.field_with(c"sunAngles", c"settings");
+    let Some(index) = angles.view().child_index(selected) else {
+        return false;
+    };
+    move_sun(settings, angles.at(index), a, b, handle);
+    true
+}
+
+/// Turn the selected wall about its middle by its rotate grip.
+fn rotate_wall(
+    drawing: PlanEdit<'_>,
+    library: PlanRef<'_>,
+    snap: RotationSnap,
+    selected: *mut Json,
+    a: V,
+    b: V,
+) -> bool {
+    let wall = drawing.view().field(c"walls").resolve_child(selected);
+    let rotation = wall_rotation(wall, a, b, snap);
+    rotation.angle.abs() > 1e-8
+        && WallMotion::Transform(rotation).apply(drawing, library, WallGroup::One(selected))
+}
+
+/// Move the selected wall, or stretch it by one of its end grips.
+fn drag_wall(
+    drawing: PlanEdit<'_>,
+    library: PlanRef<'_>,
+    selected: *mut Json,
+    handle: i32,
+    a: V,
+    b: V,
+) -> bool {
+    let wall = drawing.view().field(c"walls").resolve_child(selected);
+    wall_drag_motion(wall, handle, a, b).apply(drawing, library, WallGroup::One(selected))
+}
+
+/// Slide the selected door or window to the wall under the pointer.
+fn drag_opening(mut drawing: PlanEdit<'_>, level: i32, selected: *mut Json, dest: V) -> bool {
+    let view = drawing.view();
+    let openings = view.field(c"openings");
+    let Some(index) = openings.child_index(selected) else {
+        return false;
+    };
+    let floor = view.field(c"levels").at(level);
+    let Some(place) = dragged_opening(view, openings.at(index), floor.id(), dest, false) else {
+        return false;
+    };
+    place.apply(drawing.field(c"openings").at(index));
+    true
+}
+
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing. Each
+/// kind of drag finishes its edit before the result is published, so no
+/// view is alive when the interface refreshes.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn finish_selection_drag(a: V, b: V) {
+    let editor = app();
+    // SAFETY: every selected address is looked up in its live owner.
+    if editor.selection_len() > 0 && unsafe { HeldSelection::read() }.is_none() {
+        editor.clear_selection();
+        editor.drag_copy.set(false);
+        return;
+    }
+    let copying = editor.drag_copy.get();
+    editor.drag_copy.set(false);
+    // SAFETY: the roots are live and the decision only reads them.
+    let step = unsafe { read_scene(&editor, |scene| select_drag(&editor, &scene, copying, a, b)) };
+    let selected = editor.sel.get();
+    let handle = editor.handle.get();
+    let delta = sub(b, a);
+    let (ctrl, shift) = (editor.drag_ctrl.get(), editor.drag_shift.get());
+    let done = match step {
+        SelectDrag::Idle => Finish::Nothing,
+        SelectDrag::Stale => {
+            editor.clear_selection();
+            Finish::Nothing
+        }
+        SelectDrag::Region => {
+            // SAFETY: the marquee reads the live drawing and replaces the
+            // selection with nothing borrowed here.
+            unsafe { select_region(a, b) };
+            Finish::Nothing
+        }
+        SelectDrag::Sun { own: false } => Finish::Redraw,
+        SelectDrag::Sun { own: true } => {
+            // SAFETY: the drawing is edited exclusively, with nothing
+            // borrowed from it here.
+            unsafe { edit_scene(&editor, |plan, _, _| drag_sun(plan, selected, a, b, handle)) };
+            Finish::Changed(true)
+        }
+        SelectDrag::Camera => {
+            // SAFETY: the move is computed from a view of the live camera
+            // that ends before the camera is edited.
+            let moved = unsafe {
+                let change = read_scene(&editor, |scene| {
+                    CameraMove::between(scene.row(selected), handle, a, b, shift)
+                });
+                change.map(|change| change.commit(selected)).is_some()
+            };
+            if moved {
+                Finish::Changed(true)
+            } else {
+                Finish::Redraw
+            }
+        }
+        // SAFETY: in each of these the drawing is edited exclusively,
+        // with nothing borrowed from it here, and the selected row is
+        // found in it again by address.
+        SelectDrag::Note => Finish::when(unsafe {
+            edit_scene(&editor, |plan, _, _| {
+                drag_annotation(plan, selected, handle, a, b, shift)
+            })
+        }),
+        SelectDrag::Cad => {
+            let drag = ShapeDrag {
+                start: a,
+                ..ShapeDrag::active(b)
+            };
+            // SAFETY: as for a note.
+            Finish::when(unsafe {
+                edit_scene(&editor, |plan, library, prefs| {
+                    drag_cad_shape(plan, library, prefs, selected, drag)
+                })
+            })
+        }
+        SelectDrag::RotateAll => {
+            // SAFETY: measuring reads the selection through its live
+            // owners, and the turn edits the drawing with nothing borrowed.
+            unsafe {
+                let bounds = selection_bounds();
+                let pivot = mul(add(bounds.lo, bounds.hi), 0.5);
+                let angle = grip_angle(pivot, a, b, ctrl, shift);
+                if bounds.valid && fabs(angle) > 1e-8 {
+                    Finish::Changed(transform_selection(v(0.0, 0.0), angle, pivot, false))
+                } else {
+                    Finish::Nothing
+                }
+            }
+        }
+        // SAFETY: as for a note.
+        SelectDrag::RotateWall => Finish::when(unsafe {
+            edit_scene(&editor, |plan, library, prefs| {
+                let snap = RotationSnap::new(prefs, ctrl, shift);
+                rotate_wall(plan, library, snap, selected, a, b)
+            })
+        }),
+        // SAFETY: the shape is found by address in the live drawing and
+        // edited with nothing borrowed here.
+        SelectDrag::Shape => Finish::when(unsafe { drag_selected_shape(b) }),
+        SelectDrag::Copy => {
+            let mode = editor.copy_mode.get();
+            // SAFETY: the copy edits the drawing with nothing borrowed.
+            let placed = unsafe { apply_transform(delta, 0.0, 1) };
+            if placed && mode == MULTIPLE_COPY {
+                editor.copy_mode.set(mode);
+            }
+            // SAFETY: the catalog is live. The label is copied out of it.
+            let label = unsafe {
+                read_scene(&editor, |scene| {
+                    fixed_text(action_label(scene.library, mode))
+                })
+            };
+            editor.action.set(label);
+            Finish::Changed(placed)
+        }
+        // SAFETY: as for a note.
+        SelectDrag::Wall => Finish::when(unsafe {
+            edit_scene(&editor, |plan, library, _| {
+                drag_wall(plan, library, selected, handle, a, b)
+            })
+        }),
+        // SAFETY: as for a note.
+        SelectDrag::Opening => Finish::when(unsafe {
+            edit_scene(&editor, |plan, _, _| {
+                drag_opening(plan, editor.level.get(), selected, b)
+            })
+        }),
+        // SAFETY: the run is a live row. Its new route is computed before
+        // the row is edited.
+        SelectDrag::Run => Finish::when(unsafe { edit_run_handle(selected, handle, a, b, ctrl) }),
+        SelectDrag::Device => {
+            // SAFETY: the mount is computed from views that end before
+            // the device, found again by address, is edited.
+            Finish::when(unsafe {
+                let mount = read_scene(&editor, |scene| device_move(scene.row(selected), b));
+                mount
+                    .and_then(|mount| edit_selected(&editor, |row| mount.apply(row)))
+                    .is_some()
+            })
+        }
+        // SAFETY: the selection was found live above and nothing is
+        // borrowed while it moves.
+        SelectDrag::Body => unsafe { move_selected(selected, handle, delta, b) },
+    };
+    // SAFETY: the edit is complete and no view of the drawing is alive.
+    unsafe {
+        match done {
+            Finish::Nothing => {}
+            Finish::Redraw => redraw(),
+            Finish::Changed(ok) => changed(ok),
+        }
+    }
+}
+
+/// Move the selection by a drag of its body: a cabinet that has to fit
+/// its run, one grip of a dimension, or any other item.
+///
+/// # Safety
+/// Run on the editor thread with a live selection and nothing borrowed
+/// from the drawing.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn move_selected(selected: *mut Json, handle: i32, delta: V, dest: V) -> Finish {
+    let editor = app();
+    // SAFETY: the lookup reads the drawing, the catalog and the
+    // preferences. Only an index and a position leave it.
+    let kitchen = unsafe {
+        selected_kitchen_move(
+            SurfaceLookup::active(plan()),
+            PlanRef::from_raw(editor.prefs.get()),
+            delta,
+        )
+    };
+    if let Some((index, moved)) = kitchen {
+        if moved.fits {
+            // SAFETY: the lookup matched this slot of the live drawing and
+            // nothing has run since.
+            unsafe { PlanEdit::from_raw(plan()) }
+                .field(c"objects")
+                .at(index)
+                .set_xy(moved.position);
+            return Finish::Changed(true);
+        }
+        // SAFETY: the message is static text and nothing is borrowed.
+        unsafe {
+            notice(wide_ptr!(
+                "There is not enough room here. Hold Ctrl to move freely."
+            ));
+        }
+        return Finish::Nothing;
+    }
+    let single = editor.selection_len() == 1;
+    // SAFETY: the group is found by comparing the address with live rows.
+    if single
+        && (DIM_GRIP..=DIM_ADD_GRIP).contains(&handle)
+        && unsafe { picked_group(selected) } == c"dimensions"
+    {
+        // SAFETY: the dimension is found by address and edited in place.
+        return if unsafe { move_dimension(selected, handle, delta, dest) } {
+            Finish::Changed(true)
+        } else {
+            Finish::Redraw
+        };
+    }
+    // SAFETY: both moves resolve the selection through its live owners
+    // and edit the drawing with nothing borrowed here.
+    Finish::Changed(unsafe {
+        if editor.selection_len() > 1 {
+            move_selection(delta, false)
+        } else {
+            let grip = if handle == GRIP_MOVE { 0 } else { handle };
+            translate(selected, delta, grip, dest)
+        }
+    })
+}
+
+/// Whether a drag is too small for a drawing tool to use.
+fn drag_too_small(tool: i32, a: V, b: V) -> bool {
+    if tool != STAIR && dist(a, b) < 1.0 {
+        return true;
+    }
+    matches!(tool, ROOM | PATIO | DECK | RECT_TOOL | SITE_BOUNDARY)
+        && (fabs(a.x - b.x) < 1.0 || fabs(a.y - b.y) < 1.0)
+}
+
+/// The four corners of the box a drag spans, in drawing order.
+fn box_corners(a: V, b: V) -> [V; 4] {
+    [a, v(b.x, a.y), b, v(a.x, b.y)]
+}
+
+/// The key of the floor that new items are filed under.
+fn floor_key(drawing: PlanRef<'_>, level: i32) -> CString {
+    drawing.field(c"levels").at(level).id().to_owned()
+}
+
+/// Outline the site with the box a drag spans.
+fn draw_site_boundary(mut drawing: PlanEdit<'_>, site: PlanRef<'_>, a: V, b: V) {
+    prepare_terrain(&mut drawing, site);
+    drawing
+        .field(c"terrain")
+        .replace(c"perimeter", owned_ring(box_corners(a, b)));
+}
+
+/// Add an elevation line along a drag, or a hill or valley centered on
+/// its start and reaching to its end.
+fn draw_site_feature(
+    mut drawing: PlanEdit<'_>,
+    site: PlanRef<'_>,
+    tool: i32,
+    value: f64,
+    a: V,
+    b: V,
+) {
+    prepare_terrain(&mut drawing, site);
+    let mut terrain = drawing.field(c"terrain");
+    if tool == SITE_LINE {
+        let mut line = terrain.append_entity(c"lines", None);
+        line.set_number(c"z", value);
+        append_points(line, a, b, false, false);
+    } else {
+        let mut feature = terrain.append_entity(c"modifiers", None);
+        feature.set_text(
+            c"kind",
+            if tool == SITE_HILL {
+                c"hill"
+            } else {
+                c"valley"
+            },
+        );
+        feature.set_number(c"height", value);
+        feature.set_point(c"c", a);
+        feature.set_number(c"r", dist(a, b));
+    }
+}
+
+/// Add a patio, a deck, a driveway or a sidewalk. The first two fill the
+/// box a drag spans and the others follow the drag.
+fn draw_surface(mut drawing: PlanEdit<'_>, level: i32, tool: i32, a: V, b: V) {
+    let area = tool == PATIO || tool == DECK;
+    let floor = floor_key(drawing.view(), level);
+    let mut item = if tool == DECK {
+        drawing.append_entity(c"decks", Some(&floor))
+    } else {
+        drawing.append_entity(c"paved", None)
+    };
+    item.set_text(
+        c"kind",
+        match tool {
+            PATIO => c"patio",
+            DECK => c"deck",
+            DRIVE => c"driveway",
+            _ => c"sidewalk",
+        },
+    );
+    if tool != DECK {
+        item.set_text(c"shape", if area { c"area" } else { c"line" });
+        item.set_number(c"width", if tool == DRIVE { 144.0 } else { 48.0 });
+        item.set_number(c"thickness", 4.0);
+        item.set_text(c"material", c"concrete");
+    }
+    append_points(item, a, b, area, false);
+}
+
+/// Add an arrow from the start of a drag to its end.
+fn draw_arrow(mut drawing: PlanEdit<'_>, level: i32, a: V, b: V) {
+    let floor = floor_key(drawing.view(), level);
+    let mut arrow = drawing.append_entity(c"annotations", Some(&floor));
+    arrow.set_text(c"kind", c"arrow");
+    arrow.set_text(c"head", c"arrow");
+    append_points(arrow, a, b, false, false);
+}
+
+/// Add a beam of the current preset along a drag.
+fn draw_beam(mut drawing: PlanEdit<'_>, level: i32, preset: BeamPreset, a: V, b: V) {
+    let floor = floor_key(drawing.view(), level);
+    apply_beam_preset(drawing.append_entity(c"beams", Some(&floor)), preset, a, b);
+}
+
+/// Add a stair from its prepared draft.
+fn draw_stair(mut drawing: PlanEdit<'_>, level: i32, draft: json::Owned) {
+    let floor = floor_key(drawing.view(), level);
+    drawing.append_entity(c"stairs", Some(&floor)).merge(draft);
+}
+
+/// The plumbing or duct run each run tool draws.
+fn run_kind(tool: i32) -> &'static CStr {
+    [c"cold", c"hot", c"drain", c"supply-duct"][(tool - COLD) as usize]
+}
+
+/// Ask for the height of a new terrain feature. Nothing of the drawing
+/// is shown or borrowed, so the answer is a plain number.
+///
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing. The
+/// dialog runs a message loop.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn ask_site_value(tool: i32) -> Option<f64> {
+    let line = tool == SITE_LINE;
+    let (title, label): (&[u16], &[u16]) = match tool {
+        SITE_LINE => (wide_str!("Elevation Line"), wide_str!("Elevation")),
+        SITE_HILL => (wide_str!("Hill"), wide_str!("Height")),
+        _ => (wide_str!("Valley"), wide_str!("Depth")),
+    };
+    let mut draft = json::Owned::empty_object();
+    draft
+        .edit()
+        .set_number(c"value", if line { 0.0 } else { 48.0 });
+    let mut form = PropertyForm::new(title);
+    form.add(
+        PropertyTarget::Item,
+        draft.view(),
+        c"value",
+        label,
+        if line { DISTANCE } else { POSITIVE },
+    );
+    // SAFETY: the draft is private to this call, so no dialog callback
+    // can reach it.
+    unsafe { form.edit_private(draft.edit()) }.then(|| draft.view().num(c"value"))
+}
+
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing. Each
+/// tool makes one exclusive edit of the drawing, which is then published.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn finish_drawing(tool: i32, a: V, b: V) {
+    let editor = app();
+    if drag_too_small(tool, a, b) {
+        return;
+    }
+    let level = editor.level.get();
+    let ok = if (EXTERIOR..=ROOM).contains(&tool) {
+        // SAFETY: each wall is placed by its own exclusive edit of the
+        // drawing. Only the null test of the result is used.
+        unsafe {
+            if tool == ROOM {
+                let corners = box_corners(a, b);
+                let mut all = true;
+                for i in 0..4 {
+                    if draw_wall(corners[i], corners[(i + 1) % 4], EXTERIOR, 0).is_null() {
+                        all = false;
+                    }
+                }
+                all
+            } else {
+                !draw_wall(a, b, tool, editor.variant.get()).is_null()
+            }
+        }
+    } else if tool == SITE_BOUNDARY {
+        // SAFETY: the drawing is edited exclusively. The site defaults
+        // belong to the catalog, a root apart from it.
+        unsafe {
+            edit_scene(&editor, |plan, library, _| {
+                draw_site_boundary(plan, library.field(c"site"), a, b)
+            });
+        }
+        true
+    } else if matches!(tool, SITE_LINE | SITE_HILL | SITE_VALLEY) {
+        let document = DrawingMark::capture().map(|mark| (mark.root, mark.instance));
+        // SAFETY: nothing is borrowed while the dialog runs.
+        let Some(value) = (unsafe { ask_site_value(tool) }) else {
+            return;
+        };
+        // The dialog ran a message loop. Never add the answer to a
+        // drawing that was opened while it was showing.
+        if DrawingMark::capture().map(|mark| (mark.root, mark.instance)) != document {
+            return;
+        }
+        // SAFETY: as for the site boundary.
+        unsafe {
+            edit_scene(&editor, |plan, library, _| {
+                draw_site_feature(plan, library.field(c"site"), tool, value, a, b)
+            });
+        }
+        true
+    } else if tool == DIMENSION {
+        // SAFETY: the rows are computed from the live drawing and owned.
+        // One exclusive edit then inserts them.
+        unsafe {
+            let rows = dimension_rows(DIMENSION, a, b);
+            let drawing = PlanEdit::from_raw(plan());
+            let floor = floor_key(drawing.view(), level);
+            insert_dimensions(drawing, &floor, rows);
+        }
+        true
+    } else if tool == STAIR {
+        let freehand = editor.drag_ctrl.get() || keydown(VK_CONTROL);
+        // SAFETY: the draft is computed from the live drawing and owned.
+        // One exclusive edit then adds it.
+        unsafe {
+            let Some(draft) = editor_stair_draft(a, b, freehand, editor.press_alt.get()) else {
+                return;
+            };
+            draw_stair(PlanEdit::from_raw(plan()), level, draft);
+        }
+        true
+    } else if tool == BEAM {
+        if dist(a, b) < 6.0 {
+            return;
+        }
+        // SAFETY: the drawing is edited exclusively.
+        draw_beam(
+            unsafe { PlanEdit::from_raw(plan()) },
+            level,
+            editor.beam_preset.get(),
+            a,
+            b,
+        );
+        true
+    } else if (COLD..=DUCT).contains(&tool) {
+        let mut points = owned_ring([a, b]);
+        // SAFETY: the floor key is copied out before the drawing is
+        // edited. The run reads the key, the kind and the points while it
+        // is prepared and keeps none of them.
+        unsafe {
+            let floor = floor_key(PlanRef::from_raw(plan()), level);
+            new_run(
+                plan(),
+                floor.as_ptr().cast_mut(),
+                run_kind(tool).as_ptr().cast_mut(),
+                points.as_mut_ptr(),
+                false,
+            );
+        }
+        true
+    } else if (PATIO..=DECK).contains(&tool) {
+        // SAFETY: the drawing is edited exclusively.
+        draw_surface(unsafe { PlanEdit::from_raw(plan()) }, level, tool, a, b);
+        true
+    } else if tool == ARROW {
+        // SAFETY: the drawing is edited exclusively.
+        draw_arrow(unsafe { PlanEdit::from_raw(plan()) }, level, a, b);
+        true
+    } else {
+        return;
+    };
+    editor.clear_selection();
+    // SAFETY: the edit is complete and no view of the drawing is alive.
+    unsafe { changed(ok) };
+}
+
+/// End a drag from `a` to `b` with the current tool.
+///
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing.
+/// Finishing a gesture edits the drawing and publishes the edit, which
+/// refreshes the interface.
 #[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe extern "C" fn finish_line(a: V, b: V) {
     if !editor_available() {
         return;
     }
-    if app().sketch_done.get().is_some() {
+    let editor = app();
+    if editor.sketch_done.get().is_some() {
+        // SAFETY: the sketch belongs to this editor and nothing is borrowed.
         unsafe { finish_sketch_line(a, b) };
         return;
     }
-    let t: i32 = app().tool.get();
-    if app().variant.get() != 0 && (extra_draw(a, b) as i32) != 0 {
-        return;
-    }
-    if (app().variant.get() == 0 && t >= LINE_TOOL && t <= ARC_TOOL && (cad_draw(a, b) as i32) != 0)
-    {
-        return;
-    }
-    let p: *mut Json = plan();
-    let mut o: *mut Json = null_mut::<Json>();
-    let l: *mut i8 = level_id();
-    let mut ok: bool = true;
-    if t == SELECT_TOOL {
-        if selection_count() > 0 && unsafe { HeldSelection::read() }.is_none() {
-            unsafe { select_one(null_mut()) };
-            app().drag_copy.set(false);
+    let tool = editor.tool.get();
+    // SAFETY: a command tool takes both points by value and reports
+    // whether it used them. The editor is read again after each.
+    unsafe {
+        if editor.variant.get() != 0 && extra_draw(a, b) {
             return;
         }
-        let copying: bool = app().drag_copy.get();
-        app().drag_copy.set(false);
-        if dist(a, b) * tool_zoom() >= 2.0f64 {
-            if app().sel.get().is_null() {
-                select_region(a, b);
-            } else if !copying && selection_count() == 1 && !solar_source(app().sel.get()).is_null()
-            {
-                if solar_source(app().sel.get()) == app().sel.get() {
-                    solar_move(app().sel.get(), a, b, app().handle.get());
-                    changed(true);
-                } else {
-                    redraw();
-                }
-            } else if !copying
-                && selection_count() == 1
-                && !get(app().sel.get(), c"position".as_ptr().cast_mut()).is_null()
-                && !get(app().sel.get(), c"target".as_ptr().cast_mut()).is_null()
-            {
-                if let Some(change) = CameraMove::between(
-                    PlanRef::from_raw(app().sel.get()),
-                    app().handle.get(),
-                    a,
-                    b,
-                    app().drag_shift.get(),
-                ) {
-                    change.commit(app().sel.get());
-                    changed(true);
-                } else {
-                    redraw();
-                }
-            } else if !copying
-                && selection_count() == 1
-                && movable_annotation(PlanRef::from_raw(plan()), app().sel.get()).is_some()
-            {
-                if drag_annotation(
-                    PlanEdit::from_raw(plan()),
-                    app().sel.get(),
-                    app().handle.get(),
-                    a,
-                    b,
-                    app().drag_shift.get(),
-                ) {
-                    changed(true);
-                }
-            } else if !copying
-                && selection_count() == 1
-                && with_selected(|row| selected_cad(PlanRef::from_raw(p), app().level.get(), row))
-            {
-                let mut drawing = PlanEdit::from_raw(p);
-                let Some(index) = drawing
-                    .view()
-                    .field(c"cadShapes")
-                    .child_index(app().sel.get())
-                else {
-                    return;
-                };
-                let drag = ShapeDrag {
-                    start: a,
-                    ..ShapeDrag::active(b)
-                };
-                let edit = CadDrag::new(
-                    PlanRef::from_raw(scene_library().data),
-                    drawing.view(),
-                    PlanRef::from_raw(app().prefs.get()),
-                    drawing.view().field(c"cadShapes").at(index),
-                    drag,
-                );
-                if edit.apply(drawing.field(c"cadShapes").at(index)) {
-                    changed(true);
-                }
-            } else if app().handle.get() > GRIP_MOVE && app().handle.get() < GRIP_END {
-                if app().handle.get() == GRIP_ROTATE && selection_count() > 1 {
-                    let box_: Bounds = selection_bounds();
-                    let pivot: V = mul(add(box_.lo, box_.hi), 0.5f64);
-                    let angle: f64 =
-                        grip_angle(pivot, a, b, app().drag_ctrl.get(), app().drag_shift.get());
-                    if (box_.valid as i32) != 0 && fabs(angle) > 1e-08f64 {
-                        changed(transform_selection(v(0.0f64, 0.0f64), angle, pivot, false));
-                    }
-                } else if app().handle.get() == GRIP_ROTATE
-                    && !get(app().sel.get(), c"thickness".as_ptr().cast_mut()).is_null()
-                    && !get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null()
-                {
-                    let key = app().sel.get();
-                    let wall = PlanRef::from_raw(p).field(c"walls").resolve_child(key);
-                    let snap = RotationSnap::new(
-                        PlanRef::from_raw(app().prefs.get()),
-                        app().drag_ctrl.get(),
-                        app().drag_shift.get(),
-                    );
-                    let rotation = wall_rotation(wall, a, b, snap);
-                    if rotation.angle.abs() > 1e-8
-                        && WallMotion::Transform(rotation).apply(
-                            PlanEdit::from_raw(p),
-                            PlanRef::from_raw(scene_library().data),
-                            WallGroup::One(key),
-                        )
-                    {
-                        changed(true);
-                    }
-                } else if selection_count() == 1 && drag_selected_shape(b) {
-                    changed(true);
-                }
-            } else if (copying as i32) != 0 && app().copy_mode.get() != 0 {
-                let mode: i32 = app().copy_mode.get();
-                let placed: bool = apply_transform(sub(b, a), 0.0f64, 1);
-                if (placed as i32) != 0 && mode == MULTIPLE_COPY {
-                    app().copy_mode.set(mode);
-                }
-                snprintf(
-                    app().action.as_ptr().cast::<i8>(),
-                    size_of::<[i8; 128]>(),
-                    c"%s".as_ptr().cast_mut(),
-                    action_name(mode),
-                );
-                changed(placed);
-            } else if selection_count() == 1
-                && !get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null()
-                && !get(app().sel.get(), c"thickness".as_ptr().cast_mut()).is_null()
-                && find_id(get(p, c"walls".as_ptr().cast_mut()), id(app().sel.get()))
-                    == app().sel.get()
-            {
-                let key = app().sel.get();
-                let wall = PlanRef::from_raw(p).field(c"walls").resolve_child(key);
-                let motion = wall_drag_motion(wall, app().handle.get(), a, b);
-                if motion.apply(
-                    PlanEdit::from_raw(p),
-                    PlanRef::from_raw(scene_library().data),
-                    WallGroup::One(key),
-                ) {
-                    changed(true);
-                }
-            } else if selection_count() == 1
-                && !get(app().sel.get(), c"wallId".as_ptr().cast_mut()).is_null()
-                && find_id(get(p, c"openings".as_ptr().cast_mut()), id(app().sel.get()))
-                    == app().sel.get()
-            {
-                let drawing = PlanRef::from_raw(p);
-                let opening = drawing.field(c"openings").resolve_child(app().sel.get());
-                let floor = drawing.field(c"levels").at(app().level.get());
-                if let Some(at) = dragged_opening(drawing, opening, floor.id(), b, false) {
-                    at.apply(PlanEdit::from_raw(app().sel.get()));
-                    changed(true);
-                }
-            } else if selection_count() == 1
-                && app().handle.get() >= 100
-                && !run_info(app().sel.get()).is_null()
-            {
-                if edit_run_handle(
-                    app().sel.get(),
-                    app().handle.get(),
-                    a,
-                    b,
-                    app().drag_ctrl.get(),
-                ) {
-                    changed(true);
-                }
-            } else if selection_count() == 1
-                && (is(
-                    device_meta(app().sel.get()),
-                    c"mount".as_ptr().cast_mut(),
-                    c"wall".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                && !app().drag_ctrl.get()
-            {
-                let row = app().sel.get();
-                if let Some(mount) = device_move(PlanRef::from_raw(row), b) {
-                    mount.apply(PlanEdit::from_raw(row));
-                    changed(true);
-                }
-            } else if let Some((index, moved)) = selected_kitchen_move(
-                SurfaceLookup::active(p),
-                PlanRef::from_raw(app().prefs.get()),
-                sub(b, a),
-            ) {
-                if moved.fits {
-                    // The lookup matched this active slot with no intervening callbacks.
-                    PlanEdit::from_raw(p)
-                        .field(c"objects")
-                        .at(index)
-                        .set_xy(moved.position);
-                    changed(true);
-                } else {
-                    notice(wide_ptr!(
-                        "There is not enough room here. Hold Ctrl to move freely."
-                    ));
-                }
-            } else if selection_count() == 1
-                && app().handle.get() >= DIM_GRIP
-                && app().handle.get() <= DIM_ADD_GRIP
-                && strcmp(
-                    entity_group(p, app().sel.get()),
-                    c"dimensions".as_ptr().cast_mut(),
-                ) == 0
-            {
-                if move_dimension(app().sel.get(), app().handle.get(), sub(b, a), b) {
-                    changed(true);
-                } else {
-                    redraw();
-                }
-            } else {
-                changed(
-                    (if selection_count() > 1 {
-                        (move_selection(sub(b, a), false) as i32)
-                    } else {
-                        (translate(
-                            app().sel.get(),
-                            sub(b, a),
-                            if app().handle.get() == GRIP_MOVE {
-                                0
-                            } else {
-                                app().handle.get()
-                            },
-                            b,
-                        ) as i32)
-                    }) != 0,
-                );
-            }
-        }
-        return;
-    }
-    if t != STAIR && dist(a, b) < 1.0f64 {
-        return;
-    }
-    if t == ROOM || t == PATIO || t == DECK || t == RECT_TOOL || t == SITE_BOUNDARY {
-        if fabs(a.x - b.x) < 1.0f64 || fabs(a.y - b.y) < 1.0f64 {
+        if editor.variant.get() == 0 && (LINE_TOOL..=ARC_TOOL).contains(&tool) && cad_draw(a, b) {
             return;
         }
     }
-    if t >= EXTERIOR && t <= ROOM {
-        if t == ROOM {
-            let q: [V; 4] = [a, v(b.x, a.y), b, v(a.x, b.y)];
-            {
-                let mut i: i32 = 0;
-                while i < 4 {
-                    if draw_wall(q[i as usize], q[((i + 1) % 4) as usize], EXTERIOR, 0).is_null() {
-                        ok = false;
-                    }
-                    i += 1;
-                }
-            }
+    // SAFETY: nothing is borrowed from the drawing at this point.
+    unsafe {
+        if tool == SELECT_TOOL {
+            finish_selection_drag(a, b);
         } else {
-            ok = (draw_wall(a, b, t, app().variant.get()) != (null_mut::<c_void>() as *mut Json));
+            finish_drawing(tool, a, b);
         }
-    } else if t == SITE_BOUNDARY {
-        let pts: *mut Json = put(
-            terrain_edit(),
-            c"perimeter".as_ptr().cast_mut(),
-            node(ARRAY),
-        );
-        push(pts, point(a));
-        push(pts, point(v(b.x, a.y)));
-        push(pts, point(b));
-        push(pts, point(v(a.x, b.y)));
-    } else if t == SITE_LINE || t == SITE_HILL || t == SITE_VALLEY {
-        let line: bool = t == SITE_LINE;
-        let draft: *mut Json = node(OBJECT);
-        let mut f = PropertyForm::new(if line {
-            wide_str!("Elevation Line")
-        } else {
-            (if t == SITE_HILL {
-                wide_str!("Hill")
-            } else {
-                wide_str!("Valley")
-            })
-        });
-        setnum(
-            draft,
-            c"value".as_ptr().cast_mut(),
-            (if (line as i32) != 0 { 0 } else { 48 }) as f64,
-        );
-        f.add(
-            PropertyTarget::Item,
-            PlanRef::from_raw(draft),
-            c"value",
-            if line {
-                wide_str!("Elevation")
-            } else {
-                (if t == SITE_HILL {
-                    wide_str!("Height")
-                } else {
-                    wide_str!("Depth")
-                })
-            },
-            if line { DISTANCE } else { POSITIVE },
-        );
-        if !f.edit_private(PlanEdit::from_raw(draft)) {
-            drop(draft);
-            return;
-        }
-        let site: *mut Json = terrain_edit();
-        o = create(
-            site,
-            if (line as i32) != 0 {
-                c"lines".as_ptr().cast_mut()
-            } else {
-                c"modifiers".as_ptr().cast_mut()
-            },
-            null_mut::<i8>(),
-        );
-        if line {
-            setnum(
-                o,
-                c"z".as_ptr().cast_mut(),
-                num(draft, c"value".as_ptr().cast_mut()),
-            );
-            append_points(o, a, b, false, false);
-        } else {
-            setstr(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                if t == SITE_HILL {
-                    c"hill".as_ptr().cast_mut()
-                } else {
-                    c"valley".as_ptr().cast_mut()
-                },
-            );
-            setnum(
-                o,
-                c"height".as_ptr().cast_mut(),
-                num(draft, c"value".as_ptr().cast_mut()),
-            );
-            setpt(o, c"c".as_ptr().cast_mut(), a);
-            setnum(o, c"r".as_ptr().cast_mut(), dist(a, b));
-        }
-        drop(draft);
-    } else if t == DIMENSION {
-        let rows = unsafe { dimension_rows(DIMENSION, a, b) };
-        let level = unsafe { PlanRef::from_raw(p) }
-            .field(c"levels")
-            .at(app().level.get())
-            .id()
-            .to_owned();
-        insert_dimensions(unsafe { PlanEdit::from_raw(p) }, &level, rows);
-    } else if t == STAIR {
-        let Some(draft) = editor_stair_draft(
-            a,
-            b,
-            app().drag_ctrl.get() || keydown(17),
-            app().press_alt.get(),
-        ) else {
-            return;
-        };
-        let floor = PlanRef::from_raw(p)
-            .field(c"levels")
-            .at(app().level.get())
-            .id()
-            .to_owned();
-        PlanEdit::from_raw(p)
-            .append_entity(c"stairs", Some(&floor))
-            .merge(draft);
-    } else if t == BEAM {
-        if dist(a, b) < 6.0f64 {
-            return;
-        }
-        o = create(p, c"beams".as_ptr().cast_mut(), l);
-        apply_beam_preset(PlanEdit::from_raw(o), app().beam_preset.get(), a, b);
-    } else if t >= COLD && t <= DUCT {
-        let kinds: [*mut i8; 4] = [
-            c"cold".as_ptr().cast_mut(),
-            c"hot".as_ptr().cast_mut(),
-            c"drain".as_ptr().cast_mut(),
-            c"supply-duct".as_ptr().cast_mut(),
-        ];
-        let pts: *mut Json = node(ARRAY);
-        push(pts, point(a));
-        push(pts, point(b));
-        o = new_run(p, l, kinds[(t - COLD) as usize], pts, false);
-        drop(pts);
-    } else if t >= PATIO && t <= DECK {
-        let area: bool = t == PATIO || t == DECK;
-        o = create(
-            p,
-            if t == DECK {
-                c"decks".as_ptr().cast_mut()
-            } else {
-                c"paved".as_ptr().cast_mut()
-            },
-            if t == DECK { l } else { null_mut::<i8>() },
-        );
-        setstr(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            if t == PATIO {
-                c"patio".as_ptr().cast_mut()
-            } else {
-                (if t == DECK {
-                    c"deck".as_ptr().cast_mut()
-                } else {
-                    (if t == DRIVE {
-                        c"driveway".as_ptr().cast_mut()
-                    } else {
-                        c"sidewalk".as_ptr().cast_mut()
-                    })
-                })
-            },
-        );
-        if t != DECK {
-            setstr(
-                o,
-                c"shape".as_ptr().cast_mut(),
-                if (area as i32) != 0 {
-                    c"area".as_ptr().cast_mut()
-                } else {
-                    c"line".as_ptr().cast_mut()
-                },
-            );
-            setnum(
-                o,
-                c"width".as_ptr().cast_mut(),
-                (if t == DRIVE { 144 } else { 48 }) as f64,
-            );
-            setnum(o, c"thickness".as_ptr().cast_mut(), 4.0f64);
-            setstr(
-                o,
-                c"material".as_ptr().cast_mut(),
-                c"concrete".as_ptr().cast_mut(),
-            );
-        }
-        append_points(o, a, b, area, false);
-    } else if t == ARROW {
-        o = create(p, c"annotations".as_ptr().cast_mut(), l);
-        setstr(o, c"kind".as_ptr().cast_mut(), c"arrow".as_ptr().cast_mut());
-        setstr(o, c"head".as_ptr().cast_mut(), c"arrow".as_ptr().cast_mut());
-        append_points(o, a, b, false, false);
-    } else {
-        return;
     }
-    select_one(null_mut::<Json>());
-    changed(ok);
 }
 
 /// Track the last point within the pick radius, as in the original
@@ -3666,10 +4255,12 @@ fn terrain_picks_use_the_last_hit_and_reject_changed_destinations() {
 /// # Safety
 /// This is the current editor's placement command. Finish each read
 /// of the drawing or its cache before dispatching a dialog or update.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 unsafe fn place_elevation(mark: DrawingMark, pos: V) {
     let view = ViewMark::capture();
     // SAFETY: only the value, position and validation data leave this read.
     let pick = ElevationEdit::capture(unsafe { PlanRef::from_raw(plan()) }, pos, tool_zoom());
+    // SAFETY: the default is sampled from the live terrain and is a number.
     let z = pick
         .height
         .unwrap_or_else(|| unsafe { site_default_elevation(pos) });
@@ -3702,6 +4293,7 @@ unsafe fn place_elevation(mark: DrawingMark, pos: V) {
         )
     };
     if pick.apply(drawing, site, z) {
+        // SAFETY: the edit has ended and nothing is borrowed.
         unsafe {
             site_last_elevation(z);
             changed(true);
@@ -3709,132 +4301,167 @@ unsafe fn place_elevation(mark: DrawingMark, pos: V) {
     }
 }
 
+/// A new text note with its default wording, before the user edits it.
+fn text_draft(level: &CStr, pos: V) -> json::Owned {
+    let mut text = json::Owned::empty_object();
+    let mut row = text.edit();
+    row.set_text(c"id", &entity_name(b'a'));
+    row.set_text(c"levelId", level);
+    row.set_point(c"at", pos);
+    row.set_text(c"kind", c"text");
+    row.set_text(c"text", c"Text");
+    row.set_number(c"size", 8.);
+    text
+}
+
+/// Add a finished note to the drawing. Returns its place in the list.
+fn add_annotation(mut drawing: PlanEdit<'_>, note: json::Owned) -> Option<i32> {
+    drawing.default_array(c"annotations");
+    let mut rows = drawing.field(c"annotations");
+    let index = rows.view().count();
+    rows.append_owned(note).then_some(index)
+}
+
+/// Cut the wall under a point in two. `None` means that no unlocked wall
+/// is within reach, so there is no edit to publish.
+fn break_wall(mut drawing: PlanEdit<'_>, library: PlanRef<'_>, pos: V, reach: f64) -> Option<bool> {
+    let index = editor_wall_slot(drawing.view(), pos, reach)?;
+    let wall = drawing.view().field(c"walls").at(index);
+    if group_locked(library, drawing.view(), c"walls", wall) {
+        return None;
+    }
+    Some(cut_wall(&mut drawing, index, pos))
+}
+
+/// Ask for the wording of a new text note and add it to the drawing.
+/// Returns the new row, or null when nothing was added.
+///
+/// # Safety
+/// As for place_at. The dialog edits only its private draft, and the
+/// destination is found again once it has closed.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn place_text(mark: DrawingMark, pos: V) -> *mut Json {
+    let editor = app();
+    let view = ViewMark::capture();
+    // SAFETY: the drawing is live and the floor key is copied out of it.
+    let level = floor_key(unsafe { PlanRef::from_raw(plan()) }, mark.level);
+    let mut text = text_draft(&level, pos);
+    let mut form = PropertyForm::new(wide_str!("Text Specification"));
+    form.add(
+        PropertyTarget::Item,
+        text.view(),
+        c"text",
+        wide_str!("Text"),
+        LABEL,
+    );
+    form.add(
+        PropertyTarget::Item,
+        text.view(),
+        c"size",
+        wide_str!("Text size"),
+        POSITIVE,
+    );
+    // Only the detached draft can be edited or discarded by this
+    // dialog. Reacquire the destination after every nested callback.
+    // SAFETY: the draft is private to this call, and the drawing that is
+    // open afterwards is live and only read for its floor key.
+    if !unsafe { form.edit_private(text.edit()) }
+        || !view.current()
+        || !mark.current()
+        || editor.tool.get() != TEXT_TOOL
+        || floor_key(unsafe { PlanRef::from_raw(plan()) }, mark.level) != level
+    {
+        return null_mut();
+    }
+    // SAFETY: the same drawing is still open and is edited exclusively.
+    // The address of the new row leaves only as an identity.
+    unsafe {
+        edit_scene(&editor, |mut plan, _, _| {
+            match add_annotation(plan.reborrow(), text) {
+                Some(index) => plan.field(c"annotations").at(index).as_mut_ptr(),
+                None => null_mut(),
+            }
+        })
+    }
+}
+
 /// # Safety
 /// The editor owns the active document, its caches and window. No
 /// outstanding drawing borrows may span this command or its dialogs.
 #[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe extern "C" fn place_at(pos: V) {
     let Some(mark) = DrawingMark::capture() else {
         return;
     };
+    let editor = app();
     if opening_tool() {
-        let placement = unsafe { OpeningTool::active() }.plan_placement(pos, None);
-        if !unsafe { PendingOpening::place(placement) } {
-            unsafe {
+        // SAFETY: the placement is computed from the live drawing and
+        // owned. Placing it edits the drawing with nothing borrowed here,
+        // and the message is static text.
+        unsafe {
+            let placement = OpeningTool::active().plan_placement(pos, None);
+            if !PendingOpening::place(placement) {
                 notice(wide_ptr!(
                     "Choose a clear section of an unlocked wall long enough for this opening."
-                ))
-            };
+                ));
+            }
         }
         return;
     }
-    let item = match app().tool.get() {
-        SITE_POINT => {
-            unsafe { place_elevation(mark, pos) };
-            return;
-        }
-        BREAK_TOOL => {
-            // SAFETY: hit testing and the cut are synchronous. No catalog
-            // or drawing borrow survives into the change notification.
-            let (mut drawing, lib) = unsafe {
-                (
-                    PlanEdit::from_raw(plan()),
-                    PlanRef::from_raw(scene_library().data),
-                )
-            };
-            let Some(index) =
-                editor_wall_slot(drawing.view(), pos, fmax(14. / fmax(0.05, tool_zoom()), 8.))
-            else {
-                return;
-            };
-            if group_locked(
-                lib,
-                drawing.view(),
-                c"walls",
-                drawing.view().field(c"walls").at(index),
-            ) {
+    // SAFETY: each tool takes the point by value and runs with nothing
+    // borrowed from the drawing. A tool that opens a dialog checks the
+    // document again before it writes, and a row that comes back is a
+    // live row of this drawing.
+    let item = unsafe {
+        match editor.tool.get() {
+            SITE_POINT => {
+                place_elevation(mark, pos);
                 return;
             }
-            let ok = cut_wall(&mut drawing, index, pos);
-            unsafe { changed(ok) };
-            return;
-        }
-        PLACE if !app().item.get().is_null() => {
-            if unsafe { electrical_place(pos) }
-                || !mark.current()
-                || app().tool.get() != PLACE
-                || app().item.get().is_null()
-            {
+            BREAK_TOOL => {
+                // Hit testing and the cut are synchronous. No catalog or
+                // drawing borrow survives into the change notification.
+                let reach = fmax(14. / fmax(0.05, tool_zoom()), 8.);
+                let cut = edit_scene(&editor, |plan, library, _| {
+                    break_wall(plan, library, pos, reach)
+                });
+                if let Some(ok) = cut {
+                    changed(ok);
+                }
                 return;
             }
-            let row = unsafe { place_item(pos) };
-            if row.is_null() || !mark.current() {
+            PLACE if !editor.item.get().is_null() => {
+                if electrical_place(pos)
+                    || !mark.current()
+                    || editor.tool.get() != PLACE
+                    || editor.item.get().is_null()
+                {
+                    return;
+                }
+                let row = place_item(pos);
+                if row.is_null() || !mark.current() {
+                    return;
+                }
+                row
+            }
+            PAINT_TOOL => {
+                paint_click(pos);
                 return;
             }
-            row
-        }
-        PAINT_TOOL => {
-            unsafe { paint_click(pos) };
-            return;
-        }
-        TEXT_TOOL => {
-            let view = ViewMark::capture();
-            let level = unsafe { PlanRef::from_raw(plan()) }
-                .field(c"levels")
-                .at(mark.level)
-                .id()
-                .to_owned();
-            let mut text = json::Owned::empty_object();
-            let mut row = text.edit();
-            row.set_text(c"id", &entity_name(b'a'));
-            row.set_text(c"levelId", &level);
-            row.set_point(c"at", pos);
-            row.set_text(c"kind", c"text");
-            row.set_text(c"text", c"Text");
-            row.set_number(c"size", 8.);
-            let mut form = PropertyForm::new(wide_str!("Text Specification"));
-            form.add(
-                PropertyTarget::Item,
-                row.view(),
-                c"text",
-                wide_str!("Text"),
-                LABEL,
-            );
-            form.add(
-                PropertyTarget::Item,
-                row.view(),
-                c"size",
-                wide_str!("Text size"),
-                POSITIVE,
-            );
-            // Only the detached draft can be edited or discarded by this
-            // dialog. Reacquire the destination after every nested callback.
-            if !unsafe { form.edit_private(row) }
-                || !view.current()
-                || !mark.current()
-                || app().tool.get() != TEXT_TOOL
-                || unsafe { PlanRef::from_raw(plan()) }
-                    .field(c"levels")
-                    .at(mark.level)
-                    .id()
-                    != level.as_c_str()
-            {
+            TEXT_TOOL => {
+                let row = place_text(mark, pos);
+                if row.is_null() {
+                    return;
+                }
+                row
+            }
+            WIRE => {
+                wire_click(pos, keydown(VK_SHIFT));
                 return;
             }
-            let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
-            drawing.default_array(c"annotations");
-            let mut rows = drawing.field(c"annotations");
-            let index = rows.view().count();
-            if !rows.append_owned(text) {
-                return;
-            }
-            rows.at(index).as_mut_ptr()
+            _ => return,
         }
-        WIRE => {
-            unsafe { wire_click(pos, keydown(16)) };
-            return;
-        }
-        _ => return,
     };
     // SAFETY: the new row belongs to this drawing and is no longer borrowed.
     unsafe {
@@ -3900,18 +4527,23 @@ fn clear_drag_state(editor: &App) {
 /// The editor thread owns the gesture and its detached scratch trees.
 /// Release capture last, as a window procedure may start another gesture.
 #[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe extern "C" fn cancel_drag() {
     if !editor_available() {
         return;
     }
     let editor = app();
     retire_press();
+    // SAFETY: the paint preview belongs to this editor.
     unsafe { clear_paint_hover() };
     clear_face_drag();
     if solar_drag(editor.drag_nav.get()) {
+        // SAFETY: the preview render belongs to this editor.
         unsafe { cancel_render_preview() };
         editor.drag_nav.set(0);
     }
+    // SAFETY: the editor owns its detached tool options, or they are
+    // null, and nothing else reads them during this edit.
     cancel_tool_input(
         unsafe { PlanEdit::from_raw(editor.tool_options.get()) },
         editor.variant.get(),
@@ -3920,6 +4552,7 @@ pub unsafe extern "C" fn cancel_drag() {
     clear_drag_state(&editor);
     // Detach each owned root before reclaiming it. No tool or gesture
     // pointer is retained across the release notification.
+    // SAFETY: the editor owned each root it just gave up.
     unsafe {
         std::mem::drop(json::Owned::take_root(editor.arc_track.take()));
         std::mem::drop(json::Owned::take_root(editor.sketch.take()));
@@ -3927,6 +4560,7 @@ pub unsafe extern "C" fn cancel_drag() {
     }
     reset_wiring();
     release_editor_capture();
+    // SAFETY: refreshes with nothing borrowed.
     unsafe { redraw() };
 }
 
@@ -3944,346 +4578,465 @@ fn cancelling_tool_input_keeps_persistent_options() {
     assert_eq!(options.view().num(c"width"), 5.);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn pointer_motion(raw: V, keys: u64) {
-    if !editor_available() {
-        return;
+/// Modifier keys that steer a drag, sampled once for a pointer position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HeldKeys {
+    ctrl: bool,
+    shift: bool,
+    /// S suspends object snaps.
+    suspend: bool,
+    alt: bool,
+}
+
+impl HeldKeys {
+    /// The bits a mouse message carries, or else the live keyboard.
+    fn read(keys: u64) -> Self {
+        Self {
+            ctrl: keys & MK_CONTROL != 0 || keydown(VK_CONTROL),
+            shift: keys & MK_SHIFT != 0 || keydown(VK_SHIFT),
+            suspend: keydown(KEY_S),
+            alt: keydown(VK_MENU),
+        }
     }
-    if app().tool.get() == SELECT_TOOL
-        && !app().sel.get().is_null()
-        && unsafe { with_selected(|row| row.is_null()) }
-    {
-        // A previous command may already have removed the active item.
-        unsafe { select_one(null_mut()) };
-        PointerDispatch::current().discard();
-        return;
+}
+
+/// One snap query: the point and the flags of snap_position.
+#[derive(Clone, Copy)]
+struct SnapCall {
+    point: V,
+    drawing: bool,
+    ctrl: bool,
+    suspend: bool,
+    shift: bool,
+}
+
+/// How the end of a drag follows one pointer position.
+#[derive(Clone, Copy)]
+enum DragEnd {
+    /// A point that needs no query. The snap marker is hidden.
+    At(V),
+    /// The result of a query. Angles are measured from `anchor` when
+    /// there is one, instead of from the start of the drag. A query for
+    /// an offset is added to `origin`.
+    Snap {
+        anchor: Option<V>,
+        call: SnapCall,
+        origin: Option<V>,
+    },
+    /// An end of the selected wall, measured from its other end and
+    /// then held on the walls it meets.
+    WallEnd {
+        anchor: V,
+        far: bool,
+        call: SnapCall,
+    },
+}
+
+/// What one pointer position does to the gesture in progress.
+#[derive(Clone, Copy)]
+enum Motion {
+    /// The selection was retired by an earlier command.
+    Stale,
+    /// The note tool follows the pointer itself.
+    Note,
+    /// The dimension tool reports where its line ends.
+    Dimension,
+    /// Follow the pointer and leave the recorded modifier keys alone.
+    Free,
+    /// Record the modifier keys, then place the end of the drag. A gable
+    /// line is aligned with the roof edges afterwards.
+    Drag { end: DragEnd, gable: bool },
+}
+
+/// Decide how a pointer position moves the current gesture. Only the
+/// borrowed views and copied editor values are read, so nothing here can
+/// edit the drawing or dispatch a message.
+fn plan_motion(
+    editor: &App,
+    scene: &Scene<'_>,
+    draft: PlanRef<'_>,
+    raw: V,
+    held: HeldKeys,
+) -> Motion {
+    let (tool, variant, mode) = (
+        editor.tool.get(),
+        editor.variant.get(),
+        editor.edit_mode.get(),
+    );
+    let handle = editor.handle.get();
+    let selecting = tool == SELECT_TOOL;
+    let selected = editor.sel.get();
+    // Only the select tool reads the selection.
+    let row = if selecting {
+        scene.row(selected)
+    } else {
+        PlanRef::empty()
+    };
+    if selecting && !selected.is_null() && row.is_null() {
+        return Motion::Stale;
     }
-    if app().view.get() == PLAN_VIEW
-        && (note_body(app().variant.get()) as i32) != 0
-        && app().edit_mode.get() == 0
-    {
-        note_motion(raw, keys);
-        return;
+    let plan_view = editor.view.get() == PLAN_VIEW;
+    if plan_view && note_body(variant) && mode == 0 {
+        return Motion::Note;
     }
-    if app().view.get() == PLAN_VIEW
-        && (dim_tool(app().variant.get()) as i32) != 0
-        && app().edit_mode.get() == 0
-    {
-        app().end.set(dim_motion(raw, keys));
-        return;
+    if plan_view && dim_tool(variant) && mode == 0 {
+        return Motion::Dimension;
     }
-    if app().edit_mode.get() == ZOOM_REGION
-        || (((opening_tool() as i32) != 0 || app().variant.get() == WALL_REGION)
-            && app().edit_mode.get() == 0)
-    {
-        app().snap_active.set(false);
-        app().end.set(raw);
-        return;
+    if mode == ZOOM_REGION || ((opening_tool() || variant == WALL_REGION) && mode == 0) {
+        return Motion::Free;
     }
-    app()
-        .drag_ctrl
-        .set((keys & 8u64) != 0u64 || (keydown(17) as i32) != 0);
-    app()
-        .drag_shift
-        .set((keys & 4u64) != 0u64 || (keydown(16) as i32) != 0);
-    let drawing_path: bool = app().tool.get() == WALK_PATH && app().edit_mode.get() == 0;
+    let HeldKeys {
+        ctrl,
+        shift,
+        suspend,
+        alt,
+    } = held;
+    let start = editor.start.get();
+    let single = editor.selection_len() == 1;
+    let query = |point, drawing, suspend, shift| SnapCall {
+        point,
+        drawing,
+        ctrl,
+        suspend,
+        shift,
+    };
+    let snapped = |anchor, call| DragEnd::Snap {
+        anchor,
+        call,
+        origin: None,
+    };
+    let ended = |end| Motion::Drag { end, gable: false };
+    let drawing_path = tool == WALK_PATH && mode == 0;
     let path = if drawing_path {
-        unsafe { PlanRef::from_raw(app().draft_path.get()) }
-    } else if app().tool.get() == SELECT_TOOL
-        && (100..DIM_GRIP).contains(&app().handle.get())
-        && app().selection_len() == 1
-    {
-        unsafe { PlanRef::from_raw(plan()) }
-            .field(c"walkPaths")
-            .resolve_child(app().sel.get())
+        draft
+    } else if selecting && (100..DIM_GRIP).contains(&handle) && single {
+        scene.drawing.field(c"walkPaths").resolve_child(selected)
     } else {
         PlanRef::empty()
     };
     if drawing_path || (path.has(c"points") && path.has(c"speed")) {
         let points = path.field(c"points");
-        let anchor = if drawing_path {
+        let neighbor = if drawing_path {
             points.at(points.count() - 1)
-        } else if app().handle.get() % 2 != 0 {
+        } else if handle % 2 != 0 {
             PlanRef::empty()
         } else {
-            let index = (app().handle.get() - 100) / 2;
+            let index = (handle - 100) / 2;
             points.at(if index != 0 { index - 1 } else { 1 })
         };
-        let keep = app().start.get();
-        if !anchor.is_null() {
-            app().start.set(anchor.xy());
-        }
-        let constrain = !anchor.is_null() && !app().drag_shift.get();
-        app().end.set(snap_position(
-            raw,
-            constrain,
-            app().drag_ctrl.get(),
-            drawing_path || keydown(83),
-            false,
+        let anchor = (!neighbor.is_null()).then(|| neighbor.xy());
+        let constrain = anchor.is_some() && !shift;
+        return ended(snapped(
+            anchor,
+            query(raw, constrain, drawing_path || suspend, false),
         ));
-        app().start.set(keep);
-        return;
     }
-    if app().variant.get() >= CAM_PLACE
-        && app().variant.get() <= CAM_WALL
-        && app().edit_mode.get() == 0
-    {
-        app().end.set(snap_position(
-            raw,
-            !app().drag_shift.get() && app().drag.get() == 1,
-            app().drag_ctrl.get(),
-            true,
-            false,
-        ));
-        return;
+    if (CAM_PLACE..=CAM_WALL).contains(&variant) && mode == 0 {
+        let constrain = !shift && editor.drag.get() == 1;
+        return ended(snapped(None, query(raw, constrain, true, false)));
     }
-    if app().tool.get() == SELECT_TOOL
-        && selection_count() == 1
-        && !get(app().sel.get(), c"position".as_ptr().cast_mut()).is_null()
-        && !get(app().sel.get(), c"target".as_ptr().cast_mut()).is_null()
-        && app().drag.get() != 0
-        && app().marquee.get() == 0
+    if selecting
+        && single
+        && row.has(c"position")
+        && row.has(c"target")
+        && editor.drag.get() != 0
+        && editor.marquee.get() == 0
     {
-        app().snap_active.set(false);
-        if app().handle.get() == 1 || app().handle.get() == 2 {
-            let s: *mut Json = get(app().sel.get(), c"section".as_ptr().cast_mut());
-            let keep: V = app().start.get();
-            app().start.set(if !s.is_null() {
-                pt(
-                    s,
-                    if app().handle.get() == 1 {
-                        c"b".as_ptr().cast_mut()
-                    } else {
-                        c"a".as_ptr().cast_mut()
-                    },
-                )
+        let end = if handle == 1 || handle == 2 {
+            let section = row.field(c"section");
+            let anchor = if !section.is_null() {
+                section.point(if handle == 1 { c"b" } else { c"a" })
             } else {
-                camera_xz(
-                    app().sel.get(),
-                    if app().handle.get() == 1 {
-                        c"target".as_ptr().cast_mut()
-                    } else {
-                        c"position".as_ptr().cast_mut()
-                    },
-                )
-            });
-            app().end.set(snap_position(
-                raw,
-                !app().drag_shift.get(),
-                app().drag_ctrl.get(),
-                (s != (null_mut::<c_void>() as *mut Json) || (keydown(83) as i32) != 0),
-                false,
-            ));
-            app().start.set(keep);
-        } else if app().handle.get() == GRIP_ROTATE {
-            app().end.set(raw);
+                camera_plan_point(row, if handle == 1 { c"target" } else { c"position" })
+            };
+            snapped(
+                Some(anchor),
+                query(raw, !shift, !section.is_null() || suspend, false),
+            )
+        } else if handle == GRIP_ROTATE {
+            DragEnd::At(raw)
         } else {
-            app().end.set(add(
-                app().start.get(),
-                snap_position(
-                    sub(raw, app().start.get()),
-                    false,
-                    app().drag_ctrl.get(),
-                    true,
-                    false,
-                ),
-            ));
+            DragEnd::Snap {
+                anchor: None,
+                call: query(sub(raw, start), false, true, false),
+                origin: Some(start),
+            }
+        };
+        return ended(end);
+    }
+    let wall = selecting
+        && single
+        && row.has(c"a")
+        && row.has(c"thickness")
+        && scene
+            .drawing
+            .field(c"walls")
+            .find_id(row.id())
+            .same_node(row);
+    let end = if selecting
+        && (handle == GRIP_NOTE_TIP || handle >= LEADER_GRIP || handle == DIM_ADD_GRIP)
+    {
+        snapped(None, query(raw, false, suspend, shift))
+    } else if wall && (handle == 1 || handle == 2) {
+        DragEnd::WallEnd {
+            anchor: row.point(if handle == 1 { c"b" } else { c"a" }),
+            far: handle == 2,
+            call: query(raw, true, suspend, shift),
         }
+    } else if wall
+        && (handle == 0 || handle == GRIP_MOVE)
+        && editor.marquee.get() == 0
+        && !editor.drag_copy.get()
+    {
+        let snap = WallSnap::new(scene.drawing, scene.prefs, tool_zoom(), ctrl, shift);
+        DragEnd::At(add(start, snap.delta(row, sub(raw, start), alt)))
+    } else if selecting
+        && handle == GRIP_EDGE
+        && row.is(c"kind", c"circle")
+        && selected_cad(
+            scene.drawing,
+            editor.level.get(),
+            scene.drawing.field(c"cadShapes").resolve_child(selected),
+        )
+    {
+        snapped(None, query(raw, false, suspend, false))
+    } else if selecting && handle == GRIP_SITE_REFERENCE {
+        snapped(None, query(raw, false, suspend, false))
+    } else if selecting
+        && (handle == 0
+            || handle >= DIM_LABEL_GRIP
+            || (handle >= 100 && !run_definition(scene.library, row).is_null())
+            || (GRIP_MOVE..GRIP_END).contains(&handle))
+    {
+        let on_grid = (handle == GRIP_MOVE || handle == 0)
+            && editor.marquee.get() == 0
+            && !selected.is_null()
+            && (editor.selection_len() > 1 || editor.drag_copy.get())
+            && !ctrl
+            && scene.prefs.option(c"gridSnaps", true);
+        DragEnd::At(if on_grid {
+            let grid = grid_step(scene.prefs, plan_units(scene.drawing) >= MM, false);
+            let delta = sub(raw, start);
+            add(
+                start,
+                mul(v(round(delta.x / grid), round(delta.y / grid)), grid),
+            )
+        } else {
+            raw
+        })
+    } else {
+        let drawing = !selecting && !(tool == STAIR && editor.stair_kind.get() == 7);
+        snapped(None, query(raw, drawing, suspend, shift))
+    };
+    Motion::Drag {
+        end,
+        gable: variant == GABLE_LINE,
+    }
+}
+
+/// # Safety
+/// Run on the editor thread while its drawing, catalog, preferences,
+/// room graph, temporary selections and walk draft are live. The handler
+/// borrows them only to decide, then queries snaps, which edit nothing.
+#[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+pub unsafe extern "C" fn pointer_motion(raw: V, keys: u64) {
+    if !editor_available() {
         return;
     }
-    let wall: bool = app().tool.get() == SELECT_TOOL
-        && selection_count() == 1
-        && !get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null()
-        && !get(app().sel.get(), c"thickness".as_ptr().cast_mut()).is_null()
-        && find_id(
-            get(plan(), c"walls".as_ptr().cast_mut()),
-            id(app().sel.get()),
-        ) == app().sel.get();
-    if app().tool.get() == SELECT_TOOL
-        && (app().handle.get() == GRIP_NOTE_TIP
-            || app().handle.get() >= LEADER_GRIP
-            || app().handle.get() == DIM_ADD_GRIP)
-    {
-        app().end.set(snap_position(
-            raw,
-            false,
-            app().drag_ctrl.get(),
-            keydown(83),
-            app().drag_shift.get(),
-        ));
-    } else if (wall as i32) != 0 && (app().handle.get() == 1 || app().handle.get() == 2) {
-        let original: V = app().start.get();
-        app().start.set(pt(
-            app().sel.get(),
-            if app().handle.get() == 1 {
-                c"b".as_ptr().cast_mut()
-            } else {
-                c"a".as_ptr().cast_mut()
-            },
-        ));
-        let target: V = snap_position(
-            raw,
-            true,
-            app().drag_ctrl.get(),
-            keydown(83),
-            app().drag_shift.get(),
-        );
-        app().start.set(original);
-        let walls = PlanRef::from_raw(plan()).field(c"walls");
-        let selected = walls.resolve_child(app().sel.get());
-        if !selected.is_null() {
-            app().end.set(wall_target(
-                walls,
-                selected,
-                app().handle.get() == 2,
-                target,
-                app().drag_ctrl.get(),
-                tool_zoom(),
-            ));
+    let editor = app();
+    let held = HeldKeys::read(keys);
+    // SAFETY: every root is live on this thread and the decision only
+    // reads them. The walk draft is a detached tree the editor owns. The
+    // selection is found by address, so a retired one is never read.
+    let motion = unsafe {
+        read_scene(&editor, |scene| {
+            let draft = PlanRef::from_raw(editor.draft_path.get());
+            plan_motion(&editor, &scene, draft, raw, held)
+        })
+    };
+    let (end, gable) = match motion {
+        Motion::Stale => {
+            // A previous command may already have removed the active item.
+            editor.clear_selection();
+            PointerDispatch::current().discard();
+            return;
         }
-        if app().snap_active.get() {
-            app().snapped.set(app().end.get());
+        Motion::Note => {
+            // SAFETY: the note tool reads its own options and keeps nothing.
+            unsafe { note_motion(raw, keys) };
+            return;
         }
-    } else if (wall as i32) != 0
-        && (app().handle.get() == 0 || app().handle.get() == GRIP_MOVE)
-        && app().marquee.get() == 0
-        && !app().drag_copy.get()
-    {
-        app().snap_active.set(false);
-        let drawing = PlanRef::from_raw(plan());
-        let wall = drawing.field(c"walls").resolve_child(app().sel.get());
-        let snap = WallSnap::new(
-            drawing,
-            PlanRef::from_raw(app().prefs.get()),
-            tool_zoom(),
-            app().drag_ctrl.get(),
-            app().drag_shift.get(),
-        );
-        let start = app().start.get();
-        app()
-            .end
-            .set(add(start, snap.delta(wall, sub(raw, start), keydown(18))));
-    } else if app().tool.get() == SELECT_TOOL
-        && app().handle.get() == GRIP_EDGE
-        && (is(
-            app().sel.get(),
-            c"kind".as_ptr().cast_mut(),
-            c"circle".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        && (cad_selected(app().sel.get()) as i32) != 0
-    {
-        app().end.set(snap_position(
-            raw,
-            false,
-            app().drag_ctrl.get(),
-            keydown(83),
-            false,
-        ));
-    } else if app().tool.get() == SELECT_TOOL && app().handle.get() == GRIP_SITE_REFERENCE {
-        app().end.set(snap_position(
-            raw,
-            false,
-            app().drag_ctrl.get(),
-            keydown(83),
-            false,
-        ));
-    } else if app().tool.get() == SELECT_TOOL
-        && (app().handle.get() == 0
-            || app().handle.get() >= DIM_LABEL_GRIP
-            || (app().handle.get() >= 100 && !run_info(app().sel.get()).is_null())
-            || (app().handle.get() >= GRIP_MOVE && app().handle.get() < GRIP_END))
-    {
-        app().end.set(raw);
-        app().snap_active.set(false);
-        if (app().handle.get() == GRIP_MOVE || app().handle.get() == 0)
-            && app().marquee.get() == 0
-            && !app().sel.get().is_null()
-            && (selection_count() > 1 || (app().drag_copy.get() as i32) != 0)
-            && !app().drag_ctrl.get()
-            && (option(app().prefs.get(), c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0
-        {
-            let grid: f64 = clamp(
-                number(
-                    app().prefs.get(),
-                    c"grid".as_ptr().cast_mut(),
-                    if units(plan()) >= MM {
-                        (10.0f64 / 25.4f64)
-                    } else {
-                        1.0f64
-                    },
-                ),
-                0.001f64,
-                12000.0f64,
-            );
-            let delta: V = sub(raw, app().start.get());
-            app().end.set(add(
-                app().start.get(),
-                mul(v(round(delta.x / grid), round(delta.y / grid)), grid),
-            ));
+        Motion::Dimension => {
+            // SAFETY: the dimension tool reads its own options and the
+            // live drawing, and returns a point.
+            let end = unsafe { dim_motion(raw, keys) };
+            editor.end.set(end);
+            return;
         }
-    } else {
-        app().end.set(snap_position(
-            raw,
-            app().tool.get() != SELECT_TOOL
-                && !(app().tool.get() == STAIR && app().stair_kind.get() == 7),
-            app().drag_ctrl.get(),
-            keydown(83),
-            app().drag_shift.get(),
-        ));
+        Motion::Free => {
+            editor.snap_active.set(false);
+            editor.end.set(raw);
+            return;
+        }
+        Motion::Drag { end, gable } => (end, gable),
+    };
+    editor.drag_ctrl.set(held.ctrl);
+    editor.drag_shift.set(held.shift);
+    // Angles are measured from the start of the gesture, which a query
+    // may borrow for the neighboring point of the item being edited.
+    let query = |anchor: Option<V>, call: SnapCall| {
+        let keep = editor.start.get();
+        if let Some(anchor) = anchor {
+            editor.start.set(anchor);
+        }
+        // SAFETY: the query reads the live roots of this thread, edits
+        // none of them and keeps no view after it returns.
+        let found = unsafe {
+            snap_position(
+                call.point,
+                call.drawing,
+                call.ctrl,
+                call.suspend,
+                call.shift,
+            )
+        };
+        editor.start.set(keep);
+        found
+    };
+    match end {
+        DragEnd::At(point) => {
+            editor.snap_active.set(false);
+            editor.end.set(point);
+        }
+        DragEnd::Snap {
+            anchor,
+            call,
+            origin,
+        } => {
+            let found = query(anchor, call);
+            editor
+                .end
+                .set(origin.map_or(found, |origin| add(origin, found)));
+        }
+        DragEnd::WallEnd { anchor, far, call } => {
+            let target = query(Some(anchor), call);
+            // SAFETY: the query edited nothing. The wall is found again
+            // by address in the live list and only a point leaves the read.
+            let joined = unsafe {
+                read_scene(&editor, |scene| {
+                    let walls = scene.drawing.field(c"walls");
+                    let wall = walls.resolve_child(editor.sel.get());
+                    (!wall.is_null())
+                        .then(|| wall_target(walls, wall, far, target, held.ctrl, tool_zoom()))
+                })
+            };
+            if let Some(point) = joined {
+                editor.end.set(point);
+            }
+            if editor.snap_active.get() {
+                editor.snapped.set(editor.end.get());
+            }
+        }
     }
-    if app().variant.get() == GABLE_LINE {
-        app().end.set(gable_target(
-            app().start.get(),
-            app().end.get(),
-            app().drag_ctrl.get(),
-        ));
-        if app().snap_active.get() {
-            app().snapped.set(app().end.get());
+    if gable {
+        // SAFETY: the room graph belongs to this editor and is only read.
+        let aligned =
+            unsafe { gable_target(editor.start.get(), editor.end.get(), editor.drag_ctrl.get()) };
+        editor.end.set(aligned);
+        if editor.snap_active.get() {
+            editor.snapped.set(editor.end.get());
         }
     }
 }
 
-unsafe fn context_click() {
-    let mut hit: *mut Json = pick_frame_member(app().mouse.get(), pick(app().mouse.get()));
-    if hit.is_null() {
-        hit = room_at_point(app().mouse.get());
+/// The grid a drag is rounded to: the fine snap grid, or the coarser
+/// display grid. Each has its own default and limits.
+fn grid_step(prefs: PlanRef<'_>, metric: bool, coarse: bool) -> f64 {
+    if coarse {
+        let fallback = if metric { 1000.0 / 25.4 } else { 48.0 };
+        clamp(prefs.number(c"displayGrid", fallback), 0.01, 12000.0)
+    } else {
+        let fallback = if metric { 10.0 / 25.4 } else { 1.0 };
+        clamp(prefs.number(c"grid", fallback), 0.001, 12000.0)
     }
-    let already_selected: bool = !hit.is_null() && (selected(hit) as i32) != 0;
+}
+
+/// Whether a context click opens its menu. With the "twice" preference
+/// the click that first selects an item only selects it.
+fn context_menu_opens(mode: &CStr, newly_selected: bool) -> bool {
+    mode != c"off" && !(newly_selected && mode == c"twice")
+}
+
+/// A right click that was neither a drag nor the end of an input.
+///
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing.
+/// Refreshing the interface and showing the popup both run message loops,
+/// so the selection is checked again after each of them.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn context_click() {
+    let editor = app();
+    let mouse = editor.mouse.get();
+    // SAFETY: picking reads the live drawing and room graph. Each result
+    // is an address that is only compared or stored as the selection.
+    let mut hit = unsafe { pick_frame_member(mouse, pick(mouse)) };
+    if hit.is_null() {
+        // SAFETY: as above.
+        hit = unsafe { room_at_point(mouse) };
+    }
+    let already_selected = !hit.is_null() && selected(hit);
     if !hit.is_null() {
-        app().have_click.set(true);
-        app().last_click.set(app().mouse.get());
+        editor.have_click.set(true);
+        editor.last_click.set(mouse);
         if !already_selected {
-            select_one(hit);
-            if !get(hit, c"curve".as_ptr().cast_mut()).is_null() {
+            // SAFETY: selecting stores the address. The curve lookup finds
+            // the wall by address in the live list, and a hit that is not
+            // a curved wall selects nothing more.
+            unsafe {
+                select_one(hit);
                 select_curve(hit);
             }
-            app().context_selection.set(true);
+            editor.context_selection.set(true);
         }
     }
-    let Some(target) = PropertyMark::capture() else {
+    // SAFETY: the mark copies identities and stamps of live rows.
+    let Some(target) = (unsafe { PropertyMark::capture() }) else {
         return;
     };
-    update_ui();
-    redraw();
-    if !target.current() {
-        return;
-    }
-    let mode = PlanRef::from_raw(app().prefs.get()).text(c"contextMenus");
-    if mode == c"off" || !hit.is_null() && !already_selected && mode == c"twice" {
+    // SAFETY: both refresh with nothing borrowed, and the mark is checked
+    // against the live owners afterwards.
+    unsafe {
         update_ui();
+        redraw();
+        if !target.current() {
+            return;
+        }
+    }
+    // SAFETY: the preferences are a live root. Only the answer is kept.
+    let opens = context_menu_opens(
+        unsafe { PlanRef::from_raw(editor.prefs.get()) }.text(c"contextMenus"),
+        !hit.is_null() && !already_selected,
+    );
+    if !opens {
+        // SAFETY: refreshes with nothing borrowed.
+        unsafe { update_ui() };
         return;
     }
     let Some(menu) = ToolMenu::new() else {
         return;
     };
-    if !hit.is_null() && !app().sel.get().is_null() {
-        editing_commands(&menu);
-        menu.separator();
-        menu.command(COPY_ITEM, wide_str!("Copy"), CopyAccess::capture().copy);
-        menu.command(ROTATE_ITEM, wide_str!("Rotate 90°"), can_rotate_items());
-        if PlanRef::from_raw(app().sel.get()).is(c"kind", c"text") {
-            menu.command(NOTE_ADD_LEADER, wide_str!("Add Leader"), true);
+    if !hit.is_null() && !editor.sel.get().is_null() {
+        // SAFETY: each query reads the selection through its live owners
+        // and returns owned answers. Filling a menu dispatches nothing.
+        unsafe {
+            editing_commands(&menu);
+            menu.separator();
+            menu.command(COPY_ITEM, wide_str!("Copy"), CopyAccess::capture().copy);
+            menu.command(ROTATE_ITEM, wide_str!("Rotate 90°"), can_rotate_items());
+            if with_selected(|row| row.is(c"kind", c"text")) {
+                menu.command(NOTE_ADD_LEADER, wide_str!("Add Leader"), true);
+            }
         }
     } else {
         menu.command(FIT, wide_str!("Fill Window\tF6"), true);
@@ -4291,16 +5044,19 @@ unsafe fn context_click() {
         menu.command(
             ZOOM_BACK,
             wide_str!("Undo Zoom"),
-            app().zoom_count.get() != 0,
+            editor.zoom_count.get() != 0,
         );
     }
-    if room_at(app().faces.as_ptr(), app().mouse.get()) >= 0 {
+    // SAFETY: the room graph belongs to this editor and is only read.
+    if unsafe { room_at(editor.faces.as_ptr(), editor.mouse.get()) } >= 0 {
         menu.command(DIM_AUTO_ROOM, wide_str!("Auto Room Dimensions"), true);
         if let Some(rooms) = ToolMenu::new() {
-            let types = available_room_types(
-                PlanRef::from_raw(scene_library().data),
-                PlanRef::from_raw(plan()),
-            );
+            // SAFETY: the list is copied out of the live catalog and plan.
+            let types = unsafe {
+                read_scene(&editor, |scene| {
+                    available_room_types(scene.library, scene.drawing)
+                })
+            };
             for (i, entry) in types
                 .view()
                 .children()
@@ -4315,336 +5071,569 @@ unsafe fn context_click() {
         }
     }
     let mut p = tagPOINT::default();
-    let owner = app().main.get();
-    if GetCursorPos(&mut p) == 0 || !target.current() {
-        return;
-    }
-    let cmd = menu.choose(owner, p);
-    // Keep asynchronous WM_COMMAND delivery, but never post an action
-    // chosen for a selection retired by the popup's nested message loop.
-    if cmd > 0 && target.current() && owner == app().main.get() {
-        PostMessageW(owner, 273, cmd as u64, 0);
-    }
-}
-
-/* A right press stays undecided until it moves past the tool's drag threshold.
-Losing it must leave any drawing that preceded the press alone. */
-
-#[no_mangle]
-pub unsafe extern "C" fn abort_pointer() {
-    app().chorded.set(false);
-    if app().drag.get() == 0 {
-        return;
-    }
-    if app().drag.get() == 4 || app().drag.get() == 2 {
-        app().drag.set(0);
-        retire_press();
-        release_editor_capture();
-    } else {
-        cancel_drag();
-    }
-    update_ui();
-    redraw();
-}
-
-unsafe fn chord_cancel() {
-    let keep: bool = (app().drag.get() == 1
-        && ((app().press_moved.get() as i32) != 0 || app().press_button.get() == 2u32))
-        || app().edit_mode.get() != 0
-        || app().copy_mode.get() != 0
-        || (app().bending.get() as i32) != 0;
-    cancel_drag();
-    if !keep {
-        select_one(null_mut::<Json>());
-    }
-    app().chorded.set(true);
-    update_ui();
-    redraw();
-}
-
-/* Use the same live drawing state on mouse moves and on modifier changes.
-A click-to-click tool can have a draft even when no button is down. */
-
-unsafe fn tool_hover(pixel: V, keys: u64) {
-    let t: i32 = app().tool.get();
-    if app().edit_mode.get() == POSITION_PASTE && app().drag.get() == 0 {
-        hover_paste(
-            app().mouse.get(),
-            (keys & 8u64) != 0 || (keydown(17) as i32) != 0,
-            keydown(83),
-        );
-    } else if t == PAINT_TOOL && app().drag.get() == 0 {
-        app().snap_active.set(false);
-        paint_motion(app().mouse.get(), pixel);
-    } else if ((note_sketch() as i32) != 0
-        || (note_body(app().variant.get()) as i32) != 0
-        || app().variant.get() == NOTE_POINT
-        || app().variant.get() == NOTE_MARK
-        || app().variant.get() == NOTE_LIST)
-        && (app().drag.get() == 0 || app().drag.get() == DRAG_NOTE)
-        && app().edit_mode.get() == 0
-        && app().view.get() == PLAN_VIEW
-    {
-        note_motion(app().mouse.get(), keys);
-    } else if (dim_tool(app().variant.get()) as i32) != 0
-        && app().drag.get() == 0
-        && app().edit_mode.get() == 0
-        && app().view.get() == PLAN_VIEW
-    {
-        app().end.set(dim_motion(app().mouse.get(), keys));
-    } else if (cad_picking() as i32) != 0 && app().drag.get() == 0 {
-        cad_edit_motion(app().mouse.get(), keys);
-    } else if (t == WALK_PATH || app().variant.get() == WALL_REGION)
-        && app().drag.get() == 0
-        && app().edit_mode.get() == 0
-    {
-        pointer_motion(app().mouse.get(), keys);
-    } else if (cad_drawing() as i32) != 0 && (app().drag.get() == 0 || app().drag.get() == DRAG_CAD)
-    {
-        cad_hover(app().mouse.get(), keys);
-    } else if (run_drawing() as i32) != 0 && (app().drag.get() == 0 || app().drag.get() == DRAG_RUN)
-    {
-        run_motion(app().mouse.get(), keys);
-    } else if (site_sketch() as i32) != 0
-        && (app().drag.get() == 0 || app().drag.get() == DRAG_SITE)
-    {
-        site_motion(app().mouse.get(), keys);
-    } else if app().drag.get() == 0 && !app().chain.get() {
-        app().snap_active.set(false);
-        if t != SELECT_TOOL
-            && !opening_tool()
-            && app().view.get() == PLAN_VIEW
-            && (option(app().prefs.get(), c"showSnap".as_ptr().cast_mut(), true) as i32) != 0
-        {
-            snap(app().mouse.get(), false);
+    let owner = editor.main.get();
+    // SAFETY: Windows writes only the local point. The popup runs a
+    // message loop with nothing borrowed, and the mark is checked before
+    // and after it.
+    unsafe {
+        if GetCursorPos(&mut p) == 0 || !target.current() {
+            return;
+        }
+        let cmd = menu.choose(owner, p);
+        // Keep asynchronous WM_COMMAND delivery, but never post an action
+        // chosen for a selection retired by the popup's nested message loop.
+        if cmd > 0 && target.current() && owner == editor.main.get() {
+            PostMessageW(owner, 273, cmd as u64, 0);
         }
     }
 }
 
+/// What losing the pressed button does to the gesture in progress. A
+/// pending right press or a pan only gives up its capture. A right press
+/// stays undecided until it moves past the tool's drag threshold, so
+/// losing it must leave any drawing that preceded the press alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Abort {
+    Idle,
+    Release,
+    Cancel,
+}
+
+fn abort_step(drag: i32) -> Abort {
+    match drag {
+        0 => Abort::Idle,
+        2 | 4 => Abort::Release,
+        _ => Abort::Cancel,
+    }
+}
+
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing.
+/// Releasing capture and refreshing the interface can both dispatch.
 #[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+pub unsafe extern "C" fn abort_pointer() {
+    if !editor_available() {
+        return;
+    }
+    let editor = app();
+    editor.chorded.set(false);
+    match abort_step(editor.drag.get()) {
+        Abort::Idle => return,
+        Abort::Release => {
+            editor.drag.set(0);
+            retire_press();
+            release_editor_capture();
+        }
+        // SAFETY: the editor owns the gesture and nothing is borrowed.
+        Abort::Cancel => unsafe { cancel_drag() },
+    }
+    // SAFETY: both refresh with nothing borrowed.
+    unsafe {
+        update_ui();
+        redraw();
+    }
+}
+
+/// A second button cancels the gesture. The selection survives a drag
+/// that had begun, a placement in progress and a wall being bent.
+fn chord_keeps_selection(editor: &App) -> bool {
+    (editor.drag.get() == 1
+        && (editor.press_moved.get() || editor.press_button.get() == MK_RBUTTON))
+        || editor.edit_mode.get() != 0
+        || editor.copy_mode.get() != 0
+        || editor.bending.get()
+}
+
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn chord_cancel() {
+    let editor = app();
+    let keep = chord_keeps_selection(&editor);
+    // SAFETY: the editor owns the gesture and nothing is borrowed.
+    unsafe { cancel_drag() };
+    if !keep {
+        editor.clear_selection();
+    }
+    editor.chorded.set(true);
+    // SAFETY: both refresh with nothing borrowed.
+    unsafe {
+        update_ui();
+        redraw();
+    }
+}
+
+/// Which handler follows the pointer while no button is held, or while
+/// a click-to-click tool carries a draft between clicks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hover {
+    Paste,
+    Paint,
+    Note,
+    Dimension,
+    CadEdit,
+    Motion,
+    CadDraw,
+    Run,
+    Site,
+    /// No tool handler applies. Only the snap marker may follow.
+    Marker,
+    Nothing,
+}
+
+fn hover_action(editor: &App) -> Hover {
+    let (t, variant) = (editor.tool.get(), editor.variant.get());
+    let (drag, mode) = (editor.drag.get(), editor.edit_mode.get());
+    let plan_view = editor.view.get() == PLAN_VIEW;
+    if mode == POSITION_PASTE && drag == 0 {
+        Hover::Paste
+    } else if t == PAINT_TOOL && drag == 0 {
+        Hover::Paint
+    } else if (note_sketch()
+        || note_body(variant)
+        || variant == NOTE_POINT
+        || variant == NOTE_MARK
+        || variant == NOTE_LIST)
+        && (drag == 0 || drag == DRAG_NOTE)
+        && mode == 0
+        && plan_view
+    {
+        Hover::Note
+    } else if dim_tool(variant) && drag == 0 && mode == 0 && plan_view {
+        Hover::Dimension
+    } else if cad_picking() && drag == 0 {
+        Hover::CadEdit
+    } else if (t == WALK_PATH || variant == WALL_REGION) && drag == 0 && mode == 0 {
+        Hover::Motion
+    } else if cad_drawing() && (drag == 0 || drag == DRAG_CAD) {
+        Hover::CadDraw
+    } else if run_drawing() && (drag == 0 || drag == DRAG_RUN) {
+        Hover::Run
+    } else if site_sketch() && (drag == 0 || drag == DRAG_SITE) {
+        Hover::Site
+    } else if drag == 0 && !editor.chain.get() {
+        Hover::Marker
+    } else {
+        Hover::Nothing
+    }
+}
+
+/// Use the same live drawing state on mouse moves and on modifier
+/// changes. A click-to-click tool can have a draft with no button down.
+///
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing. Each
+/// hover handler reads the live drawing and its own detached options.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn tool_hover(pixel: V, keys: u64) {
+    let editor = app();
+    let mouse = editor.mouse.get();
+    let action = hover_action(&editor);
+    if action == Hover::Marker {
+        editor.snap_active.set(false);
+        // SAFETY: the preferences are a live root. Only the flag is kept.
+        let shown = unsafe { PlanRef::from_raw(editor.prefs.get()) }.option(c"showSnap", true);
+        if editor.tool.get() != SELECT_TOOL
+            && !opening_tool()
+            && editor.view.get() == PLAN_VIEW
+            && shown
+        {
+            // SAFETY: the query reads the live roots and keeps no view.
+            unsafe { snap(mouse, false) };
+        }
+        return;
+    }
+    // SAFETY: one handler runs for this position. It reads the editor by
+    // value and the live drawing, edits no row and keeps no view.
+    unsafe {
+        match action {
+            Hover::Paste => hover_paste(
+                mouse,
+                keys & MK_CONTROL != 0 || keydown(VK_CONTROL),
+                keydown(KEY_S),
+            ),
+            Hover::Paint => {
+                editor.snap_active.set(false);
+                paint_motion(mouse, pixel);
+            }
+            Hover::Note => note_motion(mouse, keys),
+            Hover::Dimension => editor.end.set(dim_motion(mouse, keys)),
+            Hover::CadEdit => cad_edit_motion(mouse, keys),
+            Hover::Motion => pointer_motion(mouse, keys),
+            Hover::CadDraw => cad_hover(mouse, keys),
+            Hover::Run => run_motion(mouse, keys),
+            Hover::Site => site_motion(mouse, keys),
+            Hover::Marker | Hover::Nothing => {}
+        }
+    }
+}
+
+/// How a change of the modifier keys refreshes the pointer feedback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModifierRefresh {
+    Ignore,
+    /// Move the drag to the pointer again, then refresh the hover.
+    Drag,
+    Hover,
+}
+
+fn modifier_refresh(editor: &App) -> ModifierRefresh {
+    let drag = editor.drag.get();
+    if editor.view.get() != PLAN_VIEW || editor.chorded.get() || matches!(drag, 2 | 3 | 4) {
+        ModifierRefresh::Ignore
+    } else if drag == 1 || editor.chain.get() {
+        ModifierRefresh::Drag
+    } else if drag == 0
+        && editor.edit_mode.get() != POSITION_PASTE
+        && (editor.tool.get() == SELECT_TOOL || opening_tool())
+    {
+        ModifierRefresh::Ignore
+    } else {
+        ModifierRefresh::Hover
+    }
+}
+
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing. The
+/// refresh reads the live drawing and requests a repaint.
+#[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe extern "C" fn pointer_modifiers() {
-    if app().view.get() != PLAN_VIEW
-        || (app().chorded.get() as i32) != 0
-        || app().drag.get() == 2
-        || app().drag.get() == 3
-        || app().drag.get() == 4
-    {
+    if !editor_available() {
         return;
     }
-    if app().drag.get() == 1 || (app().chain.get() as i32) != 0 {
-        pointer_motion(app().mouse.get(), 0u64);
-    } else if app().drag.get() == 0
-        && app().edit_mode.get() != POSITION_PASTE
-        && (app().tool.get() == SELECT_TOOL || (opening_tool() as i32) != 0)
-    {
+    let editor = app();
+    let refresh = modifier_refresh(&editor);
+    if refresh == ModifierRefresh::Ignore {
         return;
     }
-    tool_hover(app().last.get(), 0u64);
-    status();
-    redraw();
+    // SAFETY: each handler takes its input by value, reads the editor
+    // again and keeps no view of the drawing.
+    unsafe {
+        if refresh == ModifierRefresh::Drag {
+            pointer_motion(editor.mouse.get(), 0);
+        }
+        tool_hover(editor.last.get(), 0);
+        status();
+        redraw();
+    }
 }
 
 fn wall_gesture() -> bool {
-    return (drawing_wall() as i32) != 0
-        && app().variant.get() != WALL_REGION
-        && app().variant.get() != WALL_HATCH
-        && !app().bending.get()
-        && app().sketch_done.get().is_none();
+    let editor = app();
+    drawing_wall()
+        && editor.variant.get() != WALL_REGION
+        && editor.variant.get() != WALL_HATCH
+        && !editor.bending.get()
+        && editor.sketch_done.get().is_none()
 }
 
 fn chain_tool() -> bool {
-    return ((wall_gesture() as i32) != 0
-        && !(app().variant.get() >= CURVE_EXT && app().variant.get() <= CURVE_PONY));
+    wall_gesture() && !(CURVE_EXT..=CURVE_PONY).contains(&app().variant.get())
 }
 
+/// Whether a left press of a drawing tool may first drop a leftover
+/// selection. The answer says whether only a wall counts as a hit.
+fn deselect_scope(editor: &App) -> Option<bool> {
+    if editor.sel.get().is_null() || editor.tool.get() == SELECT_TOOL || editor.chain.get() {
+        return None;
+    }
+    let wall = wall_gesture();
+    (wall || editor.context_selection.get()).then_some(wall)
+}
+
+/// Returns true when the press only dropped the selection.
+///
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 unsafe fn end_selection() -> bool {
-    if app().sel.get().is_null()
-        || app().tool.get() == SELECT_TOOL
-        || (app().chain.get() as i32) != 0
-    {
+    let editor = app();
+    let Some(wall) = deselect_scope(&editor) else {
+        return false;
+    };
+    // SAFETY: the pick reads the live drawing. Only its null test is used.
+    let missed = unsafe { pick_plan(editor.mouse.get(), wall, true) }.is_null();
+    if !missed && wall {
         return false;
     }
-    let wall: bool = wall_gesture();
-    if !wall && !app().context_selection.get() {
-        return false;
+    editor.clear_selection();
+    // SAFETY: both refresh with nothing borrowed.
+    unsafe {
+        update_ui();
+        redraw();
     }
-    let hit: *mut Json = pick_plan(app().mouse.get(), wall, true);
-    if !hit.is_null() && (wall as i32) != 0 {
-        return false;
-    }
-    select_one(null_mut::<Json>());
-    update_ui();
-    redraw();
-    app().deselected.set(hit.is_null());
-    return hit.is_null();
+    editor.deselected.set(missed);
+    missed
 }
 
+/// Whether the wall about to be drawn starts or continues a chain.
+fn chains_on(editor: &App, right: bool) -> bool {
+    chain_tool()
+        && (editor.chain.get()
+            || editor.press_alt.get()
+            || right
+            || editor.variant.get() == DRAW_RAILING)
+}
+
+/// # Safety
+/// Run on the editor thread with the press recorded and nothing borrowed.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 unsafe fn start_wall_press(right: bool) {
-    app().chain_press.set(app().chain.get());
-    app().chain_next.set(
-        (chain_tool() as i32) != 0
-            && ((app().chain.get() as i32) != 0
-                || (app().press_alt.get() as i32) != 0
-                || (right as i32) != 0
-                || app().variant.get() == DRAW_RAILING),
-    );
-    let raw: V = world(app().press_pixel.get());
-    if !app().chain.get() {
-        app().chain_placed.set(false);
-        app().start.set(snap_position(
-            raw,
-            false,
-            (app().press_keys.get() & 8u64) != 0 || (keydown(17) as i32) != 0,
-            keydown(83),
-            (app().press_keys.get() & 4u64) != 0 || (keydown(16) as i32) != 0,
-        ));
-        app().chain_start.set(app().start.get());
-        app().end.set(app().start.get());
-    } else {
-        pointer_motion(raw, app().press_keys.get());
+    let editor = app();
+    editor.chain_press.set(editor.chain.get());
+    editor.chain_next.set(chains_on(&editor, right));
+    let raw = world(editor.press_pixel.get());
+    if editor.chain.get() {
+        // SAFETY: motion reads the editor by value and keeps no view.
+        unsafe { pointer_motion(raw, editor.press_keys.get()) };
+        return;
     }
+    editor.chain_placed.set(false);
+    let held = HeldKeys::read(editor.press_keys.get());
+    // SAFETY: the query reads the live roots and keeps no view.
+    let start = unsafe { snap_position(raw, false, held.ctrl, held.suspend, held.shift) };
+    editor.start.set(start);
+    editor.chain_start.set(start);
+    editor.end.set(start);
 }
 
 fn minimum_wall_length(width: f64) -> f64 {
-    return fmax(
-        fmax(width / 2.0f64, 1.0f64),
-        4.0f64 / fmax(tool_zoom(), 0.01f64),
-    );
+    fmax(fmax(width / 2.0, 1.0), 4.0 / fmax(tool_zoom(), 0.01))
 }
 
-unsafe fn chain_end(mut end: V, exact: bool) {
-    let continuous: bool = (app().chain.get() as i32) != 0 || (app().chain_next.get() as i32) != 0;
-    let mut a: V = app().start.get();
-    let rooms: i32 = app().faces.get().n;
-    let width: f64 = WallTool::current().width(PlanRef::from_raw(plan()));
-    app().clear_typed();
-    if !app().chain_placed.get() {
-        a = trim_wall_end(end, a, width);
+/// Whether the wall just placed ends its chain. A railing ends when it
+/// returns to its start. Any other wall ends there or when it encloses a
+/// new room, unless the preference to stop when connected is off.
+fn chain_closed(railing: bool, looped: bool, enclosed: bool, stop: bool) -> bool {
+    if railing {
+        looped
+    } else {
+        (looped || enclosed) && stop
     }
-    end = trim_wall_end(a, end, width);
-    if (dist(a, end)
-        < (if (exact as i32) != 0 {
-            1.0f64
-        } else {
-            minimum_wall_length(width)
-        }))
-    {
-        app().chain.set(continuous);
-        app().end.set(app().start.get());
+}
+
+/// Place the next wall of a chain, ending at `end`. A typed length is
+/// exact and is refused with a message when it is too short.
+///
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing.
+/// Placing the wall edits the drawing and refreshes the interface.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn chain_end(mut end: V, exact: bool) {
+    let editor = app();
+    let continuous = editor.chain.get() || editor.chain_next.get();
+    let mut a = editor.start.get();
+    let rooms = editor.faces.get().n;
+    // SAFETY: the drawing is live and only the width leaves the read.
+    let width = WallTool::current().width(unsafe { PlanRef::from_raw(plan()) });
+    editor.clear_typed();
+    // SAFETY: trimming reads the live wall list and returns a point.
+    unsafe {
+        if !editor.chain_placed.get() {
+            a = trim_wall_end(end, a, width);
+        }
+        end = trim_wall_end(a, end, width);
+    }
+    let shortest = if exact {
+        1.0
+    } else {
+        minimum_wall_length(width)
+    };
+    if dist(a, end) < shortest {
+        editor.chain.set(continuous);
+        editor.end.set(editor.start.get());
         if exact {
-            notice(wide_ptr!("Wall lengths must be at least one inch."));
+            // SAFETY: the message is static text and nothing is borrowed.
+            unsafe { notice(wide_ptr!("Wall lengths must be at least one inch.")) };
         }
         return;
     }
-    if !app().chain_placed.get() {
-        app().chain_start.set(a);
+    if !editor.chain_placed.get() {
+        editor.chain_start.set(a);
     }
-    if !wall_covered(a, end, WallTool::current().kind() == DIVIDER) {
-        select_one(null_mut::<Json>());
-        finish_line(a, end);
-        if chain_tool() {
-            select_one(null_mut::<Json>());
+    // SAFETY: the coverage test reads the live wall list. Drawing the
+    // wall edits the drawing with nothing borrowed here, and the status
+    // control is a live window of this editor or null.
+    unsafe {
+        if !wall_covered(a, end, WallTool::current().kind() == DIVIDER) {
+            editor.clear_selection();
+            finish_line(a, end);
+            if chain_tool() {
+                editor.clear_selection();
+            }
+        } else if !editor.status.get().is_null() {
+            SetWindowTextW(
+                editor.status.get(),
+                wide_ptr!("Another wall already covers that length."),
+            );
         }
-    } else if !app().status.get().is_null() {
-        SetWindowTextW(
-            app().status.get(),
-            wide_ptr!("Another wall already covers that length."),
-        );
     }
-    let loop_: bool = dist(app().chain_start.get(), end) < 0.5f64;
-    let closed: bool = (if app().variant.get() == DRAW_RAILING {
-        (loop_ as i32)
-    } else {
-        ((((loop_ as i32) != 0 || app().faces.get().n > rooms)
-            && (option(
-                app().prefs.get(),
-                c"stopWhenConnected".as_ptr().cast_mut(),
-                true,
-            ) as i32)
-                != 0) as i32)
-    }) != 0;
-    app().chain.set((continuous as i32) != 0 && !closed);
-    app().chain_placed.set(app().chain.get());
-    app().start.set({
-        let value = end;
-        app().end.set(value);
-        value
-    });
-    update_ui();
-    redraw();
+    let looped = dist(editor.chain_start.get(), end) < 0.5;
+    let enclosed = editor.faces.get().n > rooms;
+    // SAFETY: the preferences are a live root. Only the flag is kept.
+    let stop = unsafe { PlanRef::from_raw(editor.prefs.get()) }.option(c"stopWhenConnected", true);
+    let closed = chain_closed(editor.variant.get() == DRAW_RAILING, looped, enclosed, stop);
+    editor.chain.set(continuous && !closed);
+    editor.chain_placed.set(editor.chain.get());
+    editor.end.set(end);
+    editor.start.set(end);
+    // SAFETY: both refresh with nothing borrowed.
+    unsafe {
+        update_ui();
+        redraw();
+    }
 }
 
-unsafe fn wall_release(pixel: V, keys: u64, right: bool) {
-    let dragged: bool = dist(app().press_pixel.get(), pixel) > (ui_px(6) as f64);
-    let dbl: bool = app().double_wall.get();
-    app().double_wall.set(false);
-    if (app().chain_press.get() as i32) != 0 || (app().chain.get() as i32) != 0 {
-        app().suppress_double.set(true);
-        pointer_motion(app().mouse.get(), keys);
-        if !dragged && dist(app().start.get(), app().end.get()) < 0.01f64 {
-            app().chain.set(false);
-            app().chain_placed.set(false);
-            app().clear_typed();
-        } else {
-            chain_end(app().end.get(), false);
-        }
+/// What releasing the button of a wall tool does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WallRelease {
+    /// Place the next wall of the chain in progress, or end the chain.
+    Chain,
+    /// Place the wall that was dragged out.
+    Drag,
+    /// Start a chain at the point that was clicked.
+    Arm,
+    /// Select or open the wall under a plain click.
+    Click,
+    Nothing,
+}
+
+fn wall_release_step(editor: &App, dragged: bool, right: bool) -> WallRelease {
+    if editor.chain_press.get() || editor.chain.get() {
+        WallRelease::Chain
     } else if dragged {
-        if chain_tool() {
-            chain_end(app().end.get(), false);
-        } else if dist(app().start.get(), app().end.get())
-            >= minimum_wall_length(WallTool::current().width(PlanRef::from_raw(plan())))
-        {
-            select_one(null_mut::<Json>());
-            finish_line(app().start.get(), app().end.get());
-        }
-    } else if !right && (app().chain_next.get() as i32) != 0 {
-        app().chain.set(true);
-        app().end.set(app().start.get());
-        select_one(null_mut::<Json>());
-    } else if !right {
-        let w: *mut Json = pick_plan(app().mouse.get(), true, true);
-        app().have_click.set(true);
-        app().last_click.set(app().mouse.get());
-        if (dbl as i32) != 0 && !w.is_null() {
-            select_one(w);
-            properties(SPEC);
-        } else if (keys & 8u64) != 0 {
-            if !w.is_null() {
-                toggle_selection(w);
-            }
-        } else if (keys & 4u64) != 0 {
-            if !w.is_null() && !selected(w) {
-                toggle_selection(w);
-            }
-        } else {
-            select_one(w);
-            if !get(w, c"curve".as_ptr().cast_mut()).is_null() {
-                select_curve(w);
-            }
-        }
+        WallRelease::Drag
+    } else if right {
+        WallRelease::Nothing
+    } else if editor.chain_next.get() {
+        WallRelease::Arm
+    } else {
+        WallRelease::Click
     }
-    app().chain_press.set({
-        let value = false;
-        app().chain_next.set(value);
-        value
-    });
-    update_ui();
-    redraw();
+}
+
+/// What a plain click of a wall tool does with the wall under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WallClick {
+    /// A double click opens the wall.
+    Open,
+    Toggle,
+    /// Replace the selection, or clear it when no wall was hit.
+    Select,
+    Ignore,
+}
+
+fn wall_click(double: bool, found: bool, already: bool, keys: u64) -> WallClick {
+    if double && found {
+        WallClick::Open
+    } else if keys & MK_CONTROL != 0 {
+        if found {
+            WallClick::Toggle
+        } else {
+            WallClick::Ignore
+        }
+    } else if keys & MK_SHIFT != 0 {
+        if found && !already {
+            WallClick::Toggle
+        } else {
+            WallClick::Ignore
+        }
+    } else {
+        WallClick::Select
+    }
+}
+
+/// # Safety
+/// Run on the editor thread after the press released its capture, with
+/// nothing borrowed from the drawing. Placing a wall and opening one both
+/// edit the drawing or dispatch.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn wall_release(pixel: V, keys: u64, right: bool) {
+    let editor = app();
+    let dragged = dist(editor.press_pixel.get(), pixel) > f64::from(ui_px(6));
+    let double = editor.double_wall.get();
+    editor.double_wall.set(false);
+    // SAFETY: each step hands over to one handler with nothing borrowed
+    // and reads the editor again afterwards. A picked wall is an address
+    // that is only compared, stored as the selection or found again in
+    // the live wall list.
+    unsafe {
+        match wall_release_step(&editor, dragged, right) {
+            WallRelease::Chain => {
+                editor.suppress_double.set(true);
+                pointer_motion(editor.mouse.get(), keys);
+                if !dragged && dist(editor.start.get(), editor.end.get()) < 0.01 {
+                    editor.chain.set(false);
+                    editor.chain_placed.set(false);
+                    editor.clear_typed();
+                } else {
+                    chain_end(editor.end.get(), false);
+                }
+            }
+            WallRelease::Drag => {
+                if chain_tool() {
+                    chain_end(editor.end.get(), false);
+                } else if dist(editor.start.get(), editor.end.get())
+                    >= minimum_wall_length(WallTool::current().width(PlanRef::from_raw(plan())))
+                {
+                    editor.clear_selection();
+                    finish_line(editor.start.get(), editor.end.get());
+                }
+            }
+            WallRelease::Arm => {
+                editor.chain.set(true);
+                editor.end.set(editor.start.get());
+                editor.clear_selection();
+            }
+            WallRelease::Click => {
+                let wall = pick_plan(editor.mouse.get(), true, true);
+                editor.have_click.set(true);
+                editor.last_click.set(editor.mouse.get());
+                match wall_click(double, !wall.is_null(), selected(wall), keys) {
+                    WallClick::Open => {
+                        select_one(wall);
+                        properties(SPEC);
+                    }
+                    WallClick::Toggle => {
+                        toggle_selection(wall);
+                    }
+                    WallClick::Select => {
+                        select_one(wall);
+                        select_curve(wall);
+                    }
+                    WallClick::Ignore => {}
+                }
+            }
+            WallRelease::Nothing => {}
+        }
+        editor.chain_next.set(false);
+        editor.chain_press.set(false);
+        update_ui();
+        redraw();
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn screen_angle(a: V, b: V) -> f64 {
-    let degrees: f64 = (atan2(a.y - b.y, b.x - a.x) * 180.0f64) / 3.141592653589793f64;
-    return fmod(
-        round((degrees + 360.0f64) * 1000.0f64) / 1000.0f64,
-        360.0f64,
-    );
+    let degrees = atan2(a.y - b.y, b.x - a.x) * 180.0 / std::f64::consts::PI;
+    fmod(round((degrees + 360.0) * 1000.0) / 1000.0, 360.0)
 }
 
+/// End a wall press and give up the capture it holds.
+///
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing.
+/// Releasing capture can dispatch, so read the editor again afterwards.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 unsafe fn release_wall_press() -> bool {
-    app().chain_press.set(false);
-    app().clear_typed();
-    unsafe { PointerDispatch::release(app().canvas.get(), app().drag.get()) }
+    let editor = app();
+    editor.chain_press.set(false);
+    editor.clear_typed();
+    // SAFETY: the canvas is a window of this editor or null, and the
+    // release is told which gesture it ends.
+    unsafe { PointerDispatch::release(editor.canvas.get(), editor.drag.get()) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4888,13 +5877,16 @@ fn coordinate_fields(cmd: i32, drawing: PlanRef<'_>, start: V) -> InspectorField
 /// # Safety
 /// Called from the UI thread with live editor preferences and catalog.
 /// No drawing borrow or address into a dialog descriptor crosses dispatch.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub(crate) unsafe fn input_location(cmd: i32, start: V, end: V) -> Option<(V, V)> {
     let source = PointerDispatch::current();
+    // SAFETY: the preferences are a live root. The text is copied out.
     let preference = unsafe { PlanRef::from_raw(app().prefs.get()) }
         .text(c"walls.enterCoordinates")
         .to_owned();
     let initial = LocationEdit::new(cmd, start, end, Coordinates::read(&preference));
     let mut draft = initial.initial();
+    // SAFETY: the drawing is live. The fields copy the text they show.
     let mut fields = coordinate_fields(cmd, unsafe { PlanRef::from_raw(plan()) }, start);
     let state = std::rc::Rc::new(std::cell::Cell::new(initial));
     let context = InspectorContext::register(state.clone())?;
@@ -4908,6 +5900,8 @@ pub(crate) unsafe fn input_location(cmd: i32, start: V, end: V) -> Option<(V, V)
         on_edit: Some(location_changed),
         ..Default::default()
     };
+    // SAFETY: the dialog edits only the private draft, and its callback
+    // reaches only the state registered for it above.
     let accepted = unsafe { fields.edit_using(title, &mut draft, options) };
     if PointerDispatch::current() != source {
         return None;
@@ -4916,6 +5910,8 @@ pub(crate) unsafe fn input_location(cmd: i32, start: V, end: V) -> Option<(V, V)
     if !matches!(cmd, CAD_INPUT_LINE | CAD_INPUT_POINT) {
         // Remember the chosen wall entry mode even on Cancel. Preserve
         // changes made from another dialog while this window was open.
+        // SAFETY: the preferences are a live root that the editor may
+        // edit, and nothing else reads them here.
         let mut prefs = unsafe { PlanEdit::from_raw(app().prefs.get()) };
         if prefs.view().text(c"walls.enterCoordinates") == preference.as_c_str() {
             prefs.set_text(c"walls.enterCoordinates", edit.mode.key());
@@ -4928,13 +5924,17 @@ pub(crate) unsafe fn input_location(cmd: i32, start: V, end: V) -> Option<(V, V)
 /// The non-null points are readable and writable for the whole modal
 /// call. They must not belong to replaceable drawing or dialog storage.
 #[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool {
     if !editor_available() || a.is_null() || b.is_null() {
         return false;
     }
+    // SAFETY: the caller lends both points for reading, and they are
+    // copied before the dialog runs.
     let Some((start, end)) = (unsafe { input_location(cmd, a.read(), b.read()) }) else {
         return false;
     };
+    // SAFETY: the caller lends both points for writing for the whole call.
     unsafe {
         a.write(start);
         b.write(end);
@@ -4968,55 +5968,100 @@ fn pending_coordinate_changes_use_the_previous_mode_before_switching() {
     assert_eq!(edit.result().1.y, 120.);
 }
 
+/// The end a coordinate entry starts from: the end of the drag, or a ten
+/// foot run to the east while the drag has no length yet.
+fn entry_end(start: V, end: V) -> V {
+    if dist(start, end) < 0.5 {
+        add(start, v(120.0, 0.0))
+    } else {
+        end
+    }
+}
+
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing. The
+/// dialog runs a message loop, so the gesture is checked again after it.
 #[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe extern "C" fn wall_coordinates() -> bool {
-    if !chain_tool() || (app().drag.get() != 1 && !app().chain.get()) {
+    if !editor_available() {
         return false;
     }
-    let start: V = app().start.get();
-    let mut b: V = app().end.get();
-    if dist(start, b) < 0.5f64 {
-        b = add(start, v(120.0f64, 0.0f64));
+    let editor = app();
+    if !chain_tool() || (editor.drag.get() != 1 && !editor.chain.get()) {
+        return false;
     }
-    if !release_wall_press() {
+    let start = editor.start.get();
+    let end = entry_end(start, editor.end.get());
+    // SAFETY: nothing is borrowed while the press gives up its capture.
+    if !unsafe { release_wall_press() } {
         return true;
     }
     let source = PointerDispatch::current();
-    let next = input_location(0, start, b);
+    // SAFETY: the dialog keeps no view of the drawing across dispatch.
+    let next = unsafe { input_location(0, start, end) };
     if source != PointerDispatch::current() {
         return true;
     }
     if let Some((_, end)) = next.filter(|(a, b)| dist(*a, *b) > 1e-6) {
-        chain_end(end, true);
+        // SAFETY: the gesture still belongs to this dispatch, and the
+        // wall is placed with nothing borrowed.
+        unsafe { chain_end(end, true) };
     }
-    app().chain_next.set(false);
-    redraw();
-    return true;
+    editor.chain_next.set(false);
+    // SAFETY: refreshes with nothing borrowed.
+    unsafe { redraw() };
+    true
 }
 
+/// Where a typed length ends: along the drag, or due east while the drag
+/// has no direction yet.
+fn typed_end(start: V, end: V, length: f64) -> V {
+    let direction = if dist(end, start) > 0.001 {
+        unit(sub(end, start))
+    } else {
+        v(1.0, 0.0)
+    };
+    add(start, mul(direction, length))
+}
+
+/// # Safety
+/// Run on the editor thread with nothing borrowed from the drawing. A
+/// message box and a placed wall both dispatch.
 #[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe extern "C" fn typed_length() {
-    let entry = field_number(fixed_cstr(&app().typed.get()), DISTANCE, units(plan()));
-    let Some(len) = entry.filter(|&x| x > 0.0) else {
-        app().clear_typed();
-        notice(wide_ptr!("Enter a positive length, such as 12'6 or 3.2m."));
+    if !editor_available() {
+        return;
+    }
+    let editor = app();
+    // SAFETY: the drawing is live and only its unit setting is read.
+    let units = plan_units(unsafe { PlanRef::from_raw(plan()) });
+    let entry = field_number(fixed_cstr(&editor.typed.get()), DISTANCE, units);
+    let Some(length) = entry.filter(|&x| x > 0.0) else {
+        editor.clear_typed();
+        // SAFETY: the message is static text and nothing is borrowed.
+        unsafe { notice(wide_ptr!("Enter a positive length, such as 12'6 or 3.2m.")) };
         return;
     };
-    let dir: V = if dist(app().end.get(), app().start.get()) > 0.001f64 {
-        unit(sub(app().end.get(), app().start.get()))
-    } else {
-        v(1.0f64, 0.0f64)
-    };
-    let end: V = add(app().start.get(), mul(dir, len));
+    let end = typed_end(editor.start.get(), editor.end.get(), length);
     if chain_tool() {
-        if !release_wall_press() {
-            return;
+        // SAFETY: nothing is borrowed while the press gives up its
+        // capture, and the wall is placed only if the gesture survived.
+        unsafe {
+            if !release_wall_press() {
+                return;
+            }
+            chain_end(end, true);
         }
-        chain_end(end, true);
-        app().chain_next.set(false);
+        editor.chain_next.set(false);
     } else {
-        cancel_drag();
-        finish_line(app().start.get(), end);
+        // SAFETY: the editor owns the gesture, and the line is drawn with
+        // nothing borrowed. The start is read again after the cancel.
+        unsafe {
+            cancel_drag();
+            finish_line(editor.start.get(), end);
+        }
     }
 }
 
@@ -5043,8 +6088,11 @@ impl HeldSelection {
     /// # Safety
     /// The editor thread owns the active drawing and preview roots. The
     /// selection itself may be stale, so find each row via its owner.
+    #[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
     unsafe fn read() -> Option<Self> {
         let editor = app();
+        // SAFETY: the drawing is live, and each selected address is only
+        // looked up in its owner.
         let rows = unsafe { selected_items(PlanRef::from_raw(plan()), &editor) }?
             .into_iter()
             .map(|item| (item.row.as_ptr().cast_mut(), item.row.stamp(0)))
@@ -5069,23 +6117,30 @@ impl PropertyMark {
     /// # Safety
     /// Run on the editor thread while its plan and temporary stores are
     /// readable. The selection itself is validated through those stores.
+    #[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
     pub(crate) unsafe fn capture() -> Option<Self> {
         if !on_editor_thread() {
             return None;
         }
+        // SAFETY: every selected address is looked up in its live owner.
         let selection = unsafe { HeldSelection::read() }?;
         selection.drawing?;
+        // SAFETY: the drawing is live and only its contents are hashed.
+        let stamp = unsafe { PlanRef::from_raw(plan()) }.stamp(0);
         Some(Self {
             view: ViewMark::capture(),
             selection,
-            stamp: unsafe { PlanRef::from_raw(plan()) }.stamp(0),
+            stamp,
         })
     }
 
     /// # Safety
     /// The current editor's roots must be live. The old plan and selection
     /// may have been replaced or destroyed while a modal dialog was open.
+    #[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
     pub(crate) unsafe fn current(&self) -> bool {
+        // SAFETY: both reads look only at the drawing that is open now.
+        // The old selection is compared by address and stamp, never read.
         self.selection.drawing.is_some_and(DrawingMark::current)
             && self.view.current()
             && unsafe { HeldSelection::read() }.as_ref() == Some(&self.selection)
@@ -5096,19 +6151,24 @@ impl PropertyMark {
 /// # Safety
 /// Run with a live desktop on the editing thread. Resolve the destination
 /// again after a workspace switch or mouse capture notification.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe fn switch_editor_floor(index: i32) {
     if !on_editor_thread() {
         return;
     }
     let editor = app();
+    // SAFETY: the drawing is live. This view is last read before the
+    // next call that can dispatch.
     let drawing = unsafe { PlanRef::from_raw(plan()) };
     let identity = drawing.field(c"levels").at(index).as_ptr().cast_mut();
     let Some(mut destination) = DrawingRow::capture(drawing, c"levels", identity) else {
         return;
     };
     if !workspace_active().is_null() {
+        // SAFETY: the view changes with nothing borrowed.
         unsafe { show_view(PLAN_VIEW) };
         destination = destination.on_floor(editor.level.get());
+        // SAFETY: the floor is found again in the drawing that is open now.
         if !workspace_active().is_null()
             || destination.locate(unsafe { PlanRef::from_raw(plan()) }) != Some(index)
         {
@@ -5116,10 +6176,13 @@ pub unsafe fn switch_editor_floor(index: i32) {
         }
     }
     let view = ViewMark::capture();
+    // SAFETY: the editor owns the gesture and nothing is borrowed.
     unsafe { cancel_drag() };
     if !view.current() {
         return;
     }
+    // SAFETY: the drawing that is open now is live. This view is last
+    // read before the refresh below.
     let drawing = unsafe { PlanRef::from_raw(plan()) };
     if destination.locate(drawing) != Some(index) {
         return;
@@ -5130,6 +6193,8 @@ pub unsafe fn switch_editor_floor(index: i32) {
     editor.level.set(index);
     if editor.view.get() == WALK_VIEW && !walk_playing() {
         let delta = if walker_view() {
+            // SAFETY: the walking cache is sampled for the live drawing
+            // and only a height comes back.
             (unsafe { walking_height(drawing, floor, editor.target.get()) })
                 - editor.walk_base.get()
         } else {
@@ -5137,29 +6202,40 @@ pub unsafe fn switch_editor_floor(index: i32) {
         };
         editor.eye.update(|z| z + delta);
         editor.walk_base.update(|z| z + delta);
+        // SAFETY: the lens is a detached tree that the editor owns, apart
+        // from the drawing that supplies the floor key.
         unsafe { PlanEdit::from_raw(editor.lens.get()) }.set_text(c"levelId", floor.id());
         editor.camera_moved.set(true);
     }
     editor.clear_selection();
     let current = destination.on_floor(index);
+    // SAFETY: the view of the drawing is no longer read, so the refresh
+    // runs with nothing borrowed.
     unsafe { refresh_editor() };
     if !view.current() {
         return;
     }
+    // SAFETY: the drawing that is open now is live. This view is last
+    // read before the camera is fitted.
     let drawing = unsafe { PlanRef::from_raw(plan()) };
     if current.locate(drawing) != Some(index) {
         return;
     }
+    // SAFETY: the lens is a detached tree that the editor owns. It is
+    // read, then edited, apart from the drawing that supplies the key.
     if editor.view.get() == FLOOR_VIEW
         && saved_lens(drawing, unsafe { PlanRef::from_raw(editor.lens.get()) }).is_null()
     {
         let id = drawing.field(c"levels").at(index).id();
+        // SAFETY: as above. The view of the lens is no longer read.
         unsafe { PlanEdit::from_raw(editor.lens.get()) }.set_text(c"levelId", id);
+        // SAFETY: the camera is fitted with nothing borrowed.
         unsafe {
             fit_overview();
             nav_reset();
         }
     }
+    // SAFETY: the floor is found again in the drawing that is open now.
     if view.current() && current.locate(unsafe { PlanRef::from_raw(plan()) }) == Some(index) {
         let focus = if editor.view.get() == PLAN_VIEW {
             editor.canvas.get()
@@ -5167,6 +6243,8 @@ pub unsafe fn switch_editor_floor(index: i32) {
             editor.gl.get()
         };
         if !focus.is_null() {
+            // SAFETY: the window belongs to this editor, and nothing is
+            // borrowed while focus moves.
             unsafe { SetFocus(focus) };
         }
     }
@@ -5226,6 +6304,7 @@ impl PointerDispatch {
     /// # Safety
     /// The native window belongs to this editor thread. No borrowed
     /// drawing or message data may be held across the focus change.
+    #[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
     unsafe fn focus(window: *mut c_void) -> bool {
         let original = Self::current();
         if window != original.window {
@@ -5236,18 +6315,22 @@ impl PointerDispatch {
         }
         let selecting = original.view == PLAN_VIEW && original.tool == SELECT_TOOL;
         let prior = if selecting {
+            // SAFETY: every selected address is looked up in its live owner.
             unsafe { HeldSelection::read() }
         } else {
             None
         };
+        // SAFETY: the window belongs to this editor, and nothing is
+        // borrowed while focus moves.
         unsafe { SetFocus(window) };
         if original != Self::current() {
             return false;
         }
         if selecting {
+            // SAFETY: every selected address is looked up in its live owner.
             let current = unsafe { HeldSelection::read() };
             if current.is_none() {
-                unsafe { select_one(null_mut()) };
+                app().clear_selection();
                 return false;
             }
             if prior != current {
@@ -5260,14 +6343,16 @@ impl PointerDispatch {
     /// # Safety
     /// The editor thread owns both views. The operation can dispatch a
     /// notification to the previous owner, including a nested mouse press.
+    #[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
     pub(crate) unsafe fn acquire(window: *mut c_void) {
         let before = Self::current();
         if before.window != window || before.drag == 0 {
             return;
         }
         let held = if before.selection_drag() {
+            // SAFETY: every selected address is looked up in its live owner.
             let Some(target) = (unsafe { HeldSelection::read() }) else {
-                unsafe { select_one(null_mut()) };
+                app().clear_selection();
                 before.discard();
                 return;
             };
@@ -5276,18 +6361,22 @@ impl PointerDispatch {
             None
         };
         if !window.is_null() {
+            // SAFETY: the window belongs to this editor. Taking capture
+            // can dispatch, so the press is checked again afterwards.
             unsafe { SetCapture(window) };
             if PRESS_SEQUENCE.get() != before.sequence {
                 return;
             }
+            // SAFETY: only asks Windows which window holds the mouse.
             if before != Self::current() || unsafe { GetCapture() } != window {
                 before.discard();
                 return;
             }
             if let Some(target) = &held {
+                // SAFETY: every selected address is looked up in its live owner.
                 let current = unsafe { HeldSelection::read() };
                 if current.is_none() {
-                    unsafe { select_one(null_mut()) };
+                    app().clear_selection();
                 }
                 if current.as_ref() != Some(target) {
                     before.discard();
@@ -5317,6 +6406,7 @@ impl PointerDispatch {
     /// # Safety
     /// Retire the old drag before notifying Windows. The active editor
     /// and its roots must be available again on return from the callback.
+    #[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
     pub(crate) unsafe fn release(window: *mut c_void, drag: i32) -> bool {
         let before = Self::current();
         if before.window != window || before.drag != drag {
@@ -5324,9 +6414,10 @@ impl PointerDispatch {
         }
         let saved = HELD_SELECTION.take();
         let held = if before.selection_drag() {
+            // SAFETY: every selected address is looked up in its live owner.
             let current = unsafe { HeldSelection::read() };
             if current.is_none() {
-                unsafe { select_one(null_mut()) };
+                app().clear_selection();
             }
             if current.is_none() || (saved.is_some() && current != saved) {
                 before.discard();
@@ -5337,6 +6428,7 @@ impl PointerDispatch {
             None
         };
         if !window.is_null() {
+            // SAFETY: only asks Windows which window holds the mouse.
             let owner = unsafe { GetCapture() };
             if !owner.is_null() && owner != window {
                 before.discard();
@@ -5352,9 +6444,10 @@ impl PointerDispatch {
             }
         }
         if held.is_some() {
+            // SAFETY: every selected address is looked up in its live owner.
             let current = unsafe { HeldSelection::read() };
             if current.is_none() {
-                unsafe { select_one(null_mut()) };
+                app().clear_selection();
             }
             if current != held {
                 app().drag_copy.set(false);
@@ -5365,6 +6458,7 @@ impl PointerDispatch {
                 return false;
             }
         }
+        // SAFETY: only asks Windows which window holds the mouse.
         Self::current() == released && (window.is_null() || unsafe { GetCapture() }.is_null())
     }
 }
@@ -5372,6 +6466,7 @@ impl PointerDispatch {
 /// Windows treats the handle as an opaque identity. Only release the
 /// caller thread's capture if the requested editor surface still owns it.
 fn release_if_owned(window: *mut c_void) {
+    // SAFETY: only asks Windows which window holds the mouse.
     if !window.is_null() && unsafe { GetCapture() } == window {
         // SAFETY: this thread owns capture. No editor borrows or locks
         // are held while Windows delivers WM_CAPTURECHANGED.
@@ -5380,6 +6475,7 @@ fn release_if_owned(window: *mut c_void) {
 }
 
 fn release_editor_capture() {
+    // SAFETY: only asks Windows which window holds the mouse.
     let owner = unsafe { GetCapture() };
     if owner == app().canvas.get() || owner == app().gl.get() {
         release_if_owned(owner);
@@ -5578,6 +6674,104 @@ unsafe fn pick_is_live(editor: &App, hit: *mut Json) -> bool {
         .is_null()
 }
 
+/// The live roots a handler reads for one synchronous decision.
+#[derive(Clone, Copy)]
+struct Scene<'a> {
+    drawing: PlanRef<'a>,
+    library: PlanRef<'a>,
+    prefs: PlanRef<'a>,
+    references: PlanRef<'a>,
+    preview: PlanRef<'a>,
+}
+
+impl<'a> Scene<'a> {
+    /// The live row at an address, or an empty view. The address is
+    /// compared with the rows of the three owners and never read.
+    fn row(&self, identity: *mut Json) -> PlanRef<'a> {
+        live_selection(self.drawing, self.references, self.preview, identity)
+    }
+}
+
+/// Lend the live roots to one read. The reader can return only owned
+/// answers, so no view outlives the call.
+///
+/// # Safety
+/// Run on the editor thread while its drawing, catalog, preferences,
+/// temporary room list and framing preview are live. The reader must not
+/// edit any of them or dispatch a message.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn read_scene<R>(editor: &App, read: impl for<'a> FnOnce(Scene<'a>) -> R) -> R {
+    // SAFETY: each root is null or live for the whole read, which the
+    // caller keeps free of edits and dispatch.
+    let scene = unsafe {
+        Scene {
+            drawing: PlanRef::from_raw(plan()),
+            library: PlanRef::from_raw(scene_library().data),
+            prefs: PlanRef::from_raw(editor.prefs.get()),
+            references: PlanRef::from_raw(editor.room_refs.get()),
+            preview: PlanRef::from_raw(editor.preview_member.get()),
+        }
+    };
+    read(scene)
+}
+
+/// Lend the drawing for one exclusive edit, with the catalog and the
+/// preferences to read. The edit can return only owned answers.
+///
+/// # Safety
+/// Run on the editor thread with exclusive access to the drawing and no
+/// view of it alive. The catalog and the preferences are live roots apart
+/// from it. The edit must not dispatch a message.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn edit_scene<R>(
+    editor: &App,
+    edit: impl for<'a> FnOnce(PlanEdit<'a>, PlanRef<'a>, PlanRef<'a>) -> R,
+) -> R {
+    // SAFETY: the caller grants exclusive access to the drawing for the
+    // edit, and the other two roots are null or live and apart from it.
+    unsafe {
+        edit(
+            PlanEdit::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(editor.prefs.get()),
+        )
+    }
+}
+
+/// The selected address while it still names a live row, or else null.
+///
+/// # Safety
+/// Run on the editor thread with the drawing, the temporary room list
+/// and the framing preview live.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn live_selected(editor: &App) -> *mut Json {
+    let selected = editor.sel.get();
+    // SAFETY: the owners are only searched for the address.
+    if !selected.is_null() && unsafe { pick_is_live(editor, selected) } {
+        selected
+    } else {
+        null_mut()
+    }
+}
+
+/// Edit the selected row, if it is still live.
+///
+/// # Safety
+/// Run on the editor thread with exclusive access to the drawing, the
+/// temporary room list and the framing preview, and with no view of any
+/// of them alive. The edit must not dispatch a message.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn edit_selected<R>(editor: &App, edit: impl FnOnce(PlanEdit<'_>) -> R) -> Option<R> {
+    // SAFETY: the owners are only searched for the address.
+    let selected = unsafe { live_selected(editor) };
+    if selected.is_null() {
+        return None;
+    }
+    // SAFETY: the address was just found in a live owner, and the caller
+    // grants exclusive access to that owner for the edit.
+    Some(edit(unsafe { PlanEdit::from_raw(selected) }))
+}
+
 /// # Safety
 /// The editor thread owns the active views and document. Native calls can
 /// synchronously dispatch messages and change either before returning.
@@ -5600,15 +6794,18 @@ pub unsafe extern "C" fn process_pointer(msg: u32, keys: u64, pos: i64) {
         && solar_drag(editor.mouse_nav.get())
         && (keys & MK_CONTROL != 0 || keydown(VK_CONTROL))
     {
+        // SAFETY: as above. The handler takes the pixel by value.
         unsafe { place_sky_body(pixel) };
         return;
     }
+    // SAFETY: as above. The handler takes its input by value.
     if editor.view.get() != PLAN_VIEW
         && editor.variant.get() == WALL_REGION
         && unsafe { region_pointer(msg, pixel) }
     {
         return;
     }
+    // SAFETY: as above. The handler takes its input by value.
     if editor.view.get() != PLAN_VIEW && unsafe { section_pointer(msg, keys, pixel) } {
         return;
     }
@@ -5865,15 +7062,18 @@ unsafe fn pointer_move(editor: &App, t: i32, pixel: V, keys: u64) {
                 .center
                 .set(sub(editor.center.get(), mul(diff, 1.0 / editor.zoom.get())));
         } else {
+            // SAFETY: the camera moves with nothing borrowed.
             unsafe { nav_drag(2, diff) };
         }
     } else if drag == 3 {
         if dist(editor.start.get(), pixel) > f64::from(ui_px(4))
             || dist(editor.start.get(), editor.last.get()) > f64::from(ui_px(4))
         {
+            // SAFETY: the camera moves with nothing borrowed.
             unsafe { nav_drag(3, diff) };
         }
     } else if drag == 1 || editor.chain.get() {
+        // SAFETY: motion reads the editor by value and keeps no view.
         unsafe { pointer_motion(editor.mouse.get(), keys) };
     }
     editor.last.set(pixel);
@@ -6506,6 +7706,7 @@ unsafe fn select_press(editor: &App, h: *mut c_void, keys: u64) -> bool {
     editor.last_click.set(editor.mouse.get());
     editor.have_click.set(true);
     // Finish borrowing the selected object before capture can reenter.
+    // SAFETY: the grip test reads the live selection and returns a number.
     let mut special = unsafe { handle_at(editor.mouse.get()) };
     if special == 0 && selection_count() == 1 {
         // SAFETY: the row was just found in a live owner and is used at
@@ -7061,5 +8262,988 @@ mod snap_scene_tests {
         assert!(!editor.snap_active.get());
         editor.clear_selection();
         editor.handle.set(0);
+    }
+}
+
+#[cfg(test)]
+mod handler_tests {
+    use super::*;
+
+    /// One thread can run several cases, so each starts from known state.
+    fn fresh_editor(tool: i32) -> std::rc::Rc<App> {
+        let editor = app();
+        editor.clear_selection();
+        editor.view.set(PLAN_VIEW);
+        editor.tool.set(tool);
+        editor.variant.set(0);
+        editor.edit_mode.set(0);
+        editor.handle.set(0);
+        editor.drag.set(0);
+        editor.drag_nav.set(0);
+        editor.marquee.set(0);
+        editor.press_button.set(0);
+        editor.press_keys.set(0);
+        editor.press_pixel.set(V::default());
+        editor.press_moved.set(false);
+        editor.press_alt.set(false);
+        editor.chorded.set(false);
+        editor.chain.set(false);
+        editor.chain_next.set(false);
+        editor.chain_press.set(false);
+        editor.chain_placed.set(false);
+        editor.double_wall.set(false);
+        editor.bending.set(false);
+        editor.sketch_done.set(None);
+        editor.drag_copy.set(false);
+        editor.drag_ctrl.set(false);
+        editor.drag_shift.set(false);
+        editor.printing.set(false);
+        editor.dpi.set(96);
+        editor.zoom.set(1.0);
+        editor.zoom_count.set(0);
+        editor.width.set(0);
+        editor.height.set(0);
+        editor.center.set(V::default());
+        editor.start.set(V::default());
+        editor.end.set(V::default());
+        editor.level.set(0);
+        editor
+    }
+
+    const HOUSE: &[u8] = br#"{"levels":[{"id":"L1","kind":"floor"}],
+        "walls":[{"id":"w1","levelId":"L1","thickness":6,"a":{"x":0,"y":0},"b":{"x":120,"y":0}}],
+        "openings":[{"id":"o1","levelId":"L1","wallId":"w1","offset":30,"width":36,"kind":"door"}],
+        "cameras":[{"id":"c1","position":{"x":0,"y":60,"z":0},"target":{"x":100,"y":60,"z":0}}],
+        "annotations":[{"id":"n1","levelId":"L1","kind":"text","at":{"x":5,"y":5}}],
+        "sunAngles":[{"id":"s1","minutes":720,"at":{"x":0,"y":0},"length":100}],
+        "objects":[{"id":"b1","levelId":"L1","x":10,"y":10},{"id":"b2","levelId":"L1","x":40,"y":10}]}"#;
+
+    fn scene(plan: &json::Owned) -> Scene<'_> {
+        Scene {
+            drawing: plan.view(),
+            library: PlanRef::empty(),
+            prefs: PlanRef::empty(),
+            references: PlanRef::empty(),
+            preview: PlanRef::empty(),
+        }
+    }
+
+    /// The address of one row, as the editor stores a selection.
+    fn row(plan: &json::Owned, group: &CStr, index: i32) -> *mut Json {
+        plan.view().field(group).at(index).as_ptr().cast_mut()
+    }
+
+    /// An address that names no row and must never be read.
+    fn stale() -> *mut Json {
+        std::ptr::dangling_mut()
+    }
+
+    fn pair(p: V) -> (f64, f64) {
+        (p.x, p.y)
+    }
+
+    #[test]
+    fn losing_the_button_only_cancels_a_gesture_that_had_begun() {
+        assert_eq!(abort_step(0), Abort::Idle);
+        assert_eq!(
+            (abort_step(2), abort_step(4)),
+            (Abort::Release, Abort::Release)
+        );
+        assert_eq!(
+            (abort_step(1), abort_step(3)),
+            (Abort::Cancel, Abort::Cancel)
+        );
+
+        let editor = fresh_editor(SELECT_TOOL);
+        editor.chorded.set(true);
+        // SAFETY: this thread's editor has no document or windows.
+        unsafe { abort_pointer() };
+        assert!(!editor.chorded.get());
+        assert_eq!(editor.drag.get(), 0);
+
+        // A pending right press gives up quietly and keeps the tool state.
+        editor.drag.set(4);
+        editor.handle.set(7);
+        editor.chorded.set(true);
+        // SAFETY: as above.
+        unsafe { abort_pointer() };
+        assert_eq!((editor.drag.get(), editor.handle.get()), (0, 7));
+        assert!(!editor.chorded.get());
+
+        // A drag that had begun is cancelled as a whole.
+        editor.drag.set(1);
+        editor.edit_mode.set(ZOOM_REGION);
+        // SAFETY: as above.
+        unsafe { abort_pointer() };
+        assert_eq!(
+            (
+                editor.drag.get(),
+                editor.handle.get(),
+                editor.edit_mode.get()
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn a_chord_keeps_the_selection_only_for_work_in_progress() {
+        let editor = fresh_editor(SELECT_TOOL);
+        assert!(!chord_keeps_selection(&editor));
+        editor.drag.set(1);
+        assert!(!chord_keeps_selection(&editor));
+        editor.press_moved.set(true);
+        assert!(chord_keeps_selection(&editor));
+        editor.press_moved.set(false);
+        editor.press_button.set(MK_RBUTTON);
+        assert!(chord_keeps_selection(&editor));
+        editor.drag.set(0);
+        assert!(!chord_keeps_selection(&editor));
+        editor.bending.set(true);
+        assert!(chord_keeps_selection(&editor));
+        editor.bending.set(false);
+        editor.copy_mode.set(MULTIPLE_COPY);
+        assert!(chord_keeps_selection(&editor));
+        editor.copy_mode.set(0);
+        editor.edit_mode.set(POSITION_PASTE);
+        assert!(chord_keeps_selection(&editor));
+
+        // A plain click chord drops the selection, even a retired one,
+        // and a drag that had moved keeps it. Neither reads the address.
+        let editor = fresh_editor(SELECT_TOOL);
+        editor.sel.set(stale());
+        editor.drag.set(1);
+        // SAFETY: this thread's editor has no document or windows.
+        unsafe { chord_cancel() };
+        assert!(editor.sel.get().is_null());
+        assert!(editor.chorded.get());
+        assert_eq!(editor.drag.get(), 0);
+
+        editor.sel.set(stale());
+        editor.drag.set(1);
+        editor.press_moved.set(true);
+        // SAFETY: as above.
+        unsafe { chord_cancel() };
+        assert_eq!(editor.sel.get(), stale());
+        assert_eq!(editor.drag.get(), 0);
+        editor.clear_selection();
+        editor.press_moved.set(false);
+        editor.chorded.set(false);
+    }
+
+    #[test]
+    fn modifier_changes_refresh_only_what_follows_the_pointer() {
+        let editor = fresh_editor(PATIO);
+        assert_eq!(modifier_refresh(&editor), ModifierRefresh::Hover);
+        editor.chorded.set(true);
+        assert_eq!(modifier_refresh(&editor), ModifierRefresh::Ignore);
+        editor.chorded.set(false);
+        for drag in [2, 3, 4] {
+            editor.drag.set(drag);
+            assert_eq!(modifier_refresh(&editor), ModifierRefresh::Ignore);
+        }
+        editor.drag.set(1);
+        assert_eq!(modifier_refresh(&editor), ModifierRefresh::Drag);
+        editor.drag.set(0);
+        editor.chain.set(true);
+        assert_eq!(modifier_refresh(&editor), ModifierRefresh::Drag);
+        editor.chain.set(false);
+        editor.view.set(PLAN_VIEW + 1);
+        assert_eq!(modifier_refresh(&editor), ModifierRefresh::Ignore);
+
+        // The select tool has nothing to refresh until it places a paste.
+        let editor = fresh_editor(SELECT_TOOL);
+        assert_eq!(modifier_refresh(&editor), ModifierRefresh::Ignore);
+        editor.edit_mode.set(POSITION_PASTE);
+        assert_eq!(modifier_refresh(&editor), ModifierRefresh::Hover);
+        editor.edit_mode.set(0);
+    }
+
+    #[test]
+    fn one_hover_handler_is_chosen_for_each_tool_state() {
+        let editor = fresh_editor(SELECT_TOOL);
+        assert_eq!(hover_action(&editor), Hover::Marker);
+        editor.drag.set(1);
+        assert_eq!(hover_action(&editor), Hover::Nothing);
+        editor.drag.set(0);
+        editor.chain.set(true);
+        assert_eq!(hover_action(&editor), Hover::Nothing);
+        editor.chain.set(false);
+        editor.edit_mode.set(POSITION_PASTE);
+        assert_eq!(hover_action(&editor), Hover::Paste);
+        editor.drag.set(1);
+        assert_eq!(hover_action(&editor), Hover::Nothing);
+
+        let editor = fresh_editor(PAINT_TOOL);
+        assert_eq!(hover_action(&editor), Hover::Paint);
+        let editor = fresh_editor(WALK_PATH);
+        assert_eq!(hover_action(&editor), Hover::Motion);
+        editor.edit_mode.set(ZOOM_REGION);
+        assert_eq!(hover_action(&editor), Hover::Marker);
+        editor.edit_mode.set(0);
+    }
+
+    #[test]
+    fn wall_releases_follow_the_chain_then_the_drag_then_the_click() {
+        let editor = fresh_editor(EXTERIOR);
+        assert_eq!(wall_release_step(&editor, false, false), WallRelease::Click);
+        assert_eq!(
+            wall_release_step(&editor, false, true),
+            WallRelease::Nothing
+        );
+        assert_eq!(wall_release_step(&editor, true, true), WallRelease::Drag);
+        editor.chain_next.set(true);
+        assert_eq!(wall_release_step(&editor, false, false), WallRelease::Arm);
+        assert_eq!(
+            wall_release_step(&editor, false, true),
+            WallRelease::Nothing
+        );
+        assert_eq!(wall_release_step(&editor, true, false), WallRelease::Drag);
+        editor.chain_press.set(true);
+        assert_eq!(wall_release_step(&editor, true, false), WallRelease::Chain);
+        editor.chain_press.set(false);
+        editor.chain.set(true);
+        assert_eq!(wall_release_step(&editor, false, true), WallRelease::Chain);
+        editor.chain.set(false);
+        editor.chain_next.set(false);
+
+        assert_eq!(wall_click(true, true, false, 0), WallClick::Open);
+        assert_eq!(wall_click(true, false, false, 0), WallClick::Select);
+        assert_eq!(wall_click(false, true, true, MK_CONTROL), WallClick::Toggle);
+        assert_eq!(
+            wall_click(false, false, false, MK_CONTROL),
+            WallClick::Ignore
+        );
+        assert_eq!(wall_click(false, true, false, MK_SHIFT), WallClick::Toggle);
+        assert_eq!(wall_click(false, true, true, MK_SHIFT), WallClick::Ignore);
+        assert_eq!(wall_click(false, false, false, MK_SHIFT), WallClick::Ignore);
+        assert_eq!(wall_click(false, false, false, 0), WallClick::Select);
+
+        // A railing ends only at its start. Other walls also end when
+        // they enclose a room, unless that preference is off.
+        assert!(chain_closed(true, true, false, false));
+        assert!(!chain_closed(true, false, true, true));
+        assert!(chain_closed(false, false, true, true));
+        assert!(chain_closed(false, true, false, true));
+        assert!(!chain_closed(false, true, true, false));
+        assert!(!chain_closed(false, false, false, true));
+
+        assert_eq!(minimum_wall_length(6.0), 4.0);
+        assert_eq!(minimum_wall_length(20.0), 10.0);
+        editor.zoom.set(0.001);
+        assert!((minimum_wall_length(6.0) - 400.0).abs() < 1e-9);
+        editor.zoom.set(1.0);
+
+        // Screen angles run counterclockwise with up at ninety degrees.
+        let origin = V::default();
+        assert_eq!(screen_angle(origin, v(1.0, 0.0)), 0.0);
+        assert_eq!(screen_angle(origin, v(0.0, -1.0)), 90.0);
+        assert_eq!(screen_angle(origin, v(-1.0, 0.0)), 180.0);
+        assert_eq!(screen_angle(origin, v(0.0, 1.0)), 270.0);
+    }
+
+    #[test]
+    fn a_wall_press_arms_a_chain_and_a_click_starts_it() {
+        let editor = fresh_editor(EXTERIOR);
+        assert!(wall_gesture() && chain_tool());
+        assert!(!chains_on(&editor, false));
+        assert!(chains_on(&editor, true));
+        editor.press_alt.set(true);
+        assert!(chains_on(&editor, false));
+        editor.press_alt.set(false);
+        editor.variant.set(DRAW_RAILING);
+        assert!(chains_on(&editor, false));
+        editor.variant.set(0);
+        editor.bending.set(true);
+        assert!(!chains_on(&editor, true));
+        editor.bending.set(false);
+        assert!(!chains_on(&fresh_editor(PATIO), true));
+
+        let editor = fresh_editor(EXTERIOR);
+        editor.press_pixel.set(v(40.0, 30.0));
+        // SAFETY: this thread's editor has no document or windows.
+        unsafe { start_wall_press(true) };
+        assert!(editor.chain_next.get() && !editor.chain_press.get());
+        assert!(!editor.chain.get() && !editor.chain_placed.get());
+        let start = editor.start.get();
+        assert_eq!(pair(editor.end.get()), pair(start));
+        assert_eq!(pair(editor.chain_start.get()), pair(start));
+
+        // Releasing where it was pressed starts the chain at that point.
+        editor.sel.set(stale());
+        // SAFETY: as above. The retired selection is dropped, not read.
+        unsafe { wall_release(v(40.0, 30.0), 0, false) };
+        assert!(editor.chain.get());
+        assert!(!editor.chain_next.get() && !editor.chain_press.get());
+        assert!(editor.sel.get().is_null());
+        assert_eq!(pair(editor.end.get()), pair(start));
+        editor.chain.set(false);
+    }
+
+    #[test]
+    fn a_leftover_selection_is_dropped_only_by_tools_that_ask() {
+        let editor = fresh_editor(PATIO);
+        assert_eq!(deselect_scope(&editor), None);
+        editor.sel.set(stale());
+        assert_eq!(deselect_scope(&editor), None);
+        editor.context_selection.set(true);
+        assert_eq!(deselect_scope(&editor), Some(false));
+        editor.chain.set(true);
+        assert_eq!(deselect_scope(&editor), None);
+        editor.chain.set(false);
+        editor.tool.set(SELECT_TOOL);
+        assert_eq!(deselect_scope(&editor), None);
+        editor.tool.set(EXTERIOR);
+        editor.context_selection.set(false);
+        assert_eq!(deselect_scope(&editor), Some(true));
+        editor.clear_selection();
+
+        assert!(!context_menu_opens(c"off", false));
+        assert!(!context_menu_opens(c"twice", true));
+        assert!(context_menu_opens(c"twice", false));
+        assert!(context_menu_opens(c"", true));
+    }
+
+    #[test]
+    fn pointer_motion_drops_a_retired_selection_without_reading_it() {
+        let editor = fresh_editor(SELECT_TOOL);
+        let plan = json::Owned::from_bytes(HOUSE).unwrap();
+        editor.sel.set(stale());
+        let motion = plan_motion(
+            &editor,
+            &scene(&plan),
+            PlanRef::empty(),
+            v(1.0, 2.0),
+            HeldKeys::default(),
+        );
+        assert!(matches!(motion, Motion::Stale));
+
+        editor.drag_ctrl.set(true);
+        editor.end.set(v(9.0, 9.0));
+        // SAFETY: this thread's editor has no document or windows. The
+        // selection is an invalid address that may only be compared.
+        unsafe { pointer_motion(v(1.0, 2.0), MK_SHIFT) };
+        assert!(editor.sel.get().is_null());
+        // Nothing of the drag was touched.
+        assert!(editor.drag_ctrl.get() && !editor.drag_shift.get());
+        assert_eq!(pair(editor.end.get()), (9.0, 9.0));
+
+        // Another tool never looks at the selection at all.
+        editor.tool.set(PATIO);
+        editor.sel.set(stale());
+        let motion = plan_motion(
+            &editor,
+            &scene(&plan),
+            PlanRef::empty(),
+            v(1.0, 2.0),
+            HeldKeys::default(),
+        );
+        assert!(matches!(motion, Motion::Drag { .. }));
+        editor.clear_selection();
+        editor.drag_ctrl.set(false);
+    }
+
+    #[test]
+    fn motion_plans_the_end_of_each_kind_of_drag() {
+        let plan = json::Owned::from_bytes(HOUSE).unwrap();
+        let view = scene(&plan);
+        let keys = HeldKeys::default();
+        let raw = v(10.4, 3.6);
+        let plan_at =
+            |editor: &App, held: HeldKeys| plan_motion(editor, &view, PlanRef::empty(), raw, held);
+
+        // A zoom box follows the pointer and records no modifier keys.
+        let editor = fresh_editor(SELECT_TOOL);
+        editor.edit_mode.set(ZOOM_REGION);
+        assert!(matches!(plan_at(&editor, keys), Motion::Free));
+        editor.edit_mode.set(0);
+
+        // A drawing tool snaps as it draws, measured from the drag start.
+        editor.tool.set(PATIO);
+        let held = HeldKeys {
+            ctrl: true,
+            shift: true,
+            ..keys
+        };
+        match plan_at(&editor, held) {
+            Motion::Drag {
+                end:
+                    DragEnd::Snap {
+                        anchor: None,
+                        call,
+                        origin: None,
+                    },
+                gable: false,
+            } => {
+                assert_eq!(pair(call.point), pair(raw));
+                assert!(call.drawing && call.ctrl && call.shift && !call.suspend);
+            }
+            _ => panic!("a drawing tool snaps its end"),
+        }
+
+        // The far end of a wall is measured from its near end.
+        editor.tool.set(SELECT_TOOL);
+        editor.sel.set(row(&plan, c"walls", 0));
+        editor.handle.set(2);
+        match plan_at(&editor, keys) {
+            Motion::Drag {
+                end: DragEnd::WallEnd { anchor, far, call },
+                gable: false,
+            } => {
+                assert_eq!(pair(anchor), (0.0, 0.0));
+                assert!(far && call.drawing && !call.ctrl);
+            }
+            _ => panic!("a wall end is held on the walls it meets"),
+        }
+        editor.handle.set(1);
+        match plan_at(&editor, keys) {
+            Motion::Drag {
+                end: DragEnd::WallEnd { anchor, far, .. },
+                ..
+            } => assert_eq!((pair(anchor), far), ((120.0, 0.0), false)),
+            _ => panic!("a wall end is held on the walls it meets"),
+        }
+
+        // A camera end is measured from the other end, and its body moves
+        // by a snapped offset from the start of the drag.
+        editor.sel.set(row(&plan, c"cameras", 0));
+        editor.drag.set(1);
+        match plan_at(&editor, keys) {
+            Motion::Drag {
+                end:
+                    DragEnd::Snap {
+                        anchor: Some(anchor),
+                        call,
+                        origin: None,
+                    },
+                ..
+            } => {
+                assert_eq!(pair(anchor), (100.0, 0.0));
+                assert!(call.drawing && !call.suspend);
+            }
+            _ => panic!("a camera end snaps from the other end"),
+        }
+        editor.handle.set(0);
+        editor.start.set(v(2.0, 1.0));
+        match plan_at(&editor, keys) {
+            Motion::Drag {
+                end:
+                    DragEnd::Snap {
+                        anchor: None,
+                        call,
+                        origin: Some(origin),
+                    },
+                ..
+            } => {
+                assert_eq!(pair(origin), (2.0, 1.0));
+                assert_eq!(pair(call.point), (10.4 - 2.0, 3.6 - 1.0));
+                assert!(!call.drawing && call.suspend);
+            }
+            _ => panic!("a camera body moves by an offset"),
+        }
+        editor.handle.set(GRIP_ROTATE);
+        assert!(matches!(
+            plan_at(&editor, keys),
+            Motion::Drag {
+                end: DragEnd::At(_),
+                ..
+            }
+        ));
+        editor.drag.set(0);
+        editor.handle.set(0);
+        editor.start.set(V::default());
+
+        // Several items move together in whole grid steps, unless Ctrl
+        // is held.
+        editor.sel.set(row(&plan, c"objects", 0));
+        assert!(editor.add_secondary(row(&plan, c"objects", 1)));
+        match plan_at(&editor, keys) {
+            Motion::Drag {
+                end: DragEnd::At(end),
+                ..
+            } => assert_eq!(pair(end), (10.0, 4.0)),
+            _ => panic!("a group move needs no snap query"),
+        }
+        match plan_at(&editor, HeldKeys { ctrl: true, ..keys }) {
+            Motion::Drag {
+                end: DragEnd::At(end),
+                ..
+            } => assert_eq!(pair(end), pair(raw)),
+            _ => panic!("a group move needs no snap query"),
+        }
+        editor.clear_selection();
+
+        // A walk path is constrained from its last point unless Shift is
+        // held, and never snaps to objects while it is drawn.
+        let draft =
+            json::Owned::from_bytes(br#"{"speed":1,"points":[{"x":1,"y":2},{"x":30,"y":40}]}"#)
+                .unwrap();
+        editor.tool.set(WALK_PATH);
+        for shift in [false, true] {
+            let held = HeldKeys { shift, ..keys };
+            match plan_motion(&editor, &view, draft.view(), raw, held) {
+                Motion::Drag {
+                    end:
+                        DragEnd::Snap {
+                            anchor: Some(anchor),
+                            call,
+                            origin: None,
+                        },
+                    gable: false,
+                } => {
+                    assert_eq!(pair(anchor), (30.0, 40.0));
+                    assert_eq!(call.drawing, !shift);
+                    assert!(call.suspend && !call.shift);
+                }
+                _ => panic!("a walk path snaps from its last point"),
+            }
+        }
+        let keys = HeldKeys::read(MK_CONTROL | MK_SHIFT);
+        assert!(keys.ctrl && keys.shift);
+    }
+
+    #[test]
+    fn grids_and_arrow_steps_have_their_own_defaults_and_limits() {
+        let none = PlanRef::empty();
+        assert_eq!(grid_step(none, false, false), 1.0);
+        assert_eq!(grid_step(none, true, false), 10.0 / 25.4);
+        assert_eq!(grid_step(none, false, true), 48.0);
+        assert_eq!(grid_step(none, true, true), 1000.0 / 25.4);
+        assert_eq!(scroll_distance(none, false), 12.0);
+        assert_eq!(scroll_distance(none, true), 300.0 / 25.4);
+        let prefs =
+            json::Owned::from_bytes(br#"{"grid":0.00001,"displayGrid":99999,"scrollDistance":0}"#)
+                .unwrap();
+        assert_eq!(grid_step(prefs.view(), false, false), 0.001);
+        assert_eq!(grid_step(prefs.view(), false, true), 12000.0);
+        assert_eq!(scroll_distance(prefs.view(), true), 0.001);
+
+        assert_eq!(pair(arrow_delta(37, 2.0)), (-2.0, 0.0));
+        assert_eq!(pair(arrow_delta(38, 2.0)), (0.0, -2.0));
+        assert_eq!(pair(arrow_delta(39, 2.0)), (2.0, 0.0));
+        assert_eq!(pair(arrow_delta(40, 2.0)), (0.0, 2.0));
+        assert_eq!(pair(arrow_delta(41, 2.0)), (0.0, 0.0));
+
+        // A typed length runs along the drag, or east before it has one.
+        assert_eq!(pair(typed_end(v(1.0, 1.0), v(1.0, 5.0), 10.0)), (1.0, 11.0));
+        assert_eq!(pair(typed_end(v(1.0, 1.0), v(1.0, 1.0), 10.0)), (11.0, 1.0));
+        assert_eq!(pair(entry_end(v(1.0, 1.0), v(1.2, 1.0))), (121.0, 1.0));
+        assert_eq!(pair(entry_end(v(1.0, 1.0), v(9.0, 1.0))), (9.0, 1.0));
+    }
+
+    #[test]
+    fn appended_points_follow_the_shape_of_the_item() {
+        let (a, b) = (v(0.0, 0.0), v(10.0, 4.0));
+        let points = |item: &json::Owned| -> Vec<(f64, f64)> {
+            item.view()
+                .field(c"pts")
+                .children()
+                .map(|p| pair(p.xy()))
+                .collect()
+        };
+
+        let mut line = json::Owned::empty_object();
+        append_points(line.edit(), a, b, false, false);
+        assert_eq!(points(&line), [(0.0, 0.0), (10.0, 4.0)]);
+        assert!(!line.view().has(c"closed"));
+
+        // A second call replaces the points instead of adding to them.
+        let mut area = line;
+        append_points(area.edit(), a, b, true, false);
+        assert_eq!(
+            points(&area),
+            [(0.0, 0.0), (10.0, 0.0), (10.0, 4.0), (0.0, 4.0)]
+        );
+        assert!(area.view().flag(c"closed"));
+        // The box wins when both shapes are asked for.
+        let mut both = json::Owned::empty_object();
+        append_points(both.edit(), a, b, true, true);
+        assert_eq!(points(&both), points(&area));
+
+        // An arc bows a quarter of its chord to one side of the middle.
+        let mut arc = json::Owned::empty_object();
+        append_points(arc.edit(), a, b, false, true);
+        assert_eq!(arc.view().field(c"pts").count(), 3);
+        let bow = sub(arc.view().field(c"pts").at(1).xy(), v(5.0, 2.0));
+        assert!((dist(bow, V::default()) - dist(a, b) * 0.25).abs() < 1e-9);
+        let chord = sub(b, a);
+        assert!((bow.x * chord.x + bow.y * chord.y).abs() < 1e-9);
+        assert_eq!(points(&arc)[0], (0.0, 0.0));
+        assert_eq!(points(&arc)[2], (10.0, 4.0));
+        assert!(!arc.view().has(c"closed"));
+
+        // A circle keeps only its center.
+        let mut circle = json::Owned::from_bytes(br#"{"kind":"circle"}"#).unwrap();
+        append_points(circle.edit(), a, b, false, false);
+        assert_eq!(points(&circle), [(0.0, 0.0)]);
+    }
+
+    #[test]
+    fn drawing_tools_add_complete_items_to_the_drawing() {
+        let (a, b) = (v(0.0, 0.0), v(60.0, 40.0));
+        assert!(drag_too_small(PATIO, a, v(0.5, 0.5)));
+        assert!(!drag_too_small(STAIR, a, v(0.5, 0.5)));
+        assert!(drag_too_small(ROOM, a, v(60.0, 0.5)));
+        assert!(drag_too_small(DECK, a, v(0.5, 60.0)));
+        assert!(!drag_too_small(ARROW, a, v(60.0, 0.5)));
+        assert!(!drag_too_small(ROOM, a, b));
+        assert_eq!(
+            box_corners(a, b).map(pair),
+            [(0.0, 0.0), (60.0, 0.0), (60.0, 40.0), (0.0, 40.0)]
+        );
+        assert_eq!((run_kind(COLD), run_kind(DUCT)), (c"cold", c"supply-duct"));
+
+        let mut plan = json::Owned::from_bytes(br#"{"levels":[{"id":"L1"},{"id":"L2"}]}"#).unwrap();
+        assert_eq!(floor_key(plan.view(), 1).as_c_str(), c"L2");
+        assert_eq!(floor_key(plan.view(), 9).as_c_str(), c"");
+
+        draw_surface(plan.edit(), 1, PATIO, a, b);
+        draw_surface(plan.edit(), 1, DRIVE, a, b);
+        draw_surface(plan.edit(), 1, SIDEWALK, a, b);
+        draw_surface(plan.edit(), 1, DECK, a, b);
+        let paved = plan.view().field(c"paved");
+        assert_eq!(paved.count(), 3);
+        let patio = paved.at(0);
+        assert!(patio.is(c"kind", c"patio") && patio.is(c"shape", c"area"));
+        assert!(patio.is(c"material", c"concrete") && patio.flag(c"closed"));
+        assert_eq!((patio.num(c"width"), patio.num(c"thickness")), (48.0, 4.0));
+        assert_eq!(patio.field(c"pts").count(), 4);
+        assert!(!patio.has(c"levelId") && !patio.id().is_empty());
+        let drive = paved.at(1);
+        assert!(drive.is(c"kind", c"driveway") && drive.is(c"shape", c"line"));
+        assert_eq!(
+            (drive.num(c"width"), drive.field(c"pts").count()),
+            (144.0, 2)
+        );
+        assert!(!drive.has(c"closed"));
+        assert!(paved.at(2).is(c"kind", c"sidewalk"));
+        assert_eq!(paved.at(2).num(c"width"), 48.0);
+        let deck = plan.view().field(c"decks").at(0);
+        assert!(deck.is(c"kind", c"deck") && deck.is(c"levelId", c"L2"));
+        assert!(deck.flag(c"closed") && !deck.has(c"shape") && !deck.has(c"width"));
+
+        draw_arrow(plan.edit(), 0, a, b);
+        let arrow = plan.view().field(c"annotations").at(0);
+        assert!(arrow.is(c"kind", c"arrow") && arrow.is(c"head", c"arrow"));
+        assert!(arrow.is(c"levelId", c"L1"));
+        assert_eq!(pair(arrow.field(c"pts").at(1).xy()), (60.0, 40.0));
+
+        // A text note starts with stock wording and is filed in order.
+        let note = text_draft(c"L1", v(3.0, 4.0));
+        assert!(note.view().is(c"kind", c"text") && note.view().is(c"text", c"Text"));
+        assert!(note.view().is(c"levelId", c"L1") && !note.view().id().is_empty());
+        assert_eq!(pair(note.view().point(c"at")), (3.0, 4.0));
+        assert_eq!(note.view().num(c"size"), 8.0);
+        assert_eq!(add_annotation(plan.edit(), note), Some(1));
+        assert!(plan.view().field(c"annotations").at(1).is(c"text", c"Text"));
+        let mut bare = json::Owned::empty_object();
+        assert_eq!(add_annotation(bare.edit(), text_draft(c"", a)), Some(0));
+    }
+
+    #[test]
+    fn site_tools_prepare_the_terrain_before_adding_to_it() {
+        let (a, b) = (v(0.0, 0.0), v(30.0, 40.0));
+        let mut plan = json::Owned::empty_object();
+        draw_site_boundary(plan.edit(), PlanRef::empty(), a, b);
+        let edge = plan.view().field(c"terrain").field(c"perimeter");
+        assert_eq!(edge.count(), 4);
+        assert_eq!(pair(edge.at(1).xy()), (30.0, 0.0));
+
+        draw_site_feature(plan.edit(), PlanRef::empty(), SITE_LINE, 12.0, a, b);
+        draw_site_feature(plan.edit(), PlanRef::empty(), SITE_HILL, 30.0, a, b);
+        draw_site_feature(plan.edit(), PlanRef::empty(), SITE_VALLEY, 18.0, a, b);
+        let terrain = plan.view().field(c"terrain");
+        // The outline drawn first is still there.
+        assert_eq!(terrain.field(c"perimeter").count(), 4);
+        let line = terrain.field(c"lines").at(0);
+        assert_eq!((line.num(c"z"), line.field(c"pts").count()), (12.0, 2));
+        assert!(!line.has(c"closed"));
+        let hill = terrain.field(c"modifiers").at(0);
+        assert!(hill.is(c"kind", c"hill"));
+        assert_eq!((hill.num(c"height"), hill.num(c"r")), (30.0, 50.0));
+        assert_eq!(pair(hill.point(c"c")), (0.0, 0.0));
+        let valley = terrain.field(c"modifiers").at(1);
+        assert!(valley.is(c"kind", c"valley"));
+        assert_eq!(valley.num(c"height"), 18.0);
+    }
+
+    #[test]
+    fn releasing_the_select_tool_picks_one_rule_in_order() {
+        let plan = json::Owned::from_bytes(HOUSE).unwrap();
+        let view = scene(&plan);
+        let editor = fresh_editor(SELECT_TOOL);
+        let (a, b) = (v(0.0, 0.0), v(20.0, 0.0));
+        let step = |copying: bool| select_drag(&editor, &view, copying, a, b);
+
+        assert_eq!(
+            select_drag(&editor, &view, false, a, v(1.0, 0.0)),
+            SelectDrag::Idle
+        );
+        assert_eq!(
+            select_drag(&editor, &view, false, a, v(f64::NAN, 0.0)),
+            SelectDrag::Idle
+        );
+        assert_eq!(step(false), SelectDrag::Region);
+        editor.sel.set(stale());
+        assert_eq!(step(false), SelectDrag::Stale);
+
+        editor.sel.set(row(&plan, c"sunAngles", 0));
+        assert_eq!(step(false), SelectDrag::Sun { own: true });
+        editor.sel.set(row(&plan, c"cameras", 0));
+        assert_eq!(step(false), SelectDrag::Camera);
+        editor.sel.set(row(&plan, c"annotations", 0));
+        assert_eq!(step(false), SelectDrag::Note);
+        editor.sel.set(row(&plan, c"openings", 0));
+        assert_eq!(step(false), SelectDrag::Opening);
+        editor.sel.set(row(&plan, c"objects", 0));
+        assert_eq!(step(false), SelectDrag::Body);
+
+        editor.sel.set(row(&plan, c"walls", 0));
+        assert_eq!(step(false), SelectDrag::Wall);
+        editor.handle.set(GRIP_ROTATE);
+        assert_eq!(step(false), SelectDrag::RotateWall);
+        editor.handle.set(GRIP_ROTATE + 1);
+        assert_eq!(step(false), SelectDrag::Shape);
+
+        // A copy never takes the single item rules, and needs a mode.
+        editor.handle.set(0);
+        editor.sel.set(row(&plan, c"cameras", 0));
+        assert_eq!(step(true), SelectDrag::Body);
+        editor.copy_mode.set(MULTIPLE_COPY);
+        assert_eq!(step(true), SelectDrag::Copy);
+        editor.copy_mode.set(0);
+
+        // With several items only the rotate grip and a plain move apply.
+        editor.sel.set(row(&plan, c"walls", 0));
+        assert!(editor.add_secondary(row(&plan, c"objects", 0)));
+        assert_eq!(step(false), SelectDrag::Body);
+        editor.handle.set(GRIP_ROTATE);
+        assert_eq!(step(false), SelectDrag::RotateAll);
+        editor.handle.set(GRIP_ROTATE + 1);
+        assert_eq!(step(false), SelectDrag::Idle);
+        editor.handle.set(0);
+        editor.clear_selection();
+
+        assert_eq!(Finish::when(true), Finish::Changed(true));
+        assert_eq!(Finish::when(false), Finish::Nothing);
+    }
+
+    #[test]
+    fn drags_edit_the_row_they_find_again_by_address() {
+        let mut plan = json::Owned::from_bytes(HOUSE).unwrap();
+        let sun = row(&plan, c"sunAngles", 0);
+        assert!(drag_sun(plan.edit(), sun, v(0.0, 0.0), v(7.0, -2.0), 0));
+        let moved = plan.view().field(c"sunAngles").at(0);
+        assert_eq!(pair(moved.point(c"at")), (7.0, -2.0));
+        assert_eq!(moved.num(c"length"), 100.0);
+
+        // An address that is not in the list edits nothing.
+        let stamp = plan.view().stamp(0);
+        assert!(!drag_sun(plan.edit(), stale(), v(0.0, 0.0), v(7.0, 7.0), 0));
+        assert!(!drag_opening(plan.edit(), 0, stale(), v(60.0, 0.0)));
+        let drag = ShapeDrag {
+            handle: GRIP_ROTATE + 1,
+            start: v(0.0, 0.0),
+            dest: v(1.0, 1.0),
+            ctrl: false,
+            shift: false,
+            zoom: 1.0,
+        };
+        assert!(!drag_cad_shape(
+            plan.edit(),
+            PlanRef::empty(),
+            PlanRef::empty(),
+            stale(),
+            drag,
+        ));
+        assert_eq!(plan.view().stamp(0), stamp);
+    }
+
+    #[test]
+    fn a_finished_drag_drops_a_retired_selection() {
+        let editor = fresh_editor(SELECT_TOOL);
+        editor.sel.set(stale());
+        editor.drag_copy.set(true);
+        // SAFETY: this thread's editor has no document or windows. The
+        // selection is an invalid address that may only be compared.
+        unsafe { finish_line(v(0.0, 0.0), v(50.0, 0.0)) };
+        assert!(editor.sel.get().is_null());
+        assert!(!editor.drag_copy.get());
+
+        // The helpers that hand out the selection never yield it either.
+        editor.sel.set(stale());
+        // SAFETY: as above.
+        unsafe {
+            assert!(live_selected(&editor).is_null());
+            assert!(edit_selected(&editor, |_| ()).is_none());
+            assert_eq!(editor.sel.get(), stale());
+            assert!(checked_selection(&editor).is_null());
+        }
+        assert!(editor.sel.get().is_null());
+        // With nothing selected the copy mode is left alone.
+        editor.copy_mode.set(MULTIPLE_COPY);
+        // SAFETY: as above.
+        assert!(unsafe { checked_selection(&editor) }.is_null());
+        assert_eq!(editor.copy_mode.get(), MULTIPLE_COPY);
+        editor.copy_mode.set(0);
+    }
+
+    #[test]
+    fn commands_do_nothing_off_the_editor_thread_and_survive_a_retired_selection() {
+        let editor = fresh_editor(SELECT_TOOL);
+        editor.sel.set(stale());
+        editor.center.set(v(5.0, 5.0));
+        // SAFETY: no test thread is the editor thread until it attaches,
+        // so each entry returns before it reads anything.
+        unsafe {
+            edit_command(MIRROR);
+            edit_command(37);
+            edit_command(REVERSE_WALL);
+            assert!(!translate(stale(), v(1.0, 0.0), 0, V::default()));
+            place_at(v(1.0, 1.0));
+        }
+        assert_eq!(editor.sel.get(), stale());
+        assert_eq!(pair(editor.center.get()), (5.0, 5.0));
+
+        with_test_editor(|| {
+            // A wall or door toggle skips a row it cannot find.
+            // SAFETY: this thread's editor has no document or windows.
+            // The selection is an invalid address that is only compared.
+            unsafe { edit_command(REVERSE_WALL) };
+            assert_eq!(editor.sel.get(), stale());
+            // SAFETY: as above.
+            unsafe { edit_command(MIRROR) };
+            assert!(editor.sel.get().is_null());
+
+            // With the selection gone an arrow key pans the view instead.
+            editor.sel.set(stale());
+            // SAFETY: as above.
+            unsafe { edit_command(37) };
+            assert!(editor.sel.get().is_null());
+            assert_eq!(pair(editor.center.get()), (5.0 - 12.0, 5.0));
+        });
+        editor.center.set(V::default());
+        editor.zoom_count.set(0);
+    }
+
+    #[test]
+    fn toggles_apply_only_to_the_rows_they_are_meant_for() {
+        assert_eq!(toggle_key(REVERSE_WALL), c"reverseLayers");
+        assert_eq!(toggle_key(ROOM_BOUNDARY), c"noRoomDef");
+        assert_eq!(
+            (toggle_key(HINGE), toggle_key(SWING)),
+            (c"hingeAtB", c"swingRight")
+        );
+
+        let none = PlanRef::empty();
+        let mut wall =
+            json::Owned::from_bytes(br#"{"thickness":6,"a":{"x":0,"y":0},"b":{"x":9,"y":0}}"#)
+                .unwrap();
+        let profile = json::Owned::from_bytes(
+            br#"{"thickness":6,"a":{"x":0,"y":0},"b":{"x":9,"y":0},"n":{"x":0,"y":1}}"#,
+        )
+        .unwrap();
+        let mut door = json::Owned::from_bytes(
+            br#"{"kind":"door","mulled":{"components":[{"kind":"door"},{"kind":"window"}]}}"#,
+        )
+        .unwrap();
+        assert!(toggle_applies(ROOM_BOUNDARY, none, wall.view()));
+        assert!(!toggle_applies(ROOM_BOUNDARY, none, profile.view()));
+        assert!(!toggle_applies(ROOM_BOUNDARY, none, door.view()));
+        assert_eq!(
+            toggle_applies(REVERSE_WALL, none, wall.view()),
+            wall_has_layers(none, wall.view())
+        );
+        assert!(!toggle_applies(REVERSE_WALL, none, profile.view()));
+        assert!(toggle_applies(HINGE, none, door.view()));
+        assert!(toggle_applies(SWING, none, door.view()));
+        assert!(!toggle_applies(HINGE, none, wall.view()));
+        // A retired row is an empty view, which nothing applies to.
+        for command in [REVERSE_WALL, ROOM_BOUNDARY, HINGE, SWING] {
+            assert!(!toggle_applies(command, none, none));
+        }
+
+        apply_toggle(ROOM_BOUNDARY, wall.edit());
+        assert!(wall.view().flag(c"noRoomDef"));
+        apply_toggle(ROOM_BOUNDARY, wall.edit());
+        assert!(!wall.view().flag(c"noRoomDef"));
+        apply_toggle(HINGE, door.edit());
+        let parts = door.view().field(c"mulled").field(c"components");
+        assert!(door.view().flag(c"hingeAtB") && parts.at(0).flag(c"hingeAtB"));
+        assert!(!parts.at(1).has(c"hingeAtB"));
+
+        let mut item = json::Owned::from_bytes(br#"{"catalogId":"sofa"}"#).unwrap();
+        assert!(toggle_mirror(item.edit()) && item.view().flag(c"mirrored"));
+        assert!(toggle_mirror(item.edit()) && !item.view().flag(c"mirrored"));
+        assert!(!toggle_mirror(wall.edit()) && !wall.view().has(c"mirrored"));
+
+        let mut plan =
+            json::Owned::from_bytes(br#"{"layerSets":[{"id":"all"},{"id":"framing"}]}"#).unwrap();
+        assert!(activate_layer_set(plan.edit(), 1));
+        assert!(plan.view().is(c"activeLayerSet", c"framing"));
+        assert!(!activate_layer_set(plan.edit(), 2));
+        assert!(plan.view().is(c"activeLayerSet", c"framing"));
+    }
+
+    #[test]
+    fn toggling_the_selection_stores_addresses_without_reading_them() {
+        let editor = fresh_editor(SELECT_TOOL);
+        let [a, b] = [8, 16].map(std::ptr::without_provenance_mut::<Json>);
+        editor.context_selection.set(true);
+        // SAFETY: the addresses are only stored and compared.
+        unsafe {
+            assert!(!toggle_selection(null_mut()));
+            assert!(!editor.context_selection.get());
+            assert!(toggle_selection(a));
+            assert!(toggle_selection(b));
+            assert!(selected(a) && selected(b));
+            assert_eq!(selection_count(), 2);
+            assert!(toggle_selection(a));
+        }
+        assert_eq!((editor.sel.get(), selection_count()), (b, 1));
+        editor.clear_selection();
+    }
+
+    #[test]
+    fn stair_values_are_checked_before_they_reach_the_stair() {
+        assert_eq!(stair_turn(c"LEFT"), Some(c"left"));
+        assert_eq!(stair_turn(c"Right"), Some(c"right"));
+        assert_eq!(stair_turn(c"up"), None);
+        assert!(riser_count_valid(2.0) && riser_count_valid(512.0));
+        assert!(!riser_count_valid(1.0) && !riser_count_valid(513.0));
+        assert!(!riser_count_valid(12.5) && !riser_count_valid(f64::NAN));
+
+        let mut form = PropertyForm::new(wide_str!("Stair"));
+        let field = |target, key: &CStr, changed| PropertyField {
+            target,
+            key: key.to_owned(),
+            label: vec![0],
+            kind: REAL_VALUE,
+            changed,
+        };
+        // Only a changed rise or riser count of the form itself is used.
+        form.fields = vec![
+            field(PropertyTarget::Temporary, c"risers", Some(14.0)),
+            field(PropertyTarget::Temporary, c"rise", None),
+            field(PropertyTarget::Temporary, c"length", Some(99.0)),
+            field(PropertyTarget::Item, c"rise", Some(3.0)),
+        ];
+        let mut stair = json::Owned::from_bytes(br#"{"rise":7,"risers":12}"#).unwrap();
+        let values = json::Owned::from_bytes(br#"{"turn":"LEFT"}"#).unwrap();
+        assert!(apply_stair_values(stair.edit(), &form, values.view()));
+        assert!(stair.view().is(c"turn", c"left"));
+        assert_eq!(
+            (stair.view().num(c"risers"), stair.view().num(c"rise")),
+            (14.0, 7.0)
+        );
+        assert!(!stair.view().has(c"length"));
+
+        // A turn that is neither side is refused and not written.
+        let values = json::Owned::from_bytes(br#"{"turn":"up"}"#).unwrap();
+        assert!(!apply_stair_values(stair.edit(), &form, values.view()));
+        assert!(stair.view().is(c"turn", c"left"));
+        let none = json::Owned::empty_object();
+        form.fields[1].changed = Some(7.5);
+        assert!(apply_stair_values(stair.edit(), &form, none.view()));
+        assert_eq!(stair.view().num(c"rise"), 7.5);
     }
 }

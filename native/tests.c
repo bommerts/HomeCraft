@@ -317,6 +317,29 @@ static DWORD WINAPI second_editor_thread(void *unused) {
                     model_selection(10, 10, false) || write_ifc(NULL) ||
                     save_ifc(L"offthread_export.ifc", opts, summary) || summary[0] != L'!' ||
                     export_ifc();
+    Json *rows = node(ARRAY);
+    Json *est = estimate(opts, NULL), *cat_est = catalog_estimate(opts),
+         *mat_list = materials_list(opts, NULL, false), *joined = cad_join_selection();
+    Json *matched[4] = {0};
+    wchar_t title[1024] = {L'X'};
+    cabinet_takeoff(opts, rows, NULL);
+    view_title(title);
+    view_tabs_arrange(0, 0, 400);
+    abort_pointer();
+    pointer_modifiers();
+    typed_length();
+    single_properties(SPEC);
+    rejected = rejected || !rows || est || cat_est || mat_list || joined || count(rows) != 0 ||
+               estimate_csv(NULL) || dialog_details(L"Offthread", true) || title[0] != 0 ||
+               tools_command(SELECT_TOOL) || tools_notify(NULL) || edit_arrange(800, 600) != 0 ||
+               toolbar_control("search") || tool_matches(L"wall", matched, 4) != 0 ||
+               toggle_selection(opts) || cad_stretch((V){0, 0}, (V){10, 10}, (V){1, 1}) ||
+               cad_edit_click((V){0, 0}) || cad_edit_command(SELECT_TOOL);
+    drop(est);
+    drop(cat_est);
+    drop(mat_list);
+    drop(joined);
+    drop(rows);
     drop(opts);
     drop(cam);
     if (rejected)

@@ -17,33 +17,39 @@ pub(crate) fn parse_color(hex: &[u8], short: bool) -> Option<u32> {
     }
 }
 
-unsafe fn color_string(hex: *mut i8, short: bool) -> Option<u32> {
-    if hex.is_null() {
-        return None;
-    }
-    // SAFETY: the ABI requires a terminated color name for the duration of the call.
-    parse_color(unsafe { std::ffi::CStr::from_ptr(hex) }.to_bytes(), short)
-}
-
+/// # Safety
+/// `hex` is null or a terminated color name that stays readable for the call.
 #[no_mangle]
 pub unsafe extern "C" fn color(hex: *mut i8, fallback: u32) -> u32 {
-    color_string(hex, true).unwrap_or(fallback)
+    if hex.is_null() {
+        return fallback;
+    }
+    // SAFETY: the name is terminated and not null.
+    let name = unsafe { std::ffi::CStr::from_ptr(hex) };
+    parse_color(name.to_bytes(), true).unwrap_or(fallback)
 }
 
+/// # Safety
+/// `hex` is null or a terminated color name that stays readable for the call.
 #[no_mangle]
 pub unsafe extern "C" fn valid_color(hex: *mut i8) -> bool {
-    color_string(hex, false).is_some()
+    // SAFETY: the name is terminated and not null.
+    !hex.is_null()
+        && parse_color(unsafe { std::ffi::CStr::from_ptr(hex) }.to_bytes(), false).is_some()
 }
 
+/// # Safety
+/// The library data is null or readable, and `name` is null or a terminated
+/// material name.
 #[no_mangle]
 pub unsafe extern "C" fn material(lib: Library, name: *mut i8, fallback: u32) -> u32 {
-    return color(
-        text(
-            get(get(lib.data, c"materials".as_ptr().cast_mut()), name),
-            c"color".as_ptr().cast_mut(),
-        ),
-        fallback,
-    );
+    if name.is_null() {
+        return fallback;
+    }
+    // SAFETY: the caller keeps the library and the name readable.
+    let (library, name) = unsafe { (PlanRef::from_raw(lib.data), std::ffi::CStr::from_ptr(name)) };
+    let entry = library.field(c"materials").field(name);
+    parse_color(entry.text(c"color").to_bytes(), true).unwrap_or(fallback)
 }
 
 pub(crate) fn catalog_definition<'a>(library: PlanRef<'a>, item: PlanRef<'_>) -> PlanRef<'a> {
@@ -67,6 +73,7 @@ pub(crate) fn catalog_definition<'a>(library: PlanRef<'a>, item: PlanRef<'_>) ->
 /// Both nodes are null or readable. The result belongs to the library.
 #[no_mangle]
 pub unsafe extern "C" fn definition(lib: Library, o: *mut Json) -> *mut Json {
+    // SAFETY: both nodes are only read here, by the caller's contract.
     unsafe { catalog_definition(PlanRef::from_raw(lib.data), PlanRef::from_raw(o)) }
         .as_ptr()
         .cast_mut()
@@ -86,9 +93,12 @@ pub(crate) fn footprint_points(p: V, angle: f64, w: f64, d: f64) -> [V; 4] {
 /// Writes the four corners of a rotated rectangle.
 ///
 /// # Safety
-/// `corners` must point to four writable, suitably aligned points.
+/// `corners` is null or points to four writable, suitably aligned points.
 #[no_mangle]
 pub unsafe extern "C" fn footprint(p: V, angle: f64, w: f64, d: f64, corners: *mut V) {
+    if corners.is_null() {
+        return;
+    }
     // SAFETY: the caller provides four writable corners.
     unsafe {
         corners
@@ -130,6 +140,7 @@ pub(crate) fn catalog_variant<'a>(definition: PlanRef<'a>, item: PlanRef<'_>) ->
 /// Both nodes are null or readable. The result belongs to the definition.
 #[no_mangle]
 pub unsafe extern "C" fn item_variant(def: *mut Json, o: *mut Json) -> *mut Json {
+    // SAFETY: both nodes are only read here, by the caller's contract.
     unsafe { catalog_variant(PlanRef::from_raw(def), PlanRef::from_raw(o)) }
         .as_ptr()
         .cast_mut()
@@ -190,6 +201,7 @@ pub unsafe extern "C" fn model_symbol(
     if center.is_null() || rot.is_null() || sx.is_null() || sy.is_null() {
         return;
     }
+    // SAFETY: the caller keeps the three nodes readable.
     let symbol = unsafe {
         SymbolTransform::read(
             PlanRef::from_raw(w),
@@ -248,44 +260,17 @@ fn symbol_scales_keep_hosted_swing_and_mirroring_distinct() {
     assert_eq!((object.sx, object.sy), (-48. / 18., 3.));
 }
 
-unsafe fn finish(s: *mut Scene, o: *mut Json, slot: *mut i8, fallback: u32) -> u32 {
-    return surface_finish(s, o, slot, null_mut::<i8>(), fallback);
-}
-
 fn xyz(p: V, h: f64) -> V3 {
-    return V3 {
+    V3 {
         x: p.x,
         y: h,
         z: p.y,
-    };
-}
-
-/// Emits one triangle through the scene's triangle sink.
-///
-/// # Safety
-/// `s` must point to a live scene whose `user` context belongs to its
-/// `triangle` sink. The sink and context are copied out first, so no Rust
-/// reference to the scene is alive while the callback runs, even if the
-/// callback reaches the scene through `user`.
-unsafe fn tri(s: *mut Scene, a: V3, b: V3, c: V3, rgb: u32) {
-    // SAFETY: the caller guarantees `s` is live; both fields are `Copy`.
-    let (sink, user) = unsafe { ((*s).triangle, (*s).user) };
-    // SAFETY: `user` is the context registered with this sink.
-    unsafe { sink.emit(user, a, b, c, rgb) };
+    }
 }
 
 /// The two triangles that make up quad `a b c d`, in emit order.
 pub(crate) fn quad_triangles(a: V3, b: V3, c: V3, d: V3) -> [[V3; 3]; 2] {
     [[a, b, c], [c, d, a]]
-}
-
-/// # Safety
-/// Same contract as [`tri`].
-unsafe fn quad(s: *mut Scene, a: V3, b: V3, c: V3, d: V3, rgb: u32) {
-    for [x, y, z] in quad_triangles(a, b, c, d) {
-        // SAFETY: forwarded from the caller.
-        unsafe { tri(s, x, y, z, rgb) };
-    }
 }
 
 /// One face of a four-sided prism. `side` marks the face that takes the
@@ -324,38 +309,6 @@ fn prism_faces(corners: [V; 4], low: f64, high: [f64; 4]) -> [PrismFace; 6] {
     ]
 }
 
-/// Emits a closed prism and counts it as one solid for section cuts.
-///
-/// # Safety
-/// Same contract as [`tri`].
-unsafe fn prism(s: *mut Scene, corners: [V; 4], low: f64, high: [f64; 4], rgb: u32, side: u32) {
-    // SAFETY: the caller guarantees `s` is live. No reference outlives this
-    // statement, so later callbacks may touch the scene.
-    unsafe {
-        if (*s).section_solid {
-            (*s).cut_index += 1;
-        }
-    }
-    for face in prism_faces(corners, low, high) {
-        let [a, b, c, d] = face.corners;
-        // SAFETY: forwarded from the caller.
-        unsafe { quad(s, a, b, c, d, if face.side { side } else { rgb }) };
-    }
-}
-
-/// Emits a box with four corners from `low` to `high`. The corners are
-/// taken by value so callbacks can never observe a borrowed buffer.
-///
-/// # Safety
-/// Same contract as [`tri`].
-unsafe fn block(s: *mut Scene, corners: [V; 4], low: f64, high: f64, rgb: u32, side: u32) {
-    if high <= low {
-        return;
-    }
-    // SAFETY: forwarded from the caller.
-    unsafe { prism(s, corners, low, [high; 4], rgb, side) };
-}
-
 /// Footprint of a beam of width `w` from `a` to `b`.
 fn beam_points(a: V, b: V, w: f64) -> [V; 4] {
     footprint_points(
@@ -364,13 +317,6 @@ fn beam_points(a: V, b: V, w: f64) -> [V; 4] {
         dist(a, b),
         w,
     )
-}
-
-/// # Safety
-/// Same contract as [`tri`].
-unsafe fn beam(s: *mut Scene, a: V, b: V, w: f64, lo: f64, hi: f64, rgb: u32) {
-    // SAFETY: forwarded from the caller.
-    unsafe { block(s, beam_points(a, b, w), lo, hi, rgb, rgb) };
 }
 
 /// Views `n` caller-owned items as a slice. Null pointers and counts below
@@ -389,64 +335,10 @@ unsafe fn view<'a, T>(p: *const T, n: i32) -> &'a [T] {
     }
 }
 
-/// # Safety
-/// `f` must be null or live detected faces that outlive `'a`.
-unsafe fn face_rooms<'a>(f: *const Faces) -> &'a [Room] {
-    if f.is_null() {
-        return &[];
-    }
-    // SAFETY: detection supplies `n` rooms.
-    unsafe { view((*f).room, (*f).n) }
-}
-
-/// # Safety
-/// Same contract as [`face_rooms`].
-unsafe fn face_edges<'a>(f: *const Faces) -> &'a [Stretch] {
-    if f.is_null() {
-        return &[];
-    }
-    // SAFETY: detection supplies `edges` wall stretches.
-    unsafe { view((*f).edge, (*f).edges) }
-}
-
-/// # Safety
-/// `room` must be live, with `n` corners that outlive `'a`.
-unsafe fn room_ring<'a>(room: *const Room) -> &'a [V] {
-    // SAFETY: guaranteed by the caller.
-    unsafe { view((*room).p, (*room).n) }
-}
-
 /// The wall stretch behind one room side. The low bit of `side` holds the
 /// walking direction, the rest is the stretch index.
 fn side_stretch(edges: &[Stretch], side: i32) -> Option<Stretch> {
     edges.get(usize::try_from(side).ok()? / 2).copied()
-}
-
-/// An array returned by a native helper, freed when it goes out of scope.
-struct NativeArray<T> {
-    items: *mut T,
-    n: i32,
-}
-
-impl<T> NativeArray<T> {
-    /// # Safety
-    /// `items` must be null or a heap array of `n` items that this value
-    /// now owns, and that can be released with `free`.
-    unsafe fn new(items: *mut T, n: i32) -> Self {
-        Self { items, n }
-    }
-
-    fn as_slice(&self) -> &[T] {
-        // SAFETY: `new` requires `n` owned items, alive until drop.
-        unsafe { view(self.items, self.n) }
-    }
-}
-
-impl<T> Drop for NativeArray<T> {
-    fn drop(&mut self) {
-        // SAFETY: the array is owned and no borrow outlives `self`.
-        unsafe { free(self.items.cast::<c_void>()) }
-    }
 }
 
 /// Corners of a regular polygon, counterclockwise from the X axis.
@@ -457,21 +349,6 @@ fn regular_polygon<const N: usize>(center: V, radius: f64) -> [V; N] {
     })
 }
 
-/// The first `n` points of a fixed buffer, clamped to the buffer, so a bad
-/// count from a clipping helper can never read past the end.
-fn ring_prefix(q: &[V], n: i32) -> &[V] {
-    &q[..usize::try_from(n).unwrap_or(0).min(q.len())]
-}
-
-/// Reads the four corners behind an ABI pointer into an owned copy.
-///
-/// # Safety
-/// `q` must point to four initialized, aligned points.
-unsafe fn corners4(q: *const V) -> [V; 4] {
-    // SAFETY: guaranteed by the caller.
-    unsafe { q.cast::<[V; 4]>().read() }
-}
-
 pub(crate) fn roof_elevation(r: PlanRef<'_>, p: V) -> f64 {
     r.num(c"baseHeight") + (r.num(c"pitch") / 12.) * dot(sub(p, r.point(c"baseA")), r.point(c"up"))
 }
@@ -480,35 +357,74 @@ pub(crate) fn roof_elevation(r: PlanRef<'_>, p: V) -> f64 {
 /// The roof plane is null or readable during the calculation.
 #[no_mangle]
 pub unsafe extern "C" fn roof_z(r: *mut Json, p: V) -> f64 {
+    // SAFETY: the plane is only read during this call.
     roof_elevation(unsafe { PlanRef::from_raw(r) }, p)
 }
 
-unsafe fn under_material(s: *mut Scene, roof: *mut Json, fallback: u32) -> u32 {
-    if s.is_null() || roof.is_null() {
-        return fallback;
-    }
-    let owner: *mut Json = if !get(roof, c"dormerId".as_ptr().cast_mut()).is_null() {
-        find_id(
-            get((*s).plan, c"dormers".as_ptr().cast_mut()),
-            text(roof, c"dormerId".as_ptr().cast_mut()),
-        )
+/// The node that holds the finishes of a roof plane. The planes of a dormer
+/// share the ones of the dormer.
+fn roof_owner<'a>(plan: PlanRef<'a>, roof: PlanRef<'a>) -> PlanRef<'a> {
+    if roof.has(c"dormerId") {
+        plan.field(c"dormers").find_id(roof.text(c"dormerId"))
     } else {
         roof
+    }
+}
+
+/// Height of a sheet at `p`: on its roof plane, or else level at `top`.
+fn sheet_height(roof: PlanRef<'_>, top: f64, p: V) -> f64 {
+    if roof.is_null() {
+        top
+    } else {
+        roof_elevation(roof, p)
+    }
+}
+
+/// Whether the 3D view shows an item. `layer` holds the items of this
+/// collection that have no layer of their own.
+fn shown(
+    plan: PlanRef<'_>,
+    collection: &std::ffi::CStr,
+    item: PlanRef<'_>,
+    layer: &std::ffi::CStr,
+) -> bool {
+    item_visible(plan, collection, item, layer, true)
+}
+
+/// The drawing's own record for a detected room.
+fn room_tag<'a>(plan: PlanRef<'a>, room: &Room) -> PlanRef<'a> {
+    plan.field(c"roomTags").resolve_child(room.tag)
+}
+
+/// Room types of the supplied catalog. The loaded catalog tells what they
+/// are used for when there is no other.
+fn room_profiles(lookup: SurfaceLookup<'_>) -> RoomProfiles<'_> {
+    let functions = if lookup.library.is_null() {
+        lookup.loaded
+    } else {
+        lookup.library
     };
-    return finish(
-        s,
-        owner,
-        c"soffit".as_ptr().cast_mut(),
-        plan_color(
-            (*s).lib,
-            (*s).plan,
-            text(
-                settings((*s).plan),
-                c"roofSoffitMaterial".as_ptr().cast_mut(),
-            ),
-            15856105u32,
-        ),
-    );
+    RoomProfiles::new(lookup.library, functions, lookup.plan)
+}
+
+/// The finish slot of a wall face. A face that several rooms share has one
+/// slot for each room.
+fn wall_side_slot(
+    plan: PlanRef<'_>,
+    graph: FaceView<'_>,
+    wall: PlanRef<'_>,
+    left: bool,
+    room: i32,
+) -> [i8; 128] {
+    let shared = several_rooms(graph.edges(), wall.as_ptr().cast_mut(), left);
+    let name = shared.then(|| {
+        graph
+            .room(room)
+            .map_or(c"outside", |found| room_tag(plan, found).id())
+    });
+    let mut slot = [0; 128];
+    write_wall_side(&mut slot, left, name);
+    slot
 }
 
 /* Ear clipping also handles L-shaped room floors and manual roof outlines. */
@@ -566,37 +482,8 @@ fn ear_triangles(q: &[V]) -> Vec<[usize; 3]> {
     out
 }
 
-/// Emits a slab with side walls, a top and an underside.
-///
-/// # Safety
-/// Same contract as [`tri`]; `roof` must be null or a live roof plane.
-unsafe fn slab(s: *mut Scene, q: &[V], top: f64, depth: f64, roof: *mut Json, rgb: u32) {
-    if !(3..=8192).contains(&q.len()) {
-        return;
-    }
-    // SAFETY: the scene, roof and sink belong to this drawing pass.
-    if unsafe { (*s).section_solid } {
-        unsafe {
-            (*s).cut_index = (*s).cut_index.saturating_add(1);
-        }
-    }
-    let under = unsafe { under_material(s, roof, rgb) };
-    slab_faces(
-        q,
-        depth,
-        |p| {
-            if roof.is_null() {
-                top
-            } else {
-                unsafe { roof_z(roof, p) }
-            }
-        },
-        rgb,
-        under,
-        |[a, b, c], color| unsafe { tri(s, a, b, c, color) },
-    );
-}
-
+/// Faces of a slab: the side walls, then each triangle of the top together
+/// with the one under it.
 fn slab_faces(
     q: &[V],
     depth: f64,
@@ -625,24 +512,27 @@ fn slab_faces(
 /* Each model is a local signed 16-bit XYZ vertex array, followed by
 unsigned 16-bit triples of vertex indices and a material slot per face. */
 
-unsafe fn model(s: *mut Scene, o: *mut Json, w: *mut Json, base: f64) {
-    if w.is_null() && !cabinet_type(o).is_null() {
-        // SAFETY: the active model pass keeps the scene, library and
-        // material owner (or its proxy) live through emission.
-        let mut out = unsafe { SceneOutput::bind(s, o) };
-        let cab = CabinetUnit::read(unsafe { SurfaceLookup::active((*s).plan) }, out.owner());
-        draw_casework(&mut out, cab, base);
-        return;
+/// Draws a placed object: a cabinet, a shape of its own or a catalog mesh.
+fn draw_object<'a>(s: &mut SceneSink<'a>, item: PlanRef<'a>, base: f64) {
+    let lookup = s.active_lookup();
+    if !cabinet_spec(lookup.library, item).is_null() {
+        let unit = CabinetUnit::read(lookup, item);
+        s.owned_by(item, |out| draw_casework(out, unit, base));
+    } else if !s.fixture(item, base) {
+        draw_catalog_item(s, item, PlanRef::empty(), base);
     }
-    if w.is_null() && (item_mesh(s, o, base) as i32) != 0 {
-        return;
-    }
-    catalog_mesh(s, o, w, base);
 }
 
+/// # Safety
+/// The scene is null or satisfies the [`scene_build`] contract. The item is
+/// null or readable for as long as the scene's material book is in use.
 #[no_mangle]
 pub unsafe extern "C" fn object_model(s: *mut Scene, o: *mut Json, base: f64) {
-    model(s, o, null_mut::<Json>(), base);
+    if let Some(scene) = std::ptr::NonNull::new(s) {
+        // SAFETY: the caller keeps the scene and the item live.
+        let (mut sink, item) = unsafe { (SceneSink::bind(scene), PlanRef::from_raw(o)) };
+        draw_object(&mut sink, item, base);
+    }
 }
 
 /// Each catalog vertex stores three signed 16-bit coordinates. Each
@@ -692,8 +582,8 @@ impl MeshSpan {
 
     /// # Safety
     /// The base model buffer has the advertised length and stays
-    /// immutable until the last borrow of this catalog pass ends.
-    unsafe fn load<'a>(&self, library: &'a Library) -> Option<MeshWords<'a>> {
+    /// immutable for the whole of `'a`.
+    unsafe fn load<'a>(&self, library: &Library) -> Option<MeshWords<'a>> {
         if self.stock {
             // stock_bytes describes the decoded address space. Never
             // form a slice of that length over the compressed resource.
@@ -712,6 +602,8 @@ impl MeshSpan {
         if !start.is_aligned() {
             return None;
         }
+        // SAFETY: the same checked range, and the caller keeps the buffer
+        // unchanged while this borrow is in use.
         Some(MeshWords::Base(unsafe {
             std::slice::from_raw_parts(start, self.words)
         }))
@@ -788,10 +680,11 @@ struct CatalogObject<'a> {
 }
 
 impl CatalogObject<'_> {
-    fn terrain_base<'a>(
+    /// Plants on the site follow the ground. `ground` finds its height.
+    fn terrain_base(
         &self,
         level: PlanRef<'_>,
-        ground: impl FnOnce() -> Option<TerrainView<'a>>,
+        ground: impl FnOnce(V) -> Option<f64>,
         base: f64,
     ) -> f64 {
         let plan = self.lookup.plan;
@@ -801,8 +694,7 @@ impl CatalogObject<'_> {
             && self.item.field(c"props").option(c"followTerrain", true)
         {
             let grade = plan.settings().number(c"grade", site_grade(plan));
-            return ground().map_or(grade - 0.6, |g| g.landscape(self.item.xy()))
-                + self.item.num(c"elevation");
+            return ground(self.item.xy()).unwrap_or(grade - 0.6) + self.item.num(c"elevation");
         }
         base
     }
@@ -896,39 +788,14 @@ impl CatalogObject<'_> {
     }
 }
 
-/// # Safety
-/// Use a live scene and matching callback context. Its catalog buffers,
-/// drawing and terrain must remain readable across nested output. The
-/// material owner (the proxy when present) outlives the material book.
-#[no_mangle]
-pub unsafe extern "C" fn catalog_mesh(s: *mut Scene, o: *mut Json, w: *mut Json, base: f64) {
-    let Some(ptr) = std::ptr::NonNull::new(s) else {
-        return;
-    };
-    // SAFETY: copy the pass inputs before any external callback. The
-    // scene itself must never be borrowed during a triangle emission.
-    let (library, plan, level, ground, owner) = unsafe {
-        let scene = ptr.as_ref();
-        (
-            scene.lib,
-            scene.plan,
-            scene.level,
-            scene.ground,
-            if scene.proxy.is_null() {
-                o
-            } else {
-                scene.proxy
-            },
-        )
-    };
-    let (lookup, item, wall, level) = unsafe {
-        (
-            SurfaceLookup::read(library, plan),
-            PlanRef::from_raw(o),
-            PlanRef::from_raw(w),
-            PlanRef::from_raw(level),
-        )
-    };
+/// Draw an item from its catalog mesh, or fit it into `wall` when it has one.
+fn draw_catalog_item<'a>(
+    sink: &mut SceneSink<'a>,
+    item: PlanRef<'a>,
+    wall: PlanRef<'_>,
+    base: f64,
+) {
+    let lookup = sink.lookup();
     let definition = catalog_definition(lookup.library, item);
     let variant = catalog_variant(definition, item);
     let object = CatalogObject {
@@ -938,24 +805,23 @@ pub unsafe extern "C" fn catalog_mesh(s: *mut Scene, o: *mut Json, w: *mut Json,
         definition,
         variant,
     };
-    // SAFETY: only a terrain-following plant reads the terrain of this
-    // pass. The view ends before the first output callback can run.
-    let base = object.terrain_base(
-        level,
-        || unsafe { ground.as_ref().and_then(|g| TerrainView::read(g)) },
-        base,
-    );
+    let base = object.terrain_base(sink.level(), |at| sink.landscape_height(at), base);
     if wall.is_null() && definition.has(c"plant") {
-        // SAFETY: the plant generator receives the live catalog entry
-        // and the actual placement, even when there is a material proxy.
-        unsafe { plant_model(s, o, definition.as_ptr().cast_mut(), base) };
+        // Plants keep their real placement, even behind a material proxy.
+        sink.plant(item, definition, base);
         return;
     }
-    // SAFETY: the caller keeps the material owner and callback context
-    // alive, including any parent item used in place of this component.
-    let mut out = unsafe { SceneOutput::bind(s, owner) };
-    let Some(span) = MeshSpan::read(variant.field(c"mesh")) else {
-        if wall.is_null() && definition.is_null() {
+    let owner = sink.material_owner(item);
+    let data = MeshSpan::read(variant.field(c"mesh")).map(|span| (sink.mesh_words(&span), span));
+    sink.owned_by(owner, |out| match data {
+        Some((data, span)) => {
+            if let Some((positions, faces)) =
+                data.as_ref().and_then(|data| span.split(data.as_slice()))
+            {
+                object.emit(out, base, positions, faces);
+            }
+        }
+        None if wall.is_null() && definition.is_null() => {
             let points = footprint_points(
                 item.xy(),
                 item.num(c"rotation"),
@@ -964,17 +830,27 @@ pub unsafe extern "C" fn catalog_mesh(s: *mut Scene, o: *mut Json, w: *mut Json,
             );
             out.block(points, base, base + item.num(c"height"), 12168337);
         }
-        return;
-    };
-    // SAFETY: the scene owns the base buffer through this pass. The
-    // decoded stock frame holds a strong reference during nested draws.
-    let Some(data) = (unsafe { span.load(&library) }) else {
-        return;
-    };
-    let Some((positions, faces)) = span.split(data.as_slice()) else {
-        return;
-    };
-    object.emit(&mut out, base, positions, faces);
+        None => {}
+    });
+}
+
+/// # Safety
+/// Use a live scene and matching callback context. Its catalog buffers,
+/// drawing and terrain must remain readable across nested output. The
+/// material owner (the proxy when present) outlives the material book.
+#[no_mangle]
+pub unsafe extern "C" fn catalog_mesh(s: *mut Scene, o: *mut Json, w: *mut Json, base: f64) {
+    if let Some(scene) = std::ptr::NonNull::new(s) {
+        // SAFETY: the caller keeps the scene, the item and the wall live.
+        let (mut sink, item, wall) = unsafe {
+            (
+                SceneSink::bind(scene),
+                PlanRef::from_raw(o),
+                PlanRef::from_raw(w),
+            )
+        };
+        draw_catalog_item(&mut sink, item, wall, base);
+    }
 }
 
 fn catalog_vertices(
@@ -1013,41 +889,69 @@ fn catalog_face(face: &[i16], vertices: &[V3], reverse: bool) -> Option<([V3; 3]
     ))
 }
 
-/// Sorts `(key, item)` pairs by key. `total_cmp` keeps the order total even
-/// for NaN keys, so the sort can never panic; equal keys keep input order.
-fn sort_by_key_f64<T: Copy>(items: &mut [(f64, T)]) {
-    items.sort_by(|a, b| a.0.total_cmp(&b.0));
-}
-
-/// Emits a wall piece whose top slopes from `high0` at corners 0 and 3 to
+/// Draws a wall piece whose top slopes from `high0` at corners 0 and 3 to
 /// `high1` at corners 1 and 2.
-///
-/// # Safety
-/// Same contract as [`tri`].
-unsafe fn wall_wedge(
-    s: *mut Scene,
+fn wall_wedge(
+    s: &mut SceneSink<'_>,
     q: [V; 4],
     low: f64,
-    mut high0: f64,
-    mut high1: f64,
-    left: u32,
-    right: u32,
+    [high0, high1]: [f64; 2],
+    [left, right]: [u32; 2],
 ) {
-    high0 = fmax(high0, low);
-    high1 = fmax(high1, low);
-    if fabs(high0 - high1) < 1e-06f64 {
-        block(s, q, low, high0, left, right);
-        return;
+    let high0 = fmax(high0, low);
+    let high1 = fmax(high1, low);
+    if fabs(high0 - high1) < 1e-06 {
+        s.block(q, low, high0, left, right);
+    } else {
+        s.prism(q, low, [high0, high1, high1, high0], left, right);
     }
-    prism(s, q, low, [high0, high1, high1, high0], left, right);
 }
 
 /// Collects the visible area of one wall region instead of drawing it.
-#[derive(Default)]
-struct WallQuery {
-    pub region: *mut Json,
-    pub area: f64,
+struct WallQuery<'q> {
+    region: PlanRef<'q>,
+    area: f64,
 }
+
+/// One wall, with the geometry around it that shapes its pieces.
+#[derive(Clone, Copy)]
+struct WallBody<'w, 'a> {
+    wall: PlanRef<'a>,
+    neighbors: WallSet<'w>,
+    graph: FaceView<'w>,
+    /// The ceilings and roofs that change the height of this wall.
+    profile: &'w [Rise],
+    base: f64,
+}
+
+impl WallBody<'_, '_> {
+    fn half_width(&self) -> f64 {
+        self.wall.num(c"thickness") * 0.5
+    }
+
+    fn identity(&self) -> *mut Json {
+        self.wall.as_ptr().cast_mut()
+    }
+
+    /// Height of the wall at `x`, under the rises that span `region`.
+    fn top(&self, x: f64, region: f64) -> f64 {
+        wall_profile_height(self.wall, self.profile, x, region)
+    }
+}
+
+/// A stretch of a wall from `a` to `b` along its length, limited to a band
+/// between `low` and `high` above its base. The top may slope.
+#[derive(Clone, Copy)]
+struct WallPiece {
+    corners: [V; 4],
+    a: f64,
+    b: f64,
+    low: f64,
+    high: f64,
+    heights: [f64; 2],
+    colors: [u32; 2],
+}
+
 /// Splits a finish span where the sloping wall top crosses `lo` and `hi`.
 /// Returns sorted positions and how many of them are used.
 fn finish_cuts(
@@ -1110,255 +1014,183 @@ fn finish_panel(
     ]
 }
 
-unsafe fn wall_piece(
-    s: *mut Scene,
-    neighbors: WallSet<'_>,
-    mut query: Option<&mut WallQuery>,
-    w: *mut Json,
-    q: [V; 4],
-    base: f64,
-    a: f64,
-    b: f64,
-    low: f64,
-    high: f64,
-    left: u32,
-    right: u32,
-    height0: f64,
-    height1: f64,
+/// The spans of a finish region that fall on one wall piece.
+struct RegionBand {
+    lo: f64,
+    hi: f64,
+    spans: Vec<Range1>,
+}
+
+impl RegionBand {
+    fn new(
+        plan: PlanRef<'_>,
+        body: &WallBody<'_, '_>,
+        piece: &WallPiece,
+        region: PlanRef<'_>,
+    ) -> Option<Self> {
+        let (y0, y1) = (region.num(c"y0"), region.num(c"y1"));
+        let full = region.flag(c"full");
+        let lo = fmax(piece.low, if full { 0. } else { fmin(y0, y1) });
+        let hi = fmin(piece.high, if full { piece.high } else { fmax(y0, y1) });
+        if hi <= lo {
+            return None;
+        }
+        let spans = region_ranges(plan.field(c"walls"), body.wall, region, &piece.corners);
+        (!spans.is_empty()).then_some(Self { lo, hi, spans })
+    }
+
+    /// Visit each visible panel with its two ends along the wall, its bottom
+    /// and the height of its top at both ends.
+    fn visit(&self, base: f64, piece: &WallPiece, mut panel: impl FnMut([f64; 2], f64, [f64; 2])) {
+        let &WallPiece { a, b, .. } = piece;
+        let [height0, height1] = piece.heights;
+        let slope = (height1 - height0) / (b - a);
+        let z = base + self.lo;
+        for &span in &self.spans {
+            let (cuts, used) = finish_cuts(span, a, height0, slope, self.lo, self.hi);
+            for pair in cuts[..used].windows(2) {
+                let (x, y) = (pair[0], pair[1]);
+                let tops = [x, y].map(|t| {
+                    base + clamp(height0 + slope * (clamp(t, a, b) - a), self.lo, self.hi)
+                });
+                if fmax(tops[0], tops[1]) <= z + 0.001 || y - x < 0.001 {
+                    continue;
+                }
+                panel([x, y], z, tops);
+            }
+        }
+    }
+}
+
+/// Draws the body of a wall piece, with its lower section and cap when it
+/// has them. Returns the offsets of the finished faces from the wall line.
+fn wall_layers<'a>(s: &mut SceneSink<'a>, body: &WallBody<'_, 'a>, piece: &WallPiece) -> [f64; 2] {
+    let &WallBody {
+        wall,
+        neighbors,
+        base,
+        ..
+    } = body;
+    let &WallPiece { a, b, low, .. } = piece;
+    let plan = s.plan();
+    let width = wall.num(c"thickness");
+    let mut faces = [width * 0.5, (-width) * 0.5];
+    let sill = sill_depth_for(plan, wall);
+    let [h0, h1] = piece.heights.map(|h| base + fmin(piece.high, h - sill));
+    let bottom = base + low;
+    let mut upper = bottom;
+    let pony = wall.field(c"pony");
+    if !pony.is_null() && pony.num(c"height") > low {
+        let top = base + pony.num(c"height");
+        let lower = wall_range(plan, wall, WALL_LOWER);
+        faces = [lower.hi, lower.lo];
+        let corners = section_shape(plan, neighbors, wall, WALL_LOWER, a, b);
+        let mut fallback = [11964541, 15131095];
+        if wall.flag(c"reverseLayers") {
+            fallback.reverse();
+        }
+        let left = s.finish(wall, c"lower-left", fallback[0]);
+        let right = s.finish(wall, c"lower-right", fallback[1]);
+        let tops = [fmin(h0, top), fmin(h1, top)];
+        wall_wedge(s, corners, bottom, tops, [left, right]);
+        if pony.flag(c"cap") && fmin(h0, h1) > top {
+            let corners = section_shape(plan, neighbors, wall, WALL_CAP, a, b);
+            let cap = s.finish(wall, c"cap", 13551023);
+            let high = fmin(top + 1.5, fmin(h0, h1));
+            s.block(corners, top, high, cap, cap);
+        }
+        upper = top;
+    }
+    s.with_glass_walls(wall.is(c"typeId", c"glass-wall"), |s| {
+        wall_wedge(s, piece.corners, upper, [h0, h1], piece.colors);
+    });
+    faces
+}
+
+/// Draws the finish panels that cover parts of one wall piece.
+fn wall_panels<'a>(
+    s: &mut SceneSink<'a>,
+    body: &WallBody<'_, 'a>,
+    piece: &WallPiece,
+    [left, right]: [f64; 2],
 ) {
-    if b <= a || high <= low {
+    let wall = body.wall;
+    let half = body.half_width();
+    let normal = perp(unit(wall.direction()));
+    let plan = s.plan();
+    for region in plan.field(c"wallRegions").children() {
+        if !region.is(c"wallId", wall.id()) || !shown(plan, c"wallRegions", region, c"wall-regions")
+        {
+            continue;
+        }
+        let Some(band) = RegionBand::new(plan, body, piece, region) else {
+            continue;
+        };
+        let rgb = s.surface(region, c"face", c"stone-ledgestone", 11377024);
+        let on_right = region.is(c"side", c"right");
+        let offset = if on_right {
+            fmin(right, -half)
+        } else {
+            fmax(left, half)
+        };
+        let back = mul(normal, offset);
+        let front = add(back, mul(normal, if on_right { -0.25 } else { 0.25 }));
+        band.visit(body.base, piece, |ends, z, tops| {
+            let [u, w] = ends.map(|x| wall.along(x));
+            for [p0, p1, p2, p3] in finish_panel(u, w, front, back, z, tops, on_right) {
+                s.quad(p0, p1, p2, p3, rgb);
+            }
+        });
+    }
+}
+
+fn wall_piece<'a>(
+    s: &mut SceneSink<'a>,
+    body: &WallBody<'_, 'a>,
+    piece: &WallPiece,
+    query: Option<&mut WallQuery<'_>>,
+) {
+    if piece.b <= piece.a || piece.high <= piece.low {
         return;
     }
-    let width: f64 = num(w, c"thickness".as_ptr().cast_mut());
-    let mut nl: f64 = width * 0.5f64;
-    let mut nr: f64 = (-width) * 0.5f64;
-    let normal: V = perp(unit(vec(w)));
-    if query.is_none() {
-        let sill0 = sill_depth_for(PlanRef::from_raw((*s).plan), PlanRef::from_raw(w));
-        let h0: f64 = base + fmin(high, height0 - sill0);
-        let h1: f64 = base + fmin(high, height1 - sill0);
-        let bottom: f64 = base + low;
-        let mut upper: f64 = bottom;
-        let pony: *mut Json = get(w, c"pony".as_ptr().cast_mut());
-        if !pony.is_null() && num(pony, c"height".as_ptr().cast_mut()) > low {
-            let top: f64 = base + num(pony, c"height".as_ptr().cast_mut());
-            let lower = wall_range(
-                PlanRef::from_raw((*s).plan),
-                PlanRef::from_raw(w),
-                WALL_LOWER,
-            );
-            let reverse: bool = flag(w, c"reverseLayers".as_ptr().cast_mut());
-            nl = lower.hi;
-            nr = lower.lo;
-            let p = section_shape(
-                PlanRef::from_raw((*s).plan),
-                neighbors,
-                PlanRef::from_raw(w),
-                WALL_LOWER,
-                a,
-                b,
-            );
-            let lower_left: u32 = finish(
-                s,
-                w,
-                c"lower-left".as_ptr().cast_mut(),
-                (if (reverse as i32) != 0 {
-                    15131095
-                } else {
-                    11964541
-                }) as u32,
-            );
-            let lower_right: u32 = finish(
-                s,
-                w,
-                c"lower-right".as_ptr().cast_mut(),
-                (if (reverse as i32) != 0 {
-                    11964541
-                } else {
-                    15131095
-                }) as u32,
-            );
-            wall_wedge(
-                s,
-                p,
-                bottom,
-                fmin(h0, top),
-                fmin(h1, top),
-                lower_left,
-                lower_right,
-            );
-            if (flag(pony, c"cap".as_ptr().cast_mut()) as i32) != 0 && fmin(h0, h1) > top {
-                let p = section_shape(
-                    PlanRef::from_raw((*s).plan),
-                    neighbors,
-                    PlanRef::from_raw(w),
-                    WALL_CAP,
-                    a,
-                    b,
-                );
-                let cap0: u32 = finish(s, w, c"cap".as_ptr().cast_mut(), 13551023u32);
-                block(s, p, top, fmin(top + 1.5f64, fmin(h0, h1)), cap0, cap0);
-            }
-            upper = top;
+    if let Some(query) = query {
+        if let Some(band) = RegionBand::new(s.plan(), body, piece, query.region) {
+            band.visit(body.base, piece, |[x, y], z, tops| {
+                query.area += (y - x) * ((tops[0] - z) + (tops[1] - z)) * 0.5;
+            });
         }
-        let saved = (*s).triangle;
-        if (is(
-            w,
-            c"typeId".as_ptr().cast_mut(),
-            c"glass-wall".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && !(*s).glass.is_null()
-        {
-            (*s).triangle = (*s).glass;
-        }
-        wall_wedge(s, q, upper, h0, h1, left, right);
-        (*s).triangle = saved;
+        return;
     }
-    let regions: *mut Json = get((*s).plan, c"wallRegions".as_ptr().cast_mut());
-    let region_count: i32 = if query.is_some() { 1 } else { count(regions) };
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < region_count {
-            {
-                let r: *mut Json = if let Some(query) = query.as_deref() {
-                    query.region
-                } else {
-                    at(regions, i)
-                };
-                if query.is_none()
-                    && (!is(r, c"wallId".as_ptr().cast_mut(), id(w))
-                        || !object_visible((*s).plan, r, c"wall-regions".as_ptr().cast_mut(), true))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let full: bool = flag(r, c"full".as_ptr().cast_mut());
-                let right0: bool = is(r, c"side".as_ptr().cast_mut(), c"right".as_ptr().cast_mut());
-                let lo: f64 = fmax(
-                    low,
-                    if (full as i32) != 0 {
-                        0.0f64
-                    } else {
-                        fmin(
-                            num(r, c"y0".as_ptr().cast_mut()),
-                            num(r, c"y1".as_ptr().cast_mut()),
-                        )
-                    },
-                );
-                let hi: f64 = fmin(
-                    high,
-                    if (full as i32) != 0 {
-                        high
-                    } else {
-                        fmax(
-                            num(r, c"y0".as_ptr().cast_mut()),
-                            num(r, c"y1".as_ptr().cast_mut()),
-                        )
-                    },
-                );
-                if hi <= lo {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let spans = region_ranges(
-                    PlanRef::from_raw((*s).plan).field(c"walls"),
-                    PlanRef::from_raw(w),
-                    PlanRef::from_raw(r),
-                    &q,
-                );
-                if spans.is_empty() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mat: u32 = if query.is_some() {
-                    0u32
-                } else {
-                    surface_finish(
-                        s,
-                        r,
-                        c"face".as_ptr().cast_mut(),
-                        c"stone-ledgestone".as_ptr().cast_mut(),
-                        11377024u32,
-                    )
-                };
-                let face_offset: f64 = if (right0 as i32) != 0 {
-                    fmin(nr, (-width) * 0.5f64)
-                } else {
-                    fmax(nl, width * 0.5f64)
-                };
-                let back: V = mul(normal, face_offset);
-                let front: V = add(
-                    back,
-                    mul(
-                        normal,
-                        if (right0 as i32) != 0 {
-                            (-0.25f64)
-                        } else {
-                            0.25f64
-                        },
-                    ),
-                );
-                let slope: f64 = (height1 - height0) / (b - a);
-                for &span in &spans {
-                    let (cuts, used) = finish_cuts(span, a, height0, slope, lo, hi);
-                    for pair in cuts[..used].windows(2) {
-                        let (x, y) = (pair[0], pair[1]);
-                        let z: f64 = base + lo;
-                        let tops = [x, y]
-                            .map(|t| base + clamp(height0 + slope * (clamp(t, a, b) - a), lo, hi));
-                        if fmax(tops[0], tops[1]) <= z + 0.001f64 || y - x < 0.001f64 {
-                            continue;
-                        }
-                        if let Some(query) = query.as_deref_mut() {
-                            query.area += (y - x) * ((tops[0] - z) + (tops[1] - z)) * 0.5f64;
-                            continue;
-                        }
-                        let panel =
-                            finish_panel(along(w, x), along(w, y), front, back, z, tops, right0);
-                        for [p0, p1, p2, p3] in panel {
-                            quad(s, p0, p1, p2, p3, mat);
-                        }
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
+    let faces = wall_layers(s, body, piece);
+    wall_panels(s, body, piece, faces);
 }
 
 /// Most rises one level may collect.
 const RISE_LIMIT: usize = 65536;
 
-/// # Safety
-/// `wall` must be a live wall.
-unsafe fn add_profile(
+/// The wall is kept as an identity only. Rule 0 is a ceiling, which only
+/// counts where it raises the wall. Other rules are roofs.
+fn add_profile(
     all: &mut Vec<Rise>,
-    wall: *mut Json,
-    a: f64,
-    b: f64,
-    za: f64,
-    zb: f64,
+    wall: PlanRef<'_>,
+    [a, b]: [f64; 2],
+    [za, zb]: [f64; 2],
     rule: i32,
 ) {
     if b < a {
-        add_profile(all, wall, b, a, zb, za, rule);
+        add_profile(all, wall, [b, a], [zb, za], rule);
         return;
     }
-    if b - a < 1e-06f64
-        || (rule == 0 && za <= wall_top(wall, a) + 0.0001f64 && zb <= wall_top(wall, b) + 0.0001f64)
+    if b - a < 1e-06
+        || (rule == 0
+            && za <= wall_height_at(wall, a) + 0.0001
+            && zb <= wall_height_at(wall, b) + 0.0001)
         || all.len() >= RISE_LIMIT
     {
         return;
     }
     all.push(Rise {
-        wall,
+        wall: wall.as_ptr().cast_mut(),
         a,
         b,
         start: za,
@@ -1367,166 +1199,82 @@ unsafe fn add_profile(
     });
 }
 
-unsafe fn wall_rise(all: &mut Vec<Rise>, wall: *mut Json, a: f64, b: f64, za: f64, zb: f64) {
-    add_profile(all, wall, a, b, za, zb, 0);
+/// Whether a wall stays at its own height under a roof above it.
+fn roof_skips_wall(wall: PlanRef<'_>) -> bool {
+    wall.is_null()
+        || wall.has(c"heightB")
+        || matches!(
+            wall.text(c"kind").to_bytes(),
+            b"foundation" | b"divider" | b"railing" | b"deck-railing"
+        )
 }
 
-unsafe fn roof_profiles(p: *mut Json, index: i32, f: *mut Faces, rises: &mut Vec<Rise>) {
-    let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let level: *mut Json = at(levels, index);
-    if count(planes) == 0 {
+/// A plane of the main roof, rather than one of a dormer or a return.
+fn main_roof_plane(plane: PlanRef<'_>, level: PlanRef<'_>) -> bool {
+    plane.is(c"levelId", level.id()) && !plane.has(c"dormerId") && !plane.has(c"returnOf")
+}
+
+/// Collects the roof heights over the outside walls of one level, and over
+/// any other wall that asks to follow the roof.
+fn roof_profiles(plan: PlanRef<'_>, index: i32, graph: FaceView<'_>, rises: &mut Vec<Rise>) {
+    let planes = plan.field(c"roofPlanes");
+    if planes.count() == 0 {
         return;
     }
-    let mut own: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(planes) {
-            {
-                let r: *mut Json = at(planes, i);
-                if (is(r, c"levelId".as_ptr().cast_mut(), id(level)) as i32) != 0
-                    && get(r, c"dormerId".as_ptr().cast_mut()).is_null()
-                    && get(r, c"returnOf".as_ptr().cast_mut()).is_null()
-                {
-                    own = true;
-                    break 'cycle1;
-                }
-            }
-            i += 1;
+    let levels = plan.field(c"levels");
+    let level = levels.at(index);
+    let own = planes.children().any(|r| main_roof_plane(r, level));
+    let roof_level = if own { level } else { levels.at(index - 1) };
+    if roof_level.is_null() {
+        return;
+    }
+    let walls = plan.field(c"walls");
+    for e in graph.edges() {
+        let wall = walls.resolve_child(e.wall);
+        let options = wall.field(c"roof");
+        let exterior = (e.left < 0) != (e.right < 0);
+        let knee = options.flag(c"knee");
+        let lower = || wall.num(c"height") < level.num(c"height") - 1.;
+        if roof_skips_wall(wall) || (!knee && (!own || !exterior || lower())) {
+            continue;
         }
-    }
-    let rooflevel: *mut Json = if (own as i32) != 0 {
-        level
-    } else {
-        at(levels, index - 1)
-    };
-    if rooflevel.is_null() {
-        return;
-    }
-    let edges = face_edges(f);
-    {
-        let mut i: usize = 0;
-        'cycle2: while i < edges.len() {
-            {
-                let e: Stretch = edges[i];
-                let w: *mut Json = e.wall;
-                let opt: *mut Json = get(w, c"roof".as_ptr().cast_mut());
-                let exterior: bool = (((e.left < 0) as i32) != ((e.right < 0) as i32));
-                let knee: bool = flag(opt, c"knee".as_ptr().cast_mut());
-                if (w.is_null()
-                    || !get(w, c"heightB".as_ptr().cast_mut()).is_null()
-                    || (is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"foundation".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || (is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"divider".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || (is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"railing".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || (is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"deck-railing".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || (!knee
-                        && (!own
-                            || !exterior
-                            || num(w, c"height".as_ptr().cast_mut())
-                                < num(level, c"height".as_ptr().cast_mut()) - 1.0f64)))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let u: V = unit(vec(w));
-                let a: V = pt(w, c"a".as_ptr().cast_mut());
-                let normal: V = mul(perp(u), num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64);
-                let xa: f64 = dot(sub(e.a, a), u);
-                let xb: f64 = dot(sub(e.b, a), u);
-                let lo: f64 = fmin(xa, xb);
-                let hi: f64 = fmax(xa, xb);
-                let start: usize = rises.len();
-                let mut cut: bool = (knee as i32) != 0
-                    || (flag(opt, c"extendDown".as_ptr().cast_mut()) as i32) != 0;
-                {
-                    let mut j: i32 = 0;
-                    'cycle3: while j < count(planes) {
-                        {
-                            let r: *mut Json = at(planes, j);
-                            if !is(r, c"levelId".as_ptr().cast_mut(), id(rooflevel))
-                                || !get(r, c"returnOf".as_ptr().cast_mut()).is_null()
-                                || !get(r, c"dormerId".as_ptr().cast_mut()).is_null()
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let clip: *mut Json = get(r, c"clipWalls".as_ptr().cast_mut());
-                            {
-                                let mut k: i32 = 0;
-                                while k < count(clip) {
-                                    if strcmp(str(at(clip, k)), id(w)) == 0 {
-                                        cut = true;
-                                    }
-                                    k += 1;
-                                }
-                            }
-                            {
-                                let mut side: i32 = -1i32;
-                                while side <= 1 {
-                                    {
-                                        let origin: V = add(a, mul(normal, side as f64));
-                                        let ring = get(r, c"outline".as_ptr().cast_mut());
-                                        for span in ring_intervals(
-                                            PlanRef::from_raw(ring),
-                                            origin,
-                                            u,
-                                            lo,
-                                            hi,
-                                            256,
-                                        ) {
-                                            let (x, y) = (span.lo, span.hi);
-                                            let base: f64 =
-                                                num(level, c"elevation".as_ptr().cast_mut())
-                                                    + num(r, c"thickness".as_ptr().cast_mut());
-                                            let z0: f64 = roof_z(r, add(origin, mul(u, x))) - base;
-                                            let z1: f64 = roof_z(r, add(origin, mul(u, y))) - base;
-                                            add_profile(rises, w, x, y, z0, z1, 1);
-                                        }
-                                    }
-                                    side += 2;
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if cut {
-                    for rise in &mut rises[start..] {
-                        rise.rule = 2;
-                    }
+        let u = unit(wall.direction());
+        let a = wall.point(c"a");
+        let normal = mul(perp(u), wall.num(c"thickness") * 0.5);
+        let xa = dot(sub(e.a, a), u);
+        let xb = dot(sub(e.b, a), u);
+        let (lo, hi) = (fmin(xa, xb), fmax(xa, xb));
+        let start = rises.len();
+        let mut cut = knee || options.flag(c"extendDown");
+        for plane in planes
+            .children()
+            .filter(|&r| main_roof_plane(r, roof_level))
+        {
+            cut |= plane
+                .field(c"clipWalls")
+                .children()
+                .any(|id| id.as_text() == wall.id());
+            let base = level.num(c"elevation") + plane.num(c"thickness");
+            for side in [-1., 1.] {
+                let origin = add(a, mul(normal, side));
+                for span in ring_intervals(plane.field(c"outline"), origin, u, lo, hi, 256) {
+                    let ends = [span.lo, span.hi];
+                    let heights =
+                        ends.map(|x| roof_elevation(plane, add(origin, mul(u, x))) - base);
+                    add_profile(rises, wall, ends, heights, 1);
                 }
             }
-            i += 1;
+        }
+        if cut {
+            for rise in &mut rises[start..] {
+                rise.rule = 2;
+            }
         }
     }
 }
 
 fn rise_at(r: Rise, x: f64) -> f64 {
-    return r.start + ((r.end - r.start) * (x - r.a)) / (r.b - r.a);
+    r.start + ((r.end - r.start) * (x - r.a)) / (r.b - r.a)
 }
 
 /// Orders rises by wall address, then by start distance, so every wall's
@@ -1549,6 +1297,7 @@ unsafe fn rise_slice<'a>(p: Profiles) -> &'a [Rise] {
 }
 
 /// Where the rises of wall `w` sit in a list sorted with [`rise_order`].
+/// The wall is an identity, and its address is never followed.
 fn wall_run(rises: &[Rise], w: *mut Json) -> std::ops::Range<usize> {
     let lo = rises.partition_point(|r| (r.wall as usize) < (w as usize));
     let len = rises[lo..].iter().take_while(|r| r.wall == w).count();
@@ -1563,13 +1312,13 @@ fn wall_run(rises: &[Rise], w: *mut Json) -> std::ops::Range<usize> {
 #[no_mangle]
 pub unsafe extern "C" fn wall_profile(all: Profiles, w: *mut Json) -> Profiles {
     // SAFETY: guaranteed by the caller.
-    let run = wall_run(unsafe { rise_slice(all) }, w);
+    let rises = unsafe { rise_slice(all) };
+    let run = &rises[wall_run(rises, w)];
     Profiles {
         items: if run.is_empty() {
-            null_mut::<Rise>()
+            null_mut()
         } else {
-            // SAFETY: the run lies inside the list, so the offset does too.
-            unsafe { all.items.add(run.start) }
+            run.as_ptr().cast_mut()
         },
         n: run.len() as i32,
         capacity: 0,
@@ -1619,60 +1368,19 @@ pub unsafe extern "C" fn top_at(w: *mut Json, profile: Profiles, x: f64, region:
     unsafe { wall_profile_height(PlanRef::from_raw(w), rise_slice(profile), x, region) }
 }
 
-unsafe fn profiled_wall(
-    s: *mut Scene,
-    neighbors: WallSet<'_>,
-    mut query: Option<&mut WallQuery>,
-    w: *mut Json,
-    profile: &[Rise],
-    ends: [V; 4],
-    base: f64,
-    a: f64,
-    b: f64,
-    low: f64,
-    high: f64,
-    left: u32,
-    right: u32,
-) {
-    if b - a < 1e-06f64 || high <= low {
-        return;
-    }
-    let sections: bool = (shared_side((*s).faces, w, true) as i32) != 0
-        || (shared_side((*s).faces, w, false) as i32) != 0;
-    if profile.is_empty() && !sections {
-        wall_piece(
-            s,
-            neighbors,
-            query,
-            w,
-            ends,
-            base,
-            a,
-            b,
-            low,
-            high,
-            left,
-            right,
-            wall_top(w, a),
-            wall_top(w, b),
-        );
-        return;
-    }
-    let edges = face_edges((*s).faces);
-    let capacity: i32 = profile.len() as i32 * 4
-        + 2
-        + (if (sections as i32) != 0 {
-            (edges.len() as i32 * 2)
-        } else {
-            0
-        });
-    let mut cuts: Vec<f64> = Vec::with_capacity(usize::try_from(capacity).unwrap_or(0));
-    cuts.push(a);
-    cuts.push(b);
+/// Sorted positions from `a` to `b` where the top or the finish of a wall
+/// changes. `sections` adds the ends of every room along the wall.
+fn profile_cuts(body: &WallBody<'_, '_>, a: f64, b: f64, sections: bool) -> Vec<f64> {
+    let wall = body.wall;
+    let profile = body.profile;
+    let edges = body.graph.edges();
+    let capacity = profile.len() * 4 + 2 + if sections { edges.len() * 2 } else { 0 };
+    let mut cuts: Vec<f64> = Vec::with_capacity(capacity);
+    cuts.extend([a, b]);
     if sections {
-        let dir: V = unit(vec(w));
-        let start: V = pt(w, c"a".as_ptr().cast_mut());
-        for e in edges.iter().filter(|e| e.wall == w) {
+        let dir = unit(wall.direction());
+        let start = wall.point(c"a");
+        for e in edges.iter().filter(|e| e.wall == body.identity()) {
             for p in [e.a, e.b] {
                 let t = dot(sub(p, start), dir);
                 if t > a && t < b {
@@ -1681,7 +1389,14 @@ unsafe fn profiled_wall(
             }
         }
     }
-    let total = profile.len() as i32;
+    let own = Rise {
+        wall: body.identity(),
+        a,
+        b,
+        start: wall_height_at(wall, a),
+        end: wall_height_at(wall, b),
+        rule: 0,
+    };
     for (i, &r) in profile.iter().enumerate() {
         if r.a >= b {
             break;
@@ -1695,122 +1410,791 @@ unsafe fn profiled_wall(
         if r.b < b {
             cuts.push(r.b);
         }
-        let room = capacity - 2 * (total - i as i32);
-        for j in (0..=i).rev() {
-            if cuts.len() as i32 >= room {
+        // Keep room for the ends of every rise that is still to come.
+        let room = capacity - 2 * (profile.len() - i);
+        for &t in std::iter::once(&own).chain(profile[..i].iter().rev()) {
+            if cuts.len() >= room {
                 break;
             }
-            let t: Rise = if j == i {
-                Rise {
-                    wall: w,
-                    a: a,
-                    b: b,
-                    start: wall_top(w, a),
-                    end: wall_top(w, b),
-                    ..Default::default()
-                }
-            } else {
-                profile[j]
-            };
-            let x: f64 = fmax(a, fmax(r.a, t.a));
-            let y: f64 = fmin(b, fmin(r.b, t.b));
+            let x = fmax(a, fmax(r.a, t.a));
+            let y = fmin(b, fmin(r.b, t.b));
             if y <= x {
                 continue;
             }
-            let dx: f64 = rise_at(r, x) - rise_at(t, x);
-            let dy: f64 = rise_at(r, y) - rise_at(t, y);
-            if dx * dy < 0.0f64 {
+            let dx = rise_at(r, x) - rise_at(t, x);
+            let dy = rise_at(r, y) - rise_at(t, y);
+            if dx * dy < 0.0 {
                 cuts.push(x + (dx * (y - x)) / (dx - dy));
             }
         }
     }
     cuts.sort_by(f64::total_cmp);
-    let side: V = mul(
-        perp(unit(vec(w))),
-        num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64,
-    );
-    {
-        for span in cuts.windows(2) {
-            {
-                let (x, y) = (span[0], span[1]);
-                let mid: f64 = (x + y) * 0.5f64;
-                if y - x < 1e-06f64 {
-                    continue;
-                }
-                let h0: f64 = profile_top(wall_top(w, x), profile, x, mid);
-                let h1: f64 = profile_top(wall_top(w, y), profile, y, mid);
-                let start: V = along(w, x);
-                let end: V = along(w, y);
-                let part: [V; 4] = [
-                    if x == a { ends[0] } else { add(start, side) },
-                    if y == b { ends[1] } else { add(end, side) },
-                    if y == b { ends[2] } else { sub(end, side) },
-                    if x == a { ends[3] } else { sub(start, side) },
-                ];
-                let mut pair: [u32; 2] = [left, right];
-                if (sections as i32) != 0 && query.is_none() {
-                    {
-                        let mut side0: i32 = 0;
-                        while side0 < 2 {
-                            {
-                                let is_left: bool = side0 == 0;
-                                let mut slot: [i8; 128] = [0; 128];
-                                let room: i32 = side_room((*s).faces, w, is_left, along(w, mid));
-                                face_slot((*s).faces, w, is_left, room, &raw mut slot as *mut i8);
-                                let mut section: Scene = *s;
-                                section.room = room;
-                                pair[side0 as usize] = finish(
-                                    &raw mut section,
-                                    w,
-                                    &raw mut slot as *mut i8,
-                                    (if (is(
-                                        w,
-                                        c"kind".as_ptr().cast_mut(),
-                                        c"foundation".as_ptr().cast_mut(),
-                                    ) as i32)
-                                        != 0
-                                    {
-                                        11184294
-                                    } else {
-                                        16052454
-                                    }) as u32,
-                                );
-                            }
-                            side0 += 1;
-                        }
-                    }
-                }
-                wall_piece(
-                    s,
-                    neighbors,
-                    query.as_deref_mut(),
-                    w,
-                    part,
-                    base,
-                    x,
-                    y,
-                    low,
-                    high,
-                    pair[0],
-                    pair[1],
-                    h0,
-                    h1,
-                );
-            }
+    cuts
+}
+
+/// Draws one stretch of a wall up to its ceilings and roof, or measures a
+/// region on it. The heights in `piece` come from the wall itself.
+fn profiled_wall<'a>(
+    s: &mut SceneSink<'a>,
+    body: &WallBody<'_, 'a>,
+    piece: WallPiece,
+    mut query: Option<&mut WallQuery<'_>>,
+) {
+    let WallPiece { a, b, .. } = piece;
+    if b - a < 1e-06 || piece.high <= piece.low {
+        return;
+    }
+    let wall = body.wall;
+    let edges = body.graph.edges();
+    let sections = [true, false]
+        .iter()
+        .any(|&left| several_rooms(edges, body.identity(), left));
+    if body.profile.is_empty() && !sections {
+        let heights = [a, b].map(|x| wall_height_at(wall, x));
+        wall_piece(s, body, &WallPiece { heights, ..piece }, query);
+        return;
+    }
+    let side = mul(perp(unit(wall.direction())), body.half_width());
+    let ends = piece.corners;
+    let fallback = if wall.is(c"kind", c"foundation") {
+        11184294
+    } else {
+        16052454
+    };
+    for span in profile_cuts(body, a, b, sections).windows(2) {
+        let (x, y) = (span[0], span[1]);
+        let mid = (x + y) * 0.5;
+        if y - x < 1e-06 {
+            continue;
         }
+        let heights = [body.top(x, mid), body.top(y, mid)];
+        let start = wall.along(x);
+        let end = wall.along(y);
+        let corners = [
+            if x == a { ends[0] } else { add(start, side) },
+            if y == b { ends[1] } else { add(end, side) },
+            if y == b { ends[2] } else { sub(end, side) },
+            if x == a { ends[3] } else { sub(start, side) },
+        ];
+        let colors = if sections && query.is_none() {
+            [true, false].map(|left| {
+                let room = nearest_room(edges, body.identity(), left, wall.along(mid));
+                s.wall_finish(wall, body.graph, left, room, fallback)
+            })
+        } else {
+            piece.colors
+        };
+        let part = WallPiece {
+            corners,
+            a: x,
+            b: y,
+            heights,
+            colors,
+            ..piece
+        };
+        wall_piece(s, body, &part, query.as_deref_mut());
     }
 }
 
+/// The one place where geometry meets the native scene. [`SceneSink`] and
+/// [`SceneOutput`] are bound once, under a documented contract, and then
+/// let the rest of the model code stay in safe Rust.
+///
+/// No method keeps a Rust reference to the scene while a callback or a
+/// native model pass runs, since either may reach the scene through its
+/// user context. Header fields are copied out or written back instead.
 mod output {
     use super::*;
+    use std::ffi::CStr;
+    use std::marker::PhantomData;
+    use std::ptr::NonNull;
+
+    /// The native scene borrows these records only during synchronous model
+    /// generation. Drop restores the caller's slots before releasing storage.
+    struct SceneGeometry {
+        // A callback can reach this same scene through its user context.
+        // Never hold a Rust reference to the scene across that callback.
+        scene: NonNull<Scene>,
+        stacks: Vec<Chimney>,
+        previous: (*mut Chimney, i32),
+        owned_ground: Option<TerrainOwner>,
+    }
+
+    impl SceneGeometry {
+        /// # Safety
+        /// The plan and catalogs stay live and terrain access is on the editor
+        /// thread or a private render job. Callbacks may read the geometry but
+        /// must not free it, keep pointers to it or replace the ownership slots.
+        /// The scene must stay at the same address until the guard drops,
+        /// with nested guards dropped in reverse order on this thread.
+        unsafe fn bind(mut ptr: NonNull<Scene>, terrain: bool) -> Self {
+            // SAFETY: only borrow the scene to install the owned geometry.
+            let scene = unsafe { ptr.as_mut() };
+            // SAFETY: the caller keeps the drawing readable for this pass.
+            let mut stacks = unsafe { scene_chimneys(scene) };
+            let owned_ground = if terrain && scene.ground.is_null() && !scene.framing {
+                // SAFETY: the caller grants terrain access on this thread.
+                unsafe { acquire_terrain(PlanRef::from_raw(scene.plan)) }
+            } else {
+                None
+            };
+            let previous = (scene.stacks, scene.nstacks);
+            scene.nstacks = stacks.len() as i32;
+            scene.stacks = if stacks.is_empty() {
+                null_mut()
+            } else {
+                stacks.as_mut_ptr()
+            };
+            if let Some(field) = &owned_ground {
+                scene.ground = field.as_ptr();
+            }
+            Self {
+                scene: ptr,
+                stacks,
+                previous,
+                owned_ground,
+            }
+        }
+    }
+
+    impl Drop for SceneGeometry {
+        fn drop(&mut self) {
+            // SAFETY: the scene outlives this guard and no callback is active.
+            let scene = unsafe { self.scene.as_mut() };
+            (scene.stacks, scene.nstacks) = self.previous;
+            if self.owned_ground.is_some() {
+                // Detach before the last Rust owner can release the field.
+                scene.ground = null_mut();
+            }
+        }
+    }
+
+    /// Puts one field of the scene header back when a scope ends, also after
+    /// an early return.
+    struct Restore<T: Copy + 'static> {
+        scene: NonNull<Scene>,
+        field: fn(&mut Scene) -> &mut T,
+        previous: T,
+    }
+
+    impl<T: Copy> Drop for Restore<T> {
+        fn drop(&mut self) {
+            // SAFETY: only a bound sink makes this guard, and the guard never
+            // leaves the sink method that made it. No callback is active.
+            *(self.field)(unsafe { self.scene.as_mut() }) = self.previous;
+        }
+    }
+
+    /// Exclusive, synchronous drawing access to one native scene.
+    ///
+    /// The material book can keep the owner of a finish after drawing, so
+    /// every owner must live for `'a`, the lifetime of the drawing itself.
+    /// The lifetime is invariant, which keeps the compiler from shortening
+    /// it to accept a node of some temporary tree.
+    pub(super) struct SceneSink<'a> {
+        scene: NonNull<Scene>,
+        plan: PlanRef<'a>,
+        framing: bool,
+        /// Set while glass panes are drawn. Panes use the glass sink and are
+        /// never counted as solids for section cuts.
+        glazing: bool,
+        owners: PhantomData<fn(PlanRef<'a>) -> PlanRef<'a>>,
+    }
+
+    impl<'a> SceneSink<'a> {
+        /// # Safety
+        /// The scene, its drawing, libraries, level, book and terrain satisfy
+        /// the [`scene_build`] contract until the sink is dropped, and `'a`
+        /// does not outlive the drawing or the libraries. The book, when
+        /// there is one, is not used after the drawing is released. Both
+        /// triangle sinks and the part callback accept the scene's `user`
+        /// context. Callbacks run on this thread. They may read the scene or
+        /// draw another one, but never free or edit the drawing, the header
+        /// or any geometry that the header points to.
+        pub(super) unsafe fn bind(scene: NonNull<Scene>) -> Self {
+            // SAFETY: the header is live and no reference to it remains.
+            let (plan, framing) = unsafe {
+                let header = scene.as_ref();
+                (PlanRef::from_raw(header.plan), header.framing)
+            };
+            Self {
+                scene,
+                plan,
+                framing,
+                glazing: false,
+                owners: PhantomData,
+            }
+        }
+
+        /// Copy something out of the header. Readers are short closures in
+        /// this module and never start a callback.
+        fn header<R>(&self, read: impl FnOnce(&Scene) -> R) -> R {
+            // SAFETY: bind keeps the header live, and the reference ends
+            // before any callback can run.
+            read(unsafe { self.scene.as_ref() })
+        }
+
+        /// Update the header between callbacks, as with [`Self::header`].
+        fn edit<R>(&mut self, write: impl FnOnce(&mut Scene) -> R) -> R {
+            // SAFETY: bind grants exclusive access between callbacks, and
+            // the reference ends before the next one can run.
+            write(unsafe { self.scene.as_mut() })
+        }
+
+        /// Change a header field until the returned guard drops.
+        fn hold<T: Copy>(&mut self, field: fn(&mut Scene) -> &mut T, value: T) -> Restore<T> {
+            Restore {
+                scene: self.scene,
+                field,
+                previous: self.edit(|scene| std::mem::replace(field(scene), value)),
+            }
+        }
+
+        pub(super) fn plan(&self) -> PlanRef<'a> {
+            self.plan
+        }
+
+        pub(super) fn framing(&self) -> bool {
+            self.framing
+        }
+
+        pub(super) fn level(&self) -> PlanRef<'a> {
+            // SAFETY: the level belongs to the drawing, or is null.
+            unsafe { PlanRef::from_raw(self.header(|scene| scene.level)) }
+        }
+
+        /// The highest level to draw. It is null when there is no limit.
+        pub(super) fn top_level(&self) -> PlanRef<'a> {
+            // SAFETY: the caller's level belongs to the drawing, or is null.
+            unsafe { PlanRef::from_raw(self.header(|scene| scene.top_level)) }
+        }
+
+        /// The identifier of the only level to draw, if there is one.
+        pub(super) fn only_level(&self) -> Option<&'a CStr> {
+            let name = self.header(|scene| scene.only_level);
+            // SAFETY: a non-null filter is terminated and outlives the pass.
+            (!name.is_null()).then(|| unsafe { CStr::from_ptr(name) })
+        }
+
+        /// The identifier of the level where a floor plan cuts the model.
+        pub(super) fn cut_floor(&self) -> Option<&'a CStr> {
+            let name = self.header(|scene| scene.cut_floor);
+            // SAFETY: a non-null filter is terminated and outlives the pass.
+            (!name.is_null()).then(|| unsafe { CStr::from_ptr(name) })
+        }
+
+        /// Walls that show only their openings, keyed by wall identifier.
+        pub(super) fn opening_hosts(&self) -> PlanRef<'a> {
+            // SAFETY: the optional map stays readable for the whole pass.
+            unsafe { PlanRef::from_raw(self.header(|scene| scene.opening_hosts)) }
+        }
+
+        /// The camera position when walls that face it should be left out.
+        pub(super) fn facing_camera(&self) -> Option<V> {
+            self.header(|scene| scene.hide_facing.then_some(scene.camera))
+        }
+
+        pub(super) fn draws_ceilings(&self) -> bool {
+            self.header(|scene| scene.ceilings)
+        }
+
+        pub(super) fn omits_roofs(&self) -> bool {
+            self.header(|scene| scene.omit_roofs)
+        }
+
+        pub(super) fn set_omit_roofs(&mut self, omit: bool) {
+            self.edit(|scene| scene.omit_roofs = omit);
+        }
+
+        pub(super) fn skips_terrain(&self) -> bool {
+            self.header(|scene| scene.skip_terrain)
+        }
+
+        pub(super) fn library(&self) -> Library {
+            self.header(|scene| scene.lib)
+        }
+
+        /// The node that owns the finishes of an item: its stand-in, when a
+        /// temporary copy is drawn, or else the item itself.
+        pub(super) fn material_owner(&self, item: PlanRef<'a>) -> PlanRef<'a> {
+            // SAFETY: a stand-in belongs to the drawing, or is null.
+            let proxy = unsafe { PlanRef::from_raw(self.header(|scene| scene.proxy)) };
+            if proxy.is_null() {
+                item
+            } else {
+                proxy
+            }
+        }
+
+        /// The height of the landscaped ground, when this scene has one.
+        pub(super) fn landscape_height(&self, at: V) -> Option<f64> {
+            let ground = self.header(|scene| scene.ground);
+            // SAFETY: the shared ground stays live for this pass, and the
+            // view ends here, before any callback can run.
+            let view = unsafe { TerrainView::read(ground.as_ref()?) }?;
+            Some(view.landscape(at))
+        }
+
+        /// The vertices and faces of one catalog mesh.
+        pub(super) fn mesh_words(&self, span: &MeshSpan) -> Option<MeshWords<'a>> {
+            // SAFETY: bind keeps the model buffers of the library unchanged
+            // for `'a`. Decoded stock meshes are shared by reference count.
+            unsafe { span.load(&self.library()) }
+        }
+
+        /// The catalogs behind default materials and cabinet profiles.
+        pub(super) fn lookup(&self) -> SurfaceLookup<'a> {
+            let plan = self.plan.as_ptr().cast_mut();
+            // SAFETY: bind keeps the drawing and both libraries readable.
+            unsafe { SurfaceLookup::read(self.library(), plan) }
+        }
+
+        /// The catalogs of the active scene library, which cabinets use.
+        pub(super) fn active_lookup(&self) -> SurfaceLookup<'a> {
+            // SAFETY: bind keeps the drawing and the scene library readable.
+            unsafe { SurfaceLookup::active(self.plan.as_ptr().cast_mut()) }
+        }
+
+        pub(super) fn set_level(&mut self, level: PlanRef<'a>) {
+            self.edit(|scene| scene.level = level.as_ptr().cast_mut());
+        }
+
+        pub(super) fn set_room(&mut self, room: i32) {
+            self.edit(|scene| scene.room = room);
+        }
+
+        /// Whether the faces that follow belong to a solid that a section
+        /// view should close with a cap.
+        pub(super) fn set_section(&mut self, solid: bool) {
+            self.edit(|scene| scene.section_solid = solid);
+        }
+
+        pub(super) fn with_section<R>(
+            &mut self,
+            solid: bool,
+            draw: impl FnOnce(&mut Self) -> R,
+        ) -> R {
+            let _previous = self.hold(|scene| &mut scene.section_solid, solid);
+            draw(self)
+        }
+
+        /// Draw panes of glass. They go to the glass sink when there is one
+        /// and leave the section counter alone.
+        pub(super) fn with_glazing<R>(&mut self, draw: impl FnOnce(&mut Self) -> R) -> R {
+            let previous = std::mem::replace(&mut self.glazing, true);
+            let result = draw(self);
+            self.glazing = previous;
+            result
+        }
+
+        /// Draw solid faces as glass, for a wall that is made of it. The
+        /// faces still count as solids. Without a glass sink nothing changes.
+        pub(super) fn with_glass_walls<R>(
+            &mut self,
+            glass: bool,
+            draw: impl FnOnce(&mut Self) -> R,
+        ) -> R {
+            let sink = self.header(|scene| scene.glass);
+            let _previous =
+                (glass && !sink.is_null()).then(|| self.hold(|scene| &mut scene.triangle, sink));
+            draw(self)
+        }
+
+        /// Draw faces that are only seen in section. Nothing is drawn when
+        /// the scene has no sink for them.
+        pub(super) fn with_cut_only(&mut self, draw: impl FnOnce(&mut Self)) {
+            let sink = self.header(|scene| scene.cut_only);
+            if !sink.is_null() {
+                let _previous = self.hold(|scene| &mut scene.triangle, sink);
+                draw(self);
+            }
+        }
+
+        /// Detect the rooms of a level, and share them with native model code
+        /// while `draw` runs. The slot is always empty afterwards.
+        pub(super) fn with_rooms<R>(
+            &mut self,
+            level: PlanRef<'a>,
+            draw: impl FnOnce(&mut Self, FaceView<'_>) -> R,
+        ) -> R {
+            // Native passes follow the tag and wall links of these rooms, so
+            // the rooms can only come from the drawing of this scene.
+            let mut found = DetectedFaces::new(self.plan, level.id());
+            let mut slot = self.hold(|scene| &mut scene.faces, found.as_ptr_for_read());
+            slot.previous = null_mut();
+            draw(self, FaceView::detected(&found))
+        }
+
+        /// Find the chimneys, and optionally the ground, for native model
+        /// code to share while `draw` runs.
+        pub(super) fn with_geometry<R>(
+            &mut self,
+            terrain: bool,
+            draw: impl FnOnce(&mut Self, &[Chimney]) -> R,
+        ) -> R {
+            // SAFETY: bind gives this pass the scene, its drawing and its
+            // terrain. The guard drops here, inside any outer guard.
+            let geometry = unsafe { SceneGeometry::bind(self.scene, terrain) };
+            draw(self, &geometry.stacks)
+        }
+
+        /// Draw on behalf of one node of the drawing.
+        pub(super) fn owned_by<R>(
+            &mut self,
+            owner: PlanRef<'a>,
+            draw: impl FnOnce(&mut SceneOutput<'a>) -> R,
+        ) -> R {
+            let sink = Self {
+                owners: PhantomData,
+                ..*self
+            };
+            draw(&mut SceneOutput { sink, owner })
+        }
+
+        /// Announce the object and layer of the faces that follow.
+        pub(super) fn part(&mut self, owner: PlanRef<'a>, layer: &'a CStr) {
+            // SAFETY: bind supplies the callback. The owner is null or part
+            // of the drawing, and the layer name is terminated.
+            unsafe {
+                scene_part(
+                    self.scene.as_ptr(),
+                    owner.as_ptr().cast_mut(),
+                    layer.as_ptr().cast_mut(),
+                );
+            }
+        }
+
+        /// Announce a layer whose faces have no single owner.
+        pub(super) fn layer(&mut self, layer: &'a CStr) {
+            self.part(PlanRef::empty(), layer);
+        }
+
+        /// Start another solid. `always` also counts it outside a section.
+        fn count_cut(&mut self, always: bool) {
+            if self.glazing {
+                return;
+            }
+            self.edit(|scene| {
+                if always || scene.section_solid {
+                    scene.cut_index = scene.cut_index.saturating_add(1);
+                }
+            });
+        }
+
+        /// Give a wall its own section, whatever it draws.
+        pub(super) fn next_solid(&mut self) {
+            self.count_cut(true);
+        }
+
+        /// Count one solid if the faces that follow belong to one.
+        pub(super) fn next_section(&mut self) {
+            self.count_cut(false);
+        }
+
+        /// The color of a named material, or the fallback for none.
+        pub(super) fn named_color(&self, name: &CStr, fallback: u32) -> u32 {
+            // SAFETY: the trees and the terminated name are only read.
+            unsafe {
+                plan_color(
+                    self.library(),
+                    self.plan.as_ptr().cast_mut(),
+                    name.as_ptr().cast_mut(),
+                    fallback,
+                )
+            }
+        }
+
+        /// Look up, and record in the book, the finish of one surface.
+        pub(super) fn surface(
+            &mut self,
+            owner: PlanRef<'a>,
+            slot: &CStr,
+            base: &CStr,
+            fallback: u32,
+        ) -> u32 {
+            // SAFETY: the book retains only the owner, which lives as long as
+            // the drawing. The slot is copied and the base name is read here.
+            // The lookup never calls back into the scene.
+            unsafe {
+                surface_finish(
+                    self.scene.as_ptr(),
+                    owner.as_ptr().cast_mut(),
+                    slot.as_ptr().cast_mut(),
+                    base.as_ptr().cast_mut(),
+                    fallback,
+                )
+            }
+        }
+
+        /// The finish of a surface without a base material of its own.
+        pub(super) fn finish(&mut self, owner: PlanRef<'a>, slot: &CStr, fallback: u32) -> u32 {
+            self.surface(owner, slot, c"", fallback)
+        }
+
+        /// The finish of a surface that has a named default material.
+        pub(super) fn named_finish(
+            &mut self,
+            owner: PlanRef<'a>,
+            slot: &CStr,
+            name: &CStr,
+            fallback: u32,
+        ) -> u32 {
+            let color = self.named_color(name, fallback);
+            self.finish(owner, slot, color)
+        }
+
+        /// The finish of a wall face beside one room.
+        pub(super) fn wall_finish(
+            &mut self,
+            wall: PlanRef<'a>,
+            graph: FaceView<'_>,
+            left: bool,
+            room: i32,
+            fallback: u32,
+        ) -> u32 {
+            let slot = wall_side_slot(self.plan, graph, wall, left, room);
+            let _previous = self.hold(|scene| &mut scene.room, room);
+            self.finish(wall, fixed_cstr(&slot), fallback)
+        }
+
+        /// The finish under a roof plane. A dormer's planes share its soffit.
+        pub(super) fn soffit(&mut self, roof: PlanRef<'a>, fallback: u32) -> u32 {
+            if roof.is_null() {
+                return fallback;
+            }
+            let owner = roof_owner(self.plan, roof);
+            let name = self.plan.settings().text(c"roofSoffitMaterial");
+            self.named_finish(owner, c"soffit", name, 15856105)
+        }
+
+        /// Send one face to a triangle sink. The sink and its context are
+        /// read afresh for each face, and paired for the whole call.
+        fn emit(&mut self, [a, b, c]: [V3; 3], rgb: u32, glass: bool) {
+            let (sink, user) = self.header(|scene| {
+                let sink = if glass && !scene.glass.is_null() {
+                    scene.glass
+                } else {
+                    scene.triangle
+                };
+                (sink, scene.user)
+            });
+            // SAFETY: bind pairs this context with both sinks, and no
+            // reference to the scene is alive while the callback runs.
+            unsafe { sink.emit(user, a, b, c, rgb) };
+        }
+
+        pub(super) fn triangle(&mut self, a: V3, b: V3, c: V3, rgb: u32) {
+            self.emit([a, b, c], rgb, self.glazing);
+        }
+
+        pub(super) fn quad(&mut self, a: V3, b: V3, c: V3, d: V3, rgb: u32) {
+            for [x, y, z] in quad_triangles(a, b, c, d) {
+                self.triangle(x, y, z, rgb);
+            }
+        }
+
+        /// Draw a closed prism, which counts as one solid for section cuts.
+        pub(super) fn prism(
+            &mut self,
+            corners: [V; 4],
+            low: f64,
+            high: [f64; 4],
+            rgb: u32,
+            side: u32,
+        ) {
+            self.count_cut(false);
+            for face in prism_faces(corners, low, high) {
+                let [a, b, c, d] = face.corners;
+                self.quad(a, b, c, d, if face.side { side } else { rgb });
+            }
+        }
+
+        /// Draw a box with four corners, from `low` to `high`.
+        pub(super) fn block(&mut self, corners: [V; 4], low: f64, high: f64, rgb: u32, side: u32) {
+            if high <= low {
+                return;
+            }
+            self.prism(corners, low, [high; 4], rgb, side);
+        }
+
+        pub(super) fn beam(&mut self, a: V, b: V, width: f64, low: f64, high: f64, rgb: u32) {
+            self.block(beam_points(a, b, width), low, high, rgb, rgb);
+        }
+
+        /// Draw a slab with side walls, a top and an underside. It follows
+        /// the roof plane if there is one, or else lies flat at `top`.
+        pub(super) fn slab(
+            &mut self,
+            ring: &[V],
+            top: f64,
+            depth: f64,
+            roof: PlanRef<'a>,
+            rgb: u32,
+        ) {
+            if !(3..=8192).contains(&ring.len()) {
+                return;
+            }
+            self.count_cut(false);
+            let under = self.soffit(roof, rgb);
+            slab_faces(
+                ring,
+                depth,
+                |p| sheet_height(roof, top, p),
+                rgb,
+                under,
+                |[a, b, c], color| self.triangle(a, b, c, color),
+            );
+        }
+
+        pub(super) fn flat_slab(&mut self, ring: &[V], top: f64, depth: f64, rgb: u32) {
+            self.slab(ring, top, depth, PlanRef::empty(), rgb);
+        }
+
+        /// Draw a sheet with its openings cut out. A sheet that cannot be cut
+        /// is drawn as a plain slab.
+        pub(super) fn sheet(
+            &mut self,
+            profile: &SheetProfile<'_>,
+            top: f64,
+            depth: f64,
+            roof: PlanRef<'a>,
+            rgb: u32,
+        ) {
+            self.count_cut(true);
+            self.with_section(depth > 0.001, |s| {
+                let under = s.soffit(roof, rgb);
+                let area = profile.fill_triangles(
+                    depth,
+                    |p| sheet_height(roof, top, p),
+                    rgb,
+                    under,
+                    |[a, b, c], color| s.triangle(a, b, c, color),
+                );
+                if area < 0. {
+                    s.slab(profile.outline, top, depth, roof, rgb);
+                }
+            });
+        }
+
+        pub(super) fn flat_sheet(
+            &mut self,
+            profile: &SheetProfile<'_>,
+            top: f64,
+            depth: f64,
+            rgb: u32,
+        ) {
+            self.sheet(profile, top, depth, PlanRef::empty(), rgb);
+        }
+
+        /* Model code that still lives behind the C ABI in other files. Each
+        call runs under the contract given to bind, which is the contract
+        these passes ask for. None of them keeps the scene pointer. */
+
+        pub(super) fn terrain(&mut self) {
+            let plan = self.plan.as_ptr().cast_mut();
+            // SAFETY: the scene and its ground are bound, with no contours.
+            unsafe {
+                terrain_mesh(plan, self.scene.as_ptr(), None, null_mut());
+                terrain_skirt(self.scene.as_ptr());
+            }
+        }
+
+        pub(super) fn landscape(&mut self) {
+            // SAFETY: the bound scene and its ground are live.
+            unsafe { landscape_model(self.scene.as_ptr()) };
+        }
+
+        pub(super) fn moldings(&mut self) {
+            // SAFETY: the bound scene shares its current rooms.
+            unsafe { molding_model(self.scene.as_ptr()) };
+        }
+
+        pub(super) fn corner_trim(&mut self) {
+            // SAFETY: the bound scene shares its current rooms.
+            unsafe { corner_model(self.scene.as_ptr()) };
+        }
+
+        pub(super) fn chimneys(&mut self) {
+            // SAFETY: the bound scene shares the chimneys of this pass.
+            unsafe { chimney_model(self.scene.as_ptr()) };
+        }
+
+        pub(super) fn framing_members(&mut self) {
+            // SAFETY: the bound scene and drawing are live.
+            unsafe { framing_model(self.scene.as_ptr()) };
+        }
+
+        pub(super) fn opening(&mut self, opening: PlanRef<'a>, wall: PlanRef<'a>, sill: f64) {
+            // SAFETY: both nodes outlive the book, and the current rooms are
+            // shared by the scene.
+            unsafe {
+                opening_model(
+                    self.scene.as_ptr(),
+                    opening.as_ptr().cast_mut(),
+                    wall.as_ptr().cast_mut(),
+                    sill,
+                );
+            }
+        }
+
+        /// Draw a pipe or a duct, highlighted when the scene asks for it.
+        pub(super) fn run(&mut self, run: PlanRef<'a>) {
+            let overlay = self.header(|scene| scene.xray);
+            // SAFETY: the run outlives the book of this bound scene.
+            unsafe { run_model(self.scene.as_ptr(), run.as_ptr().cast_mut(), overlay) };
+        }
+
+        /// Draw an object that has a built-in shape. False if it has none.
+        pub(super) fn fixture(&mut self, item: PlanRef<'a>, base: f64) -> bool {
+            // SAFETY: the item outlives the book of this bound scene.
+            unsafe { item_mesh(self.scene.as_ptr(), item.as_ptr().cast_mut(), base) }
+        }
+
+        /// Draw a plant from its catalog entry.
+        pub(super) fn plant(&mut self, item: PlanRef<'a>, definition: PlanRef<'_>, base: f64) {
+            // SAFETY: the item outlives the book of this bound scene, and the
+            // catalog entry is only read.
+            unsafe {
+                plant_model(
+                    self.scene.as_ptr(),
+                    item.as_ptr().cast_mut(),
+                    definition.as_ptr().cast_mut(),
+                    base,
+                );
+            }
+        }
+
+        /// The openings of a roof plane, with room for every chimney.
+        pub(super) fn roof_cuts(&mut self, roof: PlanRef<'_>) -> Option<json::Owned> {
+            let cuts = plane_openings(roof).as_ptr().cast_mut();
+            let roof = roof.as_ptr().cast_mut();
+            // SAFETY: the plane is only read. The result is a detached list.
+            unsafe { json::Owned::take_root(stack_roof_cuts(self.scene.as_ptr(), roof, cuts)) }
+        }
+
+        /// Openings that a masonry chimney needs in a wall.
+        pub(super) fn masonry(&mut self, wall: PlanRef<'_>) -> Option<json::Owned> {
+            let wall = wall.as_ptr().cast_mut();
+            // SAFETY: the wall is only read. The result is a detached list.
+            unsafe { json::Owned::take_root(masonry_cuts(self.scene.as_ptr(), wall)) }
+        }
+
+        /// The material on most outside walls, which other siding follows.
+        pub(super) fn exterior_material(&self) -> &'a CStr {
+            let (library, faces) = self.header(|scene| (scene.lib, scene.faces));
+            let plan = self.plan.as_ptr().cast_mut();
+            // SAFETY: the trees and the shared rooms are only read. The name
+            // is terminated and belongs to the drawing, a library or a static.
+            unsafe { CStr::from_ptr(exterior_finish(library, plan, faces)) }
+        }
+    }
+
     /// A synchronous pass through a native scene. The material book can keep
     /// the current owner after drawing, so owners come from the plan. Temporary
     /// geometry can only supply points and cuts, never a material owner.
     pub(crate) struct SceneOutput<'a> {
-        scene: std::ptr::NonNull<Scene>,
-        plan: PlanRef<'a>,
+        sink: SceneSink<'a>,
         owner: PlanRef<'a>,
-        framing: bool,
     }
 
     impl<'a> SceneOutput<'a> {
@@ -1820,162 +2204,99 @@ mod output {
         /// book is present the material owner also lives through every use
         /// of that book, including a permanent proxy for temporary geometry.
         pub(crate) unsafe fn bind(scene: *mut Scene, owner: *mut Json) -> Self {
-            let ptr = std::ptr::NonNull::new(scene).expect("live scene");
-            // SAFETY: the scene and owner belong to the active build. Do not
-            // hold a reference to the scene across a call to the triangle sink.
-            let (plan, owner, framing) = unsafe {
-                (
-                    PlanRef::from_raw((*scene).plan),
-                    PlanRef::from_raw(owner),
-                    (*scene).framing,
-                )
-            };
-            Self {
-                scene: ptr,
-                plan,
-                owner,
-                framing,
-            }
+            let ptr = NonNull::new(scene).expect("live scene");
+            // SAFETY: the scene and owner belong to the active build.
+            let (sink, owner) = unsafe { (SceneSink::bind(ptr), PlanRef::from_raw(owner)) };
+            Self { sink, owner }
         }
+
         /// # Safety
         /// The same guarantees as bind apply to this local scene copy,
         /// including a stable proxy if the owner is temporary. The pass
         /// cannot outlive the stack slot used to hold this copy.
         pub(crate) unsafe fn local(scene: &'a mut Scene, owner: *mut Json) -> Self {
+            // SAFETY: forwarded from the caller.
             unsafe { Self::bind(scene, owner) }
         }
 
         /// Select the room at the opening without changing the room that
         /// the next part of the scene will use.
         pub(crate) fn wall_paint(&mut self, left: bool, position: V) -> u32 {
-            // SAFETY: bind pins the scene, the graph with its optional tags
-            // and the owner's storage. Only this lookup can update the book.
-            let mut scene = unsafe { *self.scene.as_ptr() };
-            let wall = self.owner.as_ptr().cast_mut();
-            let mut slot = [0i8; 128];
-            if !scene.faces.is_null() {
-                let faces = unsafe { FaceView::from_raw(scene.faces) };
-                scene.room = nearest_room(faces.edges(), wall, left, position);
-                unsafe { wall_finish_slot(faces, wall, left, scene.room, &mut slot) };
+            let wall = self.owner;
+            let faces = self.sink.header(|scene| scene.faces);
+            if faces.is_null() {
+                let name = if left { c"left" } else { c"right" };
+                return self.sink.finish(wall, name, 16052454);
             }
-            let name = if slot[0] != 0 {
-                fixed_cstr(&slot)
-            } else if left {
-                c"left"
-            } else {
-                c"right"
-            };
-            // The local copy shares the scene's book. It retains only
-            // the bound owner and copies the temporary slot name.
-            unsafe {
-                surface_finish(
-                    &mut scene,
-                    wall,
-                    name.as_ptr().cast_mut(),
-                    null_mut(),
-                    16052454,
-                )
-            }
+            // SAFETY: bind pins the graph for this lookup.
+            let graph = unsafe { FaceView::from_raw(faces) };
+            let room = nearest_room(graph.edges(), wall.as_ptr().cast_mut(), left, position);
+            self.sink.wall_finish(wall, graph, left, room, 16052454)
         }
 
         pub(crate) fn plan(&self) -> PlanRef<'a> {
-            self.plan
+            self.sink.plan
         }
+
         pub(crate) fn owner(&self) -> PlanRef<'a> {
             self.owner
         }
+
         pub(crate) fn framing(&self) -> bool {
-            self.framing
+            self.sink.framing
         }
 
-        pub(crate) fn part(
-            &mut self,
-            collection: &std::ffi::CStr,
-            index: Option<i32>,
-            layer: &'static std::ffi::CStr,
-        ) {
-            let parent = self.plan.field(collection);
+        pub(crate) fn part(&mut self, collection: &CStr, index: Option<i32>, layer: &'static CStr) {
+            let parent = self.sink.plan.field(collection);
             self.owner = index.map_or(parent, |i| parent.at(i));
-            // SAFETY: the owner is from this drawing, and the layer is static.
-            unsafe {
-                scene_part(
-                    self.scene.as_ptr(),
-                    self.owner.as_ptr().cast_mut(),
-                    layer.as_ptr().cast_mut(),
-                )
-            }
+            self.sink.part(self.owner, layer);
         }
 
         /// The room influences material selection and section output. The
         /// previous value must survive nested draws and early returns.
         pub(crate) fn with_room_at<R>(&mut self, at: V, draw: impl FnOnce(&mut Self) -> R) -> R {
-            struct Restore {
-                scene: std::ptr::NonNull<Scene>,
-                room: i32,
-            }
-            impl Drop for Restore {
-                fn drop(&mut self) {
-                    // SAFETY: this private guard stays inside its bound pass.
-                    unsafe {
-                        (*self.scene.as_ptr()).room = self.room;
-                    }
-                }
-            }
-            let ptr = self.scene.as_ptr();
-            // SAFETY: bind keeps the graph alive. Never hold a reference
-            // into the scene across a call to the triangle sink.
-            let (faces, room) = unsafe { ((*ptr).faces, (*ptr).room) };
-            let _restore = Restore {
-                scene: self.scene,
-                room,
-            };
+            let (faces, mut room) = self.sink.header(|scene| (scene.faces, scene.room));
             if !faces.is_null() {
-                let index = unsafe { FaceView::from_raw(faces) }.room_at(at);
-                unsafe {
-                    (*ptr).room = index;
-                }
+                // SAFETY: bind keeps the graph alive for this lookup.
+                room = unsafe { FaceView::from_raw(faces) }.room_at(at);
             }
+            let _previous = self.sink.hold(|scene| &mut scene.room, room);
             draw(self)
         }
 
         /// Resolve material owners from the drawing that backs this book.
         /// A temporary layout can supply an identity, never its own storage.
-        pub(crate) fn for_item(
-            &mut self,
-            collection: &std::ffi::CStr,
-            item: PlanRef<'_>,
-        ) -> SceneOutput<'_> {
+        pub(crate) fn for_item(&mut self, collection: &CStr, item: PlanRef<'_>) -> SceneOutput<'_> {
+            let plan = self.sink.plan;
             SceneOutput {
-                scene: self.scene,
-                plan: self.plan,
-                framing: self.framing,
-                owner: self
-                    .plan
+                sink: SceneSink {
+                    scene: self.sink.scene,
+                    plan,
+                    framing: self.sink.framing,
+                    glazing: self.sink.glazing,
+                    owners: PhantomData,
+                },
+                owner: plan
                     .field(collection)
                     .resolve_child(item.as_ptr().cast_mut()),
             }
         }
 
         pub(crate) fn has_book(&self) -> bool {
-            // SAFETY: bind keeps the scene header live.
-            unsafe { !(*self.scene.as_ptr()).book.is_null() }
+            self.sink.header(|scene| !scene.book.is_null())
         }
 
         pub(crate) fn floor_base(&self, library: PlanRef<'_>) -> f64 {
-            let ptr = self.scene.as_ptr();
-            // SAFETY: bind pins this level and the optional room graph.
-            let (level, graph, index) =
-                unsafe { (PlanRef::from_raw((*ptr).level), (*ptr).faces, (*ptr).room) };
+            let (graph, index) = self.sink.header(|scene| (scene.faces, scene.room));
+            let level = self.sink.level();
             let base = level.num(c"elevation");
-            if graph.is_null() {
-                return base;
-            }
-            let faces = unsafe { FaceView::from_raw(graph) };
-            let Some(room) = faces.room(index) else {
+            // SAFETY: bind pins the optional room graph for this lookup.
+            let Some(room) = unsafe { FaceView::from_raw(graph) }.room(index) else {
                 return base;
             };
-            let tag = self.plan.field(c"roomTags").resolve_child(room.tag);
-            base + room_base_offset(library, self.plan, level, tag)
+            let plan = self.sink.plan;
+            let tag = plan.field(c"roomTags").resolve_child(room.tag);
+            base + room_base_offset(library, plan, level, tag)
         }
 
         pub(crate) fn in_section<R>(
@@ -1983,39 +2304,8 @@ mod output {
             solid: bool,
             draw: impl FnOnce(&mut Self) -> R,
         ) -> R {
-            struct Restore {
-                scene: std::ptr::NonNull<Scene>,
-                solid: bool,
-            }
-            impl Drop for Restore {
-                fn drop(&mut self) {
-                    // SAFETY: this guard cannot outlive the bound scene.
-                    unsafe {
-                        (*self.scene.as_ptr()).section_solid = self.solid;
-                    }
-                }
-            }
-            let ptr = self.scene.as_ptr();
-            // SAFETY: the pass owns writes to the header. No borrow of the
-            // header or change of callback is needed while drawing the caps.
-            let _restore = Restore {
-                scene: self.scene,
-                solid: unsafe { (*ptr).section_solid },
-            };
-            unsafe {
-                (*ptr).section_solid = solid;
-            }
+            let _previous = self.sink.hold(|scene| &mut scene.section_solid, solid);
             draw(self)
-        }
-
-        fn count_cut(&mut self, always: bool) {
-            let ptr = self.scene.as_ptr();
-            // SAFETY: no callback can interrupt this header update.
-            unsafe {
-                if always || (*ptr).section_solid {
-                    (*ptr).cut_index = (*ptr).cut_index.saturating_add(1);
-                }
-            }
         }
 
         /// Stream a flat sheet through a local filter. The native sink and its
@@ -2031,29 +2321,17 @@ mod output {
             if !(3..=8192).contains(&profile.outline.len()) || depth <= 0. {
                 return;
             }
-            self.count_cut(true);
+            self.sink.count_cut(true);
             self.in_section(depth > 0.001, |s| {
-                let area = profile.sweep(None, &mut |strip| {
-                    if let Strip::Fill {
-                        left,
-                        right,
-                        y0,
-                        y1,
-                    } = strip
-                    {
-                        strip_faces(
-                            strip_corners(left, right, y0, y1),
-                            [right.x0 - left.x0, right.x1 - left.x1],
-                            depth,
-                            |_| top,
-                            color,
-                            color,
-                            |tri, rgb| emit(s, tri, rgb),
-                        );
-                    }
-                });
+                let area = profile.fill_triangles(
+                    depth,
+                    |_| top,
+                    color,
+                    color,
+                    |tri, rgb| emit(s, tri, rgb),
+                );
                 if area < 0. {
-                    s.count_cut(false);
+                    s.sink.count_cut(false);
                     slab_faces(
                         profile.outline,
                         depth,
@@ -2077,7 +2355,7 @@ mod output {
             if hi <= lo {
                 return;
             }
-            self.count_cut(false);
+            self.sink.count_cut(false);
             for face in prism_faces(corners, lo, [hi; 4]) {
                 let [a, b, c, d] = face.corners;
                 for tri in quad_triangles(a, b, c, d) {
@@ -2105,35 +2383,12 @@ mod output {
             );
         }
 
-        pub(crate) fn material(&mut self, slot: &'static std::ffi::CStr, fallback: u32) -> u32 {
-            // SAFETY: only the saved drawing supplies the retained owner.
-            unsafe {
-                finish(
-                    self.scene.as_ptr(),
-                    self.owner.as_ptr().cast_mut(),
-                    slot.as_ptr().cast_mut(),
-                    fallback,
-                )
-            }
+        pub(crate) fn material(&mut self, slot: &'static CStr, fallback: u32) -> u32 {
+            self.sink.finish(self.owner, slot, fallback)
         }
 
-        pub(crate) fn surface(
-            &mut self,
-            slot: &std::ffi::CStr,
-            base: &std::ffi::CStr,
-            fallback: u32,
-        ) -> u32 {
-            // SAFETY: the book retains only the drawing owner and its own
-            // material entries. The slot is copied, and the base name is read here.
-            unsafe {
-                surface_finish(
-                    self.scene.as_ptr(),
-                    self.owner.as_ptr().cast_mut(),
-                    slot.as_ptr().cast_mut(),
-                    base.as_ptr().cast_mut(),
-                    fallback,
-                )
-            }
+        pub(crate) fn surface(&mut self, slot: &CStr, base: &CStr, fallback: u32) -> u32 {
+            self.sink.surface(self.owner, slot, base, fallback)
         }
 
         /// Mark just the material lookup. The triangle callback must see
@@ -2141,41 +2396,21 @@ mod output {
         pub(crate) fn molding_surface(
             &mut self,
             index: i32,
-            slot: &std::ffi::CStr,
-            base: &std::ffi::CStr,
+            slot: &CStr,
+            base: &CStr,
             fallback: u32,
         ) -> u32 {
-            // SAFETY: bind grants exclusive access for this pass. The lookup
-            // copies its slot and invokes no external scene callbacks.
-            let saved = unsafe {
-                let scene = self.scene.as_mut();
-                std::mem::replace(&mut scene.molding, index.saturating_add(1))
-            };
-            let color = self.surface(slot, base, fallback);
-            unsafe {
-                self.scene.as_mut().molding = saved;
-            }
-            color
+            let marked = index.saturating_add(1);
+            let _previous = self.sink.hold(|scene| &mut scene.molding, marked);
+            self.surface(slot, base, fallback)
         }
 
         pub(crate) fn triangle(&mut self, a: V3, b: V3, c: V3, color: u32) {
-            self.face([a, b, c], color, false);
+            self.sink.triangle(a, b, c, color);
         }
 
-        pub(crate) fn face(&mut self, [a, b, c]: [V3; 3], color: u32, glass: bool) {
-            // SAFETY: bind ties this pass to a live callback and context.
-            // Resolve them afresh for each face and release the scene
-            // borrow before the callback can reenter another pass.
-            let (sink, user) = unsafe {
-                let scene = self.scene.as_ref();
-                let sink = if glass && !scene.glass.is_null() {
-                    scene.glass
-                } else {
-                    scene.triangle
-                };
-                (sink, scene.user)
-            };
-            unsafe { sink.emit(user, a, b, c, color) };
+        pub(crate) fn face(&mut self, points: [V3; 3], color: u32, glass: bool) {
+            self.sink.emit(points, color, glass || self.sink.glazing);
         }
 
         pub(crate) fn cylinder(
@@ -2189,14 +2424,7 @@ mod output {
             if !(3..=128).contains(&sides) || dot3(axis, axis) < 0.5 || ra.max(rb) < 1e-5 {
                 return;
             }
-            // SAFETY: the scene belongs to this pass. Release the exclusive
-            // borrow before the first triangle callback can reenter it.
-            unsafe {
-                let scene = self.scene.as_mut();
-                if scene.section_solid {
-                    scene.cut_index = scene.cut_index.saturating_add(1);
-                }
-            }
+            self.sink.count_cut(false);
             for [p0, p1, p2] in cylinder_triangles(a, b, axis, ra, rb, sides) {
                 self.triangle(p0, p1, p2, color);
             }
@@ -2209,16 +2437,17 @@ mod output {
         }
 
         pub(crate) fn beam(&mut self, a: V, b: V, width: f64, low: f64, high: f64, color: u32) {
-            self.block(beam_points(a, b, width), low, high, color);
+            self.sink.beam(a, b, width, low, high, color);
         }
+
         pub(crate) fn block(&mut self, points: [V; 4], low: f64, high: f64, color: u32) {
-            // SAFETY: bind guarantees the sink. All coordinates are copied.
-            unsafe { block(self.scene.as_ptr(), points, low, high, color, color) }
+            self.sink.block(points, low, high, color, color);
         }
+
         pub(crate) fn panel(&mut self, points: &[V], top: f64, depth: f64, color: u32) {
-            // SAFETY: the slice is read synchronously with no roof projection.
-            unsafe { slab(self.scene.as_ptr(), points, top, depth, null_mut(), color) }
+            self.sink.flat_slab(points, top, depth, color);
         }
+
         pub(crate) fn sheet(
             &mut self,
             profile: &SheetProfile<'_>,
@@ -2226,16 +2455,16 @@ mod output {
             depth: f64,
             color: u32,
         ) {
-            // SAFETY: the sink receives only copied coordinates and colors.
-            unsafe { draw_sheet(self.scene.as_ptr(), profile, top, depth, null_mut(), color) }
+            self.sink.flat_sheet(profile, top, depth, color);
         }
+
         pub(crate) fn quad(&mut self, a: V3, b: V3, c: V3, d: V3, color: u32) {
-            // SAFETY: bind guarantees the sink. All coordinates are copied.
-            unsafe { quad(self.scene.as_ptr(), a, b, c, d, color) }
+            self.sink.quad(a, b, c, d, color);
         }
     }
 }
 pub(crate) use output::SceneOutput;
+use output::SceneSink;
 
 fn vent_model(out: &mut SceneOutput<'_>, c: V, u: V, normal: V, top: f64, height: f64) {
     let p = add(c, mul(normal, 0.1));
@@ -2354,268 +2583,177 @@ fn foundation_wall(
     }
 }
 
-unsafe fn wall_model(
-    s: *mut Scene,
-    neighbors: WallSet<'_>,
-    mut query: Option<&mut WallQuery>,
-    w: *mut Json,
-    base: f64,
+/// Something that interrupts a wall: an opening, or a recess for masonry.
+/// The sizes are relative to the wall, with `sill` above its base.
+#[derive(Clone, Copy)]
+struct WallGap<'a> {
+    offset: f64,
+    width: f64,
+    sill: f64,
+    height: f64,
+    /// The window or door to draw. A recess has none.
+    opening: Option<PlanRef<'a>>,
+}
+
+impl<'a> WallGap<'a> {
+    fn new(row: PlanRef<'_>, opening: Option<PlanRef<'a>>) -> Self {
+        Self {
+            offset: row.num(c"offset"),
+            width: row.num(c"width"),
+            sill: row.num(c"sill"),
+            height: row.num(c"height"),
+            opening: opening.filter(|_| !row.flag(c"masonryCut")),
+        }
+    }
+}
+
+/// The gaps of a wall from its start to its end. An opening comes before a
+/// recess at the same place.
+fn wall_gaps<'a>(
+    plan: PlanRef<'a>,
+    wall: PlanRef<'_>,
+    masonry: Option<json::Owned>,
+) -> Vec<WallGap<'a>> {
+    let mut gaps: Vec<_> = plan
+        .field(c"openings")
+        .children()
+        .filter(|row| row.is(c"wallId", wall.id()))
+        .map(|row| WallGap::new(row, Some(row)))
+        .collect();
+    if let Some(rows) = &masonry {
+        gaps.extend(rows.view().children().map(|row| WallGap::new(row, None)));
+    }
+    gaps.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+    gaps
+}
+
+/// Draws a window or a door with its own layer, outside the wall's section.
+fn wall_opening<'a>(s: &mut SceneSink<'a>, wall: PlanRef<'a>, opening: PlanRef<'a>, sill: f64) {
+    let layer = if opening.is(c"kind", c"window") {
+        c"windows"
+    } else {
+        c"doors"
+    };
+    if !shown(s.plan(), c"openings", opening, layer) {
+        return;
+    }
+    s.with_section(false, |s| {
+        s.part(opening, layer);
+        s.opening(opening, wall, sill);
+        s.part(wall, c"walls");
+    });
+}
+
+/// Finishes both faces of a wall, and draws what carries it: a foundation,
+/// or the part of the floor that its thickness covers.
+fn wall_support<'a>(
+    s: &mut SceneSink<'a>,
+    body: &WallBody<'_, 'a>,
+    ends: [V; 4],
     floor_thickness: f64,
-    profile: &[Rise],
+) -> [u32; 2] {
+    let &WallBody {
+        wall, graph, base, ..
+    } = body;
+    let plan = s.plan();
+    let stem = wall.is(c"kind", c"foundation");
+    let fallback = if stem { 11184294 } else { 16052454 };
+    let colors = [c"left", c"right"].map(|slot| s.finish(wall, slot, fallback));
+    if stem {
+        let height = wall.num(c"height");
+        s.owned_by(wall, |out| foundation_wall(out, graph, ends, base, height));
+    } else if !s.framing() && layer_visible(plan, c"floors", true) {
+        let foundation = plan.field(c"foundation");
+        let on_slab = foundation.flag(c"built")
+            && foundation.is(c"type", c"slab")
+            && wall.is(c"levelId", first_site_floor(plan).id());
+        if !on_slab {
+            s.block(ends, base - floor_thickness, base, 11839897, 11839897);
+        }
+    }
+    colors
+}
+
+/// Draws one wall with its openings, or measures a finish region on it.
+fn wall_model<'a>(
+    s: &mut SceneSink<'a>,
+    body: &WallBody<'_, 'a>,
+    floor_thickness: f64,
+    mut query: Option<&mut WallQuery<'_>>,
 ) {
-    if is(
-        w,
-        c"kind".as_ptr().cast_mut(),
-        c"divider".as_ptr().cast_mut(),
-    ) {
-        return;
-    }
-    if is(
-        w,
-        c"kind".as_ptr().cast_mut(),
-        c"railing".as_ptr().cast_mut(),
-    ) {
-        if !(*s).framing {
-            let mut rails: RailList = RailList::default();
-            railing_runs((*s).plan, w, &raw mut rails);
-            render_rails(s, &mut rails);
-        }
-        return;
-    }
-    let height: f64 = num(w, c"height".as_ptr().cast_mut());
-    let len: f64 = length(vec(w));
-    let th: f64 = num(w, c"thickness".as_ptr().cast_mut());
-    if is(
-        w,
-        c"kind".as_ptr().cast_mut(),
-        c"slab-footing".as_ptr().cast_mut(),
-    ) {
-        let corners = neighbors.outline(PlanRef::from_raw(w));
-        block(
-            s,
-            corners,
-            base - fmax(1.0f64, height),
-            base - 0.0625f64,
-            finish(s, w, c"left".as_ptr().cast_mut(), 11184294u32),
-            finish(s, w, c"right".as_ptr().cast_mut(), 11184294u32),
-        );
-        return;
-    }
-    let ops: *mut Json = get((*s).plan, c"openings".as_ptr().cast_mut());
-    let insets: *mut Json = masonry_cuts(s, w);
-    let mut keyed: Vec<(f64, *mut Json)> =
-        Vec::with_capacity(usize::try_from(count(ops) + count(insets)).unwrap_or(0));
-    for i in 0..count(ops) {
-        let o = at(ops, i);
-        if is(o, c"wallId".as_ptr().cast_mut(), id(w)) {
-            keyed.push((num(o, c"offset".as_ptr().cast_mut()), o));
-        }
-    }
-    for i in 0..count(insets) {
-        let o = at(insets, i);
-        keyed.push((num(o, c"offset".as_ptr().cast_mut()), o));
-    }
-    sort_by_key_f64(&mut keyed);
-    let items: Vec<*mut Json> = keyed.into_iter().map(|(_, o)| o).collect();
-    let n = items.len() as i32;
-    let ends = neighbors.outline(PlanRef::from_raw(w));
-    let mut left: u32 = 0u32;
-    let mut right: u32 = 0u32;
-    if query.is_none() {
-        let c: u32 = (if (is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"foundation".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            11184294
-        } else {
-            16052454
-        }) as u32;
-        left = finish(s, w, c"left".as_ptr().cast_mut(), c);
-        right = finish(s, w, c"right".as_ptr().cast_mut(), c);
-        let foundation: *mut Json = get((*s).plan, c"foundation".as_ptr().cast_mut());
-        if is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"foundation".as_ptr().cast_mut(),
-        ) {
-            // SAFETY: w and the current face graph belong to this scene pass.
-            let (mut out, graph) =
-                unsafe { (SceneOutput::bind(s, w), FaceView::from_raw((*s).faces)) };
-            foundation_wall(&mut out, graph, ends, base, height);
-        } else if !(*s).framing
-            && (visible((*s).plan, c"floors".as_ptr().cast_mut(), true) as i32) != 0
-        {
-            let on_slab: bool = (flag(foundation, c"built".as_ptr().cast_mut()) as i32) != 0
-                && (is(
-                    foundation,
-                    c"type".as_ptr().cast_mut(),
-                    c"slab".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                && (is(w, c"levelId".as_ptr().cast_mut(), id(site_floor((*s).plan))) as i32) != 0;
-            if !on_slab {
-                block(
-                    s,
-                    ends,
-                    base - floor_thickness,
-                    base,
-                    11839897u32,
-                    11839897u32,
-                );
+    let &WallBody { wall, base, .. } = body;
+    match wall.text(c"kind").to_bytes() {
+        b"divider" => return,
+        b"railing" => {
+            if query.is_none() && !s.framing() {
+                let mut rails = Rails::default();
+                rails.wall(s.plan(), wall);
+                render_rails(s, &rails);
             }
+            return;
         }
+        b"slab-footing" => {
+            let corners = body.neighbors.outline(wall);
+            let low = base - fmax(1., wall.num(c"height"));
+            let left = s.finish(wall, c"left", 11184294);
+            let right = s.finish(wall, c"right", 11184294);
+            s.block(corners, low, base - 0.0625, left, right);
+            return;
+        }
+        _ => {}
     }
-    let normal: V = mul(perp(unit(vec(w))), th / 2.0f64);
-    let mut start: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i <= n {
-            {
-                let o: *mut Json = items.get(i as usize).copied().unwrap_or(null_mut());
-                let a: f64 = if i < n {
-                    clamp(
-                        num(o, c"offset".as_ptr().cast_mut())
-                            - num(o, c"width".as_ptr().cast_mut()) / 2.0f64,
-                        start,
-                        len,
-                    )
-                } else {
-                    len
-                };
-                let b: f64 = if i < n {
-                    clamp(
-                        num(o, c"offset".as_ptr().cast_mut())
-                            + num(o, c"width".as_ptr().cast_mut()) / 2.0f64,
-                        a,
-                        len,
-                    )
-                } else {
-                    len
-                };
-                let x: V = along(w, start);
-                let y: V = along(w, a);
-                let z: V = along(w, b);
-                if a > start {
-                    let mut q: [V; 4] = [
-                        add(x, normal),
-                        add(y, normal),
-                        sub(y, normal),
-                        sub(x, normal),
-                    ];
-                    if start == 0.0f64 {
-                        q[0] = ends[0];
-                        q[3] = ends[3];
-                    }
-                    if i == n {
-                        q[1] = ends[1];
-                        q[2] = ends[2];
-                    }
-                    profiled_wall(
-                        s,
-                        neighbors,
-                        query.as_deref_mut(),
-                        w,
-                        profile,
-                        q,
-                        base,
-                        start,
-                        a,
-                        0.0f64,
-                        1000000.0f64,
-                        left,
-                        right,
-                    );
-                }
-                if !o.is_null() {
-                    let sill: f64 = base + num(o, c"sill".as_ptr().cast_mut());
-                    let top: f64 = sill + num(o, c"height".as_ptr().cast_mut());
-                    let q: [V; 4] = [
-                        add(y, normal),
-                        add(z, normal),
-                        sub(z, normal),
-                        sub(y, normal),
-                    ];
-                    profiled_wall(
-                        s,
-                        neighbors,
-                        query.as_deref_mut(),
-                        w,
-                        profile,
-                        q,
-                        base,
-                        a,
-                        b,
-                        0.0f64,
-                        sill - base,
-                        left,
-                        right,
-                    );
-                    profiled_wall(
-                        s,
-                        neighbors,
-                        query.as_deref_mut(),
-                        w,
-                        profile,
-                        q,
-                        base,
-                        a,
-                        b,
-                        top - base,
-                        1000000.0f64,
-                        left,
-                        right,
-                    );
-                    if query.is_none()
-                        && !flag(o, c"masonryCut".as_ptr().cast_mut())
-                        && (object_visible(
-                            (*s).plan,
-                            o,
-                            if (is(
-                                o,
-                                c"kind".as_ptr().cast_mut(),
-                                c"window".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0
-                            {
-                                c"windows".as_ptr().cast_mut()
-                            } else {
-                                c"doors".as_ptr().cast_mut()
-                            },
-                            true,
-                        ) as i32)
-                            != 0
-                    {
-                        let solid: bool = (*s).section_solid;
-                        (*s).section_solid = false;
-                        scene_part(
-                            s,
-                            o,
-                            if (is(
-                                o,
-                                c"kind".as_ptr().cast_mut(),
-                                c"window".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0
-                            {
-                                c"windows".as_ptr().cast_mut()
-                            } else {
-                                c"doors".as_ptr().cast_mut()
-                            },
-                        );
-                        opening_model(s, o, w, sill);
-                        scene_part(s, w, c"walls".as_ptr().cast_mut());
-                        (*s).section_solid = solid;
-                    }
-                }
-                start = b;
+    let len = length(wall.direction());
+    let masonry = s.masonry(wall);
+    let gaps = wall_gaps(s.plan(), wall, masonry);
+    let ends = body.neighbors.outline(wall);
+    let colors = if query.is_none() {
+        wall_support(s, body, ends, floor_thickness)
+    } else {
+        [0; 2]
+    };
+    let side = mul(perp(unit(wall.direction())), wall.num(c"thickness") / 2.);
+    // A stretch from `a` to `b`, between two heights above the base.
+    let piece = |[a, b]: [f64; 2], [low, high]: [f64; 2]| {
+        let (p, q) = (wall.along(a), wall.along(b));
+        WallPiece {
+            corners: [add(p, side), add(q, side), sub(q, side), sub(p, side)],
+            a,
+            b,
+            low,
+            high,
+            heights: [0.; 2],
+            colors,
+        }
+    };
+    let mut start = 0.;
+    for gap in gaps {
+        let a = clamp(gap.offset - gap.width / 2., start, len);
+        let b = clamp(gap.offset + gap.width / 2., a, len);
+        if a > start {
+            let mut solid = piece([start, a], [0., 1000000.]);
+            if start == 0. {
+                (solid.corners[0], solid.corners[3]) = (ends[0], ends[3]);
             }
-            i += 1;
+            profiled_wall(s, body, solid, query.as_deref_mut());
         }
+        let sill = base + gap.sill;
+        let top = sill + gap.height;
+        for band in [[0., sill - base], [top - base, 1000000.]] {
+            profiled_wall(s, body, piece([a, b], band), query.as_deref_mut());
+        }
+        if let Some(opening) = gap.opening.filter(|_| query.is_none()) {
+            wall_opening(s, wall, opening, sill);
+        }
+        start = b;
     }
-    drop(insets);
+    if len > start {
+        let mut solid = piece([start, len], [0., 1000000.]);
+        if start == 0. {
+            (solid.corners[0], solid.corners[3]) = (ends[0], ends[3]);
+        }
+        (solid.corners[1], solid.corners[2]) = (ends[1], ends[2]);
+        profiled_wall(s, body, solid, query);
+    }
 }
 
 /// # Safety
@@ -2634,10 +2772,6 @@ pub(crate) unsafe fn visible_region_area(
         return 0.;
     }
     let level = drawing.field(c"levels").find_id(wall.text(c"levelId"));
-    let mut query = WallQuery {
-        region: region.as_ptr().cast_mut(),
-        ..WallQuery::default()
-    };
     let mut scene = Scene {
         lib,
         plan: drawing.as_ptr().cast_mut(),
@@ -2645,20 +2779,27 @@ pub(crate) unsafe fn visible_region_area(
         faces,
         ..Scene::default()
     };
-    // This uses the same clipping as the 3D wall. The local scene and
-    // query cannot escape the call or outlive their borrowed geometry.
-    let geometry = unsafe { SceneGeometry::bind(std::ptr::NonNull::from(&mut scene), false) };
-    unsafe {
-        wall_model(
-            geometry.as_ptr(),
-            WallSet::all(walls),
-            Some(&mut query),
-            wall.as_ptr().cast_mut(),
-            level.num(c"elevation"),
-            0.,
-            profile,
+    // SAFETY: the caller keeps the drawing, library and graph live. The
+    // local scene has no callbacks and no book, and outlives its sink.
+    let (mut sink, graph) = unsafe {
+        (
+            SceneSink::bind(std::ptr::NonNull::from(&mut scene)),
+            FaceView::from_raw(faces),
         )
     };
+    let body = WallBody {
+        // The same node, with the lifetime of the drawing in the sink.
+        wall: sink.plan().field(c"walls").find_id(region.text(c"wallId")),
+        neighbors: WallSet::all(walls),
+        graph,
+        profile,
+        base: level.num(c"elevation"),
+    };
+    let mut query = WallQuery { region, area: 0. };
+    // This uses the same clipping as the 3D wall.
+    sink.with_geometry(false, |s, _| {
+        wall_model(s, &body, 0., Some(&mut query));
+    });
     query.area
 }
 
@@ -2673,6 +2814,7 @@ pub unsafe extern "C" fn wall_region_area(
     faces: *mut Faces,
     profile: Profiles,
 ) -> f64 {
+    // SAFETY: forwarded from the caller. Null nodes and lists read as empty.
     unsafe {
         visible_region_area(
             lib,
@@ -2697,6 +2839,7 @@ pub(crate) fn plane_openings(plane: PlanRef<'_>) -> PlanRef<'_> {
 /// The plane is readable. Its owner also owns the returned array.
 #[no_mangle]
 pub unsafe extern "C" fn roof_openings(plane: *mut Json) -> *mut Json {
+    // SAFETY: the plane is only read here, by the caller's contract.
     plane_openings(unsafe { PlanRef::from_raw(plane) })
         .as_ptr()
         .cast_mut()
@@ -2724,11 +2867,11 @@ fn crossing_order(a: &Crossing, b: &Crossing) -> std::cmp::Ordering {
 }
 
 fn x_at(e: CutEdge, y: f64) -> f64 {
-    return e.a.x + (e.b.x - e.a.x) * ((y - e.a.y) / (e.b.y - e.a.y));
+    e.a.x + (e.b.x - e.a.x) * ((y - e.a.y) / (e.b.y - e.a.y))
 }
 
 fn shear(q: V) -> f64 {
-    return q.y + q.x * 0.23716349f64;
+    q.y + q.x * 0.23716349f64
 }
 
 /// Corners of a strip between two crossings, moved back out of the sheared
@@ -2776,12 +2919,12 @@ fn strip_faces(
 }
 
 const MAX_PLANES: usize = 96;
-#[repr(C)]
 #[derive(Copy, Clone, Default)]
 struct HeightPlane {
-    pub slope: V,
-    pub offset: f64,
-    pub zone: i32,
+    slope: V,
+    offset: f64,
+    /// The ring that limits this plane, or zero when nothing does.
+    zone: i32,
 }
 /// The surfaces that limit one sloped or dropped ceiling, and where its
 /// facets are reported.
@@ -2793,8 +2936,9 @@ struct Envelope<'a> {
     ring: &'a [V],
     sides: &'a [i32],
     edges: &'a [Stretch],
+    /// The walls that the edges refer to.
+    walls: PlanRef<'a>,
     level: f64,
-    emit: bool,
     measure: Option<&'a mut RoomMeasure>,
     /// At most [`MAX_PLANES`] height planes.
     planes: Vec<HeightPlane>,
@@ -2804,6 +2948,77 @@ impl Envelope<'_> {
     /// Two slots stay free for the fallback slopes of the room itself.
     fn full(&self) -> bool {
         self.planes.len() >= MAX_PLANES - 2
+    }
+
+    /// Raise the walls that the edges of one facet meet.
+    fn raise_walls(&mut self, pts: &[V], plane: HeightPlane) {
+        let Some(rises) = self.rises.as_deref_mut() else {
+            return;
+        };
+        for (i, &x) in pts.iter().enumerate() {
+            let y = pts[(i + 1) % pts.len()];
+            if dist(x, y) < 1e-06 {
+                continue;
+            }
+            let Some(j) = side_holding(self.ring, x, y) else {
+                continue;
+            };
+            let Some(&side) = self.sides.get(j) else {
+                continue;
+            };
+            let Some(e) = side_stretch(self.edges, side) else {
+                continue;
+            };
+            let wall = self.walls.resolve_child(e.wall);
+            let fixed = matches!(
+                wall.text(c"kind").to_bytes(),
+                b"railing" | b"deck-railing" | b"divider" | b"half"
+            );
+            if wall.has(c"heightB") || fixed {
+                continue;
+            }
+            let origin = wall.point(c"a");
+            let axis = unit(wall.direction());
+            let (a0, b0) = (self.ring[j], self.ring[(j + 1) % self.ring.len()]);
+            let (a, b) = if side & 1 != 0 {
+                (e.b, e.a)
+            } else {
+                (e.a, e.b)
+            };
+            // The ends of the wall stretch stand in for room corners.
+            let position = |p: V| {
+                let on_wall = if dist(p, a0) < 0.0001 {
+                    a
+                } else if dist(p, b0) < 0.0001 {
+                    b
+                } else {
+                    p
+                };
+                dot(sub(on_wall, origin), axis)
+            };
+            let height = |p: V| (plane.offset - self.level) + dot(p, plane.slope);
+            add_profile(
+                rises,
+                wall,
+                [position(x), position(y)],
+                [height(x), height(y)],
+                0,
+            );
+        }
+    }
+
+    /// Add one facet to the measurements of the room.
+    fn measure_facet(&mut self, pts: &[V], plane: HeightPlane) {
+        let Some(measure) = self.measure.as_deref_mut() else {
+            return;
+        };
+        measure.board += fabs(outline_area(pts)) * hypot(1., length(plane.slope));
+        for &p in pts {
+            measure.peak = fmax(
+                measure.peak,
+                (plane.offset + dot(p, plane.slope)) - self.level,
+            );
+        }
     }
 }
 
@@ -2816,10 +3031,9 @@ fn side_holding(ring: &[V], x: V, y: V) -> Option<usize> {
     })
 }
 
-/// # Safety
-/// Same contract as [`tri`]; every wall in `env` must be live.
-unsafe fn ceiling_facet(
-    s: *mut Scene,
+/// Reports one flat facet of a ceiling, and draws it when there is a sink.
+fn ceiling_facet(
+    s: Option<&mut SceneSink<'_>>,
     env: &mut Envelope<'_>,
     pts: &[V],
     plane: HeightPlane,
@@ -2829,169 +3043,133 @@ unsafe fn ceiling_facet(
     if pts.len() < 3 {
         return;
     }
-    let level = env.level;
-    if let Some(measure) = env.measure.as_deref_mut() {
-        measure.board += fabs(outline_area(pts)) * hypot(1.0f64, length(plane.slope));
-        for &p in pts {
-            measure.peak = fmax(measure.peak, (plane.offset + dot(p, plane.slope)) - level);
-        }
-    }
-    if let Some(rises) = env.rises.as_deref_mut() {
-        for (i, &x) in pts.iter().enumerate() {
-            let y = pts[(i + 1) % pts.len()];
-            if dist(x, y) < 1e-06f64 {
-                continue;
-            }
-            let Some(j) = side_holding(env.ring, x, y) else {
-                continue;
-            };
-            let Some(&side) = env.sides.get(j) else {
-                continue;
-            };
-            let Some(e) = side_stretch(env.edges, side) else {
-                continue;
-            };
-            let w = e.wall;
-            let fixed = [c"railing", c"deck-railing", c"divider", c"half"]
-                .iter()
-                .any(|kind| is(w, c"kind".as_ptr().cast_mut(), kind.as_ptr().cast_mut()));
-            if !get(w, c"heightB".as_ptr().cast_mut()).is_null() || fixed {
-                continue;
-            }
-            let origin = pt(w, c"a".as_ptr().cast_mut());
-            let axis = unit(vec(w));
-            let (a0, b0) = (env.ring[j], env.ring[(j + 1) % env.ring.len()]);
-            let (a, b) = if side & 1 != 0 {
-                (e.b, e.a)
-            } else {
-                (e.a, e.b)
-            };
-            // The ends of the wall stretch stand in for room corners.
-            let position = |p: V| {
-                let on_wall = if dist(p, a0) < 0.0001f64 {
-                    a
-                } else if dist(p, b0) < 0.0001f64 {
-                    b
-                } else {
-                    p
-                };
-                dot(sub(on_wall, origin), axis)
-            };
-            wall_rise(
-                rises,
-                w,
-                position(x),
-                position(y),
-                (plane.offset - level) + dot(x, plane.slope),
-                (plane.offset - level) + dot(y, plane.slope),
-            );
-        }
-    }
-    if !env.emit {
-        return;
-    }
+    env.measure_facet(pts, plane);
+    env.raise_walls(pts, plane);
+    let Some(s) = s else { return };
     let mut a: Vec<V3> = Vec::with_capacity(pts.len());
     let mut b: Vec<V3> = Vec::with_capacity(pts.len());
     for (k, &p) in pts.iter().enumerate() {
-        let z: f64 = plane.offset + dot(p, plane.slope);
+        let z = plane.offset + dot(p, plane.slope);
         a.push(xyz(p, z));
         b.push(xyz(p, z + thickness));
         if k >= 2 {
-            tri(s, a[0], a[k - 1], a[k], rgb);
-            tri(s, b[0], b[k], b[k - 1], rgb);
+            s.triangle(a[0], a[k - 1], a[k], rgb);
+            s.triangle(b[0], b[k], b[k - 1], rgb);
         }
     }
     for k in 0..pts.len() {
         let j = (k + 1) % pts.len();
-        quad(s, a[k], b[k], b[j], a[j], rgb);
+        s.quad(a[k], b[k], b[j], a[j], rgb);
     }
 }
 
-// Each strip has a constant set of overlying roofs and floors. Clip their
-// planes against one another so ridges and changes of height stay sharp.
+/// The part of `corners` where plane `k` is the lowest of all. The first of
+/// several equal planes wins. Returns fewer than three points for none.
+fn lowest_part(corners: [V; 4], active: &[HeightPlane], k: usize) -> Vec<V> {
+    let best = active[k];
+    let mut a = [V::default(); 200];
+    let mut b = [V::default(); 200];
+    let mut n = 4;
+    a[..4].copy_from_slice(&corners);
+    for (j, other) in active.iter().enumerate() {
+        if n < 3 {
+            break;
+        }
+        if k == j {
+            continue;
+        }
+        let normal = sub(other.slope, best.slope);
+        let delta = best.offset - other.offset;
+        if length(normal) < 1e-09 {
+            if delta > 1e-07 || (fabs(delta) <= 1e-07 && j < k) {
+                n = 0;
+            }
+            continue;
+        }
+        n = clip_into(&a[..n], normal, delta, &mut b);
+        a[..n].copy_from_slice(&b[..n]);
+    }
+    a[..n].to_vec()
+}
 
-/// # Safety
-/// Same contract as [`ceiling_facet`].
-unsafe fn envelope_strip(
-    s: *mut Scene,
+/// Each strip has a constant set of overlying roofs and floors. Clip their
+/// planes against one another so ridges and changes of height stay sharp.
+fn envelope_strip(
+    mut s: Option<&mut SceneSink<'_>>,
     env: &mut Envelope<'_>,
     state: &[bool],
-    left: Crossing,
-    right: Crossing,
-    y0: f64,
-    y1: f64,
+    corners: [V; 4],
     depth: f64,
     rgb: u32,
 ) {
-    let corners = strip_corners(left, right, y0, y1);
-    let base: HeightPlane = HeightPlane {
+    let base = HeightPlane {
         slope: V::default(),
         offset: env.low,
         zone: 0,
+    };
+    let covers = |zone: i32| {
+        zone == 0 || usize::try_from(zone).ok().and_then(|z| state.get(z)) == Some(&true)
     };
     let active: Vec<HeightPlane> = env
         .planes
         .iter()
         .copied()
-        .filter(|p| {
-            p.zone == 0 || usize::try_from(p.zone).ok().and_then(|z| state.get(z)) == Some(&true)
-        })
+        .filter(|p| covers(p.zone))
         .collect();
     if active.is_empty() {
         ceiling_facet(s, env, &corners, base, depth, rgb);
         return;
     }
     for (k, &best) in active.iter().enumerate() {
-        let mut a: [V; 200] = [V::default(); 200];
-        let mut b: [V; 200] = [V::default(); 200];
-        let mut n: usize = 4;
-        a[..4].copy_from_slice(&corners);
-        for (j, other) in active.iter().enumerate() {
-            if n < 3 {
-                break;
-            }
-            if k == j {
-                continue;
-            }
-            let normal: V = sub(other.slope, best.slope);
-            let delta: f64 = best.offset - other.offset;
-            if length(normal) < 1e-09f64 {
-                if delta > 1e-07f64 || (fabs(delta) <= 1e-07f64 && j < k) {
-                    n = 0;
-                }
-                continue;
-            }
-            n = clip_into(&a[..n], normal, delta, &mut b);
-            a[..n].copy_from_slice(&b[..n]);
-        }
-        if n < 3 {
+        let part = lowest_part(corners, &active, k);
+        if part.len() < 3 {
             continue;
         }
-        if length(best.slope) < 1e-09f64 {
-            ceiling_facet(
-                s,
-                env,
-                &a[..n],
-                if best.offset < base.offset {
-                    base
-                } else {
-                    best
-                },
-                depth,
-                rgb,
-            );
+        if length(best.slope) < 1e-09 {
+            let plane = if best.offset < base.offset {
+                base
+            } else {
+                best
+            };
+            ceiling_facet(s.as_deref_mut(), env, &part, plane, depth, rgb);
             continue;
         }
-        let m = clip_into(&a[..n], best.slope, base.offset - best.offset, &mut b);
-        ceiling_facet(s, env, &b[..m], best, depth, rgb);
+        // Above the lowest height the slope counts, and below it the base.
+        let mut clipped = [V::default(); 200];
+        let m = clip_into(&part, best.slope, base.offset - best.offset, &mut clipped);
+        ceiling_facet(s.as_deref_mut(), env, &clipped[..m], best, depth, rgb);
         let m = clip_into(
-            &a[..n],
-            mul(best.slope, -1i32 as f64),
+            &part,
+            mul(best.slope, -1.),
             best.offset - base.offset,
-            &mut b,
+            &mut clipped,
         );
-        ceiling_facet(s, env, &b[..m], base, depth, rgb);
+        ceiling_facet(s.as_deref_mut(), env, &clipped[..m], base, depth, rgb);
     }
+}
+
+/// Fills a ceiling outline with the facets of its envelope. Returns -1 when
+/// the outline cannot be swept.
+fn sweep_envelope(
+    mut s: Option<&mut SceneSink<'_>>,
+    profile: &SheetProfile<'_>,
+    env: &mut Envelope<'_>,
+    depth: f64,
+    rgb: u32,
+) -> f64 {
+    profile.sweep(Some(env.holes), &mut |strip| {
+        if let Strip::Envelope {
+            state,
+            left,
+            right,
+            y0,
+            y1,
+        } = strip
+        {
+            let corners = strip_corners(left, right, y0, y1);
+            envelope_strip(s.as_deref_mut(), env, state, corners, depth, rgb);
+        }
+    })
 }
 
 /// One horizontal strip found by [`sweep_rings`].
@@ -3117,7 +3295,7 @@ fn sweep_rings(
                 i += 1;
                 let covered = &mut state[ring as usize];
                 *covered = !*covered;
-                if ring != 0 && envelope_holes.map_or(true, |holes| ring <= holes) {
+                if ring != 0 && envelope_holes.is_none_or(|holes| ring <= holes) {
                     blocked += if *covered { 1 } else { -1 };
                 }
                 if !(i < hits.len() && fabs(hits[i].mid - h.mid) < 1e-08f64) {
@@ -3232,6 +3410,37 @@ impl<'a> SheetProfile<'a> {
         )
     }
 
+    /// Sends the triangles of a cut sheet to `emit`. Returns its area, or a
+    /// negative value when the caller should draw the plain outline.
+    fn fill_triangles(
+        &self,
+        depth: f64,
+        mut height: impl FnMut(V) -> f64,
+        rgb: u32,
+        under: u32,
+        mut emit: impl FnMut([V3; 3], u32),
+    ) -> f64 {
+        self.sweep(None, &mut |strip| {
+            if let Strip::Fill {
+                left,
+                right,
+                y0,
+                y1,
+            } = strip
+            {
+                strip_faces(
+                    strip_corners(left, right, y0, y1),
+                    [right.x0 - left.x0, right.x1 - left.x1],
+                    depth,
+                    &mut height,
+                    rgb,
+                    under,
+                    &mut emit,
+                );
+            }
+        })
+    }
+
     pub(crate) fn area(&self) -> f64 {
         let cut = self.sweep(None, &mut |_| {});
         if cut < 0. {
@@ -3240,100 +3449,6 @@ impl<'a> SheetProfile<'a> {
             cut
         }
     }
-}
-
-/// Cuts holes out of a sheet, or fills it under an envelope, and emits the
-/// strips. Returns the cut area, or -1 when the caller should fall back to
-/// a plain slab.
-///
-/// # Safety
-/// The scene must be null or have a live triangle sink. The optional
-/// roof and ceiling envelope must be readable for the pass.
-unsafe fn sweep_sheet(
-    s: *mut Scene,
-    profile: &SheetProfile<'_>,
-    top: f64,
-    depth: f64,
-    roof: *mut Json,
-    rgb: u32,
-    mut field0: Option<&mut Envelope<'_>>,
-) -> f64 {
-    let under = under_material(s, roof, rgb);
-    let envelope_holes = field0.as_deref().map(|env| env.holes);
-    profile.sweep(envelope_holes, &mut |strip| match strip {
-        Strip::Envelope {
-            state,
-            left,
-            right,
-            y0,
-            y1,
-        } => {
-            if let Some(env) = field0.as_deref_mut() {
-                // SAFETY: the caller guarantees the scene and walls are live.
-                unsafe { envelope_strip(s, env, state, left, right, y0, y1, depth, rgb) }
-            }
-        }
-        Strip::Fill {
-            left,
-            right,
-            y0,
-            y1,
-        } => {
-            if !s.is_null() {
-                // SAFETY: `s` is non-null here and live by the contract.
-                strip_faces(
-                    strip_corners(left, right, y0, y1),
-                    [right.x0 - left.x0, right.x1 - left.x1],
-                    depth,
-                    |p| {
-                        if roof.is_null() {
-                            top
-                        } else {
-                            unsafe { roof_z(roof, p) }
-                        }
-                    },
-                    rgb,
-                    under,
-                    |[a, b, c], color| unsafe { tri(s, a, b, c, color) },
-                );
-            }
-        }
-    })
-}
-
-/// # Safety
-/// The scene has a live triangle sink and the optional roof is readable.
-unsafe fn draw_sheet(
-    s: *mut Scene,
-    profile: &SheetProfile<'_>,
-    top: f64,
-    depth: f64,
-    roof: *mut Json,
-    rgb: u32,
-) {
-    let previous = (*s).section_solid;
-    (*s).cut_index += 1;
-    (*s).section_solid = depth > 0.001;
-    if sweep_sheet(s, profile, top, depth, roof, rgb, None) < 0. {
-        slab(s, profile.outline, top, depth, roof, rgb);
-    }
-    (*s).section_solid = previous;
-}
-
-/// # Safety
-/// Same drawing contract as draw_sheet. The native cuts must be
-/// readable until the profile has been prepared.
-unsafe fn surface(
-    s: *mut Scene,
-    pts: &[V],
-    top: f64,
-    depth: f64,
-    roof: *mut Json,
-    rgb: u32,
-    holes: *mut Json,
-) {
-    let profile = SheetProfile::new(pts).openings(unsafe { PlanRef::from_raw(holes) }.children());
-    unsafe { draw_sheet(s, &profile, top, depth, roof, rgb) }
 }
 
 pub(crate) fn ring_vec(ring: PlanRef<'_>) -> Vec<V> {
@@ -3352,6 +3467,7 @@ pub(crate) fn cut_area(ring: PlanRef<'_>, cuts: PlanRef<'_>) -> f64 {
 /// Both nodes are null or readable during the calculation.
 #[no_mangle]
 pub unsafe extern "C" fn sheet_area(ring: *mut Json, cuts: *mut Json) -> f64 {
+    // SAFETY: both nodes are only read here, by the caller's contract.
     unsafe { cut_area(PlanRef::from_raw(ring), PlanRef::from_raw(cuts)) }
 }
 
@@ -3366,23 +3482,13 @@ pub(crate) fn plane_footprint_area(plane: PlanRef<'_>) -> f64 {
 /// The plane is null or readable during the calculation.
 #[no_mangle]
 pub unsafe extern "C" fn roof_footprint_area(r: *mut Json) -> f64 {
+    // SAFETY: the plane is only read here, by the caller's contract.
     plane_footprint_area(unsafe { PlanRef::from_raw(r) })
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct StairModel {
-    pub s: *mut Scene,
-    pub o: *mut Json,
-    pub wood: u32,
-    pub side: u32,
-    pub trim: u32,
-    pub carpet: u32,
-    pub base: f64,
-}
 /// Faces of a beam whose top runs from `from` to `to` and whose depth runs
 /// from `ha` to `hb`, in emit order: four sides, the top, the bottom.
-fn taper_faces(a: V, b: V, from: f64, to: f64, w: f64, ha: f64, hb: f64) -> [[V3; 4]; 6] {
+fn taper_faces([a, b]: [V; 2], [from, to]: [f64; 2], w: f64, [ha, hb]: [f64; 2]) -> [[V3; 4]; 6] {
     let offset = mul(perp(unit(sub(b, a))), w / 2.0);
     let upper = [
         xyz(add(a, offset), from),
@@ -3408,50 +3514,54 @@ fn taper_faces(a: V, b: V, from: f64, to: f64, w: f64, ha: f64, hb: f64) -> [[V3
     ]
 }
 
-unsafe fn tapered_beam(
-    s: *mut Scene,
-    a: V,
-    b: V,
-    from: f64,
-    to: f64,
+/// Draws a beam with its top at `tops` and its depth at both ends.
+fn tapered_beam(
+    s: &mut SceneSink<'_>,
+    ends: [V; 2],
+    tops: [f64; 2],
     w: f64,
-    ha: f64,
-    hb: f64,
+    depths: [f64; 2],
     rgb: u32,
 ) {
-    if dist(a, b) < 1e-05f64 || fmax(ha, hb) < 1e-05f64 {
+    if dist(ends[0], ends[1]) < 1e-05 || fmax(depths[0], depths[1]) < 1e-05 {
         return;
     }
-    if (*s).section_solid {
-        (*s).cut_index += 1;
-    }
-    for [p0, p1, p2, p3] in taper_faces(a, b, from, to, w, ha, hb) {
-        quad(s, p0, p1, p2, p3, rgb);
+    s.next_section();
+    for [p0, p1, p2, p3] in taper_faces(ends, tops, w, depths) {
+        s.quad(p0, p1, p2, p3, rgb);
     }
 }
 
-unsafe fn pitched_beam(s: *mut Scene, a: V, b: V, from: f64, to: f64, w: f64, h: f64, rgb: u32) {
-    tapered_beam(s, a, b, from, to, w, h, h, rgb);
+fn pitched_beam(s: &mut SceneSink<'_>, ends: [V; 2], tops: [f64; 2], w: f64, h: f64, rgb: u32) {
+    tapered_beam(s, ends, tops, w, [h, h], rgb);
 }
 
-fn lower_rail(r: RailRun, t: f64) -> f64 {
-    return if (r.follows as i32) != 0 {
-        (r.lower_a + (r.lower_b - r.lower_a) * t)
-    } else {
-        (-(1e+300f64 as f32) as f64)
-    };
-}
-
-unsafe fn rail_crossbar(s: *mut Scene, r: RailRun, above: f64, width: f64, height: f64, rgb: u32) {
-    let mut a: V = r.a;
-    let mut b: V = r.b;
+/// Lowest height for a rail at `t`, where it follows a flight below.
+fn lower_rail(r: &RailRun, t: f64) -> f64 {
     if r.follows {
-        let low: f64 = (r.za + above) - height;
+        r.lower_a + (r.lower_b - r.lower_a) * t
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
+/// Draws a bar along a rail, cut short where the flight below rises to it.
+fn rail_crossbar(
+    s: &mut SceneSink<'_>,
+    r: &RailRun,
+    above: f64,
+    [width, height]: [f64; 2],
+    rgb: u32,
+) {
+    let mut a = r.a;
+    let mut b = r.b;
+    if r.follows {
+        let low = (r.za + above) - height;
         if fmin(r.lower_a, r.lower_b) >= low {
             return;
         }
         if fmax(r.lower_a, r.lower_b) > low {
-            let mid: V = add(
+            let mid = add(
                 a,
                 mul(sub(b, a), (low - r.lower_a) / (r.lower_b - r.lower_a)),
             );
@@ -3462,41 +3572,37 @@ unsafe fn rail_crossbar(s: *mut Scene, r: RailRun, above: f64, width: f64, heigh
             }
         }
     }
-    pitched_beam(s, a, b, r.za + above, r.zb + above, width, height, rgb);
+    let tops = [r.za + above, r.zb + above];
+    pitched_beam(s, [a, b], tops, width, height, rgb);
 }
 
-unsafe fn rail_panel(
-    s: *mut Scene,
-    r: RailRun,
-    mut a: f64,
-    b: f64,
-    top: f64,
-    bottom: f64,
+/// Draws a panel between two positions and two heights along a rail. It is
+/// split where its lower edge starts to follow the flight below.
+fn rail_panel(
+    s: &mut SceneSink<'_>,
+    r: &RailRun,
+    [mut a, b]: [f64; 2],
+    [top, bottom]: [f64; 2],
     width: f64,
     rgb: u32,
 ) {
-    let d: V = sub(r.b, r.a);
-    let dz: f64 = r.zb - r.za;
-    if (r.follows as i32) != 0 && fabs(r.lower_b - r.lower_a) > 0.0001f64 {
-        let mid: f64 = ((r.za + bottom) - r.lower_a) / (r.lower_b - r.lower_a);
-        if mid > a + 1e-06f64 && mid < b - 1e-06f64 {
-            rail_panel(s, r, a, mid, top, bottom, width, rgb);
+    let d = sub(r.b, r.a);
+    let dz = r.zb - r.za;
+    if r.follows && fabs(r.lower_b - r.lower_a) > 0.0001 {
+        let mid = ((r.za + bottom) - r.lower_a) / (r.lower_b - r.lower_a);
+        if mid > a + 1e-06 && mid < b - 1e-06 {
+            rail_panel(s, r, [a, mid], [top, bottom], width, rgb);
             a = mid;
         }
     }
-    let ha: f64 = top + r.za + dz * a;
-    let hb: f64 = top + r.za + dz * b;
-    tapered_beam(
-        s,
-        add(r.a, mul(d, a)),
-        add(r.a, mul(d, b)),
-        ha,
-        hb,
-        width,
-        ha - fmax(bottom + r.za + dz * a, lower_rail(r, a)),
-        hb - fmax(bottom + r.za + dz * b, lower_rail(r, b)),
-        rgb,
-    );
+    let ends = [a, b];
+    let tops = ends.map(|t| top + r.za + dz * t);
+    let depths = [0, 1].map(|i| {
+        let t = ends[i];
+        tops[i] - fmax(bottom + r.za + dz * t, lower_rail(r, t))
+    });
+    let points = ends.map(|t| add(r.a, mul(d, t)));
+    tapered_beam(s, points, tops, width, depths, rgb);
 }
 
 pub(crate) fn rail_finish_name<'a>(
@@ -3514,1397 +3620,919 @@ pub(crate) fn rail_finish_name<'a>(
     }
 }
 
+/// # Safety
+/// The owner is null or readable, and the style is null or terminated.
 #[no_mangle]
 pub unsafe extern "C" fn deck_rail_material(o: *mut Json, style: *mut i8) -> *mut i8 {
-    // SAFETY: style is optional terminated text. The result belongs to the owner or is static.
     let style = if style.is_null() {
         c""
     } else {
+        // SAFETY: the caller supplies terminated text.
         unsafe { std::ffi::CStr::from_ptr(style) }
     };
+    // SAFETY: the owner is only read. The result belongs to it or is static.
     rail_finish_name(unsafe { PlanRef::from_raw(o) }, style)
         .as_ptr()
         .cast_mut()
 }
 
-unsafe fn deck_infill(
-    s: *mut Scene,
-    o: *mut Json,
-    a: V,
-    b: V,
-    base: f64,
-    top: f64,
-    style: *mut i8,
-) {
-    let len: f64 = dist(a, b);
-    if len < 1.0f64 || top - base <= 6.5f64 {
-        return;
-    }
-    let u: V = unit(sub(b, a));
-    if strcmp(style, c"glass".as_ptr().cast_mut()) == 0 {
-        let mut pane: Scene = *s;
-        if !(*s).glass.is_null() {
-            pane.triangle = (*s).glass;
-        }
-        beam(
-            &raw mut pane,
-            add(a, mul(u, 0.5f64)),
-            sub(b, mul(u, 0.5f64)),
-            0.5f64,
-            base + 4.0f64,
-            top - 2.5f64,
-            plan_color(
-                (*s).lib,
-                (*s).plan,
-                c"glass-clear".as_ptr().cast_mut(),
-                11521498u32,
-            ),
-        );
-        return;
-    }
-    if strcmp(style, c"cable".as_ptr().cast_mut()) == 0 {
-        let steel: u32 = plan_color(
-            (*s).lib,
-            (*s).plan,
-            c"metal-stainless".as_ptr().cast_mut(),
-            13225166u32,
-        );
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < 100 {
-                {
-                    let z: f64 = base + 7.5f64 + ((3 * i) as f64);
-                    if z >= top - 3.0f64 {
-                        break 'cycle1;
-                    }
-                    beam(s, a, b, 0.25f64, z, z + 0.25f64, steel);
-                }
-                i += 1;
-            }
-        }
-        return;
-    }
-    let metal: bool = strcmp(style, c"metal".as_ptr().cast_mut()) == 0;
-    let paint: u32 = surface_finish(
-        s,
-        o,
-        c"balusters".as_ptr().cast_mut(),
-        if (metal as i32) != 0 {
-            c"metal-black".as_ptr().cast_mut()
-        } else {
-            deck_rail_material(o, style)
-        },
-        15986919u32,
-    );
-    if strcmp(style, c"horizontal".as_ptr().cast_mut()) == 0 {
-        {
-            let mut i: i32 = 0;
-            'cycle2: while i < 60 {
-                {
-                    let z: f64 = base + 6.5f64 + ((5 * i) as f64);
-                    if z + 3.5f64 >= top - 2.0f64 {
-                        break 'cycle2;
-                    }
-                    beam(s, a, b, 0.75f64, z, z + 3.5f64, paint);
-                }
-                i += 1;
-            }
-        }
-        return;
-    }
-    let size: f64 = if (metal as i32) != 0 { 0.75f64 } else { 1.5f64 };
-    let n: i32 = clamp(
-        round(len / (if (metal as i32) != 0 { 4.5f64 } else { 5.5f64 })) - 1.0f64,
-        1.0f64,
-        4096.0f64,
-    ) as i32;
-    {
-        let mut i: i32 = 1;
-        while i <= n {
-            {
-                let c: V = add(a, mul(u, (len * (i as f64)) / ((n + 1) as f64)));
-                beam(
-                    s,
-                    sub(c, mul(u, size * 0.5f64)),
-                    add(c, mul(u, size * 0.5f64)),
-                    size,
-                    base + 5.0f64,
-                    top - 1.5f64,
-                    paint,
-                );
-            }
-            i += 1;
-        }
+/// How many balusters fit between two posts.
+fn baluster_count(len: f64, metal: bool) -> i32 {
+    let spacing = if metal { 4.5 } else { 5.5 };
+    clamp(round(len / spacing) - 1., 1., 4096.) as i32
+}
+
+/// The width of one baluster on a deck.
+fn baluster_size(metal: bool) -> f64 {
+    if metal {
+        0.75
+    } else {
+        1.5
     }
 }
 
-unsafe fn deck_rail_model(s: *mut Scene, r: RailRun) {
-    let len: f64 = dist(r.a, r.b);
-    let height: f64 = clamp(r.height, 1.0f64, 300.0f64);
-    let stairs: bool = r.step > 0.001f64;
-    if len < 0.05f64 {
-        return;
-    }
-    let o: *mut Json = r.owner;
-    let u: V = unit(sub(r.b, r.a));
-    let material: *mut i8 = deck_rail_material(o, r.style);
-    let frame: u32 = surface_finish(s, o, c"railing".as_ptr().cast_mut(), material, 15986919u32);
-    let spans: i32 = if r.columns != 0 {
-        (r.columns - 1)
+/// The finish of deck balusters, which are black when they are metal.
+fn baluster_paint<'a>(
+    s: &mut SceneSink<'a>,
+    owner: PlanRef<'a>,
+    style: &std::ffi::CStr,
+    metal: bool,
+) -> u32 {
+    let name = if metal {
+        c"metal-black"
     } else {
-        (r.posts + 1)
+        rail_finish_name(owner, style)
     };
-    let size: f64 = if r.columns != 0 { 5.5f64 } else { 3.5f64 };
-    pitched_beam(
-        s,
-        r.a,
-        r.b,
-        r.za + height,
-        r.zb + height,
-        if (stairs as i32) != 0 { 3.5f64 } else { 5.5f64 },
-        1.5f64,
-        frame,
-    );
-    if !stairs && !(strcmp(r.style, c"glass".as_ptr().cast_mut()) == 0) {
-        beam(s, r.a, r.b, 3.5f64, r.za + 3.5f64, r.za + 5.0f64, frame);
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i <= spans {
-            {
-                let p: V = add(r.a, mul(u, (len * (i as f64)) / (spans as f64)));
-                if !stairs && i < spans {
-                    deck_infill(
-                        s,
-                        o,
-                        add(p, mul(u, size * 0.5f64)),
-                        add(p, mul(u, len / (spans as f64) - size * 0.5f64)),
-                        r.za,
-                        r.za + height,
-                        r.style,
-                    );
-                }
-                if r.columns != 0 || (i == 0 && !r.start) || (i == spans && !r.end) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let base: f64 = if i == spans { r.zb } else { r.za };
-                beam(
-                    s,
-                    sub(p, mul(u, size * 0.5f64)),
-                    add(p, mul(u, size * 0.5f64)),
-                    size,
-                    base - 0.5f64,
-                    base + height + 1.0f64,
-                    frame,
-                );
-            }
-            i += 1;
-        }
-    }
-    let metal: bool = strcmp(r.style, c"metal".as_ptr().cast_mut()) == 0;
-    if !stairs || (!metal && !(strcmp(r.style, c"balusters".as_ptr().cast_mut()) == 0)) {
+    s.surface(owner, c"balusters", name, 15986919)
+}
+
+/// Fills a deck rail or a gate between two posts.
+fn deck_infill<'a>(
+    s: &mut SceneSink<'a>,
+    owner: PlanRef<'a>,
+    [a, b]: [V; 2],
+    [base, top]: [f64; 2],
+    style: &std::ffi::CStr,
+) {
+    let len = dist(a, b);
+    if len < 1. || top - base <= 6.5 {
         return;
     }
-    let paint: u32 = surface_finish(
-        s,
-        o,
-        c"balusters".as_ptr().cast_mut(),
-        if (metal as i32) != 0 {
-            c"metal-black".as_ptr().cast_mut()
-        } else {
-            material
-        },
-        15986919u32,
-    );
-    let width: f64 = if (metal as i32) != 0 { 0.75f64 } else { 1.5f64 };
-    let n: i32 = clamp(
-        round(len / (if (metal as i32) != 0 { 4.5f64 } else { 5.5f64 })) - 1.0f64,
-        1.0f64,
-        4096.0f64,
-    ) as i32;
-    {
-        let mut i: i32 = 1;
-        'cycle2: while i <= n {
-            {
-                let t: f64 = (i as f64) / ((n + 1) as f64);
-                let d: f64 = t * len - 2.25f64;
-                if d < 1.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
+    let u = unit(sub(b, a));
+    match style.to_bytes() {
+        b"glass" => {
+            let from = add(a, mul(u, 0.5));
+            let to = sub(b, mul(u, 0.5));
+            let clear = s.named_color(c"glass-clear", 11521498);
+            s.with_glazing(|s| s.beam(from, to, 0.5, base + 4., top - 2.5, clear));
+            return;
+        }
+        b"cable" => {
+            let steel = s.named_color(c"metal-stainless", 13225166);
+            for i in 0..100 {
+                let z = base + 7.5 + f64::from(3 * i);
+                if z >= top - 3. {
+                    break;
                 }
-                let c: V = add(r.a, mul(u, len * t));
-                let base: f64 = fmax(r.zb, r.za - (floor(d / 11.0f64) + 1.0f64) * r.step);
-                let top: f64 = (r.za + height + (r.zb - r.za) * t) - 1.5f64;
-                if top > base + 2.0f64 {
-                    beam(
-                        s,
-                        sub(c, mul(u, width * 0.5f64)),
-                        add(c, mul(u, width * 0.5f64)),
-                        width,
-                        base,
-                        top,
-                        paint,
-                    );
-                }
+                s.beam(a, b, 0.25, z, z + 0.25, steel);
             }
-            i += 1;
+            return;
+        }
+        _ => {}
+    }
+    let metal = style == c"metal";
+    let paint = baluster_paint(s, owner, style, metal);
+    if style == c"horizontal" {
+        for i in 0..60 {
+            let z = base + 6.5 + f64::from(5 * i);
+            if z + 3.5 >= top - 2. {
+                break;
+            }
+            s.beam(a, b, 0.75, z, z + 3.5, paint);
+        }
+        return;
+    }
+    let size = baluster_size(metal);
+    let half = mul(u, size * 0.5);
+    let n = baluster_count(len, metal);
+    for i in 1..=n {
+        let c = add(a, mul(u, (len * f64::from(i)) / f64::from(n + 1)));
+        s.beam(
+            sub(c, half),
+            add(c, half),
+            size,
+            base + 5.,
+            top - 1.5,
+            paint,
+        );
+    }
+}
+
+/// Draws one rail of a deck, a porch or the steps beside it.
+fn deck_rail_model<'a>(s: &mut SceneSink<'a>, piece: RailPiece<'a>) {
+    let (owner, style, r) = (piece.owner, piece.style, piece.run());
+    let len = dist(r.a, r.b);
+    let height = clamp(r.height, 1., 300.);
+    let stairs = r.step > 0.001;
+    if len < 0.05 {
+        return;
+    }
+    let u = unit(sub(r.b, r.a));
+    let material = rail_finish_name(owner, style);
+    let frame = s.surface(owner, c"railing", material, 15986919);
+    let columns = r.columns != 0;
+    let spans = if columns { r.columns - 1 } else { r.posts + 1 };
+    let size = if columns { 5.5 } else { 3.5 };
+    let tops = [r.za + height, r.zb + height];
+    let width = if stairs { 3.5 } else { 5.5 };
+    pitched_beam(s, [r.a, r.b], tops, width, 1.5, frame);
+    if !stairs && style != c"glass" {
+        s.beam(r.a, r.b, 3.5, r.za + 3.5, r.za + 5., frame);
+    }
+    let half = mul(u, size * 0.5);
+    for i in 0..=spans {
+        let p = add(r.a, mul(u, (len * f64::from(i)) / f64::from(spans)));
+        if !stairs && i < spans {
+            let end = add(p, mul(u, len / f64::from(spans) - size * 0.5));
+            let heights = [r.za, r.za + height];
+            deck_infill(s, owner, [add(p, half), end], heights, style);
+        }
+        if columns || (i == 0 && !r.start) || (i == spans && !r.end) {
+            continue;
+        }
+        let base = if i == spans { r.zb } else { r.za };
+        let (low, high) = (base - 0.5, base + height + 1.);
+        s.beam(sub(p, half), add(p, half), size, low, high, frame);
+    }
+    if stairs {
+        step_balusters(s, owner, style, &r, height);
+    }
+}
+
+/// Draws the balusters beside deck steps. Each one starts on its own step.
+fn step_balusters<'a>(
+    s: &mut SceneSink<'a>,
+    owner: PlanRef<'a>,
+    style: &std::ffi::CStr,
+    r: &RailRun,
+    height: f64,
+) {
+    let metal = style == c"metal";
+    if !metal && style != c"balusters" {
+        return;
+    }
+    let len = dist(r.a, r.b);
+    let u = unit(sub(r.b, r.a));
+    let paint = baluster_paint(s, owner, style, metal);
+    let width = baluster_size(metal);
+    let half = mul(u, width * 0.5);
+    let n = baluster_count(len, metal);
+    for i in 1..=n {
+        let t = f64::from(i) / f64::from(n + 1);
+        let d = t * len - 2.25;
+        if d < 1. {
+            continue;
+        }
+        let c = add(r.a, mul(u, len * t));
+        let base = fmax(r.zb, r.za - (floor(d / 11.) + 1.) * r.step);
+        let top = (r.za + height + (r.zb - r.za) * t) - 1.5;
+        if top > base + 2. {
+            s.beam(sub(c, half), add(c, half), width, base, top, paint);
         }
     }
 }
 
-unsafe fn rail_model(s: *mut Scene, r: RailRun) {
-    let o: *mut Json = r.owner;
-    if (is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"deck-railing".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(o, c"kind".as_ptr().cast_mut(), c"deck".as_ptr().cast_mut()) as i32) != 0
-        || (is(o, c"kind".as_ptr().cast_mut(), c"porch".as_ptr().cast_mut()) as i32) != 0
-    {
-        deck_rail_model(s, r);
-        return;
-    }
-    let glass: bool = strcmp(r.style, c"glass".as_ptr().cast_mut()) == 0;
-    let solid: bool = strcmp(r.style, c"solid".as_ptr().cast_mut()) == 0 && !r.wall;
-    let cable: bool = strcmp(r.style, c"cable".as_ptr().cast_mut()) == 0;
-    let spiral: bool = is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"spiral".as_ptr().cast_mut(),
-    );
-    let h: f64 = clamp(r.height, 1.0f64, 300.0f64);
-    let w: f64 = clamp(
-        number(o, c"handrailWidth".as_ptr().cast_mut(), 2.5f64),
-        0.5f64,
-        24.0f64,
-    );
-    let depth: f64 = clamp(
-        number(o, c"handrailHeight".as_ptr().cast_mut(), 1.75f64),
-        0.5f64,
-        h,
-    );
-    let post: f64 = rail_post_width(o);
-    let picket: f64 = clamp(
-        number(o, c"balusterWidth".as_ptr().cast_mut(), 1.25f64),
-        0.25f64,
-        10.0f64,
-    );
-    let angle: f64 = atan2(r.b.y - r.a.y, r.b.x - r.a.x);
-    let len: f64 = dist(r.a, r.b);
-    let paint: u32 = (if (spiral as i32) != 0 {
-        2434341
-    } else {
-        16118763
-    }) as u32;
-    let hand: u32 = finish(s, o, c"rail".as_ptr().cast_mut(), 12093530u32);
-    let baluster: u32 = finish(
-        s,
-        o,
-        c"baluster".as_ptr().cast_mut(),
-        if (cable as i32) != 0 {
-            13225166u32
+/// The sizes and finishes of one rail inside the house.
+struct RailDesign<'a> {
+    run: RailRun,
+    style: &'a std::ffi::CStr,
+    len: f64,
+    height: f64,
+    /// Width and height of the handrail.
+    grip: [f64; 2],
+    post: f64,
+    picket: f64,
+    /// Height of the bottom rail, or zero when there is none.
+    low: f64,
+    hand: u32,
+    baluster: u32,
+    newel: u32,
+    panel: u32,
+}
+
+impl<'a> RailDesign<'a> {
+    fn new(s: &mut SceneSink<'a>, piece: RailPiece<'a>) -> Self {
+        let (owner, style, run) = (piece.owner, piece.style, piece.run());
+        let height = clamp(run.height, 1., 300.);
+        let paint = if owner.is(c"type", c"spiral") {
+            2434341
         } else {
-            paint
-        },
-    );
-    let posts: u32 = finish(s, o, c"newel".as_ptr().cast_mut(), paint);
-    let panel: u32 = finish(
-        s,
-        o,
-        c"panel".as_ptr().cast_mut(),
-        if (glass as i32) != 0 {
-            11521498u32
+            16118763
+        };
+        let steel = style == c"cable";
+        let hand = s.finish(owner, c"rail", 12093530);
+        let baluster = s.finish(owner, c"baluster", if steel { 13225166 } else { paint });
+        let newel = s.finish(owner, c"newel", paint);
+        let fill = if style == c"glass" {
+            11521498
         } else {
-            finish(s, o, c"left".as_ptr().cast_mut(), paint)
-        },
-    );
-    if solid {
-        let width: f64 = clamp(
-            number(o, c"thickness".as_ptr().cast_mut(), 4.5f64),
-            1.0f64,
-            48.0f64,
-        );
-        rail_panel(
-            s,
-            r,
-            0.0f64,
-            1.0f64,
-            h - 1.5f64,
-            (if r.step > 0.0f64 { (-10i32) } else { 0 }) as f64,
-            width,
-            panel,
-        );
-        pitched_beam(
-            s,
-            r.a,
-            r.b,
-            r.za + h,
-            r.zb + h,
-            width + 1.5f64,
-            1.5f64,
+            s.finish(owner, c"left", paint)
+        };
+        let panel = s.finish(owner, c"panel", fill);
+        let level = fabs(run.za - run.zb) < 0.001;
+        Self {
+            run,
+            style,
+            len: dist(run.a, run.b),
+            height,
+            grip: [
+                clamp(owner.number(c"handrailWidth", 2.5), 0.5, 24.),
+                clamp(owner.number(c"handrailHeight", 1.75), 0.5, height),
+            ],
+            post: post_width(owner),
+            picket: clamp(owner.number(c"balusterWidth", 1.25), 0.25, 10.),
+            low: if (run.guard || owner.is(c"kind", c"railing")) && level {
+                3.5
+            } else {
+                0.
+            },
             hand,
-        );
+            baluster,
+            newel,
+            panel,
+        }
+    }
+
+    /// The footprint of a square post or baluster at `t` along the rail.
+    fn square(&self, t: f64, size: f64) -> [V; 4] {
+        let d = sub(self.run.b, self.run.a);
+        let angle = atan2(d.y, d.x);
+        footprint_points(add(self.run.a, mul(d, t)), angle, size, size)
+    }
+
+    /// Draw the top of the rail, a handrail or the cap of a low wall.
+    fn draw_top(&self, s: &mut SceneSink<'_>, [width, depth]: [f64; 2]) {
+        let (r, h) = (&self.run, self.height);
+        let tops = [r.za + h, r.zb + h];
+        pitched_beam(s, [r.a, r.b], tops, width, depth, self.hand);
+    }
+
+    /// Draw a low wall with a cap in place of a rail.
+    fn draw_solid(&self, s: &mut SceneSink<'_>, width: f64) {
+        let foot = if self.run.step > 0. { -10. } else { 0. };
+        let heights = [self.height - 1.5, foot];
+        rail_panel(s, &self.run, [0., 1.], heights, width, self.panel);
+        self.draw_top(s, [width + 1.5, 1.5]);
+    }
+
+    /// Draw each post, and the glass up to the next one.
+    fn draw_posts(&self, s: &mut SceneSink<'_>) {
+        let (r, h) = (&self.run, self.height);
+        let last = r.posts + 1;
+        let count = f64::from(last);
+        let dz = r.zb - r.za;
+        for j in 0..=last {
+            let t = f64::from(j) / count;
+            let bottom = r.za + dz * t;
+            if self.style == c"glass" && j < last {
+                let gap = (self.post * 0.5 + 0.25) / self.len;
+                let a = t + gap;
+                let b = (t + 1. / count) - gap;
+                if b > a {
+                    let heights = [h - self.grip[1] - 1., fmax(self.low, 2.) + 1.];
+                    s.with_glazing(|s| rail_panel(s, r, [a, b], heights, 0.5, self.panel));
+                }
+            }
+            if (j == 0 && !r.start) || (j == last && !r.end) {
+                continue;
+            }
+            let step = if j == 0 { r.step } else { 0. };
+            let foot = fmax(bottom - step, lower_rail(r, t));
+            if foot < bottom + h {
+                let corners = self.square(t, self.post);
+                s.block(corners, foot, bottom + h + 3., self.newel, self.newel);
+            }
+        }
+    }
+
+    /// Draw cables or boards that run along the rail.
+    fn draw_bars(&self, s: &mut SceneSink<'_>) {
+        let cable = self.style == c"cable";
+        let start = fmax(self.low, 2.);
+        let span = self.height - self.grip[1] - start;
+        let n = if cable {
+            clamp(floor(span / 3.), 2., 32.) as i32
+        } else if self.style == c"middle" {
+            1
+        } else {
+            4
+        };
+        let width = if cable {
+            0.25
+        } else {
+            fmax(0.5, self.grip[0] - 1.)
+        };
+        let rgb = if cable { self.baluster } else { self.hand };
+        for i in 1..=n {
+            let above = start + (span * f64::from(i)) / f64::from(n + 1) + width * 0.5;
+            rail_crossbar(s, &self.run, above, [width, width], rgb);
+        }
+    }
+
+    /// Whether a baluster at `t` would stand inside a post.
+    fn meets_post(&self, t: f64) -> bool {
+        let r = &self.run;
+        let last = r.posts + 1;
+        let nearest = round(t * f64::from(last)) as i32;
+        let drawn = if nearest == 0 {
+            r.start
+        } else {
+            nearest != last || r.end
+        };
+        drawn
+            && fabs(t - f64::from(nearest) / f64::from(last)) * self.len
+                < self.post * 0.5 + self.picket * 0.5
+    }
+
+    fn draw_balusters(&self, s: &mut SceneSink<'_>) {
+        let r = &self.run;
+        let dz = r.zb - r.za;
+        for i in 0..r.pickets {
+            let t = (f64::from(i) + 0.5) / f64::from(r.pickets);
+            if self.meets_post(t) {
+                continue;
+            }
+            let z = r.za + dz * t;
+            let foot = if r.step > 0.001 {
+                r.za + r.step * floor((t * dz) / r.step)
+            } else {
+                z + self.low
+            };
+            let base = fmax(foot, lower_rail(r, t));
+            let top = (z + self.height) - self.grip[1];
+            if base < top {
+                let corners = self.square(t, self.picket);
+                s.block(corners, base, top, self.baluster, self.baluster);
+            }
+        }
+    }
+}
+
+/// Draws one rail with its posts, panels and balusters.
+fn rail_model<'a>(s: &mut SceneSink<'a>, piece: RailPiece<'a>) {
+    let owner = piece.owner;
+    if matches!(
+        owner.text(c"kind").to_bytes(),
+        b"deck-railing" | b"deck" | b"porch"
+    ) {
+        deck_rail_model(s, piece);
         return;
     }
-    pitched_beam(s, r.a, r.b, r.za + h, r.zb + h, w, depth, hand);
+    let design = RailDesign::new(s, piece);
+    let r = &design.run;
+    if design.style == c"solid" && !r.wall {
+        design.draw_solid(s, clamp(owner.number(c"thickness", 4.5), 1., 48.));
+        return;
+    }
+    design.draw_top(s, design.grip);
     if r.wall {
         return;
     }
-    let low: f64 = (if (((r.guard as i32) != 0
-        || (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"railing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-        && fabs(r.za - r.zb) < 0.001f64)
-    {
-        3.5f64
-    } else {
-        0.0f64
+    if design.low != 0. {
+        rail_crossbar(s, r, design.low, [2.5, 1.5], design.hand);
+    }
+    design.draw_posts(s);
+    if matches!(
+        design.style.to_bytes(),
+        b"cable" | b"middle" | b"horizontal"
+    ) {
+        design.draw_bars(s);
+    }
+    design.draw_balusters(s);
+}
+
+/// Draws every rail as a solid. Guards around a stairwell can be hidden
+/// together with their stair.
+fn render_rails<'a>(s: &mut SceneSink<'a>, rails: &Rails<'a>) {
+    let plan = s.plan();
+    s.with_section(true, |s| {
+        for &piece in rails.pieces() {
+            // Only the guards of a well are marked, and a stair owns them.
+            if !piece.run().guard || shown(plan, c"stairs", piece.owner, c"stairs") {
+                rail_model(s, piece);
+            }
+        }
     });
-    if low != 0.0 {
-        rail_crossbar(s, r, low, 2.5f64, 1.5f64, hand);
-    }
-    let d: V = sub(r.b, r.a);
-    let dz: f64 = r.zb - r.za;
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j <= r.posts + 1 {
-            {
-                let t: f64 = (j as f64) / ((r.posts + 1) as f64);
-                let bottom: f64 = r.za + dz * t;
-                if ((glass as i32) != 0 && j < r.posts + 1) {
-                    let gap: f64 = (post * 0.5f64 + 0.25f64) / len;
-                    let a: f64 = t + gap;
-                    let b: f64 = (t + 1.0f64 / ((r.posts + 1) as f64)) - gap;
-                    if b > a {
-                        let mut front: Scene = *s;
-                        if !(*s).glass.is_null() {
-                            front.triangle = (*s).glass;
-                        }
-                        rail_panel(
-                            &raw mut front,
-                            r,
-                            a,
-                            b,
-                            h - depth - 1.0f64,
-                            fmax(low, 2.0f64) + 1.0f64,
-                            0.5f64,
-                            panel,
-                        );
-                    }
-                }
-                if (j == 0 && !r.start) || (j == r.posts + 1 && !r.end) {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let q = footprint_points(add(r.a, mul(d, t)), angle, post, post);
-                let foot: f64 = fmax(
-                    bottom - (if j == 0 { r.step } else { 0.0f64 }),
-                    lower_rail(r, t),
-                );
-                if foot < bottom + h {
-                    block(s, q, foot, bottom + h + 3.0f64, posts, posts);
-                }
-            }
-            j += 1;
-        }
-    }
-    if (cable as i32) != 0
-        || strcmp(r.style, c"middle".as_ptr().cast_mut()) == 0
-        || strcmp(r.style, c"horizontal".as_ptr().cast_mut()) == 0
-    {
-        let start: f64 = fmax(low, 2.0f64);
-        let span: f64 = h - depth - start;
-        let n: i32 = if (cable as i32) != 0 {
-            (clamp(floor(span / 3.0f64), 2.0f64, 32.0f64) as i32)
-        } else {
-            (if strcmp(r.style, c"middle".as_ptr().cast_mut()) == 0 {
-                1
-            } else {
-                4
-            })
-        };
-        let width: f64 = if (cable as i32) != 0 {
-            0.25f64
-        } else {
-            fmax(0.5f64, w - 1.0f64)
-        };
-        {
-            let mut i: i32 = 1;
-            while i <= n {
-                {
-                    let ref_: f64 = start + (span * (i as f64)) / ((n + 1) as f64) + width * 0.5f64;
-                    rail_crossbar(
-                        s,
-                        r,
-                        ref_,
-                        width,
-                        width,
-                        if (cable as i32) != 0 { baluster } else { hand },
-                    );
-                }
-                i += 1;
-            }
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < r.pickets {
-            {
-                let t: f64 = ((i as f64) + 0.5f64) / (r.pickets as f64);
-                let z: f64 = r.za + dz * t;
-                let mut base: f64 = z + low;
-                let nearest: i32 = round(t * ((r.posts + 1) as f64)) as i32;
-                let paired: bool = (if nearest == 0 {
-                    (r.start as i32)
-                } else {
-                    (if nearest == r.posts + 1 {
-                        (r.end as i32)
-                    } else {
-                        1
-                    })
-                }) != 0;
-                if ((paired as i32) != 0
-                    && fabs(t - (nearest as f64) / ((r.posts + 1) as f64)) * len
-                        < post * 0.5f64 + picket * 0.5f64)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                if r.step > 0.001f64 {
-                    base = r.za + r.step * floor((t * dz) / r.step);
-                }
-                let q = footprint_points(add(r.a, mul(d, t)), angle, picket, picket);
-                base = fmax(base, lower_rail(r, t));
-                if base < (z + h) - depth {
-                    block(s, q, base, (z + h) - depth, baluster, baluster);
-                }
-            }
-            i += 1;
-        }
-    }
 }
 
-/// Draws a rail list, then frees it and leaves it empty.
-///
-/// # Safety
-/// Same contract as [`tri`]; `rails` must own its heap array of runs.
-unsafe fn render_rails(s: *mut Scene, rails: &mut RailList) {
-    let taken = std::mem::take(rails);
-    // SAFETY: the list owned its runs and is empty from here on.
-    let runs = unsafe { NativeArray::new(taken.runs, taken.n) };
-    let before: bool = (*s).section_solid;
-    (*s).section_solid = true;
-    for &r in runs.as_slice() {
-        if !r.guard || object_visible((*s).plan, r.owner, c"stairs".as_ptr().cast_mut(), true) {
-            rail_model(s, r);
-        }
-    }
-    (*s).section_solid = before;
-}
-
-unsafe fn step_nose(
-    s: *mut Scene,
-    a: V,
-    b: V,
-    travel0: V,
-    z: f64,
+/// The finishes and the sizes of one stair.
+struct StairModel<'a> {
+    stair: PlanRef<'a>,
+    wood: u32,
+    riser: u32,
+    trim: u32,
+    carpet: u32,
+    /// The level that the stair stands on.
+    base: f64,
     thick: f64,
     nose: f64,
+    width: f64,
+    runner: f64,
+    spiral: bool,
+    /// Whether there is a board between two treads.
+    solid: bool,
+    /// Whether the space under the stair is closed off.
+    closed: bool,
+}
+
+/// The middle of one tread, with the directions along and across it.
+#[derive(Clone, Copy)]
+struct TreadAxis {
+    a: V,
+    b: V,
+    travel: V,
+    across: V,
+}
+
+impl TreadAxis {
+    fn new(t: &StairStep<'_>) -> Self {
+        let a = mul(add(t.front[0], t.front[1]), 0.5);
+        let b = mul(add(t.back[0], t.back[1]), 0.5);
+        Self {
+            a,
+            b,
+            travel: unit(sub(b, a)),
+            across: unit(sub(t.front[1], t.front[0])),
+        }
+    }
+}
+
+impl<'a> StairModel<'a> {
+    fn new(s: &mut SceneSink<'a>, stair: PlanRef<'a>, base: f64) -> Self {
+        let ramp = stair.is(c"type", c"ramp");
+        // The name for all treads or risers backs the name of a single one.
+        let treads = s.finish(stair, c"treads", if ramp { 11381413 } else { 12093530 });
+        let wood = s.finish(stair, c"tread", treads);
+        let risers = s.finish(stair, c"risers", 16117732);
+        let riser = s.finish(stair, c"riser", risers);
+        let trim = s.finish(stair, c"stringer", 16118763);
+        let carpet = s.finish(stair, c"runner", 10065292);
+        let width = stair.num(c"width");
+        Self {
+            stair,
+            wood,
+            riser,
+            trim,
+            carpet,
+            base,
+            thick: clamp(stair.number(c"treadThickness", 1.), 0.125, 8.),
+            nose: clamp(stair.num(c"nosing"), 0., 3.),
+            width,
+            runner: clamp(stair.num(c"runnerWidth"), 0., width),
+            spiral: stair.is(c"type", c"spiral"),
+            solid: !stair.flag(c"openRisers"),
+            closed: !stair.option(c"openUnderneath", true),
+        }
+    }
+
+    /// Draw one tread, landing or ramp, and the parts that carry it.
+    fn draw(&self, s: &mut SceneSink<'_>, t: &StairStep<'_>) {
+        let axis = TreadAxis::new(t);
+        if t.ramp {
+            let tops = [t.top - t.step, t.top];
+            pitched_beam(s, [axis.a, axis.b], tops, self.width, 4., self.wood);
+        } else {
+            let depth = if t.landing { 6. } else { self.thick };
+            s.flat_slab(t.points, t.top, depth, self.wood);
+            if !t.landing {
+                self.draw_step(s, t, axis.travel);
+            }
+            if self.solid && self.runner > 0.01 && !self.spiral {
+                self.draw_runner(s, t, axis);
+            }
+        }
+        if self.spiral {
+            return;
+        }
+        if t.landing {
+            self.draw_landing_support(s, t);
+        } else {
+            self.draw_stringers(s, t, axis);
+        }
+    }
+
+    /// Draw the front edge of a tread, which hangs over the one below.
+    fn draw_nose(&self, s: &mut SceneSink<'_>, [a, b]: [V; 2], travel: V, z: f64) {
+        if self.nose <= 0.01 {
+            return;
+        }
+        let offset = mul(travel, -self.nose);
+        let q = [a, b, add(b, offset), add(a, offset)];
+        s.block(q, z - self.thick, z, self.wood, self.wood);
+    }
+
+    /// Draw the nose and riser of a tread, and of the floor above the last.
+    fn draw_step(&self, s: &mut SceneSink<'_>, t: &StairStep<'_>, travel: V) {
+        let (z, h, thick) = (t.top, t.step, self.thick);
+        self.draw_nose(s, t.front, travel, z);
+        if self.solid {
+            s.beam(t.front[0], t.front[1], 0.75, z - h, z - thick, self.riser);
+        }
+        if !t.last && !t.last_step {
+            return;
+        }
+        if !t.last || self.stair.option(c"nosingAtTop", true) {
+            self.draw_nose(s, t.back, travel, z + h);
+        }
+        if self.solid && (!t.last || self.stair.option(c"riserAtTop", true)) {
+            s.beam(t.back[0], t.back[1], 0.75, z, (z + h) - thick, self.riser);
+        }
+    }
+
+    fn draw_runner(&self, s: &mut SceneSink<'_>, t: &StairStep<'_>, axis: TreadAxis) {
+        let (z, runner, carpet) = (t.top, self.runner, self.carpet);
+        if t.landing {
+            let mut inset = [V::default(); 32];
+            let margin = fmax(0., (self.width - runner) * 0.5);
+            // The helper refuses rings that do not fit the buffer.
+            if offset_outline(t.points, margin, &mut inset) {
+                s.flat_slab(&inset[..t.points.len()], z + 0.25, 0.25, carpet);
+            }
+            return;
+        }
+        let edge = add(axis.a, mul(axis.travel, -self.nose));
+        let face = if self.stair.option(c"runnerTucked", true) {
+            axis.a
+        } else {
+            edge
+        };
+        s.beam(edge, axis.b, runner, z, z + 0.25, carpet);
+        let side = mul(axis.across, runner * 0.5);
+        let center = sub(face, mul(axis.travel, 0.5));
+        let (a, b) = (sub(center, side), add(center, side));
+        s.beam(a, b, 0.25, z - t.step, z + 0.25, carpet);
+    }
+
+    /// Draw the posts of a separate landing, and any walls below it.
+    fn draw_landing_support(&self, s: &mut SceneSink<'_>, t: &StairStep<'_>) {
+        let under = t.top - 6.;
+        if self.stair.is(c"type", c"landing") {
+            let (center, rotation) = (self.stair.xy(), self.stair.num(c"rotation"));
+            for &p in t.points {
+                let at = add(p, mul(unit(sub(center, p)), 3.));
+                let q = footprint_points(at, rotation, 3.5, 3.5);
+                s.block(q, self.base, under, self.trim, self.trim);
+            }
+        }
+        if self.closed {
+            for (i, &p) in t.points.iter().enumerate() {
+                let next = t.points[(i + 1) % t.points.len()];
+                s.beam(p, next, 1., self.base, under, self.trim);
+            }
+        }
+    }
+
+    /// Draw the boards that carry a tread at each side, or in the middle.
+    fn draw_stringers(&self, s: &mut SceneSink<'_>, t: &StairStep<'_>, axis: TreadAxis) {
+        let (z, h, thick, trim) = (t.top, t.step, self.thick, self.trim);
+        let stair = self.stair;
+        let center = t.flight != 0 && stair.is(c"stringers", c"center");
+        let open = t.flight != 0 && stair.is(c"stringers", c"open");
+        let above = stair.number(c"stringerAbove", 2.);
+        let below = stair.number(c"stringerBelow", 11.);
+        if center {
+            let tops = [z - h - thick, z - thick];
+            pitched_beam(s, [axis.a, axis.b], tops, 3.5, below, trim);
+        }
+        let departure = if t.ramp { z - h } else { z };
+        let arrival = departure + h;
+        for (side, sign) in [(0, 1.), (1, -1.)] {
+            let (start, end) = (t.front[side], t.back[side]);
+            if dist(start, end) < 0.01 {
+                continue;
+            }
+            let inward = mul(axis.across, sign);
+            if open {
+                let x = add(start, inward);
+                let y = add(end, inward);
+                let depth = fmax(2., below - h);
+                s.quad(
+                    xyz(x, z - thick),
+                    xyz(y, z - thick),
+                    xyz(y, z - thick - depth),
+                    xyz(x, z - thick - below),
+                    trim,
+                );
+                let tops = [z - thick - h, z - thick];
+                pitched_beam(s, [x, y], tops, 1.5, depth, trim);
+                s.beam(x, y, 1.5, z - h - thick, z - thick, trim);
+            } else if !center {
+                let tops = [departure + above, arrival + above];
+                pitched_beam(s, [start, end], tops, 1.5, above + below, trim);
+            }
+            if self.closed {
+                let inset = mul(inward, stair.num(c"skirtInset"));
+                let (start, end) = (add(start, inset), add(end, inset));
+                s.quad(
+                    xyz(start, self.base),
+                    xyz(end, self.base),
+                    xyz(end, arrival - thick),
+                    xyz(start, departure - thick),
+                    trim,
+                );
+            }
+        }
+    }
+}
+
+/// Draws one stair with its rails.
+fn stair_model<'a>(s: &mut SceneSink<'a>, stair: PlanRef<'a>, base: f64) {
+    let plan = s.plan();
+    let model = StairModel::new(s, stair, base);
+    let layout = visit_stair(plan, stair, |step| model.draw(s, &step));
+    let mut rails = Rails::default();
+    rails.stair(plan, stair);
+    render_rails(s, &rails);
+    if model.spiral {
+        let radius = stair.number(c"innerRadius", 2.25);
+        let pole = regular_polygon::<24>(stair.xy(), radius);
+        s.flat_slab(&pole, layout.base + layout.rise, layout.rise, 6908262);
+    }
+}
+
+/// Draws each leaf of a gate, with a brace, an infill and a latch.
+fn deck_gate<'a>(s: &mut SceneSink<'a>, owner: PlanRef<'a>, part: &DeckPart, frame: u32) {
+    let (leaves, n) = gate_openings(&part.q);
+    let style = owner.field(c"deckRail").text(c"style");
+    let infill = if style == c"glass" {
+        c"balusters"
+    } else {
+        style
+    };
+    let top = part.z;
+    let base = top - part.depth;
+    for &(a, b) in &leaves[..n] {
+        let u = unit(sub(b, a));
+        let left = add(a, mul(u, 3.5));
+        let right = sub(b, mul(u, 3.5));
+        s.beam(a, left, 3.5, base, top, frame);
+        s.beam(b, right, 3.5, base, top, frame);
+        s.beam(left, right, 3.5, top - 3.5, top, frame);
+        s.beam(left, right, 3.5, base, base + 3.5, frame);
+        pitched_beam(s, [left, right], [base + 5.5, top - 3.5], 3.5, 3., frame);
+        deck_infill(s, owner, [left, right], [base, top], infill);
+        let latch = [2.75, 1.25].map(|x| sub(b, mul(u, x)));
+        s.beam(latch[0], latch[1], 4.25, top - 9., top - 6., 3420979);
+    }
+}
+
+/// A stringer has a sloping lower edge and level seats under the treads.
+/// Clip the body at grade so the foot rests on the landing.
+fn deck_stringer(s: &mut SceneSink<'_>, part: &DeckPart, grade: f64, wood: u32) {
+    let q = part.q;
+    let a = mul(add(q[0], q[3]), 0.5);
+    let b = mul(add(q[1], q[2]), 0.5);
+    let u = unit(sub(b, a));
+    let n = clamp(round(part.length / 11.), 1., 512.) as i32;
+    let rise = (-part.slope) / f64::from(n);
+    let h = part.z - grade;
+    if rise <= 0.01 || h <= 0. {
+        return;
+    }
+    let len = (h * 11.) / rise;
+    let low = fmax(0., ((h - part.depth) * 11.) / rise);
+    let mid = add(a, mul(u, low));
+    let end = add(a, mul(u, len));
+    let depth = fmin(part.depth, h);
+    pitched_beam(s, [a, mid], [part.z, grade + depth], 1.5, depth, wood);
+    let foot = [grade + depth, grade];
+    tapered_beam(s, [mid, end], foot, 1.5, [depth, 0.], wood);
+    for i in 0..n {
+        let top = part.z - f64::from(i) * rise;
+        let start = add(a, mul(u, f64::from(11 * i)));
+        let seat = [start, add(start, mul(u, 11.))];
+        tapered_beam(s, seat, [top, top], 1.5, [0., rise], wood);
+    }
+}
+
+/// The finishes that the parts of one deck share.
+#[derive(Clone, Copy)]
+struct DeckColors {
     wood: u32,
-) {
-    if nose <= 0.01f64 {
-        return;
-    }
-    let offset: V = mul(travel0, -nose);
-    let q: [V; 4] = [a, b, add(b, offset), add(a, offset)];
-    block(s, q, z - thick, z, wood, wood);
+    trim: u32,
+    surface: u32,
+    concrete: u32,
 }
 
-unsafe extern "C" fn stair_piece(ctx: *mut c_void, t: *mut Tread) {
-    let m: *mut StairModel = ctx as *mut StairModel;
-    let o: *mut Json = (*m).o;
-    let s: *mut Scene = (*m).s;
-    let spiral: bool = is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"spiral".as_ptr().cast_mut(),
-    );
-    let solid: bool = !flag(o, c"openRisers".as_ptr().cast_mut());
-    let closed: bool = !option(o, c"openUnderneath".as_ptr().cast_mut(), true);
-    let z: f64 = (*t).top;
-    let h: f64 = (*t).step;
-    let thick: f64 = clamp(
-        number(o, c"treadThickness".as_ptr().cast_mut(), 1.0f64),
-        0.125f64,
-        8.0f64,
-    );
-    let w: f64 = num(o, c"width".as_ptr().cast_mut());
-    let nose: f64 = clamp(num(o, c"nosing".as_ptr().cast_mut()), 0.0f64, 3.0f64);
-    let runner: f64 = clamp(num(o, c"runnerWidth".as_ptr().cast_mut()), 0.0f64, w);
-    let a: V = mul(add((*t).front[0], (*t).front[1]), 0.5f64);
-    let b: V = mul(add((*t).back[0], (*t).back[1]), 0.5f64);
-    let axis: V = unit(sub(b, a));
-    let across: V = unit(sub((*t).front[1], (*t).front[0]));
-    if (*t).ramp {
-        pitched_beam(s, a, b, z - h, z, w, 4.0f64, (*m).wood);
+impl DeckColors {
+    fn new<'a>(s: &mut SceneSink<'a>, d: &DeckLayout<'a>) -> Self {
+        let (owner, slab) = (d.owner, d.deck.slab);
+        let wood = s.surface(owner, c"framing", c"lumber-treated", 12031080);
+        let trim = s.surface(owner, c"trim", c"trim-white", 16052712);
+        // Only a deck with boards or a slab has a surface of its own.
+        let surface = if d.slot.is_empty() {
+            trim
+        } else {
+            let fallback = if slab { 11973549 } else { 11964002 };
+            s.surface(owner, d.slot, d.material, fallback)
+        };
+        let concrete = if slab && !d.deck.patio {
+            s.surface(owner, c"slab", c"concrete", 11315615)
+        } else {
+            s.named_color(c"concrete", 11315615)
+        };
+        Self {
+            wood,
+            trim,
+            surface,
+            concrete,
+        }
+    }
+}
+
+/// Draws a board, post or block of a deck, level or on a slope.
+fn deck_solid(s: &mut SceneSink<'_>, part: &DeckPart, rgb: u32) {
+    let (q, top, depth) = (part.q, part.z, part.depth);
+    if fabs(part.slope) > 0.001 {
+        let a = mul(add(q[0], q[3]), 0.5);
+        let b = mul(add(q[1], q[2]), 0.5);
+        let width = dist(q[0], q[3]);
+        pitched_beam(s, [a, b], [top, top + part.slope], width, depth, rgb);
     } else {
-        slab(
-            s,
-            // SAFETY: a tread holds `count` live outline points.
-            unsafe { view((*t).points, (*t).count) },
-            z,
-            if ((*t).landing as i32) != 0 {
-                6.0f64
-            } else {
-                thick
-            },
-            null_mut::<Json>(),
-            (*m).wood,
-        );
-        if !(*t).landing {
-            step_nose(
-                s,
-                (*t).front[0],
-                (*t).front[1],
-                axis,
-                z,
-                thick,
-                nose,
-                (*m).wood,
-            );
-            if solid {
-                beam(
-                    s,
-                    (*t).front[0],
-                    (*t).front[1],
-                    0.75f64,
-                    z - h,
-                    z - thick,
-                    (*m).side,
-                );
-            }
-            if ((*t).last as i32) != 0 || ((*t).last_step as i32) != 0 {
-                if !(*t).last || (option(o, c"nosingAtTop".as_ptr().cast_mut(), true) as i32) != 0 {
-                    step_nose(
-                        s,
-                        (*t).back[0],
-                        (*t).back[1],
-                        axis,
-                        z + h,
-                        thick,
-                        nose,
-                        (*m).wood,
-                    );
-                }
-                if (solid as i32) != 0
-                    && (!(*t).last
-                        || (option(o, c"riserAtTop".as_ptr().cast_mut(), true) as i32) != 0)
-                {
-                    beam(
-                        s,
-                        (*t).back[0],
-                        (*t).back[1],
-                        0.75f64,
-                        z,
-                        (z + h) - thick,
-                        (*m).side,
-                    );
-                }
-            }
-        }
-        if (solid as i32) != 0 && runner > 0.01f64 && !spiral {
-            if (*t).landing {
-                let mut inset: [V; 32] = [V::default(); 32];
-                // SAFETY: a tread holds `count` live outline points.
-                let ring = unsafe { view((*t).points, (*t).count) };
-                // The helper refuses rings that do not fit the buffer.
-                if offset_outline(ring, fmax(0.0f64, (w - runner) * 0.5f64), &mut inset) {
-                    slab(
-                        s,
-                        &inset[..ring.len()],
-                        z + 0.25f64,
-                        0.25f64,
-                        null_mut::<Json>(),
-                        (*m).carpet,
-                    );
-                }
-            } else {
-                let shift: V = mul(axis, -nose);
-                let mut center: V =
-                    if (option(o, c"runnerTucked".as_ptr().cast_mut(), true) as i32) != 0 {
-                        a
-                    } else {
-                        add(a, shift)
-                    };
-                beam(s, add(a, shift), b, runner, z, z + 0.25f64, (*m).carpet);
-                let side: V = mul(across, runner * 0.5f64);
-                center = sub(center, mul(axis, 0.5f64));
-                beam(
-                    s,
-                    sub(center, side),
-                    add(center, side),
-                    0.25f64,
-                    z - h,
-                    z + 0.25f64,
-                    (*m).carpet,
-                );
-            }
-        }
-    }
-    if spiral {
-        return;
-    }
-    if (*t).landing {
-        if is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"landing".as_ptr().cast_mut(),
-        ) {
-            // SAFETY: a tread holds `count` live outline points, and nothing
-            // edits the tread while its posts are drawn.
-            for &p in unsafe { view((*t).points, (*t).count) } {
-                let q = footprint_points(
-                    add(p, mul(unit(sub(xy(o), p)), 3.0f64)),
-                    num(o, c"rotation".as_ptr().cast_mut()),
-                    3.5f64,
-                    3.5f64,
-                );
-                block(s, q, (*m).base, z - 6.0f64, (*m).trim, (*m).trim);
-            }
-        }
-        if closed {
-            // SAFETY: a tread holds `count` live outline points.
-            let ring = unsafe { view((*t).points, (*t).count) };
-            for (i, &p) in ring.iter().enumerate() {
-                beam(
-                    s,
-                    p,
-                    ring[(i + 1) % ring.len()],
-                    1.0f64,
-                    (*m).base,
-                    z - 6.0f64,
-                    (*m).trim,
-                );
-            }
-        }
-        return;
-    }
-    let center: bool = (*t).flight != 0
-        && (is(
-            o,
-            c"stringers".as_ptr().cast_mut(),
-            c"center".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    let above: f64 = number(o, c"stringerAbove".as_ptr().cast_mut(), 2.0f64);
-    let below: f64 = number(o, c"stringerBelow".as_ptr().cast_mut(), 11.0f64);
-    if center {
-        pitched_beam(s, a, b, z - h - thick, z - thick, 3.5f64, below, (*m).trim);
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < 2 {
-            {
-                let mut start: V = (*t).front[i as usize];
-                let mut end: V = (*t).back[i as usize];
-                if dist(start, end) < 0.01f64 {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let inward: V = mul(across, (if i != 0 { (-1i32) } else { 1 }) as f64);
-                let departure: f64 = if ((*t).ramp as i32) != 0 { (z - h) } else { z };
-                let arrival: f64 = departure + h;
-                if !center {
-                    if (is(
-                        o,
-                        c"stringers".as_ptr().cast_mut(),
-                        c"open".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                        && (*t).flight != 0
-                    {
-                        let x: V = add(start, inward);
-                        let y: V = add(end, inward);
-                        quad(
-                            s,
-                            xyz(x, z - thick),
-                            xyz(y, z - thick),
-                            xyz(y, z - thick - fmax(2.0f64, below - h)),
-                            xyz(x, z - thick - below),
-                            (*m).trim,
-                        );
-                        pitched_beam(
-                            s,
-                            x,
-                            y,
-                            z - thick - h,
-                            z - thick,
-                            1.5f64,
-                            fmax(2.0f64, below - h),
-                            (*m).trim,
-                        );
-                        beam(s, x, y, 1.5f64, z - h - thick, z - thick, (*m).trim);
-                    } else {
-                        pitched_beam(
-                            s,
-                            start,
-                            end,
-                            departure + above,
-                            arrival + above,
-                            1.5f64,
-                            above + below,
-                            (*m).trim,
-                        );
-                    }
-                }
-                if closed {
-                    let inset: V = mul(inward, num(o, c"skirtInset".as_ptr().cast_mut()));
-                    start = add(start, inset);
-                    end = add(end, inset);
-                    quad(
-                        s,
-                        xyz(start, (*m).base),
-                        xyz(end, (*m).base),
-                        xyz(end, arrival - thick),
-                        xyz(start, departure - thick),
-                        (*m).trim,
-                    );
-                }
-            }
-            i += 1;
-        }
+        s.block(q, top - depth, top, rgb, rgb);
     }
 }
 
-unsafe fn deck_gate(s: *mut Scene, owner: *mut Json, mut part: DeckPart, frame: u32) {
-    let mut hinge: [V; 2] = [V::default(); 2];
-    let mut latch: [V; 2] = [V::default(); 2];
-    let n: i32 = gate_leaves(
-        &raw mut part,
-        &raw mut hinge as *mut V,
-        &raw mut latch as *mut V,
-    );
-    let style: *mut i8 = text(
-        get(owner, c"deckRail".as_ptr().cast_mut()),
-        c"style".as_ptr().cast_mut(),
-    );
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let a: V = hinge[i as usize];
-                let b: V = latch[i as usize];
-                let u: V = unit(sub(b, a));
-                let top: f64 = part.z;
-                let base: f64 = top - part.depth;
-                let left: V = add(a, mul(u, 3.5f64));
-                let right: V = sub(b, mul(u, 3.5f64));
-                beam(s, a, left, 3.5f64, base, top, frame);
-                beam(s, b, right, 3.5f64, base, top, frame);
-                beam(s, left, right, 3.5f64, top - 3.5f64, top, frame);
-                beam(s, left, right, 3.5f64, base, base + 3.5f64, frame);
-                pitched_beam(
-                    s,
-                    left,
-                    right,
-                    base + 5.5f64,
-                    top - 3.5f64,
-                    3.5f64,
-                    3.0f64,
-                    frame,
-                );
-                deck_infill(
-                    s,
-                    owner,
-                    left,
-                    right,
-                    base,
-                    top,
-                    if strcmp(style, c"glass".as_ptr().cast_mut()) == 0 {
-                        c"balusters".as_ptr().cast_mut()
-                    } else {
-                        style
-                    },
-                );
-                beam(
-                    s,
-                    sub(b, mul(u, 2.75f64)),
-                    sub(b, mul(u, 1.25f64)),
-                    4.25f64,
-                    top - 9.0f64,
-                    top - 6.0f64,
-                    3420979u32,
-                );
-            }
-            i += 1;
-        }
-    }
-}
-
-// A stringer has a sloping lower edge and level seats under the treads.
-// Clip the body at grade so the foot rests on the landing.
-
-unsafe fn deck_stringer(s: *mut Scene, part: DeckPart, grade: f64, wood: u32) {
-    let q: [V; 4] = part.q;
-    let a: V = mul(add(q[0], q[3]), 0.5f64);
-    let b: V = mul(add(q[1], q[2]), 0.5f64);
-    let u: V = unit(sub(b, a));
-    let n: i32 = clamp(round(part.length / 11.0f64), 1.0f64, 512.0f64) as i32;
-    let rise: f64 = (-part.slope) / (n as f64);
-    let h: f64 = part.z - grade;
-    if rise <= 0.01f64 || h <= 0.0f64 {
-        return;
-    }
-    let len: f64 = (h * 11.0f64) / rise;
-    let low: f64 = fmax(0.0f64, ((h - part.depth) * 11.0f64) / rise);
-    let mid: V = add(a, mul(u, low));
-    let end: V = add(a, mul(u, len));
-    let depth: f64 = fmin(part.depth, h);
-    pitched_beam(s, a, mid, part.z, grade + depth, 1.5f64, depth, wood);
-    tapered_beam(
-        s,
-        mid,
-        end,
-        grade + depth,
-        grade,
-        1.5f64,
-        depth,
-        0.0f64,
+/// Draws one part of a deck. A framing view leaves out the finished parts.
+fn deck_part<'a>(s: &mut SceneSink<'a>, d: &DeckLayout<'a>, colors: DeckColors, part: &DeckPart) {
+    let DeckColors {
         wood,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let top: f64 = part.z - (i as f64) * rise;
-                let start: V = add(a, mul(u, (11 * i) as f64));
-                tapered_beam(
-                    s,
-                    start,
-                    add(start, mul(u, 11.0f64)),
-                    top,
-                    top,
-                    1.5f64,
-                    0.0f64,
-                    rise,
-                    wood,
-                );
-            }
-            i += 1;
+        trim,
+        surface,
+        concrete,
+    } = colors;
+    let (owner, framing) = (d.owner, s.framing());
+    let (q, top, depth) = (part.q, part.z, part.depth);
+    if part.type_ == DK_JOINT || depth <= 0. {
+        return;
+    }
+    let rgb = match part.type_ {
+        DK_PLANK | DK_BORDER | DK_STEP | DK_STEP_BLOCK | DK_PAD | DK_GATE | DK_SKIRT if framing => {
+            return;
         }
+        DK_PLANK | DK_BORDER | DK_STEP => surface,
+        DK_STEP_BLOCK | DK_PAD => concrete,
+        DK_STRINGER => {
+            deck_stringer(s, part, d.deck.grade, wood);
+            return;
+        }
+        DK_RIM => {
+            if !framing {
+                let off = mul(unit(sub(q[0], q[3])), 0.375);
+                let fascia = s.surface(owner, c"fascia", d.material, surface);
+                let (a, b) = (add(q[0], off), add(q[1], off));
+                s.beam(a, b, 0.75, top - depth - 0.5, top, fascia);
+            }
+            wood
+        }
+        DK_GATE => {
+            let style = owner.field(c"deckRail").text(c"style");
+            let frame = s.surface(owner, c"railing", rail_finish_name(owner, style), trim);
+            deck_gate(s, owner, part, frame);
+            return;
+        }
+        DK_SKIRT => {
+            let name = if d.deck.porch {
+                c"trim-white"
+            } else {
+                c"lumber-treated"
+            };
+            s.surface(owner, c"skirt", name, trim)
+        }
+        DK_LINTEL => s.finish(owner, c"beam", trim),
+        DK_COLUMN => s.finish(owner, c"posts", trim),
+        DK_FOOT => {
+            let center = mul(add(q[0], q[2]), 0.5);
+            s.flat_slab(&regular_polygon::<20>(center, 8.), top, depth, concrete);
+            return;
+        }
+        DK_BEAM => {
+            let plies = d.deck.plies;
+            for j in 0..plies {
+                let t = (f64::from(j) + 0.5) / f64::from(plies);
+                let start = add(q[0], mul(sub(q[3], q[0]), t));
+                let end = add(start, sub(q[1], q[0]));
+                s.beam(start, end, 1.49, top - depth, top, wood);
+            }
+            return;
+        }
+        _ => wood,
+    };
+    deck_solid(s, part, rgb);
+}
+
+/// Draws a deck, a porch, a patio or the rail of a deck wall.
+fn deck_model<'a>(s: &mut SceneSink<'a>, d: &DeckLayout<'a>) {
+    s.with_section(true, |s| {
+        let colors = DeckColors::new(s, d);
+        let deck = &d.deck;
+        if deck.slab && d.outline.len() >= 3 && !s.framing() {
+            let depth = if deck.patio {
+                deck.thickness
+            } else {
+                let base = deck.thickness - 0.5;
+                s.flat_slab(&d.outline, deck.top - 0.5, base, colors.concrete);
+                0.5
+            };
+            s.flat_slab(&d.outline, deck.top, depth, colors.surface);
+        }
+        for part in &d.parts {
+            deck_part(s, d, colors, part);
+        }
+        if !s.framing() {
+            render_rails(s, &d.rails);
+        }
+    });
+}
+
+/// Draws one roof plane with its openings cut out.
+fn roof_model<'a>(s: &mut SceneSink<'a>, roof: PlanRef<'a>, base: f64) {
+    let ring = ring_vec(roof.field(c"outline"));
+    let rgb = s.named_finish(roof, c"surface", roof.text(c"material"), 6510161);
+    let cuts = s.roof_cuts(roof);
+    let profile = SheetProfile::new(&ring).openings(ring_list(&cuts).children());
+    let top = base + roof.num(c"height");
+    s.sheet(&profile, top, roof.number(c"thickness", 4.), roof, rgb);
+}
+
+/// Draws a structural beam, one board at a time when it is built up.
+fn beam_model<'a>(s: &mut SceneSink<'a>, row: PlanRef<'a>, level: PlanRef<'a>, f: FaceView<'_>) {
+    let top = level.num(c"elevation") + beam_elevation(s.lookup(), level, f, row);
+    let wrap = row.is(c"material", c"drywall") && !s.framing();
+    let boards = if wrap || nominal_beam_size(row) == 0 {
+        1
+    } else {
+        clamp(round(row.num(c"plies")), 1., 8.) as i32
+    };
+    let normal = perp(unit(row.direction()));
+    let width = row.num(c"width") / f64::from(boards);
+    let (name, fallback) = if wrap {
+        (c"paint-ceiling", 16776437)
+    } else {
+        (c"lumber-spf", 13939330)
+    };
+    let rgb = s.named_finish(row, c"body", name, fallback);
+    for k in 0..boards {
+        let offset = (f64::from(k) + 0.5) - f64::from(boards) * 0.5;
+        let shift = mul(normal, width * offset);
+        let [a, b] = [c"a", c"b"].map(|end| add(row.point(end), shift));
+        s.beam(a, b, width, top - row.num(c"depth"), top, rgb);
     }
 }
 
-unsafe fn deck_model(s: *mut Scene, mut d: Deck) {
-    let before: bool = (*s).section_solid;
-    (*s).section_solid = true;
-    let wood: u32 = surface_finish(
-        s,
-        d.owner,
-        c"framing".as_ptr().cast_mut(),
-        c"lumber-treated".as_ptr().cast_mut(),
-        12031080u32,
-    );
-    let trim: u32 = surface_finish(
-        s,
-        d.owner,
-        c"trim".as_ptr().cast_mut(),
-        c"trim-white".as_ptr().cast_mut(),
-        16052712u32,
-    );
-    let surface0: u32 = if !d.surface_slot.is_null() {
-        surface_finish(
-            s,
-            d.owner,
-            d.surface_slot,
-            d.material,
-            (if (d.slab as i32) != 0 {
-                11973549
-            } else {
-                11964002
-            }) as u32,
-        )
-    } else {
-        trim
-    };
-    let concrete: u32 = if (d.slab as i32) != 0 && !d.patio {
-        surface_finish(
-            s,
-            d.owner,
-            c"slab".as_ptr().cast_mut(),
-            c"concrete".as_ptr().cast_mut(),
-            11315615u32,
-        )
-    } else {
-        plan_color(
-            (*s).lib,
-            (*s).plan,
-            c"concrete".as_ptr().cast_mut(),
-            11315615u32,
-        )
-    };
-    if (d.slab as i32) != 0 && d.n >= 3 && !(*s).framing {
-        if !d.patio {
-            slab(
-                s,
-                // SAFETY: the deck outline holds `n` live points.
-                unsafe { view(d.outline, d.n) },
-                d.top - 0.5f64,
-                d.thickness - 0.5f64,
-                null_mut::<Json>(),
-                concrete,
-            );
+/// Draws the roofs, decks, beams, pipes and stairs of one level.
+fn extras<'a>(s: &mut SceneSink<'a>, level: PlanRef<'a>, graph: FaceView<'_>) {
+    let plan = s.plan();
+    let base = level.num(c"elevation");
+    for (collection, layer) in [
+        (c"roofPlanes", c"roof"),
+        (c"decks", c"decks"),
+        (c"beams", c"beams"),
+        (c"mepRuns", c"plumbing"),
+        (c"stairs", c"stairs"),
+    ] {
+        let roofs = collection == c"roofPlanes";
+        let structure = collection == c"decks" || collection == c"beams";
+        if (s.omits_roofs() && roofs) || (s.framing() && !structure) {
+            continue;
         }
-        slab(
-            s,
-            // SAFETY: the deck outline holds `n` live points.
-            unsafe { view(d.outline, d.n) },
-            d.top,
-            if (d.patio as i32) != 0 {
-                d.thickness
-            } else {
-                0.5f64
-            },
-            null_mut::<Json>(),
-            surface0,
-        );
-    }
-    {
-        // SAFETY: the deck layout holds `used` parts until it is freed below.
-        let parts = unsafe { view(d.parts, d.used) };
-        let mut i: usize = 0;
-        'cycle1: while i < parts.len() {
-            {
-                let part: DeckPart = parts[i];
-                let q: [V; 4] = part.q;
-                let top: f64 = part.z;
-                let depth: f64 = part.depth;
-                if part.type_ == DK_JOINT || depth <= 0.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut rgb: u32 = wood;
-                'cases2: {
-                    match part.type_ {
-                        DK_PLANK | DK_BORDER | DK_STEP => {
-                            if (*s).framing {
-                                {
-                                    i += 1;
-                                    continue 'cycle1;
-                                }
-                            }
-                            rgb = surface0;
-                        }
-                        DK_STEP_BLOCK | DK_PAD => {
-                            if (*s).framing {
-                                {
-                                    i += 1;
-                                    continue 'cycle1;
-                                }
-                            }
-                            rgb = concrete;
-                        }
-                        DK_STRINGER => {
-                            deck_stringer(s, part, d.grade, wood);
-                            {
-                                i += 1;
-                                continue 'cycle1;
-                            }
-                        }
-                        DK_RIM => {
-                            if !(*s).framing {
-                                let off: V = mul(unit(sub(q[0], q[3])), 0.375f64);
-                                beam(
-                                    s,
-                                    add(q[0], off),
-                                    add(q[1], off),
-                                    0.75f64,
-                                    top - depth - 0.5f64,
-                                    top,
-                                    surface_finish(
-                                        s,
-                                        d.owner,
-                                        c"fascia".as_ptr().cast_mut(),
-                                        d.material,
-                                        surface0,
-                                    ),
-                                );
-                            }
-                        }
-                        DK_GATE => {
-                            if !(*s).framing {
-                                deck_gate(
-                                    s,
-                                    d.owner,
-                                    part,
-                                    surface_finish(
-                                        s,
-                                        d.owner,
-                                        c"railing".as_ptr().cast_mut(),
-                                        deck_rail_material(
-                                            d.owner,
-                                            text(
-                                                get(d.owner, c"deckRail".as_ptr().cast_mut()),
-                                                c"style".as_ptr().cast_mut(),
-                                            ),
-                                        ),
-                                        trim,
-                                    ),
-                                );
-                            }
-                            {
-                                i += 1;
-                                continue 'cycle1;
-                            }
-                        }
-                        DK_SKIRT => {
-                            if (*s).framing {
-                                {
-                                    i += 1;
-                                    continue 'cycle1;
-                                }
-                            }
-                            rgb = surface_finish(
-                                s,
-                                d.owner,
-                                c"skirt".as_ptr().cast_mut(),
-                                if (d.porch as i32) != 0 {
-                                    c"trim-white".as_ptr().cast_mut()
-                                } else {
-                                    c"lumber-treated".as_ptr().cast_mut()
-                                },
-                                trim,
-                            );
-                        }
-                        DK_LINTEL => {
-                            rgb = finish(s, d.owner, c"beam".as_ptr().cast_mut(), trim);
-                        }
-                        DK_COLUMN => {
-                            rgb = finish(s, d.owner, c"posts".as_ptr().cast_mut(), trim);
-                        }
-                        DK_FOOT => {
-                            let center: V = mul(add(q[0], q[2]), 0.5f64);
-                            let ring = regular_polygon::<20>(center, 8.0f64);
-                            slab(s, &ring, top, depth, null_mut::<Json>(), concrete);
-                            {
-                                i += 1;
-                                continue 'cycle1;
-                            }
-                        }
-                        DK_BEAM => {
-                            {
-                                let mut j: i32 = 0;
-                                while j < d.plies {
-                                    {
-                                        let start: V = add(
-                                            q[0],
-                                            mul(
-                                                sub(q[3], q[0]),
-                                                ((j as f64) + 0.5f64) / (d.plies as f64),
-                                            ),
-                                        );
-                                        beam(
-                                            s,
-                                            start,
-                                            add(start, sub(q[1], q[0])),
-                                            1.49f64,
-                                            top - depth,
-                                            top,
-                                            wood,
-                                        );
-                                    }
-                                    j += 1;
-                                }
-                            }
-                            {
-                                i += 1;
-                                continue 'cycle1;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if fabs(part.slope) > 0.001f64 {
-                    let a: V = mul(add(q[0], q[3]), 0.5f64);
-                    let b: V = mul(add(q[1], q[2]), 0.5f64);
-                    pitched_beam(s, a, b, top, top + part.slope, dist(q[0], q[3]), depth, rgb);
-                } else {
-                    block(s, q, top - depth, top, rgb, rgb);
-                }
+        // Pipes and ducts are hollow, so a section leaves them open.
+        s.set_section(collection != c"mepRuns");
+        for item in plan.field(collection).children() {
+            let duct = item
+                .text(c"kind")
+                .to_bytes()
+                .windows(4)
+                .any(|part| part == b"duct");
+            let layer = if duct { c"hvac" } else { layer };
+            if !shown(plan, collection, item, layer) || !item.is(c"levelId", level.id()) {
+                continue;
             }
-            i += 1;
-        }
-    }
-    if !(*s).framing {
-        render_rails(s, &mut d.rails);
-    }
-    free_deck(&raw mut d);
-    (*s).section_solid = before;
-}
-
-unsafe fn extras(s: *mut Scene, l: *mut Json, f: *mut Faces) {
-    let p: *mut Json = (*s).plan;
-    let base: f64 = num(l, c"elevation".as_ptr().cast_mut());
-    let sets: [*mut i8; 5] = [
-        c"roofPlanes".as_ptr().cast_mut(),
-        c"decks".as_ptr().cast_mut(),
-        c"beams".as_ptr().cast_mut(),
-        c"mepRuns".as_ptr().cast_mut(),
-        c"stairs".as_ptr().cast_mut(),
-    ];
-    let layers: [*mut i8; 5] = [
-        c"roof".as_ptr().cast_mut(),
-        c"decks".as_ptr().cast_mut(),
-        c"beams".as_ptr().cast_mut(),
-        c"plumbing".as_ptr().cast_mut(),
-        c"stairs".as_ptr().cast_mut(),
-    ];
-    {
-        let mut k: i32 = 0;
-        'cycle1: while (k < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                if (((*s).omit_roofs as i32) != 0 && k == 0)
-                    || (((*s).framing as i32) != 0 && k != 1 && k != 2)
-                {
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
+            s.part(item, layer);
+            match collection.to_bytes() {
+                b"roofPlanes" => roof_model(s, item, base),
+                b"decks" => {
+                    let library = s.active_lookup().library;
+                    let deck = deck_shape(library, plan, item, None, -1, false);
+                    deck_model(s, &deck);
                 }
-                (*s).section_solid = k != 3;
-                let a: *mut Json = get(p, sets[k as usize]);
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(a) {
-                        {
-                            let o: *mut Json = at(a, i);
-                            let duct: bool = (strstr(
-                                text(o, c"kind".as_ptr().cast_mut()),
-                                c"duct".as_ptr().cast_mut(),
-                            ) != (null_mut::<c_void>() as *mut i8));
-                            if !object_visible(
-                                p,
-                                o,
-                                if (duct as i32) != 0 {
-                                    c"hvac".as_ptr().cast_mut()
-                                } else {
-                                    layers[k as usize]
-                                },
-                                true,
-                            ) {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if !is(o, c"levelId".as_ptr().cast_mut(), id(l)) {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            scene_part(
-                                s,
-                                o,
-                                if (duct as i32) != 0 {
-                                    c"hvac".as_ptr().cast_mut()
-                                } else {
-                                    layers[k as usize]
-                                },
-                            );
-                            if k == 1 {
-                                deck_model(s, deck_layout(p, o, null_mut::<Faces>(), -1i32));
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if k == 0 {
-                                let pts: *mut Json = get(o, c"outline".as_ptr().cast_mut());
-                                let q = ring_vec(PlanRef::from_raw(pts));
-                                let rgb: u32 = finish(
-                                    s,
-                                    o,
-                                    c"surface".as_ptr().cast_mut(),
-                                    plan_color(
-                                        (*s).lib,
-                                        (*s).plan,
-                                        text(o, c"material".as_ptr().cast_mut()),
-                                        6510161u32,
-                                    ),
-                                );
-                                let cuts: *mut Json = stack_roof_cuts(s, o, roof_openings(o));
-                                surface(
-                                    s,
-                                    &q,
-                                    base + num(o, c"height".as_ptr().cast_mut()),
-                                    number(o, c"thickness".as_ptr().cast_mut(), 4.0f64),
-                                    o,
-                                    rgb,
-                                    cuts,
-                                );
-                                drop(cuts);
-                            } else if k == 2 {
-                                let row = PlanRef::from_raw(o);
-                                let top = base
-                                    + beam_elevation(
-                                        SurfaceLookup::read((*s).lib, p),
-                                        PlanRef::from_raw(l),
-                                        FaceView::from_raw(f),
-                                        row,
-                                    );
-                                let wrap = row.is(c"material", c"drywall") && !(*s).framing;
-                                let boards = if wrap || nominal_beam_size(row) == 0 {
-                                    1
-                                } else {
-                                    clamp(round(row.num(c"plies")), 1., 8.) as i32
-                                };
-                                let normal = perp(unit(row.direction()));
-                                let width = row.num(c"width") / f64::from(boards);
-                                let rgb: u32 = finish(
-                                    s,
-                                    o,
-                                    c"body".as_ptr().cast_mut(),
-                                    plan_color(
-                                        (*s).lib,
-                                        (*s).plan,
-                                        if (wrap as i32) != 0 {
-                                            c"paint-ceiling".as_ptr().cast_mut()
-                                        } else {
-                                            c"lumber-spf".as_ptr().cast_mut()
-                                        },
-                                        (if (wrap as i32) != 0 {
-                                            16776437
-                                        } else {
-                                            13939330
-                                        }) as u32,
-                                    ),
-                                );
-                                {
-                                    let mut k0: i32 = 0;
-                                    while k0 < boards {
-                                        {
-                                            let shift: V = mul(
-                                                normal,
-                                                width
-                                                    * (((k0 as f64) + 0.5f64)
-                                                        - (boards as f64) * 0.5f64),
-                                            );
-                                            beam(
-                                                s,
-                                                add(pt(o, c"a".as_ptr().cast_mut()), shift),
-                                                add(pt(o, c"b".as_ptr().cast_mut()), shift),
-                                                width,
-                                                top - num(o, c"depth".as_ptr().cast_mut()),
-                                                top,
-                                                rgb,
-                                            );
-                                        }
-                                        k0 += 1;
-                                    }
-                                }
-                            } else if k == 3 {
-                                run_model(s, o, (*s).xray);
-                            } else {
-                                let mut model0: StairModel = StairModel {
-                                    s: s,
-                                    o: o,
-                                    wood: finish(
-                                        s,
-                                        o,
-                                        c"tread".as_ptr().cast_mut(),
-                                        finish(
-                                            s,
-                                            o,
-                                            c"treads".as_ptr().cast_mut(),
-                                            (if (is(
-                                                o,
-                                                c"type".as_ptr().cast_mut(),
-                                                c"ramp".as_ptr().cast_mut(),
-                                            )
-                                                as i32)
-                                                != 0
-                                            {
-                                                11381413
-                                            } else {
-                                                12093530
-                                            }) as u32,
-                                        ),
-                                    ),
-                                    side: finish(
-                                        s,
-                                        o,
-                                        c"riser".as_ptr().cast_mut(),
-                                        finish(s, o, c"risers".as_ptr().cast_mut(), 16117732u32),
-                                    ),
-                                    trim: finish(
-                                        s,
-                                        o,
-                                        c"stringer".as_ptr().cast_mut(),
-                                        16118763u32,
-                                    ),
-                                    carpet: finish(
-                                        s,
-                                        o,
-                                        c"runner".as_ptr().cast_mut(),
-                                        10065292u32,
-                                    ),
-                                    base: base,
-                                };
-                                let stairs: StairLayout = stair_layout(
-                                    p,
-                                    o,
-                                    Some(stair_piece),
-                                    &raw mut model0 as *mut c_void,
-                                );
-                                let mut rails: RailList = RailList::default();
-                                stair_rails(p, o, &raw mut rails);
-                                render_rails(s, &mut rails);
-                                if is(
-                                    o,
-                                    c"type".as_ptr().cast_mut(),
-                                    c"spiral".as_ptr().cast_mut(),
-                                ) {
-                                    let radius =
-                                        number(o, c"innerRadius".as_ptr().cast_mut(), 2.25f64);
-                                    let q = regular_polygon::<24>(xy(o), radius);
-                                    slab(
-                                        s,
-                                        &q,
-                                        stairs.base + stairs.rise,
-                                        stairs.rise,
-                                        null_mut::<Json>(),
-                                        6908262u32,
-                                    );
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
-                }
+                b"beams" => beam_model(s, item, level, graph),
+                b"mepRuns" => s.run(item),
+                _ => stair_model(s, item, base),
             }
-            k += 1;
         }
     }
-    (*s).section_solid = false;
+    s.set_section(false);
 }
 
 /// Least and greatest extent of a ring along `axis`, or zeros when empty.
@@ -4933,9 +4561,22 @@ fn longest_side(ring: &[V]) -> V {
     axis
 }
 
+/// # Safety
+/// The room is null or a live detected room. The two outputs are writable,
+/// aligned, and not part of the room.
 #[no_mangle]
 pub unsafe extern "C" fn span_axis(room: *mut Room, axis: V, lo: *mut f64, hi: *mut f64) {
-    (*lo, *hi) = axis_span(room_ring(room), axis);
+    if lo.is_null() || hi.is_null() {
+        return;
+    }
+    // SAFETY: a detected room owns one point per corner.
+    let ring = unsafe { room.as_ref().map_or(&[][..], |room| room_corners(room)) };
+    let (low, high) = axis_span(ring, axis);
+    // SAFETY: both outputs were checked, and each receives one value.
+    unsafe {
+        lo.write(low);
+        hi.write(high);
+    }
 }
 
 pub(crate) fn ceiling_axis(corners: &[V], spec: PlanRef<'_>) -> V {
@@ -5012,22 +4653,26 @@ pub(crate) fn room_slope_axis(
 /// and the referenced walls remain readable for this calculation.
 #[no_mangle]
 pub unsafe extern "C" fn rise_axis(r: *mut Room, c: *mut Json, f: *mut Faces, vault: bool) -> V {
+    // SAFETY: the caller keeps the room and its graph live for this call.
     let Some(room) = (unsafe { r.as_ref() }) else {
         return v(0., 1.);
     };
-    let faces = unsafe { FaceView::from_raw(f) };
-    let corners = unsafe { room_corners(room) };
-    let sides = unsafe { view(room.edges, room.n) };
+    // SAFETY: the graph, the ceiling and the room's own arrays stay readable.
+    let (faces, spec, corners, sides) = unsafe {
+        (
+            FaceView::from_raw(f),
+            PlanRef::from_raw(c),
+            room_corners(room),
+            view(room.edges, room.n),
+        )
+    };
     let boundary = sides
         .iter()
         .filter_map(|&k| faces.edges().get(usize::try_from(k).ok()? / 2));
-    slope_axis(
-        corners,
-        unsafe { PlanRef::from_raw(c) },
-        vault,
-        boundary,
-        |wall| unsafe { PlanRef::from_raw(wall) }.num(c"thickness"),
-    )
+    // SAFETY: every stretch of a live graph names a readable wall.
+    slope_axis(corners, spec, vault, boundary, |wall| {
+        unsafe { PlanRef::from_raw(wall) }.num(c"thickness")
+    })
 }
 
 /* Local vertical coordinates are measured from the level datum. A room can
@@ -5063,11 +4708,12 @@ pub unsafe extern "C" fn room_offset(
     faces: *mut Faces,
     pos: V,
 ) -> f64 {
-    // SAFETY: room_at and face_rooms borrow the same unchanged buffers.
-    let Some(room) = unsafe { face_rooms(faces) }.get(unsafe { room_at(faces, pos) } as usize)
-    else {
+    // SAFETY: the caller keeps the detected rooms readable for this call.
+    let graph = unsafe { FaceView::from_raw(faces) };
+    let Some(room) = graph.room(graph.room_at(pos)) else {
         return 0.;
     };
+    // SAFETY: the library, drawing, level and room tag are only read here.
     unsafe {
         room_base_offset(
             PlanRef::from_raw(scene_library().data),
@@ -5214,31 +4860,32 @@ pub unsafe extern "C" fn ceiling_at(
     pos: V,
     floor: *mut f64,
 ) -> f64 {
-    let heights = room_heights(
-        unsafe { SurfaceLookup::read(lib, p) },
-        unsafe { PlanRef::from_raw(level) },
-        unsafe { FaceView::from_raw(faces) },
-        pos,
-    );
+    // SAFETY: the caller keeps all three readable for this calculation.
+    let (lookup, level, graph) = unsafe {
+        (
+            SurfaceLookup::read(lib, p),
+            PlanRef::from_raw(level),
+            FaceView::from_raw(faces),
+        )
+    };
+    let heights = room_heights(lookup, level, graph, pos);
     if !floor.is_null() {
+        // SAFETY: a non-null output has room for one height.
         unsafe { floor.write(heights.floor) };
     }
     heights.ceiling
 }
 
-/// Copies a ring into a new JSON array that the caller owns.
-unsafe fn ring_points(q: &[V]) -> *mut Json {
-    let ring: *mut Json = node(ARRAY);
-    for &p in q {
-        push(ring, point(p));
-    }
-    ring
-}
-
+/// # Safety
+/// The room is null or a live detected room, and `q` is null or points to
+/// `n` readable points.
 #[no_mangle]
 pub unsafe extern "C" fn overlaps_room(room: *mut Room, q: *mut V, n: i32) -> bool {
     // SAFETY: the caller supplies a live room and `n` outline points.
-    unsafe { rings_overlap((*room).label, room_ring(room), view(q, n)) }
+    unsafe {
+        room.as_ref()
+            .is_some_and(|room| rings_overlap(room.label, room_corners(room), view(q, n)))
+    }
 }
 
 /// Whether outline `q` covers any part of `ring`. `label` is a point inside
@@ -5268,586 +4915,515 @@ pub(crate) fn rings_overlap(label: V, ring: &[V], q: &[V]) -> bool {
     })
 }
 
-/// Adds one height plane, limited to `ring` when there is one. Takes
-/// ownership of `ring`.
-///
-/// # Safety
-/// `zones` must be a live JSON array and `ring` null or an owned one.
-unsafe fn add_zone(
+/// Openings in a ceiling: the ones the caller found, then outlines added
+/// while the ceiling is worked out. Outlines are numbered in that order,
+/// starting at one.
+struct CeilingCuts<'h> {
+    holes: PlanRef<'h>,
+    rings: Vec<Vec<V>>,
+}
+
+impl<'h> CeilingCuts<'h> {
+    fn new(holes: PlanRef<'h>) -> Self {
+        Self {
+            holes,
+            rings: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, ring: Vec<V>) -> i32 {
+        self.rings.push(ring);
+        self.holes.count() + self.rings.len() as i32
+    }
+
+    fn profile<'r>(&'r self, outline: &'r [V]) -> SheetProfile<'r> {
+        let mut profile = SheetProfile::new(outline).openings(self.holes.children());
+        for ring in &self.rings {
+            profile.cut(ring);
+        }
+        profile
+    }
+}
+
+/// Area of a ring without its openings, or -1 when none of them count.
+fn opened_area(ring: &[V], holes: PlanRef<'_>) -> f64 {
+    SheetProfile::new(ring)
+        .openings(holes.children())
+        .sweep(None, &mut |_| {})
+}
+
+/// Draws a level sheet of ceiling with the caller's openings cut out.
+fn ceiling_sheet(
+    s: &mut SceneSink<'_>,
+    ring: &[V],
+    top: f64,
+    depth: f64,
+    rgb: u32,
+    holes: PlanRef<'_>,
+) {
+    let profile = SheetProfile::new(ring).openings(holes.children());
+    s.flat_sheet(&profile, top, depth, rgb);
+}
+
+/// Adds one height plane, limited to `ring` when there is one.
+fn add_zone(
     e: &mut Envelope<'_>,
-    zones: *mut Json,
-    ring: *mut Json,
+    zones: &mut CeilingCuts<'_>,
+    ring: Option<Vec<V>>,
     height: f64,
     gradient: V,
 ) {
     if e.full() {
-        drop(ring);
         return;
     }
-    if !ring.is_null() {
-        push(zones, ring);
-    }
+    let zone = ring.map_or(0, |ring| zones.push(ring));
     e.planes.push(HeightPlane {
         slope: gradient,
         offset: height,
-        zone: if !ring.is_null() { count(zones) } else { 0 },
+        zone,
     });
 }
 
-unsafe fn coffer_beams(
-    s: *mut Scene,
-    room: *mut Room,
-    c: *mut Json,
-    outline: &[V],
-    z: f64,
+/// The ceiling of one room that steps up in a tray or has a grid of beams.
+#[derive(Clone, Copy)]
+struct DetailedCeiling<'r, 'c> {
+    ring: &'r [V],
+    spec: PlanRef<'c>,
+    holes: PlanRef<'r>,
+    tray: bool,
+    /// Width of the band around a tray, or of each beam.
     width: f64,
-    depth: f64,
-    rgb: u32,
-    holes: *mut Json,
-) -> f64 {
-    let cap = usize::try_from((*room).n * 2 + 8).unwrap_or(8);
-    let mut a: Vec<V> = vec![V::default(); cap];
-    let mut b: Vec<V> = vec![V::default(); cap];
-    let mut axis: V = ceiling_axis(room_ring(room), PlanRef::from_raw(c));
-    let mut grid: f64 = 0.0f64;
-    let spacing: f64 = clamp(
-        number(c, c"cofferSpacing".as_ptr().cast_mut(), 48.0f64),
-        4.0f64,
-        1200.0f64,
-    );
-    let cuts: *mut Json = if !holes.is_null() {
-        copy(holes)
-    } else {
-        node(ARRAY)
-    };
-    {
-        let mut k: i32 = 0;
-        while k < 2 {
-            {
-                let (lo, hi) = axis_span(room_ring(room), axis);
-                let divisions: i32 = clamp(round((hi - lo) / spacing), 1.0f64, 40.0f64) as i32;
-                {
-                    let mut j: i32 = 1;
-                    while j < divisions {
-                        {
-                            let x: f64 = lo + ((hi - lo) * (j as f64)) / (divisions as f64);
-                            let mut n = clip_into(outline, axis, x - width / 2.0f64, &mut a);
-                            n = clip_into(
-                                &a[..n],
-                                mul(axis, -1i32 as f64),
-                                (-x) - width / 2.0f64,
-                                &mut b,
-                            );
-                            if n >= 3 {
-                                if !s.is_null() {
-                                    surface(
-                                        s,
-                                        &b[..n],
-                                        z,
-                                        depth,
-                                        null_mut::<Json>(),
-                                        rgb,
-                                        if k != 0 { cuts } else { holes },
-                                    );
-                                } else {
-                                    grid += fmax(
-                                        0.0f64,
-                                        SheetProfile::new(&b[..n])
-                                            .openings(PlanRef::from_raw(holes).children())
-                                            .sweep(None, &mut |_| {}),
-                                    ) / width;
-                                }
-                                if k == 0 && n < 256 {
-                                    push(cuts, ring_points(&b[..n]));
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                axis = perp(axis);
-            }
-            k += 1;
-        }
-    }
-    drop(cuts);
-    return grid;
+    /// Height of the step, or depth of each beam.
+    rise: f64,
 }
 
-unsafe fn detailed_ceiling(
-    s: *mut Scene,
-    room: *mut Room,
-    c: *mut Json,
-    z: f64,
-    thick: f64,
-    under: bool,
-    rgb: u32,
-    holes: *mut Json,
-    measure: Option<&mut RoomMeasure>,
-) {
-    let tray: bool = is(c, c"type".as_ptr().cast_mut(), c"tray".as_ptr().cast_mut());
-    let width: f64 = clamp(
-        number(
-            c,
-            if (tray as i32) != 0 {
-                c"trayInset".as_ptr().cast_mut()
-            } else {
-                c"beamWidth".as_ptr().cast_mut()
-            },
-            (if (tray as i32) != 0 { 18 } else { 6 }) as f64,
-        ),
-        0.1f64,
-        1200.0f64,
-    );
-    let rise: f64 = clamp(
-        number(
-            c,
-            if (tray as i32) != 0 {
-                c"trayRise".as_ptr().cast_mut()
-            } else {
-                c"beamDepth".as_ptr().cast_mut()
-            },
-            (if (tray as i32) != 0 { 12 } else { 6 }) as f64,
-        ),
-        0.1f64,
-        1200.0f64,
-    );
-    let top: f64 = z
-        + (if (tray as i32) != 0
-            && (option(c, c"trayRecess".as_ptr().cast_mut(), true) as i32) != 0
-            && !under
-        {
-            rise
-        } else {
-            0.0f64
-        });
-    let lower: f64 = top - rise;
-    let ring = room_ring(room);
-    let n = ring.len();
-    let mut band: Vec<V> = vec![V::default(); n];
-    let mut center: Vec<V> = band.clone();
-    if let Some(measure) = measure {
-        if measure.ceiling > 0.0f64 && offset_outline(ring, width, &mut band) {
-            let mut perimeter: f64 = 0.0f64;
-            for (k, &p) in band.iter().enumerate() {
-                perimeter += dist(p, band[(k + 1) % n]);
-            }
-            if tray {
-                if (is(
-                    c,
-                    c"traySides".as_ptr().cast_mut(),
-                    c"sloped".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    && offset_outline(ring, width + rise, &mut center)
-                {
-                    let band_area: f64 = fabs(outline_area(&band)) - fabs(outline_area(&center));
-                    measure.board += fmax(0.0f64, band_area) * (sqrt(2.0f64) - 1.0f64);
-                } else {
-                    measure.board += perimeter * rise;
-                    if flag(c, c"trayCrown".as_ptr().cast_mut()) {
-                        measure.crown = perimeter;
-                    }
-                }
-            } else {
-                let grid: f64 = coffer_beams(
-                    null_mut::<Scene>(),
-                    room,
-                    c,
-                    &band,
-                    top,
-                    width,
-                    rise,
-                    rgb,
-                    holes,
-                );
-                measure.board += rise * (perimeter + 2.0f64 * grid);
-                measure.beams = grid + perimeter;
-            }
-        }
-    } else if !offset_outline(ring, width, &mut band) {
-        surface(s, ring, z + thick, thick, null_mut::<Json>(), rgb, holes);
-    } else {
-        if !tray
-            || !is(
-                c,
-                c"traySides".as_ptr().cast_mut(),
-                c"sloped".as_ptr().cast_mut(),
+impl<'r, 'c> DetailedCeiling<'r, 'c> {
+    fn new(ring: &'r [V], spec: PlanRef<'c>, holes: PlanRef<'r>) -> Self {
+        let tray = spec.is(c"type", c"tray");
+        let (width, rise) = if tray {
+            (
+                spec.number(c"trayInset", 18.),
+                spec.number(c"trayRise", 12.),
             )
-            || !offset_outline(ring, width + rise, &mut center)
-        {
-            center.copy_from_slice(&band);
-        }
-        let cut: *mut Json = if !holes.is_null() {
-            copy(holes)
         } else {
-            node(ARRAY)
+            (spec.number(c"beamWidth", 6.), spec.number(c"beamDepth", 6.))
         };
-        push(cut, ring_points(&band));
-        surface(
-            s,
+        Self {
             ring,
-            if (tray as i32) != 0 {
-                (lower + thick)
-            } else {
-                top
-            },
-            if (tray as i32) != 0 { thick } else { rise },
-            null_mut::<Json>(),
-            rgb,
-            cut,
-        );
-        drop(cut);
+            spec,
+            holes,
+            tray,
+            width: clamp(width, 0.1, 1200.),
+            rise: clamp(rise, 0.1, 1200.),
+        }
+    }
+
+    /// The outline moved in by `inset`, unless the room is too small.
+    fn inset(&self, inset: f64) -> Option<Vec<V>> {
+        let mut out = vec![V::default(); self.ring.len()];
+        offset_outline(self.ring, inset, &mut out).then_some(out)
+    }
+
+    /// The upper edge of a tray with sloping sides.
+    fn sloped_center(&self) -> Option<Vec<V>> {
+        (self.tray && self.spec.is(c"traySides", c"sloped"))
+            .then(|| self.inset(self.width + self.rise))
+            .flatten()
+    }
+
+    /// Visit each beam inside the border, first one way and then across.
+    fn beams(&self, outline: &[V], mut beam: impl FnMut(bool, &[V])) {
+        let cap = self.ring.len() * 2 + 8;
+        let mut a = vec![V::default(); cap];
+        let mut b = vec![V::default(); cap];
+        let mut axis = ceiling_axis(self.ring, self.spec);
+        let spacing = clamp(self.spec.number(c"cofferSpacing", 48.), 4., 1200.);
+        let half = self.width / 2.;
+        for across in [false, true] {
+            let (lo, hi) = axis_span(self.ring, axis);
+            let divisions = clamp(round((hi - lo) / spacing), 1., 40.) as i32;
+            for j in 1..divisions {
+                let x = lo + ((hi - lo) * f64::from(j)) / f64::from(divisions);
+                let n = clip_into(outline, axis, x - half, &mut a);
+                let n = clip_into(&a[..n], mul(axis, -1.), (-x) - half, &mut b);
+                if n >= 3 {
+                    beam(across, &b[..n]);
+                }
+            }
+            axis = perp(axis);
+        }
+    }
+
+    /// Add the extra board, crown and beams to a room measured so far.
+    fn measure(&self, measure: &mut RoomMeasure) {
+        if measure.ceiling <= 0. {
+            return;
+        }
+        let Some(band) = self.inset(self.width) else {
+            return;
+        };
+        let mut perimeter = 0.;
+        for (k, &p) in band.iter().enumerate() {
+            perimeter += dist(p, band[(k + 1) % band.len()]);
+        }
+        if !self.tray {
+            let mut grid = 0.;
+            self.beams(&band, |_, ring| {
+                grid += fmax(0., opened_area(ring, self.holes)) / self.width;
+            });
+            measure.board += self.rise * (perimeter + 2. * grid);
+            measure.beams = grid + perimeter;
+        } else if let Some(center) = self.sloped_center() {
+            let area = fabs(outline_area(&band)) - fabs(outline_area(&center));
+            measure.board += fmax(0., area) * (sqrt(2.) - 1.);
+        } else {
+            measure.board += perimeter * self.rise;
+            if self.spec.flag(c"trayCrown") {
+                measure.crown = perimeter;
+            }
+        }
+    }
+
+    /// Draw the ceiling at `z`. A tray rises above it, unless a floor
+    /// `under` which it lies leaves no space.
+    fn draw(&self, s: &mut SceneSink<'_>, z: f64, thick: f64, under: bool, rgb: u32) {
+        let &Self {
+            ring,
+            spec,
+            holes,
+            tray,
+            rise,
+            ..
+        } = self;
+        let Some(band) = self.inset(self.width) else {
+            ceiling_sheet(s, ring, z + thick, thick, rgb, holes);
+            return;
+        };
+        let recessed = tray && spec.option(c"trayRecess", true) && !under;
+        let top = z + if recessed { rise } else { 0. };
+        let lower = top - rise;
+        let center = self.sloped_center().unwrap_or_else(|| band.clone());
+        let mut border = CeilingCuts::new(holes);
+        border.push(band.clone());
+        let (edge, depth) = if tray {
+            (lower + thick, thick)
+        } else {
+            (top, rise)
+        };
+        s.flat_sheet(&border.profile(ring), edge, depth, rgb);
         if tray {
+            let n = band.len();
             for i in 0..n {
                 let j = (i + 1) % n;
-                quad(
-                    s,
+                s.quad(
                     xyz(band[i], lower),
                     xyz(band[j], lower),
                     xyz(center[j], top),
                     xyz(center[i], top),
                     rgb,
                 );
-                if flag(c, c"trayCrown".as_ptr().cast_mut()) {
-                    beam(s, center[i], center[j], 2.0f64, top - 3.0f64, top, rgb);
+                if spec.flag(c"trayCrown") {
+                    s.beam(center[i], center[j], 2., top - 3., top, rgb);
                 }
             }
         }
-        surface(
-            s,
-            &center,
-            top + thick,
-            thick,
-            null_mut::<Json>(),
-            rgb,
-            holes,
-        );
-        if !tray {
-            coffer_beams(s, room, c, &band, top, width, rise, rgb, holes);
+        ceiling_sheet(s, &center, top + thick, thick, rgb, holes);
+        if tray {
+            return;
         }
+        let mut cuts = CeilingCuts::new(holes);
+        self.beams(&band, |across, beam| {
+            if across {
+                s.flat_sheet(&cuts.profile(beam), top, rise, rgb);
+            } else {
+                ceiling_sheet(s, beam, top, rise, rgb, holes);
+                if beam.len() < 256 {
+                    cuts.push(beam.to_vec());
+                }
+            }
+        });
     }
 }
 
-unsafe fn ceiling_model(
-    s: *mut Scene,
-    l: *mut Json,
-    faces: *mut Faces,
-    index: i32,
-    upper: &[Room],
-    next: *mut Json,
-    holes: *mut Json,
-    rises: Option<&mut Vec<Rise>>,
+/// The rooms of one level, with everything that limits their ceilings.
+#[derive(Clone, Copy)]
+struct CeilingLevel<'r, 'a> {
+    plan: PlanRef<'a>,
+    profiles: RoomProfiles<'a>,
+    level: PlanRef<'a>,
+    next: PlanRef<'a>,
+    graph: FaceView<'r>,
+    /// The rooms of the next level, when the caller needs its floors.
+    upper: Option<FaceView<'r>>,
+}
+
+/// What to do with a ceiling. Any part can be left out.
+#[derive(Default)]
+struct CeilingOutput<'t, 'a> {
+    /// Records the ceiling finish, and draws the ceiling if `emit` is set.
+    sink: Option<&'t mut SceneSink<'a>>,
     emit: bool,
-    mut measure: Option<&mut RoomMeasure>,
-) {
-    let Some(found) = face_rooms(faces).get(index as usize) else {
-        return;
-    };
-    let room: *mut Room = (&raw const *found).cast_mut();
-    let ring: &[V] = room_ring(room);
-    let tag: *mut Json = (*room).tag;
-    let c: *mut Json = get(tag, c"ceiling".as_ptr().cast_mut());
-    let p: *mut Json = (*s).plan;
-    let kind: *mut i8 = room_kind((*s).lib, p, tag);
-    if ((is(c, c"type".as_ptr().cast_mut(), c"none".as_ptr().cast_mut()) as i32) != 0
-        || strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
-        || strcmp(kind, c"attic".as_ptr().cast_mut()) == 0
-        || (*room).n < 3)
-    {
-        return;
-    }
-    let base: f64 = num(l, c"elevation".as_ptr().cast_mut());
-    let z: f64 = base + ceiling_base(faces, index, num(l, c"height".as_ptr().cast_mut()));
-    let thickness: f64 = clamp(
-        number(c, c"finish".as_ptr().cast_mut(), 0.5f64),
-        0.01f64,
-        120.0f64,
-    );
-    if let Some(measure) = measure.as_deref_mut() {
-        let area = SheetProfile::new(ring)
-            .openings(PlanRef::from_raw(holes).children())
-            .sweep(None, &mut |_| {});
-        measure.ceiling = if area < 0.0f64 { (*room).area } else { area };
-        measure.board = measure.ceiling;
-    }
-    let rgb: u32 = if measure.is_some() {
-        0u32
-    } else {
-        finish(s, tag, c"ceiling".as_ptr().cast_mut(), 16776437u32)
-    };
-    let mut e: Envelope = Envelope {
-        holes: count(holes),
-        low: z,
-        rises: (if (is(
-            c,
-            c"type".as_ptr().cast_mut(),
-            c"cathedral".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                c,
-                c"type".as_ptr().cast_mut(),
-                c"vaulted".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            rises
-        } else {
-            None
-        }),
-        ring,
-        sides: view((*room).edges, (*room).n),
-        edges: face_edges(faces),
-        level: base,
-        emit: emit,
-        // Set right before the sweep, the only part that reports facets.
-        measure: None,
-        planes: Vec::new(),
-    };
-    let zones: *mut Json = if !holes.is_null() {
-        copy(holes)
-    } else {
-        node(ARRAY)
-    };
-    let underside: f64 = num(next, c"elevation".as_ptr().cast_mut())
-        - num(next, c"floorThickness".as_ptr().cast_mut());
-    for r in upper {
-        if e.full() {
-            break;
+    /// Collects the walls that a sloping ceiling raises.
+    rises: Option<&'t mut Vec<Rise>>,
+    measure: Option<&'t mut RoomMeasure>,
+}
+
+/// A ceiling that slopes, in one direction or from both sides.
+fn sloping_ceiling(spec: PlanRef<'_>) -> bool {
+    matches!(spec.text(c"type").to_bytes(), b"cathedral" | b"vaulted")
+}
+
+impl<'r, 'a> CeilingLevel<'r, 'a> {
+    fn new(
+        lookup: SurfaceLookup<'a>,
+        index: i32,
+        graph: FaceView<'r>,
+        upper: Option<FaceView<'r>>,
+    ) -> Self {
+        let levels = lookup.plan.field(c"levels");
+        Self {
+            plan: lookup.plan,
+            profiles: room_profiles(lookup),
+            level: levels.at(index),
+            next: levels.at(index.saturating_add(1)),
+            graph,
+            upper,
         }
-        {
+    }
+
+    fn tag(&self, room: &Room) -> PlanRef<'a> {
+        room_tag(self.plan, room)
+    }
+
+    fn base(&self) -> f64 {
+        self.level.num(c"elevation")
+    }
+
+    /// Lower the ceiling under every floor of the level above.
+    fn add_floors(
+        &self,
+        e: &mut Envelope<'_>,
+        zones: &mut CeilingCuts<'_>,
+        room: &Room,
+        ring: &[V],
+    ) {
+        let Some(upper) = self.upper else { return };
+        let underside = self.next.num(c"elevation") - self.next.num(c"floorThickness");
+        for (found, i) in upper.rooms().iter().zip(0..) {
+            if e.full() {
+                break;
+            }
+            let tag = self.tag(found);
+            let corners = upper.corners(i);
+            if self.profiles.kind(tag) == c"open-below" || !rings_overlap(room.label, ring, corners)
             {
-                if strcmp(
-                    room_kind((*s).lib, p, r.tag),
-                    c"open-below".as_ptr().cast_mut(),
-                ) == 0
-                    || !rings_overlap((*room).label, ring, room_ring(r))
-                {
-                    continue;
-                }
-                let h: f64 = underside + room_floor_offset(r.tag);
-                add_zone(
-                    &mut e,
-                    zones,
-                    ring_points(room_ring(r)),
-                    h,
-                    v(0.0f64, 0.0f64),
-                );
-                e.low = fmin(e.low, h);
+                continue;
             }
+            let height = underside + floor_adjustment(tag);
+            add_zone(e, zones, Some(corners.to_vec()), height, v(0., 0.));
+            e.low = fmin(e.low, height);
         }
     }
-    let caps = e.planes.len();
-    if (emit as i32) != 0
-        && !(*s).cut_only.is_null()
-        && !is(
-            c,
-            c"type".as_ptr().cast_mut(),
-            c"cathedral".as_ptr().cast_mut(),
-        )
-        && !is(
-            c,
-            c"type".as_ptr().cast_mut(),
-            c"vaulted".as_ptr().cast_mut(),
-        )
-    {
-        let saved = (*s).triangle;
-        (*s).triangle = (*s).cut_only;
-        surface(s, ring, e.low, thickness, null_mut::<Json>(), rgb, holes);
-        let joist: f64 =
-            FramingStock::joist(PlanRef::from_raw(p), PlanRef::from_raw(l), true).depth();
-        if joist > thickness {
-            surface(
-                s,
-                ring,
-                z + joist,
-                joist - thickness,
-                null_mut::<Json>(),
-                rgb,
-                zones,
-            );
-        }
-        (*s).triangle = saved;
-    }
-    if let Some(measure) = measure.as_deref_mut() {
-        measure.peak = e.low - base;
-    }
-    if (is(c, c"type".as_ptr().cast_mut(), c"tray".as_ptr().cast_mut()) as i32) != 0
-        || (is(
-            c,
-            c"type".as_ptr().cast_mut(),
-            c"coffered".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        if let Some(measure) = measure.as_deref_mut() {
-            if is(c, c"type".as_ptr().cast_mut(), c"tray".as_ptr().cast_mut())
-                && option(c, c"trayRecess".as_ptr().cast_mut(), true)
-                && caps == 0
+
+    /// Keep a sloping ceiling under the roof planes over the room.
+    fn add_roofs(
+        &self,
+        e: &mut Envelope<'_>,
+        zones: &mut CeilingCuts<'_>,
+        room: &Room,
+        ring: &[V],
+    ) {
+        for roof in self.plan.field(c"roofPlanes").children() {
+            let outline = roof.field(c"outline");
+            if !roof.is(c"levelId", self.level.id())
+                || !(3..=2048).contains(&outline.count())
+                || !roof.has(c"baseA")
+                || !roof.has(c"up")
             {
-                measure.peak += number(c, c"trayRise".as_ptr().cast_mut(), 12.0f64);
+                continue;
+            }
+            let q = ring_vec(outline);
+            if rings_overlap(room.label, ring, &q) {
+                let height = roof_elevation(roof, v(0., 0.)) - roof.num(c"thickness");
+                let slope = mul(roof.point(c"up"), roof.num(c"pitch") / 12.);
+                add_zone(e, zones, Some(q), height, slope);
+            }
+            if e.full() {
+                break;
             }
         }
-        detailed_ceiling(s, room, c, e.low, thickness, caps > 0, rgb, holes, measure);
-        drop(zones);
-        return;
     }
-    let cathedral: bool = is(
-        c,
-        c"type".as_ptr().cast_mut(),
-        c"cathedral".as_ptr().cast_mut(),
-    );
-    let vault: bool = is(
-        c,
-        c"type".as_ptr().cast_mut(),
-        c"vaulted".as_ptr().cast_mut(),
-    );
-    if !cathedral && !vault && e.low >= z - 0.001f64 {
-        if emit {
-            surface(
-                s,
-                ring,
-                z + thickness,
-                thickness,
-                null_mut::<Json>(),
-                rgb,
-                holes,
-            );
+
+    /// Follow the ceiling planes that the drawing places over the room.
+    fn add_planes(
+        &self,
+        e: &mut Envelope<'_>,
+        zones: &mut CeilingCuts<'_>,
+        room: &Room,
+        ring: &[V],
+    ) {
+        for plane in self.plan.field(c"ceilingPlanes").children() {
+            if !plane.is(c"levelId", self.level.id()) {
+                continue;
+            }
+            let (q, grown) = ceiling_reach(plane);
+            if !rings_overlap(room.label, ring, &q) {
+                continue;
+            }
+            let slope = mul(unit(plane.point(c"up")), plane.num(c"pitch") / 12.);
+            let height = (self.base() + plane.num(c"height")) - dot(slope, q[0]);
+            add_zone(e, zones, Some(grown.to_vec()), height, slope);
+            if e.full() {
+                break;
+            }
         }
-        drop(zones);
-        return;
     }
-    if (cathedral as i32) != 0 || (vault as i32) != 0 {
-        let roofs: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            'cycle2: while i < count(roofs) {
-                {
-                    let r: *mut Json = at(roofs, i);
-                    let outline0: *mut Json = get(r, c"outline".as_ptr().cast_mut());
-                    let n: i32 = count(outline0);
-                    if !is(r, c"levelId".as_ptr().cast_mut(), id(l))
-                        || n < 3
-                        || n > 2048
-                        || get(r, c"baseA".as_ptr().cast_mut()).is_null()
-                        || get(r, c"up".as_ptr().cast_mut()).is_null()
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    let q = ring_vec(PlanRef::from_raw(outline0));
-                    if rings_overlap((*room).label, ring, &q) {
-                        add_zone(
-                            &mut e,
-                            zones,
-                            copy(outline0),
-                            roof_z(r, v(0.0f64, 0.0f64)) - num(r, c"thickness".as_ptr().cast_mut()),
-                            mul(
-                                pt(r, c"up".as_ptr().cast_mut()),
-                                num(r, c"pitch".as_ptr().cast_mut()) / 12.0f64,
-                            ),
-                        );
-                    }
-                    if e.full() {
-                        break 'cycle2;
-                    }
-                }
-                i += 1;
-            }
-        }
-        let follow: bool = (cathedral as i32) != 0
-            && (option(c, c"followRoof".as_ptr().cast_mut(), true) as i32) != 0;
-        if follow {
-            let planes: *mut Json = get(p, c"ceilingPlanes".as_ptr().cast_mut());
-            {
-                let mut i: i32 = 0;
-                'cycle4: while i < count(planes) {
-                    {
-                        let o: *mut Json = at(planes, i);
-                        if !is(o, c"levelId".as_ptr().cast_mut(), id(l)) {
-                            {
-                                i += 1;
-                                continue 'cycle4;
-                            }
-                        }
-                        let (q, grown) = ceiling_reach(PlanRef::from_raw(o));
-                        if !rings_overlap((*room).label, ring, &q) {
-                            {
-                                i += 1;
-                                continue 'cycle4;
-                            }
-                        }
-                        let g: V = mul(
-                            unit(pt(o, c"up".as_ptr().cast_mut())),
-                            num(o, c"pitch".as_ptr().cast_mut()) / 12.0f64,
-                        );
-                        add_zone(
-                            &mut e,
-                            zones,
-                            ring_points(&grown),
-                            (base + num(o, c"height".as_ptr().cast_mut())) - dot(g, q[0]),
-                            g,
-                        );
-                        if e.full() {
-                            break 'cycle4;
-                        }
-                    }
-                    i += 1;
-                }
-            }
-        }
-        if !follow || e.planes.len() == caps {
-            let axis: V = rise_axis(room, c, faces, vault);
-            let (start, end) = axis_span(ring, axis);
-            let pitch: f64 = clamp(
-                number(c, c"pitch".as_ptr().cast_mut(), 6.0f64),
-                0.0f64,
-                120.0f64,
-            ) / 12.0f64;
+
+    /// Slope the ceiling up from the walls at the pitch of the room itself.
+    fn add_slopes(&self, e: &mut Envelope<'_>, index: i32, spec: PlanRef<'_>, z: f64) {
+        let vault = spec.is(c"type", c"vaulted");
+        let axis = room_slope_axis(self.plan, self.graph, index, spec, vault);
+        let (start, end) = axis_span(self.graph.corners(index), axis);
+        let pitch = clamp(spec.number(c"pitch", 6.), 0., 120.) / 12.;
+        e.planes.push(HeightPlane {
+            slope: mul(axis, pitch),
+            offset: z - pitch * start,
+            zone: 0,
+        });
+        if !vault {
             e.planes.push(HeightPlane {
-                slope: mul(axis, pitch),
-                offset: z - pitch * start,
+                slope: mul(axis, -pitch),
+                offset: z + pitch * end,
                 zone: 0,
             });
-            if cathedral {
-                e.planes.push(HeightPlane {
-                    slope: mul(axis, -pitch),
-                    offset: z + pitch * end,
-                    zone: 0,
-                });
+        }
+    }
+
+    /// Draw the faces of a level ceiling that only a section view shows:
+    /// the board itself and the top of the joists above it.
+    fn draw_section_faces(
+        &self,
+        s: &mut SceneSink<'a>,
+        ring: &[V],
+        [low, z]: [f64; 2],
+        thickness: f64,
+        rgb: u32,
+        zones: &CeilingCuts<'_>,
+    ) {
+        s.with_cut_only(|s| {
+            ceiling_sheet(s, ring, low, thickness, rgb, zones.holes);
+            let joist = FramingStock::joist(self.plan, self.level, true).depth();
+            if joist > thickness {
+                s.flat_sheet(&zones.profile(ring), z + joist, joist - thickness, rgb);
             }
-        }
-    } else {
-        add_zone(&mut e, zones, null_mut::<Json>(), z, v(0.0f64, 0.0f64));
+        });
     }
-    if let Some(measure) = measure.as_deref_mut() {
-        measure.board = 0.0f64;
-    }
-    let low: f64 = e.low;
-    e.measure = measure.as_deref_mut();
-    let profile = SheetProfile::new(ring).openings(PlanRef::from_raw(zones).children());
-    if sweep_sheet(s, &profile, z, thickness, null_mut(), rgb, Some(&mut e)) < 0. {
-        if emit {
-            surface(
-                s,
-                ring,
-                low + thickness,
-                thickness,
-                null_mut::<Json>(),
-                rgb,
-                holes,
-            );
+
+    /// Work out the ceiling of one room, with `holes` cut out of it.
+    fn model(&self, index: i32, holes: PlanRef<'_>, out: CeilingOutput<'_, 'a>) {
+        let CeilingOutput {
+            mut sink,
+            emit,
+            rises,
+            mut measure,
+        } = out;
+        let Some(room) = self.graph.room(index) else {
+            return;
+        };
+        let ring = self.graph.corners(index);
+        let tag = self.tag(room);
+        let spec = tag.field(c"ceiling");
+        let kind = self.profiles.kind(tag);
+        if spec.is(c"type", c"none") || kind == c"exterior" || kind == c"attic" || ring.len() < 3 {
+            return;
         }
-        if let Some(measure) = measure {
+        let sloping = sloping_ceiling(spec);
+        let base = self.base();
+        let z = base + ceiling_for_room(self.plan, self.graph, index, self.level.num(c"height"));
+        let thickness = clamp(spec.number(c"finish", 0.5), 0.01, 120.);
+        if let Some(measure) = measure.as_deref_mut() {
+            let area = opened_area(ring, holes);
+            measure.ceiling = if area < 0. { room.area } else { area };
             measure.board = measure.ceiling;
         }
+        let rgb = match &mut sink {
+            Some(s) if measure.is_none() => s.finish(tag, c"ceiling", 16776437),
+            _ => 0,
+        };
+        // The finish is on record. Only a pass that draws needs the sink now.
+        let mut sink = sink.filter(|_| emit);
+        let mut e = Envelope {
+            holes: holes.count(),
+            low: z,
+            rises: rises.filter(|_| sloping),
+            ring,
+            sides: self.graph.boundary_edges(index),
+            edges: self.graph.edges(),
+            walls: self.plan.field(c"walls"),
+            level: base,
+            // Set right before the sweep, the only part that reports facets.
+            measure: None,
+            planes: Vec::new(),
+        };
+        let mut zones = CeilingCuts::new(holes);
+        self.add_floors(&mut e, &mut zones, room, ring);
+        let caps = e.planes.len();
+        if let Some(s) = sink.as_deref_mut().filter(|_| !sloping) {
+            self.draw_section_faces(s, ring, [e.low, z], thickness, rgb, &zones);
+        }
+        if let Some(measure) = measure.as_deref_mut() {
+            measure.peak = e.low - base;
+        }
+        if spec.is(c"type", c"tray") || spec.is(c"type", c"coffered") {
+            let detail = DetailedCeiling::new(ring, spec, holes);
+            if let Some(measure) = measure {
+                if detail.tray && spec.option(c"trayRecess", true) && caps == 0 {
+                    measure.peak += spec.number(c"trayRise", 12.);
+                }
+                detail.measure(measure);
+            } else if let Some(s) = sink {
+                detail.draw(s, e.low, thickness, caps > 0, rgb);
+            }
+            return;
+        }
+        if !sloping && e.low >= z - 0.001 {
+            if let Some(s) = sink {
+                ceiling_sheet(s, ring, z + thickness, thickness, rgb, holes);
+            }
+            return;
+        }
+        if sloping {
+            self.add_roofs(&mut e, &mut zones, room, ring);
+            let follow = spec.is(c"type", c"cathedral") && spec.option(c"followRoof", true);
+            if follow {
+                self.add_planes(&mut e, &mut zones, room, ring);
+            }
+            if !follow || e.planes.len() == caps {
+                self.add_slopes(&mut e, index, spec, z);
+            }
+        } else {
+            add_zone(&mut e, &mut zones, None, z, v(0., 0.));
+        }
+        let low = e.low;
+        if let Some(measure) = measure.as_deref_mut() {
+            measure.board = 0.;
+        }
+        e.measure = measure.as_deref_mut();
+        let profile = zones.profile(ring);
+        if sweep_envelope(sink.as_deref_mut(), &profile, &mut e, thickness, rgb) < 0. {
+            if let Some(s) = sink {
+                ceiling_sheet(s, ring, low + thickness, thickness, rgb, holes);
+            }
+            if let Some(measure) = measure {
+                measure.board = measure.ceiling;
+            }
+        }
     }
-    drop(zones);
 }
 
+/// # Safety
+/// The library, plan and detected rooms are null or readable for this call,
+/// and the rooms belong to the plan.
 #[no_mangle]
 pub unsafe extern "C" fn ceiling_peak(
     lib: Library,
@@ -5856,36 +5432,29 @@ pub unsafe extern "C" fn ceiling_peak(
     rooms: *mut Faces,
     index: i32,
 ) -> f64 {
-    let l: *mut Json = at(get(p, c"levels".as_ptr().cast_mut()), level);
-    let next: *mut Json = at(get(p, c"levels".as_ptr().cast_mut()), level + 1);
-    if l.is_null() || index < 0 || index >= (*rooms).n {
-        return 0.0f64;
+    // SAFETY: the trees and the graph are only read during this call.
+    let (lookup, graph) = unsafe { (SurfaceLookup::read(lib, p), FaceView::from_raw(rooms)) };
+    highest_ceiling(lookup, level, graph, index)
+}
+
+/// Height of the highest point of a room's ceiling above its level.
+fn highest_ceiling(lookup: SurfaceLookup<'_>, level: i32, graph: FaceView<'_>, index: i32) -> f64 {
+    let levels = lookup.plan.field(c"levels");
+    if levels.at(level).is_null() || graph.room(index).is_none() {
+        return 0.;
     }
-    let mut s: Scene = Scene {
-        lib: lib,
-        plan: p,
-        level: l,
-        faces: rooms,
-        room: index,
-        ..Default::default()
-    };
-    let upper = (!next.is_null())
-        .then(|| DetectedFaces::new(PlanRef::from_raw(p), PlanRef::from_raw(next).id()));
-    let upper_rooms = upper.as_ref().map_or(&[][..], |found| found.rooms());
-    let mut m: RoomMeasure = RoomMeasure::default();
-    ceiling_model(
-        &raw mut s,
-        l,
-        rooms,
+    let next = levels.at(level.saturating_add(1));
+    let upper = (!next.is_null()).then(|| DetectedFaces::new(lookup.plan, next.id()));
+    let mut measure = RoomMeasure::default();
+    CeilingLevel::new(lookup, level, graph, upper.as_ref().map(FaceView::detected)).model(
         index,
-        upper_rooms,
-        next,
-        null_mut::<Json>(),
-        None,
-        false,
-        Some(&mut m),
+        PlanRef::empty(),
+        CeilingOutput {
+            measure: Some(&mut measure),
+            ..Default::default()
+        },
     );
-    return m.peak;
+    measure.peak
 }
 
 /// # Safety
@@ -5919,77 +5488,80 @@ pub(crate) unsafe fn room_measures(
             PlanRef::from_raw(scene_library().data),
         )
     };
+    let lookup = SurfaceLookup {
+        plan,
+        library: catalog,
+        loaded,
+    };
+    measured_rooms(lookup, index, graph)
+}
+
+/// Adds rings found by another pass to an optional list of openings.
+fn extend_rings(list: &mut Option<json::Owned>, extra: Option<json::Owned>) {
+    if let Some(extra) = extra {
+        list.get_or_insert_with(json::Owned::empty_array)
+            .edit()
+            .append_rows(extra);
+    }
+}
+
+fn ring_list(list: &Option<json::Owned>) -> PlanRef<'_> {
+    list.as_ref().map_or(PlanRef::empty(), json::Owned::view)
+}
+
+/// Opens a ceiling under every room of the next level without a floor.
+fn open_to_above(
+    above: &mut Option<json::Owned>,
+    plan: PlanRef<'_>,
+    profiles: RoomProfiles<'_>,
+    upper: FaceView<'_>,
+) {
+    for (room, i) in upper.rooms().iter().zip(0..) {
+        if profiles.kind(room_tag(plan, room)) == c"open-below" {
+            above
+                .get_or_insert_with(json::Owned::empty_array)
+                .edit()
+                .append_owned(owned_ring(upper.corners(i).iter().copied()));
+        }
+    }
+}
+
+/// Floor and ceiling quantities for every detected room of one level.
+fn measured_rooms(lookup: SurfaceLookup<'_>, index: i32, graph: FaceView<'_>) -> Vec<RoomMeasure> {
     if graph.rooms().is_empty() {
         return Vec::new();
     }
+    let plan = lookup.plan;
     let levels = plan.field(c"levels");
-    let level = levels.at(index);
     let next = levels.at(index.saturating_add(1));
-    let mut scene = Scene {
-        lib,
-        plan: plan.as_ptr().cast_mut(),
-        level: level.as_ptr().cast_mut(),
-        faces: rooms,
-        ..Default::default()
-    };
-    let upper = (!next.is_null()).then(|| DetectedFaces::new(plan, next.id()));
-    let upper_rooms = upper.as_ref().map_or(&[][..], |found| found.rooms());
-    let cuts = |floor| floor_stair_cuts(plan, floor, None);
-    let mut below = cuts(index);
-    let mut above = cuts(index.saturating_add(1));
-    let stacks = drawing_chimneys(catalog, loaded, plan);
-    let (low, high) = chimneys::floor_cuts(plan, level, &stacks);
-    for (slot, extra) in [(&mut below, low), (&mut above, high)] {
-        if let Some(extra) = extra {
-            slot.get_or_insert_with(json::Owned::empty_array)
-                .edit()
-                .append_rows(extra);
-        }
+    let found = (!next.is_null()).then(|| DetectedFaces::new(plan, next.id()));
+    let upper = found.as_ref().map(FaceView::detected);
+    let mut below = floor_stair_cuts(plan, index, None);
+    let mut above = floor_stair_cuts(plan, index.saturating_add(1), None);
+    let stacks = drawing_chimneys(lookup.library, lookup.loaded, plan);
+    let (low, high) = chimneys::floor_cuts(plan, levels.at(index), &stacks);
+    extend_rings(&mut below, low);
+    extend_rings(&mut above, high);
+    let ceilings = CeilingLevel::new(lookup, index, graph, upper);
+    if let Some(upper) = upper {
+        open_to_above(&mut above, plan, ceilings.profiles, upper);
     }
-    if let Some(upper) = upper.as_ref() {
-        let profiles = RoomProfiles::new(
-            catalog,
-            if catalog.is_null() { loaded } else { catalog },
-            plan,
-        );
-        for (i, room) in upper.rooms().iter().enumerate() {
-            if profiles.kind(plan.field(c"roomTags").resolve_child(room.tag)) == c"open-below" {
-                above
-                    .get_or_insert_with(json::Owned::empty_array)
-                    .edit()
-                    .append_owned(owned_ring(upper.corners(i).iter().copied()));
-            }
-        }
-    }
-    let holes = below.as_ref().map_or(PlanRef::empty(), json::Owned::view);
-    let overhead = above.as_ref().map_or(PlanRef::empty(), json::Owned::view);
     let mut measures = vec![RoomMeasure::default(); graph.rooms().len()];
-    for (i, (room, measure)) in graph.rooms().iter().zip(&mut measures).enumerate() {
-        let points = graph.corners(i as i32);
+    for ((room, measure), i) in graph.rooms().iter().zip(&mut measures).zip(0..) {
+        let points = graph.corners(i);
         if points.len() < 3 {
             continue;
         }
-        let a = SheetProfile::new(points)
-            .openings(holes.children())
-            .sweep(None, &mut |_| {});
-        measure.floor = if a >= 0. { a } else { room.area };
-        scene.room = i as i32;
-        // SAFETY: both room lists and owned cuts stay live through this
-        // non-emitting call. Only the current measurement is writable.
-        unsafe {
-            ceiling_model(
-                &raw mut scene,
-                level.as_ptr().cast_mut(),
-                rooms,
-                i as i32,
-                upper_rooms,
-                next.as_ptr().cast_mut(),
-                overhead.as_ptr().cast_mut(),
-                None,
-                false,
-                Some(measure),
-            )
-        };
+        let area = opened_area(points, ring_list(&below));
+        measure.floor = if area >= 0. { area } else { room.area };
+        ceilings.model(
+            i,
+            ring_list(&above),
+            CeilingOutput {
+                measure: Some(measure),
+                ..Default::default()
+            },
+        );
     }
     measures
 }
@@ -6008,47 +5580,40 @@ impl WallRises {
     /// The library and detection graph must be readable, including links
     /// from detected rooms back into this level of the drawing.
     pub(crate) unsafe fn build(lib: Library, plan: PlanRef<'_>, index: i32, f: *mut Faces) -> Self {
-        let mut values = Vec::new();
-        let p = plan.as_ptr().cast_mut();
-        let mut scene = Scene {
-            lib,
-            plan: p,
-            ..Scene::default()
+        // SAFETY: the trees and the graph are only read during this call.
+        let (lookup, graph) = unsafe {
+            (
+                SurfaceLookup::read(lib, plan.as_ptr().cast_mut()),
+                FaceView::from_raw(f),
+            )
         };
-        let levels = plan.field(c"levels");
-        let level = levels.at(index);
-        let next = levels.at(index.saturating_add(1));
-        let mut upper = None;
-        let rooms = unsafe { face_rooms(f) };
-        for (i, room) in rooms.iter().enumerate() {
-            let tag = unsafe { PlanRef::from_raw(room.tag) };
-            if !matches!(
-                tag.field(c"ceiling").text(c"type").to_bytes(),
-                b"cathedral" | b"vaulted"
-            ) {
-                continue;
-            }
-            if upper.is_none() && !next.is_null() {
-                upper = Some(DetectedFaces::new(plan, next.id()));
-            }
-            // SAFETY: the two floors and all room slices live for this
-            // synchronous calculation. Scene receives only the rise buffer.
-            unsafe {
-                ceiling_model(
-                    &raw mut scene,
-                    level.as_ptr().cast_mut(),
-                    f,
-                    i as i32,
-                    upper.as_ref().map_or(&[][..], |found| found.rooms()),
-                    next.as_ptr().cast_mut(),
-                    null_mut(),
-                    Some(&mut values),
-                    false,
-                    None,
-                )
-            };
+        Self::collect(lookup, index, graph)
+    }
+
+    fn collect(lookup: SurfaceLookup<'_>, index: i32, graph: FaceView<'_>) -> Self {
+        let plan = lookup.plan;
+        let sloped: Vec<i32> = (0..)
+            .zip(graph.rooms())
+            .filter(|(_, room)| sloping_ceiling(room_tag(plan, room).field(c"ceiling")))
+            .map(|(i, _)| i)
+            .collect();
+        let next = plan.field(c"levels").at(index.saturating_add(1));
+        // Detect the rooms above only if a sloping ceiling may reach them.
+        let upper =
+            (!sloped.is_empty() && !next.is_null()).then(|| DetectedFaces::new(plan, next.id()));
+        let level = CeilingLevel::new(lookup, index, graph, upper.as_ref().map(FaceView::detected));
+        let mut values = Vec::new();
+        for i in sloped {
+            level.model(
+                i,
+                PlanRef::empty(),
+                CeilingOutput {
+                    rises: Some(&mut values),
+                    ..Default::default()
+                },
+            );
         }
-        unsafe { roof_profiles(p, index, f, &mut values) };
+        roof_profiles(plan, index, graph, &mut values);
         values.sort_by(rise_order);
         Self(values)
     }
@@ -6064,6 +5629,7 @@ pub unsafe extern "C" fn build_wall_profiles(
     index: i32,
     f: *mut Faces,
 ) -> Profiles {
+    // SAFETY: the caller's inputs stay readable for the whole call.
     let WallRises(values) = unsafe { WallRises::build(lib, PlanRef::from_raw(p), index, f) };
     // Keep the growth steps of the old list: 64 items, then doubling.
     let capacity = if values.is_empty() {
@@ -6134,165 +5700,112 @@ fn slab_model(out: &mut SceneOutput<'_>, slab: PlanRef<'_>, base: f64, added_cut
 /* The floor elevation denotes the walking surface. A raised finish builds up
 from the original subfloor. A sunken platform drops the structure too. */
 
-unsafe fn room_platform(
-    s: *mut Scene,
-    r: &Room,
-    holes: *mut Json,
+/// The floor of one room on the level that is being drawn.
+struct RoomFloor<'r, 'a> {
+    graph: FaceView<'r>,
+    index: i32,
+    tag: PlanRef<'a>,
+    holes: PlanRef<'r>,
     top: f64,
+    /// Whether the level stands on another one.
     upper: bool,
-    slab0: bool,
+    /// Whether the foundation is a single slab under this level.
+    slab: bool,
     garage: bool,
-) {
-    let base: f64 = num((*s).level, c"elevation".as_ptr().cast_mut());
-    let below: f64 = fmin(top, base);
-    let thickness: f64 = fmax(
-        0.125f64,
-        number(
-            get(r.tag, c"structure".as_ptr().cast_mut()),
-            c"floorFinish".as_ptr().cast_mut(),
-            0.75f64,
-        ),
-    );
-    let bottom: f64 = below - number((*s).level, c"floorThickness".as_ptr().cast_mut(), 12.0f64);
-    let finish0: u32 = finish(
-        s,
-        r.tag,
-        c"floor".as_ptr().cast_mut(),
-        (if (garage as i32) != 0 {
-            12368562
+}
+
+impl<'a> RoomFloor<'_, 'a> {
+    fn draw(&self, s: &mut SceneSink<'a>) {
+        let level = s.level();
+        let base = level.num(c"elevation");
+        let rgb = s.finish(
+            self.tag,
+            c"floor",
+            if self.garage { 12368562 } else { 14137487 },
+        );
+        self.draw_layers(s, level, base, rgb);
+        let bottom = if self.upper {
+            base - level.num(c"floorThickness")
         } else {
-            14137487
-        }) as u32,
-    );
-    if (garage as i32) != 0 || (slab0 as i32) != 0 {
-        let mut depth: f64 = number(
-            get((*s).plan, c"foundation".as_ptr().cast_mut()),
-            c"slabThickness".as_ptr().cast_mut(),
-            4.0f64,
-        );
-        if !garage && top >= base - 0.001f64 {
-            depth = 0.0625f64;
-        }
-        surface(
+            base
+        };
+        self.draw_skirt(s, bottom, rgb);
+    }
+
+    fn draw_sheet(&self, s: &mut SceneSink<'a>, top: f64, depth: f64, rgb: u32) {
+        ceiling_sheet(
             s,
-            room_ring(r),
+            self.graph.corners(self.index),
             top,
-            (top - below) + depth,
-            null_mut::<Json>(),
-            finish0,
-            holes,
-        );
-    } else if !upper {
-        surface(
-            s,
-            room_ring(r),
-            top,
-            (top - below) + 4.0f64,
-            null_mut::<Json>(),
-            finish0,
-            holes,
-        );
-    } else {
-        let joist_top: f64 = below - (if top > base { 0.75f64 } else { thickness });
-        if joist_top > bottom + 0.01f64 {
-            let lumber: u32 = surface_finish(
-                s,
-                r.tag,
-                c"structure".as_ptr().cast_mut(),
-                c"floor-structure".as_ptr().cast_mut(),
-                14270618u32,
-            );
-            surface(
-                s,
-                room_ring(r),
-                joist_top,
-                joist_top - bottom,
-                null_mut::<Json>(),
-                lumber,
-                holes,
-            );
-        }
-        surface(
-            s,
-            room_ring(r),
-            top,
-            top - joist_top,
-            null_mut::<Json>(),
-            finish0,
-            holes,
+            depth,
+            rgb,
+            self.holes,
         );
     }
-    let wall_bottom: f64 = if (upper as i32) != 0 {
-        (base - num((*s).level, c"floorThickness".as_ptr().cast_mut()))
-    } else {
-        base
-    };
-    let ring = room_ring(r);
-    let sides = view(r.edges, r.n);
-    let edges = face_edges((*s).faces);
-    if sides.is_empty() || top >= wall_bottom - 0.01f64 {
-        return;
+
+    /// Draw the finish, and the joists under the floor of an upper level.
+    fn draw_layers(&self, s: &mut SceneSink<'a>, level: PlanRef<'a>, base: f64, rgb: u32) {
+        let top = self.top;
+        let below = fmin(top, base);
+        if self.garage || self.slab {
+            let depth = if !self.garage && top >= base - 0.001 {
+                0.0625
+            } else {
+                let foundation = s.plan().field(c"foundation");
+                foundation.number(c"slabThickness", 4.)
+            };
+            self.draw_sheet(s, top, (top - below) + depth, rgb);
+            return;
+        }
+        if !self.upper {
+            self.draw_sheet(s, top, (top - below) + 4., rgb);
+            return;
+        }
+        let structure = self.tag.field(c"structure");
+        let thickness = fmax(0.125, structure.number(c"floorFinish", 0.75));
+        let bottom = below - level.number(c"floorThickness", 12.);
+        let joists = below - if top > base { 0.75 } else { thickness };
+        if joists > bottom + 0.01 {
+            let lumber = s.surface(self.tag, c"structure", c"floor-structure", 14270618);
+            self.draw_sheet(s, joists, joists - bottom, lumber);
+        }
+        self.draw_sheet(s, top, top - joists, rgb);
     }
-    {
-        let mut j: usize = 0;
-        'cycle1: while j < sides.len() {
-            {
-                let Some(edge) = side_stretch(edges, sides[j]) else {
-                    j += 1;
-                    continue 'cycle1;
-                };
-                let wall: *mut Json = edge.wall;
-                let a: V = ring[j];
-                let b: V = ring[(j + 1) % ring.len()];
-                if dist(a, b) < 0.01f64
-                    || !object_visible((*s).plan, wall, c"walls".as_ptr().cast_mut(), true)
-                {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let divider: bool = (is(
-                    wall,
-                    c"kind".as_ptr().cast_mut(),
-                    c"divider".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    || (is(
-                        wall,
-                        c"kind".as_ptr().cast_mut(),
-                        c"railing".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || (is(
-                        wall,
-                        c"kind".as_ptr().cast_mut(),
-                        c"deck-railing".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0;
-                let mut slot: [i8; 128] = [0; 128];
-                face_slot(
-                    (*s).faces,
-                    wall,
-                    edge.left == (*s).room,
-                    (*s).room,
-                    &raw mut slot as *mut i8,
-                );
-                let mat: u32 = if (divider as i32) != 0 {
-                    finish0
-                } else {
-                    finish(s, wall, &raw mut slot as *mut i8, 16052454u32)
-                };
-                quad(
-                    s,
-                    xyz(a, top),
-                    xyz(b, top),
-                    xyz(b, wall_bottom),
-                    xyz(a, wall_bottom),
-                    mat,
-                );
+
+    /// Cover the walls around a sunken floor, from the floor up to `bottom`.
+    fn draw_skirt(&self, s: &mut SceneSink<'a>, bottom: f64, rgb: u32) {
+        if self.top >= bottom - 0.01 {
+            return;
+        }
+        let plan = s.plan();
+        let ring = self.graph.corners(self.index);
+        let sides = self.graph.boundary_edges(self.index);
+        for (j, (&a, &side)) in ring.iter().zip(sides).enumerate() {
+            let Some(edge) = side_stretch(self.graph.edges(), side) else {
+                continue;
+            };
+            let wall = plan.field(c"walls").resolve_child(edge.wall);
+            let b = ring[(j + 1) % ring.len()];
+            if dist(a, b) < 0.01 || !shown(plan, c"walls", wall, c"walls") {
+                continue;
             }
-            j += 1;
+            let open = matches!(
+                wall.text(c"kind").to_bytes(),
+                b"divider" | b"railing" | b"deck-railing"
+            );
+            let paint = if open {
+                rgb
+            } else {
+                let left = edge.left == self.index;
+                s.wall_finish(wall, self.graph, left, self.index, 16052454)
+            };
+            s.quad(
+                xyz(a, self.top),
+                xyz(b, self.top),
+                xyz(b, bottom),
+                xyz(a, bottom),
+                paint,
+            );
         }
     }
 }
@@ -6422,249 +5935,152 @@ fn foundation_objects(
     }
 }
 
-#[repr(C)]
+/// An upright plane: local x runs along it, local y goes into the building
+/// and local z is the height.
 #[derive(Copy, Clone)]
 struct Vertical {
-    pub s: *mut Scene,
-    pub origin: V,
-    pub along: V,
-    pub in_: V,
-}
-fn local_vertical(frame: &Vertical, q: V3) -> V3 {
-    return xyz(
-        add(
-            frame.origin,
-            add(mul(frame.along, q.x), mul(frame.in_, q.y)),
-        ),
-        q.z,
-    );
+    origin: V,
+    along: V,
+    inward: V,
 }
 
-/// # Safety
-/// `ctx` must point to the live transform of a [`vertical_panel`] call.
-unsafe extern "C" fn local_face(ctx: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
-    // SAFETY: the panel registers its transform with this sink. The copy
-    // keeps no borrow alive while the outer sink runs.
-    let frame = unsafe { *ctx.cast::<Vertical>() };
-    let [a, b, c] = [a, b, c].map(|p| local_vertical(&frame, p));
-    // SAFETY: the transform holds a live scene.
-    unsafe { tri(frame.s, a, b, c, rgb) };
+impl Vertical {
+    fn place(&self, q: V3) -> V3 {
+        let offset = add(mul(self.along, q.x), mul(self.inward, q.y));
+        xyz(add(self.origin, offset), q.z)
+    }
 }
 
-unsafe fn vertical_panel(
-    s: *mut Scene,
-    c: V,
-    axis: V,
-    normal: V,
-    q: &[V],
-    holes: *mut Json,
+/// Draws a sheet that stands upright, with one optional opening in it.
+fn vertical_panel(
+    s: &mut SceneSink<'_>,
+    frame: &Vertical,
+    ring: &[V],
+    opening: Option<&[V]>,
     depth: f64,
     rgb: u32,
 ) {
-    let mut transform: Vertical = Vertical {
-        s: s,
-        origin: c,
-        along: axis,
-        in_: normal,
+    s.next_section();
+    let mut profile = SheetProfile::new(ring);
+    if let Some(opening) = opening {
+        profile.cut(opening);
+    }
+    let mut emit = |points: [V3; 3], color: u32| {
+        let [a, b, c] = points.map(|p| frame.place(p));
+        s.triangle(a, b, c, color);
     };
-    if (*s).section_solid {
-        (*s).cut_index += 1;
+    let area = profile.fill_triangles(depth, |_| depth, rgb, rgb, &mut emit);
+    if area < 0. && (3..=8192).contains(&ring.len()) {
+        slab_faces(ring, depth, |_| depth, rgb, rgb, emit);
     }
-    let mut copy0: Scene = *s;
-    copy0.user = &raw mut transform as *mut c_void;
-    copy0.triangle = Triangle::new(local_face);
-    surface(
-        &raw mut copy0,
-        q,
-        depth,
-        depth,
-        null_mut::<Json>(),
-        rgb,
-        holes,
-    );
 }
 
-unsafe fn local_box(f: Vertical, x: f64, x1: f64, y: f64, y1: f64, z: f64, z1: f64, rgb: u32) {
-    let c: V = add(f.origin, mul(f.in_, (z + z1) * 0.5f64));
-    beam(
-        f.s,
-        add(c, mul(f.along, x)),
-        add(c, mul(f.along, x1)),
-        z1 - z,
-        y,
-        y1,
-        rgb,
-    );
+/// Draws a box in an upright plane. Each range runs from low to high.
+fn local_box(
+    s: &mut SceneSink<'_>,
+    f: &Vertical,
+    [x, x1]: [f64; 2],
+    [low, high]: [f64; 2],
+    [z, z1]: [f64; 2],
+    rgb: u32,
+) {
+    let c = add(f.origin, mul(f.inward, (z + z1) * 0.5));
+    let (a, b) = (add(c, mul(f.along, x)), add(c, mul(f.along, x1)));
+    s.beam(a, b, z1 - z, low, high, rgb);
 }
 
-unsafe fn dormer_body(s: *mut Scene, r: *mut Json, o: *mut Json, data: PlanRef<'_>) {
-    let front = data.field(c"front");
-    let n: i32 = front.count();
-    if n < 3 || n > 32 {
+/// Draws the window in the front of a dormer. `ww` is half of its width.
+fn dormer_window<'a>(
+    s: &mut SceneSink<'a>,
+    dormer: PlanRef<'a>,
+    front: &Vertical,
+    ww: f64,
+    [sill, wh]: [f64; 2],
+) {
+    let top = sill + wh;
+    let frame = s.finish(dormer, c"frame", 16052972);
+    let trim = s.finish(dormer, c"trim", 16645111);
+    let inner = [(-ww) + 2., ww - 2.];
+    let middle = [(sill + wh * 0.5) - 0.75, sill + wh * 0.5 + 0.75];
+    let (body, face) = ([0.5, 3.], [-0.75, 0.]);
+    for (across, heights, depth, rgb) in [
+        ([-ww, inner[0]], [sill, top], body, frame),
+        ([inner[1], ww], [sill, top], body, frame),
+        (inner, [sill, sill + 2.], body, frame),
+        (inner, [top - 2., top], body, frame),
+        (inner, middle, [0.3, 2.5], frame),
+        ([(-ww) - 3., -ww], [sill - 1., top + 3.], face, trim),
+        ([ww, ww + 3.], [sill - 1., top + 3.], face, trim),
+        ([-ww, ww], [top, top + 3.], face, trim),
+        ([(-ww) - 4., ww + 4.], [sill - 1.5, sill], [-1.75, 1.], trim),
+    ] {
+        local_box(s, front, across, heights, depth, rgb);
+    }
+    let pane = s.finish(dormer, c"glass", 11388626);
+    let heights = [sill + 2., top - 2.];
+    s.with_glazing(|s| local_box(s, front, inner, heights, [1.6, 1.85], pane));
+}
+
+/// Draws the walls and the window of a dormer in front of roof plane `roof`.
+/// The sizes in `data` come from [`build_dormer`].
+fn dormer_body<'a>(
+    s: &mut SceneSink<'a>,
+    roof: PlanRef<'_>,
+    dormer: PlanRef<'a>,
+    data: PlanRef<'_>,
+) {
+    let outline = data.field(c"front");
+    if !(3..=32).contains(&outline.count()) {
         return;
     }
-    let c: V = pt(o, c"at".as_ptr().cast_mut());
-    let u: V = unit(pt(r, c"up".as_ptr().cast_mut()));
-    let a: V = perp(u);
-    let h: f64 = data.num(c"base");
-    let plate: f64 = data.num(c"plate");
-    let span: f64 = data.num(c"cheek");
-    let edge: f64 = roof_z(r, add(c, mul(u, span)));
-    let half: f64 = fmax(12.0f64, number(o, c"width".as_ptr().cast_mut(), 66.0f64)) * 0.5f64;
-    let ww: f64 = data.num(c"windowWidth") * 0.5f64;
-    let wh: f64 = data.num(c"windowHeight");
-    let f = ring_vec(front);
-    let side: [V; 4] = [
-        V {
-            x: 0.0f64,
-            y: h - 1.5f64,
-        },
-        V {
-            x: span,
-            y: edge - 1.5f64,
-        },
-        V { x: span, y: edge },
-        V {
-            x: 0.0f64,
-            y: plate,
-        },
+    let c = dormer.point(c"at");
+    let u = unit(roof.point(c"up"));
+    let a = perp(u);
+    let h = data.num(c"base");
+    let span = data.num(c"cheek");
+    let edge = roof_elevation(roof, add(c, mul(u, span)));
+    let half = fmax(12., dormer.number(c"width", 66.)) * 0.5;
+    let ww = data.num(c"windowWidth") * 0.5;
+    let wh = data.num(c"windowHeight");
+    let side = [
+        v(0., h - 1.5),
+        v(span, edge - 1.5),
+        v(span, edge),
+        v(0., data.num(c"plate")),
     ];
-    let paint: u32 = surface_finish(
-        s,
-        o,
-        c"walls".as_ptr().cast_mut(),
-        exterior_finish((*s).lib, (*s).plan, (*s).faces),
-        15657180u32,
-    );
-    let sill: f64 = data.num(c"sill");
-    let top: f64 = sill + wh;
-    let mut holes: *mut Json = null_mut::<Json>();
-    if ww > 0.0f64 {
-        let opening: [V; 4] = [
-            V { x: -ww, y: sill },
-            V { x: ww, y: sill },
-            V { x: ww, y: top },
-            V { x: -ww, y: top },
-        ];
-        holes = node(ARRAY);
-        push(holes, ring_points(&opening));
-    }
-    vertical_panel(s, c, a, u, &f, holes, 4.5f64, paint);
-    drop(holes);
-    {
-        let mut sign: i32 = -1i32;
-        while sign <= 1 {
-            vertical_panel(
-                s,
-                add(c, mul(a, (sign as f64) * half)),
-                u,
-                mul(a, -sign as f64),
-                &side,
-                null_mut::<Json>(),
-                4.5f64,
-                paint,
-            );
-            sign += 2;
-        }
-    }
-    if ww <= 0.0f64 {
-        return;
-    }
-    let frame: u32 = finish(s, o, c"frame".as_ptr().cast_mut(), 16052972u32);
-    let trim: u32 = finish(s, o, c"trim".as_ptr().cast_mut(), 16645111u32);
-    let mut v0: Vertical = Vertical {
-        s: s,
+    let siding = s.exterior_material();
+    let paint = s.surface(dormer, c"walls", siding, 15657180);
+    let sill = data.num(c"sill");
+    let top = sill + wh;
+    let opening = [v(-ww, sill), v(ww, sill), v(ww, top), v(-ww, top)];
+    let front = Vertical {
         origin: c,
         along: a,
-        in_: u,
+        inward: u,
     };
-    local_box(v0, -ww, (-ww) + 2.0f64, sill, top, 0.5f64, 3.0f64, frame);
-    local_box(v0, ww - 2.0f64, ww, sill, top, 0.5f64, 3.0f64, frame);
-    local_box(
-        v0,
-        (-ww) + 2.0f64,
-        ww - 2.0f64,
-        sill,
-        sill + 2.0f64,
-        0.5f64,
-        3.0f64,
-        frame,
-    );
-    local_box(
-        v0,
-        (-ww) + 2.0f64,
-        ww - 2.0f64,
-        top - 2.0f64,
-        top,
-        0.5f64,
-        3.0f64,
-        frame,
-    );
-    local_box(
-        v0,
-        (-ww) + 2.0f64,
-        ww - 2.0f64,
-        (sill + wh * 0.5f64) - 0.75f64,
-        sill + wh * 0.5f64 + 0.75f64,
-        0.3f64,
-        2.5f64,
-        frame,
-    );
-    local_box(
-        v0,
-        (-ww) - 3.0f64,
-        -ww,
-        sill - 1.0f64,
-        top + 3.0f64,
-        -0.75f64,
-        0.0f64,
-        trim,
-    );
-    local_box(
-        v0,
-        ww,
-        ww + 3.0f64,
-        sill - 1.0f64,
-        top + 3.0f64,
-        -0.75f64,
-        0.0f64,
-        trim,
-    );
-    local_box(v0, -ww, ww, top, top + 3.0f64, -0.75f64, 0.0f64, trim);
-    local_box(
-        v0,
-        (-ww) - 4.0f64,
-        ww + 4.0f64,
-        sill - 1.5f64,
-        sill,
-        -1.75f64,
-        1.0f64,
-        trim,
-    );
-    let mut glass: Scene = *s;
-    if !(*s).glass.is_null() {
-        glass.triangle = (*s).glass;
+    let hole = (ww > 0.).then_some(&opening[..]);
+    vertical_panel(s, &front, &ring_vec(outline), hole, 4.5, paint);
+    for sign in [-1., 1.] {
+        let cheek = Vertical {
+            origin: add(c, mul(a, sign * half)),
+            along: u,
+            inward: mul(a, -sign),
+        };
+        vertical_panel(s, &cheek, &side, None, 4.5, paint);
     }
-    v0.s = &raw mut glass;
-    local_box(
-        v0,
-        (-ww) + 2.0f64,
-        ww - 2.0f64,
-        sill + 2.0f64,
-        top - 2.0f64,
-        1.6f64,
-        1.85f64,
-        finish(s, o, c"glass".as_ptr().cast_mut(), 11388626u32),
-    );
+    if ww > 0. {
+        dormer_window(s, dormer, &front, ww, [sill, wh]);
+    }
 }
 
-unsafe fn skylight_point(r: *mut Json, p: V, z: f64) -> V3 {
-    let slope: f64 = num(r, c"pitch".as_ptr().cast_mut()) / 12.0f64;
-    let d: f64 = z / hypot(1.0f64, slope);
-    return xyz(
-        sub(p, mul(pt(r, c"up".as_ptr().cast_mut()), slope * d)),
-        roof_z(r, p) + d,
-    );
+/// A point at distance `z` above a roof plane, square to its slope.
+fn skylight_point(roof: PlanRef<'_>, p: V, z: f64) -> V3 {
+    let slope = roof.num(c"pitch") / 12.;
+    let d = z / hypot(1., slope);
+    xyz(
+        sub(p, mul(roof.point(c"up"), slope * d)),
+        roof_elevation(roof, p) + d,
+    )
 }
 
 /// Faces of one rim segment between its lower ring `a` and upper ring `b`:
@@ -6678,14 +6094,14 @@ fn rim_faces(a: [V3; 4], b: [V3; 4]) -> [[V3; 4]; 4] {
     ]
 }
 
-unsafe fn skylight_rim(
-    s: *mut Scene,
-    r: *mut Json,
+/// Draws a raised rim around outline `q`, between two heights above a roof.
+fn skylight_rim(
+    s: &mut SceneSink<'_>,
+    roof: PlanRef<'_>,
     q: &[V],
     thickness: f64,
-    lo: f64,
-    hi: f64,
-    color0: u32,
+    [lo, hi]: [f64; 2],
+    rgb: u32,
 ) {
     let mut out = vec![V::default(); q.len()];
     if !offset_outline(q, -thickness, &mut out) {
@@ -6694,229 +6110,152 @@ unsafe fn skylight_rim(
     for i in 0..q.len() {
         let j = (i + 1) % q.len();
         let corners = [q[i], q[j], out[j], out[i]];
-        let a = corners.map(|p| skylight_point(r, p, lo));
-        let b = corners.map(|p| skylight_point(r, p, hi));
+        let a = corners.map(|p| skylight_point(roof, p, lo));
+        let b = corners.map(|p| skylight_point(roof, p, hi));
         for [p0, p1, p2, p3] in rim_faces(a, b) {
-            quad(s, p0, p1, p2, p3, color0);
+            s.quad(p0, p1, p2, p3, rgb);
         }
     }
 }
 
-unsafe fn roof_windows(
-    s: *mut Scene,
-    level: *mut Json,
-    rooms: *mut Faces,
-    ceiling_holes: *mut *mut Json,
+/// Draws the curb, the frame and the glass of a skylight.
+fn skylight_frame<'a>(s: &mut SceneSink<'a>, sky: PlanRef<'a>, roof: PlanRef<'_>, q: &[V]) {
+    let z = clamp(sky.number(c"curb", 5.), 0.25, 96.);
+    let frame = s.finish(sky, c"frame", 4801080);
+    let mut inset = vec![V::default(); q.len()];
+    if !offset_outline(q, 1.25, &mut inset) {
+        inset.copy_from_slice(q);
+    }
+    skylight_rim(s, roof, q, 1.5, [-0.5, z], frame);
+    skylight_rim(s, roof, &inset, 3.25, [z, z + 1.5], frame);
+    let pane = s.finish(sky, c"glass", 8888236);
+    let place = |p: V| skylight_point(roof, p, z + 0.9);
+    let center = place(sky.point(c"center"));
+    s.with_glazing(|s| {
+        for (j, &p) in inset.iter().enumerate() {
+            let next = inset[(j + 1) % inset.len()];
+            s.triangle(center, place(p), place(next), pane);
+        }
+    });
+}
+
+/// Draws the sides of a shaft from a skylight down to the ceiling.
+fn skylight_shaft<'a>(
+    s: &mut SceneSink<'a>,
+    sky: PlanRef<'a>,
+    roof: PlanRef<'_>,
+    q: &[V],
+    ceiling: f64,
 ) {
-    let p: *mut Json = (*s).plan;
-    let dormers: *mut Json = get(p, c"dormers".as_ptr().cast_mut());
-    let sky: *mut Json = get(p, c"skylights".as_ptr().cast_mut());
-    if (*s).framing {
-        return;
-    }
-    if !(*s).omit_roofs {
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(dormers) {
-                {
-                    let dm: *mut Json = at(dormers, i);
-                    if !is(dm, c"levelId".as_ptr().cast_mut(), id(level))
-                        || !object_visible(p, dm, c"roof".as_ptr().cast_mut(), true)
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let r: *mut Json = roof_at(
-                        p,
-                        id(level),
-                        pt(dm, c"at".as_ptr().cast_mut()),
-                        text(dm, c"planeId".as_ptr().cast_mut()),
-                    );
-                    let model = build_dormer(
-                        PlanRef::from_raw(p),
-                        PlanRef::from_raw(dm),
-                        PlanRef::from_raw(r),
-                    );
-                    scene_part(s, dm, c"roof".as_ptr().cast_mut());
-                    if let Some(model) = model {
-                        dormer_body(s, r, dm, model.view());
-                    }
-                }
-                i += 1;
-            }
+    let name = s.plan().settings().text(c"roofCeilingMaterial");
+    let paint = s.named_finish(sky, c"shaft", name, 16776437);
+    let underside = |p: V| roof_elevation(roof, p) - roof.num(c"thickness");
+    for (j, &a) in q.iter().enumerate() {
+        let b = q[(j + 1) % q.len()];
+        let (za, zb) = (underside(a), underside(b));
+        if fmax(za, zb) <= ceiling {
+            continue;
         }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(sky) {
-            {
-                let o: *mut Json = at(sky, i);
-                if !is(o, c"levelId".as_ptr().cast_mut(), id(level)) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let c: V = pt(o, c"center".as_ptr().cast_mut());
-                let r: *mut Json =
-                    roof_at(p, id(level), c, text(o, c"planeId".as_ptr().cast_mut()));
-                if r.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let outline = SkyOutline::read(PlanRef::from_raw(o), PlanRef::from_raw(r));
-                let q = outline.points();
-                let n = q.len();
-                scene_part(s, o, c"roof".as_ptr().cast_mut());
-                if !(*s).omit_roofs
-                    && !flag(o, c"hole".as_ptr().cast_mut())
-                    && (object_visible(p, o, c"roof".as_ptr().cast_mut(), true) as i32) != 0
-                {
-                    let z: f64 = clamp(
-                        number(o, c"curb".as_ptr().cast_mut(), 5.0f64),
-                        0.25f64,
-                        96.0f64,
-                    );
-                    let frame: u32 = finish(s, o, c"frame".as_ptr().cast_mut(), 4801080u32);
-                    let mut inset = vec![V::default(); n];
-                    if !offset_outline(q, 1.25f64, &mut inset) {
-                        inset.copy_from_slice(q);
-                    }
-                    skylight_rim(s, r, q, 1.5f64, -0.5f64, z, frame);
-                    skylight_rim(s, r, &inset, 3.25f64, z, z + 1.5f64, frame);
-                    let mut glass: Scene = *s;
-                    if !(*s).glass.is_null() {
-                        glass.triangle = (*s).glass;
-                    }
-                    {
-                        let mut j: usize = 0;
-                        while j < n {
-                            tri(
-                                &raw mut glass,
-                                skylight_point(r, c, z + 0.9f64),
-                                skylight_point(r, inset[j], z + 0.9f64),
-                                skylight_point(r, inset[(j + 1) % n], z + 0.9f64),
-                                finish(s, o, c"glass".as_ptr().cast_mut(), 8888236u32),
-                            );
-                            j += 1;
-                        }
-                    }
-                }
-                if !(*s).ceilings
-                    || !visible(p, c"ceilings".as_ptr().cast_mut(), true)
-                    || !flag(o, c"shaft".as_ptr().cast_mut())
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if (*ceiling_holes).is_null() {
-                    (*ceiling_holes) = node(ARRAY);
-                }
-                push(*ceiling_holes, ring_points(q));
-                let at0: i32 = room_at(rooms, c);
-                let base: f64 = num(level, c"elevation".as_ptr().cast_mut())
-                    + ceiling_base(rooms, at0, num(level, c"height".as_ptr().cast_mut()));
-                let paint: u32 = finish(
-                    s,
-                    o,
-                    c"shaft".as_ptr().cast_mut(),
-                    plan_color(
-                        (*s).lib,
-                        (*s).plan,
-                        text(settings(p), c"roofCeilingMaterial".as_ptr().cast_mut()),
-                        16776437u32,
-                    ),
-                );
-                {
-                    let mut j: usize = 0;
-                    'cycle4: while j < n {
-                        {
-                            let a: V = q[j];
-                            let b: V = q[(j + 1) % n];
-                            let za: f64 = roof_z(r, a) - num(r, c"thickness".as_ptr().cast_mut());
-                            let zb: f64 = roof_z(r, b) - num(r, c"thickness".as_ptr().cast_mut());
-                            if fmax(za, zb) <= base {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            quad(
-                                s,
-                                xyz(a, base),
-                                xyz(b, base),
-                                xyz(b, fmax(zb, base)),
-                                xyz(a, fmax(za, base)),
-                                paint,
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-}
-
-unsafe fn gutter_pipe(s: *mut Scene, e: RoofSegment<'_>, end: bool, grade: f64, paint: u32) {
-    let along0: V = perp(e.out);
-    let corner: V = if (end as i32) != 0 { e.b } else { e.a };
-    let mut inset: f64 = fmin(dist(e.a, e.b) * 0.4f64, 12.0f64);
-    if !e.wall.is_null() {
-        let u: V = unit(e.wall.direction());
-        let x: f64 = dot(sub(corner, e.wall.point(c"a")), u);
-        inset = fmin(
-            dist(e.a, e.b) * 0.4f64,
-            fmax(0.0f64, fmax(-x, x - length(e.wall.direction()))) + 4.0f64,
+        s.quad(
+            xyz(a, ceiling),
+            xyz(b, ceiling),
+            xyz(b, fmax(zb, ceiling)),
+            xyz(a, fmax(za, ceiling)),
+            paint,
         );
     }
-    let p: V = add(
-        corner,
-        mul(along0, if (end as i32) != 0 { (-inset) } else { inset }),
-    );
-    let a: V = add(p, mul(e.out, 3.5f64));
-    let b: V = add(p, mul(e.out, 2.0f64 - e.overhang));
-    let z: f64 = (e.ha + e.hb) * 0.5f64 - 4.0f64;
-    let h: f64 = z - fmax(8.0f64, 0.4f64 * e.overhang);
-    if h <= grade + 9.0f64 {
+}
+
+fn draw_dormers(s: &mut SceneSink<'_>, level: PlanRef<'_>) {
+    let plan = s.plan();
+    for dormer in plan.field(c"dormers").children() {
+        if !dormer.is(c"levelId", level.id()) || !shown(plan, c"dormers", dormer, c"roof") {
+            continue;
+        }
+        let host = Some(dormer.text(c"planeId"));
+        let roof = roof_above(plan, level.id(), dormer.point(c"at"), host);
+        let model = build_dormer(plan, dormer, roof);
+        s.part(dormer, c"roof");
+        if let Some(model) = model {
+            dormer_body(s, roof, dormer, model.view());
+        }
+    }
+}
+
+/// Draws the dormers and skylights of one level. Every shaft also opens the
+/// ceiling under it.
+fn roof_windows(
+    s: &mut SceneSink<'_>,
+    level: PlanRef<'_>,
+    rooms: FaceView<'_>,
+    ceiling_holes: &mut Option<json::Owned>,
+) {
+    if s.framing() {
         return;
     }
-    beam(
-        s,
-        sub(a, along0),
-        add(a, along0),
-        3.0f64,
-        z - 4.0f64,
-        z,
-        paint,
-    );
-    pitched_beam(s, a, b, z - 2.0f64, h, 3.0f64, 3.0f64, paint);
-    beam(
-        s,
-        sub(b, along0),
-        add(b, along0),
-        3.0f64,
-        grade + 6.0f64,
-        h,
-        paint,
-    );
-    pitched_beam(
-        s,
-        b,
-        add(b, mul(e.out, 8.0f64)),
-        grade + 9.0f64,
-        grade + 5.0f64,
-        3.0f64,
-        3.0f64,
-        paint,
-    );
+    let plan = s.plan();
+    let draw_roof = !s.omits_roofs();
+    if draw_roof {
+        draw_dormers(s, level);
+    }
+    let shafts = s.draws_ceilings() && layer_visible(plan, c"ceilings", true);
+    for sky in plan.field(c"skylights").children() {
+        if !sky.is(c"levelId", level.id()) {
+            continue;
+        }
+        let center = sky.point(c"center");
+        let roof = roof_above(plan, level.id(), center, Some(sky.text(c"planeId")));
+        if roof.is_null() {
+            continue;
+        }
+        let outline = SkyOutline::read(sky, roof);
+        let q = outline.points();
+        s.part(sky, c"roof");
+        if draw_roof && !sky.flag(c"hole") && shown(plan, c"skylights", sky, c"roof") {
+            skylight_frame(s, sky, roof, q);
+        }
+        if !shafts || !sky.flag(c"shaft") {
+            continue;
+        }
+        ceiling_holes
+            .get_or_insert_with(json::Owned::empty_array)
+            .edit()
+            .append_owned(owned_ring(q.iter().copied()));
+        let room = rooms.room_at(center);
+        let height = ceiling_for_room(plan, rooms, room, level.num(c"height"));
+        skylight_shaft(s, sky, roof, q, level.num(c"elevation") + height);
+    }
+}
+
+/// Draws a downspout at one end of a gutter, back to the wall and down to
+/// just above the ground.
+fn gutter_pipe(s: &mut SceneSink<'_>, e: &RoofSegment<'_>, end: bool, grade: f64, paint: u32) {
+    let along = perp(e.out);
+    let corner = if end { e.b } else { e.a };
+    let reach = dist(e.a, e.b) * 0.4;
+    let inset = if e.wall.is_null() {
+        fmin(reach, 12.)
+    } else {
+        let run = e.wall.direction();
+        let x = dot(sub(corner, e.wall.point(c"a")), unit(run));
+        fmin(reach, fmax(0., fmax(-x, x - length(run))) + 4.)
+    };
+    let p = add(corner, mul(along, if end { -inset } else { inset }));
+    let a = add(p, mul(e.out, 3.5));
+    let b = add(p, mul(e.out, 2. - e.overhang));
+    let z = (e.ha + e.hb) * 0.5 - 4.;
+    let h = z - fmax(8., 0.4 * e.overhang);
+    if h <= grade + 9. {
+        return;
+    }
+    let width = |p: V| (sub(p, along), add(p, along));
+    let (left, right) = width(a);
+    s.beam(left, right, 3., z - 4., z, paint);
+    pitched_beam(s, [a, b], [z - 2., h], 3., 3., paint);
+    let (left, right) = width(b);
+    s.beam(left, right, 3., grade + 6., h, paint);
+    let foot = [b, add(b, mul(e.out, 8.))];
+    pitched_beam(s, foot, [grade + 9., grade + 5.], 3., 3., paint);
 }
 
 /// Gutter cross section: distance out from the fascia, height below the
@@ -6947,393 +6286,298 @@ fn gutter_section(half_round: bool) -> Vec<V> {
     .to_vec()
 }
 
-unsafe fn gutter_model(s: *mut Scene, e: RoofSegment<'_>, paint: u32) {
-    let cfg: *mut Json = settings((*s).plan);
-    let section = gutter_section(is(
-        cfg,
-        c"roofGutterStyle".as_ptr().cast_mut(),
-        c"half-round".as_ptr().cast_mut(),
-    ));
-    let mut prev: [V3; 2] = [V3::default(); 2];
-    for (j, &v0) in section.iter().enumerate() {
-        let x: V3 = xyz(add(e.a, mul(e.ma, v0.x)), e.ha + v0.y);
-        let y: V3 = xyz(add(e.b, mul(e.mb, v0.x)), e.hb + v0.y);
-        if j != 0 {
-            quad(s, prev[0], prev[1], y, x, paint);
-            if e.down_a {
-                tri(
-                    s,
-                    xyz(add(e.a, mul(e.ma, 3.5f64)), e.ha - 2.5f64),
-                    prev[0],
-                    x,
-                    paint,
-                );
-            }
-            if e.down_b {
-                tri(
-                    s,
-                    xyz(add(e.b, mul(e.mb, 3.5f64)), e.hb - 2.5f64),
-                    y,
-                    prev[1],
-                    paint,
-                );
-            }
+/// Draws a gutter along an eave, closed at each end that has a downspout.
+fn gutter_model(s: &mut SceneSink<'_>, e: &RoofSegment<'_>, paint: u32) {
+    let plan = s.plan();
+    let cfg = plan.settings();
+    let section = gutter_section(cfg.is(c"roofGutterStyle", c"half-round"));
+    let left = |q: V| xyz(add(e.a, mul(e.ma, q.x)), e.ha + q.y);
+    let right = |q: V| xyz(add(e.b, mul(e.mb, q.x)), e.hb + q.y);
+    let caps = v(3.5, -2.5);
+    for pair in section.windows(2) {
+        let (x0, x1) = (left(pair[0]), left(pair[1]));
+        let (y0, y1) = (right(pair[0]), right(pair[1]));
+        s.quad(x0, y0, y1, x1, paint);
+        if e.down_a {
+            s.triangle(left(caps), x0, x1, paint);
         }
-        prev[0] = x;
-        prev[1] = y;
+        if e.down_b {
+            s.triangle(right(caps), y1, y0, paint);
+        }
     }
-    let grade: f64 = number(
-        cfg,
-        c"grade".as_ptr().cast_mut(),
-        number(
-            get((*s).plan, c"foundation".as_ptr().cast_mut()),
-            c"grade".as_ptr().cast_mut(),
-            -12i32 as f64,
-        ),
-    );
-    if e.down_a {
-        gutter_pipe(s, e, false, grade, paint);
-    }
-    if e.down_b {
-        gutter_pipe(s, e, true, grade, paint);
+    let ground = plan.field(c"foundation").number(c"grade", -12.);
+    let grade = cfg.number(c"grade", ground);
+    for (drawn, end) in [(e.down_a, false), (e.down_b, true)] {
+        if drawn {
+            gutter_pipe(s, e, end, grade, paint);
+        }
     }
 }
 
-unsafe fn roof_trim(s: *mut Scene, level: *mut Json) {
-    if ((*s).omit_roofs as i32) != 0 || ((*s).framing as i32) != 0 {
-        return;
+/// One edge of a roof with its trim: the boards, the soffit and the gutter.
+struct RoofTrim<'e, 'a> {
+    e: &'e RoofSegment<'a>,
+    settings: PlanRef<'a>,
+    /// The roof plane, or the dormer that the plane belongs to.
+    owner: PlanRef<'a>,
+    fascia: u32,
+    soffit: u32,
+}
+
+impl RoofTrim<'_, '_> {
+    fn has(&self, feature: &std::ffi::CStr) -> bool {
+        roof_feature(self.settings, self.e.plane, feature)
     }
-    let p: *mut Json = (*s).plan;
-    let cfg: *mut Json = settings(p);
-    // SAFETY: the scene owns a stable drawing throughout this pass.
-    let plan = PlanRef::from_raw(p);
-    for e in roof_segments(plan, PlanRef::from_raw(level)) {
-        let r = e.plane.as_ptr().cast_mut();
-        let opt: *mut Json = get(r, c"options".as_ptr().cast_mut());
-        let owner: *mut Json = if !get(r, c"dormerId".as_ptr().cast_mut()).is_null() {
-            find_id(
-                get(p, c"dormers".as_ptr().cast_mut()),
-                text(r, c"dormerId".as_ptr().cast_mut()),
-            )
+
+    /// The plane's own option when it has one, or else the setting.
+    fn choice(
+        &self,
+        key: &std::ffi::CStr,
+        setting: &std::ffi::CStr,
+        value: &std::ffi::CStr,
+    ) -> bool {
+        let options = self.e.plane.field(c"options");
+        if options.has(key) {
+            options.is(key, value)
         } else {
-            r
-        };
-        if !object_visible(p, owner, c"roof".as_ptr().cast_mut(), true) {
-            continue;
+            self.settings.is(setting, value)
         }
-        let u: V = e.out;
-        let axis: V = perp(u);
-        let fascia: u32 = finish(
-            s,
-            owner,
-            c"fascia".as_ptr().cast_mut(),
-            plan_color(
-                (*s).lib,
-                (*s).plan,
-                text(cfg, c"roofFasciaMaterial".as_ptr().cast_mut()),
-                16118764u32,
-            ),
-        );
-        let soffit: u32 = finish(
-            s,
-            owner,
-            c"soffit".as_ptr().cast_mut(),
-            plan_color(
-                (*s).lib,
-                (*s).plan,
-                text(cfg, c"roofSoffitMaterial".as_ptr().cast_mut()),
-                15856105u32,
-            ),
-        );
-        let cover: u32 = finish(
-            s,
-            r,
-            c"surface".as_ptr().cast_mut(),
-            plan_color(
-                (*s).lib,
-                (*s).plan,
-                text(r, c"material".as_ptr().cast_mut()),
-                6510161u32,
-            ),
-        );
-        if e.kind == RoofBoundary::Ridge || e.kind == RoofBoundary::Hip {
-            if !roof_feature(plan.settings(), e.plane, c"ridgeCaps") {
+    }
+
+    /// Height of the fascia board, measured along its face.
+    fn board(&self) -> f64 {
+        clamp(self.settings.number(c"fasciaHeight", 7.25), 1., 120.)
+    }
+
+    /// Draw a strip over both planes that meet in a ridge or a hip.
+    fn draw_cap(&self, s: &mut SceneSink<'_>, cover: u32) {
+        let e = self.e;
+        for (sign, face) in [(-1., e.plane), (1., e.other)] {
+            let out = mul(e.out, sign * 5.5);
+            let (a, b) = (add(e.a, out), add(e.b, out));
+            s.quad(
+                xyz(e.a, e.ha + 1.),
+                xyz(e.b, e.hb + 1.),
+                xyz(b, roof_elevation(face, b) + 0.25),
+                xyz(a, roof_elevation(face, a) + 0.25),
+                cover,
+            );
+        }
+    }
+
+    /// Draw the board along the edge. A square cut follows the slope.
+    fn draw_fascia(&self, s: &mut SceneSink<'_>) {
+        let e = self.e;
+        let h = self.board();
+        let pitch = e.plane.num(c"pitch");
+        let square = self.choice(c"cut", c"roofCut", c"square");
+        let swing = if square && e.kind == RoofBoundary::Eave {
+            (h * pitch) / 12.
+        } else {
+            0.
+        };
+        let dh = if swing > 0. {
+            h / hypot(1., pitch / 12.)
+        } else {
+            h
+        };
+        if swing == 0. {
+            let half = mul(e.out, 0.5);
+            let ends = [add(e.a, half), add(e.b, half)];
+            pitched_beam(s, ends, [e.ha, e.hb], 1., dh, self.fascia);
+            return;
+        }
+        let shift = mul(e.out, ((-dh) * pitch) / 12.);
+        let upper = [
+            xyz(e.a, e.ha),
+            xyz(e.b, e.hb),
+            xyz(add(e.b, e.out), e.hb),
+            xyz(add(e.a, e.out), e.ha),
+        ];
+        let lower = [
+            (e.a, e.ha),
+            (e.b, e.hb),
+            (add(e.b, e.out), e.hb),
+            (add(e.a, e.out), e.ha),
+        ]
+        .map(|(p, z)| xyz(add(p, shift), z - dh));
+        for k in 0..4 {
+            let j = (k + 1) % 4;
+            s.quad(upper[k], upper[j], lower[j], lower[k], self.fascia);
+        }
+        s.quad(lower[3], lower[2], lower[1], lower[0], self.fascia);
+    }
+
+    fn draw_shadow_board(&self, s: &mut SceneSink<'_>) {
+        let e = self.e;
+        let half = mul(e.out, 0.5);
+        let ends = [e.a, e.b].map(|p| add(add(p, half), e.out));
+        let depth = self.settings.number(c"roofShadowBoardHeight", 3.5);
+        let tops = [e.ha + 0.5, e.hb + 0.5];
+        pitched_beam(s, ends, tops, 1., depth, self.fascia);
+    }
+
+    /// Fill the gap between the top of this plane and any plane above it.
+    fn draw_upper_wall(&self, s: &mut SceneSink<'_>, level: PlanRef<'_>) {
+        let e = self.e;
+        let axis = perp(e.out);
+        let len = dist(e.a, e.b);
+        for other in s.plan().field(c"roofPlanes").children() {
+            if e.plane.same_node(other)
+                || !other.is(c"levelId", level.id())
+                || other.has(c"dormerId")
+            {
                 continue;
             }
-            {
-                let mut k: i32 = -1i32;
-                while k <= 1 {
-                    {
-                        let face = if k < 0 { e.plane } else { e.other };
-                        let a: V = add(e.a, mul(u, (k as f64) * 5.5f64));
-                        let b: V = add(e.b, mul(u, (k as f64) * 5.5f64));
-                        quad(
-                            s,
-                            xyz(e.a, e.ha + 1.0f64),
-                            xyz(e.b, e.hb + 1.0f64),
-                            xyz(b, roof_elevation(face, b) + 0.25f64),
-                            xyz(a, roof_elevation(face, a) + 0.25f64),
-                            cover,
-                        );
-                    }
-                    k += 2;
+            let under = |p: V| roof_elevation(other, p) - other.num(c"thickness");
+            for span in ring_intervals(other.field(c"outline"), e.a, axis, 0., len, 64) {
+                let x = add(e.a, mul(axis, span.lo));
+                let y = add(e.a, mul(axis, span.hi));
+                let (h0, h1) = (under(x), under(y));
+                if fmax(h0, h1) > e.ha + 0.5 {
+                    s.quad(
+                        xyz(x, e.ha),
+                        xyz(y, e.ha),
+                        xyz(y, fmax(h1, e.ha)),
+                        xyz(x, fmax(h0, e.ha)),
+                        15657180,
+                    );
                 }
+            }
+        }
+    }
+
+    /// The ends of the soffit. A flush eave stops at the faces of its wall.
+    fn soffit_ends(&self) -> [V; 2] {
+        let e = self.e;
+        if !self.has(c"flushEave") || e.wall.is_null() {
+            return [e.a, e.b];
+        }
+        let axis = perp(e.out);
+        let x = dot(sub(e.wall.point(c"a"), e.a), axis);
+        let y = dot(sub(e.wall.point(c"b"), e.a), axis);
+        let half = e.wall.num(c"thickness") * 0.5;
+        let before = fmax(0., fmin(x, y) - half);
+        let after = fmax(0., dist(e.a, e.b) - fmax(x, y) - half);
+        [add(e.a, mul(axis, before)), sub(e.b, mul(axis, after))]
+    }
+
+    /// Draw what is under the overhang: the soffit, a frieze board against
+    /// the wall, and any rafter tails in the open.
+    fn draw_overhang(&self, s: &mut SceneSink<'_>) {
+        let e = self.e;
+        let thickness = e.plane.num(c"thickness");
+        let tails = self.has(c"rafterTails");
+        let boxed = !self.choice(c"soffit", c"soffit", c"sloped");
+        let [start, end] = self.soffit_ends();
+        let back = mul(e.out, e.overhang);
+        let (x, y) = (sub(start, back), sub(end, back));
+        let edge = e.ha - fmax(thickness, self.board());
+        let slope = roof_elevation(e.plane, x) - thickness;
+        let wall = if boxed { edge } else { slope };
+        if !tails || boxed {
+            let rgb = self.soffit;
+            s.quad(
+                xyz(start, edge),
+                xyz(end, edge),
+                xyz(y, wall),
+                xyz(x, wall),
+                rgb,
+            );
+            if boxed {
+                s.triangle(xyz(start, edge), xyz(x, wall), xyz(x, slope), rgb);
+                s.triangle(xyz(end, edge), xyz(y, slope), xyz(y, wall), rgb);
+            }
+        }
+        if self.has(c"frieze") && !e.wall.field(c"roof").flag(c"noFrieze") {
+            let side = mul(e.out, 0.5);
+            let depth = self.settings.number(c"roofFriezeHeight", 7.25);
+            let ends = [add(x, side), add(y, side)];
+            pitched_beam(s, ends, [wall, wall], 1., depth, self.fascia);
+        }
+        if tails {
+            self.draw_rafter_tails(s);
+        }
+    }
+
+    fn draw_rafter_tails(&self, s: &mut SceneSink<'_>) {
+        let e = self.e;
+        let axis = perp(e.out);
+        let extra = self.settings.number(c"roofRafterTailLength", 8.);
+        let spacing = clamp(self.settings.number(c"rafterSpacing", 24.), 4., 120.);
+        let depth = e.plane.number(c"rafterDepth", 7.25);
+        let mut t = spacing * 0.5;
+        while t < e.span && t < spacing * 2048. {
+            let from = add(e.a, mul(axis, t));
+            let ends = [
+                add(from, mul(e.out, extra)),
+                sub(from, mul(e.out, e.overhang)),
+            ];
+            let tops = ends.map(|p| roof_elevation(e.plane, p) - 1.);
+            pitched_beam(s, ends, tops, 1.5, depth, 12424810);
+            t += spacing;
+        }
+    }
+
+    /// Draw everything along an outside edge of the roof.
+    fn draw_edge(&self, s: &mut SceneSink<'_>, level: PlanRef<'_>) {
+        let e = self.e;
+        let dormer = e.plane.has(c"dormerId");
+        self.draw_fascia(s);
+        if e.kind != RoofBoundary::Top && self.has(c"shadowBoards") {
+            self.draw_shadow_board(s);
+        }
+        if e.kind == RoofBoundary::Top && !dormer {
+            self.draw_upper_wall(s, level);
+        }
+    }
+}
+
+/// Draws the trim along every edge of the roofs on one level.
+fn roof_trim(s: &mut SceneSink<'_>, level: PlanRef<'_>) {
+    if s.omits_roofs() || s.framing() {
+        return;
+    }
+    let plan = s.plan();
+    let settings = plan.settings();
+    for e in &roof_segments(plan, level) {
+        let dormer = e.plane.has(c"dormerId");
+        let owner = roof_owner(plan, e.plane);
+        let group = if dormer { c"dormers" } else { c"roofPlanes" };
+        if !shown(plan, group, owner, c"roof") {
+            continue;
+        }
+        let name = |key| settings.text(key);
+        let fascia = s.named_finish(owner, c"fascia", name(c"roofFasciaMaterial"), 16118764);
+        let soffit = s.named_finish(owner, c"soffit", name(c"roofSoffitMaterial"), 15856105);
+        let cover = s.named_finish(e.plane, c"surface", e.plane.text(c"material"), 6510161);
+        let trim = RoofTrim {
+            e,
+            settings,
+            owner,
+            fascia,
+            soffit,
+        };
+        if matches!(e.kind, RoofBoundary::Ridge | RoofBoundary::Hip) {
+            if trim.has(c"ridgeCaps") {
+                trim.draw_cap(s, cover);
             }
             continue;
         }
         if !e.kind.perimeter() {
             continue;
         }
-        let h: f64 = clamp(
-            plan.settings().number(c"fasciaHeight", 7.25f64),
-            1.0f64,
-            120.0f64,
-        );
-        let square: bool = is(
-            if !get(opt, c"cut".as_ptr().cast_mut()).is_null() {
-                opt
-            } else {
-                cfg
-            },
-            if !get(opt, c"cut".as_ptr().cast_mut()).is_null() {
-                c"cut".as_ptr().cast_mut()
-            } else {
-                c"roofCut".as_ptr().cast_mut()
-            },
-            c"square".as_ptr().cast_mut(),
-        );
-        let swing: f64 = if (square as i32) != 0 && e.kind == RoofBoundary::Eave {
-            ((h * e.plane.num(c"pitch")) / 12.0f64)
-        } else {
-            0.0f64
-        };
-        let dh: f64 = if swing > 0.0f64 {
-            (h / hypot(1.0f64, e.plane.num(c"pitch") / 12.0f64))
-        } else {
-            h
-        };
-        let a: V = add(e.a, mul(u, 0.5f64));
-        let b: V = add(e.b, mul(u, 0.5f64));
-        if swing == 0.0 {
-            pitched_beam(s, a, b, e.ha, e.hb, 1.0f64, dh, fascia);
-        } else {
-            let ha: V = add(e.a, u);
-            let hb: V = add(e.b, u);
-            let shift: V = mul(u, ((-dh) * e.plane.num(c"pitch")) / 12.0f64);
-            let q: [V; 4] = [e.a, e.b, hb, ha];
-            let z: [f64; 4] = [e.ha, e.hb, e.hb, e.ha];
-            {
-                let mut k: i32 = 0;
-                while k < 4 {
-                    {
-                        let j: i32 = (k + 1) % 4;
-                        quad(
-                            s,
-                            xyz(q[k as usize], z[k as usize]),
-                            xyz(q[j as usize], z[j as usize]),
-                            xyz(add(q[j as usize], shift), z[j as usize] - dh),
-                            xyz(add(q[k as usize], shift), z[k as usize] - dh),
-                            fascia,
-                        );
-                    }
-                    k += 1;
-                }
-            }
-            quad(
-                s,
-                xyz(add(ha, shift), e.ha - dh),
-                xyz(add(hb, shift), e.hb - dh),
-                xyz(add(e.b, shift), e.hb - dh),
-                xyz(add(e.a, shift), e.ha - dh),
-                fascia,
-            );
-        }
-        if e.kind != RoofBoundary::Top && roof_feature(plan.settings(), e.plane, c"shadowBoards") {
-            pitched_beam(
-                s,
-                add(a, u),
-                add(b, u),
-                e.ha + 0.5f64,
-                e.hb + 0.5f64,
-                1.0f64,
-                plan.settings().number(c"roofShadowBoardHeight", 3.5f64),
-                fascia,
-            );
-        }
-        if e.kind == RoofBoundary::Top && get(r, c"dormerId".as_ptr().cast_mut()).is_null() {
-            let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
-            {
-                let mut j: i32 = 0;
-                'cycle4: while j < count(planes) {
-                    {
-                        let other: *mut Json = at(planes, j);
-                        if r == other
-                            || !is(other, c"levelId".as_ptr().cast_mut(), id(level))
-                            || !get(other, c"dormerId".as_ptr().cast_mut()).is_null()
-                        {
-                            {
-                                j += 1;
-                                continue 'cycle4;
-                            }
-                        }
-                        let spans = ring_intervals(
-                            PlanRef::from_raw(other).field(c"outline"),
-                            e.a,
-                            axis,
-                            0.0f64,
-                            dist(e.a, e.b),
-                            64,
-                        );
-                        {
-                            {
-                                for span in spans {
-                                    let x: V = add(e.a, mul(axis, span.lo));
-                                    let y: V = add(e.a, mul(axis, span.hi));
-                                    let h0: f64 = roof_z(other, x)
-                                        - num(other, c"thickness".as_ptr().cast_mut());
-                                    let h1: f64 = roof_z(other, y)
-                                        - num(other, c"thickness".as_ptr().cast_mut());
-                                    if fmax(h0, h1) > e.ha + 0.5f64 {
-                                        quad(
-                                            s,
-                                            xyz(x, e.ha),
-                                            xyz(y, e.ha),
-                                            xyz(y, fmax(h1, e.ha)),
-                                            xyz(x, fmax(h0, e.ha)),
-                                            15657180u32,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    j += 1;
-                }
-            }
-        }
+        trim.draw_edge(s, level);
         if e.kind != RoofBoundary::Eave {
             continue;
         }
         if e.gutter {
-            gutter_model(
-                s,
-                e,
-                finish(
-                    s,
-                    owner,
-                    c"gutter".as_ptr().cast_mut(),
-                    plan_color(
-                        (*s).lib,
-                        (*s).plan,
-                        text(cfg, c"roofGutterMaterial".as_ptr().cast_mut()),
-                        16185078u32,
-                    ),
-                ),
-            );
+            let material = name(c"roofGutterMaterial");
+            let paint = s.named_finish(trim.owner, c"gutter", material, 16185078);
+            gutter_model(s, e, paint);
         }
-        if e.overhang < 0.05f64 || !get(r, c"dormerId".as_ptr().cast_mut()).is_null() {
-            continue;
-        }
-        let mut start: V = e.a;
-        let mut end: V = e.b;
-        if roof_feature(plan.settings(), e.plane, c"flushEave") && !e.wall.is_null() {
-            let lo: V = e.wall.point(c"a");
-            let hi: V = e.wall.point(c"b");
-            let x: f64 = dot(sub(lo, e.a), axis);
-            let y: f64 = dot(sub(hi, e.a), axis);
-            start = add(
-                start,
-                mul(
-                    axis,
-                    fmax(0.0f64, fmin(x, y) - e.wall.num(c"thickness") * 0.5f64),
-                ),
-            );
-            end = sub(
-                end,
-                mul(
-                    axis,
-                    fmax(
-                        0.0f64,
-                        dist(e.a, e.b) - fmax(x, y) - e.wall.num(c"thickness") * 0.5f64,
-                    ),
-                ),
-            );
-        }
-        let x: V = sub(start, mul(u, e.overhang));
-        let y: V = sub(end, mul(u, e.overhang));
-        let boxed: bool = !is(
-            if !get(opt, c"soffit".as_ptr().cast_mut()).is_null() {
-                opt
-            } else {
-                cfg
-            },
-            c"soffit".as_ptr().cast_mut(),
-            c"sloped".as_ptr().cast_mut(),
-        );
-        let edge: f64 = e.ha - fmax(e.plane.num(c"thickness"), h);
-        let wall: f64 = if (boxed as i32) != 0 {
-            edge
-        } else {
-            (roof_elevation(e.plane, x) - e.plane.num(c"thickness"))
-        };
-        if !roof_feature(plan.settings(), e.plane, c"rafterTails") || (boxed as i32) != 0 {
-            quad(
-                s,
-                xyz(start, edge),
-                xyz(end, edge),
-                xyz(y, wall),
-                xyz(x, wall),
-                soffit,
-            );
-            if boxed {
-                let walltop: f64 = roof_elevation(e.plane, x) - e.plane.num(c"thickness");
-                tri(s, xyz(start, edge), xyz(x, wall), xyz(x, walltop), soffit);
-                tri(s, xyz(end, edge), xyz(y, walltop), xyz(y, wall), soffit);
-            }
-        }
-        if roof_feature(plan.settings(), e.plane, c"frieze")
-            && !e.wall.field(c"roof").flag(c"noFrieze")
-        {
-            let side: V = mul(u, 0.5f64);
-            pitched_beam(
-                s,
-                add(x, side),
-                add(y, side),
-                wall,
-                wall,
-                1.0f64,
-                plan.settings().number(c"roofFriezeHeight", 7.25f64),
-                fascia,
-            );
-        }
-        if roof_feature(plan.settings(), e.plane, c"rafterTails") {
-            let extra: f64 = plan.settings().number(c"roofRafterTailLength", 8.0f64);
-            let spacing: f64 = clamp(
-                plan.settings().number(c"rafterSpacing", 24.0f64),
-                4.0f64,
-                120.0f64,
-            );
-            {
-                let mut t: f64 = spacing * 0.5f64;
-                while t < e.span && t < spacing * 2048.0f64 {
-                    {
-                        let from: V = add(e.a, mul(axis, t));
-                        let tail: V = add(from, mul(u, extra));
-                        let to: V = sub(from, mul(u, e.overhang));
-                        pitched_beam(
-                            s,
-                            tail,
-                            to,
-                            roof_elevation(e.plane, tail) - 1.0f64,
-                            roof_elevation(e.plane, to) - 1.0f64,
-                            1.5f64,
-                            e.plane.number(c"rafterDepth", 7.25f64),
-                            12424810u32,
-                        );
-                    }
-                    t += spacing;
-                }
-            }
+        if e.overhang >= 0.05 && !dormer {
+            trim.draw_overhang(s);
         }
     }
 }
@@ -7375,516 +6619,359 @@ impl Hidden {
     }
 }
 
-/// The native scene borrows these records only during synchronous model
-/// generation. Drop restores the caller's slots before releasing storage.
-struct SceneGeometry {
-    // A callback can reach this same scene through its user context.
-    // Never hold a Rust reference to the scene across that callback.
-    scene: std::ptr::NonNull<Scene>,
-    _stacks: Vec<Chimney>,
-    previous: (*mut Chimney, i32),
-    owned_ground: Option<TerrainOwner>,
+/// What stays the same for every room and wall of the level being drawn.
+struct LevelPass<'r, 'a> {
+    /// The place of this level in the drawing.
+    index: i32,
+    level: PlanRef<'a>,
+    base: f64,
+    graph: FaceView<'r>,
+    /// Openings in the floor and in the ceiling.
+    below: PlanRef<'r>,
+    above: PlanRef<'r>,
+    ceilings: CeilingLevel<'r, 'a>,
 }
 
-impl SceneGeometry {
-    /// # Safety
-    /// The plan and catalogs stay live and terrain access is on the editor
-    /// thread or a private render job. Callbacks may read the geometry but
-    /// must not free it, keep pointers to it or replace the ownership slots.
-    /// The scene must stay at the same address until the guard drops,
-    /// with nested guards dropped in reverse order on this thread.
-    unsafe fn bind(mut ptr: std::ptr::NonNull<Scene>, terrain: bool) -> Self {
-        // SAFETY: only borrow the scene to install the owned geometry.
-        let scene = unsafe { ptr.as_mut() };
-        let mut stacks = unsafe { scene_chimneys(scene) };
-        let owned_ground = if terrain && scene.ground.is_null() && !scene.framing {
-            unsafe { acquire_terrain(PlanRef::from_raw(scene.plan)) }
-        } else {
-            None
-        };
-        let previous = (scene.stacks, scene.nstacks);
-        scene.nstacks = stacks.len() as i32;
-        scene.stacks = if stacks.is_empty() {
-            null_mut()
-        } else {
-            stacks.as_mut_ptr()
-        };
-        if let Some(field) = &owned_ground {
-            scene.ground = field.as_ptr();
+impl<'a> LevelPass<'_, 'a> {
+    /// Whether the main foundation carries this level.
+    fn on_foundation(&self, plan: PlanRef<'_>) -> bool {
+        plan.field(c"foundation").flag(c"built") && self.level.same_node(first_site_floor(plan))
+    }
+
+    /// Draw the floor of one room, or the deck or porch that replaces it.
+    fn draw_floor(&self, s: &mut SceneSink<'a>, index: i32, tag: PlanRef<'a>) {
+        let plan = s.plan();
+        let foundation = plan.field(c"foundation");
+        let main = self.on_foundation(plan);
+        let kind = self.ceilings.profiles.kind(tag);
+        let library = s.active_lookup().library;
+        if room_platform_kind(library, plan, tag).is_some() {
+            s.part(tag, c"decks");
+            if shown(plan, c"roomTags", tag, c"decks") {
+                let deck = deck_shape(library, plan, tag, Some(self.graph), index, false);
+                deck_model(s, &deck);
+            }
+            return;
         }
-        Self {
-            scene: ptr,
-            _stacks: stacks,
-            previous,
-            owned_ground,
+        if !layer_visible(plan, c"floors", true) || kind == c"open-below" {
+            return;
+        }
+        s.part(tag, c"floors");
+        if s.framing() {
+            return;
+        }
+        let garage = main && kind == c"garage";
+        let mut top = self.base + floor_adjustment(tag);
+        if garage {
+            top -= foundation.number(c"garageDrop", 4.);
+        }
+        RoomFloor {
+            graph: self.graph,
+            index,
+            tag,
+            holes: self.below,
+            top,
+            upper: self.index > 0,
+            slab: main && foundation.is(c"type", c"slab"),
+            garage,
+        }
+        .draw(s);
+    }
+
+    /// Draw the floor and the ceiling of every room, and collect the walls
+    /// that a sloping ceiling raises.
+    fn draw_rooms(&self, s: &mut SceneSink<'a>, rises: &mut Vec<Rise>) {
+        let plan = s.plan();
+        let emit = s.draws_ceilings() && !s.framing() && layer_visible(plan, c"ceilings", true);
+        for (room, i) in self.graph.rooms().iter().zip(0..) {
+            s.set_room(i);
+            let tag = room_tag(plan, room);
+            self.draw_floor(s, i, tag);
+            s.part(tag, c"ceilings");
+            if s.framing() || !(emit || sloping_ceiling(tag.field(c"ceiling"))) {
+                continue;
+            }
+            self.ceilings.model(
+                i,
+                self.above,
+                CeilingOutput {
+                    sink: Some(&mut *s),
+                    emit,
+                    rises: Some(&mut *rises),
+                    measure: None,
+                },
+            );
+        }
+        s.set_room(-1);
+    }
+
+    /// Draw every wall of this level that the camera should see.
+    fn draw_walls(
+        &self,
+        s: &mut SceneSink<'a>,
+        joints: &mut WallSearch<'a>,
+        rises: &[Rise],
+        hidden: &Hidden,
+    ) {
+        let plan = s.plan();
+        for wall in plan.field(c"walls").children() {
+            if wall.is(c"kind", c"deck-railing") {
+                s.part(wall, c"decks");
+                if wall.is(c"levelId", self.level.id()) && shown(plan, c"walls", wall, c"decks") {
+                    let library = s.active_lookup().library;
+                    let rails = deck_rails(library, plan, wall, Some(self.graph));
+                    deck_model(s, &rails);
+                }
+                continue;
+            }
+            let footing = wall.is(c"kind", c"slab-footing");
+            let layer = if footing { c"foundation" } else { c"walls" };
+            if (s.framing() && !footing && !wall.is(c"kind", c"foundation"))
+                || !wall.is(c"levelId", self.level.id())
+                || !shown(plan, c"walls", wall, layer)
+                || hidden.contains(wall.as_ptr().cast_mut())
+            {
+                continue;
+            }
+            s.set_section(true);
+            s.part(wall, layer);
+            s.next_solid();
+            if s.opening_hosts().has(wall.id()) {
+                s.set_section(false);
+                self.draw_wall_openings(s, wall);
+            } else {
+                let identity = wall.as_ptr().cast_mut();
+                let body = WallBody {
+                    wall,
+                    neighbors: joints.nearby(wall),
+                    graph: self.graph,
+                    profile: &rises[wall_run(rises, identity)],
+                    base: self.base,
+                };
+                let thickness = if self.index != 0 {
+                    self.level.num(c"floorThickness")
+                } else {
+                    0.
+                };
+                wall_model(s, &body, thickness, None);
+            }
+            s.set_section(false);
         }
     }
 
-    fn as_ptr(&self) -> *mut Scene {
-        self.scene.as_ptr()
+    /// Draw the windows and doors of a wall that is itself left out.
+    fn draw_wall_openings(&self, s: &mut SceneSink<'a>, wall: PlanRef<'a>) {
+        for opening in s.plan().field(c"openings").children() {
+            if opening.is(c"wallId", wall.id()) {
+                s.opening(opening, wall, self.base + opening.num(c"sill"));
+            }
+        }
+    }
+
+    /// Draw the furniture and fixtures of this level.
+    fn draw_objects(&self, s: &mut SceneSink<'a>, hidden: &Hidden) {
+        let plan = s.plan();
+        let (catalog, library) = (s.lookup().library, s.active_lookup().library);
+        for item in plan.field(c"objects").children() {
+            let layer = match catalog_definition(catalog, item).text(c"layer") {
+                name if name.is_empty() => c"objects",
+                name => name,
+            };
+            if !item.is(c"levelId", self.level.id())
+                || !shown(plan, c"objects", item, layer)
+                || hidden.hides(item)
+            {
+                continue;
+            }
+            s.part(item, layer);
+            let floor = self
+                .graph
+                .room(self.graph.room_at(item.xy()))
+                .map_or(0., |room| {
+                    room_base_offset(library, plan, self.level, room_tag(plan, room))
+                });
+            draw_object(s, item, self.base + floor + item.num(c"elevation"));
+        }
+    }
+
+    /// Draw everything on this level but its openings in other levels.
+    fn draw(&self, s: &mut SceneSink<'a>, joints: &mut WallSearch<'a>) {
+        let plan = s.plan();
+        let (catalog, library) = (s.lookup().library, s.active_lookup().library);
+        if !s.framing() && self.index > 0 {
+            s.layer(c"stairs");
+            let mut rails = Rails::default();
+            rails.guards(library, plan, self.index, Some(self.graph));
+            render_rails(s, &rails);
+        }
+        s.set_section(true);
+        s.owned_by(PlanRef::empty(), |out| {
+            foundation_objects(out, self.level, self.graph, catalog, library);
+        });
+        s.set_section(false);
+        if !s.framing() {
+            s.layer(c"moldings");
+            s.moldings();
+            s.layer(c"corner-trim");
+            s.corner_trim();
+        }
+        let mut rises = Vec::new();
+        self.draw_rooms(s, &mut rises);
+        if !s.framing() {
+            roof_profiles(plan, self.index, self.graph, &mut rises);
+        }
+        rises.sort_by(rise_order);
+        let hidden = s.facing_camera().map_or_else(Hidden::default, |eye| {
+            Hidden::facing(plan.field(c"walls"), self.graph, eye)
+        });
+        self.draw_walls(s, joints, &rises, &hidden);
+        if !s.framing() {
+            self.draw_objects(s, &hidden);
+            s.layer(c"cabinets");
+            let lookup = s.active_lookup();
+            s.owned_by(PlanRef::empty(), |out| {
+                draw_kitchen(out, lookup, self.level);
+            });
+            s.layer(c"fireplaces");
+            s.chimneys();
+        }
+        extras(s, self.level, self.graph);
     }
 }
 
-impl Drop for SceneGeometry {
-    fn drop(&mut self) {
-        // SAFETY: the scene outlives this guard and no callback is active.
-        let scene = unsafe { self.scene.as_mut() };
-        (scene.stacks, scene.nstacks) = self.previous;
-        if self.owned_ground.is_some() {
-            // Detach before the last Rust owner can release the field.
-            scene.ground = null_mut();
+/// Finds what opens the floors and ceilings of one level, then draws it.
+fn draw_level<'a>(
+    s: &mut SceneSink<'a>,
+    index: i32,
+    graph: FaceView<'_>,
+    stacks: &[Chimney],
+    joints: &mut WallSearch<'a>,
+) {
+    let plan = s.plan();
+    let levels = plan.field(c"levels");
+    let level = levels.at(index);
+    let next = levels.at(index + 1);
+    let mut below = floor_stair_cuts(plan, index, None);
+    let mut above = s
+        .draws_ceilings()
+        .then(|| floor_stair_cuts(plan, index + 1, None))
+        .flatten();
+    let (low, high) = chimneys::floor_cuts(plan, level, stacks);
+    extend_rings(&mut below, low);
+    extend_rings(&mut above, high);
+    s.set_section(true);
+    roof_windows(s, level, graph, &mut above);
+    s.set_section(false);
+    let sloped = graph
+        .rooms()
+        .iter()
+        .any(|room| sloping_ceiling(room_tag(plan, room).field(c"ceiling")));
+    let detect = (sloped || s.draws_ceilings()) && !next.is_null() && !graph.rooms().is_empty();
+    let found = detect.then(|| DetectedFaces::new(plan, next.id()));
+    let upper = found.as_ref().map(FaceView::detected);
+    let ceilings = CeilingLevel::new(s.lookup(), index, graph, upper);
+    if let Some(upper) = upper.filter(|_| s.draws_ceilings()) {
+        open_to_above(&mut above, plan, ceilings.profiles, upper);
+    }
+    LevelPass {
+        index,
+        level,
+        base: level.num(c"elevation"),
+        graph,
+        below: ring_list(&below),
+        above: ring_list(&above),
+        ceilings,
+    }
+    .draw(s, joints);
+}
+
+/// Draws the ground and everything that stands on it.
+fn draw_site(s: &mut SceneSink<'_>) {
+    let plan = s.plan();
+    let ground = s.level();
+    let top = s.top_level();
+    let visible = top.is_null() || ground.num(c"elevation") <= top.num(c"elevation");
+    let chosen = s.only_level().is_none_or(|id| id == ground.id());
+    if !visible || s.framing() || !chosen {
+        return;
+    }
+    if s.cut_floor().is_none()
+        && !s.omits_roofs()
+        && !s.skips_terrain()
+        && layer_visible(plan, c"terrain", true)
+    {
+        s.layer(c"terrain");
+        s.terrain();
+    }
+    s.landscape();
+}
+
+/// Draws each level that the scene asks for, from the lowest one up.
+fn draw_levels(s: &mut SceneSink<'_>, stacks: &[Chimney]) {
+    let plan = s.plan();
+    let levels = plan.field(c"levels");
+    let height = |level: PlanRef<'_>| level.num(c"elevation");
+    let mut joints = WallSearch::new(plan.field(c"walls"));
+    let top = s.top_level();
+    let cut = s
+        .cut_floor()
+        .map_or(PlanRef::empty(), |id| levels.find_id(id));
+    for (level, index) in levels.children().zip(0..) {
+        if !top.is_null() && height(level) > height(top) {
+            continue;
         }
+        if !cut.is_null() {
+            if height(level) > height(cut) {
+                continue;
+            }
+            s.set_omit_roofs(level.same_node(cut));
+        }
+        if s.only_level().is_some_and(|id| id != level.id()) {
+            continue;
+        }
+        s.set_level(level);
+        s.with_rooms(level, |s, graph| {
+            draw_level(s, index, graph, stacks, &mut joints);
+        });
+        s.set_section(true);
+        s.layer(c"roof");
+        roof_trim(s, level);
+        s.set_section(false);
+    }
+}
+
+/// Draws a whole house: its site, its levels, then its framing.
+fn draw_scene(s: &mut SceneSink<'_>) {
+    let plan = s.plan();
+    s.set_room(-1);
+    s.set_level(first_site_floor(plan));
+    s.with_geometry(true, |s, stacks| {
+        draw_site(s);
+        draw_levels(s, stacks);
+    });
+    s.set_level(PlanRef::empty());
+    if s.framing() || layer_visible(plan, c"framing", true) {
+        s.framing_members();
     }
 }
 
 /// # Safety
-/// The caller supplies an exclusive live scene, plan and native callbacks.
-/// Nested draws use independent scene records. Callbacks must not invalidate
-/// the drawing or retain the temporary geometry passed to them.
+/// The caller supplies a null pointer or an exclusive live scene, with its
+/// plan, libraries and native callbacks. Nested draws use independent scene
+/// records. Callbacks must not invalidate the drawing or retain the
+/// temporary geometry passed to them. Terrain is only reached on the editor
+/// thread or by a private render job.
 #[no_mangle]
 pub unsafe extern "C" fn scene_build(s: *mut Scene) {
-    let Some(ptr) = std::ptr::NonNull::new(s) else {
-        return;
-    };
-    (*s).room = -1;
-    (*s).level = site_floor((*s).plan);
-    let geometry = SceneGeometry::bind(ptr, true);
-    let p: *mut Json = (*s).plan;
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let show_site: bool = (*s).top_level.is_null()
-        || num((*s).level, c"elevation".as_ptr().cast_mut())
-            <= num((*s).top_level, c"elevation".as_ptr().cast_mut());
-    if (show_site as i32) != 0
-        && !(*s).framing
-        && (*s).cut_floor.is_null()
-        && !(*s).omit_roofs
-        && !(*s).skip_terrain
-        && ((*s).only_level.is_null() || strcmp((*s).only_level, id(site_floor(p))) == 0)
-        && (visible(p, c"terrain".as_ptr().cast_mut(), true) as i32) != 0
-    {
-        scene_part(s, null_mut::<Json>(), c"terrain".as_ptr().cast_mut());
-        terrain_mesh(p, s, None, null_mut::<c_void>());
-        terrain_skirt(s);
-    }
-    if (show_site as i32) != 0
-        && !(*s).framing
-        && ((*s).only_level.is_null() || strcmp((*s).only_level, id(site_floor(p))) == 0)
-    {
-        landscape_model(s);
-    }
-    let mut joints = WallSearch::new(PlanRef::from_raw(walls));
-    let cut_level: *mut Json = if !(*s).cut_floor.is_null() {
-        find_id(levels, (*s).cut_floor)
-    } else {
-        null_mut::<Json>()
-    };
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            {
-                let l: *mut Json = at(levels, i);
-                if !(*s).top_level.is_null()
-                    && num(l, c"elevation".as_ptr().cast_mut())
-                        > num((*s).top_level, c"elevation".as_ptr().cast_mut())
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !cut_level.is_null() {
-                    if num(l, c"elevation".as_ptr().cast_mut())
-                        > num(cut_level, c"elevation".as_ptr().cast_mut())
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    (*s).omit_roofs = l == cut_level;
-                }
-                if !(*s).only_level.is_null() && !(strcmp((*s).only_level, id(l)) == 0) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let base: f64 = num(l, c"elevation".as_ptr().cast_mut());
-                let mut f: Faces = detect(p, id(l));
-                (*s).level = l;
-                (*s).faces = &raw mut f;
-                let mut through: *mut Json = stair_openings(p, i);
-                let mut above: *mut Json = (if ((*s).ceilings as i32) != 0 {
-                    stair_openings(p, i + 1)
-                } else {
-                    null_mut::<Json>()
-                });
-                stack_holes(s, &raw mut through, &raw mut above);
-                (*s).section_solid = true;
-                roof_windows(s, l, &raw mut f, &raw mut above);
-                (*s).section_solid = false;
-                let next: *mut Json = at(levels, i + 1);
-                let mut upper: Option<DetectedFaces> = None;
-                let mut rises: Vec<Rise> = Vec::new();
-                let mut sloped: bool = false;
-                {
-                    let mut k: usize = 0;
-                    let rooms = face_rooms(&raw const f);
-                    'cycle2: while k < rooms.len() {
-                        {
-                            let c: *mut Json = get(rooms[k].tag, c"ceiling".as_ptr().cast_mut());
-                            if (is(
-                                c,
-                                c"type".as_ptr().cast_mut(),
-                                c"cathedral".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0
-                                || (is(
-                                    c,
-                                    c"type".as_ptr().cast_mut(),
-                                    c"vaulted".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                            {
-                                sloped = true;
-                                break 'cycle2;
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                if ((sloped as i32) != 0 || ((*s).ceilings as i32) != 0)
-                    && !next.is_null()
-                    && f.n != 0
-                {
-                    upper = Some(DetectedFaces::new(
-                        PlanRef::from_raw(p),
-                        PlanRef::from_raw(next).id(),
-                    ));
-                }
-                if (*s).ceilings {
-                    {
-                        for r in upper.as_ref().map_or(&[][..], |found| found.rooms()) {
-                            {
-                                if strcmp(
-                                    room_kind((*s).lib, p, r.tag),
-                                    c"open-below".as_ptr().cast_mut(),
-                                ) == 0
-                                {
-                                    if above.is_null() {
-                                        above = node(ARRAY);
-                                    }
-                                    push(above, ring_points(room_ring(r)));
-                                }
-                            }
-                        }
-                    }
-                }
-                if !(*s).framing && i > 0 {
-                    scene_part(s, null_mut::<Json>(), c"stairs".as_ptr().cast_mut());
-                    let mut rails: RailList = RailList::default();
-                    well_guards(p, i, &raw mut f, &raw mut rails);
-                    render_rails(s, &mut rails);
-                }
-                (*s).section_solid = true;
-                // SAFETY: this synchronous pass borrows the current level,
-                // graph, and libraries until the triangle callbacks return.
-                let (mut out, level, graph, library, loaded) = unsafe {
-                    (
-                        SceneOutput::bind(s, null_mut()),
-                        PlanRef::from_raw(l),
-                        FaceView::from_raw(&raw const f),
-                        PlanRef::from_raw((*s).lib.data),
-                        PlanRef::from_raw(scene_library().data),
-                    )
-                };
-                foundation_objects(&mut out, level, graph, library, loaded);
-                (*s).section_solid = false;
-                if !(*s).framing {
-                    scene_part(s, null_mut::<Json>(), c"moldings".as_ptr().cast_mut());
-                    molding_model(s);
-                    scene_part(s, null_mut::<Json>(), c"corner-trim".as_ptr().cast_mut());
-                    corner_model(s);
-                }
-                let foundation: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-                let main_floor: bool = (flag(foundation, c"built".as_ptr().cast_mut()) as i32) != 0
-                    && l == site_floor(p);
-                let monolithic: bool = (main_floor as i32) != 0
-                    && (is(
-                        foundation,
-                        c"type".as_ptr().cast_mut(),
-                        c"slab".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0;
-                {
-                    let mut j: i32 = 0;
-                    while j < f.n {
-                        {
-                            (*s).room = j;
-                            let r: Room = face_rooms(&raw const f)[j as usize];
-                            let mut floor_z: f64 = base + room_floor_offset(r.tag);
-                            let garage: bool = (main_floor as i32) != 0
-                                && strcmp(
-                                    room_kind((*s).lib, p, r.tag),
-                                    c"garage".as_ptr().cast_mut(),
-                                ) == 0;
-                            if garage {
-                                floor_z -=
-                                    number(foundation, c"garageDrop".as_ptr().cast_mut(), 4.0f64);
-                            }
-                            if is_platform(p, r.tag) {
-                                scene_part(s, r.tag, c"decks".as_ptr().cast_mut());
-                                if object_visible(p, r.tag, c"decks".as_ptr().cast_mut(), true) {
-                                    deck_model(s, deck_layout(p, r.tag, &raw mut f, j));
-                                }
-                            } else if (visible(p, c"floors".as_ptr().cast_mut(), true) as i32) != 0
-                                && !(strcmp(
-                                    room_kind((*s).lib, p, r.tag),
-                                    c"open-below".as_ptr().cast_mut(),
-                                ) == 0)
-                            {
-                                scene_part(s, r.tag, c"floors".as_ptr().cast_mut());
-                                if !(*s).framing {
-                                    room_platform(
-                                        s,
-                                        &r,
-                                        through,
-                                        floor_z,
-                                        i > 0,
-                                        monolithic,
-                                        garage,
-                                    );
-                                }
-                            }
-                            let emit: bool = ((*s).ceilings as i32) != 0
-                                && !(*s).framing
-                                && (visible(p, c"ceilings".as_ptr().cast_mut(), true) as i32) != 0;
-                            scene_part(s, r.tag, c"ceilings".as_ptr().cast_mut());
-                            let c: *mut Json = get(r.tag, c"ceiling".as_ptr().cast_mut());
-                            if !(*s).framing
-                                && ((emit as i32) != 0
-                                    || (is(
-                                        c,
-                                        c"type".as_ptr().cast_mut(),
-                                        c"cathedral".as_ptr().cast_mut(),
-                                    ) as i32)
-                                        != 0
-                                    || (is(
-                                        c,
-                                        c"type".as_ptr().cast_mut(),
-                                        c"vaulted".as_ptr().cast_mut(),
-                                    ) as i32)
-                                        != 0)
-                            {
-                                ceiling_model(
-                                    s,
-                                    l,
-                                    &raw mut f,
-                                    j,
-                                    upper.as_ref().map_or(&[][..], |found| found.rooms()),
-                                    next,
-                                    above,
-                                    Some(&mut rises),
-                                    emit,
-                                    None,
-                                );
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                (*s).room = -1i32;
-                if !(*s).framing {
-                    roof_profiles(p, i, &raw mut f, &mut rises);
-                }
-                upper = None;
-                drop(through);
-                drop(above);
-                rises.sort_by(rise_order);
-                let hidden = if (*s).hide_facing {
-                    Hidden::facing(
-                        PlanRef::from_raw(walls),
-                        FaceView::from_raw(&raw const f),
-                        (*s).camera,
-                    )
-                } else {
-                    Hidden::default()
-                };
-                {
-                    let mut j: i32 = 0;
-                    'cycle5: while j < count(walls) {
-                        {
-                            let w: *mut Json = at(walls, j);
-                            if is(
-                                w,
-                                c"kind".as_ptr().cast_mut(),
-                                c"deck-railing".as_ptr().cast_mut(),
-                            ) {
-                                scene_part(s, w, c"decks".as_ptr().cast_mut());
-                                if (is(w, c"levelId".as_ptr().cast_mut(), id(l)) as i32) != 0
-                                    && (object_visible(p, w, c"decks".as_ptr().cast_mut(), true)
-                                        as i32)
-                                        != 0
-                                {
-                                    deck_model(s, deck_railing(p, w, &raw mut f));
-                                }
-                                {
-                                    j += 1;
-                                    continue 'cycle5;
-                                }
-                            }
-                            let footing: bool = is(
-                                w,
-                                c"kind".as_ptr().cast_mut(),
-                                c"slab-footing".as_ptr().cast_mut(),
-                            );
-                            if ((!(*s).framing
-                                || (is(
-                                    w,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"foundation".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                || (footing as i32) != 0)
-                                && (is(w, c"levelId".as_ptr().cast_mut(), id(l)) as i32) != 0
-                                && (object_visible(
-                                    p,
-                                    w,
-                                    if (footing as i32) != 0 {
-                                        c"foundation".as_ptr().cast_mut()
-                                    } else {
-                                        c"walls".as_ptr().cast_mut()
-                                    },
-                                    true,
-                                ) as i32)
-                                    != 0
-                                && !hidden.contains(w))
-                            {
-                                (*s).section_solid = true;
-                                scene_part(
-                                    s,
-                                    w,
-                                    if (footing as i32) != 0 {
-                                        c"foundation".as_ptr().cast_mut()
-                                    } else {
-                                        c"walls".as_ptr().cast_mut()
-                                    },
-                                );
-                                (*s).cut_index += 1;
-                                if !get((*s).opening_hosts, id(w)).is_null() {
-                                    (*s).section_solid = false;
-                                    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-                                    {
-                                        let mut k: i32 = 0;
-                                        while k < count(ops) {
-                                            {
-                                                let o: *mut Json = at(ops, k);
-                                                if is(o, c"wallId".as_ptr().cast_mut(), id(w)) {
-                                                    opening_model(
-                                                        s,
-                                                        o,
-                                                        w,
-                                                        base + num(o, c"sill".as_ptr().cast_mut()),
-                                                    );
-                                                }
-                                            }
-                                            k += 1;
-                                        }
-                                    }
-                                } else {
-                                    wall_model(
-                                        s,
-                                        joints.nearby(PlanRef::from_raw(w)),
-                                        None,
-                                        w,
-                                        base,
-                                        if i != 0 {
-                                            num(l, c"floorThickness".as_ptr().cast_mut())
-                                        } else {
-                                            0.0f64
-                                        },
-                                        &rises[wall_run(&rises, w)],
-                                    );
-                                }
-                                (*s).section_solid = false;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if !(*s).framing {
-                    {
-                        let mut j: i32 = 0;
-                        while j < count(objects) {
-                            {
-                                let o: *mut Json = at(objects, j);
-                                let layer: *mut i8 =
-                                    text(definition((*s).lib, o), c"layer".as_ptr().cast_mut());
-                                if (is(o, c"levelId".as_ptr().cast_mut(), id(l)) as i32) != 0
-                                    && (object_visible(
-                                        p,
-                                        o,
-                                        if (*layer as i32) != 0 {
-                                            layer
-                                        } else {
-                                            c"objects".as_ptr().cast_mut()
-                                        },
-                                        true,
-                                    ) as i32)
-                                        != 0
-                                    && !hidden.hides(PlanRef::from_raw(o))
-                                {
-                                    scene_part(
-                                        s,
-                                        o,
-                                        if (*layer as i32) != 0 {
-                                            layer
-                                        } else {
-                                            c"objects".as_ptr().cast_mut()
-                                        },
-                                    );
-                                    object_model(
-                                        s,
-                                        o,
-                                        base + room_offset(p, l, &raw mut f, xy(o))
-                                            + num(o, c"elevation".as_ptr().cast_mut()),
-                                    );
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                if !(*s).framing {
-                    scene_part(s, null_mut::<Json>(), c"cabinets".as_ptr().cast_mut());
-                    // SAFETY: the drawing, level and callbacks stay bound for this pass.
-                    let mut kitchen = unsafe { SceneOutput::bind(s, null_mut()) };
-                    let lookup = unsafe { SurfaceLookup::active((*s).plan) };
-                    draw_kitchen(&mut kitchen, lookup, unsafe { PlanRef::from_raw(l) });
-                    scene_part(s, null_mut::<Json>(), c"fireplaces".as_ptr().cast_mut());
-                    chimney_model(s);
-                }
-                extras(s, l, &raw mut f);
-                free_faces(&raw mut f);
-                (*s).faces = null_mut::<Faces>();
-                (*s).section_solid = true;
-                scene_part(s, null_mut::<Json>(), c"roof".as_ptr().cast_mut());
-                roof_trim(s, l);
-                (*s).section_solid = false;
-            }
-            i += 1;
-        }
-    }
-    std::mem::drop(geometry);
-    (*s).level = null_mut::<Json>();
-    if ((*s).framing as i32) != 0 || (visible(p, c"framing".as_ptr().cast_mut(), true) as i32) != 0
-    {
-        framing_model(s);
+    if let Some(scene) = std::ptr::NonNull::new(s) {
+        // SAFETY: the caller's scene stays live and exclusive for this pass.
+        draw_scene(&mut unsafe { SceneSink::bind(scene) });
     }
 }
 
+/// # Safety
+/// The scene is null or has a live drawing and triangle sink. The outline
+/// and holes are null or readable, and are copied before anything is drawn.
 #[no_mangle]
 pub unsafe extern "C" fn solid_loop(
     s: *mut Scene,
@@ -7894,14 +6981,22 @@ pub unsafe extern "C" fn solid_loop(
     rgb: u32,
     holes: *mut Json,
 ) {
-    let n: i32 = count(pts);
-    if n < 3 || n > 8192 || hi <= lo {
+    // SAFETY: both lists are only read during this call.
+    let (outline, holes) = unsafe { (PlanRef::from_raw(pts), PlanRef::from_raw(holes)) };
+    if !(3..=8192).contains(&outline.count()) || hi <= lo {
         return;
     }
-    let q = ring_vec(PlanRef::from_raw(pts));
-    surface(s, &q, hi, hi - lo, null_mut::<Json>(), rgb, holes);
+    if let Some(scene) = std::ptr::NonNull::new(s) {
+        // SAFETY: the caller keeps the scene live for this solid.
+        let mut sink = unsafe { SceneSink::bind(scene) };
+        let ring = ring_vec(outline);
+        let profile = SheetProfile::new(&ring).openings(holes.children());
+        sink.flat_sheet(&profile, hi, hi - lo, rgb);
+    }
 }
 
+/// # Safety
+/// The scene is null or has a live drawing and triangle sink.
 #[no_mangle]
 pub unsafe extern "C" fn bar_model(
     s: *mut Scene,
@@ -7912,13 +7007,17 @@ pub unsafe extern "C" fn bar_model(
     hi: f64,
     rgb: u32,
 ) {
-    if width > 0.0001f64 && dist(a, b) > 0.0001f64 {
-        beam(s, a, b, width, lo, hi, rgb);
+    if let Some(scene) = std::ptr::NonNull::new(s) {
+        if width > 0.0001 && dist(a, b) > 0.0001 {
+            // SAFETY: the caller keeps the scene live for this bar.
+            unsafe { SceneSink::bind(scene) }.beam(a, b, width, lo, hi, rgb);
+        }
     }
 }
 
 /// # Safety
-/// Same contract as [`tri`]; `corners` must point to four points.
+/// The scene is null or has a live drawing and triangle sink, and `corners`
+/// is null or points to four readable points.
 #[no_mangle]
 pub unsafe extern "C" fn model_block(
     s: *mut Scene,
@@ -7927,14 +7026,22 @@ pub unsafe extern "C" fn model_block(
     top: f64,
     rgb: u32,
 ) {
-    // SAFETY: guaranteed by the caller; the corners are copied before any
-    // callback runs.
-    block(s, unsafe { corners4(corners) }, bottom, top, rgb, rgb);
+    let Some(scene) = std::ptr::NonNull::new(s).filter(|_| !corners.is_null()) else {
+        return;
+    };
+    // SAFETY: the corners are copied before any callback can run.
+    let (mut sink, points) = unsafe { (SceneSink::bind(scene), corners.cast::<[V; 4]>().read()) };
+    sink.block(points, bottom, top, rgb, rgb);
 }
 
+/// # Safety
+/// The scene is null or has a live drawing and triangle sink.
 #[no_mangle]
 pub unsafe extern "C" fn model_quad(s: *mut Scene, a: V3, b: V3, c: V3, d: V3, rgb: u32) {
-    quad(s, a, b, c, d, rgb);
+    if let Some(scene) = std::ptr::NonNull::new(s) {
+        // SAFETY: the caller keeps the scene live for these two triangles.
+        unsafe { SceneSink::bind(scene) }.quad(a, b, c, d, rgb);
+    }
 }
 
 /// Triangles of a cone or cylinder from `a` to `b`, side by side around
@@ -7991,6 +7098,7 @@ pub unsafe extern "C" fn cylinder_model(
     rgb: u32,
 ) {
     if !s.is_null() {
+        // SAFETY: the caller keeps the scene live for this cylinder.
         unsafe { SceneOutput::bind(s, null_mut()) }.cylinder([a, b], [ra, rb], sides, rgb);
     }
 }
@@ -8156,17 +7264,19 @@ mod geometry_tests {
             ..Default::default()
         };
         let ptr = std::ptr::NonNull::from(&mut scene);
-        let enter = || {
-            // SAFETY: the outer frame and its record stay fixed until both
-            // guards drop. Framing needs neither terrain nor catalog input.
-            let outer = unsafe { SceneGeometry::bind(ptr, true) };
-            assert!(unsafe { (*ptr.as_ptr()).stacks.is_null() });
-            let inner = unsafe { SceneGeometry::bind(ptr, true) };
-            assert_eq!(unsafe { (*inner.as_ptr()).nstacks }, 0);
-            std::mem::drop(inner);
-            assert_eq!(unsafe { (*outer.as_ptr()).nstacks }, 0);
-        };
-        enter();
+        // SAFETY: the header is only copied out, between scene passes.
+        let count = || unsafe { (*ptr.as_ptr()).nstacks };
+        // SAFETY: the scene and its record stay fixed until the sink drops.
+        // Framing needs neither terrain nor catalog input.
+        let mut sink = unsafe { SceneSink::bind(ptr) };
+        let value = sink.with_geometry(true, |s, stacks| {
+            assert!(stacks.is_empty());
+            assert_eq!(count(), 0);
+            let inner = s.with_geometry(true, |_, stacks| stacks.first().map(|_| count()));
+            assert_eq!(count(), 0);
+            inner
+        });
+        assert!(value.is_none());
         assert_eq!(scene.stacks, &raw mut saved);
         assert_eq!(scene.nstacks, 1);
         assert!(scene.ground.is_null());
@@ -8181,10 +7291,9 @@ mod geometry_tests {
             assert!(view(q.as_ptr(), 0).is_empty());
             assert!(view(q.as_ptr(), -3).is_empty());
             assert!(view(null_mut::<V>(), 4).is_empty());
-            assert!(face_edges(null_mut()).is_empty());
-            assert!(face_rooms(null_mut()).is_empty());
+            assert!(FaceView::from_raw(null_mut()).edges().is_empty());
+            assert!(FaceView::from_raw(null_mut()).rooms().is_empty());
         }
-        assert_eq!(ring_prefix(&q, 9).len(), 4);
         assert!(side_stretch(&[], 0).is_none());
         assert!(side_stretch(&[], -8).is_none());
         assert!(side_stretch(
@@ -8202,11 +7311,12 @@ mod geometry_tests {
 
     #[test]
     fn exported_copies_round_trip() {
-        // SAFETY: the copy is owned by the guard and freed once.
+        assert!(crt_copy_with_capacity::<f64>(&[], 64).is_null());
+        let copy = crt_copy_with_capacity(&[1.0, 2.0, 3.0], 64);
+        // SAFETY: the copy holds three values and is freed once, here.
         unsafe {
-            assert!(crt_copy_with_capacity::<f64>(&[], 64).is_null());
-            let copy = NativeArray::new(crt_copy_with_capacity(&[1.0, 2.0, 3.0], 64), 3);
-            assert_eq!(copy.as_slice(), [1.0, 2.0, 3.0]);
+            assert_eq!(view(copy, 3), [1.0, 2.0, 3.0]);
+            free(copy.cast());
         }
     }
 
@@ -8287,7 +7397,7 @@ mod geometry_tests {
 
     #[test]
     fn tapered_beam_faces_keep_order_and_depth() {
-        let faces = taper_faces(v(0.0, 0.0), v(8.0, 0.0), 5.0, 9.0, 2.0, 1.0, -3.0).map(xyzs);
+        let faces = taper_faces([v(0.0, 0.0), v(8.0, 0.0)], [5.0, 9.0], 2.0, [1.0, -3.0]).map(xyzs);
         assert_eq!(
             faces[4],
             [
@@ -8397,5 +7507,674 @@ mod geometry_tests {
         assert!(faces[1].iter().all(|p| p.1 == 0.0));
         assert_eq!(faces[2], xyzs([a[0], a[1], b[1], b[0]]));
         assert_eq!(faces[3], xyzs([a[3], b[3], b[2], a[2]]));
+    }
+}
+
+/// Checks of what reaches the callbacks of a scene, and in which order.
+#[cfg(test)]
+mod drawing_tests {
+    use super::*;
+    use std::ffi::CStr;
+    use std::ptr::NonNull;
+
+    const SQUARE: [V; 4] = [
+        V { x: 0.0, y: 0.0 },
+        V { x: 10.0, y: 0.0 },
+        V { x: 10.0, y: 10.0 },
+        V { x: 0.0, y: 10.0 },
+    ];
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Face {
+        points: [(f64, f64, f64); 3],
+        rgb: u32,
+        glass: bool,
+        /// The section counter that the callback sees.
+        cut: i32,
+    }
+
+    /// Everything that a scene sends out, in order.
+    #[derive(Default)]
+    struct Tape {
+        scene: *const Scene,
+        faces: Vec<Face>,
+        parts: Vec<(String, String)>,
+    }
+
+    impl Tape {
+        fn add(&mut self, points: [V3; 3], rgb: u32, glass: bool) {
+            // SAFETY: `record` keeps the scene in place while it draws, and
+            // a sink holds no reference to it during a callback.
+            let cut = unsafe { (*self.scene).cut_index };
+            self.faces.push(Face {
+                points: points.map(|p| (p.x, p.y, p.z)),
+                rgb,
+                glass,
+                cut,
+            });
+        }
+
+        /// The volume inside closed solids. Its sign tells which way their
+        /// faces are wound, so one reversed face changes the result.
+        fn volume(&self) -> f64 {
+            self.faces
+                .iter()
+                .map(|face| {
+                    let [a, b, c] = face.points;
+                    let (x, y, z) = (
+                        b.1 * c.2 - b.2 * c.1,
+                        b.2 * c.0 - b.0 * c.2,
+                        b.0 * c.1 - b.1 * c.0,
+                    );
+                    (a.0 * x + a.1 * y + a.2 * z) / 6.
+                })
+                .sum()
+        }
+
+        /// The sides of a tapered beam are wound the other way round from its
+        /// top and bottom. Turn the sides, so that its volume adds up.
+        fn turn_beam_sides(&mut self) {
+            for beam in self.faces.chunks_mut(12) {
+                for side in &mut beam[..8] {
+                    side.points.swap(1, 2);
+                }
+            }
+        }
+
+        fn names(&self) -> Vec<&str> {
+            self.parts.iter().map(|(layer, _)| layer.as_str()).collect()
+        }
+    }
+
+    /// # Safety
+    /// `user` is the tape of the scene that is being drawn.
+    unsafe extern "C" fn solid(user: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
+        // SAFETY: the tape is only reached from here while the scene draws.
+        unsafe { &mut *user.cast::<Tape>() }.add([a, b, c], rgb, false);
+    }
+
+    /// # Safety
+    /// `user` is the tape of the scene that is being drawn.
+    unsafe extern "C" fn glass(user: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
+        // SAFETY: the tape is only reached from here while the scene draws.
+        unsafe { &mut *user.cast::<Tape>() }.add([a, b, c], rgb, true);
+    }
+
+    /// # Safety
+    /// `user` is the tape of the scene, and the owner and layer are live.
+    unsafe extern "C" fn part(
+        user: *mut c_void,
+        _level: *mut Json,
+        owner: *mut Json,
+        layer: *mut i8,
+    ) {
+        // SAFETY: the scene passes nodes of its drawing and terminated text.
+        let (tape, owner, layer) = unsafe {
+            (
+                &mut *user.cast::<Tape>(),
+                PlanRef::from_raw(owner),
+                CStr::from_ptr(layer),
+            )
+        };
+        let text = |name: &CStr| name.to_string_lossy().into_owned();
+        tape.parts.push((text(layer), text(owner.id())));
+    }
+
+    /// Lend out a scene that records everything, and return its header too.
+    fn record_native(mut scene: Scene, draw: impl FnOnce(NonNull<Scene>)) -> (Tape, Scene) {
+        let mut tape = Tape::default();
+        if scene.triangle.is_null() {
+            scene.triangle = Triangle::new(solid);
+        }
+        scene.glass = Triangle::new(glass);
+        scene.part = Some(part);
+        let mut scene = Box::new(scene);
+        let ptr = NonNull::from(&mut *scene);
+        tape.scene = ptr.as_ptr();
+        // SAFETY: the scene and the tape stay in place until the pass ends,
+        // and neither is touched in between except by the callbacks.
+        unsafe {
+            (*ptr.as_ptr()).user = (&raw mut tape).cast();
+            draw(ptr);
+            let header = *ptr.as_ptr();
+            (tape, header)
+        }
+    }
+
+    fn record(scene: Scene, draw: impl FnOnce(&mut SceneSink<'_>)) -> (Tape, Scene) {
+        record_native(scene, |scene| {
+            // SAFETY: the recorder lends a live scene with matching callbacks.
+            // Its drawing, if any, outlives the recording in every test.
+            draw(&mut unsafe { SceneSink::bind(scene) });
+        })
+    }
+
+    fn plan_scene(plan: &json::Owned) -> Scene {
+        Scene {
+            plan: plan.view().as_ptr().cast_mut(),
+            ..Default::default()
+        }
+    }
+
+    fn near(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-9, "{a} is not {b}");
+    }
+
+    #[test]
+    fn quads_and_prisms_keep_their_order_and_winding() {
+        let at = |x: f64, y: f64| xyz(v(x, y), 0.);
+        let (tape, _) = record(Scene::default(), |s| {
+            s.quad(at(0., 0.), at(1., 0.), at(1., 1.), at(0., 1.), 7)
+        });
+        assert_eq!(
+            tape.faces.iter().map(|f| f.points).collect::<Vec<_>>(),
+            [
+                [(0., 0., 0.), (1., 0., 0.), (1., 0., 1.)],
+                [(1., 0., 1.), (0., 0., 1.), (0., 0., 0.)]
+            ]
+        );
+        let (tape, _) = record(Scene::default(), |s| s.block(SQUARE, 1., 3., 7, 9));
+        assert_eq!(tape.faces.len(), 12);
+        // The walls come first, then the top and the bottom. Only the wall
+        // from corner 2 to corner 3 has the side color.
+        let colors: Vec<_> = tape.faces.iter().map(|f| f.rgb).collect();
+        assert_eq!(colors, [7, 7, 7, 7, 9, 9, 7, 7, 7, 7, 7, 7]);
+        assert_eq!(
+            tape.faces[0].points,
+            [(0., 1., 0.), (10., 1., 0.), (10., 3., 0.)]
+        );
+        assert!(tape.faces[8].points.iter().all(|p| p.1 == 3.));
+        assert!(tape.faces[10].points.iter().all(|p| p.1 == 1.));
+        near(tape.volume().abs(), 200.);
+        let (empty, _) = record(Scene::default(), |s| s.block(SQUARE, 3., 3., 7, 7));
+        assert!(empty.faces.is_empty());
+    }
+
+    #[test]
+    fn every_solid_faces_the_same_way_as_a_block() {
+        let volume = |draw: fn(&mut SceneSink<'_>)| record(Scene::default(), draw).0.volume();
+        let sign = volume(|s| s.block(SQUARE, 0., 2., 1, 1)).signum();
+        near(volume(|s| s.flat_slab(&SQUARE, 2., 2., 1)), sign * 200.);
+        let hollow = volume(|s| {
+            let hole = SQUARE.map(|p| add(mul(p, 0.2), v(4., 4.)));
+            let mut profile = SheetProfile::new(&SQUARE);
+            profile.cut(&hole);
+            s.flat_sheet(&profile, 2., 2., 1);
+        });
+        near(hollow, sign * 192.);
+        let wedge = volume(|s| wall_wedge(s, SQUARE, 0., [2., 4.], [1, 1]));
+        near(wedge, sign * 300.);
+    }
+
+    #[test]
+    fn tapered_beams_keep_their_mixed_winding() {
+        let (mut tape, _) = record(Scene::default(), |s| {
+            pitched_beam(s, [v(0., 0.), v(8., 0.)], [5., 9.], 2., 3., 1)
+        });
+        let (block, _) = record(Scene::default(), |s| s.block(SQUARE, 0., 1., 1, 1));
+        near(tape.volume(), block.volume().signum() * -16.);
+        tape.turn_beam_sides();
+        near(tape.volume(), block.volume().signum() * 48.);
+    }
+
+    #[test]
+    fn section_counters_follow_solids() {
+        let solid = Scene {
+            section_solid: true,
+            cut_index: 4,
+            ..Default::default()
+        };
+        // The counter moves before the first face of a solid.
+        let (tape, end) = record(solid, |s| {
+            s.block(SQUARE, 0., 1., 1, 1);
+            s.with_glazing(|s| s.block(SQUARE, 0., 1., 2, 2));
+            s.with_section(false, |s| s.block(SQUARE, 0., 1., 3, 3));
+        });
+        assert_eq!(end.cut_index, 5);
+        assert!(end.section_solid);
+        assert!(tape.faces.iter().all(|f| f.cut == 5));
+        assert!(tape.faces.iter().all(|f| f.glass == (f.rgb == 2)));
+        // A sheet always counts. Without a cut it also counts as a slab.
+        let (_, end) = record(Scene::default(), |s| {
+            s.flat_sheet(&SheetProfile::new(&SQUARE), 1., 1., 1)
+        });
+        assert_eq!((end.cut_index, end.section_solid), (2, false));
+        // The counter stops at its limit.
+        let full = Scene {
+            cut_index: i32::MAX,
+            ..Default::default()
+        };
+        assert_eq!(record(full, |s| s.next_solid()).1.cut_index, i32::MAX);
+    }
+
+    #[test]
+    fn borrowed_header_fields_come_back() {
+        let plan = json::Owned::from_bytes(br#"{"levels":[{"id":"L"}]}"#).unwrap();
+        let (tape, end) = record(plan_scene(&plan), |s| {
+            s.with_glass_walls(true, |s| s.beam(v(0., 0.), v(4., 0.), 1., 0., 1., 5));
+            s.with_glass_walls(false, |s| s.beam(v(0., 0.), v(4., 0.), 1., 0., 1., 6));
+            // Nothing is listening for section faces.
+            s.with_cut_only(|s| s.block(SQUARE, 0., 1., 1, 1));
+            let level = s.plan().field(c"levels").at(0);
+            s.with_rooms(level, |_, graph| assert!(graph.rooms().is_empty()));
+        });
+        assert_eq!(tape.faces.len(), 24);
+        assert!(tape.faces.iter().all(|f| f.glass == (f.rgb == 5)));
+        assert!(end.faces.is_null());
+        assert!(end.cut_only.is_null());
+    }
+
+    #[test]
+    fn rails_fill_and_stop_at_the_flight_below() {
+        assert_eq!(baluster_count(0., false), 1);
+        assert_eq!(baluster_count(55., false), 9);
+        assert_eq!(baluster_count(45., true), 9);
+        let porch = json::Owned::from_bytes(br#"{"kind":"porch"}"#).unwrap();
+        let custom = json::Owned::from_bytes(br#"{"railingMaterial":"oak"}"#).unwrap();
+        assert_eq!(rail_finish_name(PlanRef::empty(), c"glass"), c"metal-black");
+        assert_eq!(rail_finish_name(porch.view(), c"glass"), c"trim-white");
+        assert_eq!(rail_finish_name(custom.view(), c"glass"), c"oak");
+
+        let ends = [v(0., 0.), v(40., 0.)];
+        let infill = |style: &CStr| {
+            record(Scene::default(), |s| {
+                deck_infill(s, PlanRef::empty(), ends, [0., 36.], style)
+            })
+            .0
+        };
+        let pane = infill(c"glass");
+        assert_eq!(pane.faces.len(), 12);
+        assert!(pane.faces.iter().all(|f| f.glass));
+        assert_eq!(infill(c"cable").faces.len(), 9 * 12);
+        assert_eq!(infill(c"horizontal").faces.len(), 5 * 12);
+        assert_eq!(infill(c"balusters").faces.len(), 6 * 12);
+
+        let run = RailRun {
+            b: v(10., 0.),
+            lower_b: 10.,
+            follows: true,
+            ..Default::default()
+        };
+        let reach = |above: f64| {
+            let (tape, _) = record(Scene::default(), |s| {
+                rail_crossbar(s, &run, above, [2., 1.], 1)
+            });
+            let points = tape.faces.iter().flat_map(|f| f.points);
+            points.map(|p| p.0).fold(f64::NEG_INFINITY, f64::max)
+        };
+        near(reach(20.), 10.);
+        near(reach(5.), 4.);
+        assert_eq!(reach(0.), f64::NEG_INFINITY);
+        // The panel is split where the flight below rises above its foot.
+        let (mut panel, _) = record(Scene::default(), |s| {
+            rail_panel(s, &run, [0., 1.], [20., 4.], 1., 1)
+        });
+        panel.turn_beam_sides();
+        assert_eq!(panel.faces.len(), 24);
+        near(panel.volume().abs(), 142.);
+    }
+
+    #[test]
+    fn detailed_ceilings_are_measured_around_their_band() {
+        let room = [v(0., 0.), v(120., 0.), v(120., 96.), v(0., 96.)];
+        let measured = |spec: &str| {
+            let spec = json::Owned::from_bytes(spec.as_bytes()).unwrap();
+            let mut measure = RoomMeasure {
+                ceiling: 11520.,
+                ..Default::default()
+            };
+            DetailedCeiling::new(&room, spec.view(), PlanRef::empty()).measure(&mut measure);
+            measure
+        };
+        let tray = measured(r#"{"type":"tray","trayCrown":true}"#);
+        near(tray.crown, 288.);
+        near(tray.board, 288. * 12.);
+        let sloped = measured(r#"{"type":"tray","traySides":"sloped","trayCrown":true}"#);
+        assert_eq!(sloped.crown, 0.);
+        near(sloped.board, (5040. - 2160.) * (sqrt(2.) - 1.));
+        // The band is too wide for this room, so nothing is added.
+        assert_eq!(measured(r#"{"type":"tray","trayInset":60}"#).board, 0.);
+        let spec = json::Owned::from_bytes(br#"{"type":"coffered"}"#).unwrap();
+        let (mut along, mut across) = (0, 0);
+        DetailedCeiling::new(&room, spec.view(), PlanRef::empty()).beams(&room, |second, ring| {
+            *(if second { &mut across } else { &mut along }) += 1;
+            near(
+                outline_area(ring).abs() / 6.,
+                if second { 96. } else { 120. },
+            );
+        });
+        assert_eq!((along, across), (1, 2));
+    }
+
+    #[test]
+    fn height_planes_meet_at_a_ridge() {
+        let plane = |x: f64, offset: f64| HeightPlane {
+            slope: v(x, 0.),
+            offset,
+            zone: 0,
+        };
+        let gable = [plane(1., 0.), plane(-1., 10.)];
+        let area = |active: &[HeightPlane], k| outline_area(&lowest_part(SQUARE, active, k)).abs();
+        near(area(&gable, 0), 50.);
+        near(area(&gable, 1), 50.);
+        // The first of two equal planes wins, and a higher one never shows.
+        let flat = [plane(0., 4.), plane(0., 4.), plane(0., 9.)];
+        near(area(&flat, 0), 100.);
+        assert!(lowest_part(SQUARE, &flat, 1).len() < 3);
+        assert!(lowest_part(SQUARE, &flat, 2).len() < 3);
+
+        let mut zones = CeilingCuts::new(PlanRef::empty());
+        let mut measure = RoomMeasure::default();
+        let mut env = Envelope {
+            holes: 0,
+            low: f64::INFINITY,
+            rises: None,
+            ring: &SQUARE,
+            sides: &[],
+            edges: &[],
+            walls: PlanRef::empty(),
+            level: 0.,
+            measure: None,
+            planes: gable.to_vec(),
+        };
+        env.low = 2.;
+        env.measure = Some(&mut measure);
+        let profile = zones.profile(&SQUARE);
+        let (tape, _) = record(Scene::default(), |s| {
+            assert!(sweep_envelope(Some(s), &profile, &mut env, 0.5, 3) >= 0.);
+        });
+        // Two slopes of three units each, with a level strip at either side.
+        near(measure.board, 40. + 60. * sqrt(2.));
+        near(measure.peak, 5.);
+        near(tape.volume().abs(), 50.);
+
+        let mut env = Envelope {
+            measure: None,
+            rises: None,
+            holes: 0,
+            low: 0.,
+            ring: &[],
+            sides: &[],
+            edges: &[],
+            walls: PlanRef::empty(),
+            level: 0.,
+            planes: Vec::new(),
+        };
+        for _ in 0..MAX_PLANES {
+            add_zone(&mut env, &mut zones, Some(SQUARE.to_vec()), 1., v(0., 0.));
+        }
+        assert_eq!((env.planes.len(), zones.rings.len()), (94, 94));
+        assert_eq!(env.planes[93].zone, 94);
+    }
+
+    #[test]
+    fn upright_panels_open_for_windows() {
+        let front = Vertical {
+            origin: v(5., 7.),
+            along: v(0., 1.),
+            inward: v(-1., 0.),
+        };
+        let p = front.place(V3 {
+            x: 2.,
+            y: 3.,
+            z: 11.,
+        });
+        assert_eq!((p.x, p.y, p.z), (2., 11., 9.));
+        let window = SQUARE.map(|p| add(mul(p, 0.5), v(2., 2.)));
+        let area = |opening: Option<&[V]>| {
+            let (tape, _) = record(Scene::default(), |s| {
+                vertical_panel(s, &front, &SQUARE, opening, 2., 1)
+            });
+            tape.volume().abs()
+        };
+        near(area(None), 200.);
+        near(area(Some(&window)), 150.);
+        let (tape, end) = record(Scene::default(), |s| {
+            local_box(s, &front, [0., 4.], [1., 3.], [0., 0.5], 1)
+        });
+        near(tape.volume().abs(), 4.);
+        assert_eq!(end.cut_index, 0);
+    }
+
+    #[test]
+    fn roofs_read_heights_and_finishes_from_their_owner() {
+        let plan = json::Owned::from_bytes(
+            br#"{"dormers":[{"id":"d"}],"roofPlanes":[
+              {"id":"r","baseHeight":100,"pitch":6,"baseA":{"x":0,"y":10},"up":{"x":0,"y":1}},
+              {"id":"c","dormerId":"d"}]}"#,
+        )
+        .unwrap();
+        let roofs = plan.view().field(c"roofPlanes");
+        near(roof_elevation(roofs.at(0), v(50., 34.)), 112.);
+        near(sheet_height(roofs.at(0), 5., v(50., 34.)), 112.);
+        near(sheet_height(PlanRef::empty(), 5., v(50., 34.)), 5.);
+        assert_eq!(roof_owner(plan.view(), roofs.at(0)).id(), c"r");
+        assert_eq!(roof_owner(plan.view(), roofs.at(1)).id(), c"d");
+    }
+
+    const HOUSE: &[u8] = br#"{"version":2,
+      "settings":{"gutters":true,"fasciaHeight":7.25},
+      "levels":[{"id":"L1","elevation":0,"height":96,"floorThickness":12}],
+      "walls":[
+        {"id":"w1","levelId":"L1","a":{"x":0,"y":0},"b":{"x":240,"y":0},"thickness":6,"height":96},
+        {"id":"w2","levelId":"L1","a":{"x":240,"y":0},"b":{"x":240,"y":180},"thickness":6,"height":96},
+        {"id":"w3","levelId":"L1","a":{"x":240,"y":180},"b":{"x":0,"y":180},"thickness":6,"height":96},
+        {"id":"w4","levelId":"L1","a":{"x":0,"y":180},"b":{"x":0,"y":0},"thickness":6,"height":96}],
+      "openings":[{"id":"o1","wallId":"w1","kind":"window","offset":120,"width":36,"height":48,"sill":32}],
+      "roomTags":[{"id":"t1","levelId":"L1","at":{"x":120,"y":90},"ceiling":{"type":"tray","height":96}}],
+      "stairs":[{"id":"s1","levelId":"L1","type":"straight","x":60,"y":60,"width":36,"rise":96,"risers":13,"tread":10,"railLeft":true,"railStyle":"balusters","railHeight":36}],
+      "decks":[{"id":"d1","levelId":"L1","kind":"deck","pts":[{"x":250,"y":0},{"x":370,"y":0},{"x":370,"y":96},{"x":250,"y":96}],"steps":{"edge":1,"width":48,"at":0.5}}],
+      "roofPlanes":[{"id":"r1","levelId":"L1","baseA":{"x":0,"y":0},"baseB":{"x":240,"y":0},"up":{"x":0,"y":1},"baseHeight":96,"pitch":6,"thickness":8,
+        "outline":[{"x":-12,"y":-12},{"x":252,"y":-12},{"x":252,"y":192},{"x":-12,"y":192}]}]}"#;
+
+    fn house(change: impl Fn(&mut Scene)) -> (Tape, Scene) {
+        let plan = json::Owned::from_bytes(HOUSE).unwrap();
+        with_test_editor(|| {
+            let mut scene = plan_scene(&plan);
+            scene.ceilings = true;
+            change(&mut scene);
+            record(scene, draw_scene)
+        })
+    }
+
+    #[test]
+    fn a_house_is_drawn_in_order_and_leaves_the_scene_as_it_was() {
+        let (tape, end) = house(|_| {});
+        assert!(tape.faces.len() > 500);
+        assert!(tape.faces.iter().all(|f| {
+            f.points
+                .iter()
+                .all(|p| p.0.is_finite() && p.1.is_finite() && p.2.is_finite())
+        }));
+        let place = |layer: &str, owner: &str| {
+            tape.parts
+                .iter()
+                .position(|(l, o)| l == layer && o == owner)
+                .unwrap_or_else(|| panic!("no {layer} {owner} in {:?}", tape.parts))
+        };
+        let order = [
+            place("walls", "w1"),
+            place("windows", "o1"),
+            place("walls", "w2"),
+            place("walls", "w4"),
+        ];
+        assert!(order.is_sorted());
+        assert!(tape.names().contains(&"stairs"));
+        assert!(tape.names().contains(&"roof"));
+        assert!(tape.parts.iter().any(|(_, owner)| owner == "d1"));
+        assert!(end.faces.is_null() && end.stacks.is_null() && end.ground.is_null());
+        assert!(!end.section_solid);
+        assert!(end.cut_index > 0);
+        let (again, _) = house(|_| {});
+        assert!(tape.faces == again.faces);
+        assert_eq!(tape.parts, again.parts);
+    }
+
+    #[test]
+    fn scene_options_leave_out_whole_layers() {
+        let (bare, _) = house(|s| s.omit_roofs = true);
+        assert!(!bare.parts.iter().any(|(_, owner)| owner == "r1"));
+        let (other, _) = house(|s| s.only_level = c"L2".as_ptr().cast_mut());
+        assert!(!other.names().contains(&"walls"));
+    }
+
+    #[test]
+    fn rooms_and_walls_agree_on_heights_and_areas() {
+        let plan = json::Owned::from_bytes(HOUSE).unwrap();
+        with_test_editor(|| {
+            let found = DetectedFaces::new(plan.view(), c"L1");
+            let graph = FaceView::detected(&found);
+            // SAFETY: the plan is live, and empty libraries are never read.
+            let lookup =
+                unsafe { SurfaceLookup::read(Library::default(), plan.view().as_ptr().cast_mut()) };
+            let rooms = measured_rooms(lookup, 0, graph);
+            assert_eq!(rooms.len(), 1);
+            near(rooms[0].ceiling, 234. * 174.);
+            near(rooms[0].peak, 108.);
+            near(highest_ceiling(lookup, 0, graph, 0), 108.);
+            near(highest_ceiling(lookup, 0, graph, 7), 0.);
+            near(highest_ceiling(lookup, 9, graph, 0), 0.);
+            let heights = room_heights(
+                lookup,
+                plan.view().field(c"levels").at(0),
+                graph,
+                v(120., 90.),
+            );
+            assert_eq!((heights.floor, heights.ceiling), (0., 96.));
+            // The roof raises both walls that run up its slope.
+            let rises = WallRises::collect(lookup, 0, graph);
+            let walls = plan.view().field(c"walls");
+            for (id, x) in [(c"w2", 60.), (c"w4", 120.)] {
+                let wall = walls.find_id(id);
+                let own = rises.for_wall(wall);
+                assert!(!own.is_empty());
+                near(wall_profile_height(wall, own, x, x), 96. + 30. - 8.);
+            }
+        });
+    }
+
+    #[test]
+    fn exports_accept_null_and_empty_input() {
+        let nothing = null_mut::<Json>();
+        let origin = V::default();
+        let corner = xyz(origin, 0.);
+        // SAFETY: every pointer is null, or a local that outlives the call.
+        unsafe {
+            assert_eq!(color(null_mut(), 7), 7);
+            assert!(!valid_color(null_mut()));
+            assert_eq!(material(Library::default(), null_mut(), 7), 7);
+            assert_eq!(
+                material(Library::default(), c"oak".as_ptr().cast_mut(), 7),
+                7
+            );
+            assert!(definition(Library::default(), nothing).is_null());
+            assert!(item_variant(nothing, nothing).is_null());
+            footprint(origin, 0., 1., 1., null_mut());
+            model_symbol(
+                nothing,
+                nothing,
+                nothing,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            );
+            assert_eq!(roof_z(nothing, origin), 0.);
+            assert!(roof_openings(nothing).is_null());
+            assert_eq!(roof_footprint_area(nothing), 0.);
+            assert_eq!(sheet_area(nothing, nothing), 0.);
+            assert_eq!(
+                CStr::from_ptr(deck_rail_material(nothing, null_mut())),
+                c"trim-white"
+            );
+
+            let none = null_mut::<Scene>();
+            scene_build(none);
+            object_model(none, nothing, 0.);
+            catalog_mesh(none, nothing, nothing, 0.);
+            solid_loop(none, nothing, 0., 1., 0, nothing);
+            bar_model(none, origin, v(9., 0.), 1., 0., 1., 0);
+            let mut q = SQUARE;
+            model_block(none, q.as_mut_ptr(), 0., 1., 0);
+            model_quad(none, corner, corner, corner, corner, 0);
+            cylinder_model(none, corner, corner, 1., 1., 8, 0);
+
+            let (mut lo, mut hi) = (3., 4.);
+            span_axis(null_mut(), v(1., 0.), &mut lo, &mut hi);
+            assert_eq!((lo, hi), (0., 0.));
+            span_axis(null_mut(), v(1., 0.), null_mut(), null_mut());
+            let axis = rise_axis(null_mut(), nothing, null_mut(), true);
+            assert_eq!((axis.x, axis.y), (0., 1.));
+            assert!(!overlaps_room(null_mut(), q.as_mut_ptr(), 4));
+            let mut room = Room {
+                p: null_mut(),
+                label: origin,
+                n: 0,
+                area: 0.,
+                tag: nothing,
+                edges: null_mut(),
+                standard_area: 0.,
+                bounds: Bounds::default(),
+            };
+            assert!(!overlaps_room(&mut room, null_mut(), 4));
+            assert!(!overlaps_room(&mut room, q.as_mut_ptr(), -4));
+
+            let empty = Profiles::default();
+            assert!(wall_profile(empty, nothing).items.is_null());
+            assert_eq!(
+                top_at(nothing, empty, 0., 0.),
+                wall_profile_height(PlanRef::empty(), &[], 0., 0.)
+            );
+        }
+        with_test_editor(|| {
+            let library = Library::default();
+            // SAFETY: null trees and graphs read as empty ones.
+            unsafe {
+                assert_eq!(room_offset(nothing, nothing, null_mut(), origin), 0.);
+                let mut floor = 5.;
+                let z = ceiling_at(library, nothing, nothing, null_mut(), origin, &mut floor);
+                assert_eq!((z, floor), (96., 0.));
+                assert_eq!(
+                    ceiling_at(library, nothing, nothing, null_mut(), origin, null_mut()),
+                    96.
+                );
+                assert_eq!(ceiling_peak(library, nothing, 0, null_mut(), 0), 0.);
+                assert!(measure_rooms(library, nothing, 0, null_mut()).is_null());
+                let all = build_wall_profiles(library, nothing, 0, null_mut());
+                assert!(all.items.is_null() && all.n == 0 && all.capacity == 0);
+                assert_eq!(
+                    wall_region_area(library, nothing, nothing, null_mut(), Profiles::default()),
+                    0.
+                );
+                let mut scene = Scene::default();
+                scene_build(&mut scene);
+                assert_eq!(scene.cut_index, 0);
+            }
+        });
+    }
+
+    #[test]
+    fn exported_solids_match_the_safe_ones() {
+        let (safe, _) = record(Scene::default(), |s| {
+            s.block(SQUARE, 1., 2., 7, 7);
+            s.beam(v(0., 0.), v(8., 6.), 2., 0., 3., 8);
+            s.flat_sheet(&SheetProfile::new(&SQUARE), 4., 3., 9);
+        });
+        let ring = owned_ring(SQUARE);
+        let (native, _) = record_native(Scene::default(), |scene| {
+            let (scene, mut q) = (scene.as_ptr(), SQUARE);
+            // SAFETY: the recorder lends a live scene, the corners are a
+            // local copy, and the ring outlives this draw.
+            unsafe {
+                model_block(scene, q.as_mut_ptr(), 1., 2., 7);
+                model_block(scene, null_mut(), 1., 2., 7);
+                bar_model(scene, v(0., 0.), v(8., 6.), 2., 0., 3., 8);
+                bar_model(scene, v(0., 0.), v(0., 0.), 2., 0., 3., 8);
+                let outline = ring.view().as_ptr().cast_mut();
+                solid_loop(scene, outline, 1., 4., 9, null_mut());
+                solid_loop(scene, outline, 4., 4., 9, null_mut());
+            }
+        });
+        assert_eq!(safe.faces, native.faces);
     }
 }
