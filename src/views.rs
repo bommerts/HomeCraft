@@ -1101,63 +1101,237 @@ pub unsafe extern "C" fn view_tabs_arrange(x: i32, y: i32, width: i32) {
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TilePart {
+    Heading,
+    Preview,
+}
+
+impl TilePart {
+    fn window(self, view: &View) -> *mut c_void {
+        match self {
+            Self::Heading => view.head,
+            Self::Preview => view.still,
+        }
+    }
+
+    fn set(self, view: &mut View, window: *mut c_void) {
+        match self {
+            Self::Heading => view.head = window,
+            Self::Preview => view.still = window,
+        }
+    }
+
+    fn procedure(self) -> SubclassProc {
+        match self {
+            Self::Heading => header_proc,
+            Self::Preview => tile_proc,
+        }
+    }
+
+    fn detach(self, book: &Windows, slot: i32, h: *mut c_void) {
+        if let Some(entry) = book.slot(slot) {
+            entry.update(|mut view| {
+                if self.window(&view) == h {
+                    self.set(&mut view, null_mut());
+                }
+                view
+            });
+        }
+    }
+}
+
+#[test]
+fn retiring_a_tile_detaches_only_its_current_window() {
+    let book = Windows::default();
+    let mut tabs = TabOrder::default();
+    assert!(tabs.touch(1));
+    book.tabs.set(tabs);
+    let entry = book.slot(1).unwrap();
+    let head = std::ptr::without_provenance_mut(1);
+    let preview = std::ptr::without_provenance_mut(2);
+    let install = |mut view: View| {
+        view.head = head;
+        view.still = preview;
+        view
+    };
+    entry.update(install);
+    let title = TileTarget::bind(&book, 1, TilePart::Heading, head).unwrap();
+    let camera = TileTarget::bind(&book, 1, TilePart::Preview, preview).unwrap();
+    TilePart::Preview.detach(&book, 1, head);
+    assert!(camera.current(&book));
+    TilePart::Heading.detach(&book, 1, head);
+    assert!(!title.current(&book) && camera.current(&book));
+    entry.take();
+    entry.update(install);
+    assert!(!title.current(&book) && !camera.current(&book));
+}
+
+struct TileTarget {
+    owner: TabTarget,
+    part: TilePart,
+    window: *mut c_void,
+}
+
+impl TileTarget {
+    fn bind(book: &Windows, slot: i32, part: TilePart, window: *mut c_void) -> Option<Self> {
+        let target = Self {
+            owner: book.target(slot)?,
+            part,
+            window,
+        };
+        target.current(book).then_some(target)
+    }
+
+    fn current(&self, book: &Windows) -> bool {
+        !self.window.is_null()
+            && self.owner.current(book)
+            && book
+                .snapshot(self.owner.slot)
+                .is_some_and(|view| self.part.window(&view) == self.window)
+    }
+
+    unsafe fn paint(&self, book: &Windows, msg: u32, wp: u64) {
+        let h = self.window;
+        // SAFETY: only the registered child sends WM_PAINT or WM_PRINTCLIENT.
+        // The guard ends painting on all exits, including a view replacement.
+        let Some(paint) = (unsafe { PaintSession::begin(h, msg, wp) }) else {
+            return;
+        };
+        if !self.current(book) {
+            return;
+        }
+        let mut rect = tagRECT::default();
+        if unsafe { GetClientRect(h, &mut rect) } == 0 {
+            return;
+        }
+        let dc = paint.dc();
+        match self.part {
+            TilePart::Heading => unsafe { draw_caption(dc, rect, self.owner.slot, true) },
+            TilePart::Preview => {
+                let Some(view) = book.snapshot(self.owner.slot) else {
+                    return;
+                };
+                // The snapshot retains the camera while rendering may reenter.
+                let drawn = !view.pose.view().is_null()
+                    && unsafe { paint_camera(dc, rect, view.pose.view()) };
+                if !drawn && self.current(book) {
+                    unsafe {
+                        FillRect(dc, &mut rect, GetSysColorBrush(5));
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe fn forward(&self, book: &Windows, msg: u32, wp: u64, lp: i64) {
+        let slot = self.owner.slot;
+        let mut point = tagPOINT::from_message(lp);
+        // The mouse wheel already carries screen coordinates.
+        if msg != 522 && unsafe { ClientToScreen(self.window, &mut point) } == 0 {
+            return;
+        }
+        unsafe { change_view(slot) };
+        let dest = app().gl.get();
+        if dest.is_null() || !self.current(book) || book.live.get() != slot || view_active() != slot
+        {
+            return;
+        }
+        let local = if msg == 522 {
+            lp
+        } else {
+            if unsafe { ScreenToClient(dest, &mut point) } == 0 {
+                return;
+            }
+            point.message_bits()
+        };
+        // SAFETY: the same camera owns the active GL child. The forwarded
+        // mouse messages contain only packed coordinates and button flags.
+        unsafe {
+            SendMessageW(dest, msg, wp, local);
+        }
+    }
+}
+
+/// # Safety
+/// Installed only on the matching title or camera preview child. Windows
+/// keeps its subclass frame alive during this synchronous dispatch.
+unsafe fn tile_message(
+    part: TilePart,
+    h: *mut c_void,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+    sid: u64,
+    slot: i32,
+) -> i64 {
+    let book = BOOK.with(Rc::clone);
+    if msg == 130 {
+        part.detach(&book, slot, h);
+        unsafe {
+            RemoveWindowSubclass(h, part.procedure(), sid);
+        }
+        return unsafe { DefSubclassProc(h, msg, wp, lp) };
+    }
+    let Some(target) = TileTarget::bind(&book, slot, part, h) else {
+        return unsafe { DefSubclassProc(h, msg, wp, lp) };
+    };
+    match msg {
+        20 => return 1,
+        15 | 792 => unsafe { target.paint(&book, msg, wp) },
+        513 | 515 | 519 | 516 | 522 if part == TilePart::Preview => unsafe {
+            target.forward(&book, msg, wp, lp)
+        },
+        _ if part == TilePart::Preview => return unsafe { DefSubclassProc(h, msg, wp, lp) },
+        513 | 515 => {
+            unsafe { change_view(slot) };
+            if msg == 515 && target.current(&book) && view_active() == slot {
+                unsafe { tile_views(VIEW_TABS) };
+            }
+        }
+        519 => unsafe { close_view(slot) },
+        273 if (wp >> 16) as u16 == 0 => match wp as u16 {
+            1 => {
+                unsafe { change_view(slot) };
+                if target.current(&book) && view_active() == slot {
+                    unsafe { tile_views(VIEW_TABS) };
+                }
+            }
+            2 => unsafe { close_view(slot) },
+            _ => {}
+        },
+        123 => {
+            let mut at = tagPOINT::from_message(lp);
+            if at.x == -1 && at.y == -1 && unsafe { GetCursorPos(&mut at) } == 0 {
+                return 0;
+            }
+            unsafe { view_popup(slot, at) };
+        }
+        _ => return unsafe { DefSubclassProc(h, msg, wp, lp) },
+    }
+    0
+}
+
 unsafe extern "C" fn header_proc(
     h: *mut c_void,
     msg: u32,
     wp: u64,
     lp: i64,
     sid: u64,
-    data: u64,
+    slot: u64,
 ) -> i64 {
-    let slot = data as i32;
-    if !BOOK.with(|book| book.snapshot(slot).is_some_and(|v| v.head == h)) {
-        return DefSubclassProc(h, msg, wp, lp);
-    }
-    if msg == 20u32 {
-        return 1i64;
-    }
-    if msg == 15u32 || msg == 792u32 {
-        let mut r: tagRECT = tagRECT::default();
-        GetClientRect(h, &raw mut r);
-        let Some(paint) = PaintSession::begin(h, msg, wp) else {
-            return 0;
-        };
-        let dc = paint.dc();
-        draw_caption(dc, r, slot, true);
-        return 0i64;
-    }
-    if msg == 513u32 || msg == 515u32 {
-        change_view(slot);
-        if msg == 515u32 {
-            tile_views(VIEW_TABS);
-        }
-        return 0i64;
-    }
-    if msg == 519u32 {
-        close_view(slot);
-        return 0i64;
-    }
-    if msg == 273u32 && ((((wp >> 16) & 65535u64) as u16) as i32) == 0 {
-        if (((wp & 65535u64) as u16) as i32) == 1 {
-            change_view(slot);
-            tile_views(VIEW_TABS);
-        } else if (((wp & 65535u64) as u16) as i32) == 2 {
-            close_view(slot);
-        }
-        return 0i64;
-    }
-    if msg == 123u32 {
-        let mut screen: tagPOINT = tagPOINT {
-            x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
-            y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
-        };
-        if screen.x == (-1i32) && screen.y == (-1i32) {
-            GetCursorPos(&raw mut screen);
-        }
-        view_popup(slot, screen);
-        return 0i64;
-    }
-    return DefSubclassProc(h, msg, wp, lp);
+    unsafe { tile_message(TilePart::Heading, h, msg, wp, lp, sid, slot as i32) }
+}
+
+unsafe extern "C" fn tile_proc(
+    h: *mut c_void,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+    sid: u64,
+    slot: u64,
+) -> i64 {
+    unsafe { tile_message(TilePart::Preview, h, msg, wp, lp, sid, slot as i32) }
 }
 
 unsafe fn tile_heading(slot: i32, box_: &mut tagRECT, tiled: bool) {
@@ -1279,62 +1453,6 @@ unsafe fn tile_heading(slot: i32, box_: &mut tagRECT, tiled: bool) {
     ShowWindow(h, 8);
     InvalidateRect(h, null_mut::<tagRECT>(), 0);
     box_.top += ui_px(24);
-}
-
-unsafe extern "C" fn tile_proc(
-    h: *mut c_void,
-    msg: u32,
-    wp: u64,
-    mut lp: i64,
-    sid: u64,
-    context: u64,
-) -> i64 {
-    let book = BOOK.with(Rc::clone);
-    let slot: i32 = context as i32;
-    sid;
-    let Some(entry) = book.slot(slot).filter(|s| s.get().still == h) else {
-        return DefSubclassProc(h, msg, wp, lp);
-    };
-    let view = entry.get();
-    if msg == 20u32 {
-        return 1i64;
-    }
-    if msg == 15u32 || msg == 792u32 {
-        let Some(paint) = PaintSession::begin(h, msg, wp) else {
-            return 0;
-        };
-        let dc = paint.dc();
-        let mut r: tagRECT = tagRECT::default();
-        GetClientRect(h, &raw mut r);
-        if !entry.current(&view)
-            || view.pose.view().is_null()
-            || !paint_camera(dc, r, view.pose.view())
-        {
-            FillRect(dc, &raw mut r, GetSysColorBrush(5));
-        }
-        return 0i64;
-    }
-    if msg == 513u32 || msg == 515u32 || msg == 519u32 || msg == 516u32 || msg == 522u32 {
-        let mut pt: tagPOINT = tagPOINT {
-            x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
-            y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
-        };
-        if msg != 522u32 {
-            ClientToScreen(h, &raw mut pt);
-        }
-        change_view(slot);
-        if book.live.get() == slot && view_active() == slot && !app().gl.get().is_null() {
-            if msg != 522u32 {
-                ScreenToClient(app().gl.get(), &raw mut pt);
-                lp = ((((((((pt.x as u64) & 65535u64) as u16) as u32)
-                    | (((((pt.y as u64) & 65535u64) as u16) as u32) << 16))
-                    as i32) as u32) as i64);
-            }
-            SendMessageW(app().gl.get(), msg, wp, lp);
-        }
-        return 0i64;
-    }
-    return DefSubclassProc(h, msg, wp, lp);
 }
 
 unsafe fn place(h: *mut c_void, r: tagRECT, shown: bool) {
@@ -2775,10 +2893,7 @@ unsafe extern "C" fn tab_proc(
     let Some(strip) = (unsafe { TabStrip::bind(&book, h) }) else {
         return unsafe { DefSubclassProc(h, msg, wp, lp) };
     };
-    let mut pt = tagPOINT {
-        x: i32::from(lp as i16),
-        y: i32::from((lp >> 16) as i16),
-    };
+    let mut pt = tagPOINT::from_message(lp);
     match msg {
         78 if unsafe { view_tip(lp as *mut tagNMHDR) } => return 0,
         512 if strip.moved(pt, wp) => return 0,

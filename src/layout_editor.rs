@@ -5308,13 +5308,6 @@ unsafe extern "C" fn canvas_proc(
     unsafe { DefSubclassProc(h, msg, wp, lp) }
 }
 
-fn message_point(lp: i64) -> tagPOINT {
-    tagPOINT {
-        x: i32::from(lp as i16),
-        y: i32::from((lp >> 16) as i16),
-    }
-}
-
 fn cursor_point() -> Option<tagPOINT> {
     let mut point = tagPOINT::default();
     // SAFETY: only the local point is written. A disconnected input
@@ -5411,7 +5404,7 @@ unsafe fn sheet_context(e: &mut SheetEditor, screen: tagPOINT) {
 /// Only the registered canvas subclass may dispatch these messages.
 /// Forward unhandled payloads only while their originating window lives.
 unsafe fn sheet_input(e: &mut SheetEditor, h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let pt = message_point(lp);
+    let pt = tagPOINT::from_message(lp);
     let px = v(f64::from(pt.x), f64::from(pt.y));
     if matches!(msg, 512..=526 | 123 | 32) {
         let Some(rect) = e.window().and_then(|window| window.child_client(25)) else {
@@ -5867,7 +5860,7 @@ fn sheet_controls_ignore_unused_ids_and_preserve_signed_screen_coordinates() {
     assert_eq!(workspace_sheet_action(LY_OUTLINE), None);
     assert_eq!(workspace_sheet_action(LY_PLAN_PDF), None);
     assert_eq!(workspace_sheet_action(DELETE_ITEM), Some(LY_REMOVE));
-    let p = message_point(0x8000ffff);
+    let p = tagPOINT::from_message(0x8000ffff);
     assert_eq!((p.x, p.y), (-1, -32768));
 }
 

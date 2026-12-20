@@ -827,6 +827,32 @@ pub struct AppPart3 {
     pub normal: V,
     pub base: f64,
 }
+impl tagPOINT {
+    /// Mouse messages carry signed 16-bit coordinates in the low two
+    /// words, including negative positions on secondary monitors.
+    pub(crate) fn from_message(value: i64) -> Self {
+        Self {
+            x: i32::from(value as i16),
+            y: i32::from((value >> 16) as i16),
+        }
+    }
+
+    pub(crate) fn message_bits(self) -> i64 {
+        i64::from(self.x as u16) | (i64::from(self.y as u16) << 16)
+    }
+}
+
+#[test]
+fn window_mouse_messages_keep_both_signed_words() {
+    for x in [-32768, -1250, -1, 0, 100, 32767] {
+        for y in [-32768, -655, -1, 0, 123, 32767] {
+            let point = tagPOINT { x, y };
+            let result = tagPOINT::from_message(point.message_bits());
+            assert_eq!((result.x, result.y), (x, y));
+        }
+    }
+}
+
 #[inline]
 pub extern "C" fn ui_dpi() -> i32 {
     if !editor_available() {

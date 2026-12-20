@@ -1192,13 +1192,6 @@ unsafe fn handle_drag(h: *mut c_void, msg: u32, pt: tagPOINT) -> bool {
     true
 }
 
-fn message_point(lp: i64) -> tagPOINT {
-    tagPOINT {
-        x: lp as i16 as i32,
-        y: (lp >> 16) as i16 as i32,
-    }
-}
-
 unsafe extern "C" fn sash_proc(
     h: *mut c_void,
     msg: u32,
@@ -1222,7 +1215,7 @@ unsafe extern "C" fn sash_proc(
     let Some(index) = index else {
         return DefSubclassProc(h, msg, wp, lp);
     };
-    let mut pt = message_point(lp);
+    let mut pt = tagPOINT::from_message(lp);
     if msg == 513 || msg == 512 {
         MapWindowPoints(h, app().main.get(), &mut pt, 1);
         if msg == 513 && dock.current(ticket) {
@@ -1265,7 +1258,7 @@ unsafe extern "C" fn dock_drag(
     let Some(f) = dock.frame(ticket, |f| f.title == h || f.tabs == h) else {
         return DefSubclassProc(h, msg, wp, lp);
     };
-    let mut pt = message_point(lp);
+    let mut pt = tagPOINT::from_message(lp);
     if msg == 123 {
         let p = if pt.x == -1 && pt.y == -1 {
             GetCursorPos(&mut pt);
@@ -1472,10 +1465,7 @@ unsafe extern "C" fn rail_proc(
         InvalidateRect(h, null_mut::<tagRECT>(), 0);
     }
     if msg == 123u32 {
-        let mut pt: tagPOINT = tagPOINT {
-            x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
-            y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
-        };
+        let mut pt: tagPOINT = tagPOINT::from_message(lp);
         if pt.x == (-1i32) && pt.y == (-1i32) {
             pt = tagPOINT::default();
             ClientToScreen(h, &raw mut pt);

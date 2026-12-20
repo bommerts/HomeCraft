@@ -3486,6 +3486,10 @@ static void view_commands(void) {
     CHECK(GetPixel(dc, 5, 5) != CLR_INVALID);
     SelectObject(dc, old);
     CHECK(DeleteObject(bmp) && DeleteDC(dc));
+    CHECK(DestroyWindow(other));
+    view_arrange((RECT){2, 10, 802, 610});
+    other = tile_title(false);
+    CHECK(IsWindow(other) && GetDlgItem(other, 2) && view_live() == orbit);
     SendMessageW(other, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(5, 6));
     CHECK(view_active() == orbit && app.tiled);
     choose_popup(head, L"Tile Horizontally");

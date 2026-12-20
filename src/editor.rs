@@ -5465,10 +5465,8 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         return;
     }
     let h = PointerDispatch::current().window;
-    let pixel: V = v(
-        (((((pos as u64) & 65535u64) as u16) as i16) as i32) as f64,
-        ((((((pos as u64) >> 16) & 65535u64) as u16) as i16) as i32) as f64,
-    );
+    let point = tagPOINT::from_message(pos);
+    let pixel = v(f64::from(point.x), f64::from(point.y));
     if app().view.get() != PLAN_VIEW
         && msg == 513u32
         && (solar_drag(app().mouse_nav.get()) as i32) != 0
