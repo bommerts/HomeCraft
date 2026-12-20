@@ -2809,6 +2809,18 @@ unsafe fn replace_tool_options(next: Option<json::Owned>) {
     std::mem::drop(unsafe { json::Owned::take_root(previous) });
 }
 
+/// # Safety
+/// The editor thread owns the tool and drawing. Do not keep any editor
+/// borrows across the host call. A nested selection invalidates this request.
+pub(crate) unsafe fn switch_tool(base: i32) -> bool {
+    if !editor_available() {
+        return false;
+    }
+    let pending = ToolChange::next();
+    unsafe { set_tool(base) };
+    pending.selected(base)
+}
+
 /// Retain ownership until the host has completed the intended activation.
 /// In particular, an intervening activation with the same base tool wins.
 unsafe fn begin_tool(

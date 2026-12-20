@@ -7208,6 +7208,14 @@ static int shared_block_name(HWND h) {
     inspector_change(h, 0, L"  Section mark   ");
     return IDOK;
 }
+static int replace_definition_while_renaming(HWND h) {
+    shared_block_name(h);
+    Json *defs = get(plan(), "cadBlockDefs");
+    Json *replacement = copy(at(defs, 0));
+    remove_at(defs, 0);
+    push(defs, replacement);
+    return IDOK;
+}
 static int size_block(HWND h) {
     inspector_page(h, L"Block");
     check_combo_value(h, 0, L"Section mark");
@@ -7255,6 +7263,11 @@ static void block_commands(void) {
     command(CAD_MAKE_BLOCK);
     Json *defs = get(p, "cadBlockDefs"), *blocks = get(p, "cadBlocks"), *b = app.sel;
     CHECK(count(defs) == 1 && count(blocks) == 1 && is(at(defs, 0), "name", "Block 1"));
+    expect_choice(L"CAD Block Management", L"Block 1");
+    expect_choice(L"Manage CAD Block", L"Rename");
+    expect_inspector(L"Rename CAD Block", replace_definition_while_renaming);
+    command(CAD_BLOCKS);
+    CHECK(count(defs) == 1 && is(at(defs, 0), "name", "Block 1"));
     expect_choice(L"CAD Block Management", L"Block 1");
     expect_choice(L"Manage CAD Block", L"Rename");
     expect_inspector(L"Rename CAD Block", shared_block_name);

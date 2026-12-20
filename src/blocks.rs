@@ -878,180 +878,263 @@ pub unsafe extern "C" fn cad_block_spec(o: *mut Json) -> bool {
     return true;
 }
 
+/// # Safety
+/// Use the active editor on its owner thread. The target can be replaced
+/// during snapping or the return to the selection tool.
 #[no_mangle]
 pub unsafe extern "C" fn cad_block_click(p: V) -> bool {
-    if app().variant.get() != CAD_INSERT_BLOCK {
+    if !on_editor_thread() || app().variant.get() != CAD_INSERT_BLOCK {
         return false;
     }
-    let def: *mut Json = find_id(
-        get(plan(), c"cadBlockDefs".as_ptr().cast_mut()),
-        text(app().tool_options.get(), c"def".as_ptr().cast_mut()),
-    );
-    if def.is_null() {
-        set_tool(SELECT_TOOL);
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return true;
+    };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let options = unsafe { PlanRef::from_raw(app().tool_options.get()) };
+    let def = drawing.field(c"cadBlockDefs").find_id(options.text(c"def"));
+    let Some(target) = DrawingRow::capture(drawing, c"cadBlockDefs", def.as_ptr().cast_mut())
+    else {
+        unsafe { set_tool(SELECT_TOOL) };
+        return true;
+    };
+    let key = def.id().to_owned();
+    let floor = drawing
+        .field(c"levels")
+        .at(app().level.get())
+        .id()
+        .to_owned();
+    let q = unsafe { snap_position(p, false, keydown(17), keydown(83), keydown(16)) };
+    if app().variant.get() != CAD_INSERT_BLOCK
+        || !unsafe { mark.current() && switch_tool(SELECT_TOOL) && mark.current() }
+    {
         return true;
     }
-    let q: V = snap_position(p, false, keydown(17), keydown(83), keydown(16));
-    let block: *mut Json = cad_insert(plan(), def, level_id(), q);
-    set_tool(SELECT_TOOL);
-    select_one(block);
-    changed((block != (null_mut::<c_void>() as *mut Json)));
-    return true;
+    if target
+        .locate(unsafe { PlanRef::from_raw(plan()) })
+        .is_none()
+    {
+        return true;
+    }
+    let index = insert_block(unsafe { PlanEdit::from_raw(plan()) }, &key, &floor, q);
+    app().clear_selection();
+    if let Some(index) = index {
+        unsafe {
+            select_placed(&[PlacedRow {
+                group: c"cadBlocks",
+                index,
+            }])
+        };
+    }
+    unsafe { changed(index.is_some()) };
+    true
 }
 
-unsafe fn uses(def: *mut Json) -> i32 {
-    let blocks: *mut Json = get(plan(), c"cadBlocks".as_ptr().cast_mut());
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(blocks) {
-            if is(at(blocks, i), c"def".as_ptr().cast_mut(), id(def)) {
-                n += 1;
-            }
-            i += 1;
-        }
+fn uses(drawing: PlanRef<'_>, key: &CStr) -> usize {
+    drawing
+        .field(c"cadBlocks")
+        .children()
+        .filter(|row| row.is(c"def", key))
+        .count()
+}
+
+fn definition_choices(drawing: PlanRef<'_>) -> Vec<ListChoice> {
+    let defs = drawing.field(c"cadBlockDefs");
+    (0..defs.count())
+        .map(|i| {
+            let definition = defs.at(i);
+            let detail = CString::new(format!(
+                "{} shapes, {} text notes, {} instances",
+                definition.field(c"shapes").count(),
+                definition.field(c"texts").count(),
+                uses(drawing, definition.id())
+            ))
+            .expect("counts are numeric");
+            ListChoice::new(definition.text(c"name"), &detail, i, true)
+        })
+        .collect()
+}
+
+fn block_actions(unused: bool) -> ChoicePrompt {
+    let mut actions = vec![
+        ListChoice::new(c"Insert", c"Place another instance of this block.", 0, true),
+        ListChoice::new(
+            c"Rename",
+            c"Change the name for all instances in this plan.",
+            1,
+            true,
+        ),
+        ListChoice::new(
+            c"Select all on this floor",
+            c"Select all instances on the current floor.",
+            2,
+            true,
+        ),
+    ];
+    if unused {
+        actions.push(ListChoice::new(
+            c"Delete unused definition",
+            c"Remove this unused block from the plan.",
+            3,
+            true,
+        ));
     }
-    return n;
+    ChoicePrompt::new(
+        wide_str!("Manage CAD Block"),
+        actions,
+        0,
+        wide_str!("Apply"),
+    )
+}
+
+fn block_instances(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    key: &CStr,
+    level: i32,
+) -> Vec<PlacedRow> {
+    let floor = drawing.field(c"levels").at(level).id();
+    let blocks = drawing.field(c"cadBlocks");
+    (0..blocks.count())
+        .filter(|&index| {
+            let row = blocks.at(index);
+            row.is(c"levelId", floor)
+                && row.is(c"def", key)
+                && !group_locked(library, drawing, c"cadBlocks", row)
+        })
+        .take(4096)
+        .map(|index| PlacedRow {
+            group: c"cadBlocks",
+            index,
+        })
+        .collect()
+}
+
+fn checked_block_name(value: &CStr) -> Option<CString> {
+    let name = trimmed_name(value);
+    (!name.is_empty() && name.to_bytes().len() < 4096).then_some(name)
+}
+
+unsafe fn rename_block(mark: &PropertyMark, target: DrawingRow) {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(index) = target.locate(drawing) else {
+        return;
+    };
+    let Some(mut draft) = drawing.field(c"cadBlockDefs").at(index).duplicate() else {
+        return;
+    };
+    let mut form = PropertyForm::new(wide_str!("Rename CAD Block"));
+    form.add(
+        PropertyTarget::Item,
+        draft.view(),
+        c"name",
+        wide_str!("Name"),
+        LABEL,
+    );
+    if !unsafe { form.edit_private(draft.edit()) } || !unsafe { mark.current() } {
+        return;
+    }
+    let Some(index) = target.locate(unsafe { PlanRef::from_raw(plan()) }) else {
+        return;
+    };
+    let Some(name) = checked_block_name(draft.view().text(c"name")) else {
+        unsafe { notice(wide_ptr!("Enter a block name.")) };
+        return;
+    };
+    unsafe { PlanEdit::from_raw(plan()) }
+        .field(c"cadBlockDefs")
+        .at(index)
+        .set_text(c"name", &name);
+    unsafe { changed(true) };
 }
 
 unsafe fn block_manager(insert: bool) {
-    let defs: *mut Json = get(plan(), c"cadBlockDefs".as_ptr().cast_mut());
-    if count(defs) == 0 {
-        notice(wide_ptr!(
-            "Select at least two CAD objects or text notes and choose Make CAD Block first."
-        ));
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
+    };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let entries = definition_choices(drawing);
+    if entries.is_empty() {
+        unsafe {
+            notice(wide_ptr!(
+                "Select at least two CAD objects or text notes and choose Make CAD Block first."
+            ))
+        };
         return;
     }
-    let mut rows: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < count(defs) {
-            {
-                let d: *mut Json = at(defs, i);
-                let mut detail: [i8; 192] = [0; 192];
-                snprintf(
-                    &raw mut detail as *mut i8,
-                    size_of::<[i8; 192]>(),
-                    c"%d shapes, %d text notes, %d instances"
-                        .as_ptr()
-                        .cast_mut(),
-                    count(get(d, c"shapes".as_ptr().cast_mut())),
-                    count(get(d, c"texts".as_ptr().cast_mut())),
-                    uses(d),
-                );
-                list_row(
-                    rows,
-                    text(d, c"name".as_ptr().cast_mut()),
-                    &raw mut detail as *mut i8,
-                );
-            }
-            i += 1;
-        }
-    }
-    let pick0: i32 = ChoicePrompt::read(
-        if (insert as i32) != 0 {
+    // Record addresses for equality checks only. An identical replacement
+    // does not grant permission to rename, insert or delete the new row.
+    let identities: Vec<_> = drawing
+        .field(c"cadBlockDefs")
+        .children()
+        .map(|row| row.as_ptr().cast_mut())
+        .collect();
+    let prompt = ChoicePrompt::new(
+        if insert {
             wide_str!("Insert CAD Block")
         } else {
             wide_str!("CAD Block Management")
         },
-        PlanRef::from_raw(rows),
+        entries,
         0,
-        if (insert as i32) != 0 {
+        if insert {
             wide_str!("Insert")
         } else {
             wide_str!("Manage")
         },
-    )
-    .show(null_mut::<c_void>());
-    drop(rows);
-    if pick0 < 0 {
+    );
+    let pick = unsafe { prompt.show(null_mut()) };
+    let Some(&identity) = identities.get(pick as usize) else {
+        return;
+    };
+    if !unsafe { mark.current() } {
         return;
     }
-    let d: *mut Json = at(defs, pick0);
-    if !insert {
-        rows = node(ARRAY);
-        list_row(
-            rows,
-            c"Insert".as_ptr().cast_mut(),
-            c"Place another instance of this block.".as_ptr().cast_mut(),
-        );
-        list_row(
-            rows,
-            c"Rename".as_ptr().cast_mut(),
-            c"Change the name for all instances in this plan."
-                .as_ptr()
-                .cast_mut(),
-        );
-        list_row(
-            rows,
-            c"Select all on this floor".as_ptr().cast_mut(),
-            c"Select all instances on the current floor."
-                .as_ptr()
-                .cast_mut(),
-        );
-        if uses(d) == 0 {
-            list_row(
-                rows,
-                c"Delete unused definition".as_ptr().cast_mut(),
-                c"Remove this unused block from the plan."
-                    .as_ptr()
-                    .cast_mut(),
-            );
-        }
-        let action: i32 = ChoicePrompt::read(
-            wide_str!("Manage CAD Block"),
-            PlanRef::from_raw(rows),
-            0,
-            wide_str!("Apply"),
-        )
-        .show(null_mut::<c_void>());
-        drop(rows);
-        if action == 1 {
-            let draft: *mut Json = copy(d);
-            let mut form = PropertyForm::new(wide_str!("Rename CAD Block"));
-            form.add(
-                PropertyTarget::Item,
-                PlanRef::from_raw(draft),
-                c"name",
-                wide_str!("Name"),
-                LABEL,
-            );
-            if form.edit_private(PlanEdit::from_raw(draft)) {
-                if save_block_name(d, text(draft, c"name".as_ptr().cast_mut())) {
-                    changed(true);
-                } else {
-                    notice(wide_ptr!("Enter a block name."));
-                }
-            }
-            drop(draft);
-        } else if action == 2 {
-            select_one(null_mut::<Json>());
-            let a: *mut Json = get(plan(), c"cadBlocks".as_ptr().cast_mut());
-            {
-                let mut i: i32 = 0;
-                while i < count(a) {
-                    if (here(at(a, i)) as i32) != 0
-                        && (is(at(a, i), c"def".as_ptr().cast_mut(), id(d)) as i32) != 0
-                        && !item_locked(at(a, i))
-                    {
-                        toggle_selection(at(a, i));
-                    }
-                    i += 1;
-                }
-            }
-            update_ui();
-            redraw();
-        } else if action == 3 && uses(d) == 0 {
-            remove_at(defs, pick0);
-            changed(true);
-        }
-        if action != 0 {
-            return;
-        }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(target) = DrawingRow::capture(drawing, c"cadBlockDefs", identity) else {
+        return;
+    };
+    if target.locate(drawing) != Some(pick) {
+        return;
     }
-    let opts: *mut Json = node(OBJECT);
-    setstr(opts, c"def".as_ptr().cast_mut(), id(d));
-    start_variant(LINE_TOOL, CAD_INSERT_BLOCK, opts);
+    let key = drawing.field(c"cadBlockDefs").at(pick).id().to_owned();
+    let action = if insert {
+        0
+    } else {
+        let prompt = block_actions(uses(drawing, &key) == 0);
+        unsafe { prompt.show(null_mut()) }
+    };
+    if action < 0 || !unsafe { mark.current() } {
+        return;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(index) = target.locate(drawing) else {
+        return;
+    };
+    match action {
+        0 => {
+            let mut options = json::Owned::empty_object();
+            options.edit().set_text(c"def", &key);
+            unsafe { begin_variant(LINE_TOOL, CAD_INSERT_BLOCK, Some(options)) };
+        }
+        1 => unsafe { rename_block(&mark, target) },
+        2 => {
+            let library = unsafe { PlanRef::from_raw(scene_library().data) };
+            let instances = block_instances(library, drawing, &key, app().level.get());
+            app().clear_selection();
+            unsafe {
+                select_placed(&instances);
+                update_ui();
+                redraw();
+            }
+        }
+        3 if uses(drawing, &key) == 0 => {
+            unsafe { PlanEdit::from_raw(plan()) }
+                .field(c"cadBlockDefs")
+                .remove(index);
+            unsafe { changed(true) };
+        }
+        _ => {}
+    }
 }
 
 #[no_mangle]
