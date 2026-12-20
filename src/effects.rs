@@ -200,8 +200,142 @@ fn light_sky(sky: &mut Sky, elevation: f64, risen: bool, shadows: bool) {
     );
 }
 
+/// A frame or render job owns the decoded picture independently of the
+/// editor cache. The Sky header contains scalar lighting only. Native
+/// image fields are filled only when ownership passes to C.
+#[derive(Default)]
+pub(crate) struct SceneSky {
+    light: Sky,
+    picture: Option<std::sync::Arc<Backdrop>>,
+}
+
+impl SceneSky {
+    pub(crate) fn light(&self) -> &Sky {
+        &self.light
+    }
+
+    pub(crate) fn follow(&mut self, source: Sunlight) {
+        self.light.tint = source.tint;
+        self.light.sun = source.direction;
+    }
+
+    pub(crate) fn shade(&self) -> SkyShade<'_> {
+        let image = self.picture.as_ref().and_then(|data| data.image());
+        SkyShade::from_picture(&self.light, image)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plain(background: u32) -> Self {
+        Self {
+            light: Sky {
+                background,
+                ..Default::default()
+            },
+            picture: None,
+        }
+    }
+
+    fn native(self) -> Sky {
+        self.picture
+            .map_or(self.light, |picture| picture.native(self.light))
+    }
+}
+
+/// Copy the selected asset before entering COM. No drawing, camera or
+/// render settings have to remain borrowed by the decoder.
+pub(crate) struct SkyRequest {
+    light: Sky,
+    picture: Option<BackdropRequest>,
+}
+impl SkyRequest {
+    pub(crate) fn load(self) -> SceneSky {
+        SceneSky {
+            light: self.light,
+            picture: self.picture.map(BackdropRequest::load),
+        }
+    }
+}
+
+pub(crate) fn sky_request(
+    drawing: PlanRef<'_>,
+    mut options: PlanEdit<'_>,
+    camera: PlanRef<'_>,
+    forward: V3,
+    picture: bool,
+) -> SkyRequest {
+    let source = scene_sun(options.view(), drawing, forward);
+    source.apply(options.reborrow());
+    prepare_sky(drawing, options.view(), camera, source, picture)
+}
+
+fn prepare_sky(
+    drawing: PlanRef<'_>,
+    options: PlanRef<'_>,
+    camera: PlanRef<'_>,
+    source: Sunlight,
+    picture: bool,
+) -> SkyRequest {
+    let mut sky = Sky {
+        rotation: options.num(c"backdropRotation") / 360.,
+        clouds: options.num(c"clouds"),
+        sphere: options.flag(c"backdropSpherical"),
+        sun: source.direction,
+        tint: source.tint,
+        ..Default::default()
+    };
+    let risen = source.state >= 0;
+    let elevation = if risen {
+        clamp(sky.sun.y, -1., 1.).asin() * 180. / std::f64::consts::PI
+    } else {
+        -90.
+    };
+    let section = camera.has(c"section");
+    sky.day = if section && risen {
+        1.
+    } else {
+        smooth((elevation + 6.) / 14.)
+    };
+    let location = options.field(c"_location");
+    let north = if location.is_null() {
+        drawing.settings()
+    } else {
+        location
+    }
+    .num(c"northAngle");
+    let mut az = options.number(c"moonAzimuth", -1.);
+    if az < 0. {
+        az = sky.sun.x.atan2(-sky.sun.z) * 180. / std::f64::consts::PI - north + 180.;
+    }
+    sky.moon = sun_vector(v(az, options.number(c"moonElevation", 38.)), north);
+    light_sky(&mut sky, elevation, risen, options.flag(c"shadows"));
+    let custom = camera.is(c"backdrop", c"custom");
+    let fixed = custom || camera.is(c"backdrop", c"plan") || section;
+    sky.sky = !fixed && options.is(c"backdrop", c"sky") && !camera.is(c"kind", c"orthographic");
+    sky.background = if custom {
+        parse_color(camera.text(c"backdropColor").to_bytes(), true).unwrap_or(0xffffff)
+    } else if fixed {
+        0xffffff
+    } else {
+        parse_color(options.text(c"backgroundColor").to_bytes(), true)
+            .unwrap_or_else(|| pack(sky.horizon))
+    };
+    let picture = if !fixed && picture && options.is(c"backdrop", c"image") {
+        let asset = drawing
+            .field(c"renderBackdrops")
+            .find_id(options.text(c"backdropImage"));
+        BackdropRequest::capture(asset)
+    } else {
+        None
+    };
+    SkyRequest {
+        light: sky,
+        picture,
+    }
+}
+
 /// # Safety
-/// The JSON pointers must be null or live trees, and `s` must be writable.
+/// Supply a fresh writable sky, readable drawing and camera, and writable
+/// options, or null. Free a populated sky with sky_free before reuse.
 #[no_mangle]
 pub unsafe extern "C" fn sky_build(
     s: *mut Sky,
@@ -211,99 +345,26 @@ pub unsafe extern "C" fn sky_build(
     forward: V3,
     picture: bool,
 ) {
-    let mut sky = Sky {
-        rotation: num(o, c"backdropRotation".as_ptr().cast_mut()) / 360.0,
-        clouds: num(o, c"clouds".as_ptr().cast_mut()),
-        sphere: flag(o, c"backdropSpherical".as_ptr().cast_mut()),
-        ..zeroed()
-    };
-    let light = scene_sun(o, p, forward);
-    sky.sun = light.direction;
-    sky.tint = light.tint;
-    let risen = light.state >= 0;
-    let elevation = if risen {
-        (clamp(sky.sun.y, -1.0, 1.0).asin() * 180.0) / 3.141592653589793
-    } else {
-        -90.0
-    };
-    let section = !get(cam, c"section".as_ptr().cast_mut()).is_null();
-    sky.day = smooth((elevation + 6.0) / 14.0);
-    if section && risen {
-        sky.day = 1.0;
-    }
-    let location = get(o, c"_location".as_ptr().cast_mut());
-    let north = num(
-        if location.is_null() {
-            settings(p)
-        } else {
-            location
-        },
-        c"northAngle".as_ptr().cast_mut(),
-    );
-    let mut az = number(o, c"moonAzimuth".as_ptr().cast_mut(), -1.0);
-    if az < 0.0 {
-        az = ((sky.sun.x.atan2(-sky.sun.z) * 180.0) / 3.141592653589793 - north) + 180.0;
-    }
-    sky.moon = sun_vector(
-        v(az, number(o, c"moonElevation".as_ptr().cast_mut(), 38.0)),
-        north,
-    );
-    light_sky(
-        &mut sky,
-        elevation,
-        risen,
-        flag(o, c"shadows".as_ptr().cast_mut()),
-    );
-    sky.background = color(
-        text(o, c"backgroundColor".as_ptr().cast_mut()),
-        pack(sky.horizon),
-    );
-    sky.sky = is(
-        o,
-        c"backdrop".as_ptr().cast_mut(),
-        c"sky".as_ptr().cast_mut(),
-    ) && !is(
-        cam,
-        c"kind".as_ptr().cast_mut(),
-        c"orthographic".as_ptr().cast_mut(),
-    );
-    let custom = is(
-        cam,
-        c"backdrop".as_ptr().cast_mut(),
-        c"custom".as_ptr().cast_mut(),
-    );
-    if custom
-        || is(
-            cam,
-            c"backdrop".as_ptr().cast_mut(),
-            c"plan".as_ptr().cast_mut(),
-        )
-        || section
-    {
-        sky.sky = false;
-        sky.background = if custom {
-            color(text(cam, c"backdropColor".as_ptr().cast_mut()), 0xffffff)
-        } else {
-            0xffffff
-        };
-        *s = sky;
+    if s.is_null() {
         return;
     }
-    *s = sky;
-    if picture
-        && is(
-            o,
-            c"backdrop".as_ptr().cast_mut(),
-            c"image".as_ptr().cast_mut(),
+    // SAFETY: separate the reads from the edit in case the options are
+    // part of the supplied drawing. No tree view survives into decoding.
+    let request = unsafe {
+        let source = scene_sun(PlanRef::from_raw(o), PlanRef::from_raw(p), forward);
+        source.apply(PlanEdit::from_raw(o));
+        prepare_sky(
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(o),
+            PlanRef::from_raw(cam),
+            source,
+            picture,
         )
-    {
-        let asset = find_id(
-            get(p, c"renderBackdrops".as_ptr().cast_mut()),
-            text(o, c"backdropImage".as_ptr().cast_mut()),
-        );
-        if !asset.is_null() {
-            backdrop_image(s, asset);
-        }
+    };
+    let sky = request.load().native();
+    // SAFETY: the caller provides one output slot for the owned sky.
+    unsafe {
+        s.write(sky);
     }
 }
 
@@ -410,19 +471,31 @@ impl<'a> SkyShade<'a> {
     /// # Safety
     /// `s.pixels` must be null or hold `s.w * s.h` initialized pixels that stay
     /// allocated and unchanged for `'a`.
-    pub(crate) unsafe fn new(s: &'a Sky) -> Self {
-        let image = if s.pixels.is_null() || s.w <= 0 || s.h <= 0 {
+    unsafe fn native(s: &'a Sky) -> Self {
+        let picture = if s.pixels.is_null() || !s.pixels.is_aligned() {
             None
         } else {
-            (s.w as usize).checked_mul(s.h as usize).map(|n| SkyImage {
-                pixels: core::slice::from_raw_parts(s.pixels, n),
-                w: s.w,
-                h: s.h,
-                sphere: s.sphere,
-                hdr: s.hdr,
-                background: s.background,
+            gl::pixel_count(s.w, s.h).map(|n| {
+                // SAFETY: the caller guarantees the entire native buffer
+                // is initialized and readable until this shade is dropped.
+                let pixels = unsafe { std::slice::from_raw_parts(s.pixels, n) };
+                (pixels, s.w, s.h, s.hdr)
             })
         };
+        Self::from_picture(s, picture)
+    }
+
+    fn from_picture(s: &Sky, picture: Option<(&'a [u32], i32, i32, bool)>) -> Self {
+        let image = picture.and_then(|(pixels, w, h, hdr)| {
+            (gl::pixel_count(w, h)? == pixels.len()).then_some(SkyImage {
+                pixels,
+                w,
+                h,
+                hdr,
+                sphere: s.sphere,
+                background: s.background,
+            })
+        });
         SkyShade {
             image,
             sun: s.sun,
@@ -527,7 +600,11 @@ impl<'a> SkyShade<'a> {
 /// `s` must point to a live sky whose picture, if any, matches its size.
 #[no_mangle]
 pub unsafe extern "C" fn sky_color(s: *mut Sky, ray: V3, u: f64, v0: f64) -> V3 {
-    SkyShade::new(&*s).color(ray, u, v0)
+    let Some(sky) = (unsafe { s.as_ref() }) else {
+        return V3::default();
+    };
+    // SAFETY: the native owner keeps the pixels live throughout sampling.
+    unsafe { SkyShade::native(sky) }.color(ray, u, v0)
 }
 
 /// # Safety
@@ -543,7 +620,7 @@ pub(crate) fn tone_mapping(options: PlanRef<'_>) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn film_type(o: *mut Json) -> i32 {
-    tone_mapping(PlanRef::from_raw(o))
+    tone_mapping(unsafe { PlanRef::from_raw(o) })
 }
 
 fn hable(x: f64) -> f64 {
@@ -1429,6 +1506,44 @@ pub unsafe extern "C" fn render_effects(
     sky: *mut Sky,
     rebuilt: bool,
 ) {
+    let Some(sky) = (unsafe { sky.as_ref() }) else {
+        return;
+    };
+    // SAFETY: these native inputs and their images remain live through
+    // the final worker join and upload.
+    unsafe {
+        apply_effects(
+            PlanRef::from_raw(o),
+            PlanRef::from_raw(camera),
+            sky,
+            SkyShade::native(sky),
+            rebuilt,
+        );
+    }
+}
+
+/// # Safety
+/// Keep the drawing and active scene available for shadow generation.
+pub(crate) unsafe fn view_effects(
+    options: PlanRef<'_>,
+    camera: PlanRef<'_>,
+    sky: &SceneSky,
+    rebuilt: bool,
+) {
+    // SAFETY: the effect pass only reads these views. Workers borrow the
+    // picture directly from the scene and finish before returning.
+    unsafe {
+        apply_effects(options, camera, sky.light(), sky.shade(), rebuilt);
+    }
+}
+
+unsafe fn apply_effects(
+    o: PlanRef<'_>,
+    camera: PlanRef<'_>,
+    sky: &Sky,
+    picture: SkyShade<'_>,
+    rebuilt: bool,
+) {
     let width = app().width.get();
     let height = app().height.get();
     let mode = app().mode.get();
@@ -1449,12 +1564,11 @@ pub unsafe extern "C" fn render_effects(
     if proj[0] == 0.0 || proj[5] == 0.0 {
         return;
     }
-    let sky = &*sky;
     // The frame retains its own map through both passes. Invalidation during
     // a nested redraw only removes the cache's copy of the reference.
     let cached = if sky.casts && mode != R_HAND && mode != R_GLASS && app().view.get() != FRAME_VIEW
     {
-        Some(frame_shadow(camera, sky.key, rebuilt))
+        Some(unsafe { frame_shadow(camera.as_ptr().cast_mut(), sky.key, rebuilt) })
     } else {
         if rebuilt {
             effects_reset();
@@ -1463,18 +1577,18 @@ pub unsafe extern "C" fn render_effects(
     };
     let shade = cached.as_ref().map(|entry| entry.map.shade());
     let shadow = if shade.is_some() {
-        num(o, c"shadowIntensity".as_ptr().cast_mut())
+        o.num(c"shadowIntensity")
     } else {
         0.
     };
-    let ortho = orthographic_view();
-    let lines: DrawingEdges = drawing_edges(mode, o);
+    let ortho = unsafe { orthographic_view() };
+    let lines: DrawingEdges = edge_style(mode, o);
     let (light, dark) = if mode == R_DUO {
         (c"duoLight", c"duoDark")
     } else {
         (c"warmColor", c"coolColor")
     };
-    let hue = (num(o, c"hue".as_ptr().cast_mut()) * 3.141592653589793) / 180.0;
+    let hue = (o.num(c"hue") * 3.141592653589793) / 180.0;
     let mut f = Effects {
         width,
         height,
@@ -1484,55 +1598,55 @@ pub unsafe extern "C" fn render_effects(
         model,
         key: sky.key,
         shadow,
-        ao: if flag(o, c"ao".as_ptr().cast_mut()) || mode == CLAY {
-            num(o, c"aoIntensity".as_ptr().cast_mut())
+        ao: if o.flag(c"ao") || mode == CLAY {
+            o.num(c"aoIntensity")
         } else {
             0.0
         },
-        bloom: if flag(o, c"bloom".as_ptr().cast_mut()) && mode != LINE_MODE && mode != R_TECH {
-            num(o, c"bloomStrength".as_ptr().cast_mut())
+        bloom: if o.flag(c"bloom") && mode != LINE_MODE && mode != R_TECH {
+            o.num(c"bloomStrength")
         } else {
             0.0
         },
-        focus: num(o, c"focusDistance".as_ptr().cast_mut()),
-        aperture: if flag(o, c"dof".as_ptr().cast_mut()) && !ortho {
-            24.0 / fmax(0.5, num(o, c"fStop".as_ptr().cast_mut()))
+        focus: o.num(c"focusDistance"),
+        aperture: if o.flag(c"dof") && !ortho {
+            24.0 / fmax(0.5, o.num(c"fStop"))
         } else {
             0.0
         },
-        cue: num(o, c"depthOpacity".as_ptr().cast_mut()),
-        start: num(o, c"depthStart".as_ptr().cast_mut()),
-        end: num(o, c"depthEnd".as_ptr().cast_mut()),
+        cue: o.num(c"depthOpacity"),
+        start: o.num(c"depthStart"),
+        end: o.num(c"depthEnd"),
         edge: if gl::DisplayList::Features.available() && !app().feature_limited.get() {
             0.0
         } else {
             lines.alpha
         },
-        paper: num(o, c"watercolorGrain".as_ptr().cast_mut()),
+        paper: o.num(c"watercolorGrain"),
         bleed: if mode == R_WATER {
-            num(o, c"watercolorBleed".as_ptr().cast_mut()) * 2.4
+            o.num(c"watercolorBleed") * 2.4
         } else {
             0.0
         },
-        light_mix: num(o, c"warmBlend".as_ptr().cast_mut()),
-        dark_mix: num(o, c"coolBlend".as_ptr().cast_mut()),
-        tone_balance: num(o, c"duoTone".as_ptr().cast_mut()),
-        desat: num(o, c"duoDesaturation".as_ptr().cast_mut()),
-        overrun: num(o, c"hdExtend".as_ptr().cast_mut()),
-        amplitude: num(o, c"hdAmplitude".as_ptr().cast_mut()),
-        frequency: num(o, c"hdFrequency".as_ptr().cast_mut()),
-        depth_color: rgb(color(text(o, c"depthColor".as_ptr().cast_mut()), 0xffffff)),
-        light: rgb(color(text(o, light.as_ptr().cast_mut()), 16772567)),
-        dark: rgb(color(text(o, dark.as_ptr().cast_mut()), 2503237)),
+        light_mix: o.num(c"warmBlend"),
+        dark_mix: o.num(c"coolBlend"),
+        tone_balance: o.num(c"duoTone"),
+        desat: o.num(c"duoDesaturation"),
+        overrun: o.num(c"hdExtend"),
+        amplitude: o.num(c"hdAmplitude"),
+        frequency: o.num(c"hdFrequency"),
+        depth_color: rgb(parse_color(o.text(c"depthColor").to_bytes(), true).unwrap_or(0xffffff)),
+        light: rgb(parse_color(o.text(light).to_bytes(), true).unwrap_or(16772567)),
+        dark: rgb(parse_color(o.text(dark).to_bytes(), true).unwrap_or(2503237)),
         ink: rgb(lines.ink),
         ortho,
         hand: lines.hand,
-        denoise: flag(o, c"_denoise".as_ptr().cast_mut()),
-        depth_cue: flag(o, c"depthCue".as_ptr().cast_mut()),
-        contrast: flag(o, c"shadingContrast".as_ptr().cast_mut()),
+        denoise: o.flag(c"_denoise"),
+        depth_cue: o.flag(c"depthCue"),
+        contrast: o.flag(c"shadingContrast"),
         cosine: hue.cos(),
         sine: hue.sin(),
-        saturation: num(o, c"saturation".as_ptr().cast_mut()),
+        saturation: o.num(c"saturation"),
     };
     let in_place = tone_curve_only(&f);
     let (Some(mut pixels), Some(mut depth), Some(mut dest)) = (
@@ -1557,10 +1671,14 @@ pub unsafe extern "C" fn render_effects(
         return;
     }
     let workers = effect_workers(&f);
-    // SAFETY: the caller keeps the sky and its picture alive during this call,
-    // and nothing here changes them.
-    let sky = SkyShade::new(sky);
-    world_pass(&f, &sky, shade.as_ref(), workers, &mut pixels, &mut depth);
+    world_pass(
+        &f,
+        &picture,
+        shade.as_ref(),
+        workers,
+        &mut pixels,
+        &mut depth,
+    );
     if f.focus <= 0.0 {
         f.focus = depth[(height as usize / 2) * width as usize + width as usize / 2] as f64;
         if f.focus > FAR_LIMIT || f.focus < 1.0 {
@@ -1571,15 +1689,15 @@ pub unsafe extern "C" fn render_effects(
             };
         }
     }
-    let mut exposure = number(o, c"exposure".as_ptr().cast_mut(), 1.05);
-    if flag(o, c"autoExposure".as_ptr().cast_mut()) && mode != LINE_MODE && mode != R_HAND {
+    let mut exposure = o.number(c"exposure", 1.05);
+    if o.flag(c"autoExposure") && mode != LINE_MODE && mode != R_HAND {
         exposure *= metered_gain(&pixels, &depth);
     }
     let table = tone_table(
         mode,
         exposure,
-        film_type(o),
-        number(o, c"brightness".as_ptr().cast_mut(), 1.0),
+        tone_mapping(o),
+        o.number(c"brightness", 1.0),
     );
     let shown = if in_place {
         tone_pass(&f, &table, workers, &mut pixels);
@@ -1741,10 +1859,82 @@ mod tests {
     }
 
     #[test]
+    fn decoded_sky_outlives_the_asset_and_cache_without_raw_pixels() {
+        clear_backdrop();
+        // One Radiance RGBE pixel, linear intensities 1, 1/2, 1/4.
+        let request = {
+            let drawing=json::Owned::from_bytes(br#"{"renderBackdrops":[{"id":"day","hdr":true,"src":"data:image/hdr;base64,Iz9SQURJQU5DRQpGT1JNQVQ9MzItYml0X3JsZV9yZ2JlCgotWSAxICtYIDEKgEAggQ=="}]}"#).unwrap();
+            let mut options=json::Owned::from_bytes(br#"{"sunMode":"fixed","sunTilt":-70,"backdrop":"image","backdropImage":"day","backdropSpherical":true}"#).unwrap();
+            sky_request(
+                drawing.view(),
+                options.edit(),
+                PlanRef::empty(),
+                WHITE,
+                true,
+            )
+        };
+        let sky = request.load();
+        clear_backdrop();
+        assert!(sky.light().image.is_null() && sky.light().pixels.is_null());
+        let sample = sky.shade().color(WHITE, 0.5, 0.5);
+        for (value, expected) in [(sample.x, 1.), (sample.y, 0.5), (sample.z, 0.25)] {
+            assert!((value * value - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn camera_backdrops_override_the_sky_and_skip_external_pictures() {
+        let drawing =
+            json::Owned::from_bytes(br#"{"renderBackdrops":[{"id":"day","src":"invalid"}]}"#)
+                .unwrap();
+        let mut options = json::Owned::from_bytes(
+            br#"{"backdrop":"image","backdropImage":"day","backdropRotation":270}"#,
+        )
+        .unwrap();
+        for (camera, color) in [
+            (
+                r##"{"backdrop":"custom","backdropColor":"#14539a"}"##,
+                0x14539a,
+            ),
+            (r#"{"backdrop":"plan"}"#, 0xffffff),
+            (r#"{"section":{}}"#, 0xffffff),
+        ] {
+            let camera = json::Owned::from_bytes(camera.as_bytes()).unwrap();
+            let sky =
+                sky_request(drawing.view(), options.edit(), camera.view(), WHITE, true).load();
+            assert!(!sky.light().sky && sky.picture.is_none());
+            assert_eq!(sky.light().background, color);
+            assert_eq!(sky.light().rotation, 0.75);
+        }
+        assert!(sky_request(
+            drawing.view(),
+            options.edit(),
+            PlanRef::empty(),
+            WHITE,
+            false
+        )
+        .picture
+        .is_none());
+        assert!(sky_request(
+            drawing.view(),
+            options.edit(),
+            PlanRef::empty(),
+            WHITE,
+            true
+        )
+        .picture
+        .is_some());
+        assert!(
+            SkyShade::from_picture(&Sky::default(), Some((&[0], 2, 2, false)))
+                .image
+                .is_none()
+        );
+    }
+
+    #[test]
     fn sky_rejects_sizes_without_pixels() {
         let mut pixel = 0x00ff00u32;
-        // SAFETY: every Sky field accepts zero bytes.
-        let mut sky: Sky = unsafe { zeroed() };
+        let mut sky = Sky::default();
         sky.background = 0xff0000;
         sky.pixels = &raw mut pixel;
         // SAFETY: the picture is either rejected or exactly one live pixel.

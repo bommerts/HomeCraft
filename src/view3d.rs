@@ -172,7 +172,7 @@ unsafe fn member_selected(member: Option<&Timber>, proxy: Option<&Timber>) -> bo
     dot3(a, a) + dot3(b, b) < 1e-5
 }
 
-fn edge_style(mode: i32, options: PlanRef<'_>) -> DrawingEdges {
+pub(crate) fn edge_style(mode: i32, options: PlanRef<'_>) -> DrawingEdges {
     let overlay = matches!(mode, SHADED | CLAY | R_DUO | R_WATER);
     let hand = mode == R_HAND || (overlay && options.flag(c"handDrawnOnTop"));
     let color = |key: &CStr, fallback: u32| {
@@ -2075,18 +2075,6 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
     }
 }
 
-// A built sky owns a reference to its backdrop even when later render
-// passes fail. No shallow copy of the native Sky owns that reference.
-struct FrameSky(Sky);
-impl Drop for FrameSky {
-    fn drop(&mut self) {
-        // SAFETY: this owner is initialized once by sky_build on a fresh Sky.
-        unsafe {
-            sky_free(&mut self.0);
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct ViewPose {
     target: V3,
@@ -2220,8 +2208,6 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
     if head.is_none() {
         unsafe { apply_display_slices(settings.view(), camera.edit()) };
     }
-    let lens = camera.as_mut_ptr();
-    let options = settings.as_mut_ptr();
     let xray: bool = (app().mep_xray.get() as i32) != 0
         && (head.is_some() || app().view.get() != FRAME_VIEW)
         && app().preview_hosts.get().is_null();
@@ -2248,11 +2234,17 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
         ortho,
     };
     let (view, forward) = pose.camera(head, camera.view());
-    let mut backdrop = FrameSky(Sky::default());
-    let sky = &mut backdrop.0;
-    // SAFETY: these owned inputs and the frame's drawing remain live
-    // until the backdrop is released at the end of this view.
-    unsafe { sky_build(sky, plan(), options, lens, forward, head.is_none()) };
+    // SAFETY: copy all required drawing fields before decoding the backdrop.
+    let request = sky_request(
+        unsafe { PlanRef::from_raw(plan()) },
+        settings.edit(),
+        camera.view(),
+        forward,
+        head.is_none(),
+    );
+    let backdrop = request.load();
+    let sky = backdrop.light();
+    let lens = camera.as_mut_ptr();
     if !frame.camera(width, height, sky.background, view) {
         return;
     }
@@ -2270,8 +2262,7 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
     if (app().rebuild.get() as i32) != 0
         || !gl::DisplayList::Model.available()
         || selection != app().outline_selection.get()
-        || (((app().turning_plants.get() as i32) != 0
-            || (flag(lens, c"hideFacing".as_ptr().cast_mut()) as i32) != 0)
+        || (((app().turning_plants.get() as i32) != 0 || camera.view().flag(c"hideFacing"))
             && dist(camera_xz, app().image_eye.get())
                 > (if head.is_some() { 18.0f64 } else { 0.01f64 }))
     {
@@ -2292,15 +2283,15 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
             member: member_slot,
             display: Display {
                 ghost: xray.then(DrawingMesh::default),
-                opaque: flag(options, c"opaqueGlass".as_ptr().cast_mut()),
-                tinted: flag(options, c"clayUseMaterial".as_ptr().cast_mut()),
-                clay: color(text(options, c"clayColor".as_ptr().cast_mut()), 15460578),
-                glass: color(text(options, c"glassColor".as_ptr().cast_mut()), 8365775),
-                glass_opacity: num(options, c"glassOpacity".as_ptr().cast_mut()),
+                opaque: settings.view().flag(c"opaqueGlass"),
+                tinted: settings.view().flag(c"clayUseMaterial"),
+                clay: parse_color(settings.view().text(c"clayColor").to_bytes(), true)
+                    .unwrap_or(15460578),
+                glass: parse_color(settings.view().text(c"glassColor").to_bytes(), true)
+                    .unwrap_or(8365775),
+                glass_opacity: settings.view().num(c"glassOpacity"),
                 outline: selection != 0,
-                lines: head.is_none()
-                    && !xray
-                    && edge_style(mode, PlanRef::from_raw(options)).alpha > 0.,
+                lines: head.is_none() && !xray && edge_style(mode, settings.view()).alpha > 0.,
                 ..Default::default()
             },
         };
@@ -2361,7 +2352,7 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
                 drawing_colors(app().prefs.get()).line,
             );
         }
-        record_features(frame, display.features, PlanRef::from_raw(options));
+        record_features(frame, display.features, settings.view());
         app().outline_selection.set(selection);
         // Upload once after the list closes so Windows GL does not replay
         // image conversion and mipmap generation for every orbit.
@@ -2389,7 +2380,7 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
     }
     if head.is_none()
         && !ortho
-        && (flag(options, c"reflections".as_ptr().cast_mut()) as i32) != 0
+        && settings.view().flag(c"reflections")
         && !app().mirrors.get().is_null()
     {
         reflect_scene(frame, eye);
@@ -2406,9 +2397,9 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
         preview_stop();
     }
     let traced: bool =
-        (trace as i32) != 0 && (preview_trace(options, lens, GetTickCount64()) as i32) != 0;
+        trace && unsafe { preview_trace(settings.as_mut_ptr(), lens, GetTickCount64()) };
     if head.is_none() && !xray && !traced {
-        render_effects(options, lens, sky, rebuilt);
+        unsafe { view_effects(settings.view(), camera.view(), &backdrop, rebuilt) };
     }
     if !traced {
         frame.play(gl::DisplayList::Panes);

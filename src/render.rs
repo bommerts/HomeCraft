@@ -193,7 +193,7 @@ impl TraceSettings {
 /// Everything the tracer reads.
 struct TraceData {
     set: TraceSettings,
-    sky: Sky,
+    sky: SceneSky,
     lights: Lamps,
     book: SceneBook,
     faces: Vec<Facet>,
@@ -208,15 +208,15 @@ impl TraceData {
     }
 
     /// # Safety
-    /// The sky picture and every material image used by a face must be loaded,
+    /// Every material image used by a face must be loaded,
     /// and must stay allocated and unchanged while the tracer is in use.
     unsafe fn tracer<'a>(&'a self, varied: bool, control: &'a Control) -> Tracer<'a> {
         let lights = self.lights.count.clamp(0, self.lights.lamps.len() as i32);
         Tracer {
             set: self.set,
-            sky: SkyShade::new(&self.sky),
-            sunlight: tint(self.sky.tint, SUNLIGHT),
-            intensity: self.sky.intensity,
+            sky: self.sky.shade(),
+            sunlight: tint(self.sky.light().tint, SUNLIGHT),
+            intensity: self.sky.light().intensity,
             lights: &self.lights.lamps[..lights as usize],
             maps: TraceMaps::new(self.book.table()),
             mesh: self.mesh(),
@@ -305,7 +305,7 @@ impl Job {
             control: Arc::default(),
             data: TraceData {
                 set,
-                sky: Sky::default(),
+                sky: SceneSky::default(),
                 lights: Lamps::default(),
                 book: SceneBook::default(),
                 faces: Vec::new(),
@@ -341,16 +341,6 @@ impl Job {
             render: Owned::empty_object(),
             ground: RenderTerrain::capture(plan()),
         })
-    }
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        // SAFETY: the job is the only owner of these values, each accepts its
-        // empty state, and no worker can still hold a borrow of the job.
-        unsafe {
-            sky_free(&raw mut self.data.sky);
-        }
     }
 }
 
@@ -1817,14 +1807,16 @@ unsafe fn trace_settings(job: &mut Job, options: PlanRef<'_>) {
     unsafe { apply_display_slices(job.render.view(), job.camera.edit()) };
     let eye = vector3(job.camera.view().field(c"position"));
     let target = vector3(job.camera.view().field(c"target"));
-    sky_build(
-        &mut job.data.sky,
-        plan(),
-        job.render.as_mut_ptr(),
-        job.camera.as_mut_ptr(),
+    // SAFETY: capture the active drawing while still on the editor thread
+    // so the job follows the same solar study as its source view.
+    let request = sky_request(
+        unsafe { PlanRef::from_raw(plan()) },
+        job.render.edit(),
+        job.camera.view(),
         normalized(diff(target, eye)),
         true,
     );
+    job.data.sky = request.load();
     apply_lighting(job, options);
     if !job.camera.view().is(c"kind", c"orthographic") {
         job.data.set.near_clip = near_clip(
@@ -1836,7 +1828,7 @@ unsafe fn trace_settings(job: &mut Job, options: PlanRef<'_>) {
 }
 
 fn apply_lighting(job: &mut Job, options: PlanRef<'_>) {
-    let sky = &job.data.sky;
+    let sky = job.data.sky.light();
     let set = &mut job.data.set;
     set.sun = sky.key;
     set.day = sky.day;
@@ -2136,8 +2128,7 @@ unsafe fn draw_sequence(job: &mut Job) -> bool {
             );
             light.apply(job.render.edit());
             job.data.set.sun = light.direction;
-            job.data.sky.tint = light.tint;
-            job.data.sky.sun = job.data.set.sun;
+            job.data.sky.follow(light);
         }
         auto_focus(&mut job.data);
         let lens_eye = job.data.set.lens.eye;
@@ -2484,7 +2475,12 @@ pub unsafe extern "C" fn trace_samples() -> i32 {
     let mut options = active_render_settings();
     let mut camera = unsafe { captured_camera() };
     unsafe { apply_display_slices(options.view(), camera.edit()) };
-    scene_sun(options.as_mut_ptr(), plan(), image.forward);
+    scene_sun(
+        options.view(),
+        unsafe { PlanRef::from_raw(plan()) },
+        image.forward,
+    )
+    .apply(options.edit());
     let current = preview_key(options.as_mut_ptr(), camera.as_mut_ptr())
         == LIVE.with_borrow(|state| state.signature);
     if current {
@@ -4272,17 +4268,14 @@ mod tests {
     #[test]
     fn workers_match_a_single_thread() {
         let (width, height) = (37, 23);
-        // SAFETY: zero is the empty state of these C structs, so the tracer gets
-        // no picture and no materials to read.
         let mut data = TraceData {
             set: settings_for(width, height),
-            sky: unsafe { zeroed() },
-            lights: unsafe { zeroed() },
+            sky: SceneSky::plain(0x406080),
+            lights: Lamps::default(),
             book: SceneBook::default(),
             faces: random_mesh(800),
             tree: Vec::new(),
         };
-        data.sky.background = 0x406080;
         data.set.bounces = 2;
         data.set.samples = 2;
         let control = Control::default();

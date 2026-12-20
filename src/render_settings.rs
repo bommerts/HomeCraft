@@ -1089,23 +1089,19 @@ pub(crate) fn sunlight(
     }
 }
 
-/// # Safety
-/// Both trees must be live or null. The options may be edited once the
-/// calculation releases its input views.
-pub(crate) unsafe fn scene_sun(options: *mut Json, p: *mut Json, forward: V3) -> Sunlight {
-    let drawing = unsafe { PlanRef::from_raw(p) };
-    let settings = unsafe { PlanRef::from_raw(options) };
-    let light = if !rendering_copy() && p == plan() && !settings.has(c"_location") {
+/// Only the active drawing follows the live sun study. Background jobs
+/// retain the location and time captured in their settings.
+pub(crate) fn scene_sun(settings: PlanRef<'_>, drawing: PlanRef<'_>, forward: V3) -> Sunlight {
+    if !rendering_copy() && drawing.as_ptr() == plan() && !settings.has(c"_location") {
         study_sun(drawing, settings, forward)
     } else {
         sunlight(drawing, settings, forward, PlanRef::empty())
-    };
-    light.apply(unsafe { PlanEdit::from_raw(options) });
-    light
+    }
 }
 
 /// # Safety
-/// See scene_sun. Non-null output pointers must address writable V3 records.
+/// Provide a readable drawing and editable options or null. Non-null
+/// output pointers must address writable V3 records.
 #[no_mangle]
 pub unsafe extern "C" fn render_sun(
     o: *mut Json,
@@ -1114,7 +1110,9 @@ pub unsafe extern "C" fn render_sun(
     dir: *mut V3,
     tint: *mut V3,
 ) -> i32 {
-    let light = unsafe { scene_sun(o, p, forward) };
+    // SAFETY: finish reading both trees before editing the settings.
+    let light = unsafe { scene_sun(PlanRef::from_raw(o), PlanRef::from_raw(p), forward) };
+    light.apply(unsafe { PlanEdit::from_raw(o) });
     if !dir.is_null() {
         unsafe { dir.write(light.direction) }
     }
