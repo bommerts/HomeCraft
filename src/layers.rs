@@ -3231,19 +3231,8 @@ impl LayerTable {
             {
                 continue;
             }
-            let active = drawing
-                .field(c"layerSets")
-                .id_index(drawing.text(c"activeLayerSet"));
-            let edit = unsafe { PlanEdit::from_raw(plan()) };
-            if three {
-                edit.into_field(c"layers3d").set_flag(key, on);
-            } else if column == LC_PLAN {
-                if let Some(index) = active {
-                    edit.into_field(c"layerSets")
-                        .into_at(index)
-                        .into_field(c"overrides")
-                        .set_flag(key, on);
-                }
+            if three || column == LC_PLAN {
+                set_layer_visibility(unsafe { PlanEdit::from_raw(plan()) }, key, three, on);
             }
         }
         app().action.set(fixed_text(if column == LC_LOCK {

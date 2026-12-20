@@ -1193,6 +1193,22 @@ pub unsafe extern "C" fn object_visible(
     return visible(p, object_layer(p, o, fallback), three);
 }
 
+pub(crate) fn set_layer_visibility(drawing: PlanEdit<'_>, key: &CStr, three: bool, visible: bool) {
+    if three {
+        drawing.into_field(c"layers3d").set_flag(key, visible);
+    } else if let Some(index) = drawing
+        .view()
+        .field(c"layerSets")
+        .id_index(drawing.view().text(c"activeLayerSet"))
+    {
+        drawing
+            .into_field(c"layerSets")
+            .into_at(index)
+            .into_field(c"overrides")
+            .set_flag(key, visible);
+    }
+}
+
 pub(crate) fn view_layers(plan: PlanRef<'_>, three: bool) -> PlanRef<'_> {
     if three {
         plan.field(c"layers3d")

@@ -74,7 +74,7 @@ const PANELS: [PanelInfo; 12] = [
     },
 ];
 
-fn panel_key(index: i32) -> &'static CStr {
+pub(crate) fn panel_key(index: i32) -> &'static CStr {
     PANELS.get(index as usize).map_or(c"", |panel| panel.id)
 }
 

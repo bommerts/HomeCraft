@@ -938,7 +938,7 @@ impl MenuEntries {
         self.checked_submenu(child, label, true, false)
     }
 
-    fn checked_submenu(
+    pub(crate) fn checked_submenu(
         &self,
         child: ToolMenu,
         label: &[u16],

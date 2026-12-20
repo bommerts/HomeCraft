@@ -2030,6 +2030,10 @@ static void project_commands(void) {
     expect_inspector(L"Specification", NULL);
     choose_popup(tree, L"Edit View");
     int before = app.doc.current;
+    before_popup_answer = replace_browser_camera;
+    choose_popup(tree, L"Delete");
+    CHECK(!before_popup_answer && app.doc.current == before && current_camera() == second);
+    CHECK(view_count() == 3 && find_id(get(p, "cameras"), first_id));
     expect_inspector(L"Rename View", replace_while_renaming_camera);
     key_event(tree, VK_F2, false, false, false);
     first = find_id(get(p, "cameras"), first_id);

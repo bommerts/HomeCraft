@@ -358,7 +358,10 @@ unsafe fn replaceable(source: i32) -> i32 {
     if !editor_available() {
         return 0;
     }
-    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    can_replace(unsafe { PlanRef::from_raw(plan()) }, source)
+}
+
+fn can_replace(drawing: PlanRef<'_>, source: i32) -> i32 {
     let objects = drawing.field(c"objects");
     let openings = drawing.field(c"openings");
     (0..selection_count())
@@ -8911,83 +8914,53 @@ impl Catalogs<'_> {
     }
 }
 
-unsafe fn project_options(m: *mut c_void, r: *mut Json) {
-    let type_: i32 = num(r, c"type".as_ptr().cast_mut()) as i32;
-    let ws: i32 = num(r, c"command".as_ptr().cast_mut()) as i32;
-    let camera: bool = type_ == NODE_CAMERA;
-    let saved: bool = type_ == NODE_LAYER_SET;
-    let floor0: bool = type_ == NODE_FLOOR;
-    let close: bool = type_ == NODE_SHEET
-        || type_ == NODE_LIST
-        || (type_ == NODE_COMMAND && (ws == SHEETS || ws == ESTIMATE));
-    let editable: bool = !camera
-        || !item_locked(find_id(
-            get(plan(), c"cameras".as_ptr().cast_mut()),
-            text(r, c"ref".as_ptr().cast_mut()),
-        ));
+fn project_options(m: &ToolMenu, row: PlanRef<'_>, data: Catalogs<'_>, lens: PlanRef<'_>) {
+    let kind = row.num(c"type") as i32;
+    let ws = row.num(c"command") as i32;
+    let key = row.text(c"ref");
+    let camera = kind == NODE_CAMERA;
+    let saved = kind == NODE_LAYER_SET;
+    let floor = kind == NODE_FLOOR;
+    let close = matches!(kind, NODE_SHEET | NODE_LIST)
+        || (kind == NODE_COMMAND && matches!(ws, SHEETS | ESTIMATE));
+    let editable = !camera || data.project_can_delete(row);
     if camera {
-        AppendMenuW(
-            m,
-            (0 | (if (editable as i32) != 0 { 0 } else { 1 })) as u32,
-            5u64,
-            wide_ptr!("Edit View..."),
-        );
+        m.command(5, wide_str!("Edit View..."), editable);
     }
-    if (close as i32) != 0 || (camera as i32) != 0 {
-        let open: bool = ((if (camera as i32) != 0 {
-            ((saved_camera_slot(text(r, c"ref".as_ptr().cast_mut())) > 0) as i32)
+    if close || camera {
+        let open = if camera {
+            saved_camera_index(key, lens) > 0
         } else {
-            ((workspace_find(if type_ == NODE_LIST || ws == ESTIMATE {
+            !workspace_find(if kind == NODE_LIST || ws == ESTIMATE {
                 ESTIMATE
             } else {
                 SHEETS
-            }) != null_mut::<c_void>()) as i32)
-        }) != 0);
-        AppendMenuW(
-            m,
-            (0 | (if (open as i32) != 0 { 0 } else { 1 })) as u32,
-            PB_CLOSE as u64,
-            wide_ptr!("Close View"),
-        );
+            })
+            .is_null()
+        };
+        m.command(PB_CLOSE, wide_str!("Close View"), open);
     }
-    if (camera as i32) != 0 || (saved as i32) != 0 || (floor0 as i32) != 0 || type_ == NODE_SHEET {
-        AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
-        if (camera as i32) != 0 || (saved as i32) != 0 {
-            AppendMenuW(
-                m,
-                (0 | (if (editable as i32) != 0 { 0 } else { 1 })) as u32,
-                PB_RENAME as u64,
-                wide_ptr!("Rename..."),
-            );
+    if camera || saved || floor || kind == NODE_SHEET {
+        m.separator();
+        if camera || saved {
+            m.command(PB_RENAME, wide_str!("Rename..."), editable);
         }
-        if floor0 {
-            AppendMenuW(m, 0u32, 5u64, wide_ptr!("Floor Defaults..."));
+        if floor {
+            m.command(5, wide_str!("Floor Defaults..."), true);
         }
-        AppendMenuW(
-            m,
-            (0 | (if (read_catalogs(|data| data.project_can_delete(PlanRef::from_raw(r))) as i32)
-                != 0
-            {
-                0
+        m.command(
+            PB_DELETE,
+            if floor {
+                wide_str!("Delete Floor")
             } else {
-                1
-            })) as u32,
-            PB_DELETE as u64,
-            if (floor0 as i32) != 0 {
-                wide_ptr!("Delete Floor")
-            } else {
-                wide_ptr!("Delete")
+                wide_str!("Delete")
             },
+            data.project_can_delete(row),
         );
         if camera {
-            AppendMenuW(
-                m,
-                (0 | (if (editable as i32) != 0 { 0 } else { 1 })) as u32,
-                PB_FIND as u64,
-                wide_ptr!("Find in Plan"),
-            );
+            m.command(PB_FIND, wide_str!("Find in Plan"), editable);
         }
-        AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
+        m.separator();
     }
 }
 
@@ -9210,630 +9183,623 @@ unsafe fn show_project_floor(key: &CStr) -> bool {
 }
 
 const OBJECT_CREDITS: i32 = 37;
-unsafe fn object_credits(item: *mut Json) {
-    let pack: *mut i8 = text(item, c"collection".as_ptr().cast_mut());
-    let url: *mut i8 = text(item, c"origin".as_ptr().cast_mut());
-    let source: *mut Json = get(
-        get(scene_library().data, c"collections".as_ptr().cast_mut()),
-        pack,
-    );
+fn object_credits(library: PlanRef<'_>, item: PlanRef<'_>) -> Option<[u16; 2048]> {
+    let pack = item.text(c"collection");
+    let url = item.text(c"origin");
+    let source = library.field(c"collections").field(pack);
     if source.is_null() {
-        return;
+        return None;
     }
-    let mut info: [i8; 2048] = [0; 2048];
-    let mut message: [u16; 2048] = [0; 2048];
-    format_utf8!(((&raw mut info) as *mut i8), size_of::<[i8; 2048]>(), c"%s\n%s by %s%s%s\n\nSweet Home 3D / %s 1.9.3\n%s\n%s\n\n%s\n%s\n\nOpen Architect contributors adapted the geometry, finishes and plan symbol. The model keeps its original license.".as_ptr().cast_mut(), text(item, c"name".as_ptr().cast_mut()), text(item, c"original".as_ptr().cast_mut()), text(item, c"creator".as_ptr().cast_mut()), (if (((*url) as i32) != 0) { c"\n".as_ptr().cast_mut() } else { c"".as_ptr().cast_mut() }), url, pack, text(source, c"credit".as_ptr().cast_mut()), text(source, c"url".as_ptr().cast_mut()), text(source, c"license".as_ptr().cast_mut()), text(source, c"terms".as_ptr().cast_mut()));
-    write_wide(&mut message, fixed_cstr(&info));
-    native_prompt(
-        app().main.get(),
-        &raw mut message as *mut u16,
-        wide_ptr!("Object Credits"),
-        (0 | 64) as u32,
-    );
+    let info=bounded_label(&[item.text(c"name"),c"\n",item.text(c"original"),c" by ",item.text(c"creator"),
+        if url.is_empty(){c""}else{c"\n"},url,c"\n\nSweet Home 3D / ",pack,c" 1.9.3\n",
+        source.text(c"credit"),c"\n",source.text(c"url"),c"\n",source.text(c"license"),c"\n\n",
+        source.text(c"terms"),c"\n\nOpen Architect contributors adapted the geometry, finishes and plan symbol. The model keeps its original license."],2047);
+    let mut message = [0; 2048];
+    write_wide(&mut message, &info);
+    Some(message)
 }
 
-unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
-    let selected_row = current_row(b);
-    let r = selected_row.raw();
-    let t: i32 = if !r.is_null() {
-        (num(r, c"type".as_ptr().cast_mut()) as i32)
-    } else {
-        (-1i32)
+#[test]
+fn object_credits_keep_original_source_license_and_attribution() {
+    let lib=json::Owned::from_bytes(br#"{"collections":{"Example":{"credit":"credit","url":"url","license":"license","terms":"terms"}}}"#).unwrap();
+    let mut item = json::Owned::from_bytes(
+        br#"{"collection":"Example","name":"Label","original":"Original","creator":"Person"}"#,
+    )
+    .unwrap();
+    for origin in [c"", c"source"] {
+        item.edit().set_text(c"origin", origin);
+        let message = object_credits(lib.view(), item.view()).unwrap();
+        let extra = if origin.is_empty() { "" } else { "\nsource" };
+        assert_eq!(String::from_utf16(wide_content(&message)).unwrap(),
+        format!("Label\nOriginal by Person{extra}\n\nSweet Home 3D / Example 1.9.3\ncredit\nurl\nlicense\n\nterms\n\nOpen Architect contributors adapted the geometry, finishes and plan symbol. The model keeps its original license."));
+    }
+    assert!(object_credits(PlanRef::empty(), item.view()).is_none());
+}
+
+fn browser_item_commands(
+    m: &ToolMenu,
+    index: i32,
+    row: PlanRef<'_>,
+    data: Catalogs<'_>,
+    lens: PlanRef<'_>,
+) {
+    let kind = row.num(c"type") as i32;
+    let source = row.num(c"source") as i32;
+    let project = doc_panel(index) || kind == NODE_LAYER_SET;
+    let replacing = kind == NODE_ASSET && can_replace(data.plan, source) > 0;
+    let label: &[u16] = match kind {
+        NODE_ASSET if source >= LIB_MATERIAL => wide_str!("Paint With This Material"),
+        NODE_ASSET if replacing => wide_str!("Replace Selected With This"),
+        NODE_ASSET => wide_str!("Place in Plan"),
+        NODE_LAYER => wide_str!("Toggle Visibility"),
+        NODE_FOLDER => wide_str!("Expand or Collapse"),
+        NODE_SHEET => wide_str!("Show Page"),
+        _ if project && kind != NODE_PATH => wide_str!("Open View"),
+        _ => wide_str!("Open"),
     };
-    let generation: u32 = (*b).generation;
-    let m: *mut c_void = CreatePopupMenu();
-    if (context as i32) != 0 && !r.is_null() {
-        let project: bool = (doc_panel((*b).index) as i32) != 0 || t == NODE_LAYER_SET;
-        AppendMenuW(
-            m,
-            0u32,
-            1u64,
-            if t == NODE_ASSET {
-                (if num(r, c"source".as_ptr().cast_mut()) >= (LIB_MATERIAL as f64) {
-                    wide_ptr!("Paint With This Material")
-                } else {
-                    (if replaceable(num(r, c"source".as_ptr().cast_mut()) as i32) != 0 {
-                        wide_ptr!("Replace Selected With This")
-                    } else {
-                        wide_ptr!("Place in Plan")
-                    })
-                })
-            } else {
-                (if t == NODE_LAYER {
-                    wide_ptr!("Toggle Visibility")
-                } else {
-                    (if t == NODE_FOLDER {
-                        wide_ptr!("Expand or Collapse")
-                    } else {
-                        (if t == NODE_SHEET {
-                            wide_ptr!("Show Page")
-                        } else {
-                            (if (project as i32) != 0 && t != NODE_PATH {
-                                wide_ptr!("Open View")
-                            } else {
-                                wide_ptr!("Open")
-                            })
-                        })
-                    })
-                })
-            },
-        );
-        if project {
-            project_options(m, r);
+    m.command(1, label, true);
+    if project {
+        project_options(m, row, data, lens)
+    }
+    if kind == NODE_ASSET {
+        if replacing {
+            m.command(2, wide_str!("Place a New Object"), true)
         }
-        if t == NODE_ASSET {
-            if replaceable(num(r, c"source".as_ptr().cast_mut()) as i32) != 0 {
-                AppendMenuW(m, 0u32, 2u64, wide_ptr!("Place a New Object"));
+        m.command(
+            3,
+            if includes_key(data.favorites, row.id()) {
+                wide_str!("Remove from Favorites")
+            } else {
+                wide_str!("Add to Favorites")
+            },
+            true,
+        );
+        m.command(4, wide_str!("Show in Folder"), true);
+        if source == LIB_OBJECT && data.resolve(row).has(c"collection") {
+            m.command(OBJECT_CREDITS, wide_str!("Object Credits..."), true)
+        }
+        if source >= LIB_MATERIAL
+            && !data
+                .collection(AssetSource::User)
+                .find_id(row.text(c"ref"))
+                .is_null()
+        {
+            m.command(31, wide_str!("Open Object..."), true);
+            m.command(32, wide_str!("Delete from User Catalog..."), true);
+        }
+    }
+    if kind == NODE_FOLDER && asset_panel(index) {
+        m.command(4, wide_str!("Search This Folder"), true)
+    }
+    if matches!(kind, NODE_PATH | NODE_LAYER) {
+        m.command(5, wide_str!("Properties..."), true)
+    }
+    if kind == NODE_LAYER {
+        let key = row.id();
+        let locked = !key.is_empty() && data.plan.field(c"layerLocks").flag(key);
+        m.checked_command(
+            18,
+            wide_str!("Display in Plan"),
+            true,
+            layer_visible(data.plan, key, false),
+        );
+        m.checked_command(
+            19,
+            wide_str!("Display in 3D"),
+            true,
+            layer_visible(data.plan, key, true),
+        );
+        m.checked_command(20, wide_str!("Lock Layer"), true, locked);
+        m.command(21, wide_str!("Find Objects on This Layer"), !locked);
+        if selection_count() != 0 {
+            m.command(6, wide_str!("Move Selection to This Layer"), true);
+        }
+    }
+    m.command(7, wide_str!("Copy Item Name"), true);
+    m.separator();
+}
+
+fn palette_commands(m: &ToolMenu, p: Palette<'_>) {
+    let context = PaletteContext::current();
+    let current = p.current(context);
+    m.command(FIT_TOOLS, wide_str!("Fit Palette"), true);
+    m.checked_command(GRID_TOOLS, wide_str!("Grid View"), true, p.grid());
+    m.checked_command(LIST_TOOLS, wide_str!("List View"), true, !p.grid());
+    m.checked_command(
+        KEEP_TOOLS,
+        wide_str!("Maintain Width"),
+        true,
+        p.prefs.field(c"toolPalette").option(c"keepWidth", true),
+    );
+    m.command(
+        DEFAULT_TOOLS,
+        wide_str!("Default Settings..."),
+        !current.is_null(),
+    );
+    m.separator();
+    if let Some(families) = ToolMenu::new() {
+        for (i, family) in p.families().children().enumerate() {
+            if family.is(c"family", c"family.layoutPage") {
+                continue;
             }
-            AppendMenuW(
-                m,
-                0u32,
-                3u64,
-                if (member(fav_items(), id(r)) as i32) != 0 {
-                    wide_ptr!("Remove from Favorites")
-                } else {
-                    wide_ptr!("Add to Favorites")
+            let Some(id) = i32::try_from(i).ok().and_then(|n| n.checked_add(100)) else {
+                break;
+            };
+            let mut label = [0; 256];
+            write_wide(&mut label, family.text(c"label"));
+            families.checked_command(id, &label, true, current.same_node(family));
+        }
+        m.checked_submenu(
+            families,
+            wide_str!("Tool Family"),
+            context == PaletteContext::Drawing,
+            false,
+        );
+    }
+    m.separator();
+}
+
+impl Browser {
+    fn display_commands(&self, m: &ToolMenu, palette: Palette<'_>) {
+        if asset_panel(self.index) {
+            m.checked_command(10, wide_str!("Favorites Only"), true, self.favorites);
+            m.checked_command(11, wide_str!("Include Subfolders"), true, self.deep);
+            m.command(12, wide_str!("Show All Folders"), true);
+            if let Some(c) = &self.catalog {
+                m.checked_command(26, wide_str!("Show Folders"), true, c.folders.get());
+                m.checked_command(27, wide_str!("Show Filter Results"), true, c.results.get());
+                m.checked_command(28, wide_str!("List Mode"), true, !c.tiles.get());
+                m.checked_command(29, wide_str!("Tile Mode"), true, c.tiles.get());
+                m.command(30, wide_str!("Plant Chooser..."), true);
+            }
+            m.separator();
+        }
+        if self.index == P_PALETTE {
+            palette_commands(m, palette)
+        }
+        if self.index == P_LAYERS {
+            m.checked_command(
+                22,
+                wide_str!("Only Layers in Use"),
+                true,
+                palette.prefs.flag(c"layersUsedOnly"),
+            );
+            m.checked_command(
+                23,
+                wide_str!("Follow Selection"),
+                true,
+                palette.prefs.flag(c"layersSelectedOnly"),
+            );
+            m.command(24, wide_str!("Manage Layer Sets..."), true);
+            if !self.layer_grid.is_null() {
+                m.command(25, wide_str!("Show Layer Table"), true);
+            }
+            m.separator();
+        }
+        if has_preview(self.index) {
+            m.checked_command(13, wide_str!("Show Preview"), true, self.show_preview);
+        }
+        m.checked_command(14, wide_str!("Show Details"), true, self.show_details);
+        if self.child_list.is_null() || self.query[0] != 0 {
+            m.command(15, wide_str!("Expand All"), true);
+            m.command(16, wide_str!("Collapse All"), true);
+        }
+        m.command(17, wide_str!("Refresh"), true);
+    }
+}
+
+/// A new result list can be installed without rebuilding the folder tree.
+struct BrowserPopup {
+    tree: PanelTree,
+    generation: u32,
+    catalog: Option<(Rc<CatalogPane>, u32)>,
+    target: PropertyMark,
+}
+
+impl BrowserPopup {
+    /// # Safety
+    /// The registered editor and panel are live on the UI thread. No
+    /// tree rows, catalog items or editor views escape the snapshot.
+    unsafe fn capture(b: *mut Browser) -> Option<Self> {
+        let tree = PanelTree::capture(b)?;
+        let owner = unsafe { &*tree.owner.state.as_ptr() };
+        let generation = owner.generation;
+        let catalog = owner
+            .catalog
+            .as_ref()
+            .map(|c| (c.clone(), c.generation.get()));
+        Some(Self {
+            tree,
+            generation,
+            catalog,
+            target: unsafe { PropertyMark::capture() }?,
+        })
+    }
+
+    fn same_panel(&self) -> bool {
+        if !self.tree.current() {
+            return false;
+        }
+        // SAFETY: this registration pins the panel on this thread.
+        // Only compare local values, with no messages during the read.
+        let b = unsafe { &*self.tree.owner.state.as_ptr() };
+        !b.host.is_null()
+            && b.generation == self.generation
+            && match (&self.catalog, &b.catalog) {
+                (Some((previous, generation)), Some(now)) => {
+                    Rc::ptr_eq(previous, now) && now.generation.get() == *generation
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+/// Record the identity only. The original allocation may already be gone
+/// when the popup returns, even if the new row has the same ID and text.
+fn popup_item(data: Catalogs<'_>, row: PlanRef<'_>) -> (*const Json, u64) {
+    let key = row.text(c"ref");
+    let item = match row.num(c"type") as i32 {
+        NODE_CAMERA => data.plan.field(c"cameras").find_id(key),
+        NODE_LAYER_SET => data.plan.field(c"layerSets").find_id(key),
+        NODE_FLOOR => data.plan.field(c"levels").find_id(key),
+        NODE_SHEET => data.plan.property(c"layout.sheets").find_id(key),
+        NODE_PATH => data.plan.field(c"walkPaths").find_id(key),
+        NODE_ASSET => data.resolve(row),
+        _ => PlanRef::empty(),
+    };
+    (item.as_ptr(), item.stamp(0))
+}
+
+/// # Safety
+/// The owner window belongs to the editor thread. A popup can close or
+/// repopulate this panel, select another item, or change the drawing.
+unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
+    let Some(session) = (unsafe { BrowserPopup::capture(b) }) else {
+        return;
+    };
+    let selected_row = unsafe { current_row(b) };
+    if !session.same_panel() || !unsafe { session.target.current() } {
+        return;
+    }
+    let row = selected_row.view();
+    let Some(m) = ToolMenu::new() else { return };
+    // SAFETY: populate a detached text menu. It has no owner-draw data,
+    // and Windows copies labels without calling the application.
+    let source = unsafe {
+        read_catalogs(|data| {
+            if context && !row.is_null() {
+                browser_item_commands(
+                    &m,
+                    (*b).index,
+                    row,
+                    data,
+                    PlanRef::from_raw(app().lens.get()),
+                )
+            }
+            (*b).display_commands(
+                &m,
+                Palette {
+                    library: data.library,
+                    prefs: PlanRef::from_raw(app().prefs.get()),
                 },
             );
-            AppendMenuW(m, 0u32, 4u64, wide_ptr!("Show in Folder"));
-            if num(r, c"source".as_ptr().cast_mut()) == (LIB_OBJECT as f64)
-                && !get(asset_of(r), c"collection".as_ptr().cast_mut()).is_null()
-            {
-                AppendMenuW(
-                    m,
-                    0u32,
-                    OBJECT_CREDITS as u64,
-                    wide_ptr!("Object Credits..."),
-                );
-            }
-            if num(r, c"source".as_ptr().cast_mut()) >= (LIB_MATERIAL as f64)
-                && !find_id(
-                    asset_collection(LIB_USER),
-                    text(r, c"ref".as_ptr().cast_mut()),
-                )
-                .is_null()
-            {
-                AppendMenuW(m, 0u32, 31u64, wide_ptr!("Open Object..."));
-                AppendMenuW(m, 0u32, 32u64, wide_ptr!("Delete from User Catalog..."));
-            }
-        }
-        if t == NODE_FOLDER && (asset_panel((*b).index) as i32) != 0 {
-            AppendMenuW(m, 0u32, 4u64, wide_ptr!("Search This Folder"));
-        }
-        if t == NODE_PATH || t == NODE_LAYER {
-            AppendMenuW(m, 0u32, 5u64, wide_ptr!("Properties..."));
-        }
-        if t == NODE_LAYER {
-            let key: *mut i8 = id(r);
-            let locked: bool = layer_locked(key);
-            AppendMenuW(
-                m,
-                (0 | (if (visible(plan(), key, false) as i32) != 0 {
-                    8
-                } else {
-                    0
-                })) as u32,
-                18u64,
-                wide_ptr!("Display in Plan"),
-            );
-            AppendMenuW(
-                m,
-                (0 | (if (visible(plan(), key, true) as i32) != 0 {
-                    8
-                } else {
-                    0
-                })) as u32,
-                19u64,
-                wide_ptr!("Display in 3D"),
-            );
-            AppendMenuW(
-                m,
-                (0 | (if (locked as i32) != 0 { 8 } else { 0 })) as u32,
-                20u64,
-                wide_ptr!("Lock Layer"),
-            );
-            AppendMenuW(
-                m,
-                (0 | (if (locked as i32) != 0 { 1 } else { 0 })) as u32,
-                21u64,
-                wide_ptr!("Find Objects on This Layer"),
-            );
-            if !app().sel.get().is_null() {
-                AppendMenuW(m, 0u32, 6u64, wide_ptr!("Move Selection to This Layer"));
-            }
-        }
-        AppendMenuW(m, 0u32, 7u64, wide_ptr!("Copy Item Name"));
-        AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
-    }
-    if asset_panel((*b).index) {
-        AppendMenuW(
-            m,
-            (0 | (if ((*b).favorites as i32) != 0 { 8 } else { 0 })) as u32,
-            10u64,
-            wide_ptr!("Favorites Only"),
-        );
-        AppendMenuW(
-            m,
-            (0 | (if ((*b).deep as i32) != 0 { 8 } else { 0 })) as u32,
-            11u64,
-            wide_ptr!("Include Subfolders"),
-        );
-        AppendMenuW(m, 0u32, 12u64, wide_ptr!("Show All Folders"));
-        if let Some(c) = (*b).catalog.clone() {
-            AppendMenuW(
-                m,
-                (0 | (if (c.folders.get() as i32) != 0 { 8 } else { 0 })) as u32,
-                26u64,
-                wide_ptr!("Show Folders"),
-            );
-            AppendMenuW(
-                m,
-                (0 | (if (c.results.get() as i32) != 0 { 8 } else { 0 })) as u32,
-                27u64,
-                wide_ptr!("Show Filter Results"),
-            );
-            AppendMenuW(
-                m,
-                (0 | (if (c.tiles.get() as i32) != 0 { 0 } else { 8 })) as u32,
-                28u64,
-                wide_ptr!("List Mode"),
-            );
-            AppendMenuW(
-                m,
-                (0 | (if (c.tiles.get() as i32) != 0 { 8 } else { 0 })) as u32,
-                29u64,
-                wide_ptr!("Tile Mode"),
-            );
-            AppendMenuW(m, 0u32, 30u64, wide_ptr!("Plant Chooser..."));
-        }
-        AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
-    }
-    if (*b).index == P_PALETTE {
-        AppendMenuW(m, 0u32, FIT_TOOLS as u64, wide_ptr!("Fit Palette"));
-        AppendMenuW(
-            m,
-            (0 | (if (palette_grid() as i32) != 0 { 8 } else { 0 })) as u32,
-            GRID_TOOLS as u64,
-            wide_ptr!("Grid View"),
-        );
-        AppendMenuW(
-            m,
-            (0 | (if (palette_grid() as i32) != 0 { 0 } else { 8 })) as u32,
-            LIST_TOOLS as u64,
-            wide_ptr!("List View"),
-        );
-        AppendMenuW(
-            m,
-            (0 | (if (option(
-                get(app().prefs.get(), c"toolPalette".as_ptr().cast_mut()),
-                c"keepWidth".as_ptr().cast_mut(),
-                true,
-            ) as i32)
-                != 0
-            {
-                8
-            } else {
-                0
-            })) as u32,
-            KEEP_TOOLS as u64,
-            wide_ptr!("Maintain Width"),
-        );
-        AppendMenuW(
-            m,
-            (0 | (if !palette_current().is_null() { 0 } else { 1 })) as u32,
-            DEFAULT_TOOLS as u64,
-            wide_ptr!("Default Settings..."),
-        );
-        AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
-        let families: *mut Json = family_list();
-        let families_menu: *mut c_void = CreatePopupMenu();
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(families) {
-                {
-                    let f: *mut Json = at(families, i);
-                    if is(
-                        f,
-                        c"family".as_ptr().cast_mut(),
-                        c"family.layoutPage".as_ptr().cast_mut(),
-                    ) {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let mut label: [u16; 256] = [0; 256];
-                    write_wide(&mut label, PlanRef::from_raw(f).text(c"label"));
-                    AppendMenuW(
-                        families_menu,
-                        (0 | (if palette_current() == f { 8 } else { 0 })) as u32,
-                        (100 + i) as u64,
-                        &raw mut label as *mut u16,
-                    );
-                }
-                i += 1;
-            }
-        }
-        AppendMenuW(
-            m,
-            (16 | (if !workspace_active().is_null() { 1 } else { 0 })) as u32,
-            families_menu as u64,
-            wide_ptr!("Tool Family"),
-        );
-        AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
-    }
-    if (*b).index == P_LAYERS {
-        AppendMenuW(
-            m,
-            (0 | (if (flag(app().prefs.get(), c"layersUsedOnly".as_ptr().cast_mut()) as i32) != 0 {
-                8
-            } else {
-                0
-            })) as u32,
-            22u64,
-            wide_ptr!("Only Layers in Use"),
-        );
-        AppendMenuW(
-            m,
-            (0 | (if (flag(app().prefs.get(), c"layersSelectedOnly".as_ptr().cast_mut()) as i32)
-                != 0
-            {
-                8
-            } else {
-                0
-            })) as u32,
-            23u64,
-            wide_ptr!("Follow Selection"),
-        );
-        AppendMenuW(m, 0u32, 24u64, wide_ptr!("Manage Layer Sets..."));
-        if !(*b).layer_grid.is_null() {
-            AppendMenuW(m, 0u32, 25u64, wide_ptr!("Show Layer Table"));
-        }
-        AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
-    }
-    if has_preview((*b).index) {
-        AppendMenuW(
-            m,
-            (0 | (if ((*b).show_preview as i32) != 0 {
-                8
-            } else {
-                0
-            })) as u32,
-            13u64,
-            wide_ptr!("Show Preview"),
-        );
-    }
-    AppendMenuW(
-        m,
-        (0 | (if ((*b).show_details as i32) != 0 {
-            8
-        } else {
-            0
-        })) as u32,
-        14u64,
-        wide_ptr!("Show Details"),
-    );
-    if (*b).child_list.is_null() || (*(&raw mut (*b).query as *mut u16) as i32) != 0 {
-        AppendMenuW(m, 0u32, 15u64, wide_ptr!("Expand All"));
-        AppendMenuW(m, 0u32, 16u64, wide_ptr!("Collapse All"));
-    }
-    AppendMenuW(m, 0u32, 17u64, wide_ptr!("Refresh"));
-    let cmd: i32 = native_popup(m, (256 | 2) as u32, pt.x, pt.y, app().main.get());
-    DestroyMenu(m);
-    if cmd == 0 || (*b).host.is_null() || generation != (*b).generation {
+            popup_item(data, row)
+        })
+    };
+    let cmd = unsafe { m.choose(app().main.get(), pt) };
+    if cmd == 0 || !session.same_panel() {
         return;
     }
-    if cmd >= PB_RENAME && cmd <= PB_CLOSE {
-        project_action(b, &selected_row, cmd);
+    let now = unsafe { current_row(b) };
+    if !session.same_panel()
+        || !now.view().same_value(row)
+        || !unsafe { session.target.current() }
+        || unsafe { read_catalogs(|data| popup_item(data, row)) } != source
+    {
         return;
+    }
+    unsafe { browser_choice(&session, b, &selected_row, cmd) }
+}
+
+/// # Safety
+/// The menu target has just been validated. The caller retains the
+/// browser registration and an owned row until dispatch is complete.
+unsafe fn browser_choice(
+    session: &BrowserPopup,
+    b: *mut Browser,
+    selected_row: &RowSnapshot,
+    cmd: i32,
+) {
+    let r = selected_row.raw();
+    let row = selected_row.view();
+    let t = row.num(c"type") as i32;
+    if (PB_RENAME..=PB_CLOSE).contains(&cmd) {
+        return unsafe { project_action(b, selected_row, cmd) };
     }
     if cmd >= 100 {
-        let f: *mut Json = at(family_list(), cmd - 100);
-        if !f.is_null() && workspace_active().is_null() {
-            palette_family(f);
+        let name = unsafe {
+            read_palette(|p| {
+                let family = p.families().at(cmd - 100);
+                (!family.is_null()).then(|| family.text(c"family").to_owned())
+            })
+        };
+        if let Some(name) = name.filter(|_| workspace_active().is_null()) {
+            unsafe { apply_palette_family(&name) }
         }
-        SetTimer(app().main.get(), 8u64, 300u32, None);
-        SetWindowTextW((*b).search, wide_ptr!(""));
-        KillTimer((*b).host, 1u64);
-        populate(b);
+        if !session.same_panel() {
+            return;
+        }
+        unsafe {
+            SetTimer(app().main.get(), 8, 300, None);
+            SetWindowTextW((*b).search, wide_ptr!(""));
+        }
+        if session.same_panel() {
+            unsafe {
+                KillTimer((*b).host, 1);
+                populate(b)
+            }
+        }
         return;
     }
-    'cases2: {
-        match cmd {
-            OBJECT_CREDITS => {
-                object_credits(asset_of(r));
-                return;
-            }
-            FIT_TOOLS => {
-                palette_fit();
-                return;
-            }
-            DEFAULT_TOOLS => {
-                if !palette_current().is_null() {
-                    toolbar_defaults(palette_current(), null_mut::<i8>());
-                }
-                return;
-            }
-            LIST_TOOLS | GRID_TOOLS | KEEP_TOOLS => {
-                let prefs: *mut Json = ensure(
-                    app().prefs.get(),
-                    c"toolPalette".as_ptr().cast_mut(),
-                    OBJECT,
-                );
-                if cmd == KEEP_TOOLS {
-                    setbool(
-                        prefs,
-                        c"keepWidth".as_ptr().cast_mut(),
-                        !option(prefs, c"keepWidth".as_ptr().cast_mut(), true),
-                    );
-                } else {
-                    setstr(
-                        prefs,
-                        c"view".as_ptr().cast_mut(),
-                        if cmd == LIST_TOOLS {
-                            c"list".as_ptr().cast_mut()
-                        } else {
-                            c"grid".as_ptr().cast_mut()
-                        },
+    match cmd {
+        OBJECT_CREDITS => {
+            if let Some(mut text) =
+                unsafe { read_catalogs(|data| object_credits(data.library, data.resolve(row))) }
+            {
+                unsafe {
+                    native_prompt(
+                        app().main.get(),
+                        text.as_mut_ptr(),
+                        wide_ptr!("Object Credits"),
+                        64,
                     );
                 }
-                if !option(prefs, c"keepWidth".as_ptr().cast_mut(), true) {
-                    palette_fit();
+            }
+            return;
+        }
+        FIT_TOOLS => return unsafe { palette_fit() },
+        DEFAULT_TOOLS => {
+            let family = unsafe { palette_current() };
+            if !family.is_null() {
+                unsafe { toolbar_defaults(family, null_mut()) }
+            }
+            return;
+        }
+        LIST_TOOLS | GRID_TOOLS | KEEP_TOOLS => {
+            let fit = palette_display(unsafe { PlanEdit::from_raw(app().prefs.get()) }, cmd);
+            if fit {
+                unsafe { palette_fit() }
+            }
+            if session.same_panel() {
+                unsafe {
+                    SetTimer(app().main.get(), 8, 300, None);
+                    populate(b)
                 }
-                SetTimer(app().main.get(), 8u64, 300u32, None);
-                populate(b);
-                return;
             }
-            31 | 32 => {
-                let mut key: [i8; 1024] = [0; 1024];
-                snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 1024]>(),
-                    c"%s".as_ptr().cast_mut(),
-                    text(r, c"ref".as_ptr().cast_mut()),
-                );
-                catalog_item_action(&raw mut key as *mut i8, cmd == 32);
-                return;
-            }
-            1 => {
-                activate(b, r);
-                return;
-            }
-            2 => {
-                activate_asset(r, true);
-                return;
-            }
-            3 => {
-                favorite(b, r);
-                return;
-            }
-            4 => {
-                browser_reveal(
-                    (*b).index,
-                    if t == NODE_ASSET {
-                        text(r, c"path".as_ptr().cast_mut())
+            return;
+        }
+        31 | 32 => {
+            return unsafe { catalog_item_action(row.text(c"ref").as_ptr().cast_mut(), cmd == 32) }
+        }
+        1 => return unsafe { activate(b, r) },
+        2 => return unsafe { activate_asset(r, true) },
+        3 => return unsafe { favorite(b, r) },
+        4 => {
+            let path = if t == NODE_ASSET {
+                row.text(c"path")
+            } else {
+                row.id()
+            };
+            return unsafe { browser_reveal((*b).index, path.as_ptr().cast_mut()) };
+        }
+        5 => {
+            let key = row.text(c"ref");
+            match t {
+                NODE_CAMERA | NODE_PATH => {
+                    let group = if t == NODE_CAMERA {
+                        c"cameras"
                     } else {
-                        id(r)
-                    },
-                );
-                return;
-            }
-            5 => {
-                if t == NODE_CAMERA {
-                    camera_specification(find_id(
-                        get(plan(), c"cameras".as_ptr().cast_mut()),
-                        text(r, c"ref".as_ptr().cast_mut()),
-                    ));
-                }
-                if t == NODE_PATH {
-                    walk_specification(find_id(
-                        get(plan(), c"walkPaths".as_ptr().cast_mut()),
-                        text(r, c"ref".as_ptr().cast_mut()),
-                    ));
-                }
-                if t == NODE_FLOOR {
-                    activate(b, r);
-                    dispatch_browser(FLOOR_SPEC);
-                }
-                if t == NODE_LAYER {
-                    layer_properties(id(r));
-                }
-                return;
-            }
-            6 => {
-                if !app().sel.get().is_null() {
-                    {
-                        let mut i: i32 = 0;
-                        while i < selection_count() {
-                            assign_layer(selected_at(i), id(r));
-                            i += 1;
-                        }
+                        c"walkPaths"
+                    };
+                    let target = unsafe { PlanRef::from_raw(plan()) }
+                        .field(group)
+                        .find_id(key)
+                        .as_ptr()
+                        .cast_mut();
+                    if target.is_null() {
+                        return;
                     }
-                    snprintf(
-                        app().action.as_ptr().cast::<i8>(),
-                        size_of::<[i8; 128]>(),
-                        c"Assign layer".as_ptr().cast_mut(),
-                    );
-                    changed(true);
+                    // SAFETY: no message between lookup and taking the action.
+                    if t == NODE_CAMERA {
+                        unsafe { camera_specification(target) };
+                    } else {
+                        unsafe { walk_specification(target) };
+                    }
                 }
-                return;
-            }
-            7 => {
-                let record = PlanRef::from_raw(r);
-                let name = if t == NODE_ASSET {
-                    asset_name(PlanRef::from_raw(asset_of(r)), record.num(c"source") as i32)
-                } else {
-                    record.text(c"label")
-                };
-                if let Some(block) = ClipboardBlock::text(name) {
-                    block.give_to((*b).host);
+                NODE_FLOOR => {
+                    if unsafe { show_project_floor(key) } {
+                        unsafe { dispatch_browser(FLOOR_SPEC) }
+                    }
                 }
-                return;
+                NODE_LAYER => unsafe { layer_properties(row.id().as_ptr().cast_mut()) },
+                _ => {}
             }
-            18 | 19 => {
-                let dim: bool = cmd == 19;
-                setbool(visibility(plan(), dim), id(r), !visible(plan(), id(r), dim));
-                snprintf(
-                    app().action.as_ptr().cast::<i8>(),
-                    size_of::<[i8; 128]>(),
-                    c"Change layer visibility".as_ptr().cast_mut(),
-                );
-                changed(true);
-                return;
+            return;
+        }
+        6 => {
+            if selection_count() > 0 {
+                for i in 0..selection_count() {
+                    unsafe { assign_layer(selected_at(i), row.id().as_ptr().cast_mut()) }
+                }
+                app().action.set(fixed_text(c"Assign layer"));
+                unsafe { changed(true) }
             }
-            20 => {
-                set_layer_locked(id(r), !layer_locked(id(r)));
-                snprintf(
-                    app().action.as_ptr().cast::<i8>(),
-                    size_of::<[i8; 128]>(),
-                    c"Change layer lock".as_ptr().cast_mut(),
-                );
-                changed(true);
-                return;
+            return;
+        }
+        7 => {
+            let block = unsafe {
+                read_catalogs(|data| {
+                    let name = if t == NODE_ASSET {
+                        asset_name(data.resolve(row), row.num(c"source") as i32)
+                    } else {
+                        row.text(c"label")
+                    };
+                    ClipboardBlock::text(name)
+                })
+            };
+            if let Some(block) = block {
+                unsafe { block.give_to((*b).host) };
             }
-            21 => {
-                let n: i32 = find_layer_objects(id(r));
-                if n <= 0 {
+            return;
+        }
+        18 | 19 => {
+            let three = cmd == 19;
+            let drawing = unsafe { PlanEdit::from_raw(plan()) };
+            let visible = layer_visible(drawing.view(), row.id(), three);
+            set_layer_visibility(drawing, row.id(), three, !visible);
+            app().action.set(fixed_text(c"Change layer visibility"));
+            return unsafe { changed(true) };
+        }
+        20 => {
+            let locked = !row.id().is_empty()
+                && unsafe { PlanRef::from_raw(plan()) }
+                    .field(c"layerLocks")
+                    .flag(row.id());
+            unsafe { set_layer_locked(row.id().as_ptr().cast_mut(), !locked) }
+            app().action.set(fixed_text(c"Change layer lock"));
+            return unsafe { changed(true) };
+        }
+        21 => {
+            let n = unsafe { find_layer_objects(row.id().as_ptr().cast_mut()) };
+            if n <= 0 {
+                unsafe {
                     notice(if n != 0 {
                         wide_ptr!("More than 4,096 objects are on that layer.")
                     } else {
                         wide_ptr!("No objects are on that layer.")
-                    });
-                }
-                return;
-            }
-            22 | 23 => {
-                let name: *mut i8 = if cmd == 22 {
-                    c"layersUsedOnly".as_ptr().cast_mut()
-                } else {
-                    c"layersSelectedOnly".as_ptr().cast_mut()
-                };
-                setbool(app().prefs.get(), name, !flag(app().prefs.get(), name));
-                SetTimer(app().main.get(), 8u64, 300u32, None);
-                break 'cases2;
-            }
-            25 => {
-                SendMessageW((*b).host, (32768 + 55) as u32, 0u64, 0i64);
-                return;
-            }
-            24 => {
-                dispatch_browser(LAYER_PRESETS);
-                return;
-            }
-            10 => {
-                (*b).favorites = !(*b).favorites;
-                if (*b).catalog.is_some() {
-                    catalog_navigate(b);
-                    return;
+                    })
                 }
             }
-            26 => {
-                if let Some(c) = &(*b).catalog {
-                    c.folders.set(!c.folders.get());
-                }
-            }
-            27 => {
-                if let Some(c) = &(*b).catalog {
-                    c.results.set(!c.results.get());
-                }
-            }
-            28 | 29 => {
-                catalog_mode(b, cmd == 29);
-                return;
-            }
-            30 => {
-                dispatch_browser(PLANT_CHOOSE);
-                return;
-            }
-            11 => {
-                (*b).deep = !(*b).deep;
-            }
-            12 => {
-                browser_reveal((*b).index, c"".as_ptr().cast_mut());
-                return;
-            }
-            13 => {
-                (*b).show_preview = !(*b).show_preview;
-            }
-            14 => {
-                (*b).show_details = !(*b).show_details;
-            }
-            15 | 16 => {
-                (*b).filling = true;
-                {
-                    let mut i: i32 = 0;
-                    while i < (*b).rows_view().count() {
-                        if num(
-                            (*b).rows_view().at(i).as_ptr().cast_mut(),
-                            c"type".as_ptr().cast_mut(),
-                        ) == (NODE_FOLDER as f64)
-                        {
-                            (SendMessageW(
-                                (*b).tree,
-                                (4352 + 2) as u32,
-                                (if cmd == 15 { 2 } else { 1 }) as u64,
-                                (*b).handle(i) as i64,
-                            ) as i32);
-                        }
-                        i += 1;
-                    }
-                }
-                (*b).filling = false;
-                if (*b).catalog.is_some() {
-                    catalog_save_expansion(b);
-                }
-                return;
-            }
-            _ => {}
+            return;
         }
+        22 | 23 => {
+            let name = if cmd == 22 {
+                c"layersUsedOnly"
+            } else {
+                c"layersSelectedOnly"
+            };
+            let mut prefs = unsafe { PlanEdit::from_raw(app().prefs.get()) };
+            prefs.set_flag(name, !prefs.view().flag(name));
+            unsafe {
+                SetTimer(app().main.get(), 8, 300, None);
+            }
+        }
+        25 => {
+            unsafe {
+                SendMessageW((*b).host, 32768 + 55, 0, 0);
+            }
+            return;
+        }
+        24 => return unsafe { dispatch_browser(LAYER_PRESETS) },
+        10 => {
+            unsafe { (*b).favorites = !(*b).favorites }
+            if session.catalog.is_some() {
+                return unsafe { catalog_navigate(b) };
+            }
+        }
+        26 | 27 => {
+            if let Some((c, _)) = &session.catalog {
+                let field = if cmd == 26 { &c.folders } else { &c.results };
+                field.set(!field.get())
+            }
+        }
+        28 | 29 => return unsafe { catalog_mode(b, cmd == 29) },
+        30 => return unsafe { dispatch_browser(PLANT_CHOOSE) },
+        11 => unsafe { (*b).deep = !(*b).deep },
+        12 => return unsafe { browser_reveal((*b).index, c"".as_ptr().cast_mut()) },
+        13 => unsafe { (*b).show_preview = !(*b).show_preview },
+        14 => unsafe { (*b).show_details = !(*b).show_details },
+        15 | 16 => return unsafe { session.expand_folders(cmd == 15) },
+        17 => {}
+        _ => return,
     }
-    if (*b).catalog.is_some() && cmd != 17 {
-        if let Some(c) = &(*b).catalog {
-            if !c.folders.get() && !c.results.get() && !(*b).show_preview {
-                c.results.set(true);
-            }
+    if let Some((c, _)) = session.catalog.as_ref().filter(|_| cmd != 17) {
+        if !c.folders.get() && !c.results.get() && !unsafe { (*b).show_preview } {
+            c.results.set(true)
         }
-        catalog_save_view(b);
-        catalog_results(b);
+        unsafe { catalog_save_view(b) }
+        if session.same_panel() {
+            unsafe { catalog_results(b) }
+        }
         return;
     }
-    if cmd == 11 || cmd == 13 || cmd == 14 {
-        let prefs: *mut Json = ensure(
-            ensure(
-                app().prefs.get(),
-                c"panelDisplay".as_ptr().cast_mut(),
-                OBJECT,
-            ),
-            panel_id((*b).index),
-            OBJECT,
-        );
-        setbool(prefs, c"details".as_ptr().cast_mut(), (*b).show_details);
-        setbool(prefs, c"preview".as_ptr().cast_mut(), (*b).show_preview);
-        setbool(prefs, c"subfolders".as_ptr().cast_mut(), (*b).deep);
-        SetTimer(app().main.get(), 8u64, 300u32, None);
+    if matches!(cmd, 11 | 13 | 14) {
+        // SAFETY: the browser fields are read without dispatch and are
+        // independent of the preference object being updated.
+        unsafe {
+            (*b).save_display(PlanEdit::from_raw(app().prefs.get()));
+            SetTimer(app().main.get(), 8, 300, None);
+        }
     }
-    size_browser(b);
-    populate(b);
+    unsafe { size_browser(b) }
+    if session.same_panel() {
+        unsafe { populate(b) }
+    }
+}
+
+fn palette_display(mut prefs: PlanEdit<'_>, cmd: i32) -> bool {
+    let mut panel = prefs.ensure_object(c"toolPalette");
+    if cmd == KEEP_TOOLS {
+        panel.set_flag(c"keepWidth", !panel.view().option(c"keepWidth", true));
+    } else {
+        panel.set_text(c"view", if cmd == LIST_TOOLS { c"list" } else { c"grid" });
+    }
+    !panel.view().option(c"keepWidth", true)
+}
+
+impl Browser {
+    fn save_display(&self, mut prefs: PlanEdit<'_>) {
+        let mut panels = prefs.ensure_object(c"panelDisplay");
+        let mut pane = panels.ensure_object(panel_key(self.index));
+        pane.set_flag(c"details", self.show_details);
+        pane.set_flag(c"preview", self.show_preview);
+        pane.set_flag(c"subfolders", self.deep);
+    }
+
+    fn folder_handles(&self) -> Vec<*mut c_void> {
+        self.rows_view()
+            .children()
+            .enumerate()
+            .filter(|(_, row)| row.num(c"type") == NODE_FOLDER as f64)
+            .filter_map(|(i, _)| self.handles.get(i).copied().filter(|h| !h.is_null()))
+            .collect()
+    }
+}
+
+impl BrowserPopup {
+    /// # Safety
+    /// This is the active popup. The panel is pinned for the duration.
+    /// Do not reuse a handle after a notification has replaced the tree.
+    unsafe fn expand_folders(&self, expand: bool) {
+        let b = self.tree.owner.state.as_ptr();
+        let (folders, tree, previous) = unsafe { ((*b).folder_handles(), (*b).tree, (*b).filling) };
+        unsafe { (*b).filling = true };
+        for handle in folders {
+            if !self.same_panel() {
+                break;
+            }
+            unsafe {
+                SendMessageW(tree, 4352 + 2, if expand { 2 } else { 1 }, handle as i64);
+            }
+        }
+        if self.tree.current() {
+            unsafe { (*b).filling = previous }
+        }
+        if self.same_panel() && self.catalog.is_some() {
+            unsafe { catalog_save_expansion(b) }
+        }
+    }
 }
 
 unsafe fn place_pixels(h: *mut c_void, x: i32, y: i32, w: i32, cy: i32, show: bool) {
@@ -10837,42 +10803,56 @@ unsafe fn catalog_pop(b: *mut Browser, index: i32) {
     }
 }
 
+/// # Safety
+/// The catalog and its controls belong to the editor thread. Keep only
+/// copied search terms and the pane registration while the menu is open.
 unsafe fn catalog_filters(b: *mut Browser) {
-    // SAFETY: the popup can dispatch other editor messages. This callback
-    // retains the pane and menu text, but no borrow of the active filters.
-    let Some(c) = (unsafe { (*b).catalog.clone() }) else {
+    let Some(session) = (unsafe { BrowserPopup::capture(b) }) else {
         return;
     };
-    let generation = c.generation.get();
-    let terms = c.navigation.borrow().searches();
+    let Some((pane, _)) = &session.catalog else {
+        return;
+    };
+    let terms = pane.navigation.borrow().searches();
+    let Some(menu) = ToolMenu::new() else { return };
+    if unsafe { (*b).filter_path[0] } != 0 {
+        menu.command(50, wide_str!("Remove folder filter"), true)
+    }
+    if unsafe { (*b).favorites } {
+        menu.command(51, wide_str!("Remove favorites filter"), true)
+    }
+    for (i, term) in terms.iter().enumerate() {
+        let label: Vec<u16> = "Remove "
+            .encode_utf16()
+            .chain(term.iter().copied())
+            .chain([0])
+            .collect();
+        menu.command(i as i32 + 1, &label, true);
+    }
+    menu.separator();
+    menu.command(52, wide_str!("Clear All Filters"), true);
+    let mut rect = tagRECT::default();
+    if unsafe { GetWindowRect(pane.terms, &raw mut rect) } == 0 || !session.same_panel() {
+        return;
+    }
+    let cmd = unsafe {
+        menu.choose(
+            app().main.get(),
+            tagPOINT {
+                x: rect.left,
+                y: rect.bottom,
+            },
+        )
+    };
+    if cmd == 0
+        || !session.same_panel()
+        || !unsafe { session.target.current() }
+        || pane.navigation.borrow().searches() != terms
+    {
+        return;
+    }
+    // SAFETY: the same result list and filter terms are still active.
     unsafe {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-        if (*b).filter_path[0] != 0 {
-            AppendMenuW(menu, 0, 50, wide_ptr!("Remove folder filter"));
-        }
-        if (*b).favorites {
-            AppendMenuW(menu, 0, 51, wide_ptr!("Remove favorites filter"));
-        }
-        for (i, term) in terms.iter().enumerate() {
-            let mut label: Vec<u16> = "Remove "
-                .encode_utf16()
-                .chain(term.iter().copied())
-                .chain([0])
-                .collect();
-            AppendMenuW(menu, 0, (i + 1) as u64, label.as_mut_ptr());
-        }
-        AppendMenuW(menu, 2048, 0, null_mut());
-        AppendMenuW(menu, 0, 52, wide_ptr!("Clear All Filters"));
-        let mut rect = tagRECT::default();
-        GetWindowRect(c.terms, &raw mut rect);
-        let cmd = native_popup(menu, 256 | 2, rect.left, rect.bottom, app().main.get());
-        DestroyMenu(menu);
-        if generation != c.generation.get() || (*b).host.is_null() {
-            return;
-        }
         match cmd {
             50 => catalog_pop(b, -1),
             51 => {
