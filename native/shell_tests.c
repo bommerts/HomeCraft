@@ -1490,6 +1490,15 @@ static int name_set(HWND h) {
     inspector_change(h, 0, L"Permit set");
     return IDOK;
 }
+static int replace_view_during_rename(HWND h) {
+    inspector_page(h, L"View");
+    inspector_change(h, 0, L"Stale view");
+    Json *views = get(plan(), "layerSets");
+    Json *replacement = copy(views);
+    CHECK(replacement && at(replacement, 0) != at(views, 0));
+    put(plan(), "layerSets", replacement);
+    return IDOK;
+}
 static int name_renamed_set(HWND h) {
     inspector_page(h, L"View");
     inspector_change(h, 0, L"Shop plans");
@@ -1662,6 +1671,10 @@ static void layer_commands(void) {
     SendMessageW(h, WM_COMMAND, 17, 0);
     CHECK(count(sets) == initial + 1 && is(at(sets, initial), "name", "Permit set"));
     CHECK(is(plan(), "activeLayerSet", id(at(sets, initial))));
+    expect_inspector(L"Saved Plan View", replace_view_during_rename);
+    SendMessageW(h, WM_COMMAND, 18, 0);
+    sets = get(p, "layerSets");
+    CHECK(is(at(sets, initial), "name", "Permit set"));
     expect_inspector(L"Saved Plan View", name_renamed_set);
     SendMessageW(h, WM_COMMAND, 18, 0);
     CHECK(is(at(sets, initial), "name", "Shop plans"));

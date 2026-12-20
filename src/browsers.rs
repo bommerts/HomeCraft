@@ -9109,7 +9109,7 @@ unsafe fn project_action(b: *mut Browser, snapshot: &RowSnapshot, cmd: i32) {
             unsafe { workspace_close(workspace_find(kind)) }
         }
     } else if kind == NODE_LAYER_SET && matches!(cmd, PB_RENAME | PB_DELETE) {
-        unsafe { edit_saved_plan_view(key.as_ptr().cast_mut(), cmd == PB_DELETE) }
+        unsafe { edit_view_layer_set(key, cmd == PB_DELETE) }
     } else if kind == NODE_FLOOR && cmd == PB_DELETE {
         if !unsafe { (*b).filling } && unsafe { show_project_floor(key) } {
             unsafe { dispatch_browser(REMOVE_LEVEL) }

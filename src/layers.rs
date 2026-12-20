@@ -1195,225 +1195,313 @@ fn layer_editor_keeps_control_order_and_custom_display_defaults() {
     assert!(!save_layer(plan.edit(), &key, draft.view(), true));
 }
 
-unsafe fn layer_presets() {
-    let sets: *mut Json = get(plan(), c"layerSets".as_ptr().cast_mut());
-    let rows: *mut Json = node(ARRAY);
-    list_row(
-        rows,
-        c"Copy the active layer set...".as_ptr().cast_mut(),
-        c"Start a new saved plan view with the current visibility."
-            .as_ptr()
-            .cast_mut(),
-    );
-    list_row(
-        rows,
-        c"Rename the active layer set...".as_ptr().cast_mut(),
-        c"Change its display name.".as_ptr().cast_mut(),
-    );
-    list_row(
-        rows,
-        c"Reset visibility".as_ptr().cast_mut(),
-        c"Clear visibility choices for the active plan view."
-            .as_ptr()
-            .cast_mut(),
-    );
-    list_row(
-        rows,
-        c"Delete the active layer set...".as_ptr().cast_mut(),
-        c"Keep at least one saved plan view.".as_ptr().cast_mut(),
-    );
-    {
-        let mut i: i32 = 0;
-        while i < count(sets) {
-            list_row(
-                rows,
-                text(at(sets, i), c"name".as_ptr().cast_mut()),
-                c"Switch to this saved plan view.".as_ptr().cast_mut(),
-            );
-            i += 1;
+#[derive(Clone, Copy)]
+enum PlanViewAction {
+    Copy { suggest_name: bool },
+    Rename,
+    Reset,
+    Delete,
+    Switch(i32),
+}
+
+impl PlanViewAction {
+    fn choice(index: i32) -> Option<Self> {
+        match index {
+            0 => Some(Self::Copy { suggest_name: true }),
+            1 => Some(Self::Rename),
+            2 => Some(Self::Reset),
+            3 => Some(Self::Delete),
+            4.. => Some(Self::Switch(index - 4)),
+            _ => None,
         }
     }
-    let which: i32 = ChoicePrompt::read(
+
+    fn initial_name(self, current: &CStr) -> CString {
+        match self {
+            Self::Copy {
+                suggest_name: false,
+            } => c"New Layer Set".to_owned(),
+            Self::Copy { suggest_name: true } => {
+                let bytes = current.to_bytes();
+                let mut name = String::new();
+                for chunk in bytes[..bytes.len().min(490)].utf8_chunks() {
+                    name.push_str(chunk.valid());
+                }
+                name.push_str(" Copy");
+                CString::new(name).expect("parts of a terminated string")
+            }
+            _ => current.to_owned(),
+        }
+    }
+
+    /// Return the undo description and whether this changes the selection.
+    fn apply(
+        self,
+        mut drawing: PlanEdit<'_>,
+        index: i32,
+        name: &CStr,
+    ) -> Option<(&'static CStr, bool)> {
+        let sets = drawing.view().field(c"layerSets");
+        let row = sets.at(index);
+        if row.is_null() {
+            return None;
+        }
+        let action = match self {
+            Self::Copy { .. } => {
+                if sets.count() >= MAX_LAYER_SETS || name.is_empty() {
+                    return None;
+                }
+                let layers = if row.has(c"overrides") {
+                    row.field(c"overrides").duplicate()?
+                } else {
+                    json::Owned::empty_object()
+                };
+                let mut fresh = drawing.append_entity(c"layerSets", None);
+                if fresh.view().is_null() {
+                    return None;
+                }
+                fresh.replace(c"overrides", layers);
+                let key = fresh.view().id().to_owned();
+                fresh.set_text(c"name", name);
+                drawing.set_text(c"activeLayerSet", &key);
+                (c"New plan view", false)
+            }
+            Self::Rename => {
+                if name.is_empty() || row.is(c"name", name) {
+                    return None;
+                }
+                drawing
+                    .field(c"layerSets")
+                    .at(index)
+                    .set_text(c"name", name);
+                (c"Rename plan view", false)
+            }
+            Self::Reset => {
+                drawing
+                    .field(c"layerSets")
+                    .at(index)
+                    .replace_object(c"overrides");
+                (c"Reset layer visibility", false)
+            }
+            Self::Delete => {
+                if sets.count() < 2 {
+                    return None;
+                }
+                let current = drawing.view().is(c"activeLayerSet", row.id());
+                drawing.field(c"layerSets").remove(index);
+                if current {
+                    let first = drawing.view().field(c"layerSets").at(0).id().to_owned();
+                    drawing.set_text(c"activeLayerSet", &first);
+                }
+                (c"Delete plan view", current)
+            }
+            Self::Switch(i) => {
+                let target = sets.at(i);
+                if target.is_null() {
+                    return None;
+                }
+                let id = target.id().to_owned();
+                drawing.set_text(c"activeLayerSet", &id);
+                (c"Switch plan view", true)
+            }
+        };
+        Some(action)
+    }
+}
+
+fn view_choices(sets: PlanRef<'_>) -> ChoicePrompt {
+    let mut choices = Vec::new();
+    let mut add = |name: &CStr, hint: &CStr| {
+        choices.push(ListChoice::new(name, hint, choices.len() as i32, true));
+    };
+    add(
+        c"Copy the active layer set...",
+        c"Start a new saved plan view with the current visibility.",
+    );
+    add(
+        c"Rename the active layer set...",
+        c"Change its display name.",
+    );
+    add(
+        c"Reset visibility",
+        c"Clear visibility choices for the active plan view.",
+    );
+    add(
+        c"Delete the active layer set...",
+        c"Keep at least one saved plan view.",
+    );
+    for set in sets.children() {
+        add(set.text(c"name"), c"Switch to this saved plan view.");
+    }
+    ChoicePrompt::new(
         wide_str!("Saved Plan Views"),
-        PlanRef::from_raw(rows),
+        choices,
         0,
         wide_str!("Continue"),
     )
-    .show(null_mut::<c_void>());
-    drop(rows);
-    layer_set_action(which, true);
 }
 
-unsafe fn change_set(which: i32, copy_name: bool, key: *mut i8) {
-    let p: *mut Json = plan();
-    let sets: *mut Json = get(p, c"layerSets".as_ptr().cast_mut());
-    let mut active: *mut Json = find_id(sets, key);
-    if which < 0 || active.is_null() || (which >= 4 && at(sets, which - 4).is_null()) {
+/// # Safety
+/// The editor owns the active drawing. Discard a stale choice if
+/// another command edits or replaces the drawing during the picker.
+unsafe fn layer_presets() {
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
+    };
+    let prompt = view_choices(unsafe { PlanRef::from_raw(plan()) }.field(c"layerSets"));
+    let choice = unsafe { prompt.show(null_mut()) };
+    if let Some(action) = PlanViewAction::choice(choice) {
+        if unsafe { mark.current() } {
+            unsafe { layer_set_action(action) };
+        }
+    }
+}
+
+/// # Safety
+/// Use the current editor and an independently owned key. Each modal
+/// step receives only an owned name, never the original model row.
+unsafe fn change_set(action: PlanViewAction, key: &CStr) {
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
+    };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let sets = drawing.field(c"layerSets");
+    let active = sets.find_id(key);
+    let Some(owner) = DrawingRow::capture(drawing, c"layerSets", active.as_ptr().cast_mut()) else {
+        return;
+    };
+    let name = active.text(c"name").to_owned();
+    let count = sets.count();
+    let mut draft = json::Owned::empty_object();
+    match action {
+        PlanViewAction::Copy { .. } if count >= MAX_LAYER_SETS => {
+            unsafe {
+                notice(wide_ptr!(
+                    "This plan has reached the limit of 999 saved views."
+                ))
+            };
+            return;
+        }
+        PlanViewAction::Copy { .. } | PlanViewAction::Rename => {
+            draft.edit().set_text(c"name", &action.initial_name(&name));
+            let mut fields = InspectorFields::default();
+            fields.add(wide_str!("View"), c"name", wide_str!("Name"), LABEL);
+            if !unsafe { fields.edit(wide_str!("Saved Plan View"), &mut draft) } {
+                return;
+            }
+        }
+        PlanViewAction::Delete => {
+            if count < 2 {
+                unsafe { notice(wide_ptr!("Keep at least one plan view.")) };
+                return;
+            }
+            let mut title = [0; 320];
+            write_wide(&mut title, &name);
+            let mut message: Vec<_> = "Delete the saved plan view \""
+                .encode_utf16()
+                .chain(wide_content(&title).iter().copied())
+                .chain("\"?".encode_utf16())
+                .chain([0])
+                .collect();
+            if unsafe {
+                native_prompt(
+                    app().main.get(),
+                    message.as_mut_ptr(),
+                    wide_ptr!("Delete View"),
+                    4 | 256 | 32,
+                )
+            } != 6
+            {
+                return;
+            }
+        }
+        _ => {}
+    }
+    if !unsafe { mark.current() } {
         return;
     }
-    if which < 2 {
-        if which == 0 && count(sets) >= MAX_LAYER_SETS {
-            notice(wide_ptr!(
-                "This plan has reached the limit of 999 saved views."
-            ));
-            return;
-        }
-        let values: *mut Json = node(OBJECT);
-        let mut copied: [i8; 512] = [0; 512];
-        format_utf8!(
-            ((&raw mut copied) as *mut i8),
-            size_of::<[i8; 512]>(),
-            c"%.490s Copy".as_ptr().cast_mut(),
-            text(active, c"name".as_ptr().cast_mut())
-        );
-        setstr(
-            values,
-            c"name".as_ptr().cast_mut(),
-            if which != 0 {
-                text(active, c"name".as_ptr().cast_mut())
-            } else {
-                (if (copy_name as i32) != 0 {
-                    (&raw mut copied as *mut i8)
-                } else {
-                    c"New Layer Set".as_ptr().cast_mut()
-                })
-            },
-        );
-        let mut fields: [Setting; 1] = [Setting {
-            page: wide_ptr!("View"),
-            path: c"name".as_ptr().cast_mut(),
-            label: wide_ptr!("Name"),
-            type_: LABEL,
-            ..Default::default()
-        }];
-        let mut ui: Inspector = Inspector {
-            title: wide_ptr!("Saved Plan View"),
-            target: values,
-            fields: &raw mut fields as *mut Setting,
-            count: 1,
-            ..Default::default()
-        };
-        if (inspect_settings(&raw mut ui) as i32) != 0
-            && (*text(values, c"name".as_ptr().cast_mut()) as i32) != 0
-            && (which == 0
-                || !is(
-                    active,
-                    c"name".as_ptr().cast_mut(),
-                    text(values, c"name".as_ptr().cast_mut()),
-                ))
-        {
-            if which == 0 {
-                let fresh: *mut Json =
-                    create(p, c"layerSets".as_ptr().cast_mut(), null_mut::<i8>());
-                put(
-                    fresh,
-                    c"overrides".as_ptr().cast_mut(),
-                    if !get(active, c"overrides".as_ptr().cast_mut()).is_null() {
-                        copy(get(active, c"overrides".as_ptr().cast_mut()))
-                    } else {
-                        node(OBJECT)
-                    },
-                );
-                setstr(p, c"activeLayerSet".as_ptr().cast_mut(), id(fresh));
-                active = fresh;
-            }
-            setstr(
-                active,
-                c"name".as_ptr().cast_mut(),
-                text(values, c"name".as_ptr().cast_mut()),
-            );
-            snprintf(
-                app().action.as_ptr().cast::<i8>(),
-                size_of::<[i8; 128]>(),
-                c"%s".as_ptr().cast_mut(),
-                if which != 0 {
-                    c"Rename plan view".as_ptr().cast_mut()
-                } else {
-                    c"New plan view".as_ptr().cast_mut()
-                },
-            );
-            changed(true);
-        }
-        drop(values);
-    } else if which == 2 {
-        put(active, c"overrides".as_ptr().cast_mut(), node(OBJECT));
-        snprintf(
-            app().action.as_ptr().cast::<i8>(),
-            size_of::<[i8; 128]>(),
-            c"Reset layer visibility".as_ptr().cast_mut(),
-        );
-        changed(true);
-    } else if which == 3 {
-        if count(sets) < 2 {
-            notice(wide_ptr!("Keep at least one plan view."));
-            return;
-        }
-        let mut name: [u16; 320] = [0; 320];
-        let mut message: [u16; 512] = [0; 512];
-        write_wide(&mut name, PlanRef::from_raw(active).text(c"name"));
-        swprintf(
-            &raw mut message as *mut u16,
-            (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("Delete the saved plan view \"%ls\"?"),
-            &raw mut name as *mut u16,
-        );
-        if native_prompt(
-            app().main.get(),
-            &raw mut message as *mut u16,
-            wide_ptr!("Delete View"),
-            ((4 | 256) | 32) as u32,
-        ) != 6
-        {
-            return;
-        }
-        let current: bool = is(p, c"activeLayerSet".as_ptr().cast_mut(), id(active));
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(sets) {
-                if at(sets, i) == active {
-                    remove_at(sets, i);
-                    break 'cycle1;
-                }
-                i += 1;
-            }
-        }
-        if current {
-            setstr(p, c"activeLayerSet".as_ptr().cast_mut(), id(at(sets, 0)));
-            select_one(null_mut::<Json>());
-        }
-        snprintf(
-            app().action.as_ptr().cast::<i8>(),
-            size_of::<[i8; 128]>(),
-            c"Delete plan view".as_ptr().cast_mut(),
-        );
-        changed(true);
-    } else {
-        setstr(
-            p,
-            c"activeLayerSet".as_ptr().cast_mut(),
-            id(at(sets, which - 4)),
-        );
-        select_one(null_mut::<Json>());
-        snprintf(
-            app().action.as_ptr().cast::<i8>(),
-            size_of::<[i8; 128]>(),
-            c"Switch plan view".as_ptr().cast_mut(),
-        );
-        changed(true);
+    let Some(index) = owner.locate(unsafe { PlanRef::from_raw(plan()) }) else {
+        return;
+    };
+    let Some((label, clear)) = action.apply(
+        unsafe { PlanEdit::from_raw(plan()) },
+        index,
+        draft.view().text(c"name"),
+    ) else {
+        return;
+    };
+    if clear {
+        app().clear_selection();
     }
+    app().action.set(fixed_text(label));
+    unsafe { changed(true) };
 }
 
-unsafe fn layer_set_action(which: i32, copy_name: bool) {
-    change_set(
-        which,
-        copy_name,
-        text(plan(), c"activeLayerSet".as_ptr().cast_mut()),
-    );
+/// # Safety
+/// Use the active drawing and window on the UI thread.
+unsafe fn layer_set_action(action: PlanViewAction) {
+    let active = unsafe { PlanRef::from_raw(plan()) }
+        .text(c"activeLayerSet")
+        .to_owned();
+    unsafe { change_set(action, &active) };
 }
 
+/// # Safety
+/// The active plan and parent window must be available for the command.
+pub(crate) unsafe fn edit_view_layer_set(key: &CStr, remove: bool) {
+    let action = if remove {
+        PlanViewAction::Delete
+    } else {
+        PlanViewAction::Rename
+    };
+    unsafe { change_set(action, &key.to_owned()) };
+}
+
+/// # Safety
+/// A non-null key is terminated until it is copied. Later messages
+/// may replace the drawing that supplied it.
 #[no_mangle]
 pub unsafe extern "C" fn edit_saved_plan_view(key: *mut i8, remove: bool) {
-    change_set(if (remove as i32) != 0 { 3 } else { 1 }, false, key);
+    if key.is_null() || !on_editor_thread() {
+        return;
+    }
+    let key = unsafe { CStr::from_ptr(key) }.to_owned();
+    unsafe { edit_view_layer_set(&key, remove) };
+}
+
+#[test]
+fn saved_view_copies_own_their_overrides_and_deleting_the_last_view_is_rejected() {
+    let mut plan=json::Owned::from_bytes(br#"{"activeLayerSet":"a","layerSets":[{"id":"a","name":"Main","overrides":{"walls":true}}]}"#).unwrap();
+    let copy = PlanViewAction::Copy { suggest_name: true };
+    assert_eq!(copy.initial_name(c"Main").as_c_str(), c"Main Copy");
+    assert_eq!(
+        copy.apply(plan.edit(), 0, c"Another"),
+        Some((c"New plan view", false))
+    );
+    assert!(PlanViewAction::Reset.apply(plan.edit(), 1, c"").is_some());
+    let sets = plan.view().field(c"layerSets");
+    assert!(sets.at(0).field(c"overrides").flag(c"walls"));
+    assert_eq!(sets.at(1).field(c"overrides").count(), 0);
+    assert_eq!(plan.view().text(c"activeLayerSet"), sets.at(1).id());
+    assert!(PlanViewAction::Switch(2)
+        .apply(plan.edit(), 1, c"")
+        .is_none());
+    assert_eq!(
+        PlanViewAction::Delete.apply(plan.edit(), 1, c""),
+        Some((c"Delete plan view", true))
+    );
+    assert!(plan.view().is(c"activeLayerSet", c"a"));
+    assert!(PlanViewAction::Delete.apply(plan.edit(), 0, c"").is_none());
+}
+
+#[test]
+fn saved_view_copy_never_splits_unicode_in_the_suggested_name() {
+    let copy = PlanViewAction::Copy { suggest_name: true };
+    let text = CString::new(format!("{}é", "x".repeat(489))).unwrap();
+    assert_eq!(
+        copy.initial_name(&text).to_str().unwrap(),
+        format!("{} Copy", "x".repeat(489))
+    );
 }
 
 pub(crate) fn owner_group(group: &CStr) -> &CStr {
@@ -3802,7 +3890,7 @@ impl LayerTable {
             let sets = unsafe { PlanRef::from_raw(plan()) }.field(c"layerSets");
             if sets.at(i).id() == id.as_c_str() && !sets.at(i).is_null() {
                 unsafe {
-                    layer_set_action(i + 4, false);
+                    layer_set_action(PlanViewAction::Switch(i));
                 }
             }
         }
@@ -3854,14 +3942,13 @@ impl LayerTable {
                     self.find(list);
                 },
                 _ => unsafe {
-                    layer_set_action(
-                        match cmd {
-                            16 | 17 => 0,
-                            18 => 1,
-                            _ => 3,
+                    layer_set_action(match cmd {
+                        16 | 17 => PlanViewAction::Copy {
+                            suggest_name: cmd == 17,
                         },
-                        cmd == 17,
-                    );
+                        18 => PlanViewAction::Rename,
+                        _ => PlanViewAction::Delete,
+                    });
                 },
             },
             _ => return 0,
