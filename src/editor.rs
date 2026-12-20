@@ -1523,29 +1523,12 @@ unsafe fn move_selection(delta: V, turn: bool) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn edit_command(command: i32) {
-    if (command == DELETE_ITEM || command == CUT)
-        && count(get(plan(), c"layerLocks".as_ptr().cast_mut())) != 0
-    {
-        let keep: *mut Json = protected_hosts();
-        let mut blocked: bool = false;
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < selection_count() {
-                {
-                    let obj: *mut Json = selected_at(i);
-                    if (item_locked(obj) as i32) != 0 || (flag(keep, id(obj)) as i32) != 0 {
-                        blocked = true;
-                        break 'cycle1;
-                    }
-                }
-                i += 1;
-            }
-        }
-        drop(keep);
-        if blocked {
-            status();
-            return;
-        }
+    if !on_editor_thread() {
+        return;
+    }
+    if matches!(command, DELETE_ITEM | CUT) && unsafe { removal_blocked() } {
+        status();
+        return;
     }
     if (command == DELETE_ITEM || command == CUT) && !resolve_frame_edit() {
         changed(false);

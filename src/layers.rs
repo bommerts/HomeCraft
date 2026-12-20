@@ -1831,84 +1831,124 @@ unsafe fn within_room(o: *mut Json) -> bool {
     return room_selected(room_at(app().faces.as_ptr(), q));
 }
 
-/* A wall carrying a locked window cannot be removed without removing the
-window too. Protect the owner of a locked attachment along with it. */
-
-#[no_mangle]
-pub unsafe extern "C" fn protected_hosts() -> *mut Json {
-    let keep: *mut Json = node(OBJECT);
-    if count(get(plan(), c"layerLocks".as_ptr().cast_mut())) == 0 {
+/// Locked attachments protect their hosts too. Visit wires before
+/// devices so that a locked connection can protect its supporting wall.
+fn locked_hosts(library: PlanRef<'_>, drawing: PlanRef<'_>) -> json::Owned {
+    let mut keep = json::Owned::empty_object();
+    if drawing.field(c"layerLocks").count() == 0 {
         return keep;
     }
-    let shadows: *mut Json = get(plan(), c"sunShadows".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(shadows) {
-            if item_locked(at(shadows, i)) {
-                setbool(keep, (*at(shadows, i)).key, true);
+    for shadow in drawing.field(c"sunShadows").children() {
+        if let Some(key) = shadow.key() {
+            if group_locked(library, drawing, c"sunShadows", shadow) {
+                keep.edit().set_flag(key, true);
             }
-            i += 1;
         }
     }
-    let mut groups: [*mut i8; 6] = [
-        c"openings".as_ptr().cast_mut(),
-        c"wallRegions".as_ptr().cast_mut(),
-        c"dormers".as_ptr().cast_mut(),
-        c"skylights".as_ptr().cast_mut(),
-        c"wires".as_ptr().cast_mut(),
-        c"objects".as_ptr().cast_mut(),
-    ];
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let items: *mut Json = get(plan(), groups[k as usize]);
-                {
-                    let mut i: i32 = 0;
-                    'cycle3: while i < count(items) {
-                        {
-                            let o: *mut Json = at(items, i);
-                            if !layer_locked(layer_of(groups[k as usize], o)) && !flag(keep, id(o))
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let mut ids: [*mut i8; 6] = [
-                                text(o, c"wallId".as_ptr().cast_mut()),
-                                text(o, c"planeId".as_ptr().cast_mut()),
-                                text(o, c"from".as_ptr().cast_mut()),
-                                text(o, c"to".as_ptr().cast_mut()),
-                                text(
-                                    get(o, c"host".as_ptr().cast_mut()),
-                                    c"id".as_ptr().cast_mut(),
-                                ),
-                                text(
-                                    get(o, c"elecWall".as_ptr().cast_mut()),
-                                    c"wall".as_ptr().cast_mut(),
-                                ),
-                            ];
-                            {
-                                let mut j: i32 = 0;
-                                while (j
-                                    < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32))
-                                {
-                                    if (*ids[j as usize]) != 0 {
-                                        setbool(keep, ids[j as usize], true);
-                                    }
-                                    j += 1;
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
-                }
+    for group in [
+        c"openings",
+        c"wallRegions",
+        c"dormers",
+        c"skylights",
+        c"wires",
+        c"objects",
+    ] {
+        for item in drawing.field(group).children() {
+            if !group_locked(library, drawing, group, item) && !keep.view().flag(item.id()) {
+                continue;
             }
-            k += 1;
+            let hosts = [
+                item.text(c"wallId"),
+                item.text(c"planeId"),
+                item.text(c"from"),
+                item.text(c"to"),
+                item.field(c"host").id(),
+                item.field(c"elecWall").text(c"wall"),
+            ];
+            for id in hosts.into_iter().filter(|id| !id.is_empty()) {
+                keep.edit().set_flag(id, true);
+            }
         }
     }
-    return keep;
+    keep
+}
+
+fn locked_row(library: PlanRef<'_>, drawing: PlanRef<'_>, selected: SelectedRow<'_>) -> bool {
+    if selected.source == SelectionOrigin::FramingPreview {
+        let layer =
+            assigned_layer(drawing, c"", selected.row, Some(c"framing")).unwrap_or(c"framing");
+        drawing.field(c"layerLocks").flag(layer)
+    } else {
+        group_locked(library, drawing, selected.group, selected.row)
+    }
+}
+
+/// # Safety
+/// Keep the drawing, selection stores and layer catalog readable throughout
+/// this query. No reference or address is handed back to the command.
+pub(crate) unsafe fn removal_blocked() -> bool {
+    if !on_editor_thread() {
+        return true;
+    }
+    let editor = app();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(rows) = (unsafe { selected_items(drawing, &editor) }) else {
+        return true;
+    };
+    if drawing.field(c"layerLocks").count() == 0 {
+        return false;
+    }
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let hosts = locked_hosts(library, drawing);
+    rows.into_iter()
+        .any(|item| locked_row(library, drawing, item) || hosts.view().flag(item.row.id()))
+}
+
+/// # Safety
+/// The drawing and library must be readable. Ownership of the returned
+/// table transfers to the caller.
+#[no_mangle]
+pub unsafe extern "C" fn protected_hosts() -> *mut Json {
+    if !on_editor_thread() {
+        return null_mut();
+    }
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    locked_hosts(library, drawing).into_raw()
+}
+
+#[test]
+fn locked_attachments_keep_their_hosts_and_electrical_supports() {
+    let plan=json::Owned::from_bytes(br#"{
+        "layerLocks":{"locked":true},
+        "objectLayers":{"wire:t":"locked","dormer:d":"locked","opening:o":"locked"},
+        "openings":[{"id":"o","wallId":"w"}],
+        "dormers":[{"id":"d","planeId":"p"}],
+        "wires":[{"id":"t","from":"a","to":"b"}],
+        "objects":[{"id":"a","host":{"id":"s"}},{"id":"b","elecWall":{"wall":"q"}},{"id":"z","wallId":"u"}]
+    }"#).unwrap();
+    let keep = locked_hosts(PlanRef::empty(), plan.view());
+    std::mem::drop(plan);
+    for key in [c"w", c"p", c"a", c"b", c"s", c"q"] {
+        assert!(keep.view().flag(key), "{key:?}");
+    }
+    assert!(!keep.view().flag(c"u"));
+}
+
+#[test]
+fn a_retired_selection_prevents_an_edit_even_when_the_plan_has_no_locks() {
+    with_test_editor(|| {
+        let editor = app();
+        let _saved = TemporaryCell::new(&editor.sel, std::ptr::without_provenance_mut(1));
+        let _rest = TemporaryCell::new(&editor.others_count, 0);
+        // SAFETY: the test editor owns empty stores. No selected address
+        // may be read before it resolves in one of those stores.
+        assert!(unsafe { removal_blocked() });
+    });
 }
 
 unsafe fn deletable(group: *mut i8, o: *mut Json, scope: i32, keep: *mut Json) -> *mut i8 {
