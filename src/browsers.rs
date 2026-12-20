@@ -5759,39 +5759,222 @@ unsafe fn draw_cost(b: *mut Browser, draw: *mut tagNMTVCUSTOMDRAW) -> i64 {
     return 0i64;
 }
 
-unsafe fn family_list() -> *mut Json {
-    return property(
-        scene_library().data,
-        c"toolbars.families".as_ptr().cast_mut(),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaletteContext {
+    Drawing,
+    Sheet,
+    List,
+}
+
+impl PaletteContext {
+    fn current() -> Self {
+        let active = workspace_active();
+        if active.is_null() {
+            Self::Drawing
+        } else if active == workspace_find(SHEETS) {
+            Self::Sheet
+        } else {
+            Self::List
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Palette<'a> {
+    library: PlanRef<'a>,
+    prefs: PlanRef<'a>,
+}
+
+impl<'a> Palette<'a> {
+    fn families(self) -> PlanRef<'a> {
+        self.library.property(c"toolbars.families")
+    }
+
+    fn family(self, key: &CStr) -> PlanRef<'a> {
+        self.families()
+            .children()
+            .find(|f| f.is(c"family", key))
+            .unwrap_or_else(PlanRef::empty)
+    }
+
+    fn current(self, context: PaletteContext) -> PlanRef<'a> {
+        match context {
+            PaletteContext::Sheet => return self.family(c"family.layoutPage"),
+            PaletteContext::List => return PlanRef::empty(),
+            PaletteContext::Drawing => {}
+        }
+        let mut current = self.family(self.prefs.text(c"paletteFamily"));
+        if current.is_null() {
+            let key = bounded_label(
+                &[c"family.", self.prefs.field(c"toolPalette").text(c"family")],
+                127,
+            );
+            current = self.family(&key);
+        }
+        if current.is_null() || current.is(c"family", c"family.layoutPage") {
+            self.family(c"family.wall")
+        } else {
+            current
+        }
+    }
+
+    fn grid(self) -> bool {
+        !self.prefs.field(c"toolPalette").is(c"view", c"list")
+    }
+
+    fn fit_width(self, context: PaletteContext) -> i32 {
+        if !self.grid() {
+            return 230;
+        }
+        let n = self.current(context).field(c"children").count() as f64;
+        (12. + n.sqrt().ceil() * 34.).clamp(170., 260.) as i32
+    }
+
+    fn child(self, family: PlanRef<'a>, command: i32) -> Option<&'a CStr> {
+        family
+            .field(c"children")
+            .children()
+            .map(PlanRef::as_text)
+            .find(|key| command_for(self.library, key.to_bytes()) == command)
+    }
+
+    // Prefer the current family, then the first toolbar in the active
+    // configuration that contains the tool. Preserve the original order.
+    fn for_command(self, command: i32) -> Option<(&'a CStr, &'a CStr)> {
+        let current = self.family(self.prefs.text(c"paletteFamily"));
+        if let Some(child) = self.child(current, command) {
+            return Some((current.text(c"family"), child));
+        }
+        let config = self.prefs.text(c"toolbarConfig");
+        let layout = bounded_label(
+            &[
+                if config.is_empty() {
+                    c"default"
+                } else {
+                    config
+                },
+                c"-plan",
+            ],
+            95,
+        );
+        let rows = self.library.property(c"toolbars.layouts").field(&layout);
+        let mut first = None;
+        for family in self.families().children() {
+            let Some(child) = self.child(family, command) else {
+                continue;
+            };
+            let key = family.text(c"family");
+            if rows.children().any(|row| {
+                row.children().any(|bar| {
+                    bar.field(c"items")
+                        .children()
+                        .any(|button| button.is(c"family", key))
+                })
+            }) {
+                return Some((key, child));
+            }
+            first.get_or_insert((key, child));
+        }
+        first
+    }
+}
+
+fn choose_palette_family(mut prefs: PlanEdit<'_>, name: &CStr) -> Option<bool> {
+    if name == c"family.layoutPage" || prefs.view().is(c"paletteFamily", name) {
+        return None;
+    }
+    let short = name
+        .to_bytes_with_nul()
+        .strip_prefix(b"family.")
+        .and_then(|v| CStr::from_bytes_with_nul(v).ok())
+        .unwrap_or(name);
+    prefs.set_text(c"paletteFamily", name);
+    let mut panel = prefs.ensure_object(c"toolPalette");
+    panel.set_text(c"family", short);
+    Some(!panel.view().option(c"keepWidth", true))
+}
+
+/// # Safety
+/// The editor thread keeps preferences and the catalog readable for this
+/// call. Do not dispatch or edit them from the reader.
+unsafe fn read_palette<T>(read: impl for<'a> FnOnce(Palette<'a>) -> T) -> T {
+    unsafe {
+        read(Palette {
+            library: PlanRef::from_raw(scene_library().data),
+            prefs: PlanRef::from_raw(app().prefs.get()),
+        })
+    }
+}
+
+#[test]
+fn palette_chooses_current_then_visible_then_first_family() {
+    let library = json::Owned::from_bytes(
+        br#"{"toolbars":{"families":[
+        {"family":"family.wall","children":["panel.layers"]},
+        {"family":"family.frame","children":["panel.layers"]},
+        {"family":"family.layoutPage","children":[]}],
+        "layouts":{"default-plan":[[{"items":[{"family":"family.frame"}]}]]}}}"#,
+    )
+    .unwrap();
+    let mut prefs = json::Owned::empty_object();
+    let palette = Palette {
+        library: library.view(),
+        prefs: prefs.view(),
+    };
+    let layers = DOCK_FIRST + P_LAYERS;
+    assert_eq!(
+        palette.for_command(layers),
+        Some((c"family.frame" as &CStr, c"panel.layers" as &CStr))
     );
+    assert_eq!(palette.for_command(-1), None);
+    assert!(palette
+        .current(PaletteContext::Drawing)
+        .is(c"family", c"family.wall"));
+    assert!(palette.current(PaletteContext::List).is_null());
+    assert!(palette
+        .current(PaletteContext::Sheet)
+        .is(c"family", c"family.layoutPage"));
+    assert_eq!(
+        choose_palette_family(prefs.edit(), c"family.layoutPage"),
+        None
+    );
+    assert_eq!(
+        choose_palette_family(prefs.edit(), c"family.wall"),
+        Some(false)
+    );
+    assert_eq!(choose_palette_family(prefs.edit(), c"family.wall"), None);
+    assert_eq!(
+        prefs.view().property(c"toolPalette.family").as_text(),
+        c"wall"
+    );
+    let palette = Palette {
+        library: library.view(),
+        prefs: prefs.view(),
+    };
+    assert_eq!(palette.for_command(layers).unwrap().0, c"family.wall");
+    prefs.edit().set_text(c"toolbarConfig", c"alternate");
+    prefs.edit().set_text(c"paletteFamily", c"unknown");
+    prefs
+        .edit()
+        .field(c"toolPalette")
+        .set_text(c"family", c"frame");
+    prefs
+        .edit()
+        .field(c"toolPalette")
+        .set_text(c"view", c"list");
+    let palette = Palette {
+        library: library.view(),
+        prefs: prefs.view(),
+    };
+    assert_eq!(palette.for_command(layers).unwrap().0, c"family.wall");
+    assert!(palette
+        .current(PaletteContext::Drawing)
+        .is(c"family", c"family.frame"));
+    assert_eq!(palette.fit_width(PaletteContext::Drawing), 230);
 }
 
-unsafe fn family_at(key: *mut i8) -> *mut Json {
-    let families: *mut Json = family_list();
-    {
-        let mut i: i32 = 0;
-        while i < count(families) {
-            if is(at(families, i), c"family".as_ptr().cast_mut(), key) {
-                return at(families, i);
-            }
-            i += 1;
-        }
-    }
-    return null_mut::<Json>();
-}
-
-unsafe fn family_child(family: *mut Json, cmd: i32) -> i32 {
-    let children: *mut Json = get(family, c"children".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(children) {
-            if command_id(str(at(children, i))) == cmd {
-                return i;
-            }
-            i += 1;
-        }
-    }
-    return -1i32;
+unsafe fn family_list() -> *mut Json {
+    unsafe { read_palette(|p| p.families().as_ptr().cast_mut()) }
 }
 
 const B_CHILD_LIST: i32 = 74;
@@ -5801,105 +5984,43 @@ const LIST_TOOLS: i32 = 42;
 const KEEP_TOOLS: i32 = 43;
 const DEFAULT_TOOLS: i32 = 44;
 unsafe fn palette_current() -> *mut Json {
-    if !workspace_active().is_null() {
-        return if workspace_active() == workspace_find(SHEETS) {
-            family_at(c"family.layoutPage".as_ptr().cast_mut())
-        } else {
-            null_mut::<Json>()
-        };
-    }
-    let mut current: *mut Json = family_at(text(
-        app().prefs.get(),
-        c"paletteFamily".as_ptr().cast_mut(),
-    ));
-    if current.is_null() {
-        let mut family: [i8; 128] = [0; 128];
-        snprintf(
-            &raw mut family as *mut i8,
-            size_of::<[i8; 128]>(),
-            c"family.%s".as_ptr().cast_mut(),
-            text(
-                get(app().prefs.get(), c"toolPalette".as_ptr().cast_mut()),
-                c"family".as_ptr().cast_mut(),
-            ),
-        );
-        current = family_at(&raw mut family as *mut i8);
-    }
-    if current.is_null()
-        || (is(
-            current,
-            c"family".as_ptr().cast_mut(),
-            c"family.layoutPage".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        current = family_at(c"family.wall".as_ptr().cast_mut());
-    }
-    return current;
+    unsafe { read_palette(|p| p.current(PaletteContext::current()).as_ptr().cast_mut()) }
 }
 
 unsafe fn palette_grid() -> bool {
-    return !is(
-        get(app().prefs.get(), c"toolPalette".as_ptr().cast_mut()),
-        c"view".as_ptr().cast_mut(),
-        c"list".as_ptr().cast_mut(),
-    );
+    unsafe { read_palette(|p| p.grid()) }
 }
 
 unsafe fn palette_fit() {
-    let n: i32 = count(get(palette_current(), c"children".as_ptr().cast_mut()));
-    let width: i32 = if (palette_grid() as i32) != 0 {
-        (clamp(12.0f64 + ceil(sqrt(n as f64)) * 34.0f64, 170.0f64, 260.0f64) as i32)
-    } else {
-        230
-    };
-    panel_width(P_PALETTE, width);
+    let width = unsafe { read_palette(|p| p.fit_width(PaletteContext::current())) };
+    unsafe { panel_width(P_PALETTE, width) }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn palette_family(f: *mut Json) {
-    if f.is_null()
-        || (is(
-            f,
-            c"family".as_ptr().cast_mut(),
-            c"family.layoutPage".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            app().prefs.get(),
-            c"paletteFamily".as_ptr().cast_mut(),
-            text(f, c"family".as_ptr().cast_mut()),
-        ) as i32)
-            != 0
-    {
+/// # Safety
+/// On the UI thread, finish local preference changes before resizing
+/// the panel, which may deliver a new command.
+unsafe fn apply_palette_family(name: &CStr) {
+    let Some(fit) = choose_palette_family(unsafe { PlanEdit::from_raw(app().prefs.get()) }, name)
+    else {
         return;
-    }
-    let name: *mut i8 = text(f, c"family".as_ptr().cast_mut());
-    setstr(
-        app().prefs.get(),
-        c"paletteFamily".as_ptr().cast_mut(),
-        name,
-    );
-    let prefs: *mut Json = ensure(
-        app().prefs.get(),
-        c"toolPalette".as_ptr().cast_mut(),
-        OBJECT,
-    );
-    setstr(
-        prefs,
-        c"family".as_ptr().cast_mut(),
-        if strncmp(name, c"family.".as_ptr().cast_mut(), 7usize) == 0 {
-            name.offset(7isize)
-        } else {
-            name
-        },
-    );
-    if !option(prefs, c"keepWidth".as_ptr().cast_mut(), true) {
-        palette_fit();
+    };
+    if fit {
+        unsafe { palette_fit() }
     }
     if !app().main.get().is_null() {
-        SetTimer(app().main.get(), 8u64, 300u32, None);
+        unsafe { SetTimer(app().main.get(), 8, 300, None) };
     }
+}
+
+/// # Safety
+/// A non-null pointer is a live family row for the duration of the read.
+#[no_mangle]
+pub unsafe extern "C" fn palette_family(f: *mut Json) {
+    if !editor_available() || f.is_null() {
+        return;
+    }
+    let name = unsafe { PlanRef::from_raw(f) }.text(c"family").to_owned();
+    unsafe { apply_palette_family(&name) }
 }
 
 unsafe fn palette_init(b: *mut Browser) {
@@ -6255,112 +6376,27 @@ unsafe fn palette_notify(b: *mut Browser, n: *mut tagNMHDR) {
 
 #[no_mangle]
 pub unsafe extern "C" fn panel_toolbar(command: i32) {
-    if app().prefs.get().is_null() || command == SELECT_TOOL {
+    if !editor_available() || app().prefs.get().is_null() || command == SELECT_TOOL {
         return;
     }
-    let mut current: *mut Json = family_at(text(
-        app().prefs.get(),
-        c"paletteFamily".as_ptr().cast_mut(),
-    ));
-    let families: *mut Json = family_list();
-    let mut child: i32 = family_child(current, command);
-    if child < 0 {
-        let cfg: *mut i8 = text(app().prefs.get(), c"toolbarConfig".as_ptr().cast_mut());
-        let mut key: [i8; 96] = [0; 96];
-        snprintf(
-            &raw mut key as *mut i8,
-            size_of::<[i8; 96]>(),
-            c"%s-plan".as_ptr().cast_mut(),
-            if (*cfg as i32) != 0 {
-                cfg
-            } else {
-                c"default".as_ptr().cast_mut()
-            },
-        );
-        let rows: *mut Json = get(
-            property(
-                scene_library().data,
-                c"toolbars.layouts".as_ptr().cast_mut(),
-            ),
-            &raw mut key as *mut i8,
-        );
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(families) {
-                {
-                    let f: *mut Json = at(families, i);
-                    let pos: i32 = family_child(f, command);
-                    if pos < 0 {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let mut used: bool = false;
-                    {
-                        let mut j: i32 = 0;
-                        while j < count(rows) {
-                            {
-                                let row: *mut Json = at(rows, j);
-                                {
-                                    let mut k: i32 = 0;
-                                    while k < count(row) {
-                                        {
-                                            let buttons: *mut Json =
-                                                get(at(row, k), c"items".as_ptr().cast_mut());
-                                            {
-                                                let mut m: i32 = 0;
-                                                while m < count(buttons) {
-                                                    if is(
-                                                        at(buttons, m),
-                                                        c"family".as_ptr().cast_mut(),
-                                                        text(f, c"family".as_ptr().cast_mut()),
-                                                    ) {
-                                                        used = true;
-                                                    }
-                                                    m += 1;
-                                                }
-                                            }
-                                        }
-                                        k += 1;
-                                    }
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                    if (child < 0 || (used as i32) != 0) {
-                        current = f;
-                        child = pos;
-                    }
-                    if used {
-                        break 'cycle1;
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    if child < 0 {
+    // Own both keys before editing preferences or notifying a panel.
+    let Some((key, value)) = (unsafe {
+        read_palette(|p| {
+            p.for_command(command)
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        })
+    }) else {
         return;
-    }
-    let key: *mut i8 = text(current, c"family".as_ptr().cast_mut());
-    let value: *mut i8 = str(at(get(current, c"children".as_ptr().cast_mut()), child));
-    setstr(
-        ensure(
-            app().prefs.get(),
-            c"lastChildTools".as_ptr().cast_mut(),
-            OBJECT,
-        ),
-        key,
-        value,
-    );
-    palette_family(current);
+    };
+    unsafe { PlanEdit::from_raw(app().prefs.get()) }
+        .ensure_object(c"lastChildTools")
+        .set_text(&key, &value);
+    unsafe { apply_palette_family(&key) }
     if !app().main.get().is_null() {
-        SetTimer(app().main.get(), 8u64, 300u32, None);
+        unsafe { SetTimer(app().main.get(), 8, 300, None) };
     }
-    if panel_visible(P_PALETTE) {
-        browser_refresh(P_PALETTE, true);
+    if unsafe { panel_visible(P_PALETTE) } {
+        unsafe { browser_refresh(P_PALETTE, true) }
     }
 }
 
