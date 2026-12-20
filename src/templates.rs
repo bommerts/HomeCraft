@@ -684,7 +684,7 @@ pub unsafe extern "C" fn template_preferences_end(accept: bool) -> bool {
     !accept
 }
 
-fn timestamp() -> std::ffi::CString {
+pub(crate) fn timestamp() -> std::ffi::CString {
     let mut t = _SYSTEMTIME::default();
     // SAFETY: Windows fills this record synchronously with UTC time.
     unsafe { GetSystemTime(&raw mut t) };

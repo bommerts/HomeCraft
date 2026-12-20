@@ -1,24 +1,10 @@
 use crate::estimate::{caseless_order, cost_categories};
 use crate::*;
 use std::cmp::Ordering;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 const MAX_LISTS: i32 = 128;
 const MAX_COST_ROWS: i32 = 4096;
 const MAX_PRICE_FIELD: i32 = 4096;
-const number_keys: &[*mut i8; 5] = &[
-    c"unitCost".as_ptr().cast_mut(),
-    c"labor".as_ptr().cast_mut(),
-    c"equipment".as_ptr().cast_mut(),
-    c"markup".as_ptr().cast_mut(),
-    c"waste".as_ptr().cast_mut(),
-];
-const info_keys: &[*mut i8; 5] = &[
-    c"supplier".as_ptr().cast_mut(),
-    c"manufacturer".as_ptr().cast_mut(),
-    c"size".as_ptr().cast_mut(),
-    c"sku".as_ptr().cast_mut(),
-    c"notes".as_ptr().cast_mut(),
-];
 const COST_UNITS: [&CStr; 10] = [
     c"ea", c"lf", c"sf", c"sy", c"cy", c"bf", c"sq", c"gal", c"lb", c"hr",
 ];
@@ -681,46 +667,116 @@ pub unsafe extern "C" fn materials_view(
     return filtered_materials(raw, spec, query, sort, reverse, false, false);
 }
 
-unsafe fn move_fields(dest: *mut Json, src: *mut Json, fields: &[*mut i8]) {
+const LISTS: &CStr = c"materialsLists";
+const MANUAL_ROWS: &CStr = c"materialsListRows";
+const PRICE_NUMBERS: [&CStr; 5] = [c"unitCost", c"labor", c"equipment", c"markup", c"waste"];
+const PRICE_INFO: [&CStr; 5] = [c"supplier", c"manufacturer", c"size", c"sku", c"notes"];
+
+fn copy_cost_fields(dest: &mut PlanEdit<'_>, source: PlanRef<'_>, fields: &[&CStr]) {
     for &key in fields {
-        let value = get(src, key);
-        if !value.is_null() && ((*value).kind == NUMBER || *str(value) != 0) {
-            put(dest, key, copy(value));
+        let value = source.field(key);
+        if value.kind() == NUMBER || !value.as_text().is_empty() {
+            dest.copy_value(key, value);
         }
     }
 }
 
-unsafe fn save_line(dest: *mut Json, r: *mut Json) {
-    let mut keys: [*mut i8; 15] = [
-        c"category".as_ptr().cast_mut(),
-        c"subcategory".as_ptr().cast_mut(),
-        c"floor".as_ptr().cast_mut(),
-        c"label".as_ptr().cast_mut(),
-        c"supplier".as_ptr().cast_mut(),
-        c"manufacturer".as_ptr().cast_mut(),
-        c"size".as_ptr().cast_mut(),
-        c"qty".as_ptr().cast_mut(),
-        c"extra".as_ptr().cast_mut(),
-        c"unit".as_ptr().cast_mut(),
-        c"unitCost".as_ptr().cast_mut(),
-        c"markup".as_ptr().cast_mut(),
-        c"labor".as_ptr().cast_mut(),
-        c"equipment".as_ptr().cast_mut(),
-        c"notes".as_ptr().cast_mut(),
-    ];
-    move_fields(dest, r, &keys);
-    setstr(
-        dest,
-        c"item".as_ptr().cast_mut(),
-        text(r, c"description".as_ptr().cast_mut()),
+fn saved_line(row: PlanRef<'_>) -> json::Owned {
+    let mut line = json::Owned::empty_object();
+    let mut dest = line.edit();
+    copy_cost_fields(
+        &mut dest,
+        row,
+        &[
+            c"category",
+            c"subcategory",
+            c"floor",
+            c"label",
+            c"supplier",
+            c"manufacturer",
+            c"size",
+            c"qty",
+            c"extra",
+            c"unit",
+            c"unitCost",
+            c"markup",
+            c"labor",
+            c"equipment",
+            c"notes",
+        ],
     );
-    setstr(
-        dest,
-        c"code".as_ptr().cast_mut(),
-        item_text(r, c"code".as_ptr().cast_mut()),
-    );
+    dest.set_text(c"item", row.text(c"description"));
+    dest.set_text(c"code", shown_text(row, c"code"));
+    line
 }
 
+/// The source may itself be a saved list in the destination drawing.
+/// Collect just the fields we save before adding an item to that drawing.
+struct StoredList {
+    name: CString,
+    scope_label: CString,
+    scope: json::Owned,
+    spec: Option<json::Owned>,
+    lines: Option<Vec<json::Owned>>,
+}
+
+impl StoredList {
+    fn capture(source: PlanRef<'_>, report: PlanRef<'_>, name: &CStr) -> Option<Self> {
+        let rows = report.field(c"rows");
+        if name.is_empty() || report.flag(c"limited") || rows.count() > MAX_COST_ROWS {
+            return None;
+        }
+        Some(Self {
+            name: name.to_owned(),
+            scope_label: source.text(c"scopeLabel").to_owned(),
+            scope: source.field(c"scope").duplicate()?,
+            spec: source.field(c"spec").duplicate(),
+            lines: (!report.is_null()).then(|| rows.children().map(saved_line).collect()),
+        })
+    }
+
+    fn append(self, drawing: PlanEdit<'_>) -> Option<PlanEdit<'_>> {
+        let lists = drawing.view().field(LISTS);
+        if lists.count() >= MAX_LISTS
+            || (!lists.is_null() && lists.kind() != ARRAY)
+            || lists
+                .children()
+                .any(|row| caseless_order(row.text(c"name"), &self.name) == Ordering::Equal)
+        {
+            return None;
+        }
+        let mut dest = drawing.into_new_entity(LISTS, None);
+        if dest.view().is_null() {
+            return None;
+        }
+        dest.set_text(c"name", &self.name);
+        dest.set_text(
+            c"kind",
+            if self.lines.is_some() {
+                c"report"
+            } else {
+                c"live"
+            },
+        );
+        dest.set_text(c"scopeLabel", &self.scope_label);
+        dest.replace(c"scope", self.scope);
+        if let Some(spec) = self.spec {
+            dest.replace(c"spec", spec)
+        }
+        dest.set_text(c"created", &crate::templates::timestamp());
+        if let Some(lines) = self.lines {
+            dest.replace(c"rows", json::Owned::empty_array());
+            for line in lines {
+                dest.append_entity(c"rows", None).merge(line)
+            }
+        }
+        Some(dest)
+    }
+}
+
+/// # Safety
+/// Lend a writable plan, live optional source and report trees and a null
+/// or terminated name. The plan owns the returned list.
 #[no_mangle]
 pub unsafe extern "C" fn store_list(
     p: *mut Json,
@@ -728,89 +784,19 @@ pub unsafe extern "C" fn store_list(
     report: *mut Json,
     name: *mut i8,
 ) -> *mut Json {
-    let lists: *mut Json = get(p, c"materialsLists".as_ptr().cast_mut());
-    if name.is_null()
-        || (*name) == 0
-        || get(src, c"scope".as_ptr().cast_mut()).is_null()
-        || count(lists) >= MAX_LISTS
-        || (!lists.is_null() && (*lists).kind != ARRAY)
-        || (flag(report, c"limited".as_ptr().cast_mut()) as i32) != 0
-        || count(get(report, c"rows".as_ptr().cast_mut())) > MAX_COST_ROWS
-    {
-        return null_mut::<Json>();
+    if p.is_null() || name.is_null() {
+        return null_mut();
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(lists) {
-            if _stricmp(text(at(lists, i), c"name".as_ptr().cast_mut()), name) == 0 {
-                return null_mut::<Json>();
-            }
-            i += 1;
-        }
-    }
-    let dest: *mut Json = create(p, c"materialsLists".as_ptr().cast_mut(), null_mut::<i8>());
-    setstr(dest, c"name".as_ptr().cast_mut(), name);
-    setstr(
-        dest,
-        c"kind".as_ptr().cast_mut(),
-        if !report.is_null() {
-            c"report".as_ptr().cast_mut()
-        } else {
-            c"live".as_ptr().cast_mut()
-        },
-    );
-    setstr(
-        dest,
-        c"scopeLabel".as_ptr().cast_mut(),
-        text(src, c"scopeLabel".as_ptr().cast_mut()),
-    );
-    put(
-        dest,
-        c"scope".as_ptr().cast_mut(),
-        copy(get(src, c"scope".as_ptr().cast_mut())),
-    );
-    if !get(src, c"spec".as_ptr().cast_mut()).is_null() {
-        put(
-            dest,
-            c"spec".as_ptr().cast_mut(),
-            copy(get(src, c"spec".as_ptr().cast_mut())),
-        );
-    }
-    let mut now: _SYSTEMTIME = _SYSTEMTIME::default();
-    let mut timestamp: [i8; 48] = [0; 48];
-    GetSystemTime(&raw mut now);
-    snprintf(
-        &raw mut timestamp as *mut i8,
-        size_of::<[i8; 48]>(),
-        c"%04u-%02u-%02uT%02u:%02u:%02u.%03uZ".as_ptr().cast_mut(),
-        now.wYear as i32,
-        now.wMonth as i32,
-        now.wDay as i32,
-        now.wHour as i32,
-        now.wMinute as i32,
-        now.wSecond as i32,
-        now.wMilliseconds as i32,
-    );
-    setstr(
-        dest,
-        c"created".as_ptr().cast_mut(),
-        &raw mut timestamp as *mut i8,
-    );
-    if !report.is_null() {
-        let rows: *mut Json = get(report, c"rows".as_ptr().cast_mut());
-        put(dest, c"rows".as_ptr().cast_mut(), node(ARRAY));
-        {
-            let mut i: i32 = 0;
-            while i < count(rows) {
-                save_line(
-                    create(dest, c"rows".as_ptr().cast_mut(), null_mut::<i8>()),
-                    at(rows, i),
-                );
-                i += 1;
-            }
-        }
-    }
-    return dest;
+    let candidate = unsafe {
+        StoredList::capture(
+            PlanRef::from_raw(src),
+            PlanRef::from_raw(report),
+            CStr::from_ptr(name),
+        )
+    };
+    candidate
+        .and_then(|list| list.append(unsafe { PlanEdit::from_raw(p) }))
+        .map_or(null_mut(), |mut item| item.as_mut_ptr())
 }
 
 fn price_code(code: &CStr) -> bool {
@@ -822,44 +808,127 @@ fn price_code(code: &CStr) -> bool {
         )
 }
 
-/// # Safety
-/// The legacy input must be null or a terminated price code.
-unsafe fn safe_code(code: *mut i8) -> bool {
-    !code.is_null() && price_code(unsafe { CStr::from_ptr(code) })
+/// Entries without a code use their trimmed description. Match the C
+/// locale's whitespace and case folding without altering UTF-8 bytes.
+fn master_key(row: PlanRef<'_>) -> std::borrow::Cow<'_, CStr> {
+    use std::borrow::Cow;
+    let code = row.text(c"code");
+    if !code.is_empty() {
+        return Cow::Borrowed(code);
+    }
+    let mut description = row.text(c"description").to_bytes();
+    let space = |&b: &u8| matches!(b, b' ' | b'\t'..=b'\r');
+    while description.first().is_some_and(space) {
+        description = &description[1..]
+    }
+    while description.last().is_some_and(space) {
+        description = &description[..description.len() - 1]
+    }
+    let prefix = b"desc:";
+    if description.is_empty() || description.len() >= MAX_PRICE_FIELD as usize - prefix.len() {
+        return Cow::Borrowed(c"");
+    }
+    let mut key = Vec::with_capacity(prefix.len() + description.len());
+    key.extend_from_slice(prefix);
+    key.extend(description.iter().map(u8::to_ascii_lowercase));
+    Cow::Owned(CString::new(key).expect("folding C string bytes preserves nonzero bytes"))
 }
 
-unsafe fn master_key(r: *mut Json, buf: *mut i8) -> *mut i8 {
-    if (*text(r, c"code".as_ptr().cast_mut())) != 0 {
-        return text(r, c"code".as_ptr().cast_mut());
+fn push_prices(costs: PlanRef<'_>, mut master: PlanEdit<'_>, rows: PlanRef<'_>) -> i32 {
+    if master.view().kind() != OBJECT {
+        return 0;
     }
-    let mut s: *mut i8 = text(r, c"description".as_ptr().cast_mut());
-    while isspace((*s as u8) as i32) != 0 {
-        s = s.add(1);
-    }
-    let mut n: usize = strlen(s);
-    while n != 0 && isspace((*s.offset((n - 1usize) as isize) as u8) as i32) != 0 {
-        n -= 1;
-    }
-    if n == 0 || n >= ((MAX_PRICE_FIELD - 5) as usize) {
-        return c"".as_ptr().cast_mut();
-    }
-    memcpy(
-        buf as *mut c_void,
-        c"desc:".as_ptr().cast_mut() as *mut c_void,
-        5usize,
-    );
-    {
-        let mut i: usize = 0usize;
-        while i < n {
-            (*buf.offset((i + 5usize) as isize)) =
-                tolower((*s.offset(i as isize) as u8) as i32) as i8;
-            i += 1;
+    let mut applied = 0;
+    for row in rows.children() {
+        let key = master_key(row);
+        if !price_code(&key) {
+            continue;
         }
+        let mut entry = if master.view().has(&key) {
+            master.field(&key)
+        } else {
+            if master.view().count() >= MAX_COST_ROWS {
+                return -1;
+            }
+            master.ensure_object(&key)
+        };
+        copy_cost_fields(
+            &mut entry,
+            row,
+            &[c"description", c"unit", c"unitCost", c"labor"],
+        );
+        copy_cost_fields(&mut entry, row, &PRICE_INFO);
+        let equipment = row.num(c"equipment");
+        if equipment != 0.0 {
+            entry.set_number(c"equipment", equipment)
+        }
+        if row.has(c"reportIndex")
+            || row.has(c"manualIndex")
+            || costs.field(row.text(c"overrideKey")).has(c"markup")
+        {
+            entry.set_number(c"markup", row.num(c"markup"));
+        }
+        applied += 1;
     }
-    (*buf.offset((n + 5usize) as isize)) = 0 as i8;
-    return buf;
+    applied
 }
 
+fn pull_prices(mut drawing: PlanEdit<'_>, master: PlanRef<'_>, rows: PlanRef<'_>) -> i32 {
+    if master.kind() != OBJECT {
+        return 0;
+    }
+    let mut applied = 0;
+    for row in rows.children() {
+        if row.has(c"reportIndex") {
+            continue;
+        }
+        let key = master_key(row);
+        if !price_code(&key) {
+            continue;
+        }
+        let mut entry = master.field(&key);
+        if entry.is_null() {
+            entry = master.field(row.text(c"masterKey"))
+        }
+        if entry.is_null() {
+            continue;
+        }
+        let manual = row.has(c"manualIndex");
+        let mut costs;
+        let mut dest = if manual {
+            let index = row.num(c"manualIndex").clamp(0.0, f64::from(MAX_COST_ROWS)) as i32;
+            drawing.field(MANUAL_ROWS).into_at(index)
+        } else {
+            costs = drawing.ensure_object(c"costs");
+            costs.ensure_object(&key)
+        };
+        if dest.view().is_null() {
+            continue;
+        }
+        // Manual items don't store waste and use their code for the SKU.
+        let fields = if manual {
+            &PRICE_NUMBERS[..4]
+        } else {
+            &PRICE_NUMBERS[..]
+        };
+        copy_cost_fields(&mut dest, entry, fields);
+        copy_cost_fields(&mut dest, entry, &PRICE_INFO);
+        if manual && dest.view().has(c"sku") {
+            if dest.view().text(c"code").is_empty() {
+                let sku = dest.view().text(c"sku").to_owned();
+                dest.set_text(c"code", &sku)
+            }
+            dest.unset(c"sku");
+        }
+        applied += 1;
+    }
+    applied
+}
+
+/// # Safety
+/// The old interface lends live optional trees and exclusive write
+/// access to the destination. Rows, prices and costs can overlap it.
+/// Finish copying those inputs before beginning the write.
 #[no_mangle]
 pub unsafe extern "C" fn transfer_costs(
     p: *mut Json,
@@ -867,122 +936,32 @@ pub unsafe extern "C" fn transfer_costs(
     rows: *mut Json,
     to_master: bool,
 ) -> i32 {
-    if master.is_null() || (*master).kind != OBJECT {
+    let prices = unsafe { PlanRef::from_raw(master) };
+    if prices.kind() != OBJECT {
         return 0;
     }
-    let mut applied: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(rows) {
-            {
-                let r: *mut Json = at(rows, i);
-                let mut buf: [i8; 4096] = [0; 4096];
-                let key: *mut i8 = master_key(r, &raw mut buf as *mut i8);
-                if !safe_code(key) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut entry: *mut Json = get(master, key);
-                if to_master {
-                    if entry.is_null() && count(master) >= MAX_COST_ROWS {
-                        return -1i32;
-                    }
-                    if entry.is_null() {
-                        entry = ensure(master, key, OBJECT);
-                    }
-                    let mut keys: [*mut i8; 4] = [
-                        c"description".as_ptr().cast_mut(),
-                        c"unit".as_ptr().cast_mut(),
-                        c"unitCost".as_ptr().cast_mut(),
-                        c"labor".as_ptr().cast_mut(),
-                    ];
-                    move_fields(entry, r, &keys);
-                    move_fields(entry, r, info_keys);
-                    if num(r, c"equipment".as_ptr().cast_mut()) != 0.0 {
-                        setnum(
-                            entry,
-                            c"equipment".as_ptr().cast_mut(),
-                            num(r, c"equipment".as_ptr().cast_mut()),
-                        );
-                    }
-                    if !get(r, c"reportIndex".as_ptr().cast_mut()).is_null()
-                        || !get(r, c"manualIndex".as_ptr().cast_mut()).is_null()
-                        || !get(
-                            get(
-                                get(p, c"costs".as_ptr().cast_mut()),
-                                text(r, c"overrideKey".as_ptr().cast_mut()),
-                            ),
-                            c"markup".as_ptr().cast_mut(),
-                        )
-                        .is_null()
-                    {
-                        setnum(
-                            entry,
-                            c"markup".as_ptr().cast_mut(),
-                            num(r, c"markup".as_ptr().cast_mut()),
-                        );
-                    }
-                } else {
-                    if !get(r, c"reportIndex".as_ptr().cast_mut()).is_null() {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    if entry.is_null() {
-                        entry = get(master, text(r, c"masterKey".as_ptr().cast_mut()));
-                    }
-                    if entry.is_null() {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let manual: bool = (get(r, c"manualIndex".as_ptr().cast_mut())
-                        != (null_mut::<c_void>() as *mut Json));
-                    let dest: *mut Json = if (manual as i32) != 0 {
-                        at(
-                            get(p, c"materialsListRows".as_ptr().cast_mut()),
-                            clamp(
-                                num(r, c"manualIndex".as_ptr().cast_mut()),
-                                0.0f64,
-                                MAX_COST_ROWS as f64,
-                            ) as i32,
-                        )
-                    } else {
-                        ensure(ensure(p, c"costs".as_ptr().cast_mut(), OBJECT), key, OBJECT)
-                    };
-                    if dest.is_null() {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    move_fields(
-                        dest,
-                        entry,
-                        &number_keys[..number_keys.len() - usize::from(manual)],
-                    );
-                    move_fields(dest, entry, info_keys);
-                    if (manual as i32) != 0 && !get(dest, c"sku".as_ptr().cast_mut()).is_null() {
-                        if (*text(dest, c"code".as_ptr().cast_mut())) == 0 {
-                            setstr(
-                                dest,
-                                c"code".as_ptr().cast_mut(),
-                                text(dest, c"sku".as_ptr().cast_mut()),
-                            );
-                        }
-                        unset(dest, c"sku".as_ptr().cast_mut());
-                    }
-                }
-                applied += 1;
-            }
-            i += 1;
-        }
+    let Some(lines) = unsafe { PlanRef::from_raw(rows) }.duplicate() else {
+        return 0;
+    };
+    if to_master {
+        let costs = unsafe { PlanRef::from_raw(p) }.field(c"costs").duplicate();
+        push_prices(
+            costs
+                .as_ref()
+                .map_or_else(PlanRef::empty, json::Owned::view),
+            unsafe { PlanEdit::from_raw(master) },
+            lines.view(),
+        )
+    } else {
+        let Some(snapshot) = prices.duplicate() else {
+            return 0;
+        };
+        pull_prices(
+            unsafe { PlanEdit::from_raw(p) },
+            snapshot.view(),
+            lines.view(),
+        )
     }
-    return applied;
 }
 
 const PRICE_COLUMNS: [&CStr; 13] = [
@@ -2420,174 +2399,117 @@ fn master_order(a: PlanRef<'_>, b: PlanRef<'_>) -> Ordering {
         .then_with(|| caseless_order(a.text(c"code"), b.text(c"code")))
 }
 
-unsafe fn master_table(show: i32) -> *mut Json {
-    let raw: *mut Json = catalog_estimate(plan());
-    let rows: *mut Json = get(raw, c"rows".as_ptr().cast_mut());
-    let book: *mut Json = get(
-        app().prefs.get(),
-        c"estimatingMasterList".as_ptr().cast_mut(),
-    );
-    let built: *mut Json = get(scene_library().data, c"prices".as_ptr().cast_mut());
-    {
-        let mut i: i32 = count(rows) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let r: *mut Json = at(rows, i);
-                if show == 1 && get(book, (*r).key).is_null() {
-                    remove_at(rows, i);
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                setbool(r, c"_used".as_ptr().cast_mut(), true);
-                unset(r, c"qty".as_ptr().cast_mut());
-                unset(r, c"extra".as_ptr().cast_mut());
-                unset(r, c"floor".as_ptr().cast_mut());
-                unset(r, c"equipment".as_ptr().cast_mut());
-                unset(r, c"markup".as_ptr().cast_mut());
-                unset(r, c"supplier".as_ptr().cast_mut());
-                unset(r, c"manufacturer".as_ptr().cast_mut());
-                unset(r, c"notes".as_ptr().cast_mut());
-                unset(r, c"size".as_ptr().cast_mut());
-                unset(r, c"sku".as_ptr().cast_mut());
-            }
-            i -= 1;
+fn master_rows(
+    mut rows: PlanEdit<'_>,
+    show: i32,
+    book: PlanRef<'_>,
+    built: PlanRef<'_>,
+    local_prices: PlanRef<'_>,
+) {
+    const OMIT: [&CStr; 10] = [
+        c"qty",
+        c"extra",
+        c"floor",
+        c"equipment",
+        c"markup",
+        c"supplier",
+        c"manufacturer",
+        c"notes",
+        c"size",
+        c"sku",
+    ];
+    for i in (0..rows.view().count()).rev() {
+        if show == 1 && !rows.view().at(i).key().is_some_and(|key| book.has(key)) {
+            rows.remove(i);
+            continue;
+        }
+        let mut row = rows.at(i);
+        row.set_flag(c"_used", true);
+        row.retain_fields(|key| !OMIT.contains(&key));
+    }
+    for item in built.children() {
+        let code = item.text(c"code");
+        if !price_code(code) || rows.view().has(code) || (show != 2 && !book.has(code)) {
+            continue;
+        }
+        let mut row = rows.ensure_object(code);
+        row.set_text(c"description", item.text(c"description"));
+        row.set_text(c"unit", item.text(c"unit"));
+        copy_cost_fields(&mut row, item, &PRICE_NUMBERS);
+        row.set_text(c"source", c"Built-in");
+    }
+    for item in book.children() {
+        let Some(key) = item.key().filter(|code| price_code(code)) else {
+            continue;
+        };
+        if item.kind() != OBJECT {
+            continue;
+        }
+        let mut row = rows.ensure_object(key);
+        if !row.view().flag(c"_used") && !item.text(c"unit").is_empty() {
+            row.set_text(c"unit", item.text(c"unit"))
+        }
+        if !item.text(c"description").is_empty() {
+            row.set_text(c"description", item.text(c"description"))
+        }
+        copy_cost_fields(&mut row, item, &PRICE_NUMBERS);
+        copy_cost_fields(&mut row, item, &PRICE_INFO);
+        if item.has(c"unitCost") {
+            row.set_text(c"source", c"Master");
+            row.unset(c"missing");
         }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(built) {
-            {
-                let item: *mut Json = at(built, i);
-                let code: *mut i8 = text(item, c"code".as_ptr().cast_mut());
-                if !safe_code(code)
-                    || !get(rows, code).is_null()
-                    || (show != 2 && get(book, code).is_null())
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let r: *mut Json = ensure(rows, code, OBJECT);
-                setstr(
-                    r,
-                    c"description".as_ptr().cast_mut(),
-                    text(item, c"description".as_ptr().cast_mut()),
-                );
-                setstr(
-                    r,
-                    c"unit".as_ptr().cast_mut(),
-                    text(item, c"unit".as_ptr().cast_mut()),
-                );
-                move_fields(r, item, number_keys);
-                setstr(
-                    r,
-                    c"source".as_ptr().cast_mut(),
-                    c"Built-in".as_ptr().cast_mut(),
-                );
-            }
-            i += 1;
+    for i in 0..rows.view().count() {
+        let mut row = rows.at(i);
+        let Some(key) = row.view().key().map(CStr::to_owned) else {
+            continue;
+        };
+        let local = local_prices.field(&key);
+        row.set_flag(c"_master", true);
+        row.set_text(c"code", &key);
+        if row.view().text(c"description").is_empty() {
+            row.set_text(c"description", &key)
+        }
+        if row.view().text(c"unit").is_empty() {
+            row.set_text(c"unit", c"ea")
+        }
+        if row.view().text(c"source").is_empty() {
+            row.set_text(c"source", c"Missing");
+            row.set_flag(c"missing", true);
+        }
+        let own = local.has(c"unitCost");
+        let suffix = if own { c" + plan" } else { c"" };
+        let category: Vec<_> = row
+            .view()
+            .text(c"source")
+            .to_bytes()
+            .iter()
+            .chain(suffix.to_bytes())
+            .take(127)
+            .copied()
+            .collect();
+        let label = CString::new(category).expect("source and suffix have no internal zero");
+        row.set_text(c"category", &label);
+        if own {
+            row.set_number(c"_planPrice", local.num(c"unitCost"))
         }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < count(book) {
-            {
-                let item: *mut Json = at(book, i);
-                if (*item).key.is_null() || !safe_code((*item).key) || (*item).kind != OBJECT {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let r: *mut Json = ensure(rows, (*item).key, OBJECT);
-                if !flag(r, c"_used".as_ptr().cast_mut())
-                    && (*text(item, c"unit".as_ptr().cast_mut()) as i32) != 0
-                {
-                    setstr(
-                        r,
-                        c"unit".as_ptr().cast_mut(),
-                        text(item, c"unit".as_ptr().cast_mut()),
-                    );
-                }
-                if (*text(item, c"description".as_ptr().cast_mut())) != 0 {
-                    setstr(
-                        r,
-                        c"description".as_ptr().cast_mut(),
-                        text(item, c"description".as_ptr().cast_mut()),
-                    );
-                }
-                move_fields(r, item, number_keys);
-                move_fields(r, item, info_keys);
-                if !get(item, c"unitCost".as_ptr().cast_mut()).is_null() {
-                    setstr(
-                        r,
-                        c"source".as_ptr().cast_mut(),
-                        c"Master".as_ptr().cast_mut(),
-                    );
-                    unset(r, c"missing".as_ptr().cast_mut());
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            {
-                let r: *mut Json = at(rows, i);
-                let local: *mut Json = get(get(plan(), c"costs".as_ptr().cast_mut()), (*r).key);
-                setbool(r, c"_master".as_ptr().cast_mut(), true);
-                setstr(r, c"code".as_ptr().cast_mut(), (*r).key);
-                if (*text(r, c"description".as_ptr().cast_mut())) == 0 {
-                    setstr(r, c"description".as_ptr().cast_mut(), (*r).key);
-                }
-                if (*text(r, c"unit".as_ptr().cast_mut())) == 0 {
-                    setstr(r, c"unit".as_ptr().cast_mut(), c"ea".as_ptr().cast_mut());
-                }
-                if (*text(r, c"source".as_ptr().cast_mut())) == 0 {
-                    setstr(
-                        r,
-                        c"source".as_ptr().cast_mut(),
-                        c"Missing".as_ptr().cast_mut(),
-                    );
-                    setbool(r, c"missing".as_ptr().cast_mut(), true);
-                }
-                let mut source: [i8; 128] = [0; 128];
-                let own: bool = (get(local, c"unitCost".as_ptr().cast_mut())
-                    != (null_mut::<c_void>() as *mut Json));
-                snprintf(
-                    &raw mut source as *mut i8,
-                    size_of::<[i8; 128]>(),
-                    c"%s%s".as_ptr().cast_mut(),
-                    text(r, c"source".as_ptr().cast_mut()),
-                    if (own as i32) != 0 {
-                        c" + plan".as_ptr().cast_mut()
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                );
-                setstr(
-                    r,
-                    c"category".as_ptr().cast_mut(),
-                    &raw mut source as *mut i8,
-                );
-                if own {
-                    setnum(
-                        r,
-                        c"_planPrice".as_ptr().cast_mut(),
-                        num(local, c"unitCost".as_ptr().cast_mut()),
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    // SAFETY: the rows belong to the report made above, which nothing else holds.
-    PlanEdit::from_raw(rows).sort_rows(master_order);
-    return raw;
+    rows.sort_rows(master_order)
+}
+
+/// # Safety
+/// Called on the editor thread with the drawing, catalog and preferences
+/// stable. Only the new catalog report is modified.
+unsafe fn master_table(show: i32) -> json::Owned {
+    let drawing = unsafe { plan() };
+    let Some(mut report) = (unsafe { json::Owned::take_root(catalog_estimate(drawing)) }) else {
+        return json::Owned::empty_object();
+    };
+    let book = unsafe { PlanRef::from_raw(app().prefs.get()) }.field(PRICE_BOOK);
+    let built = unsafe { PlanRef::from_raw(scene_library().data) }.field(c"prices");
+    let local = unsafe { PlanRef::from_raw(drawing) }.field(c"costs");
+    master_rows(report.edit().field(c"rows"), show, book, built, local);
+    report
 }
 
 unsafe fn edit_defaults(h: *mut c_void, e: Option<&mut ListEditor>) {
@@ -4093,7 +4015,7 @@ unsafe fn update_prices(window: DialogWindow<'_>, e: &mut ListEditor, out: bool)
     let Some(selection) = (unsafe { PriceSelection::read(window, e) }) else {
         return;
     };
-    let Some(mut rows) = selection.rows(e) else {
+    let Some(rows) = selection.rows(e) else {
         return;
     };
     let h = window.handle;
@@ -4129,7 +4051,16 @@ unsafe fn update_prices(window: DialogWindow<'_>, e: &mut ListEditor, out: bool)
         return;
     }
     let mut master = unsafe { draft_prices() };
-    let applied = unsafe { transfer_costs(plan(), master.as_mut_ptr(), rows.as_mut_ptr(), out) };
+    let applied = if out {
+        let costs = unsafe { PlanRef::from_raw(plan()) }.field(c"costs");
+        push_prices(costs, master.edit(), rows.view())
+    } else {
+        pull_prices(
+            unsafe { PlanEdit::from_raw(plan()) },
+            master.view(),
+            rows.view(),
+        )
+    };
     if out && applied > 0 {
         unsafe {
             save_prices(h, master);
@@ -4610,12 +4541,12 @@ unsafe fn fill_list(h: *mut c_void, e: &mut ListEditor, recalculate: bool) {
     let spec: *mut Json = active_spec(e);
     let metric: bool = units(plan()) >= MM;
     if recalculate {
-        let report = if e.master {
+        e.raw = if e.master {
             master_table(e.show)
         } else {
-            materials_list(plan(), e.src.as_mut_ptr(), e.sum)
+            json::Owned::take_root(materials_list(plan(), e.src.as_mut_ptr(), e.sum))
+                .unwrap_or_else(json::Owned::empty_object)
         };
-        e.raw = json::Owned::take_root(report).unwrap_or_else(json::Owned::empty_object);
         e.plan = plan();
         e.revision = app().current_snapshot().map_or(0, |s| s.revision);
         e.prices = json_stamp(
@@ -5218,7 +5149,7 @@ unsafe fn apply_cost_edit(
     let mut book = None;
     let mut dest: *mut Json = null_mut::<Json>();
     if e.master {
-        if !safe_code(code) {
+        if !price_code(PlanRef::from_raw(r).text(c"code")) {
             return false;
         }
         let prices = book.insert(draft_prices()).as_mut_ptr();
@@ -5253,7 +5184,7 @@ unsafe fn apply_cost_edit(
             key = c"item".as_ptr().cast_mut();
         }
     } else {
-        if !safe_code(code) {
+        if !price_code(PlanRef::from_raw(r).text(c"code")) {
             return false;
         }
         dest = ensure(
@@ -6737,6 +6668,99 @@ pub unsafe extern "C" fn show_materials_list(list_id: *mut i8) -> bool {
 #[cfg(test)]
 mod order_tests {
     use super::*;
+    #[test]
+    fn prices_keep_manual_codes_and_skip_missing_and_frozen_rows() {
+        let book=json::Owned::from_bytes(br#"{"a":{"unitCost":5,"sku":"A-1","waste":10},"desc:mixed":{"labor":2,"supplier":"Shop"}}"#).unwrap();
+        let mut drawing =
+            json::Owned::from_bytes(br#"{"materialsListRows":[{},{"code":"keep"}]}"#).unwrap();
+        let rows = json::Owned::from_bytes(
+            br#"[
+            {"code":"a","manualIndex":0},{"code":"a","manualIndex":1},
+            {"code":"a","manualIndex":8192},{"code":"a","reportIndex":0},
+            {"description":"\t\u000bMiXeD \r\n"},{"code":"missing","masterKey":"a"},
+            {"code":"__proto__","masterKey":"a"}]"#,
+        )
+        .unwrap();
+        assert_eq!(pull_prices(drawing.edit(), book.view(), rows.view()), 4);
+        let manual = drawing.view().field(MANUAL_ROWS);
+        assert_eq!(manual.at(0).text(c"code"), c"A-1");
+        assert_eq!(manual.at(1).text(c"code"), c"keep");
+        assert!(manual
+            .children()
+            .all(|row| row.num(c"unitCost") == 5.0 && !row.has(c"waste") && !row.has(c"sku")));
+        let costs = drawing.view().field(c"costs");
+        assert_eq!(costs.count(), 2);
+        assert_eq!(costs.field(c"desc:mixed").text(c"supplier"), c"Shop");
+        assert_eq!(costs.field(c"missing").num(c"waste"), 10.0);
+    }
+
+    #[test]
+    fn master_prices_copy_only_explicit_overrides_and_fit_the_key_limit() {
+        let rows=json::Owned::from_bytes(br#"[{"code":"a","markup":11,"overrideKey":"x"},{"code":"b","markup":12,"equipment":17},{"code":"c","manualIndex":1,"markup":13},{"code":"constructor"},{"description":"\r \t"}]"#).unwrap();
+        let costs = json::Owned::from_bytes(br#"{"x":{"markup":1}}"#).unwrap();
+        let mut master = json::Owned::empty_object();
+        assert_eq!(push_prices(costs.view(), master.edit(), rows.view()), 3);
+        assert_eq!(master.view().field(c"a").num(c"markup"), 11.0);
+        assert!(!master.view().field(c"b").has(c"markup"));
+        assert_eq!(master.view().field(c"b").num(c"equipment"), 17.0);
+        assert_eq!(master.view().field(c"c").num(c"markup"), 13.0);
+        let mut row = json::Owned::empty_object();
+        for (n, ok) in [(4090, true), (4091, false)] {
+            row.edit()
+                .set_text(c"description", &CString::new(vec![b'X'; n]).unwrap());
+            assert_eq!(price_code(&master_key(row.view())), ok)
+        }
+    }
+
+    #[test]
+    fn report_copies_detach_before_the_source_list_grows() {
+        let mut drawing=json::Owned::from_bytes(br#"{"materialsLists":[{"name":"First","scope":{"kind":"room"},"spec":{"order":"a"},"rows":[{"description":"Oak","code":"a","sku":"A-1","unitCost":0,"notes":"","private":7}]}]}"#).unwrap();
+        let source = drawing.view().field(LISTS).at(0);
+        let snapshot = StoredList::capture(source, source, c"Saved").unwrap();
+        let duplicate = StoredList::capture(source, PlanRef::empty(), c"FIRST").unwrap();
+        assert!(duplicate.append(drawing.edit()).is_none());
+        assert!(snapshot.append(drawing.edit()).is_some());
+        drawing.edit().field(LISTS).remove(0);
+        let saved = drawing.view().field(LISTS).at(0);
+        assert_eq!(saved.text(c"kind"), c"report");
+        assert_eq!(saved.field(c"scope").text(c"kind"), c"room");
+        assert_eq!(saved.field(c"spec").text(c"order"), c"a");
+        let line = saved.field(c"rows").at(0);
+        assert!(line.has(c"unitCost") && !line.has(c"notes") && !line.has(c"private"));
+        assert_eq!(line.text(c"code"), c"A-1");
+        assert_eq!(line.text(c"item"), c"Oak");
+        assert!(!line.id().is_empty());
+    }
+
+    #[test]
+    fn master_rows_resolve_three_sources_and_preserve_plan_units() {
+        let built =
+            json::Owned::from_bytes(br#"[{"code":"B","unitCost":2},{"code":"C","unit":"sf"}]"#)
+                .unwrap();
+        let book = json::Owned::from_bytes(
+            br#"{"A":{"unitCost":3,"unit":"lf"},"C":{"labor":5},"D":{"unitCost":6}}"#,
+        )
+        .unwrap();
+        let costs = json::Owned::from_bytes(br#"{"A":{"unitCost":0}}"#).unwrap();
+        for (show, keys) in [(0, "ACDZ"), (1, "ACD"), (2, "ABCDZ")] {
+            let mut rows =
+                json::Owned::from_bytes(br#"{"Z":{"qty":2},"A":{"qty":4,"unit":"ea"}}"#).unwrap();
+            master_rows(rows.edit(), show, book.view(), built.view(), costs.view());
+            assert_eq!(rows.view().count(), keys.len() as i32);
+            assert!(rows
+                .view()
+                .children()
+                .all(
+                    |r| keys.as_bytes().contains(&r.text(c"code").to_bytes()[0]) && !r.has(c"qty")
+                ));
+            let a = rows.view().at(0);
+            assert_eq!(a.text(c"unit"), c"ea");
+            assert_eq!(a.text(c"category"), c"Master + plan");
+            assert!(a.has(c"_planPrice"));
+            assert_eq!(rows.view().field(c"C").text(c"source"), c"Built-in");
+        }
+    }
+
     #[test]
     fn saving_prices_does_not_replace_rows_on_failure_or_exceed_the_profile_limit() {
         let mut prefs =
