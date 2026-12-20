@@ -1048,21 +1048,36 @@ struct ThumbnailRequest {
 
 #[derive(Default)]
 struct CatalogImages {
-    cache: Option<Rc<Thumbnails>>,
-    pending: std::collections::VecDeque<ThumbnailRequest>,
+    cache: RefCell<Option<Rc<Thumbnails>>>,
+    pending: RefCell<std::collections::VecDeque<ThumbnailRequest>>,
 }
-
 impl CatalogImages {
     /// Return true only for the transition that needs to start the timer.
-    fn enqueue(&mut self, request: ThumbnailRequest) -> bool {
+    fn enqueue(&self, request: ThumbnailRequest) -> bool {
+        let mut pending = self.pending.borrow_mut();
         if !(0..PANEL_ROWS as i32).contains(&request.row)
-            || self.pending.len() >= CATALOG_ICONS as usize
-            || self.pending.contains(&request)
+            || pending.len() >= CATALOG_ICONS as usize
+            || pending.contains(&request)
         {
             return false;
         }
-        self.pending.push_back(request);
-        self.pending.len() == 1
+        pending.push_back(request);
+        pending.len() == 1
+    }
+    fn pop(&self) -> Option<ThumbnailRequest> {
+        self.pending.borrow_mut().pop_front()
+    }
+    fn clear(&self) {
+        self.pending.borrow_mut().clear();
+    }
+    fn current(&self, cache: &Rc<Thumbnails>) -> bool {
+        self.cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|live| Rc::ptr_eq(live, cache))
+    }
+    fn images(&self) -> Option<Rc<Thumbnails>> {
+        self.cache.borrow().clone()
     }
 }
 
@@ -1107,66 +1122,69 @@ impl FinishImages {
     }
 }
 
+// The registration owns this state until the last synchronous callback
+// returns. Copy scalar values out of their cells before dispatching.
+// Row tables and preview images have independent owners.
 struct Browser {
-    pub host: *mut c_void,
-    pub search: *mut c_void,
-    pub tree: *mut c_void,
-    pub preview: *mut c_void,
-    pub info: *mut c_void,
-    pub home: *mut c_void,
-    pub filter: *mut c_void,
-    pub use_: *mut c_void,
-    pub more: *mut c_void,
-    pub favorite: *mut c_void,
-    pub status: *mut c_void,
-    pub slider: *mut c_void,
-    pub layer_grid: *mut c_void,
-    pub dpi: i32,
-    pub index: i32,
-    pub level: i32,
-    pub view: i32,
-    pub tool: i32,
-    pub variant: i32,
-    pub open_views: i32,
-    pub open_page: i32,
-    pub file_stamp: u32,
-    pub revision: u64,
-    pub catalog_stamp: u64,
-    pub selection_stamp: u64,
-    pub generation: u32,
-    pub filling: bool,
-    pub visible: bool,
-    pub favorites: bool,
-    pub deep: bool,
-    pub show_preview: bool,
-    pub show_details: bool,
-    pub selected: [i8; 1024],
-    pub filter_path: [i8; 1024],
-    pub active_item: [i8; 512],
-    pub query: [u16; 512],
+    host: Cell<*mut c_void>,
+    search: Cell<*mut c_void>,
+    tree: Cell<*mut c_void>,
+    preview: Cell<*mut c_void>,
+    info: Cell<*mut c_void>,
+    home: Cell<*mut c_void>,
+    filter: Cell<*mut c_void>,
+    use_: Cell<*mut c_void>,
+    more: Cell<*mut c_void>,
+    favorite: Cell<*mut c_void>,
+    status: Cell<*mut c_void>,
+    slider: Cell<*mut c_void>,
+    layer_grid: Cell<*mut c_void>,
+    dpi: Cell<i32>,
+    index: i32,
+    level: Cell<i32>,
+    view: Cell<i32>,
+    tool: Cell<i32>,
+    variant: Cell<i32>,
+    open_views: Cell<i32>,
+    open_page: Cell<i32>,
+    file_stamp: Cell<u32>,
+    revision: Cell<u64>,
+    catalog_stamp: Cell<u64>,
+    selection_stamp: Cell<u64>,
+    generation: Cell<u32>,
+    filling: Cell<bool>,
+    visible: Cell<bool>,
+    favorites: Cell<bool>,
+    deep: Cell<bool>,
+    show_preview: Cell<bool>,
+    show_details: Cell<bool>,
+    selected: Cell<[i8; 1024]>,
+    filter_path: Cell<[i8; 1024]>,
+    active_item: Cell<[i8; 512]>,
+    query: Cell<[u16; 512]>,
     rows: PanelTable,
-    tree_generation: u32,
-    history: Option<HistoryPosition>,
-    pub handles: Vec<*mut c_void>,
-    pub ticket: u64,
-    model: ModelPreview,
-    map: Option<Rc<BrowserMaterial>>,
-    strip: Option<Rc<FinishStrip>>,
-    catalog: Option<Rc<CatalogPane>>,
-    pub pictures: CatalogImages,
-    pub child_list: *mut c_void,
-    pub value: *mut c_void,
-    pub option: *mut c_void,
-    pub placement: i32,
-    pub defaults_key: [i8; 64],
-    pub tool_stamp: u64,
+    tree_generation: Cell<u32>,
+    history: Cell<Option<HistoryPosition>>,
+    handles: RefCell<Vec<*mut c_void>>,
+    ticket: u64,
+    model: RefCell<ModelPreview>,
+    map: RefCell<Option<Rc<BrowserMaterial>>>,
+    strip: std::cell::OnceCell<Rc<FinishStrip>>,
+    catalog: std::cell::OnceCell<Rc<CatalogPane>>,
+    pictures: CatalogImages,
+    child_list: Cell<*mut c_void>,
+    value: Cell<*mut c_void>,
+    option: Cell<*mut c_void>,
+    placement: Cell<i32>,
+    defaults_key: Cell<[i8; 64]>,
+    tool_stamp: Cell<u64>,
     fields: PanelTable,
-    pub key_list: *mut c_void,
-    pub preview_shown: bool,
-    pub preview_mode: i32,
-    pub moved: bool,
-    pub tracking: bool,
-    pub previous: tagPOINT,
+    key_list: Cell<*mut c_void>,
+    preview_shown: Cell<bool>,
+    preview_mode: Cell<i32>,
+    moved: Cell<bool>,
+    tracking: Cell<bool>,
+    previous: Cell<tagPOINT>,
 }
 impl Default for Browser {
     fn default() -> Self {
@@ -1203,13 +1221,13 @@ impl Default for Browser {
             deep: Default::default(),
             show_preview: Default::default(),
             show_details: Default::default(),
-            selected: [0; 1024],
-            filter_path: [0; 1024],
-            active_item: [0; 512],
-            query: [0; 512],
+            selected: Cell::new([0; 1024]),
+            filter_path: Cell::new([0; 1024]),
+            active_item: Cell::new([0; 512]),
+            query: Cell::new([0; 512]),
             rows: Default::default(),
-            tree_generation: 0,
-            history: None,
+            tree_generation: Cell::new(0),
+            history: Cell::new(None),
             handles: Default::default(),
             ticket: Default::default(),
             model: Default::default(),
@@ -1221,7 +1239,7 @@ impl Default for Browser {
             value: Default::default(),
             option: Default::default(),
             placement: Default::default(),
-            defaults_key: [0; 64],
+            defaults_key: Cell::new([0; 64]),
             tool_stamp: Default::default(),
             fields: Default::default(),
             key_list: Default::default(),
@@ -1237,22 +1255,26 @@ impl Default for Browser {
 impl Browser {
     fn handle(&self, index: i32) -> *mut c_void {
         self.handles
+            .borrow()
             .get(index as usize)
             .copied()
             .unwrap_or(null_mut())
     }
-
-    fn store_handle(&mut self, index: usize, handle: *mut c_void) {
-        if index >= 4096 {
+    fn store_handle(&self, index: usize, handle: *mut c_void) {
+        if index >= PANEL_ROWS {
             return;
         }
+        let mut entries = self.handles.borrow_mut();
         if index == 0 {
-            self.handles.clear();
+            entries.clear();
         }
-        if index >= self.handles.len() {
-            self.handles.resize(index + 1, null_mut());
+        if index >= entries.len() {
+            entries.resize(index + 1, null_mut());
         }
-        self.handles[index] = handle;
+        entries[index] = handle;
+    }
+    fn material_preview(&self) -> Option<Rc<BrowserMaterial>> {
+        self.map.borrow().clone()
     }
 }
 
@@ -1262,7 +1284,7 @@ use std::{
 };
 struct Panel {
     ticket: u64,
-    state: Cell<Browser>,
+    state: Browser,
     reveal: RevealState,
     route: RefCell<Option<Rc<PanelWalk>>>,
     resume: RefCell<Option<(std::ffi::CString, f64)>>,
@@ -1306,13 +1328,15 @@ fn register_panel(index: i32) -> Option<Rc<Panel>> {
         }
         let ticket = NEXT_TICKET.get();
         NEXT_TICKET.set(ticket.checked_add(1)?);
-        let mut browser = Browser::default();
-        browser.ticket = ticket;
-        browser.index = index;
-        browser.filling = true;
+        let browser = Browser {
+            ticket,
+            index,
+            ..Default::default()
+        };
+        browser.filling.set(true);
         let owner = Rc::new(Panel {
             ticket,
-            state: Cell::new(browser),
+            state: browser,
             reveal: RevealState::default(),
             route: RefCell::default(),
             resume: RefCell::default(),
@@ -1343,8 +1367,8 @@ fn browser_registration_expires_before_callback_storage() {
     assert!(register_panel(PANEL_COUNT).is_none());
     let owner = register_panel(0).unwrap();
     let callback = registered_panel(owner.ticket).unwrap();
-    let first = PreviewUpdate::begin(owner.state.as_ptr()).unwrap();
-    let second = PreviewUpdate::begin(owner.state.as_ptr()).unwrap();
+    let first = PreviewUpdate::begin(&owner.state).unwrap();
+    let second = PreviewUpdate::begin(&owner.state).unwrap();
     assert!(!first.current() && second.current());
     assert!(register_panel(0).is_none());
     unregister_panel(0, owner.ticket);
@@ -1359,7 +1383,7 @@ fn browser_registration_expires_before_callback_storage() {
 
 #[test]
 fn browser_rows_have_a_hard_limit_and_restart_without_stale_handles() {
-    let mut browser = Browser::default();
+    let browser = Browser::default();
     let marker = std::ptr::dangling_mut();
     browser.store_handle(4095, marker);
     browser.store_handle(4096, marker);
@@ -1827,17 +1851,17 @@ impl StripSettings {
 /// The owner thread holds the registered browser controls. Copy every
 /// label and preference before sending any notification. A nested update
 /// may replace the entire panel or choose a different current finish.
-unsafe fn update_strip(b: *mut Browser, force: bool) {
+unsafe fn update_strip(b: &Browser, force: bool) {
     let Some(owner) = browser_owner(b) else {
         return;
     };
-    let Some(f) = (unsafe { (*b).strip.clone() }) else {
+    let Some(f) = b.strip.get().cloned() else {
         return;
     };
     if app().prefs.get().is_null() {
         return;
     }
-    let host = unsafe { (*b).host };
+    let host = b.host.get();
     let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) }.field(c"materials");
     let stamp = prefs.stamp(0);
     if !force && stamp == f.stamp.get() {
@@ -1859,12 +1883,8 @@ unsafe fn update_strip(b: *mut Browser, force: bool) {
     let current = || {
         f.update.get() == epoch
             && registered_panel(owner.ticket).is_some_and(|live| Rc::ptr_eq(&live, &owner))
-            && unsafe {
-                (*b).host == host
-                    && (*b)
-                        .strip
-                        .as_ref()
-                        .is_some_and(|active| Rc::ptr_eq(active, &f))
+            && {
+                b.host.get() == host && b.strip.get().is_some_and(|active| Rc::ptr_eq(active, &f))
             }
     };
     unsafe { SetWindowTextW(f.active, state.name.as_mut_ptr()) };
@@ -2022,7 +2042,7 @@ impl Browser {
     fn snapshot(&self) -> TreeSnapshot {
         TreeSnapshot {
             records: self.rows.snapshot(),
-            generation: self.tree_generation,
+            generation: self.tree_generation.get(),
         }
     }
 
@@ -2031,21 +2051,22 @@ impl Browser {
     }
 
     fn catalog_list(&self) -> *mut c_void {
-        self.catalog.as_ref().map_or(null_mut(), |c| c.list)
+        self.catalog.get().map_or(null_mut(), |c| c.list)
     }
 
-    fn start_rows(&mut self) {
-        self.tree_generation = self.tree_generation.wrapping_add(1);
-        self.history = None;
+    fn start_rows(&self) {
+        self.tree_generation
+            .set(self.tree_generation.get().wrapping_add(1));
+        self.history.set(None);
         self.rows.replace(Some(json::Owned::empty_array()));
-        self.handles.clear();
+        self.handles.borrow_mut().clear();
     }
 
-    fn append_row(&mut self, kind: i32, key: &CStr, label: &CStr) -> Option<(usize, i64)> {
+    fn append_row(&self, kind: i32, key: &CStr, label: &CStr) -> Option<(usize, i64)> {
         let index = self
             .rows
             .edit(|rows| append_panel_row(rows, kind, key, label))?;
-        Some((index, row_tag(self.tree_generation, index)?))
+        Some((index, row_tag(self.tree_generation.get(), index)?))
     }
 }
 
@@ -2178,11 +2199,11 @@ impl PanelRows {
         if !tree.current() {
             return;
         }
-        let b = tree.owner.state.as_ptr();
-        unsafe {
-            (*b).rows.replace(Some(self.rows));
+        let b = &tree.owner.state;
+        {
+            b.rows.replace(Some(self.rows));
             if let Some(key) = self.selected {
-                (*b).selected = key
+                b.selected.set(key)
             }
         }
         for (index, parent) in self.parent.into_iter().enumerate() {
@@ -2193,8 +2214,8 @@ impl PanelRows {
                 return;
             };
             let mut title = [0; 1024];
-            let (kind, open, parent) = unsafe {
-                let panel = &*b;
+            let (kind, open, parent) = {
+                let panel = b;
                 let table = panel.snapshot();
                 let row = table.view().at(index as i32);
                 write_wide(&mut title, row.text(c"label"));
@@ -2220,7 +2241,7 @@ impl PanelRows {
                     ..Default::default()
                 };
                 unsafe {
-                    SendMessageW((*b).tree, 4352 + 63, 0, &raw mut item as i64);
+                    SendMessageW(b.tree.get(), 4352 + 63, 0, &raw mut item as i64);
                 }
             }
         }
@@ -2229,7 +2250,7 @@ impl PanelRows {
                 return;
             }
             unsafe {
-                SendMessageW((*b).tree, 4352 + 19, 0, (*b).handle(index as i32) as i64);
+                SendMessageW(b.tree.get(), 4352 + 19, 0, b.handle(index as i32) as i64);
             }
         }
     }
@@ -2267,7 +2288,7 @@ fn panel_rows_bound_parent_positions_and_keep_labels_after_source_changes() {
 /// # Safety
 /// The caller owns the registered tree for this dispatch. Resolve the
 /// control's tag after the message, then make a private copy of that row.
-unsafe fn row_of(b: *mut Browser, handle: *mut c_void) -> RowSnapshot {
+unsafe fn row_of(b: &Browser, handle: *mut c_void) -> RowSnapshot {
     if handle.is_null() {
         return RowSnapshot::default();
     }
@@ -2279,11 +2300,12 @@ unsafe fn row_of(b: *mut Browser, handle: *mut c_void) -> RowSnapshot {
         hItem: handle,
         ..Default::default()
     };
-    if unsafe { SendMessageW((*b).tree, 4352 + 62, 0, &raw mut tv as i64) } == 0 || !tree.current()
+    if unsafe { SendMessageW(b.tree.get(), 4352 + 62, 0, &raw mut tv as i64) } == 0
+        || !tree.current()
     {
         return RowSnapshot::default();
     }
-    let panel = unsafe { &*b };
+    let panel = b;
     let Some(index) = panel.tagged_index(tv.lParam) else {
         return RowSnapshot::default();
     };
@@ -2295,11 +2317,11 @@ unsafe fn row_of(b: *mut Browser, handle: *mut c_void) -> RowSnapshot {
 
 /// # Safety
 /// The registered panel's tree follows the Windows tree control ABI.
-unsafe fn selected_tree_row(b: *mut Browser) -> RowSnapshot {
+unsafe fn selected_tree_row(b: &Browser) -> RowSnapshot {
     let Some(tree) = PanelTree::capture(b) else {
         return RowSnapshot::default();
     };
-    let item = unsafe { SendMessageW((*b).tree, 4352 + 10, 9, 0) } as *mut c_void;
+    let item = unsafe { SendMessageW(b.tree.get(), 4352 + 10, 9, 0) } as *mut c_void;
     if !tree.current() {
         return RowSnapshot::default();
     }
@@ -2308,8 +2330,8 @@ unsafe fn selected_tree_row(b: *mut Browser) -> RowSnapshot {
 
 /// # Safety
 /// Read the selection from this editor's tree or catalog list.
-unsafe fn current_row(b: *mut Browser) -> RowSnapshot {
-    if let Some(c) = unsafe { (*b).catalog.clone() } {
+unsafe fn current_row(b: &Browser) -> RowSnapshot {
+    if let Some(c) = b.catalog.get().cloned() {
         let Some(tree) = PanelTree::capture(b) else {
             return RowSnapshot::default();
         };
@@ -2359,15 +2381,15 @@ impl PanelTree {
         if !self.current() {
             return None;
         }
-        let b = self.owner.state.as_ptr();
-        let (index, tag) = unsafe { (*b).append_row(kind, key, label) }?;
+        let b = &self.owner.state;
+        let (index, tag) = b.append_row(kind, key, label)?;
         let mut title = [0; 1024];
         write_wide(&mut title, label);
         let handle = unsafe { self.insert_handle(index, tag, parent, kind, &mut title) }?;
         if !self.current() {
             return None;
         }
-        let panel = unsafe { &*b };
+        let panel = b;
         if panel.tagged_index(tag) != Some(index) || panel.handle(index as i32) != handle {
             return None;
         }
@@ -2398,7 +2420,7 @@ impl PanelTree {
         if !self.current() || !title.contains(&0) {
             return None;
         }
-        let b = self.owner.state.as_ptr();
+        let b = &self.owner.state;
         // SAFETY: zero is valid for this Windows union. Only fields selected
         // by the item mask are read, and the text is copied by the control.
         let handle = unsafe {
@@ -2407,20 +2429,22 @@ impl PanelTree {
             t.hInsertAfter = -65534isize as *mut c_void;
             let item = &mut t.anon.item;
             item.mask = 1 | 4;
-            if (*b).strip.is_some() || ((*b).catalog.is_none() && (*b).pictures.cache.is_some()) {
+            if b.strip.get().is_some()
+                || (b.catalog.get().is_none() && b.pictures.cache.borrow().is_some())
+            {
                 item.mask |= 2 | 32;
                 item.iImage = if kind == NODE_ASSET { -1 } else { -2 };
                 item.iSelectedImage = item.iImage;
             }
             item.pszText = title.as_mut_ptr();
             item.lParam = tag;
-            SendMessageW((*b).tree, 4352 + 50, 0, &raw mut t as i64) as *mut c_void
+            SendMessageW(b.tree.get(), 4352 + 50, 0, &raw mut t as i64) as *mut c_void
         };
-        if handle.is_null() || !self.current() || unsafe { (*b).tagged_index(tag) } != Some(index) {
+        if handle.is_null() || !self.current() || b.tagged_index(tag) != Some(index) {
             return None;
         }
-        unsafe {
-            (*b).store_handle(index, handle);
+        {
+            b.store_handle(index, handle);
         }
         Some(handle)
     }
@@ -2458,7 +2482,7 @@ fn toggle_favorite(mut settings: PlanEdit<'_>, key: &CStr) -> bool {
 /// # Safety
 /// The registered editor owns its preference tree and panel controls.
 /// The selection remains independent while the tree is repopulated.
-unsafe fn favorite(b: *mut Browser, selection: &RowSnapshot) {
+unsafe fn favorite(b: &Browser, selection: &RowSnapshot) {
     let row = selection.view();
     if row.num(c"type") != f64::from(NODE_ASSET) || browser_owner(b).is_none() {
         return;
@@ -2661,7 +2685,7 @@ unsafe extern "C" fn compare_assets(left: i64, right: i64, data: i64) -> i32 {
     // SAFETY: the registered panel pins the table. This comparator does
     // not send messages or mutate the editor while reading the two rows.
     unsafe {
-        let panel = &*owner.state.as_ptr();
+        let panel = &owner.state;
         let table = panel.snapshot();
         let (a, b) = (table.tagged_row(left), table.tagged_row(right));
         if a.is_null() || b.is_null() {
@@ -2672,7 +2696,7 @@ unsafe extern "C" fn compare_assets(left: i64, right: i64, data: i64) -> i32 {
 }
 
 unsafe fn publish_tree(
-    b: *mut Browser,
+    b: &Browser,
     tree: CatalogTree,
     entries: &[AssetEntry],
     separate_list: bool,
@@ -2680,17 +2704,15 @@ unsafe fn publish_tree(
     let Some(batch) = PanelTree::capture(b) else {
         return;
     };
-    let compact = unsafe { matches!((*b).index, P_LIBRARY | P_OPENINGS) };
+    let compact = matches!(b.index, P_LIBRARY | P_OPENINGS);
     let mut sort = Vec::new();
     if compact {
         sort.push(-65536isize as *mut c_void);
     }
     for (parent, node) in tree.nodes {
-        // SAFETY: the parent always precedes the child. Only a handle, not
+        // the parent always precedes the child. Only a handle, not
         // a reference to the table, is passed across control callbacks.
-        let parent = parent.map_or(-65536isize as *mut c_void, |i| unsafe {
-            (*b).handle(i as i32)
-        });
+        let parent = parent.map_or(-65536isize as *mut c_void, |i| b.handle(i as i32));
         match node {
             CatalogNode::Folder(folder) => {
                 let title = if separate_list {
@@ -2741,17 +2763,17 @@ unsafe fn publish_tree(
             let mut request = tagTVSORTCB {
                 hParent: parent,
                 lpfnCompare: Some(compare_assets),
-                lParam: (*b).ticket as i64,
+                lParam: b.ticket as i64,
             };
-            SendMessageW((*b).tree, 4352 + 21, 0, &raw mut request as i64);
+            SendMessageW(b.tree.get(), 4352 + 21, 0, &raw mut request as i64);
         }
     }
 }
 
 /// # Safety
 /// Read the current catalog and preference roots on the editor thread.
-unsafe fn catalog_stamp(b: *mut Browser) -> u64 {
-    let include_custom = matches!(unsafe { (*b).index }, P_BROWSER | P_MATERIALS);
+unsafe fn catalog_stamp(b: &Browser) -> u64 {
+    let include_custom = matches!(b.index, P_BROWSER | P_MATERIALS);
     unsafe {
         read_catalogs(|data| {
             let mut stamp = data.favorites.stamp(0);
@@ -2764,25 +2786,25 @@ unsafe fn catalog_stamp(b: *mut Browser) -> u64 {
     }
 }
 
-unsafe fn catalog_rows(b: *mut Browser) {
+unsafe fn catalog_rows(b: &Browser) {
     // SAFETY: populate marks this panel as filling. No control messages are
     // sent until all source data and active filters have been copied.
     let (mut entries, tree, pane) = unsafe {
-        (*b).catalog_stamp = catalog_stamp(b);
-        let pane = (*b).catalog.clone();
+        b.catalog_stamp.set(catalog_stamp(b));
+        let pane = b.catalog.get().cloned();
         if let Some(c) = &pane {
-            (*b).pictures.pending.clear();
-            KillTimer((*b).host, 3);
+            b.pictures.clear();
+            KillTimer(b.host.get(), 3);
             c.invalidate();
             c.items.take();
             SendMessageW(c.list, 4096 + 9, 0, 0);
         }
-        let strip = (*b).strip.clone();
+        let strip = b.strip.get().cloned();
         let assignments = if let Some(strip) = strip.as_ref().filter(|s| s.used.get()) {
-            if strip.uses.borrow().is_none() || strip.revision.get() != (*b).revision {
+            if strip.uses.borrow().is_none() || strip.revision.get() != b.revision.get() {
                 let current = Some(Rc::new(material_inventory(plan())));
                 strip.uses.replace(current);
-                strip.revision.set((*b).revision);
+                strip.revision.set(b.revision.get());
             }
             strip.uses.borrow().clone()
         } else {
@@ -2792,15 +2814,17 @@ unsafe fn catalog_rows(b: *mut Browser) {
         let saved = pane
             .as_ref()
             .map(|_| PlanRef::from_raw(catalog_prefs()).field(c"expanded"));
-        let panel = &*b;
-        let folder = fixed_cstr(&panel.filter_path);
-        let query = wide_content(&panel.query);
+        let panel = b;
+        let folder_text = panel.filter_path.get();
+        let folder = fixed_cstr(&folder_text);
+        let query_text = panel.query.get();
+        let query = wide_content(&query_text);
         let filter = pane.is_none().then_some(AssetFilter {
             panel: panel.index,
             folder,
-            deep: panel.deep,
+            deep: panel.deep.get(),
             query,
-            favorites: panel.favorites,
+            favorites: panel.favorites.get(),
             uses,
         });
         let mut entries = read_catalogs(|catalogs| catalogs.rows(filter));
@@ -2810,7 +2834,7 @@ unsafe fn catalog_rows(b: *mut Browser) {
                 panel: panel.index,
                 folder,
                 query: !query.is_empty(),
-                favorites: panel.favorites,
+                favorites: panel.favorites.get(),
                 saved,
             },
         );
@@ -2825,13 +2849,12 @@ unsafe fn catalog_rows(b: *mut Browser) {
         c.items.replace(Some(entries.into()));
         // SAFETY: only the selected folder is accessed after publication.
         unsafe {
-            if (*b)
-                .snapshot()
+            if b.snapshot()
                 .view()
-                .find_id(fixed_cstr(&(*b).filter_path))
+                .find_id(fixed_cstr(&b.filter_path.get()))
                 .is_null()
             {
-                (*b).filter_path[0] = 0;
+                b.filter_path.set([0; 1024]);
                 c.forced.set(false);
             }
             if c.navigation.borrow().visits.is_empty() {
@@ -3141,11 +3164,11 @@ unsafe fn open_page() -> i32 {
 /// # Safety
 /// The registered panel belongs to the UI thread. Query the open page
 /// first. Its message can replace both the document and the panel.
-unsafe fn project_rows(b: *mut Browser) {
+unsafe fn project_rows(b: &Browser) {
     let Some(tree) = PanelTree::capture(b) else {
         return;
     };
-    let panel = unsafe { (*b).index };
+    let panel = b.index;
     let page = if panel == P_PROJECT {
         unsafe { open_page() }
     } else {
@@ -3154,7 +3177,7 @@ unsafe fn project_rows(b: *mut Browser) {
     if !tree.current() {
         return;
     }
-    let mut rows = PanelRows::new(unsafe { (*b).query });
+    let mut rows = PanelRows::new(b.query.get());
     let editor = app();
     rows.views(
         panel,
@@ -3278,11 +3301,11 @@ impl PanelRows {
 /// # Safety
 /// The editor thread owns the floor graph and the live document. Copy
 /// all labels and hints before the first tree control notification.
-unsafe fn layer_rows(b: *mut Browser) {
+unsafe fn layer_rows(b: &Browser) {
     let Some(tree) = PanelTree::capture(b) else {
         return;
     };
-    let mut table = PanelRows::new(unsafe { (*b).query });
+    let mut table = PanelRows::new(b.query.get());
     let stats = unsafe { drawing_layer_stats() };
     unsafe {
         read_catalogs(|data| {
@@ -3331,7 +3354,7 @@ fn layer_browser_filters_use_selected_user_layer_and_keep_the_full_hint() {
 
 /// # Safety
 /// The caller is filling the history panel on its owning thread.
-unsafe fn history_rows(b: *mut Browser) {
+unsafe fn history_rows(b: &Browser) {
     let Some(tree) = PanelTree::capture(b) else {
         return;
     };
@@ -3342,15 +3365,20 @@ unsafe fn history_rows(b: *mut Browser) {
     let current = || tree.current() && position.active();
     // SAFETY: the ticket pins the panel. Enabling a child can notify
     // its parent and replace the history, the tree, or both.
-    unsafe { EnableWindow((*b).home, i32::from(position.current > 0)) };
+    unsafe { EnableWindow(b.home.get(), i32::from(position.current > 0)) };
     if !current() {
         return;
     }
-    unsafe { EnableWindow((*b).favorite, i32::from(position.current < position.last)) };
+    unsafe {
+        EnableWindow(
+            b.favorite.get(),
+            i32::from(position.current < position.last),
+        )
+    };
     if !current() {
         return;
     }
-    let mut rows = PanelRows::new(unsafe { (*b).query });
+    let mut rows = PanelRows::new(b.query.get());
     if position.limit == 0 {
         rows.command(
             None,
@@ -3359,7 +3387,7 @@ unsafe fn history_rows(b: *mut Browser) {
             Some(c"Open Preferences and choose General to enable Undo."),
         );
     } else {
-        unsafe { (*b).history = Some(position) };
+        b.history.set(Some(position));
         for entry in list.entries {
             if !rows.matches(&entry.label, c"") {
                 continue;
@@ -3490,17 +3518,16 @@ struct PanelTree {
 }
 
 impl PanelTree {
-    fn capture(b: *mut Browser) -> Option<Self> {
+    fn capture(b: &Browser) -> Option<Self> {
         let owner = browser_owner(b)?;
-        // SAFETY: the registration pins this Cell on its owning thread.
-        let generation = unsafe { (*owner.state.as_ptr()).tree_generation };
+
+        let generation = owner.state.tree_generation.get();
         Some(Self { owner, generation })
     }
 
     fn current(&self) -> bool {
-        registered_panel(self.owner.ticket).is_some_and(|p| Rc::ptr_eq(&self.owner,&p))
-            // SAFETY: the registered panel is pinned during this scalar read.
-            && unsafe { (*self.owner.state.as_ptr()).tree_generation == self.generation }
+        registered_panel(self.owner.ticket).is_some_and(|p| Rc::ptr_eq(&self.owner, &p))
+            && (self.owner.state.tree_generation.get() == self.generation)
     }
 
     /// # Safety
@@ -3511,13 +3538,13 @@ impl PanelTree {
         if !self.current() {
             return None;
         }
-        let b = self.owner.state.as_ptr();
-        // SAFETY: no control messages while the old row is inspected.
+        let b = &self.owner.state;
+
         {
-            let table = unsafe { (*b).snapshot() };
+            let table = b.snapshot();
             let existing = table.view().find_id(key);
             if !existing.is_null() {
-                return Some(unsafe { (*b).handle(existing.number(c"index", -1.) as i32) });
+                return Some(b.handle(existing.number(c"index", -1.) as i32));
             }
         }
         let root = -65536isize as *mut c_void;
@@ -3548,14 +3575,15 @@ impl PanelTree {
         if !self.current() {
             return;
         }
-        let b = self.owner.state.as_ptr();
-        // SAFETY: publish all field descriptors in one step, then release
+        let b = &self.owner.state;
+        // publish all field descriptors in one step, then release
         // the panel borrow before any nested notification can use it.
-        let query = unsafe {
-            (*b).fields.replace(page.fields);
-            (*b).placement = page.placement;
-            (*b).defaults_key = fixed_text(page.defaults.as_deref().unwrap_or(c""));
-            (*b).query
+        let query = {
+            b.fields.replace(page.fields);
+            b.placement.set(page.placement);
+            b.defaults_key
+                .set(fixed_text(page.defaults.as_deref().unwrap_or(c"")));
+            b.query.get()
         };
         let root = -65536isize as *mut c_void;
         let mut parent = root;
@@ -3614,20 +3642,20 @@ impl PanelTree {
 
 /// # Safety
 /// The panel is registered on the editor thread and owns its controls.
-unsafe fn property_field_rows(b: *mut Browser) {
+unsafe fn property_field_rows(b: &Browser) {
     let Some(tree) = PanelTree::capture(b) else {
         return;
     };
     // SAFETY: snapshot all labels and IDs before inserting any of them.
     let lines: Vec<_> = unsafe {
         let format = PropertyFormat::read(PlanRef::from_raw(plan()));
-        let state = &*b;
+        let state = b;
         state
             .fields
             .snapshot()
             .view()
             .children()
-            .filter_map(|row| format.line(row, &state.query))
+            .filter_map(|row| format.line(row, &state.query.get()))
             .collect()
     };
     for line in lines {
@@ -3916,9 +3944,9 @@ impl Browser {
         if field.is_null() {
             null_mut()
         } else if matches!(field.num(c"type") as i32, CHECK_BOX | CHOICE) {
-            self.option
+            self.option.get()
         } else {
-            self.value
+            self.value.get()
         }
     }
 }
@@ -3937,7 +3965,7 @@ struct PropertyControls {
 }
 
 impl PropertyControls {
-    fn capture(b: *mut Browser, loading: bool) -> Option<Self> {
+    fn capture(b: &Browser, loading: bool) -> Option<Self> {
         let tree = PanelTree::capture(b)?;
         let owner = &tree.owner;
         if loading {
@@ -3945,20 +3973,20 @@ impl PropertyControls {
                 .property_epoch
                 .set(owner.property_epoch.get().wrapping_add(1));
         }
-        // SAFETY: registration pins the current controls. No window
+        // registration pins the current controls. No window
         // messages occur during these short scalar reads from the Cell.
-        let state = unsafe { &*owner.state.as_ptr() };
-        if state.value.is_null() || state.option.is_null() {
+        let state = &owner.state;
+        if state.value.get().is_null() || state.option.get().is_null() {
             return None;
         }
         Some(Self {
             selection: owner.preview_epoch.get(),
             field: owner.property_epoch.get(),
-            edit: state.value,
-            combo: state.option,
-            apply: state.use_,
-            info: state.info,
-            list: state.tree,
+            edit: state.value.get(),
+            combo: state.option.get(),
+            apply: state.use_.get(),
+            info: state.info.get(),
+            list: state.tree.get(),
             tree,
         })
     }
@@ -3973,9 +4001,9 @@ impl PropertyControls {
         if !self.current() {
             return None;
         }
-        // SAFETY: the caller holds this panel on the editor thread. No
+        // the caller holds this panel on the editor thread. No
         // borrow of its table survives the copy.
-        unsafe { (*self.tree.owner.state.as_ptr()).property(row) }
+        self.tree.owner.state.property(row)
     }
 
     /// # Safety
@@ -4088,7 +4116,7 @@ impl PropertyControls {
 /// # Safety
 /// The registered panel and current drawing must be live on this thread.
 /// The supplied tree row is borrowed only to locate an owned field.
-unsafe fn property_load(b: *mut Browser, row: PlanRef<'_>) {
+unsafe fn property_load(b: &Browser, row: PlanRef<'_>) {
     let Some(ui) = PropertyControls::capture(b, true) else {
         return;
     };
@@ -4602,12 +4630,12 @@ fn property_choices_reject_partial_or_oversized_windows_indices() {
 #[test]
 fn property_controls_expire_on_field_changes_and_reopening() {
     let owner = register_panel(P_PROPERTIES).unwrap();
-    let state = owner.state.as_ptr();
-    // SAFETY: the panel is private to this thread. No native calls
+    let state = &owner.state;
+    // the panel is private to this thread. No native calls
     // are made with the two stand-in control handles.
-    unsafe {
-        (*state).value = std::ptr::dangling_mut();
-        (*state).option = std::ptr::dangling_mut();
+    {
+        state.value.set(std::ptr::dangling_mut());
+        state.option.set(std::ptr::dangling_mut());
     }
     let first = PropertyControls::capture(state, true).unwrap();
     let pending = PropertyControls::capture(state, false).unwrap();
@@ -4767,12 +4795,12 @@ impl PropertyTool {
 /// # Safety
 /// Run only on the editor thread with a registered, live panel. All
 /// values are copied before asking a control or a tool to dispatch.
-unsafe fn property_apply(b: *mut Browser) {
+unsafe fn property_apply(b: &Browser) {
     let Some(ui) = PropertyControls::capture(b, false) else {
         return;
     };
     let owner = &ui.tree.owner;
-    if owner.applying.get() || unsafe { (*b).filling } {
+    if owner.applying.get() || b.filling.get() {
         return;
     }
     let _busy = TemporaryCell::new(&owner.applying, true);
@@ -4793,8 +4821,12 @@ unsafe fn property_apply(b: *mut Browser) {
     let Some(key) = m.key() else {
         return;
     };
-    let (placement, defaults) =
-        unsafe { ((*b).placement, fixed_cstr(&(*b).defaults_key).to_owned()) };
+    let (placement, defaults) = {
+        (
+            b.placement.get(),
+            fixed_cstr(&b.defaults_key.get()).to_owned(),
+        )
+    };
     let format = PropertyFormat::read(unsafe { PlanRef::from_raw(plan()) });
     let Some(input) = (unsafe { ui.read(m, format) }) else {
         return;
@@ -5157,7 +5189,7 @@ unsafe fn tool_page() -> PropertyPage {
 /// # Safety
 /// The current thread owns the registered panel and editor. All native
 /// insertions run after the page has released its drawing references.
-unsafe fn property_rows(b: *mut Browser) {
+unsafe fn property_rows(b: &Browser) {
     let Some(tree) = PanelTree::capture(b) else {
         return;
     };
@@ -5428,7 +5460,7 @@ fn estimate_groups_keep_cost_order_bars_and_scope_labels() {
 /// # Safety
 /// Called while the UI thread owns the browser panel. Check the scope
 /// again after the checkbox notifications, before reading the drawing.
-unsafe fn estimate_rows(b: *mut Browser) {
+unsafe fn estimate_rows(b: &Browser) {
     let Some(tree) = PanelTree::capture(b) else {
         return;
     };
@@ -5438,7 +5470,7 @@ unsafe fn estimate_rows(b: *mut Browser) {
     let floor_only = panel_floor_scope(unsafe { PlanRef::from_raw(app().prefs.get()) });
     for (id, checked) in [(B_PLAN_TOTAL, !floor_only), (B_FLOOR_TOTAL, floor_only)] {
         unsafe {
-            CheckDlgButton((*b).host, id, u32::from(checked));
+            CheckDlgButton(b.host.get(), id, u32::from(checked));
         }
         if !tree.current() || !drawing.current() {
             return;
@@ -5458,7 +5490,7 @@ unsafe fn estimate_rows(b: *mut Browser) {
     if !tree.current() || !drawing.current() {
         return;
     }
-    let mut table = PanelRows::new(unsafe { (*b).query });
+    let mut table = PanelRows::new(b.query.get());
     {
         let plan = unsafe { PlanRef::from_raw(plan()) };
         let current = app().level.get();
@@ -5497,12 +5529,12 @@ unsafe fn cost_action(row: PlanRef<'_>) {
     }
 }
 
-unsafe fn draw_cost(b: *mut Browser, draw: *mut tagNMTVCUSTOMDRAW) -> i64 {
+unsafe fn draw_cost(b: &Browser, draw: *mut tagNMTVCUSTOMDRAW) -> i64 {
     let d: *mut tagNMCUSTOMDRAWINFO = &raw mut (*draw).nmcd;
     if (*d).dwDrawStage == 1u32 {
         return 32i64;
     }
-    let rows = (*b).snapshot();
+    let rows = b.snapshot();
     let row = rows.tagged_row((*d).lItemlParam);
     if row.field(c"share").is_null() {
         return 0;
@@ -5513,8 +5545,8 @@ unsafe fn draw_cost(b: *mut Browser, draw: *mut tagNMTVCUSTOMDRAW) -> i64 {
     }
     if (*d).dwDrawStage == ((65536 | 2) as u32) {
         let mut client = tagRECT::default();
-        GetClientRect((*b).tree, &raw mut client);
-        if let Some(mut line) = tree_item_rect((*b).tree, (*d).dwItemSpec as *mut c_void, true) {
+        GetClientRect(b.tree.get(), &raw mut client);
+        if let Some(mut line) = tree_item_rect(b.tree.get(), (*d).dwItemSpec as *mut c_void, true) {
             line.top = line.bottom - 3;
             line.right = client.right - 9;
             if line.right <= line.left {
@@ -5784,16 +5816,16 @@ pub unsafe extern "C" fn palette_family(f: *mut Json) {
     unsafe { apply_palette_family(&name) }
 }
 
-unsafe fn palette_init(b: *mut Browser) {
-    (*b).child_list = part(
+unsafe fn palette_init(b: &Browser) {
+    b.child_list.set(part(
         b,
         wide_ptr!("SysListView32"),
         wide_ptr!("Child Tool Palette"),
         (((((((65536 | 8388608) | 256) | 16384) | 4) | 64) | 8) | 0) as u32,
         B_CHILD_LIST,
-    );
+    ));
     (SendMessageW(
-        (*b).child_list,
+        b.child_list.get(),
         (4096 + 54) as u32,
         0u64,
         (((65536 | 32) | 16384) | 1024) as i64,
@@ -5805,7 +5837,7 @@ unsafe fn palette_init(b: *mut Browser) {
         ..Default::default()
     };
     (SendMessageW(
-        (*b).child_list,
+        b.child_list.get(),
         (4096 + 97) as u32,
         0u64,
         &raw mut col as i64,
@@ -5980,10 +6012,10 @@ struct PaletteList {
 }
 
 impl PaletteList {
-    fn capture(b: *mut Browser) -> Option<Self> {
+    fn capture(b: &Browser) -> Option<Self> {
         let owner = browser_owner(b)?;
-        // SAFETY: read only the scalar in the pinned, registered panel.
-        let list = unsafe { (*owner.state.as_ptr()).child_list };
+
+        let list = owner.state.child_list.get();
         (!list.is_null()).then_some(Self { owner, list })
     }
 
@@ -5991,13 +6023,13 @@ impl PaletteList {
         if registered_panel(self.owner.ticket).is_none() {
             return false;
         }
-        let b = self.owner.state.as_ptr();
+        let b = &self.owner.state;
         // SAFETY: the registration still owns this control. The ID and
         // current parent must match, including after nested destruction.
         unsafe {
-            (*b).child_list == self.list
-                && !(*b).host.is_null()
-                && GetDlgItem((*b).host, B_CHILD_LIST) == self.list
+            b.child_list.get() == self.list
+                && !b.host.get().is_null()
+                && GetDlgItem(b.host.get(), B_CHILD_LIST) == self.list
         }
     }
 
@@ -6072,13 +6104,13 @@ impl PaletteList {
         };
         if self.same(rows) {
             unsafe {
-                SetWindowTextW((*self.owner.state.as_ptr()).info, detail.as_mut_ptr());
+                SetWindowTextW(self.owner.state.info.get(), detail.as_mut_ptr());
             }
         }
     }
 }
 
-unsafe fn palette_width(b: *mut Browser) {
+unsafe fn palette_width(b: &Browser) {
     if !unsafe { palette_grid() } {
         if let Some(list) = PaletteList::capture(b) {
             list.width()
@@ -6224,16 +6256,16 @@ impl PaletteList {
         if !self.same(&rows) {
             return;
         }
-        let b = self.owner.state.as_ptr();
+        let b = &self.owner.state;
         unsafe {
-            SetWindowTextW((*b).status, rows.title.as_ptr().cast_mut());
+            SetWindowTextW(b.status.get(), rows.title.as_ptr().cast_mut());
         }
         if !self.same(&rows) {
             return;
         }
         if rows.style.family.is_none() {
             unsafe {
-                SetWindowTextW((*b).info,wide_ptr!("The Materials List has no child tools. Use the Materials List toolbar for its commands."));
+                SetWindowTextW(b.info.get(),wide_ptr!("The Materials List has no child tools. Use the Materials List toolbar for its commands."));
             }
             return;
         }
@@ -6355,7 +6387,7 @@ impl PaletteList {
 /// # Safety
 /// Called by the editor thread. A nested refresh gets one final pass
 /// using the latest data, without swapping an image list in mid-use.
-unsafe fn palette_update(b: *mut Browser) {
+unsafe fn palette_update(b: &Browser) {
     let Some(list) = PaletteList::capture(b) else {
         return;
     };
@@ -6393,7 +6425,7 @@ pub unsafe extern "C" fn panel_toolbar(command: i32) {
     if !app().main.get().is_null() {
         unsafe { SetTimer(app().main.get(), 8, 300, None) };
     }
-    if unsafe { panel_visible(P_PALETTE) } {
+    if panel_visible(P_PALETTE) {
         unsafe { browser_refresh(P_PALETTE, true) }
     }
 }
@@ -6450,11 +6482,11 @@ impl PanelRows {
 /// # Safety
 /// The toolbar library and preferences belong to the editor thread.
 /// Publish only the finished rows after ending both reads.
-unsafe fn palette_rows(b: *mut Browser) {
+unsafe fn palette_rows(b: &Browser) {
     let Some(tree) = PanelTree::capture(b) else {
         return;
     };
-    let mut rows = PanelRows::new(unsafe { (*b).query });
+    let mut rows = PanelRows::new(b.query.get());
     unsafe { read_palette(|p| rows.palette(p, PaletteContext::current())) };
     unsafe { rows.publish(&tree) }
 }
@@ -6493,16 +6525,11 @@ impl Drop for PanelTimer {
     }
 }
 
-fn browser_owner(b: *mut Browser) -> Option<Rc<Panel>> {
-    PANELS.with_borrow(|panels| {
-        panels
-            .iter()
-            .flatten()
-            .find(|p| p.state.as_ptr() == b)
-            .cloned()
-    })
+fn browser_owner(b: &Browser) -> Option<Rc<Panel>> {
+    registered_panel(b.ticket).filter(|owner| std::ptr::eq(&owner.state, b))
 }
-fn panel_route(b: *mut Browser) -> Option<Rc<PanelWalk>> {
+
+fn panel_route(b: &Browser) -> Option<Rc<PanelWalk>> {
     browser_owner(b)?.route.borrow().clone()
 }
 
@@ -6539,7 +6566,7 @@ impl PanelWalk {
             self.timer.set(Some(PanelTimer {
                 host: self.host,
                 offset: self.elapsed.get(),
-                start: unsafe { GetTickCount64() },
+                start: GetTickCount64(),
             }));
             unsafe {
                 SetDlgItemTextW(self.host, B_PLAY, wide_ptr!("Pause"));
@@ -6695,7 +6722,7 @@ impl PanelWalk {
         }
         let _active = TemporaryCell::new(&self.busy, true);
         let time = if timer {
-            let Some(now) = self.active_time(unsafe { GetTickCount64() }) else {
+            let Some(now) = self.active_time(GetTickCount64()) else {
                 return;
             };
             if now >= self.play.duration() {
@@ -6716,7 +6743,7 @@ impl PanelWalk {
     }
 }
 
-fn stop_route(b: *mut Browser) {
+fn stop_route(b: &Browser) {
     if let Some(route) = panel_route(b) {
         route.stop();
     }
@@ -6729,7 +6756,7 @@ pub unsafe extern "C" fn walk_panel_path() -> *mut Json {
     let Some(owner) = panel(P_WALK) else {
         return null_mut();
     };
-    if !unsafe { (*owner.state.as_ptr()).visible } || !panel_visible(P_WALK) {
+    if !owner.state.visible.get() || !panel_visible(P_WALK) {
         return null_mut();
     }
     let Some(active) = owner.route.borrow().clone() else {
@@ -6747,7 +6774,7 @@ pub unsafe extern "C" fn walk_panel_path() -> *mut Json {
 /// frame survives selection changes triggered during painting.
 pub(crate) unsafe fn panel_camera_frame() -> Option<Rc<json::Owned>> {
     let owner = panel(P_WALK)?;
-    if !unsafe { (*owner.state.as_ptr()).preview_shown } || unsafe { walk_panel_path() }.is_null() {
+    if !owner.state.preview_shown.get() || unsafe { walk_panel_path() }.is_null() {
         return None;
     }
     let route = owner.route.borrow().clone()?;
@@ -6764,7 +6791,7 @@ pub unsafe extern "C" fn walk_panel_camera() -> *mut Json {
 /// # Safety
 /// The editor lends a visible browser with its own standard controls
 /// and a readable path. Neither is borrowed through a control message.
-unsafe fn show_route(b: *mut Browser, walk: *mut Json) -> bool {
+unsafe fn show_route(b: &Browser, walk: *mut Json) -> bool {
     let Some(owner) = browser_owner(b) else {
         return false;
     };
@@ -6786,14 +6813,14 @@ unsafe fn show_route(b: *mut Browser, walk: *mut Json) -> bool {
         .take()
         .filter(|(id, _)| id.as_c_str() == path.view().id())
         .map_or(0., |(_, time)| time);
-    let (host, slider, combo, info, preview, timeline) = unsafe {
+    let (host, slider, combo, info, preview, timeline) = {
         (
-            (*b).host,
-            (*b).slider,
-            (*b).key_list,
-            (*b).info,
-            (*b).preview,
-            (*b).index == P_WALK,
+            b.host.get(),
+            b.slider.get(),
+            b.key_list.get(),
+            b.info.get(),
+            b.preview.get(),
+            b.index == P_WALK,
         )
     };
     if slider.is_null() || host.is_null() {
@@ -6828,7 +6855,7 @@ unsafe fn show_route(b: *mut Browser, walk: *mut Json) -> bool {
 /// # Safety
 /// Called on the editor thread for the current panel. A nested frame
 /// inspector can replace the document, the row or the preview itself.
-unsafe fn route_button(b: *mut Browser, cmd: i32) {
+unsafe fn route_button(b: &Browser, cmd: i32) {
     let Some(route) = panel_route(b) else { return };
     if route.busy.get() {
         return;
@@ -6941,7 +6968,7 @@ struct PreviewUpdate {
 }
 
 impl PreviewUpdate {
-    fn begin(b: *mut Browser) -> Option<Self> {
+    fn begin(b: &Browser) -> Option<Self> {
         let owner = browser_owner(b)?;
         let epoch = owner.preview_epoch.get().wrapping_add(1);
         owner.preview_epoch.set(epoch);
@@ -6978,16 +7005,16 @@ impl PreviewUpdate {
                 return;
             }
         }
-        let b = owner.state.as_ptr();
-        unsafe {
-            (*b).map = None;
-            (*b).model = ModelPreview::default();
-            (*b).preview_mode = 0;
+        let b = &owner.state;
+        {
+            b.map.take();
+            b.model.take();
+            b.preview_mode.set(0);
         }
     }
 }
 
-unsafe fn free_preview(b: *mut Browser) {
+unsafe fn free_preview(b: &Browser) {
     if let Some(update) = PreviewUpdate::begin(b) {
         unsafe {
             update.clear();
@@ -7016,15 +7043,21 @@ unsafe fn catalog_prefs() -> *mut Json {
     };
 }
 
-fn catalog_settings(panel: &mut Browser, prefs: PlanRef<'_>) -> CatalogPane {
+fn catalog_settings(panel: &Browser, prefs: PlanRef<'_>) -> CatalogPane {
     let panels = prefs.field(c"panels");
     let sizes = prefs.field(c"sizes");
-    panel.deep = prefs.option(c"subfolders", panel.deep);
-    panel.show_preview = panels.option(c"preview", panel.show_preview);
-    panel.show_details = panels.option(c"details", panel.show_details);
-    panel.filter_path = fixed_text(prefs.text(c"folder"));
+    panel
+        .deep
+        .set(prefs.option(c"subfolders", panel.deep.get()));
+    panel
+        .show_preview
+        .set(panels.option(c"preview", panel.show_preview.get()));
+    panel
+        .show_details
+        .set(panels.option(c"details", panel.show_details.get()));
+    panel.filter_path.set(fixed_text(prefs.text(c"folder")));
     let folders = panels.option(c"folders", true);
-    let results = (!panel.show_preview && !folders) || panels.option(c"results", true);
+    let results = (!panel.show_preview.get() && !folders) || panels.option(c"results", true);
     let size = std::array::from_fn(|i| {
         let value = sizes.at(i as i32).as_number(0.);
         if value > 0.05 && value < 100. {
@@ -7043,26 +7076,26 @@ fn catalog_settings(panel: &mut Browser, prefs: PlanRef<'_>) -> CatalogPane {
 }
 
 fn save_settings(panel: &Browser, mut prefs: PlanEdit<'_>) {
-    let Some(c) = &panel.catalog else {
+    let Some(c) = panel.catalog.get() else {
         return;
     };
     prefs.replace_object(c"panels");
     prefs.set_text(c"mode", if c.tiles.get() { c"tiles" } else { c"list" });
-    prefs.set_flag(c"subfolders", panel.deep);
-    prefs.set_text(c"folder", fixed_cstr(&panel.filter_path));
+    prefs.set_flag(c"subfolders", panel.deep.get());
+    prefs.set_text(c"folder", fixed_cstr(&panel.filter_path.get()));
     let mut panes = prefs.field(c"panels");
     panes.set_flag(c"folders", c.folders.get());
     panes.set_flag(c"results", c.results.get());
-    panes.set_flag(c"preview", panel.show_preview);
-    panes.set_flag(c"details", panel.show_details);
+    panes.set_flag(c"preview", panel.show_preview.get());
+    panes.set_flag(c"details", panel.show_details.get());
     prefs.set_numbers(c"sizes", &c.size.get());
 }
 
-unsafe fn catalog_save_view(b: *mut Browser) {
+unsafe fn catalog_save_view(b: &Browser) {
     // SAFETY: the editor owns the preferences. Borrow them only during
     // the synchronous update and end that borrow before scheduling a save.
     unsafe {
-        save_settings(&*b, PlanEdit::from_raw(catalog_prefs()));
+        save_settings(b, PlanEdit::from_raw(catalog_prefs()));
         SetTimer(app().main.get(), 8, 300, None);
     }
 }
@@ -7128,11 +7161,11 @@ impl PaneLayout {
     }
 }
 
-unsafe fn catalog_save_expansion(b: *mut Browser) {
-    // SAFETY: copy the keys and handles before asking the control for its
+unsafe fn catalog_save_expansion(b: &Browser) {
+    // copy the keys and handles before asking the control for its
     // state. Do not retain a preferences pointer across a callback.
-    let (tree, generation, folders) = unsafe {
-        let panel = &*b;
+    let (tree, generation, folders) = {
+        let panel = b;
         let folders: Vec<_> = panel
             .snapshot()
             .view()
@@ -7140,7 +7173,7 @@ unsafe fn catalog_save_expansion(b: *mut Browser) {
             .enumerate()
             .map(|(i, row)| (panel.handle(i as i32), row.id().to_owned()))
             .collect();
-        (panel.tree, panel.tree_generation, folders)
+        (panel.tree.get(), panel.tree_generation.get(), folders)
     };
     let mut open = Vec::new();
     for (handle, key) in folders {
@@ -7154,7 +7187,7 @@ unsafe fn catalog_save_expansion(b: *mut Browser) {
     }
     // SAFETY: revalidate the table before committing the independent keys.
     unsafe {
-        if (*b).tree_generation != generation {
+        if b.tree_generation.get() != generation {
             return;
         }
         let expanded = put(
@@ -7169,17 +7202,17 @@ unsafe fn catalog_save_expansion(b: *mut Browser) {
     }
 }
 
-unsafe fn catalog_remember(b: *mut Browser) {
+unsafe fn catalog_remember(b: &Browser) {
     // SAFETY: the short borrow ends before the next control update.
-    let panel = unsafe { &*b };
-    if let Some(c) = &panel.catalog {
+    let panel = b;
+    if let Some(c) = panel.catalog.get() {
         c.navigation
             .borrow_mut()
-            .remember(fixed_cstr(&panel.filter_path), panel.favorites);
+            .remember(fixed_cstr(&panel.filter_path.get()), panel.favorites.get());
     }
 }
 
-unsafe fn catalog_navigate(b: *mut Browser) {
+unsafe fn catalog_navigate(b: &Browser) {
     unsafe {
         catalog_remember(b);
         catalog_save_view(b);
@@ -7187,20 +7220,20 @@ unsafe fn catalog_navigate(b: *mut Browser) {
     }
 }
 
-unsafe fn catalog_go(b: *mut Browser, delta: i32) {
+unsafe fn catalog_go(b: &Browser, delta: i32) {
     // SAFETY: the callback owns a live panel. No navigation borrow spans
     // the update of the tree or the result list.
     unsafe {
-        let Some(c) = (*b).catalog.clone() else {
+        let Some(c) = b.catalog.get().cloned() else {
             return;
         };
         let Some((folder, favorites)) = c.navigation.borrow_mut().go(delta) else {
             return;
         };
         c.forced.set(false);
-        (*b).filter_path = fixed_text(&folder);
-        (*b).favorites = favorites;
-        (*b).selected[0] = 0;
+        b.filter_path.set(fixed_text(&folder));
+        b.favorites.set(favorites);
+        b.selected.set([0; 1024]);
         catalog_save_view(b);
         catalog_results(b);
     }
@@ -7348,10 +7381,10 @@ fn terminated(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-unsafe fn catalog_width(b: *mut Browser) {
+unsafe fn catalog_width(b: &Browser) {
     // SAFETY: the callback retains this pane even during nested resizes.
     unsafe {
-        let Some(c) = (*b).catalog.clone() else {
+        let Some(c) = b.catalog.get().cloned() else {
             return;
         };
         if c.tiles.get() {
@@ -7374,15 +7407,16 @@ unsafe fn catalog_width(b: *mut Browser) {
     }
 }
 
-unsafe fn catalog_buttons(b: *mut Browser, count: i32) {
+unsafe fn catalog_buttons(b: &Browser, count: i32) {
     // SAFETY: all dynamic button text is independent of editor data and
     // of the navigation borrow by the time Windows can send a notification.
     let (c, favorites, deep, status, mut parameter, mut filters, mut summary) = unsafe {
-        let panel = &*b;
-        let Some(c) = panel.catalog.clone() else {
+        let panel = b;
+        let Some(c) = panel.catalog.get().cloned() else {
             return;
         };
-        let path = fixed_cstr(&panel.filter_path);
+        let path_text = panel.filter_path.get();
+        let path = fixed_cstr(&path_text);
         let chip = c
             .navigation
             .borrow()
@@ -7399,10 +7433,10 @@ unsafe fn catalog_buttons(b: *mut Browser, count: i32) {
             });
         let mut parameter: Vec<_> = windows_units(&chip).take(128).collect();
         parameter.extend(terminated("  \u{00d7}"));
-        let n = c.term_count() + i32::from(!path.is_empty()) + i32::from(panel.favorites);
+        let n = c.term_count() + i32::from(!path.is_empty()) + i32::from(panel.favorites.get());
         let replace = replaceable(-1);
         let text = if count == 0 {
-            if panel.favorites {
+            if panel.favorites.get() {
                 "No favorites here".into()
             } else {
                 "No items match".into()
@@ -7421,9 +7455,9 @@ unsafe fn catalog_buttons(b: *mut Browser, count: i32) {
         };
         (
             c,
-            panel.favorites,
-            panel.deep,
-            panel.status,
+            panel.favorites.get(),
+            panel.deep.get(),
+            panel.status.get(),
             parameter,
             terminated(&format!("Filters ({n})")),
             terminated(&text),
@@ -7480,11 +7514,14 @@ impl CatalogPane {
         entries: &[AssetEntry],
     ) -> Vec<ResultItem> {
         let terms = self.navigation.borrow().searches();
-        let folder = fixed_cstr(&panel.filter_path);
-        let query = wide_content(&panel.query);
+        let folder_text = panel.filter_path.get();
+        let folder = fixed_cstr(&folder_text);
+        let query_text = panel.query.get();
+        let query = wide_content(&query_text);
         let searching = !terms.is_empty() || !query.is_empty();
-        let deep = panel.deep || self.forced.get() || searching;
-        let selected = fixed_cstr(&panel.selected);
+        let deep = panel.deep.get() || self.forced.get() || searching;
+        let selected_text = panel.selected.get();
+        let selected = fixed_cstr(&selected_text);
         let unit = plan_units(catalogs.plan);
         let mut label = [0; 1024];
         entries
@@ -7495,7 +7532,7 @@ impl CatalogPane {
                     return None;
                 }
                 let favorite = includes_key(catalogs.favorites, &entry.key);
-                if panel.favorites && !favorite {
+                if panel.favorites.get() && !favorite {
                     return None;
                 }
                 let item = catalogs.lookup(entry.source, Some(entry.index as i32), &entry.id);
@@ -7541,13 +7578,13 @@ impl CatalogPane {
     }
 }
 
-unsafe fn catalog_results(b: *mut Browser) {
-    // SAFETY: a browser callback holds this panel alive. The filling flag
+unsafe fn catalog_results(b: &Browser) {
+    // a browser callback holds this panel alive. The filling flag
     // prevents a second population during synchronous notifications.
-    let Some(c) = (unsafe { (*b).catalog.clone() }) else {
+    let Some(c) = b.catalog.get().cloned() else {
         return;
     };
-    if unsafe { (*b).filling } {
+    if b.filling.get() {
         return;
     }
     let Some(entries) = c.items.borrow().clone() else {
@@ -7559,28 +7596,28 @@ unsafe fn catalog_results(b: *mut Browser) {
     // SAFETY: read into a local buffer and resolve the tree item before
     // the selection message. A tree borrow never spans a notification.
     let results = unsafe {
-        (*b).filling = true;
-        (*b).generation = (*b).generation.wrapping_add(1);
-        KillTimer((*b).host, 1);
-        KillTimer((*b).host, 3);
-        (*b).pictures.pending.clear();
-        GetWindowTextW((*b).search, query.as_mut_ptr(), query.len() as i32);
-        (*b).query = query;
-        let table = (*b).snapshot();
-        let folder = table.view().find_id(fixed_cstr(&(*b).filter_path));
+        b.filling.set(true);
+        b.generation.set(b.generation.get().wrapping_add(1));
+        KillTimer(b.host.get(), 1);
+        KillTimer(b.host.get(), 3);
+        b.pictures.clear();
+        GetWindowTextW(b.search.get(), query.as_mut_ptr(), query.len() as i32);
+        b.query.set(query);
+        let table = b.snapshot();
+        let folder = table.view().find_id(fixed_cstr(&b.filter_path.get()));
         let handle = if folder.is_null() {
-            (*b).filter_path[0] = 0;
+            b.filter_path.set([0; 1024]);
             null_mut()
         } else {
-            (*b).handle(folder.num(c"index") as i32)
+            b.handle(folder.num(c"index") as i32)
         };
-        SendMessageW((*b).tree, 4352 + 11, 9, handle as i64);
+        SendMessageW(b.tree.get(), 4352 + 11, 9, handle as i64);
         if !handle.is_null() {
-            SendMessageW((*b).tree, 4352 + 20, 0, handle as i64);
+            SendMessageW(b.tree.get(), 4352 + 20, 0, handle as i64);
         }
         SendMessageW(list, 11, 0, 0);
         SendMessageW(list, 4096 + 9, 0, 0);
-        read_catalogs(|data| c.results_for(&*b, data, &entries))
+        read_catalogs(|data| c.results_for(b, data, &entries))
     };
     let mut n = 0;
     let mut chosen = None;
@@ -7630,9 +7667,9 @@ unsafe fn catalog_results(b: *mut Browser) {
             SendMessageW(list, 4096 + 43, i, &raw mut state as i64);
             SendMessageW(list, 4096 + 19, i, 0);
         } else {
-            (*b).selected[0] = 0;
+            b.selected.set([0; 1024]);
         }
-        (*b).filling = false;
+        b.filling.set(false);
         SendMessageW(list, 11, 1, 0);
         size_browser(b);
         InvalidateRect(list, null_mut(), 1);
@@ -7796,18 +7833,18 @@ unsafe fn catalog_row(c: &CatalogPane, index: i32) -> RowSnapshot {
     unsafe { list_item_tag(c.list, index) }.map_or_else(RowSnapshot::default, |tag| c.snapshot(tag))
 }
 
-unsafe fn catalog_image(b: *mut Browser, index: i32, render: bool) -> i32 {
+unsafe fn catalog_image(b: &Browser, index: i32, render: bool) -> i32 {
     // SAFETY: the callback retains the browser, and the returned row and
     // cache have independent owners in case the control is rebuilt.
     let (generation, cache, snapshot) = unsafe {
-        let generation = (*b).generation;
-        let Some(cache) = (*b).pictures.cache.clone() else {
+        let generation = b.generation.get();
+        let Some(cache) = b.pictures.images() else {
             return -2;
         };
-        let snapshot = if let Some(pane) = (*b).catalog.clone() {
+        let snapshot = if let Some(pane) = b.catalog.get().cloned() {
             catalog_row(&pane, index)
         } else {
-            RowSnapshot::copy((*b).snapshot().view().at(index))
+            RowSnapshot::copy(b.snapshot().view().at(index))
         };
         (generation, cache, snapshot)
     };
@@ -7821,15 +7858,9 @@ unsafe fn catalog_image(b: *mut Browser, index: i32, render: bool) -> i32 {
     let Some(source) = AssetSource::from_id(row.num(c"source") as i32) else {
         return -2;
     };
-    let current = |panel: &Browser| {
-        panel.generation == generation
-            && panel
-                .pictures
-                .cache
-                .as_ref()
-                .is_some_and(|active| Rc::ptr_eq(&cache, active))
-    };
-    if !current(unsafe { &*b }) {
+    let current =
+        |panel: &Browser| panel.generation.get() == generation && panel.pictures.current(&cache);
+    if !current(b) {
         return -2;
     }
     let key = row.field(c"id").stamp(0);
@@ -7848,8 +7879,8 @@ unsafe fn catalog_image(b: *mut Browser, index: i32, render: bool) -> i32 {
         };
         // SAFETY: queuing retains no editor or Windows pointers.
         unsafe {
-            if (*b).pictures.enqueue(request) && SetTimer((*b).host, 3, 10, None) == 0 {
-                (*b).pictures.pending.clear();
+            if b.pictures.enqueue(request) && SetTimer(b.host.get(), 3, 10, None) == 0 {
+                b.pictures.clear();
             }
         }
         return -2;
@@ -7873,7 +7904,7 @@ unsafe fn catalog_image(b: *mut Browser, index: i32, render: bool) -> i32 {
         .small
         .as_ref()
         .and_then(|_| reduced_thumbnail(&large, thumbnail_px(CATALOG_SMALL)));
-    if !current(unsafe { &*b }) {
+    if !current(b) {
         return -2;
     }
     cache.insert(stamp, &large, small.as_ref()).unwrap_or(-2)
@@ -7912,16 +7943,16 @@ unsafe fn tree_item_rect(
 }
 
 // Render at most one visible thumbnail per timer tick.
-unsafe fn catalog_load_visible(b: *mut Browser) {
+unsafe fn catalog_load_visible(b: &Browser) {
     // SAFETY: this timer runs on the panel thread. Keep only handles,
     // checked positions and rectangles across control callbacks.
     unsafe {
-        let pane = (*b).catalog.clone();
-        let control = pane.as_ref().map_or((*b).tree, |c| c.list);
+        let pane = b.catalog.get().cloned();
+        let control = pane.as_ref().map_or(b.tree.get(), |c| c.list);
         let mut client = tagRECT::default();
         GetClientRect(control, &raw mut client);
-        while let Some(request) = (*b).pictures.pending.pop_front() {
-            if !(*b).visible || (*b).generation != request.generation {
+        while let Some(request) = b.pictures.pop() {
+            if !b.visible.get() || b.generation.get() != request.generation {
                 continue;
             }
             let index = request.row;
@@ -7935,13 +7966,13 @@ unsafe fn catalog_load_visible(b: *mut Browser) {
                 }
                 rect
             } else {
-                let Some(rect) = tree_item_rect(control, (*b).handle(index), false) else {
+                let Some(rect) = tree_item_rect(control, b.handle(index), false) else {
                     continue;
                 };
                 rect
             };
             let mut clip = tagRECT::default();
-            if (*b).generation != request.generation
+            if b.generation.get() != request.generation
                 || IntersectRect(&raw mut clip, &raw mut client, &raw mut item) == 0
             {
                 continue;
@@ -7951,14 +7982,14 @@ unsafe fn catalog_load_visible(b: *mut Browser) {
             }
             break;
         }
-        if (*b).pictures.pending.is_empty() {
-            KillTimer((*b).host, 3);
+        if b.pictures.pending.borrow().is_empty() {
+            KillTimer(b.host.get(), 3);
         }
     }
 }
 
-unsafe fn catalog_mode(b: *mut Browser, tiles: bool) {
-    let Some(c) = (*b).catalog.clone() else {
+unsafe fn catalog_mode(b: &Browser, tiles: bool) {
+    let Some(c) = b.catalog.get().cloned() else {
         return;
     };
     if (tiles as i32) == (c.tiles.get() as i32) {
@@ -8006,7 +8037,7 @@ unsafe extern "C" fn results_proc(
     let Some(owner) = registered_panel(data) else {
         return DefSubclassProc(h, msg, wp, lp);
     };
-    let b = owner.state.as_ptr();
+    let b = &owner.state;
     if msg == 522u32 && ((((wp & 65535u64) as u16) as i32) & 8) != 0 {
         catalog_mode(b, (((((wp >> 16) & 65535u64) as u16) as i16) as i32) > 0);
         return 0i64;
@@ -8031,13 +8062,14 @@ impl Browser {
     fn tree_restore(&self, saved: &TreePosition) -> TreeRestore {
         let snapshot = self.snapshot();
         let rows = snapshot.view();
-        let filter = self.query[0] != 0;
-        let open_all = self.catalog.is_none() && (filter || self.favorites);
+        let filter = self.query.get()[0] != 0;
+        let open_all = self.catalog.get().is_none() && (filter || self.favorites.get());
         let mut results = 0;
         let mut expand = Vec::new();
         let mut first_path = None;
         let mut selected = None;
-        let key = fixed_cstr(&self.selected);
+        let key_text = self.selected.get();
+        let key = fixed_cstr(&key_text);
         for (i, row) in rows.children().enumerate() {
             let kind = row.num(c"type") as i32;
             let handle = self.handle(i as i32);
@@ -8065,10 +8097,14 @@ impl Browser {
             selected = first_path
         }
         let top = (!filter && saved.first > 0)
-            .then(|| self.handles.get(saved.first).copied())
+            .then(|| self.handles.borrow().get(saved.first).copied())
             .flatten();
         let name = if results == 1 { "item" } else { "items" };
-        let favorite = if self.favorites { "   Favorites" } else { "" };
+        let favorite = if self.favorites.get() {
+            "   Favorites"
+        } else {
+            ""
+        };
         let limit = if rows.count() >= PANEL_ROWS as i32 {
             "   Refine search to see more"
         } else {
@@ -8089,8 +8125,10 @@ impl Browser {
 
 #[test]
 fn tree_state_keeps_expansion_and_selection_without_borrowing_live_rows() {
-    let mut b = Browser::default();
-    b.index = P_WALK;
+    let b = Browser {
+        index: P_WALK,
+        ..Default::default()
+    };
     b.start_rows();
     let handles = [1, 2, 3].map(std::ptr::without_provenance_mut::<c_void>);
     for (i, (kind, key)) in [
@@ -8116,12 +8154,16 @@ fn tree_state_keeps_expansion_and_selection_without_borrowing_live_rows() {
         wide_content(&state.status),
         wide_content(wide_str!("1 item"))
     );
-    b.query[0] = 32;
+    b.query.set({
+        let mut v = [0; 512];
+        v[0] = 32;
+        v
+    });
     let state = b.tree_restore(&saved);
     assert_eq!(state.expand, [handles[0], handles[2]]);
     assert!(state.top.is_none() && state.selected.is_none());
-    b.selected = fixed_text(c"b");
-    b.favorites = true;
+    b.selected.set(fixed_text(c"b"));
+    b.favorites.set(true);
     let state = b.tree_restore(&saved);
     b.start_rows();
     assert_eq!(state.selected, Some(handles[2]));
@@ -8144,19 +8186,19 @@ impl TreeFill {
     /// # Safety
     /// The UI thread is ready to mutate this panel. Never borrow the
     /// browser or one of its rows across a control message.
-    unsafe fn begin(b: *mut Browser) -> Option<Self> {
+    unsafe fn begin(b: &Browser) -> Option<Self> {
         let tree = PanelTree::capture(b)?;
-        let panel = unsafe { &mut *b };
-        if panel.filling || panel.tree.is_null() || plan().is_null() {
+        let panel = b;
+        if panel.filling.get() || panel.tree.get().is_null() || plan().is_null() {
             return None;
         }
-        panel.filling = true;
-        panel.generation = panel.generation.wrapping_add(1);
-        panel.pictures.pending.clear();
+        panel.filling.set(true);
+        panel.generation.set(panel.generation.get().wrapping_add(1));
+        panel.pictures.clear();
         Some(Self {
             tree,
-            handle: panel.tree,
-            generation: panel.generation,
+            handle: panel.tree.get(),
+            generation: panel.generation.get(),
             frozen: false,
         })
     }
@@ -8165,25 +8207,30 @@ impl TreeFill {
         if !self.tree.current() {
             return false;
         }
-        let b = self.tree.owner.state.as_ptr();
-        // SAFETY: registration pins the state for these scalar reads.
-        unsafe { (*b).generation == self.generation && (*b).tree == self.handle }
+        let b = &self.tree.owner.state;
+
+        (b.generation.get() == self.generation && b.tree.get() == self.handle)
     }
 
     fn position(&self) -> Option<TreePosition> {
         if !self.current() {
             return None;
         }
-        let b = self.tree.owner.state.as_ptr();
+        let b = &self.tree.owner.state;
         // SAFETY: copy only the top handle and the keys of folders. The
         // control receives no addresses into the panel or its JSON table.
         let top = unsafe { SendMessageW(self.handle, 4352 + 10, 5, 0) as *mut c_void };
         if !self.current() {
             return None;
         }
-        let (first, folders) = unsafe {
-            let panel = &*b;
-            let first = panel.handles.iter().rposition(|&h| h == top).unwrap_or(0);
+        let (first, folders) = {
+            let panel = b;
+            let first = panel
+                .handles
+                .borrow()
+                .iter()
+                .rposition(|&h| h == top)
+                .unwrap_or(0);
             let folders: Vec<_> = panel
                 .snapshot()
                 .view()
@@ -8209,15 +8256,15 @@ impl TreeFill {
     /// This pass owns the registered tree. The preview may close its
     /// controls and dispatch notifications while the old rows retire.
     unsafe fn clear(&mut self) -> bool {
-        let b = self.tree.owner.state.as_ptr();
+        let b = &self.tree.owner.state;
         let mut query = [0; 512];
         unsafe {
-            GetWindowTextW((*b).search, query.as_mut_ptr(), query.len() as i32);
+            GetWindowTextW(b.search.get(), query.as_mut_ptr(), query.len() as i32);
         }
         if !self.current() {
             return false;
         }
-        unsafe { (*b).query = query };
+        b.query.set(query);
         self.frozen = true;
         unsafe {
             SendMessageW(self.handle, 11, 0, 0);
@@ -8235,9 +8282,9 @@ impl TreeFill {
         if !self.current() {
             return false;
         }
-        unsafe {
-            (*b).start_rows();
-            self.tree.generation = (*b).tree_generation;
+        {
+            b.start_rows();
+            self.tree.generation = b.tree_generation.get();
         }
         true
     }
@@ -8281,10 +8328,10 @@ impl TreeFill {
         }
         self.redraw();
         if !catalog && self.current() {
-            let b = self.tree.owner.state.as_ptr();
+            let b = &self.tree.owner.state;
             // SAFETY: the owned, terminated label is copied synchronously.
             unsafe {
-                SetWindowTextW((*b).status, state.status.as_mut_ptr());
+                SetWindowTextW(b.status.get(), state.status.as_mut_ptr());
             }
         }
     }
@@ -8294,9 +8341,8 @@ impl Drop for TreeFill {
     fn drop(&mut self) {
         self.redraw();
         if self.current() {
-            // SAFETY: release only the fill flag this pass acquired.
-            unsafe {
-                (*self.tree.owner.state.as_ptr()).filling = false;
+            {
+                self.tree.owner.state.filling.set(false);
             }
         }
     }
@@ -8305,14 +8351,14 @@ impl Drop for TreeFill {
 /// # Safety
 /// The editor thread owns the browser and its child controls. Each
 /// generator must end its document reads before dispatching messages.
-unsafe fn populate(b: *mut Browser) {
+unsafe fn populate(b: &Browser) {
     let Some(mut fill) = (unsafe { TreeFill::begin(b) }) else {
         return;
     };
     unsafe {
-        KillTimer((*b).host, 3);
+        KillTimer(b.host.get(), 3);
     }
-    if unsafe { (*b).strip.is_some() } {
+    if b.strip.get().is_some() {
         unsafe { update_strip(b, true) }
     }
     let Some(saved) = fill.position() else { return };
@@ -8321,7 +8367,7 @@ unsafe fn populate(b: *mut Browser) {
     }
     // SAFETY: these routines receive the registered panel pinned by fill.
     unsafe {
-        match (*b).index {
+        match b.index {
             p if asset_panel(p) => catalog_rows(b),
             p if doc_panel(p) => project_rows(b),
             P_LAYERS => layer_rows(b),
@@ -8335,7 +8381,7 @@ unsafe fn populate(b: *mut Browser) {
     if !fill.current() {
         return;
     }
-    let (state, catalog) = unsafe { ((*b).tree_restore(&saved), (*b).catalog.is_some()) };
+    let (state, catalog) = (b.tree_restore(&saved), b.catalog.get().is_some());
     fill.restore(state, catalog);
     if !fill.current() {
         return;
@@ -8350,9 +8396,9 @@ unsafe fn populate(b: *mut Browser) {
         return unsafe { catalog_results(b) };
     }
     unsafe { preview_selection(b) }
-    if tree.current() && !unsafe { (*b).child_list.is_null() } {
+    if tree.current() && !b.child_list.get().is_null() {
         unsafe { size_browser(b) }
-        if tree.current() && unsafe { (*b).query[0] == 0 } {
+        if tree.current() && (b.query.get()[0] == 0) {
             unsafe { palette_update(b) }
         }
     }
@@ -8509,18 +8555,18 @@ unsafe fn activate_layer_set(key: &CStr) {
 /// # Safety
 /// The owner is registered on the editor thread and has a live drawing.
 /// The row is independent of the browser, even when an action rebuilds it.
-unsafe fn activate(b: *mut Browser, selection: &RowSnapshot) {
+unsafe fn activate(b: &Browser, selection: &RowSnapshot) {
     let row = selection.view();
-    if row.is_null() || unsafe { (*b).filling } || browser_owner(b).is_none() {
+    if row.is_null() || b.filling.get() || browser_owner(b).is_none() {
         return;
     }
     let key = row.text(c"ref");
-    let panel = unsafe { (*b).index };
+    let panel = b.index;
     match row.num(c"type") as i32 {
         NODE_FOLDER => {
-            let handle = unsafe { (*b).row_handle(row) };
+            let handle = b.row_handle(row);
             if !handle.is_null() {
-                unsafe { SendMessageW((*b).tree, 4352 + 2, 3, handle as i64) };
+                unsafe { SendMessageW(b.tree.get(), 4352 + 2, 3, handle as i64) };
             }
         }
         NODE_COMMAND => {
@@ -8535,7 +8581,7 @@ unsafe fn activate(b: *mut Browser, selection: &RowSnapshot) {
             } else if !section.is_empty() {
                 unsafe { edit_default_section(section) };
             } else {
-                let cmd = if unsafe { (*b).child_list.is_null() } {
+                let cmd = if b.child_list.get().is_null() {
                     command
                 } else {
                     let library = unsafe { PlanRef::from_raw(scene_library().data) };
@@ -8584,7 +8630,7 @@ unsafe fn activate(b: *mut Browser, selection: &RowSnapshot) {
             unsafe { changed(true) };
         }
         NODE_STEP => {
-            if let Some(history) = unsafe { (*b).history } {
+            if let Some(history) = b.history.get() {
                 if let Some(step) = history_step(row, history.last) {
                     unsafe { go_to_history(history, step) };
                 }
@@ -8603,19 +8649,19 @@ unsafe fn activate(b: *mut Browser, selection: &RowSnapshot) {
         NODE_COST => unsafe { cost_action(row) },
         NODE_FIELD => {
             if let Some(ui) = PropertyControls::capture(b, false) {
-                unsafe { ui.focus((*b).input_for(row) == ui.combo) };
+                unsafe { ui.focus(b.input_for(row) == ui.combo) };
             }
         }
         NODE_INFO if panel == P_ESTIMATE => unsafe { cost_action(row) },
         NODE_INFO if panel == P_PROPERTIES => {
-            let name = unsafe { (*b).defaults_key };
+            let name = b.defaults_key.get();
             let section = fixed_cstr(&name);
             if !section.is_empty() {
                 unsafe { edit_default_section(section) };
             } else {
                 let action = info_action(
                     !app().sel.get().is_null(),
-                    unsafe { (*b).placement },
+                    b.placement.get(),
                     app().tool.get(),
                 );
                 unsafe { dispatch_browser(action) };
@@ -8695,11 +8741,11 @@ fn asset_details(
 /// The callback runs on the registered panel's thread. Pin its owner and
 /// copy the list row before notifying controls. After every call that can
 /// change the selection, let the newest request finish the update.
-unsafe fn preview_selection(b: *mut Browser) {
+unsafe fn preview_selection(b: &Browser) {
     let Some(update) = PreviewUpdate::begin(b) else {
         return;
     };
-    if (*b).filling {
+    if b.filling.get() {
         return;
     }
     let selected = current_row(b);
@@ -8707,9 +8753,9 @@ unsafe fn preview_selection(b: *mut Browser) {
         return;
     }
     let mut row = selected.view();
-    let catalog = (*b).catalog.is_some();
+    let catalog = b.catalog.get().is_some();
     if catalog {
-        let count = SendMessageW((*b).catalog_list(), 4096 + 4, 0, 0) as i32;
+        let count = SendMessageW(b.catalog_list(), 4096 + 4, 0, 0) as i32;
         if !update.current() {
             return;
         }
@@ -8722,18 +8768,18 @@ unsafe fn preview_selection(b: *mut Browser) {
         }
     }
     let kind = if !row.is_null() {
-        (*b).selected = fixed_text(row.id());
+        b.selected.set(fixed_text(row.id()));
         row.num(c"type") as i32
     } else {
         -1
     };
-    if (*b).index != P_PROPERTIES || !(*b).show_preview {
+    if b.index != P_PROPERTIES || !b.show_preview.get() {
         update.clear();
         if !update.current() {
             return;
         }
     }
-    let rooms = if kind == NODE_FLOOR && (*b).show_details {
+    let rooms = if kind == NODE_FLOOR && b.show_details.get() {
         let level = row.text(c"ref");
         let drawing = PlanRef::from_raw(plan());
         if drawing.field(c"levels").at(app().level.get()).id() == level {
@@ -8747,12 +8793,12 @@ unsafe fn preview_selection(b: *mut Browser) {
         None
     };
     let mut detail = preview_details(row, rooms);
-    EnableWindow((*b).use_, i32::from(!row.is_null()));
+    EnableWindow(b.use_.get(), i32::from(!row.is_null()));
     if !update.current() {
         return;
     }
     SetWindowTextW(
-        (*b).use_,
+        b.use_.get(),
         match kind {
             NODE_FOLDER => wide_ptr!("Expand"),
             NODE_ASSET => wide_ptr!("Place"),
@@ -8765,10 +8811,10 @@ unsafe fn preview_selection(b: *mut Browser) {
     if !update.current() {
         return;
     }
-    if asset_panel((*b).index) {
+    if asset_panel(b.index) {
         let favorite = read_catalogs(|data| includes_key(data.favorites, row.id()));
         SetWindowTextW(
-            (*b).favorite,
+            b.favorite.get(),
             if favorite {
                 wide_ptr!("★")
             } else {
@@ -8778,7 +8824,7 @@ unsafe fn preview_selection(b: *mut Browser) {
         if !update.current() {
             return;
         }
-        EnableWindow((*b).favorite, i32::from(kind == NODE_ASSET));
+        EnableWindow(b.favorite.get(), i32::from(kind == NODE_ASSET));
         if !update.current() {
             return;
         }
@@ -8792,7 +8838,7 @@ unsafe fn preview_selection(b: *mut Browser) {
         let replace = !material && replaceable(source as i32) != 0;
         if material || replace {
             SetWindowTextW(
-                (*b).use_,
+                b.use_.get(),
                 if material {
                     wide_ptr!("Paint")
                 } else {
@@ -8815,7 +8861,7 @@ unsafe fn preview_selection(b: *mut Browser) {
             catalog,
             replace,
         );
-        if !item.is_null() && (*b).show_preview {
+        if !item.is_null() && b.show_preview.get() {
             if material {
                 let sample = Rc::new(with_finish_sources(|sources| {
                     let owner = if source == AssetSource::User {
@@ -8828,26 +8874,26 @@ unsafe fn preview_selection(b: *mut Browser) {
                 if !update.current() {
                     return;
                 }
-                (*b).map = Some(sample);
-                (*b).preview_mode = SHOW_TEXTURE;
+                b.map.replace(Some(sample));
+                b.preview_mode.set(SHOW_TEXTURE);
             } else {
                 let model = catalog_model(item, source, false, false);
                 if !update.current() {
                     return;
                 }
                 if model.ready() {
-                    (*b).preview_mode = SHOW_MODEL;
+                    b.preview_mode.set(SHOW_MODEL);
                 }
-                (*b).model = model;
+                b.model.replace(model);
             }
         }
-    } else if (*b).index == P_PROPERTIES
-        && (*b).show_preview
+    } else if b.index == P_PROPERTIES
+        && b.show_preview.get()
         && (!app().sel.get().is_null()
             || (app().tool.get() == PLACE && !app().item.get().is_null())
             || (opening_tool() && !app().style.get().is_null()))
     {
-        if !(*b).model.ready() {
+        if !b.model.borrow().ready() {
             let model = if !app().sel.get().is_null() {
                 let Some(trial) = PlanRef::from_raw(plan()).duplicate() else {
                     return;
@@ -8869,15 +8915,15 @@ unsafe fn preview_selection(b: *mut Browser) {
             if !update.current() {
                 return;
             }
-            (*b).model = model;
+            b.model.replace(model);
         }
-        if (*b).model.ready() {
-            (*b).preview_mode = SHOW_MODEL;
+        if b.model.borrow().ready() {
+            b.preview_mode.set(SHOW_MODEL);
         }
-    } else if (*b).show_preview {
+    } else if b.show_preview.get() {
         match kind {
-            NODE_CAMERA => (*b).preview_mode = SHOW_VIEW,
-            NODE_FLOOR | NODE_SHEET | NODE_LAYER_SET => (*b).preview_mode = SHOW_PAGE,
+            NODE_CAMERA => b.preview_mode.set(SHOW_VIEW),
+            NODE_FLOOR | NODE_SHEET | NODE_LAYER_SET => b.preview_mode.set(SHOW_PAGE),
             NODE_PATH => {
                 let walk = PlanRef::from_raw(plan())
                     .field(c"walkPaths")
@@ -8887,7 +8933,7 @@ unsafe fn preview_selection(b: *mut Browser) {
                     return;
                 }
                 if shown {
-                    (*b).preview_mode = SHOW_ROUTE;
+                    b.preview_mode.set(SHOW_ROUTE);
                 }
             }
             _ => {}
@@ -8896,25 +8942,25 @@ unsafe fn preview_selection(b: *mut Browser) {
     if panel_route(b).is_none() {
         let mut label = [0u16; 2048];
         write_wide(&mut label, &detail);
-        SetWindowTextW((*b).info, label.as_mut_ptr());
+        SetWindowTextW(b.info.get(), label.as_mut_ptr());
         if !update.current() {
             return;
         }
     }
-    if !(*b).value.is_null() {
+    if !b.value.get().is_null() {
         property_load(b, row);
         if !update.current() {
             return;
         }
     }
-    if !(*b).slider.is_null() || !(*b).value.is_null() {
+    if !b.slider.get().is_null() || !b.value.get().is_null() {
         size_browser(b);
         if !update.current() {
             return;
         }
     }
-    if !(*b).preview.is_null() {
-        InvalidateRect((*b).preview, null_mut(), 0);
+    if !b.preview.get().is_null() {
+        InvalidateRect(b.preview.get(), null_mut(), 0);
     }
 }
 
@@ -8982,22 +9028,22 @@ unsafe fn draw_page_thumb(dc: *mut c_void, rect: tagRECT, row: PlanRef<'_>) -> b
     true
 }
 
-unsafe fn draw_browser_preview(b: *mut Browser, dc: *mut c_void, mut r: tagRECT) {
+unsafe fn draw_browser_preview(b: &Browser, dc: *mut c_void, mut r: tagRECT) {
     let Some(mut saved) = SavedDc::save(dc) else {
         return;
     };
     saved.fill(r, ui_colors().field);
     let selected_row = current_row(b);
     let mut painted: bool = false;
-    if !(*b).filling && r.positive_extent().is_some_and(|(w, h)| w > 5 && h > 5) {
+    if !b.filling.get() && r.positive_extent().is_some_and(|(w, h)| w > 5 && h > 5) {
         'cases1: {
-            match (*b).preview_mode {
+            match b.preview_mode.get() {
                 SHOW_MODEL => {
-                    let frame = (*b).model.clone();
+                    let frame = b.model.borrow().clone();
                     painted = frame.paint(dc, r);
                 }
                 SHOW_TEXTURE => {
-                    if let Some(material) = (*b).map.clone() {
+                    if let Some(material) = b.material_preview() {
                         painted = material.paint(&mut saved, r);
                     }
                 }
@@ -9025,7 +9071,7 @@ unsafe fn draw_browser_preview(b: *mut Browser, dc: *mut c_void, mut r: tagRECT)
         SelectObject(dc, app().font.get());
         DrawTextW(
             dc,
-            if (*b).preview_mode != 0 {
+            if b.preview_mode.get() != 0 {
                 wide_ptr!("Preview unavailable")
             } else {
                 wide_ptr!("Preview")
@@ -9049,7 +9095,7 @@ unsafe extern "C" fn preview_proc(
     let Some(owner) = registered_panel(data) else {
         return DefSubclassProc(h, msg, wp, lp);
     };
-    let b = owner.state.as_ptr();
+    let b = &owner.state;
     let q: tagPOINT = tagPOINT {
         x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
         y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
@@ -9058,48 +9104,51 @@ unsafe extern "C" fn preview_proc(
         return 1i64;
     }
     if msg == 515u32 {
-        if (*b).preview_mode == SHOW_MODEL {
-            (*b).model.reset();
+        if b.preview_mode.get() == SHOW_MODEL {
+            b.model.borrow_mut().reset();
             InvalidateRect(h, null_mut::<tagRECT>(), 0);
         } else {
-            PostMessageW((*b).host, (32768 + 67) as u32, (*b).generation as u64, 0i64);
+            PostMessageW(
+                b.host.get(),
+                (32768 + 67) as u32,
+                b.generation.get() as u64,
+                0i64,
+            );
         }
         return 0i64;
     }
-    if (*b).preview_mode == SHOW_MODEL {
+    if b.preview_mode.get() == SHOW_MODEL {
         if msg == 513u32 {
-            (*b).tracking = true;
-            (*b).previous = q;
+            b.tracking.set(true);
+            b.previous.set(q);
             SetCapture(h);
             return 0i64;
         }
-        if msg == 512u32 && ((*b).tracking as i32) != 0 && GetCapture() == h {
-            (*b).model.view.yaw -= ((q.x - (*b).previous.x) as f64) * 0.014f64;
-            (*b).model.view.pitch = clamp(
-                (*b).model.view.pitch + ((q.y - (*b).previous.y) as f64) * 0.014f64,
-                -1.5f64,
-                1.5f64,
-            );
-            (*b).previous = q;
+        if msg == 512u32 && (b.tracking.get() as i32) != 0 && GetCapture() == h {
+            {
+                let prev = b.previous.get();
+                let dx = f64::from(q.x) - f64::from(prev.x);
+                let dy = f64::from(q.y) - f64::from(prev.y);
+                let mut model = b.model.borrow_mut();
+                model.view.yaw -= dx * 0.014;
+                model.view.pitch = clamp(model.view.pitch + dy * 0.014, -1.5, 1.5);
+            }
+            b.previous.set(q);
             InvalidateRect(h, null_mut::<tagRECT>(), 0);
             return 0i64;
         }
         if msg == 522u32 {
-            (*b).model.view.scale = clamp(
-                (*b).model.view.scale
-                    * pow(
-                        1.15f64,
-                        ((((((wp >> 16) & 65535u64) as u16) as i16) as i32) as f64) / 120.0f64,
-                    ),
-                0.1f64,
-                20.0f64,
-            );
+            {
+                let mut model = b.model.borrow_mut();
+                let delta = f64::from((wp >> 16) as i16) / 120.;
+                model.view.scale = clamp(model.view.scale * pow(1.15, delta), 0.1, 20.);
+            }
             InvalidateRect(h, null_mut::<tagRECT>(), 0);
             return 0i64;
         }
     }
     if msg == 514u32 || msg == 533u32 || msg == 31u32 {
-        (*b).tracking = false;
+        b.tracking.set(false);
         if GetCapture() == h {
             ReleaseCapture();
         }
@@ -9344,7 +9393,7 @@ unsafe fn camera_action(key: &CStr, cmd: i32) {
 /// # Safety
 /// The browser registration pins the panel during dispatch. The row
 /// snapshot is owned independently of the tree and its replacements.
-unsafe fn project_action(b: *mut Browser, snapshot: &RowSnapshot, cmd: i32) {
+unsafe fn project_action(b: &Browser, snapshot: &RowSnapshot, cmd: i32) {
     let row = snapshot.view();
     if row.is_null()
         || (cmd == PB_DELETE && !unsafe { read_catalogs(|data| data.project_can_delete(row)) })
@@ -9371,7 +9420,7 @@ unsafe fn project_action(b: *mut Browser, snapshot: &RowSnapshot, cmd: i32) {
     } else if kind == NODE_LAYER_SET && matches!(cmd, PB_RENAME | PB_DELETE) {
         unsafe { edit_view_layer_set(key, cmd == PB_DELETE) }
     } else if kind == NODE_FLOOR && cmd == PB_DELETE {
-        if !unsafe { (*b).filling } && unsafe { show_project_floor(key) } {
+        if !b.filling.get() && unsafe { show_project_floor(key) } {
             unsafe { dispatch_browser(REMOVE_LEVEL) }
         }
     } else if kind == NODE_SHEET && cmd == PB_DELETE {
@@ -9573,10 +9622,10 @@ fn palette_commands(m: &ToolMenu, p: Palette<'_>) {
 impl Browser {
     fn display_commands(&self, m: &ToolMenu, palette: Palette<'_>) {
         if asset_panel(self.index) {
-            m.checked_command(10, wide_str!("Favorites Only"), true, self.favorites);
-            m.checked_command(11, wide_str!("Include Subfolders"), true, self.deep);
+            m.checked_command(10, wide_str!("Favorites Only"), true, self.favorites.get());
+            m.checked_command(11, wide_str!("Include Subfolders"), true, self.deep.get());
             m.command(12, wide_str!("Show All Folders"), true);
-            if let Some(c) = &self.catalog {
+            if let Some(c) = self.catalog.get() {
                 m.checked_command(26, wide_str!("Show Folders"), true, c.folders.get());
                 m.checked_command(27, wide_str!("Show Filter Results"), true, c.results.get());
                 m.checked_command(28, wide_str!("List Mode"), true, !c.tiles.get());
@@ -9602,16 +9651,16 @@ impl Browser {
                 palette.prefs.flag(c"layersSelectedOnly"),
             );
             m.command(24, wide_str!("Manage Layer Sets..."), true);
-            if !self.layer_grid.is_null() {
+            if !self.layer_grid.get().is_null() {
                 m.command(25, wide_str!("Show Layer Table"), true);
             }
             m.separator();
         }
         if has_preview(self.index) {
-            m.checked_command(13, wide_str!("Show Preview"), true, self.show_preview);
+            m.checked_command(13, wide_str!("Show Preview"), true, self.show_preview.get());
         }
-        m.checked_command(14, wide_str!("Show Details"), true, self.show_details);
-        if self.child_list.is_null() || self.query[0] != 0 {
+        m.checked_command(14, wide_str!("Show Details"), true, self.show_details.get());
+        if self.child_list.get().is_null() || self.query.get()[0] != 0 {
             m.command(15, wide_str!("Expand All"), true);
             m.command(16, wide_str!("Collapse All"), true);
         }
@@ -9631,14 +9680,11 @@ impl BrowserPopup {
     /// # Safety
     /// The registered editor and panel are live on the UI thread. No
     /// tree rows, catalog items or editor views escape the snapshot.
-    unsafe fn capture(b: *mut Browser) -> Option<Self> {
+    unsafe fn capture(b: &Browser) -> Option<Self> {
         let tree = PanelTree::capture(b)?;
-        let owner = unsafe { &*tree.owner.state.as_ptr() };
-        let generation = owner.generation;
-        let catalog = owner
-            .catalog
-            .as_ref()
-            .map(|c| (c.clone(), c.generation.get()));
+        let owner = &tree.owner.state;
+        let generation = owner.generation.get();
+        let catalog = owner.catalog.get().map(|c| (c.clone(), c.generation.get()));
         Some(Self {
             tree,
             generation,
@@ -9651,12 +9697,12 @@ impl BrowserPopup {
         if !self.tree.current() {
             return false;
         }
-        // SAFETY: this registration pins the panel on this thread.
+        // this registration pins the panel on this thread.
         // Only compare local values, with no messages during the read.
-        let b = unsafe { &*self.tree.owner.state.as_ptr() };
-        !b.host.is_null()
-            && b.generation == self.generation
-            && match (&self.catalog, &b.catalog) {
+        let b = &self.tree.owner.state;
+        !b.host.get().is_null()
+            && b.generation.get() == self.generation
+            && match (&self.catalog, b.catalog.get()) {
                 (Some((previous, generation)), Some(now)) => {
                     Rc::ptr_eq(previous, now) && now.generation.get() == *generation
                 }
@@ -9685,7 +9731,7 @@ fn popup_item(data: Catalogs<'_>, row: PlanRef<'_>) -> (*const Json, u64) {
 /// # Safety
 /// The owner window belongs to the editor thread. A popup can close or
 /// repopulate this panel, select another item, or change the drawing.
-unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
+unsafe fn menu(b: &Browser, pt: tagPOINT, context: bool) {
     let Some(session) = (unsafe { BrowserPopup::capture(b) }) else {
         return;
     };
@@ -9700,15 +9746,9 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
     let source = unsafe {
         read_catalogs(|data| {
             if context && !row.is_null() {
-                browser_item_commands(
-                    &m,
-                    (*b).index,
-                    row,
-                    data,
-                    PlanRef::from_raw(app().lens.get()),
-                )
+                browser_item_commands(&m, b.index, row, data, PlanRef::from_raw(app().lens.get()))
             }
-            (*b).display_commands(
+            b.display_commands(
                 &m,
                 Palette {
                     library: data.library,
@@ -9738,7 +9778,7 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
 /// browser registration and an owned row until dispatch is complete.
 unsafe fn browser_choice(
     session: &BrowserPopup,
-    b: *mut Browser,
+    b: &Browser,
     selected_row: &RowSnapshot,
     cmd: i32,
 ) {
@@ -9762,11 +9802,11 @@ unsafe fn browser_choice(
         }
         unsafe {
             SetTimer(app().main.get(), 8, 300, None);
-            SetWindowTextW((*b).search, wide_ptr!(""));
+            SetWindowTextW(b.search.get(), wide_ptr!(""));
         }
         if session.same_panel() {
             unsafe {
-                KillTimer((*b).host, 1);
+                KillTimer(b.host.get(), 1);
                 populate(b)
             }
         }
@@ -9821,7 +9861,7 @@ unsafe fn browser_choice(
             } else {
                 row.id()
             };
-            return unsafe { reveal_in_browser((*b).index, path) };
+            return unsafe { reveal_in_browser(b.index, path) };
         }
         5 => {
             let key = row.text(c"ref");
@@ -9877,7 +9917,7 @@ unsafe fn browser_choice(
                 })
             };
             if let Some(block) = block {
-                unsafe { block.give_to((*b).host) };
+                unsafe { block.give_to(b.host.get()) };
             }
             return;
         }
@@ -9925,13 +9965,13 @@ unsafe fn browser_choice(
         }
         25 => {
             unsafe {
-                SendMessageW((*b).host, 32768 + 55, 0, 0);
+                SendMessageW(b.host.get(), 32768 + 55, 0, 0);
             }
             return;
         }
         24 => return unsafe { dispatch_browser(LAYER_PRESETS) },
         10 => {
-            unsafe { (*b).favorites = !(*b).favorites }
+            b.favorites.set(!b.favorites.get());
             if session.catalog.is_some() {
                 return unsafe { catalog_navigate(b) };
             }
@@ -9944,16 +9984,16 @@ unsafe fn browser_choice(
         }
         28 | 29 => return unsafe { catalog_mode(b, cmd == 29) },
         30 => return unsafe { dispatch_browser(PLANT_CHOOSE) },
-        11 => unsafe { (*b).deep = !(*b).deep },
-        12 => return unsafe { reveal_in_browser((*b).index, c"") },
-        13 => unsafe { (*b).show_preview = !(*b).show_preview },
-        14 => unsafe { (*b).show_details = !(*b).show_details },
+        11 => b.deep.set(!b.deep.get()),
+        12 => return unsafe { reveal_in_browser(b.index, c"") },
+        13 => b.show_preview.set(!b.show_preview.get()),
+        14 => b.show_details.set(!b.show_details.get()),
         15 | 16 => return unsafe { session.expand_folders(cmd == 15) },
         17 => {}
         _ => return,
     }
     if let Some((c, _)) = session.catalog.as_ref().filter(|_| cmd != 17) {
-        if !c.folders.get() && !c.results.get() && !unsafe { (*b).show_preview } {
+        if !c.folders.get() && !c.results.get() && !b.show_preview.get() {
             c.results.set(true)
         }
         unsafe { catalog_save_view(b) }
@@ -9966,7 +10006,7 @@ unsafe fn browser_choice(
         // SAFETY: the browser fields are read without dispatch and are
         // independent of the preference object being updated.
         unsafe {
-            (*b).save_display(PlanEdit::from_raw(app().prefs.get()));
+            b.save_display(PlanEdit::from_raw(app().prefs.get()));
             SetTimer(app().main.get(), 8, 300, None);
         }
     }
@@ -9990,9 +10030,9 @@ impl Browser {
     fn save_display(&self, mut prefs: PlanEdit<'_>) {
         let mut panels = prefs.ensure_object(c"panelDisplay");
         let mut pane = panels.ensure_object(panel_key(self.index));
-        pane.set_flag(c"details", self.show_details);
-        pane.set_flag(c"preview", self.show_preview);
-        pane.set_flag(c"subfolders", self.deep);
+        pane.set_flag(c"details", self.show_details.get());
+        pane.set_flag(c"preview", self.show_preview.get());
+        pane.set_flag(c"subfolders", self.deep.get());
     }
 
     fn folder_handles(&self) -> Vec<*mut c_void> {
@@ -10001,7 +10041,13 @@ impl Browser {
             .children()
             .enumerate()
             .filter(|(_, row)| row.num(c"type") == NODE_FOLDER as f64)
-            .filter_map(|(i, _)| self.handles.get(i).copied().filter(|h| !h.is_null()))
+            .filter_map(|(i, _)| {
+                self.handles
+                    .borrow()
+                    .get(i)
+                    .copied()
+                    .filter(|h| !h.is_null())
+            })
             .collect()
     }
 }
@@ -10011,9 +10057,9 @@ impl BrowserPopup {
     /// This is the active popup. The panel is pinned for the duration.
     /// Do not reuse a handle after a notification has replaced the tree.
     unsafe fn expand_folders(&self, expand: bool) {
-        let b = self.tree.owner.state.as_ptr();
-        let (folders, tree, previous) = unsafe { ((*b).folder_handles(), (*b).tree, (*b).filling) };
-        unsafe { (*b).filling = true };
+        let b = &self.tree.owner.state;
+        let (folders, tree, previous) = (b.folder_handles(), b.tree.get(), b.filling.get());
+        b.filling.set(true);
         for handle in folders {
             if !self.same_panel() {
                 break;
@@ -10023,7 +10069,7 @@ impl BrowserPopup {
             }
         }
         if self.tree.current() {
-            unsafe { (*b).filling = previous }
+            b.filling.set(previous)
         }
         if self.same_panel() && self.catalog.is_some() {
             unsafe { catalog_save_expansion(b) }
@@ -10057,7 +10103,7 @@ unsafe fn place_control(h: *mut c_void, x: i32, y: i32, w: i32, cy: i32, show: b
     place_pixels(h, left, top, ui_px(x + w) - left, ui_px(y + cy) - top, show);
 }
 
-unsafe fn init_strip(b: *mut Browser) {
+unsafe fn init_strip(b: &Browser) {
     let mut f = FinishStrip::default();
     f.active = part(
         b,
@@ -10101,7 +10147,7 @@ unsafe fn init_strip(b: *mut Browser) {
         ((3 | 2097152) | 65536) as u32,
         B_SCOPE,
     );
-    let mut scopes: [*mut u16; 5] = [
+    let scopes: [*mut u16; 5] = [
         wide_ptr!("Component"),
         wide_ptr!("Object"),
         wide_ptr!("Room"),
@@ -10170,7 +10216,7 @@ unsafe fn init_strip(b: *mut Browser) {
         (0 | 65536) as u32,
         B_PLAN,
     );
-    (*b).strip = Some(Rc::new(f));
+    let _ = b.strip.set(Rc::new(f));
     update_strip(b, true);
 }
 
@@ -10249,7 +10295,7 @@ unsafe fn size_strip(f: &FinishStrip, w: i32, top: &mut i32, bottom: &mut i32) {
     }
 }
 
-unsafe fn strip_command(b: *mut Browser, wp: u64) -> bool {
+unsafe fn strip_command(b: &Browser, wp: u64) -> bool {
     let cmd: i32 = ((wp & 65535u64) as u16) as i32;
     if cmd < B_PAINT || cmd >= B_RECENT + RECENT_SWATCHES {
         return false;
@@ -10260,7 +10306,7 @@ unsafe fn strip_command(b: *mut Browser, wp: u64) -> bool {
     if cmd != B_SCOPE && ((((wp >> 16) & 65535u64) as u16) as i32) != 0 {
         return true;
     }
-    let Some(f) = (*b).strip.clone() else {
+    let Some(f) = b.strip.get().cloned() else {
         return false;
     };
     'cases1: {
@@ -10273,7 +10319,7 @@ unsafe fn strip_command(b: *mut Browser, wp: u64) -> bool {
                 break 'cases1;
             }
             B_ONLY => {
-                f.used.set(IsDlgButtonChecked((*b).host, B_ONLY) == 1);
+                f.used.set(IsDlgButtonChecked(b.host.get(), B_ONLY) == 1);
                 populate(b);
             }
             B_MATCH => {
@@ -10323,9 +10369,9 @@ unsafe fn strip_command(b: *mut Browser, wp: u64) -> bool {
     return true;
 }
 
-unsafe fn draw_swatch(b: *mut Browser, di: *mut tagDRAWITEMSTRUCT, i: i32) {
+unsafe fn draw_swatch(b: &Browser, di: *mut tagDRAWITEMSTRUCT, i: i32) {
     let mut rect: tagRECT = (*di).rcItem;
-    let images = (*b).strip.as_ref().and_then(|f| f.icons.borrow().clone());
+    let images = b.strip.get().and_then(|f| f.icons.borrow().clone());
     if let Some(images) = images {
         let size = thumbnail_px(SWATCH_PIXELS);
         let preview = read_recent(i, |sources, item| {
@@ -10357,8 +10403,8 @@ unsafe fn draw_swatch(b: *mut Browser, di: *mut tagDRAWITEMSTRUCT, i: i32) {
     }
 }
 
-unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
-    let Some(c) = (*b).catalog.clone() else {
+unsafe fn catalog_position(b: &Browser, w: i32, h: i32) {
+    let Some(c) = b.catalog.get().cloned() else {
         return;
     };
     let search: bool = h >= 88;
@@ -10369,14 +10415,14 @@ unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
     let mut bottom: i32 = h - 4;
     place_control(c.previous, 4, 4, 25, 25, nav);
     place_control(c.forward, 31, 4, 25, 25, nav);
-    place_control((*b).home, 58, 4, 25, 25, full);
+    place_control(b.home.get(), 58, 4, 25, 25, full);
     let mut left: i32 = if (full as i32) != 0 {
         85
     } else {
         (if (nav as i32) != 0 { 58 } else { 4 })
     };
     place_control(
-        (*b).search,
+        b.search.get(),
         left,
         4,
         (w + 4) - left - (if (full as i32) != 0 { 54 } else { 27 }),
@@ -10384,14 +10430,11 @@ unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
         search,
     );
     place_control(c.starred, w - 48, 4, 25, 25, full);
-    place_control((*b).more, w - 21, 4, 25, 25, search);
+    place_control(b.more.get(), w - 21, 4, 25, 25, search);
     let filters: bool = (bar as i32) != 0
-        && (c.term_count() != 0
-            || (*(&raw mut (*b).filter_path as *mut i8) as i32) != 0
-            || ((*b).favorites as i32) != 0);
-    let term: bool = (filters as i32) != 0
-        && (c.term_count() != 0 || (*(&raw mut (*b).filter_path as *mut i8) as i32) != 0)
-        && w > 168;
+        && (c.term_count() != 0 || b.filter_path.get()[0] != 0 || (b.favorites.get() as i32) != 0);
+    let term: bool =
+        (filters as i32) != 0 && (c.term_count() != 0 || b.filter_path.get()[0] != 0) && w > 168;
     place_control(c.parameter, 4, top, w - 88, 24, term);
     place_control(
         c.terms,
@@ -10411,22 +10454,22 @@ unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
     place_control(c.plants, 4, bottom, 52, 25, trees);
     left = if (trees as i32) != 0 { 59 } else { 4 };
     place_control(
-        (*b).status,
+        b.status.get(),
         left,
         bottom,
         w - left - 94,
         25,
         (bar as i32) != 0 && w > left + 100,
     );
-    place_control((*b).favorite, w - 93, bottom, 27, 25, bar);
-    place_control((*b).use_, w - 63, bottom, 67, 25, bar);
+    place_control(b.favorite.get(), w - 93, bottom, 27, 25, bar);
+    place_control(b.use_.get(), w - 63, bottom, 67, 25, bar);
     if bar {
         bottom -= 4;
     }
     let layout = PaneLayout::calculate(
         top,
         bottom,
-        [c.folders.get(), c.results.get(), (*b).show_preview],
+        [c.folders.get(), c.results.get(), b.show_preview.get()],
         c.size.get(),
     );
     let sizes = layout.sizes;
@@ -10443,7 +10486,7 @@ unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
     let mut title: i32 = if sizes[0] >= 92 { 22 } else { 0 };
     place_control(c.folders_title, 4, offset[0], w, title, title > 0);
     place_control(
-        (*b).tree,
+        b.tree.get(),
         4,
         offset[0] + title,
         w,
@@ -10475,16 +10518,16 @@ unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
     }
     let preview: i32 = sizes[2];
     let side: bool = w >= 335 && preview >= 85;
-    let info: i32 = if ((*b).show_details as i32) != 0 && preview >= 100 {
+    let info: i32 = if (b.show_details.get() as i32) != 0 && preview >= 100 {
         (clamp((preview as f64) * 0.39f64, 45.0f64, 72.0f64) as i32)
     } else {
         0
     };
-    if (side as i32) != 0 && ((*b).show_details as i32) != 0 {
+    if (side as i32) != 0 && (b.show_details.get() as i32) != 0 {
         let image: i32 = fmin(preview as f64, (w as f64) * 0.48f64) as i32;
-        place_control((*b).preview, 4, offset[2], image, preview, true);
+        place_control(b.preview.get(), 4, offset[2], image, preview, true);
         place_control(
-            (*b).info,
+            b.info.get(),
             8 + image,
             offset[2],
             w - image - 4,
@@ -10492,9 +10535,9 @@ unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
             true,
         );
     } else {
-        place_control((*b).preview, 4, offset[2], w, preview - info, enabled[2]);
+        place_control(b.preview.get(), 4, offset[2], w, preview - info, enabled[2]);
         place_control(
-            (*b).info,
+            b.info.get(),
             4,
             ((offset[2] + preview) - info) + 1,
             w,
@@ -10502,7 +10545,7 @@ unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
             info > 0,
         );
     }
-    (*b).preview_shown = enabled[2];
+    b.preview_shown.set(enabled[2]);
 }
 
 unsafe extern "C" fn catalog_sash(
@@ -10516,10 +10559,10 @@ unsafe extern "C" fn catalog_sash(
     let Some(owner) = registered_panel(data) else {
         return unsafe { DefSubclassProc(h, msg, wp, lp) };
     };
-    let b = owner.state.as_ptr();
-    // SAFETY: the ticket pins the panel, and the separate reference
+    let b = &owner.state;
+    // the ticket pins the panel, and the separate reference
     // keeps its controls alive through synchronous capture changes.
-    let Some(c) = (unsafe { (*b).catalog.clone() }) else {
+    let Some(c) = b.catalog.get().cloned() else {
         return unsafe { DefSubclassProc(h, msg, wp, lp) };
     };
     // SAFETY: the subclass receives a live window and the packed mouse
@@ -10531,7 +10574,7 @@ unsafe extern "C" fn catalog_sash(
                     x: 0,
                     y: (lp >> 16) as i16 as i32,
                 };
-                MapWindowPoints(h, (*b).host, &raw mut point, 1);
+                MapWindowPoints(h, b.host.get(), &raw mut point, 1);
                 if msg == 513 {
                     if let Some(drag) =
                         CatalogDrag::begin(sid, point.y, c.size.get(), c.sizes.get())
@@ -10573,18 +10616,18 @@ unsafe extern "C" fn catalog_sash(
     }
 }
 
-unsafe fn browser_scale(b: *mut Browser) {
+unsafe fn browser_scale(b: &Browser) {
     // SAFETY: the browser is pinned by the caller. During replacement,
     // retain the previous lists until the controls have detached them.
     unsafe {
         let dpi = ui_dpi();
-        let tree = (*b).tree;
-        if tree.is_null() || (*b).dpi == dpi {
+        let tree = b.tree.get();
+        if tree.is_null() || b.dpi.get() == dpi {
             return;
         }
-        (*b).dpi = dpi;
-        let mut height = if (*b).index == P_ESTIMATE { 26 } else { 22 };
-        if let Some(f) = (*b).strip.clone() {
+        b.dpi.set(dpi);
+        let mut height = if b.index == P_ESTIMATE { 26 } else { 22 };
+        if let Some(f) = b.strip.get().cloned() {
             let icons = FinishImages::new(thumbnail_px(SWATCH_PIXELS));
             let previous = f.icons.replace(icons.clone());
             SendMessageW(
@@ -10596,11 +10639,11 @@ unsafe fn browser_scale(b: *mut Browser) {
             std::mem::drop(previous);
             height = SWATCH_PIXELS + 4;
         }
-        let pane = (*b).catalog.clone();
-        if pane.is_some() || matches!((*b).index, P_LIBRARY | P_OPENINGS) {
+        let pane = b.catalog.get().cloned();
+        if pane.is_some() || matches!(b.index, P_LIBRARY | P_OPENINGS) {
             let cache = Thumbnails::new(pane.is_some());
-            (*b).pictures.pending.clear();
-            let previous = std::mem::replace(&mut (*b).pictures.cache, cache.clone());
+            b.pictures.clear();
+            let previous = b.pictures.cache.replace(cache.clone());
             let big = cache.as_ref().map_or(0, |c| c.large.handle() as i64);
             if let Some(c) = pane {
                 let small = cache
@@ -10608,12 +10651,12 @@ unsafe fn browser_scale(b: *mut Browser) {
                     .and_then(|c| c.small.as_ref())
                     .map_or(0, |list| list.handle() as i64);
                 SendMessageW(c.list, 4096 + 3, 0, big);
-                let current = match (&(*b).pictures.cache, &cache) {
+                let current = match (&b.pictures.images(), &cache) {
                     (Some(active), Some(local)) => Rc::ptr_eq(active, local),
                     (None, None) => true,
                     _ => false,
                 };
-                if !current || (*b).dpi != dpi {
+                if !current || b.dpi.get() != dpi {
                     return;
                 }
                 SendMessageW(c.list, 4096 + 3, 1, small);
@@ -10626,15 +10669,15 @@ unsafe fn browser_scale(b: *mut Browser) {
             }
             std::mem::drop(previous);
         }
-        if (*b).dpi == dpi {
+        if b.dpi.get() == dpi {
             SendMessageW(tree, 4352 + 27, ui_px(height) as u64, 0);
         }
     }
 }
 
-unsafe fn catalog_init(b: *mut Browser) {
+unsafe fn catalog_init(b: &Browser) {
     let pref = PlanRef::from_raw(catalog_prefs());
-    let mut c = catalog_settings(&mut *b, pref);
+    let mut c = catalog_settings(b, pref);
     c.list = part(
         b,
         wide_ptr!("SysListView32"),
@@ -10643,7 +10686,7 @@ unsafe fn catalog_init(b: *mut Browser) {
             | (if (c.tiles.get() as i32) != 0 { 0 } else { 1 })) as u32,
         B_RESULTS,
     );
-    SetWindowSubclass(c.list, results_proc, 1u64, (*b).ticket);
+    SetWindowSubclass(c.list, results_proc, 1u64, b.ticket);
     (SendMessageW(
         c.list,
         (4096 + 54) as u32,
@@ -10667,7 +10710,7 @@ unsafe fn catalog_init(b: *mut Browser) {
                 (SendMessageW(c.list, (4096 + 97) as u32, i as u64, &raw mut col as i64) as i32);
                 c.split[i as usize] =
                     part(b, wide_ptr!("STATIC"), wide_ptr!(""), 256u32, B_SPLIT0 + i);
-                SetWindowSubclass(c.split[i as usize], catalog_sash, i as u64, (*b).ticket);
+                SetWindowSubclass(c.split[i as usize], catalog_sash, i as u64, b.ticket);
             }
             i += 1;
         }
@@ -10741,66 +10784,76 @@ unsafe fn catalog_init(b: *mut Browser) {
         2147483648u32 as i32,
         2147483648u32 as i32,
         2147483648u32 as i32,
-        (*b).host,
+        b.host.get(),
         null_mut::<c_void>(),
         app().instance.get(),
         null_mut::<c_void>(),
     );
-    control_tip(tips, (*b).host, c.previous, wide_ptr!("Back"));
-    control_tip(tips, (*b).host, c.forward, wide_ptr!("Forward"));
+    control_tip(tips, b.host.get(), c.previous, wide_ptr!("Back"));
+    control_tip(tips, b.host.get(), c.forward, wide_ptr!("Forward"));
     control_tip(
         tips,
-        (*b).host,
-        (*b).home,
+        b.host.get(),
+        b.home.get(),
         wide_ptr!("Show all folders and clear filters"),
     );
-    control_tip(tips, (*b).host, c.starred, wide_ptr!("Show favorites only"));
     control_tip(
         tips,
-        (*b).host,
-        (*b).favorite,
+        b.host.get(),
+        c.starred,
+        wide_ptr!("Show favorites only"),
+    );
+    control_tip(
+        tips,
+        b.host.get(),
+        b.favorite.get(),
         wide_ptr!("Add or remove the selected favorite"),
     );
-    control_tip(tips, (*b).host, c.terms, wide_ptr!("Remove search filters"));
     control_tip(
         tips,
-        (*b).host,
+        b.host.get(),
+        c.terms,
+        wide_ptr!("Remove search filters"),
+    );
+    control_tip(
+        tips,
+        b.host.get(),
         c.subfolders,
         wide_ptr!("Search subfolders"),
     );
-    control_tip(tips, (*b).host, c.plants, wide_ptr!("Plant Chooser"));
+    control_tip(tips, b.host.get(), c.plants, wide_ptr!("Plant Chooser"));
     control_tip(
         tips,
-        (*b).host,
-        (*b).more,
+        b.host.get(),
+        b.more.get(),
         wide_ptr!("Library Browser settings"),
     );
-    (*b).catalog = Some(Rc::new(c));
+    let _ = b.catalog.set(Rc::new(c));
 }
 
-unsafe fn size_browser(b: *mut Browser) {
-    if (*b).tree.is_null() {
+unsafe fn size_browser(b: &Browser) {
+    if b.tree.get().is_null() {
         return;
     }
     let mut r: tagRECT = tagRECT::default();
-    GetClientRect((*b).host, &raw mut r);
+    GetClientRect(b.host.get(), &raw mut r);
     let w: i32 = fmax(1.0f64, (ui_units(r.right) - 8) as f64) as i32;
     let h: i32 = ui_units(r.bottom);
-    if (*b).catalog.is_some() {
+    if b.catalog.get().is_some() {
         catalog_position(b, w, h);
         return;
     }
-    if !(*b).layer_grid.is_null() {
+    if !b.layer_grid.get().is_null() {
         let table: bool = !flag(app().prefs.get(), c"layersTree".as_ptr().cast_mut());
-        place_pixels((*b).layer_grid, 0, 0, r.right, r.bottom, table);
+        place_pixels(b.layer_grid.get(), 0, 0, r.right, r.bottom, table);
         if table {
-            let mut controls: [*mut c_void; 6] = [
-                (*b).tree,
-                (*b).search,
-                (*b).more,
-                (*b).use_,
-                (*b).status,
-                (*b).info,
+            let controls: [*mut c_void; 6] = [
+                b.tree.get(),
+                b.search.get(),
+                b.more.get(),
+                b.use_.get(),
+                b.status.get(),
+                b.info.get(),
             ];
             {
                 let mut i: i32 = 0;
@@ -10813,11 +10866,11 @@ unsafe fn size_browser(b: *mut Browser) {
         }
     }
     let mut bottom: i32 = h - 4;
-    let asset: bool = asset_panel((*b).index);
-    let search: bool = h >= (if !(*b).value.is_null() { 98 } else { 88 });
+    let asset: bool = asset_panel(b.index);
+    let search: bool = h >= (if !b.value.get().is_null() { 98 } else { 88 });
     let mut top: i32 = if (search as i32) != 0 { 33 } else { 2 };
     place_control(
-        (*b).home,
+        b.home.get(),
         4,
         4,
         25,
@@ -10825,25 +10878,25 @@ unsafe fn size_browser(b: *mut Browser) {
         (search as i32) != 0 && (asset as i32) != 0,
     );
     place_control(
-        (*b).search,
+        b.search.get(),
         if (asset as i32) != 0 { 32 } else { 4 },
         4,
         w - (if (asset as i32) != 0 { 57 } else { 29 }),
         25,
         search,
     );
-    place_control((*b).more, w - 21, 4, 25, 25, search);
-    if !(*b).child_list.is_null() {
-        let tools: bool = (*(&raw mut (*b).query as *mut u16)) == 0;
+    place_control(b.more.get(), w - 21, 4, 25, 25, search);
+    if !b.child_list.get().is_null() {
+        let tools: bool = b.query.get()[0] == 0;
         if tools {
-            ShowWindow((*b).tree, 0);
-            ShowWindow((*b).use_, 0);
+            ShowWindow(b.tree.get(), 0);
+            ShowWindow(b.use_.get(), 0);
             let family = read_palette(|p| !p.current(PaletteContext::current()).is_null());
             let title: i32 = if h > 115 { 24 } else { 0 };
-            place_control((*b).status, 4, top, w, title, title != 0);
+            place_control(b.status.get(), 4, top, w, title, title != 0);
             top += title;
             let info: i32 = if (family as i32) != 0 {
-                (if ((*b).show_details as i32) != 0 && h - top > 145 {
+                (if (b.show_details.get() as i32) != 0 && h - top > 145 {
                     64
                 } else {
                     0
@@ -10851,25 +10904,39 @@ unsafe fn size_browser(b: *mut Browser) {
             } else {
                 (bottom - top)
             };
-            place_control((*b).info, 4, bottom - info, w, info, info > 0);
-            place_control((*b).child_list, 4, top, w, bottom - top - info - 3, family);
+            place_control(b.info.get(), 4, bottom - info, w, info, info > 0);
+            place_control(
+                b.child_list.get(),
+                4,
+                top,
+                w,
+                bottom - top - info - 3,
+                family,
+            );
             palette_width(b);
             return;
         }
-        ShowWindow((*b).child_list, 0);
+        ShowWindow(b.child_list.get(), 0);
     }
-    let input = if !(*b).value.is_null() {
+    let input = if !b.value.get().is_null() {
         let selected = current_row(b);
-        (*b).input_for(selected.view())
+        b.input_for(selected.view())
     } else {
         null_mut()
     };
-    if (*b).index == P_ESTIMATE {
+    if b.index == P_ESTIMATE {
         let scope: bool = h >= 115;
         let half: i32 = (w - 3) / 2;
-        place_control(GetDlgItem((*b).host, B_PLAN_TOTAL), 4, top, half, 25, scope);
         place_control(
-            GetDlgItem((*b).host, B_FLOOR_TOTAL),
+            GetDlgItem(b.host.get(), B_PLAN_TOTAL),
+            4,
+            top,
+            half,
+            25,
+            scope,
+        );
+        place_control(
+            GetDlgItem(b.host.get(), B_FLOOR_TOTAL),
             7 + half,
             top,
             w - half - 3,
@@ -10883,51 +10950,58 @@ unsafe fn size_browser(b: *mut Browser) {
     if h >= 136 || (!input.is_null() && h >= 42) {
         bottom -= 27;
         let controls: i32 = if (asset as i32) != 0 { 96 } else { 70 };
-        place_control((*b).status, 4, bottom, w - controls, 25, input.is_null());
-        if !(*b).value.is_null() {
-            place_control((*b).value, 4, bottom, w - controls, 25, input == (*b).value);
+        place_control(b.status.get(), 4, bottom, w - controls, 25, input.is_null());
+        if !b.value.get().is_null() {
             place_control(
-                (*b).option,
+                b.value.get(),
+                4,
+                bottom,
+                w - controls,
+                25,
+                input == b.value.get(),
+            );
+            place_control(
+                b.option.get(),
                 4,
                 bottom,
                 w - controls,
                 240,
-                input == (*b).option,
+                input == b.option.get(),
             );
         }
-        place_control((*b).use_, w - 60, bottom, 64, 25, true);
-        place_control((*b).favorite, w - 89, bottom, 26, 25, asset);
+        place_control(b.use_.get(), w - 60, bottom, 64, 25, true);
+        place_control(b.favorite.get(), w - 89, bottom, 26, 25, asset);
         bottom -= 4;
     } else {
-        ShowWindow((*b).use_, 0);
-        ShowWindow((*b).status, 0);
-        if !(*b).value.is_null() {
-            ShowWindow((*b).value, 0);
-            ShowWindow((*b).option, 0);
+        ShowWindow(b.use_.get(), 0);
+        ShowWindow(b.status.get(), 0);
+        if !b.value.get().is_null() {
+            ShowWindow(b.value.get(), 0);
+            ShowWindow(b.option.get(), 0);
         }
-        if !(*b).favorite.is_null() {
-            ShowWindow((*b).favorite, 0);
+        if !b.favorite.get().is_null() {
+            ShowWindow(b.favorite.get(), 0);
         }
     }
-    if (*b).index == P_HISTORY && h >= 112 {
+    if b.index == P_HISTORY && h >= 112 {
         let half: i32 = (w - 3) / 2;
-        place_control((*b).home, 4, top, half, 25, true);
-        place_control((*b).favorite, 7 + half, top, w - half - 3, 25, true);
+        place_control(b.home.get(), 4, top, half, 25, true);
+        place_control(b.favorite.get(), 7 + half, top, w - half - 3, 25, true);
         top += 29;
     }
-    if let Some(f) = (*b).strip.clone() {
+    if let Some(f) = b.strip.get().cloned() {
         size_strip(&f, w, &mut top, &mut bottom);
     }
-    let route: bool = panel_route(b).is_some() && (*b).preview_mode == SHOW_ROUTE;
-    let controls: bool = (route as i32) != 0 && (*b).index == P_WALK;
+    let route: bool = panel_route(b).is_some() && b.preview_mode.get() == SHOW_ROUTE;
+    let controls: bool = (route as i32) != 0 && b.index == P_WALK;
     let available: i32 = bottom - top;
-    let info: i32 = if ((*b).show_details as i32) != 0 && available > 118 {
+    let info: i32 = if (b.show_details.get() as i32) != 0 && available > 118 {
         (if (route as i32) != 0 { 23 } else { 46 })
     } else {
         0
     };
-    let show: bool = ((*b).show_preview as i32) != 0
-        && ((*b).index != P_PROPERTIES || (*b).preview_mode == SHOW_MODEL)
+    let show: bool = (b.show_preview.get() as i32) != 0
+        && (b.index != P_PROPERTIES || b.preview_mode.get() == SHOW_MODEL)
         && available - info > (if (controls as i32) != 0 { 172 } else { 195 });
     let rows: i32 = if (show as i32) != 0 && (controls as i32) != 0 {
         (if available - info > 234 { 3 } else { 1 })
@@ -10949,26 +11023,26 @@ unsafe fn size_browser(b: *mut Browser) {
     } else {
         0
     };
-    if ((*b).preview_shown as i32) != ((preview > 0) as i32) {
-        (*b).preview_shown = preview > 0;
-        if !(*b).preview_shown {
+    if (b.preview_shown.get() as i32) != ((preview > 0) as i32) {
+        b.preview_shown.set(preview > 0);
+        if !b.preview_shown.get() {
             stop_route(b);
         }
-        if (*b).index == P_WALK && !app().canvas.get().is_null() {
+        if b.index == P_WALK && !app().canvas.get().is_null() {
             InvalidateRect(app().canvas.get(), null_mut::<tagRECT>(), 0);
         }
     }
     bottom -= info;
-    place_control((*b).info, 4, bottom, w, info, info > 0);
-    if !(*b).key_list.is_null() {
+    place_control(b.info.get(), 4, bottom, w, info, info > 0);
+    if !b.key_list.get().is_null() {
         let full: bool = rows == 3;
         if full {
             bottom -= 29;
         }
         let button: i32 = fmin(77.0f64, (w as f64) * 0.35f64) as i32;
-        place_control((*b).key_list, 4, bottom, w - button - 3, 200, full);
+        place_control(b.key_list.get(), 4, bottom, w - button - 3, 200, full);
         place_control(
-            GetDlgItem((*b).host, B_EDIT_KEY),
+            GetDlgItem(b.host.get(), B_EDIT_KEY),
             (4 + w) - button,
             bottom,
             button,
@@ -10984,7 +11058,7 @@ unsafe fn size_browser(b: *mut Browser) {
                 {
                     let x: i32 = (w * i) / 3;
                     place_control(
-                        GetDlgItem((*b).host, B_DEFINE + i),
+                        GetDlgItem(b.host.get(), B_DEFINE + i),
                         4 + x,
                         bottom,
                         (w * (i + 1)) / 3 - x - 2,
@@ -11003,7 +11077,7 @@ unsafe fn size_browser(b: *mut Browser) {
             let mut i: i32 = 0;
             while i < 6 {
                 place_control(
-                    GetDlgItem((*b).host, B_PREV_KEY + i),
+                    GetDlgItem(b.host.get(), B_PREV_KEY + i),
                     4 + i * small,
                     bottom,
                     if i == 5 { (w - small * 5) } else { (small - 1) },
@@ -11015,23 +11089,23 @@ unsafe fn size_browser(b: *mut Browser) {
         }
     }
     bottom -= slider;
-    place_control((*b).slider, 4, bottom, w, slider, slider > 0);
+    place_control(b.slider.get(), 4, bottom, w, slider, slider > 0);
     bottom -= preview;
-    place_control((*b).preview, 4, bottom, w, preview, preview > 0);
-    place_control((*b).tree, 4, top, w, bottom - top - 3, true);
+    place_control(b.preview.get(), 4, bottom, w, preview, preview > 0);
+    place_control(b.tree.get(), 4, top, w, bottom - top - 3, true);
 }
 
-unsafe fn catalog_pop(b: *mut Browser, index: i32) {
+unsafe fn catalog_pop(b: &Browser, index: i32) {
     // SAFETY: the command pins the panel. Navigation can send messages,
     // so release the terms borrow before updating controls.
     unsafe {
-        let Some(c) = (*b).catalog.clone() else {
+        let Some(c) = b.catalog.get().cloned() else {
             return;
         };
         if index >= 0 {
             c.navigation.borrow_mut().remove(index);
         } else {
-            (*b).filter_path[0] = 0;
+            b.filter_path.set([0; 1024]);
         }
         c.forced.set(false);
         catalog_navigate(b);
@@ -11041,7 +11115,7 @@ unsafe fn catalog_pop(b: *mut Browser, index: i32) {
 /// # Safety
 /// The catalog and its controls belong to the editor thread. Keep only
 /// copied search terms and the pane registration while the menu is open.
-unsafe fn catalog_filters(b: *mut Browser) {
+unsafe fn catalog_filters(b: &Browser) {
     let Some(session) = (unsafe { BrowserPopup::capture(b) }) else {
         return;
     };
@@ -11050,10 +11124,10 @@ unsafe fn catalog_filters(b: *mut Browser) {
     };
     let terms = pane.navigation.borrow().searches();
     let Some(menu) = ToolMenu::new() else { return };
-    if unsafe { (*b).filter_path[0] } != 0 {
+    if b.filter_path.get()[0] != 0 {
         menu.command(50, wide_str!("Remove folder filter"), true)
     }
-    if unsafe { (*b).favorites } {
+    if b.favorites.get() {
         menu.command(51, wide_str!("Remove favorites filter"), true)
     }
     for (i, term) in terms.iter().enumerate() {
@@ -11091,71 +11165,67 @@ unsafe fn catalog_filters(b: *mut Browser) {
         match cmd {
             50 => catalog_pop(b, -1),
             51 => {
-                (*b).favorites = false;
+                b.favorites.set(false);
                 catalog_navigate(b);
             }
-            52 => reveal_in_browser((*b).index, c""),
+            52 => reveal_in_browser(b.index, c""),
             n if n > 0 && n as usize <= terms.len() => catalog_pop(b, n - 1),
             _ => {}
         }
     }
 }
 
-unsafe fn catalog_widen(b: *mut Browser) {
-    let panel = unsafe { &mut *b };
-    if panel
-        .catalog
-        .as_ref()
-        .is_some_and(|c| c.forced.replace(false))
-    {
-        panel.filter_path[0] = 0;
+unsafe fn catalog_widen(b: &Browser) {
+    let panel = b;
+    if panel.catalog.get().is_some_and(|c| c.forced.replace(false)) {
+        panel.filter_path.set([0; 1024]);
     }
 }
 
-unsafe fn catalog_commit(b: *mut Browser) {
+unsafe fn catalog_commit(b: &Browser) {
     let mut query = [0; 512];
     // SAFETY: the search control fills a local buffer. Its notifications
     // cannot invalidate the query or borrow the terms while they change.
     unsafe {
-        let Some(c) = (*b).catalog.clone() else {
+        let Some(c) = b.catalog.get().cloned() else {
             return;
         };
-        GetWindowTextW((*b).search, query.as_mut_ptr(), query.len() as i32);
+        GetWindowTextW(b.search.get(), query.as_mut_ptr(), query.len() as i32);
         if after_spaces(wide_content(&query)).is_empty() {
             return;
         }
         if c.term_count() >= CATALOG_TERMS as i32 {
-            SetWindowTextW((*b).status, wide_ptr!("Remove a filter first"));
+            SetWindowTextW(b.status.get(), wide_ptr!("Remove a filter first"));
             return;
         }
         catalog_widen(b);
         if !c.navigation.borrow_mut().push(&query) {
             return;
         }
-        SetWindowTextW((*b).search, wide_ptr!(""));
+        SetWindowTextW(b.search.get(), wide_ptr!(""));
         catalog_navigate(b);
     }
 }
 
-unsafe fn catalog_key(b: *mut Browser, m: *mut tagMSG, ctrl: bool, shift: bool) -> bool {
-    let Some(c) = (*b).catalog.clone() else {
+unsafe fn catalog_key(b: &Browser, m: *mut tagMSG, ctrl: bool, shift: bool) -> bool {
+    let Some(c) = b.catalog.get().cloned() else {
         return false;
     };
     let key: i32 = (*m).wParam as i32;
-    if (*m).hwnd == (*b).search {
+    if (*m).hwnd == b.search.get() {
         if key == 13 {
             if shift {
                 SetFocus(if (c.results.get() as i32) != 0 {
                     c.list
                 } else {
-                    (*b).tree
+                    b.tree.get()
                 });
             } else {
                 catalog_commit(b);
             }
             return true;
         }
-        if key == 8 && GetWindowTextLengthW((*b).search) == 0 && c.term_count() != 0 {
+        if key == 8 && GetWindowTextLengthW(b.search.get()) == 0 && c.term_count() != 0 {
             catalog_pop(b, c.term_count() - 1);
             return true;
         }
@@ -11203,15 +11273,15 @@ unsafe fn catalog_key(b: *mut Browser, m: *mut tagMSG, ctrl: bool, shift: bool) 
         catalog_go(b, if key == 219 { (-1i32) } else { 1 });
         return true;
     }
-    if key == 13 && (*m).hwnd != (*b).tree && (*m).hwnd != (*b).info {
+    if key == 13 && (*m).hwnd != b.tree.get() && (*m).hwnd != b.info.get() {
         SendMessageW((*m).hwnd, 245u32, 0u64, 0i64);
         return true;
     }
     return false;
 }
 
-unsafe fn catalog_popup(b: *mut Browser, mut p: tagPOINT) {
-    let list: *mut c_void = (*b).catalog_list();
+unsafe fn catalog_popup(b: &Browser, mut p: tagPOINT) {
+    let list: *mut c_void = b.catalog_list();
     if p.x == (-1i32) && p.y == (-1i32) {
         let index: i32 = (SendMessageW(
             list,
@@ -11285,13 +11355,13 @@ unsafe fn catalog_popup(b: *mut Browser, mut p: tagPOINT) {
     );
 }
 
-unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *mut i64) -> bool {
-    let Some(c) = (*b).catalog.clone() else {
+unsafe fn catalog_message(b: &Browser, msg: u32, wp: u64, lp: i64, reply: *mut i64) -> bool {
+    let Some(c) = b.catalog.get().cloned() else {
         return false;
     };
     if msg == ((32768 + 68) as u32) {
         let index: i32 = lp as i32;
-        if (wp == ((*b).generation as u64)
+        if (wp == (b.generation.get() as u64)
             && index
                 == (SendMessageW(
                     c.list,
@@ -11303,7 +11373,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
                 ) as i32))
         {
             let row = catalog_row(&c, index);
-            if wp == u64::from((*b).generation) {
+            if wp == u64::from(b.generation.get()) {
                 activate(b, &row);
             }
         }
@@ -11311,7 +11381,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
     }
     if msg == 275u32 {
         if wp == 1u64 {
-            if GetWindowTextLengthW((*b).search) != 0 {
+            if GetWindowTextLengthW(b.search.get()) != 0 {
                 catalog_widen(b);
             }
             catalog_results(b);
@@ -11329,7 +11399,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
             );
             return true;
         }
-        if (wp as *mut c_void) == (*b).tree {
+        if (wp as *mut c_void) == b.tree.get() {
             let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
             _macro_lvi.stateMask = 2u32;
             _macro_lvi.state = 0u32;
@@ -11365,7 +11435,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
                     return true;
                 }
                 B_STARRED => {
-                    (*b).favorites = !(*b).favorites;
+                    b.favorites.set(!b.favorites.get());
                     catalog_navigate(b);
                     return true;
                 }
@@ -11375,7 +11445,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
                 }
                 B_SUBFOLDERS => {
                     c.forced.set(false);
-                    (*b).deep = !(*b).deep;
+                    b.deep.set(!b.deep.get());
                     catalog_save_view(b);
                     catalog_results(b);
                     return true;
@@ -11400,13 +11470,13 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
         return false;
     }
     let n: *mut tagNMHDR = lp as *mut tagNMHDR;
-    if (*n).hwndFrom == (*b).tree {
+    if (*n).hwndFrom == b.tree.get() {
         if (*n).code == (-451i32 as u32) {
             let folder = selected_tree_row(b);
             c.forced.set(false);
-            if !folder.view().is_null() && folder.view().id() != fixed_cstr(&(*b).filter_path) {
-                (*b).filter_path = fixed_text(folder.view().id());
-                (*b).selected = [0; 1024];
+            if !folder.view().is_null() && folder.view().id() != fixed_cstr(&b.filter_path.get()) {
+                b.filter_path.set(fixed_text(folder.view().id()));
+                b.selected.set([0; 1024]);
                 catalog_navigate(b);
             }
             return true;
@@ -11447,7 +11517,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
         let lv: *mut tagNMLISTVIEW = lp as *mut tagNMLISTVIEW;
         if ((*lv).uChanged & 8u32) != 0 && (((*lv).uNewState ^ (*lv).uOldState) & 2u32) != 0 {
             if (SendMessageW(c.list, (4096 + 50) as u32, 0u64, 0i64) as u32) == 0 {
-                (*b).selected[0] = 0 as i8;
+                b.selected.set([0; 1024]);
             }
             preview_selection(b);
         }
@@ -11479,9 +11549,9 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
                 );
             }
             PostMessageW(
-                (*b).host,
+                b.host.get(),
                 (32768 + 68) as u32,
-                (*b).generation as u64,
+                b.generation.get() as u64,
                 i as i64,
             );
         }
@@ -11490,15 +11560,15 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
     return false;
 }
 
-unsafe fn tree_menu(b: *mut Browser, mut point0: tagPOINT) {
+unsafe fn tree_menu(b: &Browser, mut point0: tagPOINT) {
     if point0.x == (-1i32) && point0.y == (-1i32) {
-        let handle = SendMessageW((*b).tree, 4352 + 10, 9, 0) as *mut c_void;
-        if let Some(r) = tree_item_rect((*b).tree, handle, true) {
+        let handle = SendMessageW(b.tree.get(), 4352 + 10, 9, 0) as *mut c_void;
+        if let Some(r) = tree_item_rect(b.tree.get(), handle, true) {
             point0 = tagPOINT {
                 x: r.left,
                 y: r.bottom,
             };
-            ClientToScreen((*b).tree, &raw mut point0);
+            ClientToScreen(b.tree.get(), &raw mut point0);
         } else {
             GetCursorPos(&raw mut point0);
         }
@@ -11507,14 +11577,15 @@ unsafe fn tree_menu(b: *mut Browser, mut point0: tagPOINT) {
             pt: point0,
             ..Default::default()
         };
-        ScreenToClient((*b).tree, &raw mut hit.pt);
+        ScreenToClient(b.tree.get(), &raw mut hit.pt);
         let item: *mut c_void =
-            SendMessageW((*b).tree, (4352 + 17) as u32, 0u64, &raw mut hit as i64) as *mut c_void;
+            SendMessageW(b.tree.get(), (4352 + 17) as u32, 0u64, &raw mut hit as i64)
+                as *mut c_void;
         if item.is_null() || (hit.flags & ((((2 | 4) | 64) | 32) as u32)) == 0 {
             menu(b, point0, false);
             return;
         }
-        (SendMessageW((*b).tree, (4352 + 11) as u32, 9u64, item as i64) as i32);
+        (SendMessageW(b.tree.get(), (4352 + 11) as u32, 9u64, item as i64) as i32);
     }
     menu(b, point0, true);
 }
@@ -11531,8 +11602,8 @@ unsafe extern "C" fn browser_proc(
     let Some(owner) = registered_panel(data) else {
         return DefSubclassProc(h, msg, wp, lp);
     };
-    let b = owner.state.as_ptr();
-    if msg == ((32768 + 55) as u32) && !(*b).layer_grid.is_null() {
+    let b = &owner.state;
+    if msg == ((32768 + 55) as u32) && !b.layer_grid.get().is_null() {
         setbool(
             app().prefs.get(),
             c"layersTree".as_ptr().cast_mut(),
@@ -11543,9 +11614,9 @@ unsafe extern "C" fn browser_proc(
         size_browser(b);
         browser_refresh(P_LAYERS, true);
         SetFocus(if wp != 0 {
-            (*b).tree
+            b.tree.get()
         } else {
-            GetDlgItem((*b).layer_grid, 10)
+            GetDlgItem(b.layer_grid.get(), 10)
         });
         return 0i64;
     }
@@ -11554,7 +11625,7 @@ unsafe extern "C" fn browser_proc(
         return 0i64;
     }
     if (msg == 43u32
-        && (*b).strip.is_some()
+        && b.strip.get().is_some()
         && wp >= (B_RECENT as u64)
         && wp < ((B_RECENT + RECENT_SWATCHES) as u64))
     {
@@ -11571,50 +11642,50 @@ unsafe extern "C" fn browser_proc(
         return 0i64;
     }
     if (msg == 275 && wp == 2)
-        || (msg == 276 && !(*b).slider.is_null() && lp as *mut c_void == (*b).slider)
+        || (msg == 276 && !b.slider.get().is_null() && lp as *mut c_void == b.slider.get())
     {
         if let Some(route) = panel_route(b) {
             route.advance(msg == 275);
             return 0;
         }
     }
-    if (*b).filling {
+    if b.filling.get() {
         return DefSubclassProc(h, msg, wp, lp);
     }
-    if !(*b).child_list.is_null() && msg == 123u32 && (wp as *mut c_void) == (*b).child_list {
+    if !b.child_list.get().is_null() && msg == 123u32 && (wp as *mut c_void) == b.child_list.get() {
         let mut pt: tagPOINT = tagPOINT {
             x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
             y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
         };
         if pt.x == (-1i32) && pt.y == (-1i32) {
             pt = tagPOINT { x: 12, y: 12 };
-            ClientToScreen((*b).child_list, &raw mut pt);
+            ClientToScreen(b.child_list.get(), &raw mut pt);
         }
         menu(b, pt, false);
         return 0i64;
     }
-    if !(*b).child_list.is_null() && msg == 78 && lp != 0 {
+    if !b.child_list.get().is_null() && msg == 78 && lp != 0 {
         // SAFETY: WM_NOTIFY lends a header. Check the sending list
         // before interpreting any notification-specific fields.
         let header = unsafe { (lp as *const tagNMHDR).read_unaligned() };
-        if header.hwndFrom == (*b).child_list {
+        if header.hwndFrom == b.child_list.get() {
             if let Some(list) = PaletteList::capture(b) {
                 unsafe { list.notify(header, lp) }
             }
             return 0;
         }
     }
-    if (*b).catalog.is_some() {
+    if b.catalog.get().is_some() {
         let mut reply: i64 = 0i64;
         if catalog_message(b, msg, wp, lp, &raw mut reply) {
             return reply;
         }
     }
     if msg == ((32768 + 67) as u32) {
-        if wp == ((*b).generation as u64) {
+        if wp == (b.generation.get() as u64) {
             let selected_row = current_row(b);
-            if wp == u64::from((*b).generation)
-                && (lp == 0 || lp == ((*b).row_handle(selected_row.view()) as i64))
+            if wp == u64::from(b.generation.get())
+                && (lp == 0 || lp == (b.row_handle(selected_row.view()) as i64))
             {
                 activate(b, &selected_row);
             }
@@ -11622,7 +11693,7 @@ unsafe extern "C" fn browser_proc(
         return 0i64;
     }
     if msg == 273u32 {
-        if ((*b).index == P_WALK
+        if (b.index == P_WALK
             && (((wp & 65535u64) as u16) as i32) >= B_PREV_KEY
             && (((wp & 65535u64) as u16) as i32) <= B_KEY_LIST)
         {
@@ -11637,7 +11708,7 @@ unsafe extern "C" fn browser_proc(
             }
             return 0i64;
         }
-        if (*b).strip.is_some() && (strip_command(b, wp) as i32) != 0 {
+        if b.strip.get().is_some() && (strip_command(b, wp) as i32) != 0 {
             return 0i64;
         }
         'cases1: {
@@ -11649,7 +11720,7 @@ unsafe extern "C" fn browser_proc(
                     return 0i64;
                 }
                 B_PLAN_TOTAL | B_FLOOR_TOTAL => {
-                    if (*b).index == P_ESTIMATE && ((((wp >> 16) & 65535u64) as u16) as i32) == 0 {
+                    if b.index == P_ESTIMATE && ((((wp >> 16) & 65535u64) as u16) as i32) == 0 {
                         setstr(
                             ensure(
                                 app().prefs.get(),
@@ -11674,7 +11745,7 @@ unsafe extern "C" fn browser_proc(
                         || ((((wp & 65535u64) as u16) as i32) == B_OPTION
                             && ((((wp >> 16) & 65535u64) as u16) as i32) == 1)
                     {
-                        EnableWindow((*b).use_, 1);
+                        EnableWindow(b.use_.get(), 1);
                     }
                     return 0i64;
                 }
@@ -11684,7 +11755,7 @@ unsafe extern "C" fn browser_proc(
                     if ui.as_ref().is_some_and(|ui| !ui.current()) {
                         return 0;
                     }
-                    if ui.is_some() && (*b).property(row.view()).is_some() {
+                    if ui.is_some() && b.property(row.view()).is_some() {
                         property_apply(b);
                     } else {
                         activate(b, &row);
@@ -11692,7 +11763,7 @@ unsafe extern "C" fn browser_proc(
                     return 0i64;
                 }
                 B_FAV => {
-                    if (*b).index == P_HISTORY {
+                    if b.index == P_HISTORY {
                         dispatch_browser(REDO);
                     } else {
                         favorite(b, &current_row(b));
@@ -11700,16 +11771,16 @@ unsafe extern "C" fn browser_proc(
                     return 0i64;
                 }
                 B_HOME => {
-                    if (*b).index == P_HISTORY {
+                    if b.index == P_HISTORY {
                         dispatch_browser(UNDO);
                     } else {
-                        reveal_in_browser((*b).index, c"");
+                        reveal_in_browser(b.index, c"");
                     }
                     return 0i64;
                 }
                 B_MORE => {
                     let mut r: tagRECT = tagRECT::default();
-                    GetWindowRect((*b).more, &raw mut r);
+                    GetWindowRect(b.more.get(), &raw mut r);
                     menu(
                         b,
                         tagPOINT {
@@ -11729,7 +11800,7 @@ unsafe extern "C" fn browser_proc(
         populate(b);
         return 0i64;
     }
-    if msg == 123u32 && (wp as *mut c_void) == (*b).tree {
+    if msg == 123u32 && (wp as *mut c_void) == b.tree.get() {
         tree_menu(
             b,
             tagPOINT {
@@ -11741,10 +11812,10 @@ unsafe extern "C" fn browser_proc(
     }
     if msg == 78u32 {
         let n: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*n).hwndFrom != (*b).tree {
+        if (*n).hwndFrom != b.tree.get() {
             return DefSubclassProc(h, msg, wp, lp);
         }
-        if (*b).index == P_ESTIMATE && (*n).code == (-12i32 as u32) {
+        if b.index == P_ESTIMATE && (*n).code == (-12i32 as u32) {
             return draw_cost(b, lp as *mut tagNMTVCUSTOMDRAW);
         }
         if (*n).code == (-414i32 as u32) {
@@ -11756,14 +11827,15 @@ unsafe extern "C" fn browser_proc(
             }
             return 0i64;
         }
-        if ((*b).strip.is_some() || ((*b).catalog.is_none() && (*b).pictures.cache.is_some()))
+        if (b.strip.get().is_some()
+            || (b.catalog.get().is_none() && b.pictures.cache.borrow().is_some()))
             && (*n).code == (-452i32 as u32)
         {
             let item: *mut tagTVITEMW = &raw mut (*(lp as *mut tagTVDISPINFOW)).item;
-            let Some(index) = (*b).tagged_index((*item).lParam) else {
+            let Some(index) = b.tagged_index((*item).lParam) else {
                 return 0;
             };
-            let i = if let Some(f) = (*b).strip.clone() {
+            let i = if let Some(f) = b.strip.get().cloned() {
                 let icons = f.icons.borrow().clone();
                 let size = thumbnail_px(SWATCH_PIXELS);
                 icons
@@ -11774,7 +11846,7 @@ unsafe extern "C" fn browser_proc(
                                 drawing: data.plan,
                                 catalog: data.user,
                             };
-                            let table = (*b).snapshot();
+                            let table = b.snapshot();
                             let row = table.view().at(index as i32);
                             FinishPreview::prepare(&images, sources, data.resolve(row), size)
                         })?;
@@ -11797,20 +11869,20 @@ unsafe extern "C" fn browser_proc(
             return 0i64;
         }
         if (*n).code == (-4i32 as u32) {
-            PostMessageW(h, (32768 + 67) as u32, (*b).generation as u64, 0i64);
+            PostMessageW(h, (32768 + 67) as u32, b.generation.get() as u64, 0i64);
             return 0i64;
         }
         if (*n).code == (-2i32 as u32) || (*n).code == (-3i32 as u32) {
             let mut hit: tagTVHITTESTINFO = tagTVHITTESTINFO::default();
             GetCursorPos(&raw mut hit.pt);
-            ScreenToClient((*b).tree, &raw mut hit.pt);
+            ScreenToClient(b.tree.get(), &raw mut hit.pt);
             let item: *mut c_void =
-                SendMessageW((*b).tree, (4352 + 17) as u32, 0u64, &raw mut hit as i64)
+                SendMessageW(b.tree.get(), (4352 + 17) as u32, 0u64, &raw mut hit as i64)
                     as *mut c_void;
             if item.is_null() || (hit.flags & (((2 | 4) | 64) as u32)) == 0 {
                 return 0i64;
             }
-            (SendMessageW((*b).tree, (4352 + 11) as u32, 9u64, item as i64) as i32);
+            (SendMessageW(b.tree.get(), (4352 + 11) as u32, 9u64, item as i64) as i32);
             let row = row_of(b, item);
             let type_ = row.view().num(c"type") as i32;
             let single: bool = type_ == NODE_COST
@@ -11819,7 +11891,12 @@ unsafe extern "C" fn browser_proc(
                 || type_ == NODE_STEP
                 || type_ == NODE_COMMAND;
             if type_ != NODE_FOLDER && (single as i32) == (((*n).code == (-2i32 as u32)) as i32) {
-                PostMessageW(h, (32768 + 67) as u32, (*b).generation as u64, item as i64);
+                PostMessageW(
+                    h,
+                    (32768 + 67) as u32,
+                    b.generation.get() as u64,
+                    item as i64,
+                );
                 return 1i64;
             }
         }
@@ -11828,7 +11905,7 @@ unsafe extern "C" fn browser_proc(
 }
 
 unsafe fn part(
-    b: *mut Browser,
+    b: &Browser,
     cls: *mut u16,
     label: *mut u16,
     style: u32,
@@ -11843,7 +11920,7 @@ unsafe fn part(
         0,
         1,
         1,
-        (*b).host,
+        b.host.get(),
         (control as i64) as *mut c_void,
         app().instance.get(),
         null_mut::<c_void>(),
@@ -11857,16 +11934,20 @@ pub unsafe extern "C" fn browser_init(index: i32, parent: *mut c_void) {
     let Some(owner) = register_panel(index) else {
         return;
     };
-    let b = owner.state.as_ptr();
+    let b = &owner.state;
     let prefs: *mut Json = get(
         get(app().prefs.get(), c"panelDisplay".as_ptr().cast_mut()),
         panel_id(index),
     );
-    (*b).show_preview = (has_preview(index) as i32) != 0
-        && (option(prefs, c"preview".as_ptr().cast_mut(), true) as i32) != 0;
-    (*b).show_details = option(prefs, c"details".as_ptr().cast_mut(), true);
-    (*b).deep = option(prefs, c"subfolders".as_ptr().cast_mut(), true);
-    (*b).host = CreateWindowExW(
+    b.show_preview.set(
+        (has_preview(index) as i32) != 0
+            && (option(prefs, c"preview".as_ptr().cast_mut(), true) as i32) != 0,
+    );
+    b.show_details
+        .set(option(prefs, c"details".as_ptr().cast_mut(), true));
+    b.deep
+        .set(option(prefs, c"subfolders".as_ptr().cast_mut(), true));
+    b.host.set(CreateWindowExW(
         65536u32,
         wide_ptr!("STATIC"),
         wide_ptr!(""),
@@ -11879,26 +11960,26 @@ pub unsafe extern "C" fn browser_init(index: i32, parent: *mut c_void) {
         null_mut::<c_void>(),
         app().instance.get(),
         null_mut::<c_void>(),
-    );
-    if (*b).host.is_null() {
+    ));
+    if b.host.get().is_null() {
         unregister_panel(index, owner.ticket);
         return;
     }
-    if SetWindowSubclass((*b).host, browser_proc, 1, owner.ticket) == 0 {
+    if SetWindowSubclass(b.host.get(), browser_proc, 1, owner.ticket) == 0 {
         unregister_panel(index, owner.ticket);
-        DestroyWindow((*b).host);
+        DestroyWindow(b.host.get());
         return;
     }
-    (*b).search = part(
+    b.search.set(part(
         b,
         wide_ptr!("EDIT"),
         wide_ptr!(""),
         ((128 | 8388608) | 65536) as u32,
         B_SEARCH,
-    );
-    SendMessageW((*b).search, 197u32, (512 - 1) as u64, 0i64);
+    ));
+    SendMessageW(b.search.get(), 197u32, (512 - 1) as u64, 0i64);
     SendMessageW(
-        (*b).search,
+        b.search.get(),
         (5376 + 1) as u32,
         1u64,
         (if (asset_panel(index) as i32) != 0 {
@@ -11907,72 +11988,72 @@ pub unsafe extern "C" fn browser_init(index: i32, parent: *mut c_void) {
             wide_ptr!("Search")
         }) as i64,
     );
-    (*b).more = part(
+    b.more.set(part(
         b,
         wide_ptr!("BUTTON"),
         wide_ptr!("..."),
         (0 | 65536) as u32,
         B_MORE,
-    );
+    ));
     if index == P_HISTORY {
-        (*b).home = part(
+        b.home.set(part(
             b,
             wide_ptr!("BUTTON"),
             wide_ptr!("Undo"),
             (0 | 65536) as u32,
             B_HOME,
-        );
-        (*b).favorite = part(
+        ));
+        b.favorite.set(part(
             b,
             wide_ptr!("BUTTON"),
             wide_ptr!("Redo"),
             (0 | 65536) as u32,
             B_FAV,
-        );
+        ));
     }
     if asset_panel(index) {
-        (*b).home = part(
+        b.home.set(part(
             b,
             wide_ptr!("BUTTON"),
             wide_ptr!("↑"),
             (0 | 65536) as u32,
             B_HOME,
-        );
-        (*b).favorite = part(
+        ));
+        b.favorite.set(part(
             b,
             wide_ptr!("BUTTON"),
             wide_ptr!("☆"),
             (0 | 65536) as u32,
             B_FAV,
-        );
+        ));
     }
-    (*b).tree = part(
+    b.tree.set(part(
         b,
         wide_ptr!("SysTreeView32"),
         wide_ptr!(""),
         ((((((1 | 4) | 2) | 32) | 2048) | 8388608) | 65536) as u32,
         B_TREE,
-    );
+    ));
     if has_preview(index) {
-        (*b).preview = part(
+        b.preview.set(part(
             b,
             wide_ptr!("STATIC"),
             wide_ptr!(""),
             ((13 | 256) | 8388608) as u32,
             B_PREVIEW,
-        );
-        SetWindowSubclass((*b).preview, preview_proc, 1u64, (*b).ticket);
+        ));
+        SetWindowSubclass(b.preview.get(), preview_proc, 1u64, b.ticket);
     }
     if doc_panel(index) {
-        (*b).slider = part(
+        b.slider.set(part(
             b,
             wide_ptr!("msctls_trackbar32"),
             wide_ptr!(""),
             ((0 | (if index == P_WALK { 0 } else { 16 })) | 65536) as u32,
             B_SLIDER,
-        );
+        ));
         SendMessageW(
-            (*b).slider,
+            b.slider.get(),
             (1024 + 6) as u32,
             1u64,
             (((((((0u64 & 65535u64) as u16) as u32)
@@ -12014,7 +12095,7 @@ pub unsafe extern "C" fn browser_init(index: i32, parent: *mut c_void) {
             2147483648u32 as i32,
             2147483648u32 as i32,
             2147483648u32 as i32,
-            (*b).host,
+            b.host.get(),
             null_mut::<c_void>(),
             app().instance.get(),
             null_mut::<c_void>(),
@@ -12030,50 +12111,51 @@ pub unsafe extern "C" fn browser_init(index: i32, parent: *mut c_void) {
                         (0 | 65536) as u32,
                         B_PREV_KEY + k,
                     );
-                    control_tip(tips, (*b).host, button, HINTS[k as usize]);
+                    control_tip(tips, b.host.get(), button, HINTS[k as usize]);
                 }
                 k += 1;
             }
         }
-        (*b).key_list = part(
+        b.key_list.set(part(
             b,
             wide_ptr!("COMBOBOX"),
             wide_ptr!(""),
             ((3 | 2097152) | 65536) as u32,
             B_KEY_LIST,
-        );
+        ));
     }
-    (*b).info = if index == P_BROWSER || (doc_panel(index) as i32) != 0 {
-        part(
-            b,
-            wide_ptr!("EDIT"),
-            wide_ptr!(""),
-            (((4 | 2048) | 64) | 2097152) as u32,
-            B_INFO,
-        )
-    } else {
-        part(
-            b,
-            wide_ptr!("STATIC"),
-            wide_ptr!(""),
-            ((0 | 128) | 16384) as u32,
-            B_INFO,
-        )
-    };
-    (*b).status = part(
+    b.info
+        .set(if index == P_BROWSER || (doc_panel(index) as i32) != 0 {
+            part(
+                b,
+                wide_ptr!("EDIT"),
+                wide_ptr!(""),
+                (((4 | 2048) | 64) | 2097152) as u32,
+                B_INFO,
+            )
+        } else {
+            part(
+                b,
+                wide_ptr!("STATIC"),
+                wide_ptr!(""),
+                ((0 | 128) | 16384) as u32,
+                B_INFO,
+            )
+        });
+    b.status.set(part(
         b,
         wide_ptr!("STATIC"),
         wide_ptr!(""),
         (((12 | 512) | 128) | 16384) as u32,
         B_STATUS,
-    );
-    (*b).use_ = part(
+    ));
+    b.use_.set(part(
         b,
         wide_ptr!("BUTTON"),
         wide_ptr!("Open"),
         (0 | 65536) as u32,
         B_USE,
-    );
+    ));
     if index == P_ESTIMATE {
         part(
             b,
@@ -12091,21 +12173,21 @@ pub unsafe extern "C" fn browser_init(index: i32, parent: *mut c_void) {
         );
     }
     if index == P_PROPERTIES {
-        (*b).value = part(
+        b.value.set(part(
             b,
             wide_ptr!("EDIT"),
             wide_ptr!(""),
             ((65536 | 8388608) | 128) as u32,
             B_VALUE,
-        );
-        SendMessageW((*b).value, 197u32, 1023u64, 0i64);
-        (*b).option = part(
+        ));
+        SendMessageW(b.value.get(), 197u32, 1023u64, 0i64);
+        b.option.set(part(
             b,
             wide_ptr!("COMBOBOX"),
             wide_ptr!(""),
             ((3 | 2097152) | 65536) as u32,
             B_OPTION,
-        );
+        ));
     }
     if index == P_MATERIALS {
         init_strip(b);
@@ -12117,11 +12199,11 @@ pub unsafe extern "C" fn browser_init(index: i32, parent: *mut c_void) {
         palette_init(b);
     }
     if index == P_LAYERS {
-        (*b).layer_grid = create_layer_panel((*b).host);
+        b.layer_grid.set(create_layer_panel(b.host.get()));
     }
     browser_scale(b);
-    theme_apply((*b).host);
-    (*b).filling = false;
+    theme_apply(b.host.get());
+    b.filling.set(false);
 }
 
 #[no_mangle]
@@ -12132,11 +12214,11 @@ pub unsafe extern "C" fn browser_control(index: i32, id0: i32) -> *mut c_void {
     let Some(owner) = panel(index) else {
         return null_mut();
     };
-    let b = owner.state.as_ptr();
+    let b = &owner.state;
     return if id0 != 0 {
-        GetDlgItem((*b).host, id0)
+        GetDlgItem(b.host.get(), id0)
     } else {
-        (*b).host
+        b.host.get()
     };
 }
 
@@ -12148,14 +12230,14 @@ pub unsafe extern "C" fn browser_position(index: i32, r: tagRECT, show: bool) {
     let Some(owner) = panel(index) else {
         return;
     };
-    let b = owner.state.as_ptr();
-    (*b).visible = show;
-    let rescale: bool = (show as i32) != 0 && (*b).dpi != ui_dpi();
+    let b = &owner.state;
+    b.visible.set(show);
+    let rescale: bool = (show as i32) != 0 && b.dpi.get() != ui_dpi();
     if rescale {
         browser_scale(b);
     }
     place_pixels(
-        (*b).host,
+        b.host.get(),
         r.left,
         r.top,
         r.right - r.left,
@@ -12178,14 +12260,14 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
     let Some(owner) = panel(index) else {
         return;
     };
-    let b = owner.state.as_ptr();
-    if !(*b).visible || (*b).host.is_null() || ((*b).filling as i32) != 0 {
+    let b = &owner.state;
+    if !b.visible.get() || b.host.get().is_null() || (b.filling.get() as i32) != 0 {
         return;
     }
     let rev: u64 = app().current_revision().unwrap_or(0);
     let view: i32 = view_active();
     let mut changed0: bool =
-        (*b).revision != rev || (*b).level != app().level.get() || (*b).view != view;
+        b.revision.get() != rev || b.level.get() != app().level.get() || b.view.get() != view;
     if index == P_PROJECT || index == P_CAMERAS {
         let stamp = wide_content(&app().path.get())
             .iter()
@@ -12194,10 +12276,11 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
             });
         let page = open_page();
         let n = view_count();
-        changed0 |= (*b).open_views != n || (*b).open_page != page || (*b).file_stamp != stamp;
-        (*b).open_views = n;
-        (*b).open_page = page;
-        (*b).file_stamp = stamp;
+        changed0 |=
+            b.open_views.get() != n || b.open_page.get() != page || b.file_stamp.get() != stamp;
+        b.open_views.set(n);
+        b.open_page.set(page);
+        b.file_stamp.set(stamp);
     }
     let selection = if matches!(index, P_LAYERS | P_PROPERTIES) || asset_panel(index) {
         // SAFETY: no panel or control calls until both the ID and stamp
@@ -12216,29 +12299,30 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
             }
         }
         let changed = rows.is_none()
-            || fixed_cstr(&(*b).active_item) != active
-            || stamp != (*b).selection_stamp;
-        (*b).active_item = fixed_text(active);
-        (*b).selection_stamp = stamp;
+            || fixed_cstr(&b.active_item.get()) != active
+            || stamp != b.selection_stamp.get();
+        b.active_item.set(fixed_text(active));
+        b.selection_stamp.set(stamp);
         changed
     } else {
         false
     };
-    let mut tools: bool = app().tool.get() != (*b).tool || app().variant.get() != (*b).variant;
+    let mut tools: bool =
+        app().tool.get() != b.tool.get() || app().variant.get() != b.variant.get();
     if index == P_PROPERTIES {
         let stamp = PropertyTool::capture().stamp;
-        tools |= stamp != (*b).tool_stamp;
-        (*b).tool_stamp = stamp;
+        tools |= stamp != b.tool_stamp.get();
+        b.tool_stamp.set(stamp);
     }
-    (*b).revision = rev;
-    (*b).level = app().level.get();
-    (*b).view = view;
-    (*b).tool = app().tool.get();
-    (*b).variant = app().variant.get();
-    if !(*b).child_list.is_null()
-        && (*(&raw mut (*b).query as *mut u16)) == 0
+    b.revision.set(rev);
+    b.level.set(app().level.get());
+    b.view.set(view);
+    b.tool.set(app().tool.get());
+    b.variant.set(app().variant.get());
+    if !b.child_list.get().is_null()
+        && b.query.get()[0] == 0
         && !model
-        && (*b).rows.is_some()
+        && b.rows.is_some()
         && !changed0
         && !tools
         && owner.palette.rows.borrow().as_ref().is_some_and(|rows| {
@@ -12248,7 +12332,7 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
         palette_update(b);
         return;
     }
-    if let Some(f) = (*b).strip.clone() {
+    if let Some(f) = b.strip.get().cloned() {
         if model {
             if let Some(icons) = f.icons.borrow().clone() {
                 icons.clear();
@@ -12264,7 +12348,7 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
             return;
         }
         if model {
-            InvalidateRect((*b).tree, null_mut::<tagRECT>(), 0);
+            InvalidateRect(b.tree.get(), null_mut::<tagRECT>(), 0);
         }
     }
     if !model
@@ -12275,20 +12359,21 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
     {
         return;
     }
-    if !(*b).layer_grid.is_null() && !flag(app().prefs.get(), c"layersTree".as_ptr().cast_mut()) {
-        refresh_layer_panel((*b).layer_grid);
+    if !b.layer_grid.get().is_null() && !flag(app().prefs.get(), c"layersTree".as_ptr().cast_mut())
+    {
+        refresh_layer_panel(b.layer_grid.get());
         return;
     }
     if (asset_panel(index) as i32) != 0
-        && (*b).rows.is_some()
-        && catalog_stamp(b) == (*b).catalog_stamp
+        && b.rows.is_some()
+        && catalog_stamp(b) == b.catalog_stamp.get()
     {
         if (selection as i32) != 0 || (changed0 as i32) != 0 || (model as i32) != 0 {
             preview_selection(b);
-        } else if (*b).catalog.is_some() && (tools as i32) != 0 {
+        } else if b.catalog.get().is_some() && (tools as i32) != 0 {
             catalog_buttons(
                 b,
-                SendMessageW((*b).catalog_list(), (4096 + 4) as u32, 0u64, 0i64) as i32,
+                SendMessageW(b.catalog_list(), (4096 + 4) as u32, 0u64, 0i64) as i32,
             );
         }
         return;
@@ -12346,36 +12431,37 @@ pub(crate) unsafe fn reveal_in_browser(index: i32, key: &CStr) {
     let Some(owner) = panel(index) else {
         return;
     };
-    let b = owner.state.as_ptr();
-    let host = unsafe { (*b).host };
+    let b = &owner.state;
+    let host = b.host.get();
     if host.is_null() {
         return;
     }
     let path = fixed_text::<1024>(key);
-    let Some(request) = BrowserReveal::begin(owner, fixed_cstr(&path)) else {
+    let Some(request) = BrowserReveal::begin(Rc::clone(&owner), fixed_cstr(&path)) else {
         return;
     };
     // Replacing the search text may synchronously select a different
     // folder, rebuild the entire tree or close this instance.
     unsafe {
-        (*b).filling = true;
+        b.filling.set(true);
         KillTimer(host, 1);
-        SetWindowTextW((*b).search, wide_ptr!(""));
+        SetWindowTextW(b.search.get(), wide_ptr!(""));
     }
     if !request.current() {
         return;
     }
-    let pane = unsafe {
-        (*b).favorites = false;
+    let pane = {
+        b.favorites.set(false);
         if index == P_WALK {
-            (*b).show_preview = true;
+            b.show_preview.set(true);
         }
         if asset_panel(index) {
-            (*b).filter_path = path;
+            b.filter_path.set(path);
         }
-        let pane = (*b).catalog.clone();
-        (*b).selected = if pane.is_some() { [0; 1024] } else { path };
-        (*b).filling = false;
+        let pane = b.catalog.get().cloned();
+        b.selected
+            .set(if pane.is_some() { [0; 1024] } else { path });
+        b.filling.set(false);
         pane
     };
     if let Some(c) = pane {
@@ -12400,10 +12486,10 @@ pub(crate) unsafe fn reveal_in_browser(index: i32, key: &CStr) {
     let Some(tree) = PanelTree::capture(b) else {
         return;
     };
-    let (window, item) = unsafe {
-        let table = (*b).snapshot();
+    let (window, item) = {
+        let table = b.snapshot();
         let row = table.view().find_id(fixed_cstr(&path));
-        ((*b).tree, (*b).row_handle(row))
+        (b.tree.get(), b.row_handle(row))
     };
     if !item.is_null() && !window.is_null() {
         unsafe { SendMessageW(window, 4352 + 2, 2, item as i64) };
@@ -12442,8 +12528,11 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
                     i += 1;
                     continue 'cycle1;
                 };
-                let b = owner.state.as_ptr();
-                if (*b).host.is_null() || !(*b).visible || IsChild((*b).host, (*m).hwnd) == 0 {
+                let b = &owner.state;
+                if b.host.get().is_null()
+                    || !b.visible.get()
+                    || IsChild(b.host.get(), (*m).hwnd) == 0
+                {
                     {
                         i += 1;
                         continue 'cycle1;
@@ -12459,9 +12548,11 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
                 ) {
                     return true;
                 }
-                if !(*b).value.is_null() && ((*m).hwnd == (*b).value || (*m).hwnd == (*b).option) {
-                    if (*m).hwnd == (*b).option
-                        && ((SendMessageW((*b).option, 343u32, 0u64, 0i64) as u32) as i32) != 0
+                if !b.value.get().is_null()
+                    && ((*m).hwnd == b.value.get() || (*m).hwnd == b.option.get())
+                {
+                    if (*m).hwnd == b.option.get()
+                        && ((SendMessageW(b.option.get(), 343u32, 0u64, 0i64) as u32) as i32) != 0
                     {
                         TranslateMessage(m);
                         DispatchMessageW(m);
@@ -12483,26 +12574,28 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
                         property_apply(b);
                         return true;
                     }
-                    if (*m).hwnd == (*b).value && (ctrl as i32) != 0 && (*m).wParam == 65u64 {
+                    if (*m).hwnd == b.value.get() && (ctrl as i32) != 0 && (*m).wParam == 65u64 {
                         SendMessageW((*m).hwnd, 177u32, 0u64, -1i32 as i64);
                         return true;
                     }
                 }
-                if !(*b).layer_grid.is_null() && (layer_panel_key((*b).layer_grid, m) as i32) != 0 {
+                if !b.layer_grid.get().is_null()
+                    && (layer_panel_key(b.layer_grid.get(), m) as i32) != 0
+                {
                     return true;
                 }
                 if i == P_HISTORY
-                    && (*m).hwnd == (*b).tree
+                    && (*m).hwnd == b.tree.get()
                     && ((*m).wParam == 38u64 || (*m).wParam == 40u64)
                 {
                     dispatch_browser(if (*m).wParam == 38u64 { UNDO } else { REDO });
                     return true;
                 }
-                if (*b).catalog.is_some() && (catalog_key(b, m, ctrl, shift) as i32) != 0 {
+                if b.catalog.get().is_some() && (catalog_key(b, m, ctrl, shift) as i32) != 0 {
                     return true;
                 }
-                if !(*b).child_list.is_null()
-                    && (*m).hwnd == (*b).child_list
+                if !b.child_list.get().is_null()
+                    && (*m).hwnd == b.child_list.get()
                     && ((*m).wParam == 13u64 || (*m).wParam == 32u64)
                 {
                     if (((*m).lParam & ((1 << 30) as i64)) == 0) {
@@ -12513,8 +12606,8 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
                     return true;
                 }
                 if (*m).wParam == 27u64 {
-                    if (*m).hwnd == (*b).search && GetWindowTextLengthW((*b).search) != 0 {
-                        SetWindowTextW((*b).search, wide_ptr!(""));
+                    if (*m).hwnd == b.search.get() && GetWindowTextLengthW(b.search.get()) != 0 {
+                        SetWindowTextW(b.search.get(), wide_ptr!(""));
                     } else {
                         SetFocus(if !workspace_active().is_null() {
                             workspace_active()
@@ -12528,21 +12621,22 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
                     }
                     return true;
                 }
-                if (*m).wParam == 13u64 && (*m).hwnd == (*b).search {
-                    KillTimer((*b).host, 1u64);
+                if (*m).wParam == 13u64 && (*m).hwnd == b.search.get() {
+                    KillTimer(b.host.get(), 1u64);
                     if ((asset_panel(i) as i32) != 0
-                        && GetWindowTextLengthW((*b).search) < 512 - 3
+                        && GetWindowTextLengthW(b.search.get()) < 512 - 3
                         && !shift)
                     {
-                        SendMessageW((*b).search, 177u32, -1i32 as u64, -1i32 as i64);
-                        SendMessageW((*b).search, 194u32, 1u64, wide_ptr!("; ") as i64);
+                        SendMessageW(b.search.get(), 177u32, -1i32 as u64, -1i32 as i64);
+                        SendMessageW(b.search.get(), 194u32, 1u64, wide_ptr!("; ") as i64);
                     } else {
                         SetFocus(
-                            if !(*b).child_list.is_null() && GetWindowTextLengthW((*b).search) == 0
+                            if !b.child_list.get().is_null()
+                                && GetWindowTextLengthW(b.search.get()) == 0
                             {
-                                (*b).child_list
+                                b.child_list.get()
                             } else {
-                                (*b).tree
+                                b.tree.get()
                             },
                         );
                     }
@@ -12550,7 +12644,7 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
                     return true;
                 }
                 if (*m).wParam == 9u64 && !ctrl {
-                    SetFocus(GetNextDlgTabItem((*b).host, (*m).hwnd, shift as i32));
+                    SetFocus(GetNextDlgTabItem(b.host.get(), (*m).hwnd, shift as i32));
                     return true;
                 }
                 if (*m).wParam == 116u64 {
@@ -12558,8 +12652,8 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
                     return true;
                 }
                 if (ctrl as i32) != 0 && (*m).wParam == 70u64 {
-                    SetFocus((*b).search);
-                    SendMessageW((*b).search, 177u32, 0u64, -1i32 as i64);
+                    SetFocus(b.search.get());
+                    SendMessageW(b.search.get(), 177u32, 0u64, -1i32 as i64);
                     return true;
                 }
                 if (ctrl as i32) != 0 && (*m).wParam == 83u64 {
@@ -12570,12 +12664,12 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
                     });
                     return true;
                 }
-                if (*m).hwnd == (*b).tree && (*m).wParam == 13u64 {
+                if (*m).hwnd == b.tree.get() && (*m).wParam == 13u64 {
                     let row = selected_tree_row(b);
                     activate(b, &row);
                     return true;
                 }
-                if (*m).hwnd == (*b).tree
+                if (*m).hwnd == b.tree.get()
                     && !ctrl
                     && !shift
                     && (i == P_PROJECT || i == P_CAMERAS)
@@ -12592,8 +12686,8 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
                     );
                     return true;
                 }
-                if (*m).hwnd == (*b).search && (ctrl as i32) != 0 && (*m).wParam == 65u64 {
-                    SendMessageW((*b).search, 177u32, 0u64, -1i32 as i64);
+                if (*m).hwnd == b.search.get() && (ctrl as i32) != 0 && (*m).wParam == 65u64 {
+                    SendMessageW(b.search.get(), 177u32, 0u64, -1i32 as i64);
                     return true;
                 }
                 TranslateMessage(m);
@@ -12616,17 +12710,17 @@ pub unsafe extern "C" fn browser_dispose() {
         // reenter another panel. Outstanding callbacks retain their Rc.
         let panels = PANELS.take();
         for owner in panels.into_iter().flatten() {
-            let b = owner.state.as_ptr();
-            (*b).filling = true;
-            (*b).visible = false;
-            let host = (*b).host;
+            let b = &owner.state;
+            b.filling.set(true);
+            b.visible.set(false);
+            let host = b.host.get();
             if !host.is_null() {
                 KillTimer(host, 1);
                 if let Some(route) = owner.route.take() {
                     route.timer.take();
                 }
                 DestroyWindow(host);
-                (*b).host = null_mut();
+                b.host.set(null_mut());
             }
         }
     });
@@ -12716,7 +12810,7 @@ mod catalog_tests {
 
     #[test]
     fn thumbnail_queue_is_bounded_and_ignores_duplicate_or_bad_rows() {
-        let mut images = CatalogImages::default();
+        let images = CatalogImages::default();
         let request = |row| ThumbnailRequest { generation: 8, row };
         assert!(!images.enqueue(request(-1)));
         assert!(!images.enqueue(request(PANEL_ROWS as i32)));
@@ -12725,9 +12819,9 @@ mod catalog_tests {
         for i in 1..=CATALOG_ICONS {
             assert!(!images.enqueue(request(i)));
         }
-        assert_eq!(images.pending.len(), CATALOG_ICONS as usize);
+        assert_eq!(images.pending.borrow().len(), CATALOG_ICONS as usize);
         for i in 0..CATALOG_ICONS {
-            assert_eq!(images.pending.pop_front(), Some(request(i)));
+            assert_eq!(images.pop(), Some(request(i)));
         }
         assert!(images.enqueue(request(0)));
         let mut slots = ThumbnailSlots::default();
@@ -12782,15 +12876,15 @@ mod catalog_tests {
             slots: RefCell::default(),
         });
         let weak = Rc::downgrade(&list);
-        let mut state = CatalogImages {
-            cache: Some(list.clone()),
+        let state = CatalogImages {
+            cache: RefCell::new(Some(list.clone())),
             ..Default::default()
         };
         assert!(list.insert(33, &big, None).is_none());
         assert_eq!(list.slots.borrow().lookup(33), None);
         let index = list.insert(33, &big, Some(&small)).unwrap();
         assert_eq!(list.slots.borrow().lookup(33), Some(index as usize));
-        state.cache = None;
+        state.cache.take();
         assert!(weak.upgrade().is_some());
         std::mem::drop(list);
         assert!(weak.upgrade().is_none());
@@ -12971,7 +13065,7 @@ mod catalog_tests {
             Some(0)
         );
 
-        let mut panel = Browser::default();
+        let panel = Browser::default();
         panel.start_rows();
         let (_, old) = panel.append_row(NODE_FOLDER, c"old", c"Old").unwrap();
         let table = panel.snapshot();
@@ -13022,17 +13116,17 @@ mod catalog_tests {
 
     #[test]
     fn invalid_saved_sizes_and_hidden_panes_have_a_visible_fallback() {
-        let mut panel = Browser::default();
+        let panel = Browser::default();
         let mut prefs = data(br#"{"mode":"list","folder":"user/Materials","panels":{"preview":false,"results":false,"folders":false},"sizes":[0,"18",1023]}"#);
-        let c = catalog_settings(&mut panel, prefs.view());
+        let c = catalog_settings(&panel, prefs.view());
         assert_eq!(c.size.get(), [1., 1.6, 0.9]);
         assert!(!c.tiles.get() && !c.folders.get() && c.results.get());
         c.size.set([1.41, 2.3, 3.7]);
-        panel.catalog = Some(Rc::new(c));
+        assert!(panel.catalog.set(Rc::new(c)).is_ok());
         save_settings(&panel, prefs.edit());
-        let loaded = catalog_settings(&mut panel, prefs.view());
+        let loaded = catalog_settings(&panel, prefs.view());
         assert_eq!(loaded.size.get(), [1.41, 2.3, 3.7]);
-        assert_eq!(fixed_cstr(&panel.filter_path), c"user/Materials");
+        assert_eq!(fixed_cstr(&panel.filter_path.get()), c"user/Materials");
     }
 }
 
@@ -13083,7 +13177,7 @@ fn selected_property_page_copies_labels_and_keeps_summary_order() {
 #[test]
 fn property_lines_survive_their_table_and_expire_with_its_tree() {
     let owner = register_panel(P_PROPERTIES).unwrap();
-    let ptr = owner.state.as_ptr();
+    let ptr = &owner.state;
     let tree = PanelTree::capture(ptr).unwrap();
     let mut table =
         json::Owned::from_bytes(br#"{"x":{"page":"Shape","label":"Radius","value":12}}"#).unwrap();
@@ -13099,10 +13193,7 @@ fn property_lines_survive_their_table_and_expire_with_its_tree() {
     assert_eq!(line.page.as_c_str(), c"page:Shape");
     assert_eq!(line.key.as_c_str(), c"prop:x");
     assert!(tree.current());
-    // SAFETY: this test owns the panel on the current thread.
-    unsafe {
-        (*ptr).start_rows();
-    }
+    ptr.start_rows();
     assert!(!tree.current());
     let second = PanelTree::capture(ptr).unwrap();
     unregister_panel(P_PROPERTIES, owner.ticket);
