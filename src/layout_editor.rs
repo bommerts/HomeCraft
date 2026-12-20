@@ -4094,67 +4094,96 @@ unsafe fn relink_view(e: &mut SheetEditor) {
     drop(rows);
 }
 
+/// # Safety
+/// This tab has the only editable copy of the sheet. The picker can
+/// pump messages. Only add a schedule to the document it started with.
 unsafe fn add_table(e: &mut SheetEditor) {
-    let mut sum: bool = false;
-    let key: *mut i8 = choose_schedule(e.owner, &raw mut sum);
-    if key.is_null() {
+    let Some(choice) = (unsafe { ScheduleChoice::pick(e.owner, false) }) else {
+        return;
+    };
+    if !e.current() {
         return;
     }
-    let a: *mut Json = items_of(e);
-    let sheets: *mut Json = get(e.layout.as_mut_ptr(), c"sheets".as_ptr().cast_mut());
-    let start: i32 = count(sheets);
-    let n: i32 = count(a);
-    if n >= 2048 {
-        warning(e.owner, wide_ptr!("A page can hold up to 2,048 items."));
+    let start = e.layout.view().field(c"sheets").count();
+    let count = e.items().count();
+    if count >= 2048 {
+        unsafe { warning(e.owner, wide_ptr!("A page can hold up to 2,048 items.")) }
         return;
     }
     if e.page < 0 {
-        let o: *mut Json = create(
-            e.layout.as_mut_ptr(),
-            c"master".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-        );
-        setstr(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"schedule".as_ptr().cast_mut(),
-        );
-        setstr(o, c"scheduleId".as_ptr().cast_mut(), key);
-        setbool(o, c"sumSimilar".as_ptr().cast_mut(), sum);
-        setnum(o, c"fontSize".as_ptr().cast_mut(), 9.0f64);
-        setbool(o, c"showTitle".as_ptr().cast_mut(), true);
-        setxy(o, v(1.0f64, 1.0f64));
-        let t: *mut Json = schedule_content(plan(), o);
-        if t.is_null() || (flag(t, c"limited".as_ptr().cast_mut()) as i32) != 0 {
-            remove_at(a, n);
-            warning(
-                e.owner,
-                wide_ptr!("This schedule is unavailable or too large."),
-            );
+        let mut layout = e.layout.edit();
+        let mut row = layout.append_entity(c"master", None);
+        row.set_text(c"kind", c"schedule");
+        choice.apply(row.reborrow());
+        row.set_number(c"fontSize", 9.);
+        row.set_flag(c"showTitle", true);
+        row.set_xy(v(1., 1.));
+        if !unsafe { measure_schedule(row, TableSizing::New) } {
+            e.items_edit().remove(count);
+            unsafe {
+                warning(
+                    e.owner,
+                    wide_ptr!("This schedule is unavailable or too large."),
+                )
+            }
             return;
         }
-        setstr(
-            o,
-            c"title".as_ptr().cast_mut(),
-            text(t, c"title".as_ptr().cast_mut()),
-        );
-        let size: V = schedule_dimensions(t, o, true);
-        setnum(o, c"w".as_ptr().cast_mut(), size.x);
-        setnum(o, c"h".as_ptr().cast_mut(), size.y);
-        free_position(e.layout.as_mut_ptr(), page_of(e), o);
-    } else if !schedule_on_sheets(e.layout.as_mut_ptr(), e.page, key, sum) {
-        warning(
-            e.owner,
-            wide_ptr!(
-                "The schedule does not fit on these pages. Check the paper size and page count."
-            ),
-        );
+        let item = e.items_edit().at(count).as_mut_ptr();
+        unsafe { free_position(e.layout.as_mut_ptr(), page_of(e), item) };
+    } else if !unsafe {
+        schedule_on_sheets(
+            e.layout.as_mut_ptr(),
+            e.page,
+            choice.key.as_ptr().cast_mut(),
+            choice.sum,
+        )
+    } {
+        unsafe {
+            warning(e.owner,wide_ptr!("The schedule does not fit on these pages. Check the paper size and page count."))
+        };
         return;
-    } else if count(a) == n && count(sheets) > start {
+    } else if e.items().count() == count && e.layout.view().field(c"sheets").count() > start {
         switch_sheet(e, e.page + 1);
     }
     let last = e.items().count() - 1;
     choose_one(e, last);
+}
+
+/// # Safety
+/// The schedule cache belongs to the active editor thread. Measure a
+/// private item and install it only in the original, unchanged tab.
+unsafe fn change_table(e: &mut SheetEditor, fit: bool) -> bool {
+    let index = e.item;
+    let row = e.item_view();
+    if !row.is(c"kind", c"schedule") {
+        return false;
+    }
+    let Some(mut draft) = row.duplicate() else {
+        return false;
+    };
+    let sizing = if fit {
+        TableSizing::Fit
+    } else {
+        let Some(choice) = (unsafe { ScheduleChoice::pick(e.owner, row.flag(c"sumSimilar")) })
+        else {
+            return false;
+        };
+        choice.apply(draft.edit());
+        TableSizing::Contents
+    };
+    if !e.current() || e.item != index {
+        return false;
+    }
+    if !unsafe { measure_schedule(draft.edit(), sizing) } {
+        unsafe {
+            warning(
+                e.owner,
+                wide_ptr!("This schedule is unavailable or too large."),
+            )
+        };
+        return false;
+    }
+    e.items_edit().exchange(index, draft).is_some()
 }
 
 unsafe fn add_picture(e: &mut SheetEditor) {
@@ -4338,48 +4367,9 @@ free( path as *mut c_void );
 break 'cases1;
 }
 },
-LY_TABLE_CONTENT | LY_TABLE_FIT => {
-{
-if !is(o, c"kind".as_ptr().cast_mut(), c"schedule".as_ptr().cast_mut()) {
-return;
+LY_TABLE_CONTENT|LY_TABLE_FIT=>{
+    if !change_table(e,cmd==LY_TABLE_FIT){return}
 }
-let draft: *mut Json = copy(o);
-if  cmd == LY_TABLE_CONTENT  {
-let mut sum: bool = flag(o, c"sumSimilar".as_ptr().cast_mut());
-let key: *mut i8 = choose_schedule(h,  &raw mut sum );
-if  key .is_null() {
-drop(draft);
-return;
-}
-if !is(o, c"scheduleId".as_ptr().cast_mut(), key) {
-unset(draft, c"spec".as_ptr().cast_mut());
-unset(draft, c"rowFrom".as_ptr().cast_mut());
-unset(draft, c"rowTo".as_ptr().cast_mut());
-}
-setstr(draft, c"scheduleId".as_ptr().cast_mut(), key);
-setbool(draft, c"sumSimilar".as_ptr().cast_mut(), sum);
-}
-else {
-unset(draft, c"w".as_ptr().cast_mut());
-}
-let table: *mut Json = schedule_content(plan(), draft);
-if   table .is_null() ||  (flag(table, c"limited".as_ptr().cast_mut()) as i32) != 0   {
-warning(h, wide_ptr!("This schedule is unavailable or too large."));
-drop(draft);
-return;
-}
-setstr(draft, c"title".as_ptr().cast_mut(), text(table, c"title".as_ptr().cast_mut()));
-if  cmd == LY_TABLE_FIT  {
-let dim: V = schedule_dimensions(table, draft, true);
-let columns: i32 = schedule_columns(table, draft);
-setnum(draft, c"w".as_ptr().cast_mut(), clamp( ( dim .x -  0.25f64 * ((columns - 1) as f64) ) / (columns as f64) , 0.1f64, 240.0f64));
-}
-setnum(draft, c"h".as_ptr().cast_mut(),  schedule_dimensions(table, draft, true) .y);
-(* (*items).child .offset(e.item as isize)) = draft;
-drop(o);
-break 'cases1;
-}
-},
 LY_SCHEDULE => {
 add_table(e);
 },

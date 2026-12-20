@@ -1970,51 +1970,166 @@ pub unsafe extern "C" fn schedule_specification(o: *mut Json) -> bool {
     true
 }
 
+pub(crate) struct ScheduleChoice {
+    pub(crate) key: CString,
+    pub(crate) sum: bool,
+}
+
+impl ScheduleChoice {
+    fn form(library: PlanRef<'_>, sum: bool) -> (InspectorFields, json::Owned) {
+        let schedules = library.field(c"schedules");
+        let mut choices = json::Owned::empty_array();
+        for schedule in schedules.children() {
+            let mut rows = choices.edit();
+            let mut row = rows.append_object();
+            row.set_text(c"label", schedule.text(c"title"));
+            row.set_text(c"id", schedule.id());
+        }
+        let mut draft = json::Owned::empty_object();
+        draft.edit().set_text(c"schedule", schedules.at(0).id());
+        draft.edit().set_flag(c"sum", sum);
+        let page = wide_str!("Schedule");
+        let mut fields = InspectorFields::default();
+        fields
+            .add(page, c"schedule", wide_str!("Schedule"), CHOICE)
+            .items(choices);
+        fields.add(page, c"sum", wide_str!("Sum similar rows"), CHECK_BOX);
+        fields
+            .add(page, c"note", wide_str!("Page flow"), READ_FIELD)
+            .options(c"Long schedules wrap into columns and continue on the next page.");
+        (fields, draft)
+    }
+
+    /// # Safety
+    /// The owner is a live editor window. Do not lend a catalog row
+    /// across the modal settings dialog. Look up the chosen ID again.
+    pub(crate) unsafe fn pick(owner: *mut c_void, sum: bool) -> Option<Self> {
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        let (mut fields, mut draft) = Self::form(library, sum);
+        let options = Inspector {
+            owner,
+            ..Default::default()
+        };
+        if !unsafe { fields.edit_using(wide_str!("Add Schedule"), &mut draft, options) } {
+            return None;
+        }
+        let key = draft.view().text(c"schedule");
+        let catalog = unsafe { PlanRef::from_raw(scene_library().data) };
+        let found = catalog.field(c"schedules").find_id(key);
+        if found.is_null() {
+            return None;
+        }
+        Some(Self {
+            key: found.id().to_owned(),
+            sum: draft.view().flag(c"sum"),
+        })
+    }
+
+    pub(crate) fn apply(&self, mut item: PlanEdit<'_>) {
+        if !item.view().is(c"scheduleId", &self.key) {
+            for key in [c"spec", c"rowFrom", c"rowTo"] {
+                item.unset(key)
+            }
+        }
+        item.set_text(c"scheduleId", &self.key);
+        item.set_flag(c"sumSimilar", self.sum);
+    }
+}
+
+/// # Safety
+/// The caller lends a live owner and an independent, writable sum flag
+/// for the modal call. The returned ID belongs to the current catalog.
 #[no_mangle]
 pub unsafe extern "C" fn choose_schedule(h: *mut c_void, sum: *mut bool) -> *mut i8 {
-    let schedules = PlanItem::from_raw(scene_library().data).item(c"schedules");
-    let mut choices = ScheduleTree::array();
-    let mut edit = choices.edit();
-    for s in schedules.children() {
-        let mut row = edit.append_object();
-        row.set_text(c"label", s.text(c"title"));
-        row.set_text(c"id", s.id());
-    }
-    let mut draft = ScheduleTree::object();
-    let mut edit = draft.edit();
-    edit.set_text(c"schedule", schedules.child(0).id());
-    edit.set_flag(c"sum", *sum);
-    let page = wide_ptr!("Schedule");
-    let note = c"Long schedules wrap into columns and continue on the next page.";
-    let mut fields = [
-        Setting {
-            items: choices.item().raw(),
-            ..setting(page, c"schedule", wide_ptr!("Schedule"), CHOICE)
-        },
-        setting(page, c"sum", wide_ptr!("Sum similar rows"), CHECK_BOX),
-        Setting {
-            options: note.as_ptr().cast_mut(),
-            ..setting(page, c"note", wide_ptr!("Page flow"), READ_FIELD)
-        },
-    ];
-    let mut ui = Inspector {
-        title: wide_ptr!("Add Schedule"),
-        target: draft.item().raw(),
-        fields: fields.as_mut_ptr(),
-        count: fields.len() as i32,
-        owner: h,
-        ..Default::default()
-    };
-    if !inspect_settings(&raw mut ui) {
+    if !on_editor_thread() || sum.is_null() {
         return null_mut();
     }
-    let chosen = draft.item().text(c"schedule");
-    let Some(def) = schedules.children().find(|s| s.is(c"id", chosen)) else {
+    let Some(choice) = (unsafe { ScheduleChoice::pick(h, sum.read()) }) else {
         return null_mut();
     };
-    *sum = draft.item().flag(c"sum");
-    // The ID belongs to the catalog, which outlives this dialog.
-    def.id().as_ptr().cast_mut()
+    let schedules = unsafe { PlanRef::from_raw(scene_library().data) }.field(c"schedules");
+    let row = schedules.find_id(&choice.key);
+    if row.is_null() {
+        return null_mut();
+    }
+    unsafe { sum.write(choice.sum) };
+    row.id().as_ptr().cast_mut()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TableSizing {
+    New,
+    Fit,
+    Contents,
+}
+
+/// # Safety
+/// Only the editor thread may load a schedule or fill its width cache.
+/// The item is an independent draft outside the live drawing and cache.
+pub(crate) unsafe fn measure_schedule(mut item: PlanEdit<'_>, sizing: TableSizing) -> bool {
+    if matches!(sizing, TableSizing::Fit) {
+        item.unset(c"w")
+    }
+    // SAFETY: finish using this cached table before the next request
+    // or UI event, neither of which occurs while calculating dimensions.
+    let mut table = unsafe { PlanEdit::from_raw(schedule_content(plan(), item.as_mut_ptr())) };
+    if table.view().is_null() || table.view().flag(c"limited") {
+        return false;
+    }
+    item.set_text(c"title", table.view().text(c"title"));
+    let widths = column_widths(&mut table);
+    let grid = layout_grid(&widths, table.view(), item.view(), true);
+    let extent = grid.extent();
+    let height = match sizing {
+        TableSizing::New => {
+            item.set_number(c"w", extent.x);
+            extent.y
+        }
+        TableSizing::Contents => extent.y,
+        TableSizing::Fit => {
+            if grid.blocks <= 0 {
+                return false;
+            }
+            let width = (extent.x - 0.25 * f64::from(grid.blocks - 1)) / f64::from(grid.blocks);
+            item.set_number(c"w", clamp(width, 0.1, 240.));
+            layout_grid(&widths, table.view(), item.view(), true)
+                .extent()
+                .y
+        }
+    };
+    item.set_number(c"h", height);
+    true
+}
+
+#[test]
+fn schedule_edits_keep_row_limits_only_for_the_same_schedule() {
+    let catalog = json::Owned::from_bytes(
+        br#"{"schedules":[{"id":"windows","title":"Windows"},{"id":"doors","title":"Doors"}]}"#,
+    )
+    .unwrap();
+    let (fields, draft) = ScheduleChoice::form(catalog.view(), true);
+    std::mem::drop(catalog);
+    assert!(draft.view().is(c"schedule", c"windows") && draft.view().flag(c"sum"));
+    assert_eq!(fields.entry(0).unwrap().3, 2);
+    let mut item =
+        json::Owned::from_bytes(br#"{"scheduleId":"windows","spec":{},"rowFrom":4,"rowTo":11}"#)
+            .unwrap();
+    ScheduleChoice {
+        key: c"windows".to_owned(),
+        sum: false,
+    }
+    .apply(item.edit());
+    assert_eq!(item.view().num(c"rowFrom"), 4.);
+    assert!(item.view().has(c"spec"));
+    ScheduleChoice {
+        key: c"doors".to_owned(),
+        sum: true,
+    }
+    .apply(item.edit());
+    for key in [c"spec", c"rowFrom", c"rowTo"] {
+        assert!(!item.view().has(key))
+    }
+    assert!(item.view().flag(c"sumSimilar"))
 }
 
 #[repr(C)]
