@@ -1062,22 +1062,22 @@ pub extern "C" fn draw_light_positions() {
     if data.marks.is_empty() {
         return;
     }
-    gl::draw_layer(gl::Layer::Lines, || {
+    gl::draw_layer(gl::Layer::Lines, |pass| {
         glDisable(2896);
         glDisable(2929);
         glDisable(3553);
         glColor3ub(255, 140, 0);
         glLineWidth(1.5);
-        glBegin(1);
-        for &q in &data.marks {
-            glVertex3d(q.x - 3., q.y, q.z);
-            glVertex3d(q.x + 3., q.y, q.z);
-            glVertex3d(q.x, q.y - 3., q.z);
-            glVertex3d(q.x, q.y + 3., q.z);
-            glVertex3d(q.x, q.y, q.z - 3.);
-            glVertex3d(q.x, q.y, q.z + 3.);
-        }
-        glEnd();
+        pass.vertices(gl::Primitive::Lines, |vertices| {
+            for &q in &data.marks {
+                vertices.position(q.x - 3., q.y, q.z);
+                vertices.position(q.x + 3., q.y, q.z);
+                vertices.position(q.x, q.y - 3., q.z);
+                vertices.position(q.x, q.y + 3., q.z);
+                vertices.position(q.x, q.y, q.z - 3.);
+                vertices.position(q.x, q.y, q.z + 3.);
+            }
+        });
     });
 }
 

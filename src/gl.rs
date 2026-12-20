@@ -236,6 +236,7 @@ enum Activity {
     Switching,
     Drawing,
     Overlay,
+    Vertices,
     Transfer,
 }
 
@@ -265,6 +266,7 @@ impl Access {
                     Activity::Switching | Activity::Drawing | Activity::Transfer
                 ) | (Activity::Idle | Activity::Drawing, Activity::Overlay)
                     | (Activity::Drawing | Activity::Overlay, Activity::Transfer)
+                    | (Activity::Overlay, Activity::Vertices)
             )
         {
             return None;
@@ -346,13 +348,13 @@ impl Stack {
     }
 }
 
-struct LayerState {
+pub(crate) struct LayerPass {
     context: Rc<Context>,
     matrices: bool,
     _access: Access,
 }
 
-impl LayerState {
+impl LayerPass {
     fn begin(layer: Layer) -> Option<Self> {
         let access = Access::begin(Activity::Overlay)?;
         let context = current()?;
@@ -395,7 +397,7 @@ impl LayerState {
     }
 }
 
-impl Drop for LayerState {
+impl Drop for LayerPass {
     fn drop(&mut self) {
         if !self.context.is_current() {
             return;
@@ -411,11 +413,108 @@ impl Drop for LayerState {
     }
 }
 
+/// These are the only immediate-mode primitives emitted by the renderer.
+#[derive(Clone, Copy)]
+pub(crate) enum Primitive {
+    Lines,
+    LineLoop,
+    Triangles,
+    TriangleFan,
+    Quads,
+}
+
+impl Primitive {
+    fn mode(self) -> u32 {
+        match self {
+            Self::Lines => 1,
+            Self::LineLoop => 2,
+            Self::Triangles => 4,
+            Self::TriangleFan => 6,
+            Self::Quads => 7,
+        }
+    }
+}
+
+/// Borrow the bound context for exactly one primitive. The guard is
+/// private to its enclosing pass and closes before attributes are popped.
+pub(crate) struct Vertices<'a> {
+    context: &'a Context,
+    _access: Access,
+}
+impl<'a> Vertices<'a> {
+    fn begin(context: &'a Context, kind: Primitive) -> Option<Self> {
+        let access = Access::begin(Activity::Vertices)?;
+        if !context.is_current() {
+            return None;
+        }
+        glBegin(kind.mode());
+        Some(Self {
+            context,
+            _access: access,
+        })
+    }
+
+    /// The placement builder needs a C-compatible sink. It does not
+    /// capture a stack address and ignores calls outside a vertex pass.
+    pub(crate) fn preview_sink(&self) -> Triangle {
+        extern "C" fn draw(_: *mut c_void, a: V3, b: V3, c: V3, _: u32) {
+            if ACTIVITY.get() == Activity::Vertices {
+                for p in [a, b, c] {
+                    glVertex3d(p.x, p.y, p.z);
+                }
+            }
+        }
+        Triangle::new(draw)
+    }
+
+    pub(crate) fn point(&self, p: V3) {
+        glVertex3d(p.x, p.y, p.z);
+    }
+    pub(crate) fn position(&self, x: f64, y: f64, z: f64) {
+        glVertex3d(x, y, z);
+    }
+    pub(crate) fn line(&self, a: V3, b: V3) {
+        self.point(a);
+        self.point(b);
+    }
+    pub(crate) fn screen(&self, x: f64, y: f64) {
+        glVertex2d(x, y);
+    }
+    pub(crate) fn pixel(&self, x: i32, y: i32) {
+        glVertex2i(x, y);
+    }
+    pub(crate) fn mapped(&self, p: V3, u: i32, v: i32) {
+        glTexCoord2i(u, v);
+        self.point(p);
+    }
+    pub(crate) fn projected(&self, p: V3, s: f64, t: f64, q: f64) {
+        glTexCoord4d(s, t, 0., q);
+        self.point(p);
+    }
+}
+impl Drop for Vertices<'_> {
+    fn drop(&mut self) {
+        if self.context.is_current() {
+            glEnd();
+        }
+    }
+}
+
+impl LayerPass {
+    pub(crate) fn vertices(&self, kind: Primitive, draw: impl FnOnce(&Vertices<'_>)) -> bool {
+        let Some(vertices) = Vertices::begin(&self.context, kind) else {
+            return false;
+        };
+        draw(&vertices);
+        true
+    }
+}
+
 /// Keep the context pinned until the last pop, including an early return.
 /// A driver callback cannot enter another overlay or switch the context.
-pub(crate) fn draw_layer<T>(layer: Layer, draw: impl FnOnce() -> T) -> Option<T> {
-    let _state = LayerState::begin(layer)?;
-    Some(draw())
+pub(crate) fn draw_layer<T>(layer: Layer, draw: impl FnOnce(&LayerPass) -> T) -> Option<T> {
+    let state = LayerPass::begin(layer)?;
+    Some(draw(&state))
 }
 
 /// Mirror rendering needs one temporary model matrix per surface. Draw
@@ -1443,8 +1542,8 @@ fn overlays_restore_the_incoming_view_and_reject_nested_draws() {
                     width: 32,
                     height: 32,
                 },
-                || {
-                    assert!(draw_layer(Layer::Image, || ()).is_none());
+                |_| {
+                    assert!(draw_layer(Layer::Image, |_| ()).is_none());
                     assert!(Frame::begin().is_none());
                     release_gl();
                     assert!(is_current());
@@ -1463,7 +1562,45 @@ fn overlays_restore_the_incoming_view_and_reject_nested_draws() {
         assert_ne!(projection(), original.1);
         let pixels = [0x11223344];
         assert_eq!(
-            draw_layer(Layer::Image, || draw_pixels(1, 1, &pixels)),
+            draw_layer(Layer::Image, |_| draw_pixels(1, 1, &pixels)),
+            Some(true)
+        );
+        assert_eq!(glGetError(), 0);
+        std::mem::drop(frame);
+        release_gl();
+    })
+}
+
+#[test]
+fn interrupted_primitive_closes_before_the_layer_and_rejects_nested_access() {
+    with_bitmap_editor(32, || {
+        let frame = Frame::begin().unwrap();
+        let outcome = std::panic::catch_unwind(|| {
+            draw_layer(Layer::Scene, |pass| {
+                pass.vertices(Primitive::Lines, |points| {
+                    assert_eq!(ACTIVITY.get(), Activity::Vertices);
+                    assert!(!pass.vertices(Primitive::Quads, |_| panic!("nested vertices")));
+                    assert!(draw_layer(Layer::Lines, |_| ()).is_none());
+                    let mut data = [0x12345678];
+                    assert!(!read_color(0, 0, 1, 1, &mut data));
+                    assert_eq!(data, [0x12345678]);
+                    release_gl();
+                    points.line(
+                        V3::default(),
+                        V3 {
+                            x: 1.,
+                            ..Default::default()
+                        },
+                    );
+                    panic!("interrupt one primitive");
+                });
+            });
+        });
+        assert!(outcome.is_err());
+        assert_eq!(ACTIVITY.get(), Activity::Drawing);
+        assert_eq!(glGetError(), 0);
+        assert_eq!(
+            draw_layer(Layer::Lines, |pass| pass.vertices(Primitive::Lines, |_| {})),
             Some(true)
         );
         assert_eq!(glGetError(), 0);
@@ -1484,14 +1621,14 @@ fn a_full_projection_stack_cannot_pop_the_callers_matrix() {
         }
         glTranslated(4., 1., 7.);
         let before = projection();
-        assert_eq!(draw_layer(Layer::Label, || true), None);
+        assert_eq!(draw_layer(Layer::Label, |_| true), None);
         assert_eq!(
             draw_layer(
                 Layer::Map {
                     width: 0,
                     height: 10
                 },
-                || true
+                |_| true
             ),
             None
         );

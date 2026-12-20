@@ -1589,7 +1589,7 @@ fn draw_minimap(map: Option<&WalkMap>, delta: V, inset: i32, factor: f64) {
     let (width, height) = (app().width.get(), app().height.get());
     let locked = walker_locked();
     let yaw = app().yaw.get();
-    gl::draw_layer(gl::Layer::Map { width, height }, || {
+    gl::draw_layer(gl::Layer::Map { width, height }, |pass| {
         glDisable(2896);
         glDisable(2929);
         glDisable(2884);
@@ -1618,26 +1618,19 @@ fn draw_minimap(map: Option<&WalkMap>, delta: V, inset: i32, factor: f64) {
             glEnable(3042u32);
             glBlendFunc(770u32, 771u32);
             glColor4ub(224u8, 85u8, 47u8, 46u8);
-            glBegin(6u32);
-            glVertex2i(0, 0);
-            {
-                let mut i: i32 = -12i32;
-                while i <= 12 {
-                    glVertex2d(
-                        60.0f64 * sin((i as f64) / 24.0f64),
-                        (-60i32 as f64) * cos((i as f64) / 24.0f64),
-                    );
-                    i += 1;
+            pass.vertices(gl::Primitive::TriangleFan, |vertices| {
+                vertices.pixel(0, 0);
+                for i in -12..=12 {
+                    vertices.screen(60. * sin(i as f64 / 24.), -60. * cos(i as f64 / 24.));
                 }
-            }
-            glEnd();
-            glDisable(3042u32);
-            glColor3ub(224u8, 85u8, 47u8);
-            glBegin(4u32);
-            glVertex2i(0, -10i32);
-            glVertex2i(-6i32, 6);
-            glVertex2i(6, 6);
-            glEnd();
+            });
+            glDisable(3042);
+            glColor3ub(224, 85, 47);
+            pass.vertices(gl::Primitive::Triangles, |vertices| {
+                vertices.pixel(0, -10);
+                vertices.pixel(-6, 6);
+                vertices.pixel(6, 6);
+            });
             glDisable(3089u32);
         }
         if locked {
@@ -1925,7 +1918,7 @@ fn draw_room_cards(walk: bool) {
         y: m[5],
         z: m[9],
     };
-    gl::draw_layer(gl::Layer::Scene, || {
+    gl::draw_layer(gl::Layer::Scene, |pass| {
         glDisable(2896u32);
         glDisable(2884u32);
         glDepthMask(0u8);
@@ -1955,12 +1948,11 @@ fn draw_room_cards(walk: bool) {
                 plus(right, times(b, -1.0)),
                 plus(left, times(b, -1.0)),
             ];
-            glBegin(7);
-            for (i, point) in q.iter().enumerate() {
-                glTexCoord2i(i32::from(i == 1 || i == 2), i32::from(i >= 2));
-                glVertex3d(point.x, point.y, point.z);
-            }
-            glEnd();
+            pass.vertices(gl::Primitive::Quads, |vertices| {
+                for (i, &point) in q.iter().enumerate() {
+                    vertices.mapped(point, i32::from(i == 1 || i == 2), i32::from(i >= 2));
+                }
+            });
             for point in [q[0], q[2]] {
                 if let Some(screen) = gl::project(point, &m, &p, &viewport) {
                     if (0.0..=1.0).contains(&screen.z) {
@@ -2052,7 +2044,7 @@ pub(crate) fn overlay_image(pixels: &mut [u32], w: i32, h: i32, left: i32, botto
     if width <= 0 || height <= 0 {
         return;
     }
-    gl::draw_layer(gl::Layer::Label, || {
+    gl::draw_layer(gl::Layer::Label, |_| {
         for pixel in pixels.iter_mut().filter(|c| **c != 0) {
             *pixel = swap_red_blue(*pixel) | 0xff000000;
         }
@@ -2235,7 +2227,7 @@ fn coordinate_axes(preferences: PlanRef<'_>) {
         ],
     ];
     const COLORS: [[u8; 3]; 3] = [[224, 60, 49], [46, 157, 58], [47, 111, 224]];
-    gl::draw_layer(gl::Layer::Axes { width, height }, || {
+    gl::draw_layer(gl::Layer::Axes { width, height }, |pass| {
         glDisable(2896);
         glDisable(3553);
         glDisable(2929);
@@ -2248,24 +2240,24 @@ fn coordinate_axes(preferences: PlanRef<'_>) {
             let [r, g, b] = color;
             glColor3ub(r, g, b);
             glLineWidth(2. * factor);
-            glBegin(1);
-            glVertex2i(0, 0);
-            glVertex2d(base.x, base.y);
-            glEnd();
-            glBegin(4);
-            for point in [mul(u, 27.), add(base, wing), sub(base, wing)] {
-                glVertex2d(point.x, point.y);
-            }
-            glEnd();
+            pass.vertices(gl::Primitive::Lines, |vertices| {
+                vertices.pixel(0, 0);
+                vertices.screen(base.x, base.y);
+            });
+            pass.vertices(gl::Primitive::Triangles, |vertices| {
+                for point in [mul(u, 27.), add(base, wing), sub(base, wing)] {
+                    vertices.screen(point.x, point.y);
+                }
+            });
             glTranslated(round(33. * u.x), round(33. * u.y), 0.);
             for (weight, [r, g, b]) in [(3.5, [255; 3]), (1.5, color)] {
                 glLineWidth(factor * weight);
                 glColor3ub(r, g, b);
-                glBegin(1);
-                for &(x, y) in glyph {
-                    glVertex2d(x, y)
-                }
-                glEnd();
+                pass.vertices(gl::Primitive::Lines, |vertices| {
+                    for &(x, y) in glyph {
+                        vertices.screen(x, y)
+                    }
+                });
             }
         }
     });

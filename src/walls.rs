@@ -2610,7 +2610,7 @@ pub unsafe extern "C" fn region_preview() {
         return;
     };
     let ink = plan_palette(unsafe { PlanRef::from_raw(editor.prefs.get()) }).line;
-    gl::draw_layer(gl::Layer::Scene, || {
+    gl::draw_layer(gl::Layer::Scene, |pass| {
         glDisable(2929);
         glDisable(2896);
         glDisable(3553);
@@ -2618,11 +2618,11 @@ pub unsafe extern "C" fn region_preview() {
         glEnable(3042);
         glBlendFunc(770, 771);
         glColor4ub(ink as u8, (ink >> 8) as u8, (ink >> 16) as u8, 90);
-        glBegin(7);
-        for p in vertices {
-            glVertex3d(p.x, p.y, p.z)
-        }
-        glEnd();
+        pass.vertices(gl::Primitive::Quads, |out| {
+            for p in vertices {
+                out.point(p);
+            }
+        });
     });
 }
 

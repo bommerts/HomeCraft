@@ -915,15 +915,7 @@ pub extern "C" fn camera_placement(tool: i32) -> bool {
             && app().variant.get() <= SPLASH_DRAW);
 }
 
-extern "C" fn ghost_face(user: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
-    user;
-    rgb;
-    glVertex3d(a.x, a.y, a.z);
-    glVertex3d(b.x, b.y, b.z);
-    glVertex3d(c.x, c.y, c.z);
-}
-
-fn place_marker(hit: PaintHit) {
+fn place_marker(pass: &gl::LayerPass, hit: PaintHit) {
     let n: V3 = hit.normal;
     let up: V3 = if fabs(n.y) > 0.9f64 {
         V3 {
@@ -948,44 +940,29 @@ fn place_marker(hit: PaintHit) {
         },
         times(n, 0.2f64),
     );
-    glDisable(2929u32);
-    glLineWidth(2.0f32);
-    {
-        let mut i: i32 = 0;
-        while i < 2 {
-            {
-                glBegin((if i != 0 { 6 } else { 2 }) as u32);
-                if i != 0 {
-                    glVertex3d(center.x, center.y, center.z);
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j <= 32 {
-                        {
-                            let a: f64 = ((j as f64) * 3.141592653589793f64) / 16.0f64;
-                            let p: V3 = plus(
-                                center,
-                                times(
-                                    plus(times(u, cos(a)), times(v0, sin(a))),
-                                    (if i != 0 { 1 } else { 4 }) as f64,
-                                ),
-                            );
-                            glVertex3d(p.x, p.y, p.z);
-                        }
-                        j += 1;
-                    }
-                }
-                glEnd();
+    glDisable(2929);
+    glLineWidth(2.);
+    for (primitive, radius) in [
+        (gl::Primitive::LineLoop, 4.),
+        (gl::Primitive::TriangleFan, 1.),
+    ] {
+        pass.vertices(primitive, |vertices| {
+            if matches!(primitive, gl::Primitive::TriangleFan) {
+                vertices.point(center);
             }
-            i += 1;
-        }
+            for j in 0..=32 {
+                let angle = j as f64 * std::f64::consts::PI / 16.;
+                let direction = plus(times(u, cos(angle)), times(v0, sin(angle)));
+                vertices.point(plus(center, times(direction, radius)));
+            }
+        });
     }
 }
 
 /// The editor thread lends its current catalog, active floor and tool
 /// selection through this synchronous placement preview.
 unsafe fn draw_placement(hit: PaintHit, pos: V, index: i32) {
-    gl::draw_layer(gl::Layer::Scene, || {
+    gl::draw_layer(gl::Layer::Scene, |pass| {
         let editor = app();
         let old = editor.level.get();
         let _level = TemporaryCell::new(&editor.level, index);
@@ -1027,7 +1004,7 @@ unsafe fn draw_placement(hit: PaintHit, pos: V, index: i32) {
             if preview.is_some() { 96 } else { 245 },
         );
         let Some(mut preview) = preview else {
-            place_marker(hit);
+            place_marker(pass, hit);
             return;
         };
         let lib = scene_library();
@@ -1047,8 +1024,6 @@ unsafe fn draw_placement(hit: PaintHit, pos: V, index: i32) {
         let mut scene = Scene {
             lib,
             plan: p,
-            triangle: Triangle::new(ghost_face),
-            glass: Triangle::new(ghost_face),
             level: level.as_ptr().cast_mut(),
             faces,
             room: -1,
@@ -1062,12 +1037,15 @@ unsafe fn draw_placement(hit: PaintHit, pos: V, index: i32) {
                 room_base_offset(unsafe { PlanRef::from_raw(lib.data) }, drawing, level, tag)
             });
         let base = level.num(c"elevation") + adjustment + preview.view().num(c"elevation");
-        glBegin(4);
-        // SAFETY: the scene and its preview tree are live until the last triangle.
-        unsafe {
-            object_model(&mut scene, preview.as_mut_ptr(), base);
-        }
-        glEnd();
+        pass.vertices(gl::Primitive::Triangles, |vertices| {
+            scene.triangle = vertices.preview_sink();
+            scene.glass = scene.triangle;
+            // SAFETY: the local scene, draft, level and graph all outlive
+            // this synchronous call. The sink borrows no callback data.
+            unsafe {
+                object_model(&mut scene, preview.as_mut_ptr(), base);
+            }
+        });
     });
 }
 

@@ -750,7 +750,7 @@ pub extern "C" fn draw_reflections(eye: V3) {
     let scale = fmin(1.0, (size as f64) / fmax(vp[2] as f64, vp[3] as f64));
     let w = fmax(1.0, (vp[2] as f64) * scale) as i32;
     let h = fmax(1.0, (vp[3] as f64) * scale) as i32;
-    let Some(reflections) = gl::draw_layer(gl::Layer::Scene, || {
+    let Some(reflections) = gl::draw_layer(gl::Layer::Scene, |_| {
         glViewport(0, 0, w, h);
         let mut reflections = Vec::with_capacity(6);
         for m in &book.items {
@@ -777,7 +777,7 @@ pub extern "C" fn draw_reflections(eye: V3) {
     };
     glClear(16384 | 256);
     glCallList(list);
-    gl::draw_layer(gl::Layer::Scene, || {
+    gl::draw_layer(gl::Layer::Scene, |pass| {
         glEnable(3553);
         glDisable(2896);
         glDisable(3042);
@@ -787,13 +787,12 @@ pub extern "C" fn draw_reflections(eye: V3) {
         glPolygonOffset(-1.0, -1.0);
         for (m, texture) in reflections {
             texture.bind();
-            glBegin(4);
-            for &p in m.faces.iter().flatten() {
-                let (s, t, q) = mirror_coords(p, &model, &proj, w, h, size);
-                glTexCoord4d(s, t, 0.0, q);
-                glVertex3d(p.x, p.y, p.z);
-            }
-            glEnd();
+            pass.vertices(gl::Primitive::Triangles, |vertices| {
+                for &p in m.faces.iter().flatten() {
+                    let (s, t, q) = mirror_coords(p, &model, &proj, w, h, size);
+                    vertices.projected(p, s, t, q);
+                }
+            });
         }
     });
 }
@@ -1458,7 +1457,7 @@ pub(crate) fn show_image(pixels: &[u32], width: i32, height: i32, sx: f64, sy: f
     if !gl::is_current() || gl::pixel_count(width, height) != Some(pixels.len()) {
         return false;
     }
-    gl::draw_layer(gl::Layer::Image, || {
+    gl::draw_layer(gl::Layer::Image, |_| {
         glDisable(2929);
         glDisable(2896);
         glDisable(3042);

@@ -1259,7 +1259,7 @@ unsafe fn poll_hands(vr: &mut Viewer, time: i64, head: V3) {
 }
 
 fn marker(vr: &Viewer) {
-    gl::draw_layer(gl::Layer::Lines, || {
+    gl::draw_layer(gl::Layer::Lines, |pass| {
         glDisable(2896u32);
         glDisable(3553u32);
         glLineWidth(2.0f32);
@@ -1275,24 +1275,14 @@ fn marker(vr: &Viewer) {
             } else {
                 glColor3ub(220u8, 220u8, 220u8);
             }
-            glBegin(1u32);
-            glVertex3d(hand.ray.x, hand.ray.y, hand.ray.z);
-            glVertex3d(p.x, p.y, p.z);
-            glEnd();
+            pass.vertices(gl::Primitive::Lines, |vertices| vertices.line(hand.ray, p));
             if hand.valid {
-                glBegin(2u32);
-                {
-                    let mut j: i32 = 0;
-                    while j < 40 {
-                        glVertex3d(
-                            p.x + 9.0f64 * cos((3.141592653589793f64 * (j as f64)) / 20.0f64),
-                            p.y + 0.5f64,
-                            p.z + 9.0f64 * sin((3.141592653589793f64 * (j as f64)) / 20.0f64),
-                        );
-                        j += 1;
+                pass.vertices(gl::Primitive::LineLoop, |vertices| {
+                    for j in 0..40 {
+                        let angle = std::f64::consts::PI * j as f64 / 20.;
+                        vertices.position(p.x + 9. * cos(angle), p.y + 0.5, p.z + 9. * sin(angle));
                     }
-                }
-                glEnd();
+                });
             }
         }
     });
