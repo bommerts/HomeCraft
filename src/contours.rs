@@ -672,6 +672,25 @@ unsafe fn contour_paths(f: *mut TerrainField, settings: ContourSettings) -> Opti
     Some(map)
 }
 
+impl TerrainOwner {
+    /// Keep both the immutable elevation data and the current tracing alive
+    /// while visiting paths. Nested requests can replace the cached map.
+    pub(crate) fn visit_contours(
+        &self,
+        terrain: PlanRef<'_>,
+        units: i32,
+        visit: impl FnMut(&[V], f64, bool),
+    ) -> i32 {
+        let settings = ContourSettings::read(terrain, units);
+        // SAFETY: this thread-bound owner retains the grid. Only the opaque
+        // cache in its Cell header can change here, before callbacks start.
+        let Some(map) = (unsafe { contour_paths(self.as_ptr(), settings) }) else {
+            return 0;
+        };
+        map.visit(visit)
+    }
+}
+
 /// # Safety
 /// The field and settings are readable on entry, with the cache contract
 /// of contour_paths. Callbacks may replace the field or retrace contours.

@@ -3104,6 +3104,50 @@ mod canvas {
             // SAFETY: the pass consumes only this initialized slice.
             unsafe { path(self.0, points, closed, ink, fill, width) }
         }
+        pub(super) fn hatch_polygon(&mut self, vertices: &[V], pattern: i32, ink: u32) {
+            if !self.0.sample.is_null() {
+                // SAFETY: samples belong exclusively to this plan pass.
+                unsafe { PlanEdit::from_raw(self.0.sample) }.set_flag(c"hatch", true);
+                return;
+            }
+            if vertices.len() < 3 || !self.on_dc() {
+                return;
+            }
+            if let Some(writer) = self.writer() {
+                let angle = match pattern {
+                    0 | 4 => 0.,
+                    1 => std::f64::consts::FRAC_PI_2,
+                    2 => std::f64::consts::FRAC_PI_4,
+                    _ => -std::f64::consts::FRAC_PI_4,
+                };
+                writer.pattern(
+                    vertices,
+                    ink,
+                    angle,
+                    8. / tool_zoom(),
+                    matches!(pattern, 4 | 5),
+                );
+                return;
+            }
+            let Some(brush) = DrawingObject::hatch_brush(pattern, display_color(self.0, ink))
+            else {
+                return;
+            };
+            let mut small = [tagPOINT::default(); 96];
+            let mut large;
+            let pixels = if vertices.len() <= small.len() {
+                &mut small[..vertices.len()]
+            } else {
+                large = vec![tagPOINT::default(); vertices.len()];
+                &mut large[..]
+            };
+            for (slot, &p) in pixels.iter_mut().zip(vertices) {
+                *slot = pixel(p);
+            }
+            // SAFETY: the DC belongs to this pass. The brush is deselected
+            // before it is released and the slice stays live throughout.
+            unsafe { fill_pixels(self.0.dc, pixels, &brush) };
+        }
         pub(super) fn duct_hatch(
             &mut self,
             corners: &[V; 4],
@@ -5437,11 +5481,8 @@ impl ContourLabels {
     }
 }
 
-/// # Safety
-/// Draw is the live target for this plan pass. Its text and path helpers
-/// consume their inputs before returning.
-unsafe fn contour_line(
-    d: *mut Draw,
+fn contour_line(
+    canvas: &mut PlanCanvas<'_>,
     labels: &mut ContourLabels,
     line: &[V],
     z: f64,
@@ -5453,60 +5494,11 @@ unsafe fn contour_line(
         (0x95abb3, 1)
     };
     for run in stroke_runs(line) {
-        unsafe { path(d, run, false, ink, u32::MAX, width) }
+        canvas.path(run, false, ink, u32::MAX, width);
     }
-    labels.place(line, z, primary, ink, |mid, label, size, color, angle| {
-        // SAFETY: the caption borrows the terminated label synchronously.
-        unsafe { rotated_caption(d, mid, label.as_ptr().cast_mut(), size, color, angle) }
+    labels.place(line, z, primary, ink, |p, text, size, color, angle| {
+        canvas.caption(p, text, size, color, angle, false, false, false, 6);
     });
-}
-
-unsafe fn hatch_polygon(d: *mut Draw, vertices: &[V], pattern: i32, c: u32) {
-    if !(*d).sample.is_null() {
-        setbool((*d).sample, c"hatch".as_ptr().cast_mut(), true);
-        return;
-    }
-    if vertices.len() < 3 || (*d).dc.is_null() {
-        return;
-    }
-    if let Some(writer) = (*d).writer.as_mut() {
-        let angle: f64 = if pattern == 4 || pattern == 0 {
-            0.0f64
-        } else {
-            (if pattern == 1 {
-                (3.141592653589793f64 / 2.0f64)
-            } else {
-                (if pattern == 2 {
-                    (3.141592653589793f64 * 0.25f64)
-                } else {
-                    ((-3.141592653589793f64) * 0.25f64)
-                })
-            })
-        };
-        writer.pattern(
-            vertices,
-            c,
-            angle,
-            8.0f64 / tool_zoom(),
-            pattern == 5 || pattern == 4,
-        );
-        return;
-    }
-    let mut small = [tagPOINT::default(); 96];
-    let mut large;
-    let pixels = if vertices.len() <= small.len() {
-        &mut small[..vertices.len()]
-    } else {
-        large = vec![tagPOINT::default(); vertices.len()];
-        &mut large[..]
-    };
-    for (slot, &point) in pixels.iter_mut().zip(vertices) {
-        *slot = pixel(point);
-    }
-    let Some(brush) = DrawingObject::hatch_brush(pattern, display_color(&*d, c)) else {
-        return;
-    };
-    fill_pixels((*d).dc, pixels, &brush);
 }
 
 /// The caller supplies a live DC on this thread. Restore its previous
@@ -5523,483 +5515,292 @@ unsafe fn fill_pixels(dc: *mut c_void, pixels: &mut [tagPOINT], brush: &DrawingO
     }
 }
 
-unsafe fn elevation_mark(d: *mut Draw, p: V, radius: f64, c: u32, reference: bool) {
-    let mut ring: [V; 16] = [V::default(); 16];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[V; 16]>() / size_of::<V>()) as i32)) {
-            ring[i as usize] = add(
-                p,
-                rotate(
-                    v(radius, 0.0f64),
-                    ((2.0f64 * 3.141592653589793f64 * (i as f64))
-                        / (((size_of::<[V; 16]>() / size_of::<V>()) as i32) as f64)),
-                ),
-            );
-            i += 1;
-        }
+fn elevation_mark(canvas: &mut PlanCanvas<'_>, p: V, radius: f64, ink: u32, reference: bool) {
+    let ring = site_marker::<16>(p, radius);
+    let fill = if reference {
+        u32::MAX
+    } else {
+        PALETTE.get().background
+    };
+    canvas.closed(&ring, ink, fill, if reference { 2 } else { 1 });
+    let axis = v(radius * 1.7, 0.);
+    for u in [axis, perp(axis)] {
+        canvas.line(sub(p, u), add(p, u), ink, 1);
     }
-    path(
-        d,
-        &ring,
-        true,
-        c,
-        if (reference as i32) != 0 {
-            4294967295u32
-        } else {
-            PALETTE.get().background
-        },
-        if (reference as i32) != 0 { 2 } else { 1 },
-    );
-    let u: V = v(radius * 1.7f64, 0.0f64);
-    segment(d, sub(p, u), add(p, u), c, 1);
-    segment(d, sub(p, perp(u)), add(p, perp(u)), c, 1);
 }
 
-unsafe fn modifier_plan(d: *mut Draw, o: *mut Json, q: *mut V, n: i32) {
-    if n < 3 {
+fn modifier_caption(drawing: PlanRef<'_>, item: PlanRef<'_>) -> CString {
+    let caption = match item.text(c"kind").to_bytes() {
+        b"hole" => return c"Terrain Hole".to_owned(),
+        b"flat" if item.field(c"elevation").kind() == NUMBER => {
+            format!("Flat {}", plan_length_text(drawing, item.num(c"elevation")))
+        }
+        b"flat" => return c"Flat".to_owned(),
+        kind => {
+            let prefix = match kind {
+                b"hill" => "Hill +",
+                b"valley" => "Valley -",
+                b"raised" => "Raised +",
+                _ => "Lowered -",
+            };
+            format!(
+                "{prefix}{}",
+                plan_length_text(drawing, item.num(c"height").abs())
+            )
+        }
+    };
+    CString::new(caption).unwrap_or_default()
+}
+
+fn terrain_label_size() -> i32 {
+    px(clamp(6. * tool_zoom(), 10., 96.))
+}
+
+fn modifier_plan(
+    canvas: &mut PlanCanvas<'_>,
+    drawing: PlanRef<'_>,
+    row: PlanRef<'_>,
+    path: &mut [V],
+) {
+    if path.len() < 3 {
         return;
     }
-    let hole: bool = is(o, c"kind".as_ptr().cast_mut(), c"hole".as_ptr().cast_mut());
-    let flat: bool = is(o, c"kind".as_ptr().cast_mut(), c"flat".as_ptr().cast_mut());
-    let hill: bool = is(o, c"kind".as_ptr().cast_mut(), c"hill".as_ptr().cast_mut());
-    let valley: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"valley".as_ptr().cast_mut(),
-    );
-    let col: u32 = rgb(9069104u32);
-    let center: V = if !get(o, c"c".as_ptr().cast_mut()).is_null() {
-        pt(o, c"c".as_ptr().cast_mut())
+    let hole = row.is(c"kind", c"hole");
+    let ink = rgb(9069104);
+    let center = if row.has(c"c") {
+        row.point(c"c")
     } else {
-        polygon_label(q, n, ring_area(q, n))
+        crate::geometry::label_point(path, outline_area(path))
     };
-    let dash: i32 = (*d).dash;
-    (*d).dash = if (hole as i32) != 0 { 0 } else { 4 };
-    path(
-        d,
-        raw_slice(q, n),
-        true,
-        col,
-        blend_color(
-            PALETTE.get().background,
-            col,
-            if (hole as i32) != 0 { 0.1f64 } else { 0.06f64 },
-        ),
-        1,
-    );
-    (*d).dash = dash;
+    let background = PALETTE.get().background;
+    let fill = blend_color(background, ink, if hole { 0.1 } else { 0.06 });
+    canvas.with_dash(if hole { 0 } else { 4 }, |c| c.polygon(path, ink, fill));
     if hole {
-        hatch_polygon(
-            d,
-            raw_slice(q, n),
-            3,
-            blend_color(PALETTE.get().background, col, 0.4f64),
-        );
-    } else if ((hill as i32) != 0 || (valley as i32) != 0) && !(*d).dc.is_null() {
-        {
-            let mut i: i32 = 0;
-            while i < 2 {
-                {
-                    let scale: f64 = if i != 0 { 0.5f64 } else { 0.66f64 };
-                    // SAFETY: the caller owns these n points and nothing else
-                    // reads them until the borrow ends on this line.
-                    scale_about(raw_slice_mut(q, n), center, scale);
-                    path(d, raw_slice(q, n), true, col, 4294967295u32, 1);
-                }
-                i += 1;
-            }
+        canvas.hatch_polygon(path, 3, blend_color(background, ink, 0.4));
+    } else if canvas.on_dc() && matches!(row.text(c"kind").to_bytes(), b"hill" | b"valley") {
+        for scale in [0.66, 0.5] {
+            scale_about(path, center, scale);
+            canvas.polygon(path, ink, u32::MAX);
         }
     }
-    let mut z: [i8; 64] = [0; 64];
-    let mut label: [i8; 100] = [0; 100];
-    if !hole
-        && (!flat
-            || (!get(o, c"elevation".as_ptr().cast_mut()).is_null()
-                && (*get(o, c"elevation".as_ptr().cast_mut())).kind == NUMBER))
-    {
-        plan_length(
-            &raw mut z as *mut i8,
-            if (flat as i32) != 0 {
-                num(o, c"elevation".as_ptr().cast_mut())
-            } else {
-                fabs(num(o, c"height".as_ptr().cast_mut()))
-            },
-            plan(),
-        );
-    }
-    let name: *mut i8 = if (hole as i32) != 0 {
-        c"Terrain Hole".as_ptr().cast_mut()
-    } else {
-        (if (flat as i32) != 0 {
-            c"Flat".as_ptr().cast_mut()
-        } else {
-            (if (hill as i32) != 0 {
-                c"Hill".as_ptr().cast_mut()
-            } else {
-                (if (valley as i32) != 0 {
-                    c"Valley".as_ptr().cast_mut()
-                } else {
-                    (if (is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"raised".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    {
-                        c"Raised".as_ptr().cast_mut()
-                    } else {
-                        c"Lowered".as_ptr().cast_mut()
-                    })
-                })
-            })
-        })
-    };
-    snprintf(
-        &raw mut label as *mut i8,
-        size_of::<[i8; 100]>(),
-        c"%s%s%s%s".as_ptr().cast_mut(),
-        name,
-        if (*(&raw mut z as *mut i8) as i32) != 0 {
-            c" ".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        if (flat as i32) != 0 || (hole as i32) != 0 {
-            c"".as_ptr().cast_mut()
-        } else {
-            (if (hill as i32) != 0
-                || (is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"raised".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-            {
-                c"+".as_ptr().cast_mut()
-            } else {
-                c"-".as_ptr().cast_mut()
-            })
-        },
-        &raw mut z as *mut i8,
-    );
-    styled_caption(
-        d,
+    canvas.caption(
         center,
-        &raw mut label as *mut i8,
-        px(clamp(6.0f64 * tool_zoom(), 10.0f64, 96.0f64)),
-        col,
-        0.0f64,
+        &modifier_caption(drawing, row),
+        terrain_label_size(),
+        ink,
+        0.,
         false,
         true,
         true,
+        6,
     );
 }
 
-unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
-    if t.is_null() || (*t).kind != OBJECT {
+fn terrain_outline(canvas: &mut PlanCanvas<'_>, terrain: PlanRef<'_>, bounds: Bounds) {
+    let saved = terrain.field(c"perimeter");
+    let outline;
+    let vertices = if saved.count() >= 3 {
+        outline = outline_points(saved);
+        outline.as_slice()
+    } else if bounds.valid {
+        &[
+            bounds.lo,
+            v(bounds.hi.x, bounds.lo.y),
+            bounds.hi,
+            v(bounds.lo.x, bounds.hi.y),
+        ]
+    } else {
+        return;
+    };
+    let color = |key: &CStr, fallback| {
+        rgb(parse_color(terrain.text(key).to_bytes(), true).unwrap_or(fallback))
+    };
+    let ink = color(c"lineColor", 6387527);
+    let fill = if canvas.on_dc() && terrain.option(c"fill", true) {
+        blend_color(PALETTE.get().background, color(c"fillColor", 6391611), 0.12)
+    } else {
+        u32::MAX
+    };
+    let weight = clamp(terrain.number(c"lineWeight", 2.), 1., 12.) as i32;
+    let dash = match terrain.text(c"linePattern").to_bytes() {
+        b"solid" => 0,
+        b"dashed" => 1,
+        _ => 3,
+    };
+    canvas.with_dash(dash, |c| c.closed(vertices, ink, fill, weight));
+    if terrain.flag(c"showLabel") {
+        let offset = 24. + 12. / tool_zoom();
+        let label = terrain.text(c"labelText");
+        canvas.label(
+            add(bounds.lo, v(offset, offset)),
+            if label.is_empty() { c"Terrain" } else { label },
+            13,
+            ink,
+        );
+    }
+}
+
+fn terrain_feature_plan(
+    canvas: &mut PlanCanvas<'_>,
+    drawing: PlanRef<'_>,
+    group: &CStr,
+    row: PlanRef<'_>,
+) {
+    let modifier = group == c"modifiers";
+    let closed = modifier || row.flag(c"closed");
+    let mut points = path_points(row, closed);
+    let radius = row.num(c"r");
+    if row.has(c"c") && radius > 0. {
+        points.extend(site_marker::<48>(row.point(c"c"), radius));
+    }
+    if modifier {
+        modifier_plan(canvas, drawing, row, &mut points);
         return;
     }
-    let per: *mut Json = get(t, c"perimeter".as_ptr().cast_mut());
-    let b: Bounds = site_perimeter_bounds(plan());
-    let mut c: u32 = rgb(color(text(t, c"lineColor".as_ptr().cast_mut()), 6387527u32));
-    let cleared: bool = flag(t, c"cleared".as_ptr().cast_mut());
-    let mut box_: [V; 4] = [b.lo, v(b.hi.x, b.lo.y), b.hi, v(b.lo.x, b.hi.y)];
-    let show: bool = object_visible(plan(), t, c"terrain".as_ptr().cast_mut(), false);
-    if (show as i32) != 0 && (count(per) >= 3 || (b.valid as i32) != 0) {
-        let mut outline;
-        let vertices = if count(per) >= 3 {
-            outline = points(per);
-            outline.as_mut_slice()
-        } else {
-            &mut box_[..]
-        };
-        let q = vertices.as_mut_ptr();
-        let n = vertices.len() as i32;
-        owner(d, t);
-        let dash: i32 = (*d).dash;
-        (*d).dash = if (is(
-            t,
-            c"linePattern".as_ptr().cast_mut(),
-            c"solid".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            0
-        } else {
-            (if (is(
-                t,
-                c"linePattern".as_ptr().cast_mut(),
-                c"dashed".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                1
-            } else {
-                3
-            })
-        };
-        let mut fill: u32 = 4294967295u32;
-        if !(*d).dc.is_null() && (option(t, c"fill".as_ptr().cast_mut(), true) as i32) != 0 {
-            fill = blend_color(
-                PALETTE.get().background,
-                rgb(color(text(t, c"fillColor".as_ptr().cast_mut()), 6391611u32)),
-                0.12f64,
-            );
+    if points.len() < 2 {
+        return;
+    }
+    let ink = rgb(7031334);
+    let path = SitePath::Points(&points);
+    let total = path.length(closed);
+    let fill = if closed {
+        blend_color(PALETTE.get().background, ink, 0.06)
+    } else {
+        u32::MAX
+    };
+    let split = group == c"breaks";
+    canvas.with_dash(if split { 2 } else { 3 }, |c| {
+        c.path(&points, closed, ink, fill, if split { 2 } else { 1 })
+    });
+    if !split {
+        let (pos, mut u) = path.at(closed, total / 2.);
+        if u.x < 0. {
+            u = mul(u, -1.);
         }
-        path(
-            d,
-            raw_slice(q, n),
+        let caption =
+            CString::new(plan_length_text(drawing, row.num(c"z")).as_bytes()).unwrap_or_default();
+        canvas.caption(
+            pos,
+            &caption,
+            terrain_label_size(),
+            ink,
+            atan2(u.y, u.x),
             true,
-            c,
-            fill,
-            clamp(
-                number(t, c"lineWeight".as_ptr().cast_mut(), 2.0f64),
-                1.0f64,
-                12.0f64,
-            ) as i32,
+            false,
+            true,
+            6,
         );
-        (*d).dash = dash;
-        if flag(t, c"showLabel".as_ptr().cast_mut()) {
-            let pos: V = add(
-                b.lo,
-                v(
-                    24.0f64 + 12.0f64 / tool_zoom(),
-                    24.0f64 + 12.0f64 / tool_zoom(),
-                ),
-            );
-            caption(
-                d,
-                pos,
-                if (*text(t, c"labelText".as_ptr().cast_mut()) as i32) != 0 {
-                    text(t, c"labelText".as_ptr().cast_mut())
-                } else {
-                    c"Terrain".as_ptr().cast_mut()
-                },
-                13,
-                c,
-            );
+    } else if canvas.on_dc() {
+        let marks = clamp(floor(total / fmax(36., 30. / tool_zoom())), 1., 2048.) as i32;
+        for j in 0..=marks {
+            let (pos, dir) = path.at(false, total * f64::from(j) / f64::from(marks));
+            let u = mul(perp(dir), 4. / tool_zoom());
+            canvas.line(sub(pos, u), add(pos, u), ink, 1);
+        }
+    }
+}
+
+/// This draw pass pins the editor's plan, catalog and face graph. Picking
+/// and export keep the original owner for each mark, never its preview.
+unsafe fn terrain_plan(d: &mut Draw, lookup: SurfaceLookup<'_>) {
+    let drawing = lookup.plan;
+    let terrain = drawing.field(c"terrain");
+    if terrain.kind() != OBJECT {
+        return;
+    }
+    let cleared = terrain.flag(c"cleared");
+    let show = item_visible(drawing, c"terrain", terrain, c"terrain", false);
+    if show {
+        let bounds = site_extent(lookup.library, drawing, true);
+        if terrain.field(c"perimeter").count() >= 3 || bounds.valid {
+            let mut canvas = unsafe { PlanCanvas::for_owner(d, terrain, None) };
+            terrain_outline(&mut canvas, terrain, bounds);
         }
     }
     if !cleared
-        && !(*d).dc.is_null()
-        && (option(t, c"showContours".as_ptr().cast_mut(), true) as i32) != 0
-        && (visible(plan(), c"contours".as_ptr().cast_mut(), false) as i32) != 0
+        && !d.dc.is_null()
+        && terrain.option(c"showContours", true)
+        && layer_visible(drawing, c"contours", false)
     {
-        owner_layer(d, null_mut::<Json>(), Some(c"contours"));
-        (*d).selected = false;
-        let units = plan_units(PlanRef::from_raw(plan()));
-        let mut labels = ContourLabels::new(PlanRef::from_raw(t), units);
-        if let Some(ground) = acquire_terrain(PlanRef::from_raw(plan())) {
-            let dash = (*d).dash;
-            (*d).dash = 0;
-            visit_contours(ground.as_ptr(), t, units, |points, z, primary| {
-                contour_line(d, &mut labels, points, z, primary);
+        let mut canvas = unsafe { PlanCanvas::for_owner(d, PlanRef::empty(), Some(c"contours")) };
+        let units = plan_units(drawing);
+        let mut labels = ContourLabels::new(terrain, units);
+        if let Some(field) = unsafe { acquire_terrain(drawing) } {
+            canvas.with_selection(false, |c| {
+                c.with_dash(0, |c| {
+                    field.visit_contours(terrain, units, |path, z, major| {
+                        contour_line(c, &mut labels, path, z, major)
+                    });
+                })
             });
-            (*d).dash = dash;
         }
     }
     if !show {
         return;
     }
-    let mut groups: [*mut i8; 3] = [
-        c"modifiers".as_ptr().cast_mut(),
-        c"lines".as_ptr().cast_mut(),
-        c"breaks".as_ptr().cast_mut(),
-    ];
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let list: *mut Json = get(t, groups[k as usize]);
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(list) {
-                        {
-                            let o: *mut Json = at(list, i);
-                            if !object_visible(plan(), o, c"terrain".as_ptr().cast_mut(), false) {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            owner(d, o);
-                            let closed: bool =
-                                k == 0 || (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0;
-                            let pts: *mut Json = site_path(o, closed);
-                            if !get(o, c"c".as_ptr().cast_mut()).is_null()
-                                && num(o, c"r".as_ptr().cast_mut()) > 0.0f64
-                            {
-                                {
-                                    let mut j: i32 = 0;
-                                    while j < 48 {
-                                        push(
-                                            pts,
-                                            point(add(
-                                                pt(o, c"c".as_ptr().cast_mut()),
-                                                rotate(
-                                                    v(num(o, c"r".as_ptr().cast_mut()), 0.0f64),
-                                                    (2.0f64 * 3.141592653589793f64 * (j as f64))
-                                                        / 48.0f64,
-                                                ),
-                                            )),
-                                        );
-                                        j += 1;
-                                    }
-                                }
-                            }
-                            let mut q = points(pts);
-                            let n: i32 = count(pts);
-                            let col: u32 = rgb(7031334u32);
-                            if k == 0 {
-                                modifier_plan(d, o, q.as_mut_ptr(), n);
-                            } else if n >= 2 {
-                                let total: f64 = site_path_length(pts, closed);
-                                let dash: i32 = (*d).dash;
-                                (*d).dash = if k == 2 { 2 } else { 3 };
-                                path(
-                                    d,
-                                    vertex_prefix(&q, n),
-                                    closed,
-                                    col,
-                                    if (closed as i32) != 0 {
-                                        blend_color(PALETTE.get().background, col, 0.06f64)
-                                    } else {
-                                        4294967295u32
-                                    },
-                                    if k == 2 { 2 } else { 1 },
-                                );
-                                (*d).dash = dash;
-                                if k == 1 {
-                                    let mut dir: V = V::default();
-                                    let pos: V =
-                                        site_path_at(pts, closed, total / 2.0f64, &raw mut dir);
-                                    let mut label: [i8; 64] = [0; 64];
-                                    plan_length(
-                                        &raw mut label as *mut i8,
-                                        num(o, c"z".as_ptr().cast_mut()),
-                                        plan(),
-                                    );
-                                    if dir.x < 0.0f64 {
-                                        dir = mul(dir, -1i32 as f64);
-                                    }
-                                    styled_caption(
-                                        d,
-                                        pos,
-                                        &raw mut label as *mut i8,
-                                        px(clamp(6.0f64 * tool_zoom(), 10.0f64, 96.0f64)),
-                                        col,
-                                        atan2(dir.y, dir.x),
-                                        true,
-                                        false,
-                                        true,
-                                    );
-                                } else if !(*d).dc.is_null() {
-                                    let m: i32 = clamp(
-                                        floor(total / fmax(36.0f64, 30.0f64 / tool_zoom())),
-                                        1.0f64,
-                                        2048.0f64,
-                                    ) as i32;
-                                    {
-                                        let mut j: i32 = 0;
-                                        while j <= m {
-                                            {
-                                                let mut dir: V = V::default();
-                                                let pos: V = site_path_at(
-                                                    pts,
-                                                    false,
-                                                    (total * (j as f64)) / (m as f64),
-                                                    &raw mut dir,
-                                                );
-                                                let u: V = mul(perp(dir), 4.0f64 / tool_zoom());
-                                                segment(d, sub(pos, u), add(pos, u), col, 1);
-                                            }
-                                            j += 1;
-                                        }
-                                    }
-                                }
-                            }
-
-                            drop(pts);
-                        }
-                        i += 1;
-                    }
-                }
+    for group in [c"modifiers", c"lines", c"breaks"] {
+        for row in terrain.field(group).children() {
+            if !item_visible(drawing, group, row, c"terrain", false) {
+                continue;
             }
-            k += 1;
+            let mut canvas = unsafe { PlanCanvas::for_owner(d, row, None) };
+            terrain_feature_plan(&mut canvas, drawing, group, row);
         }
     }
-    let pts: *mut Json = get(t, c"points".as_ptr().cast_mut());
-    c = rgb(7031334u32);
-    {
-        let mut i: i32 = 0;
-        'cycle5: while i < count(pts) {
+    let samples = terrain.field(c"points");
+    let ink = rgb(7031334);
+    let zoom = tool_zoom();
+    for sample in samples.children() {
+        let pos = sample.point(c"p");
+        if !d.dc.is_null() {
+            let p = screen(pos);
+            if p.x < -100.
+                || p.y < -30.
+                || p.x > f64::from(app().width.get()) + 100.
+                || p.y > f64::from(app().height.get()) + 30.
             {
-                let sample: *mut Json = at(pts, i);
-                let pos: V = pt(sample, c"p".as_ptr().cast_mut());
-                if !(*d).dc.is_null() {
-                    let screen0: V = screen(pos);
-                    if (screen0.x < (-100i32 as f64)
-                        || screen0.y < (-30i32 as f64)
-                        || screen0.x > ((app().width.get() + 100) as f64)
-                        || screen0.y > ((app().height.get() + 30) as f64))
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle5;
-                        }
-                    }
-                }
-                owner(d, sample);
-                let r: f64 = 5.0f64 / tool_zoom();
-                elevation_mark(d, pos, r, c, false);
-                if (count(pts) < 800 || ((*d).selected as i32) != 0 || tool_zoom() > 4.0f64) {
-                    let mut s: [i8; 64] = [0; 64];
-                    plan_length(
-                        &raw mut s as *mut i8,
-                        num(sample, c"z".as_ptr().cast_mut()),
-                        plan(),
-                    );
-                    caption(
-                        d,
-                        add(pos, v(0.0f64, (-13i32 as f64) / tool_zoom())),
-                        &raw mut s as *mut i8,
-                        12,
-                        c,
-                    );
-                }
+                continue;
             }
-            i += 1;
+        }
+        let mut canvas = unsafe { PlanCanvas::for_owner(d, sample, None) };
+        elevation_mark(&mut canvas, pos, 5. / zoom, ink, false);
+        if samples.count() < 800 || canvas.selected() || zoom > 4. {
+            let label = CString::new(plan_length_text(drawing, sample.num(c"z")).as_bytes())
+                .unwrap_or_default();
+            canvas.label(add(pos, v(0., -13. / zoom)), &label, 12, ink);
         }
     }
-    if !(*d).dc.is_null() && (selected(t) as i32) != 0 && !cleared && !app().printing.get() {
-        let terrain = PlanRef::from_raw(t);
-        let manual = !terrain.field(c"refPoint").is_null();
+    if !d.dc.is_null() && selected(terrain.as_ptr().cast_mut()) && !cleared && !app().printing.get()
+    {
+        let manual = terrain.has(c"refPoint");
         let reference = if manual {
-            Some(terrain.field(c"refPoint").xy())
+            Some(terrain.point(c"refPoint"))
         } else {
-            acquire_terrain(PlanRef::from_raw(plan())).map(|field| field.view().reference)
+            unsafe { acquire_terrain(drawing) }.map(|field| field.view().reference)
         };
         if let Some(pos) = reference {
-            (*d).selected = false;
-            let r: f64 = 6.0f64 / tool_zoom();
-            let ink: u32 = rgb(12730636u32);
-            elevation_mark(d, pos, r, ink, true);
-            styled_caption(
-                d,
-                add(pos, v(0.0f64, (-3.1f64) * r)),
-                if (manual as i32) != 0 {
-                    c"Reference Point".as_ptr().cast_mut()
-                } else {
-                    c"Reference Point (automatic)".as_ptr().cast_mut()
-                },
-                11,
-                ink,
-                0.0f64,
-                false,
-                false,
-                true,
-            );
+            let radius = 6. / zoom;
+            let ink = rgb(12730636);
+            let text = if manual {
+                c"Reference Point"
+            } else {
+                c"Reference Point (automatic)"
+            };
+            let mut canvas = unsafe { PlanCanvas::bind(d) };
+            canvas.with_selection(false, |c| {
+                elevation_mark(c, pos, radius, ink, true);
+                c.caption(
+                    add(pos, v(0., -3.1 * radius)),
+                    text,
+                    11,
+                    ink,
+                    0.,
+                    false,
+                    false,
+                    true,
+                    6,
+                );
+            });
         }
     }
 }
@@ -6039,11 +5840,11 @@ fn parcel_label(points: &[V], homes: &[&[V]], area: f64, space: f64) -> V {
     center
 }
 
-fn site_marker(center: V, radius: f64) -> [V; 12] {
+fn site_marker<const N: usize>(center: V, radius: f64) -> [V; N] {
     std::array::from_fn(|i| {
         add(
             center,
-            rotate(v(radius, 0.), std::f64::consts::TAU * i as f64 / 12.),
+            rotate(v(radius, 0.), std::f64::consts::TAU * i as f64 / N as f64),
         )
     })
 }
@@ -6120,7 +5921,11 @@ fn property_plan(
     }
     let (scale, suffix) = parcel_units(metric);
     for (i, (a, b)) in ring_sides(&points).enumerate() {
-        canvas.polygon(&site_marker(a, 3.2 / zoom), ink, PALETTE.get().background);
+        canvas.polygon(
+            &site_marker::<12>(a, 3.2 / zoom),
+            ink,
+            PALETTE.get().background,
+        );
         if i + 1 == points.len() && !closed {
             break;
         }
@@ -6276,7 +6081,7 @@ fn fence_plan(canvas: &mut PlanCanvas<'_>, item: PlanRef<'_>) {
             2.2 / tool_zoom(),
         );
         if chain || split {
-            canvas.polygon(&site_marker(a, size / 2.), ink, ink);
+            canvas.polygon(&site_marker::<12>(a, size / 2.), ink, ink);
         } else {
             let post = footprint_points(a, atan2(post.dir.y, post.dir.x), size, size);
             canvas.polygon(&post, ink, ink);
@@ -6333,7 +6138,7 @@ unsafe fn site_plan(d: &mut Draw) {
     {
         return;
     }
-    unsafe { terrain_plan(d, drawing.field(c"terrain").as_ptr().cast_mut()) };
+    unsafe { terrain_plan(d, lookup) };
     let faces = unsafe { FaceView::from_raw(app().faces.as_ptr()) };
     let profiles = RoomProfiles::new(lookup.library, lookup.loaded, drawing);
     let homes: Vec<_> = if drawing.field(c"propertyLines").count() > 0 {
@@ -9983,8 +9788,7 @@ unsafe fn draw_all(d: *mut Draw) {
                             })
                         };
                         owner_layer(d, null_mut::<Json>(), Some(c"wall-hatching"));
-                        hatch_polygon(
-                            d,
+                        PlanCanvas::bind(&mut *d).hatch_polygon(
                             &q,
                             pattern,
                             ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
@@ -13040,36 +12844,19 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             } else if app().handle.get() == GRIP_SITE_REFERENCE {
                 dashed(&raw mut d, a, b, PALETTE.get().line);
                 elevation_mark(
-                    &raw mut d,
+                    &mut PlanCanvas::bind(&mut d),
                     b,
                     6.0f64 / tool_zoom(),
                     PALETTE.get().line,
                     true,
                 );
             } else if app().handle.get() == GRIP_SITE_RADIUS {
-                let radius: f64 = clamp(
-                    round(dist(b, pt(app().sel.get(), c"c".as_ptr().cast_mut()))),
-                    6.0f64,
-                    1000000.0f64,
-                );
-                let mut q: [V; 48] = [V::default(); 48];
-                let center: V = pt(app().sel.get(), c"c".as_ptr().cast_mut());
-                {
-                    let mut i: i32 = 0;
-                    while (i < ((size_of::<[V; 48]>() / size_of::<V>()) as i32)) {
-                        q[i as usize] = add(
-                            center,
-                            rotate(
-                                v(radius, 0.0f64),
-                                ((2.0f64 * 3.141592653589793f64 * (i as f64))
-                                    / (((size_of::<[V; 48]>() / size_of::<V>()) as i32) as f64)),
-                            ),
-                        );
-                        i += 1;
-                    }
-                }
-                path(&raw mut d, &q, true, PALETTE.get().line, 4294967295u32, 2);
-                PlanCanvas::bind(&mut d).dimension(drawing, center, q[0], 0.0f64);
+                let center = selected_item.point(c"c");
+                let radius = clamp(round(dist(b, center)), 6., 1000000.);
+                let path = site_marker::<48>(center, radius);
+                let mut canvas = PlanCanvas::bind(&mut d);
+                canvas.closed(&path, PALETTE.get().line, u32::MAX, 2);
+                canvas.dimension(drawing, center, path[0], 0.);
             } else if drag.handle > GRIP_MOVE && drag.handle < GRIP_END {
                 if let Some(mut draft) = selected_item.duplicate() {
                     if drag
