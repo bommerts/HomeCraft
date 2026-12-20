@@ -2187,79 +2187,6 @@ unsafe fn restore_cam(o: *mut Json) {
     }
 }
 
-unsafe fn save(save_as: bool) -> bool {
-    if !finish_measure(true, true) {
-        return false;
-    }
-    let current = DrawingPath::current(&app());
-    let path = if save_as || current.is_empty() {
-        let Some(path) = choose_drawing(SAVE_AS, &current) else {
-            return false;
-        };
-        path
-    } else {
-        current
-    };
-    if !path.allowed_target() {
-        notice(wide_ptr!(
-            "Chief Architect .plan files are import-only. Choose a .house file to save your work."
-        ));
-        return false;
-    }
-    let result: i32 = save_with_archive(
-        path.as_ptr(),
-        app().current_snapshot().map_or(null_mut(), |s| s.json),
-        null_mut::<_SYSTEMTIME>(),
-    );
-    if result == SAVE_ERROR {
-        notice(wide_ptr!(
-            "Unable to save the plan. The existing file was left in place."
-        ));
-        return false;
-    }
-    path.store(&app());
-    remember_drawing(&path);
-    mark_saved(app().doc.as_ptr());
-    recovery_close(true);
-    update_ui();
-    if result == SAVE_NO_ARCHIVE {
-        notice(wide_ptr!("The plan was saved, but Windows could not finish updating its backup. Check the archive folder and available disk space."));
-    } else if result == SAVE_ARCHIVE_FULL
-        && (option(
-            app().prefs.get(),
-            c"autoArchiveWarning".as_ptr().cast_mut(),
-            true,
-        ) as i32)
-            != 0
-    {
-        notice(wide_ptr!("The plan was saved. Its archive is at the backup limit. New dated copies replace the oldest ones."));
-    }
-    return true;
-}
-
-unsafe fn proceed() -> bool {
-    finish_cost_edit();
-    walker_stop();
-    if !finish_measure(true, true) {
-        return false;
-    }
-    preview_stop();
-    solar_stop();
-    vr_stop();
-    walk_stop();
-    views_finish();
-    if !dirty(app().doc.as_ptr()) {
-        return true;
-    }
-    let answer: i32 = native_prompt(
-        app().main.get(),
-        wide_ptr!("Save changes to the current plan?"),
-        wide_ptr!("Open Architect"),
-        (3 | 32) as u32,
-    );
-    return answer == 7 || (answer == 6 && (save(false) as i32) != 0);
-}
-
 unsafe fn replace_plan(p: *mut Json, path: &DrawingPath, recovered: bool) -> bool {
     if p.is_null() {
         notice(wide_ptr!(
@@ -2344,7 +2271,7 @@ pub unsafe extern "C" fn install_plan(p: *mut Json, path: *mut u16, recovered: b
 }
 
 unsafe fn install_drawing(p: *mut Json, path: &DrawingPath, recovered: bool) -> bool {
-    if !p.is_null() && !proceed() {
+    if !p.is_null() && !prepare_to_close_drawing() {
         drop(p);
         return false;
     }
@@ -2426,7 +2353,7 @@ unsafe fn open_path(path: &DrawingPath) -> bool {
         fit_plan();
         return true;
     } else {
-        return proceed() && replace_plan(read_plan(path.as_ptr()), path, false);
+        return prepare_to_close_drawing() && replace_plan(read_plan(path.as_ptr()), path, false);
     }
     return false;
 }
@@ -2590,7 +2517,7 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
                 return;
             }
             SAVE_PLAN | SAVE_AS => {
-                save(cmd == SAVE_AS);
+                save_drawing(cmd == SAVE_AS);
                 return;
             }
             RECOVER => {
@@ -3716,7 +3643,7 @@ unsafe extern "C" fn main_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
                 // Save prompts dispatch nested messages. A second WM_CLOSE
                 // cannot dispose the windows while the first is still using them.
                 DESKTOP_PHASE.set(Phase::Closing);
-                if proceed() {
+                if prepare_to_close_drawing() {
                     save_position(h);
                     recovery_close(true);
                     KillTimer(h, 1u64);

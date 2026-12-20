@@ -729,6 +729,191 @@ pub unsafe extern "C" fn read_plan(path: *mut u16) -> *mut Json {
     read_json_file(unsafe { wide_units(path) }).map_or(null_mut(), json::Owned::into_raw)
 }
 
+/// A Windows file prompt can run more editor code before returning. Keep
+/// identities and a content stamp only, including edits outside undo history.
+pub(crate) struct FileMark {
+    drawing: DrawingMark,
+    history: HistoryPosition,
+    path: DrawingPath,
+    saved: u64,
+    stamp: u64,
+}
+
+impl FileMark {
+    /// # Safety
+    /// The editor owns a live drawing and its current history.
+    pub(crate) unsafe fn capture() -> Option<Self> {
+        let drawing = DrawingMark::capture()?;
+        let doc = app().doc.get();
+        Some(Self {
+            drawing,
+            history: HistoryPosition::read(&doc)?,
+            path: DrawingPath::current(&app()),
+            saved: doc.saved,
+            stamp: unsafe { PlanRef::from_raw(doc.plan) }.stamp(0),
+        })
+    }
+
+    /// # Safety
+    /// The current document must be readable. Never follow the old root.
+    unsafe fn same_contents(&self) -> bool {
+        self.drawing.current()
+            && self.history.active()
+            && unsafe { PlanRef::from_raw(app().doc.get().plan) }.stamp(0) == self.stamp
+    }
+
+    /// # Safety
+    /// The current document must be readable after returning from the host.
+    pub(crate) unsafe fn current(&self) -> bool {
+        (unsafe { self.same_contents() })
+            && app().doc.get().saved == self.saved
+            && DrawingPath::current(&app()).units() == self.path.units()
+    }
+}
+
+/// Hold one command across nested dialogs. A save requested by the close
+/// prompt uses this same guard. A second independent command cannot enter.
+pub(crate) struct FileAction {
+    _busy: EditorGuard,
+}
+
+impl FileAction {
+    pub(crate) fn begin() -> Option<Self> {
+        (on_editor_thread() && !editor_busy()).then(|| Self {
+            _busy: EditorGuard::enter(),
+        })
+    }
+
+    /// # Safety
+    /// The desktop and its services must be live until the command returns.
+    unsafe fn save(&self, save_as: bool) -> bool {
+        let instance = app().doc.get().instance;
+        // SAFETY: this is the outer editor command. Finish pending input
+        // before borrowing the current history or selecting a destination.
+        if !unsafe { finish_measure(true, true) } || app().doc.get().instance != instance {
+            return false;
+        }
+        let Some(before) = (unsafe { FileMark::capture() }) else {
+            return false;
+        };
+        let selected;
+        let path = if save_as || before.path.is_empty() {
+            let Some(path) = (unsafe { choose_drawing(SAVE_AS, &before.path) }) else {
+                return false;
+            };
+            if !unsafe { before.current() } {
+                return false;
+            }
+            selected = path;
+            &selected
+        } else {
+            &before.path
+        };
+        if !path.allowed_target() {
+            unsafe {
+                notice(wide_ptr!("Chief Architect .plan files are import-only. Choose a .house file to save your work."))
+            };
+            return false;
+        }
+        // SAFETY: copy the active history slot now. Windows can release or
+        // replace the original storage without affecting the bytes on disk.
+        let image = unsafe { app().doc.get().committed_drawing() };
+        let result = image
+            .as_ref()
+            .map_or(SAVE_ERROR, |image| save_archive(path, &image.text, None));
+        if result == SAVE_ERROR {
+            unsafe {
+                notice(wide_ptr!(
+                    "Unable to save the plan. The existing file was left in place."
+                ))
+            };
+            return false;
+        }
+        if !unsafe { before.current() } {
+            return false;
+        }
+        path.store(&app());
+        app().doc.update(|mut doc| {
+            doc.saved = before.history.selected_revision;
+            doc
+        });
+        // SAFETY: all inputs are independent of editor storage. Recheck
+        // contents after callbacks before allowing a pending close to continue.
+        unsafe {
+            remember_drawing(path);
+            recovery_close(true);
+            update_ui();
+        }
+        if result == SAVE_NO_ARCHIVE {
+            unsafe {
+                notice(wide_ptr!("The plan was saved, but Windows could not finish updating its backup. Check the archive folder and available disk space."))
+            };
+        } else if result == SAVE_ARCHIVE_FULL
+            && unsafe { PlanRef::from_raw(app().prefs.get()) }.option(c"autoArchiveWarning", true)
+        {
+            unsafe {
+                notice(wide_ptr!("The plan was saved. Its archive is at the backup limit. New dated copies replace the oldest ones."))
+            };
+        }
+        (unsafe { before.same_contents() })
+            && app().doc.get().saved == before.history.selected_revision
+            && DrawingPath::current(&app()).units() == path.units()
+    }
+
+    /// # Safety
+    /// The editor thread owns the live desktop. Finishing tools can create
+    /// an undo step, so capture the prompt state only after those changes.
+    unsafe fn proceed(&self) -> bool {
+        let instance = app().doc.get().instance;
+        unsafe {
+            finish_cost_edit();
+            walker_stop();
+            if !finish_measure(true, true) {
+                return false;
+            }
+            preview_stop();
+            solar_stop();
+            vr_stop();
+            walk_stop();
+            views_finish();
+        }
+        let doc = app().doc.get();
+        if doc.instance != instance || doc.current_step().is_none() {
+            return false;
+        }
+        if !doc.unsaved() {
+            return true;
+        }
+        let Some(before) = (unsafe { FileMark::capture() }) else {
+            return false;
+        };
+        let answer = unsafe {
+            native_prompt(
+                app().main.get(),
+                wide_ptr!("Save changes to the current plan?"),
+                wide_ptr!("Open Architect"),
+                3 | 32,
+            )
+        };
+        if !unsafe { before.current() } {
+            return false;
+        }
+        answer == 7 || (answer == 6 && unsafe { self.save(false) })
+    }
+}
+
+/// # Safety
+/// Call from a desktop command with a live drawing on the editor thread.
+pub unsafe fn save_drawing(save_as: bool) -> bool {
+    FileAction::begin().is_some_and(|action| unsafe { action.save(save_as) })
+}
+
+/// # Safety
+/// Call from the editor thread before closing or replacing the live desktop.
+pub unsafe fn prepare_to_close_drawing() -> bool {
+    FileAction::begin().is_some_and(|action| unsafe { action.proceed() })
+}
+
 // Stage beside the destination, keeping long names within component limits.
 // Never truncate an existing stage file, even after an earlier failed save.
 fn stage_path(full: &[u16], pid: u32) -> Option<Vec<u16>> {

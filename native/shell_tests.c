@@ -302,6 +302,20 @@ static void edit_commands(void) {
     key_event(app.gl, VK_ESCAPE, false, false, false);
     CHECK(view_count() == 1 && app.view == PLAN_VIEW);
 }
+static void edit_during_save_prompt(void) {
+    Json *drawing = plan();
+    CHECK(!install_plan(copy(drawing), L"", false));
+    SendMessageW(app.main, WM_CLOSE, 0, 0);
+    dispatch(NEW_PLAN);
+    CHECK(plan() == drawing && IsWindow(app.main));
+    setstr(drawing, "promptDraft", "pending");
+}
+
+static void edit_during_file_selection(void) {
+    setstr(plan(), "fileEdit", "new history step");
+    CHECK(commit(&app.doc));
+}
+
 static void save_commands(const wchar_t *dir) {
     wchar_t file[1024], bad[1024], chief[1024];
     swprintf(file, COUNT(file), L"%ls\\Saved.house", dir);
@@ -313,6 +327,22 @@ static void save_commands(const wchar_t *dir) {
     setstr(plan(), "edits", "first");
     changed(true);
     CHECK(dirty(&app.doc));
+    // A response only belongs to the drawing shown when the dialog opened.
+    unsigned original = app.doc.instance;
+    before_prompt_answer = edit_during_save_prompt;
+    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    CHECK(!before_prompt_answer && app.doc.instance == original && dirty(&app.doc));
+    CHECK(is(plan(), "promptDraft", "pending"));
+    unset(plan(), "promptDraft");
+    before_file_answer = edit_during_file_selection;
+    expect_file(true, L"house", bad);
+    command(SAVE_AS);
+    CHECK(!before_file_answer && !*app.path && dirty(&app.doc));
+    CHECK(is(plan(), "fileEdit", "new history step"));
+    Json *unchanged = read_plan(bad);
+    CHECK(num(unchanged, "version") == 17);
+    drop(unchanged);
     expect_prompt(L"Open Architect", L"Save changes", IDCANCEL);
     command(NEW_PLAN);
     CHECK(dirty(&app.doc) && is(plan(), "edits", "first"));
