@@ -2951,7 +2951,7 @@ pub unsafe extern "C" fn extra_command(cmd: i32) -> bool {
     if fixture_command(cmd) {
         return true;
     }
-    if cabinet_command(cmd) {
+    if cabinet_action(cmd) {
         return true;
     }
     if painter_command(cmd) {

@@ -657,7 +657,10 @@ unsafe fn migrate(p: *mut Json) -> bool {
     normalize_flights(&mut PlanEdit::from_raw(p), true);
     normalize_frames(p, true);
     normalize_materials(p);
-    normalize_cabinets(p);
+    repair_cabinets(
+        PlanRef::from_raw(scene_library().data),
+        PlanEdit::from_raw(p),
+    );
     normalize_fixtures(p, true);
     repair_plants(
         PlanRef::from_raw(scene_library().data),
@@ -2220,7 +2223,10 @@ unsafe fn commit_step(d: *mut Document, label: [i8; 128]) -> bool {
         (*d).room_stamp = room_stamp(PlanRef::from_raw((*d).plan));
     }
     normalize_room_tags((*d).plan);
-    normalize_cabinets((*d).plan);
+    repair_cabinets(
+        PlanRef::from_raw(scene_library().data),
+        PlanEdit::from_raw((*d).plan),
+    );
     normalize_fixtures((*d).plan, false);
     repair_plants(
         PlanRef::from_raw(scene_library().data),

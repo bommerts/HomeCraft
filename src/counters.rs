@@ -1698,43 +1698,42 @@ fn selected_tops<'a>(
         .collect()
 }
 
-/// # Safety
-/// Run on the editor thread with a readable selection and writable drawing.
-#[no_mangle]
-pub unsafe extern "C" fn counter_from_selection() -> i32 {
-    if !on_editor_thread() {
-        return 0;
-    }
-    let p = plan();
-    let lookup = unsafe { SurfaceLookup::active(p) };
+fn generate_rows(
+    mut drawing: PlanEdit<'_>,
+    library: PlanRef<'_>,
+    identities: impl Iterator<Item = *mut Json>,
+) -> std::ops::Range<i32> {
     let mut floors = HashSet::new();
     let mut members = HashSet::new();
-    for i in 0..selection_count() {
-        let o = selected_at(i);
-        let item = lookup.plan.field(c"objects").resolve_child(o);
-        if item.is_null() || !cabinet_dimensions(lookup, item).top || unsafe { item_locked(o) } {
-            return 0;
+    let source = drawing.view();
+    for identity in identities {
+        let item = source.field(c"objects").resolve_child(identity);
+        let spec = cabinet_spec(library, item);
+        if item.is_null()
+            || spec.is_null()
+            || !cabinet_shape(spec, item).top
+            || group_locked(library, source, c"objects", item)
+        {
+            return 0..0;
         }
         floors.insert(item.text(c"levelId").to_owned());
         members.insert(item.id().to_owned());
     }
-    let levels: Vec<_> = lookup
-        .plan
-        .field(c"levels")
-        .children()
-        .enumerate()
-        .filter_map(|(i, l)| floors.contains(l.id()).then_some(i as i32))
-        .collect();
-    let mut n = 0;
-    for index in levels {
-        // The source may share a brush or an edge name with the drawing
-        // being edited. Finish copying every selected top before insertion.
-        let lookup = unsafe { SurfaceLookup::active(p) };
+    let start = source.field(c"countertops").count();
+    let count = source.field(c"levels").count();
+    for index in 0..count {
+        let lookup = SurfaceLookup {
+            plan: drawing.view(),
+            library,
+            loaded: library,
+        };
         let level = lookup.plan.field(c"levels").at(index);
+        if !floors.contains(level.id()) {
+            continue;
+        }
         let id = level.id().to_owned();
-        let tops = selected_tops(lookup, level, &members);
-        let mut drawing = unsafe { PlanEdit::from_raw(p) };
-        for t in tops {
+        // Read a floor's entire layout before inserting its new tops.
+        for t in selected_tops(lookup, level, &members) {
             let Some(mut row) = save_counter(&mut drawing, &id, t.outline, false) else {
                 continue;
             };
@@ -1744,28 +1743,50 @@ pub unsafe extern "C" fn counter_from_selection() -> i32 {
             if !t.edge.is_empty() {
                 row.set_text(c"edge", &t.edge);
             }
-            n += 1;
         }
     }
-    if n != 0 {
-        let mark = DrawingMark::capture();
-        let end = unsafe { PlanRef::from_raw(p) }
-            .field(c"countertops")
-            .count();
+    start..drawing.view().field(c"countertops").count()
+}
+
+/// # Safety
+/// Run on the editor thread with a stable catalog, a readable selection
+/// and a writable drawing. Selection updates do not dispatch messages.
+pub(crate) unsafe fn generate_counters() -> i32 {
+    if !on_editor_thread() {
+        return 0;
+    }
+    // SAFETY: selection entries are used as identities, never dereferenced.
+    let (drawing, library) = unsafe {
+        (
+            PlanEdit::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+        )
+    };
+    let rows = generate_rows(
+        drawing,
+        library,
+        (0..selection_count()).map(|i| selected_at(i)),
+    );
+    let count = rows.len() as i32;
+    if count > 0 {
+        // SAFETY: the append pass is complete. Only saved items are selected.
+        let list = unsafe { PlanRef::from_raw(plan()) }.field(c"countertops");
         unsafe { select_one(null_mut()) };
-        for index in end - n..end {
-            if !mark.is_some_and(DrawingMark::current) {
-                break;
-            }
-            let top = unsafe { PlanRef::from_raw(plan()) }
-                .field(c"countertops")
-                .at(index);
-            if top.is_null() || !unsafe { toggle_selection(top.as_ptr().cast_mut()) } {
+        for index in rows {
+            let item = list.at(index);
+            if item.is_null() || !unsafe { toggle_selection(item.as_ptr().cast_mut()) } {
                 break;
             }
         }
     }
-    n
+    count
+}
+
+/// # Safety
+/// The same editor state as generate_counters must be live.
+#[no_mangle]
+pub unsafe extern "C" fn counter_from_selection() -> i32 {
+    unsafe { generate_counters() }
 }
 
 /// The key of one painted surface, or None when it exceeds the native buffer.

@@ -2802,21 +2802,21 @@ unsafe fn editor_action(
             };
             a.enabled = cmd == CAB_GENERATE;
             for s in subjects {
-                let o = s.native();
-                if cabinet_type(o).is_null() || item_locked(o) {
+                let spec = cabinet_spec(library, s.object);
+                if spec.is_null() || group_locked(library, drawing, c"objects", s.object) {
                     return false;
                 }
                 if cmd == CAB_GENERATE {
-                    if !cabinet(p, o).top {
+                    if !cabinet_shape(spec, s.object).top {
                         return false;
                     }
-                } else if !cabinet_has_fronts(o) {
+                } else if !has_fronts(spec) {
                     return false;
                 }
                 a.enabled |= s.object.field(c"props").flag(field) != opening;
             }
         }
-        CAB_SET_DEFAULT => return PlanRef::from_raw(cabinet_type(item)).flag(c"standard"),
+        CAB_SET_DEFAULT => return cabinet_spec(library, first.object).flag(c"standard"),
         WALK_PREVIEW => a.checked = walk_panel_path() == item,
         WALK_KEY_ADD => {
             a.enabled = !item_locked(item);
