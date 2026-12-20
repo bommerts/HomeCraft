@@ -3290,13 +3290,16 @@ mod canvas {
             if !self.on_dc() {
                 return;
             }
-            let Some(brush) = DrawingObject::solid_brush(display_color(self.0, color)) else {
-                return;
-            };
-            let mut polygon = q.map(pixel);
-            // SAFETY: this pass owns the DC. Only the four initialized
-            // points are read, and the brush is restored before release.
-            unsafe { fill_pixels(self.0.dc, &mut polygon, &brush) };
+            let fill = PolygonFill::Solid(display_color(self.0, color));
+            self.fill_pixels(&q.map(pixel), fill);
+        }
+
+        fn fill_pixels(&mut self, pixels: &[tagPOINT], fill: PolygonFill) {
+            // SAFETY: this is the active drawing DC. The saved level is
+            // consumed now and restores all settings before returning.
+            if let Some(state) = unsafe { SavedDc::save(self.0.dc) } {
+                state.fill_polygon(pixels, fill);
+            }
         }
 
         pub(super) fn layer_pattern(&mut self, q: &[V; 4], dir: V, spacing: f64) {
@@ -3332,8 +3335,7 @@ mod canvas {
 
         pub(super) fn hatch_polygon(&mut self, vertices: &[V], pattern: i32, ink: u32) {
             if !self.0.sample.is_null() {
-                // SAFETY: samples belong exclusively to this plan pass.
-                unsafe { PlanEdit::from_raw(self.0.sample) }.set_flag(c"hatch", true);
+                self.mark_hatch();
                 return;
             }
             if vertices.len() < 3 || !self.on_dc() {
@@ -3355,10 +3357,10 @@ mod canvas {
                 );
                 return;
             }
-            let Some(brush) = DrawingObject::hatch_brush(pattern, display_color(self.0, ink))
-            else {
-                return;
-            };
+            self.hatch_pixels(vertices, pattern, display_color(self.0, ink), false);
+        }
+
+        fn hatch_pixels(&mut self, vertices: &[V], pattern: i32, ink: u32, transparent: bool) {
             let mut small = [tagPOINT::default(); 96];
             let mut large;
             let pixels = if vertices.len() <= small.len() {
@@ -3370,10 +3372,42 @@ mod canvas {
             for (slot, &p) in pixels.iter_mut().zip(vertices) {
                 *slot = pixel(p);
             }
-            // SAFETY: the DC belongs to this pass. The brush is deselected
-            // before it is released and the slice stays live throughout.
-            unsafe { fill_pixels(self.0.dc, pixels, &brush) };
+            self.fill_pixels(
+                pixels,
+                PolygonFill::Hatch {
+                    pattern,
+                    ink,
+                    transparent,
+                },
+            );
         }
+
+        pub(super) fn mark_hatch(&mut self) {
+            if !self.0.sample.is_null() {
+                // SAFETY: samples belong exclusively to this plan pass.
+                unsafe { PlanEdit::from_raw(self.0.sample) }.set_flag(c"hatch", true);
+            }
+        }
+
+        pub(super) fn shadow_hatch(&mut self, outline: &[V], shade: u32) {
+            if let Some(writer) = self.writer() {
+                writer.pattern(
+                    outline,
+                    shade,
+                    -std::f64::consts::FRAC_PI_4,
+                    8. / tool_zoom(),
+                    false,
+                );
+            } else if self.on_dc() && !self.measuring() && !self.selected() {
+                let ink = if app().monochrome.get() {
+                    0x969696
+                } else {
+                    shade
+                };
+                self.hatch_pixels(outline, 3, ink, true);
+            }
+        }
+
         pub(super) fn duct_hatch(
             &mut self,
             corners: &[V; 4],
@@ -5639,20 +5673,6 @@ fn contour_line(
     labels.place(line, z, primary, ink, |p, text, size, color, angle| {
         canvas.caption(p, text, size, color, angle, false, false, false, 6);
     });
-}
-
-/// The caller supplies a live DC on this thread. Restore its previous
-/// selections before the brush is released.
-unsafe fn fill_pixels(dc: *mut c_void, pixels: &mut [tagPOINT], brush: &DrawingObject) {
-    let Ok(n) = i32::try_from(pixels.len()) else {
-        return;
-    };
-    let Some(_saved) = SavedDc::save(dc) else {
-        return;
-    };
-    if !SelectObject(dc, brush.raw()).is_null() && !SelectObject(dc, GetStockObject(8)).is_null() {
-        Polygon(dc, pixels.as_mut_ptr(), n);
-    }
 }
 
 fn elevation_mark(canvas: &mut PlanCanvas<'_>, p: V, radius: f64, ink: u32, reference: bool) {
@@ -8746,207 +8766,144 @@ unsafe fn camera_plan(d: &mut Draw) {
     }
 }
 
-unsafe fn solar_plan(d: *mut Draw, shadows: bool) {
-    let angles: *mut Json = get(plan(), c"sunAngles".as_ptr().cast_mut());
-    let s: *mut Json = settings(plan());
+fn sun_label(sun: PlanRef<'_>, metric: bool) -> CString {
+    let minutes = sun.num(c"minutes") as i32;
+    let hour = minutes / 60;
+    let (display, suffix) = if metric {
+        (hour, "")
+    } else {
+        ((hour + 11) % 12 + 1, if hour < 12 { " AM" } else { " PM" })
+    };
+    let time = format!("  {display}:{:02}{suffix}", minutes % 60);
+    // Preserve the native caption's 95-byte payload including both spaces.
+    let bytes = sun
+        .text(c"date")
+        .to_bytes()
+        .iter()
+        .chain(time.as_bytes())
+        .take(95)
+        .copied()
+        .collect::<Vec<_>>();
+    CString::new(bytes).unwrap_or_default()
+}
+
+fn sun_marker(canvas: &mut PlanCanvas<'_>, drawing: PlanRef<'_>, sun: PlanRef<'_>) {
+    use std::f64::consts::PI;
+    let settings = drawing.settings();
+    let angle = solar_position(settings, sun);
+    let a = sun.point(c"at");
+    let rad = (settings.num(c"northAngle") + angle.x) * PI / 180.;
+    let len = sun.num(c"length");
+    let zoom = fmax(0.01, tool_zoom());
+    let size = fmax(4., fmin(len * 0.22, 14. / zoom));
+    let radius = size * 0.38;
+    let u = v(sin(rad), -cos(rad));
+    let head = add(a, mul(u, len));
+    let foot = sub(head, mul(u, size));
+    let center = add(head, mul(u, radius * 2.4));
+    let side = mul(perp(u), size * 0.45);
+    let ink = rgb(parse_color(sun.text(c"lineColor").to_bytes(), true).unwrap_or(13073674));
+    if angle.y <= 0. {
+        canvas.dash(a, foot, ink);
+    } else {
+        canvas.line(a, foot, ink, 2);
+    }
+    let tip = [head, add(foot, side), sub(foot, side)];
+    canvas.closed(&tip, ink, ink, 1);
+    canvas.disk(a, size * 0.12, ink, ink, 1);
+    let fill = if angle.y > 0. { 0x42c5f5 } else { 0xffffff };
+    canvas.disk(center, radius, ink, fill, 1);
+    for k in 0..8 {
+        let dir = rotate(v(radius, 0.), f64::from(k) * PI / 4.);
+        canvas.line(
+            add(center, mul(dir, 1.35)),
+            add(center, mul(dir, 1.9)),
+            ink,
+            1,
+        );
+    }
+    if sun.flag(c"showDate") {
+        let label = sun_label(sun, plan_units(drawing) >= MM);
+        let font = px(clamp(8. * sqrt(zoom), 9., 96.));
+        let mut at = add(center, mul(u, radius * 2.4));
+        if fabs(u.x) > 0.35 {
+            at.x += copysign(
+                (label.count_bytes() * font as usize) as f64 * 0.27 / zoom,
+                u.x,
+            );
+        }
+        if fabs(u.y) > 0.35 {
+            at.y += copysign(f64::from(font) * 0.65 / zoom, u.y);
+        }
+        canvas.label(at, &label, font, ink);
+    }
+}
+
+fn sun_shadow(canvas: &mut PlanCanvas<'_>, sun: PlanRef<'_>, outlines: PlanRef<'_>) {
+    canvas.mark_hatch();
+    let shade = rgb(parse_color(sun.text(c"fillColor").to_bytes(), true).unwrap_or(7042694));
+    let [red, green, blue, _] = shade.to_le_bytes();
+    let fill = u32::from_le_bytes([224 + red / 9, 224 + green / 9, 224 + blue / 9, 0]);
+    for ring in outlines
+        .children()
+        .filter(|r| (3..=65536).contains(&r.count()))
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(angles) {
-            {
-                let o: *mut Json = at(angles, i);
-                if !here(o)
-                    || (!shadows
-                        && !object_visible(plan(), o, c"sun-angles".as_ptr().cast_mut(), false))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
+        let q = outline_points(ring);
+        canvas.closed(&q, shade, fill, 1);
+        canvas.shadow_hatch(&q, shade);
+    }
+}
+
+enum SunPass {
+    Shadows,
+    Markers,
+}
+
+fn solar_plan<'a>(canvas: &mut PlanCanvas<'a>, source: FloorPlan<'a>, pass: SunPass) {
+    let level = source.level().id();
+    for row in source
+        .stored
+        .rows(c"sunAngles")
+        .filter(|r| r.view().is(c"levelId", level))
+    {
+        let sun = row.view();
+        match pass {
+            SunPass::Shadows => {
+                let outlines = source.stored.member(c"sunShadows", sun.id());
+                if outlines.view().count() == 0 || !outlines.visible(c"sun-angles") {
+                    continue;
                 }
-                if shadows {
-                    let loops: *mut Json =
-                        get(get(plan(), c"sunShadows".as_ptr().cast_mut()), id(o));
-                    if count(loops) == 0
-                        || !object_visible(plan(), loops, c"sun-angles".as_ptr().cast_mut(), false)
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    owner(d, loops);
-                    if !(*d).sample.is_null() {
-                        setbool((*d).sample, c"hatch".as_ptr().cast_mut(), true);
-                    }
-                    let shade: u32 =
-                        rgb(color(text(o, c"fillColor".as_ptr().cast_mut()), 7042694u32));
-                    let fill: u32 = ((((((224 + ((((shade as u64) & 255u64) as u8) as i32) / 9)
-                        as u8) as i32)
-                        | (((((224
-                            + (((((((shade as u16) as i32) >> 8) as u64) & 255u64) as u8) as i32)
-                                / 9) as u8) as u16) as i32)
-                            << 8)) as u32)
-                        | ((((224 + (((((shade >> 16) as u64) & 255u64) as u8) as i32) / 9) as u8)
-                            as u32)
-                            << 16));
-                    {
-                        let mut j: i32 = 0;
-                        'cycle2: while j < count(loops) {
-                            {
-                                let loop_: *mut Json = at(loops, j);
-                                let n: i32 = count(loop_);
-                                if n < 3 || n > 65536 {
-                                    {
-                                        j += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                                let q = outline_points(PlanRef::from_raw(loop_));
-                                path(d, vertex_prefix(&q, n), true, shade, fill, 1);
-                                if let Some(writer) = (*d).writer.as_mut() {
-                                    writer.pattern(
-                                        vertex_prefix(&q, n),
-                                        shade,
-                                        (-3.141592653589793f64) * 0.25f64,
-                                        8.0f64 / tool_zoom(),
-                                        false,
-                                    );
-                                } else if !(*d).dc.is_null() && !(*d).measuring && !(*d).selected {
-                                    let mut poly: Vec<_> = q.iter().map(|&p| pixel(p)).collect();
-                                    let br: *mut c_void = CreateHatchBrush(
-                                        3,
-                                        (if (app().monochrome.get() as i32) != 0 {
-                                            ((((150u8 as i32) | (((150u8 as u16) as i32) << 8))
-                                                as u32)
-                                                | ((150u8 as u32) << 16))
-                                        } else {
-                                            shade
-                                        }),
-                                    );
-                                    let old: *mut c_void = SelectObject((*d).dc, br);
-                                    let pen: *mut c_void = SelectObject((*d).dc, GetStockObject(8));
-                                    let mode: i32 = SetBkMode((*d).dc, 1);
-                                    Polygon((*d).dc, poly.as_mut_ptr(), n);
-                                    SetBkMode((*d).dc, mode);
-                                    SelectObject((*d).dc, pen);
-                                    SelectObject((*d).dc, old);
-                                    DeleteObject(br);
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                owner(d, o);
-                let angle = solar_position(PlanRef::from_raw(s), PlanRef::from_raw(o));
-                let a: V = pt(o, c"at".as_ptr().cast_mut());
-                let rad: f64 = ((num(s, c"northAngle".as_ptr().cast_mut()) + angle.x)
-                    * 3.141592653589793f64)
-                    / 180.0f64;
-                let len: f64 = num(o, c"length".as_ptr().cast_mut());
-                let zoom: f64 = fmax(0.01f64, tool_zoom());
-                let size: f64 = fmax(4.0f64, fmin(len * 0.22f64, 14.0f64 / zoom));
-                let radius: f64 = size * 0.38f64;
-                let u: V = v(sin(rad), -cos(rad));
-                let head: V = add(a, mul(u, len));
-                let foot: V = sub(head, mul(u, size));
-                let center: V = add(head, mul(u, radius * 2.4f64));
-                let side: V = mul(perp(u), size * 0.45f64);
-                let ink: u32 = rgb(color(
-                    text(o, c"lineColor".as_ptr().cast_mut()),
-                    13073674u32,
-                ));
-                if angle.y <= 0.0f64 {
-                    dashed(d, a, foot, ink);
-                } else {
-                    segment(d, a, foot, ink, 2);
-                }
-                let tip: [V; 3] = [head, add(foot, side), sub(foot, side)];
-                path(d, &tip, true, ink, ink, 1);
-                disk_plan(d, a, size * 0.12f64, ink, ink, 1);
-                disk_plan(
-                    d,
-                    center,
-                    radius,
-                    ink,
-                    (if angle.y > 0.0f64 {
-                        ((((245u8 as i32) | (((197u8 as u16) as i32) << 8)) as u32)
-                            | ((66u8 as u32) << 16))
-                    } else {
-                        ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                            | ((255u8 as u32) << 16))
-                    }),
-                    1,
-                );
-                {
-                    let mut k: i32 = 0;
-                    while k < 8 {
-                        {
-                            let dir: V = rotate(
-                                v(radius, 0.0f64),
-                                ((k as f64) * 3.141592653589793f64) / 4.0f64,
-                            );
-                            segment(
-                                d,
-                                add(center, mul(dir, 1.35f64)),
-                                add(center, mul(dir, 1.9f64)),
-                                ink,
-                                1,
-                            );
-                        }
-                        k += 1;
-                    }
-                }
-                if flag(o, c"showDate".as_ptr().cast_mut()) {
-                    let mut label: [i8; 96] = [0; 96];
-                    let t: i32 = num(o, c"minutes".as_ptr().cast_mut()) as i32;
-                    let h: i32 = t / 60;
-                    let metric: bool = units(plan()) >= MM;
-                    snprintf(
-                        &raw mut label as *mut i8,
-                        size_of::<[i8; 96]>(),
-                        c"%s  %d:%02d%s".as_ptr().cast_mut(),
-                        text(o, c"date".as_ptr().cast_mut()),
-                        if (metric as i32) != 0 {
-                            h
-                        } else {
-                            (((h + 11) % 12) + 1)
-                        },
-                        t % 60,
-                        (if (metric as i32) != 0 {
-                            c"".as_ptr().cast_mut()
-                        } else {
-                            (if h < 12 {
-                                c" AM".as_ptr().cast_mut()
-                            } else {
-                                c" PM".as_ptr().cast_mut()
-                            })
-                        }),
-                    );
-                    let font: i32 = px(clamp(8.0f64 * sqrt(zoom), 9.0f64, 96.0f64));
-                    let mut at0: V = add(center, mul(u, radius * 2.4f64));
-                    if fabs(u.x) > 0.35f64 {
-                        at0.x += copysign(
-                            (((strlen(&raw mut label as *mut i8) * (font as usize)) as f64)
-                                * 0.27f64)
-                                / zoom,
-                            u.x,
-                        );
-                    }
-                    if fabs(u.y) > 0.35f64 {
-                        at0.y += copysign(((font as f64) * 0.65f64) / zoom, u.y);
-                    }
-                    caption(d, at0, &raw mut label as *mut i8, font, ink);
-                }
+                canvas.own(outlines, None);
+                sun_shadow(canvas, sun, outlines.view());
             }
-            i += 1;
+            SunPass::Markers if row.visible(c"sun-angles") => {
+                canvas.own(row, None);
+                sun_marker(canvas, source.stored.view(), sun);
+            }
+            SunPass::Markers => {}
         }
     }
-    owner(d, null_mut::<Json>());
+    canvas.clear_owner(None);
+}
+
+#[test]
+fn sun_labels_keep_the_clock_format_and_native_length() {
+    let mut sun = json::Owned::empty_object();
+    sun.edit().set_text(c"date", c"2001-06-15");
+    sun.edit().set_number(c"minutes", 3.);
+    assert_eq!(
+        sun_label(sun.view(), false).as_c_str(),
+        c"2001-06-15  12:03 AM"
+    );
+    sun.edit().set_number(c"minutes", 781.);
+    assert_eq!(
+        sun_label(sun.view(), false).as_c_str(),
+        c"2001-06-15  1:01 PM"
+    );
+    assert_eq!(sun_label(sun.view(), true).as_c_str(), c"2001-06-15  13:01");
+    sun.edit()
+        .set_text(c"date", &CString::new(vec![b'x'; 140]).unwrap());
+    assert_eq!(sun_label(sun.view(), true).count_bytes(), 95);
 }
 
 fn window_abbr(library: PlanRef<'_>, item: PlanRef<'_>) -> &'static std::ffi::CStr {
@@ -9674,7 +9631,7 @@ unsafe fn draw_all(d: *mut Draw) {
         // reference to the computed field through the complete visit.
         site_plan(&mut canvas, source, || unsafe { acquire_terrain(drawing) });
     }
-    solar_plan(d, true);
+    solar_plan(&mut PlanCanvas::bind(&mut *d), source, SunPass::Shadows);
     source.room_fills(&mut PlanCanvas::bind(&mut *d), prefs, temporary);
     let mut index = if (*d).dc.is_null() {
         WallSearch::direct(wall_list)
@@ -9785,7 +9742,7 @@ unsafe fn draw_all(d: *mut Draw) {
     (*d).spans.fill(0);
     plan_tables(&mut PlanCanvas::bind(&mut *d), stored, level);
     camera_plan(&mut *d);
-    solar_plan(d, false);
+    solar_plan(&mut PlanCanvas::bind(&mut *d), source, SunPass::Markers);
     (*d).switches = None;
     owner(d, null_mut::<Json>());
 }

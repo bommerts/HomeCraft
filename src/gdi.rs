@@ -247,6 +247,98 @@ pub(crate) struct SavedDc {
     level: i32,
 }
 
+/// Paint for a closed polygon with no outline.
+#[derive(Clone, Copy)]
+pub(crate) enum PolygonFill {
+    Solid(u32),
+    Hatch {
+        pattern: i32,
+        ink: u32,
+        transparent: bool,
+    },
+}
+
+impl SavedDc {
+    /// Consume this saved level so the original brush, pen and background
+    /// mode are restored before the local brush is released on every path.
+    pub(crate) fn fill_polygon(self, points: &[tagPOINT], fill: PolygonFill) -> bool {
+        let Ok(count) = i32::try_from(points.len()) else {
+            return false;
+        };
+        if count < 3 {
+            return false;
+        }
+        let brush = match fill {
+            PolygonFill::Solid(ink) => DrawingObject::solid_brush(ink),
+            PolygonFill::Hatch { pattern, ink, .. } => DrawingObject::hatch_brush(pattern, ink),
+        };
+        let Some(brush) = brush else {
+            return false;
+        };
+        let state = self;
+        let dc = state.dc();
+        // SAFETY: this saved level owns both selections. NULL_PEN is a
+        // stock object. Polygon reads only the initialized points above.
+        let ok = unsafe {
+            !SelectObject(dc, brush.raw()).is_null()
+                && !SelectObject(dc, GetStockObject(8)).is_null()
+                && (!matches!(
+                    fill,
+                    PolygonFill::Hatch {
+                        transparent: true,
+                        ..
+                    }
+                ) || SetBkMode(dc, 1) != 0)
+                && Polygon(dc, points.as_ptr(), count) != 0
+        };
+        state.restore() && ok
+    }
+}
+
+#[test]
+fn polygon_fills_restore_the_pen_brush_and_background_for_the_next_layer() {
+    let surface = MemorySurface::dib(24, -24).unwrap();
+    let dc = surface.dc();
+    let triangle = [
+        tagPOINT { x: 1, y: 1 },
+        tagPOINT { x: 22, y: 1 },
+        tagPOINT { x: 1, y: 22 },
+    ];
+    // SAFETY: the test owns the DC until all nested drawing levels end.
+    unsafe {
+        let pen = GetStockObject(7);
+        let brush = GetStockObject(0);
+        let previous_pen = SelectObject(dc, pen);
+        let previous_brush = SelectObject(dc, brush);
+        let previous_mode = SetBkMode(dc, 2);
+        for fill in [
+            PolygonFill::Solid(0x40c080),
+            PolygonFill::Hatch {
+                pattern: 2,
+                ink: 0x123456,
+                transparent: false,
+            },
+            PolygonFill::Hatch {
+                pattern: 3,
+                ink: 0x123456,
+                transparent: true,
+            },
+        ] {
+            for count in 0..=3 {
+                let mut state = SavedDc::save(dc).unwrap();
+                state.transparent();
+                assert_eq!(state.fill_polygon(&triangle[..count], fill), count == 3);
+                assert_eq!(SetBkMode(dc, 2), 2);
+                assert_eq!(SelectObject(dc, brush), brush);
+                assert_eq!(SelectObject(dc, pen), pen);
+            }
+        }
+        SetBkMode(dc, previous_mode);
+        SelectObject(dc, previous_brush);
+        SelectObject(dc, previous_pen);
+    }
+}
+
 impl SavedDc {
     pub(crate) fn restore(self) -> bool {
         let dc = std::mem::ManuallyDrop::new(self);
