@@ -2990,6 +2990,16 @@ mod canvas {
             })
         }
 
+        /// A stale face index must not put its former tag into a new hit.
+        /// An absent or detached tag behaves like an untagged room.
+        pub(super) fn resolve(self, group: &'static CStr, identity: *mut Json) -> StoredRow<'a> {
+            StoredRow {
+                drawing: self,
+                group,
+                row: self.0.field(group).resolve_child(identity),
+            }
+        }
+
         pub(super) fn roof_edges(
             self,
             level: PlanRef<'_>,
@@ -3067,6 +3077,11 @@ mod canvas {
             // SAFETY: only StoredPlan can yield this identity. Its active
             // drawing outlives the output pass and the resulting selection.
             unsafe { owner_layer(self.0, row.row.as_ptr().cast_mut(), layer) }
+        }
+
+        pub(super) fn clear_owner(&mut self, layer: Option<&CStr>) {
+            // SAFETY: the pass consumes the layer name now and retains no target.
+            unsafe { owner_layer(self.0, null_mut(), layer) }
         }
 
         pub(super) fn begin_roof_edges(&mut self) {
@@ -5298,9 +5313,32 @@ unsafe fn linework(d: &mut Draw) {
             PlanRef::from_raw(editor.tool_options.get()),
         )
     };
-    let level_index = editor.level.get();
+    // SAFETY: only the active drawing may supply identities for this pass.
+    let (mut canvas, stored) = unsafe { (PlanCanvas::bind(d), StoredPlan::active(drawing)) };
+    draw_linework(
+        &mut canvas,
+        stored,
+        lib,
+        desktop,
+        faces,
+        options,
+        editor.level.get(),
+    );
+}
+
+fn draw_linework<'a>(
+    canvas: &mut PlanCanvas<'a>,
+    stored: StoredPlan<'a>,
+    lib: PlanRef<'_>,
+    desktop: PlanRef<'_>,
+    faces: FaceView<'_>,
+    options: PlanRef<'_>,
+    level_index: i32,
+) {
+    let drawing = stored.view();
+    let editor = app();
     let level = drawing.field(c"levels").at(level_index).id();
-    let stretch = if !d.dc.is_null()
+    let stretch = if canvas.on_dc()
         && !editor.printing.get()
         && editor.variant.get() == CAD_STRETCH
         && editor.drag.get() == DRAG_CAD
@@ -5319,43 +5357,39 @@ unsafe fn linework(d: &mut Draw) {
         stretch,
     };
     let mut remaining = IMPORT_DRAW_LIMIT;
-    for item in drawing
-        .field(c"cadImports")
-        .children()
-        .filter(|item| item.is(c"levelId", level))
+    for row in stored
+        .rows(c"cadImports")
+        .filter(|r| r.view().is(c"levelId", level))
     {
-        // SAFETY: only rows belonging to the persistent plan become owners.
-        let mut canvas = unsafe { PlanCanvas::for_owner(d, item, None) };
+        canvas.own(row, None);
+        let item = row.view();
         let budget = (!editor.printing.get()).then_some(&mut remaining);
-        if !draw_import(&mut canvas, drawing, item, budget) {
+        if !draw_import(canvas, drawing, item, budget) {
             break;
         }
     }
-    for block in drawing
-        .field(c"cadBlocks")
-        .children()
-        .filter(|item| item.is(c"levelId", level))
+    for row in stored
+        .rows(c"cadBlocks")
+        .filter(|r| r.view().is(c"levelId", level))
     {
+        let block = row.view();
         let name = block.text(c"layer");
         let layer = if name.is_empty() { c"cad" } else { name };
-        if !item_visible(drawing, c"cadBlocks", block, layer, false) {
+        if !row.visible(layer) {
             continue;
         }
-        let mut canvas = unsafe { PlanCanvas::for_owner(d, block, None) };
-        pass.draw_row(&mut canvas, c"cadBlocks", block);
+        canvas.own(row, None);
+        pass.draw_row(canvas, c"cadBlocks", block);
     }
-    let tags = drawing.field(c"roomTags");
     for (index, room) in faces.rooms().iter().enumerate() {
-        let tag = tags.resolve_child(room.tag);
-        if room_platform_kind(lib, drawing, tag).is_none()
-            || !item_visible(drawing, c"roomTags", tag, c"decks", false)
-        {
+        let row = stored.resolve(c"roomTags", room.tag);
+        let tag = row.view();
+        if room_platform_kind(lib, drawing, tag).is_none() || !row.visible(c"decks") {
             continue;
         }
-        // SAFETY: resolve_child validated the cached tag against this plan.
-        let mut canvas = unsafe { PlanCanvas::for_owner(d, tag, None) };
+        canvas.own(row, None);
         let deck = deck_shape(lib, drawing, tag, Some(faces), index as i32, false);
-        deck_plan(&mut canvas, drawing, &deck);
+        deck_plan(canvas, drawing, &deck);
     }
     // Preserve drawing order for hits, printed output and exports.
     for (group, fallback) in [
@@ -5369,61 +5403,53 @@ unsafe fn linework(d: &mut Draw) {
         (c"dimensions", c"dimensions"),
         (c"annotations", c"text"),
     ] {
-        let rows = drawing.field(group);
         match group.to_bytes() {
-            b"stairs" if !d.dc.is_null() && level_index > 0 => {
-                let mut canvas = unsafe { PlanCanvas::for_owner(d, PlanRef::empty(), None) };
-                lower_stairs(&mut canvas, lib, drawing, level_index, faces);
+            b"stairs" if canvas.on_dc() && level_index > 0 => {
+                canvas.clear_owner(None);
+                lower_stairs(canvas, lib, drawing, level_index, faces);
             }
             b"roofPlanes" => {
-                // SAFETY: this pass owns its output. Every roof and
-                // linked dormer remains live through hit consumption.
-                let (mut canvas, stored) =
-                    unsafe { (PlanCanvas::bind(d), StoredPlan::active(drawing)) };
-                roof_plan(
-                    &mut canvas,
-                    stored,
-                    drawing.field(c"levels").at(level_index),
-                );
+                roof_plan(canvas, stored, drawing.field(c"levels").at(level_index));
                 continue;
             }
             b"mepRuns" => {
-                let tees = if !d.dc.is_null() {
+                let tees = if canvas.on_dc() {
                     run_connections(lib, drawing, Some(level), PlanRef::empty()).0
                 } else {
                     Vec::new()
                 };
                 for pipes in [false, true] {
-                    for (index, item) in rows.children().enumerate() {
+                    for (index, row) in stored.rows(group).enumerate() {
+                        let item = row.view();
                         let info = run_definition(lib, item);
                         if !item.is(c"levelId", level)
                             || info.is(c"family", c"pipe") != pipes
-                            || !item_visible(drawing, group, item, info.text(c"layer"), false)
+                            || !row.visible(info.text(c"layer"))
                         {
                             continue;
                         }
-                        let mut canvas = unsafe { PlanCanvas::for_owner(d, item, None) };
+                        canvas.own(row, None);
                         let shape = i32::from(tees.get(index).copied().unwrap_or_default());
-                        run_plan(&mut canvas, lib, drawing, item, shape, false);
+                        run_plan(canvas, lib, drawing, item, shape, false);
                     }
                 }
                 continue;
             }
             _ => {}
         }
-        for item in rows.children() {
+        for row in stored.rows(group) {
+            let item = row.view();
             if !item.is(c"levelId", level)
                 && !(group == c"annotations" && item.is(c"kind", c"north"))
             {
                 continue;
             }
             let layer = row_layer(desktop, drawing, item, group, fallback);
-            if !item_visible(drawing, group, item, layer, false) {
+            if !row.visible(layer) {
                 continue;
             }
-            // SAFETY: even when geometry is a preview, the stored row owns the hit.
-            let mut canvas = unsafe { PlanCanvas::for_owner(d, item, Some(layer)) };
-            pass.draw_row(&mut canvas, group, item);
+            canvas.own(row, Some(layer));
+            pass.draw_row(canvas, group, item);
         }
     }
 }
