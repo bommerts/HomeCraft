@@ -9637,7 +9637,7 @@ unsafe fn browser_choice(
                 && unsafe { PlanRef::from_raw(plan()) }
                     .field(c"layerLocks")
                     .flag(row.id());
-            unsafe { set_layer_locked(row.id().as_ptr().cast_mut(), !locked) }
+            unsafe { change_layer_lock(row.id(), !locked) }
             app().action.set(fixed_text(c"Change layer lock"));
             return unsafe { changed(true) };
         }

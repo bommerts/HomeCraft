@@ -215,36 +215,13 @@ mod group_tests {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn clear_locked_selection() {
-    if count(get(plan(), c"layerLocks".as_ptr().cast_mut())) == 0 {
-        return;
-    }
-    {
-        let mut i: i32 = selection_count() - 1;
-        while i >= 0 {
-            {
-                let o: *mut Json = selected_at(i);
-                if item_locked(o) {
-                    toggle_selection(o);
-                }
-            }
-            i -= 1;
-        }
-    }
-}
-
-/// # Safety
-/// The editor owns the current item and plan. No edits occur here.
-unsafe fn on_secondary_layer(o: *mut Json, key: &CStr) -> bool {
-    let (drawing, library, item, group) = unsafe {
-        (
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(o),
-            CStr::from_ptr(entity_group(plan(), o)),
-        )
-    };
+fn on_secondary_layer(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    selected: SelectedRow<'_>,
+    key: &CStr,
+) -> bool {
+    let (item, group) = (selected.row, selected.group);
     let matches = |name: &CStr| display_layer(drawing, group, item, name) == key;
     if layer_for_label(library, drawing, group, item).is_some_and(matches) {
         return true;
@@ -263,6 +240,74 @@ unsafe fn on_secondary_layer(o: *mut Json, key: &CStr) -> bool {
 }
 
 /// # Safety
+/// The current drawing, library and temporary selection stores remain
+/// readable. No UI messages are sent while selection slots are removed.
+unsafe fn deselect_locked(secondary: Option<&CStr>) {
+    if !editor_available() {
+        return;
+    }
+    let editor = app();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if drawing.field(c"layerLocks").count() == 0 {
+        return;
+    }
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let rows = unsafe { selection_slots(drawing, &editor) };
+    for (i, row) in rows.into_iter().enumerate().rev() {
+        let discard = row.is_none_or(|row| match secondary {
+            None => locked_row(library, drawing, row),
+            Some(key) => on_secondary_layer(library, drawing, row, key),
+        });
+        if discard {
+            let item = editor.selection_at(i as i32);
+            editor.context_selection.set(false);
+            editor.dim_extensions.set(false);
+            editor.toggle_item(item);
+        }
+    }
+}
+
+/// # Safety
+/// The current drawing and selection stores must remain live.
+#[no_mangle]
+pub unsafe extern "C" fn clear_locked_selection() {
+    unsafe { deselect_locked(None) };
+}
+
+fn update_layer_lock(mut drawing: PlanEdit<'_>, key: &CStr, on: bool) {
+    if key.is_empty() {
+        return;
+    }
+    if on {
+        drawing.ensure_object(c"layerLocks").set_flag(key, true);
+    } else if drawing.view().has(c"layerLocks") {
+        let mut locks = drawing.field(c"layerLocks");
+        locks.unset(key);
+        if locks.view().count() == 0 {
+            drawing.unset(c"layerLocks");
+        }
+    }
+}
+
+/// # Safety
+/// The editor owns an editable drawing. Lend a name independent of
+/// the drawing for the entire update.
+pub(crate) unsafe fn change_layer_lock(key: &CStr, on: bool) {
+    if !editor_available() || key.is_empty() {
+        return;
+    }
+    update_layer_lock(unsafe { PlanEdit::from_raw(plan()) }, key, on);
+    if on {
+        // A primary match may promote a secondary match. Check the
+        // surviving order again for labels and imported layer mappings.
+        unsafe {
+            deselect_locked(None);
+            deselect_locked(Some(key));
+        }
+    }
+}
+
+/// # Safety
 /// The live editor owns the drawing and selection. The key is terminated
 /// and copied before the map holding any previous lock is edited.
 #[no_mangle]
@@ -270,31 +315,8 @@ pub unsafe extern "C" fn set_layer_locked(key: *mut i8, on: bool) {
     if key.is_null() || !editor_available() {
         return;
     }
-    let key = unsafe { CStr::from_ptr(key) }.to_owned();
-    if key.is_empty() {
-        return;
-    }
-    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
-    if on {
-        drawing.ensure_object(c"layerLocks").set_flag(&key, true);
-        unsafe {
-            clear_locked_selection();
-        }
-        for i in (0..selection_count()).rev() {
-            let item = selected_at(i);
-            if !item.is_null() && unsafe { on_secondary_layer(item, &key) } {
-                unsafe {
-                    toggle_selection(item);
-                }
-            }
-        }
-    } else if drawing.view().has(c"layerLocks") {
-        let mut locks = drawing.field(c"layerLocks");
-        locks.unset(&key);
-        if locks.view().count() == 0 {
-            drawing.unset(c"layerLocks");
-        }
-    }
+    let name = unsafe { CStr::from_ptr(key) }.to_owned();
+    unsafe { change_layer_lock(&name, on) };
 }
 
 fn layer_definition<'a>(library: PlanRef<'a>, drawing: PlanRef<'a>, key: &CStr) -> PlanRef<'a> {
@@ -401,126 +423,135 @@ pub unsafe extern "C" fn assign_layer(mut o: *mut Json, layer: *mut i8) {
     );
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn remove_layer(mut key: *mut i8) -> bool {
-    if strncmp(key, c"user:".as_ptr().cast_mut(), 5usize) != 0 {
-        return false;
-    }
-    let a: *mut Json = get(plan(), c"userLayers".as_ptr().cast_mut());
-    let sets: *mut Json = get(plan(), c"layerSets".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(a) {
-            if is(at(a, i), c"id".as_ptr().cast_mut(), key.offset(5isize)) {
-                let owned: *mut i8 = _strdup(key);
-                if owned.is_null() {
-                    return false;
-                }
-                key = owned;
-                let over: *mut Json = get(plan(), c"objectLayers".as_ptr().cast_mut());
-                {
-                    let mut j: i32 = count(over) - 1;
-                    while j >= 0 {
-                        if strcmp(str(at(over, j)), key) == 0 {
-                            remove_at(over, j);
-                        }
-                        j -= 1;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < count(sets) {
-                        unset(get(at(sets, j), c"overrides".as_ptr().cast_mut()), key);
-                        j += 1;
-                    }
-                }
-                unset(get(plan(), c"layers3d".as_ptr().cast_mut()), key);
-                set_layer_locked(key, false);
-                let imports: *mut Json = get(plan(), c"cadImports".as_ptr().cast_mut());
-                {
-                    let mut k: i32 = 0;
-                    while k < count(imports) {
-                        {
-                            let item: *mut Json = at(imports, k);
-                            let map: *mut Json = get(item, c"layerMap".as_ptr().cast_mut());
-                            {
-                                let mut j: i32 = count(map) - 1;
-                                while j >= 0 {
-                                    if strcmp(str(at(map, j)), key) == 0 {
-                                        remove_at(map, j);
-                                    }
-                                    j -= 1;
-                                }
-                            }
-                            if !map.is_null() && count(map) == 0 {
-                                unset(item, c"layerMap".as_ptr().cast_mut());
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                let defs: *mut Json = get(plan(), c"cadBlockDefs".as_ptr().cast_mut());
-                {
-                    let mut g: i32 = -3i32;
-                    while g < count(defs) {
-                        {
-                            let items: *mut Json = if g == (-3i32) {
-                                get(plan(), c"cadShapes".as_ptr().cast_mut())
-                            } else {
-                                (if g == (-2i32) {
-                                    get(plan(), c"cadBlocks".as_ptr().cast_mut())
-                                } else {
-                                    (if g == (-1i32) {
-                                        get(plan(), c"annotations".as_ptr().cast_mut())
-                                    } else {
-                                        get(at(defs, g), c"shapes".as_ptr().cast_mut())
-                                    })
-                                })
-                            };
-                            {
-                                let mut j: i32 = 0;
-                                while j < count(items) {
-                                    if is(at(items, j), c"layer".as_ptr().cast_mut(), key) {
-                                        unset(at(items, j), c"layer".as_ptr().cast_mut());
-                                    }
-                                    j += 1;
-                                }
-                            }
-                            if g >= 0 {
-                                let notes: *mut Json =
-                                    get(at(defs, g), c"texts".as_ptr().cast_mut());
-                                {
-                                    let mut j: i32 = 0;
-                                    while j < count(notes) {
-                                        if is(at(notes, j), c"layer".as_ptr().cast_mut(), key) {
-                                            unset(at(notes, j), c"layer".as_ptr().cast_mut());
-                                        }
-                                        j += 1;
-                                    }
-                                }
-                            }
-                        }
-                        g += 1;
-                    }
-                }
-                let defaults: *mut Json = get(settings(plan()), c"cadDefaults".as_ptr().cast_mut());
-                if is(defaults, c"layer".as_ptr().cast_mut(), key) {
-                    unset(defaults, c"layer".as_ptr().cast_mut());
-                }
-                if strcmp(key, app().picked_layer.as_ptr().cast::<i8>()) == 0 {
-                    app().picked_layer.as_array_of_cells()[0].set(0 as i8);
-                    if app().edit_mode.get() == LAYER_PAINT {
-                        app().edit_mode.set(0);
-                    }
-                }
-                remove_at(a, i);
-                free(owned as *mut c_void);
-                return true;
-            }
-            i += 1;
+fn remove_layer_values(mut table: PlanEdit<'_>, key: &CStr) {
+    for i in (0..table.view().count()).rev() {
+        if table.view().at(i).as_text() == key {
+            table.remove(i);
         }
     }
-    return false;
+}
+
+fn clear_layer_names(mut rows: PlanEdit<'_>, key: &CStr) {
+    for i in 0..rows.view().count() {
+        let mut row = rows.at(i);
+        if row.view().is(c"layer", key) {
+            row.unset(c"layer");
+        }
+    }
+}
+
+fn remove_user_layer(mut drawing: PlanEdit<'_>, key: &CStr) -> bool {
+    let Some(id) = key
+        .to_bytes_with_nul()
+        .strip_prefix(b"user:")
+        .and_then(|b| CStr::from_bytes_with_nul(b).ok())
+    else {
+        return false;
+    };
+    let definitions = drawing.view().field(c"userLayers");
+    let Some(index) = (0..definitions.count()).find(|&i| definitions.at(i).is(c"id", id)) else {
+        return false;
+    };
+    remove_layer_values(drawing.field(c"objectLayers"), key);
+    let mut sets = drawing.field(c"layerSets");
+    for i in 0..sets.view().count() {
+        sets.at(i).field(c"overrides").unset(key);
+    }
+    drawing.field(c"layers3d").unset(key);
+    update_layer_lock(drawing.reborrow(), key, false);
+    let mut imports = drawing.field(c"cadImports");
+    for i in 0..imports.view().count() {
+        let mut item = imports.at(i);
+        remove_layer_values(item.field(c"layerMap"), key);
+        if item.view().field(c"layerMap").count() == 0 {
+            item.unset(c"layerMap");
+        }
+    }
+    for group in [c"cadShapes", c"cadBlocks", c"annotations"] {
+        clear_layer_names(drawing.field(group), key);
+    }
+    let mut blocks = drawing.field(c"cadBlockDefs");
+    for i in 0..blocks.view().count() {
+        let mut block = blocks.at(i);
+        for group in [c"shapes", c"texts"] {
+            clear_layer_names(block.field(group), key);
+        }
+    }
+    let mut defaults = drawing.field(c"settings").into_field(c"cadDefaults");
+    if defaults.view().is(c"layer", key) {
+        defaults.unset(c"layer");
+    }
+    drawing.field(c"userLayers").remove(index);
+    true
+}
+
+/// # Safety
+/// The drawing is exclusively editable on its owning thread. The name
+/// belongs to the caller and is independent of the layer assignments.
+unsafe fn forget_layer(key: &CStr) -> bool {
+    if !editor_available() || !remove_user_layer(unsafe { PlanEdit::from_raw(plan()) }, key) {
+        return false;
+    }
+    let editor = app();
+    if key == fixed_cstr(&editor.picked_layer.get()) {
+        editor.picked_layer.set([0; 512]);
+        if editor.edit_mode.get() == LAYER_PAINT {
+            editor.edit_mode.set(0);
+        }
+    }
+    true
+}
+
+/// # Safety
+/// The editor owns the drawing. A supplied name must be terminated.
+/// It can belong to an override which is itself being removed.
+#[no_mangle]
+pub unsafe extern "C" fn remove_layer(key: *mut i8) -> bool {
+    if key.is_null() || !editor_available() {
+        return false;
+    }
+    let name = unsafe { CStr::from_ptr(key) }.to_owned();
+    unsafe { forget_layer(&name) }
+}
+
+#[test]
+fn removing_a_layer_keeps_other_cad_bindings_and_clears_the_final_lock() {
+    let mut plan = json::Owned::from_bytes(
+        br#"{
+        "userLayers":[{"id":"a"},{"id":"b"}],
+        "layerLocks":{"user:a":true},
+        "layerSets":[{"overrides":{"user:a":true,"user:b":false}}],
+        "cadImports":[{"layerMap":{"aa":"user:a","bb":"user:b"}},{"layerMap":{"cc":"user:a"}}],
+        "cadBlockDefs":[{"shapes":[{"layer":"user:a"}],"texts":[{"layer":"user:b"}]}],
+        "settings":{"cadDefaults":{"layer":"user:a"}},
+        "objectLayers":{"wall:w":"user:a","wire:x":"user:b"}
+    }"#,
+    )
+    .unwrap();
+    let before = plan.view().stamp(0);
+    assert!(!remove_user_layer(plan.edit(), c"walls"));
+    assert!(!remove_user_layer(plan.edit(), c"user:absent"));
+    assert_eq!(plan.view().stamp(0), before);
+    assert!(remove_user_layer(plan.edit(), c"user:a"));
+    let drawing = plan.view();
+    assert_eq!(drawing.field(c"userLayers").at(0).id(), c"b");
+    assert!(!drawing.has(c"layerLocks"));
+    assert_eq!(
+        drawing
+            .field(c"layerSets")
+            .at(0)
+            .field(c"overrides")
+            .count(),
+        1
+    );
+    let imports = drawing.field(c"cadImports");
+    assert!(imports.at(0).field(c"layerMap").is(c"bb", c"user:b"));
+    assert!(!imports.at(1).has(c"layerMap"));
+    let block = drawing.field(c"cadBlockDefs").at(0);
+    assert!(!block.field(c"shapes").at(0).has(c"layer"));
+    assert!(block.field(c"texts").at(0).is(c"layer", c"user:b"));
+    assert!(!drawing.property(c"settings.cadDefaults").has(c"layer"));
+    assert_eq!(drawing.field(c"objectLayers").count(), 1);
 }
 
 fn layer_name(item: PlanRef<'_>, custom: bool, capacity: usize) -> std::ffi::CString {
@@ -3262,7 +3293,7 @@ impl LayerTable {
         for key in keys.children().filter_map(PlanRef::key) {
             if column == LC_LOCK {
                 unsafe {
-                    set_layer_locked(key.as_ptr().cast_mut(), on);
+                    change_layer_lock(key, on);
                 }
                 continue;
             }
