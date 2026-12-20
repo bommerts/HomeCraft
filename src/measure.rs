@@ -712,7 +712,17 @@ unsafe fn complete_measure(edit: DistanceEdit, apply: bool, retry: bool) -> bool
 /// Any embedded pointers must remain valid for synchronous dispatch.
 #[no_mangle]
 pub unsafe extern "C" fn measure_input(m: *mut tagMSG) -> bool {
-    if !on_editor_thread() || m.is_null() || FINISHING.get() || CREATING.get() {
+    if m.is_null() || !on_editor_thread() {
+        return false;
+    }
+    unsafe { route_measure_input(m.read_unaligned()) }
+}
+
+/// # Safety
+/// Pass a message from this editor's input queue. Its payload must stay
+/// valid while Windows handles it synchronously.
+pub unsafe fn route_measure_input(mut msg: tagMSG) -> bool {
+    if !on_editor_thread() || FINISHING.get() || CREATING.get() {
         return false;
     }
     let Some(edit) = DISTANCE_EDIT.get() else {
@@ -724,9 +734,6 @@ pub unsafe extern "C" fn measure_input(m: *mut tagMSG) -> bool {
         }
         return false;
     }
-    // SAFETY: copy before dispatch so a nested input loop cannot change
-    // the message being interpreted here.
-    let mut msg = unsafe { m.read() };
     if msg.hwnd == edit.field {
         if msg.message == 256 && matches!(msg.wParam, 9 | 13 | 27) {
             unsafe {

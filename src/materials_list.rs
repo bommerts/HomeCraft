@@ -4868,13 +4868,23 @@ pub unsafe extern "C" fn finish_cost_edit() {
 /// Windows lends one message during the editor thread's input loop.
 #[no_mangle]
 pub unsafe extern "C" fn materials_input(msg: *mut tagMSG) -> bool {
+    if msg.is_null() || !on_editor_thread() {
+        return false;
+    }
+    unsafe { route_materials_input(msg.read_unaligned()) }
+}
+
+/// # Safety
+/// Pass a message from this editor's input queue. Its payload must stay
+/// valid while Windows handles it synchronously.
+pub unsafe fn route_materials_input(mut message: tagMSG) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
     let Some(active) = EDITING_LIST.get() else {
         return false;
     };
     let Some(host) = active.host() else {
-        return false;
-    };
-    let Some(mut message) = (unsafe { msg.as_ref() }).copied() else {
         return false;
     };
     let mouse = matches!(message.message, 513 | 516 | 519 | 161 | 522 | 526);

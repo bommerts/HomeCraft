@@ -2483,62 +2483,185 @@ fn matching_index(current: i32, down: bool, rows: usize) -> Option<i32> {
     Some((current.clamp(0, count - 1) + shift).rem_euclid(count))
 }
 
-unsafe fn restore_search(range: u32) {
-    let bars = BARS.with(Rc::clone);
-    let h = bars.search.get();
-    if h.is_null() {
-        return;
+/// One toolbar generation owns the combo. A send can rebuild it and
+/// Windows may immediately reuse both window handles.
+#[derive(Copy, Clone)]
+struct SearchControl<'a> {
+    bars: &'a Toolbars,
+    generation: u64,
+    rebar: *mut c_void,
+    handle: *mut c_void,
+}
+
+impl<'a> SearchControl<'a> {
+    fn get(bars: &'a Toolbars) -> Option<Self> {
+        let rebar = bars.rebar.get();
+        let handle = bars.search.get();
+        (!handle.is_null() && !rebar.is_null()).then_some(Self {
+            bars,
+            generation: bars.generation.get(),
+            rebar,
+            handle,
+        })
     }
-    let mut query = bars.query.get();
-    SetWindowTextW(h, query.as_mut_ptr());
-    if h == bars.search.get() {
-        SendMessageW(h, 322, 0, i64::from(range));
+    fn current(self) -> bool {
+        self.bars.generation.get() == self.generation
+            && self.bars.rebar.get() == self.rebar
+            && self.bars.search.get() == self.handle
+    }
+    fn results(self) -> Rc<[ToolResult]> {
+        self.bars.results.borrow().clone()
+    }
+    fn matches(self, rows: &Rc<[ToolResult]>) -> bool {
+        self.current() && Rc::ptr_eq(rows, &self.bars.results.borrow())
+    }
+
+    // Only the editor thread can send to the live search combo. The
+    // ranges, item indices and dropdown flags are scalar parameters.
+    unsafe fn select(self, range: u32) {
+        if self.current() {
+            unsafe { SendMessageW(self.handle, 322, 0, i64::from(range)) };
+        }
+    }
+    unsafe fn restore(self, range: u32) {
+        if !self.current() {
+            return;
+        }
+        let rows = self.results();
+        let mut query = self.bars.query.get();
+        query[255] = 0;
+        unsafe { SetWindowTextW(self.handle, query.as_mut_ptr()) };
+        if self.matches(&rows) {
+            unsafe { self.select(range) };
+        }
+    }
+    unsafe fn step(self, down: bool) {
+        let rows = self.results();
+        if rows.is_empty() || !self.current() {
+            return;
+        }
+        if unsafe { IsWindowVisible(self.handle) } != 0
+            && unsafe { SendMessageW(self.handle, 343, 0, 0) } == 0
+            && self.matches(&rows)
+        {
+            unsafe { SendMessageW(self.handle, 335, 1, 0) };
+        }
+        if self.matches(&rows) {
+            if let Some(next) = matching_index(self.bars.highlight.get(), down, rows.len()) {
+                unsafe { self.highlight(next) };
+            }
+        }
+    }
+    unsafe fn highlight(self, index: i32) {
+        let rows = self.results();
+        let Some(action) = rows.get(index as usize) else {
+            return;
+        };
+        if !self.current() {
+            return;
+        }
+        self.bars.highlight.set(index);
+        let mut info = tagCOMBOBOXINFO {
+            cbSize: size_of::<tagCOMBOBOXINFO>() as u32,
+            ..Default::default()
+        };
+        let live = || self.matches(&rows) && self.bars.highlight.get() == index;
+        if unsafe { GetComboBoxInfo(self.handle, &mut info) } != 0
+            && !info.hwndList.is_null()
+            && live()
+        {
+            unsafe { SendMessageW(info.hwndList, 390, index as u64, 0) };
+        }
+        if !live() {
+            return;
+        }
+        let mut hint = [0u16; 1024];
+        write_wide(
+            &mut hint,
+            if action.hint.is_empty() {
+                &action.name
+            } else {
+                &action.hint
+            },
+        );
+        let status = app().status.get();
+        if !status.is_null() {
+            unsafe { SetWindowTextW(status, hint.as_mut_ptr()) };
+        }
+    }
+    unsafe fn clear(self) {
+        if !self.current() {
+            return;
+        }
+        let editing = TemporaryCell::new(&self.bars.editing, true);
+        self.bars.query.set([0; 256]);
+        let empty = Rc::default();
+        self.bars.results.replace(Rc::clone(&empty));
+        self.bars.highlight.set(0);
+        unsafe { SendMessageW(self.handle, 335, 0, 0) };
+        if self.matches(&empty) {
+            unsafe { SendMessageW(self.handle, 331, 0, 0) };
+        }
+        if self.matches(&empty) {
+            unsafe { SetWindowTextW(self.handle, wide_ptr!("")) };
+        }
+        std::mem::drop(editing);
+        if self.matches(&empty) {
+            unsafe { current_view_focus() };
+        }
+        if self.matches(&empty) {
+            unsafe { status() };
+        }
+    }
+
+    unsafe fn choose(self, index: i32) {
+        // Keep the accepted command alive even if clearing the field
+        // rebuilds the toolbar before the command is posted.
+        let rows = self.results();
+        let Some(action) = rows.get(index as usize) else {
+            return;
+        };
+        if !self.current() {
+            return;
+        }
+        let command =
+            unsafe { toolbar_command(PlanRef::from_raw(scene_library().data), &action.id) };
+        let available = enabled(command);
+        if !self.matches(&rows) {
+            return;
+        }
+        if !available {
+            let mut label = [0u16; 512];
+            write_wide(&mut label, &action.name);
+            let mut message = query_text(&label).to_vec();
+            message.extend_from_slice(wide_str!(" is not available right now."));
+            if !app().status.get().is_null() {
+                unsafe { SetWindowTextW(app().status.get(), message.as_mut_ptr()) };
+            }
+            return;
+        }
+        unsafe {
+            self.clear();
+            activate_button(None, &action.id);
+        }
     }
 }
 
-unsafe fn highlight_result(index: i32) {
-    let bars = BARS.with(Rc::clone);
-    let results = bars.results.borrow().clone();
-    let Some(action) = results.get(index as usize) else {
-        return;
-    };
-    bars.highlight.set(index);
-    let mut info = tagCOMBOBOXINFO {
-        cbSize: size_of::<tagCOMBOBOXINFO>() as u32,
-        ..Default::default()
-    };
-    if GetComboBoxInfo(bars.search.get(), &mut info) != 0 && !info.hwndList.is_null() {
-        SendMessageW(info.hwndList, 390, index as u64, 0);
-    }
-    if !Rc::ptr_eq(&results, &bars.results.borrow()) {
+unsafe fn list_matches(search: SearchControl<'_>) {
+    let bars = search.bars;
+    let h = search.handle;
+    if bars.editing.get() || !search.current() {
         return;
     }
-    let mut hint = [0u16; 1024];
-    write_wide(
-        &mut hint,
-        if action.hint.is_empty() {
-            &action.name
-        } else {
-            &action.hint
-        },
-    );
-    let status = app().status.get();
-    if !status.is_null() {
-        SetWindowTextW(status, hint.as_mut_ptr());
-    }
-}
-
-unsafe fn list_matches() {
-    let bars = BARS.with(Rc::clone);
-    let h = bars.search.get();
-    if bars.editing.get() || h.is_null() {
-        return;
-    }
+    let initial = search.results();
     let _editing = TemporaryCell::new(&bars.editing, true);
     let mut query = [0u16; 256];
     GetWindowTextW(h, query.as_mut_ptr(), query.len() as i32);
+    if !search.matches(&initial) {
+        return;
+    }
     let range = SendMessageW(h, 320, 0, 0) as u32;
-    if h != bars.search.get() {
+    if !search.matches(&initial) {
         return;
     }
     let line = query_text(&query);
@@ -2552,7 +2675,7 @@ unsafe fn list_matches() {
     bars.query.set(query);
     bars.results.replace(results.clone());
     bars.highlight.set(0);
-    let live = || h == bars.search.get() && Rc::ptr_eq(&results, &bars.results.borrow());
+    let live = || search.matches(&results);
     SendMessageW(h, 331, 0, 0);
     for item in results.iter() {
         if !live() {
@@ -2575,153 +2698,108 @@ unsafe fn list_matches() {
     if !live() {
         return;
     }
-    restore_search(range);
+    search.restore(range);
     if !live() {
         return;
     }
     if results.is_empty() {
         status();
     } else {
-        highlight_result(0);
+        search.highlight(0);
     }
 }
 
-unsafe fn clear_search() {
-    let bars = BARS.with(Rc::clone);
-    let _editing = TemporaryCell::new(&bars.editing, true);
-    bars.query.set([0; 256]);
-    bars.results.replace(Rc::default());
-    bars.highlight.set(0);
-    let h = bars.search.get();
-    if !h.is_null() {
-        SendMessageW(h, 335, 0, 0);
-        if h == bars.search.get() {
-            SendMessageW(h, 331, 0, 0);
-        }
-        if h == bars.search.get() {
-            SetWindowTextW(h, wide_ptr!(""));
-        }
-    }
-    std::mem::drop(_editing);
-    current_view_focus();
-    status();
-}
-
-unsafe fn choose_result(index: i32) {
-    let bars = BARS.with(Rc::clone);
-    // clearing the combo dispatches notifications and may rebuild the
-    // toolbar. The selected ID belongs to this pinned result snapshot.
-    let results = bars.results.borrow().clone();
-    let Some(action) = results.get(index as usize) else {
-        return;
-    };
-    if !enabled(toolbar_command(
-        PlanRef::from_raw(scene_library().data),
-        &action.id,
-    )) {
-        let mut label = [0u16; 512];
-        let mut message = [0u16; 600];
-        write_wide(&mut label, &action.name);
-        swprintf(
-            message.as_mut_ptr(),
-            message.len(),
-            wide_ptr!("%ls is not available right now."),
-            label.as_ptr(),
-        );
-        if !app().status.get().is_null() {
-            SetWindowTextW(app().status.get(), message.as_mut_ptr());
-        }
-        return;
-    }
-    clear_search();
-    activate_button(None, &action.id);
-}
-
+/// # Safety
+/// Use the search control attached to the editor's live toolbar.
 #[no_mangle]
 pub unsafe extern "C" fn tools_focus_search() -> bool {
-    let bars = BARS.with(Rc::clone);
-    if bars.search.get().is_null() || IsWindowVisible(bars.search.get()) == 0 {
+    if !on_editor_thread() {
         return false;
     }
-    SetFocus(bars.search.get());
-    ((SendMessageW(
-        bars.search.get(),
-        322u32,
-        0u64,
-        (((((((0u64 & 65535u64) as u16) as u32)
-            | (((((-1i32 as u64) & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-            as i64),
-    ) as u32) as i32);
-    return true;
+    let bars = BARS.with(Rc::clone);
+    let Some(search) = SearchControl::get(&bars) else {
+        return false;
+    };
+    if unsafe { IsWindowVisible(search.handle) } == 0 {
+        return false;
+    }
+    unsafe {
+        SetFocus(search.handle);
+        search.select(0xffff0000);
+    }
+    search.current()
 }
 
+/// # Safety
+/// A non-null pointer must identify a readable message from the editor
+/// queue with its native payload live for the duration of dispatch.
 #[no_mangle]
 pub unsafe extern "C" fn tools_input(m: *mut tagMSG) -> bool {
+    if m.is_null() || !on_editor_thread() {
+        return false;
+    }
+    unsafe { route_toolbar_input(m.read_unaligned()) }
+}
+
+/// # Safety
+/// The editor thread provides a queued message. Its payload is valid
+/// until the last synchronous dispatch returns.
+pub unsafe fn route_toolbar_input(mut event: tagMSG) -> bool {
+    if !on_editor_thread() || event.message != 256 || event.hwnd.is_null() {
+        return false;
+    }
     let bars = BARS.with(Rc::clone);
-    if bars.rebar.get().is_null() || (*m).message != 256u32 || (*m).hwnd.is_null() {
+    let generation = bars.generation.get();
+    let rebar = bars.rebar.get();
+    if rebar.is_null() || unsafe { IsChild(rebar, event.hwnd) } == 0 {
         return false;
     }
-    let ctrl: bool = ((GetKeyState(17) as i32) < 0);
-    let shift: bool = ((GetKeyState(16) as i32) < 0);
-    if IsChild(bars.rebar.get(), (*m).hwnd) == 0 {
-        return false;
-    }
-    if view_shortcut(
-        (*m).wParam as i32,
-        ctrl,
-        shift,
-        ((GetKeyState(18) as i32) < 0),
-    ) {
+    let ctrl = GetKeyState(17) < 0;
+    if unsafe {
+        view_shortcut(
+            event.wParam as i32,
+            ctrl,
+            GetKeyState(16) < 0,
+            GetKeyState(18) < 0,
+        )
+    } || generation != bars.generation.get()
+        || rebar != bars.rebar.get()
+        || unsafe { IsChild(rebar, event.hwnd) } == 0
+    {
         return true;
     }
-    let search: bool = !bars.search.get().is_null()
-        && ((*m).hwnd == bars.search.get() || IsChild(bars.search.get(), (*m).hwnd) != 0);
-    if search {
-        if (*m).wParam == 40u64 || (*m).wParam == 38u64 {
-            let results = bars.results.borrow().clone();
-            if !results.is_empty() {
-                if IsWindowVisible(bars.search.get()) != 0
-                    && ((SendMessageW(bars.search.get(), 343u32, 0u64, 0i64) as u32) as i32) == 0
-                {
-                    ((SendMessageW(bars.search.get(), 335u32, 1u64, 0i64) as u32) as i32);
-                }
-                if Rc::ptr_eq(&results, &bars.results.borrow()) {
-                    if let Some(next) =
-                        matching_index(bars.highlight.get(), (*m).wParam == 40, results.len())
-                    {
-                        highlight_result(next);
-                    }
-                }
+    if let Some(search) = SearchControl::get(&bars)
+        .filter(|s| event.hwnd == s.handle || unsafe { IsChild(s.handle, event.hwnd) } != 0)
+    {
+        match event.wParam {
+            38 | 40 => {
+                unsafe { search.step(event.wParam == 40) };
+                return true;
             }
-            return true;
-        }
-        if (*m).wParam == 13u64 {
-            choose_result(bars.highlight.get());
-            return true;
-        }
-        if (*m).wParam == 27u64 {
-            clear_search();
-            return true;
-        }
-        if (ctrl as i32) != 0 && (*m).wParam == 65u64 {
-            ((SendMessageW(
-                bars.search.get(),
-                322u32,
-                0u64,
-                (((((((0u64 & 65535u64) as u16) as u32)
-                    | (((((-1i32 as u64) & 65535u64) as u16) as u32) << 16))
-                    as i32) as u32) as i64),
-            ) as u32) as i32);
-            return true;
+            13 => {
+                unsafe { search.choose(bars.highlight.get()) };
+                return true;
+            }
+            27 => {
+                unsafe { search.clear() };
+                return true;
+            }
+            65 if ctrl => {
+                unsafe { search.select(0xffff0000) };
+                return true;
+            }
+            _ => {}
         }
     }
-    if (*m).wParam == 9u64 {
-        current_view_focus();
-        return true;
+    if event.wParam == 9 {
+        unsafe { current_view_focus() };
+    } else {
+        unsafe {
+            TranslateMessage(&mut event);
+            DispatchMessageW(&mut event);
+        }
     }
-    TranslateMessage(m);
-    DispatchMessageW(m);
-    return true;
+    true
 }
 
 unsafe fn field_action(btn: &ToolButton, notify: i32) -> bool {
@@ -2729,20 +2807,23 @@ unsafe fn field_action(btn: &ToolButton, notify: i32) -> bool {
     if (bars.busy.get() as i32) != 0 || (bars.editing.get() as i32) != 0 {
         return false;
     }
-    if btn.field == bars.search.get() {
+    if let Some(search) =
+        SearchControl::get(&bars).filter(|s| btn.field == s.handle && btn.current(&bars))
+    {
         if notify == 5 || (notify == 3 && bars.query.get()[0] != 0) {
-            list_matches();
+            list_matches(search);
         }
         if notify == 9 {
+            let rows = search.results();
             let index = SendMessageW(btn.field, 327, 0, 0) as i32;
-            if btn.current(&bars) {
-                choose_result(index);
+            if btn.current(&bars) && search.matches(&rows) {
+                search.choose(index);
             }
         }
         if notify == 8 && bars.query.get()[0] != 0 {
             let _editing = TemporaryCell::new(&bars.editing, true);
             let n = query_text(&bars.query.get()).len() as u32;
-            restore_search(n | (n << 16));
+            search.restore(n | (n << 16));
         }
         if notify == 4 {
             status();
@@ -3807,6 +3888,25 @@ mod search_lifetime_tests {
         assert_eq!(pinned[0].key.as_c_str(), c"Ins");
         assert_eq!(pinned[0].hint.as_c_str(), c"Place");
         assert!(bars.results.borrow().is_empty());
+    }
+
+    #[test]
+    fn old_search_cannot_target_a_reused_handle_or_changed_results() {
+        let bars = Toolbars::default();
+        assert!(SearchControl::get(&bars).is_none());
+        bars.rebar.set(std::ptr::dangling_mut());
+        bars.search.set(std::ptr::dangling_mut());
+        let search = SearchControl::get(&bars).unwrap();
+        let old = search.results();
+        assert!(search.matches(&old));
+        bars.results.replace(Rc::default());
+        assert!(search.current());
+        assert!(!search.matches(&old));
+        let new = search.results();
+        bars.generation.set(1);
+        assert!(!search.matches(&new));
+        assert!(!search.current());
+        assert!(SearchControl::get(&bars).unwrap().matches(&new));
     }
 
     #[test]

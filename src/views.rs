@@ -4136,8 +4136,16 @@ pub unsafe extern "C" fn workspace_input(msg: *mut tagMSG) -> bool {
     if msg.is_null() || !on_editor_thread() {
         return false;
     }
-    // SAFETY: copy scalar message fields before any reentrant call.
-    let mut msg = unsafe { msg.read_unaligned() };
+    unsafe { route_workspace_input(msg.read_unaligned()) }
+}
+
+/// # Safety
+/// Pass a message from this editor's input queue. Its payload must stay
+/// valid while Windows handles it synchronously.
+pub unsafe fn route_workspace_input(mut msg: tagMSG) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
     if msg.hwnd.is_null() || !matches!(msg.message, 256 | 260 | 513 | 516 | 519 | 522 | 526 | 257) {
         return false;
     }

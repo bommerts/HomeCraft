@@ -2635,12 +2635,41 @@ static int dialog_search(HWND h) {
     CHECK(ListBox_GetText(list, 0, label) > 0 && wcsstr(label, L"Straight Exterior Wall"));
     return 1 + (int)ListBox_GetItemData(list, 0);
 }
+static LRESULT CALLBACK change_search_key(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR tag,
+                                          DWORD_PTR data) {
+    if (msg == LB_SETCURSEL) {
+        CHECK(RemoveWindowSubclass(h, change_search_key, tag));
+        ((MSG *)data)->wParam = VK_DOWN;
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
+static LRESULT CALLBACK replace_search_rows(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR tag,
+                                             DWORD_PTR data) {
+    (void)data;
+    if (msg == CB_GETCURSEL) {
+        CHECK(RemoveWindowSubclass(h, replace_search_rows, tag));
+        LRESULT selected = DefSubclassProc(h, msg, wp, lp);
+        CHECK(selected == 0);
+        search_query(h, L"ext str wal");
+        return selected;
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
 static void search_commands(void) {
     command(NEW_PLAN);
     SendMessageW(app.main, BAR_REARRANGE, 0, 0);
     HWND h = toolbar_control("search");
     COMBOBOXINFO ci = {sizeof ci};
     CHECK(h && GetComboBoxInfo(h, &ci) && ci.hwndList && ci.hwndItem);
+    search_query(h, L"straight");
+    CHECK(ComboBox_SetCurSel(h, 0) == 0);
+    CHECK(SetWindowSubclass(h, replace_search_rows, 935, 0));
+    SendMessageW(GetParent(h), WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(h), CBN_SELENDOK), (LPARAM)h);
+    wchar_t replacement[64];
+    CHECK(GetWindowTextW(h, replacement, COUNT(replacement)) && !wcscmp(replacement, L"ext str wal"));
+    CHECK(ComboBox_GetCount(h) > 0);
     search_query(h, L"    ");
     CHECK(ComboBox_GetCount(h) == 0);
     search_query(h, L"missing.q1345678");
@@ -2655,7 +2684,10 @@ static void search_commands(void) {
     search_query(h, L"straight");
     CHECK(ComboBox_GetCount(h) == 14 && SendMessageW(ci.hwndList, LB_GETCURSEL, 0, 0) == 0);
     paint_control(GetParent(h), GetDlgCtrlID(h));
-    key_event(ci.hwndItem, VK_UP, false, false, false);
+    MSG original = {.hwnd = ci.hwndItem, .message = WM_KEYDOWN, .wParam = VK_UP};
+    CHECK(SetWindowSubclass(ci.hwndList, change_search_key, 934, (DWORD_PTR)&original));
+    CHECK(desktop_input(&original));
+    CHECK(original.wParam == VK_DOWN);
     CHECK(SendMessageW(ci.hwndList, LB_GETCURSEL, 0, 0) == 13);
     key_event(ci.hwndItem, VK_DOWN, false, false, false);
     CHECK(SendMessageW(ci.hwndList, LB_GETCURSEL, 0, 0) == 0);

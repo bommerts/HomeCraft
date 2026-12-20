@@ -474,9 +474,9 @@ pub unsafe extern "system" fn wWinMain(
         if GetMessageW(&raw mut m, null_mut::<c_void>(), 0u32, 0u32) <= 0 {
             break 'cycle1;
         }
-        if !desktop_input(&raw mut m) {
-            TranslateMessage(&raw mut m);
-            DispatchMessageW(&raw mut m);
+        if !windows::route_desktop_input(m) {
+            TranslateMessage(&mut m);
+            DispatchMessageW(&mut m);
         }
     }
     desktop_dispose();

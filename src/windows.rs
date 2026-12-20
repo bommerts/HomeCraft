@@ -1021,11 +1021,11 @@ unsafe fn shortcut(key: i32, repeat: bool) {
 /* DefWindowProc turns an unhandled Alt tap into menu focus. A drag or
 a shortcut using Alt consumes the release along with the press. */
 
-unsafe fn system_key(m: *mut tagMSG) -> bool {
+unsafe fn system_key(m: tagMSG) -> bool {
     thread_local! {static USED_ALT: Cell<bool> = const {Cell::new(false)};}
-    let down: bool = (*m).message == 260u32 || (*m).message == 256u32;
-    let key: i32 = (*m).wParam as i32;
-    if ((*m).message == 261u32 || (*m).message == 257u32) && key == 18 {
+    let down = matches!(m.message, 256 | 260);
+    let key = m.wParam as i32;
+    if matches!(m.message, 257 | 261) && key == 18 {
         let stop: bool = USED_ALT.get() || app().drag.get() != 0;
         if app().drag.get() != 0 {
             pointer_modifiers();
@@ -1036,7 +1036,7 @@ unsafe fn system_key(m: *mut tagMSG) -> bool {
     if !down {
         return false;
     }
-    let repeat: bool = (((*m).lParam & ((1 << 30) as i64)) != 0i64);
+    let repeat: bool = ((m.lParam & ((1 << 30) as i64)) != 0i64);
     if key == 18 {
         if !repeat {
             USED_ALT.set(app().drag.get() != 0);
@@ -1053,10 +1053,7 @@ unsafe fn system_key(m: *mut tagMSG) -> bool {
     if app().drag.get() != 0 && (gesture_key(key, keydown(17), true) as i32) != 0 {
         return true;
     }
-    if (*m).hwnd != app().gl.get()
-        && (*m).hwnd != app().canvas.get()
-        && (*m).hwnd != app().main.get()
-    {
+    if m.hwnd != app().gl.get() && m.hwnd != app().canvas.get() && m.hwnd != app().main.get() {
         return false;
     }
     let cmd: i32 = shortcut_command(key, keydown(17), keydown(16), true);
@@ -1891,67 +1888,88 @@ pub unsafe extern "C" fn desktop_requests() {
     }
 }
 
+/// # Safety
+/// Native hosts lend a queue message until it has been copied. Any
+/// message-specific pointers are valid for synchronous dispatch.
 #[no_mangle]
 pub unsafe extern "C" fn desktop_input(m: *mut tagMSG) -> bool {
-    if m.is_null() || !on_editor_thread() || editor_busy() || DESKTOP_PHASE.get() != Phase::Running
-    {
+    if m.is_null() || !input_ready() {
         return false;
     }
-    let sun: *mut c_void = (if (study_running() as i32) != 0 {
-        GetDlgItem(app().main.get(), SUN_STUDY)
-    } else {
-        null_mut::<c_void>()
-    });
-    if !sun.is_null() && ((*m).hwnd == sun || IsChild(sun, (*m).hwnd) != 0) {
-        if (*m).message == 256u32 && (*m).wParam == 27u64 {
-            SendMessageW(sun, 16u32, 0u64, 0i64);
+    unsafe { route_desktop_input(m.read_unaligned()) }
+}
+
+fn input_ready() -> bool {
+    on_editor_thread() && !editor_busy() && DESKTOP_PHASE.get() == Phase::Running
+}
+
+/// # Safety
+/// This is an unmodified message retrieved on the editor thread, with
+/// any native payload still live. The original MSG is never borrowed
+/// across a send, including when a dialog pumps another message loop.
+pub(super) unsafe fn route_desktop_input(mut event: tagMSG) -> bool {
+    if !input_ready() {
+        return false;
+    }
+    let key_down = event.message == 256;
+    let escape = key_down && event.wParam == 27;
+    if study_running() {
+        let sun = unsafe { GetDlgItem(app().main.get(), SUN_STUDY) };
+        if !sun.is_null() && (event.hwnd == sun || unsafe { IsChild(sun, event.hwnd) } != 0) {
+            if escape {
+                unsafe { SendMessageW(sun, 16, 0, 0) };
+                return true;
+            }
+            return unsafe { IsDialogMessageW(sun, &mut event) } != 0;
+        }
+    }
+    let tab = app().tab.get();
+    if escape && !tab.is_null() && unsafe { GetCapture() } == tab {
+        unsafe { SendMessageW(tab, 31, 0, 0) };
+        return true;
+    }
+    let prior = key_down.then(|| unsafe { GetFocus() });
+    // A handler can synchronously close the desktop without consuming
+    // the original key. Stop before consulting another control in that case.
+    for route in [
+        route_materials_input,
+        route_measure_input,
+        system_key,
+        route_toolbar_input,
+        route_workspace_input,
+        route_dock_input,
+    ] {
+        let consumed = unsafe { route(event) };
+        if !input_ready() {
             return true;
         }
-        return IsDialogMessageW(sun, m) != 0;
-    }
-    if !app().tab.get().is_null()
-        && (*m).message == 256u32
-        && (*m).wParam == 27u64
-        && GetCapture() == app().tab.get()
-    {
-        SendMessageW(app().tab.get(), 31u32, 0u64, 0i64);
-        return true;
-    }
-    let prior: *mut c_void = if (*m).message == 256u32 {
-        GetFocus()
-    } else {
-        null_mut::<c_void>()
-    };
-    if (materials_input(m) as i32) != 0
-        || (measure_input(m) as i32) != 0
-        || (system_key(m) as i32) != 0
-        || (tools_input(m) as i32) != 0
-        || (workspace_input(m) as i32) != 0
-        || route_dock_input(m.read_unaligned())
-    {
-        if (*m).message == 256u32 && prior != GetFocus() {
-            workspace_focus(GetFocus());
+        if consumed {
+            if let Some(before) = prior {
+                let current = unsafe { GetFocus() };
+                if current != before {
+                    unsafe { workspace_focus(current) };
+                }
+            }
+            return true;
         }
-        return true;
     }
-    if (*m).message == 256u32 && (*m).hwnd != app().canvas.get() && (*m).hwnd != app().gl.get() {
-        if (*m).wParam == 27u64 {
+    let plan = app().canvas.get();
+    let model = app().gl.get();
+    if !key_down || event.hwnd == plan || event.hwnd == model || event.wParam == 13 {
+        return false;
+    }
+    if escape {
+        unsafe {
             SetFocus(if app().view.get() == PLAN_VIEW {
-                app().canvas.get()
+                plan
             } else {
-                app().gl.get()
-            });
-            return true;
-        }
-        if (*m).wParam != 13u64 {
-            shortcut(
-                (*m).wParam as i32,
-                (((*m).lParam & ((1 << 30) as i64)) != 0i64),
-            );
-            return true;
-        }
+                model
+            })
+        };
+    } else {
+        unsafe { shortcut(event.wParam as i32, event.lParam & (1 << 30) != 0) };
     }
-    return false;
+    true
 }
 
 #[no_mangle]
