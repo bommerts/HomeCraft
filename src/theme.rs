@@ -1023,12 +1023,38 @@ mod dialogs {
     #[derive(Copy, Clone)]
     pub(crate) struct DialogWindow<'a> {
         pub(crate) handle: *mut c_void,
-        binding: &'a Cell<Binding>,
+        binding: &'a Rc<Cell<Binding>>,
     }
 
     impl DialogWindow<'_> {
         pub(crate) fn is_live(self) -> bool {
             self.binding.get() == Binding::Open(self.handle)
+        }
+    }
+
+    /// Retain only the registration identity between messages. The
+    /// handler and its state are never kept alive by this link.
+    #[derive(Clone)]
+    pub(crate) struct DialogLink {
+        handle: *mut c_void,
+        binding: Rc<Cell<Binding>>,
+    }
+
+    impl DialogLink {
+        pub(crate) fn window(&self) -> Option<DialogWindow<'_>> {
+            let window = DialogWindow {
+                handle: self.handle,
+                binding: &self.binding,
+            };
+            window.is_live().then_some(window)
+        }
+    }
+    impl DialogWindow<'_> {
+        pub(crate) fn link(self) -> DialogLink {
+            DialogLink {
+                handle: self.handle,
+                binding: self.binding.clone(),
+            }
         }
     }
 
@@ -1039,7 +1065,7 @@ mod dialogs {
 
     struct Dialog {
         ticket: i64,
-        binding: Cell<Binding>,
+        binding: Rc<Cell<Binding>>,
         proc: Handler,
         arg: i64,
         resource: i32,
@@ -1083,7 +1109,7 @@ mod dialogs {
             LAST.set(ticket);
             let dialog = Rc::new(Dialog {
                 ticket,
-                binding: Cell::new(Binding::Pending),
+                binding: Rc::new(Cell::new(Binding::Pending)),
                 proc,
                 arg,
                 resource,
@@ -1436,7 +1462,7 @@ mod dialogs {
     }
 }
 pub use dialogs::native_dialog;
-pub(crate) use dialogs::{run_dialog, run_form, DialogWindow, ModelessDialog};
+pub(crate) use dialogs::{run_dialog, run_form, DialogLink, DialogWindow, ModelessDialog};
 
 // List views use a writable pointer type for both read and write messages.
 // Insert and set messages only read the string until SendMessageW returns.
@@ -2648,7 +2674,7 @@ impl<'a> DialogSlider<'a> {
     }
 }
 
-/// A single-selection string list box. Windows can sort its rows. The
+/// A string list box. Windows can sort its rows. The
 /// item data identifies a position in the caller's current population.
 #[derive(Clone, Copy)]
 pub(crate) struct TextList<'a> {
@@ -2664,6 +2690,12 @@ enum ListAction {
     Read(u64),
     Tag(u64, i64),
     Select(u64),
+    Top,
+    Scroll(u64),
+    Caret,
+    MoveCaret(u64),
+    Marked(u64),
+    Mark(i64),
 }
 
 struct ListRedraw<'a>(TextList<'a>);
@@ -2686,6 +2718,16 @@ impl<'a> TextList<'a> {
     /// synchronously. Do not replace its procedure or destroy and recreate
     /// the child during an operation.
     pub(crate) unsafe fn attach(window: DialogWindow<'a>, id: i32) -> Option<Self> {
+        unsafe { Self::checked(window, id, false) }
+    }
+    /// # Safety
+    /// Same lifetime and message requirements as attach. This list must
+    /// support a set of selected rows and a separate caret.
+    pub(crate) unsafe fn multiple(window: DialogWindow<'a>, id: i32) -> Option<Self> {
+        unsafe { Self::checked(window, id, true) }
+    }
+
+    unsafe fn checked(window: DialogWindow<'a>, id: i32, multiple: bool) -> Option<Self> {
         if !window.is_live() {
             return None;
         }
@@ -2699,7 +2741,8 @@ impl<'a> TextList<'a> {
         let style = unsafe { GetWindowLongPtrW(handle, -16) };
         if n <= 0
             || wide_content(&class) != wide_content(wide_str!("ListBox"))
-            || style & (8 | 2048 | 8192) != 0
+            || style & 8192 != 0
+            || (style & (8 | 2048) != 0) != multiple
             || (style & (16 | 32) != 0 && style & 64 == 0)
         {
             return None;
@@ -2719,6 +2762,12 @@ impl<'a> TextList<'a> {
             ListAction::Read(row) => (409, row, 0),
             ListAction::Tag(row, tag) => (410, row, tag),
             ListAction::Select(row) => (390, row, 0),
+            ListAction::Top => (398, 0, 0),
+            ListAction::Scroll(row) => (407, row, 0),
+            ListAction::Caret => (415, 0, 0),
+            ListAction::MoveCaret(row) => (414, row, 0),
+            ListAction::Marked(row) => (391, row, 0),
+            ListAction::Mark(row) => (389, 1, row),
         };
         if !self.live() {
             return None;
@@ -2727,6 +2776,75 @@ impl<'a> TextList<'a> {
         // WM_SETREDRAW. Pointer-bearing messages are issued separately.
         let reply = unsafe { SendMessageW(self.handle, msg, wp, lp) };
         self.live().then_some(reply)
+    }
+
+    /// Read a list in insertion order. Multi-select list boxes use
+    /// LB_GETSEL for the flags and an independent caret position.
+    pub(crate) fn selection(self, len: usize) -> Option<usize> {
+        let i = usize::try_from(self.send(ListAction::Current)?).ok()?;
+        (i < len).then_some(i)
+    }
+    pub(crate) fn marks(self, flags: &mut [bool]) -> Option<i32> {
+        flags.fill(false);
+        for (i, mark) in flags.iter_mut().enumerate() {
+            let selected = self.send(ListAction::Marked(i as u64))?;
+            if selected < 0 {
+                return None;
+            }
+            *mark = selected > 0
+        }
+        let index = i32::try_from(self.send(ListAction::Caret)?).ok()?;
+        Some(if (index as usize) < flags.len() {
+            index
+        } else {
+            -1
+        })
+    }
+
+    /// Supply one stack label at a time. These two lists use model order,
+    /// so a failed or reordered insert must stop the update.
+    pub(crate) fn rebuild_ordered<const N: usize>(
+        self,
+        count: usize,
+        mut label: impl FnMut(usize) -> [u16; N],
+        selected: Option<i32>,
+        marks: Option<&[bool]>,
+    ) -> Option<()> {
+        if count > i32::MAX as usize {
+            return None;
+        }
+        let top = self.send(ListAction::Top)?;
+        self.send(ListAction::Redraw(false))?;
+        let _guard = ListRedraw(self);
+        self.send(ListAction::Reset)?;
+        for i in 0..count {
+            let value = label(i);
+            if !self.live() || !value.contains(&0) {
+                return None;
+            }
+            // SAFETY: the control copies the terminated string before return.
+            let pos = unsafe { SendMessageW(self.handle, 384, 0, value.as_ptr() as i64) };
+            if usize::try_from(pos).ok() != Some(i) {
+                return None;
+            }
+        }
+        if top > 0 {
+            self.send(ListAction::Scroll(top as u64))?;
+        }
+        let selected = selected.filter(|&i| (i as usize) < count);
+        if let Some(flags) = marks {
+            for (i, &on) in flags.iter().take(count).enumerate() {
+                if on {
+                    self.send(ListAction::Mark(i as i64))?;
+                }
+            }
+            if let Some(i) = selected {
+                self.send(ListAction::MoveCaret(i as u64))?;
+            }
+        } else if let Some(i) = selected {
+            self.send(ListAction::Select(i as u64))?;
+        }
+        Some(())
     }
 
     pub(crate) fn selected(self, generation: u32, len: usize) -> Option<usize> {

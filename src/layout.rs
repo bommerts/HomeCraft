@@ -279,7 +279,7 @@ fn scale_position(o: PlanRef<'_>) -> Option<usize> {
     SCALES.iter().position(|scale| scale.0 == name)
 }
 
-fn scale_of(o: PlanRef<'_>) -> usize {
+pub(crate) fn scale_of(o: PlanRef<'_>) -> usize {
     scale_position(o).unwrap_or(DEFAULT_SCALE)
 }
 
@@ -1125,7 +1125,7 @@ pub unsafe extern "C" fn item_layer(o: *mut Json) -> *mut i8 {
     key(layer_of(PlanRef::from_raw(o)))
 }
 
-fn is_hidden(layout: PlanRef<'_>, o: PlanRef<'_>) -> bool {
+pub(crate) fn is_hidden(layout: PlanRef<'_>, o: PlanRef<'_>) -> bool {
     let layer = layer_of(o);
     layout
         .field(c"hidden")
@@ -1139,10 +1139,16 @@ pub unsafe extern "C" fn sheet_hidden(layout: *mut Json, o: *mut Json) -> bool {
 }
 
 /// An unknown kind returns its own text, which belongs to the drawing.
+pub(crate) fn sheet_item_label(item: PlanRef<'_>) -> &CStr {
+    let kind = item.text(c"kind");
+    KINDS.iter().find(|k| k.0 == kind).map_or(kind, |k| k.1)
+}
+
+/// # Safety
+/// The item must be readable and the returned text is borrowed.
 #[no_mangle]
 pub unsafe extern "C" fn sheet_item_name(o: *mut Json) -> *mut i8 {
-    let kind = PlanRef::from_raw(o).text(c"kind");
-    key(KINDS.iter().find(|k| k.0 == kind).map_or(kind, |k| k.1))
+    key(sheet_item_label(unsafe { PlanRef::from_raw(o) }))
 }
 
 /// # Safety

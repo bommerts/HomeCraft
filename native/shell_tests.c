@@ -14890,6 +14890,16 @@ static int title_info(HWND h) {
     inspector_change(h, 0, L"Page template test");
     return IDOK;
 }
+static LRESULT CALLBACK close_sheet_during_redraw(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+    if (msg == LB_RESETCONTENT) {
+        RemoveWindowSubclass(h, close_sheet_during_redraw, id);
+        *(bool *)data = true;
+        workspace_close(GetParent(h));
+        return 0;
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
 static void close_sheet_in_prompt(void) {
     HWND owner = workspace_find(SHEETS);
     CHECK(owner && !GetWindowLongPtrW(owner, DWLP_USER));
@@ -15008,6 +15018,17 @@ static void layout_page_commands(void) {
     command(LY_NEW);
     CHECK(!before_prompt_answer && !workspace_find(SHEETS));
     CHECK(layout_stamp == json_stamp(0, get(plan(), "layout")));
+    command(SHEETS);
+    h = workspace_find(SHEETS);
+    bool closed = false;
+    CHECK(h && SetWindowSubclass(GetDlgItem(h, 11), close_sheet_during_redraw, 561, (DWORD_PTR)&closed));
+    SendMessageW(h, WM_APP + 50, 0, 0);
+    CHECK(closed && !workspace_find(SHEETS));
+    CHECK(layout_stamp == json_stamp(0, get(plan(), "layout")));
+    if (!closed) {
+        RemoveWindowSubclass(GetDlgItem(h, 11), close_sheet_during_redraw, 561);
+        workspace_close(h);
+    }
     expect_prompt(L"Open Architect", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();

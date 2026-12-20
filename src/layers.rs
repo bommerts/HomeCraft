@@ -2887,53 +2887,58 @@ unsafe fn layer_grid_data(h: *mut c_void, p: *mut LayerPanel, query: &[u16]) {
     }
 }
 
-unsafe fn sheet_grid_data(p: *mut LayerPanel, selection: *mut Json, query: &[u16]) {
-    let mut active: i32 = -1i32;
-    let items: *mut Json = sheet_layer_items(&raw mut active);
-    let sets: *mut Json = get(plan(), c"layerSets".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(items) {
-            {
-                let o: *mut Json = at(items, i);
-                let mut name: *mut i8 = text(o, c"title".as_ptr().cast_mut());
-                if (*name) == 0 {
-                    name = text(o, c"text".as_ptr().cast_mut());
-                }
-                if (*name) == 0 {
-                    name = sheet_item_name(o);
-                }
-                if !layer_match(query, std::ffi::CStr::from_ptr(name)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let r: *mut Json = push((*p).rows, node(OBJECT));
-                setnum(r, c"index".as_ptr().cast_mut(), i as f64);
-                setstr(r, c"id".as_ptr().cast_mut(), id(o));
-                setstr(r, c"name".as_ptr().cast_mut(), name);
-                setstr(r, c"type".as_ptr().cast_mut(), sheet_item_name(o));
-                if i == active {
-                    setbool(selection, id(o), true);
-                }
-                if is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut()) {
-                    let set: *mut Json = find_id(sets, text(o, c"layerSetId".as_ptr().cast_mut()));
-                    setstr(
-                        r,
-                        c"set".as_ptr().cast_mut(),
-                        if !set.is_null() {
-                            text(set, c"name".as_ptr().cast_mut())
-                        } else {
-                            c"Active layer set".as_ptr().cast_mut()
-                        },
-                    );
-                    setstr(r, c"setId".as_ptr().cast_mut(), id(set));
-                }
-            }
-            i += 1;
+fn sheet_layer_rows(
+    mut rows: PlanEdit<'_>,
+    mut selection: PlanEdit<'_>,
+    query: &[u16],
+    items: PlanRef<'_>,
+    active: i32,
+    sets: PlanRef<'_>,
+) {
+    for (i, item) in items.children().enumerate() {
+        let kind = sheet_item_label(item);
+        let name = [item.text(c"title"), item.text(c"text")]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or(kind);
+        if !layer_match(query, name) {
+            continue;
+        }
+        let mut row = rows.append_object();
+        row.set_number(c"index", i as f64);
+        row.set_text(c"id", item.id());
+        row.set_text(c"name", name);
+        row.set_text(c"type", kind);
+        if i as i32 == active {
+            selection.set_flag(item.id(), true)
+        }
+        if item.is(c"kind", c"plan") {
+            let set = sets.find_id(item.text(c"layerSetId"));
+            row.set_text(
+                c"set",
+                if set.is_null() {
+                    c"Active layer set"
+                } else {
+                    set.text(c"name")
+                },
+            );
+            row.set_text(c"setId", set.id())
         }
     }
+}
+
+/// # Safety
+/// The panel owns the output rows and the separate selection tree.
+/// Take a scoped read of the page before drawing or sending any messages.
+unsafe fn sheet_grid_data(p: *mut LayerPanel, selection: *mut Json, query: &[u16]) {
+    let (rows, selected) =
+        unsafe { (PlanEdit::from_raw((*p).rows), PlanEdit::from_raw(selection)) };
+    let sets = unsafe { PlanRef::from_raw(plan()) }.field(c"layerSets");
+    unsafe {
+        with_sheet_layers(|items, active| {
+            sheet_layer_rows(rows, selected, query, items, active, sets)
+        })
+    };
 }
 
 unsafe fn selected_layer_row(h: *mut c_void, p: *mut LayerPanel) -> *mut Json {
@@ -3717,7 +3722,7 @@ unsafe fn layer_cell(h: *mut c_void, p: *mut LayerPanel, e: *mut tagNMITEMACTIVA
     let twice: bool = (*e).hdr.code == (-3i32 as u32);
     if (*p).layout {
         let index: i32 = num(r, c"index".as_ptr().cast_mut()) as i32;
-        if ((choose_sheet_layer(index, null_mut::<i8>()) as i32) != 0
+        if ((select_sheet_layer(index, None) as i32) != 0
             && k == LC_SET
             && IsWindowEnabled(GetDlgItem(h, 11)) != 0)
         {
@@ -3859,14 +3864,14 @@ unsafe extern "C" fn layer_grid_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64)
                 && i >= 0
                 && i <= count(all)
             {
-                choose_sheet_layer(
-                    num(r, c"index".as_ptr().cast_mut()) as i32,
-                    if i != 0 {
-                        id(at(all, i - 1))
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                );
+                let set = if i != 0 {
+                    PlanRef::from_raw(all).at(i - 1).id()
+                } else {
+                    c""
+                }
+                .to_owned();
+                let index = PlanRef::from_raw(r).num(c"index") as i32;
+                select_sheet_layer(index, Some(&set));
             }
         } else if !at(all, i).is_null() {
             layer_set_action(i + 4, false);
@@ -3991,10 +3996,7 @@ pub unsafe extern "C" fn layer_panel_key(h: *mut c_void, m: *mut tagMSG) -> bool
         if (*p).layout {
             let r: *mut Json = selected_layer_row(h, p);
             if !r.is_null() {
-                choose_sheet_layer(
-                    num(r, c"index".as_ptr().cast_mut()) as i32,
-                    null_mut::<i8>(),
-                );
+                select_sheet_layer(PlanRef::from_raw(r).num(c"index") as i32, None);
             }
         } else if (SendMessageW(list, (4096 + 50) as u32, 0u64, 0i64) as u32) != 0 {
             find_grid_rows(h, p);
