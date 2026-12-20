@@ -101,7 +101,7 @@ unsafe fn surround(s: *mut Scene, p: Panel, rail: f64, back: f64, front: f64, rg
     );
 }
 
-unsafe fn handle(m: *mut Casework, p: Panel, face: CabinetFace, oven: bool) {
+unsafe fn handle(m: *mut Casework, p: Panel, face: CabinetPanel<'_>, oven: bool) {
     let key: *mut i8 = if (oven as i32) != 0 {
         c"bar".as_ptr().cast_mut()
     } else {
@@ -114,7 +114,7 @@ unsafe fn handle(m: *mut Casework, p: Panel, face: CabinetFace, oven: bool) {
     if strcmp(key, c"none".as_ptr().cast_mut()) == 0 || p.width < 1.0f64 || p.hi - p.lo < 1.0f64 {
         return;
     }
-    let door: bool = strcmp(face.kind, c"door".as_ptr().cast_mut()) == 0;
+    let door: bool = face.kind == c"door";
     let off: f64 = fmin(1.5f64, p.width * 0.25f64);
     let side: f64 = if (door as i32) != 0 {
         (if (face.left as i32) != 0 {
@@ -280,13 +280,13 @@ unsafe fn door_bevel(m: *mut Casework, p: Panel, edge: f64, depth: f64, inner: f
     }
 }
 
-unsafe fn front(m: *mut Casework, face: CabinetFace) {
+unsafe fn front(m: *mut Casework, face: CabinetPanel<'_>) {
     let c: Cabinet = (*m).c;
     let s: *mut Scene = (*m).s;
-    let door: bool = strcmp(face.kind, c"door".as_ptr().cast_mut()) == 0;
-    let drawer: bool = strcmp(face.kind, c"drawer".as_ptr().cast_mut()) == 0;
-    let oven: bool = strcmp(face.kind, c"appliance".as_ptr().cast_mut()) == 0;
-    let panel: bool = strcmp(face.kind, c"panel".as_ptr().cast_mut()) == 0;
+    let door: bool = face.kind == c"door";
+    let drawer: bool = face.kind == c"drawer";
+    let oven: bool = face.kind == c"appliance";
+    let panel: bool = face.kind == c"panel";
     let framed: bool = strcmp(
         str(cabinet_setting(
             (*s).plan,
@@ -333,7 +333,7 @@ unsafe fn front(m: *mut Casework, face: CabinetFace) {
         lo: face.bottom + (*m).base,
         hi: face.top + (*m).base,
     };
-    if strcmp(face.kind, c"apron".as_ptr().cast_mut()) == 0 {
+    if face.kind == c"apron" {
         panel_box(
             s,
             p,
@@ -357,9 +357,7 @@ unsafe fn front(m: *mut Casework, face: CabinetFace) {
             (*m).box_,
         );
     }
-    if strcmp(face.kind, c"opening".as_ptr().cast_mut()) == 0
-        || (strcmp(face.style, c"open".as_ptr().cast_mut()) == 0 && (door as i32) != 0)
-    {
+    if face.kind == c"opening" || (face.style == c"open" && (door as i32) != 0) {
         return;
     }
     let mut margin: f64 = clamp(
@@ -460,8 +458,8 @@ unsafe fn front(m: *mut Casework, face: CabinetFace) {
             (*m).box_,
         );
     }
-    let glass: bool = strcmp(face.style, c"glass".as_ptr().cast_mut()) == 0;
-    let raised: bool = strcmp(face.style, c"raised".as_ptr().cast_mut()) == 0;
+    let glass: bool = face.style == c"glass";
+    let raised: bool = face.style == c"raised";
     let rail: f64 = fmin(2.25f64, 0.28f64 * fmin(w, p.hi - p.lo));
     if oven {
         panel_box(
@@ -486,9 +484,7 @@ unsafe fn front(m: *mut Casework, face: CabinetFace) {
             p.hi - rail * 1.7f64,
             2303785u32,
         );
-    } else if ((glass as i32) != 0
-        || (raised as i32) != 0
-        || strcmp(face.style, c"shaker".as_ptr().cast_mut()) == 0)
+    } else if ((glass as i32) != 0 || (raised as i32) != 0 || face.style == c"shaker")
         && !c.filler
         && w >= 5.0f64
         && p.hi - p.lo >= ((if (drawer as i32) != 0 { 7 } else { 5 }) as f64)
@@ -898,7 +894,7 @@ unsafe fn cabinet_trim(
     }
 }
 
-unsafe fn carcass(m: *mut Casework) {
+unsafe fn carcass(m: *mut Casework, cab: CabinetUnit<'_>) {
     let c: Cabinet = (*m).c;
     let s: *mut Scene = (*m).s;
     let w: f64 = c.width * 0.5f64;
@@ -907,7 +903,7 @@ unsafe fn carcass(m: *mut Casework) {
     let h: f64 = z + c.height;
     let mut low: f64 = z + c.toe;
     let board: f64 = fmin(0.75f64, 0.25f64 * fmin(c.width, c.depth));
-    let f: Footprint = cabinet_outline(c, false);
+    let f = cab.outline(false);
     let box_: Panel = Panel {
         a: c.center,
         u: c.u,
@@ -918,7 +914,7 @@ unsafe fn carcass(m: *mut Casework) {
     };
     let rect: bool = f.n == 4 && !(strcmp(c.type_, c"end".as_ptr().cast_mut()) == 0);
     let back: f64 = (-d) + c.seat;
-    let ends: CabinetEnds = exposed_ends((*s).plan, c);
+    let ends = cab.exposed();
     let recess: f64 = if (flag(c.props, c"flatSides".as_ptr().cast_mut()) as i32) != 0
         || (c.filler as i32) != 0
     {
@@ -1219,7 +1215,10 @@ unsafe fn carcass(m: *mut Casework) {
 
 #[no_mangle]
 pub unsafe extern "C" fn cabinet_model(s: *mut Scene, o: *mut Json, base: f64) {
-    let c: Cabinet = cabinet((*s).plan, o);
+    let surfaces = SurfaceLookup::active((*s).plan);
+    let item = PlanRef::from_raw(o);
+    let unit = CabinetUnit::read(surfaces, item);
+    let c = cabinet_data(surfaces, item);
     let room: i32 = (*s).room;
     if !(*s).faces.is_null() {
         (*s).room = room_at((*s).faces, c.center);
@@ -1234,19 +1233,12 @@ pub unsafe extern "C" fn cabinet_model(s: *mut Scene, o: *mut Json, base: f64) {
         glass: finish0(s, o, c"glass".as_ptr().cast_mut(), 12179679u32),
         steel: finish0(s, o, c"appliance".as_ptr().cast_mut(), 11055030u32),
     };
-    carcass(&raw mut m);
-    let mut n: i32 = 0;
-    let faces: *mut CabinetFace = all_cabinet_faces((*s).plan, c, &raw mut n);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            front(&raw mut m, *faces.offset(i as isize));
-            i += 1;
-        }
+    carcass(&mut m, unit);
+    for face in unit.panels() {
+        front(&mut m, face);
     }
-    free(faces as *mut c_void);
-    for &bowl in cabinet_bowls(c).as_slice() {
-        basin(&raw mut m, bowl);
+    for &bowl in unit.basins().as_slice() {
+        basin(&mut m, bowl);
     }
     (*s).room = room;
 }

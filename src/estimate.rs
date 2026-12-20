@@ -2286,9 +2286,11 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                         continue 'cycle1;
                     }
                 }
-                let c: Cabinet = cabinet(p, o);
-                let mut label: [i8; 128] = [0; 128];
-                cabinet_label(p, o, &raw mut label as *mut i8);
+                let lookup = SurfaceLookup::active(p);
+                let unit = CabinetUnit::read(lookup, PlanRef::from_raw(o));
+                let c = cabinet_data(lookup, unit.item);
+                let label = unit.label();
+
                 let style: *mut i8 = str(cabinet_setting(p, o, c"doorStyle".as_ptr().cast_mut()));
                 let finish0: *mut i8 = cabinet_material(p, o, c"door".as_ptr().cast_mut());
                 let mut legacy: [i8; 320] = [0; 320];
@@ -2296,8 +2298,8 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                     &raw mut legacy as *mut i8,
                     size_of::<[i8; 320]>(),
                     c"cabinet-%s-%s".as_ptr().cast_mut(),
-                    if (*(&raw mut label as *mut i8) as i32) != 0 {
-                        (&raw mut label as *mut i8)
+                    if !label.is_empty() {
+                        (label.as_ptr().cast_mut())
                     } else {
                         c.type_
                     },
@@ -2307,7 +2309,7 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                     &raw mut code as *mut i8,
                     size_of::<[i8; 512]>(),
                     c"cabinet-%s".as_ptr().cast_mut(),
-                    &raw mut label as *mut i8,
+                    label.as_ptr().cast_mut(),
                 );
                 {
                     let mut q: *mut i8 = &raw mut code as *mut i8;
@@ -2342,8 +2344,8 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                     &raw mut name as *mut i8,
                     size_of::<[i8; 512]>(),
                     c"%s%s%s, %s, %s".as_ptr().cast_mut(),
-                    &raw mut label as *mut i8,
-                    if (*(&raw mut label as *mut i8) as i32) != 0 {
+                    label.as_ptr().cast_mut(),
+                    if !label.is_empty() {
                         c" - ".as_ptr().cast_mut()
                     } else {
                         c"".as_ptr().cast_mut()
@@ -2355,7 +2357,7 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                 let entry: *mut Json = quantity(
                     rows,
                     c"Cabinets".as_ptr().cast_mut(),
-                    if (*(&raw mut label as *mut i8) as i32) != 0 {
+                    if !label.is_empty() {
                         (&raw mut code as *mut i8)
                     } else {
                         (&raw mut legacy as *mut i8)
@@ -2372,45 +2374,22 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                         rate(entry, cabinet_price(c));
                     }
                 }
-                let hw: *mut i8 = str(cabinet_setting(p, o, c"hardware".as_ptr().cast_mut()));
-                if !(strcmp(hw, c"none".as_ptr().cast_mut()) == 0) {
-                    let mut count0: i32 = 0;
-                    let mut n: i32 = 0;
-                    let faces: *mut CabinetFace = all_cabinet_faces(p, c, &raw mut count0);
-                    {
-                        let mut j: i32 = 0;
-                        while j < count0 {
-                            {
-                                let f: CabinetFace = *faces.offset(j as isize);
-                                if strcmp(f.kind, c"door".as_ptr().cast_mut()) == 0 {
-                                    n += 1;
-                                } else if strcmp(f.kind, c"drawer".as_ptr().cast_mut()) == 0 {
-                                    n += if strcmp(hw, c"knob".as_ptr().cast_mut()) == 0
-                                        && dist(f.a, f.b) > 24.0f64
-                                    {
-                                        2
-                                    } else {
-                                        1
-                                    };
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                    free(faces as *mut c_void);
+                let hw = unit.setting(c"hardware").as_text();
+                if hw != c"none" {
+                    let n = unit.hardware_count(hw == c"knob");
                     let mat: *mut i8 = cabinet_material(p, o, c"hardware".as_ptr().cast_mut());
                     snprintf(
                         &raw mut code as *mut i8,
                         size_of::<[i8; 512]>(),
                         c"cabinet-hw-%s-%s".as_ptr().cast_mut(),
-                        hw,
+                        hw.as_ptr(),
                         mat,
                     );
                     snprintf(
                         &raw mut name as *mut i8,
                         size_of::<[i8; 512]>(),
                         c"Cabinet %s, %s".as_ptr().cast_mut(),
-                        hw,
+                        hw.as_ptr(),
                         mat,
                     );
                     if n != 0 {
@@ -2423,14 +2402,10 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                                 c"ea".as_ptr().cast_mut(),
                                 n as f64,
                             ),
-                            (if strcmp(hw, c"knob".as_ptr().cast_mut()) == 0 {
+                            (if hw == c"knob" {
                                 6
                             } else {
-                                (if strcmp(hw, c"cup".as_ptr().cast_mut()) == 0 {
-                                    8
-                                } else {
-                                    9
-                                })
+                                (if hw == c"cup" { 8 } else { 9 })
                             }) as f64,
                         );
                     }

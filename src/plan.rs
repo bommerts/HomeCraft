@@ -3184,20 +3184,6 @@ mod canvas {
             Self(draw)
         }
 
-        /// # Safety
-        /// In addition to bind's requirements, the owner is either absent or
-        /// belongs to the active plan until selection consumes any hits. A
-        /// temporary draft can supply geometry but must never own a hit.
-        pub(super) unsafe fn for_owner(
-            draw: &'a mut Draw<'out>,
-            row: PlanRef<'_>,
-            layer: Option<&CStr>,
-        ) -> Self {
-            // SAFETY: the caller tied the owner and draw outputs to this pass.
-            unsafe { owner_layer(draw, row.as_ptr().cast_mut(), layer) };
-            Self(draw)
-        }
-
         pub(super) fn own(&mut self, row: StoredRow<'a>, layer: Option<&CStr>) {
             // SAFETY: only StoredPlan can yield this identity. Its active
             // drawing outlives the output pass and the resulting selection.
@@ -3813,6 +3799,9 @@ mod canvas {
                 }
                 stroke.segments(&lines[..chunk.len()]);
             }
+        }
+        pub(super) fn sampling(&self) -> bool {
+            self.0.samples.is_some()
         }
         pub(super) fn on_dc(&self) -> bool {
             !self.0.dc.is_null()
@@ -7155,48 +7144,38 @@ fn ceiling_lines<'a>(canvas: &mut PlanCanvas<'a, '_>, stored: StoredPlan<'a>, le
     }
 }
 
-/// # Safety
-/// The active plan and output targets are held by this pass. Only
-/// objects on the active floor may own the resulting hit records.
-unsafe fn object_symbols(draw: &mut Draw, library: PlanRef<'_>, drawing: PlanRef<'_>) {
-    let floor = drawing.field(c"levels").at(app().level.get()).id();
-    let objects = drawing.field(c"objects");
-    for item in objects.children() {
+fn object_symbols<'a>(canvas: &mut PlanCanvas<'a, '_>, source: FloorPlan<'a>) {
+    let floor = source.level().id();
+    let library = source.library;
+    for row in source.stored.rows(c"objects") {
+        let item = row.view();
         if !item.is(c"levelId", floor) {
             continue;
         }
         let layer = catalog_definition(library, item).text(c"layer");
         let fallback = if layer.is_empty() { c"objects" } else { layer };
-        if !item_visible(drawing, c"objects", item, fallback, false) {
+        if !row.visible(fallback) {
             continue;
         }
-        // SAFETY: the actual plan row, never a transient variant, is
-        // retained by the drawing pass as the owner of geometry.
+        canvas.own(row, None);
         if !cabinet_spec(library, item).is_null() {
-            let row = item.as_ptr().cast_mut();
-            unsafe {
-                owner(draw, row);
-                cabinet_plan(draw, row);
-            }
+            cabinet_plan(canvas, row, CabinetUnit::read(source.surfaces(), item));
         } else {
-            let mut canvas = unsafe { PlanCanvas::for_owner(draw, item, None) };
-            catalog_symbol(&mut canvas, library, item);
+            catalog_symbol(canvas, library, item);
         }
     }
     // Paint labels last so a neighboring symbol cannot obscure the text.
-    for item in objects.children() {
+    for row in source.stored.rows(c"objects") {
+        let item = row.view();
         let props = item.field(c"props");
-        if !item.is(c"levelId", floor)
-            || !props.flag(c"label")
-            || !item_visible(drawing, c"objects", item, c"plant-labels", false)
-        {
+        if !item.is(c"levelId", floor) || !props.flag(c"label") || !row.visible(c"plant-labels") {
             continue;
         }
         let species = catalog_definition(library, item).field(c"plant");
         if species.is_null() {
             continue;
         }
-        let mut canvas = unsafe { PlanCanvas::for_owner(draw, item, Some(c"plant-labels")) };
+        canvas.own(row, Some(c"plant-labels"));
         let height = clamp(round(6. * tool_zoom()), 9., 1024.) as i32;
         let offset = item.num(c"width").max(item.num(c"depth")) * 0.5
             + (9. + f64::from(height) * 0.5) / tool_zoom().max(0.02);
@@ -8274,281 +8253,148 @@ fn framing_plan<'a>(
     canvas.clear_owner(None);
 }
 
-unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
-    let c: Cabinet = cabinet(plan(), o);
-    let fp: Footprint = cabinet_outline(c, false);
-    let ink: u32 =
-        ((((73u8 as i32) | (((67u8 as u16) as i32) << 8)) as u32) | ((59u8 as u32) << 16));
-    let fill: u32 = (if (c.wall as i32) != 0 {
-        4294967295u32
-    } else {
-        (if (c.filler as i32) != 0 {
-            ((((214u8 as i32) | (((203u8 as u16) as i32) << 8)) as u32) | ((185u8 as u32) << 16))
-        } else {
-            ((((243u8 as i32) | (((239u8 as u16) as i32) << 8)) as u32) | ((231u8 as u32) << 16))
+fn cabinet_plan<'a>(canvas: &mut PlanCanvas<'a, '_>, row: StoredRow<'a>, cab: CabinetUnit<'a>) {
+    fn circle<const N: usize>(center: V, radius: f64) -> [V; N] {
+        std::array::from_fn(|i| {
+            add(
+                center,
+                rotate(
+                    v(radius, 0.),
+                    2. * std::f64::consts::PI * i as f64 / N as f64,
+                ),
+            )
         })
-    });
-    path(
-        d,
-        vertex_prefix(&fp.pt, fp.n),
-        true,
-        ink,
-        (if !(*d).dc.is_null() {
-            fill
-        } else {
-            ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32) | ((255u8 as u32) << 16))
-        }),
-        1,
-    );
+    }
+    let c = cab.body;
+    let fp = cab.outline(false);
+    let ink = rgb(0x49433b);
+    let fill = if !canvas.on_dc() {
+        rgb(0xffffff)
+    } else if c.wall {
+        u32::MAX
+    } else if c.filler {
+        rgb(0xd6cbb9)
+    } else {
+        rgb(0xf3efe7)
+    };
+    let corners = fp.corners();
+    canvas.polygon(corners, ink, fill);
+    for ((&a, &b), edge) in corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .zip(fp.edge)
     {
-        let mut i: i32 = 0;
-        while i < fp.n {
-            if fp.edge[i as usize] == CAB_FRONT {
-                let a: V = fp.pt[i as usize];
-                let b: V = fp.pt[((i + 1) % fp.n) as usize];
-                let off: V = mul(perp(unit(sub(b, a))), 0.8f64);
-                segment(d, add(a, off), add(b, off), ink, 1);
-            }
-            i += 1;
+        if edge == CAB_FRONT {
+            let off = mul(perp(unit(sub(b, a))), 0.8);
+            canvas.line(add(a, off), add(b, off), ink, 1);
         }
     }
-    if strcmp(c.type_, c"corner".as_ptr().cast_mut()) == 0
-        && (is(
-            c.props,
-            c"cornerType".as_ptr().cast_mut(),
-            c"lazy-susan".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        let mut arc: [V; 28] = [V::default(); 28];
-        let radius: f64 = 0.37f64 * fmin(c.width, c.depth);
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[V; 28]>() / size_of::<V>()) as i32)) {
-                arc[i as usize] = add(
-                    c.center,
-                    rotate(
-                        v(radius, 0.0f64),
-                        ((2.0f64 * 3.141592653589793f64 * (i as f64))
-                            / (((size_of::<[V; 28]>() / size_of::<V>()) as i32) as f64)),
-                    ),
-                );
-                i += 1;
-            }
-        }
-        path(
-            d,
-            &arc,
-            true,
-            ((((153u8 as i32) | (((142u8 as u16) as i32) << 8)) as u32) | ((125u8 as u32) << 16)),
-            4294967295u32,
-            1,
+    if cab.kind == c"corner" && cab.props.is(c"cornerType", c"lazy-susan") {
+        canvas.polygon(
+            &circle::<28>(c.center, 0.37 * fmin(c.width, c.depth)),
+            rgb(0x998e7d),
+            u32::MAX,
         );
     }
-    if (c.island as i32) != 0 && c.seat > 0.0f64 {
-        segment(
-            d,
-            cabinet_xy(c, (-c.width) * 0.5f64, c.seat - c.depth * 0.5f64),
-            cabinet_xy(c, c.width * 0.5f64, c.seat - c.depth * 0.5f64),
+    if c.island && c.seat > 0. {
+        let y = c.seat - c.depth * 0.5;
+        canvas.line(
+            cabinet_xy(c, -c.width * 0.5, y),
+            cabinet_xy(c, c.width * 0.5, y),
             ink,
             1,
         );
     }
-    let layout = cabinet_bowls(c);
+    let layout = cab.basins();
     let bowls = layout.as_slice();
     for &b in bowls {
-        let pts: *mut Json = basin_outline(c, b, 0.0f64);
-        let q = outline_points(PlanRef::from_raw(pts));
-        path(
-            d,
-            vertex_prefix(&q, count(pts)),
-            true,
-            ink,
-            ((((220u8 as i32) | (((226u8 as u16) as i32) << 8)) as u32) | ((227u8 as u32) << 16)),
-            1,
-        );
-
-        drop(pts);
+        let ring = basin_ring(c, b, 0.);
+        canvas.polygon(&outline_points(ring.view()), ink, rgb(0xdce2e3));
         if b.show_faucet {
-            let tap: V = cabinet_xy(c, b.faucet.x, b.faucet.y);
-            segment(
-                d,
+            let tap = cabinet_xy(c, b.faucet.x, b.faucet.y);
+            canvas.line(
                 tap,
-                add(
-                    tap,
-                    mul(c.d, (if (c.vanity as i32) != 0 { 4 } else { 6 }) as f64),
-                ),
+                add(tap, mul(c.d, if c.vanity { 4. } else { 6. })),
                 ink,
                 2,
             );
         }
-        {
-            let mut k: i32 = 0;
-            while (k < (if (b.cooktop as i32) != 0 { 4 } else { 1 })) {
-                {
-                    let center: V = cabinet_xy(
-                        c,
-                        b.center.x
-                            + (if (b.cooktop as i32) != 0 {
-                                (((if (k & 1) != 0 { 1 } else { (-1i32) }) as f64) * b.w * 0.25f64)
-                            } else {
-                                0.0f64
-                            }),
-                        b.center.y
-                            + (if (b.cooktop as i32) != 0 {
-                                (((if (k & 2) != 0 { 1 } else { (-1i32) }) as f64) * b.d * 0.24f64)
-                            } else {
-                                0.0f64
-                            }),
-                    );
-                    let mut ring: [V; 18] = [V::default(); 18];
-                    {
-                        let mut i: i32 = 0;
-                        while (i < ((size_of::<[V; 18]>() / size_of::<V>()) as i32)) {
-                            ring[i as usize] = add(
-                                center,
-                                rotate(
-                                    v(
-                                        if (b.cooktop as i32) != 0 {
-                                            (b.d * 0.16f64)
-                                        } else {
-                                            0.7f64
-                                        },
-                                        0.0f64,
-                                    ),
-                                    ((2.0f64 * 3.141592653589793f64 * (i as f64))
-                                        / (((size_of::<[V; 18]>() / size_of::<V>()) as i32)
-                                            as f64)),
-                                ),
-                            );
-                            i += 1;
-                        }
-                    }
-                    path(d, &ring, true, ink, 4294967295u32, 1);
-                }
-                k += 1;
-            }
-        }
-    }
-    let doors: bool = flag(c.props, c"openDoors".as_ptr().cast_mut());
-    let drawers0: bool = flag(c.props, c"openDrawers".as_ptr().cast_mut());
-    let closed: bool = flag(
-        get(settings(plan()), c"cabinets".as_ptr().cast_mut()),
-        c"showClosedFronts".as_ptr().cast_mut(),
-    );
-    if (doors as i32) != 0 || (drawers0 as i32) != 0 || (closed as i32) != 0 {
-        let mut size: i32 = 0;
-        let faces: *mut CabinetFace = all_cabinet_faces(plan(), c, &raw mut size);
-        {
-            let mut i: i32 = 0;
-            while i < size {
-                {
-                    let item: CabinetFace = *faces.offset(i as isize);
-                    let a: V = item.a;
-                    let b: V = item.b;
-                    if closed {
-                        segment(d, a, b, ink, 2);
-                    }
-                    let mut sign: f64 =
-                        ((if cross(c.u, c.d) < 0.0f64 { (-1i32) } else { 1 }) as f64);
-                    if strcmp(c.type_, c"wall-corner".as_ptr().cast_mut()) == 0
-                        || strcmp(c.type_, c"end".as_ptr().cast_mut()) == 0
-                        || (strcmp(c.type_, c"corner".as_ptr().cast_mut()) == 0
-                            && !is(
-                                c.props,
-                                c"cornerType".as_ptr().cast_mut(),
-                                c"blind".as_ptr().cast_mut(),
-                            ))
-                    {
-                        sign = 1.0f64;
-                    }
-                    if (doors as i32) != 0 && strcmp(item.kind, c"door".as_ptr().cast_mut()) == 0 {
-                        let hinge: V = if (item.left as i32) != 0 { a } else { b };
-                        let arm: V = sub(if (item.left as i32) != 0 { b } else { a }, hinge);
-                        let mut sweep: [V; 17] = [V::default(); 17];
-                        let angle: f64 = ((clamp(
-                            number(c.props, c"swingAngle".as_ptr().cast_mut(), 90.0f64),
-                            0.0f64,
-                            180.0f64,
-                        ) * 3.141592653589793f64)
-                            / 180.0f64)
-                            * ((if (item.left as i32) != 0 { 1 } else { (-1i32) }) as f64)
-                            * sign;
-                        {
-                            let mut j: i32 = 0;
-                            while (j < ((size_of::<[V; 17]>() / size_of::<V>()) as i32)) {
-                                sweep[j as usize] = add(
-                                    hinge,
-                                    rotate(
-                                        arm,
-                                        (((j as f64) * angle)
-                                            / ((((size_of::<[V; 17]>() / size_of::<V>()) as i32)
-                                                - 1)
-                                                as f64)),
-                                    ),
-                                );
-                                j += 1;
-                            }
-                        }
-                        segment(
-                            d,
-                            hinge,
-                            sweep[(((size_of::<[V; 17]>() / size_of::<V>()) as i32) - 1) as usize],
-                            ink,
-                            2,
-                        );
-                        path(
-                            d,
-                            &sweep,
-                            false,
-                            ((((129u8 as i32) | (((124u8 as u16) as i32) << 8)) as u32)
-                                | ((119u8 as u32) << 16)),
-                            4294967295u32,
-                            1,
-                        );
-                    }
-                    if (drawers0 as i32) != 0
-                        && strcmp(item.kind, c"drawer".as_ptr().cast_mut()) == 0
-                    {
-                        let reach: V = mul(
-                            perp(unit(sub(b, a))),
-                            sign * fmax(1.0f64, c.depth - 4.0f64) * 0.75f64,
-                        );
-                        let drawer: [V; 4] = [a, b, add(b, reach), add(a, reach)];
-                        path(d, &drawer, true, ink, 4294967295u32, 1);
-                    }
-                }
-                i += 1;
-            }
-        }
-        free(faces as *mut c_void);
-    }
-    if (object_visible(plan(), o, c"cabinet-labels".as_ptr().cast_mut(), false) as i32) != 0
-        && ((*d).samples.is_some() || tool_zoom() * c.width > 22.0f64)
-    {
-        owner_layer(d, o, Some(c"cabinet-labels"));
-        let mut label: [i8; 128] = [0; 128];
-        cabinet_label(plan(), o, &raw mut label as *mut i8);
-        let angle: f64 = remainder(
-            num(o, c"rotation".as_ptr().cast_mut()),
-            3.141592653589793f64,
-        );
-        let at0: V = cabinet_xy(
-            c,
-            0.0f64,
-            if !bowls.is_empty() {
-                ((-c.depth) * 0.35f64)
+        for k in 0..if b.cooktop { 4 } else { 1 } {
+            let (dx, dy, radius) = if b.cooktop {
+                (
+                    (if k & 1 != 0 { 1. } else { -1. }) * b.w * 0.25,
+                    (if k & 2 != 0 { 1. } else { -1. }) * b.d * 0.24,
+                    b.d * 0.16,
+                )
             } else {
-                0.0f64
+                (0., 0., 0.7)
+            };
+            let center = cabinet_xy(c, b.center.x + dx, b.center.y + dy);
+            canvas.polygon(&circle::<18>(center, radius), ink, u32::MAX);
+        }
+    }
+    let doors = cab.props.flag(c"openDoors");
+    let drawers = cab.props.flag(c"openDrawers");
+    let closed = cab
+        .lookup
+        .plan
+        .settings()
+        .field(c"cabinets")
+        .flag(c"showClosedFronts");
+    if doors || drawers || closed {
+        let mut sign = if cross(c.u, c.d) < 0. { -1. } else { 1. };
+        if cab.kind == c"wall-corner"
+            || cab.kind == c"end"
+            || cab.kind == c"corner" && !cab.props.is(c"cornerType", c"blind")
+        {
+            sign = 1.;
+        }
+        for face in cab.panels() {
+            let (a, b) = (face.a, face.b);
+            if closed {
+                canvas.line(a, b, ink, 2);
+            }
+            if doors && face.kind == c"door" {
+                let (hinge, far) = if face.left { (a, b) } else { (b, a) };
+                let arm = sub(far, hinge);
+                let angle = clamp(cab.props.number(c"swingAngle", 90.), 0., 180.)
+                    * std::f64::consts::PI
+                    / 180.
+                    * (if face.left { 1. } else { -1. })
+                    * sign;
+                let sweep: [V; 17] =
+                    std::array::from_fn(|j| add(hinge, rotate(arm, j as f64 * angle / 16.)));
+                canvas.line(hinge, sweep[16], ink, 2);
+                canvas.polyline(&sweep, rgb(0x817c77), 1);
+            }
+            if drawers && face.kind == c"drawer" {
+                let reach = mul(perp(unit(sub(b, a))), sign * fmax(1., c.depth - 4.) * 0.75);
+                canvas.polygon(&[a, b, add(b, reach), add(a, reach)], ink, u32::MAX);
+            }
+        }
+    }
+    if row.visible(c"cabinet-labels") && (canvas.sampling() || tool_zoom() * c.width > 22.) {
+        canvas.own(row, Some(c"cabinet-labels"));
+        let angle = remainder(cab.item.num(c"rotation"), std::f64::consts::PI);
+        let at = cabinet_xy(
+            c,
+            0.,
+            if bowls.is_empty() {
+                0.
+            } else {
+                -c.depth * 0.35
             },
         );
-        rotated_caption(
-            d,
-            at0,
-            &raw mut label as *mut i8,
-            clamp(3.0f64 * tool_zoom(), 9.0f64, 22.0f64) as i32,
+        canvas.caption(
+            at,
+            &cab.label(),
+            clamp(3. * tool_zoom(), 9., 22.) as i32,
             ink,
             angle,
+            false,
+            false,
+            false,
+            6,
         );
     }
 }
@@ -9973,10 +9819,10 @@ unsafe fn draw_all(draw: &mut Draw) {
         solar_plan(&mut canvas, source, SunPass::Shadows);
         source.room_fills(&mut canvas, prefs, temporary);
         walls_and_openings(&mut canvas, source, desktop, prefs, options);
+        object_symbols(&mut canvas, source);
     }
-    // SAFETY: these older geometry passes share the same borrowed draw and plan.
+    // SAFETY: the counter pass shares the same borrowed draw and plan.
     unsafe {
-        object_symbols(draw, source.library, drawing);
         kitchen_plan(draw);
     }
     let stored = source.stored;

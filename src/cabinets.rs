@@ -1,5 +1,5 @@
 use crate::*;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 unsafe fn specs() -> *mut Json {
     return get(scene_library().data, c"cabinets".as_ptr().cast_mut());
 }
@@ -311,7 +311,7 @@ pub(crate) fn cabinet_dimensions<'a>(lookup: SurfaceLookup<'a>, item: PlanRef<'a
     c
 }
 
-fn cabinet_data<'a>(lookup: SurfaceLookup<'a>, item: PlanRef<'a>) -> Cabinet {
+pub(crate) fn cabinet_data<'a>(lookup: SurfaceLookup<'a>, item: PlanRef<'a>) -> Cabinet {
     let spec = cabinet_spec(lookup.loaded, item);
     let mut c = cabinet_dimensions(lookup, item);
     c.owner = item.as_ptr().cast_mut();
@@ -507,53 +507,37 @@ pub unsafe extern "C" fn cabinet_basins(c: Cabinet, out: *mut Basin) -> i32 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn basin_outline(c: Cabinet, b: Basin, grow: f64) -> *mut Json {
-    let ring: *mut Json = node(ARRAY);
-    let hw: f64 = b.w * 0.5f64 + grow;
-    let hd: f64 = b.d * 0.5f64 + grow;
-    if hw <= 0.0f64 || hd <= 0.0f64 {
-        return ring;
+pub extern "C" fn basin_outline(c: Cabinet, b: Basin, grow: f64) -> *mut Json {
+    basin_ring(c, b, grow).into_raw()
+}
+
+pub(crate) fn basin_ring(c: Cabinet, b: Basin, grow: f64) -> json::Owned {
+    let hw = b.w * 0.5 + grow;
+    let hd = b.d * 0.5 + grow;
+    if hw <= 0. || hd <= 0. {
+        return json::Owned::empty_array();
     }
-    let radius: f64 = clamp(b.r + grow, 0.0f64, fmin(hw, hd) - 0.001f64);
-    let steps: i32 = if radius > 0.05f64 { 4 } else { 1 };
-    {
-        let mut i: i32 = 0;
-        while (i
-            < (if (b.oval as i32) != 0 {
-                24
-            } else {
-                (4 * steps)
-            }))
-        {
-            {
-                let k: i32 = i / steps;
-                let a: f64 = if (b.oval as i32) != 0 {
-                    (((i as f64) * 3.141592653589793f64) / 12.0f64)
-                } else {
-                    ((((k as f64) - 1.0f64)
-                        + ((i % steps) as f64)
-                            / ((if steps > 1 { (steps - 1) } else { 1 }) as f64))
-                        * 3.141592653589793f64
-                        * 0.5f64)
-                };
-                let x: f64 = (if (b.oval as i32) != 0 {
-                    (hw * cos(a))
-                } else {
-                    (((if k < 2 { 1 } else { (-1i32) }) as f64) * (hw - radius) + radius * cos(a))
-                });
-                let y: f64 = if (b.oval as i32) != 0 {
-                    (hd * sin(a))
-                } else {
-                    (((if k == 0 || k == 3 { (-1i32) } else { 1 }) as f64) * (hd - radius)
-                        + radius * sin(a))
-                };
-                push(ring, point(cabinet_xy(c, b.center.x + x, b.center.y + y)));
-            }
-            i += 1;
-        }
-    }
-    normalize_outline(ring);
-    return ring;
+    let radius = clamp(b.r + grow, 0., fmin(hw, hd) - 0.001);
+    let steps: i32 = if radius > 0.05 { 4 } else { 1 };
+    let n = if b.oval { 24 } else { 4 * steps };
+    let mut ring = owned_ring((0..n).map(|i| {
+        let (x, y) = if b.oval {
+            let a = f64::from(i) * std::f64::consts::PI / 12.;
+            (hw * cos(a), hd * sin(a))
+        } else {
+            let k = i / steps;
+            let a = (f64::from(k) - 1. + f64::from(i % steps) / f64::from((steps - 1).max(1)))
+                * std::f64::consts::PI
+                * 0.5;
+            (
+                (if k < 2 { 1. } else { -1. }) * (hw - radius) + radius * cos(a),
+                (if k == 0 || k == 3 { -1. } else { 1. }) * (hd - radius) + radius * sin(a),
+            )
+        };
+        cabinet_xy(c, b.center.x + x, b.center.y + y)
+    }));
+    normalize_ring(ring.edit());
+    ring
 }
 
 impl Footprint {
@@ -1754,7 +1738,7 @@ impl<'a> CabinetUnit<'a> {
         clamp(round(self.props.number(c"drawers", initial)), 0., 4.) as i32
     }
 
-    fn setting(self, name: &CStr) -> PlanRef<'a> {
+    pub(crate) fn setting(self, name: &CStr) -> PlanRef<'a> {
         self.lookup.cabinet_setting(self.item, name)
     }
 
@@ -2328,270 +2312,179 @@ fn row_sizes(rows: PlanRef<'_>, span: f64) -> (i32, [f64; FACE_ROWS]) {
     (n as i32, values)
 }
 
-unsafe fn label_num(out: *mut i8, value: f64) {
-    snprintf(
-        out,
-        24usize,
-        c"%.12g".as_ptr().cast_mut(),
-        round(value * 2.0f64) * 0.5f64,
-    );
+fn label_dimension(value: f64) -> String {
+    significant_text(round(value * 2.) * 0.5, 12)
 }
 
+impl CabinetUnit<'_> {
+    fn drawer_bank(self) -> usize {
+        let rows = self.props.field(c"face");
+        if rows.count() == 0 && self.kind == c"drawer" {
+            return self.drawer_count() as usize;
+        }
+        let mut count = 0;
+        for row in rows.children() {
+            if !row.is(c"type", c"drawer") {
+                return 0;
+            }
+            count += clamp(row.number(c"n", 1.), 1., 6.) as usize;
+        }
+        count
+    }
+
+    fn swing_suffix(self) -> &'static str {
+        let mut hinges = 0;
+        for face in self.panels() {
+            if face.kind == c"door" && dot(sub(face.b, face.a), self.body.u) > 0.1 {
+                hinges |= if face.left { 1 } else { 2 };
+            }
+        }
+        match hinges {
+            1 => "L",
+            2 => "R",
+            _ => "",
+        }
+    }
+
+    fn automatic_label(self) -> String {
+        let c = self.body;
+        let kind = self.kind.to_bytes();
+        if self.spec.is_null() || matches!(kind, b"shelf" | b"partition") {
+            return String::new();
+        }
+        let width = label_dimension(c.width);
+        let mut depth = label_dimension(c.depth);
+        if c.island {
+            return format!("ISL{width}{depth}");
+        }
+        if kind == b"corner" && !self.props.is(c"cornerType", c"blind") {
+            return format!("LSB{width}");
+        }
+        let mut height = label_dimension(c.height);
+        let blind = self.blind();
+        let prefix = if blind.x + blind.y > 0.5 { "BC" } else { "" };
+        let mut suffix = "";
+        let mut swing = false;
+        let bank;
+        let mut code: &str = if c.wall {
+            let corner = kind == b"wall-corner";
+            swing = matches!(kind, b"wall" | b"wall-glass");
+            if fabs(c.depth - if corner { c.width } else { 12. }) < 0.05 {
+                depth.clear();
+            }
+            if c.filler {
+                "WF"
+            } else if corner {
+                "DCW"
+            } else if kind == b"wall-open" {
+                "OSW"
+            } else {
+                "W"
+            }
+        } else if self.spec.is(c"family", c"tall") {
+            if fabs(c.depth - 24.) < 0.05 {
+                depth.clear();
+            }
+            if c.filler {
+                "UF"
+            } else if kind == b"oven" {
+                "OTC"
+            } else if kind == b"fridge" {
+                "RTC"
+            } else {
+                "U"
+            }
+        } else {
+            if fabs(c.height - if c.vanity { 32.5 } else { 34.5 }) < 0.05 {
+                height.clear();
+                if fabs(c.depth - if c.vanity { 21. } else { 24. }) < 0.05 {
+                    depth.clear();
+                }
+            }
+            if c.filler {
+                "BF"
+            } else if c.vanity {
+                "V"
+            } else if kind == b"corner" {
+                "BCB"
+            } else if matches!(kind, b"end" | b"shelf-end") {
+                suffix = if self.item.flag(c"mirrored") {
+                    "L"
+                } else {
+                    "R"
+                };
+                if kind == b"end" {
+                    "EB"
+                } else {
+                    "RB"
+                }
+            } else if kind == b"sink" {
+                swing = true;
+                "SB"
+            } else {
+                let drawers = self.drawer_bank();
+                if drawers > 0 {
+                    bank = format!("{drawers}DB");
+                    &bank
+                } else {
+                    swing = true;
+                    "B"
+                }
+            }
+        };
+        if swing {
+            suffix = self.swing_suffix();
+            if kind == b"base"
+                && self.props.field(c"face").count() == 0
+                && self.drawer_count() == 0
+                && !suffix.is_empty()
+            {
+                code = "FHB";
+            }
+        }
+        if c.wall {
+            format!("{prefix}{code}{width}{height}{depth}{suffix}")
+        } else {
+            format!("{prefix}{code}{width}{depth}{height}{suffix}")
+        }
+    }
+
+    pub(crate) fn label(self) -> CString {
+        let name = self.item.text(c"label");
+        if !name.is_empty() {
+            let bytes = name.to_bytes();
+            return CString::new(&bytes[..bytes.len().min(127)]).unwrap_or_default();
+        }
+        CString::new(self.automatic_label()).unwrap_or_default()
+    }
+
+    pub(crate) fn hardware_count(self, knob: bool) -> i32 {
+        self.panels()
+            .iter()
+            .map(|face| match face.kind.to_bytes() {
+                b"door" => 1,
+                b"drawer" if knob && dist(face.a, face.b) > 24. => 2,
+                b"drawer" => 1,
+                _ => 0,
+            })
+            .sum()
+    }
+}
+
+/// # Safety
+/// The drawing, item and catalog remain readable during formatting.
+/// A non-null destination provides 128 writable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn cabinet_label(p: *mut Json, o: *mut Json, label: *mut i8) {
-    let c: Cabinet = cabinet(p, o);
-    (*label) = 0 as i8;
-    if (*text(o, c"label".as_ptr().cast_mut())) != 0 {
-        snprintf(
-            label,
-            128usize,
-            c"%s".as_ptr().cast_mut(),
-            text(o, c"label".as_ptr().cast_mut()),
-        );
+    if label.is_null() {
         return;
     }
-    if c.kind.is_null()
-        || strcmp(c.type_, c"shelf".as_ptr().cast_mut()) == 0
-        || strcmp(c.type_, c"partition".as_ptr().cast_mut()) == 0
-    {
-        return;
-    }
-    let mut width: [i8; 24] = [0; 24];
-    let mut depth: [i8; 24] = [0; 24];
-    let mut height: [i8; 24] = [0; 24];
-    let mut code: [i8; 32] = [0; 32];
-    label_num(&raw mut width as *mut i8, c.width);
-    label_num(&raw mut depth as *mut i8, c.depth);
-    label_num(&raw mut height as *mut i8, c.height);
-    let blind: V = blind_widths(p, c);
-    let prefix: *mut i8 = if blind.x + blind.y > 0.5f64 {
-        c"BC".as_ptr().cast_mut()
-    } else {
-        c"".as_ptr().cast_mut()
-    };
-    let mut swing: bool = false;
-    let mut suffix: *mut i8 = c"".as_ptr().cast_mut();
-    if c.island {
-        snprintf(
-            label,
-            128usize,
-            c"ISL%s%s".as_ptr().cast_mut(),
-            &raw mut width as *mut i8,
-            &raw mut depth as *mut i8,
-        );
-        return;
-    }
-    if strcmp(c.type_, c"corner".as_ptr().cast_mut()) == 0
-        && !is(
-            c.props,
-            c"cornerType".as_ptr().cast_mut(),
-            c"blind".as_ptr().cast_mut(),
-        )
-    {
-        snprintf(
-            label,
-            128usize,
-            c"LSB%s".as_ptr().cast_mut(),
-            &raw mut width as *mut i8,
-        );
-        return;
-    }
-    if c.wall {
-        let corner: bool = strcmp(c.type_, c"wall-corner".as_ptr().cast_mut()) == 0;
-        strcpy(
-            &raw mut code as *mut i8,
-            if (c.filler as i32) != 0 {
-                c"WF".as_ptr().cast_mut()
-            } else {
-                (if (corner as i32) != 0 {
-                    c"DCW".as_ptr().cast_mut()
-                } else {
-                    (if strcmp(c.type_, c"wall-open".as_ptr().cast_mut()) == 0 {
-                        c"OSW".as_ptr().cast_mut()
-                    } else {
-                        c"W".as_ptr().cast_mut()
-                    })
-                })
-            },
-        );
-        swing = strcmp(c.type_, c"wall".as_ptr().cast_mut()) == 0
-            || strcmp(c.type_, c"wall-glass".as_ptr().cast_mut()) == 0;
-        if (fabs(
-            c.depth
-                - (if (corner as i32) != 0 {
-                    c.width
-                } else {
-                    12.0f64
-                }),
-        ) < 0.05f64)
-        {
-            (*(&raw mut depth as *mut i8)) = 0 as i8;
-        }
-    } else if strcmp(c.family, c"tall".as_ptr().cast_mut()) == 0 {
-        strcpy(
-            &raw mut code as *mut i8,
-            if (c.filler as i32) != 0 {
-                c"UF".as_ptr().cast_mut()
-            } else {
-                (if strcmp(c.type_, c"oven".as_ptr().cast_mut()) == 0 {
-                    c"OTC".as_ptr().cast_mut()
-                } else {
-                    (if strcmp(c.type_, c"fridge".as_ptr().cast_mut()) == 0 {
-                        c"RTC".as_ptr().cast_mut()
-                    } else {
-                        c"U".as_ptr().cast_mut()
-                    })
-                })
-            },
-        );
-        if fabs(c.depth - 24.0f64) < 0.05f64 {
-            (*(&raw mut depth as *mut i8)) = 0 as i8;
-        }
-    } else {
-        let standard_h: bool = (fabs(
-            c.height
-                - (if (c.vanity as i32) != 0 {
-                    32.5f64
-                } else {
-                    34.5f64
-                }),
-        ) < 0.05f64);
-        if standard_h {
-            (*(&raw mut height as *mut i8)) = 0 as i8;
-        }
-        if ((standard_h as i32) != 0
-            && fabs(c.depth - ((if (c.vanity as i32) != 0 { 21 } else { 24 }) as f64)) < 0.05f64)
-        {
-            (*(&raw mut depth as *mut i8)) = 0 as i8;
-        }
-        if c.filler {
-            strcpy(&raw mut code as *mut i8, c"BF".as_ptr().cast_mut());
-        } else if c.vanity {
-            strcpy(&raw mut code as *mut i8, c"V".as_ptr().cast_mut());
-        } else if strcmp(c.type_, c"corner".as_ptr().cast_mut()) == 0 {
-            strcpy(&raw mut code as *mut i8, c"BCB".as_ptr().cast_mut());
-        } else if strcmp(c.type_, c"shelf-end".as_ptr().cast_mut()) == 0
-            || strcmp(c.type_, c"end".as_ptr().cast_mut()) == 0
-        {
-            strcpy(
-                &raw mut code as *mut i8,
-                if strcmp(c.type_, c"end".as_ptr().cast_mut()) == 0 {
-                    c"EB".as_ptr().cast_mut()
-                } else {
-                    c"RB".as_ptr().cast_mut()
-                },
-            );
-            suffix = if (flag(o, c"mirrored".as_ptr().cast_mut()) as i32) != 0 {
-                c"L".as_ptr().cast_mut()
-            } else {
-                c"R".as_ptr().cast_mut()
-            };
-        } else if strcmp(c.type_, c"sink".as_ptr().cast_mut()) == 0 {
-            strcpy(&raw mut code as *mut i8, c"SB".as_ptr().cast_mut());
-            swing = true;
-        } else {
-            let custom: *mut Json = get(c.props, c"face".as_ptr().cast_mut());
-            let mut bank: i32 = 0;
-            {
-                let mut i: i32 = 0;
-                'cycle1: while i < count(custom) {
-                    {
-                        let row: *mut Json = at(custom, i);
-                        if !is(
-                            row,
-                            c"type".as_ptr().cast_mut(),
-                            c"drawer".as_ptr().cast_mut(),
-                        ) {
-                            bank = 0;
-                            break 'cycle1;
-                        }
-                        bank += clamp(
-                            number(row, c"n".as_ptr().cast_mut(), 1.0f64),
-                            1.0f64,
-                            6.0f64,
-                        ) as i32;
-                    }
-                    i += 1;
-                }
-            }
-            if count(custom) == 0 && strcmp(c.type_, c"drawer".as_ptr().cast_mut()) == 0 {
-                bank = CabinetUnit::supplied(SurfaceLookup::active(p), c).drawer_count();
-            }
-            if bank > 0 {
-                snprintf(
-                    &raw mut code as *mut i8,
-                    size_of::<[i8; 32]>(),
-                    c"%dDB".as_ptr().cast_mut(),
-                    bank,
-                );
-            } else {
-                strcpy(&raw mut code as *mut i8, c"B".as_ptr().cast_mut());
-                swing = true;
-            }
-        }
-    }
-    if swing {
-        let mut n: i32 = 0;
-        let faces: *mut CabinetFace = all_cabinet_faces(p, c, &raw mut n);
-        let mut hinges: u32 = 0u32;
-        {
-            let mut j: i32 = 0;
-            while j < n {
-                if strcmp(
-                    (*faces.offset(j as isize)).kind,
-                    c"door".as_ptr().cast_mut(),
-                ) == 0
-                    && dot(
-                        sub((*faces.offset(j as isize)).b, (*faces.offset(j as isize)).a),
-                        c.u,
-                    ) > 0.1f64
-                {
-                    hinges |= (if ((*faces.offset(j as isize)).left as i32) != 0 {
-                        1
-                    } else {
-                        2
-                    }) as u32;
-                }
-                j += 1;
-            }
-        }
-        free(faces as *mut c_void);
-        suffix = if hinges == 1u32 {
-            c"L".as_ptr().cast_mut()
-        } else {
-            (if hinges == 2u32 {
-                c"R".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            })
-        };
-        if strcmp(c.type_, c"base".as_ptr().cast_mut()) == 0
-            && count(get(c.props, c"face".as_ptr().cast_mut())) == 0
-            && CabinetUnit::supplied(SurfaceLookup::active(p), c).drawer_count() == 0
-            && (*suffix as i32) != 0
-        {
-            strcpy(&raw mut code as *mut i8, c"FHB".as_ptr().cast_mut());
-        }
-    }
-    snprintf(
-        label,
-        128usize,
-        c"%s%s%s%s%s%s".as_ptr().cast_mut(),
-        prefix,
-        &raw mut code as *mut i8,
-        &raw mut width as *mut i8,
-        if (c.wall as i32) != 0 {
-            (&raw mut height as *mut i8)
-        } else {
-            (&raw mut depth as *mut i8)
-        },
-        if (c.wall as i32) != 0 {
-            (&raw mut depth as *mut i8)
-        } else {
-            (&raw mut height as *mut i8)
-        },
-        suffix,
-    );
+    let unit = unsafe { CabinetUnit::read(SurfaceLookup::active(p), PlanRef::from_raw(o)) };
+    let text = unit.label();
+    let buffer = fixed_text::<128>(&text);
+    let count = fixed_cstr(&buffer).to_bytes_with_nul().len();
+    // SAFETY: at most 128 bytes including the terminator, in a separate buffer.
+    unsafe { std::ptr::copy_nonoverlapping(buffer.as_ptr(), label, count) };
 }
 
 const common_fields: &[Setting; 31] = &[
@@ -3898,13 +3791,11 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
         initial,
         c"_height".as_ptr().cast_mut(),
     );
-    let mut total: [i8; 64] = [0; 64];
-    let mut label: [i8; 128] = [0; 128];
-    plan_length(&raw mut total as *mut i8, c.height + c.thick, p);
-    let auto_label: *mut Json = copy(o);
-    unset(auto_label, c"label".as_ptr().cast_mut());
-    cabinet_label(p, auto_label, &raw mut label as *mut i8);
-    drop(auto_label);
+    let lookup = SurfaceLookup::active(p);
+    let total = CString::new(plan_length_text(lookup.plan, c.height + c.thick).as_bytes())
+        .unwrap_or_default();
+    let label = CString::new(CabinetUnit::read(lookup, PlanRef::from_raw(o)).automatic_label())
+        .unwrap_or_default();
     if count(types) > 1 {
         f[{
             let old = n;
@@ -3981,7 +3872,7 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut total as *mut i8,
+            options: total.as_ptr().cast_mut(),
             ..Default::default()
         };
     }
@@ -3997,7 +3888,7 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
         initial: 0.0f64,
         min: 0.0f64,
         max: 0.0f64,
-        options: &raw mut label as *mut i8,
+        options: label.as_ptr().cast_mut(),
         ..Default::default()
     };
     if !(strcmp(c.type_, c"partition".as_ptr().cast_mut()) == 0)
@@ -5698,15 +5589,17 @@ pub unsafe extern "C" fn cabinet_schedule(p: *mut Json, level: *mut i8) -> *mut 
                         continue 'cycle1;
                     }
                 }
-                let c: Cabinet = cabinet(p, o);
-                let mut label: [i8; 128] = [0; 128];
+                let lookup = SurfaceLookup::active(p);
+                let unit = CabinetUnit::read(lookup, PlanRef::from_raw(o));
+                let c = cabinet_data(lookup, unit.item);
+                let label = unit.label();
                 let mut size: [i8; 256] = [0; 256];
                 let mut width: [i8; 64] = [0; 64];
                 let mut height: [i8; 64] = [0; 64];
                 let mut depth: [i8; 64] = [0; 64];
                 let mut name: [i8; 512] = [0; 512];
                 let mut hint: [i8; 512] = [0; 512];
-                cabinet_label(p, o, &raw mut label as *mut i8);
+
                 let type_: *mut i8 = text(c.kind, c"typeLabel".as_ptr().cast_mut());
                 let mut style: *mut i8 = if strcmp(c.type_, c"fridge".as_ptr().cast_mut()) == 0 {
                     c"Panels".as_ptr().cast_mut()
@@ -5778,7 +5671,7 @@ pub unsafe extern "C" fn cabinet_schedule(p: *mut Json, level: *mut i8) -> *mut 
                     'cycle2: while j < count(rows) {
                         {
                             let r: *mut Json = at(rows, j);
-                            if (is(r, c"code".as_ptr().cast_mut(), &raw mut label as *mut i8)
+                            if (is(r, c"code".as_ptr().cast_mut(), label.as_ptr().cast_mut())
                                 as i32)
                                 != 0
                                 && (is(r, c"size".as_ptr().cast_mut(), &raw mut size as *mut i8)
@@ -5805,7 +5698,7 @@ pub unsafe extern "C" fn cabinet_schedule(p: *mut Json, level: *mut i8) -> *mut 
                         finish,
                     );
                     row = list_row(rows, c"".as_ptr().cast_mut(), &raw mut hint as *mut i8);
-                    setstr(row, c"code".as_ptr().cast_mut(), &raw mut label as *mut i8);
+                    setstr(row, c"code".as_ptr().cast_mut(), label.as_ptr().cast_mut());
                     setstr(row, c"type".as_ptr().cast_mut(), type_);
                     setstr(row, c"size".as_ptr().cast_mut(), &raw mut size as *mut i8);
                     setstr(row, c"door".as_ptr().cast_mut(), style);
@@ -5822,7 +5715,7 @@ pub unsafe extern "C" fn cabinet_schedule(p: *mut Json, level: *mut i8) -> *mut 
                     size_of::<[i8; 512]>(),
                     c"%.0f    %s   %s".as_ptr().cast_mut(),
                     num(row, c"qty".as_ptr().cast_mut()),
-                    &raw mut label as *mut i8,
+                    label.as_ptr().cast_mut(),
                     type_,
                 );
                 setstr(row, c"label".as_ptr().cast_mut(), &raw mut name as *mut i8);
@@ -6037,6 +5930,52 @@ mod cabinet_code_tests {
         fit_row_heights(&mut single, 0.5);
         assert_eq!(single, [0.5]);
         fit_row_heights(&mut [], 4.);
+    }
+
+    #[test]
+    fn labels_and_pull_counts_follow_the_actual_fronts() {
+        let library = json::Owned::from_bytes(
+            br#"{"cabinets":{"types":{"case":{"type":"drawer","family":"base"}}}}"#,
+        )
+        .unwrap();
+        let mut item=json::Owned::from_bytes(br#"{"catalogId":"case","width":36.25,"height":34.5,"depth":24,"props":{"face":[{"type":"drawer"},{"type":"drawer","n":2}]}}"#).unwrap();
+        let lookup = SurfaceLookup {
+            plan: PlanRef::empty(),
+            loaded: library.view(),
+            library: library.view(),
+        };
+        let unit = CabinetUnit::read(lookup, item.view());
+        assert_eq!(unit.label().as_c_str(), c"3DB36.5");
+        assert_eq!(unit.hardware_count(false), 3);
+        assert_eq!(unit.hardware_count(true), 4);
+        let name = CString::new("y".repeat(200)).unwrap();
+        item.edit().set_text(c"label", &name);
+        let unit = CabinetUnit::read(lookup, item.view());
+        assert_eq!(unit.label().as_bytes(), &[b'y'; 127]);
+        assert_eq!(unit.automatic_label(), "3DB36.5");
+        assert!(CabinetUnit::read(lookup, PlanRef::empty())
+            .label()
+            .is_empty());
+    }
+
+    #[test]
+    fn basin_profiles_own_only_the_requested_vertices() {
+        let c = Cabinet {
+            u: v(1., 0.),
+            d: v(0., 1.),
+            ..Default::default()
+        };
+        let mut b = Basin {
+            w: 24.,
+            d: 14.,
+            ..Default::default()
+        };
+        assert_eq!(basin_ring(c, b, 0.).view().count(), 4);
+        b.r = 1.;
+        assert_eq!(basin_ring(c, b, 0.).view().count(), 16);
+        b.oval = true;
+        assert_eq!(basin_ring(c, b, 0.).view().count(), 24);
+        assert_eq!(basin_ring(c, b, -7.).view().count(), 0);
     }
 
     #[test]
