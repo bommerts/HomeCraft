@@ -1003,130 +1003,184 @@ pub unsafe extern "C" fn transform_selection(
     return true;
 }
 
+/// Appending a batch does not reorder existing rows. Keep its storage
+/// location instead of pointers into the drawing or the editor's selection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlacedRow {
+    pub(crate) group: &'static CStr,
+    pub(crate) index: i32,
+}
+
+impl PlacedRow {
+    pub(crate) fn view(self, drawing: PlanRef<'_>) -> PlanRef<'_> {
+        let parent = if terrain_group(self.group) {
+            drawing.field(c"terrain")
+        } else {
+            drawing
+        };
+        parent.field(self.group).at(self.index)
+    }
+
+    pub(crate) fn edit(self, drawing: PlanEdit<'_>) -> PlanEdit<'_> {
+        let parent = if terrain_group(self.group) {
+            drawing.into_field(c"terrain")
+        } else {
+            drawing
+        };
+        parent.into_field(self.group).into_at(self.index)
+    }
+
+    fn rotate(self, drawing: &mut PlanEdit<'_>, library: PlanRef<'_>, t: Transform) {
+        let row = self.view(drawing.view());
+        if !row.has(c"wallId") || row.has(c"n") || row.has(c"at") {
+            let input = ItemTransform::resolve(library, drawing.view(), row);
+            input.apply(self.edit(drawing.reborrow()), t);
+        }
+    }
+}
+
+/// # Safety
+/// The editor owns this drawing and none of the new items can be
+/// removed until selection publication completes.
+pub(crate) unsafe fn select_placed(rows: &[PlacedRow]) -> bool {
+    let Some((first, rest)) = rows.split_first() else {
+        return true;
+    };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if rows.len() > 4096 || rows.iter().any(|row| row.view(drawing).is_null()) {
+        return false;
+    }
+    let identity = |row: &PlacedRow| row.view(drawing).as_ptr().cast_mut();
+    // SAFETY: each checked identity is still owned by the active drawing.
+    unsafe { select_one(identity(first)) };
+    rest.iter().all(|row| app().add_secondary(identity(row)))
+}
+
+fn prepare_replicas(mut clip: PlanEdit<'_>, copies: usize) -> Option<usize> {
+    if !(1..=200).contains(&copies) {
+        return None;
+    }
+    for key in [
+        c"textures",
+        c"customMaterials",
+        c"cadBlockDefs",
+        c"cadData",
+        c"userLayers",
+        c"wallTypes",
+        c"settings",
+    ] {
+        clip.unset(key);
+    }
+    let count: usize = DRAWING_GROUPS
+        .iter()
+        .map(|group| clip.view().field(group).count() as usize)
+        .sum();
+    let total = count.checked_mul(copies)?;
+    if !(1..=4096).contains(&total) {
+        return None;
+    }
+    clip.view().encode_bounded((32 * 1024 * 1024) / copies)?;
+    Some(total)
+}
+
+/// # Safety
+/// Run on the owner thread with a live drawing and its selection stores.
+/// A failed clipboard capture can dispatch a notice. No state is restored
+/// over changes made by a nested command.
 #[no_mangle]
 pub unsafe extern "C" fn apply_transform(delta: V, angle: f64, copies: i32) -> bool {
-    let b: Bounds = selection_bounds();
-    if !b.valid || copies < 0 || copies > 200 {
+    if !editor_available() || !(0..=200).contains(&copies) {
         return false;
     }
-    let center: V = middle(b);
+    let bounds = unsafe { selection_bounds() };
+    if !bounds.valid {
+        return false;
+    }
+    let center = middle(bounds);
     if copies == 0 {
-        return transform_selection(delta, angle, center, false);
+        return unsafe { transform_selection(delta, angle, center, false) };
     }
-    let clip: *mut Json = app().clipboard.get();
-    app().clipboard.set(selection_clip(false));
-    if app().clipboard.get().is_null() {
-        app().clipboard.set(clip);
+
+    // Keep the real clipboard and its paste outline installed throughout.
+    let Some(mut clip) = (unsafe { copied_selection(false) }) else {
         return false;
-    }
-    let mut resources: [*mut i8; 7] = [
-        c"textures".as_ptr().cast_mut(),
-        c"customMaterials".as_ptr().cast_mut(),
-        c"cadBlockDefs".as_ptr().cast_mut(),
-        c"cadData".as_ptr().cast_mut(),
-        c"userLayers".as_ptr().cast_mut(),
-        c"wallTypes".as_ptr().cast_mut(),
-        c"settings".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-            unset(app().clipboard.get(), resources[i as usize]);
-            i += 1;
+    };
+    let Some(total) = prepare_replicas(clip.edit(), copies as usize) else {
+        return false;
+    };
+    let mut created = Vec::with_capacity(total);
+    for i in 1..=copies {
+        let shift = mul(delta, f64::from(i));
+        // SAFETY: the private source is separate from the current drawing.
+        if !unsafe { paste_entities(clip.edit(), shift, false) } {
+            return false;
         }
-    }
-    let mut total: i32 = 0;
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while !object_group_name(i).is_null() {
-            n += count(get(app().clipboard.get(), object_group_name(i)));
-            i += 1;
-        }
-    }
-    let mut ok: bool = (n > 0
-        && n * copies <= ((size_of::<[*mut Json; 4095]>() / size_of::<*mut Json>()) as i32) + 1);
-    let payload: *mut i8 = encode(app().clipboard.get());
-    if payload.is_null()
-        || strlen(payload) * (copies as usize) > (((32u32 * 1024u32 * 1024u32) as u64) as usize)
-    {
-        ok = false;
-    }
-    free(payload as *mut c_void);
-    let created: *mut *mut Json = (resize(
-        null_mut::<c_void>(),
-        (((((size_of::<[*mut Json; 4095]>() / size_of::<*mut Json>()) as i32) + 1) as usize)
-            * size_of::<*mut Json>()),
-    ) as *mut *mut Json);
-    {
-        let mut i: i32 = 1;
-        while ((ok as i32) != 0 && i <= copies) {
-            {
-                let shift: V = mul(delta, i as f64);
-                ok = paste_copy(shift);
-                if (ok as i32) != 0 && angle != 0.0 {
-                    let t: Transform = Transform {
-                        delta: v(0.0f64, 0.0f64),
-                        center: add(center, shift),
-                        angle: angle * (i as f64),
-                        reflect: false,
-                    };
-                    {
-                        let mut k: i32 = 0;
-                        while k < selection_count() {
-                            {
-                                let o: *mut Json = selected_at(k);
-                                if get(o, c"wallId".as_ptr().cast_mut()).is_null()
-                                    || !get(o, c"n".as_ptr().cast_mut()).is_null()
-                                    || !get(o, c"at".as_ptr().cast_mut()).is_null()
-                                {
-                                    transform_item(o, t);
-                                }
-                            }
-                            k += 1;
-                        }
-                    }
-                }
-                {
-                    let mut k: i32 = 0;
-                    while ((ok as i32) != 0 && k < selection_count()) {
-                        {
-                            if (total
-                                >= ((size_of::<[*mut Json; 4095]>() / size_of::<*mut Json>())
-                                    as i32)
-                                    + 1)
-                            {
-                                ok = false;
-                            } else {
-                                (*created.offset({
-                                    let old = total;
-                                    total += 1;
-                                    old
-                                } as isize)) = selected_at(k);
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    drop(app().clipboard.get());
-    app().clipboard.set(clip);
-    if (ok as i32) != 0 && total > 0 {
-        select_one(*created.offset(0isize));
+        let start = created.len();
         {
-            let mut i: i32 = 1;
-            while i < total {
-                app().add_secondary(*created.offset(i as isize));
-                i += 1;
+            let editor = app();
+            let drawing = unsafe { PlanRef::from_raw(plan()) };
+            let Some(rows) = (unsafe { selected_items(drawing, &editor) }) else {
+                return false;
+            };
+            if rows.len() > 4096 - start {
+                return false;
+            }
+            for row in rows {
+                if row.source != SelectionOrigin::Stored || row.index < 0 {
+                    return false;
+                }
+                created.push(PlacedRow {
+                    group: row.group,
+                    index: row.index,
+                });
             }
         }
-        merge_pasted_walls();
+        if angle != 0. {
+            let t = Transform {
+                center: add(center, shift),
+                angle: angle * f64::from(i),
+                ..Default::default()
+            };
+            // SAFETY: all selection borrows ended and the pasted rows are live.
+            let (mut drawing, library) = unsafe {
+                (
+                    PlanEdit::from_raw(plan()),
+                    PlanRef::from_raw(scene_library().data),
+                )
+            };
+            for row in &created[start..] {
+                row.rotate(&mut drawing, library, t);
+            }
+        }
     }
-    free(created as *mut c_void);
-    return ok;
+    if !created.is_empty() {
+        if !unsafe { select_placed(&created) } {
+            return false;
+        }
+        // SAFETY: the selection above belongs to this drawing. Joining walls
+        // can change row numbers, so never reuse the saved rows afterwards.
+        let (drawing, library) = unsafe {
+            (
+                PlanEdit::from_raw(plan()),
+                PlanRef::from_raw(scene_library().data),
+            )
+        };
+        WallMotion::Paste.apply(drawing, library, WallGroup::Selected);
+    }
+    true
+}
+
+#[test]
+fn replication_counts_attached_rows_and_skips_shared_definitions() {
+    let mut clip = json::Owned::from_bytes(br#"{"walls":[{},{}],"objects":[{}],"terrain.lines":[{}],"customMaterials":[{}],"settings":{}}"#).unwrap();
+    assert_eq!(prepare_replicas(clip.edit(), 0), None);
+    assert_eq!(prepare_replicas(clip.edit(), 201), None);
+    assert_eq!(prepare_replicas(clip.edit(), 200), Some(800));
+    assert!(!clip.view().has(c"customMaterials") && !clip.view().has(c"settings"));
+    for _ in 0..17 {
+        clip.edit().ensure_array(c"openings").append_object();
+    }
+    assert_eq!(prepare_replicas(clip.edit(), 200), None);
 }
 
 #[repr(C)]

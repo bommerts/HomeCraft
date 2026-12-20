@@ -2593,7 +2593,7 @@ pub unsafe extern "C" fn clear_entity_bindings(p: *mut Json, item: *mut Json) {
     remove_bindings(&mut unsafe { PlanEdit::from_raw(p) }, layers, materials);
 }
 
-fn terrain_group(group: &CStr) -> bool {
+pub(crate) fn terrain_group(group: &CStr) -> bool {
     matches!(
         group.to_bytes(),
         b"points" | b"lines" | b"modifiers" | b"breaks"

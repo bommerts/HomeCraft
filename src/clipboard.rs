@@ -1224,7 +1224,7 @@ pub unsafe extern "C" fn paste_selection(delta: V) -> bool {
             return true;
         }
     }
-    if !paste_entities(delta, true) {
+    if !paste_entities(PlanEdit::from_raw(app().clipboard.get()), delta, true) {
         return false;
     }
     WallMotion::Paste.apply(
@@ -1237,7 +1237,7 @@ pub unsafe extern "C" fn paste_selection(delta: V) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn paste_copy(delta: V) -> bool {
-    return paste_entities(delta, false);
+    return paste_entities(PlanEdit::from_raw(app().clipboard.get()), delta, false);
 }
 
 unsafe fn wire_end(clip: *mut Json, items: *mut Json, key: *mut i8) -> *mut i8 {
@@ -1258,41 +1258,50 @@ unsafe fn wire_end(clip: *mut Json, items: *mut Json, key: *mut i8) -> *mut i8 {
     };
 }
 
-unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
-    let p: *mut Json = plan();
-    let mut clip: *mut Json = app().clipboard.get();
-    let map: *mut Json = node(OBJECT);
-    let typed: *mut Json = node(OBJECT);
-    let walls: *mut Json = ensure(typed, c"walls".as_ptr().cast_mut(), OBJECT);
-    let items: *mut Json = ensure(typed, c"objects".as_ptr().cast_mut(), OBJECT);
-    let planes: *mut Json = ensure(typed, c"roofPlanes".as_ptr().cast_mut(), OBJECT);
-    let openings: *mut Json = ensure(typed, c"openings".as_ptr().cast_mut(), OBJECT);
-    select_one(null_mut::<Json>());
-    let same_plan: bool =
-        num(clip, c"instance".as_ptr().cast_mut()) == (app().doc.get().instance as f64);
-    let working: *mut Json = (if (same_plan as i32) != 0 && !flag(clip, c"cut".as_ptr().cast_mut())
-    {
-        null_mut::<Json>()
+/// # Safety
+/// The editor owns its drawing exclusively. The source must be separate
+/// from it and from every library used during this synchronous paste.
+pub(crate) unsafe fn paste_entities(source: PlanEdit<'_>, delta: V, reuse_rooms: bool) -> bool {
+    let p = plan();
+    if source.view().is_null() || p.is_null() {
+        return false;
+    }
+    let instance = app().doc.get().instance;
+    let same_plan = source.view().num(c"instance") == instance as f64;
+    let mut working;
+    let mut payload = if same_plan && !source.view().flag(c"cut") {
+        source
     } else {
-        copy(clip)
-    });
-    if !working.is_null() {
-        clip = working;
-        if flag(clip, c"cut".as_ptr().cast_mut()) {
+        let Some(copy) = source.view().duplicate() else {
+            return false;
+        };
+        working = copy;
+        if working.view().flag(c"cut") {
             let destination = if same_plan {
                 PlanRef::from_raw(p)
             } else {
                 PlanRef::empty()
             };
-            prepare_copied_ids(PlanEdit::from_raw(clip), destination);
+            prepare_copied_ids(working.edit(), destination);
         }
-    }
+        working.edit()
+    };
+    select_one(null_mut());
     let mut ok = paste_assets(
         PlanEdit::from_raw(p),
-        PlanEdit::from_raw(clip),
+        payload.reborrow(),
         PlanRef::from_raw(scene_library().data),
-        app().doc.get().instance,
+        instance,
     );
+    let clip = payload.as_mut_ptr();
+    let mut all = json::Owned::empty_object();
+    let mut groups = json::Owned::empty_object();
+    let map = all.as_mut_ptr();
+    let typed = groups.as_mut_ptr();
+    let walls = groups.edit().ensure_object(c"walls").as_mut_ptr();
+    let items = groups.edit().ensure_object(c"objects").as_mut_ptr();
+    let planes = groups.edit().ensure_object(c"roofPlanes").as_mut_ptr();
+    let openings = groups.edit().ensure_object(c"openings").as_mut_ptr();
     {
         let mut g: i32 = 0;
         while (g < (DRAWING_GROUPS.len() as i32) && (ok as i32) != 0) {
@@ -1844,9 +1853,7 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
             PlanRef::from_raw(items),
         );
     }
-    drop(working);
-    drop(typed);
-    drop(map);
+
     if !ok {
         select_one(null_mut::<Json>());
     }
