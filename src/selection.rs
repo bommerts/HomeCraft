@@ -944,7 +944,8 @@ pub unsafe extern "C" fn transform_selection(
                     && selection_count() == 1
                     && find_id(get(p, c"roomTags".as_ptr().cast_mut()), id(o)) == o
                 {
-                    move_room_label(o, o, delta);
+                    let change = room_label_move(PlanRef::from_raw(o), delta);
+                    change.apply(PlanEdit::from_raw(o));
                     let spec: *mut Json = get(o, c"labelSpec".as_ptr().cast_mut());
                     if angle != 0.0 {
                         setnum(

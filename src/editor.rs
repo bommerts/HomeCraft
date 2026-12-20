@@ -1407,7 +1407,9 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
             .find_id(item.id())
             .same_node(item)
     {
-        unsafe { move_room_label(o, o, delta) };
+        // SAFETY: measure with the plan unchanged, then end all reads before editing.
+        let change = unsafe { room_label_move(item, delta) };
+        change.apply(unsafe { PlanEdit::from_raw(o) });
         return true;
     }
     if item.has(c"baseA") && item.has(c"outline") {
@@ -6383,7 +6385,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         if app().handle.get() == 0
             && (hit.is_null()
                 || (strcmp(entity_group(plan(), hit), c"roomTags".as_ptr().cast_mut()) == 0
-                    && !room_label_hit(hit, app().mouse.get())))
+                    && !hit_room_label(hit, app().mouse.get())))
         {
             app().marquee.set(3);
         } else if app().handle.get() == 0 && (!selected(hit) || selection_count() == 1) {

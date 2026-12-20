@@ -55,8 +55,6 @@ struct Draw {
     pub roof_start: i32,
     pub roof_end: i32,
     pub spans: [i32; 4],
-    pub label_anchor: V,
-    pub label_size: f64,
     pub icon_scale: f64,
     pub icon_origin: V,
 }
@@ -100,8 +98,6 @@ impl Default for Draw {
             roof_start: Default::default(),
             roof_end: Default::default(),
             spans: Default::default(),
-            label_anchor: Default::default(),
-            label_size: Default::default(),
             icon_scale: Default::default(),
             icon_origin: Default::default(),
         }
@@ -1538,7 +1534,7 @@ fn bay_plan(
 }
 
 struct PlanOpening<'a> {
-    source: PlanOpenings<'a>,
+    source: FloorPlan<'a>,
     item: PlanRef<'a>,
     wall: PlanRef<'a>,
     style: PlanRef<'a>,
@@ -1557,7 +1553,7 @@ struct PlanOpening<'a> {
 
 impl<'a> PlanOpening<'a> {
     fn read(
-        source: PlanOpenings<'a>,
+        source: FloorPlan<'a>,
         item: PlanRef<'a>,
         wall: PlanRef<'a>,
         style: PlanRef<'a>,
@@ -1787,7 +1783,7 @@ impl<'a> PlanOpening<'a> {
 
 fn opening_plan(
     canvas: &mut PlanCanvas<'_>,
-    source: PlanOpenings<'_>,
+    source: FloorPlan<'_>,
     item: PlanRef<'_>,
     wall: PlanRef<'_>,
     style: PlanRef<'_>,
@@ -1925,7 +1921,7 @@ fn catalog_symbol(canvas: &mut PlanCanvas<'_>, library: PlanRef<'_>, item: PlanR
 
 fn opening_symbol(
     canvas: &mut PlanCanvas<'_>,
-    source: PlanOpenings<'_>,
+    source: FloorPlan<'_>,
     wall: PlanRef<'_>,
     item: PlanRef<'_>,
 ) {
@@ -3119,6 +3115,10 @@ mod canvas {
             self.0.roof_end = self.0.obstacles.len() as i32;
         }
 
+        pub(super) fn has_roof(&self) -> bool {
+            self.0.has_roof
+        }
+
         pub(super) fn mark_roof(&mut self) {
             self.0.has_roof = true;
         }
@@ -3163,6 +3163,29 @@ mod canvas {
                 let mut samples = unsafe { PlanEdit::from_raw(self.0.samples) };
                 self.0.sample = samples.ensure_object(layer).as_mut_ptr();
             }
+        }
+
+        pub(super) fn place_room<'text>(
+            &self,
+            ring: &[V],
+            label: &'text CaptionText,
+            spec: PlanRef<'_>,
+        ) -> Option<PlacedCaption<'text>> {
+            layout_caption(self.0, ring, label, spec)
+        }
+
+        pub(super) fn over_roof(&self, bounds: FrameLabelBox) -> bool {
+            let draw = &*self.0;
+            draw.has_roof
+                && self.on_dc()
+                && draw
+                    .obstacle_span(draw.roof_start, draw.roof_end)
+                    .iter()
+                    .any(|&o| note_overlap(bounds, o))
+        }
+
+        pub(super) fn score(&mut self, distance: f64) {
+            hit_score(self.0, distance);
         }
 
         pub(super) fn collecting_obstacles(&self) -> bool {
@@ -6467,7 +6490,7 @@ fn living_caption<'a>(
     }
 }
 
-fn header_lines(canvas: &mut PlanCanvas<'_>, source: PlanOpenings<'_>) {
+fn header_lines(canvas: &mut PlanCanvas<'_>, source: FloorPlan<'_>) {
     if !canvas.on_dc() || !layer_visible(source.stored.view(), c"opening-headers", false) {
         return;
     }
@@ -6851,7 +6874,7 @@ enum OpeningPass {
     Labels,
 }
 
-fn opening_symbols<'a>(canvas: &mut PlanCanvas<'a>, source: PlanOpenings<'a>) {
+fn opening_symbols<'a>(canvas: &mut PlanCanvas<'a>, source: FloorPlan<'a>) {
     canvas.opening_obstacles(OpeningPass::Symbols, |canvas| {
         for (row, wall) in source.items() {
             let item = row.view();
@@ -7050,43 +7073,83 @@ fn room_color(plan: PlanRef<'_>, tag: PlanRef<'_>) -> u32 {
     parse_color(source.text(c"fill").to_bytes(), true).unwrap_or(16513783)
 }
 
-unsafe fn room_caption(d: *mut Draw, room: *mut Room) {
-    // SAFETY: the draw pass owns the detected room and its corners. Read
-    // the layout and style before issuing any drawing commands.
-    let Some(room) = (unsafe { room.as_ref() }) else {
-        return;
-    };
-    if room.area < 288. {
-        return;
+#[derive(Clone, Copy)]
+struct CaptionRoom<'a> {
+    source: FloorPlan<'a>,
+    row: StoredRow<'a>,
+    room: &'a Room,
+    ring: &'a [V],
+}
+
+impl<'a> FloorPlan<'a> {
+    fn room(self, index: i32) -> Option<CaptionRoom<'a>> {
+        let room = self.faces.room(index)?;
+        Some(CaptionRoom {
+            source: self,
+            row: self.stored.resolve(c"roomTags", room.tag),
+            room,
+            ring: self.faces.corners(index),
+        })
     }
-    let tag = room.tag;
-    let ring = unsafe { room_corners(room) };
-    let label = unsafe { caption_text(room, ring, false) };
-    let spec = unsafe { PlanRef::from_raw(tag) }.field(c"labelSpec");
-    let Some(placed) = layout_caption(unsafe { &*d }, ring, &label, spec) else {
-        return;
-    };
-    let PlacedCaption {
-        lines,
-        anchor,
-        angle,
-        scale,
-        width,
-        height,
-        automatic,
-    } = placed;
-    let border = spec.flag(c"border");
-    let fill = spec.text(c"fill");
-    let has_fill = !fill.is_empty();
-    let mut back = if has_fill {
-        rgb(parse_color(fill.to_bytes(), true).unwrap_or(0xffffff))
-    } else {
-        u32::MAX
-    };
-    let mask = {
-        let draw = unsafe { &mut *d };
-        draw.label_anchor = anchor;
-        draw.label_size = label.height * scale;
+
+    fn room_labels(self, canvas: &mut PlanCanvas<'a>) {
+        for i in 0..self.faces.rooms().len() {
+            let Some(room) = self.room(i as i32) else {
+                continue;
+            };
+            let row = room.row;
+            let visible = row.visible(c"rooms");
+            if !visible && !row.visible(c"room-labels") && !row.visible(c"room-dims") {
+                continue;
+            }
+            if !canvas.on_dc()
+                && !canvas.selecting()
+                && !row.view().is_null()
+                && visible
+                && contains(room.ring, canvas.test_position())
+            {
+                canvas.own(row, Some(c"rooms"));
+                canvas.score(1_000_000.);
+            }
+            room.draw(canvas, None);
+        }
+    }
+}
+
+impl<'a> CaptionRoom<'a> {
+    fn text(self, tag: PlanRef<'_>) -> CaptionText {
+        room_caption_text(
+            self.source.library,
+            self.source.stored.view(),
+            tag,
+            self.room,
+            self.ring,
+            false,
+        )
+    }
+
+    fn draw(self, canvas: &mut PlanCanvas<'a>, preview: Option<PlanRef<'_>>) {
+        if self.room.area < 288. {
+            return;
+        }
+        let tag = preview.unwrap_or_else(|| self.row.view());
+        let label = self.text(tag);
+        let spec = tag.field(c"labelSpec");
+        let Some(placed) = canvas.place_room(self.ring, &label, spec) else {
+            return;
+        };
+        let PlacedCaption {
+            lines,
+            anchor,
+            angle,
+            scale,
+            width,
+            height,
+            automatic,
+        } = placed;
+        let border = spec.flag(c"border");
+        let fill = spec.text(c"fill");
+        let has_fill = !fill.is_empty();
         let bounds = FrameLabelBox {
             center: anchor,
             axis: rotate(v(1., 0.), angle),
@@ -7094,33 +7157,30 @@ unsafe fn room_caption(d: *mut Draw, room: *mut Room) {
             half_height: height * 0.5,
             wall: false,
         };
-        draw.has_roof
-            && !draw.dc.is_null()
-            && automatic
-            && !has_fill
-            && draw
-                .obstacle_span(draw.roof_start, draw.roof_end)
-                .iter()
-                .any(|&o| note_overlap(bounds, o))
-    };
-    // SAFETY: the live plan and tag belong to this drawing. No borrowed
-    // style string or geometry is needed after the layer switch.
-    unsafe {
-        if mask {
-            back = if visible(plan(), c"rooms".as_ptr().cast_mut(), false) {
-                rgb(room_color(
-                    PlanRef::from_raw(plan()),
-                    PlanRef::from_raw(tag),
-                ))
+        let mask = automatic && !has_fill && canvas.over_roof(bounds);
+        let drawing = self.source.stored.view();
+        // Preview text and geometry can come from a private draft. Its
+        // address must never be published by a hit or a selection.
+        let owner = |canvas: &mut PlanCanvas<'a>, layer: &CStr| {
+            if preview.is_some() {
+                canvas.clear_owner(Some(layer));
+            } else {
+                canvas.own(self.row, Some(layer));
+            }
+        };
+        owner(canvas, c"room-labels");
+        if border || has_fill || mask {
+            let back = if has_fill {
+                rgb(parse_color(fill.to_bytes(), true).unwrap_or(0xffffff))
+            } else if !mask {
+                u32::MAX
+            } else if layer_visible(drawing, c"rooms", false) {
+                rgb(room_color(drawing, tag))
             } else {
                 PALETTE.get().background
             };
-        }
-        owner_layer(d, tag, Some(c"room-labels"));
-        if border || has_fill || mask {
             let corners = footprint_points(anchor, angle, width + 6., height + 3.);
-            path(
-                d,
+            canvas.path(
                 &corners,
                 true,
                 if border { rgb(0x2b2a26) } else { u32::MAX },
@@ -7128,34 +7188,31 @@ unsafe fn room_caption(d: *mut Draw, room: *mut Room) {
                 1,
             );
         }
-    }
-    let mut y = -height * 0.5;
-    for (line, size) in lines {
-        let layer = if line.part == CaptionPart::Dimensions {
-            c"room-dims"
-        } else {
-            c"room-labels"
-        };
-        let bold = line.part == CaptionPart::Name;
-        let h = size * scale;
-        let pos = add(anchor, rotate(v(0., y + h * 0.675), angle));
-        let ink = rgb(if bold { 2959908 } else { 5985350 });
-        // SAFETY: drawing borrows the caption for the duration of the call.
-        unsafe {
-            owner_layer(d, tag, Some(layer));
-            styled_caption(
-                d,
+        let mut y = -height * 0.5;
+        for (line, size) in lines {
+            let layer = if line.part == CaptionPart::Dimensions {
+                c"room-dims"
+            } else {
+                c"room-labels"
+            };
+            let bold = line.part == CaptionPart::Name;
+            let h = size * scale;
+            let pos = add(anchor, rotate(v(0., y + h * 0.675), angle));
+            let ink = rgb(if bold { 2959908 } else { 5985350 });
+            owner(canvas, layer);
+            canvas.caption(
                 pos,
-                line.text.as_ptr().cast_mut(),
+                line.text,
                 px(clamp(h * tool_zoom(), 3., 512.)),
                 ink,
                 angle,
                 bold,
                 false,
                 false,
+                6,
             );
+            y += h * 1.35;
         }
-        y += h * 1.35;
     }
 }
 
@@ -7170,7 +7227,7 @@ unsafe fn caption_obstacles() -> Draw {
     };
     // SAFETY: this pass measures the active floor without publishing
     // any of its hit records or keeping borrows of the schedule cache.
-    let source = unsafe { PlanOpenings::current(PlanRef::from_raw(plan())) };
+    let source = unsafe { FloorPlan::current(PlanRef::from_raw(plan())) };
     let mut canvas = unsafe { PlanCanvas::bind(&mut d) };
     opening_symbols(&mut canvas, source);
     unsafe { opening_labels(&mut canvas, source) };
@@ -7179,51 +7236,113 @@ unsafe fn caption_obstacles() -> Draw {
     d
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn move_room_label(tag: *mut Json, target: *mut Json, delta: V) {
-    let spec: *mut Json = get(tag, c"labelSpec".as_ptr().cast_mut());
-    let mut start: V = xy(spec);
-    let mut size: f64 = 0.0f64;
-    if get(spec, c"x".as_ptr().cast_mut()).is_null()
-        && get(spec, c"y".as_ptr().cast_mut()).is_null()
-    {
-        let index: i32 = room_index(tag);
-        if index >= 0 {
-            let room: *mut Room = app().faces.get().room.offset(index as isize);
-            let mut d: Draw = caption_obstacles();
-            d.measuring = true;
-            room_caption(&raw mut d, room);
-            if d.label_size > 0.0f64 {
-                start = sub(d.label_anchor, (*room).label);
-                if d.label_size + 1e-06f64
-                    < number(
-                        get(settings(plan()), c"roomLabels".as_ptr().cast_mut()),
-                        c"size".as_ptr().cast_mut(),
-                        9.0f64,
-                    )
-                {
-                    size = d.label_size;
+pub(crate) struct RoomLabelMove {
+    offset: V,
+    size: Option<f64>,
+}
+
+impl RoomLabelMove {
+    fn read(tag: PlanRef<'_>, delta: V, measure: impl FnOnce() -> Option<(V, f64, f64)>) -> Self {
+        let spec = tag.field(c"labelSpec");
+        let mut start = spec.xy();
+        let mut size = None;
+        if !spec.has(c"x") && !spec.has(c"y") {
+            if let Some((relative, actual, standard)) = measure() {
+                if actual > 0. {
+                    start = relative;
+                    if actual + 1e-6 < standard && !spec.has(c"size") {
+                        size = Some(actual);
+                    }
                 }
             }
         }
+        Self {
+            offset: add(start, delta),
+            size,
+        }
     }
-    let dest: *mut Json = ensure(target, c"labelSpec".as_ptr().cast_mut(), OBJECT);
-    if size > 0.0f64 && get(spec, c"size".as_ptr().cast_mut()).is_null() {
-        setnum(dest, c"size".as_ptr().cast_mut(), size);
+
+    pub(crate) fn apply(self, mut target: PlanEdit<'_>) {
+        let mut dest = target.ensure_object(c"labelSpec");
+        if let Some(size) = self.size {
+            dest.set_number(c"size", size);
+        }
+        dest.set_xy(self.offset);
     }
-    setxy(dest, add(start, delta));
 }
 
+/// # Safety
+/// The editor keeps the active floor, graph and schedule cache available
+/// for an automatic measurement. The returned move owns all its values.
+pub(crate) unsafe fn room_label_move(tag: PlanRef<'_>, delta: V) -> RoomLabelMove {
+    RoomLabelMove::read(tag, delta, || {
+        // SAFETY: room_index compares identities. The source keeps the
+        // same floor throughout measurement and has no editable outputs.
+        let index = unsafe { room_index(tag.as_ptr().cast_mut()) };
+        let source = unsafe { FloorPlan::current(PlanRef::from_raw(plan())) };
+        let room = source.room(index)?;
+        if room.room.area < 288. {
+            return None;
+        }
+        let obstacles = unsafe { caption_obstacles() };
+        let actual = room.row.view();
+        let label = room.text(actual);
+        let placed = layout_caption(&obstacles, room.ring, &label, actual.field(c"labelSpec"))?;
+        let standard = source
+            .stored
+            .view()
+            .settings()
+            .field(c"roomLabels")
+            .number(c"size", 9.);
+        Some((
+            sub(placed.anchor, room.room.label),
+            label.height * placed.scale,
+            standard,
+        ))
+    })
+}
+
+/// # Safety
+/// The source tag and active plan are readable, and the destination is
+/// writable after measurement. The source and destination may coincide.
 #[no_mangle]
-pub unsafe extern "C" fn room_label_hit(tag: *mut Json, pos: V) -> bool {
-    let index: i32 = room_index(tag);
-    if index < 0 || tag.is_null() {
+pub unsafe extern "C" fn move_room_label(tag: *mut Json, target: *mut Json, delta: V) {
+    // SAFETY: no borrowed label contents survive into the write.
+    let change = unsafe { room_label_move(PlanRef::from_raw(tag), delta) };
+    change.apply(unsafe { PlanEdit::from_raw(target) });
+}
+
+/// # Safety
+/// The editor owns the active graph, scene and schedule cache until the
+/// private hit test finishes. The tag is compared by identity only.
+pub(crate) unsafe fn hit_room_label(tag: *mut Json, pos: V) -> bool {
+    if tag.is_null() {
         return false;
     }
-    let mut d: Draw = caption_obstacles();
+    // SAFETY: no edits run during this local measurement.
+    let (source, index) = unsafe {
+        (
+            FloorPlan::current(PlanRef::from_raw(plan())),
+            room_index(tag),
+        )
+    };
+    let Some(room) = source.room(index) else {
+        return false;
+    };
+    if room.row.view().as_ptr().cast_mut() != tag {
+        return false;
+    }
+    let mut d = unsafe { caption_obstacles() };
     d.test = pos;
-    room_caption(&raw mut d, app().faces.get().room.offset(index as isize));
-    return d.hit == tag;
+    room.draw(&mut unsafe { PlanCanvas::bind(&mut d) }, None);
+    d.hit == tag
+}
+
+/// # Safety
+/// The editor owns the floor, library and schedule cache during the hit test.
+#[no_mangle]
+pub unsafe extern "C" fn room_label_hit(tag: *mut Json, pos: V) -> bool {
+    unsafe { hit_room_label(tag, pos) }
 }
 
 enum FoundationMark<'plan, 'points> {
@@ -8912,14 +9031,14 @@ fn opening_callout(canvas: &mut PlanCanvas<'_>, item: PlanRef<'_>, pos: V, marks
 }
 
 #[derive(Clone, Copy)]
-struct PlanOpenings<'a> {
+struct FloorPlan<'a> {
     stored: StoredPlan<'a>,
     library: PlanRef<'a>,
     faces: FaceView<'a>,
     floor: &'a CStr,
 }
 
-impl<'a> PlanOpenings<'a> {
+impl<'a> FloorPlan<'a> {
     /// # Safety
     /// The supplied drawing, room graph and scene catalog are the active,
     /// read-only sources for this entire plan pass on the editor thread.
@@ -9026,7 +9145,7 @@ impl<'a> PlanOpenings<'a> {
 }
 
 struct OpeningLabel<'a> {
-    source: PlanOpenings<'a>,
+    source: FloorPlan<'a>,
     row: StoredRow<'a>,
     wall: PlanRef<'a>,
     layer: &'static CStr,
@@ -9109,7 +9228,7 @@ impl<'a> OpeningLabel<'a> {
 /// # Safety
 /// The editor owns the schedule cache and preferences during this pass.
 /// No native code may retain a borrow of its table or marks.
-unsafe fn opening_labels<'a>(canvas: &mut PlanCanvas<'a>, source: PlanOpenings<'a>) {
+unsafe fn opening_labels<'a>(canvas: &mut PlanCanvas<'a>, source: FloorPlan<'a>) {
     let sum = sum_openings(unsafe { PlanRef::from_raw(app().prefs.get()) });
     canvas.opening_obstacles(OpeningPass::Labels, |canvas| {
         let mut labels = source
@@ -9742,7 +9861,7 @@ unsafe fn draw_all(d: *mut Draw) {
             i += 1;
         }
     }
-    let source = PlanOpenings::current(PlanRef::from_raw(p));
+    let source = FloorPlan::current(PlanRef::from_raw(p));
     {
         let mut canvas = PlanCanvas::bind(&mut *d);
         opening_symbols(&mut canvas, source);
@@ -9791,47 +9910,20 @@ unsafe fn draw_all(d: *mut Draw) {
             segment(d, *b, *d0, edge, 1);
         }
     }
-    opening_labels(&mut PlanCanvas::bind(&mut *d), source);
+    let stored = source.stored;
+    let level = source.floor;
     {
-        let mut i: i32 = 0;
-        'cycle8: while i < app().faces.get().n {
-            {
-                let mut r: Room = *app().faces.get().room.offset(i as isize);
-                if !object_visible(p, r.tag, c"rooms".as_ptr().cast_mut(), false)
-                    && !object_visible(p, r.tag, c"room-labels".as_ptr().cast_mut(), false)
-                    && !object_visible(p, r.tag, c"room-dims".as_ptr().cast_mut(), false)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle8;
-                    }
-                }
-                if (*d).dc.is_null()
-                    && !(*d).selecting
-                    && !r.tag.is_null()
-                    && (object_visible(p, r.tag, c"rooms".as_ptr().cast_mut(), false) as i32) != 0
-                    && (inside((*d).test, r.p, r.n) as i32) != 0
-                {
-                    owner_layer(d, r.tag, Some(c"rooms"));
-                    hit_score(&mut *d, 1000000.0f64);
-                }
-                room_caption(d, &raw mut r);
-            }
-            i += 1;
+        // SAFETY: the current drawing, room graph and cache stay live while
+        // laying out the labels. Hits only retain active row identities.
+        let mut canvas = unsafe { PlanCanvas::bind(&mut *d) };
+        unsafe { opening_labels(&mut canvas, source) };
+        source.room_labels(&mut canvas);
+        living_caption(&mut canvas, stored, level, || unsafe {
+            active_living_area()
+        });
+        if canvas.on_dc() && canvas.has_roof() {
+            roof_labels(&mut canvas, stored, level);
         }
-    }
-    // SAFETY: the drawing and room graph stay live through this pass
-    // and any selection that consumes the labels.
-    let stored = unsafe { StoredPlan::active(PlanRef::from_raw(p)) };
-    let level = stored.view().field(c"levels").at(app().level.get()).id();
-    living_caption(
-        &mut unsafe { PlanCanvas::bind(&mut *d) },
-        stored,
-        level,
-        || unsafe { active_living_area() },
-    );
-    if (*d).has_roof && !(*d).dc.is_null() {
-        roof_labels(&mut unsafe { PlanCanvas::bind(&mut *d) }, stored, level);
     }
     framing_plan(d);
     (*d).collect = false;
@@ -10919,7 +11011,7 @@ fn preview_supported_items(
 
 fn preview_opening_move(
     canvas: &mut PlanCanvas<'_>,
-    source: PlanOpenings<'_>,
+    source: FloorPlan<'_>,
     item: PlanRef<'_>,
     start: V,
     end: V,
@@ -12410,7 +12502,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             );
             let mut canvas = PlanCanvas::bind(&mut d);
             if candidate.can_drag() {
-                let source = PlanOpenings::current(drawing);
+                let source = FloorPlan::current(drawing);
                 canvas.with_selection(true, |canvas| opening_symbol(canvas, source, wall, draft));
             }
             let ink = if candidate.fit {
@@ -12731,7 +12823,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                         if !wall.is_null() {
                             opening_symbol(
                                 &mut PlanCanvas::bind(&mut d),
-                                PlanOpenings::current(drawing),
+                                FloorPlan::current(drawing),
                                 wall,
                                 draft.view(),
                             );
@@ -12826,7 +12918,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             {
                 preview_opening_move(
                     &mut PlanCanvas::bind(&mut d),
-                    PlanOpenings::current(drawing),
+                    FloorPlan::current(drawing),
                     selected_item,
                     a,
                     b,
@@ -12836,15 +12928,14 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 && room_index(app().sel.get()) >= 0
                 && !automatic_room(app().sel.get())
             {
-                let mut draft: Room = *app()
-                    .faces
-                    .get()
-                    .room
-                    .offset(room_index(app().sel.get()) as isize);
-                draft.tag = copy(app().sel.get());
-                move_room_label(app().sel.get(), draft.tag, sub(b, a));
-                room_caption(&raw mut d, &raw mut draft);
-                drop(draft.tag);
+                let source = FloorPlan::current(drawing);
+                if let Some(room) = source.room(room_index(app().sel.get())) {
+                    if let Some(mut draft) = room.row.view().duplicate() {
+                        let change = room_label_move(room.row.view(), sub(b, a));
+                        change.apply(draft.edit());
+                        room.draw(&mut PlanCanvas::bind(&mut d), Some(draft.view()));
+                    }
+                }
             } else if selected_dim {
                 if let Some(layout) = unsafe { drag_preview(app().handle.get(), sub(b, a), b) } {
                     let mut canvas = unsafe { PlanCanvas::bind(&mut d) };
@@ -13439,6 +13530,26 @@ mod path_tests {
         let curve = flex_curve(v(0., 0.), v(10000., 0.), 5., 1.).unwrap();
         assert_eq!(curve.len(), 2049);
         assert!(flex_curve(v(0., 0.), v(500., 0.), 4., 0.1).is_none());
+    }
+
+    #[test]
+    fn room_label_move_owns_automatic_offset_before_changing_the_same_tag() {
+        let mut tag = json::Owned::empty_object();
+        let change = RoomLabelMove::read(tag.view(), v(4., -3.), || Some((v(-9., 12.), 6., 9.)));
+        change.apply(tag.edit());
+        let spec = tag.view().field(c"labelSpec");
+        assert_eq!((spec.xy().x, spec.xy().y, spec.num(c"size")), (-5., 9., 6.));
+        let change = RoomLabelMove::read(tag.view(), v(1., 1.), || {
+            panic!("explicit label was measured")
+        });
+        let mut draft = tag.view().duplicate().unwrap();
+        change.apply(draft.edit());
+        let spec = draft.view().field(c"labelSpec");
+        assert_eq!(
+            (spec.xy().x, spec.xy().y, spec.num(c"size")),
+            (-4., 10., 6.)
+        );
+        assert_eq!(tag.view().field(c"labelSpec").xy().x, -5.);
     }
 
     #[test]
