@@ -3990,168 +3990,130 @@ pub unsafe extern "C" fn plan_defaults(page: *mut u16) {
     }
 }
 
-unsafe fn information_row(rows: *mut Json, label: *mut i8, value: *mut i8) {
-    let row: *mut Json = push(rows, node(ARRAY));
-    push(row, string_value(label));
-    push(row, string_value(value));
-}
-
-unsafe fn file_information() {
-    const fields: &[*mut i8; 2] = &[
-        c"Property".as_ptr().cast_mut(),
-        c"Value".as_ptr().cast_mut(),
-    ];
-    let table: *mut Json = report_table(
-        c"File Information".as_ptr().cast_mut(),
-        fields.as_ptr().cast_mut(),
-        ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32),
-        2,
-    );
-    let rows: *mut Json = get(table, c"rows".as_ptr().cast_mut());
-    let bytes: *mut i8 = app().current_snapshot().map_or(null_mut(), |s| s.json);
-    let size: usize = if !bytes.is_null() {
-        strlen(bytes)
-    } else {
-        0usize
-    };
-    let mut value: [i8; 96] = [0; 96];
-    let path: *mut u16 = if (*(app().path.as_ptr().cast::<u16>()) as i32) != 0 {
-        (app().path.as_ptr().cast::<u16>())
-    } else {
-        wide_ptr!("Untitled")
-    };
-    let n: i32 = WideCharToMultiByte(
-        65001u32,
-        0u32,
-        path,
-        -1i32,
-        null_mut::<i8>(),
-        0,
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    );
-    let name: *mut i8 = (resize(null_mut::<c_void>(), (n as usize) + 1usize) as *mut i8);
-    if WideCharToMultiByte(
-        65001u32,
-        0u32,
-        path,
-        -1i32,
-        name,
-        n,
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    ) == 0
-    {
-        (*name.offset(0isize)) = 0 as i8;
-    }
-    information_row(rows, c"File".as_ptr().cast_mut(), name);
-    free(name as *mut c_void);
-    if size > ((1024u32 * 1024u32) as usize) {
-        snprintf(
-            &raw mut value as *mut i8,
-            size_of::<[i8; 96]>(),
-            c"%.1f MB".as_ptr().cast_mut(),
-            (size as f64) / 1048576.0f64,
-        );
-    } else {
-        snprintf(
-            &raw mut value as *mut i8,
-            size_of::<[i8; 96]>(),
-            c"%zu KB".as_ptr().cast_mut(),
-            if size < 1024usize {
-                1usize
-            } else {
-                ((size + 512usize) / 1024usize)
-            },
-        );
-    }
-    information_row(rows, c"Size".as_ptr().cast_mut(), &raw mut value as *mut i8);
-    information_row(
-        rows,
-        c"Unsaved changes".as_ptr().cast_mut(),
-        if (dirty(app().doc.as_ptr()) as i32) != 0 {
-            c"Yes".as_ptr().cast_mut()
-        } else {
-            c"No".as_ptr().cast_mut()
-        },
-    );
-    let p: *mut Json = plan();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(p) {
-            {
-                let items: *mut Json = at(p, i);
-                if (*items).kind != ARRAY || count(items) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut label: [i8; 256] = [0; 256];
-                let mut at0: usize = 0usize;
-                {
-                    let mut s: *mut i8 = (*items).key;
-                    while ((*s as i32) != 0 && at0 + 2usize < size_of::<[i8; 256]>()) {
-                        {
-                            let mut c: i8 = *s;
-                            if (at0 != 0 && (c as i32) >= 65 && (c as i32) <= 90) {
-                                label[{
-                                    let old = at0;
-                                    at0 += 1;
-                                    old
-                                } as usize] = 32 as i8;
-                            }
-                            if (at0 == 0 && (c as i32) >= 97 && (c as i32) <= 122) {
-                                {
-                                    let place = &raw mut c;
-                                    *place = ((*place as i32) - (97 - 65)) as i8;
-                                    *place
-                                };
-                            }
-                            label[{
-                                let old = at0;
-                                at0 += 1;
-                                old
-                            } as usize] = c;
-                        }
-                        s = s.add(1);
-                    }
-                }
-                label[at0 as usize] = 0 as i8;
-                snprintf(
-                    &raw mut value as *mut i8,
-                    size_of::<[i8; 96]>(),
-                    c"%d".as_ptr().cast_mut(),
-                    count(items),
-                );
-                information_row(rows, &raw mut label as *mut i8, &raw mut value as *mut i8);
-            }
-            i += 1;
+fn collection_label(key: &std::ffi::CStr) -> std::ffi::CString {
+    let mut label = Vec::with_capacity(key.count_bytes().min(255));
+    for &c in key.to_bytes() {
+        if label.len() >= 254 {
+            break;
         }
+        if !label.is_empty() && c.is_ascii_uppercase() {
+            label.push(b' ')
+        }
+        label.push(if label.is_empty() {
+            c.to_ascii_uppercase()
+        } else {
+            c
+        });
     }
-    show_report(table);
-    drop(table);
+    std::ffi::CString::new(label).unwrap_or_default()
 }
 
-unsafe fn plan_info() {
-    let old: *mut Json = property(plan(), c"layout.titleBlock".as_ptr().cast_mut());
-    let block: *mut Json = if !old.is_null() && (*old).kind == OBJECT {
-        copy(old)
-    } else {
-        node(OBJECT)
+fn file_details(
+    drawing: PlanRef<'_>,
+    path: &DrawingPath,
+    bytes: usize,
+    dirty: bool,
+) -> json::Owned {
+    let mut table = report_data(c"File Information", [c"Property", c"Value"], 2);
+    let mut rows = table.edit().into_field(c"rows");
+    let mut add = |label: &std::ffi::CStr, value: &std::ffi::CStr| {
+        let mut row = json::Owned::empty_array();
+        row.edit().append_owned(json::Owned::text(label));
+        row.edit().append_owned(json::Owned::text(value));
+        rows.append_owned(row);
     };
-    if (title_block_dialog(app().main.get(), block) as i32) != 0
-        && json_stamp(0u64, block) != json_stamp(0u64, old)
-        && (!old.is_null() || count(block) != 0)
-    {
-        changed(assign_property(
-            plan(),
-            c"layout.titleBlock".as_ptr().cast_mut(),
-            block,
-        ));
+    let name = if path.is_empty() {
+        c"Untitled".to_owned()
     } else {
-        drop(block);
+        std::ffi::CString::new(String::from_utf16_lossy(path.units())).unwrap_or_default()
+    };
+    add(c"File", &name);
+    let size = if bytes > 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / 1048576.)
+    } else {
+        format!("{} KB", ((bytes + 512) / 1024).max(1))
+    };
+    add(c"Size", &std::ffi::CString::new(size).unwrap_or_default());
+    add(c"Unsaved changes", if dirty { c"Yes" } else { c"No" });
+    for items in drawing
+        .children()
+        .filter(|row| row.kind() == ARRAY && row.count() > 0)
+    {
+        let Some(key) = items.key() else { continue };
+        let count = std::ffi::CString::new(items.count().to_string()).unwrap_or_default();
+        add(&collection_label(key), &count);
     }
+    table
+}
+
+/// # Safety
+/// Read history and the drawing on their owner thread. Only a private
+/// report is lent to the modal display.
+unsafe fn file_information() {
+    let doc = app().doc.get();
+    let path = DrawingPath::current(&app());
+    let mut table = file_details(
+        unsafe { PlanRef::from_raw(doc.plan) },
+        &path,
+        unsafe { doc.committed_size() },
+        doc.unsaved(),
+    );
+    unsafe { show_report(table.as_mut_ptr()) }
+}
+
+#[test]
+fn file_details_own_their_values_and_keep_the_size_thresholds() {
+    let source = json::Owned::from_bytes(br#"{"roomTags":[{},{}],"walls":[],"floor":3}"#).unwrap();
+    let path = DrawingPath::new(&"C:\\設計.house".encode_utf16().collect::<Vec<_>>()).unwrap();
+    let table = file_details(source.view(), &path, 1024 * 1024, true);
+    std::mem::drop(source);
+    let rows = table.view().field(c"rows");
+    assert_eq!(rows.count(), 4);
+    assert_eq!(
+        rows.at(0).at(1).as_text().to_bytes(),
+        "C:\\設計.house".as_bytes()
+    );
+    assert_eq!(rows.at(1).at(1).as_text(), c"1024 KB");
+    assert_eq!(rows.at(2).at(1).as_text(), c"Yes");
+    assert_eq!(rows.at(3).at(0).as_text(), c"Room Tags");
+    assert_eq!(rows.at(3).at(1).as_text(), c"2");
+    for (size, label) in [
+        (0, c"1 KB"),
+        (1535, c"1 KB"),
+        (1536, c"2 KB"),
+        (1048577, c"1.0 MB"),
+    ] {
+        let table = file_details(PlanRef::empty(), &DrawingPath::default(), size, false);
+        let rows = table.view().field(c"rows");
+        assert_eq!(rows.at(0).at(1).as_text(), c"Untitled");
+        assert_eq!(rows.at(1).at(1).as_text(), label);
+    }
+    let limit = std::ffi::CString::new("X".repeat(10000)).unwrap();
+    assert_eq!(collection_label(&limit).count_bytes(), 255);
+}
+
+/// # Safety
+/// The live editor owns its drawing on this thread. The title block
+/// dialog checks document identity and contents across nested commands.
+unsafe fn plan_info() {
+    let path = c"layout.titleBlock";
+    let original = unsafe { PlanRef::from_raw(plan()) }.property(path);
+    let stamp = original.stamp(0);
+    let present = !original.is_null();
+    let mut draft = if original.kind() == OBJECT {
+        original.duplicate()
+    } else {
+        None
+    }
+    .unwrap_or_else(json::Owned::empty_object);
+    if !unsafe { edit_title_block(app().main.get(), &mut draft) }
+        || draft.view().stamp(0) == stamp
+        || (!present && draft.view().count() == 0)
+    {
+        return;
+    }
+    let updated = unsafe { PlanEdit::from_raw(plan()) }.replace_property(path, Some(draft));
+    unsafe { changed(updated) }
 }
 
 #[no_mangle]

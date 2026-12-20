@@ -1505,8 +1505,8 @@ pub unsafe extern "C" fn recovery_due(now: u64, blur: bool) -> bool {
         || app().drag.get() != 0
         || plan().is_null()
         || app()
-            .current_snapshot()
-            .is_none_or(|step| step.revision == app().recovery_revision.get())
+            .current_revision()
+            .is_none_or(|revision| revision == app().recovery_revision.get())
     {
         return false;
     }
@@ -1616,8 +1616,8 @@ pub unsafe extern "C" fn recovery_dialog(mut startup: bool) -> bool {
             if restored && copy.owned {
                 *lock(&LIVE) = guard;
                 set_recovery_path(copy.path.units());
-                if let Some(step) = app().current_snapshot() {
-                    app().recovery_revision.set(step.revision);
+                if let Some(revision) = app().current_revision() {
+                    app().recovery_revision.set(revision);
                 }
             }
             return restored;

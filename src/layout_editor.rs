@@ -1708,82 +1708,91 @@ pub unsafe extern "C" fn choose_sheet_layer(index: i32, set_id: *mut i8) -> bool
     unsafe { select_sheet_layer(index, set.as_deref()) }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn title_block_dialog(owner: *mut c_void, block: *mut Json) -> bool {
-    let mut title: [Setting; 9] = [
-        Setting {
-            page: wide_ptr!("Project"),
-            path: c"project".as_ptr().cast_mut(),
-            label: wide_ptr!("Project"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Project"),
-            path: c"address".as_ptr().cast_mut(),
-            label: wide_ptr!("Address"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Project"),
-            path: c"client".as_ptr().cast_mut(),
-            label: wide_ptr!("Client"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Project"),
-            path: c"designer".as_ptr().cast_mut(),
-            label: wide_ptr!("Designer"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Project"),
-            path: c"company".as_ptr().cast_mut(),
-            label: wide_ptr!("Company"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Project"),
-            path: c"phone".as_ptr().cast_mut(),
-            label: wide_ptr!("Phone"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Project"),
-            path: c"date".as_ptr().cast_mut(),
-            label: wide_ptr!("Date (blank for today)"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Project"),
-            path: c"revision".as_ptr().cast_mut(),
-            label: wide_ptr!("Revision"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Project"),
-            path: c"notes".as_ptr().cast_mut(),
-            label: wide_ptr!("Notes"),
-            type_: LABEL,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Title Block"),
-        target: block,
-        fields: &raw mut title as *mut Setting,
-        count: ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32),
-        owner: owner,
+/// # Safety
+/// Only private drafts may be lent to the modal inspector. Revalidate
+/// the original document and workspace before applying accepted fields.
+unsafe fn inspect_sheet_fields(
+    owner: *mut c_void,
+    title: &[u16],
+    mut fields: InspectorFields,
+    draft: &mut json::Owned,
+) -> bool {
+    let Some(mark) = (unsafe { DocumentMark::capture() }) else {
+        return false;
+    };
+    let view = ViewMark::capture();
+    let options = Inspector {
+        owner,
         ..Default::default()
     };
-    return inspect_settings(&raw mut ui);
+    let accepted = unsafe { fields.edit_using(title, draft, options) };
+    accepted
+        && view.current()
+        && (owner.is_null() || unsafe { IsWindow(owner) } != 0)
+        && unsafe { mark.current() }
+}
+
+/// # Safety
+/// Use on the editor thread with a live modal owner and a private draft.
+pub(crate) unsafe fn edit_title_block(owner: *mut c_void, draft: &mut json::Owned) -> bool {
+    let mut fields = InspectorFields::default();
+    fields.add(
+        wide_str!("Project"),
+        c"project",
+        wide_str!("Project"),
+        LABEL,
+    );
+    fields.add(
+        wide_str!("Project"),
+        c"address",
+        wide_str!("Address"),
+        LABEL,
+    );
+    fields.add(wide_str!("Project"), c"client", wide_str!("Client"), LABEL);
+    fields.add(
+        wide_str!("Project"),
+        c"designer",
+        wide_str!("Designer"),
+        LABEL,
+    );
+    fields.add(
+        wide_str!("Project"),
+        c"company",
+        wide_str!("Company"),
+        LABEL,
+    );
+    fields.add(wide_str!("Project"), c"phone", wide_str!("Phone"), LABEL);
+    fields.add(
+        wide_str!("Project"),
+        c"date",
+        wide_str!("Date (blank for today)"),
+        LABEL,
+    );
+    fields.add(
+        wide_str!("Project"),
+        c"revision",
+        wide_str!("Revision"),
+        LABEL,
+    );
+    fields.add(wide_str!("Project"), c"notes", wide_str!("Notes"), LABEL);
+
+    unsafe { inspect_sheet_fields(owner, wide_str!("Title Block"), fields, draft) }
+}
+
+/// # Safety
+/// The native caller must keep the editable block live and exclusive
+/// through the dialog. The dialog receives a separate copy.
+#[no_mangle]
+pub unsafe extern "C" fn title_block_dialog(owner: *mut c_void, block: *mut Json) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
+    let Some(mut draft) = unsafe { PlanRef::from_raw(block) }.duplicate() else {
+        return false;
+    };
+    unsafe {
+        edit_title_block(owner, &mut draft) && PlanEdit::from_raw(block).replace_contents(draft)
+    }
 }
 
 unsafe fn page_properties(e: &mut SheetEditor, cmd: i32) -> bool {
@@ -1792,7 +1801,14 @@ unsafe fn page_properties(e: &mut SheetEditor, cmd: i32) -> bool {
     let d: *mut Json = get(layout, c"defaults".as_ptr().cast_mut());
     let a: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
     if cmd == LY_TITLE || (cmd == LY_PAGE_INFO && e.page < 0) {
-        return title_block_dialog(e.owner, get(layout, c"titleBlock".as_ptr().cast_mut()));
+        let Some(mut block) = e.layout.view().field(c"titleBlock").duplicate() else {
+            return false;
+        };
+        if !unsafe { edit_title_block(e.owner, &mut block) } || !e.current() {
+            return false;
+        }
+        e.layout.edit().replace(c"titleBlock", block);
+        return true;
     }
     if cmd == LY_SETUP {
         let mut fields: [Setting; 5] = [Setting { page: wide_ptr!("Layout Pages"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Paper size"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Layout Pages"), path: c"orientation".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"landscape=Landscape|portrait=Portrait".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Layout Pages"), path: c"strip".as_ptr().cast_mut(), label: wide_ptr!("Title strip"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|right=Right|bottom=Bottom|none=None".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Layout Pages"), path: c"margin".as_ptr().cast_mut(), label: wide_ptr!("Border margin"), type_: PAPER_LENGTH, initial: 0.5f64, min: 0.1f64, max: 2.0f64, ..Default::default() }, Setting { page: wide_ptr!("Layout Pages"), path: c"_note".as_ptr().cast_mut(), label: wide_ptr!("Apply changes to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Every layout page".as_ptr().cast_mut(), ..Default::default() }];

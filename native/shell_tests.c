@@ -10966,6 +10966,13 @@ static int project_title(HWND h) {
     inspector_change(h, 7, L"3");
     return IDOK;
 }
+static int change_title_during_edit(HWND h) {
+    inspector_change(h, 4, L"Stale company");
+    Json *layout = ensure(plan(), "layout", OBJECT);
+    Json *newer = put(layout, "titleBlock", node(OBJECT));
+    setstr(newer, "company", "Newer company");
+    return IDOK;
+}
 static int reset_none(HWND h) {
     for (int i = 0; i < 5; i++)
         CHECK(IsDlgButtonChecked(h, 300 + i) == BST_UNCHECKED);
@@ -11015,6 +11022,9 @@ static void settings_commands(const wchar_t *dir) {
     expect_step((DialogStep){210, L"File Information", NULL, check_file_details});
     command(command_id("file.info"));
     CHECK(before == app.doc.current && stamp == json_stamp(0, p));
+    expect_inspector(L"Title Block", change_title_during_edit);
+    command(PLAN_INFO);
+    CHECK(is(property(p, "layout.titleBlock"), "company", "Newer company") && app.doc.current == before);
     expect_inspector(L"Title Block", project_title);
     command(PLAN_INFO);
     CHECK(is(property(p, "layout.titleBlock"), "company", "J&H") && app.doc.current == 2);

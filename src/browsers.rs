@@ -11867,7 +11867,7 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
     if !(*b).visible || (*b).host.is_null() || ((*b).filling as i32) != 0 {
         return;
     }
-    let rev: u64 = app().current_snapshot().map_or(0, |s| s.revision);
+    let rev: u64 = app().current_revision().unwrap_or(0);
     let view: i32 = view_active();
     let mut changed0: bool =
         (*b).revision != rev || (*b).level != app().level.get() || (*b).view != view;

@@ -331,8 +331,8 @@ impl App {
         unsafe { Box::<Self>::new_zeroed().assume_init() }
     }
 
-    pub fn current_snapshot(&self) -> Option<Snapshot> {
-        self.doc.get().current_step().copied()
+    pub(crate) fn current_revision(&self) -> Option<u64> {
+        self.doc.get().current_step().map(|step| step.revision)
     }
 
     pub fn selection_len(&self) -> usize {
@@ -644,7 +644,7 @@ mod tests {
                 d.current = current;
                 d
             });
-            assert!(editor.current_snapshot().is_none());
+            assert!(editor.current_revision().is_none());
         }
     }
 }

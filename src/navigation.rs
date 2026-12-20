@@ -370,7 +370,7 @@ unsafe fn motion_world() -> std::rc::Rc<WalkGeometry> {
     let doc = app().doc.get();
     let source = doc.plan;
     let instance = doc.instance;
-    let revision = app().current_snapshot().map_or(0, |s| s.revision);
+    let revision = app().current_revision().unwrap_or(0);
     if let Some(hit) = MOTION.with_borrow(|cache| {
         cache
             .as_ref()
