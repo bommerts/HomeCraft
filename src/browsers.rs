@@ -2781,692 +2781,334 @@ unsafe fn catalog_rows(b: *mut Browser) {
     }
 }
 
-unsafe fn project_row(
-    b: *mut Browser,
-    g: *mut Json,
-    o: *mut Json,
-    type_: i32,
-    name: *mut i8,
-    hint: *mut i8,
-) -> *mut Json {
-    if !match_label(b, name, hint) {
-        return null_mut::<Json>();
+struct ProjectViews<'a> {
+    drawing: PlanRef<'a>,
+    library: PlanRef<'a>,
+    lens: PlanRef<'a>,
+    path: &'a [u16],
+    floor: i32,
+    materials: bool,
+    page: i32,
+}
+
+fn project_names(path: &[u16]) -> (CString, CString) {
+    let path = wide_content(path);
+    if path.is_empty() {
+        return (
+            c"Untitled".to_owned(),
+            c"Not saved to a file yet".to_owned(),
+        );
     }
-    let mut key: [i8; 1024] = [0; 1024];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 1024]>(),
-        c"%s/%s".as_ptr().cast_mut(),
-        id(g),
-        id(o),
-    );
-    let r: *mut Json = new_row(b, g, type_, &raw mut key as *mut i8, name);
-    if !r.is_null() {
-        setstr(r, c"ref".as_ptr().cast_mut(), id(o));
-        if !hint.is_null() {
-            setstr(r, c"hint".as_ptr().cast_mut(), hint);
+    let leaf = path.rsplit(|&n| n == 92).next().unwrap_or_default();
+    let name = String::from_utf16_lossy(leaf);
+    let name = if name.len() < 1024 {
+        CString::new(name).unwrap_or_default()
+    } else {
+        c"Current plan".to_owned()
+    };
+    let full = String::from_utf16_lossy(path);
+    let full = if full.len() < 1280 {
+        CString::new(full).unwrap_or_default()
+    } else {
+        name.clone()
+    };
+    (name, full)
+}
+
+impl PanelRows {
+    fn views(&mut self, panel: i32, views: ProjectViews<'_>) {
+        let (document, path) = project_names(views.path);
+        let levels = views.drawing.field(c"levels");
+        let doc = if panel == P_PROJECT {
+            let label = bounded_label(&[&document, c" (plan)"], 1279);
+            let row = self.group(None, c"doc", &label, true);
+            self.mark_open(row, true);
+            if let Some(i) = row {
+                let floors =
+                    CString::new(format!("Floors  {}\r\n", levels.count())).unwrap_or_default();
+                self.edit(i)
+                    .set_text(c"hint", &bounded_label(&[&floors, &path], 1535));
+            }
+            row
+        } else {
+            None
+        };
+        if panel != P_WALK {
+            self.camera_rows(doc, views.drawing, views.lens);
+            if panel == P_CAMERAS {
+                for (cmd, label) in [
+                    (CAM_PLACE, c"Place a camera"),
+                    (CAM_SECTION, c"Draw a cross section"),
+                    (CAM_SAVE, c"Save the current view"),
+                ] {
+                    self.command(None, cmd, label, None);
+                }
+            }
+        }
+        let walks = views.drawing.field(c"walkPaths");
+        if walks.count() != 0 || panel != P_PROJECT {
+            let paths = self.group(doc, c"doc/walks", c"Walkthroughs", true);
+            for path in walks.children() {
+                let name = path.text(c"name");
+                self.project(
+                    paths,
+                    path,
+                    NODE_PATH,
+                    if name.is_empty() {
+                        c"Walkthrough"
+                    } else {
+                        name
+                    },
+                    Some(c"Open this path and preview the walkthrough."),
+                );
+            }
+            if panel == P_WALK {
+                for (cmd, label) in [
+                    (WALK_PATH, c"Draw a walkthrough path"),
+                    (CAM_PATH, c"Create an orbital path"),
+                    (WALK_PLAY, c"Play"),
+                    (WALK_STOP, c"Stop"),
+                    (WALK_KEY_ADD, c"Add a key frame"),
+                    (WALK_KEY_DELETE, c"Remove a key frame"),
+                    (WALK_FILE, c"Export movie..."),
+                ] {
+                    self.command(None, cmd, label, None);
+                }
+            }
+        }
+        if panel != P_PROJECT {
+            return;
+        }
+        let floors = self.group(doc, c"doc/floors", c"Floor Levels", true);
+        let first = levels
+            .children()
+            .position(|l| l.is(c"kind", c"floor"))
+            .unwrap_or(0) as i32;
+        let lengths = LengthFormat::of(views.drawing);
+        for (i, level) in levels.children().enumerate() {
+            let selected = i as i32 == views.floor;
+            let label = bounded_label(
+                &[
+                    level.text(c"name"),
+                    if selected { c" (current)" } else { c"" },
+                ],
+                1279,
+            );
+            let hint = CString::new(format!(
+                "Floor {}\r\nElevation {}, wall height {}",
+                i as i32 - first + 1,
+                lengths.text(level.num(c"elevation")),
+                lengths.text(level.num(c"height"))
+            ))
+            .unwrap_or_default();
+            let row = self.project(floors, level, NODE_FLOOR, &label, Some(&hint));
+            self.mark_open(row, selected);
+        }
+        let lists = self.group(doc, c"doc/mlists", c"Materials Lists", false);
+        let row = self.command(
+            lists,
+            ESTIMATE,
+            c"Materials List",
+            Some(c"Calculate the materials for this plan."),
+        );
+        self.mark_open(row, views.materials);
+        for list in views.drawing.field(c"materialsLists").children() {
+            let hint = if list.is(c"kind", c"report") {
+                c"Saved report"
+            } else {
+                c"Live list"
+            };
+            self.project(lists, list, NODE_LIST, list.text(c"name"), Some(hint));
+        }
+        let plans = self.group(doc, c"doc/planviews", c"Plan Views", false);
+        for set in views.drawing.field(c"layerSets").children() {
+            let selected = views.drawing.is(c"activeLayerSet", set.id());
+            let name = set.text(c"name");
+            let label = bounded_label(
+                &[name, c" View", if selected { c" (current)" } else { c"" }],
+                1279,
+            );
+            let hint = bounded_label(&[c"Saved Plan View\r\nLayer set  ", name], 1535);
+            let row = self.project(plans, set, NODE_LAYER_SET, &label, Some(&hint));
+            self.mark_open(row, selected)
+        }
+        let schedules = self.group(doc, c"doc/schedules", c"Schedules", false);
+        for definition in views.library.field(c"schedules").children() {
+            let mut hint = b"Schedule\r\n".to_vec();
+            for (i, col) in definition.field(c"columns").children().enumerate() {
+                if hint.len() == 1535 {
+                    break;
+                }
+                let sep = if i == 0 { c"" } else { c", " };
+                hint.extend_from_slice(
+                    bounded_label(&[sep, col.text(c"label")], 1535 - hint.len()).to_bytes(),
+                );
+            }
+            let hint = CString::new(hint).unwrap_or_default();
+            self.project(
+                schedules,
+                definition,
+                NODE_SCHEDULE,
+                definition.text(c"title"),
+                Some(&hint),
+            );
+        }
+        self.sort.extend(schedules);
+        self.sheet_rows(
+            &document,
+            views.drawing.property(c"layout.sheets"),
+            views.page,
+        );
+    }
+
+    fn camera_rows(&mut self, doc: Option<usize>, drawing: PlanRef<'_>, lens: PlanRef<'_>) {
+        let cameras = self.group(doc, c"doc/cameras", c"Cameras", true);
+        let sections = self.group(doc, c"doc/sections", c"Cross Sections", true);
+        let floors = drawing.field(c"levels");
+        for camera in drawing.field(c"cameras").children() {
+            if self.parent.len() >= PANEL_ROWS {
+                break;
+            }
+            let floor = floors.find_id(camera.text(c"levelId"));
+            let projection = if camera.is(c"kind", c"orthographic") {
+                c"Orthographic".to_owned()
+            } else {
+                let fov = camera.number(c"fov", 60.);
+                let value = CString::new(format!("Perspective, {fov:.0}° field of view"))
+                    .unwrap_or_default();
+                bounded_label(&[&value], 127)
+            };
+            let hint = bounded_label(
+                &[
+                    camera_name(camera),
+                    c"  ",
+                    camera.text(c"label"),
+                    if floor.is_null() { c"" } else { c"\r\n" },
+                    floor.text(c"name"),
+                    c"\r\n",
+                    &projection,
+                ],
+                1535,
+            );
+            let name = camera.text(c"name");
+            let parent = if camera.has(c"section") {
+                sections
+            } else {
+                cameras
+            };
+            let row = self.project(
+                parent,
+                camera,
+                NODE_CAMERA,
+                if name.is_empty() { c"Camera" } else { name },
+                Some(&hint),
+            );
+            self.mark_open(row, saved_camera_index(camera.id(), lens) > 0);
+        }
+        self.sort.extend(cameras);
+        self.sort.extend(sections);
+    }
+
+    fn sheet_rows(&mut self, doc: &CStr, sheets: PlanRef<'_>, current: i32) {
+        let label = bounded_label(&[doc, c" (layout)"], 1279);
+        let layout = self.group(None, c"layout", &label, true);
+        let pages = self.group(layout, c"layout/pages", c"Pages", true);
+        self.mark_open(layout, current >= -1);
+        let row = self.command(pages, SHEETS, c"Open Layout", None);
+        self.mark_open(row, current >= -1);
+        if let Some(i) = layout {
+            let hint = CString::new(format!("Pages  {}", sheets.count())).unwrap_or_default();
+            self.edit(i).set_text(c"hint", &hint);
+        }
+        for (i, sheet) in sheets.children().enumerate() {
+            let label = bounded_label(&[sheet.text(c"number"), c"   ", sheet.text(c"name")], 1279);
+            let count = sheet.field(c"items").count();
+            let items = CString::new(format!("\r\nItems  {count}")).unwrap_or_default();
+            let description = sheet.text(c"description");
+            let hint = bounded_label(
+                &[
+                    if count == 0 { c"Blank" } else { c"Used" },
+                    c" page    ",
+                    sheet.text(c"paper"),
+                    c" ",
+                    sheet.text(c"orientation"),
+                    &items,
+                    if description.is_empty() { c"" } else { c"\r\n" },
+                    description,
+                ],
+                1535,
+            );
+            let row = self.project(pages, sheet, NODE_SHEET, &label, Some(&hint));
+            self.mark_open(row, current == i as i32);
         }
     }
-    return r;
+}
+
+#[test]
+fn project_path_and_sheet_rows_preserve_labels_when_sources_are_gone() {
+    let empty = project_names(&[0, 1]);
+    assert_eq!(empty.0.as_c_str(), c"Untitled");
+    let path: Vec<u16> = format!("C:\\{}\\家.plan", "a".repeat(1300))
+        .encode_utf16()
+        .collect();
+    let (name, full) = project_names(&path);
+    assert_eq!(name.as_c_str(), c"家.plan");
+    assert_eq!(full, name);
+    let mut table = PanelRows::new([0; 512]);
+    let pages=json::Owned::from_bytes(br#"[{"id":"p","number":"S1","name":"Details","paper":"A4","orientation":"portrait","description":"Sample","items":[{}]}]"#).unwrap();
+    table.sheet_rows(&name, pages.view(), 0);
+    std::mem::drop(pages);
+    let row = table.rows.view().find_id(c"layout/pages/p");
+    assert!(row.is(c"label", c"S1   Details") && row.flag(c"open"));
+    assert!(row.is(c"hint", c"Used page    A4 portrait\r\nItems  1\r\nSample"));
 }
 
 /// # Safety
-/// The panel is pinned and the row, when present, is a live node.
-unsafe fn mark_open(b: *mut Browser, r: *mut Json, open: bool) {
-    if !open || r.is_null() {
-        return;
-    }
-    // SAFETY: resolve and update the row before the control can replace it.
-    let mut item = tagTVITEMW {
-        mask: 8,
-        hItem: unsafe { handle_of(b, r) },
-        stateMask: 16,
-        state: 16,
-        ..Default::default()
-    };
-    unsafe { PlanEdit::from_raw(r) }.set_flag(c"open", true);
-    // SAFETY: only this stack-local item crosses the synchronous call.
-    unsafe { SendMessageW((*b).tree, 4352 + 63, 0, &raw mut item as i64) };
-}
-
+/// Query only the UI thread's registered layout control. Do not retain
+/// any drawing or tab borrow across the synchronous list message.
 unsafe fn open_page() -> i32 {
-    let h: *mut c_void = workspace_find(SHEETS);
-    return if !h.is_null() {
-        (((SendMessageW(GetDlgItem(h, 10), 392u32, 0u64, 0i64) as u32) as i32) - 1)
-    } else {
-        (-2i32)
-    };
+    let h = workspace_find(SHEETS);
+    if h.is_null() {
+        return -2;
+    }
+    let list = unsafe { GetDlgItem(h, 10) };
+    if list.is_null() {
+        return -2;
+    }
+    (unsafe { SendMessageW(list, 392, 0, 0) } as i32).saturating_sub(1)
 }
 
+/// # Safety
+/// The registered panel belongs to the UI thread. Query the open page
+/// first. Its message can replace both the document and the panel.
 unsafe fn project_rows(b: *mut Browser) {
-    let p: i32 = (*b).index;
-    let mut doc: *mut Json = null_mut::<Json>();
-    let mut document: [i8; 1024] = [
-        85i8, 110, 116, 105, 116, 108, 101, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    if (*(app().path.as_ptr().cast::<u16>())) != 0 {
-        let file: *mut u16 = wcsrchr(app().path.as_ptr().cast::<u16>(), 92u16);
-        if (WideCharToMultiByte(
-            65001u32,
-            0u32,
-            if !file.is_null() {
-                file.offset(1isize)
-            } else {
-                (app().path.as_ptr().cast::<u16>())
-            },
-            -1i32,
-            &raw mut document as *mut i8,
-            ((size_of::<[i8; 1024]>() / size_of::<i8>()) as i32),
-            null_mut::<i8>(),
-            null_mut::<i32>(),
-        ) == 0)
-        {
-            strcpy(
-                &raw mut document as *mut i8,
-                c"Current plan".as_ptr().cast_mut(),
-            );
-        }
-    }
-    let mut label: [i8; 1280] = [0; 1280];
-    let mut hint: [i8; 1536] = [0; 1536];
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    if p == P_PROJECT {
-        snprintf(
-            &raw mut label as *mut i8,
-            size_of::<[i8; 1280]>(),
-            c"%s (plan)".as_ptr().cast_mut(),
-            &raw mut document as *mut i8,
-        );
-        doc = group_row(
-            b,
-            null_mut::<Json>(),
-            c"doc".as_ptr().cast_mut(),
-            &raw mut label as *mut i8,
-            true,
-        );
-        mark_open(b, doc, true);
-        let mut path: [i8; 1280] = [0; 1280];
-        if (*(app().path.as_ptr().cast::<u16>())) == 0 {
-            strcpy(
-                &raw mut path as *mut i8,
-                c"Not saved to a file yet".as_ptr().cast_mut(),
-            );
-        } else if (WideCharToMultiByte(
-            65001u32,
-            0u32,
-            app().path.as_ptr().cast::<u16>(),
-            -1i32,
-            &raw mut path as *mut i8,
-            ((size_of::<[i8; 1280]>() / size_of::<i8>()) as i32),
-            null_mut::<i8>(),
-            null_mut::<i32>(),
-        ) == 0)
-        {
-            strcpy(&raw mut path as *mut i8, &raw mut document as *mut i8);
-        }
-        snprintf(
-            &raw mut hint as *mut i8,
-            size_of::<[i8; 1536]>(),
-            c"Floors  %d\r\n%s".as_ptr().cast_mut(),
-            count(levels),
-            &raw mut path as *mut i8,
-        );
-        setstr(doc, c"hint".as_ptr().cast_mut(), &raw mut hint as *mut i8);
-    }
-    if p != P_WALK {
-        let cams: *mut Json = get(plan(), c"cameras".as_ptr().cast_mut());
-        let normal: *mut Json = group_row(
-            b,
-            doc,
-            c"doc/cameras".as_ptr().cast_mut(),
-            c"Cameras".as_ptr().cast_mut(),
-            true,
-        );
-        let sections: *mut Json = group_row(
-            b,
-            doc,
-            c"doc/sections".as_ptr().cast_mut(),
-            c"Cross Sections".as_ptr().cast_mut(),
-            true,
-        );
-        {
-            let mut i: i32 = 0;
-            while i < count(cams) {
-                {
-                    let c: *mut Json = at(cams, i);
-                    let section: bool = (get(c, c"section".as_ptr().cast_mut())
-                        != (null_mut::<c_void>() as *mut Json));
-                    let floor0: *mut Json =
-                        find_id(levels, text(c, c"levelId".as_ptr().cast_mut()));
-                    let mut projection: [i8; 128] = [0; 128];
-                    if is(
-                        c,
-                        c"kind".as_ptr().cast_mut(),
-                        c"orthographic".as_ptr().cast_mut(),
-                    ) {
-                        strcpy(
-                            &raw mut projection as *mut i8,
-                            c"Orthographic".as_ptr().cast_mut(),
-                        );
-                    } else {
-                        snprintf(
-                            &raw mut projection as *mut i8,
-                            size_of::<[i8; 128]>(),
-                            c"Perspective, %.0f\xc2\xb0 field of view"
-                                .as_ptr()
-                                .cast_mut(),
-                            number(c, c"fov".as_ptr().cast_mut(), 60.0f64),
-                        );
-                    }
-                    snprintf(
-                        &raw mut hint as *mut i8,
-                        size_of::<[i8; 1536]>(),
-                        c"%s  %s%s%s\r\n%s".as_ptr().cast_mut(),
-                        camera_type_name(c),
-                        text(c, c"label".as_ptr().cast_mut()),
-                        if !floor0.is_null() {
-                            c"\r\n".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        },
-                        text(floor0, c"name".as_ptr().cast_mut()),
-                        &raw mut projection as *mut i8,
-                    );
-                    let row: *mut Json = project_row(
-                        b,
-                        if (section as i32) != 0 {
-                            sections
-                        } else {
-                            normal
-                        },
-                        c,
-                        NODE_CAMERA,
-                        if (*text(c, c"name".as_ptr().cast_mut()) as i32) != 0 {
-                            text(c, c"name".as_ptr().cast_mut())
-                        } else {
-                            c"Camera".as_ptr().cast_mut()
-                        },
-                        &raw mut hint as *mut i8,
-                    );
-                    mark_open(b, row, saved_camera_slot(id(c)) > 0);
-                }
-                i += 1;
-            }
-        }
-        (SendMessageW(
-            (*b).tree,
-            (4352 + 19) as u32,
-            0u64,
-            handle_of(b, normal) as i64,
-        ) as i32);
-        (SendMessageW(
-            (*b).tree,
-            (4352 + 19) as u32,
-            0u64,
-            handle_of(b, sections) as i64,
-        ) as i32);
-        if p == P_CAMERAS {
-            command_row(
-                b,
-                null_mut::<Json>(),
-                CAM_PLACE,
-                c"Place a camera".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            );
-            command_row(
-                b,
-                null_mut::<Json>(),
-                CAM_SECTION,
-                c"Draw a cross section".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            );
-            command_row(
-                b,
-                null_mut::<Json>(),
-                CAM_SAVE,
-                c"Save the current view".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            );
-        }
-    }
-    let walks: *mut Json = get(plan(), c"walkPaths".as_ptr().cast_mut());
-    if count(walks) != 0 || p != P_PROJECT {
-        let paths: *mut Json = group_row(
-            b,
-            doc,
-            c"doc/walks".as_ptr().cast_mut(),
-            c"Walkthroughs".as_ptr().cast_mut(),
-            true,
-        );
-        {
-            let mut i: i32 = 0;
-            while i < count(walks) {
-                {
-                    let path: *mut Json = at(walks, i);
-                    project_row(
-                        b,
-                        paths,
-                        path,
-                        NODE_PATH,
-                        if (*text(path, c"name".as_ptr().cast_mut()) as i32) != 0 {
-                            text(path, c"name".as_ptr().cast_mut())
-                        } else {
-                            c"Walkthrough".as_ptr().cast_mut()
-                        },
-                        c"Open this path and preview the walkthrough."
-                            .as_ptr()
-                            .cast_mut(),
-                    );
-                }
-                i += 1;
-            }
-        }
-        if p == P_WALK {
-            command_row(
-                b,
-                null_mut::<Json>(),
-                WALK_PATH,
-                c"Draw a walkthrough path".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            );
-            command_row(
-                b,
-                null_mut::<Json>(),
-                CAM_PATH,
-                c"Create an orbital path".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            );
-            command_row(
-                b,
-                null_mut::<Json>(),
-                WALK_PLAY,
-                c"Play".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            );
-            command_row(
-                b,
-                null_mut::<Json>(),
-                WALK_STOP,
-                c"Stop".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            );
-            command_row(
-                b,
-                null_mut::<Json>(),
-                WALK_KEY_ADD,
-                c"Add a key frame".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            );
-            command_row(
-                b,
-                null_mut::<Json>(),
-                WALK_KEY_DELETE,
-                c"Remove a key frame".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            );
-            command_row(
-                b,
-                null_mut::<Json>(),
-                WALK_FILE,
-                c"Export movie...".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            );
-        }
-    }
-    if p != P_PROJECT {
+    let Some(tree) = PanelTree::capture(b) else {
+        return;
+    };
+    let panel = unsafe { (*b).index };
+    let page = if panel == P_PROJECT {
+        unsafe { open_page() }
+    } else {
+        -2
+    };
+    if !tree.current() {
         return;
     }
-    let floors: *mut Json = group_row(
-        b,
-        doc,
-        c"doc/floors".as_ptr().cast_mut(),
-        c"Floor Levels".as_ptr().cast_mut(),
-        true,
+    let mut rows = PanelRows::new(unsafe { (*b).query });
+    let editor = app();
+    rows.views(
+        panel,
+        ProjectViews {
+            drawing: unsafe { PlanRef::from_raw(plan()) },
+            library: unsafe { PlanRef::from_raw(scene_library().data) },
+            lens: unsafe { PlanRef::from_raw(editor.lens.get()) },
+            path: &editor.path.get(),
+            floor: editor.level.get(),
+            page,
+            materials: !workspace_find(ESTIMATE).is_null(),
+        },
     );
-    let mut first: i32 = 0;
-    while first < count(levels)
-        && !is(
-            at(levels, first),
-            c"kind".as_ptr().cast_mut(),
-            c"floor".as_ptr().cast_mut(),
-        )
-    {
-        first += 1;
-    }
-    if first >= count(levels) {
-        first = 0;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            {
-                let level: *mut Json = at(levels, i);
-                let mut a: [i8; 64] = [0; 64];
-                let mut h: [i8; 64] = [0; 64];
-                plan_length(
-                    &raw mut a as *mut i8,
-                    num(level, c"elevation".as_ptr().cast_mut()),
-                    plan(),
-                );
-                plan_length(
-                    &raw mut h as *mut i8,
-                    num(level, c"height".as_ptr().cast_mut()),
-                    plan(),
-                );
-                snprintf(
-                    &raw mut hint as *mut i8,
-                    size_of::<[i8; 1536]>(),
-                    c"Floor %d\r\nElevation %s, wall height %s"
-                        .as_ptr()
-                        .cast_mut(),
-                    (i - first) + 1,
-                    &raw mut a as *mut i8,
-                    &raw mut h as *mut i8,
-                );
-                snprintf(
-                    &raw mut label as *mut i8,
-                    size_of::<[i8; 1280]>(),
-                    c"%s%s".as_ptr().cast_mut(),
-                    text(level, c"name".as_ptr().cast_mut()),
-                    if i == app().level.get() {
-                        c" (current)".as_ptr().cast_mut()
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                );
-                mark_open(
-                    b,
-                    project_row(
-                        b,
-                        floors,
-                        level,
-                        NODE_FLOOR,
-                        &raw mut label as *mut i8,
-                        &raw mut hint as *mut i8,
-                    ),
-                    i == app().level.get(),
-                );
-            }
-            i += 1;
-        }
-    }
-    let lists: *mut Json = group_row(
-        b,
-        doc,
-        c"doc/mlists".as_ptr().cast_mut(),
-        c"Materials Lists".as_ptr().cast_mut(),
-        false,
-    );
-    mark_open(
-        b,
-        command_row(
-            b,
-            lists,
-            ESTIMATE,
-            c"Materials List".as_ptr().cast_mut(),
-            c"Calculate the materials for this plan."
-                .as_ptr()
-                .cast_mut(),
-        ),
-        workspace_find(ESTIMATE) != null_mut::<c_void>(),
-    );
-    let saved: *mut Json = get(plan(), c"materialsLists".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(saved) {
-            {
-                let o: *mut Json = at(saved, i);
-                project_row(
-                    b,
-                    lists,
-                    o,
-                    NODE_LIST,
-                    text(o, c"name".as_ptr().cast_mut()),
-                    if (is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"report".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    {
-                        c"Saved report".as_ptr().cast_mut()
-                    } else {
-                        c"Live list".as_ptr().cast_mut()
-                    },
-                );
-            }
-            i += 1;
-        }
-    }
-    let views: *mut Json = group_row(
-        b,
-        doc,
-        c"doc/planviews".as_ptr().cast_mut(),
-        c"Plan Views".as_ptr().cast_mut(),
-        false,
-    );
-    let sets: *mut Json = get(plan(), c"layerSets".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(sets) {
-            {
-                let o: *mut Json = at(sets, i);
-                snprintf(
-                    &raw mut label as *mut i8,
-                    size_of::<[i8; 1280]>(),
-                    c"%s View%s".as_ptr().cast_mut(),
-                    text(o, c"name".as_ptr().cast_mut()),
-                    if (is(plan(), c"activeLayerSet".as_ptr().cast_mut(), id(o)) as i32) != 0 {
-                        c" (current)".as_ptr().cast_mut()
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                );
-                snprintf(
-                    &raw mut hint as *mut i8,
-                    size_of::<[i8; 1536]>(),
-                    c"Saved Plan View\r\nLayer set  %s".as_ptr().cast_mut(),
-                    text(o, c"name".as_ptr().cast_mut()),
-                );
-                mark_open(
-                    b,
-                    project_row(
-                        b,
-                        views,
-                        o,
-                        NODE_LAYER_SET,
-                        &raw mut label as *mut i8,
-                        &raw mut hint as *mut i8,
-                    ),
-                    is(plan(), c"activeLayerSet".as_ptr().cast_mut(), id(o)),
-                );
-            }
-            i += 1;
-        }
-    }
-    let schedules: *mut Json = group_row(
-        b,
-        doc,
-        c"doc/schedules".as_ptr().cast_mut(),
-        c"Schedules".as_ptr().cast_mut(),
-        false,
-    );
-    let defs: *mut Json = get(scene_library().data, c"schedules".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(defs) {
-            {
-                let o: *mut Json = at(defs, i);
-                let cols: *mut Json = get(o, c"columns".as_ptr().cast_mut());
-                strcpy(
-                    &raw mut hint as *mut i8,
-                    c"Schedule\r\n".as_ptr().cast_mut(),
-                );
-                {
-                    let mut j: i32 = 0;
-                    while j < count(cols) {
-                        {
-                            let used: usize = strlen(&raw mut hint as *mut i8);
-                            snprintf(
-                                (&raw mut hint as *mut i8).offset(used as isize),
-                                size_of::<[i8; 1536]>() - used,
-                                c"%s%s".as_ptr().cast_mut(),
-                                if j != 0 {
-                                    c", ".as_ptr().cast_mut()
-                                } else {
-                                    c"".as_ptr().cast_mut()
-                                },
-                                text(at(cols, j), c"label".as_ptr().cast_mut()),
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-                project_row(
-                    b,
-                    schedules,
-                    o,
-                    NODE_SCHEDULE,
-                    text(o, c"title".as_ptr().cast_mut()),
-                    &raw mut hint as *mut i8,
-                );
-            }
-            i += 1;
-        }
-    }
-    (SendMessageW(
-        (*b).tree,
-        (4352 + 19) as u32,
-        0u64,
-        handle_of(b, schedules) as i64,
-    ) as i32);
-    snprintf(
-        &raw mut label as *mut i8,
-        size_of::<[i8; 1280]>(),
-        c"%s (layout)".as_ptr().cast_mut(),
-        &raw mut document as *mut i8,
-    );
-    let layout: *mut Json = group_row(
-        b,
-        null_mut::<Json>(),
-        c"layout".as_ptr().cast_mut(),
-        &raw mut label as *mut i8,
-        true,
-    );
-    let pages: *mut Json = group_row(
-        b,
-        layout,
-        c"layout/pages".as_ptr().cast_mut(),
-        c"Pages".as_ptr().cast_mut(),
-        true,
-    );
-    let current: i32 = open_page();
-    mark_open(b, layout, current >= (-1i32));
-    mark_open(
-        b,
-        command_row(
-            b,
-            pages,
-            SHEETS,
-            c"Open Layout".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-        ),
-        current >= (-1i32),
-    );
-    let sheets: *mut Json = property(plan(), c"layout.sheets".as_ptr().cast_mut());
-    snprintf(
-        &raw mut hint as *mut i8,
-        size_of::<[i8; 1536]>(),
-        c"Pages  %d".as_ptr().cast_mut(),
-        count(sheets),
-    );
-    setstr(
-        layout,
-        c"hint".as_ptr().cast_mut(),
-        &raw mut hint as *mut i8,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < count(sheets) {
-            {
-                let s: *mut Json = at(sheets, i);
-                snprintf(
-                    &raw mut label as *mut i8,
-                    size_of::<[i8; 1280]>(),
-                    c"%s   %s".as_ptr().cast_mut(),
-                    text(s, c"number".as_ptr().cast_mut()),
-                    text(s, c"name".as_ptr().cast_mut()),
-                );
-                let items: i32 = count(get(s, c"items".as_ptr().cast_mut()));
-                snprintf(
-                    &raw mut hint as *mut i8,
-                    size_of::<[i8; 1536]>(),
-                    c"%s page    %s %s\r\nItems  %d%s%s".as_ptr().cast_mut(),
-                    if items != 0 {
-                        c"Used".as_ptr().cast_mut()
-                    } else {
-                        c"Blank".as_ptr().cast_mut()
-                    },
-                    text(s, c"paper".as_ptr().cast_mut()),
-                    text(s, c"orientation".as_ptr().cast_mut()),
-                    items,
-                    if (*text(s, c"description".as_ptr().cast_mut()) as i32) != 0 {
-                        c"\r\n".as_ptr().cast_mut()
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                    text(s, c"description".as_ptr().cast_mut()),
-                );
-                mark_open(
-                    b,
-                    project_row(
-                        b,
-                        pages,
-                        s,
-                        NODE_SHEET,
-                        &raw mut label as *mut i8,
-                        &raw mut hint as *mut i8,
-                    ),
-                    current == i,
-                );
-            }
-            i += 1;
-        }
-    }
+    unsafe { rows.publish(&tree) }
 }
 
 impl PanelRows {
@@ -3648,58 +3290,40 @@ unsafe fn history_rows(b: *mut Browser) {
     if !current() {
         return;
     }
+    let mut rows = PanelRows::new(unsafe { (*b).query });
     if position.limit == 0 {
-        unsafe {
-            command_row(
-                b,
-                null_mut(),
-                PREFERENCES,
-                c"Undo is turned off".as_ptr().cast_mut(),
-                c"Open Preferences and choose General to enable Undo."
-                    .as_ptr()
-                    .cast_mut(),
-            )
-        };
-        return;
-    }
-    // SAFETY: all entries are owned and the query is copied before
-    // inserting anything in the native tree.
-    let query = unsafe { (*b).query };
-    unsafe { (*b).history = Some(position) };
-    for entry in list.entries {
-        if !label_matches(&query, &entry.label, c"") {
-            continue;
-        }
-        let index = entry.index;
-        let key = CString::new(format!("step:{index}")).unwrap_or_default();
-        let root = -65536isize as *mut c_void;
-        // SAFETY: the panel is pinned, and insertion copies both strings.
-        let row = unsafe { add_tree_row(b, root, NODE_STEP, &key, &entry.label) };
-        if !current() || row.is_null() {
-            return;
-        }
-        let hint = if index <= position.current {
-            c"Return to this step. You can redo later steps until the next edit."
-        } else {
-            c"Redo through this step."
-        };
-        // SAFETY: only this generation can hold the inserted row. End
-        // its mutable borrow before notifying the control.
-        {
-            let mut step = unsafe { PlanEdit::from_raw(row) };
-            step.set_number(c"step", f64::from(index));
-            step.set_text(c"hint", hint);
-        }
-        if index == position.current {
-            unsafe {
-                (*b).selected = fixed_text(&key);
-                mark_open(b, row, true)
+        rows.command(
+            None,
+            PREFERENCES,
+            c"Undo is turned off",
+            Some(c"Open Preferences and choose General to enable Undo."),
+        );
+    } else {
+        unsafe { (*b).history = Some(position) };
+        for entry in list.entries {
+            if !rows.matches(&entry.label, c"") {
+                continue;
+            }
+            let index = entry.index;
+            let key = CString::new(format!("step:{index}")).unwrap_or_default();
+            let Some(i) = rows.push(None, NODE_STEP, &key, &entry.label) else {
+                break;
             };
-            if !current() {
-                return;
+            let hint = if index <= position.current {
+                c"Return to this step. You can redo later steps until the next edit."
+            } else {
+                c"Redo through this step."
+            };
+            let mut step = rows.edit(i);
+            step.set_number(c"step", index as f64);
+            step.set_text(c"hint", hint);
+            if index == position.current {
+                rows.select(i);
+                rows.mark_open(Some(i), true);
             }
         }
     }
+    unsafe { rows.publish(&tree) }
 }
 
 unsafe fn info_row(b: *mut Browser, g: *mut Json, key: *mut i8, label: *mut i8, value: *mut i8) {
