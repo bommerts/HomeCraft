@@ -908,7 +908,7 @@ pub unsafe extern "C" fn fixture_command(cmd: i32) -> bool {
                 return true;
             }
             FX_REPORT => {
-                object_report(c"fixtures".as_ptr().cast_mut());
+                show_object_report(c"fixtures");
                 return true;
             }
             FX_LAND => {

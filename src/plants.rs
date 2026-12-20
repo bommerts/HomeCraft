@@ -1901,7 +1901,7 @@ pub unsafe extern "C" fn plant_command(cmd: i32) -> bool {
     } else if cmd == PLANT_LIBRARY {
         panel_reveal(P_BROWSER, c"core/Exteriors/Plants".as_ptr().cast_mut());
     } else if cmd == PLANT_SCHEDULE {
-        open_schedule_key(c"plants".as_ptr().cast_mut());
+        show_catalog_schedule(c"plants");
     } else if cmd == PLANT_ZONES {
         hardiness_dialog();
     } else {

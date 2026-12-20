@@ -6185,7 +6185,7 @@ pub unsafe extern "C" fn cabinet_command(cmd: i32) -> bool {
                 );
             }
             CAB_SCHEDULE => {
-                object_report(c"cabinet-schedule".as_ptr().cast_mut());
+                show_object_report(c"cabinet-schedule");
             }
             COUNTER_DRAW | COUNTER_HOLE | SPLASH_DRAW => {
                 start_variant(

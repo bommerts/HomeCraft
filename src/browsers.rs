@@ -8306,7 +8306,10 @@ unsafe fn activate(b: *mut Browser, r: *mut Json) {
                 show_layout_page(ref_);
             }
             NODE_SCHEDULE => {
-                open_schedule_key(ref_);
+                if !ref_.is_null() {
+                    let key = std::ffi::CStr::from_ptr(ref_).to_owned();
+                    show_catalog_schedule(&key);
+                }
             }
             NODE_LIST => {
                 show_materials_list(ref_);

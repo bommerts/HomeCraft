@@ -1272,6 +1272,48 @@ pub unsafe extern "C" fn drawing_bounds(p: *mut Json, level: *mut i8) -> Bounds 
     b
 }
 
+/// # Safety
+/// Read bounds with the current catalog on the editor thread. The
+/// drawing must be editable and independent of the schedule cache.
+unsafe fn new_plan_schedule<'a>(
+    drawing: PlanEdit<'a>,
+    level: &CStr,
+    key: &CStr,
+    sum: bool,
+) -> Option<PlanEdit<'a>> {
+    let source = drawing.view();
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    if library.field(c"schedules").find_id(key).is_null()
+        || source.field(c"levels").find_id(level).is_null()
+        || source.field(c"planSchedules").count() >= 256
+    {
+        return None;
+    }
+    let spec = source.field(c"scheduleSpecs").field(key).duplicate();
+    // SAFETY: bounds are read before inserting the new entity.
+    let bounds = unsafe { drawing_bounds(source.as_ptr().cast_mut(), level.as_ptr().cast_mut()) };
+    let at = if bounds.valid {
+        v(bounds.hi.x + 48., bounds.lo.y)
+    } else {
+        v(0., 0.)
+    };
+    let mut item = drawing.into_new_entity(c"planSchedules", Some(level));
+    if item.view().is_null() {
+        return None;
+    }
+    item.set_point(c"at", at);
+    item.set_text(c"scheduleId", key);
+    item.set_number(c"size", 6.);
+    item.set_flag(c"sumSimilar", sum);
+    if let Some(spec) = spec {
+        item.replace(c"spec", spec);
+    }
+    Some(item)
+}
+
+/// # Safety
+/// The drawing is editable on the editor thread. Level and schedule
+/// IDs are terminated. The returned row belongs to the drawing.
 #[no_mangle]
 pub unsafe extern "C" fn plan_schedule(
     p: *mut Json,
@@ -1279,31 +1321,18 @@ pub unsafe extern "C" fn plan_schedule(
     key: *mut i8,
     sum: bool,
 ) -> *mut Json {
-    let source = PlanItem::from_raw(p);
-    if schedule_definition(key).is_null()
-        || find_id(source.item(c"levels").raw(), level).is_null()
-        || source.field(c"planSchedules").count() >= 256
-    {
+    if !on_editor_thread() || p.is_null() || key.is_null() || level.is_null() {
         return null_mut();
     }
-    let key = CStr::from_ptr(key);
-    let spec = source.item(c"scheduleSpecs").item(key);
-    let spec = (!spec.is_null()).then(|| spec.duplicate());
-    let b = drawing_bounds(p, level);
-    let at = if b.valid {
-        v(b.hi.x + 48.0, b.lo.y)
-    } else {
-        v(0.0, 0.0)
+    // SAFETY: copy names first in case either comes from this tree.
+    let (level, key) = unsafe {
+        (
+            CStr::from_ptr(level).to_owned(),
+            CStr::from_ptr(key).to_owned(),
+        )
     };
-    let mut o = PlanEdit::from_raw(create(p, c"planSchedules".as_ptr().cast_mut(), level));
-    o.set_point(c"at", at);
-    o.set_text(c"scheduleId", key);
-    o.set_number(c"size", 6.0);
-    o.set_flag(c"sumSimilar", sum);
-    if let Some(spec) = spec {
-        put_tree(&mut o, c"spec", spec);
-    }
-    o.as_mut_ptr()
+    unsafe { new_plan_schedule(PlanEdit::from_raw(p), &level, &key, sum) }
+        .map_or(null_mut(), |mut item| item.as_mut_ptr())
 }
 
 fn grid_pos(x: f64) -> i32 {
@@ -2450,243 +2479,155 @@ fn schedule_edits_keep_row_limits_only_for_the_same_schedule() {
     assert!(item.view().flag(c"sumSimilar"))
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+struct ScheduleOption {
+    key: CString,
+    label: Vec<u16>,
+}
+
 struct ScheduleDialog {
-    pub table: *mut Json,
-    pub index: i32,
-    pub layout: DialogFrame,
-    pub sources: *mut Json,
-    pub locate: *mut Json,
+    table: json::Owned,
+    choices: Vec<ScheduleOption>,
+    index: usize,
+    layout: DialogFrame,
+    objects: Option<Vec<Option<DrawingRow>>>,
+    locate: Option<DrawingRow>,
+    drawing: Option<DrawingMark>,
 }
-// Each dialog remembers the last choice for each schedule. Do not hold a
-// pointer into these settings while a modal dialog can call back into the UI.
+
 const SCHEDULE_LIMIT: usize = 64;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrder};
-static SUMMED: [AtomicBool; SCHEDULE_LIMIT] = [const { AtomicBool::new(false) }; SCHEDULE_LIMIT];
-fn sum_choice(index: i32) -> bool {
-    SUMMED
-        .get(index as usize)
-        .is_some_and(|slot| slot.load(AtomicOrder::Relaxed))
+thread_local! {
+    static SUMMED:std::cell::Cell<[bool;SCHEDULE_LIMIT]>=const{std::cell::Cell::new([false;SCHEDULE_LIMIT])};
 }
-fn remember_sum(index: i32, value: bool) {
-    if let Some(slot) = SUMMED.get(index as usize) {
-        slot.store(value, AtomicOrder::Relaxed);
+
+fn sum_choice(index: usize) -> bool {
+    SUMMED.get().get(index).copied().unwrap_or(false)
+}
+fn remember_sum(index: usize, value: bool) {
+    let mut choices = SUMMED.get();
+    if let Some(choice) = choices.get_mut(index) {
+        *choice = value;
+        SUMMED.set(choices);
     }
 }
 
-unsafe fn dialog_key(e: *mut ScheduleDialog) -> *mut i8 {
-    return id(at(
-        get(scene_library().data, c"schedules".as_ptr().cast_mut()),
-        (*e).index,
-    ));
+fn schedule_label(title: &CStr) -> Vec<u16> {
+    let mut out = [0; 512];
+    write_wide_label(&mut out, title);
+    let len = wide_content(&out).len();
+    out[..=len].to_vec()
 }
 
-unsafe fn show_schedule(h: *mut c_void, e: *mut ScheduleDialog) {
-    let view: *mut c_void = GetDlgItem(h, 16);
-    SendMessageW(view, 11u32, 0u64, 0i64);
-    (SendMessageW(view, (4096 + 9) as u32, 0u64, 0i64) as i32);
-    'cycle1: while (SendMessageW(
-        SendMessageW(view, (4096 + 31) as u32, 0u64, 0i64) as *mut c_void,
-        (4608 + 0) as u32,
-        0u64,
-        0i64,
-    ) as i32)
-        > 0
-    {
-        if (SendMessageW(view, (4096 + 28) as u32, 0u64, 0i64) as i32) == 0 {
-            break 'cycle1;
-        }
-    }
-    if (*e).index >= 0 {
-        drop((*e).table);
-        (*e).table = schedule_table(
-            plan(),
-            dialog_key(e),
-            null_mut::<Json>(),
-            sum_choice((*e).index),
-        );
-        CheckDlgButton(
-            h,
-            11,
-            (if (sum_choice((*e).index) as i32) != 0 {
-                1
-            } else {
-                0
-            }) as u32,
-        );
-    }
-    let table: *mut Json = (*e).table;
-    let cols: *mut Json = get(table, c"columns".as_ptr().cast_mut());
-    let rows: *mut Json = get(table, c"rows".as_ptr().cast_mut());
-    let totals: *mut Json = get(table, c"totals".as_ptr().cast_mut());
-    let mut title: [u16; 512] = [0; 512];
-    let mut value: [u16; 4096] = [0; 4096];
-    write_wide_label(&mut title, PlanRef::from_raw(table).text(c"title"));
-    swprintf(
-        &raw mut value as *mut u16,
-        (((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32) as usize),
-        if (*e).index < 0 {
-            wide_ptr!("%ls")
-        } else {
-            wide_ptr!("Schedules - %ls")
-        },
-        &raw mut title as *mut u16,
-    );
-    SetWindowTextW(h, &raw mut value as *mut u16);
-    let headings: bool = option(table, c"headings".as_ptr().cast_mut(), true);
-    let style: i64 = GetWindowLongPtrW(view, -16i32);
-    SetWindowLongPtrW(
-        view,
-        -16i32,
-        if (headings as i32) != 0 {
-            (style & (!16384i64))
-        } else {
-            (style | 16384i64)
-        },
-    );
-    SetWindowPos(
-        view,
-        null_mut::<c_void>(),
-        0,
-        0,
-        0,
-        0,
-        ((((16 | 1) | 2) | 4) | 32) as u32,
-    );
-    {
-        let mut j: i32 = 0;
-        while j < count(cols) {
-            {
-                let c = PlanRef::from_raw(cols).at(j);
-                let label = c.text(c"label");
-                write_wide_label(&mut value, label);
-                let mut width = paper_width(label, true, false) * 14. + 26.;
-                for row in PlanRef::from_raw(rows).children() {
-                    width = width.max(paper_width(row.at(j).as_text(), false, false) * 13. + 22.);
-                }
-                if !totals.is_null() {
-                    width = width.max(
-                        paper_width(PlanRef::from_raw(totals).at(j).as_text(), true, false) * 13.
-                            + 22.,
-                    );
-                }
-                let mut col = tagLVCOLUMNW {
-                    mask: 4 | 2 | 1,
-                    fmt: match c.text(c"align").to_bytes() {
-                        b"right" => 1,
-                        b"center" => 2,
-                        _ => 0,
-                    },
-                    cx: clamp(width, 60.0f64, 540.0f64) as i32,
-                    pszText: &raw mut value as *mut u16,
-                    ..Default::default()
-                };
-                (SendMessageW(view, (4096 + 97) as u32, j as u64, &raw mut col as i64) as i32);
+fn schedule_columns_for(table: PlanRef<'_>) -> Vec<ReportColumn<'_>> {
+    let rows = table.field(c"rows");
+    let totals = table.field(c"totals");
+    table
+        .field(c"columns")
+        .children()
+        .enumerate()
+        .map(|(i, col)| {
+            let j = i as i32;
+            let title = col.text(c"label");
+            let mut width = paper_width(title, true, false) * 14. + 26.;
+            for row in rows.children() {
+                width = width.max(paper_width(row.at(j).as_text(), false, false) * 13. + 22.);
             }
-            j += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while (i < count(rows) + ((totals != (null_mut::<c_void>() as *mut Json)) as i32)) {
-            {
-                let r: *mut Json = if i < count(rows) { at(rows, i) } else { totals };
-                {
-                    let mut j: i32 = 0;
-                    while j < count(cols) {
-                        {
-                            write_wide_label(&mut value, PlanRef::from_raw(at(r, j)).as_text());
-                            if j == 0 {
-                                let mut entry: tagLVITEMW = tagLVITEMW {
-                                    mask: 1u32,
-                                    iItem: i,
-                                    pszText: &raw mut value as *mut u16,
-                                    ..Default::default()
-                                };
-                                (SendMessageW(view, (4096 + 77) as u32, 0u64, &raw mut entry as i64)
-                                    as i32);
-                            } else {
-                                let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                                _macro_lvi.iSubItem = j;
-                                _macro_lvi.pszText = &raw mut value as *mut u16;
-                                SendMessageW(
-                                    view,
-                                    (4096 + 116) as u32,
-                                    i as u64,
-                                    &raw mut _macro_lvi as i64,
-                                );
-                            }
-                        }
-                        j += 1;
-                    }
-                }
+            if !totals.is_null() {
+                width = width.max(paper_width(totals.at(j).as_text(), true, false) * 13. + 22.);
             }
-            i += 1;
-        }
+            let align = match col.text(c"align").to_bytes() {
+                b"right" => ColumnAlign::Right,
+                b"center" => ColumnAlign::Center,
+                _ => ColumnAlign::Left,
+            };
+            ReportColumn {
+                title,
+                width: clamp(width, 60., 540.) as i32,
+                align,
+            }
+        })
+        .collect()
+}
+
+fn report_status(table: PlanRef<'_>) -> Vec<u16> {
+    let rows = table.field(c"rows").count();
+    if table.flag(c"limited") {
+        return wide_str!("Incomplete schedule. Reduce the number of rows or columns.").to_vec();
     }
-    if flag(table, c"limited".as_ptr().cast_mut()) {
-        wcscpy(
-            &raw mut value as *mut u16,
-            wide_ptr!("Incomplete schedule. Reduce the number of rows or columns."),
-        );
-    } else if count(rows) == 0 {
-        wcscpy(
-            &raw mut value as *mut u16,
-            wide_ptr!("No items in this schedule."),
-        );
+    if rows == 0 {
+        return wide_str!("No items in this schedule.").to_vec();
+    }
+    let columns = table.field(c"columns").count();
+    let suffix = if rows == 1 { "" } else { "s" };
+    format!("{rows} row{suffix}     {columns} columns")
+        .encode_utf16()
+        .chain([0])
+        .collect()
+}
+
+fn display_schedule(
+    window: DialogWindow<'_>,
+    list: ReportList<'_>,
+    table: PlanRef<'_>,
+    key: Option<&CStr>,
+    custom: bool,
+) -> Option<()> {
+    let _redraw = list.refill()?;
+    let label = schedule_label(table.text(c"title"));
+    if key.is_some() {
+        let mut caption: Vec<_> = "Schedules - ".encode_utf16().collect();
+        caption.extend(label);
+        window.title(&caption);
     } else {
-        swprintf(
-            &raw mut value as *mut u16,
-            (((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%d row%ls     %d columns"),
-            count(rows),
-            if count(rows) == 1 {
-                wide_ptr!("")
-            } else {
-                wide_ptr!("s")
-            },
-            count(cols),
-        );
+        window.title(&label);
     }
-    SetDlgItemTextW(h, 17, &raw mut value as *mut u16);
-    let services: bool = (*e).index >= 0
-        && (strcmp(dialog_key(e), c"hvac-schedule".as_ptr().cast_mut()) == 0
-            || strcmp(
-                dialog_key(e),
-                c"plumbing-fixture-schedule".as_ptr().cast_mut(),
-            ) == 0);
-    ShowWindow(
-        GetDlgItem(h, 21),
-        if (services as i32) != 0 { 5 } else { 0 },
-    );
+    if !list.live() {
+        return None;
+    }
+    let columns = schedule_columns_for(table);
+    if !list.measured_columns(&columns, table.option(c"headings", true)) {
+        return None;
+    }
+    let rows = table.field(c"rows");
+    let totals = table.field(c"totals");
+    let mut value = [0; 4096];
+    for (index, row) in rows
+        .children()
+        .chain((!totals.is_null()).then_some(totals))
+        .enumerate()
     {
-        let mut i: i32 = 13;
-        while i <= 19 {
-            if i == 13 || i == 14 || i == 18 || i == 19 {
-                EnableWindow(
-                    GetDlgItem(h, i),
-                    !flag(table, c"limited".as_ptr().cast_mut()) as i32,
-                );
+        if columns.is_empty() {
+            break;
+        }
+        write_wide_label(&mut value, row.at(0).as_text());
+        let target = list.insert_row(index as i32, &value, None)?;
+        for col in 1..columns.len() {
+            if !list.live() {
+                return None;
             }
-            i += 1;
+            write_wide_label(&mut value, row.at(col as i32).as_text());
+            list.set_cell(target, col as i32, &value);
         }
     }
-    if (*e).index >= 0 {
-        EnableWindow(
-            GetDlgItem(h, 15),
-            ((get(
-                get(plan(), c"scheduleSpecs".as_ptr().cast_mut()),
-                dialog_key(e),
-            ) != (null_mut::<c_void>() as *mut Json)) as i32),
-        );
+    window.child_text(17, &report_status(table));
+    if key.is_some_and(|key| {
+        matches!(
+            key.to_bytes(),
+            b"hvac-schedule" | b"plumbing-fixture-schedule"
+        )
+    }) {
+        window.show_child(21);
+    } else {
+        window.hide_child(21);
     }
-    EnableWindow(
-        GetDlgItem(h, 20),
-        (!flag(table, c"limited".as_ptr().cast_mut()) && count(rows) > 0) as i32,
-    );
-    SendMessageW(view, 11u32, 1u64, 0i64);
-    InvalidateRect(view, null_mut::<tagRECT>(), 1);
+    let complete = !table.flag(c"limited");
+    for id in [13, 14, 18, 19] {
+        window.enable_child(id, complete);
+    }
+    if key.is_some() {
+        window.enable_child(15, custom);
+    }
+    window.enable_child(20, complete && rows.count() > 0);
+    list.live().then_some(())
 }
 
 fn schedule_filename(title: &CStr) -> Vec<u16> {
@@ -2712,21 +2653,20 @@ fn schedule_name_keeps_room_for_the_extension() {
     );
 }
 
-unsafe fn export_schedule(h: *mut c_void, table: *mut Json) {
-    // The grid can be replaced or closed while the save dialog runs.
-    let Some(snapshot) = (unsafe { PlanRef::from_raw(table) }).duplicate() else {
-        return;
-    };
-    let name = schedule_filename(snapshot.view().text(c"title"));
+/// # Safety
+/// The table belongs to the modal form and cannot be replaced during
+/// the nested file picker. Validate the window before showing errors.
+unsafe fn export_schedule(window: DialogWindow<'_>, table: PlanRef<'_>) {
+    let h = window.handle;
+    let name = schedule_filename(table.text(c"title"));
     // SAFETY: the request owns the filename. No window fields are borrowed.
     let Some(path) = (unsafe { choose_file(&name, true, "csv", "CSV files (*.csv)\0*.csv\0") })
     else {
         return;
     };
-    let ok = StagedFile::create(&path).is_some_and(|file| {
-        file.write_with(|mut out| write_schedule(&mut out, snapshot.view()).is_ok())
-    });
-    if !ok {
+    let ok = StagedFile::create(&path)
+        .is_some_and(|file| file.write_with(|mut out| write_schedule(&mut out, table).is_ok()));
+    if !ok && window.is_live() {
         unsafe {
             native_prompt(
                 h,
@@ -2738,12 +2678,11 @@ unsafe fn export_schedule(h: *mut c_void, table: *mut Json) {
     }
 }
 
-unsafe fn print_schedule(h: *mut c_void, t: *mut Json) {
-    // Own the table through modal callbacks, independent of the live grid.
-    let Some(snapshot) = PlanRef::from_raw(t).duplicate() else {
-        return;
-    };
-    let table = snapshot.view();
+/// # Safety
+/// The form pins its table and all column headings until the modal
+/// printer returns, even if the original window has closed.
+unsafe fn print_schedule(window: DialogWindow<'_>, table: PlanRef<'_>) {
+    let h = window.handle;
     let show = table.option(c"headings", true);
     let headers: Vec<_> = table
         .field(c"columns")
@@ -2758,7 +2697,8 @@ unsafe fn print_schedule(h: *mut c_void, t: *mut Json) {
         &headers,
         table.field(c"rows"),
         table.field(c"totals"),
-    ) {
+    ) && window.is_live()
+    {
         native_prompt(
             h,
             wide_ptr!("Could not print the schedule."),
@@ -2771,7 +2711,8 @@ unsafe fn print_schedule(h: *mut c_void, t: *mut Json) {
 /// # Safety
 /// The caller owns a live schedule window on the editor thread. Snapshot
 /// the layout and key before opening the modal destination picker.
-unsafe fn send_schedule(h: *mut c_void, key: &CStr, sum: bool) -> bool {
+unsafe fn send_schedule(window: DialogWindow<'_>, key: &CStr, sum: bool) -> bool {
+    let h = window.handle;
     let Some(mark) = (unsafe { DocumentMark::capture() }) else {
         return false;
     };
@@ -2803,7 +2744,7 @@ unsafe fn send_schedule(h: *mut c_void, key: &CStr, sum: bool) -> bool {
             wide_str!("Place"),
         );
         let which = unsafe { prompt.show(h) };
-        if which < 0 || !unsafe { mark.current() } {
+        if which < 0 || !window.is_live() || !unsafe { mark.current() } {
             return false;
         }
         index = which - 1;
@@ -2814,7 +2755,7 @@ unsafe fn send_schedule(h: *mut c_void, key: &CStr, sum: bool) -> bool {
         };
         return false;
     }
-    if !unsafe { mark.current() } {
+    if !window.is_live() || !unsafe { mark.current() } {
         return false;
     }
     unsafe { PlanEdit::from_raw(plan()) }.replace(c"layout", layout);
@@ -2822,441 +2763,566 @@ unsafe fn send_schedule(h: *mut c_void, key: &CStr, sum: bool) -> bool {
     true
 }
 
-unsafe fn report_selection(h: *mut c_void, e: *mut ScheduleDialog, index: i32, open: bool) {
-    if (*e).sources.is_null() {
-        return;
+impl ScheduleDialog {
+    fn report(table: json::Owned) -> Self {
+        Self {
+            table,
+            choices: Vec::new(),
+            index: 0,
+            layout: DialogFrame::default(),
+            objects: None,
+            locate: None,
+            drawing: DrawingMark::capture(),
+        }
     }
-    let row: *mut Json = at((*e).sources, index);
-    (*e).locate = if !row.is_null() {
-        find_id(get(plan(), c"objects".as_ptr().cast_mut()), id(row))
-    } else {
-        null_mut::<Json>()
-    };
-    EnableWindow(
-        GetDlgItem(h, 18),
-        (((*e).locate != (null_mut::<c_void>() as *mut Json)) as i32),
-    );
-    if (open as i32) != 0 && !(*e).locate.is_null() {
-        EndDialog(h, 18i64);
-    }
-}
 
-unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut e: *mut ScheduleDialog = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut ScheduleDialog);
-    if msg == 272u32 {
-        e = lp as *mut ScheduleDialog;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        static CONTROLS: [DialogAnchor; 11] = [
-            DialogAnchor {
-                id: 12,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 13,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 14,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 15,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 16,
-                flags: GROW_X | GROW_Y,
-            },
-            DialogAnchor {
-                id: 17,
-                flags: GROW_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 20,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 18,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 19,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 21,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 1,
-                flags: MOVE_X | MOVE_Y,
-            },
-        ];
-        (*e).layout = dialog_layout(h, &CONTROLS);
-        let combo: *mut c_void = GetDlgItem(h, 10);
-        let list: *mut c_void = GetDlgItem(h, 16);
-        (SendMessageW(
-            list,
-            (4096 + 54) as u32,
-            0u64,
-            (((32 | 1) | 65536) | 16384) as i64,
-        ) as u32);
-        if (*e).index < 0 {
-            let mut hidden: [i32; 6] = [10, 11, 12, 15, 18, 19];
-            {
-                let mut k: i32 = 0;
-                while (k < ((size_of::<[i32; 6]>() / size_of::<i32>()) as i32)) {
-                    ShowWindow(GetDlgItem(h, hidden[k as usize]), 0);
-                    k += 1;
-                }
-            }
-            show_schedule(h, e);
-            if !(*e).sources.is_null() {
-                SetWindowLongPtrW(list, -16i32, GetWindowLongPtrW(list, -16i32) | 4i64);
-                SetDlgItemTextW(h, 18, wide_ptr!("Find in Plan"));
-                ShowWindow(GetDlgItem(h, 18), 5);
-                if count((*e).sources) != 0 {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.stateMask = (2 | 1) as u32;
-                    _macro_lvi.state = (2 | 1) as u32;
-                    SendMessageW(list, (4096 + 43) as u32, 0u64, &raw mut _macro_lvi as i64);
-                }
-                report_selection(
-                    h,
-                    e,
-                    (SendMessageW(
-                        list,
-                        (4096 + 12) as u32,
-                        -1i32 as u64,
-                        (((((((2u64 & 65535u64) as u16) as u32)
-                            | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                            as i32) as u32) as i64),
-                    ) as i32),
-                    false,
-                );
-            }
-            SetFocus(list);
-            return 0i64;
+    fn catalog(defs: PlanRef<'_>, key: &CStr) -> Option<Self> {
+        let choices: Vec<_> = defs
+            .children()
+            .take(SCHEDULE_LIMIT)
+            .map(|row| ScheduleOption {
+                key: row.id().to_owned(),
+                label: schedule_label(row.text(c"title")),
+            })
+            .collect();
+        let index = choices
+            .iter()
+            .rposition(|option| option.key.as_c_str() == key)
+            .unwrap_or(0);
+        if choices.is_empty() {
+            return None;
         }
-        let defs: *mut Json = get(scene_library().data, c"schedules".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            'cycle2: while i < count(defs) {
-                {
-                    if (i >= SCHEDULE_LIMIT as i32) {
-                        break 'cycle2;
+        Some(Self {
+            choices,
+            index,
+            ..Self::report(json::Owned::empty_object())
+        })
+    }
+
+    /// # Safety
+    /// The original window and report control belong to this form.
+    /// Refresh from the current drawing before delivering any messages.
+    unsafe fn refresh(&mut self, window: DialogWindow<'_>, list: ReportList<'_>) -> Option<()> {
+        let key = self.choices.get(self.index).map(|c| c.key.as_c_str());
+        let mut custom = false;
+        if let Some(key) = key {
+            if !self.drawing?.same_drawing() {
+                return None;
+            }
+            let drawing = unsafe { PlanRef::from_raw(plan()) };
+            custom = drawing.field(c"scheduleSpecs").has(key);
+            let sum = sum_choice(self.index);
+            self.table =
+                unsafe { current_table(drawing, key, PlanRef::empty(), sum) }.into_owned()?;
+            self.drawing = DrawingMark::capture();
+            window.check(11, sum);
+        }
+        display_schedule(window, list, self.table.view(), key, custom)
+    }
+
+    /// # Safety
+    /// Reacquire the selected object through its owner on the editor
+    /// thread. A total row or a stale object never enables navigation.
+    unsafe fn select(&mut self, window: DialogWindow<'_>, index: Option<i32>, open: bool) {
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        self.locate = index
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| self.objects.as_ref()?.get(i).copied().flatten())
+            .filter(|row| row.locate(drawing).is_some());
+        window.enable_child(18, self.locate.is_some());
+        if open && self.locate.is_some() {
+            window.end_with(18);
+        }
+    }
+
+    /// # Safety
+    /// Only run for the registered schedule resource. Recursive sends
+    /// may close the dialog but cannot re-enter this mutable state.
+    unsafe fn message(&mut self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        let h = window.handle;
+        if msg == 272 {
+            static CONTROLS: [DialogAnchor; 11] = [
+                DialogAnchor {
+                    id: 12,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 13,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 14,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 15,
+                    flags: MOVE_X,
+                },
+                DialogAnchor {
+                    id: 16,
+                    flags: GROW_X | GROW_Y,
+                },
+                DialogAnchor {
+                    id: 17,
+                    flags: GROW_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 20,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 18,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 19,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 21,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 1,
+                    flags: MOVE_X | MOVE_Y,
+                },
+            ];
+            self.layout = unsafe { dialog_layout(h, &CONTROLS) };
+            let Some(list) = (unsafe { ReportList::attach(window, 16) }) else {
+                window.end(false);
+                return 1;
+            };
+            list.configure();
+            if self.choices.is_empty() {
+                for id in [10, 11, 12, 15, 18, 19] {
+                    window.hide_child(id);
+                }
+                if unsafe { self.refresh(window, list) }.is_none() {
+                    window.end(false);
+                    return 1;
+                }
+                if let Some(objects) = &self.objects {
+                    list.single_selection(true);
+                    window.child_text(18, wide_str!("Find in Plan"));
+                    window.show_child(18);
+                    if !objects.is_empty() {
+                        list.select(0);
                     }
-                    let mut name: [u16; 512] = [0; 512];
-                    write_wide_label(&mut name, PlanRef::from_raw(at(defs, i)).text(c"title"));
-                    ((SendMessageW(combo, 323u32, 0u64, (&raw mut name as *mut u16) as i64) as u32)
-                        as i32);
+                    unsafe {
+                        self.select(window, list.selected(), false);
+                    }
                 }
-                i += 1;
+                window.focus_child(16);
+                return 0;
             }
+            let labels = self.choices.iter().map(|c| c.label.as_slice());
+            if window.combo(10, labels, self.index as i32).is_none()
+                || unsafe { self.refresh(window, list) }.is_none()
+            {
+                window.end(false);
+            }
+            return 1;
         }
-        ((SendMessageW(combo, 334u32, (*e).index as u64, 0i64) as u32) as i32);
-        show_schedule(h, e);
-        return 1i64;
-    }
-    if !e.is_null() && (resize_dialog(h, (*e).layout, msg, wp, lp) as i32) != 0 {
-        return 1i64;
-    }
-    if !e.is_null() && !(*e).sources.is_null() && msg == 78u32 && wp == 16u64 {
-        let note: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*note).code != (-101i32 as u32)
-            && (*note).code != (-4i32 as u32)
-            && (*note).code != (-3i32 as u32)
-        {
-            return 0i64;
+        if unsafe { resize_dialog(h, self.layout, msg, wp, lp) } {
+            return 1;
         }
-        let i: i32 = (if (*note).code == (-3i32 as u32) {
-            (*(lp as *mut tagNMITEMACTIVATE)).iItem
-        } else {
-            (SendMessageW(
-                (*note).hwndFrom,
-                (4096 + 12) as u32,
-                -1i32 as u64,
-                (((((((2u64 & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as i64),
-            ) as i32)
-        });
-        if (*note).code != (-3i32 as u32) || i >= 0 {
-            report_selection(h, e, i, (*note).code != (-101i32 as u32));
+        if !matches!(msg, 78 | 273) {
+            return 0;
         }
-        return 1i64;
-    }
-    if e.is_null() || msg != 273u32 {
-        return 0i64;
-    }
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    if !(*e).sources.is_null() && cmd == 18 {
-        report_selection(
-            h,
-            e,
-            (SendMessageW(
-                GetDlgItem(h, 16),
-                (4096 + 12) as u32,
-                -1i32 as u64,
-                (((((((2u64 & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as i64),
-            ) as i32),
-            true,
-        );
-        return 1i64;
-    }
-    if (*e).index < 0 && cmd != 1 && cmd != 2 && cmd != 13 && cmd != 14 && cmd != 20 {
-        return 0i64;
-    }
-    let key: *mut i8 = if (*e).index < 0 {
-        null_mut::<i8>()
-    } else {
-        dialog_key(e)
-    };
-    if key.is_null() && matches!(cmd, 12 | 15 | 19 | 21) {
-        return 0;
-    }
-    'cases3: {
+        let Some(list) = (unsafe { ReportList::attach(window, 16) }) else {
+            return 0;
+        };
+        if msg == 78 {
+            if self.objects.is_none() {
+                return 0;
+            }
+            // SAFETY: check the sender and notification before copying
+            // either a header or an item activation from WM_NOTIFY.
+            let (index, open) = match unsafe { list.event(wp, lp) } {
+                Some(ReportEvent::Changed) => (list.selected(), false),
+                Some(ReportEvent::Return) => (list.selected(), true),
+                Some(ReportEvent::Click {
+                    row, twice: true, ..
+                }) => (Some(row), true),
+                _ => return 0,
+            };
+            unsafe {
+                self.select(window, index, open);
+            }
+            return 1;
+        }
+        let cmd = (wp & 65535) as i32;
         match cmd {
-            21 => {
-                let mut table = run_table(
-                    PlanRef::from_raw(scene_library().data),
-                    PlanRef::from_raw(plan()),
-                    None,
-                    CStr::from_ptr(key) == c"hvac-schedule",
-                );
-                let mut detail: ScheduleDialog = ScheduleDialog {
-                    table: table.as_mut_ptr(),
-                    index: -1i32,
-                    ..Default::default()
+            1 | 2 => {
+                window.end_with(1);
+                return 1;
+            }
+            18 if self.objects.is_some() => {
+                unsafe {
+                    self.select(window, list.selected(), true);
+                }
+                return 1;
+            }
+            13 | 14 | 20 => {
+                let table = self.table.view();
+                if table.flag(c"limited") {
+                    return 1;
+                }
+                // SAFETY: the form owns its immutable table and is removed
+                // from dispatch while a picker or printer pumps messages.
+                if cmd == 13 {
+                    unsafe {
+                        export_schedule(window, table);
+                    }
+                } else if cmd == 14 {
+                    unsafe {
+                        print_schedule(window, table);
+                    }
+                } else {
+                    let block = schedule_tsv(table).and_then(|tsv| ClipboardBlock::text(&tsv));
+                    if !block.is_some_and(|data| unsafe { data.give_to(h) }) && window.is_live() {
+                        unsafe {
+                            native_prompt(
+                                h,
+                                wide_ptr!("Could not copy the table."),
+                                wide_ptr!("Copy"),
+                                48,
+                            );
+                        }
+                    }
+                }
+                return 1;
+            }
+            _ => {}
+        }
+        let Some(current) = self.choices.get(self.index) else {
+            return 0;
+        };
+        if !self.drawing.is_some_and(DrawingMark::current) {
+            window.end(false);
+            return 1;
+        }
+        let key = current.key.as_c_str();
+        match cmd {
+            10 if (wp >> 16) & 65535 == 1 => {
+                let Some(index) = window.combo_index(10).map(|i| i as usize) else {
+                    return 0;
                 };
-                native_dialog(
-                    app().instance.get(),
-                    (210u16 as u64) as *mut u16,
-                    h,
-                    schedule_dialog,
-                    &raw mut detail as i64,
-                );
-                return 1i64;
-            }
-            20 => {
-                let block = schedule_tsv(PlanRef::from_raw((*e).table))
-                    .and_then(|tsv| ClipboardBlock::text(&tsv));
-                if !block.is_some_and(|data| data.give_to(h)) {
-                    native_prompt(
-                        h,
-                        wide_ptr!("Could not copy the table."),
-                        wide_ptr!("Copy"),
-                        48u32,
-                    );
-                }
-                return 1i64;
-            }
-            2 | 1 => {
-                EndDialog(h, 1i64);
-                return 1i64;
-            }
-            10 => {
-                if ((((wp >> 16) & 65535u64) as u16) as i32) != 1 {
-                    return 0i64;
-                }
-                let index: i32 =
-                    (SendMessageW(GetDlgItem(h, 10), 327u32, 0u64, 0i64) as u32) as i32;
-                if (index < 0 || index >= SCHEDULE_LIMIT as i32) {
-                    return 0i64;
-                }
-                (*e).index = index;
-                break 'cases3;
-            }
-            11 => {
-                remember_sum((*e).index, IsDlgButtonChecked(h, 11) == 1);
-            }
-            12 => {
-                let index = (*e).index;
-                if key.is_null() {
+                if index >= self.choices.len() {
                     return 0;
                 }
-                let name = CStr::from_ptr(key).to_owned();
-                let Some(sum) = schedule_defaults(h, name, sum_choice(index)) else {
+                self.index = index;
+            }
+            11 => remember_sum(self.index, window.checked(11)),
+            12 => {
+                let Some(sum) =
+                    (unsafe { schedule_defaults(h, key.to_owned(), sum_choice(self.index)) })
+                else {
                     return 1;
                 };
-                remember_sum(index, sum);
-            }
-            13 => {
-                export_schedule(h, (*e).table);
-                return 1i64;
-            }
-            14 => {
-                print_schedule(h, (*e).table);
-                return 1i64;
+                remember_sum(self.index, sum);
             }
             15 => {
-                unset(get(plan(), c"scheduleSpecs".as_ptr().cast_mut()), key);
-                changed(true);
-            }
-            18 => {
-                EndDialog(h, 18i64);
-                return 1i64;
-            }
-            19 => {
-                let name = CStr::from_ptr(key).to_owned();
-                if send_schedule(h, &name, sum_choice((*e).index)) {
-                    EndDialog(h, 19i64);
+                unsafe { PlanEdit::from_raw(plan()) }
+                    .field(c"scheduleSpecs")
+                    .unset(key);
+                unsafe {
+                    changed(true);
                 }
-                return 1i64;
             }
-            _ => {
-                return 0i64;
+            18 if !self.table.view().flag(c"limited") => {
+                window.end_with(18);
+                return 1;
             }
+            19 if !self.table.view().flag(c"limited") => {
+                if unsafe { send_schedule(window, key, sum_choice(self.index)) } {
+                    window.end_with(19);
+                }
+                return 1;
+            }
+            21 if matches!(
+                key.to_bytes(),
+                b"hvac-schedule" | b"plumbing-fixture-schedule"
+            ) =>
+            {
+                // SAFETY: snapshot the detail table before opening another
+                // instance of the same resource. The two states are disjoint.
+                let table = unsafe {
+                    run_table(
+                        PlanRef::from_raw(scene_library().data),
+                        PlanRef::from_raw(plan()),
+                        None,
+                        key == c"hvac-schedule",
+                    )
+                };
+                unsafe {
+                    Self::report(table).show(h);
+                }
+                return 1;
+            }
+            _ => return 0,
         }
+        if window.is_live() && unsafe { self.refresh(window, list) }.is_none() {
+            window.end(false);
+        }
+        1
     }
-    show_schedule(h, e);
-    return 1i64;
+
+    /// # Safety
+    /// The owner is a live editor window. The returned state has no
+    /// outstanding list control or notification borrows.
+    unsafe fn show(self, owner: *mut c_void) -> (i64, Self) {
+        unsafe { run_form(owner, 210, self, Self::message) }
+    }
 }
 
+/// # Safety
+/// Use on the editor thread with the main window available.
+pub(crate) unsafe fn show_owned_report(table: json::Owned) {
+    unsafe {
+        ScheduleDialog::report(table).show(app().main.get());
+    }
+}
+
+/// # Safety
+/// The caller retains the source table. It only needs to be readable
+/// while being copied before the first window message.
 #[no_mangle]
 pub unsafe extern "C" fn show_report(t: *mut Json) {
-    let mut e: ScheduleDialog = ScheduleDialog {
-        table: t,
-        index: -1i32,
-        ..Default::default()
-    };
-    native_dialog(
-        app().instance.get(),
-        (210u16 as u64) as *mut u16,
-        app().main.get(),
-        schedule_dialog,
-        &raw mut e as i64,
-    );
+    if !on_editor_thread() {
+        return;
+    }
+    if let Some(table) = unsafe { PlanRef::from_raw(t) }.duplicate() {
+        unsafe {
+            show_owned_report(table);
+        }
+    }
 }
 
-// Cabinet and fixture reports keep their original row order. Each row points
-// to the first matching object, including when several cabinets share a row.
+fn report_objects(drawing: PlanRef<'_>, sources: PlanRef<'_>) -> Vec<Option<DrawingRow>> {
+    let objects = drawing.field(c"objects");
+    sources
+        .children()
+        .map(|source| {
+            let object = objects.find_id(source.id());
+            DrawingRow::capture(drawing, c"objects", object.as_ptr().cast_mut())
+        })
+        .collect()
+}
 
+/// # Safety
+/// Resolve the target on the editor thread after each operation that
+/// may send messages. Never follow an identity stored by a closed form.
+unsafe fn find_report_object(target: DrawingRow) {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(index) = target.locate(drawing) else {
+        return;
+    };
+    let level = drawing.field(c"objects").at(index).text(c"levelId");
+    let Some(floor) = drawing.field(c"levels").id_index(level) else {
+        return;
+    };
+    let floor_row = drawing.field(c"levels").at(floor);
+    let Some(destination) = DrawingRow::capture(drawing, c"levels", floor_row.as_ptr().cast_mut())
+    else {
+        return;
+    };
+    let current = |level: i32| {
+        // SAFETY: each comparison borrows only the current drawing.
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        app().view.get() == PLAN_VIEW
+            && app().level.get() == level
+            && destination.on_floor(level).locate(drawing) == Some(floor)
+            && target.on_floor(level).locate(drawing).is_some()
+    };
+    unsafe {
+        show_view(PLAN_VIEW);
+    }
+    if !current(app().level.get()) {
+        return;
+    }
+    unsafe {
+        change_floor(floor);
+    }
+    if !current(floor) {
+        return;
+    }
+    unsafe {
+        set_tool(SELECT_TOOL);
+    }
+    if !current(floor) || !workspace_active().is_null() {
+        return;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(index) = target.on_floor(floor).locate(drawing) else {
+        return;
+    };
+    let item = drawing.field(c"objects").at(index);
+    let point = item.xy();
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    if !group_locked(library, drawing, c"objects", item) {
+        unsafe {
+            select_one(item.as_ptr().cast_mut());
+        }
+        if !current(floor) {
+            return;
+        }
+    }
+    app().center.set(point);
+    unsafe {
+        update_ui();
+        redraw();
+    }
+}
+
+/// # Safety
+/// Capture the report and identities on the editor thread. Each
+/// cabinet or fixture row points to its first matching object.
+pub(crate) unsafe fn show_object_report(key: &CStr) {
+    if !on_editor_thread() {
+        return;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let def = PlanItem::from_view(library.field(c"schedules").find_id(key));
+    let (sources, limited) = unsafe { schedule_rows_for(drawing, key) };
+    let mut spec = json::Owned::empty_object();
+    if key == c"cabinet-schedule" {
+        spec.edit().set_strings(c"totals", [c"qty"]);
+    }
+    let Some(mut table) = build_table(
+        PlanItem::from_view(drawing),
+        def,
+        sources.item(),
+        spec.view(),
+        false,
+    )
+    .into_owned() else {
+        return;
+    };
+    if limited {
+        table.edit().set_flag(c"limited", true);
+    }
+    let mut dialog = ScheduleDialog::report(table);
+    dialog.objects = Some(report_objects(drawing, sources.item().view()));
+    std::mem::drop(sources);
+    let (result, dialog) = unsafe { dialog.show(app().main.get()) };
+    if let (18, Some(target)) = (result, dialog.locate) {
+        unsafe {
+            find_report_object(target);
+        }
+    }
+}
+
+/// # Safety
+/// A non-null key is terminated and readable on entry.
 #[no_mangle]
 pub unsafe extern "C" fn object_report(key: *mut i8) {
-    let mut limited: bool = false;
-    let rows: *mut Json = schedule_data(plan(), key, &raw mut limited);
-    let spec: *mut Json = node(OBJECT);
-    if strcmp(key, c"cabinet-schedule".as_ptr().cast_mut()) == 0 {
-        push(
-            ensure(spec, c"totals".as_ptr().cast_mut(), ARRAY),
-            string_value(c"qty".as_ptr().cast_mut()),
-        );
+    if !on_editor_thread() || key.is_null() {
+        return;
     }
-    let table: *mut Json = schedule_build(plan(), schedule_definition(key), rows, spec, false);
-    if limited {
-        setbool(table, c"limited".as_ptr().cast_mut(), true);
+    let key = unsafe { CStr::from_ptr(key) }.to_owned();
+    unsafe {
+        show_object_report(&key);
     }
-    drop(spec);
-    let mut e: ScheduleDialog = ScheduleDialog {
-        table: table,
-        index: -1i32,
-        sources: rows,
-        ..Default::default()
-    };
-    let result: i64 = native_dialog(
-        app().instance.get(),
-        (210u16 as u64) as *mut u16,
-        app().main.get(),
-        schedule_dialog,
-        &raw mut e as i64,
-    );
-    if result == 18i64 && !e.locate.is_null() {
-        let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(levels) {
-                if is(e.locate, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) {
-                    show_view(PLAN_VIEW);
-                    change_floor(i);
-                    set_tool(SELECT_TOOL);
-                    if !item_locked(e.locate) {
-                        select_one(e.locate);
-                    }
-                    app().center.set(xy(e.locate));
-                    update_ui();
-                    redraw();
-                    break 'cycle1;
-                }
-                i += 1;
-            }
-        }
-    }
-    drop(table);
-    drop(rows);
 }
 
+/// # Safety
+/// The active drawing and main window are available on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn schedule_command(cmd: i32) -> bool {
-    if cmd < SCHEDULES || cmd > SCHED_NOTE {
+    const KEYS: [&CStr; 6] = [
+        c"",
+        c"door-schedule",
+        c"window-schedule",
+        c"room-finish-schedule",
+        c"wall-schedule",
+        c"note-schedule",
+    ];
+    if !(SCHEDULES..=SCHED_NOTE).contains(&cmd) {
         return false;
     }
-    const KEYS: [*mut i8; 6] = [
-        c"".as_ptr().cast_mut(),
-        c"door-schedule".as_ptr().cast_mut(),
-        c"window-schedule".as_ptr().cast_mut(),
-        c"room-finish-schedule".as_ptr().cast_mut(),
-        c"wall-schedule".as_ptr().cast_mut(),
-        c"note-schedule".as_ptr().cast_mut(),
-    ];
-    return open_schedule_key(KEYS[(cmd - SCHEDULES) as usize]);
+    KEYS.get((cmd - SCHEDULES) as usize)
+        .is_some_and(|key| unsafe { show_catalog_schedule(key) })
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn open_schedule_key(key: *mut i8) -> bool {
-    let defs: *mut Json = get(scene_library().data, c"schedules".as_ptr().cast_mut());
-    let mut e: ScheduleDialog = ScheduleDialog::default();
-    {
-        let mut i: i32 = 0;
-        while i < count(defs) {
-            if (i < SCHEDULE_LIMIT as i32
-                && (is(at(defs, i), c"id".as_ptr().cast_mut(), key) as i32) != 0)
-            {
-                e.index = i;
-            }
-            i += 1;
+/// # Safety
+/// Use the active drawing and catalog on their owner thread. The
+/// schedule list and selected key are copied before the dialog opens.
+pub(crate) unsafe fn show_catalog_schedule(key: &CStr) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
+    let catalog = unsafe { PlanRef::from_raw(scene_library().data) };
+    let Some(dialog) = ScheduleDialog::catalog(catalog.field(c"schedules"), key) else {
+        return false;
+    };
+    let (result, dialog) = unsafe { dialog.show(app().main.get()) };
+    if result == 19 {
+        unsafe {
+            sheet_editor();
         }
     }
-    let result: i64 = native_dialog(
-        app().instance.get(),
-        (210u16 as u64) as *mut u16,
-        app().main.get(),
-        schedule_dialog,
-        &raw mut e as i64,
-    );
-    drop(e.table);
-    if result == 18i64 {
+    if result != 18 {
+        return true;
+    }
+    let Some(mark) = dialog.drawing.filter(|m| m.current()) else {
+        return true;
+    };
+    let Some(option) = dialog.choices.get(dialog.index) else {
+        return true;
+    };
+    let sum = sum_choice(dialog.index);
+    unsafe {
         show_view(PLAN_VIEW);
+    }
+    if app().view.get() != PLAN_VIEW || !mark.current() {
+        return true;
+    }
+    unsafe {
         set_tool(SELECT_TOOL);
-        let o: *mut Json = plan_schedule(
-            plan(),
-            level_id(),
-            dialog_key(&raw mut e),
-            sum_choice(e.index),
-        );
-        if o.is_null() {
+    }
+    if !mark.current() || app().view.get() != PLAN_VIEW || !workspace_active().is_null() {
+        return true;
+    }
+    let floor = app().level.get();
+    let drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let level = drawing.view().field(c"levels").at(floor).id().to_owned();
+    let Some(mut placed) = (unsafe { new_plan_schedule(drawing, &level, &option.key, sum) }) else {
+        unsafe {
             notice(wide_ptr!("Cannot place another schedule in this plan."));
-            return true;
         }
-        select_one(o);
+        return true;
+    };
+    let identity = placed.as_mut_ptr();
+    unsafe {
+        select_one(identity);
         changed(true);
-        if !app().sel.get().is_null() {
+    }
+    if mark.same_drawing()
+        && app().sel.get() == identity
+        && !unsafe { PlanRef::from_raw(plan()) }
+            .field(c"planSchedules")
+            .resolve_child(identity)
+            .is_null()
+    {
+        unsafe {
             zoom_to_selection();
             redraw();
         }
-    } else if result == 19i64 {
-        sheet_editor();
     }
-    return true;
+    true
+}
+
+/// # Safety
+/// A non-null key is terminated and readable on entry.
+#[no_mangle]
+pub unsafe extern "C" fn open_schedule_key(key: *mut i8) -> bool {
+    if !on_editor_thread() || key.is_null() {
+        return false;
+    }
+    let key = unsafe { CStr::from_ptr(key) }.to_owned();
+    unsafe { show_catalog_schedule(&key) }
 }
 
 #[cfg(test)]

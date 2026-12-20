@@ -1596,6 +1596,16 @@ impl ReportList<'_> {
     }
 
     pub(crate) fn replace_columns(self, columns: &[ReportColumn<'_>]) -> bool {
+        self.load_columns(columns, None)
+    }
+
+    /// Schedule widths are already in pixels. Keep the original long
+    /// labels and visibility of the header, independent of dialog DPI.
+    pub(crate) fn measured_columns(self, columns: &[ReportColumn<'_>], headings: bool) -> bool {
+        self.load_columns(columns, Some(headings))
+    }
+
+    fn load_columns(self, columns: &[ReportColumn<'_>], headings: Option<bool>) -> bool {
         let Some(header) = self.header() else {
             return false;
         };
@@ -1612,13 +1622,45 @@ impl ReportList<'_> {
         if !self.live() {
             return false;
         }
-        let dpi = unsafe { GetDpiForWindow(self.window.handle) } as i32;
+        if let Some(show) = headings {
+            // SAFETY: change only LVS_NOCOLUMNHEADER on this registered
+            // list. Each style or size message may destroy its window.
+            let style = unsafe { GetWindowLongPtrW(self.grid, -16) };
+            if !self.live() {
+                return false;
+            }
+            unsafe {
+                SetWindowLongPtrW(
+                    self.grid,
+                    -16,
+                    if show { style & !16384 } else { style | 16384 },
+                );
+            }
+            if !self.live() {
+                return false;
+            }
+            unsafe {
+                SetWindowPos(self.grid, null_mut(), 0, 0, 0, 0, 16 | 1 | 2 | 4 | 32);
+            }
+            if !self.live() {
+                return false;
+            }
+        }
+        let dpi = if headings.is_some() {
+            96
+        } else {
+            (unsafe { GetDpiForWindow(self.window.handle) }) as i32
+        };
+        let mut caption = [0u16; 4096];
         for (i, col) in columns.iter().enumerate() {
             if !self.live() {
                 return false;
             }
-            let mut caption = [0u16; 120];
-            write_wide(&mut caption, col.title);
+            if headings.is_some() {
+                write_wide_label(&mut caption, col.title);
+            } else {
+                write_wide(&mut caption[..120], col.title);
+            }
             let mut item = tagLVCOLUMNW {
                 mask: 7,
                 fmt: match col.align {

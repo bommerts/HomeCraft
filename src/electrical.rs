@@ -2697,7 +2697,7 @@ pub unsafe extern "C" fn electrical_command(cmd: i32) -> bool {
         return true;
     }
     if cmd == EL_SCHEDULE {
-        return open_schedule_key(c"electrical-schedule".as_ptr().cast_mut());
+        return show_catalog_schedule(c"electrical-schedule");
     }
     if cmd == EL_RESET_BOW || cmd == EL_TO_GFCI || cmd == EL_TO_110 || cmd == EL_SET_DEFAULT {
         let mut ok: bool = false;

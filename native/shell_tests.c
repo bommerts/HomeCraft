@@ -8440,6 +8440,27 @@ static void printer_commands(void) {
     drop(layout);
     check_ui_idle();
 }
+static LRESULT CALLBACK reset_during_schedule_fill(HWND list, UINT msg, WPARAM wp, LPARAM lp,
+                                                  UINT_PTR token, DWORD_PTR data) {
+    if (msg == LVM_DELETEALLITEMS) {
+        CHECK(RemoveWindowSubclass(list, reset_during_schedule_fill, token));
+        *(bool *)data = true;
+        HWND owner = GetParent(list);
+        SendMessageW(owner, WM_COMMAND, MAKEWPARAM(15, BN_CLICKED), (LPARAM)GetDlgItem(owner, 15));
+    }
+    return DefSubclassProc(list, msg, wp, lp);
+}
+static int nested_schedule_refresh(HWND h) {
+    bool nested = false;
+    HWND list = GetDlgItem(h, 16);
+    int count = ListView_GetItemCount(list);
+    CHECK(count > 0 && SetWindowSubclass(list, reset_during_schedule_fill, 352, (DWORD_PTR)&nested));
+    dialog_press(h, 11);
+    CHECK(nested && ListView_GetItemCount(list) == count);
+    CHECK(is(get(get(plan(), "scheduleSpecs"), "wall-schedule"), "title", "Wall test"));
+    dialog_press(h, IDOK);
+    return IDOK;
+}
 static int schedule_output_test(HWND h) {
     HWND list = GetDlgItem(h, 16);
     CHECK(ListView_GetItemCount(list) >= 1 && Header_GetItemCount(ListView_GetHeader(list)) >= 3);
@@ -8476,6 +8497,12 @@ static void report_commands(const wchar_t *dir) {
     command(PRINT_PLAN);
     CHECK(print_test.pages > 0 && !print_test.name);
     workspace_close(materials);
+    Json *specs = ensure(plan(), "scheduleSpecs", OBJECT);
+    CHECK(!get(specs, "wall-schedule"));
+    setstr(put(specs, "wall-schedule", node(OBJECT)), "title", "Wall test");
+    expect_step((DialogStep){210, L"Schedules", NULL, nested_schedule_refresh});
+    command(SCHED_WALL);
+    unset(specs, "wall-schedule");
     wchar_t csv[2048];
     swprintf(csv, COUNT(csv), L"%ls\\walls.csv", dir);
     expect_file(true, L"csv", csv);
@@ -11738,6 +11765,18 @@ static int cabinet_report_check(HWND h) {
     dialog_press(h, 18);
     return 18;
 }
+static int replace_report_fixture(HWND h) {
+    Json *objects = get(plan(), "objects"), *old = at(objects, 0);
+    CHECK(old && !selected(old) && is(old, "label", "Bath"));
+    uint64_t before = json_stamp(0, plan());
+    objects->child[0] = copy(old);
+    drop(old);
+    CHECK(before == json_stamp(0, plan()));
+    dialog_press(h, 18);
+    CHECK(!IsWindowEnabled(GetDlgItem(h, 18)));
+    dialog_press(h, IDOK);
+    return IDOK;
+}
 static int fixture_report_check(HWND h) {
     HWND list = GetDlgItem(h, 16);
     CHECK(ListView_GetItemCount(list) == 1 && Header_GetItemCount(ListView_GetHeader(list)) == 7);
@@ -11777,6 +11816,10 @@ static void object_report_commands(void) {
     expect_step((DialogStep){210, L"Cabinet Schedule", NULL, cabinet_report_check});
     command(CAB_SCHEDULE);
     CHECK(app.level == 1 && app.sel == last && dist(app.center, xy(last)) < .001);
+    expect_step((DialogStep){210, L"Fixture Schedule", NULL, replace_report_fixture});
+    command(FX_REPORT);
+    CHECK(app.level == 1 && app.sel == last);
+    tub = at(get(p, "objects"), 0);
     expect_step((DialogStep){210, L"Fixture Schedule", NULL, fixture_report_check});
     command(FX_REPORT);
     CHECK(app.level == 0 && app.sel == tub && dist(app.center, xy(tub)) < .001);

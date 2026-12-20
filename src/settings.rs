@@ -4052,13 +4052,13 @@ fn file_details(
 unsafe fn file_information() {
     let doc = app().doc.get();
     let path = DrawingPath::current(&app());
-    let mut table = file_details(
+    let table = file_details(
         unsafe { PlanRef::from_raw(doc.plan) },
         &path,
         unsafe { doc.committed_size() },
         doc.unsaved(),
     );
-    unsafe { show_report(table.as_mut_ptr()) }
+    unsafe { show_owned_report(table) }
 }
 
 #[test]

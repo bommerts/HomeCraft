@@ -2887,10 +2887,10 @@ pub unsafe extern "C" fn mep_command(cmd: i32) -> bool {
     } else if cmd == PIPE_CONNECT || cmd == DUCT_CONNECT {
         connect_dialog(cmd == DUCT_CONNECT);
     } else if cmd == PIPE_SCHEDULE || cmd == DUCT_SCHEDULE {
-        return open_schedule_key(if cmd == DUCT_SCHEDULE {
-            c"hvac-schedule".as_ptr().cast_mut()
+        return show_catalog_schedule(if cmd == DUCT_SCHEDULE {
+            c"hvac-schedule"
         } else {
-            c"plumbing-fixture-schedule".as_ptr().cast_mut()
+            c"plumbing-fixture-schedule"
         });
     } else if cmd == MEP_REMOVE {
         let runs: *mut Json = get(p, c"mepRuns".as_ptr().cast_mut());

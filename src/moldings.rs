@@ -4983,12 +4983,12 @@ pub unsafe extern "C" fn molding_command(cmd: i32) -> bool {
     } else if cmd == MOLD_ROOM_PATH {
         convert_room(selected_room());
     } else if cmd == MOLD_REPORT {
-        let mut table = trim_table(
+        let table = trim_table(
             PlanRef::from_raw(scene_library().data),
             PlanRef::from_raw(plan()),
         );
         if table.view().field(c"rows").count() > 0 {
-            show_report(table.as_mut_ptr());
+            show_owned_report(table);
         } else {
             notice(wide_ptr!("No moldings on this plan."));
         }
