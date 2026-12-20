@@ -2196,7 +2196,7 @@ fn opening_host<'a>(
 
 // Cross a junction only after the pointer is clearly closer to the new
 // stretch. Try the current stretch if the new one is full.
-fn dragged_opening(
+pub(crate) fn dragged_opening(
     p: PlanRef<'_>,
     o: PlanRef<'_>,
     level: &CStr,

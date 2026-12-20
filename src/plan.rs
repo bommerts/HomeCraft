@@ -988,29 +988,38 @@ fn preview_ring(q: &mut Vec<V>, handle: i32, a: V, b: V) {
     }
 }
 
-/* Translucent catalog colors are composited against the paper before GDI drawing. */
-
-unsafe fn symbol_color(s: *mut i8, fallback: u32) -> u32 {
-    let mut r: i32 = 0;
-    let mut g: i32 = 0;
-    let mut b: i32 = 0;
-    let mut opacity: f64 = 0.0;
-    if sscanf(
-        s,
-        c"rgba(%d,%d,%d,%lf)".as_ptr().cast_mut(),
-        &raw mut r,
-        &raw mut g,
-        &raw mut b,
-        &raw mut opacity,
-    ) == 4
-    {
-        opacity = clamp(opacity, 0.0f64, 1.0f64);
-        return (((((round(255.0f64 - ((255 - r) as f64) * opacity) as u8) as i32)
-            | ((((round(255.0f64 - ((255 - g) as f64) * opacity) as u8) as u16) as i32) << 8))
-            as u32)
-            | (((round(255.0f64 - ((255 - b) as f64) * opacity) as u8) as u32) << 16));
+/// Composite catalog RGBA colors over white paper before packing the
+/// three channels in Windows order. Hex colors use the shared parser.
+fn symbol_color(s: &CStr, fallback: u32) -> u32 {
+    fn rgba(s: &[u8]) -> Option<u32> {
+        let mut channels = s.strip_prefix(b"rgba(")?.splitn(4, |&b| b == b',');
+        let mut rgb = [0; 3];
+        for component in &mut rgb {
+            *component = std::str::from_utf8(channels.next()?)
+                .ok()?
+                .trim_start()
+                .parse::<i32>()
+                .ok()?;
+        }
+        let opacity = std::str::from_utf8(channels.next()?).ok()?.trim_start();
+        let end = opacity
+            .find(|c: char| !matches!(c, '+' | '-' | '.' | 'e' | 'E' | '0'..='9'))
+            .unwrap_or(opacity.len());
+        let alpha = opacity.get(..end)?.parse::<f64>().ok()?.clamp(0., 1.);
+        let [red, green, blue] = rgb.map(|v| (255. - (255. - f64::from(v)) * alpha).round() as u8);
+        Some(u32::from_le_bytes([red, green, blue, 0]))
     }
-    return rgb(color(s, fallback));
+    rgba(s.to_bytes()).unwrap_or_else(|| rgb(parse_color(s.to_bytes(), true).unwrap_or(fallback)))
+}
+
+#[test]
+fn catalog_colors_keep_alpha_channel_order_and_clamp_extreme_inputs() {
+    assert_eq!(symbol_color(c"rgba(240, 40, 20, .5)", 0), 0x8a94f8);
+    assert_eq!(symbol_color(c"rgba(1,2,3,1e1)", 0), 0x030201);
+    assert_eq!(symbol_color(c"rgba(3,4,5,-1)", 0), 0xffffff);
+    assert_eq!(symbol_color(c"rgba(-2147483648,260,0,1)", 0), 0x00ff00);
+    assert_eq!(symbol_color(c"rgba(1,,3,.1)", 0x0024ee), 0xee2400);
+    assert_eq!(symbol_color(c"#abc", 0), 0xccbbaa);
 }
 
 struct Canopy {
@@ -1820,196 +1829,135 @@ fn opening_plan(
     }
 }
 
-unsafe fn symbol(d: *mut Draw, w: *mut Json, o: *mut Json) {
-    let mut def: *mut Json = definition(scene_library(), o);
-    // SAFETY: the pass lends the catalog and both placement nodes.
-    let (style, item, wall) = unsafe {
-        (
-            PlanRef::from_raw(def),
-            PlanRef::from_raw(o),
-            PlanRef::from_raw(w),
-        )
-    };
-    let variant = catalog_variant(style, item).as_ptr().cast_mut();
-    let mut prims: *mut Json = get(variant, c"symbol".as_ptr().cast_mut());
-    let plant: *mut Json = get(def, c"plant".as_ptr().cast_mut());
-    if !plant.is_null() && w.is_null() {
-        // SAFETY: the plant is part of this catalog and its icon only
-        // uses the drawing targets held by the current pass.
-        let mut canvas = unsafe { PlanCanvas::bind(&mut *d) };
-        plant_symbol(&mut canvas, item, unsafe { PlanRef::from_raw(plant) });
+fn symbol_style<'a>(definition: PlanRef<'a>, item: PlanRef<'_>) -> PlanRef<'a> {
+    let variant = catalog_variant(definition, item);
+    if variant.has(c"symbol") {
+        variant
+    } else {
+        definition
+    }
+}
+
+fn symbol_arc(primitive: PlanRef<'_>) -> [V; 33] {
+    use std::f64::consts::TAU;
+    let from = primitive.num(c"a0");
+    let mut sweep = primitive.num(c"a1") - from;
+    if sweep.abs() < TAU - 1e-5 {
+        if primitive.flag(c"ccw") && sweep < 0. {
+            sweep += TAU;
+        }
+        if !primitive.flag(c"ccw") && sweep > 0. {
+            sweep -= TAU;
+        }
+    }
+    let center = primitive.point(c"c");
+    let radius = v(primitive.num(c"r"), 0.);
+    std::array::from_fn(|i| add(center, rotate(radius, from + sweep * i as f64 / 32.)))
+}
+
+fn catalog_symbol(canvas: &mut PlanCanvas<'_>, library: PlanRef<'_>, item: PlanRef<'_>) {
+    let definition = catalog_definition(library, item);
+    let plant = definition.field(c"plant");
+    if !plant.is_null() {
+        plant_symbol(canvas, item, plant);
         return;
     }
-    if prims.is_null() {
-        prims = get(def, c"symbol".as_ptr().cast_mut());
-    } else {
-        def = variant;
-    }
+    let style = symbol_style(definition, item);
+    let primitives = style.field(c"symbol");
     let SymbolTransform {
-        center: p,
-        rotation: r,
+        center,
+        rotation,
         sx,
         sy,
-    } = SymbolTransform::read(wall, item, unsafe { PlanRef::from_raw(def) });
-    let axis: V = rotate(v(1.0f64, 0.0f64), r);
-    let normal: V = perp(axis);
-    let mut corners: [V; 4] = [V::default(); 4];
-    footprint(
-        p,
-        r,
-        num(o, c"width".as_ptr().cast_mut()),
-        if !w.is_null() {
-            (num(w, c"thickness".as_ptr().cast_mut()) + 1.0f64 / tool_zoom())
-        } else {
-            num(o, c"depth".as_ptr().cast_mut())
-        },
-        &raw mut corners as *mut V,
-    );
-    if (*d).dc.is_null() || count(prims) == 0 || !w.is_null() {
-        path(
-            d,
-            &corners,
-            true,
-            (if !w.is_null() {
-                ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                    | ((255u8 as u32) << 16))
-            } else {
-                ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16))
-            }),
-            ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32) | ((255u8 as u32) << 16)),
-            1,
-        );
+    } = SymbolTransform::read(PlanRef::empty(), item, style);
+    if !canvas.on_dc() || primitives.count() == 0 {
+        let q = footprint_points(center, rotation, item.num(c"width"), item.num(c"depth"));
+        canvas.closed(&q, OPENING_INK, 0xffffff, 1);
     }
-    if !w.is_null() {
-        if (!(*d).dc.is_null()
-            || ((*d).selecting as i32) != 0
-            || dist((*d).test, p)
-                < num(o, c"width".as_ptr().cast_mut()) * 1.75f64
-                    + 120.0f64
-                    + 16.0f64 / fmax(0.05f64, tool_zoom()))
-        {
-            // SAFETY: this pass lends its outputs to the canvas. The
-            // opening and its host remain live throughout the sketch.
-            let source = unsafe { PlanOpenings::current(PlanRef::from_raw(plan())) };
-            let mut canvas = unsafe { PlanCanvas::bind(&mut *d) };
-            let (item, wall, style) = unsafe {
-                (
-                    PlanRef::from_raw(o),
-                    PlanRef::from_raw(w),
-                    PlanRef::from_raw(def),
-                )
-            };
-            opening_plan(&mut canvas, source, item, wall, style);
-        }
-        return;
-    }
-    if (*d).dc.is_null() {
-        if !get(def, c"electrical".as_ptr().cast_mut()).is_null() {
-            let center: V = device_anchor(o);
-            footprint(center, 0.0f64, 8.0f64, 8.0f64, &raw mut corners as *mut V);
-            path(
-                d,
-                &corners,
-                true,
-                ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-                ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
+    if !canvas.on_dc() {
+        if style.has(c"electrical") {
+            let at = connection_anchor(library, item);
+            canvas.closed(
+                &footprint_points(at, 0., 8., 8.),
+                OPENING_INK,
+                OPENING_INK,
                 1,
             );
         }
         return;
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(prims) {
-            {
-                let a: *mut Json = at(prims, i);
-                let stroke: *mut Json = get(a, c"stroke".as_ptr().cast_mut());
-                let fill: u32 = if (*text(a, c"fill".as_ptr().cast_mut()) as i32) != 0 {
-                    symbol_color(text(a, c"fill".as_ptr().cast_mut()), 16777215u32)
-                } else {
-                    4294967295u32
-                };
-                let line: u32 = if !stroke.is_null() {
-                    symbol_color(text(stroke, c"color".as_ptr().cast_mut()), 2828838u32)
-                } else {
-                    fill
-                };
-                let primitive = PlanRef::from_raw(a);
-                let mut arc = [V::default(); 33];
-                let mut poly;
-                let q = if primitive.is(c"k", c"arc") {
-                    let from = primitive.num(c"a0");
-                    let mut sweep = primitive.num(c"a1") - from;
-                    if sweep.abs() < std::f64::consts::TAU - 1e-5 {
-                        if primitive.flag(c"ccw") && sweep < 0.0 {
-                            sweep += std::f64::consts::TAU;
-                        }
-                        if !primitive.flag(c"ccw") && sweep > 0.0 {
-                            sweep -= std::f64::consts::TAU;
-                        }
-                    }
-                    let center = primitive.point(c"c");
-                    let radius = v(primitive.num(c"r"), 0.0);
-                    for (i, point) in arc.iter_mut().enumerate() {
-                        *point = add(center, rotate(radius, from + sweep * i as f64 / 32.0));
-                    }
-                    &mut arc[..]
-                } else if primitive.is(c"k", c"poly") {
-                    poly = points(get(a, c"pts".as_ptr().cast_mut()));
-                    &mut poly[..]
-                } else if is(a, c"k".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) {
-                    let c: V = pt(a, c"at".as_ptr().cast_mut());
-                    let key = PlanRef::from_raw(o).id();
-                    let label = (*d)
-                        .switches
-                        .as_ref()
-                        .map(|labels| labels.view().text(key))
-                        .filter(|value| !value.is_empty())
-                        .unwrap_or_else(|| primitive.text(c"text"))
-                        .to_owned();
-                    caption(
-                        d,
-                        add(p, add(mul(axis, c.x * sx), mul(normal, c.y * sy))),
-                        label.as_ptr().cast_mut(),
-                        11,
-                        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                            | ((38u8 as u32) << 16)),
-                    );
-                    &mut [][..]
-                } else {
-                    &mut [][..]
-                };
-                for point in q.iter_mut() {
-                    *point = add(p, add(mul(axis, point.x * sx), mul(normal, point.y * sy)));
-                }
-                path(
-                    d,
-                    &q,
-                    flag(a, c"closed".as_ptr().cast_mut()) || fill != u32::MAX,
-                    line,
-                    fill,
-                    1,
-                );
+    let axis = rotate(v(1., 0.), rotation);
+    let normal = perp(axis);
+    let place = |p: V| add(center, add(mul(axis, p.x * sx), mul(normal, p.y * sy)));
+    for primitive in primitives.children() {
+        if primitive.is(c"k", c"text") {
+            let label = canvas
+                .switch_label(item.id())
+                .unwrap_or_else(|| primitive.text(c"text").to_owned());
+            canvas.label(place(primitive.point(c"at")), &label, 11, OPENING_INK);
+            continue;
+        }
+        let color = primitive.text(c"fill");
+        let fill = if color.is_empty() {
+            u32::MAX
+        } else {
+            symbol_color(color, 0xffffff)
+        };
+        let stroke = primitive.field(c"stroke");
+        let line = if stroke.is_null() {
+            fill
+        } else {
+            symbol_color(stroke.text(c"color"), 0x2b2a26)
+        };
+        let closed = primitive.flag(c"closed") || fill != u32::MAX;
+        match primitive.text(c"k").to_bytes() {
+            b"arc" => canvas.path(&symbol_arc(primitive).map(place), closed, line, fill, 1),
+            b"poly" => {
+                let points: Vec<_> = primitive
+                    .field(c"pts")
+                    .children()
+                    .map(|p| place(p.xy()))
+                    .collect();
+                canvas.path(&points, closed, line, fill, 1);
             }
-            i += 1;
+            _ => {}
         }
     }
-    if w.is_null() && (*text(o, c"labelText".as_ptr().cast_mut()) as i32) != 0 {
-        caption(
-            d,
-            add(p, mul(normal, (-18i32 as f64) / tool_zoom())),
-            text(o, c"labelText".as_ptr().cast_mut()),
+    let custom = item.text(c"labelText");
+    if !custom.is_empty() {
+        canvas.label(
+            add(center, mul(normal, -18. / tool_zoom())),
+            custom,
             12,
-            ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
+            OPENING_INK,
         );
-    } else if (*text(o, c"label".as_ptr().cast_mut())) != 0 {
-        caption(
-            d,
-            p,
-            text(o, c"label".as_ptr().cast_mut()),
-            12,
-            ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-        );
+    } else if !item.text(c"label").is_empty() {
+        canvas.label(center, item.text(c"label"), 12, OPENING_INK);
+    }
+}
+
+fn opening_symbol(
+    canvas: &mut PlanCanvas<'_>,
+    source: PlanOpenings<'_>,
+    wall: PlanRef<'_>,
+    item: PlanRef<'_>,
+) {
+    if wall.is_null() {
+        catalog_symbol(canvas, source.library, item);
+        return;
+    }
+    let style = symbol_style(catalog_definition(source.library, item), item);
+    let placement = SymbolTransform::read(wall, item, style);
+    let width = item.num(c"width");
+    let thickness = wall.num(c"thickness") + 1. / tool_zoom();
+    let q = footprint_points(placement.center, placement.rotation, width, thickness);
+    canvas.closed(&q, 0xffffff, 0xffffff, 1);
+    if canvas.on_dc()
+        || canvas.selecting()
+        || dist(canvas.test_position(), placement.center)
+            < width * 1.75 + 120. + 16. / tool_zoom().max(0.05)
+    {
+        opening_plan(canvas, source, item, wall, style);
     }
 }
 
@@ -3045,6 +2993,17 @@ mod canvas {
                 self.0.test
             }
         }
+        pub(super) fn switch_label(&self, key: &CStr) -> Option<CString> {
+            let label = self.0.switches.as_ref()?.view().text(key);
+            (!label.is_empty()).then(|| label.to_owned())
+        }
+
+        pub(super) fn with_selection(&mut self, selected: bool, paint: impl FnOnce(&mut Self)) {
+            let old = std::mem::replace(&mut self.0.selected, selected);
+            paint(self);
+            self.0.selected = old;
+        }
+
         pub(super) fn with_dash(&mut self, dash: i32, paint: impl FnOnce(&mut Self)) {
             let previous = std::mem::replace(&mut self.0.dash, dash);
             paint(self);
@@ -6897,44 +6856,23 @@ unsafe fn living_caption(d: *mut Draw) {
     );
 }
 
-unsafe fn header_lines(d: *mut Draw, ops: *mut Json) {
-    if (*d).dc.is_null() || !visible(plan(), c"opening-headers".as_ptr().cast_mut(), false) {
+/// # Safety
+/// The current editor pass owns the drawing context and samples.
+unsafe fn header_lines(draw: &mut Draw, source: PlanOpenings<'_>) {
+    if draw.dc.is_null() || !layer_visible(source.drawing, c"opening-headers", false) {
         return;
     }
-    owner_layer(d, null_mut::<Json>(), Some(c"opening-headers"));
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(ops) {
-            {
-                let o: *mut Json = at(ops, i);
-                let w: *mut Json = host(plan(), o);
-                if w.is_null() || !here(w) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let u: V = unit(vec(w));
-                let off: V = mul(perp(u), num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64);
-                let center: V = along(w, num(o, c"offset".as_ptr().cast_mut()));
-                let arm: V = mul(u, num(o, c"width".as_ptr().cast_mut()) * 0.5f64);
-                let a: V = sub(center, arm);
-                let b: V = add(center, arm);
-                dashed(
-                    d,
-                    add(a, off),
-                    add(b, off),
-                    ((((0u8 as i32) | (((0u8 as u16) as i32) << 8)) as u32) | ((0u8 as u32) << 16)),
-                );
-                dashed(
-                    d,
-                    sub(a, off),
-                    sub(b, off),
-                    ((((0u8 as i32) | (((0u8 as u16) as i32) << 8)) as u32) | ((0u8 as u32) << 16)),
-                );
-            }
-            i += 1;
-        }
+    // SAFETY: this layer contributes no selectable owner.
+    let mut canvas =
+        unsafe { PlanCanvas::for_owner(draw, PlanRef::empty(), Some(c"opening-headers")) };
+    for (item, wall) in source.items() {
+        let axis = unit(wall.direction());
+        let offset = mul(perp(axis), wall.num(c"thickness") * 0.5);
+        let center = wall.along(item.num(c"offset"));
+        let arm = mul(axis, item.num(c"width") * 0.5);
+        let (a, b) = (sub(center, arm), add(center, arm));
+        canvas.dash(add(a, offset), add(b, offset), 0);
+        canvas.dash(sub(a, offset), sub(b, offset), 0);
     }
 }
 
@@ -7429,40 +7367,81 @@ unsafe fn ceiling_lines(d: *mut Draw) {
     }
 }
 
-unsafe fn opening_symbols(d: *mut Draw, p: *mut Json, ops: *mut Json) {
-    (*d).openings = true;
-    (*d).spans[0] = (*d).obstacles.len() as i32;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(ops) {
-            {
-                let o: *mut Json = at(ops, i);
-                let w: *mut Json = host(p, o);
-                let layer: *mut i8 = if (is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"window".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    c"windows".as_ptr().cast_mut()
-                } else {
-                    c"doors".as_ptr().cast_mut()
-                };
-                if w.is_null() || !here(w) || !object_visible(p, o, layer, false) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                owner_layer(d, o, (!layer.is_null()).then(|| CStr::from_ptr(layer)));
-                symbol(d, w, o);
+/// # Safety
+/// The active plan and output targets are held by this pass. Only
+/// objects on the active floor may own the resulting hit records.
+unsafe fn object_symbols(draw: &mut Draw, library: PlanRef<'_>, drawing: PlanRef<'_>) {
+    let floor = drawing.field(c"levels").at(app().level.get()).id();
+    let objects = drawing.field(c"objects");
+    for item in objects.children() {
+        if !item.is(c"levelId", floor) {
+            continue;
+        }
+        let layer = catalog_definition(library, item).text(c"layer");
+        let fallback = if layer.is_empty() { c"objects" } else { layer };
+        if !item_visible(drawing, c"objects", item, fallback, false) {
+            continue;
+        }
+        // SAFETY: the actual plan row, never a transient variant, is
+        // retained by the drawing pass as the owner of geometry.
+        if !cabinet_spec(library, item).is_null() {
+            let row = item.as_ptr().cast_mut();
+            unsafe {
+                owner(draw, row);
+                cabinet_plan(draw, row);
             }
-            i += 1;
+        } else {
+            let mut canvas = unsafe { PlanCanvas::for_owner(draw, item, None) };
+            catalog_symbol(&mut canvas, library, item);
         }
     }
-    (*d).spans[1] = (*d).obstacles.len() as i32;
-    (*d).openings = false;
+    // Paint labels last so a neighboring symbol cannot obscure the text.
+    for item in objects.children() {
+        let props = item.field(c"props");
+        if !item.is(c"levelId", floor)
+            || !props.flag(c"label")
+            || !item_visible(drawing, c"objects", item, c"plant-labels", false)
+        {
+            continue;
+        }
+        let species = catalog_definition(library, item).field(c"plant");
+        if species.is_null() {
+            continue;
+        }
+        let mut canvas = unsafe { PlanCanvas::for_owner(draw, item, Some(c"plant-labels")) };
+        let height = clamp(round(6. * tool_zoom()), 9., 1024.) as i32;
+        let offset = item.num(c"width").max(item.num(c"depth")) * 0.5
+            + (9. + f64::from(height) * 0.5) / tool_zoom().max(0.02);
+        let at = add(item.xy(), v(0., offset));
+        let custom = props.text(c"labelText");
+        let label = if custom.is_empty() {
+            species.text(c"name")
+        } else {
+            custom
+        };
+        canvas.caption(at, label, height, rgb(3103272), 0., false, false, true, 6);
+    }
+}
+
+/// # Safety
+/// The pass owns its editable outputs. Each hit identity is borrowed
+/// from the active plan, independently of all temporary panel details.
+unsafe fn opening_symbols(draw: &mut Draw, source: PlanOpenings<'_>) {
+    draw.openings = true;
+    draw.spans[0] = draw.obstacles.len() as i32;
+    for (item, wall) in source.items() {
+        let layer = if item.is(c"kind", c"window") {
+            c"windows"
+        } else {
+            c"doors"
+        };
+        if item_visible(source.drawing, c"openings", item, layer, false) {
+            let mut canvas = unsafe { PlanCanvas::for_owner(draw, item, Some(layer)) };
+            opening_symbol(&mut canvas, source, wall, item);
+        }
+    }
+    draw.spans[1] = draw.obstacles.len() as i32;
+    draw.openings = false;
 }
 
 fn note_inside(box_: FrameLabelBox, ring: &[V]) -> bool {
@@ -7763,9 +7742,9 @@ unsafe fn caption_obstacles() -> Draw {
         ..Default::default()
     };
     let p: *mut Json = plan();
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    opening_symbols(&raw mut d, p, ops);
-    opening_labels(&mut d, PlanRef::from_raw(p));
+    let drawing = PlanRef::from_raw(p);
+    opening_symbols(&mut d, PlanOpenings::current(drawing));
+    opening_labels(&mut d, drawing);
     d.selecting = {
         let value = false;
         d.measuring = value;
@@ -9940,8 +9919,6 @@ unsafe fn draw_all(d: *mut Draw) {
     solar_plan(d, true);
     let p: *mut Json = plan();
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
     if !(*d).dc.is_null() {
         {
             let mut i: i32 = 0;
@@ -10360,101 +10337,10 @@ unsafe fn draw_all(d: *mut Draw) {
             i += 1;
         }
     }
-    opening_symbols(d, p, ops);
-    header_lines(d, ops);
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                if !here(o) {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let layer: *mut i8 =
-                    text(definition(scene_library(), o), c"layer".as_ptr().cast_mut());
-                if !object_visible(
-                    p,
-                    o,
-                    if (*layer as i32) != 0 {
-                        layer
-                    } else {
-                        c"objects".as_ptr().cast_mut()
-                    },
-                    false,
-                ) {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                owner(d, o);
-                if !cabinet_type(o).is_null() {
-                    cabinet_plan(d, o);
-                } else {
-                    symbol(d, null_mut::<Json>(), o);
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle5: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                let props: *mut Json = get(o, c"props".as_ptr().cast_mut());
-                if !here(o)
-                    || !flag(props, c"label".as_ptr().cast_mut())
-                    || !object_visible(p, o, c"plant-labels".as_ptr().cast_mut(), false)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle5;
-                    }
-                }
-                let sp: *mut Json =
-                    get(definition(scene_library(), o), c"plant".as_ptr().cast_mut());
-                if sp.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle5;
-                    }
-                }
-                owner_layer(d, o, Some(c"plant-labels"));
-                let height: i32 = clamp(round(6.0f64 * tool_zoom()), 9.0f64, 1024.0f64) as i32;
-                let here0: V = add(
-                    xy(o),
-                    v(
-                        0.0f64,
-                        fmax(
-                            num(o, c"width".as_ptr().cast_mut()),
-                            num(o, c"depth".as_ptr().cast_mut()),
-                        ) * 0.5f64
-                            + (9.0f64 + (height as f64) * 0.5f64) / fmax(0.02f64, tool_zoom()),
-                    ),
-                );
-                styled_caption(
-                    d,
-                    here0,
-                    if (*text(props, c"labelText".as_ptr().cast_mut()) as i32) != 0 {
-                        text(props, c"labelText".as_ptr().cast_mut())
-                    } else {
-                        text(sp, c"name".as_ptr().cast_mut())
-                    },
-                    height,
-                    rgb(3103272u32),
-                    0.0f64,
-                    false,
-                    false,
-                    true,
-                );
-            }
-            i += 1;
-        }
-    }
+    let source = PlanOpenings::current(PlanRef::from_raw(p));
+    opening_symbols(&mut *d, source);
+    header_lines(&mut *d, source);
+    object_symbols(&mut *d, source.library, source.drawing);
     kitchen_plan(d);
     molding_plan(d);
     // Copy the visible outlines before invoking any drawing callbacks.
@@ -11628,43 +11514,62 @@ unsafe fn wall_preview(d: *mut Draw, a: V, b: V) {
     }
 }
 
-unsafe fn preview_supported_items(d: *mut Draw, parent: *mut Json) {
-    if (*id(parent)) == 0 || get(parent, c"catalogId".as_ptr().cast_mut()).is_null() {
+fn preview_supported_items(
+    canvas: &mut PlanCanvas<'_>,
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    parent: PlanRef<'_>,
+) {
+    if parent.id().is_empty() || !parent.has(c"catalogId") {
         return;
     }
-    let objects: *mut Json = get(plan(), c"objects".as_ptr().cast_mut());
-    let selected0: bool = (*d).selected;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                if !is(
-                    get(o, c"host".as_ptr().cast_mut()),
-                    c"id".as_ptr().cast_mut(),
-                    id(parent),
-                ) || !object_visible(plan(), o, default_layer(o), false)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if let Some(mut draft) = unsafe {
-                    preview_on_support(
-                        SurfaceLookup::active(plan()),
-                        PlanRef::from_raw(parent),
-                        PlanRef::from_raw(o),
-                    )
-                } {
-                    (*d).selected = true;
-                    symbol(d, null_mut(), draft.as_mut_ptr());
-                }
-            }
-            i += 1;
+    let lookup = SurfaceLookup {
+        library,
+        loaded: library,
+        plan: drawing,
+    };
+    for item in drawing.field(c"objects").children() {
+        if !item.field(c"host").is(c"id", parent.id()) {
+            continue;
+        }
+        let layer = group_layer_name(library, drawing, c"objects", item);
+        if !item_visible(drawing, c"objects", item, layer, false) {
+            continue;
+        }
+        if let Some(draft) = preview_on_support(lookup, parent, item) {
+            canvas.with_selection(true, |canvas| catalog_symbol(canvas, library, draft.view()));
         }
     }
-    (*d).selected = selected0;
+}
+
+fn preview_opening_move(
+    canvas: &mut PlanCanvas<'_>,
+    source: PlanOpenings<'_>,
+    item: PlanRef<'_>,
+    start: V,
+    end: V,
+    copy: bool,
+) {
+    let Some(mut draft) = item.duplicate() else {
+        return;
+    };
+    let walls = source.drawing.field(c"walls");
+    let target = if copy {
+        let wall = walls.find_id(item.text(c"wallId"));
+        draft.edit().unset(c"id");
+        add(wall.along(item.num(c"offset")), sub(end, start))
+    } else {
+        end
+    };
+    if let Some(position) =
+        dragged_opening(source.drawing, draft.view(), source.floor, target, copy)
+    {
+        position.apply(draft.edit());
+        let wall = walls.find_id(draft.view().text(c"wallId"));
+        canvas.with_selection(true, |canvas| {
+            opening_symbol(canvas, source, wall, draft.view())
+        });
+    }
 }
 
 unsafe fn group_preview(d: *mut Draw, c: V, start: V, end: V) {
@@ -13163,7 +13068,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             );
             if (c.fit as i32) != 0 && !c.draft.is_null() {
                 d.selected = true;
-                symbol(&raw mut d, c.wall, draft);
+                opening_symbol(
+                    &mut PlanCanvas::bind(&mut d),
+                    PlanOpenings::current(drawing),
+                    PlanRef::from_raw(c.wall),
+                    PlanRef::from_raw(draft),
+                );
                 d.selected = false;
             }
             path(
@@ -13501,7 +13411,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                             .field(c"walls")
                             .find_id(draft.view().text(c"wallId"));
                         if !wall.is_null() {
-                            symbol(&mut d, wall.as_ptr().cast_mut(), draft.as_mut_ptr());
+                            opening_symbol(
+                                &mut PlanCanvas::bind(&mut d),
+                                PlanOpenings::current(drawing),
+                                wall,
+                                draft.view(),
+                            );
                         } else {
                             let row = draft.view();
                             let pos = row.xy();
@@ -13512,7 +13427,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                                 row.num(c"depth"),
                             );
                             path(&mut d, &q, true, PALETTE.get().line, u32::MAX, 2);
-                            preview_supported_items(&mut d, draft.as_mut_ptr());
+                            preview_supported_items(
+                                &mut PlanCanvas::bind(&mut d),
+                                library,
+                                drawing,
+                                draft.view(),
+                            );
                             if drag.handle == GRIP_ROTATE {
                                 dashed(&mut d, pos, b, PALETTE.get().line);
                             } else {
@@ -13566,7 +13486,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     if let Some(mut draft) = item.duplicate() {
                         mount.apply(draft.edit());
                         d.selected = true;
-                        symbol(&raw mut d, null_mut(), draft.as_mut_ptr());
+                        catalog_symbol(&mut PlanCanvas::bind(&mut d), library, draft.view());
                         d.selected = false;
                     }
                 }
@@ -13579,31 +13499,21 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     region_linework(&raw mut d, w, draft, PALETTE.get().line);
                 }
                 drop(draft);
-            } else if !get(app().sel.get(), c"wallId".as_ptr().cast_mut()).is_null()
-                && find_id(
-                    get(plan(), c"openings".as_ptr().cast_mut()),
-                    id(app().sel.get()),
-                ) == app().sel.get()
+            } else if selected_item.has(c"wallId")
+                && !selected_item.is_null()
+                && drawing
+                    .field(c"openings")
+                    .find_id(selected_item.id())
+                    .same_node(selected_item)
             {
-                let draft: *mut Json = copy(app().sel.get());
-                let w: *mut Json = host(plan(), draft);
-                let target: V = if (app().drag_copy.get() as i32) != 0 {
-                    add(
-                        along(w, num(draft, c"offset".as_ptr().cast_mut())),
-                        sub(b, a),
-                    )
-                } else {
-                    b
-                };
-                if app().drag_copy.get() {
-                    unset(draft, c"id".as_ptr().cast_mut());
-                }
-                if move_opening(draft, target, app().drag_copy.get()) {
-                    d.selected = true;
-                    symbol(&raw mut d, host(plan(), draft), draft);
-                    d.selected = false;
-                }
-                drop(draft);
+                preview_opening_move(
+                    &mut PlanCanvas::bind(&mut d),
+                    PlanOpenings::current(drawing),
+                    selected_item,
+                    a,
+                    b,
+                    app().drag_copy.get(),
+                );
             } else if !get(app().sel.get(), c"at".as_ptr().cast_mut()).is_null()
                 && room_index(app().sel.get()) >= 0
                 && !automatic_room(app().sel.get())
@@ -13683,28 +13593,29 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     2,
                 );
                 if fits {
-                    preview_supported_items(&raw mut d, draft);
+                    preview_supported_items(
+                        &mut PlanCanvas::bind(&mut d),
+                        library,
+                        drawing,
+                        PlanRef::from_raw(draft),
+                    );
                 }
                 drop(draft);
-            } else if !get(app().sel.get(), c"width".as_ptr().cast_mut()).is_null()
-                && !get(app().sel.get(), c"x".as_ptr().cast_mut()).is_null()
-            {
-                let mut q: [V; 4] = [V::default(); 4];
-                footprint(
-                    add(xy(app().sel.get()), sub(b, a)),
-                    num(app().sel.get(), c"rotation".as_ptr().cast_mut()),
-                    num(app().sel.get(), c"width".as_ptr().cast_mut()),
-                    num(app().sel.get(), c"depth".as_ptr().cast_mut()),
-                    &raw mut q as *mut V,
+            } else if selected_item.has(c"width") && selected_item.has(c"x") {
+                let at = add(selected_item.xy(), sub(b, a));
+                let q = footprint_points(
+                    at,
+                    selected_item.num(c"rotation"),
+                    selected_item.num(c"width"),
+                    selected_item.num(c"depth"),
                 );
-                path(&raw mut d, &q, true, PALETTE.get().line, 4294967295u32, 2);
-                if !app().drag_copy.get()
-                    && !get(app().sel.get(), c"catalogId".as_ptr().cast_mut()).is_null()
-                {
-                    let draft: *mut Json = copy(app().sel.get());
-                    setxy(draft, add(xy(draft), sub(b, a)));
-                    preview_supported_items(&raw mut d, draft);
-                    drop(draft);
+                let mut canvas = PlanCanvas::bind(&mut d);
+                canvas.closed(&q, PALETTE.get().line, u32::MAX, 2);
+                if !app().drag_copy.get() && selected_item.has(c"catalogId") {
+                    if let Some(mut draft) = selected_item.duplicate() {
+                        draft.edit().set_xy(at);
+                        preview_supported_items(&mut canvas, library, drawing, draft.view());
+                    }
                 }
             } else if !get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null()
                 || !get(app().sel.get(), c"g".as_ptr().cast_mut()).is_null()
@@ -13981,9 +13892,9 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         if (app().variant.get() >= EL_OUTLET && app().variant.get() <= EL_ADD_LIGHT)
             || !get(app().item.get(), c"electrical".as_ptr().cast_mut()).is_null()
         {
-            if let Some(mut preview) = editor_device(app().mouse.get(), true) {
+            if let Some(preview) = editor_device(app().mouse.get(), true) {
                 d.selected = true;
-                symbol(&raw mut d, null_mut(), preview.as_mut_ptr());
+                catalog_symbol(&mut PlanCanvas::bind(&mut d), library, preview.view());
             }
             return;
         }
