@@ -1,12 +1,12 @@
 use crate::*;
 use std::collections::HashMap;
-#[repr(C)]
+use std::ffi::CStr;
 #[derive(Copy, Clone, Default)]
 struct Border {
     pub a: V,
     pub b: V,
-    pub wall: *mut Json,
-    pub line: *mut Json,
+    wall: Option<i32>,
+    line: Option<i32>,
     pub upper: bool,
     pub gable: bool,
     pub used: bool,
@@ -128,7 +128,8 @@ fn plan_borders(
     let walls: HashMap<_, _> = drawing
         .field(c"walls")
         .children()
-        .map(|wall| (wall.as_ptr().cast_mut(), wall))
+        .enumerate()
+        .map(|(i, wall)| (wall.as_ptr().cast_mut(), (i as i32, wall)))
         .collect();
     graph
         .edges()
@@ -138,7 +139,7 @@ fn plan_borders(
             if left == inside(edge.right) {
                 return None;
             }
-            let wall = *walls.get(&edge.wall)?;
+            let (index, wall) = *walls.get(&edge.wall)?;
             let (a, b) = if left {
                 (edge.a, edge.b)
             } else {
@@ -149,7 +150,7 @@ fn plan_borders(
             Some(Border {
                 a,
                 b,
-                wall: edge.wall,
+                wall: Some(index),
                 upper,
                 bearing: round(h * 1000.) / 1000.,
                 forward: dot(unit(sub(b, a)), wall.direction()) > 0.,
@@ -224,7 +225,7 @@ fn footprint_borders(
 fn gable_bumps(drawing: PlanRef<'_>, level: PlanRef<'_>, all: &mut Boundary) {
     // Added gables can share the original bearing wall, but never each other.
     let original = all.edge.len();
-    for line in drawing.field(c"gableLines").children() {
+    for (index, line) in drawing.field(c"gableLines").children().enumerate() {
         if !line.is(c"levelId", level.id()) {
             continue;
         }
@@ -274,11 +275,7 @@ fn gable_bumps(drawing: PlanRef<'_>, level: PlanRef<'_>, all: &mut Boundary) {
                 Border {
                     a: q[k],
                     b: q[(k + 1) % q.len()],
-                    line: if k == 3 {
-                        null_mut()
-                    } else {
-                        line.as_ptr().cast_mut()
-                    },
+                    line: (k != 3).then_some(index as i32),
                     gable: k == 1 && !alcove,
                     line_depth: best,
                     bearing,
@@ -379,103 +376,82 @@ fn difference(all: &Boundary, result: &mut Boundary) -> bool {
     true
 }
 
-/* Merge collinear neighbours and fold small or narrow alcoves in the first
-`n` borders of `loop_`. Returns the new count. Needs `n <= loop_.len()`. */
-unsafe fn clean_loop(loop_: &mut [Border], mut n: i32, s: *mut Json) -> i32 {
-    let alcove: f64 = number(s, c"roofMinAlcove".as_ptr().cast_mut(), 24.0f64);
-    {
-        let mut i: i32 = 0;
-        while i < n && n > 3 {
-            let j: i32 = (i + 1) % n;
-            let a: Border = loop_[i as usize];
-            let b: Border = loop_[j as usize];
-            if dot(edge_dir(a), edge_dir(b)) > 0.999999f64
-                && (a.upper as i32) == (b.upper as i32)
-                && (a.gable as i32) == (b.gable as i32)
-            {
-                let mut joined: Border = if dist(a.a, a.b) >= dist(b.a, b.b) {
-                    a
-                } else {
-                    b
-                };
-                joined.a = a.a;
-                joined.b = b.b;
-                loop_[i as usize] = joined;
-                loop_.copy_within((j + 1) as usize..n as usize, j as usize);
-                n -= 1;
-                i = 0;
-            } else {
-                i += 1;
-            }
+impl Border {
+    // Only wall options can change as we build the rings. The wall and
+    // gable arrays keep their order throughout a level.
+    fn wall(self, drawing: PlanRef<'_>) -> PlanRef<'_> {
+        self.wall
+            .map_or_else(PlanRef::empty, |i| drawing.field(c"walls").at(i))
+    }
+    fn line(self, drawing: PlanRef<'_>) -> PlanRef<'_> {
+        self.line
+            .map_or_else(PlanRef::empty, |i| drawing.field(c"gableLines").at(i))
+    }
+    fn joined(self, last: Self) -> Self {
+        let longer = if dist(self.a, self.b) >= dist(last.a, last.b) {
+            self
+        } else {
+            last
+        };
+        Self {
+            a: self.a,
+            b: last.b,
+            ..longer
         }
     }
-    if !s.is_null() && n >= 8 {
+}
+
+fn clean_loop(ring: &mut Vec<Border>, drawing: PlanRef<'_>) {
+    let mut i = 0;
+    while ring.len() > 3 && i < ring.len() {
+        let j = (i + 1) % ring.len();
+        let (a, b) = (ring[i], ring[j]);
+        if dot(edge_dir(a), edge_dir(b)) > 0.999999 && a.upper == b.upper && a.gable == b.gable {
+            ring[i] = a.joined(b);
+            ring.remove(j);
+            i = 0;
+        } else {
+            i += 1;
+        }
+    }
+    let settings = drawing.settings();
+    if settings.is_null() {
+        return;
+    }
+    let min_size = settings.number(c"roofMinAlcove", 24.);
+    let overhang = |edge| build_edge(edge, drawing, PlanRef::empty(), false).overhang;
+    i = 0;
+    while ring.len() >= 8 && i < ring.len() {
+        let n = ring.len();
+        let [a, b, c, d, e] = std::array::from_fn(|j| ring[(i + j) % n]);
+        if a.upper
+            || b.upper
+            || c.upper
+            || d.upper
+            || e.upper
+            || b.line.is_some()
+            || c.line.is_some()
+            || d.line.is_some()
+            || cross(edge_dir(a), edge_dir(b)) < 0.99
+            || dot(edge_dir(a), edge_dir(c)) < 0.99999
+            || dot(edge_dir(b), edge_dir(d)) > -0.99999
+            || dot(edge_dir(a), edge_dir(e)) < 0.99999
+            || fabs(cross(edge_dir(a), sub(e.a, a.a))) > 0.5
         {
-            let mut i: i32 = 0;
-            'cycle2: while i < n {
-                {
-                    let a: Border = loop_[i as usize];
-                    let b: Border = loop_[((i + 1) % n) as usize];
-                    let c: Border = loop_[((i + 2) % n) as usize];
-                    let d: Border = loop_[((i + 3) % n) as usize];
-                    let e: Border = loop_[((i + 4) % n) as usize];
-                    if ((a.upper as i32) != 0
-                        || (b.upper as i32) != 0
-                        || (c.upper as i32) != 0
-                        || (d.upper as i32) != 0
-                        || (e.upper as i32) != 0
-                        || !b.line.is_null()
-                        || !c.line.is_null()
-                        || !d.line.is_null()
-                        || cross(edge_dir(a), edge_dir(b)) < 0.99f64
-                        || dot(edge_dir(a), edge_dir(c)) < 0.99999f64
-                        || dot(edge_dir(b), edge_dir(d)) > (-0.99999f64)
-                        || dot(edge_dir(a), edge_dir(e)) < 0.99999f64
-                        || fabs(cross(edge_dir(a), sub(e.a, a.a))) > 0.5f64)
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    let width: f64 = dist(c.a, c.b);
-                    let small: bool =
-                        width < alcove && fmax(dist(b.a, b.b), dist(d.a, d.b)) < alcove;
-                    if !small
-                        && width
-                            >= build_edge(b, null_mut::<Json>(), s, false).overhang
-                                + build_edge(d, null_mut::<Json>(), s, false).overhang
-                                + 1.0f64
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    let mut tmp: Vec<Border> = Vec::with_capacity(n as usize);
-                    let mut joined: Border = if dist(a.a, a.b) >= dist(e.a, e.b) {
-                        a
-                    } else {
-                        e
-                    };
-                    joined.a = a.a;
-                    joined.b = e.b;
-                    tmp.push(joined);
-                    for j in 1..n - 4 {
-                        tmp.push(loop_[((i + 4 + j) % n) as usize]);
-                    }
-                    n -= 4;
-                    loop_[..n as usize].copy_from_slice(&tmp);
-                    i = -1i32;
-                    if n < 8 {
-                        break 'cycle2;
-                    }
-                }
-                i += 1;
-            }
+            i += 1;
+            continue;
         }
+        let width = dist(c.a, c.b);
+        let small = width < min_size && fmax(dist(b.a, b.b), dist(d.a, d.b)) < min_size;
+        if !small && width >= overhang(b) + overhang(d) + 1. {
+            i += 1;
+            continue;
+        }
+        ring.rotate_left(i);
+        ring[0] = a.joined(e);
+        ring.drain(1..5);
+        i = 0;
     }
-    return n;
 }
 
 fn rise_allowance(s: PlanRef<'_>) -> f64 {
@@ -510,307 +486,237 @@ unsafe fn roof_cover(s: *mut Json, pitch: f64) -> *mut i8 {
     });
 }
 
-unsafe fn set_style(loop_: *mut Border, n: i32, style: *mut i8, s: *mut Json, source: &Boundary) {
-    if style.is_null() || strcmp(style, c"keep".as_ptr().cast_mut()) == 0 {
-        return;
-    }
-    let mut high: i32 = 0;
-    let mut max: f64 = 0.0f64;
-    let mut b: Bounds = Bounds::default();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                let e: Border = *loop_.offset(i as isize);
-                include(&raw mut b, e.a);
-                if (e.upper as i32) != 0 || e.wall.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let v0: f64 =
-                    dist(e.a, e.b) * ((if edge_dir(e).x > 0.7f64 { 2 } else { 1 }) as f64);
-                if v0 > max {
-                    max = v0;
-                    high = i;
-                }
-            }
-            i += 1;
+struct RoofStyle<'a> {
+    name: &'a CStr,
+    high: V,
+    half: f64,
+    pitch: f64,
+    depth: f64,
+}
+
+impl<'a> RoofStyle<'a> {
+    fn new(ring: &[Border], name: &'a CStr, settings: PlanRef<'_>) -> Option<Self> {
+        if name == c"keep" {
+            return None;
         }
-    }
-    let half: f64 = fmin(b.hi.x - b.lo.x, b.hi.y - b.lo.y) * 0.5f64;
-    let pitch: f64 = number(s, c"roofPitch".as_ptr().cast_mut(), 6.0f64);
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < n {
-            {
-                let a: Border = *loop_.offset((((i + n) - 1) % n) as isize);
-                let e: Border = *loop_.offset(i as isize);
-                let next: Border = *loop_.offset(((i + 1) % n) as isize);
-                let wall: *mut Json = e.wall;
-                if wall.is_null() || (e.upper as i32) != 0 {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let d: V = edge_dir(e);
-                let before: V = edge_dir(a);
-                let after: V = edge_dir(next);
-                let length0: f64 = dist(e.a, e.b);
-                let other: f64 = fmax(dist(a.a, a.b), dist(next.a, next.b));
-                let end: bool = cross(before, d) > 0.5f64
-                    && cross(d, after) > 0.5f64
-                    && dot(before, after) < (-0.95f64)
-                    && (length0 < other - 0.5f64
-                        || (fabs(length0 - other) <= 0.5f64 && fabs(d.y) > fabs(d.x)));
-                let r: *mut Json = node(OBJECT);
-                let h: f64 = (if e.bearing > 0.0f64 {
-                    e.bearing
-                } else {
-                    num(wall, c"height".as_ptr().cast_mut())
-                }) + square_depth(PlanRef::from_raw(s), pitch);
-                if strcmp(style, c"flat".as_ptr().cast_mut()) == 0 {
-                    setnum(r, c"pitch".as_ptr().cast_mut(), 0.0f64);
-                } else if strcmp(style, c"shed".as_ptr().cast_mut()) == 0 {
-                    let highdir: V = edge_dir(*loop_.offset(high as isize));
-                    if fabs(cross(d, highdir)) >= 0.1f64 {
-                        setbool(r, c"gable".as_ptr().cast_mut(), true);
-                    } else if dot(d, highdir) > 0.9f64 {
-                        setbool(r, c"shedHigh".as_ptr().cast_mut(), true);
-                    } else {
-                        setnum(r, c"pitch".as_ptr().cast_mut(), pitch);
-                    }
-                } else if strcmp(style, c"dutch".as_ptr().cast_mut()) == 0 && (end as i32) != 0 {
-                    setbool(r, c"dutch".as_ptr().cast_mut(), true);
-                    setnum(
-                        r,
-                        c"upperStart".as_ptr().cast_mut(),
-                        round(h + (fmin(half * 0.4f64, 72.0f64) * pitch) / 12.0f64),
-                    );
-                } else if (end as i32) != 0
-                    && (strcmp(style, c"gable".as_ptr().cast_mut()) == 0
-                        || strcmp(style, c"saltbox".as_ptr().cast_mut()) == 0
-                        || strcmp(style, c"gambrel".as_ptr().cast_mut()) == 0)
-                {
-                    setbool(r, c"gable".as_ptr().cast_mut(), true);
-                } else if strcmp(style, c"gambrel".as_ptr().cast_mut()) == 0
-                    || strcmp(style, c"mansard".as_ptr().cast_mut()) == 0
-                {
-                    let mansard: bool = strcmp(style, c"mansard".as_ptr().cast_mut()) == 0;
-                    let lower: f64 = if (mansard as i32) != 0 {
-                        24.0f64
-                    } else {
-                        clamp(pitch * 3.0f64, 16.0f64, 24.0f64)
-                    };
-                    setnum(r, c"pitch".as_ptr().cast_mut(), lower);
-                    setnum(
-                        r,
-                        c"upperPitch".as_ptr().cast_mut(),
-                        if (mansard as i32) != 0 {
-                            fmin(4.0f64, pitch)
-                        } else {
-                            pitch
-                        },
-                    );
-                    setnum(
-                        r,
-                        c"upperStart".as_ptr().cast_mut(),
-                        round(
-                            h + ((if (mansard as i32) != 0 {
-                                clamp(half * 0.2f64, 18.0f64, 48.0f64)
-                            } else {
-                                fmax(24.0f64, half * 0.3f64)
-                            }) * lower)
-                                / 12.0f64,
-                        ),
-                    );
-                } else if strcmp(style, c"saltbox".as_ptr().cast_mut()) == 0 {
-                    setnum(
-                        r,
-                        c"pitch".as_ptr().cast_mut(),
-                        if d.x < (-0.5f64) {
-                            fmin(24.0f64, pitch * 2.0f64)
-                        } else {
-                            pitch
-                        },
-                    );
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle3: while j < source.edge.len() as i32 {
-                        {
-                            let part: Border = (*source).edge[j as usize];
-                            if part.wall.is_null()
-                                || (part.upper as i32) != 0
-                                || fabs(cross(edge_dir(part), d)) > 0.002f64
-                                || fabs(cross(d, sub(part.a, e.a))) > 0.5f64
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let a0: f64 = dot(d, sub(part.a, e.a));
-                            let b0: f64 = dot(d, sub(part.b, e.a));
-                            if fmin(length0, fmax(a0, b0)) - fmax(0.0f64, fmin(a0, b0)) < 0.01f64 {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let knee: bool = flag(
-                                get(part.wall, c"roof".as_ptr().cast_mut()),
-                                c"knee".as_ptr().cast_mut(),
-                            );
-                            if count(r) != 0 || (knee as i32) != 0 {
-                                let item: *mut Json =
-                                    put(part.wall, c"roof".as_ptr().cast_mut(), copy(r));
-                                if knee {
-                                    setbool(item, c"knee".as_ptr().cast_mut(), true);
-                                }
-                            } else {
-                                unset(part.wall, c"roof".as_ptr().cast_mut());
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                drop(r);
+        let mut high = *ring.first()?;
+        let mut longest = 0.;
+        let mut bounds = Bounds::default();
+        for &edge in ring {
+            grow(&mut bounds, edge.a);
+            if edge.upper || edge.wall.is_none() {
+                continue;
             }
-            i += 1;
+            let score = dist(edge.a, edge.b) * if edge_dir(edge).x > 0.7 { 2. } else { 1. };
+            if score > longest {
+                longest = score;
+                high = edge;
+            }
+        }
+        let span = sub(bounds.hi, bounds.lo);
+        let pitch = settings.number(c"roofPitch", 6.);
+        Some(Self {
+            name,
+            high: edge_dir(high),
+            half: fmin(span.x, span.y) * 0.5,
+            pitch,
+            depth: square_depth(settings, pitch),
+        })
+    }
+
+    fn options(&self, prev: Border, edge: Border, next: Border, wall: PlanRef<'_>) -> json::Owned {
+        let d = edge_dir(edge);
+        let before = edge_dir(prev);
+        let after = edge_dir(next);
+        let length = dist(edge.a, edge.b);
+        let other = fmax(dist(prev.a, prev.b), dist(next.a, next.b));
+        let end = cross(before, d) > 0.5
+            && cross(d, after) > 0.5
+            && dot(before, after) < -0.95
+            && (length < other - 0.5 || (fabs(length - other) <= 0.5 && fabs(d.y) > fabs(d.x)));
+        let h = if edge.bearing > 0. {
+            edge.bearing
+        } else {
+            wall.num(c"height")
+        } + self.depth;
+        let mut options = json::Owned::empty_object();
+        let mut r = options.edit();
+        let pitch = self.pitch;
+        match self.name.to_bytes() {
+            b"flat" => r.set_number(c"pitch", 0.),
+            b"shed" => {
+                if fabs(cross(d, self.high)) >= 0.1 {
+                    r.set_flag(c"gable", true);
+                } else if dot(d, self.high) > 0.9 {
+                    r.set_flag(c"shedHigh", true);
+                } else {
+                    r.set_number(c"pitch", pitch);
+                }
+            }
+            b"dutch" if end => {
+                r.set_flag(c"dutch", true);
+                r.set_number(
+                    c"upperStart",
+                    round(h + fmin(self.half * 0.4, 72.) * pitch / 12.),
+                );
+            }
+            b"gable" | b"saltbox" | b"gambrel" if end => r.set_flag(c"gable", true),
+            b"gambrel" | b"mansard" => {
+                let mansard = self.name == c"mansard";
+                let lower = if mansard {
+                    24.
+                } else {
+                    clamp(pitch * 3., 16., 24.)
+                };
+                let run = if mansard {
+                    clamp(self.half * 0.2, 18., 48.)
+                } else {
+                    fmax(24., self.half * 0.3)
+                };
+                r.set_number(c"pitch", lower);
+                r.set_number(c"upperPitch", if mansard { fmin(4., pitch) } else { pitch });
+                r.set_number(c"upperStart", round(h + run * lower / 12.));
+            }
+            b"saltbox" => r.set_number(
+                c"pitch",
+                if d.x < -0.5 {
+                    fmin(24., pitch * 2.)
+                } else {
+                    pitch
+                },
+            ),
+            _ => {}
+        }
+        options
+    }
+}
+
+fn set_style(mut drawing: PlanEdit<'_>, ring: &[Border], name: &CStr, source: &Boundary) {
+    let (mut walls, settings) = drawing.field_with(c"walls", c"settings");
+    let Some(style) = RoofStyle::new(ring, name, settings) else {
+        return;
+    };
+    let n = ring.len();
+    for (i, &edge) in ring.iter().enumerate() {
+        let Some(index) = edge.wall.filter(|_| !edge.upper) else {
+            continue;
+        };
+        let options = style.options(
+            ring[(i + n - 1) % n],
+            edge,
+            ring[(i + 1) % n],
+            walls.view().at(index),
+        );
+        let d = edge_dir(edge);
+        let length = dist(edge.a, edge.b);
+        // One simplified edge may cover several original wall segments.
+        for &part in &source.edge {
+            let Some(index) = part.wall else {
+                continue;
+            };
+            if part.upper
+                || fabs(cross(edge_dir(part), d)) > 0.002
+                || fabs(cross(d, sub(part.a, edge.a))) > 0.5
+            {
+                continue;
+            }
+            let a = dot(d, sub(part.a, edge.a));
+            let b = dot(d, sub(part.b, edge.a));
+            if fmin(length, fmax(a, b)) - fmax(0., fmin(a, b)) < 0.01 {
+                continue;
+            }
+            let mut wall = walls.at(index);
+            let knee = wall.view().field(c"roof").flag(c"knee");
+            if options.view().count() != 0 || knee {
+                if let Some(mut value) = options.view().duplicate() {
+                    if knee {
+                        value.edit().set_flag(c"knee", true);
+                    }
+                    wall.replace(c"roof", value);
+                }
+            } else {
+                wall.unset(c"roof");
+            }
         }
     }
 }
 
-unsafe fn build_edge(edge: Border, level: *mut Json, s: *mut Json, plain: bool) -> RoofEdge {
-    let w: *mut Json = edge.wall;
-    let r: *mut Json = (if (plain as i32) != 0 {
-        null_mut::<Json>()
+fn build_edge(edge: Border, drawing: PlanRef<'_>, level: PlanRef<'_>, plain: bool) -> RoofEdge {
+    let s = drawing.settings();
+    let wall = edge.wall(drawing);
+    let line = edge.line(drawing);
+    let options = if plain {
+        PlanRef::empty()
+    } else if line.is_null() {
+        wall.field(c"roof")
     } else {
-        (if !edge.line.is_null() {
-            edge.line
-        } else {
-            get(w, c"roof".as_ptr().cast_mut())
-        })
-    });
-    let pitch: f64 = clamp(
-        number(s, c"roofPitch".as_ptr().cast_mut(), 6.0f64),
-        0.0f64,
-        120.0f64,
-    );
-    let rail: bool = (is(
-        w,
-        c"kind".as_ptr().cast_mut(),
-        c"deck-railing".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"railing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    let mut h: f64 = if (rail as i32) != 0 {
-        num(level, c"height".as_ptr().cast_mut())
-    } else {
-        number(
-            w,
-            c"height".as_ptr().cast_mut(),
-            num(level, c"height".as_ptr().cast_mut()),
-        )
+        line
     };
-    if !rail && edge.bearing > 0.0f64 {
-        h = edge.bearing;
-    }
-    if edge.upper {
-        h = num(level, c"height".as_ptr().cast_mut());
-    }
-    let gable: bool =
-        !plain && ((flag(r, c"gable".as_ptr().cast_mut()) as i32) != 0 || (edge.gable as i32) != 0);
-    let mut result: RoofEdge = RoofEdge {
+    let pitch = clamp(s.number(c"roofPitch", 6.), 0., 120.);
+    let rail = wall.is(c"kind", c"deck-railing") || wall.is(c"kind", c"railing");
+    let height = if rail || edge.upper {
+        level.num(c"height")
+    } else if edge.bearing > 0. {
+        edge.bearing
+    } else {
+        wall.number(c"height", level.num(c"height"))
+    };
+    let gable = !plain && (options.flag(c"gable") || edge.gable);
+    let elevation = level.num(c"elevation");
+    let mut result = RoofEdge {
         a: edge.a,
         b: edge.b,
-        wall: if !w.is_null() { w } else { edge.line },
-        base: num(level, c"elevation".as_ptr().cast_mut())
-            + h
-            + square_depth(PlanRef::from_raw(s), pitch)
-            + rise_allowance(PlanRef::from_raw(s)),
-        pitch: clamp(
-            number(r, c"pitch".as_ptr().cast_mut(), pitch),
-            0.0f64,
-            120.0f64,
-        ),
-        fixed: (edge.upper as i32) != 0
-            || (gable as i32) != 0
-            || (flag(r, c"shedHigh".as_ptr().cast_mut()) as i32) != 0,
+        wall: if wall.is_null() { line } else { wall }.as_ptr().cast_mut(),
+        base: elevation + height + square_depth(s, pitch) + rise_allowance(s),
+        pitch: clamp(options.number(c"pitch", pitch), 0., 120.),
+        fixed: edge.upper || gable || options.flag(c"shedHigh"),
         abut: edge.upper,
         ..Default::default()
     };
-    let eave: f64 = number(s, c"eaveOverhang".as_ptr().cast_mut(), 18.0f64);
+    let eave = s.number(c"eaveOverhang", 18.);
+    let gable_overhang = s.number(c"gableOverhang", 12.);
+    let overhang = |value| {
+        if line.is_null() {
+            options.number(c"overhang", value)
+        } else {
+            value
+        }
+    };
     if result.fixed {
-        result.overhang = if (edge.upper as i32) != 0 {
-            0.0f64
+        result.overhang = if edge.upper {
+            0.
         } else {
-            number(
-                r,
-                c"overhang".as_ptr().cast_mut(),
-                if (gable as i32) != 0 {
-                    number(s, c"gableOverhang".as_ptr().cast_mut(), 12.0f64)
-                } else {
-                    eave
-                },
-            )
+            options.number(c"overhang", if gable { gable_overhang } else { eave })
         };
-    } else if !flag(s, c"roofSameEaves".as_ptr().cast_mut())
-        && (option(s, c"roofSameHeight".as_ptr().cast_mut(), true) as i32) != 0
-    {
-        let factor: f64 = if result.pitch > 0.01f64 && pitch > 0.01f64 {
-            clamp(pitch / result.pitch, 0.25f64, 2.0f64)
+    } else if !s.flag(c"roofSameEaves") && s.option(c"roofSameHeight", true) {
+        let factor = if result.pitch > 0.01 && pitch > 0.01 {
+            clamp(pitch / result.pitch, 0.25, 2.)
         } else {
-            1.0f64
+            1.
         };
-        result.overhang = if !edge.line.is_null() {
-            (eave * factor)
-        } else {
-            number(r, c"overhang".as_ptr().cast_mut(), eave * factor)
-        };
+        result.overhang = overhang(eave * factor);
     } else {
-        result.overhang = if !edge.line.is_null() {
-            eave
-        } else {
-            number(r, c"overhang".as_ptr().cast_mut(), eave)
-        };
-        result.base += (result.pitch * result.overhang - pitch * eave) / 12.0f64;
+        result.overhang = overhang(eave);
+        result.base += (result.pitch * result.overhang - pitch * eave) / 12.;
     }
-    if !plain && !edge.line.is_null() && (edge.gable as i32) != 0 {
-        result.overhang = number(
-            edge.line,
-            c"overhang".as_ptr().cast_mut(),
-            fmax(
-                number(s, c"gableOverhang".as_ptr().cast_mut(), 12.0f64),
-                eave - edge.line_depth,
-            ),
-        );
+    if !plain && !line.is_null() && edge.gable {
+        result.overhang = line.number(c"overhang", fmax(gable_overhang, eave - edge.line_depth));
     }
-    if !edge.upper
-        && ((flag(r, c"dutch".as_ptr().cast_mut()) as i32) != 0
-            || num(r, c"upperPitch".as_ptr().cast_mut()) > 0.0f64)
-    {
-        result.change = num(level, c"elevation".as_ptr().cast_mut())
-            + number(r, c"upperStart".as_ptr().cast_mut(), h + 36.0f64);
-        result.upper = if (flag(r, c"dutch".as_ptr().cast_mut()) as i32) != 0 {
-            0.0f64
+    let dutch = options.flag(c"dutch");
+    if !edge.upper && (dutch || options.num(c"upperPitch") > 0.) {
+        result.change = elevation + options.number(c"upperStart", height + 36.);
+        result.upper = if dutch {
+            0.
         } else {
-            clamp(num(r, c"upperPitch".as_ptr().cast_mut()), 0.0f64, 120.0f64)
+            clamp(options.num(c"upperPitch"), 0., 120.)
         };
     }
-    return result;
+    result
 }
 
 /* One region being built. `edges` never holds more than ROOF_EDGES items. */
-struct Draft {
+struct Draft<'a> {
+    drawing: PlanRef<'a>,
     pub level: *mut Json,
     pub s: *mut Json,
     pub out: *mut Json,
@@ -1376,360 +1282,195 @@ unsafe fn make_returns(d: *mut Draft, n: i32) {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
 struct Extension {
-    pub run: *mut Border,
-    pub n: i32,
-    pub keep: bool,
-}
-unsafe fn bay_mode(e: Border) -> *mut i8 {
-    return text(
-        get(e.wall, c"roof".as_ptr().cast_mut()),
-        c"bayRoof".as_ptr().cast_mut(),
-    );
+    run: Vec<Border>,
+    keep: bool,
 }
 
-unsafe fn collapse_bays(ring: *mut Border, mut n: i32, out: *mut Extension, nr: *mut i32) -> i32 {
-    {
-        let mut guard: i32 = 0;
-        'cycle1: while guard < 24 && n >= 6 {
-            {
-                let mut found: bool = false;
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < n {
-                        {
-                            let mode: *mut i8 = bay_mode(*ring.offset(i as isize));
-                            let mut cnt: i32 = 0;
-                            let before: Border = *ring.offset((((i + n) - 1) % n) as isize);
-                            if (*mode as i32) != 0 && (*bay_mode(before)) == 0 {
-                                while (cnt < n - 2
-                                    && (*bay_mode(*ring.offset(((i + cnt) % n) as isize)) as i32)
-                                        != 0)
-                                {
-                                    cnt += 1;
-                                }
-                            } else if ((flag(
-                                get(
-                                    (*ring.offset(((i + 1) % n) as isize)).wall,
-                                    c"roof".as_ptr().cast_mut(),
-                                ),
-                                c"extendDown".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0
-                                && cross(edge_dir(before), edge_dir(*ring.offset(i as isize)))
-                                    < (-0.99f64)
-                                && dot(
-                                    edge_dir(before),
-                                    edge_dir(*ring.offset(((i + 1) % n) as isize)),
-                                ) > 0.99f64)
-                            {
-                                cnt = 3;
-                            }
-                            if cnt < 2 || n - cnt < 3 {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let after: Border = *ring.offset(((i + cnt) % n) as isize);
-                            let dir: V = edge_dir(before);
-                            let outward: V = mul(perp(dir), -1i32 as f64);
-                            if ((before.upper as i32) != 0
-                                || (after.upper as i32) != 0
-                                || dot(dir, edge_dir(after)) < 0.999f64
-                                || fabs(dot(sub(after.a, before.b), outward)) > 0.5f64
-                                || dot(sub(after.a, before.b), dir) < 1.0f64)
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let mut depth: f64 = 0.0f64;
-                            let mut length0: f64 = 0.0f64;
-                            let mut front: Border = *ring.offset(i as isize);
-                            let mut outside: bool = true;
-                            {
-                                let mut j: i32 = 0;
-                                'cycle4: while j < cnt {
-                                    {
-                                        let e: Border = *ring.offset(((i + j) % n) as isize);
-                                        let h: f64 = dot(sub(e.b, before.b), outward);
-                                        if ((j < cnt - 1 && h < 0.5f64) || (e.upper as i32) != 0) {
-                                            outside = false;
-                                            break 'cycle4;
-                                        }
-                                        if dist(e.a, e.b) > length0 {
-                                            front = e;
-                                            length0 = dist(e.a, e.b);
-                                        }
-                                        depth = fmax(depth, h);
-                                    }
-                                    j += 1;
-                                }
-                            }
-                            if !outside {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let temp: *mut Border = (resize(
-                                null_mut::<c_void>(),
-                                (((n + 1) as usize) * size_of::<Border>()),
-                            ) as *mut Border);
-                            let mut m: i32 = 0;
-                            if strcmp(mode, c"rect".as_ptr().cast_mut()) == 0 {
-                                if cnt < 3 {
-                                    free(temp as *mut c_void);
-                                    {
-                                        i += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                                let q: [V; 4] = [
-                                    before.b,
-                                    add(before.b, mul(outward, depth)),
-                                    add(after.a, mul(outward, depth)),
-                                    after.a,
-                                ];
-                                {
-                                    let mut j: i32 = 0;
-                                    while j < 3 {
-                                        {
-                                            (*temp.offset(m as isize)) = front;
-                                            (*temp.offset(m as isize)).a = q[j as usize];
-                                            (*temp.offset({
-                                                let old = m;
-                                                m += 1;
-                                                old
-                                            }
-                                                as isize))
-                                            .b = q[(j + 1) as usize];
-                                        }
-                                        j += 1;
-                                    }
-                                }
-                            } else {
-                                if (*nr) >= 24 {
-                                    free(temp as *mut c_void);
-                                    return n;
-                                }
-                                let x: *mut Extension = out.offset({
-                                    let place = nr;
-                                    let old = *place;
-                                    *place += 1;
-                                    old
-                                }
-                                    as isize);
-                                (*x) = Extension {
-                                    run: (resize(
-                                        null_mut::<c_void>(),
-                                        ((cnt as usize) * size_of::<Border>()),
-                                    ) as *mut Border),
-                                    n: cnt,
-                                    keep: strcmp(mode, c"existing".as_ptr().cast_mut()) == 0,
-                                };
-                                {
-                                    let mut j: i32 = 0;
-                                    while j < cnt {
-                                        (*(*x).run.offset(j as isize)) =
-                                            *ring.offset(((i + j) % n) as isize);
-                                        j += 1;
-                                    }
-                                }
-                                (*temp.offset(m as isize)) = before;
-                                (*temp.offset(m as isize)).a = before.b;
-                                (*temp.offset({
-                                    let old = m;
-                                    m += 1;
-                                    old
-                                } as isize))
-                                .b = after.a;
-                            }
-                            {
-                                let mut j: i32 = cnt;
-                                while j < n {
-                                    (*temp.offset({
-                                        let old = m;
-                                        m += 1;
-                                        old
-                                    }
-                                        as isize)) = *ring.offset(((i + j) % n) as isize);
-                                    j += 1;
-                                }
-                            }
-                            memcpy(
-                                ring as *mut c_void,
-                                temp as *mut c_void,
-                                (size_of::<Border>() * (m as usize)),
-                            );
-                            free(temp as *mut c_void);
-                            // SAFETY: `ring` holds the `m` borders just copied in.
-                            n = clean_loop(
-                                std::slice::from_raw_parts_mut(ring, m as usize),
-                                m,
-                                null_mut::<Json>(),
-                            );
-                            found = true;
-                            break 'cycle2;
-                        }
-                        i += 1;
-                    }
-                }
-                if !found {
-                    break 'cycle1;
-                }
-            }
-            guard += 1;
-        }
-    }
-    return n;
-}
-
-unsafe fn extend_plane(d: *mut Draft, x: Extension, start: i32) -> bool {
-    let a: V = (*x.run.offset(0isize)).a;
-    let b: V = (*x.run.offset((x.n - 1) as isize)).b;
-    let dir: V = unit(sub(b, a));
-    let u: V = perp(dir);
-    let probe: V = add(center_of(a, b), u);
-    let mut target: *mut Json = null_mut::<Json>();
-    {
-        let mut i: i32 = start;
-        'cycle1: while i < count((*d).out) {
-            {
-                let r: *mut Json = at((*d).out, i);
-                if dot(pt(r, c"up".as_ptr().cast_mut()), u) > 0.999f64
-                    && (in_outline(get(r, c"outline".as_ptr().cast_mut()), probe) as i32) != 0
-                {
-                    target = r;
-                    break 'cycle1;
-                }
-            }
-            i += 1;
-        }
-    }
-    if target.is_null() {
+// Find and flatten a bay, recording the original walls for the plane
+// that will be extended. A rectangular substitute never grows the ring.
+fn collapse_bay(
+    drawing: PlanRef<'_>,
+    ring: &mut Vec<Border>,
+    extensions: &mut Vec<Extension>,
+) -> bool {
+    let n = ring.len();
+    if n < 6 {
         return false;
     }
-    let clip: *mut Json = ensure(target, c"clipWalls".as_ptr().cast_mut(), ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < x.n {
-            {
-                let name: *mut i8 = id((*x.run.offset(i as isize)).wall);
-                let mut seen: bool = false;
-                {
-                    let mut j: i32 = 0;
-                    while j < count(clip) {
-                        if strcmp(str(at(clip, j)), name) == 0 {
-                            seen = true;
-                        }
-                        j += 1;
-                    }
-                }
-                if !seen && (*name as i32) != 0 {
-                    push(clip, string_value(name));
-                }
+    let roof = |edge: Border| edge.wall(drawing).field(c"roof");
+    let bay = |edge| roof(edge).text(c"bayRoof");
+    for i in 0..n {
+        let before = ring[(i + n - 1) % n];
+        let at = |j: usize| ring[(i + j) % n];
+        let mode = bay(at(0));
+        let dir = edge_dir(before);
+        let mut count = 0;
+        if !mode.is_empty() && bay(before).is_empty() {
+            while count < n - 2 && !bay(at(count)).is_empty() {
+                count += 1;
             }
-            i += 1;
+        } else if roof(at(1)).flag(c"extendDown")
+            && cross(dir, edge_dir(at(0))) < -0.99
+            && dot(dir, edge_dir(at(1))) > 0.99
+        {
+            count = 3;
         }
-    }
-    if x.keep {
+        if count < 2 || n - count < 3 {
+            continue;
+        }
+        let after = at(count);
+        let outward = mul(perp(dir), -1.);
+        if before.upper
+            || after.upper
+            || dot(dir, edge_dir(after)) < 0.999
+            || fabs(dot(sub(after.a, before.b), outward)) > 0.5
+            || dot(sub(after.a, before.b), dir) < 1.
+        {
+            continue;
+        }
+        let mut depth = 0.;
+        let mut longest = 0.;
+        let mut front = at(0);
+        let mut outside = true;
+        for j in 0..count {
+            let edge = at(j);
+            let h = dot(sub(edge.b, before.b), outward);
+            if (j + 1 < count && h < 0.5) || edge.upper {
+                outside = false;
+                break;
+            }
+            let length = dist(edge.a, edge.b);
+            if length > longest {
+                front = edge;
+                longest = length;
+            }
+            depth = fmax(depth, h);
+        }
+        if !outside || (mode == c"rect" && count < 3) {
+            continue;
+        }
+        ring.rotate_left(i);
+        if mode == c"rect" {
+            let shift = mul(outward, depth);
+            let q = [before.b, add(before.b, shift), add(after.a, shift), after.a];
+            ring.splice(
+                ..count,
+                q.windows(2).map(|pair| Border {
+                    a: pair[0],
+                    b: pair[1],
+                    ..front
+                }),
+            );
+        } else {
+            let bridge = Border {
+                a: before.b,
+                b: after.a,
+                ..before
+            };
+            extensions.push(Extension {
+                run: ring.splice(..count, [bridge]).collect(),
+                keep: mode == c"existing",
+            });
+        }
+        clean_loop(ring, PlanRef::empty());
         return true;
     }
-    let ring: *mut Json = get(target, c"outline".as_ptr().cast_mut());
-    let mid: V = center_of(a, b);
-    let mut best: f64 = 1e+30f64;
-    let mut edge: i32 = -1i32;
-    {
-        let mut j: i32 = 0;
-        'cycle4: while j < count(ring) {
-            {
-                let p: V = xy(at(ring, j));
-                let q: V = xy(at(ring, (j + 1) % count(ring)));
-                if dot(unit(sub(q, p)), dir) < 0.9999f64 {
-                    {
-                        j += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let dx: f64 = dist(closest(mid, p, q), mid);
-                if dx < best {
-                    best = dx;
-                    edge = j;
-                }
+    false
+}
+
+fn collapse_bays(drawing: PlanRef<'_>, ring: &mut Vec<Border>) -> Vec<Extension> {
+    let mut extensions = Vec::new();
+    for _ in 0..24 {
+        if !collapse_bay(drawing, ring, &mut extensions) {
+            break;
+        }
+    }
+    extensions
+}
+
+impl Extension {
+    fn extend_plane(
+        &self,
+        drawing: PlanRef<'_>,
+        level: PlanRef<'_>,
+        mut planes: PlanEdit<'_>,
+        start: i32,
+    ) -> Option<()> {
+        let a = self.run.first()?.a;
+        let b = self.run.last()?.b;
+        let dir = unit(sub(b, a));
+        let u = perp(dir);
+        let mid = center_of(a, b);
+        let probe = add(mid, u);
+        let index = (start..planes.view().count()).find(|&i| {
+            let plane = planes.view().at(i);
+            dot(plane.point(c"up"), u) > 0.999 && inside_ring(plane.field(c"outline"), probe)
+        })?;
+        let mut target = planes.at(index);
+        let mut clip = target.ensure_array(c"clipWalls");
+        for &edge in &self.run {
+            let id = edge.wall(drawing).id();
+            if !id.is_empty() && !clip.view().children().any(|child| child.as_text() == id) {
+                clip.append_owned(json::Owned::text(id));
             }
-            j += 1;
         }
-    }
-    if edge < 0 {
-        return false;
-    }
-    let first: V = xy(at(ring, edge));
-    let last: V = xy(at(ring, (edge + 1) % count(ring)));
-    let mut prev: V = first;
-    let mut direction: V = dir;
-    let result: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i <= edge {
-            push(result, copy(at(ring, i)));
-            i += 1;
+        if self.keep {
+            return Some(());
         }
-    }
-    {
-        let mut j: i32 = 0;
-        while j <= x.n {
-            {
-                let mut line: V = first;
-                let mut next: V = dir;
-                if j < x.n {
-                    let e: Border = *x.run.offset(j as isize);
-                    next = edge_dir(e);
-                    line = sub(
-                        e.a,
-                        mul(
-                            perp(next),
-                            build_edge(e, (*d).level, (*d).s, false).overhang,
-                        ),
-                    );
-                }
-                let corner: V = match line_cross(prev, direction, line, next) {
-                    Some(corner)
-                        if !(dist(corner, a) > 1000000.0f64
-                            || (j == 0 && dot(sub(corner, first), dir) < (-0.01f64))
-                            || (j == x.n && dot(sub(corner, last), dir) > 0.01f64)) =>
-                    {
-                        corner
-                    }
-                    _ => {
-                        drop(result);
-                        return false;
-                    }
-                };
-                push(result, point(rounded_point(corner)));
-                prev = line;
-                direction = next;
+        let ring = target.view().field(c"outline");
+        let mut best = 1e30;
+        let mut hit = None;
+        let n = ring.count();
+        for j in 0..n {
+            let p = ring.at(j).xy();
+            let q = ring.at((j + 1) % n).xy();
+            if dot(unit(sub(q, p)), dir) < 0.9999 {
+                continue;
             }
-            j += 1;
+            let distance = dist(closest(mid, p, q), mid);
+            if distance < best {
+                best = distance;
+                hit = Some((j, p, q));
+            }
         }
-    }
-    {
-        let mut i: i32 = edge + 1;
-        while i < count(ring) {
-            push(result, copy(at(ring, i)));
-            i += 1;
+        let (edge, first, last) = hit?;
+        let mut result = json::Owned::empty_array();
+        for i in 0..=edge {
+            result.edit().append_owned(ring.at(i).duplicate()?);
         }
+        let mut prev = first;
+        let mut direction = dir;
+        for j in 0..=self.run.len() {
+            let (line, next) = if let Some(&e) = self.run.get(j) {
+                let next = edge_dir(e);
+                let offset = build_edge(e, drawing, level, false).overhang;
+                (sub(e.a, mul(perp(next), offset)), next)
+            } else {
+                (first, dir)
+            };
+            let corner = line_cross(prev, direction, line, next)?;
+            if dist(corner, a) > 1000000.
+                || (j == 0 && dot(sub(corner, first), dir) < -0.01)
+                || (j == self.run.len() && dot(sub(corner, last), dir) > 0.01)
+            {
+                return None;
+            }
+            result
+                .edit()
+                .append_owned(owned_point(rounded_point(corner)));
+            prev = line;
+            direction = next;
+        }
+        for i in edge + 1..n {
+            result.edit().append_owned(ring.at(i).duplicate()?);
+        }
+        if !normalize_ring(result.edit()) {
+            return None;
+        }
+        target.replace(c"outline", result);
+        Some(())
     }
-    if !normalize_outline(result) {
-        drop(result);
-        return false;
-    }
-    put(target, c"outline".as_ptr().cast_mut(), result);
-    return true;
 }
 
 #[repr(C)]
@@ -1990,8 +1731,12 @@ unsafe fn generate_region(
             return false;
         }
         for t in 0..ring.n {
-            let mut edge: RoofEdge =
-                build_edge(ordered[(ring.start + t) as usize], d.level, d.s, plain);
+            let mut edge: RoofEdge = build_edge(
+                ordered[(ring.start + t) as usize],
+                d.drawing,
+                PlanRef::from_raw(d.level),
+                plain,
+            );
             edge.next = if t + 1 == ring.n {
                 start
             } else {
@@ -2083,9 +1828,9 @@ unsafe fn build_level_roofs(
     /* Every boundary edge lands in at most one ring, so this never grows past
     BOUNDARY_LIMIT. */
     let mut ordered: Vec<Border> = Vec::new();
-    let mut buf: Vec<Border> = vec![Border::default(); ROOF_EDGES as usize];
     let mut q: Vec<V> = vec![V::default(); ROOF_EDGES as usize];
 
+    let style = (!style.is_null()).then(|| CStr::from_ptr(style).to_owned());
     for i in 0..result.edge.len() {
         if result.edge[i].used {
             continue;
@@ -2096,9 +1841,8 @@ unsafe fn build_level_roofs(
         if ring.len() < 3 || rings.len() >= ROOF_EDGES as usize {
             return false;
         }
-        let count = ring.len() as i32;
-        let n = clean_loop(&mut ring, count, s);
-        ring.truncate(n as usize);
+        clean_loop(&mut ring, PlanRef::from_raw(p));
+        let n = ring.len() as i32;
         for (p, e) in q.iter_mut().zip(&ring) {
             *p = e.a;
         }
@@ -2107,7 +1851,9 @@ unsafe fn build_level_roofs(
             continue;
         }
         if area > 0. {
-            set_style(ring.as_mut_ptr(), n, style, s, &all);
+            if let Some(name) = style.as_deref() {
+                set_style(PlanEdit::from_raw(p), &ring, name, &all);
+            }
         }
         rings.push(RegionRing {
             start: ordered.len() as i32,
@@ -2118,61 +1864,51 @@ unsafe fn build_level_roofs(
         ordered.extend(ring);
     }
     nest_rings(&mut rings, &ordered, &mut q);
-    let mut d: Draft = Draft {
+    let mut d = Draft {
+        drawing: PlanRef::from_raw(p),
         level: l,
         s: s,
         out: out,
         edges: Vec::with_capacity(ROOF_EDGES as usize),
     };
-    {
-        let mut i: usize = 0;
-        'cycle6: while i < rings.len() && ok {
-            {
-                if rings[i].area <= 0.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle6;
-                    }
-                }
-                let before: i32 = count(out);
-                let mut ext: [Extension; 24] = [Extension::default(); 24];
-                let mut ne: i32 = 0;
-                let start: usize = rings[i].start as usize;
-                let n: i32 = rings[i].n;
-                let size: usize = n as usize;
-                buf[..size].copy_from_slice(&ordered[start..start + size]);
-                rings[i].n = collapse_bays(
-                    ordered[start..start + size].as_mut_ptr(),
-                    n,
-                    &raw mut ext as *mut Extension,
-                    &raw mut ne,
-                );
-                ok = generate_region(&mut d, &ordered, &rings, i as i32, false);
-                {
-                    let mut t: i32 = 0;
-                    while t < ne {
-                        {
-                            if ok {
-                                ok = extend_plane(&raw mut d, ext[t as usize], before);
-                            }
-                            free(ext[t as usize].run as *mut c_void);
-                        }
-                        t += 1;
-                    }
-                }
-                rings[i].n = n;
-                ordered[start..start + size].copy_from_slice(&buf[..size]);
-                if !ok {
-                    while count(out) > before {
-                        remove_at(out, count(out) - 1);
-                    }
-                    if !fallback.is_null() {
-                        (*fallback) = true;
-                    }
-                    ok = generate_region(&mut d, &ordered, &rings, i as i32, true);
-                }
+
+    for i in 0..rings.len() {
+        if !ok {
+            break;
+        }
+        if rings[i].area <= 0. {
+            continue;
+        }
+        let before = count(out);
+        let start = rings[i].start as usize;
+        let n = rings[i].n as usize;
+        let original = ordered[start..start + n].to_vec();
+        let mut collapsed = original.clone();
+        let extensions = collapse_bays(d.drawing, &mut collapsed);
+        ordered[start..start + collapsed.len()].copy_from_slice(&collapsed);
+        rings[i].n = collapsed.len() as i32;
+        ok = generate_region(&mut d, &ordered, &rings, i as i32, false);
+        if ok {
+            ok = extensions.iter().all(|x| {
+                x.extend_plane(
+                    d.drawing,
+                    PlanRef::from_raw(l),
+                    PlanEdit::from_raw(out),
+                    before,
+                )
+                .is_some()
+            });
+        }
+        rings[i].n = n as i32;
+        ordered[start..start + n].copy_from_slice(&original);
+        if !ok {
+            while count(out) > before {
+                remove_at(out, count(out) - 1);
             }
-            i += 1;
+            if !fallback.is_null() {
+                *fallback = true;
+            }
+            ok = generate_region(&mut d, &ordered, &rings, i as i32, true);
         }
     }
     return ok;
@@ -7738,6 +7474,99 @@ mod tests {
     }
 
     #[test]
+    fn bay_extensions_own_their_edges_across_a_wrap_and_restore_wall_order() {
+        let mut drawing = json::Owned::from_bytes(
+            br#"{"walls":[{},{},{},{"id":"side"},{"id":"front"},{"id":"back"},{},{}]}"#,
+        )
+        .unwrap();
+        let p = [
+            (0., 0.),
+            (400., 0.),
+            (400., 300.),
+            (260., 300.),
+            (240., 320.),
+            (160., 320.),
+            (140., 300.),
+            (0., 300.),
+        ];
+        for mode in [c"extend", c"existing", c"rect"] {
+            let mut ring = Vec::new();
+            for i in 0..p.len() {
+                let mut e = border(p[i], p[(i + 1) % p.len()], false);
+                e.wall = Some(i as i32);
+                ring.push(e);
+                if (3..=5).contains(&i) {
+                    drawing
+                        .edit()
+                        .field(c"walls")
+                        .at(i as i32)
+                        .ensure_object(c"roof")
+                        .set_text(c"bayRoof", mode);
+                }
+            }
+            ring.rotate_left(4);
+            let bays = collapse_bays(drawing.view(), &mut ring);
+            if mode == c"rect" {
+                assert!(bays.is_empty());
+                assert_eq!(ring.len(), 8);
+                assert!(ring.iter().all(|e| e.a.x == e.b.x || e.a.y == e.b.y));
+            } else {
+                assert_eq!(ring.len(), 4);
+                ring.clear();
+                assert_eq!(bays.len(), 1);
+                let bay = &bays[0];
+                assert_eq!(bay.keep, mode == c"existing");
+                assert_eq!(
+                    bay.run
+                        .iter()
+                        .map(|e| e.wall(drawing.view()).id())
+                        .collect::<Vec<_>>(),
+                    [c"side", c"front", c"back"]
+                );
+                let mut planes=json::Owned::from_bytes(br#"[{"up":{"y":-1},"outline":[{"x":0,"y":0},{"x":400,"y":0},{"x":400,"y":300},{"x":0,"y":300}]}]"#).unwrap();
+                assert!(bay
+                    .extend_plane(drawing.view(), PlanRef::empty(), planes.edit(), 1)
+                    .is_none());
+                assert!(bay
+                    .extend_plane(drawing.view(), PlanRef::empty(), planes.edit(), 0)
+                    .is_some());
+                let plane = planes.view().at(0);
+                assert_eq!(plane.field(c"clipWalls").count(), 3);
+                assert_eq!(
+                    plane.field(c"outline").count(),
+                    if bay.keep { 4 } else { 8 }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wall_options_are_independent_across_a_joined_eave() {
+        let mut drawing=json::Owned::from_bytes(br#"{"settings":{"roofPitch":7},"walls":[{"roof":{"knee":true}},{"roof":{"gable":true}},{},{},{}]}"#).unwrap();
+        let mut source = Boundary::new();
+        let p = [(0., 0.), (40., 0.), (100., 0.), (100., 40.), (0., 40.)];
+        for i in 0..p.len() {
+            let mut e = border(p[i], p[(i + 1) % p.len()], false);
+            e.wall = Some(i as i32);
+            add_edge(&mut source, e);
+        }
+        let mut ring = source.edge.clone();
+        clean_loop(&mut ring, drawing.view());
+        assert_eq!(ring.len(), 4);
+        set_style(drawing.edit(), &ring, c"flat", &source);
+        let walls = drawing.view().field(c"walls");
+        assert!(walls.at(0).field(c"roof").flag(c"knee"));
+        assert!(!walls.at(1).field(c"roof").has(c"knee"));
+        assert!(walls
+            .children()
+            .all(|wall| wall.field(c"roof").number(c"pitch", -1.) == 0.));
+        set_style(drawing.edit(), &ring, c"hip", &source);
+        let walls = drawing.view().field(c"walls");
+        assert!(walls.at(0).field(c"roof").flag(c"knee"));
+        assert!(!walls.at(1).has(c"roof"));
+    }
+
+    #[test]
     fn clean_loop_merges_collinear_borders() {
         let mut ring = vec![
             border((0.0, 0.0), (4.0, 0.0), false),
@@ -7746,8 +7575,8 @@ mod tests {
             border((10.0, 10.0), (0.0, 10.0), false),
             border((0.0, 10.0), (0.0, 0.0), false),
         ];
-        let n = unsafe { clean_loop(&mut ring, 5, null_mut()) };
-        assert_eq!(n, 4);
+        clean_loop(&mut ring, PlanRef::empty());
+        assert_eq!(ring.len(), 4);
         assert_eq!((ring[0].a.x, ring[0].b.x), (0.0, 10.0));
         assert_eq!((ring[3].a.y, ring[3].b.y), (10.0, 0.0));
     }
