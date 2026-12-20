@@ -5347,50 +5347,23 @@ impl Linework<'_> {
     }
 }
 
-/// # Safety
-/// The editor keeps the drawing, its face cache, and catalogs alive through
-/// this pass and consumption of its hit and selection identities. The
-/// exclusive draw targets and samples are independent of those inputs.
-unsafe fn plan_details(d: &mut Draw) {
-    let editor = app();
-    // SAFETY: all borrowed inputs belong to this synchronous read-only pass.
-    let (drawing, lib, desktop, faces, options) = unsafe {
-        (
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(editor.lib.get().data),
-            FaceView::from_raw(editor.faces.as_ptr()),
-            PlanRef::from_raw(editor.tool_options.get()),
-        )
-    };
-    // SAFETY: only the active drawing may supply identities for this pass.
-    let (mut canvas, stored) = unsafe { (PlanCanvas::bind(d), StoredPlan::active(drawing)) };
-    let level = drawing.field(c"levels").at(editor.level.get());
-    ceiling_guides(&mut canvas, stored, lib, faces, level);
-    draw_linework(
-        &mut canvas,
-        stored,
-        lib,
-        desktop,
-        faces,
-        options,
-        editor.level.get(),
-    );
-    ceiling_lines(&mut canvas, stored, level.id());
-}
-
-fn draw_linework<'a>(
+fn plan_details<'a>(
     canvas: &mut PlanCanvas<'a>,
-    stored: StoredPlan<'a>,
-    lib: PlanRef<'_>,
+    source: FloorPlan<'a>,
     desktop: PlanRef<'_>,
-    faces: FaceView<'_>,
     options: PlanRef<'_>,
-    level_index: i32,
 ) {
+    let FloorPlan {
+        stored,
+        library: lib,
+        faces,
+        level_index,
+    } = source;
     let drawing = stored.view();
     let editor = app();
-    let level = drawing.field(c"levels").at(level_index).id();
+    let level = source.level().id();
+    foundation_plan(canvas, source);
+    ceiling_guides(canvas, stored, lib, faces, source.level());
     let stretch = if canvas.on_dc()
         && !editor.printing.get()
         && editor.variant.get() == CAD_STRETCH
@@ -5505,6 +5478,7 @@ fn draw_linework<'a>(
             pass.draw_row(canvas, group, item);
         }
     }
+    ceiling_lines(canvas, stored, level);
 }
 
 struct ContourLabels {
@@ -6241,41 +6215,19 @@ fn paving_plan(canvas: &mut PlanCanvas<'_>, lookup: SurfaceLookup<'_>, row: Plan
     }
 }
 
-/// The draw pass pins the active drawing, its face table (including tags)
-/// and all output destinations. Only plan-owned rows may own hits.
-unsafe fn site_plan(d: &mut Draw) {
-    let lookup = unsafe { SurfaceLookup::active(plan()) };
-    let drawing = lookup.plan;
-    if !drawing
-        .field(c"levels")
-        .at(app().level.get())
-        .same_node(first_site_floor(drawing))
-    {
+fn site_plan<'a>(
+    canvas: &mut PlanCanvas<'a>,
+    source: FloorPlan<'a>,
+    acquire: impl FnMut() -> Option<TerrainOwner>,
+) {
+    let stored = source.stored;
+    let drawing = stored.view();
+    if !source.level().same_node(first_site_floor(drawing)) {
         return;
     }
-    // SAFETY: the editor pins these inputs through hit consumption. Cache
-    // refresh runs synchronously, without dispatching UI messages, and
-    // returns a retained field independent of the live terrain cache.
-    let (mut canvas, stored, faces) = unsafe {
-        (
-            PlanCanvas::bind(d),
-            StoredPlan::active(drawing),
-            FaceView::from_raw(app().faces.as_ptr()),
-        )
-    };
-    terrain_plan(&mut canvas, stored, lookup.library, || unsafe {
-        acquire_terrain(drawing)
-    });
-    draw_site(&mut canvas, stored, lookup, faces);
-}
-
-fn draw_site<'a>(
-    canvas: &mut PlanCanvas<'a>,
-    stored: StoredPlan<'a>,
-    lookup: SurfaceLookup<'_>,
-    faces: FaceView<'_>,
-) {
-    let drawing = stored.view();
+    let lookup = source.surfaces();
+    let faces = source.faces;
+    terrain_plan(canvas, stored, lookup.library, acquire);
     let profiles = RoomProfiles::new(lookup.library, lookup.loaded, drawing);
     let homes: Vec<_> = if drawing.field(c"propertyLines").count() > 0 {
         faces
@@ -7092,6 +7044,52 @@ impl<'a> FloorPlan<'a> {
         })
     }
 
+    fn room_fills(self, canvas: &mut PlanCanvas<'a>, prefs: PlanRef<'_>, temporary: PlanRef<'_>) {
+        if !canvas.on_dc() {
+            return;
+        }
+        let drawing = self.stored.view();
+        let lookup = self.surfaces();
+        let editor = app();
+        let printing = editor.printing.get();
+        let picks = RoomSelection {
+            faces: self.faces,
+            temporary,
+            level: self.level().id(),
+        };
+        let slot = if prefs.field(c"materials").is(c"roomSlot", c"ceiling") {
+            c"ceiling"
+        } else {
+            c"floor"
+        };
+        for (index, room) in self.faces.rooms().iter().enumerate() {
+            let row = self.stored.resolve(c"roomTags", room.tag);
+            if !row.visible(c"rooms") {
+                continue;
+            }
+            canvas.own(row, Some(c"rooms"));
+            let tag = row.view();
+            let mut shade = room_color(drawing, tag);
+            if !printing && editor.tool.get() == PAINT_TOOL {
+                let name = lookup.override_for(tag, slot);
+                let name = if name.is_empty() {
+                    lookup.default_for(tag, slot)
+                } else {
+                    name
+                };
+                shade = base_color(material_named(self.library, drawing, name), shade);
+            }
+            let highlight = !printing && picks.picked(index as i32);
+            let points = self.faces.corners(index as i32);
+            if highlight {
+                let line = PALETTE.get().line;
+                canvas.closed(points, line, blend_color(rgb(shade), line, 0.13), 2);
+            } else {
+                canvas.closed(points, 0xe9eef0, rgb(shade), 1);
+            }
+        }
+    }
+
     fn room_labels(self, canvas: &mut PlanCanvas<'a>) {
         for i in 0..self.faces.rooms().len() {
             let Some(room) = self.room(i as i32) else {
@@ -7345,40 +7343,31 @@ pub unsafe extern "C" fn room_label_hit(tag: *mut Json, pos: V) -> bool {
     unsafe { hit_room_label(tag, pos) }
 }
 
-enum FoundationMark<'plan, 'points> {
-    Owner(PlanRef<'plan>),
-    Outline(&'points [V], u32, u32),
-    Beam(V, V),
-}
-
-fn foundation_marks<'plan>(
-    drawing: PlanRef<'plan>,
-    level: PlanRef<'_>,
-    library: PlanRef<'_>,
-    graph: FaceView<'_>,
-    mut emit: impl FnMut(FoundationMark<'plan, '_>),
-) {
-    use FoundationMark::*;
-    let foundation = drawing.field(c"foundation");
+fn foundation_plan<'a>(canvas: &mut PlanCanvas<'a>, source: FloorPlan<'a>) {
+    let stored = source.stored;
+    let drawing = stored.view();
+    let level = source.level();
+    let base = stored.field(c"foundation");
+    let foundation = base.view();
     let slab = foundation.is(c"type", c"slab");
     let show_footings = layer_visible(drawing, c"footings", false);
     let here = |item: PlanRef<'_>| item.is(c"levelId", level.id());
     if foundation.flag(c"built")
-        && item_visible(drawing, c"foundation", foundation, c"foundation", false)
+        && base.visible(c"foundation")
         && ((foundation.is(c"type", c"piers") && here(foundation))
             || (slab && first_site_floor(drawing).same_node(level)))
     {
-        let layout = footing_layout(library, drawing);
+        let layout = footing_layout(source.library, drawing);
         let width = foundation.number(c"footingWidth", 16.);
         let pads = pad_width(foundation);
         let diameter = foundation.number(c"pierDiameter", 12.);
-        emit(Owner(foundation));
+        canvas.own(base, None);
         for ring in &layout.outlines {
-            emit(Outline(ring, 0x767f83, u32::MAX));
+            canvas.closed(ring, 0x767f83, u32::MAX, 1);
             if slab && show_footings {
                 let mut inner = vec![V::default(); ring.len()];
                 if offset_outline(ring, width, &mut inner) {
-                    emit(Outline(&inner, 0x879194, u32::MAX));
+                    canvas.closed(&inner, 0x879194, u32::MAX, 1);
                 }
             }
         }
@@ -7390,100 +7379,70 @@ fn foundation_marks<'plan>(
                     dist(a, b),
                     width,
                 );
-                emit(Outline(&points, 0x879194, u32::MAX));
+                canvas.closed(&points, 0x879194, u32::MAX, 1);
             }
         }
         for [a, b] in layout.beams {
-            emit(Beam(a, b));
+            canvas.line(a, b, 0x5b7890, px(clamp(4.5 * tool_zoom(), 1., 256.)));
         }
         for pad in layout.posts {
             let corners = footprint_points(pad, 0., pads, pads);
-            emit(Outline(&corners, 0x262a2b, 0xd8e2e7));
-            emit(Outline(
+            canvas.closed(&corners, 0x262a2b, 0xd8e2e7, 1);
+            canvas.closed(
                 PierOutline::round(pad, diameter).points(),
                 0x262a2b,
                 0xacb2b5,
-            ));
+                1,
+            );
         }
     }
     if show_footings {
-        for wall in drawing
-            .field(c"walls")
-            .children()
-            .filter(|&w| here(w) && has_wall_footing(drawing, w))
-        {
-            let corners = footing_points(drawing, wall, graph);
-            emit(Owner(wall));
-            emit(Outline(&corners, 0x879194, u32::MAX));
+        for row in stored.rows(c"walls") {
+            let wall = row.view();
+            if !here(wall) || !has_wall_footing(drawing, wall) {
+                continue;
+            }
+            let corners = footing_points(drawing, wall, source.faces);
+            canvas.own(row, None);
+            canvas.closed(&corners, 0x879194, u32::MAX, 1);
         }
     }
     // Fill the solid slabs first so holes always show on top.
     for hole in [false, true] {
-        for slab in drawing.field(c"slabs").children() {
+        for row in stored.rows(c"slabs") {
+            let slab = row.view();
             let pts = slab.field(c"pts");
             if !here(slab)
-                || !item_visible(drawing, c"slabs", slab, c"slabs", false)
+                || !row.visible(c"slabs")
                 || slab.flag(c"hole") != hole
                 || pts.count() < 3
             {
                 continue;
             }
-            emit(Owner(slab));
-            let q: Vec<_> = pts.children().map(PlanRef::xy).collect();
-            emit(Outline(
-                &q,
-                0x262a2b,
-                if hole { 0xffffff } else { 0xd6e0e4 },
-            ));
+            canvas.own(row, None);
+            let q = outline_points(pts);
+            canvas.closed(&q, 0x262a2b, if hole { 0xffffff } else { 0xd6e0e4 }, 1);
             let foot = slab.field(c"footing");
             if !hole && !foot.is_null() && show_footings {
                 let mut edge = vec![V::default(); q.len()];
                 let offset = foot.num(c"offset");
                 if offset_outline(&q, foot.num(c"width") - offset, &mut edge) {
-                    emit(Outline(&edge, 0x7a8489, u32::MAX));
+                    canvas.closed(&edge, 0x7a8489, u32::MAX, 1);
                 }
                 if offset != 0. && offset_outline(&q, -offset, &mut edge) {
-                    emit(Outline(&edge, 0x7a8489, u32::MAX));
+                    canvas.closed(&edge, 0x7a8489, u32::MAX, 1);
                 }
             }
         }
     }
-    for pier in drawing.field(c"piers").children() {
-        if here(pier) && item_visible(drawing, c"piers", pier, c"footings", false) {
-            emit(Owner(pier));
-            emit(Outline(
-                PierOutline::read(pier).points(),
-                0x262a2b,
-                0xd6e0e4,
-            ));
+    for row in stored.rows(c"piers") {
+        let pier = row.view();
+        if here(pier) && row.visible(c"footings") {
+            canvas.own(row, None);
+            canvas.closed(PierOutline::read(pier).points(), 0x262a2b, 0xd6e0e4, 1);
         }
     }
-    emit(Owner(PlanRef::empty()));
-}
-
-/// # Safety
-/// The editor supplies a live draw target, plan and face graph for this pass.
-/// Drawing callbacks may not change the plan or keep borrowed outlines.
-unsafe fn foundation_plan(d: *mut Draw) {
-    let (drawing, library, graph) = unsafe {
-        (
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(scene_library().data),
-            FaceView::from_raw(app().faces.as_ptr()),
-        )
-    };
-    let level = drawing.field(c"levels").at(app().level.get());
-    // SAFETY: owner nodes are from the plan. All points are consumed
-    // synchronously, including those backed by stack storage.
-    foundation_marks(drawing, level, library, graph, |mark| unsafe {
-        match mark {
-            FoundationMark::Owner(item) => owner(d, item.as_ptr().cast_mut()),
-            FoundationMark::Outline(points, ink, fill) => path(d, points, true, ink, fill, 1),
-            FoundationMark::Beam(a, b) => {
-                segment(d, a, b, 0x5b7890, px(clamp(4.5 * tool_zoom(), 1., 256.)))
-            }
-        }
-    });
+    canvas.clear_owner(None);
 }
 
 unsafe fn arrow_head(d: *mut Draw, tip: V, dir: V, size: f64, ink: u32) {
@@ -9035,7 +8994,7 @@ struct FloorPlan<'a> {
     stored: StoredPlan<'a>,
     library: PlanRef<'a>,
     faces: FaceView<'a>,
-    floor: &'a CStr,
+    level_index: i32,
 }
 
 impl<'a> FloorPlan<'a> {
@@ -9049,22 +9008,34 @@ impl<'a> FloorPlan<'a> {
                 FaceView::from_raw(app().faces.as_ptr()),
             )
         };
-        let floor = drawing.field(c"levels").at(app().level.get()).id();
         Self {
             // SAFETY: even while previewing a draft, this is the active
             // drawing. Only its persistent rows can be used as targets.
             stored: unsafe { StoredPlan::active(drawing) },
             library,
             faces,
-            floor,
+            level_index: app().level.get(),
+        }
+    }
+
+    fn level(self) -> PlanRef<'a> {
+        self.stored.view().field(c"levels").at(self.level_index)
+    }
+
+    fn surfaces(self) -> SurfaceLookup<'a> {
+        SurfaceLookup {
+            plan: self.stored.view(),
+            library: self.library,
+            loaded: self.library,
         }
     }
 
     fn items(self) -> impl Iterator<Item = (StoredRow<'a>, PlanRef<'a>)> {
         let walls = self.stored.view().field(c"walls");
+        let level = self.level().id();
         self.stored.rows(c"openings").filter_map(move |row| {
             let wall = walls.find_id(row.view().text(c"wallId"));
-            (!wall.is_null() && wall.is(c"levelId", self.floor)).then_some((row, wall))
+            (!wall.is_null() && wall.is(c"levelId", level)).then_some((row, wall))
         })
     }
 
@@ -9429,83 +9400,48 @@ fn reference_walls(
     }
 }
 
+/// # Safety
+/// The drawing, face graph, scene and editor inputs stay live and unchanged
+/// for this pass and consumption of hit identities. The pass exclusively owns
+/// its outputs and may borrow the terrain and schedule caches synchronously.
 unsafe fn draw_all(d: *mut Draw) {
-    (*d).collect = !(*d).dc.is_null()
-        && ((visible(plan(), c"framing-labels".as_ptr().cast_mut(), false) as i32) != 0
-            || count(get(plan(), c"roofPlanes".as_ptr().cast_mut())) != 0);
-    (*d).note_budget = 4000000;
-    (*d).hatch_budget = 4000000;
-    if !(*d).dc.is_null() && count(get(plan(), c"wires".as_ptr().cast_mut())) != 0 {
-        let lib = PlanRef::from_raw(scene_library().data);
-        let drawing = PlanRef::from_raw(plan());
-        let level = drawing.field(c"levels").at(app().level.get()).id();
-        (*d).switches = Some(std::rc::Rc::new(labels_for_switches(
-            lib,
-            drawing,
-            Some(level),
-        )));
-    }
-    unsafe { site_plan(&mut *d) };
-    solar_plan(d, true);
-    let p: *mut Json = plan();
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    if !(*d).dc.is_null() {
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < app().faces.get().n {
-                {
-                    let r: Room = *app().faces.get().room.offset(i as isize);
-                    if !object_visible(p, r.tag, c"rooms".as_ptr().cast_mut(), false) {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    owner_layer(d, r.tag, Some(c"rooms"));
-                    let mut shade: u32 =
-                        room_color(PlanRef::from_raw(plan()), PlanRef::from_raw(r.tag));
-                    if app().tool.get() == PAINT_TOOL && !app().printing.get() {
-                        let slot: *mut i8 = if (is(
-                            get(app().prefs.get(), c"materials".as_ptr().cast_mut()),
-                            c"roomSlot".as_ptr().cast_mut(),
-                            c"ceiling".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        {
-                            c"ceiling".as_ptr().cast_mut()
-                        } else {
-                            c"floor".as_ptr().cast_mut()
-                        };
-                        let mut selected_mat: *mut i8 = surface_override(p, r.tag, slot);
-                        if (*selected_mat) == 0 {
-                            selected_mat = surface_default(scene_library(), p, r.tag, slot);
-                        }
-                        shade = plan_color(scene_library(), p, selected_mat, shade);
-                    }
-                    let highlight: bool = !app().printing.get() && (room_selected(i) as i32) != 0;
-                    path(
-                        d,
-                        raw_slice(r.p, r.n),
-                        true,
-                        (if (highlight as i32) != 0 {
-                            PALETTE.get().line
-                        } else {
-                            ((((240u8 as i32) | (((238u8 as u16) as i32) << 8)) as u32)
-                                | ((233u8 as u32) << 16))
-                        }),
-                        if (highlight as i32) != 0 {
-                            blend_color(rgb(shade), PALETTE.get().line, 0.13f64)
-                        } else {
-                            rgb(shade)
-                        },
-                        if (highlight as i32) != 0 { 2 } else { 1 },
-                    );
-                }
-                i += 1;
-            }
+    let editor = app();
+    let p = unsafe { plan() };
+    // SAFETY: capture the active sources once. No input is an editable
+    // output or part of a scratch cache used during rendering.
+    let (source, prefs, temporary, desktop, options) = unsafe {
+        (
+            FloorPlan::current(PlanRef::from_raw(p)),
+            PlanRef::from_raw(editor.prefs.get()),
+            PlanRef::from_raw(editor.room_refs.get()),
+            PlanRef::from_raw(editor.lib.get().data),
+            PlanRef::from_raw(editor.tool_options.get()),
+        )
+    };
+    let drawing = source.stored.view();
+    let wall_list = drawing.field(c"walls");
+    let walls = wall_list.as_ptr().cast_mut();
+    {
+        let draw = unsafe { &mut *d };
+        draw.collect = !draw.dc.is_null()
+            && (layer_visible(drawing, c"framing-labels", false)
+                || drawing.field(c"roofPlanes").count() != 0);
+        draw.note_budget = 4_000_000;
+        draw.hatch_budget = 4_000_000;
+        if !draw.dc.is_null() && drawing.field(c"wires").count() != 0 {
+            draw.switches = Some(std::rc::Rc::new(labels_for_switches(
+                source.library,
+                drawing,
+                Some(source.level().id()),
+            )));
         }
+        let mut canvas = unsafe { PlanCanvas::bind(draw) };
+        // SAFETY: cache refresh is synchronous. Contours hold an independent
+        // reference to the computed field through the complete visit.
+        site_plan(&mut canvas, source, || unsafe { acquire_terrain(drawing) });
     }
-    let wall_list = PlanRef::from_raw(walls);
+    solar_plan(d, true);
+    source.room_fills(&mut PlanCanvas::bind(&mut *d), prefs, temporary);
     let mut index = if (*d).dc.is_null() {
         WallSearch::direct(wall_list)
     } else {
@@ -9515,9 +9451,9 @@ unsafe fn draw_all(d: *mut Draw) {
         && !app().printing.get()
         && !(*d).fitting
         && ((app().ghost.get() as i32) != 0 || (app().above.get() as i32) != 0)
-        && (visible(p, c"walls-ghost".as_ptr().cast_mut(), false) as i32) != 0
+        && layer_visible(drawing, c"walls-ghost", false)
     {
-        let (reference, higher) = reference_levels(PlanRef::from_raw(p), &app());
+        let (reference, higher) = reference_levels(drawing, &editor);
         let mut faded: Draw = Draw {
             dc: (*d).dc,
             overlay: true,
@@ -9535,8 +9471,7 @@ unsafe fn draw_all(d: *mut Draw) {
             );
         }
     }
-    foundation_plan(d);
-    plan_details(&mut *d);
+    plan_details(&mut PlanCanvas::bind(&mut *d), source, desktop, options);
     {
         let mut i: i32 = 0;
         'cycle2: while i < count(walls) {
@@ -9861,7 +9796,6 @@ unsafe fn draw_all(d: *mut Draw) {
             i += 1;
         }
     }
-    let source = FloorPlan::current(PlanRef::from_raw(p));
     {
         let mut canvas = PlanCanvas::bind(&mut *d);
         opening_symbols(&mut canvas, source);
@@ -9911,7 +9845,7 @@ unsafe fn draw_all(d: *mut Draw) {
         }
     }
     let stored = source.stored;
-    let level = source.floor;
+    let level = source.level().id();
     {
         // SAFETY: the current drawing, room graph and cache stay live while
         // laying out the labels. Hits only retain active row identities.
@@ -11031,7 +10965,7 @@ fn preview_opening_move(
     if let Some(position) = dragged_opening(
         source.stored.view(),
         draft.view(),
-        source.floor,
+        source.level().id(),
         target,
         copy,
     ) {
