@@ -1105,7 +1105,7 @@ pub unsafe extern "C" fn normalize_room_tags(p: *mut Json) {
     normalize_rooms(library, drawing);
 }
 
-fn normalize_rooms(library: PlanRef, mut plan: PlanEdit) {
+pub(crate) fn normalize_rooms(library: PlanRef, mut plan: PlanEdit) {
     normalize_ceiling_planes(&mut plan);
     keep_kind(&mut plan, OBJECT, &[c"roomTypeEdits"]);
     let mut edits = plan.field(c"roomTypeEdits");
