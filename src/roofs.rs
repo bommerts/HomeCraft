@@ -3463,1041 +3463,912 @@ unsafe fn build_options() {
 // Project the outline onto the eave side of the baseline. Integrate the
 // clipped edges in order so concave planes keep their signed area.
 
-unsafe fn projected_eaves(plane: *mut Json, perimeter: *mut f64) -> f64 {
-    let ring: *mut Json = get(plane, c"outline".as_ptr().cast_mut());
-    let origin: V = pt(plane, c"baseA".as_ptr().cast_mut());
-    let up: V = pt(plane, c"up".as_ptr().cast_mut());
-    let mut sum: f64 = 0.0f64;
-    let slope: f64 = num(plane, c"pitch".as_ptr().cast_mut()) / 12.0f64;
-    (*perimeter) = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(ring) {
-            {
-                let mut a: V = sub(xy(at(ring, i)), origin);
-                let mut b: V = sub(xy(at(ring, (i + 1) % count(ring))), origin);
-                let ra: f64 = dot(a, up);
-                let rb: f64 = dot(b, up);
-                *perimeter += hypot(dist(a, b), slope * (rb - ra));
-                if ra >= 0.0f64 && rb >= 0.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if ra > 0.0f64 || rb > 0.0f64 {
-                    let intersection: V = add(a, mul(sub(b, a), ra / (ra - rb)));
-                    if ra > 0.0f64 {
-                        a = intersection;
-                    } else {
-                        b = intersection;
-                    }
-                }
-                sum += cross(a, b);
-            }
-            i += 1;
+fn projected_eaves(plane: PlanRef<'_>) -> (f64, f64) {
+    let ring = plane.field(c"outline");
+    let origin = plane.point(c"baseA");
+    let up = plane.point(c"up");
+    let slope = plane.num(c"pitch") / 12.;
+    let (mut sum, mut perimeter) = (0., 0.);
+    for i in 0..ring.count() {
+        let mut a = sub(ring.at(i).xy(), origin);
+        let mut b = sub(ring.at((i + 1) % ring.count()).xy(), origin);
+        let ra = dot(a, up);
+        let rb = dot(b, up);
+        perimeter += hypot(dist(a, b), slope * (rb - ra));
+        if ra >= 0. && rb >= 0. {
+            continue;
         }
-    }
-    return fabs(sum) * 0.5f64;
-}
-
-unsafe fn plate_elevation(plane: *mut Json) -> f64 {
-    let a: V = pt(plane, c"baseA".as_ptr().cast_mut());
-    let b: V = pt(plane, c"baseB".as_ptr().cast_mut());
-    let along: V = unit(sub(b, a));
-    let span: f64 = dist(a, b);
-    let mut plate: f64 = -(1e+300f64 as f32) as f64;
-    if span < 1.0f64 {
-        return f32::NAN as f64;
-    }
-    let level: *mut i8 = text(plane, c"levelId".as_ptr().cast_mut());
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !is(w, c"levelId".as_ptr().cast_mut(), level) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let start: V = sub(pt(w, c"a".as_ptr().cast_mut()), a);
-                let end: V = sub(pt(w, c"b".as_ptr().cast_mut()), a);
-                let run: V = vec(w);
-                let len: f64 = length(run);
-                if len < 1.0f64
-                    || fabs(cross(along, unit(run))) > 0.03f64
-                    || fabs(
-                        fabs(cross(along, start))
-                            - num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64,
-                    ) > 1.5f64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let s0: f64 = dot(start, along);
-                let s1: f64 = dot(end, along);
-                let l: f64 = fmin(s0, s1);
-                let r: f64 = fmax(s0, s1);
-                if (r < (-1i32 as f64) || l > span + 1.0f64) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let from: f64 = len * clamp((fmax(0.0f64, l) - s0) / (s1 - s0), 0.0f64, 1.0f64);
-                let to: f64 = len * clamp((fmin(span, r) - s0) / (s1 - s0), 0.0f64, 1.0f64);
-                plate = fmax(plate, fmax(wall_top(w, from), wall_top(w, to)));
-            }
-            i += 1;
-        }
-    }
-    return num(
-        find_id(get(plan(), c"levels".as_ptr().cast_mut()), level),
-        c"elevation".as_ptr().cast_mut(),
-    ) + plate;
-}
-
-const ROOF_DIMENSIONS: [&CStr; 8] = [
-    c"pitch",
-    c"baseHeight",
-    c"ridge",
-    c"fascia",
-    c"overhang",
-    c"raise",
-    c"thickness",
-    c"_squareThickness",
-];
-const HEIGHT_LOCKS: [&CStr; 4] = [c"baseline", c"ridge", c"fascia", c"pitch"];
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct RoofChange {
-    pub dimension: i32,
-    pub lock: i32,
-    pub value: f64,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct RoofEdit {
-    pub ui: *mut Inspector,
-    pub plane: *mut Json,
-    pub values: *mut Json,
-    pub steps: *mut RoofChange,
-    pub n: i32,
-    pub all: bool,
-    pub dirty: bool,
-    pub raise: f64,
-    pub plate: [i8; 64],
-    pub angle: [i8; 64],
-    pub perimeter: [i8; 64],
-    pub area: [i8; 64],
-    pub surface: [i8; 64],
-    pub eaves: [i8; 64],
-    pub eave_surface: [i8; 64],
-}
-unsafe fn roof_readings(e: *mut RoofEdit, h: *mut c_void) {
-    let o: *mut Json = (*e).plane;
-    let pitch: f64 = num(o, c"pitch".as_ptr().cast_mut());
-    let sec: f64 = hypot(1.0f64, pitch / 12.0f64);
-    let mut perimeter: f64 = 0.0;
-    let over: f64 = projected_eaves(o, &raw mut perimeter);
-    let u: i32 = units(plan());
-    format_area(
-        &raw mut (*e).area as *mut i8,
-        fabs(polygon_signed_area(get(o, c"outline".as_ptr().cast_mut()))),
-        u,
-    );
-    format_area(
-        &raw mut (*e).surface as *mut i8,
-        plane_footprint_area(PlanRef::from_raw(o)) * sec,
-        u,
-    );
-    format_area(&raw mut (*e).eaves as *mut i8, over, u);
-    format_area(&raw mut (*e).eave_surface as *mut i8, over * sec, u);
-    plan_length(&raw mut (*e).perimeter as *mut i8, perimeter, plan());
-    snprintf(
-        &raw mut (*e).angle as *mut i8,
-        size_of::<[i8; 64]>(),
-        c"%.2f degrees".as_ptr().cast_mut(),
-        (atan(pitch / 12.0f64) * 180.0f64) / 3.141592653589793f64,
-    );
-    if !h.is_null() {
-        let names: [*mut i8; 6] = [
-            c"_angle".as_ptr().cast_mut(),
-            c"_perimeter".as_ptr().cast_mut(),
-            c"_area".as_ptr().cast_mut(),
-            c"_surface".as_ptr().cast_mut(),
-            c"_eaves".as_ptr().cast_mut(),
-            c"_eaveSurface".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                refresh_inspector_field(h, names[i as usize]);
-                i += 1;
-            }
-        }
-    }
-}
-
-unsafe fn slope_values(e: *mut RoofEdit, h: *mut c_void, changes: *mut Json) {
-    let o: *mut Json = (*e).plane;
-    let (lo, hi) = plane_runs(PlanRef::from_raw(o));
-    let base: f64 = num(o, c"baseHeight".as_ptr().cast_mut());
-    let pitch: f64 = num(o, c"pitch".as_ptr().cast_mut());
-    let t: f64 = num(o, c"thickness".as_ptr().cast_mut());
-    let values: [f64; 8] = [
-        pitch,
-        base,
-        base + (hi * pitch) / 12.0f64,
-        base + (lo * pitch) / 12.0f64,
-        fmax(0.0f64, -lo),
-        (*e).raise,
-        t,
-        t / hypot(1.0f64, pitch / 12.0f64),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[f64; 8]>() / size_of::<f64>()) as i32)) {
-            {
-                let key = ROOF_DIMENSIONS[i as usize].as_ptr().cast_mut();
-                let shown: f64 = number(changes, key, num((*e).values, key));
-                setnum((*e).values, key, values[i as usize]);
-                unset(changes, key);
-                if !h.is_null() && fabs(shown - values[i as usize]) > 1e-07f64 {
-                    refresh_inspector_field(h, key);
-                }
-            }
-            i += 1;
-        }
-    }
-    if !visiting_specs() {
-        roof_readings(e, h);
-    }
-}
-
-unsafe fn slope_change(dim: i32, value: f64, lock: *mut i8) -> RoofChange {
-    let mut index: i32 = 0;
-    {
-        let mut i: i32 = 1;
-        while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(lock, HEIGHT_LOCKS[i as usize].as_ptr().cast_mut()) == 0 {
-                index = i;
-            }
-            i += 1;
-        }
-    }
-    return RoofChange {
-        dimension: dim,
-        lock: index,
-        value: value,
-    };
-}
-
-unsafe fn apply_slope(o: *mut Json, c: RoofChange) -> bool {
-    let key = ROOF_DIMENSIONS[c.dimension as usize].as_ptr().cast_mut();
-    if strcmp(key, c"raise".as_ptr().cast_mut()) == 0 {
-        setnum(
-            o,
-            c"baseHeight".as_ptr().cast_mut(),
-            num(o, c"baseHeight".as_ptr().cast_mut()) + c.value,
-        );
-    } else if strcmp(key, c"_squareThickness".as_ptr().cast_mut()) == 0 {
-        setnum(
-            o,
-            c"thickness".as_ptr().cast_mut(),
-            c.value * hypot(1.0f64, num(o, c"pitch".as_ptr().cast_mut()) / 12.0f64),
-        );
-    } else if strcmp(key, c"thickness".as_ptr().cast_mut()) == 0 {
-        setnum(o, c"thickness".as_ptr().cast_mut(), c.value);
-    } else if !change_height(
-        PlanEdit::from_raw(o),
-        RoofReference::read(ROOF_DIMENSIONS[c.dimension as usize]),
-        c.value,
-        RoofReference::read(HEIGHT_LOCKS[c.lock as usize]),
-    ) {
-        return false;
-    }
-    return (fpclassify(
-        2,
-        1,
-        -1i32,
-        -2i32,
-        0,
-        num(o, c"baseHeight".as_ptr().cast_mut()) as f64,
-    ) <= 0
-        && fabs(num(o, c"baseHeight".as_ptr().cast_mut())) <= 1000000.0f64
-        && num(o, c"thickness".as_ptr().cast_mut()) > 0.0f64
-        && num(o, c"thickness".as_ptr().cast_mut()) <= 12000.0f64);
-}
-
-unsafe extern "C" fn roof_changed(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    let e: *mut RoofEdit = context as *mut RoofEdit;
-    (*(*e).ui).validation_error = null_mut::<u16>();
-    let lock: *mut i8 = text(
-        if !get(changes, c"lock".as_ptr().cast_mut()).is_null() {
-            changes
-        } else {
-            (*e).values
-        },
-        c"lock".as_ptr().cast_mut(),
-    );
-    let mut soffit: *mut i8 = if !get(changes, c"options.soffit".as_ptr().cast_mut()).is_null() {
-        text(changes, c"options.soffit".as_ptr().cast_mut())
-    } else {
-        str(property((*e).values, c"options.soffit".as_ptr().cast_mut()))
-    };
-    if (*soffit) == 0 {
-        soffit = text(settings(plan()), c"soffit".as_ptr().cast_mut());
-    }
-    enable_inspector_field(
-        h,
-        c"options.flushEave".as_ptr().cast_mut(),
-        !(strcmp(soffit, c"sloped".as_ptr().cast_mut()) == 0),
-    );
-    let mut work: *mut Json = null_mut::<Json>();
-    let mut raise: f64 = (*e).raise;
-    let mut batch: [RoofChange; 8] = [RoofChange::default(); 8];
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let key = ROOF_DIMENSIONS[i as usize].as_ptr().cast_mut();
-                if get(changes, key).is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut amount: f64 = num(changes, key);
-                if fabs(num((*e).values, key) - amount) < 1e-07f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if work.is_null() {
-                    work = copy((*e).plane);
-                }
-                if strcmp(key, c"raise".as_ptr().cast_mut()) == 0 {
-                    raise = amount;
-                    amount -= (*e).raise;
-                }
-                let c: RoofChange = slope_change(i, amount, lock);
-                if !apply_slope(work, c) {
-                    (*(*e).ui).validation_error = wide_ptr!("These heights would turn the roof over or exceed its limits. Check the fixed height and pitch.");
-                    drop(work);
-                    return;
-                }
-                batch[{
-                    let old = n;
-                    n += 1;
-                    old
-                } as usize] = c;
-            }
-            i += 1;
-        }
-    }
-    if work.is_null() {
-        return;
-    }
-    if (*e).all {
-        if (*e).n + n > 512 {
-            (*(*e).ui).validation_error =
-                wide_ptr!("Apply this set of roof changes before making more edits.");
-            drop(work);
-            return;
-        }
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    let c: RoofChange = batch[i as usize];
-                    let last: *mut RoofChange = (if (*e).n != 0 {
-                        (*e).steps.offset((*e).n as isize).offset(-1isize)
-                    } else {
-                        null_mut::<RoofChange>()
-                    });
-                    if !last.is_null() && (*last).dimension == c.dimension && (*last).lock == c.lock
-                    {
-                        if strcmp(
-                            ROOF_DIMENSIONS[c.dimension as usize].as_ptr().cast_mut(),
-                            c"raise".as_ptr().cast_mut(),
-                        ) == 0
-                        {
-                            (*last).value += c.value;
-                        } else {
-                            (*last).value = c.value;
-                        }
-                    } else {
-                        (*(*e).steps.offset({
-                            let old = (*e).n;
-                            (*e).n += 1;
-                            old
-                        } as isize)) = c;
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    drop((*e).plane);
-    (*e).plane = work;
-    (*e).dirty = true;
-    (*e).raise = raise;
-    slope_values(e, h, changes);
-    let geometry: *mut Json = put(changes, c"_roofGeometry".as_ptr().cast_mut(), node(OBJECT));
-    let paths: [*mut i8; 4] = [
-        c"baseHeight".as_ptr().cast_mut(),
-        c"pitch".as_ptr().cast_mut(),
-        c"thickness".as_ptr().cast_mut(),
-        c"outline".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            put(
-                geometry,
-                paths[i as usize],
-                copy(get(work, paths[i as usize])),
-            );
-            i += 1;
-        }
-    }
-}
-
-unsafe fn apply_roof_options(plane: *mut Json, changes: *mut Json) {
-    let s: *mut Json = settings(plan());
-    let options: *mut Json = get(changes, c"options".as_ptr().cast_mut());
-    if flag(changes, c"reset".as_ptr().cast_mut()) {
-        unset(plane, c"options".as_ptr().cast_mut());
-    } else if !options.is_null() {
-        let names: [*mut i8; 8] = [
-            c"soffit".as_ptr().cast_mut(),
-            c"cut".as_ptr().cast_mut(),
-            c"flushEave".as_ptr().cast_mut(),
-            c"gutters".as_ptr().cast_mut(),
-            c"frieze".as_ptr().cast_mut(),
-            c"shadowBoards".as_ptr().cast_mut(),
-            c"rafterTails".as_ptr().cast_mut(),
-            c"ridgeCaps".as_ptr().cast_mut(),
-        ];
-        let keys: [*mut i8; 8] = [
-            c"soffit".as_ptr().cast_mut(),
-            c"roofCut".as_ptr().cast_mut(),
-            c"roofFlushEave".as_ptr().cast_mut(),
-            c"gutters".as_ptr().cast_mut(),
-            c"roofFrieze".as_ptr().cast_mut(),
-            c"roofShadowBoards".as_ptr().cast_mut(),
-            c"roofRafterTails".as_ptr().cast_mut(),
-            c"roofRidgeCaps".as_ptr().cast_mut(),
-        ];
-        let result: *mut Json = ensure(plane, c"options".as_ptr().cast_mut(), OBJECT);
-        {
-            let mut i: i32 = 0;
-            'cycle1: while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    let value: *mut Json = get(options, names[i as usize]);
-                    if value.is_null() {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let fallback: *mut i8 = if i != 0 {
-                        c"plumb".as_ptr().cast_mut()
-                    } else {
-                        c"boxed".as_ptr().cast_mut()
-                    };
-                    let base: *mut i8 = if (*text(s, keys[i as usize]) as i32) != 0 {
-                        text(s, keys[i as usize])
-                    } else {
-                        fallback
-                    };
-                    let same: bool = ((if i < 2 {
-                        ((strcmp(str(value), base) == 0) as i32)
-                    } else {
-                        (((flag(options, names[i as usize]) as i32)
-                            == (option(s, keys[i as usize], i == 3 || i == 7) as i32))
-                            as i32)
-                    }) != 0);
-                    if same {
-                        unset(result, names[i as usize]);
-                    } else {
-                        put(result, names[i as usize], copy(value));
-                    }
-                }
-                i += 1;
-            }
-        }
-        if count(result) == 0 {
-            unset(plane, c"options".as_ptr().cast_mut());
-        }
-    }
-    if !get(changes, c"material".as_ptr().cast_mut()).is_null() {
-        let name: *mut i8 = text(changes, c"material".as_ptr().cast_mut());
-        assign_surface(
-            plan(),
-            plane,
-            c"surface".as_ptr().cast_mut(),
-            if (is(plane, c"material".as_ptr().cast_mut(), name) as i32) != 0 {
-                c"".as_ptr().cast_mut()
+        if ra > 0. || rb > 0. {
+            let intersection = add(a, mul(sub(b, a), ra / (ra - rb)));
+            if ra > 0. {
+                a = intersection;
             } else {
-                name
-            },
+                b = intersection;
+            }
+        }
+        sum += cross(a, b);
+    }
+    (fabs(sum) * 0.5, perimeter)
+}
+
+fn plate_elevation(drawing: PlanRef<'_>, plane: PlanRef<'_>) -> Option<f64> {
+    let a = plane.point(c"baseA");
+    let b = plane.point(c"baseB");
+    let span = dist(a, b);
+    if span < 1. {
+        return None;
+    }
+    let along = unit(sub(b, a));
+    let level = plane.text(c"levelId");
+    let mut plate = f64::NEG_INFINITY;
+    for wall in drawing
+        .field(c"walls")
+        .children()
+        .filter(|wall| wall.is(c"levelId", level))
+    {
+        let start = sub(wall.point(c"a"), a);
+        let end = sub(wall.point(c"b"), a);
+        let run = wall.direction();
+        let len = length(run);
+        if len < 1.
+            || fabs(cross(along, unit(run))) > 0.03
+            || fabs(fabs(cross(along, start)) - wall.num(c"thickness") * 0.5) > 1.5
+        {
+            continue;
+        }
+        let s0 = dot(start, along);
+        let s1 = dot(end, along);
+        let (l, r) = (fmin(s0, s1), fmax(s0, s1));
+        if r < -1. || l > span + 1. {
+            continue;
+        }
+        let from = len * clamp((fmax(0., l) - s0) / (s1 - s0), 0., 1.);
+        let to = len * clamp((fmin(span, r) - s0) / (s1 - s0), 0., 1.);
+        plate = fmax(
+            plate,
+            fmax(wall_height_at(wall, from), wall_height_at(wall, to)),
         );
     }
-    if !get(changes, c"framing".as_ptr().cast_mut()).is_null() {
-        setstr(
-            plane,
-            c"framing".as_ptr().cast_mut(),
-            text(changes, c"framing".as_ptr().cast_mut()),
-        );
-    }
-    if !get(changes, c"rafterDepth".as_ptr().cast_mut()).is_null() {
-        setnum(
-            plane,
-            c"rafterDepth".as_ptr().cast_mut(),
-            num(changes, c"rafterDepth".as_ptr().cast_mut()),
-        );
+    let result = drawing.field(c"levels").find_id(level).num(c"elevation") + plate;
+    result.is_finite().then_some(result)
+}
+
+#[derive(Default)]
+struct RoofReadings {
+    angle: CString,
+    perimeter: CString,
+    area: CString,
+    surface: CString,
+    eaves: CString,
+    eave_surface: CString,
+}
+
+impl RoofReadings {
+    fn of(plane: PlanRef<'_>, units: LengthFormat, metric: bool) -> Self {
+        let pitch = plane.num(c"pitch");
+        let sec = hypot(1., pitch / 12.);
+        let (over, perimeter) = projected_eaves(plane);
+        let area = |value| CString::new(area_text(value, metric).as_bytes()).unwrap_or_default();
+        let angle = atan(pitch / 12.) * 180. / std::f64::consts::PI;
+        Self {
+            angle: CString::new(format!("{angle:.2} degrees")).unwrap_or_default(),
+            perimeter: CString::new(units.text(perimeter).as_bytes()).unwrap_or_default(),
+            area: area(fabs(ring_signed_area(plane.field(c"outline")))),
+            surface: area(plane_footprint_area(plane) * sec),
+            eaves: area(over),
+            eave_surface: area(over * sec),
+        }
     }
 }
 
-unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
-    let temp: *mut Json = node(OBJECT);
-    let m: *mut Json = finish_choices(null_mut::<i8>(), null_mut::<i8>());
-    let s: *mut Json = settings(plan());
-    let values: *mut Json = copy(o);
-    let mut lock: *mut i8 =
-        if (*(&raw mut (*app().roof_preset.as_ptr()).lock as *mut i8) as i32) != 0 {
-            (&raw mut (*app().roof_preset.as_ptr()).lock as *mut i8)
-        } else {
-            c"baseline".as_ptr().cast_mut()
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dimension {
+    Height(RoofReference),
+    Raise,
+    Thickness,
+    SquareThickness,
+}
+
+const ROOF_DIMENSIONS: [(&CStr, Dimension); 8] = [
+    (c"pitch", Dimension::Height(RoofReference::Pitch)),
+    (c"baseHeight", Dimension::Height(RoofReference::Base)),
+    (c"ridge", Dimension::Height(RoofReference::Ridge)),
+    (c"fascia", Dimension::Height(RoofReference::Fascia)),
+    (c"overhang", Dimension::Height(RoofReference::Overhang)),
+    (c"raise", Dimension::Raise),
+    (c"thickness", Dimension::Thickness),
+    (c"_squareThickness", Dimension::SquareThickness),
+];
+
+#[derive(Clone, Copy)]
+struct RoofChange {
+    dimension: Dimension,
+    lock: RoofReference,
+    value: f64,
+}
+
+impl RoofChange {
+    fn new(dimension: Dimension, value: f64, lock: &CStr) -> Self {
+        let lock = match RoofReference::read(lock) {
+            RoofReference::Overhang => RoofReference::Base,
+            other => other,
         };
-    setstr(values, c"lock".as_ptr().cast_mut(), lock);
-    let paint: *mut i8 = surface_override(plan(), o, c"surface".as_ptr().cast_mut());
-    if (*paint as i32) != 0 || (*text(o, c"material".as_ptr().cast_mut())) == 0 {
-        setstr(
-            values,
-            c"material".as_ptr().cast_mut(),
-            if (*paint as i32) != 0 {
+        Self {
+            dimension,
+            value,
+            lock,
+        }
+    }
+
+    fn apply(self, mut plane: PlanEdit<'_>) -> bool {
+        match self.dimension {
+            Dimension::Raise => {
+                let base = plane.view().num(c"baseHeight");
+                plane.set_number(c"baseHeight", base + self.value);
+            }
+            Dimension::SquareThickness => {
+                let sec = hypot(1., plane.view().num(c"pitch") / 12.);
+                plane.set_number(c"thickness", self.value * sec);
+            }
+            Dimension::Thickness => plane.set_number(c"thickness", self.value),
+            Dimension::Height(reference) => {
+                if !change_height(plane.reborrow(), reference, self.value, self.lock) {
+                    return false;
+                }
+            }
+        }
+        let base = plane.view().num(c"baseHeight");
+        let thickness = plane.view().num(c"thickness");
+        base.is_finite() && fabs(base) <= 1_000_000. && thickness > 0. && thickness <= 12000.
+    }
+}
+
+#[derive(Default)]
+struct RoofSteps(Vec<RoofChange>);
+impl RoofSteps {
+    // Consecutive changes to the same input describe the latest value.
+    // The raise field is relative, so its deltas must be added instead.
+    fn record(&mut self, batch: &[RoofChange]) -> bool {
+        if self.0.len().saturating_add(batch.len()) > 512 {
+            return false;
+        }
+        for &change in batch {
+            if let Some(last) = self
+                .0
+                .last_mut()
+                .filter(|last| last.dimension == change.dimension && last.lock == change.lock)
+            {
+                if change.dimension == Dimension::Raise {
+                    last.value += change.value;
+                } else {
+                    last.value = change.value;
+                }
+            } else {
+                self.0.push(change);
+            }
+        }
+        true
+    }
+
+    fn replay(&self, mut plane: PlanEdit<'_>) -> bool {
+        self.0.iter().all(|change| change.apply(plane.reborrow()))
+    }
+}
+
+struct RoofEdit {
+    plane: json::Owned,
+    values: json::Owned,
+    steps: Option<RoofSteps>,
+    dirty: bool,
+    raise: f64,
+    sloped: bool,
+    units: LengthFormat,
+    metric: bool,
+}
+
+struct SlopeUpdate {
+    refresh: Vec<&'static CStr>,
+    readings: RoofReadings,
+}
+
+impl SlopeUpdate {
+    fn publish(&self, ui: &InspectorUpdate) {
+        for name in &self.refresh {
+            ui.refresh(name);
+        }
+        let values = &self.readings;
+        for (key, text) in [
+            (c"_angle", &values.angle),
+            (c"_perimeter", &values.perimeter),
+            (c"_area", &values.area),
+            (c"_surface", &values.surface),
+            (c"_eaves", &values.eaves),
+            (c"_eaveSurface", &values.eave_surface),
+        ] {
+            ui.readout(key, text);
+        }
+    }
+}
+
+impl RoofEdit {
+    fn new(lookup: SurfaceLookup<'_>, plane: PlanRef<'_>, all: bool, lock: &CStr) -> Option<Self> {
+        let mut values = plane.duplicate()?;
+        let settings = lookup.plan.settings();
+        values
+            .edit()
+            .set_text(c"lock", if lock.is_empty() { c"baseline" } else { lock });
+        let paint = lookup.override_for(plane, c"surface");
+        if !paint.is_empty() || plane.text(c"material").is_empty() {
+            let choice = if !paint.is_empty() {
                 paint
             } else {
-                roof_cover(PlanRef::from_raw(s), PlanRef::from_raw(o).num(c"pitch"))
-                    .as_ptr()
-                    .cast_mut()
-            },
-        );
-    }
-    if get(o, c"framing".as_ptr().cast_mut()).is_null() {
-        setstr(
+                roof_cover(settings, plane.num(c"pitch"))
+            };
+            values.edit().set_text(c"material", choice);
+        }
+        if !plane.has(c"framing") {
+            let framing = if settings.is(c"roofFraming", c"trusses") {
+                c"trusses"
+            } else {
+                c"rafters"
+            };
+            values.edit().set_text(c"framing", framing);
+        }
+        let mut edit = Self {
+            plane: plane.duplicate()?,
             values,
-            c"framing".as_ptr().cast_mut(),
-            if (is(
-                s,
-                c"roofFraming".as_ptr().cast_mut(),
-                c"trusses".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"trusses".as_ptr().cast_mut()
-            } else {
-                c"rafters".as_ptr().cast_mut()
-            },
-        );
-    }
-    let mut e: RoofEdit = RoofEdit {
-        plane: copy(o),
-        values: values,
-        all: all,
-        ..zeroed()
-    };
-    if all {
-        e.steps =
-            (resize(null_mut::<c_void>(), 512usize * size_of::<RoofChange>()) as *mut RoofChange);
-    }
-    let plate: f64 = if (visiting_specs() as i32) != 0 {
-        (f32::NAN as f64)
-    } else {
-        plate_elevation(o)
-    };
-    if (fpclassify(2, 1, -1i32, -2i32, 0, plate as f64) <= 0) {
-        plan_length(&raw mut e.plate as *mut i8, plate, plan());
-    } else {
-        strcpy(&raw mut e.plate as *mut i8, c"N/A".as_ptr().cast_mut());
-    }
-    slope_values(&raw mut e, null_mut::<c_void>(), null_mut::<Json>());
-    let mut f: [Setting; 31] = [
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"lock".as_ptr().cast_mut(),
-            label: wide_ptr!("Hold fixed"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"baseline=Baseline|ridge=Ridge|fascia=Fascia|pitch=Pitch"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"pitch".as_ptr().cast_mut(),
-            label: wide_ptr!("Pitch"),
-            type_: ROOF_PITCH,
-            initial: 6.0f64,
-            min: 0.0f64,
-            max: 120.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"baseHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Baseline height"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -1000000.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"ridge".as_ptr().cast_mut(),
-            label: wide_ptr!("Ridge height"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -1000000.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"fascia".as_ptr().cast_mut(),
-            label: wide_ptr!("Fascia height"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -1000000.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"overhang".as_ptr().cast_mut(),
-            label: wide_ptr!("Overhang from baseline"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 1200.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"raise".as_ptr().cast_mut(),
-            label: wide_ptr!("Raise or lower"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -12000i32 as f64,
-            max: 12000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"roofPitchDegrees".as_ptr().cast_mut(),
-            label: wide_ptr!("Pitch in degrees"),
-            type_: CHECK_BOX,
-            initial: flag(s, c"roofPitchDegrees".as_ptr().cast_mut()) as i32 as f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"_angle".as_ptr().cast_mut(),
-            label: wide_ptr!("Angle"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut e.angle as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Structure"),
-            path: c"thickness".as_ptr().cast_mut(),
-            label: wide_ptr!("Vertical structure depth"),
-            type_: POSITIVE,
-            initial: 8.75f64,
-            min: 0.1f64,
-            max: 1200.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Structure"),
-            path: c"rafterDepth".as_ptr().cast_mut(),
-            label: wide_ptr!("Rafter or top chord depth"),
-            type_: POSITIVE,
-            initial: number(s, c"rafterDepth".as_ptr().cast_mut(), 7.25f64),
-            min: 0.1f64,
-            max: 1200.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Structure"),
-            path: c"framing".as_ptr().cast_mut(),
-            label: wide_ptr!("Framing"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"rafters=Rafters|trusses=Trusses".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Structure"),
-            path: c"material".as_ptr().cast_mut(),
-            label: wide_ptr!("Roof material"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: m,
-        },
-        Setting {
-            page: wide_ptr!("Structure"),
-            path: c"_retainRoof".as_ptr().cast_mut(),
-            label: wide_ptr!("Retain roof framing"),
-            type_: CHECK_BOX,
-            initial: frame_retained(plan(), FRAME_ROOF, o) as i32 as f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Structure"),
-            path: c"_squareThickness".as_ptr().cast_mut(),
-            label: wide_ptr!("Structure thickness"),
-            type_: POSITIVE,
-            initial: 8.75f64,
-            min: 0.5f64,
-            max: 48.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Structure"),
-            path: c"_plate".as_ptr().cast_mut(),
-            label: wide_ptr!("Top of plate"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut e.plate as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Structure"),
-            path: c"_edited".as_ptr().cast_mut(),
-            label: wide_ptr!("Mark as edited"),
-            type_: CHECK_BOX,
-            initial: flag(o, c"edited".as_ptr().cast_mut()) as i32 as f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Details"),
-            path: c"options.soffit".as_ptr().cast_mut(),
-            label: wide_ptr!("Soffit style"),
-            type_: CHOICE,
-            initial: (if (is(
-                s,
-                c"soffit".as_ptr().cast_mut(),
-                c"sloped".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                1
-            } else {
-                0
-            }) as f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"boxed=Boxed|sloped=Sloped".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Details"),
-            path: c"options.cut".as_ptr().cast_mut(),
-            label: wide_ptr!("Rafter cut"),
-            type_: CHOICE,
-            initial: (if (is(
-                s,
-                c"roofCut".as_ptr().cast_mut(),
-                c"square".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                1
-            } else {
-                0
-            }) as f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"plumb=Plumb|square=Square".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Details"),
-            path: c"options.flushEave".as_ptr().cast_mut(),
-            label: wide_ptr!("Flush eave"),
-            type_: CHECK_BOX,
-            initial: flag(s, c"roofFlushEave".as_ptr().cast_mut()) as i32 as f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Details"),
-            path: c"options.gutters".as_ptr().cast_mut(),
-            label: wide_ptr!("Gutters"),
-            type_: CHECK_BOX,
-            initial: option(s, c"gutters".as_ptr().cast_mut(), true) as i32 as f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Details"),
-            path: c"options.frieze".as_ptr().cast_mut(),
-            label: wide_ptr!("Frieze"),
-            type_: CHECK_BOX,
-            initial: flag(s, c"roofFrieze".as_ptr().cast_mut()) as i32 as f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Details"),
-            path: c"options.shadowBoards".as_ptr().cast_mut(),
-            label: wide_ptr!("Shadow boards"),
-            type_: CHECK_BOX,
-            initial: flag(s, c"roofShadowBoards".as_ptr().cast_mut()) as i32 as f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Details"),
-            path: c"options.rafterTails".as_ptr().cast_mut(),
-            label: wide_ptr!("Rafter tails"),
-            type_: CHECK_BOX,
-            initial: flag(s, c"roofRafterTails".as_ptr().cast_mut()) as i32 as f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Details"),
-            path: c"options.ridgeCaps".as_ptr().cast_mut(),
-            label: wide_ptr!("Ridge caps"),
-            type_: CHECK_BOX,
-            initial: option(s, c"roofRidgeCaps".as_ptr().cast_mut(), true) as i32 as f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Details"),
-            path: c"reset".as_ptr().cast_mut(),
-            label: wide_ptr!("Use Build Roof defaults"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Measurements"),
-            path: c"_perimeter".as_ptr().cast_mut(),
-            label: wide_ptr!("Perimeter"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut e.perimeter as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Measurements"),
-            path: c"_area".as_ptr().cast_mut(),
-            label: wide_ptr!("Projected area"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut e.area as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Measurements"),
-            path: c"_surface".as_ptr().cast_mut(),
-            label: wide_ptr!("Roof surface area"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut e.surface as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Measurements"),
-            path: c"_eaves".as_ptr().cast_mut(),
-            label: wide_ptr!("Projected overhang area"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut e.eaves as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Measurements"),
-            path: c"_eaveSurface".as_ptr().cast_mut(),
-            label: wide_ptr!("Overhang area"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut e.eave_surface as *mut i8,
-            ..Default::default()
-        },
-    ];
-    if !all && !flag(o, c"auto".as_ptr().cast_mut()) && !flag(o, c"edited".as_ptr().cast_mut()) {
-        f[16] = Setting {
-            page: wide_ptr!("Structure"),
-            path: c"_kind".as_ptr().cast_mut(),
-            label: wide_ptr!("Kind"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Manual roof plane".as_ptr().cast_mut(),
-            ..Default::default()
+            steps: all.then(RoofSteps::default),
+            dirty: false,
+            raise: 0.,
+            sloped: settings.is(c"soffit", c"sloped"),
+            units: LengthFormat::of(lookup.plan),
+            metric: plan_units(lookup.plan) >= MM,
         };
+        edit.set_dimensions(None);
+        Some(edit)
     }
-    let mut ui: Inspector = Inspector {
-        title: if (all as i32) != 0 {
-            wide_ptr!("Edit All Roof Planes")
+
+    fn set_dimensions(&mut self, mut changes: Option<PlanEdit<'_>>) -> Vec<&'static CStr> {
+        let plane = self.plane.view();
+        let (lo, hi) = plane_runs(plane);
+        let base = plane.num(c"baseHeight");
+        let pitch = plane.num(c"pitch");
+        let thickness = plane.num(c"thickness");
+        let mut refresh = Vec::new();
+        let mut values = self.values.edit();
+        for (key, dimension) in ROOF_DIMENSIONS {
+            let amount = match dimension {
+                Dimension::Height(reference) => match reference {
+                    RoofReference::Pitch => pitch,
+                    RoofReference::Base => base,
+                    RoofReference::Ridge => base + hi * pitch / 12.,
+                    RoofReference::Fascia => base + lo * pitch / 12.,
+                    RoofReference::Overhang => fmax(0., -lo),
+                },
+                Dimension::Raise => self.raise,
+                Dimension::Thickness => thickness,
+                Dimension::SquareThickness => thickness / hypot(1., pitch / 12.),
+            };
+            if let Some(edits) = &mut changes {
+                let shown = edits.view().number(key, values.view().num(key));
+                edits.unset(key);
+                if fabs(shown - amount) > 1e-7 {
+                    refresh.push(key);
+                }
+            }
+            values.set_number(key, amount);
+        }
+        refresh
+    }
+
+    fn enable_flush(&self, changes: PlanRef<'_>) -> bool {
+        let soffit = if changes.has(c"options.soffit") {
+            changes.text(c"options.soffit")
         } else {
-            wide_ptr!("Roof Plane Specification")
-        },
-        target: temp,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 31]>() / size_of::<Setting>()) as i32),
-        defaults: values,
-        context: &raw mut e as *mut c_void,
+            self.values.view().property(c"options.soffit").as_text()
+        };
+        if soffit.is_empty() {
+            !self.sloped
+        } else {
+            soffit != c"sloped"
+        }
+    }
+
+    // Try all dimensions on a private plane. Until they succeed, neither
+    // the displayed defaults nor the replay list may advance.
+    fn update(&mut self, mut edits: PlanEdit<'_>) -> Result<Option<SlopeUpdate>, &'static [u16]> {
+        let changes = edits.view();
+        let values = self.values.view();
+        let lock = if changes.has(c"lock") {
+            changes.text(c"lock")
+        } else {
+            values.text(c"lock")
+        };
+        let mut raise = self.raise;
+        let mut batch = Vec::new();
+        for (key, dimension) in ROOF_DIMENSIONS {
+            let mut amount = changes.num(key);
+            if !changes.has(key) || fabs(values.num(key) - amount) < 1e-7 {
+                continue;
+            }
+            if dimension == Dimension::Raise {
+                raise = amount;
+                amount -= self.raise;
+            }
+            batch.push(RoofChange::new(dimension, amount, lock));
+        }
+        if batch.is_empty() {
+            return Ok(None);
+        }
+        let Some(mut work) = self.plane.view().duplicate() else {
+            return Ok(None);
+        };
+        if !batch.iter().all(|change| change.apply(work.edit())) {
+            return Err(wide_str!("These heights would turn the roof over or exceed its limits. Check the fixed height and pitch."));
+        }
+        if self
+            .steps
+            .as_mut()
+            .is_some_and(|steps| !steps.record(&batch))
+        {
+            return Err(wide_str!(
+                "Apply this set of roof changes before making more edits."
+            ));
+        }
+        self.plane = work;
+        self.dirty = true;
+        self.raise = raise;
+        let refresh = self.set_dimensions(Some(edits.reborrow()));
+        let mut geometry = json::Owned::empty_object();
+        for key in [c"baseHeight", c"pitch", c"thickness", c"outline"] {
+            if let Some(value) = self.plane.view().field(key).duplicate() {
+                geometry.edit().replace(key, value);
+            }
+        }
+        edits.replace(c"_roofGeometry", geometry);
+        let readings = RoofReadings::of(self.plane.view(), self.units, self.metric);
+        Ok(Some(SlopeUpdate { refresh, readings }))
+    }
+
+    fn apply_geometry(
+        &self,
+        mut plane: PlanEdit<'_>,
+        changes: PlanRef<'_>,
+        lock: &CStr,
+        shared: bool,
+    ) -> bool {
+        if let Some(steps) = &self.steps {
+            return steps.replay(plane);
+        }
+        if self.dirty {
+            plane.merge_from(changes.field(c"_roofGeometry"));
+        } else if shared {
+            for (key, dimension) in ROOF_DIMENSIONS {
+                if changes.has(key)
+                    && !RoofChange::new(dimension, changes.num(key), lock).apply(plane.reborrow())
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn fields(
+        &self,
+        drawing: PlanRef<'_>,
+        plane: PlanRef<'_>,
+        materials: json::Owned,
+        shared: bool,
+    ) -> InspectorFields {
+        let s = drawing.settings();
+        let readings = if shared {
+            RoofReadings::default()
+        } else {
+            RoofReadings::of(plane, self.units, self.metric)
+        };
+        let plate =
+            if let Some(height) = (!shared).then(|| plate_elevation(drawing, plane)).flatten() {
+                CString::new(self.units.text(height).as_bytes()).unwrap_or_default()
+            } else {
+                c"N/A".to_owned()
+            };
+        let mut fields = InspectorFields::default();
+        fields
+            .add(
+                wide_str!("General"),
+                c"lock",
+                wide_str!("Hold fixed"),
+                CHOICE,
+            )
+            .options(c"baseline=Baseline|ridge=Ridge|fascia=Fascia|pitch=Pitch");
+        fields
+            .add(
+                wide_str!("General"),
+                c"pitch",
+                wide_str!("Pitch"),
+                ROOF_PITCH,
+            )
+            .range(6.0, 0.0, 120.0);
+        fields
+            .add(
+                wide_str!("General"),
+                c"baseHeight",
+                wide_str!("Baseline height"),
+                DISTANCE,
+            )
+            .range(0.0, -1000000.0, 1000000.0);
+        fields
+            .add(
+                wide_str!("General"),
+                c"ridge",
+                wide_str!("Ridge height"),
+                DISTANCE,
+            )
+            .range(0.0, -1000000.0, 1000000.0);
+        fields
+            .add(
+                wide_str!("General"),
+                c"fascia",
+                wide_str!("Fascia height"),
+                DISTANCE,
+            )
+            .range(0.0, -1000000.0, 1000000.0);
+        fields
+            .add(
+                wide_str!("General"),
+                c"overhang",
+                wide_str!("Overhang from baseline"),
+                DISTANCE,
+            )
+            .range(0.0, 0.0, 1200.0);
+        fields
+            .add(
+                wide_str!("General"),
+                c"raise",
+                wide_str!("Raise or lower"),
+                DISTANCE,
+            )
+            .range(0.0, -12000., 12000.0);
+        fields
+            .add(
+                wide_str!("General"),
+                c"roofPitchDegrees",
+                wide_str!("Pitch in degrees"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(u8::from(s.flag(c"roofPitchDegrees"))));
+        fields
+            .add(
+                wide_str!("General"),
+                c"_angle",
+                wide_str!("Angle"),
+                READ_FIELD,
+            )
+            .options(&readings.angle);
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"thickness",
+                wide_str!("Vertical structure depth"),
+                POSITIVE,
+            )
+            .range(8.75, 0.1, 1200.0);
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"rafterDepth",
+                wide_str!("Rafter or top chord depth"),
+                POSITIVE,
+            )
+            .range(s.number(c"rafterDepth", 7.25), 0.1, 1200.0);
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"framing",
+                wide_str!("Framing"),
+                CHOICE,
+            )
+            .options(c"rafters=Rafters|trusses=Trusses");
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"material",
+                wide_str!("Roof material"),
+                CHOICE,
+            )
+            .items(materials);
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"_retainRoof",
+                wide_str!("Retain roof framing"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(u8::from(retained_frame(
+                drawing, FRAME_ROOF, plane,
+            ))));
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"_squareThickness",
+                wide_str!("Structure thickness"),
+                POSITIVE,
+            )
+            .range(8.75, 0.5, 48.0);
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"_plate",
+                wide_str!("Top of plate"),
+                READ_FIELD,
+            )
+            .options(&plate);
+        if self.steps.is_none() && !plane.flag(c"auto") && !plane.flag(c"edited") {
+            fields
+                .add(
+                    wide_str!("Structure"),
+                    c"_kind",
+                    wide_str!("Kind"),
+                    READ_FIELD,
+                )
+                .options(c"Manual roof plane");
+        } else {
+            fields
+                .add(
+                    wide_str!("Structure"),
+                    c"_edited",
+                    wide_str!("Mark as edited"),
+                    CHECK_BOX,
+                )
+                .initial(f64::from(u8::from(plane.flag(c"edited"))));
+        }
+        fields
+            .add(
+                wide_str!("Details"),
+                c"options.soffit",
+                wide_str!("Soffit style"),
+                CHOICE,
+            )
+            .initial(f64::from(u8::from(s.is(c"soffit", c"sloped"))))
+            .options(c"boxed=Boxed|sloped=Sloped");
+        fields
+            .add(
+                wide_str!("Details"),
+                c"options.cut",
+                wide_str!("Rafter cut"),
+                CHOICE,
+            )
+            .initial(f64::from(u8::from(s.is(c"roofCut", c"square"))))
+            .options(c"plumb=Plumb|square=Square");
+        fields
+            .add(
+                wide_str!("Details"),
+                c"options.flushEave",
+                wide_str!("Flush eave"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(u8::from(s.flag(c"roofFlushEave"))));
+        fields
+            .add(
+                wide_str!("Details"),
+                c"options.gutters",
+                wide_str!("Gutters"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(u8::from(s.option(c"gutters", true))));
+        fields
+            .add(
+                wide_str!("Details"),
+                c"options.frieze",
+                wide_str!("Frieze"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(u8::from(s.flag(c"roofFrieze"))));
+        fields
+            .add(
+                wide_str!("Details"),
+                c"options.shadowBoards",
+                wide_str!("Shadow boards"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(u8::from(s.flag(c"roofShadowBoards"))));
+        fields
+            .add(
+                wide_str!("Details"),
+                c"options.rafterTails",
+                wide_str!("Rafter tails"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(u8::from(s.flag(c"roofRafterTails"))));
+        fields
+            .add(
+                wide_str!("Details"),
+                c"options.ridgeCaps",
+                wide_str!("Ridge caps"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(u8::from(s.option(c"roofRidgeCaps", true))));
+        fields.add(
+            wide_str!("Details"),
+            c"reset",
+            wide_str!("Use Build Roof defaults"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Measurements"),
+                c"_perimeter",
+                wide_str!("Perimeter"),
+                READ_FIELD,
+            )
+            .options(&readings.perimeter);
+        fields
+            .add(
+                wide_str!("Measurements"),
+                c"_area",
+                wide_str!("Projected area"),
+                READ_FIELD,
+            )
+            .options(&readings.area);
+        fields
+            .add(
+                wide_str!("Measurements"),
+                c"_surface",
+                wide_str!("Roof surface area"),
+                READ_FIELD,
+            )
+            .options(&readings.surface);
+        fields
+            .add(
+                wide_str!("Measurements"),
+                c"_eaves",
+                wide_str!("Projected overhang area"),
+                READ_FIELD,
+            )
+            .options(&readings.eaves);
+        fields
+            .add(
+                wide_str!("Measurements"),
+                c"_eaveSurface",
+                wide_str!("Overhang area"),
+                READ_FIELD,
+            )
+            .options(&readings.eave_surface);
+
+        fields
+    }
+}
+
+unsafe extern "C" fn roof_changed(h: *mut c_void, changes: *mut Json, token: *mut c_void) {
+    let Some(edit) = InspectorContext::<RefCell<RoofEdit>>::lookup(token) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, changes, token) else {
+        return;
+    };
+    let Some((flush, result)) = ui.edit(|edits| {
+        let mut state = edit.borrow_mut();
+        (state.enable_flush(edits.view()), state.update(edits))
+    }) else {
+        return;
+    };
+    // Sending an enable or refresh message can enter another handler.
+    // No borrow of inspector changes or the plane survives this point.
+    ui.validation(result.as_ref().err().copied());
+    ui.enable(c"options.flushEave", flush);
+    if let Ok(Some(update)) = result {
+        update.publish(&ui);
+    }
+}
+
+fn apply_roof_options(settings: PlanRef<'_>, mut plane: PlanEdit<'_>, changes: PlanRef<'_>) {
+    let options = changes.field(c"options");
+    if changes.flag(c"reset") {
+        plane.unset(c"options");
+    } else if !options.is_null() {
+        let mut result = plane.ensure_object(c"options");
+        for (name, key, fallback) in [
+            (c"soffit", c"soffit", c"boxed"),
+            (c"cut", c"roofCut", c"plumb"),
+        ] {
+            let value = options.field(name);
+            if value.is_null() {
+                continue;
+            }
+            let standard = settings.text(key);
+            let base = if standard.is_empty() {
+                fallback
+            } else {
+                standard
+            };
+            if value.as_text() == base {
+                result.unset(name);
+            } else if let Some(item) = value.duplicate() {
+                result.replace(name, item);
+            }
+        }
+        for (name, key, default) in [
+            (c"flushEave", c"roofFlushEave", false),
+            (c"gutters", c"gutters", true),
+            (c"frieze", c"roofFrieze", false),
+            (c"shadowBoards", c"roofShadowBoards", false),
+            (c"rafterTails", c"roofRafterTails", false),
+            (c"ridgeCaps", c"roofRidgeCaps", true),
+        ] {
+            if !options.has(name) {
+                continue;
+            }
+            if options.flag(name) == settings.option(key, default) {
+                result.unset(name);
+            } else if let Some(item) = options.field(name).duplicate() {
+                result.replace(name, item);
+            }
+        }
+        if result.view().count() == 0 {
+            plane.unset(c"options");
+        }
+    }
+    if changes.has(c"framing") {
+        plane.set_text(c"framing", changes.text(c"framing"));
+    }
+    if changes.has(c"rafterDepth") {
+        plane.set_number(c"rafterDepth", changes.num(c"rafterDepth"));
+    }
+}
+
+impl RoofEdit {
+    // The drawing is exclusively borrowed until all affected planes have
+    // been applied. Only the framing generator needs a live editor context.
+    unsafe fn apply(
+        &self,
+        mut drawing: PlanEdit<'_>,
+        library: PlanRef<'_>,
+        index: i32,
+        changes: PlanRef<'_>,
+        shared: bool,
+    ) -> bool {
+        let lock = if changes.has(c"lock") {
+            changes.text(c"lock")
+        } else {
+            self.values.view().text(c"lock")
+        };
+        if changes.has(c"roofPitchDegrees") {
+            drawing
+                .field(c"settings")
+                .set_flag(c"roofPitchDegrees", changes.flag(c"roofPitchDegrees"));
+        }
+        let all = self.steps.is_some();
+        for i in 0..drawing.view().field(c"roofPlanes").count() {
+            let row = drawing.view().field(c"roofPlanes").at(i);
+            if (!all && i != index)
+                || row.has(c"dormerId")
+                || (all && group_locked(library, drawing.view(), c"roofPlanes", row))
+            {
+                continue;
+            }
+            let original = row.stamp(0);
+            {
+                let (mut planes, settings) = drawing.field_with(c"roofPlanes", c"settings");
+                let mut plane = planes.at(i);
+                if !self.apply_geometry(plane.reborrow(), changes, lock, shared) {
+                    return false;
+                }
+                apply_roof_options(settings, plane, changes);
+            }
+            if changes.has(c"material") {
+                let row = drawing.view().field(c"roofPlanes").at(i);
+                if let Some(key) = paint_key(row.id(), c"surface") {
+                    let name = changes.text(c"material");
+                    let value = if row.is(c"material", name) { c"" } else { name };
+                    set_surface(drawing.reborrow(), &key, Some(value));
+                }
+            }
+            if changes.has(c"_retainRoof") {
+                let row = drawing.view().field(c"roofPlanes").at(i);
+                let retain = changes.flag(c"_retainRoof");
+                if retained_frame(drawing.view(), FRAME_ROOF, row) != retain {
+                    let owner = row.as_ptr();
+                    // SAFETY: this is a live assembly in the current drawing.
+                    if !unsafe { retain_assembly(&mut drawing, FRAME_ROOF, owner, retain) } {
+                        return false;
+                    }
+                }
+            }
+            let mut plane = drawing.field(c"roofPlanes").into_at(i);
+            let mut disable_auto =
+                plane.view().stamp(0) != original && mark_edited_plane(plane.reborrow());
+            if changes.has(c"_edited")
+                && (plane.view().flag(c"auto") || plane.view().flag(c"edited"))
+            {
+                if changes.flag(c"_edited") {
+                    disable_auto |= mark_edited_plane(plane.reborrow());
+                } else {
+                    plane.set_flag(c"auto", true);
+                    plane.unset(c"edited");
+                }
+            }
+            if disable_auto {
+                drawing.field(c"settings").set_flag(c"autoRoof", false);
+            }
+        }
+        true
+    }
+}
+
+/// # Safety
+/// Run in the active editor. The index belongs to its roof plane list.
+unsafe fn plane_property(index: i32, all: bool) -> bool {
+    let shared = visiting_specs();
+    // Shared property collection and application do not dispatch messages.
+    // A modal dialog needs both a document check and the original row.
+    let mark = if shared {
+        None
+    } else {
+        let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+            return false;
+        };
+        Some(mark)
+    };
+    let lookup = unsafe { SurfaceLookup::active(plan()) };
+    let drawing = lookup.plan;
+    let plane = drawing.field(c"roofPlanes").at(index);
+    let Some(row) = DrawingRow::capture(drawing, c"roofPlanes", plane.as_ptr().cast_mut()) else {
+        return false;
+    };
+    let preset = app().roof_preset.get();
+    let Some(mut state) = RoofEdit::new(lookup, plane, all, fixed_cstr(&preset.lock)) else {
+        return false;
+    };
+    let catalog = unsafe { PlanRef::from_raw(app().catalog.get()) };
+    let materials = material_choices(lookup.library, catalog, drawing);
+    let mut fields = state.fields(drawing, plane, materials, shared);
+    let defaults = state.values.as_mut_ptr();
+    let state = Rc::new(RefCell::new(state));
+    let Some(callback) = InspectorContext::register(state.clone()) else {
+        return false;
+    };
+    let title: &[u16] = if all {
+        wide_str!("Edit All Roof Planes")
+    } else {
+        wide_str!("Roof Plane Specification")
+    };
+    let mut draft = json::Owned::empty_object();
+    let options = Inspector {
+        defaults,
+        context: callback.token(),
         on_edit: Some(roof_changed),
         ..Default::default()
     };
-    e.ui = &raw mut ui;
-    let apply: bool = inspect_settings(&raw mut ui);
-    if apply {
-        let mut ok: bool = true;
-        if !get(temp, c"lock".as_ptr().cast_mut()).is_null() {
-            lock = text(temp, c"lock".as_ptr().cast_mut());
-        }
-        if !get(temp, c"roofPitchDegrees".as_ptr().cast_mut()).is_null() {
-            setbool(
-                s,
-                c"roofPitchDegrees".as_ptr().cast_mut(),
-                flag(temp, c"roofPitchDegrees".as_ptr().cast_mut()),
-            );
-        }
-        let planes: *mut Json = get(plan(), c"roofPlanes".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(planes) {
-                {
-                    let plane: *mut Json = at(planes, i);
-                    if (!all && plane != o)
-                        || !get(plane, c"dormerId".as_ptr().cast_mut()).is_null()
-                        || ((all as i32) != 0 && (item_locked(plane) as i32) != 0)
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let original: u64 = json_stamp(0u64, plane);
-                    if all {
-                        {
-                            let mut j: i32 = 0;
-                            while (j < e.n && (ok as i32) != 0) {
-                                ok = apply_slope(plane, *e.steps.offset(j as isize));
-                                j += 1;
-                            }
-                        }
-                    } else if e.dirty {
-                        merge_fields(plane, get(temp, c"_roofGeometry".as_ptr().cast_mut()));
-                    } else if visiting_specs() {
-                        {
-                            let mut j: i32 = 0;
-                            while (j < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)
-                                && (ok as i32) != 0)
-                            {
-                                {
-                                    let key = ROOF_DIMENSIONS[j as usize].as_ptr().cast_mut();
-                                    if !get(temp, key).is_null() {
-                                        ok = apply_slope(
-                                            plane,
-                                            slope_change(j, num(temp, key), lock),
-                                        );
-                                    }
-                                }
-                                j += 1;
-                            }
-                        }
-                    }
-                    if !ok {
-                        break 'cycle1;
-                    }
-                    apply_roof_options(plane, temp);
-                    if !get(temp, c"_retainRoof".as_ptr().cast_mut()).is_null()
-                        && (frame_retained(plan(), FRAME_ROOF, plane) as i32)
-                            != (flag(temp, c"_retainRoof".as_ptr().cast_mut()) as i32)
-                    {
-                        ok = retain_frame(
-                            plan(),
-                            FRAME_ROOF,
-                            plane,
-                            flag(temp, c"_retainRoof".as_ptr().cast_mut()),
-                        );
-                        if !ok {
-                            break 'cycle1;
-                        }
-                    }
-                    if json_stamp(0u64, plane) != original {
-                        mark_plane(plan(), plane);
-                    }
-                    if !get(temp, c"_edited".as_ptr().cast_mut()).is_null()
-                        && ((flag(plane, c"auto".as_ptr().cast_mut()) as i32) != 0
-                            || (flag(plane, c"edited".as_ptr().cast_mut()) as i32) != 0)
-                    {
-                        if flag(temp, c"_edited".as_ptr().cast_mut()) {
-                            mark_plane(plan(), plane);
-                        } else {
-                            setbool(plane, c"auto".as_ptr().cast_mut(), true);
-                            unset(plane, c"edited".as_ptr().cast_mut());
-                        }
-                    }
-                }
-                i += 1;
-            }
-        }
-        if (ok as i32) != 0
-            && !visiting_specs()
-            && !get(temp, c"lock".as_ptr().cast_mut()).is_null()
-        {
-            snprintf(
-                &raw mut (*app().roof_preset.as_ptr()).lock as *mut i8,
-                size_of::<[i8; 16]>(),
-                c"%s".as_ptr().cast_mut(),
-                lock,
-            );
-        }
-        changed(ok);
+    // SAFETY: the state owns the defaults root for the entire dialog.
+    // It is only updated between control reads, never during dispatch.
+    if !unsafe { fields.edit_using(title, &mut draft, options) } {
+        return false;
     }
-    free(e.steps as *mut c_void);
-    drop(e.plane);
-    drop(values);
-    release_finish_choices(m);
-    drop(temp);
-    return apply;
+    if mark.is_some_and(|mark| !unsafe { mark.current() })
+        || preset.lock != app().roof_preset.get().lock
+    {
+        return false;
+    }
+    let drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let Some(index) = row.locate(drawing.view()) else {
+        return false;
+    };
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    // SAFETY: the editor's plan and resource bank have been reacquired.
+    // No controller or drawing borrow extends into the history notification.
+    let ok = unsafe {
+        state
+            .borrow()
+            .apply(drawing, library, index, draft.view(), shared)
+    };
+    if ok && !shared && draft.view().has(c"lock") {
+        let mut preset = app().roof_preset.get();
+        preset.lock = fixed_text(draft.view().text(c"lock"));
+        app().roof_preset.set(preset);
+    }
+    unsafe { publish_edit(ok) };
+    true
 }
 
 #[repr(C)]
@@ -5098,7 +4969,10 @@ pub unsafe extern "C" fn roof_specification(mut o: *mut Json) -> bool {
                 text(o, c"dormerId".as_ptr().cast_mut()),
             );
         } else {
-            plane_property(o, false);
+            let Some(index) = PlanRef::from_raw(p).field(c"roofPlanes").child_index(o) else {
+                return false;
+            };
+            plane_property(index, false);
             return true;
         }
     }
@@ -6415,9 +6289,9 @@ pub unsafe extern "C" fn roof_command(cmd: i32) -> bool {
             }
         }
         EDIT_ROOFS => {
-            let plane = unsafe { editable_roof(false) };
-            if !plane.is_null() {
-                unsafe { plane_property(plane, true) };
+            let lookup = unsafe { SurfaceLookup::active(plan()) };
+            if let Some(index) = first_editable_roof(lookup.library, lookup.plan, false) {
+                unsafe { plane_property(index, true) };
             }
         }
         NEW_ROOF_OPTIONS | RESET_ROOF_OPTIONS => {
@@ -6967,6 +6841,61 @@ pub unsafe extern "C" fn roof_covered(p: *mut Json, index: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roof_edits_commit_dimensions_together_and_leave_invalid_batches_out_of_replay() {
+        let plane=json::Owned::from_bytes(br#"{"thickness":10,"pitch":6,"baseHeight":100,"baseA":{},"up":{"y":1},"outline":[{"y":-24},{"x":240,"y":-24},{"x":240,"y":120},{"y":120}]}"#).unwrap();
+        let empty = PlanRef::empty();
+        let mut state = RoofEdit::new(
+            SurfaceLookup {
+                plan: empty,
+                library: empty,
+                loaded: empty,
+            },
+            plane.view(),
+            true,
+            c"baseline",
+        )
+        .unwrap();
+        let mut edits = json::Owned::empty_object();
+        for delta in [2., 5., 3.] {
+            edits.edit().set_number(c"raise", delta);
+            assert!(matches!(state.update(edits.edit()), Ok(Some(_))));
+            assert_eq!(state.plane.view().num(c"baseHeight"), 100. + delta);
+            assert!(!edits.view().has(c"raise"));
+        }
+        let stamp = state.plane.view().stamp(0);
+        let shown = state.values.view().stamp(0);
+        edits.edit().set_number(c"raise", 8.);
+        edits.edit().set_number(c"thickness", -1.);
+        assert!(state.update(edits.edit()).is_err());
+        assert_eq!(state.plane.view().stamp(0), stamp);
+        assert_eq!(state.values.view().stamp(0), shown);
+        assert_eq!(state.raise, 3.);
+        let steps = state.steps.as_ref().unwrap();
+        assert_eq!(steps.0.len(), 1);
+        let mut other = plane.view().duplicate().unwrap();
+        other.edit().set_number(c"baseHeight", 50.);
+        assert!(steps.replay(other.edit()));
+        assert_eq!(other.view().num(c"baseHeight"), 53.);
+        let (eaves, perimeter) = projected_eaves(plane.view());
+        assert_eq!(eaves, 24. * 240.);
+        assert!((perimeter - (480. + 2. * hypot(144., 72.))).abs() < 1e-9);
+    }
+
+    #[test]
+    fn roof_replay_checks_capacity_and_keeps_changes_with_different_locks() {
+        let mut steps = RoofSteps::default();
+        let a = RoofChange::new(Dimension::Thickness, 7., c"ridge");
+        let b = RoofChange::new(Dimension::Thickness, 10., c"fascia");
+        for _ in 0..256 {
+            assert!(steps.record(&[a, b]));
+        }
+        assert_eq!(steps.0.len(), 512);
+        assert!(!steps.record(&[a]));
+        assert_eq!(steps.0.len(), 512);
+        assert_eq!(steps.0.last().unwrap().value, 10.);
+    }
 
     #[test]
     fn replacing_the_roof_preview_keeps_previous_geometry_and_default_pitch_alive() {

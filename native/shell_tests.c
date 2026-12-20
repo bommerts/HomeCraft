@@ -7095,6 +7095,19 @@ static int edit_roof_slope(HWND h) {
     check_combo_value(h, 4, L"57 sq ft");
     return IDOK;
 }
+static int supersede_plane_selection(HWND h) {
+    inspector_page(h, L"General");
+    inspector_choose(h, 0, L"Ridge");
+    inspector_change(h, 1, L"9");
+    select_one(at(get(plan(), "roofPlanes"), 1));
+    return IDOK;
+}
+static int supersede_all_slopes(HWND h) {
+    inspector_page(h, L"General");
+    inspector_change(h, 1, L"8");
+    setnum(at(get(plan(), "roofPlanes"), 1), "pitch", 7);
+    return IDOK;
+}
 static int cancel_roof_slope(HWND h) {
     inspector_page(h, L"General");
     check_combo_value(h, 0, L"Ridge");
@@ -7149,6 +7162,15 @@ static void roof_slope_commands(void) {
     Json *r = slope_sample(0, 120, 108), *other = slope_sample(360, 72, 120);
     changed(true);
     int step = app.doc.current;
+    select_one(r);
+    expect_inspector(L"Roof Plane Specification", supersede_plane_selection);
+    command(SPEC);
+    CHECK(app.sel == other && app.doc.current == step && num(r, "pitch") == 6);
+    CHECK(!app.roof_preset.lock[0]);
+    expect_inspector(L"Edit All Roof Planes", supersede_all_slopes);
+    command(EDIT_ROOFS);
+    CHECK(num(other, "pitch") == 7 && num(r, "pitch") == 6 && app.doc.current == step);
+    setnum(other, "pitch", 6);
     select_one(r);
     expect_inspector(L"Roof Plane Specification", edit_roof_slope);
     command(SPEC);
