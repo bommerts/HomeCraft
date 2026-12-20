@@ -6,9 +6,28 @@ unsafe fn value(o: *mut Json, key: *mut i8, def: *mut i8) -> *mut i8 {
     return if (*s as i32) != 0 { s } else { def };
 }
 
-unsafe fn setting(s: *mut Json, key: *mut i8, initial: f64, lo: f64, hi: f64) -> f64 {
-    let d: f64 = number(s, key, initial);
-    return if d >= lo && d <= hi { d } else { initial };
+fn estimate_setting(settings: PlanRef<'_>, key: &CStr, initial: f64, lo: f64, hi: f64) -> f64 {
+    let d = settings.number(key, initial);
+    if (lo..=hi).contains(&d) {
+        d
+    } else {
+        initial
+    }
+}
+
+fn tax_rate(plan: PlanRef<'_>) -> f64 {
+    estimate_setting(plan.field(c"estimateSettings"), c"taxRate", 0., 0., 100.)
+}
+
+fn paint_quantities(settings: PlanRef<'_>, primer: bool) -> (f64, f64) {
+    if primer {
+        (300., 1.)
+    } else {
+        (
+            estimate_setting(settings, c"paintCoverage", 350., 50., 2000.),
+            estimate_setting(settings, c"paintCoats", 2., 1., 6.),
+        )
+    }
 }
 
 fn code_prefix(code: &CStr, key: &CStr) -> bool {
@@ -242,15 +261,26 @@ unsafe fn paint_finish(p: *mut Json, mat: *mut i8) -> bool {
             && strncmp(mat, c"custom:".as_ptr().cast_mut(), 7usize) == 0);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
 struct CostDetails {
-    pub parts: *mut Json,
-    pub level: *mut Json,
-    pub room: i32,
-    pub used: i32,
-    pub limited: bool,
+    parts: json::Owned,
+    level: *mut Json,
+    room: i32,
+    used: i32,
+    limited: bool,
 }
+
+impl CostDetails {
+    fn new() -> Self {
+        Self {
+            parts: json::Owned::empty_object(),
+            level: null_mut(),
+            room: 0,
+            used: 0,
+            limited: false,
+        }
+    }
+}
+
 unsafe fn record_part(
     d: *mut CostDetails,
     p: *mut Json,
@@ -261,7 +291,7 @@ unsafe fn record_part(
     area: f64,
     mut label: *mut i8,
 ) {
-    if d.is_null() || (*d).parts.is_null() || !(qty > 1e-08f64) {
+    if d.is_null() || !(qty > 1e-08f64) {
         return;
     }
     if label.is_null() {
@@ -271,7 +301,7 @@ unsafe fn record_part(
             c"Exterior".as_ptr().cast_mut()
         };
     }
-    let list: *mut Json = ensure((*d).parts, code, ARRAY);
+    let list: *mut Json = ensure((*d).parts.as_mut_ptr(), code, ARRAY);
     let mut part: *mut Json = null_mut::<Json>();
     {
         let mut k: i32 = 0;
@@ -422,61 +452,32 @@ unsafe fn object_parts(d: *mut CostDetails, p: *mut Json, scope: *mut Json, face
     }
 }
 
-unsafe fn paint_note(p: *mut Json, r: *mut Json, total: f64) {
-    let s: *mut Json = get(p, c"estimateSettings".as_ptr().cast_mut());
-    let primer: bool = is(
-        r,
-        c"code".as_ptr().cast_mut(),
-        c"primer/interior".as_ptr().cast_mut(),
+fn paint_note(plan: PlanRef<'_>, mut row: PlanEdit<'_>, total: f64) {
+    let (coverage, coats) = paint_quantities(
+        plan.field(c"estimateSettings"),
+        row.view().is(c"code", c"primer/interior"),
     );
-    let coverage: f64 = if (primer as i32) != 0 {
-        300.0f64
+    let suffix = if coats > 1. { "s" } else { "" };
+    let coats = significant_text(coats, 6);
+    let mut note = if plan_units(plan) == MM {
+        format!(
+            "{:.2} m2 at {:.1} m2/L, {coats} coat{suffix}",
+            total * 0.09290304,
+            (coverage * 0.09290304) / 3.785411784
+        )
     } else {
-        setting(
-            s,
-            c"paintCoverage".as_ptr().cast_mut(),
-            350.0f64,
-            50.0f64,
-            2000.0f64,
+        format!(
+            "{total:.2} sq ft at {} sq ft/gal, {coats} coat{suffix}",
+            significant_text(coverage, 6)
         )
     };
-    let coats: f64 = if (primer as i32) != 0 {
-        1.0f64
-    } else {
-        setting(s, c"paintCoats".as_ptr().cast_mut(), 2.0f64, 1.0f64, 6.0f64)
-    };
-    setnum(r, c"area".as_ptr().cast_mut(), total);
-    let mut note: [i8; 160] = [0; 160];
-    if units(p) == MM {
-        snprintf(
-            &raw mut note as *mut i8,
-            size_of::<[i8; 160]>(),
-            c"%.2f m2 at %.1f m2/L, %g coat%s".as_ptr().cast_mut(),
-            total * 0.09290304f64,
-            (coverage * 0.09290304f64) / 3.785411784f64,
-            coats,
-            if coats > 1.0f64 {
-                c"s".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-        );
-    } else {
-        snprintf(
-            &raw mut note as *mut i8,
-            size_of::<[i8; 160]>(),
-            c"%.2f sq ft at %g sq ft/gal, %g coat%s".as_ptr().cast_mut(),
-            total,
-            coverage,
-            coats,
-            if coats > 1.0f64 {
-                c"s".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-        );
-    }
-    setstr(r, c"notes".as_ptr().cast_mut(), &raw mut note as *mut i8);
+    // All characters above are ASCII, so this is a character boundary.
+    note.truncate(159);
+    row.set_number(c"area", total);
+    row.set_text(
+        c"notes",
+        &CString::new(note).expect("formatted paint quantities"),
+    );
 }
 
 unsafe fn paint_line(
@@ -502,22 +503,8 @@ unsafe fn paint_line(
             {
                 let mut code: [i8; 384] = [0; 384];
                 let mut desc: [i8; 512] = [0; 512];
-                let coverage: f64 = if pass != 0 {
-                    300.0f64
-                } else {
-                    setting(
-                        s,
-                        c"paintCoverage".as_ptr().cast_mut(),
-                        350.0f64,
-                        50.0f64,
-                        2000.0f64,
-                    )
-                };
-                let coats: f64 = if pass != 0 {
-                    1.0f64
-                } else {
-                    setting(s, c"paintCoats".as_ptr().cast_mut(), 2.0f64, 1.0f64, 6.0f64)
-                };
+                let (coverage, coats) = paint_quantities(PlanRef::from_raw(s), pass != 0);
+
                 if pass != 0 {
                     strcpy(
                         &raw mut code as *mut i8,
@@ -580,7 +567,8 @@ unsafe fn paint_line(
                     c"subcategory".as_ptr().cast_mut(),
                     c"Paint".as_ptr().cast_mut(),
                 );
-                paint_note(p, r, num(r, c"area".as_ptr().cast_mut()) + area);
+                let total = num(r, c"area".as_ptr().cast_mut()) + area;
+                paint_note(PlanRef::from_raw(p), PlanEdit::from_raw(r), total);
                 record_part(
                     d,
                     p,
@@ -694,9 +682,9 @@ unsafe fn room_lines(
             setnum(
                 r,
                 c"waste".as_ptr().cast_mut(),
-                setting(
-                    s,
-                    c"flooringWaste".as_ptr().cast_mut(),
+                estimate_setting(
+                    PlanRef::from_raw(s),
+                    c"flooringWaste",
                     10.0f64,
                     0.0f64,
                     100.0f64,
@@ -4839,9 +4827,9 @@ unsafe fn price_line(p: *mut Json, r: *mut Json, catalog: bool) {
             {
                 let k: *mut i8 = fields[i as usize];
                 let initial: f64 = if i == 3 {
-                    setting(
-                        s,
-                        c"markup".as_ptr().cast_mut(),
+                    estimate_setting(
+                        PlanRef::from_raw(s),
+                        c"markup",
                         0.0f64,
                         -100i32 as f64,
                         1000.0f64,
@@ -6172,15 +6160,24 @@ unsafe fn opening_frame_costs(report: *mut Json, plan0: *mut Json, work: *mut Js
     drop(local);
 }
 
+/// # Safety
+/// The editor thread must keep its catalog and estimating preferences
+/// available until this read-only calculation completes.
 unsafe fn calculate(
-    p: *mut Json,
-    level: *mut i8,
-    scope: *mut Json,
-    details: *mut CostDetails,
+    drawing: PlanRef<'_>,
+    floor: Option<&CStr>,
+    selection: PlanRef<'_>,
+    mut detail: Option<&mut CostDetails>,
     frame: Option<&FrameParts<'_>>,
     catalog: bool,
-) -> *mut Json {
-    let report: *mut Json = node(OBJECT);
+) -> json::Owned {
+    let p = drawing.as_ptr().cast_mut();
+    let level = floor.map_or(null_mut(), |id| id.as_ptr().cast_mut());
+    let scope = selection.as_ptr().cast_mut();
+    let details = detail.as_deref_mut().map_or(null_mut(), std::ptr::from_mut);
+    let mut result = json::Owned::empty_object();
+    let report = result.as_mut_ptr();
+
     let rows: *mut Json = put(report, c"rows".as_ptr().cast_mut(), node(OBJECT));
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
@@ -6683,90 +6680,72 @@ unsafe fn calculate(
         }
     }
     PlanEdit::from_raw(rows).sort_rows(category_order);
-    list_summary(
-        report,
-        setting(
-            get(p, c"estimateSettings".as_ptr().cast_mut()),
-            c"taxRate".as_ptr().cast_mut(),
-            0.0f64,
-            0.0f64,
-            100.0f64,
-        ),
-    );
-    return report;
+    summarize(&mut result.edit(), tax_rate(drawing));
+    result
 }
 
+/// # Safety
+/// Read the supplied drawing, optional terminated level ID and active
+/// catalog on the editor thread. The caller owns the returned report.
 #[no_mangle]
 pub unsafe extern "C" fn estimate(p: *mut Json, level: *mut i8) -> *mut Json {
-    return calculate(
-        p,
-        level,
-        null_mut::<Json>(),
-        null_mut::<CostDetails>(),
-        None,
-        false,
-    );
+    unsafe {
+        let level = (!level.is_null()).then(|| CStr::from_ptr(level));
+        calculate(
+            PlanRef::from_raw(p),
+            level,
+            PlanRef::empty(),
+            None,
+            None,
+            false,
+        )
+        .into_raw()
+    }
 }
 
+/// # Safety
+/// Use only on the editor thread with the scene and preferences live.
+pub(crate) unsafe fn catalog_report(drawing: PlanRef<'_>) -> json::Owned {
+    unsafe { calculate(drawing, None, PlanRef::empty(), None, None, true) }
+}
+
+/// # Safety
+/// The plan and catalog must be readable on the editor thread. The
+/// caller owns the returned report.
 #[no_mangle]
 pub unsafe extern "C" fn catalog_estimate(p: *mut Json) -> *mut Json {
-    return calculate(
-        p,
-        null_mut::<i8>(),
-        null_mut::<Json>(),
-        null_mut::<CostDetails>(),
-        None,
-        true,
-    );
+    unsafe { catalog_report(PlanRef::from_raw(p)).into_raw() }
 }
 
-unsafe fn report_copy(p: *mut Json, src: *mut Json) -> *mut Json {
-    let report: *mut Json = node(OBJECT);
-    let rows: *mut Json = put(report, c"rows".as_ptr().cast_mut(), node(ARRAY));
-    let saved: *mut Json = get(src, c"rows".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(saved) {
-            {
-                let a: *mut Json = at(saved, i);
-                if (*a).kind != OBJECT {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if count(rows) >= 4096 {
-                    setbool(report, c"limited".as_ptr().cast_mut(), true);
-                    break 'cycle1;
-                }
-                let r: *mut Json = push(rows, copy(a));
-                setstr(
-                    r,
-                    c"description".as_ptr().cast_mut(),
-                    text(a, c"item".as_ptr().cast_mut()),
-                );
-                setstr(
-                    r,
-                    c"source".as_ptr().cast_mut(),
-                    c"Report".as_ptr().cast_mut(),
-                );
-                setnum(r, c"reportIndex".as_ptr().cast_mut(), i as f64);
-                line_amounts(r);
-            }
-            i += 1;
+const REPORT_LIMIT: i32 = 4096;
+
+fn report_copy(plan: PlanRef<'_>, source: PlanRef<'_>) -> Option<json::Owned> {
+    let mut report = json::Owned::empty_object();
+    let mut rows = json::Owned::empty_array();
+    let mut limited = false;
+    for (i, saved) in source.field(c"rows").children().enumerate() {
+        if saved.kind() != OBJECT {
+            continue;
+        }
+        if rows.view().count() >= REPORT_LIMIT {
+            limited = true;
+            break;
+        }
+        let mut row = saved.duplicate()?;
+        row.edit().set_text(c"description", saved.text(c"item"));
+        row.edit().set_text(c"source", c"Report");
+        row.edit().set_number(c"reportIndex", i as f64);
+        price_row(&mut row.edit());
+        if !rows.edit().append_owned(row) {
+            return None;
         }
     }
-    list_summary(
-        report,
-        setting(
-            get(p, c"estimateSettings".as_ptr().cast_mut()),
-            c"taxRate".as_ptr().cast_mut(),
-            0.0f64,
-            0.0f64,
-            100.0f64,
-        ),
-    );
-    return report;
+    report.edit().replace(c"rows", rows);
+    if limited {
+        report.edit().set_flag(c"limited", true);
+    }
+    summarize(&mut report.edit(), tax_rate(plan));
+    Some(report)
 }
 
 #[derive(Copy, Clone)]
@@ -6852,440 +6831,279 @@ fn share_order(parts: &mut PlanEdit<'_>, line: PlanRef<'_>) {
     }
 }
 
-unsafe fn allocate_order(g: *mut Json, line: *mut Json) {
-    // SAFETY: the shares or room parts and the report rows are separate
-    // trees, so the edit and the view never overlap.
-    share_order(&mut PlanEdit::from_raw(g), PlanRef::from_raw(line));
-}
-
-unsafe fn apply_order(p: *mut Json, r: *mut Json, part: *mut Json) {
-    setnum(
-        r,
-        c"qty".as_ptr().cast_mut(),
-        num(part, c"qty".as_ptr().cast_mut()),
-    );
-    setnum(
-        r,
-        c"extra".as_ptr().cast_mut(),
-        num(part, c"extra".as_ptr().cast_mut()),
-    );
-    setstr(
-        r,
-        c"floor".as_ptr().cast_mut(),
-        text(part, c"floor".as_ptr().cast_mut()),
-    );
-    if (*text(part, c"levelId".as_ptr().cast_mut())) != 0 {
-        setstr(
-            r,
-            c"levelId".as_ptr().cast_mut(),
-            text(part, c"levelId".as_ptr().cast_mut()),
-        );
+fn apply_order(plan: PlanRef<'_>, mut row: PlanEdit<'_>, part: PlanRef<'_>) {
+    for key in [c"qty", c"extra"] {
+        row.set_number(key, part.num(key));
     }
-    if (*text(part, c"roomId".as_ptr().cast_mut())) != 0 {
-        setstr(
-            r,
-            c"roomId".as_ptr().cast_mut(),
-            text(part, c"roomId".as_ptr().cast_mut()),
-        );
-    }
-    let edit: *mut Json = get(
-        get(p, c"costs".as_ptr().cast_mut()),
-        text(r, c"code".as_ptr().cast_mut()),
-    );
-    if (*text(part, c"label".as_ptr().cast_mut()) as i32) != 0
-        && get(edit, c"label".as_ptr().cast_mut()).is_null()
-    {
-        setstr(
-            r,
-            c"label".as_ptr().cast_mut(),
-            text(part, c"label".as_ptr().cast_mut()),
-        );
-    }
-    if get(edit, c"notes".as_ptr().cast_mut()).is_null() {
-        if num(part, c"area".as_ptr().cast_mut()) > 0.0f64 {
-            paint_note(p, r, num(part, c"area".as_ptr().cast_mut()));
-        } else if (*text(part, c"notes".as_ptr().cast_mut())) != 0 {
-            setstr(
-                r,
-                c"notes".as_ptr().cast_mut(),
-                text(part, c"notes".as_ptr().cast_mut()),
-            );
+    row.set_text(c"floor", part.text(c"floor"));
+    for key in [c"levelId", c"roomId"] {
+        if !part.text(key).is_empty() {
+            row.set_text(key, part.text(key));
         }
     }
-    if !get(part, c"refs".as_ptr().cast_mut()).is_null() {
-        put(
-            r,
-            c"refs".as_ptr().cast_mut(),
-            copy(get(part, c"refs".as_ptr().cast_mut())),
-        );
+    let edit = plan.field(c"costs").field(row.view().text(c"code"));
+    if !part.text(c"label").is_empty() && !edit.has(c"label") {
+        row.set_text(c"label", part.text(c"label"));
     }
-    line_amounts(r);
-}
-
-unsafe fn floor_orders(p: *mut Json, report: *mut Json, frame: &FrameParts<'_>) -> *mut Json {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let out: *mut Json = node(OBJECT);
-    let rows: *mut Json = get(report, c"rows".as_ptr().cast_mut());
-    let mut allocations: i32 = 0;
-    {
-        let mut k: i32 = 0;
-        'cycle1: while k < count(levels) {
-            {
-                let l: *mut Json = at(levels, k);
-                let part: *mut Json = calculate(
-                    p,
-                    id(l),
-                    null_mut::<Json>(),
-                    null_mut::<CostDetails>(),
-                    Some(frame),
-                    false,
-                );
-                let lines: *mut Json = get(part, c"rows".as_ptr().cast_mut());
-                if flag(part, c"limited".as_ptr().cast_mut()) {
-                    setbool(report, c"limited".as_ptr().cast_mut(), true);
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(lines) {
-                        {
-                            let line: *mut Json = at(lines, j);
-                            if !get(line, c"manualIndex".as_ptr().cast_mut()).is_null()
-                                || get(rows, (*line).key).is_null()
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if {
-                                allocations += 1;
-                                allocations
-                            } > 4096 * 4
-                            {
-                                setbool(report, c"limited".as_ptr().cast_mut(), true);
-                                break 'cycle2;
-                            }
-                            let g: *mut Json = ensure(out, (*line).key, ARRAY);
-                            let share: *mut Json = push(g, node(OBJECT));
-                            setstr(share, c"levelId".as_ptr().cast_mut(), id(l));
-                            setstr(
-                                share,
-                                c"floor".as_ptr().cast_mut(),
-                                text(l, c"name".as_ptr().cast_mut()),
-                            );
-                            setnum(
-                                share,
-                                c"qty".as_ptr().cast_mut(),
-                                num(line, c"qty".as_ptr().cast_mut()),
-                            );
-                            if !get(line, c"notes".as_ptr().cast_mut()).is_null() {
-                                setstr(
-                                    share,
-                                    c"notes".as_ptr().cast_mut(),
-                                    text(line, c"notes".as_ptr().cast_mut()),
-                                );
-                            }
-                            if !get(line, c"area".as_ptr().cast_mut()).is_null() {
-                                setnum(
-                                    share,
-                                    c"area".as_ptr().cast_mut(),
-                                    num(line, c"area".as_ptr().cast_mut()),
-                                );
-                            }
-                            if !get(line, c"refs".as_ptr().cast_mut()).is_null() {
-                                put(
-                                    share,
-                                    c"refs".as_ptr().cast_mut(),
-                                    copy(get(line, c"refs".as_ptr().cast_mut())),
-                                );
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                drop(part);
-                if allocations > 4096 * 4 {
-                    break 'cycle1;
-                }
-            }
-            k += 1;
+    if !edit.has(c"notes") {
+        let area = part.num(c"area");
+        if area > 0. {
+            paint_note(plan, row.reborrow(), area);
+        } else if !part.text(c"notes").is_empty() {
+            row.set_text(c"notes", part.text(c"notes"));
         }
     }
-    return out;
+    row.copy_field(part, c"refs");
+    price_row(&mut row);
 }
 
-unsafe fn describe_floors(line: *mut Json, g: *mut Json) {
-    let mut first: *mut Json = null_mut::<Json>();
-    let mut second: *mut Json = null_mut::<Json>();
-    let mut n: i32 = 0;
-    {
-        let mut k: i32 = 0;
-        'cycle1: while k < count(g) {
-            {
-                let x: *mut Json = at(g, k);
-                if num(x, c"qty".as_ptr().cast_mut()) <= 1e-08f64
-                    && num(x, c"extra".as_ptr().cast_mut()) <= 1e-08f64
-                {
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if n == 0 {
-                    first = x;
-                }
-                if n == 1 {
-                    second = x;
-                }
-                n += 1;
-            }
-            k += 1;
-        }
-    }
-    if first.is_null() {
+fn has_order(part: PlanRef<'_>) -> bool {
+    !(part.num(c"qty") <= 1e-8 && part.num(c"extra") <= 1e-8)
+}
+
+fn describe_floors(mut line: PlanEdit<'_>, shares: PlanRef<'_>) {
+    let mut ordered = shares.children().filter(|part| has_order(*part));
+    let Some(first) = ordered.next() else {
         return;
-    }
-    if n == 1 {
-        setstr(
-            line,
-            c"floor".as_ptr().cast_mut(),
-            text(first, c"floor".as_ptr().cast_mut()),
-        );
-        setstr(
-            line,
-            c"levelId".as_ptr().cast_mut(),
-            text(first, c"levelId".as_ptr().cast_mut()),
-        );
+    };
+    let Some(second) = ordered.next() else {
+        line.set_text(c"floor", first.text(c"floor"));
+        line.set_text(c"levelId", first.text(c"levelId"));
+        return;
+    };
+    let count = 2 + ordered.count();
+    let label = if count == 2 {
+        bounded_label(&[first.text(c"floor"), c", ", second.text(c"floor")], 383)
     } else {
-        let mut label: [i8; 384] = [0; 384];
-        if n == 2 {
-            snprintf(
-                &raw mut label as *mut i8,
-                size_of::<[i8; 384]>(),
-                c"%s, %s".as_ptr().cast_mut(),
-                text(first, c"floor".as_ptr().cast_mut()),
-                text(second, c"floor".as_ptr().cast_mut()),
-            );
-        } else {
-            snprintf(
-                &raw mut label as *mut i8,
-                size_of::<[i8; 384]>(),
-                c"%d floors".as_ptr().cast_mut(),
-                n,
-            );
+        CString::new(format!("{count} floors")).expect("number of floors")
+    };
+    line.set_text(c"_firstLevel", first.text(c"levelId"));
+    line.set_text(c"floor", &label);
+}
+
+fn floor_share(mut shares: PlanEdit<'_>, level: PlanRef<'_>, line: PlanRef<'_>) {
+    let mut part = shares.append_object();
+    part.set_text(c"levelId", level.id());
+    part.set_text(c"floor", level.text(c"name"));
+    part.set_number(c"qty", line.num(c"qty"));
+    if line.has(c"notes") {
+        part.set_text(c"notes", line.text(c"notes"));
+    }
+    if line.has(c"area") {
+        part.set_number(c"area", line.num(c"area"));
+    }
+    part.copy_field(line, c"refs");
+}
+
+/// # Safety
+/// The active catalog and preferences must remain readable across each
+/// synchronous calculation, as for a whole-plan estimate.
+unsafe fn floor_orders(
+    drawing: PlanRef<'_>,
+    report: &mut PlanEdit<'_>,
+    frame: &FrameParts<'_>,
+) -> json::Owned {
+    let mut orders = json::Owned::empty_object();
+    let mut allocated = 0;
+    for level in drawing.field(c"levels").children() {
+        // SAFETY: the borrowed frame covers this drawing and no callback
+        // occurs while calculating or copying the independent report.
+        let part = unsafe {
+            calculate(
+                drawing,
+                Some(level.id()),
+                PlanRef::empty(),
+                None,
+                Some(frame),
+                false,
+            )
+        };
+        if part.view().flag(c"limited") {
+            report.set_flag(c"limited", true);
         }
-        setstr(
-            line,
-            c"_firstLevel".as_ptr().cast_mut(),
-            text(first, c"levelId".as_ptr().cast_mut()),
-        );
-        setstr(
-            line,
-            c"floor".as_ptr().cast_mut(),
-            &raw mut label as *mut i8,
-        );
+        for line in part.view().field(c"rows").children() {
+            let Some(key) = line.key() else {
+                continue;
+            };
+            if line.has(c"manualIndex") || !report.view().field(c"rows").has(key) {
+                continue;
+            }
+            if allocated >= REPORT_LIMIT * 4 {
+                report.set_flag(c"limited", true);
+                return orders;
+            }
+            floor_share(orders.edit().ensure_array(key), level, line);
+            allocated += 1;
+        }
+    }
+    orders
+}
+
+fn split_line(
+    drawing: PlanRef<'_>,
+    line: PlanRef<'_>,
+    shares: PlanRef<'_>,
+    rows: &mut PlanEdit<'_>,
+) -> Option<bool> {
+    // An unsplit manual or site line still appears once in the list.
+    for i in 0..shares.count().max(1) {
+        let part = shares.at(i);
+        if !part.is_null() && !has_order(part) {
+            continue;
+        }
+        if rows.view().count() >= REPORT_LIMIT {
+            return Some(false);
+        }
+        let mut copy = line.duplicate()?;
+        if !part.is_null() {
+            apply_order(drawing, copy.edit(), part);
+        }
+        if !rows.append_owned(copy) {
+            return None;
+        }
+    }
+    Some(true)
+}
+
+struct ListOrders {
+    floors: Option<json::Owned>,
+    detail: Option<json::Owned>,
+    split: Option<json::Owned>,
+    limited: bool,
+}
+
+impl ListOrders {
+    /// The report, floor allocations, optional room details and output
+    /// are disjoint trees. No child view survives removal of its row.
+    fn distribute(
+        &mut self,
+        drawing: PlanRef<'_>,
+        mut rows: PlanEdit<'_>,
+        wanted: Option<&CStr>,
+    ) -> Option<()> {
+        let base = first_site_floor(drawing);
+        let mut index = 0;
+        while index < rows.view().count() {
+            let mut row = rows.at(index);
+            let line = row.view();
+            let key = line.key()?;
+            let manual = line.has(c"manualIndex");
+            let mut floors = self.floors.as_mut().map(|tree| tree.edit());
+            let mut shares = match floors.as_mut() {
+                Some(all) if !manual && !all.view().has(key) => {
+                    let mut group = all.ensure_array(key);
+                    let mut fallback = group.append_object();
+                    fallback.set_text(c"levelId", base.id());
+                    fallback.set_text(c"floor", base.text(c"name"));
+                    fallback.set_number(c"qty", line.num(c"qty"));
+                    group
+                }
+                Some(all) => all.field(key),
+                None => PlanEdit::missing(),
+            };
+            let mut parts = match self.detail.as_mut() {
+                Some(detail) => detail.edit().into_field(key),
+                None => PlanEdit::missing(),
+            };
+            if !shares.view().is_null() {
+                share_order(&mut shares, line);
+            }
+            let mut group = shares.view();
+            if let Some(id) = wanted {
+                let part = group.children().find(|part| part.is(c"levelId", id));
+                if (manual && !line.is(c"levelId", id))
+                    || (!group.is_null() && !part.is_some_and(has_order))
+                {
+                    rows.remove(index);
+                    continue;
+                }
+                if let Some(part) = part {
+                    apply_order(drawing, row.reborrow(), part);
+                }
+                group = PlanRef::empty();
+                parts.retain_rows(|part| part.is(c"levelId", id));
+            } else if !group.is_null() {
+                describe_floors(row.reborrow(), group);
+            }
+            if let Some(split) = self.split.as_mut() {
+                if parts.view().count() > 0 {
+                    share_order(&mut parts, row.view());
+                    group = parts.view();
+                }
+                if !split_line(drawing, row.view(), group, &mut split.edit())? {
+                    self.limited = true;
+                }
+            }
+            index += 1;
+        }
+        Some(())
     }
 }
 
-unsafe fn build_list(p: *mut Json, source: *mut Json, sum: bool) -> *mut Json {
-    if is(
-        source,
-        c"kind".as_ptr().cast_mut(),
-        c"report".as_ptr().cast_mut(),
-    ) {
-        return report_copy(p, source);
+/// # Safety
+/// As for estimate_list, read the current catalog and preferences only
+/// on the editor thread, without pumping messages.
+unsafe fn build_list(drawing: PlanRef<'_>, source: PlanRef<'_>, sum: bool) -> Option<json::Owned> {
+    if source.is(c"kind", c"report") {
+        return report_copy(drawing, source);
     }
-    let scope: *mut Json = get(source, c"scope".as_ptr().cast_mut());
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let level: bool = is(
-        scope,
-        c"kind".as_ptr().cast_mut(),
-        c"level".as_ptr().cast_mut(),
-    );
-    let room: bool = is(
-        scope,
-        c"kind".as_ptr().cast_mut(),
-        c"room".as_ptr().cast_mut(),
-    );
-    let selected: bool = (room as i32) != 0
-        || (is(
-            scope,
-            c"kind".as_ptr().cast_mut(),
-            c"selection".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    let wanted: *mut i8 = (if (level as i32) != 0 {
-        text(scope, c"levelId".as_ptr().cast_mut())
-    } else {
-        null_mut::<i8>()
-    });
-    let tag: *mut Json = (if (room as i32) != 0 {
-        find_id(
-            get(p, c"roomTags".as_ptr().cast_mut()),
-            text(scope, c"roomId".as_ptr().cast_mut()),
-        )
-    } else {
-        null_mut::<Json>()
-    });
-    if ((room as i32) != 0 && tag.is_null())
-        || ((level as i32) != 0 && find_id(levels, wanted).is_null())
-    {
-        return report_copy(p, null_mut::<Json>());
-    }
-    let mut detail: CostDetails = CostDetails {
-        parts: (if (sum as i32) != 0 {
-            null_mut::<Json>()
-        } else {
-            node(OBJECT)
-        }),
-        ..Default::default()
-    };
-    let split_floors: bool = !selected && count(levels) > 1;
-    let frame = split_floors
-        .then(|| FrameParts::build(PlanRef::from_raw(p), FRAME_EVERY as u32, false, None));
-    let all: *mut Json = calculate(
-        p,
-        (if (room as i32) != 0 {
-            text(tag, c"levelId".as_ptr().cast_mut())
-        } else {
-            null_mut::<i8>()
-        }),
-        (if (selected as i32) != 0 {
-            scope
-        } else {
-            null_mut::<Json>()
-        }),
-        (if (sum as i32) != 0 {
-            null_mut::<CostDetails>()
-        } else {
-            (&raw mut detail)
-        }),
-        frame.as_ref(),
-        false,
-    );
-    let rows: *mut Json = get(all, c"rows".as_ptr().cast_mut());
-    let shares = frame
-        .as_ref()
-        .map_or(null_mut(), |f| floor_orders(p, all, f));
-    if detail.limited {
-        setbool(all, c"limited".as_ptr().cast_mut(), true);
-    }
-    let split: *mut Json = (if (sum as i32) != 0 {
-        null_mut::<Json>()
-    } else {
-        node(ARRAY)
-    });
-    let base: *mut Json = site_floor(p);
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j < count(rows) {
-            let line: *mut Json = at(rows, j);
-            let mut g: *mut Json = get(shares, (*line).key);
-            let parts: *mut Json = get(detail.parts, (*line).key);
-            let manual: bool = (get(line, c"manualIndex".as_ptr().cast_mut())
-                != (null_mut::<c_void>() as *mut Json));
-            if (split_floors as i32) != 0 && !manual && g.is_null() {
-                g = ensure(shares, (*line).key, ARRAY);
-                let x: *mut Json = push(g, node(OBJECT));
-                setstr(x, c"levelId".as_ptr().cast_mut(), id(base));
-                setstr(
-                    x,
-                    c"floor".as_ptr().cast_mut(),
-                    text(base, c"name".as_ptr().cast_mut()),
-                );
-                setnum(
-                    x,
-                    c"qty".as_ptr().cast_mut(),
-                    num(line, c"qty".as_ptr().cast_mut()),
-                );
-            }
-            if !g.is_null() {
-                allocate_order(g, line);
-            }
-            if level {
-                let mut part: *mut Json = null_mut::<Json>();
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while k < count(g) {
-                        if is(at(g, k), c"levelId".as_ptr().cast_mut(), wanted) {
-                            part = at(g, k);
-                            break 'cycle2;
-                        }
-                        k += 1;
-                    }
-                }
-                if (((manual as i32) != 0 && !is(line, c"levelId".as_ptr().cast_mut(), wanted))
-                    || (!g.is_null()
-                        && (part.is_null()
-                            || (num(part, c"qty".as_ptr().cast_mut()) <= 1e-08f64
-                                && num(part, c"extra".as_ptr().cast_mut()) <= 1e-08f64))))
-                {
-                    remove_at(rows, j);
-                    {
-                        continue 'cycle1;
-                    }
-                }
-                if !part.is_null() {
-                    apply_order(p, line, part);
-                }
-                g = null_mut::<Json>();
-                {
-                    let mut k: i32 = count(parts) - 1;
-                    while k >= 0 {
-                        if !is(at(parts, k), c"levelId".as_ptr().cast_mut(), wanted) {
-                            remove_at(parts, k);
-                        }
-                        k -= 1;
-                    }
-                }
-            } else if !g.is_null() {
-                describe_floors(line, g);
-            }
-            if !sum {
-                if count(parts) != 0 && !detail.limited {
-                    g = parts;
-                    allocate_order(g, line);
-                }
-                let n: i32 = count(g);
-                {
-                    let mut k: i32 = 0;
-                    'cycle4: while k < (if n != 0 { n } else { 1 }) {
-                        {
-                            let part: *mut Json = at(g, k);
-                            if !part.is_null()
-                                && num(part, c"qty".as_ptr().cast_mut()) <= 1e-08f64
-                                && num(part, c"extra".as_ptr().cast_mut()) <= 1e-08f64
-                            {
-                                {
-                                    k += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            if count(split) >= 4096 {
-                                setbool(all, c"limited".as_ptr().cast_mut(), true);
-                                break 'cycle4;
-                            }
-                            let r: *mut Json = push(split, copy(line));
-                            if !part.is_null() {
-                                apply_order(p, r, part);
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            j += 1;
+    let scope = source.field(c"scope");
+    let levels = drawing.field(c"levels");
+    let wanted = scope.is(c"kind", c"level").then(|| scope.text(c"levelId"));
+    let room = scope.is(c"kind", c"room");
+    let selected = room || scope.is(c"kind", c"selection");
+    let level = if room {
+        let tag = drawing.field(c"roomTags").find_id(scope.text(c"roomId"));
+        if tag.is_null() {
+            return report_copy(drawing, PlanRef::empty());
         }
+        Some(tag.text(c"levelId"))
+    } else {
+        None
+    };
+    if wanted.is_some_and(|id| levels.find_id(id).is_null()) {
+        return report_copy(drawing, PlanRef::empty());
     }
-    drop(detail.parts);
-    drop(shares);
-    if !split.is_null() {
-        put(all, c"rows".as_ptr().cast_mut(), split);
+
+    let frame = (!selected && levels.count() > 1)
+        .then(|| FrameParts::build(drawing, FRAME_EVERY as u32, false, None));
+    let mut detail = (!sum).then(CostDetails::new);
+    let scope = if selected { scope } else { PlanRef::empty() };
+    // SAFETY: the stack-owned detail and framing work belong to this
+    // drawing. The calculation uses the scene only during this call.
+    let mut report = unsafe {
+        calculate(
+            drawing,
+            level,
+            scope,
+            detail.as_mut(),
+            frame.as_ref(),
+            false,
+        )
+    };
+    // SAFETY: same read-only catalog and drawing as the whole-plan run.
+    let floors = frame
+        .as_ref()
+        .map(|frame| unsafe { floor_orders(drawing, &mut report.edit(), frame) });
+    let limited = detail.as_ref().is_some_and(|d| d.limited);
+    let mut orders = ListOrders {
+        floors,
+        detail: detail.filter(|d| !d.limited).map(|d| d.parts),
+        split: (!sum).then(json::Owned::empty_array),
+        limited,
+    };
+    orders.distribute(drawing, report.edit().field(c"rows"), wanted)?;
+    if orders.limited {
+        report.edit().set_flag(c"limited", true);
     }
-    if (level as i32) != 0 || !sum {
-        list_summary(all, num(all, c"taxRate".as_ptr().cast_mut()));
+    if let Some(split) = orders.split {
+        report.edit().replace(c"rows", split);
     }
-    return all;
+    if wanted.is_some() || !sum {
+        let tax = report.view().num(c"taxRate");
+        summarize(&mut report.edit(), tax);
+    }
+    Some(report)
 }
 
 /// Resolve room references for just this one list. Detection is lazy
@@ -7375,17 +7193,11 @@ pub(crate) unsafe fn estimate_list(
     source: PlanRef<'_>,
     sum: bool,
 ) -> Option<json::Owned> {
-    let calculate = |drawing: PlanRef<'_>, source: PlanRef<'_>| {
-        // SAFETY: only const access to the two inputs is needed by the
-        // legacy estimate stages. Adopt their report before returning.
-        unsafe {
-            json::Owned::take_root(build_list(
-                drawing.as_ptr().cast_mut(),
-                source.as_ptr().cast_mut(),
-                sum,
-            ))
-        }
-    };
+    // SAFETY: the caller keeps the catalog and settings live for both
+    // the stored drawing and the short-lived replacement below.
+    let calculate =
+        |drawing: PlanRef<'_>, source: PlanRef<'_>| unsafe { build_list(drawing, source, sum) };
+
     let Some(rooms) = ListRooms::resolve(drawing, source) else {
         return calculate(drawing, source);
     };
@@ -7511,9 +7323,16 @@ fn estimate_rows(out: &mut impl std::io::Write, report: PlanRef<'_>) -> std::io:
 /// # Safety
 /// Run on the editor thread with a live drawing and the estimate database.
 pub(crate) unsafe fn export_estimate(mut out: &NativeOutput) -> bool {
-    // SAFETY: estimate transfers a new report to the caller.
-    let Some(report) = (unsafe { json::Owned::take_root(estimate(plan(), null_mut())) }) else {
-        return false;
+    // SAFETY: export reads the active drawing without dispatching messages.
+    let report = unsafe {
+        calculate(
+            PlanRef::from_raw(plan()),
+            None,
+            PlanRef::empty(),
+            None,
+            None,
+            false,
+        )
     };
     !report.view().flag(c"limited") && estimate_rows(&mut out, report.view()).is_ok() && out.ok()
 }
@@ -7766,32 +7585,63 @@ mod order_tests {
         );
     }
 
-    struct Tree(*mut Json);
-
-    impl Tree {
-        fn new(input: &str) -> Self {
-            // SAFETY: the parser copies what it needs from the input.
-            let p = unsafe { parse(input.as_ptr().cast_mut().cast(), input.len()) };
-            assert!(!p.is_null());
-            Self(p)
-        }
-
-        fn view(&self) -> PlanRef<'_> {
-            // SAFETY: we own the tree, and edits need an exclusive borrow.
-            unsafe { PlanRef::from_raw(self.0) }
-        }
-
-        fn edit(&mut self) -> PlanEdit<'_> {
-            // SAFETY: we own the tree and lend it for one exclusive borrow.
-            unsafe { PlanEdit::from_raw(self.0) }
-        }
+    fn tree(input: &str) -> json::Owned {
+        json::Owned::from_bytes(input.as_bytes()).unwrap()
     }
 
-    impl Drop for Tree {
-        fn drop(&mut self) {
-            // SAFETY: the tree is ours and no view outlives it.
-            unsafe { super::drop(self.0) }
+    #[test]
+    fn report_copy_preserves_the_saved_index_and_caps_valid_rows() {
+        let plan = tree(r#"{"estimateSettings":{"taxRate":5}}"#);
+        let mut source = tree(r#"{"rows":[false,{"item":"Saved","qty":2,"unitCost":10},null]}"#);
+        for _ in 0..REPORT_LIMIT {
+            source.edit().field(c"rows").append_object();
         }
+        let report = report_copy(plan.view(), source.view()).unwrap();
+        let rows = report.view().field(c"rows");
+        assert!(report.view().flag(c"limited"));
+        assert_eq!(rows.count(), REPORT_LIMIT);
+        assert_eq!(rows.at(0).num(c"reportIndex"), 1.);
+        assert_eq!(
+            rows.at(REPORT_LIMIT - 1).num(c"reportIndex"),
+            f64::from(REPORT_LIMIT + 1)
+        );
+        assert!(rows.at(0).is(c"description", c"Saved"));
+        assert!(!source.view().field(c"rows").at(1).has(c"description"));
+        assert_eq!(report.view().num(c"total"), 21.);
+    }
+
+    #[test]
+    fn floor_orders_skip_adjacent_deletions_and_split_only_the_requested_rooms() {
+        let plan = tree(r#"{"levels":[{"id":"A"},{"id":"B"}],"costs":{"wood":{"label":"fixed"}}}"#);
+        let mut rows = tree(
+            r#"{"a":{"levelId":"A","manualIndex":0},"b":{"levelId":"A","manualIndex":1},
+        "wood":{"code":"wood","qty":10,"extra":5,"unitCost":2,"label":"fixed"},"z":{"levelId":"B","manualIndex":2}}"#,
+        );
+        let mut orders = ListOrders {
+            floors: Some(tree(
+                r#"{"wood":[{"levelId":"A","qty":4},{"levelId":"B","qty":6}]}"#,
+            )),
+            detail: Some(tree(
+                r#"{"wood":[{"levelId":"B","roomId":"west","label":"one","qty":4},
+            {"levelId":"A","roomId":"east","qty":4},{"levelId":"B","roomId":"loft","label":"two","qty":2}]}"#,
+            )),
+            split: Some(json::Owned::empty_array()),
+            limited: false,
+        };
+        orders
+            .distribute(plan.view(), rows.edit(), Some(c"B"))
+            .unwrap();
+        assert_eq!(rows.view().count(), 2);
+        assert!(!orders.limited);
+        let result = orders.split.unwrap();
+        let split = result.view();
+        assert_eq!(split.count(), 3);
+        assert_eq!(numbers(split, c"qty"), [4., 2., 0.]);
+        assert_eq!(numbers(split, c"extra"), [2., 1., 0.]);
+        assert!(split.at(0).is(c"label", c"fixed"));
+        assert!(split.at(1).is(c"roomId", c"loft"));
+        assert_eq!(split.at(1).num(c"subtotal"), 6.);
+        assert_eq!(split.at(2).num(c"manualIndex"), 2.);
     }
 
     fn numbers(list: PlanRef<'_>, key: &CStr) -> Vec<f64> {
@@ -7824,21 +7674,19 @@ mod order_tests {
 
     #[test]
     fn keyed_rows_sort_by_category_then_description() {
-        let rows = Tree::new(
+        let mut rows = tree(
             r#"{"d":{"category":"Pool","description":"Pump"},
                 "c":{"category":"general","description":"Zinc"},
                 "b":{"category":"Roofing","description":"shingle"},
                 "a":{"category":"Roofing","description":"Felt"},
                 "e":{"category":"Framing","description":"Stud"}}"#,
         );
-        // SAFETY: the test owns the rows and holds no view during the sort.
-        unsafe { PlanEdit::from_raw(rows.0).sort_rows(category_order) };
+        rows.edit().sort_rows(category_order);
         let order: Vec<&CStr> = rows.view().children().filter_map(PlanRef::key).collect();
         assert_eq!(order, [c"e", c"a", c"b", c"c", c"d"]);
         // Fields are still found by name after the lines move.
         assert_eq!(rows.view().field(c"d").text(c"description"), c"Pump");
-        // SAFETY: empty and missing lists are left alone.
-        unsafe { PlanEdit::from_raw(null_mut()).sort_rows(category_order) };
+        PlanEdit::missing().sort_rows(category_order);
     }
 
     #[test]
@@ -7860,8 +7708,8 @@ mod order_tests {
 
     #[test]
     fn whole_pieces_go_to_the_largest_remainders() {
-        let line = Tree::new(r#"{"qty":10,"extra":1,"unit":"ea"}"#);
-        let mut parts = Tree::new(r#"[{"qty":2.5},{"qty":2.5},{"qty":5}]"#);
+        let line = tree(r#"{"qty":10,"extra":1,"unit":"ea"}"#);
+        let mut parts = tree(r#"[{"qty":2.5},{"qty":2.5},{"qty":5}]"#);
         share_order(&mut parts.edit(), line.view());
         assert_eq!(numbers(parts.view(), c"qty"), [3., 2., 5.]);
         assert_eq!(numbers(parts.view(), c"extra"), [0., 0., 1.]);
@@ -7869,12 +7717,12 @@ mod order_tests {
 
     #[test]
     fn measured_shares_give_the_remainder_to_the_last_level() {
-        let line = Tree::new(r#"{"qty":8,"extra":2,"unit":"sf"}"#);
-        let mut parts = Tree::new(r#"[{"qty":1},{"qty":3}]"#);
+        let line = tree(r#"{"qty":8,"extra":2,"unit":"sf"}"#);
+        let mut parts = tree(r#"[{"qty":1},{"qty":3}]"#);
         share_order(&mut parts.edit(), line.view());
         assert_eq!(numbers(parts.view(), c"qty"), [1., 7.]);
         assert_eq!(numbers(parts.view(), c"extra"), [0.25, 1.75]);
-        let mut none = Tree::new("[]");
+        let mut none = tree("[]");
         share_order(&mut none.edit(), line.view());
         assert_eq!(none.view().count(), 0);
     }

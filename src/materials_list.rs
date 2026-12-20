@@ -2159,13 +2159,11 @@ fn master_rows(
 /// Called on the editor thread with the drawing, catalog and preferences
 /// stable. Only the new catalog report is modified.
 unsafe fn master_table(show: i32) -> json::Owned {
-    let drawing = unsafe { plan() };
-    let Some(mut report) = (unsafe { json::Owned::take_root(catalog_estimate(drawing)) }) else {
-        return json::Owned::empty_object();
-    };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let mut report = unsafe { catalog_report(drawing) };
     let book = unsafe { PlanRef::from_raw(app().prefs.get()) }.field(PRICE_BOOK);
     let built = unsafe { PlanRef::from_raw(scene_library().data) }.field(c"prices");
-    let local = unsafe { PlanRef::from_raw(drawing) }.field(c"costs");
+    let local = drawing.field(c"costs");
     master_rows(report.edit().field(c"rows"), show, book, built, local);
     report
 }
