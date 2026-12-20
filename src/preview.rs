@@ -487,7 +487,7 @@ impl ModelPreview {
         };
         // SAFETY: this frame owns both roots. Recursive paints of this
         // model cannot bind it again until its editor has been restored.
-        unsafe { paint_preview(scene.native_view(self.view), dc, rect) }
+        unsafe { paint_spec_preview(scene.native_view(self.view), dc, rect) }
     }
 }
 
@@ -1039,7 +1039,7 @@ fn configure_camera(view: &SpecPreview, width: i32, height: i32) -> json::Owned 
 /// # Safety
 /// The DC and model are lent for the entire paint. The detached model is
 /// exclusive to this invocation. A room diagram only reads its plan.
-unsafe fn paint_preview(view: SpecPreview, dc: *mut c_void, r: tagRECT) -> bool {
+pub(super) unsafe fn paint_spec_preview(view: SpecPreview, dc: *mut c_void, r: tagRECT) -> bool {
     let (Some(w), Some(h)) = (r.right.checked_sub(r.left), r.bottom.checked_sub(r.top)) else {
         return false;
     };
@@ -1092,7 +1092,7 @@ pub unsafe extern "C" fn preview_paint(p: *mut SpecPreview, dc: *mut c_void, r: 
     let Some(view) = (unsafe { p.as_ref() }).copied() else {
         return false;
     };
-    unsafe { paint_preview(view, dc, r) }
+    unsafe { paint_spec_preview(view, dc, r) }
 }
 
 #[test]

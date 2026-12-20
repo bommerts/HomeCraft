@@ -9137,6 +9137,13 @@ static void change_action_during_height_prompt(void) {
     changed(true);
 }
 
+static int stale_floor_form(HWND h) {
+    inspector_change(h, 2, L"132 in");
+    setstr(plan(), "nestedEdit", "keep");
+    render_diagram(h);
+    return IDOK;
+}
+
 static void floor_prompt_commands(void) {
     command(NEW_PLAN);
     room_box(0, 0, 216, 168);
@@ -9185,6 +9192,10 @@ static void floor_prompt_commands(void) {
     changed(true);
     CHECK(!before_prompt_answer && app.doc.current == first + 3);
     CHECK(is(plan(), "fileEdit", "new history step") && is(plan(), "newDraft", "still pending"));
+    expect_inspector(L"Floor 1 Defaults", stale_floor_form);
+    command(FLOOR_SPEC);
+    CHECK(app.doc.current == first + 3 && is(plan(), "nestedEdit", "keep"));
+    CHECK(num(floor_data(), "height") == original + 24);
     expect_prompt(L"Open Architect", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
