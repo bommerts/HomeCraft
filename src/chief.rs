@@ -23,14 +23,14 @@ const SUMMARY_CHARS: usize = 2048;
 const X12: u32 = 2994;
 
 /// A static message for `ChiefReport::error`.
-type Failure = *mut u16;
+type Failure = &'static [u16];
 
 fn too_large() -> Failure {
-    wide_ptr!("This plan exceeds the import limits. Use a smaller .plan file.")
+    wide_str!("This plan exceeds the import limits. Use a smaller .plan file.")
 }
 
 fn nothing_found() -> Failure {
-    wide_ptr!("No supported drawing objects were found in this .plan file.")
+    wide_str!("No supported drawing objects were found in this .plan file.")
 }
 
 /// Text built by the importer, which never contains a NUL.
@@ -248,7 +248,7 @@ fn index_records(file: &[u8], start: usize, version: u32) -> Result<Vec<Item<'_>
         let size = data.long(i as i32 + 4) as usize;
         if size < 4 || size > file.len() - i - 4 {
             if parent == 0 && kind == 30 {
-                return Err(wide_ptr!("The .plan file has a truncated floor record."));
+                return Err(wide_str!("The .plan file has a truncated floor record."));
             }
             i += 1;
             continue;
@@ -2572,7 +2572,7 @@ impl<'a> Chief<'a> {
             return Err(if self.report.skipped != 0 {
                 nothing_found()
             } else {
-                wide_ptr!("No readable floors found. Choose a Chief Architect .plan file.")
+                wide_str!("No readable floors found. Choose a Chief Architect .plan file.")
             });
         }
         if limits.valid && !within(mul(add(limits.lo, limits.hi), 0.5), 12_000.0) {
@@ -3026,7 +3026,7 @@ impl Chief<'_> {
 
     /* The whole plan */
 
-    fn convert(&mut self, template: json::Owned) -> Result<(), Failure> {
+    fn convert(&mut self, template: json::Owned) -> Result<bool, Failure> {
         self.plan = template;
         self.plan
             .edit()
@@ -3065,15 +3065,9 @@ impl Chief<'_> {
         if contents.iter().all(|name| plan.field(name).count() == 0) {
             return Err(nothing_found());
         }
-        if plan.field(c"roofPlanes").count() == 0
+        Ok(plan.field(c"roofPlanes").count() == 0
             && self.pitch.is_finite()
-            && !self.walls.is_empty()
-        {
-            // SAFETY: we own the plan, and both other arguments are optional.
-            unsafe { rebuild_roofs(self.plan.as_mut_ptr(), null_mut(), null_mut()) };
-            self.report.rebuilt_roofs = self.plan.view().field(c"roofPlanes").count();
-        }
-        Ok(())
+            && !self.walls.is_empty())
     }
 }
 
@@ -3149,22 +3143,47 @@ fn is_layout(path: &CStr) -> bool {
         .is_some_and(|s| starts(s, b".layout") && s[7..].iter().all(|b| b" \r\t\n".contains(b)))
 }
 
-fn blank_report(error: Failure) -> ChiefReport {
-    // SAFETY: the report only has numbers, flags and an optional pointer.
-    let mut report: ChiefReport = unsafe { zeroed() };
-    report.error = error;
-    report
+fn blank_report() -> ChiefReport {
+    ChiefReport {
+        version: 0,
+        skipped: 0,
+        fitted: 0,
+        rebuilt_roofs: 0,
+        rebuilt_stairs: 0,
+        passages: 0,
+        walls: 0,
+        custom_types: 0,
+        unknown_types: 0,
+        cabinets: 0,
+        fixtures: 0,
+        electrical: 0,
+        unresolved: 0,
+        rooms: 0,
+        flights: 0,
+        landings: 0,
+        omitted: [0; 24],
+        blocked: 0,
+        shifted: false,
+        molding_varies: false,
+        product: [0; 128],
+        build: [0; 64],
+        error: null_mut(),
+    }
+}
+
+struct ImportedDrawing {
+    drawing: json::Owned,
+    needs_roof: bool,
 }
 
 fn import(
     bytes: &[u8],
     report: &mut ChiefReport,
     library: PlanRef<'_>,
-    template: impl FnOnce() -> Option<json::Owned>,
-) -> Result<json::Owned, Failure> {
+) -> Result<ImportedDrawing, Failure> {
     let file = Bytes(bytes);
     if bytes.len() < 16 || !bytes.starts_with(&[1, 0xca]) {
-        return Err(wide_ptr!("Choose a valid Chief Architect .plan file."));
+        return Err(wide_str!("Choose a valid Chief Architect .plan file."));
     }
     if bytes.len() > MAX_BYTES {
         return Err(too_large());
@@ -3172,7 +3191,7 @@ fn import(
     report.version = file.long(2);
     let thumbnail = file.long(6) as usize;
     if thumbnail > bytes.len() - 10 {
-        return Err(wide_ptr!("This .plan file is truncated."));
+        return Err(wide_str!("This .plan file is truncated."));
     }
     let mut start = 10 + thumbnail as i32;
     let mut sheet = false;
@@ -3207,46 +3226,122 @@ fn import(
         index: 0,
     });
     if sheet && chief.floors.len() <= 1 && chief.walls.is_empty() {
-        return Err(wide_ptr!(
+        return Err(wide_str!(
             "Choose a .plan drawing instead of a .layout sheet."
         ));
     }
     found?;
-    let template = template().ok_or_else(|| wide_ptr!("The blank drawing template is missing."))?;
-    chief.convert(template)?;
-    Ok(chief.plan)
+    let template = library
+        .field(c"templates")
+        .at(0)
+        .field(c"plan")
+        .duplicate()
+        .ok_or::<Failure>(wide_str!("The blank drawing template is missing."))?;
+    let needs_roof = chief.convert(template)?;
+    Ok(ImportedDrawing {
+        drawing: chief.plan,
+        needs_roof,
+    })
+}
+
+struct ChiefImport {
+    report: ChiefReport,
+    result: Result<json::Owned, Failure>,
+}
+
+impl ChiefImport {
+    /// # Safety
+    /// The editor thread must own the active catalog and roof services.
+    unsafe fn decode(bytes: Result<&[u8], Failure>) -> Self {
+        let mut report = blank_report();
+        let result = bytes.and_then(|data| {
+            // SAFETY: the catalog is borrowed for the duration of conversion.
+            let library = unsafe { PlanRef::from_raw(scene_library().data) };
+            let ImportedDrawing {
+                mut drawing,
+                needs_roof,
+            } = import(data, &mut report, library)?;
+            if needs_roof {
+                // SAFETY: the roof builder edits only the detached drawing.
+                // No borrowed fields remain and both optional arguments are absent.
+                unsafe { rebuild_roofs(drawing.as_mut_ptr(), null_mut(), null_mut()) };
+                report.rebuilt_roofs = drawing.view().field(c"roofPlanes").count();
+            }
+            Ok(drawing)
+        });
+        Self { report, result }
+    }
+
+    /// # Safety
+    /// The editor thread must own the active catalog and roof services.
+    unsafe fn from_file(path: &[u16]) -> Self {
+        let data = read_file(OsString::from_wide(path));
+        // SAFETY: the file bytes remain owned here until conversion finishes.
+        unsafe { Self::decode(data.as_deref().map_err(|e| *e)) }
+    }
+
+    fn describe(&self, out: &mut [u16; SUMMARY_CHARS]) {
+        let (drawing, error) = match &self.result {
+            Ok(plan) => (plan.view(), None),
+            Err(message) => (PlanRef::empty(), Some(wide_content(message))),
+        };
+        summary_text(&self.report, drawing, error, out)
+    }
+
+    fn into_parts(mut self) -> (Option<json::Owned>, ChiefReport) {
+        let drawing = match self.result {
+            Ok(drawing) => Some(drawing),
+            Err(reason) => {
+                // Only the C report stores a pointer. It names a permanent
+                // terminated message and is read-only for the caller.
+                self.report.error = reason.as_ptr().cast_mut();
+                None
+            }
+        };
+        (drawing, self.report)
+    }
 }
 
 /// # Safety
-/// `bytes` must be null or point to `size` readable bytes, and `report` must be
-/// writable. The caller owns the resulting plan, if any.
+/// Run on the editor thread with the catalog and roof services initialized.
+pub(crate) unsafe fn import_chief(
+    path: &[u16],
+    out: &mut [u16; SUMMARY_CHARS],
+) -> Option<json::Owned> {
+    let loaded = unsafe { ChiefImport::from_file(path) };
+    loaded.describe(out);
+    loaded.result.ok()
+}
+
+/// # Safety
+/// On the editor thread, supply a writable report and either null or a span
+/// of size readable bytes. Ownership of the returned root passes to the caller.
 #[no_mangle]
 pub unsafe extern "C" fn parse_chief(
     bytes: *mut u8,
     size: usize,
     report: *mut ChiefReport,
 ) -> *mut Json {
-    report.write(blank_report(null_mut()));
-    let report = &mut *report;
-    let data = if bytes.is_null() {
-        &[]
-    } else {
-        std::slice::from_raw_parts(bytes, size)
-    };
-    let library = PlanRef::from_raw(scene_library().data);
-    let template = || library.field(c"templates").at(0).field(c"plan").duplicate();
-    match import(data, report, library, template) {
-        Ok(plan) => plan.into_raw(),
-        Err(error) => {
-            report.error = error;
-            null_mut()
-        }
+    if report.is_null() || !editor_available() {
+        return null_mut();
     }
+    let input = if bytes.is_null() {
+        Ok(&[][..])
+    } else if size > MAX_BYTES {
+        Err(too_large())
+    } else {
+        // SAFETY: the native caller provides these bytes and the size is bounded.
+        Ok(unsafe { std::slice::from_raw_parts(bytes, size) })
+    };
+    // SAFETY: decode finishes reading before the caller's report is written.
+    let (drawing, details) = unsafe { ChiefImport::decode(input) }.into_parts();
+    unsafe { report.write(details) };
+    drawing.map_or(null_mut(), json::Owned::into_raw)
 }
 
 /// Read a whole file, unless it is empty or too large to import.
 fn read_file(path: OsString) -> Result<Vec<u8>, Failure> {
-    let unreadable: Failure = wide_ptr!("Unable to read the .plan file.");
+    let unreadable: Failure = wide_str!("Unable to read the .plan file.");
     let file = std::fs::File::open(path).map_err(|_| unreadable)?;
     let size = file.metadata().map_err(|_| unreadable)?.len();
     if size > MAX_BYTES as u64 {
@@ -3267,29 +3362,20 @@ fn read_file(path: OsString) -> Result<Vec<u8>, Failure> {
 }
 
 /// # Safety
-/// `path` must be null or terminated text, and `report` must be writable. The
-/// caller owns the resulting plan, if any.
+/// On the editor thread, supply a null or terminated path and a writable
+/// report. Ownership of the returned root passes to the caller.
 #[no_mangle]
 pub unsafe extern "C" fn read_chief(path: *mut u16, report: *mut ChiefReport) -> *mut Json {
-    match read_file(OsString::from_wide(wide_text(path))) {
-        Ok(mut bytes) => parse_chief(bytes.as_mut_ptr(), bytes.len(), report),
-        Err(error) => {
-            report.write(blank_report(error));
-            null_mut()
-        }
+    if report.is_null() || !editor_available() {
+        return null_mut();
     }
+    // SAFETY: the path is read before the output report is initialized.
+    let (drawing, details) = unsafe { ChiefImport::from_file(wide_units(path)) }.into_parts();
+    unsafe { report.write(details) };
+    drawing.map_or(null_mut(), json::Owned::into_raw)
 }
 
 /* Summary */
-
-/// # Safety
-/// `s` must be null or terminated text that outlives the result.
-unsafe fn wide_text<'a>(s: *const u16) -> &'a [u16] {
-    if s.is_null() {
-        return &[];
-    }
-    std::slice::from_raw_parts(s, wcslen(s.cast_mut()))
-}
 
 /// Text in a fixed buffer, up to its terminator.
 fn field_text(units: &[u16]) -> String {
@@ -3303,13 +3389,13 @@ fn short_number(x: f64) -> String {
 }
 
 /// The message to show for a finished or failed import.
-fn summary(r: &ChiefReport, plan: PlanRef<'_>, error: &[u16]) -> String {
+fn summary(r: &ChiefReport, plan: PlanRef<'_>, error: Option<&[u16]>) -> String {
     let mut out = String::new();
     if plan.is_null() {
-        if r.error.is_null() {
-            out += "Unable to import this .plan drawing.";
-        } else {
+        if let Some(error) = error {
             out += &String::from_utf16_lossy(error);
+        } else {
+            out += "Unable to import this .plan drawing.";
         }
     } else {
         let count = |name: &CStr| plan.field(name).count();
@@ -3398,15 +3484,34 @@ fn summary(r: &ChiefReport, plan: PlanRef<'_>, error: &[u16]) -> String {
     out + "\nCheck styles, dimensions, door swings and materials. Terrain is omitted."
 }
 
+fn summary_text(
+    report: &ChiefReport,
+    drawing: PlanRef<'_>,
+    error: Option<&[u16]>,
+    out: &mut [u16; SUMMARY_CHARS],
+) {
+    let text = summary(report, drawing, error);
+    out.fill(0);
+    for (dest, ch) in out[..SUMMARY_CHARS - 1].iter_mut().zip(text.encode_utf16()) {
+        *dest = ch
+    }
+}
+
 /// # Safety
-/// `r` must be a report from this module, `p` null or its plan, and `out` must
-/// have room for 2048 characters.
+/// The report and optional plan must remain readable until the output is
+/// prepared. The output must have room for 2048 UTF-16 units.
 #[no_mangle]
 pub unsafe extern "C" fn chief_summary(r: *mut ChiefReport, p: *mut Json, out: *mut u16) {
-    let text = summary(&*r, PlanRef::from_raw(p), wide_text((*r).error));
-    let mut units: Vec<u16> = text.encode_utf16().take(SUMMARY_CHARS - 1).collect();
-    units.push(0);
-    std::slice::from_raw_parts_mut(out, units.len()).copy_from_slice(&units);
+    if r.is_null() || out.is_null() {
+        return;
+    }
+    let mut text = [0; SUMMARY_CHARS];
+    // SAFETY: Chief reports use either null or a static terminated error.
+    let report = unsafe { &*r };
+    let error = (!report.error.is_null()).then(|| unsafe { wide_units(report.error) });
+    summary_text(report, unsafe { PlanRef::from_raw(p) }, error, &mut text);
+    // SAFETY: copy from independent, terminated storage after the last input use.
+    unsafe { put_wide(out, SUMMARY_CHARS, wide_content(&text)) };
 }
 
 #[cfg(test)]
@@ -3453,8 +3558,7 @@ mod tests {
     }
 
     fn message(text: Failure) -> String {
-        // SAFETY: every failure is static, terminated text.
-        String::from_utf16_lossy(unsafe { wide_text(text) })
+        String::from_utf16_lossy(wide_content(text))
     }
 
     #[test]
@@ -3693,12 +3797,26 @@ mod tests {
     }
 
     #[test]
+    fn a_native_report_outlives_its_input_and_keeps_static_error_text() {
+        let input = ChiefImport {
+            report: blank_report(),
+            result: Err(too_large()),
+        };
+        let mut message = [7; SUMMARY_CHARS];
+        input.describe(&mut message);
+        assert_eq!(wide_content(&message), wide_content(too_large()));
+        let (plan, report) = input.into_parts();
+        assert!(plan.is_none());
+        assert_eq!(report.error.cast_const(), too_large().as_ptr());
+        assert_eq!(message[SUMMARY_CHARS - 1], 0);
+    }
+
+    #[test]
     fn bad_files_give_a_reason() {
         let fail = |bytes: &[u8]| {
-            let mut report = blank_report(null_mut());
+            let mut report = blank_report();
             let library = PlanRef::empty();
-            let empty = || None;
-            let error = import(bytes, &mut report, library, empty).err();
+            let error = import(bytes, &mut report, library).err();
             message(error.expect("failure"))
         };
         assert!(fail(&[]).contains("valid Chief"));
@@ -3717,12 +3835,12 @@ mod tests {
 
     #[test]
     fn summary_lists_skipped_records() {
-        let mut report = blank_report(too_large());
+        let mut report = blank_report();
         for kind in [6, 9, 9, 10, 15, 999] {
             skip(&mut report, kind);
         }
         let none = PlanRef::empty();
-        let text = summary(&report, none, &utf16::<9>("Too large"));
+        let text = summary(&report, none, Some(&utf16::<9>("Too large")));
         let expected = "Too large\n\nSkipped 6 records\nwalls (1), doors (2), windows (1), \
                         cabinets (1)\nother records (1)";
         assert_eq!(text, expected);
