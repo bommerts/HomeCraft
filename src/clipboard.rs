@@ -999,7 +999,11 @@ pub unsafe extern "C" fn paste_selection(delta: V) -> bool {
     if !paste_entities(delta, true) {
         return false;
     }
-    merge_pasted_walls();
+    WallMotion::Paste.apply(
+        PlanEdit::from_raw(plan()),
+        PlanRef::from_raw(scene_library().data),
+        WallGroup::Selected,
+    );
     return true;
 }
 

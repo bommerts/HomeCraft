@@ -865,7 +865,13 @@ pub unsafe extern "C" fn transform_selection(
             i += 1;
         }
     }
-    if ((with_walls as i32) != 0 && !shift_walls(t, None, null_mut::<c_void>())) {
+    if with_walls
+        && !WallMotion::Transform(t).apply(
+            PlanEdit::from_raw(p),
+            PlanRef::from_raw(scene_library().data),
+            WallGroup::Selected,
+        )
+    {
         return false;
     }
     if with_walls {

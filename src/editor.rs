@@ -1160,7 +1160,14 @@ pub unsafe extern "C" fn single_properties(command: i32) {
         if !values.field(c"length").is_null() {
             let end: V = along(o, values.num(c"length"));
             if !get(o, c"thickness".as_ptr().cast_mut()).is_null() {
-                ok = move_wall(p, o, pt(o, c"a".as_ptr().cast_mut()), end);
+                let start = PlanRef::from_raw(o).point(c"a");
+                ok = reposition_wall(
+                    PlanEdit::from_raw(p),
+                    PlanRef::from_raw(scene_library().data),
+                    o,
+                    start,
+                    end,
+                );
             } else {
                 setpt(o, c"b".as_ptr().cast_mut(), end);
             }
@@ -1315,7 +1322,13 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
             return true;
         }
         if !get(o, c"thickness".as_ptr().cast_mut()).is_null() {
-            return move_wall(plan(), o, a, b);
+            return reposition_wall(
+                PlanEdit::from_raw(plan()),
+                PlanRef::from_raw(scene_library().data),
+                o,
+                a,
+                b,
+            );
         }
         let mid: *mut Json = get(o, c"mid".as_ptr().cast_mut());
         if handle == 0 {
@@ -3264,34 +3277,20 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                     && !get(app().sel.get(), c"thickness".as_ptr().cast_mut()).is_null()
                     && !get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null()
                 {
-                    let angle: f64 = wall_grip_angle(
-                        app().sel.get(),
-                        a,
-                        b,
+                    let key = app().sel.get();
+                    let wall = PlanRef::from_raw(p).field(c"walls").resolve_child(key);
+                    let snap = RotationSnap::new(
+                        PlanRef::from_raw(app().prefs.get()),
                         app().drag_ctrl.get(),
                         app().drag_shift.get(),
                     );
-                    let center: V = mul(
-                        add(
-                            pt(app().sel.get(), c"a".as_ptr().cast_mut()),
-                            pt(app().sel.get(), c"b".as_ptr().cast_mut()),
-                        ),
-                        0.5f64,
-                    );
-                    if (fabs(angle) > 1e-08f64
-                        && (transform_walls(
-                            p,
-                            app().sel.as_ptr(),
-                            1,
-                            Transform {
-                                center: center,
-                                angle: angle,
-                                ..Default::default()
-                            },
-                            None,
-                            null_mut::<c_void>(),
-                        ) as i32)
-                            != 0)
+                    let rotation = wall_rotation(wall, a, b, snap);
+                    if rotation.angle.abs() > 1e-8
+                        && WallMotion::Transform(rotation).apply(
+                            PlanEdit::from_raw(p),
+                            PlanRef::from_raw(scene_library().data),
+                            WallGroup::One(key),
+                        )
                     {
                         changed(true);
                     }
@@ -3317,32 +3316,14 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                 && find_id(get(p, c"walls".as_ptr().cast_mut()), id(app().sel.get()))
                     == app().sel.get()
             {
-                let x: V = pt(app().sel.get(), c"a".as_ptr().cast_mut());
-                let y: V = pt(app().sel.get(), c"b".as_ptr().cast_mut());
-                let moved: bool = ((if app().handle.get() == 1 || app().handle.get() == 2 {
-                    (stretch_wall(
-                        p,
-                        app().sel.get(),
-                        if app().handle.get() == 1 { b } else { x },
-                        if app().handle.get() == 2 { b } else { y },
-                        true,
-                        None,
-                        null_mut::<c_void>(),
-                    ) as i32)
-                } else {
-                    (transform_walls(
-                        p,
-                        app().sel.as_ptr(),
-                        1,
-                        Transform {
-                            delta: sub(b, a),
-                            ..Default::default()
-                        },
-                        None,
-                        null_mut::<c_void>(),
-                    ) as i32)
-                }) != 0);
-                if moved {
+                let key = app().sel.get();
+                let wall = PlanRef::from_raw(p).field(c"walls").resolve_child(key);
+                let motion = wall_drag_motion(wall, app().handle.get(), a, b);
+                if motion.apply(
+                    PlanEdit::from_raw(p),
+                    PlanRef::from_raw(scene_library().data),
+                    WallGroup::One(key),
+                ) {
                     changed(true);
                 }
             } else if selection_count() == 1
@@ -4188,12 +4169,18 @@ pub unsafe extern "C" fn pointer_motion(raw: V, keys: u64) {
             app().drag_shift.get(),
         );
         app().start.set(original);
-        app().end.set(wall_joint_target(
-            app().sel.get(),
-            (app().handle.get() == 2) as i32,
-            target,
-            app().drag_ctrl.get(),
-        ));
+        let walls = PlanRef::from_raw(plan()).field(c"walls");
+        let selected = walls.resolve_child(app().sel.get());
+        if !selected.is_null() {
+            app().end.set(wall_target(
+                walls,
+                selected,
+                app().handle.get() == 2,
+                target,
+                app().drag_ctrl.get(),
+                tool_zoom(),
+            ));
+        }
         if app().snap_active.get() {
             app().snapped.set(app().end.get());
         }
@@ -4203,16 +4190,19 @@ pub unsafe extern "C" fn pointer_motion(raw: V, keys: u64) {
         && !app().drag_copy.get()
     {
         app().snap_active.set(false);
-        app().end.set(add(
-            app().start.get(),
-            wall_move_delta(
-                app().sel.get(),
-                sub(raw, app().start.get()),
-                app().drag_ctrl.get(),
-                keydown(18),
-                app().drag_shift.get(),
-            ),
-        ));
+        let drawing = PlanRef::from_raw(plan());
+        let wall = drawing.field(c"walls").resolve_child(app().sel.get());
+        let snap = WallSnap::new(
+            drawing,
+            PlanRef::from_raw(app().prefs.get()),
+            tool_zoom(),
+            app().drag_ctrl.get(),
+            app().drag_shift.get(),
+        );
+        let start = app().start.get();
+        app()
+            .end
+            .set(add(start, snap.delta(wall, sub(raw, start), keydown(18))));
     } else if app().tool.get() == SELECT_TOOL
         && app().handle.get() == GRIP_EDGE
         && (is(
@@ -6269,8 +6259,15 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             hit = pick_frame_member(app().mouse.get(), hit);
         }
         if app().handle.get() == 0 && (selection_count() <= 1 || !selected(hit)) && !hit.is_null() {
-            let corner: i32 = near_corner(&raw mut hit, app().mouse.get());
-            if corner != 0 {
+            if let Some((wall, corner)) = wall_corner(
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(scene_library().data),
+                app().level.get(),
+                hit,
+                app().mouse.get(),
+                tool_zoom(),
+            ) {
+                hit = wall.as_ptr().cast_mut();
                 select_one(hit);
                 app().handle.set(corner);
             }

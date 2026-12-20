@@ -11439,69 +11439,52 @@ pub unsafe extern "C" fn sheet_outline(dc: *mut c_void) {
     );
 }
 
-unsafe extern "C" fn ghost_wall(ctx: *mut c_void, w: *mut Json, a: V, b: V, moving: bool) {
-    let d: *mut Draw = ctx as *mut Draw;
-    if !moving
-        && dist(a, pt(w, c"a".as_ptr().cast_mut())) < 0.001f64
-        && dist(b, pt(w, c"b".as_ptr().cast_mut())) < 0.001f64
-    {
+fn ghost_wall(canvas: &mut PlanCanvas<'_>, ghost: WallGhost) {
+    let [a, b] = ghost.ends;
+    if !ghost.moving && dist(a, ghost.original[0]) < 0.001 && dist(b, ghost.original[1]) < 0.001 {
         return;
     }
-    let mut q: [V; 4] = [V::default(); 4];
-    let n: V = mul(
-        perp(unit(sub(b, a))),
-        num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64,
-    );
-    q[0] = add(a, n);
-    q[1] = add(b, n);
-    q[2] = sub(b, n);
-    q[3] = sub(a, n);
-    path(
-        d,
+    let n = mul(perp(unit(sub(b, a))), ghost.thickness * 0.5);
+    let q = [add(a, n), add(b, n), sub(b, n), sub(a, n)];
+    canvas.path(
         &q,
         true,
         PALETTE.get().line,
-        4294967295u32,
-        if (moving as i32) != 0 { 2 } else { 1 },
+        u32::MAX,
+        if ghost.moving { 2 } else { 1 },
     );
 }
 
-unsafe fn wall_preview(d: *mut Draw, a: V, b: V) {
-    let mut w: *mut Json = app().sel.get();
-    let x: V = pt(w, c"a".as_ptr().cast_mut());
-    let y: V = pt(w, c"b".as_ptr().cast_mut());
-    if app().handle.get() == 1 || app().handle.get() == 2 {
-        stretch_wall(
-            plan(),
-            w,
-            if app().handle.get() == 1 { b } else { x },
-            if app().handle.get() == 2 { b } else { y },
-            true,
-            Some(ghost_wall),
-            d as *mut c_void,
-        );
-    } else if app().drag_copy.get() {
+fn wall_preview(canvas: &mut PlanCanvas<'_>, drawing: PlanRef<'_>, prefs: PlanRef<'_>, a: V, b: V) {
+    let key = app().sel.get();
+    let wall = drawing.field(c"walls").resolve_child(key);
+    if wall.is_null() {
+        return;
+    }
+    let handle = app().handle.get();
+    if !matches!(handle, 1 | 2) && app().drag_copy.get() {
+        let original = [wall.point(c"a"), wall.point(c"b")];
         ghost_wall(
-            d as *mut c_void,
-            w,
-            add(x, sub(b, a)),
-            add(y, sub(b, a)),
-            true,
+            canvas,
+            WallGhost {
+                original,
+                ends: original.map(|point| add(point, sub(b, a))),
+                moving: true,
+                thickness: wall.num(c"thickness"),
+            },
         );
+        return;
+    }
+    let motion = if handle == GRIP_ROTATE {
+        let snap = RotationSnap::new(prefs, app().drag_ctrl.get(), app().drag_shift.get());
+        let rotation = wall_rotation(wall, a, b, snap);
+        canvas.dash(rotation.center, b, PALETTE.get().line);
+        WallMotion::Transform(rotation)
     } else {
-        let mut t: Transform = Transform {
-            delta: sub(b, a),
-            ..Default::default()
-        };
-        if app().handle.get() == GRIP_ROTATE {
-            t = Transform {
-                center: mul(add(x, y), 0.5f64),
-                angle: wall_grip_angle(w, a, b, app().drag_ctrl.get(), app().drag_shift.get()),
-                ..Default::default()
-            };
-            dashed(d, t.center, b, PALETTE.get().line);
-        }
-        transform_walls(plan(), &raw mut w, 1, t, Some(ghost_wall), d as *mut c_void);
+        wall_drag_motion(wall, handle, a, b)
+    };
+    for ghost in motion.preview(drawing, WallGroup::One(key)) {
+        ghost_wall(canvas, ghost);
     }
 }
 
@@ -11587,16 +11570,17 @@ unsafe fn group_preview(d: *mut Draw, c: V, start: V, end: V) {
                     && find_id(get(plan(), c"walls".as_ptr().cast_mut()), id(o)) == o
                 {
                     if !walls {
-                        shift_walls(
-                            Transform {
-                                delta: shift,
-                                center: c,
-                                angle: angle,
-                                reflect: false,
-                            },
-                            Some(ghost_wall),
-                            d as *mut c_void,
-                        );
+                        let motion = WallMotion::Transform(Transform {
+                            delta: shift,
+                            center: c,
+                            angle,
+                            reflect: false,
+                        });
+                        let mut canvas = PlanCanvas::bind(&mut *d);
+                        for ghost in motion.preview(PlanRef::from_raw(plan()), WallGroup::Selected)
+                        {
+                            ghost_wall(&mut canvas, ghost);
+                        }
                     }
                     walls = true;
                     {
@@ -13139,7 +13123,13 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     id(app().sel.get()),
                 ) == app().sel.get()
             {
-                wall_preview(&raw mut d, a, b);
+                wall_preview(
+                    &mut PlanCanvas::bind(&mut d),
+                    PlanRef::from_raw(plan()),
+                    PlanRef::from_raw(app().prefs.get()),
+                    a,
+                    b,
+                );
             } else if selection_count() == 1 && solar_source(app().sel.get()) == app().sel.get() {
                 let draft: *mut Json = copy(app().sel.get());
                 solar_move(draft, a, b, app().handle.get());

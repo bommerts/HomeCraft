@@ -1529,208 +1529,298 @@ pub unsafe extern "C" fn merge_pasted_walls() {
     };
 }
 
-unsafe fn end_limit(w: *mut Json) -> f64 {
-    return fmax(
-        fmax(1.0f64, num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64),
-        4.0f64 / fmax(tool_zoom(), 0.01f64),
-    );
+fn end_limit(wall: PlanRef<'_>, zoom: f64) -> f64 {
+    (wall.num(c"thickness") * 0.5)
+        .max(1.)
+        .max(4. / zoom.max(0.01))
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+const JOINT_SINE: f64 = 0.00872654;
+
+#[derive(Default)]
 struct Slide {
-    pub axis: V,
-    pub lo: f64,
-    pub hi: f64,
-    pub found: bool,
-    pub held: bool,
-}
-fn guide(s: &mut Slide, from: V, a: V, b: V, margin: f64) {
-    let u: V = unit(sub(b, a));
-    if !s.found {
-        s.axis = u;
-        s.lo = -(1e+300f64 as f32) as f64;
-        s.hi = f64::INFINITY;
-        s.found = true;
-    }
-    if fabs(cross(u, s.axis)) > 0.00872654f64 {
-        s.held = true;
-    }
-    let x: f64 = dot(sub(a, from), s.axis);
-    let y: f64 = dot(sub(b, from), s.axis);
-    s.lo = fmax(s.lo, fmin(x, y) + margin);
-    s.hi = fmin(s.hi, fmax(x, y) - margin);
+    axis: V,
+    lo: f64,
+    hi: f64,
+    found: bool,
+    held: bool,
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn wall_joint_target(w: *mut Json, end: i32, mut target: V, ctrl: bool) -> V {
-    let from: V = pt(
-        w,
-        if end != 0 {
-            c"b".as_ptr().cast_mut()
-        } else {
-            c"a".as_ptr().cast_mut()
-        },
-    );
-    let pivot0: V = pt(
-        w,
-        if end != 0 {
-            c"a".as_ptr().cast_mut()
-        } else {
-            c"b".as_ptr().cast_mut()
-        },
-    );
-    let mut slide: Slide = Slide::default();
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    let mut connected: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let other: *mut Json = at(walls, i);
-                if other == w
-                    || !is(
-                        other,
-                        c"levelId".as_ptr().cast_mut(),
-                        text(w, c"levelId".as_ptr().cast_mut()),
-                    )
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
+impl Slide {
+    fn guide(&mut self, from: V, a: V, b: V, margin: f64) {
+        let u = unit(sub(b, a));
+        if !self.found {
+            self.axis = u;
+            self.lo = f64::NEG_INFINITY;
+            self.hi = f64::INFINITY;
+            self.found = true;
+        }
+        if cross(u, self.axis).abs() > JOINT_SINE {
+            self.held = true;
+        }
+        let x = dot(sub(a, from), self.axis);
+        let y = dot(sub(b, from), self.axis);
+        self.lo = self.lo.max(x.min(y) + margin);
+        self.hi = self.hi.min(x.max(y) - margin);
+    }
+}
+
+pub(crate) fn wall_target(
+    walls: PlanRef<'_>,
+    wall: PlanRef<'_>,
+    end: bool,
+    mut target: V,
+    ctrl: bool,
+    zoom: f64,
+) -> V {
+    let from = wall.point(if end { c"b" } else { c"a" });
+    let pivot = wall.point(if end { c"a" } else { c"b" });
+    let level = wall.text(c"levelId");
+    let mut slide = Slide::default();
+    let mut connected = false;
+    for other in walls.children() {
+        if other.same_node(wall) || !other.is(c"levelId", level) {
+            continue;
+        }
+        let a = other.point(c"a");
+        let b = other.point(c"b");
+        if dist(closest(from, a, b), from) > 0.5 {
+            continue;
+        }
+        connected = true;
+        let at_a = dist(a, from) < 0.5;
+        if !at_a && dist(b, from) >= 0.5 {
+            slide.guide(from, a, b, end_limit(other, zoom));
+            continue;
+        }
+        let ray = if at_a { b } else { a };
+        let u = unit(sub(ray, from));
+        // A straight pair constrains a branch at a tee. Two collinear
+        // walls on their own still share a freely movable endpoint.
+        let neighbors = || {
+            walls.children().filter_map(|item| {
+                if item.same_node(other) || !item.is(c"levelId", level) {
+                    return None;
                 }
-                let a: V = pt(other, c"a".as_ptr().cast_mut());
-                let b: V = pt(other, c"b".as_ptr().cast_mut());
-                if dist(closest(from, a, b), from) > 0.5f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let at_a: bool = dist(a, from) < 0.5f64;
-                let at_b: bool = dist(b, from) < 0.5f64;
-                if !at_a && !at_b {
-                    guide(&mut slide, from, a, b, end_limit(other));
-                    connected = true;
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let ray: V = if (at_a as i32) != 0 { b } else { a };
-                if !connected {
-                    connected = true;
-                }
-                let mut branch: bool = false;
-                let u: V = unit(sub(ray, from));
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(walls) {
-                        {
-                            let t: *mut Json = at(walls, j);
-                            if t == other
-                                || !is(
-                                    t,
-                                    c"levelId".as_ptr().cast_mut(),
-                                    text(w, c"levelId".as_ptr().cast_mut()),
-                                )
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let x: V = pt(t, c"a".as_ptr().cast_mut());
-                            let y: V = pt(t, c"b".as_ptr().cast_mut());
-                            if dist(from, x) >= 0.5f64 && dist(from, y) >= 0.5f64 {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let tip: V = if dist(from, x) < 0.5f64 { y } else { x };
-                            let d: V = unit(sub(tip, from));
-                            if fabs(cross(u, d)) >= 0.00872654f64 {
-                                branch = true;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if !branch {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle3: while j < count(walls) {
-                        {
-                            let t: *mut Json = at(walls, j);
-                            if t == other
-                                || !is(
-                                    t,
-                                    c"levelId".as_ptr().cast_mut(),
-                                    text(w, c"levelId".as_ptr().cast_mut()),
-                                )
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let x: V = pt(t, c"a".as_ptr().cast_mut());
-                            let y: V = pt(t, c"b".as_ptr().cast_mut());
-                            if dist(from, x) >= 0.5f64 && dist(from, y) >= 0.5f64 {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let tip: V = if dist(from, x) < 0.5f64 { y } else { x };
-                            let d: V = unit(sub(tip, from));
-                            if fabs(cross(u, d)) < 0.00872654f64 && dot(u, d) < 0.0f64 {
-                                guide(
-                                    &mut slide,
-                                    from,
-                                    ray,
-                                    tip,
-                                    fmax(end_limit(t), end_limit(other)),
-                                );
-                            }
-                        }
-                        j += 1;
-                    }
-                }
+                let x = item.point(c"a");
+                let y = item.point(c"b");
+                let tip = if dist(from, x) < 0.5 {
+                    y
+                } else if dist(from, y) < 0.5 {
+                    x
+                } else {
+                    return None;
+                };
+                Some((item, tip, unit(sub(tip, from))))
+            })
+        };
+        if !neighbors().any(|(_, _, d)| cross(u, d).abs() >= JOINT_SINE) {
+            continue;
+        }
+        for (item, tip, d) in neighbors() {
+            if cross(u, d).abs() < JOINT_SINE && dot(u, d) < 0. {
+                slide.guide(
+                    from,
+                    ray,
+                    tip,
+                    end_limit(item, zoom).max(end_limit(other, zoom)),
+                );
             }
-            i += 1;
         }
     }
-    if ((slide.held as i32) != 0
+    if slide.held
         || slide.lo > slide.hi
-        || (!ctrl
-            && (connected as i32) != 0
-            && dist(target, from) < fmax(1.0f64, num(w, c"thickness".as_ptr().cast_mut()))))
+        || (!ctrl && connected && dist(target, from) < wall.num(c"thickness").max(1.))
     {
         return from;
     }
     if slide.found {
-        let d: V = sub(target, pivot0);
-        let den: f64 = cross(d, slide.axis);
-        if !ctrl && fabs(den) > 1e-06f64 && fabs(cross(sub(pivot0, from), slide.axis)) > 0.01f64 {
-            target = add(pivot0, mul(d, cross(sub(from, pivot0), slide.axis) / den));
+        let d = sub(target, pivot);
+        let den = cross(d, slide.axis);
+        if !ctrl && den.abs() > 1e-6 && cross(sub(pivot, from), slide.axis).abs() > 0.01 {
+            target = add(pivot, mul(d, cross(sub(from, pivot), slide.axis) / den));
         }
-        let along0: f64 = clamp(dot(sub(target, from), slide.axis), slide.lo, slide.hi);
-        target = add(from, mul(slide.axis, along0));
+        let along = clamp(dot(sub(target, from), slide.axis), slide.lo, slide.hi);
+        target = add(from, mul(slide.axis, along));
     }
-    if dist(target, pivot0) < end_limit(w) {
-        return from;
+    if dist(target, pivot) < end_limit(wall, zoom) {
+        from
+    } else {
+        precise_point(target)
     }
-    return precise_point(target);
 }
 
+pub(crate) struct WallSnap {
+    threshold: f64,
+    grid: f64,
+    angle: Option<RotationSnap>,
+    ctrl: bool,
+}
+
+impl WallSnap {
+    pub(crate) fn new(
+        drawing: PlanRef<'_>,
+        prefs: PlanRef<'_>,
+        zoom: f64,
+        ctrl: bool,
+        shift: bool,
+    ) -> Self {
+        let threshold = if !ctrl && prefs.option(c"objectSnaps", true) {
+            clamp(prefs.number(c"snapRadius", 12.), 1., 80.) / zoom.max(0.01)
+        } else {
+            0.
+        };
+        let grid = if prefs.option(c"gridSnaps", true) {
+            let default = if plan_units(drawing) >= MM {
+                10. / 25.4
+            } else {
+                1.
+            };
+            clamp(prefs.number(c"grid", default), 0.001, 12000.)
+        } else {
+            0.0625
+        };
+        let angle = prefs
+            .option(c"angleSnaps", true)
+            .then(|| RotationSnap::new(prefs, ctrl, shift));
+        Self {
+            threshold,
+            grid,
+            angle,
+            ctrl,
+        }
+    }
+
+    pub(crate) fn delta(&self, wall: PlanRef<'_>, raw: V, alt: bool) -> V {
+        let mut n = perp(unit(wall.direction()));
+        let magnitude = if alt { length(raw) } else { dot(n, raw).abs() };
+        if magnitude < self.threshold {
+            return V::default();
+        }
+        let snapped = |distance| round(distance / self.grid) * self.grid;
+        if alt {
+            if self.ctrl {
+                return raw;
+            }
+            if let Some(rotation) = self.angle {
+                let angle = rotation.angle(atan2(raw.y, raw.x));
+                return precise_point(rotate(v(snapped(magnitude), 0.), angle));
+            }
+            if cross(n, raw).abs() > dot(n, raw).abs() {
+                n = perp(n);
+            }
+        }
+        let amount = dot(n, raw);
+        mul(n, if self.ctrl { amount } else { snapped(amount) })
+    }
+}
+
+pub(crate) fn wall_rotation(wall: PlanRef<'_>, start: V, end: V, snap: RotationSnap) -> Transform {
+    let center = mul(add(wall.point(c"a"), wall.point(c"b")), 0.5);
+    let a = sub(start, center);
+    let b = sub(end, center);
+    let dir = wall.direction();
+    let angle = if length(a) < 0.001 || length(b) < 0.001 {
+        0.
+    } else {
+        let now = atan2(dir.y, dir.x);
+        remainder(
+            snap.angle(now + atan2(cross(a, b), dot(a, b))) - now,
+            std::f64::consts::TAU,
+        )
+    };
+    Transform {
+        center,
+        angle,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn wall_corner<'a>(
+    drawing: PlanRef<'a>,
+    library: PlanRef<'_>,
+    floor: i32,
+    hit: *mut Json,
+    pos: V,
+    zoom: f64,
+) -> Option<(PlanRef<'a>, i32)> {
+    let walls = drawing.field(c"walls");
+    let wall = walls.resolve_child(hit);
+    let a = wall.point(c"a");
+    let b = wall.point(c"b");
+    let zoom = zoom.max(0.01);
+    if !wall.has(c"thickness")
+        || !wall.has(c"a")
+        || !walls.find_id(wall.id()).same_node(wall)
+        || group_locked(library, drawing, c"walls", wall)
+        || dist(closest(pos, a, b), pos) > wall.num(c"thickness") * 0.5 + 1. / zoom
+    {
+        return None;
+    }
+    let level = drawing.field(c"levels").at(floor).id();
+    let mut best = 8. / zoom;
+    let mut result = None;
+    for other in walls.children() {
+        if !other.is(c"levelId", level)
+            || other.has(c"curve")
+            || group_locked(library, drawing, c"walls", other)
+            || !item_visible(drawing, c"walls", other, c"walls", false)
+        {
+            continue;
+        }
+        for (grip, endpoint) in [(1, c"a"), (2, c"b")] {
+            let q = other.point(endpoint);
+            let d = dist(q, pos);
+            if d > best
+                || dist(q, closest(q, a, b)) > 0.5
+                || (d == best && result.is_some() && !other.same_node(wall))
+            {
+                continue;
+            }
+            result = Some((other, grip));
+            best = d;
+        }
+    }
+    result
+}
+
+pub(crate) fn wall_drag_motion(wall: PlanRef<'_>, handle: i32, start: V, end: V) -> WallMotion {
+    match handle {
+        1 => WallMotion::Stretch {
+            ends: [end, wall.point(c"b")],
+            merge: true,
+        },
+        2 => WallMotion::Stretch {
+            ends: [wall.point(c"a"), end],
+            merge: true,
+        },
+        _ => WallMotion::Transform(Transform {
+            delta: sub(end, start),
+            ..Default::default()
+        }),
+    }
+}
+
+/// # Safety
+/// The wall and active drawing must remain readable on the editor thread.
+#[no_mangle]
+pub unsafe extern "C" fn wall_joint_target(w: *mut Json, end: i32, target: V, ctrl: bool) -> V {
+    if !on_editor_thread() || w.is_null() {
+        return target;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    wall_target(
+        drawing.field(c"walls"),
+        unsafe { PlanRef::from_raw(w) },
+        end != 0,
+        target,
+        ctrl,
+        tool_zoom(),
+    )
+}
+
+/// # Safety
+/// The wall, drawing and preferences must remain readable on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn wall_move_delta(
     w: *mut Json,
@@ -1739,68 +1829,22 @@ pub unsafe extern "C" fn wall_move_delta(
     alt: bool,
     shift: bool,
 ) -> V {
-    let mut n: V = perp(unit(vec(w)));
-    let magnitude: f64 = if (alt as i32) != 0 {
-        length(raw)
-    } else {
-        fabs(dot(n, raw))
+    if !on_editor_thread() || w.is_null() {
+        return V::default();
+    }
+    // SAFETY: these editor borrows end before returning the displacement.
+    let (drawing, prefs, wall) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().prefs.get()),
+            PlanRef::from_raw(w),
+        )
     };
-    if (!ctrl
-        && (option(app().prefs.get(), c"objectSnaps".as_ptr().cast_mut(), true) as i32) != 0
-        && magnitude
-            < clamp(
-                number(
-                    app().prefs.get(),
-                    c"snapRadius".as_ptr().cast_mut(),
-                    12.0f64,
-                ),
-                1.0f64,
-                80.0f64,
-            ) / fmax(0.01f64, tool_zoom()))
-    {
-        return v(0.0f64, 0.0f64);
-    }
-    let grid: f64 =
-        if (option(app().prefs.get(), c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0 {
-            clamp(
-                number(
-                    app().prefs.get(),
-                    c"grid".as_ptr().cast_mut(),
-                    if units(plan()) >= MM {
-                        (10.0f64 / 25.4f64)
-                    } else {
-                        1.0f64
-                    },
-                ),
-                0.001f64,
-                12000.0f64,
-            )
-        } else {
-            0.0625f64
-        };
-    if alt {
-        if ctrl {
-            return raw;
-        }
-        if option(app().prefs.get(), c"angleSnaps".as_ptr().cast_mut(), true) {
-            let angle: f64 = snap_rotation(atan2(raw.y, raw.x), false, shift);
-            return precise_point(rotate(v(round(length(raw) / grid) * grid, 0.0f64), angle));
-        }
-        if fabs(cross(n, raw)) > fabs(dot(n, raw)) {
-            n = perp(n);
-        }
-    }
-    let amount: f64 = dot(n, raw);
-    return mul(
-        n,
-        if (ctrl as i32) != 0 {
-            amount
-        } else {
-            (round(amount / grid) * grid)
-        },
-    );
+    WallSnap::new(drawing, prefs, tool_zoom(), ctrl, shift).delta(wall, raw, alt)
 }
 
+/// # Safety
+/// The wall and preferences must remain readable on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn wall_grip_angle(
     w: *mut Json,
@@ -1809,110 +1853,36 @@ pub unsafe extern "C" fn wall_grip_angle(
     ctrl: bool,
     shift: bool,
 ) -> f64 {
-    let mid: V = mul(
-        add(
-            pt(w, c"a".as_ptr().cast_mut()),
-            pt(w, c"b".as_ptr().cast_mut()),
-        ),
-        0.5f64,
-    );
-    let a: V = sub(start, mid);
-    let b: V = sub(end, mid);
-    let dir: V = vec(w);
-    if length(a) < 0.001f64 || length(b) < 0.001f64 {
-        return 0.0f64;
+    if !on_editor_thread() || w.is_null() {
+        return 0.;
     }
-    let now: f64 = atan2(dir.y, dir.x);
-    return remainder(
-        snap_rotation(now + atan2(cross(a, b), dot(a, b)), ctrl, shift) - now,
-        2.0f64 * 3.141592653589793f64,
-    );
+    let (prefs, wall) = unsafe { (PlanRef::from_raw(app().prefs.get()), PlanRef::from_raw(w)) };
+    wall_rotation(wall, start, end, RotationSnap::new(prefs, ctrl, shift)).angle
 }
 
+/// # Safety
+/// Supply a writable pointer slot separate from the plan. The initial
+/// contents are an identity only. The result belongs to the active plan.
 #[no_mangle]
 pub unsafe extern "C" fn near_corner(hit: *mut *mut Json, pos: V) -> i32 {
-    let w: *mut Json = *hit;
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    if w.is_null()
-        || get(w, c"thickness".as_ptr().cast_mut()).is_null()
-        || get(w, c"a".as_ptr().cast_mut()).is_null()
-        || find_id(walls, id(w)) != w
-        || (item_locked(w) as i32) != 0
-        || dist(
-            closest(
-                pos,
-                pt(w, c"a".as_ptr().cast_mut()),
-                pt(w, c"b".as_ptr().cast_mut()),
-            ),
-            pos,
-        ) > num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64
-            + 1.0f64 / fmax(0.01f64, tool_zoom())
-    {
+    if !on_editor_thread() || hit.is_null() {
         return 0;
     }
-    let mut best: f64 = 8.0f64 / fmax(0.01f64, tool_zoom());
-    let mut grip: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let o: *mut Json = at(walls, i);
-                if !here(o)
-                    || !get(o, c"curve".as_ptr().cast_mut()).is_null()
-                    || (item_locked(o) as i32) != 0
-                    || !object_visible(plan(), o, c"walls".as_ptr().cast_mut(), false)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while k < 2 {
-                        {
-                            let q: V = pt(
-                                o,
-                                if k != 0 {
-                                    c"b".as_ptr().cast_mut()
-                                } else {
-                                    c"a".as_ptr().cast_mut()
-                                },
-                            );
-                            let d: f64 = dist(q, pos);
-                            if d > best
-                                || dist(
-                                    q,
-                                    closest(
-                                        q,
-                                        pt(w, c"a".as_ptr().cast_mut()),
-                                        pt(w, c"b".as_ptr().cast_mut()),
-                                    ),
-                                ) > 0.5f64
-                            {
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if d == best && grip != 0 && o != w {
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            (*hit) = o;
-                            grip = k + 1;
-                            best = d;
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    return grip;
+    // SAFETY: the editor owns both trees and no callbacks run during lookup.
+    let (drawing, library, key) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+            *hit,
+        )
+    };
+    let Some((wall, grip)) =
+        wall_corner(drawing, library, app().level.get(), key, pos, tool_zoom())
+    else {
+        return 0;
+    };
+    unsafe { *hit = wall.as_ptr().cast_mut() };
+    grip
 }
 
 #[cfg(test)]
@@ -2105,6 +2075,105 @@ mod tests {
         format!(
             r#"{{"id":"{id}","wallId":"{wall}","offset":{offset},"width":30,"sill":0,"height":80}}"#
         )
+    }
+
+    #[test]
+    fn rejected_stretch_previews_the_original_and_leaves_openings_intact() {
+        let mut drawing = parse_plan(&format!(
+            r#"{{"walls":[{}],"openings":[{},{}]}}"#,
+            wall("w", (0., 0.), (180., 0.)),
+            opening("a", "w", 32.),
+            opening("b", "w", 146.)
+        ));
+        let item = drawing.view().field(c"walls").at(0);
+        let key = item.as_ptr().cast_mut();
+        let before = drawing.view().stamp(0);
+        let motion = wall_drag_motion(item, 2, V::default(), v(90., 0.));
+        let preview = motion.preview(drawing.view(), WallGroup::One(key));
+        assert_eq!(preview.len(), 1);
+        assert!(near(preview[0].ends[1], v(180., 0.)));
+        assert!(!motion.apply(drawing.edit(), PlanRef::empty(), WallGroup::One(key)));
+        assert_eq!(drawing.view().stamp(0), before);
+    }
+
+    #[test]
+    fn preview_records_own_the_geometry_and_require_a_live_row() {
+        let mut drawing = parse_plan(&format!(
+            r#"{{"walls":[{}]}}"#,
+            wall("w", (0., 0.), (180., 0.))
+        ));
+        let key = drawing.view().field(c"walls").at(0).as_ptr().cast_mut();
+        let motion = WallMotion::Transform(Transform {
+            delta: v(0., 24.),
+            ..Default::default()
+        });
+        let (ok, calls) = PreviewCall::collect(
+            drawing.view(),
+            motion,
+            WallGroup::Many(vec![key, key, null_mut()]),
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert_eq!(call.resolve(drawing.view()), Some(key));
+        drawing
+            .edit()
+            .field(c"walls")
+            .at(0)
+            .set_number(c"thickness", 10.);
+        assert!(call.resolve(drawing.view()).is_none());
+        drawing.edit().field(c"walls").remove(0);
+        assert!(call.resolve(drawing.view()).is_none());
+        assert!(!motion.apply(drawing.edit(), PlanRef::empty(), WallGroup::One(key)));
+        assert_eq!(call.ghost.thickness, 6.);
+        assert!(near(call.ghost.ends[1], v(180., 24.)));
+    }
+
+    #[test]
+    fn corner_selection_skips_hidden_locked_and_foreign_walls() {
+        let mut drawing = parse_plan(&format!(
+            r#"{{"levels":[{{"id":"L"}}],"walls":[{},{}],"activeLayerSet":"main","layerSets":[{{"id":"main","overrides":{{}}}}]}}"#,
+            wall("w", (0., 0.), (180., 0.)),
+            wall("t", (90., 0.), (90., 96.))
+        ));
+        let walls = drawing.view().field(c"walls");
+        let key = walls.at(0).as_ptr().cast_mut();
+        let corner = |plan: PlanRef<'_>, key| {
+            wall_corner(plan, PlanRef::empty(), 0, key, v(90., 0.), 1.)
+                .map(|(item, grip)| (item.id().to_owned(), grip))
+        };
+        assert_eq!(corner(drawing.view(), key), Some((c"t".to_owned(), 1)));
+        let foreign = drawing.view().duplicate().unwrap();
+        assert!(corner(foreign.view(), key).is_none());
+        let layer = c"partitions";
+        set_row_layer(&mut drawing.edit(), c"walls", 1, Some(layer));
+        drawing
+            .edit()
+            .ensure_object(c"layerLocks")
+            .set_flag(layer, true);
+        assert!(corner(drawing.view(), key).is_none());
+        drawing.edit().field(c"layerLocks").set_flag(layer, false);
+        set_layer_visibility(drawing.edit(), layer, false, false);
+        assert!(!layer_visible(drawing.view(), layer, false));
+        assert!(corner(drawing.view(), key).is_none());
+    }
+
+    #[test]
+    fn wall_snapping_uses_the_requested_axis_grid_and_modifiers() {
+        let drawing = parse_plan(&format!(
+            r#"{{"walls":[{}]}}"#,
+            wall("w", (0., 0.), (180., 0.))
+        ));
+        let wall = drawing.view().field(c"walls").at(0);
+        let prefs = parse_plan(r#"{"grid":4,"snapRadius":10,"angleSnaps":false}"#);
+        let snap = WallSnap::new(drawing.view(), prefs.view(), 2., false, false);
+        let raw = v(21.5, 2.);
+        assert!(near(snap.delta(wall, raw, false), V::default()));
+        assert!(near(snap.delta(wall, raw, true), v(20., 0.)));
+        let free = WallSnap::new(drawing.view(), prefs.view(), 2., true, false);
+        assert!(near(free.delta(wall, raw, true), raw));
+        assert!(near(free.delta(wall, raw, false), v(0., 2.)));
     }
 
     #[test]

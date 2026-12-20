@@ -3981,9 +3981,21 @@ unsafe fn commit_wall_form(mut form: WallForm) -> Option<bool> {
     Some(match shape {
         WallShapeEdit::Unchanged => true,
         WallShapeEdit::Arc(radius, facet) => unsafe { revise_curve(identity, radius, facet) },
-        WallShapeEdit::Straight(start, end) => unsafe {
-            stretch_wall(plan(), identity, start, end, true, None, null_mut())
-        },
+        WallShapeEdit::Straight(start, end) => {
+            // SAFETY: the current document was checked above. The calculation
+            // uses the scene library synchronously and cannot invoke the UI.
+            let (drawing, library) = unsafe {
+                (
+                    PlanEdit::from_raw(plan()),
+                    PlanRef::from_raw(scene_library().data),
+                )
+            };
+            WallMotion::Stretch {
+                ends: [start, end],
+                merge: true,
+            }
+            .apply(drawing, library, WallGroup::One(identity))
+        }
     })
 }
 
