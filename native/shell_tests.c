@@ -14196,6 +14196,9 @@ static bool enabled_edit(int cmd) {
             return out[k].enabled;
     return false;
 }
+static void lock_during_roof_prompt(void) {
+    set_layer_locked("text", true);
+}
 static void gable_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -14252,6 +14255,17 @@ static void gable_commands(void) {
     CHECK(GetMenuState(menu, DELETE_ROOF, MF_BYCOMMAND) & MF_GRAYED);
     command(DELETE_ROOF);
     CHECK(count(planes) == n);
+    set_layer_locked("text", false);
+    update_ui();
+    before_prompt_answer = lock_during_roof_prompt;
+    expect_prompt(L"Delete Roof Planes", L"Delete automatic", IDYES);
+    command(DELETE_ROOF);
+    CHECK(!before_prompt_answer && count(planes) == n && flag(s, "autoRoof") && !editable_roof(true));
+    set_layer_locked("text", false);
+    before_prompt_answer = lock_during_roof_prompt;
+    expect_prompt(L"Roof Plane", L"Turn off automatic", IDYES);
+    command(ROOF_PLANE);
+    CHECK(!before_prompt_answer && flag(s, "autoRoof") && app.variant != ROOF_PLANE);
     set_layer_locked("text", false);
     update_ui();
     expect_prompt(L"Delete Roof Planes", L"Delete automatic", IDNO);

@@ -6800,197 +6800,233 @@ unsafe fn set_gable_run(gable: bool) -> bool {
     return true;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn editable_roof(deleting: bool) -> *mut Json {
-    let p: *mut Json = plan();
-    let mut first: *mut Json = null_mut::<Json>();
-    let mut sets: [*mut Json; 3] = [
-        get(p, c"roofPlanes".as_ptr().cast_mut()),
-        get(p, c"skylights".as_ptr().cast_mut()),
-        get(p, c"dormers".as_ptr().cast_mut()),
-    ];
-    {
-        let mut k: i32 = 0;
-        'cycle1: while (k < ((size_of::<[*mut Json; 3]>() / size_of::<*mut Json>()) as i32)) {
-            {
-                if k != 0
-                    && (!deleting
-                        || first.is_null()
-                        || count(get(p, c"layerLocks".as_ptr().cast_mut())) == 0)
-                {
-                    break 'cycle1;
-                }
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while (i < count(sets[k as usize])) {
-                        {
-                            let o: *mut Json = at(sets[k as usize], i);
-                            if item_locked(o) {
-                                if deleting {
-                                    return null_mut::<Json>();
-                                }
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if k == 0 && get(o, c"dormerId".as_ptr().cast_mut()).is_null() {
-                                if !deleting
-                                    || count(get(p, c"layerLocks".as_ptr().cast_mut())) == 0
-                                {
-                                    return o;
-                                }
-                                if first.is_null() {
-                                    first = o;
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
-                }
+pub(crate) fn first_editable_roof(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    deleting: bool,
+) -> Option<i32> {
+    let planes = drawing.field(c"roofPlanes");
+    let all = deleting && drawing.field(c"layerLocks").count() != 0;
+    let mut first = None;
+    for index in 0..planes.count() {
+        let plane = planes.at(index);
+        if group_locked(library, drawing, c"roofPlanes", plane) {
+            if deleting {
+                return None;
             }
-            k += 1;
+        } else if !plane.has(c"dormerId") {
+            if !all {
+                return Some(index);
+            }
+            first.get_or_insert(index);
         }
     }
-    return first;
+    let first = first?;
+    for group in [c"skylights", c"dormers"] {
+        if drawing
+            .field(group)
+            .children()
+            .any(|row| group_locked(library, drawing, group, row))
+        {
+            return None;
+        }
+    }
+    Some(first)
+}
+
+/// # Safety
+/// The native editor owns the returned plane. It expires on mutation or reentry.
+#[no_mangle]
+pub unsafe extern "C" fn editable_roof(deleting: bool) -> *mut Json {
+    if !editor_available() {
+        return null_mut();
+    }
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    first_editable_roof(library, drawing, deleting).map_or(null_mut(), |index| {
+        drawing.field(c"roofPlanes").at(index).as_ptr().cast_mut()
+    })
+}
+
+fn delete_roof_rows(library: PlanRef<'_>, mut drawing: PlanEdit<'_>) {
+    drawing.field(c"settings").set_flag(c"autoRoof", false);
+    for group in [c"skylights", c"dormers", c"roofPlanes"] {
+        for index in (0..drawing.view().field(group).count()).rev() {
+            erase_row(library, &mut drawing, group, index);
+        }
+    }
+}
+
+fn joinable_roof(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    level: i32,
+    plane: PlanRef<'_>,
+) -> bool {
+    !plane.is_null()
+        && !plane.has(c"dormerId")
+        && plane.is(c"levelId", drawing.field(c"levels").at(level).id())
+        && !group_locked(library, drawing, c"roofPlanes", plane)
+        && item_visible(drawing, c"roofPlanes", plane, c"roof", false)
+}
+
+unsafe fn begin_join(cmd: i32) {
+    let mut options = json::Owned::empty_object();
+    let mut target = None;
+    if selection_count() == 1 {
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let planes = drawing.field(c"roofPlanes");
+        let selected = app().sel.get();
+        let first = planes.resolve_child(selected);
+        if !first.is_null() && planes.find_id(first.id()).same_node(first) {
+            let library = unsafe { PlanRef::from_raw(scene_library().data) };
+            if !joinable_roof(library, drawing, app().level.get(), first) {
+                return;
+            }
+            target = DrawingRow::capture(drawing, c"roofPlanes", selected);
+            if target.is_none() {
+                return;
+            }
+            options.edit().set_text(c"first", first.id());
+            options.edit().set_flag(c"selected", true);
+        }
+    }
+    // Switching tools can send window messages, replace the plan or change a lock.
+    unsafe { start_variant(LINE_TOOL, cmd, options.into_raw()) };
+    let Some(target) = target else { return };
+    if app().variant.get() != cmd || app().tool.get() != LINE_TOOL || selection_count() != 0 {
+        return;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(index) = target.locate(drawing) else {
+        return;
+    };
+    let first = drawing.field(c"roofPlanes").at(index);
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    if joinable_roof(library, drawing, app().level.get(), first) {
+        unsafe {
+            select_one(first.as_ptr().cast_mut());
+            status();
+            redraw();
+        }
+    }
+}
+
+unsafe fn confirm_roof_change(deleting: bool) -> bool {
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return false;
+    };
+    let (message, title, flags) = if deleting {
+        (
+            wide_ptr!(
+                "Delete automatic and manually drawn roof planes and their dormers and skylights?"
+            ),
+            wide_ptr!("Delete Roof Planes"),
+            4 | 48 | 256,
+        )
+    } else {
+        (
+            wide_ptr!("Turn off automatic rebuilding to draw roof planes manually?"),
+            wide_ptr!("Roof Plane"),
+            4 | 32,
+        )
+    };
+    let answer = unsafe { native_prompt(app().main.get(), message, title, flags) };
+    answer == 6 && unsafe { mark.current() }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn roof_command(cmd: i32) -> bool {
-    let p: *mut Json = plan();
-    let s: *mut Json = settings(p);
-    let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
-    'cases1: {
-        match cmd {
-            ROOF => {
-                build_options();
-            }
-            REBUILD_ROOF => {
-                generate_now(null_mut::<i8>());
-            }
-            AUTO_ROOF => {
-                setbool(
-                    s,
-                    c"autoRoof".as_ptr().cast_mut(),
-                    !flag(s, c"autoRoof".as_ptr().cast_mut()),
-                );
-                select_one(null_mut::<Json>());
-                changed(true);
-            }
-            DELETE_ROOF => {
-                if editable_roof(true).is_null() {
-                    break 'cases1;
-                }
-                if  native_prompt( app().main.get(), wide_ptr!("Delete automatic and manually drawn roof planes and their dormers and skylights?"), wide_ptr!("Delete Roof Planes"),  ((4 | 48) | 256) as u32 ) == 6  {
-select_one(null_mut::<Json>());
-setbool(s, c"autoRoof".as_ptr().cast_mut(), false);
-let mut sets: [*mut i8; 3] = [c"skylights".as_ptr().cast_mut(), c"dormers".as_ptr().cast_mut(), c"roofPlanes".as_ptr().cast_mut()];
-{
-let mut j: i32 = 0;
-while (j < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-{
-let set: *mut Json = get(p,  *(( &raw mut sets  as *mut *mut i8)).offset(j as isize) );
-{
-let mut i: i32 =  count(set) - 1 ;
-while  i >= 0  {
-erase(p, at(set, i));
-i -= 1;
-}
-}
-}
-j += 1;
-}
-}
-changed(true);
-}
-            }
-            EDIT_ROOFS => {
-                let r: *mut Json = editable_roof(false);
-                if !r.is_null() {
-                    plane_property(r, true);
-                }
-                break 'cases1;
-            }
-            NEW_ROOF_OPTIONS | RESET_ROOF_OPTIONS => {
-                edit_roof_preset(cmd == RESET_ROOF_OPTIONS);
-            }
-            DORMER_DEFAULTS => {
-                plan_defaults(wide_ptr!("Dormer"));
-            }
-            ROOF_PLANE => {
-                if flag(s, c"autoRoof".as_ptr().cast_mut()) {
-                    if native_prompt(
-                        app().main.get(),
-                        wide_ptr!("Turn off automatic rebuilding to draw roof planes manually?"),
-                        wide_ptr!("Roof Plane"),
-                        (4 | 32) as u32,
-                    ) != 6
-                    {
-                        break 'cases1;
-                    }
-                    setbool(s, c"autoRoof".as_ptr().cast_mut(), false);
-                    changed(true);
-                }
-                start_variant(LINE_TOOL, cmd, node(OBJECT));
-            }
-            GABLE_LINE => {
-                start_variant(LINE_TOOL, cmd, node(OBJECT));
-            }
-            ROOF_JOIN_TOOL | JOIN_ROOFS => {
-                let first: *mut Json = if selection_count() == 1
-                    && find_id(planes, id(app().sel.get())) == app().sel.get()
-                {
-                    app().sel.get()
-                } else {
-                    null_mut::<Json>()
+    if !on_editor_thread() {
+        return false;
+    }
+    match cmd {
+        ROOF => {
+            unsafe { build_options() };
+        }
+        REBUILD_ROOF => {
+            unsafe { generate_now(null_mut()) };
+        }
+        AUTO_ROOF => {
+            let mut settings = unsafe { PlanEdit::from_raw(plan()) }.into_field(c"settings");
+            let automatic = settings.view().flag(c"autoRoof");
+            settings.set_flag(c"autoRoof", !automatic);
+            app().clear_selection();
+            unsafe { changed(true) };
+        }
+        DELETE_ROOF => {
+            if !unsafe { editable_roof(true) }.is_null() && unsafe { confirm_roof_change(true) } {
+                app().clear_selection();
+                let (library, drawing) = unsafe {
+                    (
+                        PlanRef::from_raw(scene_library().data),
+                        PlanEdit::from_raw(plan()),
+                    )
                 };
-                if !first.is_null()
-                    && (!get(first, c"dormerId".as_ptr().cast_mut()).is_null()
-                        || !here(first)
-                        || (item_locked(first) as i32) != 0
-                        || !object_visible(p, first, c"roof".as_ptr().cast_mut(), false))
-                {
-                    break 'cases1;
-                }
-                let options: *mut Json = node(OBJECT);
-                if !first.is_null() {
-                    setstr(options, c"first".as_ptr().cast_mut(), id(first));
-                    setbool(options, c"selected".as_ptr().cast_mut(), true);
-                }
-                start_variant(LINE_TOOL, cmd, options);
-                if !first.is_null() {
-                    select_one(first);
-                    status();
-                    redraw();
-                }
-                break 'cases1;
-            }
-            SKY_LIGHT | ROOF_HOLE | DORMER | FLOAT_DORMER => {
-                start_variant(RECT_TOOL, cmd, null_mut::<Json>());
-            }
-            GABLE_WINDOW | REMOVE_GABLE => {
-                if gable_openings(cmd == REMOVE_GABLE) {
-                    changed(true);
-                } else {
-                    notice(wide_ptr!("Select a door or window on an exterior wall."));
-                }
-            }
-            GABLE_WALLS | HIP_WALLS => {
-                if set_gable_run(cmd == GABLE_WALLS) {
-                    changed(true);
-                } else {
-                    notice(wide_ptr!("Select one or more exterior walls."));
-                }
-            }
-            _ => {
-                return false;
+                delete_roof_rows(library, drawing);
+                unsafe { changed(true) };
             }
         }
+        EDIT_ROOFS => {
+            let plane = unsafe { editable_roof(false) };
+            if !plane.is_null() {
+                unsafe { plane_property(plane, true) };
+            }
+        }
+        NEW_ROOF_OPTIONS | RESET_ROOF_OPTIONS => {
+            unsafe { edit_roof_preset(cmd == RESET_ROOF_OPTIONS) };
+        }
+        DORMER_DEFAULTS => {
+            unsafe { plan_defaults(wide_ptr!("Dormer")) };
+        }
+        ROOF_PLANE | GABLE_LINE => {
+            if cmd == ROOF_PLANE
+                && unsafe { PlanRef::from_raw(plan()) }
+                    .settings()
+                    .flag(c"autoRoof")
+            {
+                let Some(mark) = DrawingMark::capture() else {
+                    return true;
+                };
+                if !unsafe { confirm_roof_change(false) } {
+                    return true;
+                }
+                unsafe { PlanEdit::from_raw(plan()) }
+                    .field(c"settings")
+                    .set_flag(c"autoRoof", false);
+                unsafe { changed(true) };
+                if !mark.same_drawing() {
+                    return true;
+                }
+            }
+            unsafe { start_variant(LINE_TOOL, cmd, json::Owned::empty_object().into_raw()) };
+        }
+        ROOF_JOIN_TOOL | JOIN_ROOFS => unsafe { begin_join(cmd) },
+        SKY_LIGHT | ROOF_HOLE | DORMER | FLOAT_DORMER => {
+            unsafe { start_variant(RECT_TOOL, cmd, null_mut()) };
+        }
+        GABLE_WINDOW | REMOVE_GABLE => {
+            if unsafe { gable_openings(cmd == REMOVE_GABLE) } {
+                unsafe { changed(true) };
+            } else {
+                unsafe { notice(wide_ptr!("Select a door or window on an exterior wall.")) };
+            }
+        }
+        GABLE_WALLS | HIP_WALLS => {
+            if unsafe { set_gable_run(cmd == GABLE_WALLS) } {
+                unsafe { changed(true) };
+            } else {
+                unsafe { notice(wide_ptr!("Select one or more exterior walls.")) };
+            }
+        }
+        _ => return false,
     }
-    return true;
+    true
 }
-
-/* Plan, perspective, framing and takeoff must agree about shared roof edges. */
 
 #[no_mangle]
 pub unsafe extern "C" fn roof_option(s: *mut Json, r: *mut Json, key: *mut i8) -> bool {
