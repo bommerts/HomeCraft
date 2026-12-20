@@ -198,12 +198,13 @@ pub(crate) unsafe fn edit_default_section(key: &CStr) {
             Provider::Camera => camera_default_page(page),
             Provider::Trim => molding_default_page(page),
             Provider::Note => annotation_default_page(page),
-            Provider::Cabinet => cabinet_defaults_for(match key.to_bytes() {
-                b"cabinets-general" => 0,
-                b"cabinets-base" => 1,
-                b"cabinets-wall" => 2,
-                _ => 3,
-            }),
+            Provider::Cabinet => match key.to_bytes() {
+                b"cabinets-general" => CabinetDefaults::General,
+                b"cabinets-base" => CabinetDefaults::Base,
+                b"cabinets-wall" => CabinetDefaults::Wall,
+                _ => CabinetDefaults::Tall,
+            }
+            .edit(),
             Provider::Opening => {
                 let name = key
                     .to_bytes_with_nul()

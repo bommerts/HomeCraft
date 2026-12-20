@@ -1078,7 +1078,7 @@ pub unsafe extern "C" fn single_properties(command: i32) {
             || (trim_specification(app().sel.get()) as i32) != 0
             || (corner_specification(app().sel.get()) as i32) != 0
             || (fixture_specification(app().sel.get()) as i32) != 0
-            || (cabinet_specification(app().sel.get()) as i32) != 0
+            || edit_cabinet(app().sel.get())
             || edit_counter(app().sel.get())
             || (frame_specification(app().sel.get()) as i32) != 0
             || (deck_specification(app().sel.get()) as i32) != 0

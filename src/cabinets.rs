@@ -55,10 +55,6 @@ unsafe fn cfg(p: *mut Json) -> *mut Json {
     return get(settings(p), c"cabinets".as_ptr().cast_mut());
 }
 
-unsafe fn preset(family: *mut i8) -> *mut Json {
-    return get(get(specs(), c"family".as_ptr().cast_mut()), family);
-}
-
 fn family_value<'a>(
     library: PlanRef<'a>,
     plan: PlanRef<'a>,
@@ -2485,602 +2481,578 @@ pub unsafe extern "C" fn cabinet_label(p: *mut Json, o: *mut Json, label: *mut i
     unsafe { std::ptr::copy_nonoverlapping(buffer.as_ptr(), label, count) };
 }
 
-const common_fields: &[Setting; 31] = &[
-    Setting {
-        page: wide_ptr!("Door and drawer styles"),
-        path: c"doorStyle".as_ptr().cast_mut(),
-        label: wide_ptr!("Door style"),
-        type_: CHOICE,
-        initial: 1.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"slab=Slab|shaker=Shaker|raised=Raised panel|glass=Glass|open=Open"
-            .as_ptr()
-            .cast_mut(),
-        ..Setting::EMPTY
+struct CabinetField {
+    page: &'static [u16],
+    key: &'static CStr,
+    label: &'static [u16],
+    kind: i32,
+    range: [f64; 3],
+    choices: Option<&'static CStr>,
+}
+
+const COMMON_FIELDS: [CabinetField; 31] = [
+    CabinetField {
+        page: wide_str!("Door and drawer styles"),
+        key: c"doorStyle",
+        label: wide_str!("Door style"),
+        kind: CHOICE,
+        range: [1.0, 0.0, 0.0],
+        choices: Some(c"slab=Slab|shaker=Shaker|raised=Raised panel|glass=Glass|open=Open"),
     },
-    Setting {
-        page: wide_ptr!("Door and drawer styles"),
-        path: c"drawerStyle".as_ptr().cast_mut(),
-        label: wide_ptr!("Drawer style"),
-        type_: CHOICE,
-        initial: 1.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"slab=Slab|shaker=Shaker|raised=Raised panel|glass=Glass"
-            .as_ptr()
-            .cast_mut(),
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Door and drawer styles"),
+        key: c"drawerStyle",
+        label: wide_str!("Drawer style"),
+        kind: CHOICE,
+        range: [1.0, 0.0, 0.0],
+        choices: Some(c"slab=Slab|shaker=Shaker|raised=Raised panel|glass=Glass"),
     },
-    Setting {
-        page: wide_ptr!("Door and drawer styles"),
-        path: c"hardware".as_ptr().cast_mut(),
-        label: wide_ptr!("Hardware"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"bar=Bar pull|knob=Knob|cup=Cup pull|none=None"
-            .as_ptr()
-            .cast_mut(),
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Door and drawer styles"),
+        key: c"hardware",
+        label: wide_str!("Hardware"),
+        kind: CHOICE,
+        range: [0.0, 0.0, 0.0],
+        choices: Some(c"bar=Bar pull|knob=Knob|cup=Cup pull|none=None"),
     },
-    Setting {
-        page: wide_ptr!("Construction"),
-        path: c"construction".as_ptr().cast_mut(),
-        label: wide_ptr!("Construction"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"framed=Framed|frameless=Frameless".as_ptr().cast_mut(),
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Construction"),
+        key: c"construction",
+        label: wide_str!("Construction"),
+        kind: CHOICE,
+        range: [0.0, 0.0, 0.0],
+        choices: Some(c"framed=Framed|frameless=Frameless"),
     },
-    Setting {
-        page: wide_ptr!("Construction"),
-        path: c"overlay".as_ptr().cast_mut(),
-        label: wide_ptr!("Overlay"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"full=Full|traditional=Traditional|inset=Inset"
-            .as_ptr()
-            .cast_mut(),
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Construction"),
+        key: c"overlay",
+        label: wide_str!("Overlay"),
+        kind: CHOICE,
+        range: [0.0, 0.0, 0.0],
+        choices: Some(c"full=Full|traditional=Traditional|inset=Inset"),
     },
-    Setting {
-        page: wide_ptr!("Construction"),
-        path: c"stile".as_ptr().cast_mut(),
-        label: wide_ptr!("Stile width"),
-        type_: POSITIVE,
-        initial: 1.5f64,
-        min: 0.5f64,
-        max: 4.0f64,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Construction"),
+        key: c"stile",
+        label: wide_str!("Stile width"),
+        kind: POSITIVE,
+        range: [1.5, 0.5, 4.0],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Construction"),
-        path: c"reveal".as_ptr().cast_mut(),
-        label: wide_ptr!("Reveal"),
-        type_: DISTANCE,
-        initial: 0.125f64,
-        min: 0.0f64,
-        max: 1.0f64,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Construction"),
+        key: c"reveal",
+        label: wide_str!("Reveal"),
+        kind: DISTANCE,
+        range: [0.125, 0.0, 1.0],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Construction"),
-        path: c"overlap".as_ptr().cast_mut(),
-        label: wide_ptr!("Overlap"),
-        type_: DISTANCE,
-        initial: 0.5f64,
-        min: 0.0f64,
-        max: 4.0f64,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Construction"),
+        key: c"overlap",
+        label: wide_str!("Overlap"),
+        kind: DISTANCE,
+        range: [0.5, 0.0, 4.0],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Toe kick and molding"),
-        path: c"toeKick".as_ptr().cast_mut(),
-        label: wide_ptr!("Toe kick"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Toe kick and molding"),
+        key: c"toeKick",
+        label: wide_str!("Toe kick"),
+        kind: CHECK_BOX,
+        range: [1.0, 0., 0.],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Toe kick and molding"),
-        path: c"toeHeight".as_ptr().cast_mut(),
-        label: wide_ptr!("Toe kick height"),
-        type_: DISTANCE,
-        initial: 4.0f64,
-        min: 0.0f64,
-        max: 24.0f64,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Toe kick and molding"),
+        key: c"toeHeight",
+        label: wide_str!("Toe kick height"),
+        kind: DISTANCE,
+        range: [4.0, 0.0, 24.0],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Toe kick and molding"),
-        path: c"toeDepth".as_ptr().cast_mut(),
-        label: wide_ptr!("Toe kick depth"),
-        type_: DISTANCE,
-        initial: 3.0f64,
-        min: 0.0f64,
-        max: 24.0f64,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Toe kick and molding"),
+        key: c"toeDepth",
+        label: wide_str!("Toe kick depth"),
+        kind: DISTANCE,
+        range: [3.0, 0.0, 24.0],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Toe kick and molding"),
-        path: c"crown".as_ptr().cast_mut(),
-        label: wide_ptr!("Crown molding"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Toe kick and molding"),
+        key: c"crown",
+        label: wide_str!("Crown molding"),
+        kind: CHECK_BOX,
+        range: [0., 0., 0.],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Toe kick and molding"),
-        path: c"lightRail".as_ptr().cast_mut(),
-        label: wide_ptr!("Light rail"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Toe kick and molding"),
+        key: c"lightRail",
+        label: wide_str!("Light rail"),
+        kind: CHECK_BOX,
+        range: [0., 0., 0.],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Toe kick and molding"),
-        path: c"baseMolding".as_ptr().cast_mut(),
-        label: wide_ptr!("Base molding"),
-        type_: CHECK_BOX,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Toe kick and molding"),
+        key: c"baseMolding",
+        label: wide_str!("Base molding"),
+        kind: CHECK_BOX,
+        range: [0., 0., 0.],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Countertop"),
-        path: c"counterThickness".as_ptr().cast_mut(),
-        label: wide_ptr!("Thickness"),
-        type_: POSITIVE,
-        initial: 1.5f64,
-        min: 0.25f64,
-        max: 24.0f64,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Countertop"),
+        key: c"counterThickness",
+        label: wide_str!("Thickness"),
+        kind: POSITIVE,
+        range: [1.5, 0.25, 24.0],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Countertop"),
-        path: c"overhang".as_ptr().cast_mut(),
-        label: wide_ptr!("Overhang"),
-        type_: DISTANCE,
-        initial: 1.0f64,
-        min: 0.0f64,
-        max: 120.0f64,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Countertop"),
+        key: c"overhang",
+        label: wide_str!("Overhang"),
+        kind: DISTANCE,
+        range: [1.0, 0.0, 120.0],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Countertop"),
-        path: c"counterEdge".as_ptr().cast_mut(),
-        label: wide_ptr!("Edge profile"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"square=Square|eased=Eased|bevel=Beveled|bullnose=Bullnose"
-            .as_ptr()
-            .cast_mut(),
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Countertop"),
+        key: c"counterEdge",
+        label: wide_str!("Edge profile"),
+        kind: CHOICE,
+        range: [0.0, 0.0, 0.0],
+        choices: Some(c"square=Square|eased=Eased|bevel=Beveled|bullnose=Bullnose"),
     },
-    Setting {
-        page: wide_ptr!("Countertop"),
-        path: c"counterCorner".as_ptr().cast_mut(),
-        label: wide_ptr!("Corner treatment"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"none=Square|clipped=Clipped|rounded=Rounded"
-            .as_ptr()
-            .cast_mut(),
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Countertop"),
+        key: c"counterCorner",
+        label: wide_str!("Corner treatment"),
+        kind: CHOICE,
+        range: [0.0, 0.0, 0.0],
+        choices: Some(c"none=Square|clipped=Clipped|rounded=Rounded"),
     },
-    Setting {
-        page: wide_ptr!("Countertop"),
-        path: c"counterCornerWidth".as_ptr().cast_mut(),
-        label: wide_ptr!("Corner width"),
-        type_: DISTANCE,
-        initial: 2.0f64,
-        min: 0.0f64,
-        max: 120.0f64,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Countertop"),
+        key: c"counterCornerWidth",
+        label: wide_str!("Corner width"),
+        kind: DISTANCE,
+        range: [2.0, 0.0, 120.0],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Countertop"),
-        path: c"backsplash".as_ptr().cast_mut(),
-        label: wide_ptr!("Backsplash"),
-        type_: CHOICE,
-        initial: 1.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"none=None|4in=Standard height|full=Full height"
-            .as_ptr()
-            .cast_mut(),
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Countertop"),
+        key: c"backsplash",
+        label: wide_str!("Backsplash"),
+        kind: CHOICE,
+        range: [1.0, 0.0, 0.0],
+        choices: Some(c"none=None|4in=Standard height|full=Full height"),
     },
-    Setting {
-        page: wide_ptr!("Countertop"),
-        path: c"backsplashHeight".as_ptr().cast_mut(),
-        label: wide_ptr!("Backsplash height"),
-        type_: POSITIVE,
-        initial: 4.0f64,
-        min: 0.25f64,
-        max: 120.0f64,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Countertop"),
+        key: c"backsplashHeight",
+        label: wide_str!("Backsplash height"),
+        kind: POSITIVE,
+        range: [4.0, 0.25, 120.0],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Materials"),
-        path: c"mat.box".as_ptr().cast_mut(),
-        label: wide_ptr!("Cabinet box"),
-        type_: CHOICE,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Materials"),
+        key: c"mat.box",
+        label: wide_str!("Cabinet box"),
+        kind: CHOICE,
+        range: [0., 0., 0.],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Materials"),
-        path: c"mat.door".as_ptr().cast_mut(),
-        label: wide_ptr!("Door"),
-        type_: CHOICE,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Materials"),
+        key: c"mat.door",
+        label: wide_str!("Door"),
+        kind: CHOICE,
+        range: [0., 0., 0.],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Materials"),
-        path: c"mat.hardware".as_ptr().cast_mut(),
-        label: wide_ptr!("Hardware"),
-        type_: CHOICE,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Materials"),
+        key: c"mat.hardware",
+        label: wide_str!("Hardware"),
+        kind: CHOICE,
+        range: [0., 0., 0.],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Materials"),
-        path: c"mat.countertop".as_ptr().cast_mut(),
-        label: wide_ptr!("Countertop"),
-        type_: CHOICE,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Materials"),
+        key: c"mat.countertop",
+        label: wide_str!("Countertop"),
+        kind: CHOICE,
+        range: [0., 0., 0.],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Materials"),
-        path: c"mat.backsplash".as_ptr().cast_mut(),
-        label: wide_ptr!("Backsplash"),
-        type_: CHOICE,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Materials"),
+        key: c"mat.backsplash",
+        label: wide_str!("Backsplash"),
+        kind: CHOICE,
+        range: [0., 0., 0.],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Materials"),
-        path: c"mat.sink".as_ptr().cast_mut(),
-        label: wide_ptr!("Sink"),
-        type_: CHOICE,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Materials"),
+        key: c"mat.sink",
+        label: wide_str!("Sink"),
+        kind: CHOICE,
+        range: [0., 0., 0.],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Materials"),
-        path: c"mat.faucet".as_ptr().cast_mut(),
-        label: wide_ptr!("Faucet"),
-        type_: CHOICE,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Materials"),
+        key: c"mat.faucet",
+        label: wide_str!("Faucet"),
+        kind: CHOICE,
+        range: [0., 0., 0.],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Materials"),
-        path: c"mat.glass".as_ptr().cast_mut(),
-        label: wide_ptr!("Glass"),
-        type_: CHOICE,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Materials"),
+        key: c"mat.glass",
+        label: wide_str!("Glass"),
+        kind: CHOICE,
+        range: [0., 0., 0.],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Materials"),
-        path: c"mat.appliance".as_ptr().cast_mut(),
-        label: wide_ptr!("Appliance"),
-        type_: CHOICE,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Materials"),
+        key: c"mat.appliance",
+        label: wide_str!("Appliance"),
+        kind: CHOICE,
+        range: [0., 0., 0.],
+        choices: None,
     },
-    Setting {
-        page: wide_ptr!("Materials"),
-        path: c"mat.cooktop".as_ptr().cast_mut(),
-        label: wide_ptr!("Cooktop"),
-        type_: CHOICE,
-        ..Setting::EMPTY
+    CabinetField {
+        page: wide_str!("Materials"),
+        key: c"mat.cooktop",
+        label: wide_str!("Cooktop"),
+        kind: CHOICE,
+        range: [0., 0., 0.],
+        choices: None,
     },
 ];
+
+fn material_slot(key: &CStr) -> Option<&CStr> {
+    CStr::from_bytes_with_nul(key.to_bytes_with_nul().strip_prefix(b"mat.")?).ok()
+}
+
+impl CabinetField {
+    fn caption(&self, whole_run: bool) -> &'static [u16] {
+        if !whole_run {
+            return self.label;
+        }
+        match self.key.to_bytes() {
+            b"counterThickness" => wide_str!("Thickness (whole run)"),
+            b"counterEdge" => wide_str!("Edge profile (whole run)"),
+            b"backsplash" | b"mat.backsplash" => wide_str!("Backsplash (whole run)"),
+            b"backsplashHeight" => wide_str!("Splash height (whole run)"),
+            b"mat.countertop" => wide_str!("Countertop (whole run)"),
+            _ => self.label,
+        }
+    }
+
+    fn value(&self, unit: CabinetUnit<'_>, skip_empty: bool) -> Option<json::Owned> {
+        if let Some(slot) = material_slot(self.key) {
+            let material = unit.lookup.cabinet(unit.item, slot);
+            return (!skip_empty || !material.is_empty()).then(|| json::Owned::text(material));
+        }
+        unit.setting(self.key).duplicate()
+    }
+}
+
+fn add_common_fields<'a>(
+    fields: &mut InspectorFields,
+    mut initial: PlanEdit<'_>,
+    lookup: SurfaceLookup<'a>,
+    catalog: PlanRef<'_>,
+    family: &CStr,
+    unit: Option<CabinetUnit<'a>>,
+) {
+    let mats = if unit.is_some() {
+        let mut rows = material_choices(lookup.loaded, catalog, lookup.plan);
+        rows.edit()
+            .append_owned(named_choice(c"$default", c"Use family default"));
+        InspectorChoices::new(rows)
+    } else {
+        finish_picker(lookup.loaded, catalog, lookup.plan)
+    };
+    for option in &COMMON_FIELDS {
+        let key = option.key;
+        let path = if unit.is_some() {
+            CString::new([b"props.".as_slice(), key.to_bytes()].concat())
+                .expect("static cabinet key")
+        } else {
+            key.to_owned()
+        };
+        let value = if let Some(cab) = unit {
+            option.value(cab, false)
+        } else {
+            family_value(lookup.loaded, lookup.plan, family, key).duplicate()
+        };
+        if value.is_some() {
+            initial.replace_property(&path, value);
+        }
+        if unit.is_some() && key == c"drawerStyle" && initial.view().property(&path).is_null() {
+            initial.replace_property(&path, Some(json::Owned::text(c"$default")));
+        }
+        let [start, min, max] = option.range;
+        let label = option.caption(unit.is_some_and(|cab| cab.body.top));
+        let field = fields
+            .add(option.page, &path, label, option.kind)
+            .range(start, min, max);
+        if material_slot(key).is_some() {
+            field.shared_items(&mats);
+        } else if let Some(choices) = option.choices {
+            if unit.is_some() && option.kind == CHOICE {
+                let choices = CString::new([choices.to_bytes(), b"|$default=Use default"].concat())
+                    .expect("static cabinet options");
+                field.options(&choices);
+            } else {
+                field.options(choices);
+            }
+        }
+    }
+}
+
+/// Read every inherited setting before replacing any of its sources.
+fn saved_defaults(unit: CabinetUnit<'_>) -> Option<(&'static CStr, json::Owned)> {
+    if !unit.spec.flag(c"standard") {
+        return None;
+    }
+    let c = unit.body;
+    let mut draft = json::Owned::empty_object();
+    let mut values = draft.edit();
+    values.set_number(c"width", c.width);
+    values.set_number(c"height", c.height);
+    values.set_number(c"depth", c.depth);
+    if c.wall {
+        values.set_number(c"bottom", c.z);
+    }
+    for field in &COMMON_FIELDS {
+        if let Some(value) = field.value(unit, true) {
+            values.replace_property(field.key, Some(value));
+        }
+    }
+    Some((family_of(unit.spec), draft))
+}
+
+fn store_defaults(mut plan: PlanEdit<'_>, family: &CStr, values: json::Owned) {
+    plan.field(c"settings")
+        .ensure_object(c"cabinets")
+        .ensure_object(family)
+        .merge(values);
+}
+
+/// # Safety
+/// Lend an editable plan, readable cabinet and stable catalog. The
+/// cabinet may be a row in the plan and is released before any writes.
 #[no_mangle]
 pub unsafe extern "C" fn set_cabinet_defaults(p: *mut Json, o: *mut Json) -> bool {
-    let c: Cabinet = cabinet(p, o);
-    if !flag(c.kind, c"standard".as_ptr().cast_mut()) {
+    if p.is_null() || o.is_null() {
         return false;
     }
-    let values: *mut Json = ensure(
-        ensure(settings(p), c"cabinets".as_ptr().cast_mut(), OBJECT),
-        c.defaults,
-        OBJECT,
-    );
-    setnum(values, c"width".as_ptr().cast_mut(), c.width);
-    setnum(values, c"height".as_ptr().cast_mut(), c.height);
-    setnum(values, c"depth".as_ptr().cast_mut(), c.depth);
-    if c.wall {
-        setnum(values, c"bottom".as_ptr().cast_mut(), c.z);
-    }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[Setting; 31]>() / size_of::<Setting>()) as i32)) {
-            {
-                let key: *mut i8 = common_fields[i as usize].path;
-                if strncmp(key, c"mat.".as_ptr().cast_mut(), 4usize) == 0 {
-                    let name: *mut i8 = cabinet_material(p, o, key.offset(4isize));
-                    if (*name) != 0 {
-                        assign_property(values, key, string_value(name));
-                    }
-                } else {
-                    let v0: *mut Json = cabinet_setting(p, o, key);
-                    if !v0.is_null() {
-                        assign_property(values, key, copy(v0));
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    return true;
+    // SAFETY: all borrowed inputs are used only to prepare private values.
+    let unit = unsafe { CabinetUnit::read(SurfaceLookup::active(p), PlanRef::from_raw(o)) };
+    let Some((family, values)) = saved_defaults(unit) else {
+        return false;
+    };
+    store_defaults(unsafe { PlanEdit::from_raw(p) }, family, values);
+    true
 }
 
-unsafe fn general_defaults() {
-    let mut f: [Setting; 7] = [
-        Setting {
-            page: wide_ptr!("Placement"),
-            path: c"minWidth".as_ptr().cast_mut(),
-            label: wide_ptr!("Minimum cabinet width"),
-            type_: POSITIVE,
-            initial: 9.0f64,
-            min: 0.25f64,
-            max: 120.0f64,
+#[derive(Clone, Copy)]
+pub(crate) enum CabinetDefaults {
+    General,
+    Base,
+    Wall,
+    Tall,
+}
+impl CabinetDefaults {
+    fn family(self) -> Option<&'static CStr> {
+        match self {
+            Self::General => None,
+            Self::Base => Some(c"base"),
+            Self::Wall => Some(c"wall"),
+            Self::Tall => Some(c"tall"),
+        }
+    }
+    fn title(self) -> &'static [u16] {
+        match self {
+            Self::General => wide_str!("Cabinet Defaults"),
+            Self::Base => wide_str!("Base Cabinet Defaults"),
+            Self::Wall => wide_str!("Wall Cabinet Defaults"),
+            Self::Tall => wide_str!("Full Height Cabinet Defaults"),
+        }
+    }
+    fn form(
+        self,
+        lookup: SurfaceLookup<'_>,
+        catalog: PlanRef<'_>,
+    ) -> (InspectorFields, json::Owned, json::Owned) {
+        let mut fields = InspectorFields::default();
+        let cfg = lookup.plan.settings().field(c"cabinets");
+        let Some(family) = self.family() else {
+            fields
+                .add(
+                    wide_str!("Placement"),
+                    c"minWidth",
+                    wide_str!("Minimum cabinet width"),
+                    POSITIVE,
+                )
+                .range(9.0, 0.25, 120.0);
+            fields
+                .add(
+                    wide_str!("Placement"),
+                    c"autoDoorThreshold",
+                    wide_str!("Max single door width"),
+                    POSITIVE,
+                )
+                .range(24.0, 0.25, 120.0);
+            fields
+                .add(
+                    wide_str!("Placement"),
+                    c"autoFillers",
+                    wide_str!("Fill narrow gaps"),
+                    CHECK_BOX,
+                )
+                .initial(1.0);
+            fields
+                .add(
+                    wide_str!("Placement"),
+                    c"autoBlind",
+                    wide_str!("Automatic blind corners"),
+                    CHECK_BOX,
+                )
+                .initial(1.0);
+            fields.add(
+                wide_str!("Placement"),
+                c"useResizeIncrement",
+                wide_str!("Resize in steps"),
+                CHECK_BOX,
+            );
+            fields
+                .add(
+                    wide_str!("Placement"),
+                    c"resizeIncrement",
+                    wide_str!("Width step"),
+                    POSITIVE,
+                )
+                .range(3.0, 0.0625, 120.0);
+            fields.add(
+                wide_str!("Floor plan"),
+                c"showClosedFronts",
+                wide_str!("Show closed fronts"),
+                CHECK_BOX,
+            );
+
+            let defaults = lookup
+                .loaded
+                .property(c"cabinets.general")
+                .duplicate()
+                .unwrap_or_else(json::Owned::empty_object);
+            return (
+                fields,
+                defaults,
+                cfg.duplicate().unwrap_or_else(json::Owned::empty_object),
+            );
+        };
+        let mut defaults = lookup
+            .loaded
+            .property(c"cabinets.family")
+            .field(family)
+            .duplicate()
+            .unwrap_or_else(json::Owned::empty_object);
+        defaults.edit().merge_from(cfg.field(family));
+        fields
+            .add(wide_str!("Size"), c"width", wide_str!("Width"), POSITIVE)
+            .range(24.0, 0.25, 600.0);
+        fields
+            .add(wide_str!("Size"), c"depth", wide_str!("Depth"), POSITIVE)
+            .range(24.0, 1.0, 600.0);
+        fields
+            .add(wide_str!("Size"), c"height", wide_str!("Height"), POSITIVE)
+            .range(34.5, 1.0, 600.0);
+        if matches!(self, Self::Wall) {
+            fields
+                .add(
+                    wide_str!("Size"),
+                    c"bottom",
+                    wide_str!("Bottom above floor"),
+                    DISTANCE,
+                )
+                .range(54.0, 0.0, 600.0);
+        }
+
+        add_common_fields(&mut fields, defaults.edit(), lookup, catalog, family, None);
+        (fields, defaults, json::Owned::empty_object())
+    }
+
+    /// # Safety
+    /// Run on the active editor thread. The inspector receives private
+    /// copies of both material definitions and current default values.
+    pub(crate) unsafe fn edit(self) {
+        let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+            return;
+        };
+        let (mut fields, mut defaults, mut values) = unsafe {
+            self.form(
+                SurfaceLookup::active(plan()),
+                PlanRef::from_raw(app().catalog.get()),
+            )
+        };
+        let options = Inspector {
+            defaults: defaults.as_mut_ptr(),
             ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Placement"),
-            path: c"autoDoorThreshold".as_ptr().cast_mut(),
-            label: wide_ptr!("Max single door width"),
-            type_: POSITIVE,
-            initial: 24.0f64,
-            min: 0.25f64,
-            max: 120.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Placement"),
-            path: c"autoFillers".as_ptr().cast_mut(),
-            label: wide_ptr!("Fill narrow gaps"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Placement"),
-            path: c"autoBlind".as_ptr().cast_mut(),
-            label: wide_ptr!("Automatic blind corners"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Placement"),
-            path: c"useResizeIncrement".as_ptr().cast_mut(),
-            label: wide_ptr!("Resize in steps"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Placement"),
-            path: c"resizeIncrement".as_ptr().cast_mut(),
-            label: wide_ptr!("Width step"),
-            type_: POSITIVE,
-            initial: 3.0f64,
-            min: 0.0625f64,
-            max: 120.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floor plan"),
-            path: c"showClosedFronts".as_ptr().cast_mut(),
-            label: wide_ptr!("Show closed fronts"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-    ];
-    let values: *mut Json = if !cfg(plan()).is_null() {
-        copy(cfg(plan()))
-    } else {
-        node(OBJECT)
-    };
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Cabinet Defaults"),
-        target: values,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 7]>() / size_of::<Setting>()) as i32),
-        defaults: get(specs(), c"general".as_ptr().cast_mut()),
-        ..Default::default()
-    };
-    if inspect_settings(&raw mut ui) {
-        put(settings(plan()), c"cabinets".as_ptr().cast_mut(), values);
-        changed(true);
-    } else {
-        drop(values);
+        };
+        // SAFETY: the form and its two owned trees outlive the modal visit.
+        if !unsafe { fields.edit_using(self.title(), &mut values, options) }
+            || !unsafe { mark.current() }
+        {
+            return;
+        }
+        // SAFETY: the current document still owns the same drawing. No
+        // callback runs while updating the defaults.
+        let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+        if let Some(family) = self.family() {
+            store_defaults(drawing, family, values);
+        } else {
+            drawing.field(c"settings").replace(c"cabinets", values);
+        }
+        unsafe { changed(true) };
     }
 }
 
-unsafe fn prepare_options(
-    p: *mut Json,
-    o: *mut Json,
-    family: *mut i8,
-    out: *mut Setting,
-    paths: *mut [i8; 80],
-    mats: *mut Json,
-    values: *mut Json,
-) {
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[Setting; 31]>() / size_of::<Setting>()) as i32)) {
-            {
-                let mut f: Setting = common_fields[i as usize];
-                let key: *mut i8 = f.path;
-                let mat: bool = strncmp(key, c"mat.".as_ptr().cast_mut(), 4usize) == 0;
-                let val: *mut Json = if (mat as i32) != 0 && !o.is_null() {
-                    string_value(cabinet_material(p, o, key.offset(4isize)))
-                } else {
-                    copy(if !o.is_null() {
-                        cabinet_setting(p, o, key)
-                    } else {
-                        family_value(
-                            PlanRef::from_raw(scene_library().data),
-                            PlanRef::from_raw(p),
-                            CStr::from_ptr(family),
-                            CStr::from_ptr(key),
-                        )
-                        .as_ptr()
-                        .cast_mut()
-                    })
-                };
-                if mat {
-                    f.items = mats;
-                }
-                snprintf(
-                    paths.offset(i as isize) as *mut i8,
-                    80usize,
-                    c"%s%s".as_ptr().cast_mut(),
-                    if !o.is_null() {
-                        c"props.".as_ptr().cast_mut()
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                    key,
-                );
-                f.path = paths.offset(i as isize) as *mut i8;
-                if !val.is_null() {
-                    assign_property(values, f.path, val);
-                }
-                (*out.offset(i as isize)) = f;
-            }
-            i += 1;
-        }
-    }
+/// # Safety
+/// Invoke on the editor thread with a live drawing.
+#[no_mangle]
+pub unsafe extern "C" fn cabinet_defaults_for(n: i32) {
+    let page = match n {
+        0 => CabinetDefaults::General,
+        1 => CabinetDefaults::Base,
+        2 => CabinetDefaults::Wall,
+        3 => CabinetDefaults::Tall,
+        _ => return,
+    };
+    unsafe { page.edit() };
 }
 
 unsafe fn family_defaults() {
-    category_defaults(
-        if app().variant.get() == CAB_WALL || app().variant.get() == CAB_WALL_FILLER {
-            c"cabinets-wall".as_ptr().cast_mut()
-        } else {
-            (if app().variant.get() == CAB_TALL || app().variant.get() == CAB_TALL_FILLER {
-                c"cabinets-tall".as_ptr().cast_mut()
-            } else {
-                c"cabinets-base".as_ptr().cast_mut()
-            })
-        },
-    );
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn cabinet_defaults_for(n: i32) {
-    if n < 0 || n > 3 {
-        return;
-    }
-    if n == 0 {
-        general_defaults();
-        return;
-    }
-    let family: *mut i8 = if n == 1 {
-        c"base".as_ptr().cast_mut()
-    } else {
-        (if n == 2 {
-            c"wall".as_ptr().cast_mut()
-        } else {
-            c"tall".as_ptr().cast_mut()
-        })
+    let section = match app().variant.get() {
+        CAB_WALL | CAB_WALL_FILLER => c"cabinets-wall",
+        CAB_TALL | CAB_TALL_FILLER => c"cabinets-tall",
+        _ => c"cabinets-base",
     };
-    let p: *mut Json = plan();
-    let mats: *mut Json = finish_choices(null_mut::<i8>(), null_mut::<i8>());
-    let initial: *mut Json = copy(preset(family));
-    let draft: *mut Json = node(OBJECT);
-    merge_fields(initial, get(cfg(p), family));
-    let mut f: [Setting; 35] = {
-        let mut values = [Setting::default(); 35];
-        values[0] = Setting {
-            page: wide_ptr!("Size"),
-            path: c"width".as_ptr().cast_mut(),
-            label: wide_ptr!("Width"),
-            type_: POSITIVE,
-            initial: 24.0f64,
-            min: 0.25f64,
-            max: 600.0f64,
-            ..Default::default()
-        };
-        values[1] = Setting {
-            page: wide_ptr!("Size"),
-            path: c"depth".as_ptr().cast_mut(),
-            label: wide_ptr!("Depth"),
-            type_: POSITIVE,
-            initial: 24.0f64,
-            min: 1.0f64,
-            max: 600.0f64,
-            ..Default::default()
-        };
-        values[2] = Setting {
-            page: wide_ptr!("Size"),
-            path: c"height".as_ptr().cast_mut(),
-            label: wide_ptr!("Height"),
-            type_: POSITIVE,
-            initial: 34.5f64,
-            min: 1.0f64,
-            max: 600.0f64,
-            ..Default::default()
-        };
-        values[3] = Setting {
-            page: wide_ptr!("Size"),
-            path: c"bottom".as_ptr().cast_mut(),
-            label: wide_ptr!("Bottom above floor"),
-            type_: DISTANCE,
-            initial: 54.0f64,
-            min: 0.0f64,
-            max: 600.0f64,
-            ..Default::default()
-        };
-        values
-    };
-    let mut paths: [[i8; 80]; 31] = [[0; 80]; 31];
-    let start: i32 = if n == 2 { 4 } else { 3 };
-    prepare_options(
-        p,
-        null_mut::<Json>(),
-        family,
-        (&raw mut f as *mut Setting).offset(start as isize),
-        &raw mut paths as *mut [i8; 80],
-        mats,
-        initial,
-    );
-    let mut ui: Inspector = Inspector {
-        title: if n == 1 {
-            wide_ptr!("Base Cabinet Defaults")
-        } else {
-            (if n == 2 {
-                wide_ptr!("Wall Cabinet Defaults")
-            } else {
-                wide_ptr!("Full Height Cabinet Defaults")
-            })
-        },
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: (start + ((size_of::<[Setting; 31]>() / size_of::<Setting>()) as i32)),
-        defaults: initial,
-        ..Default::default()
-    };
-    if inspect_settings(&raw mut ui) {
-        merge_fields(
-            ensure(
-                ensure(settings(p), c"cabinets".as_ptr().cast_mut(), OBJECT),
-                family,
-                OBJECT,
-            ),
-            draft,
-        );
-        changed(true);
-    }
-    release_finish_choices(mats);
-    drop(initial);
-    drop(draft);
+    // SAFETY: the section name is static.
+    unsafe { category_defaults(section.as_ptr().cast_mut()) };
 }
 
 fn anchored_center(unit: CabinetUnit<'_>, changes: PlanRef<'_>) -> Option<V> {
@@ -3166,101 +3138,325 @@ fn may_fill(k: PlanRef<'_>) -> bool {
         && !k.is(c"type", c"linen");
 }
 
-unsafe fn type_choices(c: Cabinet) -> *mut Json {
-    let choices: *mut Json = node(ARRAY);
-    let types: *mut Json = get(specs(), c"types".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(types) {
-            {
-                let k: *mut Json = at(types, i);
-                if (c.filler as i32) != 0
-                    || (is(
-                        k,
-                        c"type".as_ptr().cast_mut(),
-                        c"filler".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !is(k, c"family".as_ptr().cast_mut(), c.family)
-                    && !((c.island as i32) != 0
-                        && (is(
-                            k,
-                            c"family".as_ptr().cast_mut(),
-                            c"base".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0)
-                    && !((c.vanity as i32) != 0
-                        && (is(k, c"type".as_ptr().cast_mut(), c"linen".as_ptr().cast_mut())
-                            as i32)
-                            != 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                setstr(
-                    list_row(
-                        choices,
-                        text(k, c"name".as_ptr().cast_mut()),
-                        null_mut::<i8>(),
-                    ),
-                    c"id".as_ptr().cast_mut(),
-                    id(k),
-                );
-            }
-            i += 1;
+fn type_choices(unit: CabinetUnit<'_>) -> json::Owned {
+    let mut list = json::Owned::empty_array();
+    let c = unit.body;
+    if c.filler {
+        return list;
+    }
+    for kind in unit.lookup.loaded.property(c"cabinets.types").children() {
+        if kind.is(c"type", c"filler") {
+            continue;
+        }
+        if kind.is(c"family", unit.spec.text(c"family"))
+            || (c.island && kind.is(c"family", c"base"))
+            || (c.vanity && kind.is(c"type", c"linen"))
+        {
+            list.edit()
+                .append_owned(named_choice(kind.id(), kind.text(c"name")));
         }
     }
-    return choices;
+    list
 }
 
-unsafe fn size_choices(
-    sizes: *mut Json,
+fn size_choices(
+    plan: PlanRef<'_>,
+    sizes: PlanRef<'_>,
     value: f64,
-    initial: *mut Json,
-    key: *mut i8,
-) -> *mut Json {
-    let rows: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i <= count(sizes) {
-            {
-                let v0: f64 = if i == count(sizes) {
-                    value
-                } else {
-                    (*at(sizes, i)).number
-                };
-                let mut name: [i8; 64] = [0; 64];
-                let mut id0: [i8; 48] = [0; 48];
-                plan_length(&raw mut name as *mut i8, v0, plan());
-                snprintf(
-                    &raw mut id0 as *mut i8,
-                    size_of::<[i8; 48]>(),
-                    c"%.10g".as_ptr().cast_mut(),
-                    v0,
-                );
-                if find_id(rows, &raw mut id0 as *mut i8).is_null() {
-                    setstr(
-                        list_row(rows, &raw mut name as *mut i8, null_mut::<i8>()),
-                        c"id".as_ptr().cast_mut(),
-                        &raw mut id0 as *mut i8,
-                    );
-                }
-                if i == count(sizes) {
-                    setstr(initial, key, &raw mut id0 as *mut i8);
-                }
-            }
-            i += 1;
+    mut initial: PlanEdit<'_>,
+    key: &CStr,
+) -> json::Owned {
+    let mut rows = json::Owned::empty_array();
+    for size in sizes.children().map(PlanRef::scalar_number).chain([value]) {
+        let id = decimal_key(size);
+        if rows.view().find_id(&id).is_null() {
+            let label = CString::new(plan_length_text(plan, size).as_bytes()).unwrap_or_default();
+            rows.edit().append_owned(named_choice(&id, &label));
         }
     }
-    return rows;
+    initial.set_text(key, &decimal_key(value));
+    rows
+}
+
+fn cabinet_fields(
+    unit: CabinetUnit<'_>,
+    catalog: PlanRef<'_>,
+    initial: &mut json::Owned,
+) -> InspectorFields {
+    let c = unit.body;
+    let mut fields = InspectorFields::default();
+    let front = !matches!(unit.kind.to_bytes(), b"partition" | b"shelf");
+    fields.add(
+        wide_str!("General"),
+        c"label",
+        wide_str!("Label (blank for automatic)"),
+        LABEL,
+    );
+    fields
+        .add(wide_str!("General"), c"width", wide_str!("Width"), POSITIVE)
+        .range(c.width, 0.25, 600.);
+    fields
+        .add(wide_str!("General"), c"depth", wide_str!("Depth"), POSITIVE)
+        .range(c.depth, 0.25, 600.);
+    fields
+        .add(
+            wide_str!("General"),
+            c"height",
+            wide_str!("Height"),
+            POSITIVE,
+        )
+        .range(c.height, 0.25, 600.);
+    fields
+        .add(
+            wide_str!("General"),
+            c"elevation",
+            wide_str!("Bottom above floor"),
+            DISTANCE,
+        )
+        .range(c.z, -600., 6000.);
+    fields.add(
+        wide_str!("General"),
+        c"rotation",
+        wide_str!("Rotation in degrees"),
+        DEGREES,
+    );
+    fields.add(
+        wide_str!("General"),
+        c"mirrored",
+        wide_str!("Mirror cabinet"),
+        CHECK_BOX,
+    );
+    fields.add(wide_str!("General"), c"x", wide_str!("Center X"), DISTANCE);
+    fields.add(wide_str!("General"), c"y", wide_str!("Center Y"), DISTANCE);
+
+    if front {
+        fields
+            .add(
+                wide_str!("Front"),
+                c"props.doors",
+                wide_str!("Doors (0 for automatic)"),
+                INTEGER,
+            )
+            .range(0.0, 0.0, 2.0);
+        fields
+            .add(
+                wide_str!("Front"),
+                c"props.hinge",
+                wide_str!("Hinge side"),
+                CHOICE,
+            )
+            .initial(1.0)
+            .options(c"left=Left|right=Right");
+        fields
+            .add(
+                wide_str!("Front"),
+                c"props.drawers",
+                wide_str!("Drawers"),
+                INTEGER,
+            )
+            .range(unit.drawer_count() as f64, 0., 4.);
+        fields.add(
+            wide_str!("Front"),
+            c"props.openDoors",
+            wide_str!("Open doors"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("Front"),
+            c"props.openDrawers",
+            wide_str!("Open drawers"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Front"),
+                c"props.swingAngle",
+                wide_str!("Door swing in degrees"),
+                REAL_VALUE,
+            )
+            .range(90.0, 0.0, 180.0);
+        fields.add(wide_str!("Front"),c"props.sides.left",wide_str!("Left side"),CHOICE).options(c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel");
+        fields.add(wide_str!("Front"),c"props.sides.right",wide_str!("Right side"),CHOICE).options(c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel");
+        fields.add(wide_str!("Front"),c"props.sides.back",wide_str!("Back"),CHOICE).options(c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel");
+        fields
+            .add(
+                wide_str!("Face Items"),
+                c"_editFace",
+                wide_str!("Doors, drawers and sides"),
+                ACTION_FIELD,
+            )
+            .options(c"Edit face items...");
+        fields.add(
+            wide_str!("Options"),
+            c"props.flatSides",
+            wide_str!("Flat sides"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("Options"),
+            c"props.noAutoFillers",
+            wide_str!("Disable automatic fillers"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Options"),
+                c"props.suppressRoomMoldings",
+                wide_str!("Stop room molding"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(u8::from(!c.wall)));
+    }
+    let types = type_choices(unit);
+    let widths = size_choices(
+        unit.lookup.plan,
+        unit.spec.field(c"widths"),
+        c.width,
+        initial.edit(),
+        c"_width",
+    );
+    let heights = size_choices(
+        unit.lookup.plan,
+        unit.spec.field(c"heights"),
+        c.height,
+        initial.edit(),
+        c"_height",
+    );
+    let page = wide_str!("Cabinet");
+    if types.view().count() > 1 {
+        fields
+            .add(page, c"catalogId", wide_str!("Cabinet type"), CHOICE)
+            .items(types);
+    }
+    if may_fill(unit.spec) {
+        fields
+            .add(page, c"_filler", wide_str!("Filler"), CHECK_BOX)
+            .initial(f64::from(u8::from(c.filler)));
+    }
+    fields
+        .add(page, c"_width", wide_str!("Standard width"), CHOICE)
+        .items(widths);
+    if heights.view().count() > 1 {
+        fields
+            .add(page, c"_height", wide_str!("Standard height"), CHOICE)
+            .items(heights);
+    }
+    if c.top {
+        let total = CString::new(plan_length_text(unit.lookup.plan, c.height + c.thick).as_bytes())
+            .unwrap_or_default();
+        fields
+            .add(
+                page,
+                c"_total",
+                wide_str!("Height with counter"),
+                READ_FIELD,
+            )
+            .options(&total);
+    }
+    let label = CString::new(unit.automatic_label()).unwrap_or_default();
+    fields
+        .add(page, c"_label", wide_str!("Automatic label"), READ_FIELD)
+        .options(&label);
+    if front {
+        fields.add(
+            page,
+            c"_styleAll",
+            wide_str!("Apply style and finish to all"),
+            CHECK_BOX,
+        );
+    }
+    let page = wide_str!("Options");
+    if unit.kind == c"corner" {
+        fields
+            .add(page, c"props.cornerType", wide_str!("Corner type"), CHOICE)
+            .options(c"lazy-susan=Lazy Susan|blind=Blind");
+    }
+    if c.island {
+        fields
+            .add(page, c"props.fixture", wide_str!("Fixture"), CHOICE)
+            .options(c"none=None|sink=Sink|cooktop=Cooktop");
+        fields
+            .add(
+                page,
+                c"props.seating",
+                wide_str!("Seating overhang"),
+                DISTANCE,
+            )
+            .range(12., 0., 120.);
+    }
+    if unit.kind == c"sink" || c.island {
+        fields.add(page,c"props.sink",wide_str!("Sink"),CHOICE)
+            .initial(if c.island{2.}else{1.})
+            .options(c"single=Single bowl|double=Double bowl|undermount=Undermount|farmhouse=Farmhouse|none=None");
+    }
+    if c.vanity {
+        fields
+            .add(page, c"props.vanitySink", wide_str!("Vanity bowl"), CHOICE)
+            .options(c"undermount=Undermount|vessel=Vessel|integrated=Integrated|none=None");
+    }
+    if c.vanity || c.island || unit.kind == c"sink" {
+        fields
+            .add(
+                page,
+                c"props.faucet",
+                wide_str!("Include faucet"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+    }
+    if unit.kind == c"wall-microwave" {
+        fields
+            .add(
+                page,
+                c"props.microwave",
+                wide_str!("Include microwave"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+    }
+    if unit.kind == c"fridge" {
+        fields
+            .add(page, c"props.panel", wide_str!("Panel width"), POSITIVE)
+            .range(1.5, 0.5, 3.);
+    }
+    if c.island || c.vanity || unit.spec.is(c"family", c"base") {
+        let page = wide_str!("Overhangs");
+        fields
+            .add(
+                page,
+                c"props.countertop",
+                wide_str!("Include countertop"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+        for (key, label) in [
+            (c"props.overhangSides.front", wide_str!("Front").as_slice()),
+            (c"props.overhangSides.back", wide_str!("Back")),
+            (c"props.overhangSides.left", wide_str!("Left")),
+            (c"props.overhangSides.right", wide_str!("Right")),
+        ] {
+            fields
+                .add(page, key, label, DISTANCE)
+                .range(c.overhang, 0., 120.);
+        }
+        fields
+            .add(
+                page,
+                c"uniform",
+                wide_str!("Use uniform overhang"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(u8::from(!unit.props.has(c"overhangSides"))));
+    }
+    add_common_fields(
+        &mut fields,
+        initial.edit(),
+        unit.lookup,
+        catalog,
+        family_of(unit.spec),
+        Some(unit),
+    );
+    fields
 }
 
 unsafe fn change_type(o: *mut Json, next: *mut Json, keep_size: bool) {
@@ -3664,9 +3860,9 @@ unsafe fn apply_cabinet_options(p: *mut Json, old: Cabinet, draft: *mut Json) {
     }
     {
         let mut i: i32 = 0;
-        while (i < ((size_of::<[Setting; 31]>() / size_of::<Setting>()) as i32)) {
+        while (i < (COMMON_FIELDS.len() as i32)) {
             {
-                let key: *mut i8 = common_fields[i as usize].path;
+                let key: *mut i8 = COMMON_FIELDS[i as usize].key.as_ptr().cast_mut();
                 set_common_value(p, o, key, property(props, key));
             }
             i += 1;
@@ -3717,20 +3913,39 @@ unsafe fn apply_cabinet_options(p: *mut Json, old: Cabinet, draft: *mut Json) {
     fix_anchor(old, o, draft);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
-    let p: *mut Json = plan();
-    if cabinet_type(o).is_null() {
+/// # Safety
+/// Open on the editor thread with a live document and initialized owner.
+/// Only a row still present in this drawing can receive the changes.
+pub(crate) unsafe fn edit_cabinet(identity: *mut Json) -> bool {
+    if !on_editor_thread() {
         return false;
     }
-    let c: Cabinet = cabinet(p, o);
-    // Use a detached original for child inspectors. A modal callback can
-    // change the active document or selection between notification and OK.
-    let Some(mark) = PropertyMark::capture() else {
-        return false;
+    let (target, initial_row, mut initial, mut fields) = {
+        // SAFETY: no callbacks run during preparation. The row and
+        // material definitions are copied before entering the inspector.
+        let lookup = unsafe { SurfaceLookup::active(plan()) };
+        let item = lookup.plan.field(c"objects").resolve_child(identity);
+        if item.is_null() || cabinet_spec(lookup.loaded, item).is_null() {
+            return false;
+        }
+        let Some(target) = DrawingRow::capture(lookup.plan, c"objects", identity) else {
+            return false;
+        };
+        let Some(initial_row) = item.duplicate() else {
+            return false;
+        };
+        let Some(mut initial) = item.duplicate() else {
+            return false;
+        };
+        let unit = CabinetUnit::read(lookup, item);
+        let fields = cabinet_fields(
+            unit,
+            unsafe { PlanRef::from_raw(app().catalog.get()) },
+            &mut initial,
+        );
+        (target, initial_row, initial, fields)
     };
-    let target = DrawingRow::capture(PlanRef::from_raw(p), c"objects", o);
-    let Some(initial_row) = PlanRef::from_raw(o).duplicate() else {
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
         return false;
     };
     let Some(context) = InspectorContext::register(std::rc::Rc::new(CabinetSession {
@@ -3739,440 +3954,37 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
     })) else {
         return false;
     };
-    let draft: *mut Json = node(OBJECT);
-    let initial: *mut Json = copy(o);
-    let mats: *mut Json = finish_choices(
-        c"Use family default".as_ptr().cast_mut(),
-        c"$default".as_ptr().cast_mut(),
-    );
-    let mut own: [Setting; 22] = [Setting { page: wide_ptr!("General"), path: c"label".as_ptr().cast_mut(), label: wide_ptr!("Label (blank for automatic)"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"width".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial:  c .width, min: 0.25f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"depth".as_ptr().cast_mut(), label: wide_ptr!("Depth"), type_: POSITIVE, initial:  c .depth, min: 0.25f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial:  c .height, min: 0.25f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"elevation".as_ptr().cast_mut(), label: wide_ptr!("Bottom above floor"), type_: DISTANCE, initial:  c .z, min:   -600i32  as f64 , max: 6000.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"rotation".as_ptr().cast_mut(), label: wide_ptr!("Rotation in degrees"), type_: DEGREES, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"mirrored".as_ptr().cast_mut(), label: wide_ptr!("Mirror cabinet"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"x".as_ptr().cast_mut(), label: wide_ptr!("Center X"), type_: DISTANCE, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"y".as_ptr().cast_mut(), label: wide_ptr!("Center Y"), type_: DISTANCE, ..Default::default() }, Setting { page: wide_ptr!("Front"), path: c"props.doors".as_ptr().cast_mut(), label: wide_ptr!("Doors (0 for automatic)"), type_: INTEGER, initial: 0.0f64, min: 0.0f64, max: 2.0f64, ..Default::default() }, Setting { page: wide_ptr!("Front"), path: c"props.hinge".as_ptr().cast_mut(), label: wide_ptr!("Hinge side"), type_: CHOICE, initial: 1.0f64, min: 0.0f64, max: 0.0f64, options: c"left=Left|right=Right".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Front"), path: c"props.drawers".as_ptr().cast_mut(), label: wide_ptr!("Drawers"), type_: INTEGER, initial:  CabinetUnit::supplied(SurfaceLookup::active(p),c).drawer_count() as f64 , min: 0.0f64, max: 4.0f64, ..Default::default() }, Setting { page: wide_ptr!("Front"), path: c"props.openDoors".as_ptr().cast_mut(), label: wide_ptr!("Open doors"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Front"), path: c"props.openDrawers".as_ptr().cast_mut(), label: wide_ptr!("Open drawers"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Front"), path: c"props.swingAngle".as_ptr().cast_mut(), label: wide_ptr!("Door swing in degrees"), type_: REAL_VALUE, initial: 90.0f64, min: 0.0f64, max: 180.0f64, ..Default::default() }, Setting { page: wide_ptr!("Front"), path: c"props.sides.left".as_ptr().cast_mut(), label: wide_ptr!("Left side"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Front"), path: c"props.sides.right".as_ptr().cast_mut(), label: wide_ptr!("Right side"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Front"), path: c"props.sides.back".as_ptr().cast_mut(), label: wide_ptr!("Back"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Face Items"), path: c"_editFace".as_ptr().cast_mut(), label: wide_ptr!("Doors, drawers and sides"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Edit face items...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Options"), path: c"props.flatSides".as_ptr().cast_mut(), label: wide_ptr!("Flat sides"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Options"), path: c"props.noAutoFillers".as_ptr().cast_mut(), label: wide_ptr!("Disable automatic fillers"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Options"), path: c"props.suppressRoomMoldings".as_ptr().cast_mut(), label: wide_ptr!("Stop room molding"), type_: CHECK_BOX, initial:  (! c .wall as i32) as f64 , ..Default::default() }];
-    let mut f: [Setting; 77] = [Setting::default(); 77];
-    let mut n: i32 = ((size_of::<[Setting; 22]>() / size_of::<Setting>()) as i32);
-    memcpy(
-        (&raw mut f as *mut Setting) as *mut c_void,
-        (&raw mut own as *mut Setting) as *mut c_void,
-        size_of::<[Setting; 22]>(),
-    );
-    if strcmp(c.type_, c"partition".as_ptr().cast_mut()) == 0
-        || strcmp(c.type_, c"shelf".as_ptr().cast_mut()) == 0
-    {
-        n = 9;
-    }
-    let types: *mut Json = type_choices(c);
-    let widths: *mut Json = size_choices(
-        get(c.kind, c"widths".as_ptr().cast_mut()),
-        c.width,
-        initial,
-        c"_width".as_ptr().cast_mut(),
-    );
-    let heights: *mut Json = size_choices(
-        get(c.kind, c"heights".as_ptr().cast_mut()),
-        c.height,
-        initial,
-        c"_height".as_ptr().cast_mut(),
-    );
-    let lookup = SurfaceLookup::active(p);
-    let total = CString::new(plan_length_text(lookup.plan, c.height + c.thick).as_bytes())
-        .unwrap_or_default();
-    let label = CString::new(CabinetUnit::read(lookup, PlanRef::from_raw(o)).automatic_label())
-        .unwrap_or_default();
-    if count(types) > 1 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Cabinet"),
-            path: c"catalogId".as_ptr().cast_mut(),
-            label: wide_ptr!("Cabinet type"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: types,
-        };
-    }
-    if may_fill(PlanRef::from_raw(c.kind)) {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Cabinet"),
-            path: c"_filler".as_ptr().cast_mut(),
-            label: wide_ptr!("Filler"),
-            type_: CHECK_BOX,
-            initial: c.filler as i32 as f64,
-            ..Default::default()
-        };
-    }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Cabinet"),
-        path: c"_width".as_ptr().cast_mut(),
-        label: wide_ptr!("Standard width"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: null_mut::<i8>(),
-        items: widths,
-    };
-    if count(heights) > 1 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Cabinet"),
-            path: c"_height".as_ptr().cast_mut(),
-            label: wide_ptr!("Standard height"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: heights,
-        };
-    }
-    if c.top {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Cabinet"),
-            path: c"_total".as_ptr().cast_mut(),
-            label: wide_ptr!("Height with counter"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: total.as_ptr().cast_mut(),
-            ..Default::default()
-        };
-    }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Cabinet"),
-        path: c"_label".as_ptr().cast_mut(),
-        label: wide_ptr!("Automatic label"),
-        type_: READ_FIELD,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: label.as_ptr().cast_mut(),
-        ..Default::default()
-    };
-    if !(strcmp(c.type_, c"partition".as_ptr().cast_mut()) == 0)
-        && !(strcmp(c.type_, c"shelf".as_ptr().cast_mut()) == 0)
-    {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Cabinet"),
-            path: c"_styleAll".as_ptr().cast_mut(),
-            label: wide_ptr!("Apply style and finish to all"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-    }
-    if strcmp(c.type_, c"corner".as_ptr().cast_mut()) == 0 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Options"),
-            path: c"props.cornerType".as_ptr().cast_mut(),
-            label: wide_ptr!("Corner type"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"lazy-susan=Lazy Susan|blind=Blind".as_ptr().cast_mut(),
-            ..Default::default()
-        };
-    }
-    if c.island {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Options"),
-            path: c"props.fixture".as_ptr().cast_mut(),
-            label: wide_ptr!("Fixture"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"none=None|sink=Sink|cooktop=Cooktop".as_ptr().cast_mut(),
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Options"),
-            path: c"props.seating".as_ptr().cast_mut(),
-            label: wide_ptr!("Seating overhang"),
-            type_: DISTANCE,
-            initial: 12.0f64,
-            min: 0.0f64,
-            max: 120.0f64,
-            ..Default::default()
-        };
-    }
-    if strcmp(c.type_, c"sink".as_ptr().cast_mut()) == 0 || (c.island as i32) != 0 {
-        (*(( &raw mut f  as *mut Setting)).offset({ let place =  &raw mut n ; let old = *place; *place += 1; old } as isize)) = Setting { page: wide_ptr!("Options"), path: c"props.sink".as_ptr().cast_mut(), label: wide_ptr!("Sink"), type_: CHOICE, initial:  (if  ( c .island as i32) != 0  { 2 } else { 1 }) as f64 , min: 0.0f64, max: 0.0f64, options: c"single=Single bowl|double=Double bowl|undermount=Undermount|farmhouse=Farmhouse|none=None".as_ptr().cast_mut(), ..Default::default() };
-    }
-    if c.vanity {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Options"),
-            path: c"props.vanitySink".as_ptr().cast_mut(),
-            label: wide_ptr!("Vanity bowl"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"undermount=Undermount|vessel=Vessel|integrated=Integrated|none=None"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        };
-    }
-    if (c.vanity as i32) != 0
-        || (c.island as i32) != 0
-        || strcmp(c.type_, c"sink".as_ptr().cast_mut()) == 0
-    {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Options"),
-            path: c"props.faucet".as_ptr().cast_mut(),
-            label: wide_ptr!("Include faucet"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-    }
-    if strcmp(c.type_, c"wall-microwave".as_ptr().cast_mut()) == 0 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Options"),
-            path: c"props.microwave".as_ptr().cast_mut(),
-            label: wide_ptr!("Include microwave"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-    }
-    if strcmp(c.type_, c"fridge".as_ptr().cast_mut()) == 0 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Options"),
-            path: c"props.panel".as_ptr().cast_mut(),
-            label: wide_ptr!("Panel width"),
-            type_: POSITIVE,
-            initial: 1.5f64,
-            min: 0.5f64,
-            max: 3.0f64,
-            ..Default::default()
-        };
-    }
-    if (c.island as i32) != 0
-        || (c.vanity as i32) != 0
-        || strcmp(c.family, c"base".as_ptr().cast_mut()) == 0
-    {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Overhangs"),
-            path: c"props.countertop".as_ptr().cast_mut(),
-            label: wide_ptr!("Include countertop"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Overhangs"),
-            path: c"props.overhangSides.front".as_ptr().cast_mut(),
-            label: wide_ptr!("Front"),
-            type_: DISTANCE,
-            initial: c.overhang,
-            min: 0.0f64,
-            max: 120.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Overhangs"),
-            path: c"props.overhangSides.back".as_ptr().cast_mut(),
-            label: wide_ptr!("Back"),
-            type_: DISTANCE,
-            initial: c.overhang,
-            min: 0.0f64,
-            max: 120.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Overhangs"),
-            path: c"props.overhangSides.left".as_ptr().cast_mut(),
-            label: wide_ptr!("Left"),
-            type_: DISTANCE,
-            initial: c.overhang,
-            min: 0.0f64,
-            max: 120.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Overhangs"),
-            path: c"props.overhangSides.right".as_ptr().cast_mut(),
-            label: wide_ptr!("Right"),
-            type_: DISTANCE,
-            initial: c.overhang,
-            min: 0.0f64,
-            max: 120.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Overhangs"),
-            path: c"uniform".as_ptr().cast_mut(),
-            label: wide_ptr!("Use uniform overhang"),
-            type_: CHECK_BOX,
-            initial: (get(c.props, c"overhangSides".as_ptr().cast_mut()).is_null() as i32) as f64,
-            ..Default::default()
-        };
-    }
-    let mut paths: [[i8; 80]; 31] = [[0; 80]; 31];
-    prepare_options(
-        p,
-        o,
-        c.defaults,
-        (&raw mut f as *mut Setting).offset(n as isize),
-        &raw mut paths as *mut [i8; 80],
-        mats,
-        initial,
-    );
-    let mut choices: [[i8; 512]; 31] = [[0; 512]; 31];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[Setting; 31]>() / size_of::<Setting>()) as i32)) {
-            {
-                let q: *mut Setting = (&raw mut f as *mut Setting).offset((n + i) as isize);
-                let key: *mut i8 = common_fields[i as usize].path;
-                if (*q).type_ == CHOICE && !(*q).options.is_null() && (*q).items.is_null() {
-                    snprintf(
-                        (&raw mut choices as *mut [i8; 512]).offset(i as isize) as *mut i8,
-                        size_of::<[i8; 512]>(),
-                        c"%s|$default=Use default".as_ptr().cast_mut(),
-                        (*q).options,
-                    );
-                    (*q).options =
-                        (&raw mut choices as *mut [i8; 512]).offset(i as isize) as *mut i8;
-                }
-                if strcmp(key, c"drawerStyle".as_ptr().cast_mut()) == 0
-                    && property(initial, (*q).path).is_null()
-                {
-                    assign_property(
-                        initial,
-                        (*q).path,
-                        string_value(c"$default".as_ptr().cast_mut()),
-                    );
-                }
-                if c.top {
-                    if strcmp(key, c"counterThickness".as_ptr().cast_mut()) == 0 {
-                        (*q).label = wide_ptr!("Thickness (whole run)");
-                    }
-                    if strcmp(key, c"counterEdge".as_ptr().cast_mut()) == 0 {
-                        (*q).label = wide_ptr!("Edge profile (whole run)");
-                    }
-                    if strcmp(key, c"backsplash".as_ptr().cast_mut()) == 0 {
-                        (*q).label = wide_ptr!("Backsplash (whole run)");
-                    }
-                    if strcmp(key, c"backsplashHeight".as_ptr().cast_mut()) == 0 {
-                        (*q).label = wide_ptr!("Splash height (whole run)");
-                    }
-                    if strcmp(key, c"mat.countertop".as_ptr().cast_mut()) == 0 {
-                        (*q).label = wide_ptr!("Countertop (whole run)");
-                    }
-                    if strcmp(key, c"mat.backsplash".as_ptr().cast_mut()) == 0 {
-                        (*q).label = wide_ptr!("Backsplash (whole run)");
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    n += ((size_of::<[Setting; 31]>() / size_of::<Setting>()) as i32);
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Cabinet Specification"),
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: n,
-        defaults: initial,
+    let mut draft = json::Owned::empty_object();
+    let options = Inspector {
+        defaults: initial.as_mut_ptr(),
         context: context.token(),
         on_edit: Some(cabinet_face_action),
         ..Default::default()
     };
-    if inspect_settings(&raw mut ui)
-        && mark.current()
-        && target.is_none_or(|row| row.locate(PlanRef::from_raw(plan())).is_some())
+    // SAFETY: the form, private defaults and registered face session
+    // outlive synchronous inspector messages, including child dialogs.
+    if !unsafe { fields.edit_using(wide_str!("Cabinet Specification"), &mut draft, options) }
+        || !unsafe { mark.current() }
     {
-        apply_cabinet_options(p, cabinet(p, o), draft);
-        changed(true);
+        return true;
     }
-    drop(widths);
-    drop(heights);
-    drop(types);
-    drop(draft);
-    drop(initial);
-    release_finish_choices(mats);
-    return true;
+    let p = plan();
+    // SAFETY: recover the row only in the current, validated document.
+    let drawing = unsafe { PlanRef::from_raw(p) };
+    let Some(index) = target.locate(drawing) else {
+        return true;
+    };
+    let item = drawing.field(c"objects").at(index).as_ptr().cast_mut();
+    unsafe { apply_cabinet_options(p, cabinet(p, item), draft.as_mut_ptr()) };
+    unsafe { changed(true) };
+    true
+}
+
+/// # Safety
+/// Same editor contract as edit_cabinet. The identity is never dereferenced.
+#[no_mangle]
+pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
+    unsafe { edit_cabinet(o) }
 }
 
 struct FaceBand {
@@ -5552,12 +5364,10 @@ pub unsafe extern "C" fn cabinet_command(cmd: i32) -> bool {
                                 let k: *mut Json = cabinet_type(o);
                                 {
                                     let mut j: i32 = 0;
-                                    while (j
-                                        < ((size_of::<[Setting; 31]>() / size_of::<Setting>())
-                                            as i32))
-                                    {
+                                    while (j < (COMMON_FIELDS.len() as i32)) {
                                         {
-                                            let key: *mut i8 = common_fields[j as usize].path;
+                                            let key: *mut i8 =
+                                                COMMON_FIELDS[j as usize].key.as_ptr().cast_mut();
                                             if strncmp(key, c"mat.".as_ptr().cast_mut(), 4usize)
                                                 == 0
                                             {
@@ -5642,6 +5452,55 @@ pub unsafe extern "C" fn cabinet_draw(a: V, b: V) -> bool {
 #[cfg(test)]
 mod cabinet_code_tests {
     use super::*;
+
+    #[test]
+    fn default_forms_own_unique_paths_and_keep_family_dimensions_separate() {
+        let make = |family: CabinetDefaults| {
+            let library=json::Owned::from_bytes(br#"{"cabinets":{"family":{"wall":{"bottom":55,"width":36},"base":{"width":30}}},"materials":[{"id":"a","name":"A"}]}"#).unwrap();
+            let p = json::Owned::from_bytes(br#"{"settings":{"cabinets":{"base":{"width":24}}}}"#)
+                .unwrap();
+            family.form(
+                SurfaceLookup {
+                    plan: p.view(),
+                    library: library.view(),
+                    loaded: library.view(),
+                },
+                PlanRef::empty(),
+            )
+        };
+        let (wall, defaults, _) = make(CabinetDefaults::Wall);
+        let (base, other, _) = make(CabinetDefaults::Base);
+        assert_eq!(defaults.view().num(c"bottom"), 55.);
+        assert_eq!(other.view().num(c"width"), 24.);
+        assert_eq!(wall.paths().count(), 35);
+        assert_eq!(
+            base.paths().collect::<std::collections::HashSet<_>>().len(),
+            34
+        );
+        assert_eq!(wall.entry(3).unwrap().0, c"bottom");
+        assert_eq!(base.entry(3).unwrap().0, c"doorStyle");
+        let mat = base.paths().position(|key| key == c"mat.box").unwrap();
+        assert_eq!(base.entry(mat).unwrap().3, 1);
+    }
+
+    #[test]
+    fn size_choices_keep_the_current_size_once_and_write_the_selected_key() {
+        let sizes = json::Owned::from_bytes(b"[24,24,30,36]").unwrap();
+        let mut draft = json::Owned::empty_object();
+        let choices = size_choices(PlanRef::empty(), sizes.view(), 30., draft.edit(), c"_width");
+        assert_eq!(choices.view().count(), 3);
+        assert_eq!(draft.view().text(c"_width"), c"30");
+        let choices = size_choices(
+            PlanRef::empty(),
+            sizes.view(),
+            26.125,
+            draft.edit(),
+            c"_height",
+        );
+        assert_eq!(choices.view().count(), 4);
+        assert_eq!(choices.view().at(3).id(), c"26.125");
+        assert_eq!(draft.view().text(c"_height"), c"26.125");
+    }
 
     #[test]
     fn face_rows_fill_spare_height_and_do_not_leave_a_zero_divisor() {
