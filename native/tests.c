@@ -12572,6 +12572,76 @@ static void proof_preview(void *ctx, Json *w, V a, V b, bool moving) {
         proof->b = b;
     }
 }
+typedef struct {
+    int action, calls;
+    Json **selection;
+} ReentrantWallPreview;
+
+static void reenter_wall_preview(void *ctx, Json *w, V a, V b, bool moving) {
+    ReentrantWallPreview *state = ctx;
+    (void)a;
+    (void)b;
+    Json *walls = get(plan(), "walls");
+    CHECK(moving && w == at(walls, state->calls));
+    if (state->calls++ != 0)
+        return;
+    Json *next = at(walls, 1);
+    switch (state->action) {
+    case 0: {
+        // An identical new wall must not inherit the old callback.
+        Json *replacement = copy(next);
+        CHECK(replacement && replacement != next);
+        walls->child[1] = replacement;
+        drop(next);
+        break;
+    }
+    case 1:
+        setnum(next, "thickness", 12);
+        break;
+    case 2:
+        CHECK(load_doc(&app.doc, empty_plan()));
+        break;
+    case 3: {
+        PreviewCheck nested = {.w = w};
+        Transform delta = {.delta = {1, 2}};
+        CHECK(transform_walls(plan(), &w, 1, delta, proof_preview, &nested));
+        CHECK(nested.n == 1);
+        // A caller may change its selection storage during a callback.
+        state->selection[1] = NULL;
+        break;
+    }
+    case 4:
+        app.level++;
+        break;
+    case 5:
+        remove_at(walls, 1);
+        break;
+    }
+}
+
+static void test_reentrant_wall_preview(void) {
+    for (int action = 0; action < 6; action++) {
+        CHECK(load_doc(&app.doc, empty_plan()));
+        app.level = 0;
+        Json *p = plan();
+        Json *selection[] = {wall(p, 0, 0, 120, 0, 6), wall(p, 0, 60, 120, 60, 6)};
+        CHECK(selection[0] && selection[1]);
+        Transform delta = {.delta = {0, 6}};
+        ReentrantWallPreview state = {.action = action, .selection = selection};
+        bool ok = transform_walls(p, selection, 2, delta, reenter_wall_preview, &state);
+        CHECK(ok == (action == 3));
+        CHECK(state.calls == (action == 3 ? 2 : 1));
+        app.level = 0;
+        Json *walls = get(plan(), "walls");
+        CHECK(count(walls) == (action == 2 ? 0 : action == 5 ? 1 : 2));
+        EACH(walls, i) {
+            CLOSE_TO(pt(at(walls, i), "a").y, 60 * i);
+            CLOSE_TO(pt(at(walls, i), "b").y, 60 * i);
+        }
+        release_doc(&app.doc);
+    }
+}
+
 static void test_wall_edit(void) {
     CHECK(load_doc(&app.doc, empty_plan()));
     app.level = 0;
@@ -27188,6 +27258,7 @@ static void desktop_tests(Json *lib) {
     test_wall_types();
     test_layer_strips();
     test_wall_estimates();
+    test_reentrant_wall_preview();
     test_wall_edit();
     test_new_wall_settings();
     test_room_clicks();

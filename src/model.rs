@@ -2547,7 +2547,7 @@ fn turn_finish_keys(mut materials: PlanEdit, owner: &CStr) {
     materials.merge(writes);
 }
 
-fn reflect_wall_finishes(mut plan: PlanEdit, owner: &CStr) {
+pub(crate) fn reflect_wall_finishes(mut plan: PlanEdit, owner: &CStr) {
     turn_finish_keys(plan.field(c"materials"), owner);
     let mut regions = plan.field(c"wallRegions");
     for i in 0..regions.view().count() {

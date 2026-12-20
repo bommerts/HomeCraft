@@ -2,11 +2,11 @@ use crate::*;
 use core::cmp::Ordering;
 use core::ffi::CStr;
 
-/// One wall in the edit index. `wall` is a handle for plan calls; the search
-/// and joint code reads only the values copied here when the index is built.
+/// The search tree keeps stable segment indices. After a merge the drawing
+/// rows can shift, and the removed wall no longer has a row.
 #[derive(Clone, Default)]
 struct SegmentEdit {
-    wall: *mut Json,
+    row: Option<i32>,
     id: Vec<u8>,
     level: Vec<u8>,
     curved: bool,
@@ -41,7 +41,6 @@ struct Contact {
 
 #[derive(Default)]
 struct WallEdit {
-    p: *mut Json,
     segments: Vec<SegmentEdit>,
     order: Vec<usize>,
     tree: Vec<SearchBox>,
@@ -68,15 +67,6 @@ struct OpeningRange {
     offset: f64,
     first: f64,
     last: f64,
-}
-
-fn key(name: &'static CStr) -> *mut i8 {
-    name.as_ptr().cast_mut()
-}
-
-/// Bytes of a plan string. Missing values read as empty, never null.
-unsafe fn name<'a>(s: *mut i8) -> &'a [u8] {
-    CStr::from_ptr(s).to_bytes()
 }
 
 /// Three-way result of a C comparison, where NaN compares equal.
@@ -161,7 +151,7 @@ fn search(
     }
     for &i in &order[b.start..b.end] {
         let o = &segments[i];
-        if o.wall.is_null() || i == owner || o.level != segments[owner].level {
+        if o.row.is_none() || i == owner || o.level != segments[owner].level {
             continue;
         }
         let end: i32 = if dist(at0, o.was[0]) < 0.5f64 {
@@ -298,14 +288,14 @@ impl WallEdit {
 
     /// Mark the walls in `items` as moving and set every requested end.
     /// Returns whether all ends are finite, and how many walls move.
-    fn request(&mut self, items: &[*mut Json], ends: Option<[V; 2]>) -> (bool, usize) {
-        let mut sorted: Vec<usize> = items.iter().map(|&w| w as usize).collect();
+    fn request(&mut self, items: &[i32], ends: Option<[V; 2]>) -> (bool, usize) {
+        let mut sorted = items.to_vec();
         sorted.sort_unstable();
         let motion = self.motion;
         let mut moved = 0;
         let mut ok = true;
         for s in &mut self.segments {
-            s.moving = sorted.binary_search(&(s.wall as usize)).is_ok();
+            s.moving = s.row.is_some_and(|i| sorted.binary_search(&i).is_ok());
             if s.moving {
                 moved += 1;
             }
@@ -551,79 +541,90 @@ impl WallEdit {
     }
 }
 
-unsafe fn openings_fit(edit: &WallEdit, apply: bool) -> bool {
-    let ops: *mut Json = get(edit.p, key(c"openings"));
-    for i in 0..count(ops) {
-        let o: *mut Json = at(ops, i);
-        let Some(s) = edit.affected_host(name(text(o, key(c"wallId")))) else {
+/// Check the entire set before applying any offsets. A rejected move leaves
+/// the document untouched and can still draw the original walls.
+fn opening_moves(edit: &WallEdit, openings: PlanRef<'_>) -> Option<Vec<(i32, f64)>> {
+    let mut moves = Vec::new();
+    for (i, opening) in openings.children().enumerate() {
+        let Some(s) = edit.affected_host(opening.text(c"wallId").to_bytes()) else {
             continue;
         };
-        let pos: f64 = station(s, num(o, key(c"offset")));
-        let r: f64 = num(o, key(c"width")) * 0.5f64;
-        if pos < r - 0.01f64 || pos + r > dist(s.to[0], s.to[1]) + 0.01f64 {
-            return false;
+        let old = opening.num(c"offset");
+        let pos = station(s, old);
+        let r = opening.num(c"width") * 0.5;
+        if pos < r - 0.01 || pos + r > dist(s.to[0], s.to[1]) + 0.01 {
+            return None;
         }
-        if apply && fabs(num(o, key(c"offset")) - pos) > 1e-08f64 {
-            setnum(o, key(c"offset"), pos);
+        if (old - pos).abs() > 1e-8 {
+            moves.push((i as i32, pos));
         }
     }
-    true
+    Some(moves)
 }
 
-unsafe fn shift_stops(edit: &WallEdit) {
-    let regions: *mut Json = get(edit.p, key(c"wallRegions"));
-    for i in 0..count(regions) {
-        let r: *mut Json = at(regions, i);
-        let Some(s) = edit.affected_host(name(text(r, key(c"wallId")))) else {
+fn shift_stops(edit: &WallEdit, drawing: &mut PlanEdit<'_>) {
+    let mut regions = drawing.field(c"wallRegions");
+    for i in 0..regions.view().count() {
+        let mut region = regions.at(i);
+        let Some(s) = edit.affected_host(region.view().text(c"wallId").to_bytes()) else {
             continue;
         };
-        if !flag(r, key(c"full")) || !get(r, key(c"from")).is_null() {
-            setnum(r, key(c"s0"), station(s, num(r, key(c"s0"))));
-        }
-        if !flag(r, key(c"full")) || !get(r, key(c"to")).is_null() {
-            setnum(r, key(c"s1"), station(s, num(r, key(c"s1"))));
-        }
-    }
-    let dims: *mut Json = get(edit.p, key(c"dimensions"));
-    for i in 0..count(dims) {
-        let anchors: *mut Json = get(at(dims, i), key(c"anchors"));
-        for j in 0..count(anchors) {
-            let a: *mut Json = at(anchors, j);
-            if !is(a, key(c"k"), key(c"wpt")) {
-                continue;
-            }
-            if let Some(s) = edit.affected_host(name(text(a, key(c"w")))) {
-                setnum(a, key(c"s"), station(s, num(a, key(c"s"))));
+        for (key, limit) in [(c"s0", c"from"), (c"s1", c"to")] {
+            if !region.view().flag(c"full") || region.view().has(limit) {
+                region.set_number(key, station(s, region.view().num(key)));
             }
         }
     }
+    let mut dims = drawing.field(c"dimensions");
+    for i in 0..dims.view().count() {
+        let mut anchors = dims.at(i).into_field(c"anchors");
+        for j in 0..anchors.view().count() {
+            let mut anchor = anchors.at(j);
+            if anchor.view().is(c"k", c"wpt") {
+                if let Some(s) = edit.affected_host(anchor.view().text(c"w").to_bytes()) {
+                    anchor.set_number(c"s", station(s, anchor.view().num(c"s")));
+                }
+            }
+        }
+    }
 }
 
-unsafe fn merge_ends(edit: &mut WallEdit, paste: bool) {
-    if !edit.merge || !option(settings(edit.p), key(c"autoMergeCollinearWalls"), true) {
+fn merge_ends(edit: &mut WallEdit, drawing: &mut PlanEdit<'_>, paste: bool) {
+    if !edit.merge
+        || !drawing
+            .view()
+            .settings()
+            .option(c"autoMergeCollinearWalls", true)
+    {
         return;
     }
     for i in 0..edit.segments.len() {
         let s = &edit.segments[i];
-        let wall: *mut Json = s.wall;
-        if !s.moving || !get(wall, key(c"curve")).is_null() {
+        let Some(mut wall) = s.row else { continue };
+        if !s.moving || drawing.view().field(c"walls").at(wall).has(c"curve") {
             continue;
         }
         for end in 0..2 {
             let s = &edit.segments[i];
-            let to: V = s.to[end];
-            if !paste && dist(s.was[end], to) < 0.001f64 {
+            let to = s.to[end];
+            if !paste && dist(s.was[end], to) < 0.001 {
                 continue;
             }
             edit.find_contacts(i, to);
-            for k in 0..edit.hits.len() {
-                let c = edit.hits[k];
-                let o = &mut edit.segments[c.segment];
-                if o.wall.is_null() || affected(o) || c.end < 0 {
+            for c in &edit.hits {
+                let o = &edit.segments[c.segment];
+                let Some(other) = o.row else { continue };
+                if affected(o) || c.end < 0 {
                     continue;
                 }
-                if join_wall(edit.p, wall, o.wall) {
-                    o.wall = null_mut::<Json>();
+                if let Some(kept) = join_wall_rows(drawing, wall, other) {
+                    wall = kept;
+                    for segment in &mut edit.segments {
+                        segment.row = segment
+                            .row
+                            .filter(|&r| r != other)
+                            .map(|r| r - i32::from(r > other));
+                    }
                     break;
                 }
             }
@@ -631,256 +632,189 @@ unsafe fn merge_ends(edit: &mut WallEdit, paste: bool) {
     }
 }
 
-/* A partition can slide along a wall that was split at its joint.
-A rectangular finish stays at its world position even when the
-wall segment under it changes. */
-
-unsafe fn next_segment(p: *mut Json, w: *mut Json, end: i32, forward: &mut bool) -> *mut Json {
-    let mut result: *mut Json = null_mut::<Json>();
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let joint: V = pt(
-        w,
-        if end != 0 {
-            c"b".as_ptr().cast_mut()
-        } else {
-            c"a".as_ptr().cast_mut()
-        },
-    );
-    let u: V = mul(unit(vec(w)), (if end != 0 { 1 } else { (-1i32) }) as f64);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let o: *mut Json = at(walls, i);
-                if w == o
-                    || !get(o, c"curve".as_ptr().cast_mut()).is_null()
-                    || !is(
-                        o,
-                        c"levelId".as_ptr().cast_mut(),
-                        text(w, c"levelId".as_ptr().cast_mut()),
-                    )
-                    || fabs(
-                        num(o, c"thickness".as_ptr().cast_mut())
-                            - num(w, c"thickness".as_ptr().cast_mut()),
-                    ) > 0.01f64
-                    || !carries_region(o)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let first: bool = dist(pt(o, c"a".as_ptr().cast_mut()), joint) < 0.5f64;
-                if !first && dist(pt(o, c"b".as_ptr().cast_mut()), joint) >= 0.5f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let dir: V = sub(
-                    pt(
-                        o,
-                        if (first as i32) != 0 {
-                            c"b".as_ptr().cast_mut()
-                        } else {
-                            c"a".as_ptr().cast_mut()
-                        },
-                    ),
-                    joint,
-                );
-                if length(dir) < 0.01f64 || dot(u, unit(dir)) <= 0.99999f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !result.is_null() {
-                    return null_mut::<Json>();
-                }
-                result = o;
-                *forward = first;
-            }
-            i += 1;
+/// A partition can slide along a wall split at its joint. A rectangular
+/// finish should stay in place when the underlying wall changes. Only
+/// follow an unambiguous straight continuation of the same thickness.
+fn next_segment<'a>(
+    walls: PlanRef<'a>,
+    wall: PlanRef<'_>,
+    end: bool,
+) -> Option<(PlanRef<'a>, bool)> {
+    let joint = wall.point(if end { c"b" } else { c"a" });
+    let u = mul(unit(wall.direction()), if end { 1. } else { -1. });
+    let mut result = None;
+    for other in walls.children() {
+        if wall.same_node(other)
+            || other.has(c"curve")
+            || !other.is(c"levelId", wall.text(c"levelId"))
+            || (other.num(c"thickness") - wall.num(c"thickness")).abs() > 0.01
+            || !is_region_wall(other)
+        {
+            continue;
         }
+        let first = dist(other.point(c"a"), joint) < 0.5;
+        if !first && dist(other.point(c"b"), joint) >= 0.5 {
+            continue;
+        }
+        let dir = sub(other.point(if first { c"b" } else { c"a" }), joint);
+        if length(dir) < 0.01 || dot(u, unit(dir)) <= 0.99999 {
+            continue;
+        }
+        if result.is_some() {
+            return None;
+        }
+        result = Some((other, first));
     }
-    return result;
+    result
 }
 
-unsafe fn matching_rectangle(
-    p: *mut Json,
-    r: *mut Json,
-    wall: *mut Json,
-    side: *mut i8,
+fn matching_rectangle(
+    drawing: PlanRef<'_>,
+    region: PlanRef<'_>,
+    wall: PlanRef<'_>,
+    side: &CStr,
     a: f64,
     b: f64,
-) -> *mut Json {
-    let material: *mut i8 = surface_override(p, r, c"face".as_ptr().cast_mut());
-    let layer: *mut i8 = object_layer(p, r, c"wall-regions".as_ptr().cast_mut());
-    let regions: *mut Json = get(p, c"wallRegions".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(regions) {
-            {
-                let other: *mut Json = at(regions, i);
-                if (other == r
-                    || !is(other, c"wallId".as_ptr().cast_mut(), id(wall))
-                    || (flag(other, c"full".as_ptr().cast_mut()) as i32) != 0
-                    || !is(other, c"side".as_ptr().cast_mut(), side)
-                    || num(other, c"s0".as_ptr().cast_mut()) > b + 0.01f64
-                    || num(other, c"s1".as_ptr().cast_mut()) < a - 0.01f64
-                    || num(other, c"s1".as_ptr().cast_mut())
-                        - num(other, c"s0".as_ptr().cast_mut())
-                        < 0.01f64
-                    || fabs(
-                        num(other, c"y0".as_ptr().cast_mut()) - num(r, c"y0".as_ptr().cast_mut()),
-                    ) > 0.01f64
-                    || fabs(
-                        num(other, c"y1".as_ptr().cast_mut()) - num(r, c"y1".as_ptr().cast_mut()),
-                    ) > 0.01f64)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if strcmp(
-                    material,
-                    surface_override(p, other, c"face".as_ptr().cast_mut()),
-                ) == 0
-                    && strcmp(
-                        layer,
-                        object_layer(p, other, c"wall-regions".as_ptr().cast_mut()),
-                    ) == 0
-                {
-                    return other;
-                }
-            }
-            i += 1;
+) -> Option<i32> {
+    let layer = |item| {
+        assigned_layer(drawing, c"wallRegions", item, Some(c"wall-regions"))
+            .unwrap_or(c"wall-regions")
+    };
+    // A face override is local to this drawing. It has no library fallback.
+    let surfaces = SurfaceLookup {
+        plan: drawing,
+        library: PlanRef::empty(),
+        loaded: PlanRef::empty(),
+    };
+    let paint = |item| surfaces.override_for(item, c"face");
+    let material = paint(region);
+    let name = layer(region);
+    for (index, other) in drawing.field(c"wallRegions").children().enumerate() {
+        if other.same_node(region)
+            || !other.is(c"wallId", wall.id())
+            || other.flag(c"full")
+            || !other.is(c"side", side)
+            || other.num(c"s0") > b + 0.01
+            || other.num(c"s1") < a - 0.01
+            || other.num(c"s1") - other.num(c"s0") < 0.01
+            || (other.num(c"y0") - region.num(c"y0")).abs() > 0.01
+            || (other.num(c"y1") - region.num(c"y1")).abs() > 0.01
+        {
+            continue;
+        }
+        if material == paint(other) && name == layer(other) {
+            return Some(index as i32);
         }
     }
-    return null_mut::<Json>();
+    None
 }
 
-unsafe fn pass_rectangle(p: *mut Json, w: *mut Json, r: *mut Json, end: i32) -> *mut Json {
-    let lo: f64 = num(r, c"s0".as_ptr().cast_mut());
-    let hi: f64 = num(r, c"s1".as_ptr().cast_mut());
-    let len: f64 = length(vec(w));
-    if (hi - lo < 0.01f64
-        || (if end != 0 {
-            ((hi <= len + 0.01f64) as i32)
-        } else {
-            ((lo >= (-0.01f64)) as i32)
-        }) != 0)
-    {
-        return null_mut::<Json>();
+fn duplicate_region(drawing: &mut PlanEdit<'_>, source: i32) -> Option<i32> {
+    let regions = drawing.view().field(c"wallRegions");
+    let index = regions.count();
+    let old = regions.at(source);
+    let mut copy = old.duplicate()?;
+    let from = old.id().to_owned();
+    let layer = assigned_layer(drawing.view(), c"wallRegions", old, None).map(CStr::to_owned);
+    let id = entity_name(b'w');
+    copy.edit().set_text(c"id", &id);
+    if !drawing.field(c"wallRegions").append_owned(copy) {
+        return None;
     }
-    let mut forward: bool = false;
-    let next: *mut Json = next_segment(p, w, end, &mut forward);
-    if next.is_null() {
-        return null_mut::<Json>();
+    if let Some(name) = layer {
+        set_row_layer(drawing, c"wallRegions", index, Some(&name));
     }
-    let mut a: f64 = if end != 0 {
-        fmax(0.0f64, lo - len)
+    copy_paint(drawing.field(c"materials"), &from, &id);
+    Some(index)
+}
+
+fn pass_rectangle(drawing: &mut PlanEdit<'_>, wall: i32, row: i32, end: bool) -> Option<i32> {
+    let walls = drawing.view().field(c"walls");
+    let regions = drawing.view().field(c"wallRegions");
+    let r = regions.at(row);
+    let w = walls.at(wall);
+    let lo = r.num(c"s0");
+    let hi = r.num(c"s1");
+    let len = length(w.direction());
+    if hi - lo < 0.01 || if end { hi <= len + 0.01 } else { lo >= -0.01 } {
+        return None;
+    }
+    let (next, forward) = next_segment(walls, w, end)?;
+    let (mut a, mut b) = if end {
+        ((lo - len).max(0.), hi - len)
     } else {
-        fmax(0.0f64, -hi)
+        ((-hi).max(0.), -lo)
     };
-    let mut b: f64 = if end != 0 { (hi - len) } else { (-lo) };
     if !forward {
-        let l: f64 = length(vec(next));
-        let t: f64 = a;
-        a = l - b;
-        b = l - t;
+        let l = length(next.direction());
+        (a, b) = (l - b, l - a);
     }
-    a = round(a * 1000.0f64) / 1000.0f64;
-    b = round(b * 1000.0f64) / 1000.0f64;
-    let left: bool = (is(r, c"side".as_ptr().cast_mut(), c"left".as_ptr().cast_mut()) as i32)
-        == (((forward as i32) == ((end == 1) as i32)) as i32);
-    let side: *mut i8 = if (left as i32) != 0 {
-        c"left".as_ptr().cast_mut()
-    } else {
-        c"right".as_ptr().cast_mut()
-    };
-    let whole: bool = ((if end != 0 {
-        ((lo >= len - 0.01f64) as i32)
-    } else {
-        ((hi <= 0.01f64) as i32)
-    }) != 0);
-    let mut target: *mut Json = matching_rectangle(p, r, next, side, a, b);
-    if !target.is_null() {
-        a = fmin(a, num(target, c"s0".as_ptr().cast_mut()));
-        b = fmax(b, num(target, c"s1".as_ptr().cast_mut()));
+    a = round(a * 1000.) / 1000.;
+    b = round(b * 1000.) / 1000.;
+    let left = r.is(c"side", c"left") == (forward == end);
+    let side = if left { c"left" } else { c"right" };
+    let whole = if end { lo >= len - 0.01 } else { hi <= 0.01 };
+    let host = next.id().to_owned();
+    let target = if let Some(i) = matching_rectangle(drawing.view(), r, next, side, a, b) {
+        a = a.min(regions.at(i).num(c"s0"));
+        b = b.max(regions.at(i).num(c"s1"));
+        i
     } else if whole {
-        target = r;
+        row
     } else {
-        target = push(get(p, c"wallRegions".as_ptr().cast_mut()), copy(r));
-        assign_entity_id(target, c"wallRegions".as_ptr().cast_mut());
-        let layer: *mut i8 = object_layer(p, r, null_mut::<i8>());
-        if !layer.is_null() {
-            set_object_layer(p, target, layer);
-        }
-        copy_finishes(p, r, target);
-    }
-    if target != r {
+        duplicate_region(drawing, row)?
+    };
+    let mut regions = drawing.field(c"wallRegions");
+    if target != row {
+        let mut original = regions.at(row);
         if whole {
-            setnum(
-                r,
-                c"s1".as_ptr().cast_mut(),
-                num(r, c"s0".as_ptr().cast_mut()),
-            );
+            original.set_number(c"s1", lo);
+        } else if end {
+            original.set_number(c"s1", len);
         } else {
-            setnum(
-                r,
-                if end != 0 {
-                    c"s1".as_ptr().cast_mut()
-                } else {
-                    c"s0".as_ptr().cast_mut()
-                },
-                if end != 0 { len } else { 0.0f64 },
-            );
+            original.set_number(c"s0", 0.);
         }
     }
-    setstr(target, c"wallId".as_ptr().cast_mut(), id(next));
-    setstr(target, c"side".as_ptr().cast_mut(), side);
-    setnum(target, c"s0".as_ptr().cast_mut(), a);
-    setnum(target, c"s1".as_ptr().cast_mut(), b);
-    return target;
+    let mut target_row = regions.at(target);
+    target_row.set_text(c"wallId", &host);
+    target_row.set_text(c"side", side);
+    target_row.set_number(c"s0", a);
+    target_row.set_number(c"s1", b);
+    Some(target)
 }
 
-unsafe fn carry_rectangles(edit: &WallEdit) {
+fn carry_rectangles(edit: &WallEdit, drawing: &mut PlanEdit<'_>) {
     const LIMIT: usize = 1000;
-    let p: *mut Json = edit.p;
-    let regions: *mut Json = get(p, key(c"wallRegions"));
-    let mut queue: Vec<*mut Json> = Vec::new();
-    let n = count(regions) as usize;
+    let mut queue = Vec::new();
+    let n = drawing.view().field(c"wallRegions").count() as usize;
     let mut i = 0;
+    // Transfers only append rows. Process original regions before following
+    // overflow into further segments and bound work on cyclic input.
     while i < n + queue.len() && queue.len() < LIMIT {
-        let r: *mut Json = if i < n {
-            at(regions, i as i32)
-        } else {
-            queue[i - n]
-        };
         let fresh = i < n;
+        let row = if fresh { i as i32 } else { queue[i - n] };
         i += 1;
-        if flag(r, key(c"full")) {
+        let region = drawing.view().field(c"wallRegions").at(row);
+        if region.flag(c"full") {
             continue;
         }
-        let Some(s) = edit.host(name(text(r, key(c"wallId")))) else {
+        let Some(segment) = edit.host(region.text(c"wallId").to_bytes()) else {
             continue;
         };
-        let s = &edit.segments[s];
-        if (fresh && !affected(s)) || !get(s.wall, key(c"curve")).is_null() {
+        let s = &edit.segments[segment];
+        let Some(wall) = s.row else { continue };
+        if (fresh && !affected(s)) || drawing.view().field(c"walls").at(wall).has(c"curve") {
             continue;
         }
-        for end in 0..2 {
+        for end in [false, true] {
             if queue.len() >= LIMIT {
                 break;
             }
-            let next: *mut Json = pass_rectangle(p, s.wall, r, end);
-            if !next.is_null() {
+            if let Some(next) = pass_rectangle(drawing, wall, row, end) {
                 queue.push(next);
-            }
-            if next == r {
-                break;
+                if next == row {
+                    break;
+                }
             }
         }
     }
@@ -889,7 +823,7 @@ unsafe fn carry_rectangles(edit: &WallEdit) {
 /// The wall sides around a room, sorted, with the tag that names it.
 struct RoomBoundary {
     sides: Vec<i32>,
-    tag: *mut Json,
+    tag: Option<i32>,
 }
 
 /// Shorter boundaries first, then the byte order `memcmp` gave the sides.
@@ -903,163 +837,200 @@ fn boundary_order(a: &RoomBoundary, b: &RoomBoundary) -> Ordering {
         .then_with(|| bytes(&a.sides).cmp(bytes(&b.sides)))
 }
 
-unsafe fn room_boundary(
-    edit: &WallEdit,
-    faces: &DetectedFaces,
-    index: usize,
-    prior: bool,
-) -> Option<RoomBoundary> {
-    let r = faces.rooms().get(index)?;
-    if prior && (r.tag.is_null() || (edit.selection && selected(r.tag))) {
-        return None;
-    }
-    let edges = faces.boundary(index);
-    if edges.is_empty() {
-        return None;
-    }
-    let mut sides: Vec<i32> = Vec::with_capacity(edges.len());
-    let mut changed: bool = false;
-    let mut all_moving: bool = true;
-    for &edge in edges {
-        let w = faces.edges().get(usize::try_from(edge).ok()? / 2)?.wall;
-        let i = edit.host(name(id(w)))?;
-        let s = &edit.segments[i];
-        if s.wall != w {
-            return None;
-        }
-        changed |= affected(s);
-        all_moving &= s.moving;
-        sides.push(2 * (i as i32) + (edge & 1));
-    }
-    if !changed || (edit.selection && all_moving) {
-        return None;
-    }
-    sides.sort_unstable();
-    Some(RoomBoundary { sides, tag: r.tag })
+/// Resolve the opaque identities from one detection pass while the exact
+/// source lists are still live. The saved boundaries contain only indices.
+struct RoomRows {
+    walls: std::collections::HashMap<*mut Json, usize>,
+    tags: std::collections::HashMap<*mut Json, i32>,
 }
 
-/// Per level, the tagged rooms whose walls are about to change. Empty when
-/// no tag lies in the path of a wall.
-unsafe fn affected_rooms(edit: &WallEdit) -> Vec<Vec<RoomBoundary>> {
-    let tags: *mut Json = get(edit.p, key(c"roomTags"));
-    let levels: *mut Json = get(edit.p, key(c"levels"));
-    let mut changes: Vec<Vec<RoomBoundary>> = Vec::new();
-    if count(tags) == 0 || count(levels) == 0 {
+impl RoomRows {
+    fn new(drawing: PlanRef<'_>) -> Self {
+        Self {
+            walls: drawing
+                .field(c"walls")
+                .children()
+                .enumerate()
+                .map(|(i, w)| (w.as_ptr().cast_mut(), i))
+                .collect(),
+            tags: drawing
+                .field(c"roomTags")
+                .children()
+                .enumerate()
+                .map(|(i, tag)| (tag.as_ptr().cast_mut(), i as i32))
+                .collect(),
+        }
+    }
+
+    fn boundary(
+        &self,
+        edit: &WallEdit,
+        faces: &DetectedFaces,
+        index: usize,
+        prior: bool,
+    ) -> Option<RoomBoundary> {
+        let room = faces.rooms().get(index)?;
+        let tag = self.tags.get(&room.tag).copied();
+        if prior && (tag.is_none() || (edit.selection && selected(room.tag))) {
+            return None;
+        }
+        let edges = faces.boundary(index);
+        let mut sides = Vec::with_capacity(edges.len());
+        let mut changed = false;
+        let mut all_moving = true;
+        for &edge in edges {
+            let wall = faces.edges().get(usize::try_from(edge).ok()? / 2)?.wall;
+            let i = *self.walls.get(&wall)?;
+            let s = edit.segments.get(i)?;
+            if edit.host(&s.id) != Some(i) {
+                return None;
+            }
+            changed |= affected(s);
+            all_moving &= s.moving;
+            sides.push((i as i32).checked_mul(2)? + (edge & 1));
+        }
+        if !changed || (edit.selection && all_moving) {
+            return None;
+        }
+        sides.sort_unstable();
+        Some(RoomBoundary { sides, tag })
+    }
+}
+
+/// Save only floors where a wall will cross a tag. Opening, wall and finish
+/// edits leave the order of tags and floors intact until this pass completes.
+fn affected_rooms(edit: &WallEdit, drawing: PlanRef<'_>) -> Vec<(i32, Vec<RoomBoundary>)> {
+    let tags = drawing.field(c"roomTags");
+    let mut changes = Vec::new();
+    if tags.count() == 0 {
         return changes;
     }
-    for i in 0..count(levels) {
-        let level: *mut i8 = id(at(levels, i));
-        let mut items: Vec<RoomBoundary> = Vec::new();
-        let mut crossed: bool = false;
-        for s in &edit.segments {
-            if crossed {
-                break;
+    let mut rows = None;
+    for (i, level) in drawing.field(c"levels").children().enumerate() {
+        let crossed = edit.segments.iter().any(|s| {
+            if !affected(s) || s.level != level.id().to_bytes() {
+                return false;
             }
-            if !affected(s) || !is(s.wall, key(c"levelId"), level) {
-                continue;
-            }
-            let mut swept: [V; 4] = [s.was[0], s.was[1], s.to[1], s.to[0]];
-            for j in 0..count(tags) {
-                let tag: *mut Json = at(tags, j);
-                if !is(tag, key(c"levelId"), level) {
-                    continue;
+            let swept = [s.was[0], s.was[1], s.to[1], s.to[0]];
+            tags.children().any(|tag| {
+                if !tag.is(c"levelId", level.id()) {
+                    return false;
                 }
-                let q: V = pt(tag, key(c"at"));
-                if inside(q, swept.as_mut_ptr(), 4)
-                    || dist(q, closest(q, s.to[0], s.to[1])) < 0.01f64
-                {
-                    crossed = true;
-                    break;
-                }
-            }
+                let q = tag.point(c"at");
+                contains(&swept, q) || dist(q, closest(q, s.to[0], s.to[1])) < 0.01
+            })
+        });
+        if !crossed {
+            continue;
         }
-        if crossed {
-            let before = DetectedFaces::new(
-                PlanRef::from_raw(edit.p),
-                PlanRef::from_raw(at(levels, i)).id(),
-            );
-            if !before.limited() {
-                for k in 0..before.rooms().len() {
-                    items.extend(room_boundary(edit, &before, k, true));
-                }
-                crt_sort(&mut items, boundary_order);
-            }
+        let before = DetectedFaces::new(drawing, level.id());
+        if before.limited() {
+            continue;
         }
-        changes.push(items);
+        let rows = rows.get_or_insert_with(|| RoomRows::new(drawing));
+        let mut items: Vec<_> = (0..before.rooms().len())
+            .filter_map(|k| rows.boundary(edit, &before, k, true))
+            .collect();
+        if !items.is_empty() {
+            crt_sort(&mut items, boundary_order);
+            changes.push((i as i32, items));
+        }
     }
     changes
 }
 
-unsafe fn carry_room_tags(edit: &WallEdit, changes: &[Vec<RoomBoundary>]) {
-    let levels: *mut Json = get(edit.p, key(c"levels"));
-    for (i, items) in changes.iter().enumerate() {
-        if i as i32 >= count(levels) {
-            break;
-        }
-        if items.is_empty() {
-            continue;
-        }
-        let after = DetectedFaces::new(
-            PlanRef::from_raw(edit.p),
-            PlanRef::from_raw(at(levels, i as i32)).id(),
-        );
+fn carry_room_tags(
+    edit: &WallEdit,
+    drawing: &mut PlanEdit<'_>,
+    changes: Vec<(i32, Vec<RoomBoundary>)>,
+) {
+    if changes.is_empty() {
+        return;
+    }
+    let rows = RoomRows::new(drawing.view());
+    for (i, items) in changes {
+        let level = drawing.view().field(c"levels").at(i);
+        let after = DetectedFaces::new(drawing.view(), level.id());
         if after.limited() {
             continue;
         }
         for (k, room) in after.rooms().iter().enumerate() {
-            let Some(boundary) = room_boundary(edit, &after, k, false) else {
+            let Some(boundary) = rows.boundary(edit, &after, k, false) else {
                 continue;
             };
-            if let Some(index) = crt_search(items, |item| boundary_order(&boundary, item)) {
-                let found = &items[index];
-                if found.tag != room.tag && after.room_at(room.label) == Some(k) {
-                    setpt(found.tag, key(c"at"), room.label);
+            let Some(index) = crt_search(&items, |item| boundary_order(&boundary, item)) else {
+                continue;
+            };
+            if let Some(row) = items[index].tag {
+                if Some(row) != boundary.tag && after.room_at(room.label) == Some(k) {
+                    drawing
+                        .field(c"roomTags")
+                        .at(row)
+                        .set_point(c"at", room.label);
                 }
             }
         }
     }
 }
 
-unsafe fn apply_wall_changes(edit: &mut WallEdit) {
-    let rooms = affected_rooms(edit);
-    openings_fit(edit, true);
-    shift_stops(edit);
+fn apply_wall_changes(
+    edit: &mut WallEdit,
+    mut drawing: PlanEdit<'_>,
+    library: PlanRef<'_>,
+    moves: &[(i32, f64)],
+) {
+    let rooms = affected_rooms(edit, drawing.view());
+    let mut openings = drawing.field(c"openings");
+    for &(row, offset) in moves {
+        openings.at(row).set_number(c"offset", offset);
+    }
+    shift_stops(edit, &mut drawing);
     for s in &edit.segments {
         if !affected(s) {
             continue;
         }
+        let Some(i) = s.row else { continue };
         if s.moving && !edit.stretch {
             if edit.motion.reflect {
-                reflect_finishes(edit.p, s.wall);
+                let id = drawing.view().field(c"walls").at(i).id().to_owned();
+                reflect_wall_finishes(drawing.reborrow(), &id);
             }
-            transform_item(s.wall, edit.motion);
+            let input = ItemTransform::resolve(
+                library,
+                drawing.view(),
+                drawing.view().field(c"walls").at(i),
+            );
+            input.apply(drawing.field(c"walls").at(i), edit.motion);
         }
+        let mut wall = drawing.field(c"walls").into_at(i);
         for (j, end) in [c"a", c"b"].into_iter().enumerate() {
-            if dist(pt(s.wall, key(end)), s.to[j]) > 1e-08f64 {
-                setpt(s.wall, key(end), s.to[j]);
+            if dist(wall.view().point(end), s.to[j]) > 1e-8 {
+                wall.set_point(end, s.to[j]);
             }
         }
-        let curve: *mut Json = get(s.wall, key(c"curve"));
+        let curve = wall.view().field(c"curve");
         if !curve.is_null() {
-            let c: V = v(num(curve, key(c"cx")), num(curve, key(c"cy")));
-            if fabs(dist(c, s.to[0]) - num(curve, key(c"r"))) > 0.02f64
-                || fabs(dist(c, s.to[1]) - num(curve, key(c"r"))) > 0.02f64
+            let c = v(curve.num(c"cx"), curve.num(c"cy"));
+            if s.to
+                .iter()
+                .any(|&point| (dist(c, point) - curve.num(c"r")).abs() > 0.02)
             {
-                unset(s.wall, key(c"curve"));
+                wall.unset(c"curve");
             }
         }
     }
-    carry_room_tags(edit, &rooms);
-    carry_rectangles(edit);
-    merge_ends(edit, false);
+    carry_room_tags(edit, &mut drawing, rooms);
+    carry_rectangles(edit, &mut drawing);
+    merge_ends(edit, &mut drawing, false);
 }
 
 /// Copy what the edit needs from every wall, then build the search index.
 fn index_walls(e: &mut WallEdit, walls: PlanRef<'_>) {
     e.segments = walls
         .children()
-        .map(|wall| SegmentEdit {
-            wall: wall.as_ptr().cast_mut(),
+        .enumerate()
+        .map(|(i, wall)| SegmentEdit {
+            row: Some(i as i32),
             id: wall.id().to_bytes().to_vec(),
             level: wall.text(c"levelId").to_bytes().to_vec(),
             curved: wall.has(c"curve"),
@@ -1198,63 +1169,297 @@ pub unsafe extern "C" fn refit_openings(p: *mut Json) {
     refit_wall_openings(unsafe { PlanEdit::from_raw(p) });
 }
 
-unsafe fn wall_operation(
-    e: &mut WallEdit,
-    items: &[*mut Json],
-    ends: Option<[V; 2]>,
-    paste: bool,
+/// The identities supplied by a selection or the C API are lookup keys
+/// only. Resolve them to rows in this drawing before reading any geometry.
+pub(crate) enum WallGroup {
+    One(*mut Json),
+    Selected,
+    Many(Vec<*mut Json>),
+}
+
+impl WallGroup {
+    fn rows(self, walls: PlanRef<'_>) -> Vec<i32> {
+        let selection = matches!(self, Self::Selected);
+        let keys: std::collections::HashSet<_> = match self {
+            Self::One(key) => return walls.child_index(key).into_iter().collect(),
+            Self::Selected => (0..selection_count()).map(|i| selected_at(i)).collect(),
+            Self::Many(keys) => keys.into_iter().collect(),
+        };
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        walls
+            .children()
+            .enumerate()
+            .filter_map(|(i, wall)| {
+                (keys.contains(&wall.as_ptr().cast_mut())
+                    && !wall.is_null()
+                    && (!selection || wall.has(c"a") && wall.has(c"thickness") && !wall.has(c"n")))
+                .then_some(i as i32)
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WallMotion {
+    Transform(Transform),
+    Stretch { ends: [V; 2], merge: bool },
+    Paste,
+}
+
+/// A failed joint or opening check previews the original moving walls.
+/// This result is private and consumed within a single drawing borrow.
+struct WallTrial {
+    edit: WallEdit,
+    offsets: Option<Vec<(i32, f64)>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WallGhost {
+    pub(crate) ends: [V; 2],
+    pub(crate) moving: bool,
+    pub(crate) thickness: f64,
+    pub(crate) original: [V; 2],
+}
+
+impl WallTrial {
+    fn ghosts<'a>(&'a self, drawing: PlanRef<'a>) -> impl Iterator<Item = (i32, WallGhost)> + 'a {
+        let valid = self.offsets.is_some();
+        self.edit.segments.iter().filter_map(move |s| {
+            if !(if valid { affected(s) } else { s.moving }) {
+                return None;
+            }
+            let row = s.row?;
+            Some((
+                row,
+                WallGhost {
+                    ends: if valid { s.to } else { s.was },
+                    moving: s.moving,
+                    thickness: drawing.field(c"walls").at(row).num(c"thickness"),
+                    original: s.was,
+                },
+            ))
+        })
+    }
+}
+
+impl WallMotion {
+    fn prepare(self, drawing: PlanRef<'_>, group: WallGroup) -> Option<WallTrial> {
+        let walls = drawing.field(c"walls");
+        let selection = matches!(group, WallGroup::Selected);
+        let rows = group.rows(walls);
+        if rows.is_empty() {
+            return None;
+        }
+        let (motion, ends, merge) = match self {
+            Self::Transform(t) => (t, None, true),
+            Self::Stretch { ends, merge } => {
+                if !(dist(ends[0], ends[1]) >= 1.) {
+                    return None;
+                }
+                (Transform::default(), Some(ends), merge)
+            }
+            Self::Paste => (Transform::default(), None, true),
+        };
+        let mut edit = WallEdit {
+            motion,
+            selection,
+            stretch: ends.is_some(),
+            merge,
+            ..Default::default()
+        };
+        index_walls(&mut edit, walls);
+        let (ok, moving) = edit.request(&rows, ends);
+        if !ok || moving == 0 {
+            return None;
+        }
+        let offsets = if matches!(self, Self::Paste) {
+            Some(Vec::new())
+        } else if edit.resolve_joints(false) || edit.resolve_joints(true) {
+            opening_moves(&edit, drawing.field(c"openings"))
+        } else {
+            None
+        };
+        Some(WallTrial { edit, offsets })
+    }
+
+    pub(crate) fn preview(self, drawing: PlanRef<'_>, group: WallGroup) -> Vec<WallGhost> {
+        let Some(trial) = self.prepare(drawing, group) else {
+            return Vec::new();
+        };
+        trial.ghosts(drawing).map(|(_, ghost)| ghost).collect()
+    }
+
+    pub(crate) fn apply(
+        self,
+        mut drawing: PlanEdit<'_>,
+        library: PlanRef<'_>,
+        group: WallGroup,
+    ) -> bool {
+        let Some(WallTrial {
+            mut edit,
+            offsets: Some(moves),
+        }) = self.prepare(drawing.view(), group)
+        else {
+            return false;
+        };
+        if matches!(self, Self::Paste) {
+            merge_ends(&mut edit, &mut drawing, true);
+        } else {
+            apply_wall_changes(&mut edit, drawing, library, &moves);
+        }
+        true
+    }
+}
+
+pub(crate) fn reposition_wall(
+    drawing: PlanEdit<'_>,
+    library: PlanRef<'_>,
+    key: *mut Json,
+    a: V,
+    b: V,
+) -> bool {
+    let wall = drawing.view().field(c"walls").resolve_child(key);
+    if wall.is_null() || dist(a, b) < 1. {
+        return false;
+    }
+    let delta = sub(a, wall.point(c"a"));
+    let motion = if dist(sub(b, wall.point(c"b")), delta) < 1e-7 {
+        WallMotion::Transform(Transform {
+            delta,
+            ..Default::default()
+        })
+    } else {
+        WallMotion::Stretch {
+            ends: [a, b],
+            merge: true,
+        }
+    };
+    motion.apply(drawing, library, WallGroup::One(key))
+}
+
+struct PreviewCall {
+    row: i32,
+    identity: *mut Json,
+    stamp: u64,
+    ghost: WallGhost,
+}
+
+impl PreviewCall {
+    fn collect(
+        drawing: PlanRef<'_>,
+        motion: WallMotion,
+        group: WallGroup,
+    ) -> Option<(bool, Vec<Self>)> {
+        let trial = motion.prepare(drawing, group)?;
+        let walls = drawing.field(c"walls");
+        let calls = trial
+            .ghosts(drawing)
+            .map(|(row, ghost)| {
+                let wall = walls.at(row);
+                Self {
+                    row,
+                    identity: wall.as_ptr().cast_mut(),
+                    stamp: wall.stamp(0),
+                    ghost,
+                }
+            })
+            .collect();
+        Some((trial.offsets.is_some(), calls))
+    }
+
+    fn resolve(&self, drawing: PlanRef<'_>) -> Option<*mut Json> {
+        let wall = drawing.field(c"walls").at(self.row);
+        let key = wall.as_ptr().cast_mut();
+        (key == self.identity && !key.is_null() && wall.stamp(0) == self.stamp).then_some(key)
+    }
+}
+
+/// # Safety
+/// Lend the plan exclusively for updates. For previews supply a valid callback
+/// and context and keep detached roots live. The active document can change
+/// during a callback, so check its identity before touching the plan again.
+unsafe fn native_wall_motion(
+    p: *mut Json,
+    motion: WallMotion,
+    group: WallGroup,
     preview: Option<WallPreview>,
     ctx: *mut c_void,
 ) -> bool {
-    let walls: *mut Json = get(e.p, key(c"walls"));
-    if count(walls) == 0 || items.is_empty() {
+    if !on_editor_thread() || p.is_null() {
         return false;
     }
-    index_walls(e, PlanRef::from_raw(walls));
-    let (mut ok, moved) = e.request(items, ends);
-    if ok && moved != 0 {
-        if paste {
-            merge_ends(e, true);
-        } else {
-            ok = (e.resolve_joints(false) || e.resolve_joints(true)) && openings_fit(e, false);
-            if let Some(preview) = preview {
-                for s in &e.segments {
-                    if if ok { affected(s) } else { s.moving } {
-                        let ends: [V; 2] = if ok { s.to } else { s.was };
-                        preview(ctx, s.wall, ends[0], ends[1], s.moving);
-                    }
-                }
-            } else if ok {
-                apply_wall_changes(e);
-            }
+    let Some(callback) = preview else {
+        // SAFETY: this branch never calls out and the editor owns the library.
+        return unsafe {
+            motion.apply(
+                PlanEdit::from_raw(p),
+                PlanRef::from_raw(scene_library().data),
+                group,
+            )
+        };
+    };
+    let active = if p == plan() {
+        let Some(mark) = DrawingMark::capture() else {
+            return false;
+        };
+        Some(mark)
+    } else {
+        None
+    };
+    // SAFETY: all borrows end before dispatch. Only owned records survive.
+    let Some((valid, calls)) = PreviewCall::collect(unsafe { PlanRef::from_raw(p) }, motion, group)
+    else {
+        return false;
+    };
+    for call in calls {
+        // SAFETY: the root is pinned or it passed the previous generation check.
+        let Some(wall) = call.resolve(unsafe { PlanRef::from_raw(p) }) else {
+            return false;
+        };
+        let [a, b] = call.ghost.ends;
+        // SAFETY: this is a live wall and the context belongs to the caller.
+        unsafe { callback(ctx, wall, a, b, call.ghost.moving) };
+        if active.is_some_and(|mark| !mark.current()) {
+            return false;
         }
     }
-    ok && moved > 0
+    valid
 }
 
+/// # Safety
+/// On the editor thread supply a writable plan or a preview callback and
+/// context. Detached roots must outlive dispatch. A nonempty array must
+/// contain the stated number of readable pointer slots until dispatch starts.
 #[no_mangle]
 pub unsafe extern "C" fn transform_walls(
     p: *mut Json,
     items: *mut *mut Json,
-    count0: i32,
+    count: i32,
     t: Transform,
     preview: Option<WallPreview>,
     ctx: *mut c_void,
 ) -> bool {
-    let mut edit: WallEdit = WallEdit {
-        p: p,
-        motion: t,
-        merge: true,
-        ..Default::default()
-    };
-    let items: &[*mut Json] = if items.is_null() || count0 <= 0 {
-        &[]
-    } else {
-        core::slice::from_raw_parts(items, count0 as usize)
-    };
-    return wall_operation(&mut edit, items, None, false, preview, ctx);
+    if !on_editor_thread() || items.is_null() || count <= 0 {
+        return false;
+    }
+    // SAFETY: snapshot the caller's slots before any reentrant callback.
+    let keys = unsafe { core::slice::from_raw_parts(items, count as usize) }.to_vec();
+    unsafe {
+        native_wall_motion(
+            p,
+            WallMotion::Transform(t),
+            WallGroup::Many(keys),
+            preview,
+            ctx,
+        )
+    }
 }
 
+/// # Safety
+/// Supply an editable drawing or a live preview callback and context on
+/// the editor thread. A detached plan must outlive all callbacks.
 #[no_mangle]
 pub unsafe extern "C" fn stretch_wall(
     p: *mut Json,
@@ -1265,77 +1470,63 @@ pub unsafe extern "C" fn stretch_wall(
     preview: Option<WallPreview>,
     ctx: *mut c_void,
 ) -> bool {
-    let mut edit: WallEdit = WallEdit {
-        p: p,
-        stretch: true,
-        merge: merge,
-        ..Default::default()
+    let motion = WallMotion::Stretch {
+        ends: [a, b],
+        merge,
     };
-    return !w.is_null()
-        && dist(a, b) >= 1.0f64
-        && wall_operation(&mut edit, &[w], Some([a, b]), false, preview, ctx);
+    unsafe { native_wall_motion(p, motion, WallGroup::One(w), preview, ctx) }
 }
 
+/// # Safety
+/// Lend the plan exclusively for the edit. The wall is an identity only.
 #[no_mangle]
-pub unsafe extern "C" fn move_wall(p: *mut Json, mut w: *mut Json, a: V, b: V) -> bool {
-    if w.is_null() || dist(a, b) < 1.0f64 {
-        return false;
-    }
-    let delta: V = sub(a, pt(w, c"a".as_ptr().cast_mut()));
-    if dist(sub(b, pt(w, c"b".as_ptr().cast_mut())), delta) < 1e-07f64 {
-        return transform_walls(
-            p,
-            &raw mut w,
-            1,
-            Transform {
-                delta: delta,
-                ..Default::default()
-            },
-            None,
-            null_mut::<c_void>(),
-        );
-    }
-    return stretch_wall(p, w, a, b, true, None, null_mut::<c_void>());
-}
-
-unsafe fn wall_selection(
-    t: Transform,
-    preview: Option<WallPreview>,
-    ctx: *mut c_void,
-    paste: bool,
-) -> bool {
-    let mut items: Vec<*mut Json> = Vec::new();
-    for i in 0..selection_count() {
-        let w: *mut Json = selected_at(i);
-        if !get(w, key(c"a")).is_null()
-            && !get(w, key(c"thickness")).is_null()
-            && get(w, key(c"n")).is_null()
-        {
-            items.push(w);
+pub unsafe extern "C" fn move_wall(p: *mut Json, w: *mut Json, a: V, b: V) -> bool {
+    on_editor_thread()
+        && !p.is_null()
+        && unsafe {
+            reposition_wall(
+                PlanEdit::from_raw(p),
+                PlanRef::from_raw(scene_library().data),
+                w,
+                a,
+                b,
+            )
         }
-    }
-    let mut edit: WallEdit = WallEdit {
-        p: plan(),
-        motion: t,
-        merge: true,
-        selection: true,
-        ..Default::default()
-    };
-    return wall_operation(&mut edit, &items, None, paste, preview, ctx);
 }
 
+/// # Safety
+/// Lend the active drawing for editing on its owner thread, or supply a
+/// valid callback and context for the duration of a read-only preview.
 #[no_mangle]
 pub unsafe extern "C" fn shift_walls(
     t: Transform,
     preview: Option<WallPreview>,
     ctx: *mut c_void,
 ) -> bool {
-    return wall_selection(t, preview, ctx, false);
+    unsafe {
+        native_wall_motion(
+            plan(),
+            WallMotion::Transform(t),
+            WallGroup::Selected,
+            preview,
+            ctx,
+        )
+    }
 }
 
+/// # Safety
+/// Lend the active drawing exclusively after a paste.
 #[no_mangle]
 pub unsafe extern "C" fn merge_pasted_walls() {
-    wall_selection(Transform::default(), None, null_mut::<c_void>(), true);
+    unsafe {
+        native_wall_motion(
+            plan(),
+            WallMotion::Paste,
+            WallGroup::Selected,
+            None,
+            null_mut(),
+        )
+    };
 }
 
 unsafe fn end_limit(w: *mut Json) -> f64 {
@@ -1728,32 +1919,15 @@ pub unsafe extern "C" fn near_corner(hit: *mut *mut Json, pos: V) -> i32 {
 mod tests {
     use super::*;
 
-    struct Plan(*mut Json);
-
-    impl Plan {
-        fn new(source: &str) -> Self {
-            let root = unsafe { parse(source.as_ptr().cast_mut().cast(), source.len()) };
-            assert!(!root.is_null());
-            Self(root)
-        }
-    }
-
-    impl Drop for Plan {
-        fn drop(&mut self) {
-            unsafe { crate::drop(self.0) }
-        }
-    }
-
-    /// A distinct wall handle. The index code never reads through it.
-    fn handle(i: usize) -> *mut Json {
-        (0x1000 + i * 0x10) as *mut Json
+    fn parse_plan(source: &str) -> json::Owned {
+        json::Owned::from_bytes(source.as_bytes()).unwrap()
     }
 
     fn edit(lines: &[[f64; 4]]) -> WallEdit {
         let mut e = WallEdit::default();
         for (i, l) in lines.iter().enumerate() {
             e.segments.push(SegmentEdit {
-                wall: handle(i),
+                row: Some(i as i32),
                 id: format!("w{i}").into_bytes(),
                 was: [v(l[0], l[1]), v(l[2], l[3])],
                 ..Default::default()
@@ -1813,7 +1987,7 @@ mod tests {
         e.segments[0].level = b"upper".to_vec();
         assert!(contacts(&mut e, 1, v(0.0, 0.0)).is_empty());
         e.segments[0].level.clear();
-        e.segments[0].wall = null_mut();
+        e.segments[0].row = None;
         assert!(contacts(&mut e, 1, v(0.0, 0.0)).is_empty());
     }
 
@@ -1834,7 +2008,7 @@ mod tests {
             delta: v(0.0, 10.0),
             ..Default::default()
         };
-        assert_eq!(e.request(&[handle(0)], None), (true, 1));
+        assert_eq!(e.request(&[0], None), (true, 1));
         assert!(e.resolve_joints(false));
         assert!(near(e.segments[0].to[0], v(0.0, 10.0)));
         assert!(near(e.segments[0].to[1], v(100.0, 10.0)));
@@ -1847,8 +2021,8 @@ mod tests {
     fn request_rejects_ends_that_are_not_finite() {
         let mut e = edit(&[[0.0, 0.0, 100.0, 0.0]]);
         let ends = [v(0.0, f64::NAN), v(100.0, 0.0)];
-        assert_eq!(e.request(&[handle(0)], Some(ends)), (false, 1));
-        assert_eq!(e.request(&[handle(7)], Some(ends)), (true, 0));
+        assert_eq!(e.request(&[0], Some(ends)), (false, 1));
+        assert_eq!(e.request(&[7], Some(ends)), (true, 0));
     }
 
     #[test]
@@ -1935,33 +2109,29 @@ mod tests {
 
     #[test]
     fn refit_keeps_an_opening_clear_of_a_tee() {
-        let plan = Plan::new(&format!(
+        let mut plan = parse_plan(&format!(
             r#"{{"walls":[{},{}],"openings":[{},{}]}}"#,
             wall("w1", (0.0, 0.0), (200.0, 0.0)),
             wall("w2", (100.0, 0.0), (100.0, 80.0)),
             opening("o1", "w1", 95.0),
             opening("o2", "gone", 10.0),
         ));
-        unsafe {
-            refit_openings(plan.0);
-            let ops = get(plan.0, key(c"openings"));
-            assert_eq!(count(ops), 1);
-            assert_eq!(name(id(at(ops, 0))), b"o1");
-            assert!((num(at(ops, 0), key(c"offset")) - 81.0).abs() < 1e-9);
-            assert!((num(at(ops, 0), key(c"width")) - 30.0).abs() < 1e-9);
-        }
+        refit_wall_openings(plan.edit());
+        let ops = plan.view().field(c"openings");
+        assert_eq!(ops.count(), 1);
+        assert_eq!(ops.at(0).id(), c"o1");
+        assert!((ops.at(0).num(c"offset") - 81.).abs() < 1e-9);
+        assert!((ops.at(0).num(c"width") - 30.).abs() < 1e-9);
     }
 
     #[test]
     fn refit_drops_openings_when_no_wall_is_left() {
-        let plan = Plan::new(&format!(
+        let mut plan = parse_plan(&format!(
             r#"{{"walls":[],"openings":[{},{}]}}"#,
             opening("o1", "w1", 95.0),
             opening("o2", "w1", 10.0),
         ));
-        unsafe {
-            refit_openings(plan.0);
-            assert_eq!(count(get(plan.0, key(c"openings"))), 0);
-        }
+        refit_wall_openings(plan.edit());
+        assert_eq!(plan.view().field(c"openings").count(), 0);
     }
 }
