@@ -2177,33 +2177,34 @@ pub unsafe extern "C" fn view_command(cmd: i32) -> bool {
                 tile_views(cmd);
             }
             VIEW_TAB_PICKER => {
-                let menu = CreatePopupMenu();
-                if menu.is_null() {
+                let Some(menu) = ToolMenu::new() else {
                     return true;
-                }
+                };
                 let choices = book.choices();
                 for (i, (slot, _)) in choices.iter().enumerate() {
                     let mut name = [0; 576];
                     let mut escaped = [0; 1152];
                     window_caption(*slot, &mut name);
                     write_menu_label(&mut escaped, &name);
-                    AppendMenuW(
-                        menu,
-                        if *slot == view_active() { 8 } else { 0 },
-                        (VIEW_FIRST + i as i32) as u64,
-                        escaped.as_mut_ptr(),
+                    menu.checked_command(
+                        VIEW_FIRST + i as i32,
+                        &escaped,
+                        true,
+                        *slot == view_active(),
                     );
                 }
-                let mut area: tagRECT = tagRECT::default();
-                GetWindowRect(app().view_list.get(), &raw mut area);
-                let selected: i32 = native_popup(
-                    menu,
-                    ((256 | 2) | 8) as u32,
-                    area.right,
-                    area.bottom,
+                let mut area = tagRECT::default();
+                if GetWindowRect(app().view_list.get(), &mut area) == 0 {
+                    return true;
+                }
+                let selected = menu.choose_at(
                     app().main.get(),
+                    tagPOINT {
+                        x: area.right,
+                        y: area.bottom,
+                    },
+                    MenuPlacement::RightAligned,
                 );
-                DestroyMenu(menu);
                 if let Some((slot, view)) = selected
                     .checked_sub(VIEW_FIRST)
                     .and_then(|index| choices.get(index as usize))
@@ -2327,103 +2328,64 @@ pub unsafe extern "C" fn view_shortcut(key: i32, ctrl: bool, shift: bool, alt: b
     return (cmd >= VIEW_SWAP && cmd <= VIEW_CLOSE_ALL && (view_command(cmd) as i32) != 0);
 }
 
-unsafe fn menu_line(m: *mut c_void, cmd: i32, text0: *mut u16, enabled: bool, checked: bool) {
-    AppendMenuW(
-        m,
-        ((0 | (if (enabled as i32) != 0 { 0 } else { 1 }))
-            | (if (checked as i32) != 0 { 8 } else { 0 })) as u32,
-        cmd as u64,
-        text0,
-    );
+fn tiling_choices(tile: i32, tiled: bool) -> [(i32, &'static [u16], bool); 3] {
+    [
+        (VIEW_TABS, wide_str!("Tab Windows"), !tiled),
+        (
+            VIEW_HORIZONTAL,
+            wide_str!("Tile Horizontally"),
+            tile == VIEW_HORIZONTAL,
+        ),
+        (
+            VIEW_VERTICAL,
+            wide_str!("Tile Vertically\tShift+F6"),
+            tile == VIEW_VERTICAL,
+        ),
+    ]
 }
 
-unsafe fn tile_menu(m: *mut c_void) {
-    let book = BOOK.with(Rc::clone);
-    menu_line(
-        m,
-        VIEW_TABS,
-        wide_ptr!("Tab Windows"),
-        true,
-        !app().tiled.get(),
-    );
-    menu_line(
-        m,
-        VIEW_HORIZONTAL,
-        wide_ptr!("Tile Horizontally"),
-        true,
-        book.tile.get() == VIEW_HORIZONTAL,
-    );
-    menu_line(
-        m,
-        VIEW_VERTICAL,
-        wide_ptr!("Tile Vertically\tShift+F6"),
-        true,
-        book.tile.get() == VIEW_VERTICAL,
-    );
-}
-
+/// # Safety
+/// The native owner supplies a live editable window menu on the editor
+/// thread. The active camera and drawing are readable during caption lookup.
 #[no_mangle]
 pub unsafe extern "C" fn view_menu(m: *mut c_void, first: i32) {
+    if !editor_available() || m.is_null() || first < 0 {
+        return;
+    }
     let book = BOOK.with(Rc::clone);
-    while GetMenuItemCount(m) > first {
-        DeleteMenu(m, first as u32, 1024u32);
-    }
-    let many: bool = book.tabs.get().n > 1;
-    {
-        let mut i: i32 = VIEW_SWAP;
-        while i <= VIEW_PREVIOUS {
-            EnableMenuItem(
-                m,
-                i as u32,
-                (0 | (if (many as i32) != 0 { 0 } else { 1 })) as u32,
-            );
-            i += 1;
-        }
-    }
-    CheckMenuItem(
-        m,
-        VIEW_TABS as u32,
-        (if !app().tiled.get() { 8 } else { 0 }) as u32,
-    );
-    CheckMenuItem(
-        m,
-        VIEW_HORIZONTAL as u32,
-        (if book.tile.get() == VIEW_HORIZONTAL {
-            8
-        } else {
-            0
-        }) as u32,
-    );
-    CheckMenuItem(
-        m,
-        VIEW_VERTICAL as u32,
-        (if book.tile.get() == VIEW_VERTICAL {
-            8
-        } else {
-            0
-        }) as u32,
-    );
-    AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
-    {
-        let mut i: i32 = 0;
-        while i < book.tabs.get().n && i < 8 {
-            {
-                let mut title: [u16; 784] = [0; 784];
-                title[..5].copy_from_slice(&[38, u16::from(b'1') + i as u16, 32, 32, 32]);
-                let label = view_label(book.tabs.get().order[i as usize]);
-                write_menu_label(&mut title[5..], &label);
-                menu_line(
-                    m,
-                    VIEW_FIRST + i,
-                    &raw mut title as *mut u16,
-                    true,
-                    i == current_index(),
-                );
+    let choices = book.choices();
+    let active = current_index();
+    let tiling = tiling_choices(book.tile.get(), app().tiled.get());
+    let titles: Vec<_> = choices
+        .iter()
+        .take(8)
+        .enumerate()
+        .map(|(i, (slot, _))| {
+            let mut title = [0; 784];
+            title[..5].copy_from_slice(&[38, u16::from(b'1') + i as u16, 32, 32, 32]);
+            let label = unsafe { view_label(*slot) };
+            write_menu_label(&mut title[5..], &label);
+            title
+        })
+        .collect();
+    unsafe {
+        MenuEntries::with_native(m, |menu| {
+            if !menu.truncate(first) {
+                return;
             }
-            i += 1;
-        }
-    }
-    menu_line(m, VIEW_MORE, wide_ptr!("More Windows..."), true, false);
+            for id in VIEW_SWAP..=VIEW_PREVIOUS {
+                menu.enable(id, choices.len() > 1);
+            }
+            for (id, _, checked) in tiling {
+                menu.check(id, checked);
+            }
+            menu.separator();
+            for (i, title) in titles.iter().enumerate() {
+                menu.checked_command(VIEW_FIRST + i as i32, title, true, i as i32 == active);
+            }
+            menu.command(VIEW_MORE, wide_str!("More Windows..."), true);
+        })
+    };
 }
 
 unsafe fn view_popup(slot: i32, screen: tagPOINT) {
@@ -2431,49 +2393,30 @@ unsafe fn view_popup(slot: i32, screen: tagPOINT) {
     let Some(target) = book.target(slot) else {
         return;
     };
-    let Some(menu) = ToolMenu::new() else { return };
-    let m = menu.raw();
-    menu_line(m, VIEW_RENAME, wide_ptr!("Rename View..."), true, false);
-    menu_line(
-        m,
-        VIEW_CLOSE,
-        wide_ptr!("Close View\tCtrl+W"),
-        slot != 0,
-        false,
-    );
-    menu_line(
-        m,
+    let Some(menu) = ToolMenu::new() else {
+        return;
+    };
+    let count = book.tabs.get().n;
+    menu.command(VIEW_RENAME, wide_str!("Rename View..."), true);
+    menu.command(VIEW_CLOSE, wide_str!("Close View\tCtrl+W"), slot != 0);
+    menu.command(
         VIEW_CLOSE_OTHERS,
-        wide_ptr!("Close All But This"),
-        book.tabs.get().n > (if slot != 0 { 2 } else { 1 }),
-        false,
+        wide_str!("Close All But This"),
+        count > if slot != 0 { 2 } else { 1 },
     );
-    menu_line(
-        m,
+    menu.command(
         VIEW_CLOSE_3D,
-        wide_ptr!("Close All 3D Views"),
+        wide_str!("Close All 3D Views"),
         view_has_3d(),
-        false,
     );
-    menu_line(
-        m,
-        VIEW_CLOSE_ALL,
-        wide_ptr!("Close All Views"),
-        book.tabs.get().n > 1,
-        false,
-    );
-    AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
-    tile_menu(m);
-    AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
-    menu_line(
-        m,
-        VIEW_PROJECT,
-        wide_ptr!("Show in Project Browser"),
-        true,
-        false,
-    );
-    let cmd: i32 = native_popup(m, (256 | 2) as u32, screen.x, screen.y, app().main.get());
-    std::mem::drop(menu);
+    menu.command(VIEW_CLOSE_ALL, wide_str!("Close All Views"), count > 1);
+    menu.separator();
+    for (id, label, checked) in tiling_choices(book.tile.get(), app().tiled.get()) {
+        menu.checked_command(id, label, true, checked);
+    }
+    menu.separator();
+    menu.command(VIEW_PROJECT, wide_str!("Show in Project Browser"), true);
+    let cmd = unsafe { menu.choose(app().main.get(), screen) };
     if !target.current(&book) {
         return;
     }

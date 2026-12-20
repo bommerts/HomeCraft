@@ -924,41 +924,24 @@ pub unsafe extern "C" fn dock_input(m: *mut tagMSG) -> bool {
 unsafe fn window_menu(f: Frame, p: i32, screen: tagPOINT) {
     let dock = DOCK.with(Rc::clone);
     let ticket = dock.generation.get();
-    let menu = CreatePopupMenu();
-    if menu.is_null() {
+    let Some(menu) = ToolMenu::new() else {
         return;
-    }
-    AppendMenuW(
-        menu,
-        (0 | (if f.side != 0 { 0 } else { (8 | 1) })) as u32,
-        1u64,
-        wide_ptr!("Dock Left"),
-    );
-    AppendMenuW(
-        menu,
-        (0 | (if f.side != 0 { (8 | 1) } else { 0 })) as u32,
-        2u64,
-        wide_ptr!("Dock Right"),
-    );
-    AppendMenuW(
-        menu,
-        (0 | (if (f.rail as i32) != 0 { 8 } else { 0 })) as u32,
-        3u64,
-        wide_ptr!("Auto Hide"),
-    );
-    AppendMenuW(menu, 2048u32, 0u64, null_mut::<u16>());
+    };
+    menu.checked_command(1, wide_str!("Dock Left"), f.side != 0, f.side == 0);
+    menu.checked_command(2, wide_str!("Dock Right"), f.side == 0, f.side != 0);
+    menu.checked_command(3, wide_str!("Auto Hide"), true, f.rail);
+    menu.separator();
     if f.n > 1 {
-        AppendMenuW(menu, 0u32, 6u64, wide_ptr!("Split Above"));
-        AppendMenuW(menu, 0u32, 7u64, wide_ptr!("Split Below"));
+        menu.command(6, wide_str!("Split Above"), true);
+        menu.command(7, wide_str!("Split Below"), true);
     }
     if dock.read(|layout| groups_at(layout, f.side).count()) > 1 {
-        AppendMenuW(menu, 0u32, 8u64, wide_ptr!("Group with Other Tabs"));
+        menu.command(8, wide_str!("Group with Other Tabs"), true);
     }
-    AppendMenuW(menu, 0u32, 4u64, wide_ptr!("Close"));
-    AppendMenuW(menu, 2048u32, 0u64, null_mut::<u16>());
-    AppendMenuW(menu, 0u32, 5u64, wide_ptr!("Restore Side Windows"));
-    let cmd: i32 = native_popup(menu, (256 | 2) as u32, screen.x, screen.y, app().main.get());
-    DestroyMenu(menu);
+    menu.command(4, wide_str!("Close"), true);
+    menu.separator();
+    menu.command(5, wide_str!("Restore Side Windows"), true);
+    let cmd = unsafe { menu.choose(app().main.get(), screen) };
     if cmd == 0 || !dock.interactive() || dock.frame(ticket, |now| f.matches(now)).is_none() {
         return;
     }

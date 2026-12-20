@@ -14212,6 +14212,40 @@ static bool menu_enabled(int cmd) {
     CHECK(state != (UINT)-1);
     return !(state & (MF_GRAYED | MF_DISABLED));
 }
+static void switch_context_selection(void) {
+    select_one(at(get(plan(), "walls"), 1));
+}
+static void context_commands(void) {
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    app.zoom = 1;
+    app.center = v(app.width * .5, app.height * .5);
+    Json *wall = wall_add(plan(), level_id(), v(40, 80), v(300, 80), 6, "wall");
+    Json *other = wall_add(plan(), level_id(), v(40, 180), v(300, 180), 6, "wall");
+    CHECK(wall && other);
+    changed(true);
+    select_one(wall);
+    for (int pass = 0; pass < 2; pass++) {
+        MSG msg;
+        CHECK(!PeekMessageW(&msg, app.main, WM_COMMAND, WM_COMMAND, PM_NOREMOVE));
+        if (pass)
+            before_popup_answer = switch_context_selection;
+        expect_popup(L"Rotate 90");
+        SendMessageW(app.canvas, WM_MOUSEMOVE, 0, MAKELPARAM(150, 80));
+        SendMessageW(app.canvas, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(150, 80));
+        SendMessageW(app.canvas, WM_RBUTTONUP, 0, MAKELPARAM(150, 80));
+        CHECK(!popup_action && !before_popup_answer && !GetCapture());
+        if (pass) {
+            CHECK(app.sel == other && !PeekMessageW(&msg, app.main, WM_COMMAND, WM_COMMAND, PM_REMOVE));
+        } else {
+            CHECK(app.sel == wall && PeekMessageW(&msg, app.main, WM_COMMAND, WM_COMMAND, PM_REMOVE));
+            CHECK(msg.wParam == ROTATE_ITEM);
+        }
+    }
+    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
 static void plan_menu_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -16576,6 +16610,7 @@ int main(int argc, char **argv) {
     RUN_TEST(gable_commands());
     RUN_TEST(stairwell_commands());
     RUN_TEST(landscape_commands());
+    RUN_TEST(context_commands());
     RUN_TEST(plan_menu_commands());
     RUN_TEST(cabinet_placement_commands());
     RUN_TEST(corner_trim_commands());

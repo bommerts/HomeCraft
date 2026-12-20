@@ -4311,108 +4311,70 @@ unsafe fn context_click() {
             app().context_selection.set(true);
         }
     }
+    let Some(target) = PropertyMark::capture() else {
+        return;
+    };
     update_ui();
     redraw();
-    if (is(
-        app().prefs.get(),
-        c"contextMenus".as_ptr().cast_mut(),
-        c"off".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (!hit.is_null()
-            && !already_selected
-            && (is(
-                app().prefs.get(),
-                c"contextMenus".as_ptr().cast_mut(),
-                c"twice".as_ptr().cast_mut(),
-            ) as i32)
-                != 0)
-    {
+    if !target.current() {
+        return;
+    }
+    let mode = PlanRef::from_raw(app().prefs.get()).text(c"contextMenus");
+    if mode == c"off" || !hit.is_null() && !already_selected && mode == c"twice" {
         update_ui();
         return;
     }
-    let menu: *mut c_void = CreatePopupMenu();
+    let Some(menu) = ToolMenu::new() else {
+        return;
+    };
     if !hit.is_null() && !app().sel.get().is_null() {
-        edit_context(menu);
-        AppendMenuW(menu, 2048u32, 0u64, null_mut::<u16>());
-        AppendMenuW(
-            menu,
-            (0 | (if (can_copy_items(COPY_ITEM) as i32) != 0 {
-                0
-            } else {
-                1
-            })) as u32,
-            COPY_ITEM as u64,
-            wide_ptr!("Copy"),
-        );
-        AppendMenuW(
-            menu,
-            (0 | (if (can_rotate_items() as i32) != 0 {
-                0
-            } else {
-                1
-            })) as u32,
-            ROTATE_ITEM as u64,
-            wide_ptr!("Rotate 90°"),
-        );
-        if is(
-            app().sel.get(),
-            c"kind".as_ptr().cast_mut(),
-            c"text".as_ptr().cast_mut(),
-        ) {
-            AppendMenuW(menu, 0u32, NOTE_ADD_LEADER as u64, wide_ptr!("Add Leader"));
+        editing_commands(&menu);
+        menu.separator();
+        menu.command(COPY_ITEM, wide_str!("Copy"), can_copy_items(COPY_ITEM));
+        menu.command(ROTATE_ITEM, wide_str!("Rotate 90°"), can_rotate_items());
+        if PlanRef::from_raw(app().sel.get()).is(c"kind", c"text") {
+            menu.command(NOTE_ADD_LEADER, wide_str!("Add Leader"), true);
         }
     } else {
-        AppendMenuW(menu, 0u32, FIT as u64, wide_ptr!("Fill Window\tF6"));
-        AppendMenuW(
-            menu,
-            0u32,
-            FIT_BUILDING as u64,
-            wide_ptr!("Fill Window Building Only"),
-        );
-        AppendMenuW(
-            menu,
-            (0 | (if app().zoom_count.get() != 0 { 0 } else { 1 })) as u32,
-            ZOOM_BACK as u64,
-            wide_ptr!("Undo Zoom"),
+        menu.command(FIT, wide_str!("Fill Window\tF6"), true);
+        menu.command(FIT_BUILDING, wide_str!("Fill Window Building Only"), true);
+        menu.command(
+            ZOOM_BACK,
+            wide_str!("Undo Zoom"),
+            app().zoom_count.get() != 0,
         );
     }
     if room_at(app().faces.as_ptr(), app().mouse.get()) >= 0 {
-        AppendMenuW(
-            menu,
-            0u32,
-            DIM_AUTO_ROOM as u64,
-            wide_ptr!("Auto Room Dimensions"),
-        );
-        let rooms: *mut c_void = CreatePopupMenu();
-        let types: *mut Json = room_types();
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(types) {
-                {
-                    if i >= WALL_TYPES - ROOM_TYPES {
-                        break 'cycle1;
-                    }
-                    let mut label: [u16; 128] = [0; 128];
-                    write_wide(&mut label, PlanRef::from_raw(at(types, i)).text(c"label"));
-                    AppendMenuW(
-                        rooms,
-                        0u32,
-                        (ROOM_TYPES + i) as u64,
-                        &raw mut label as *mut u16,
-                    );
-                }
-                i += 1;
+        menu.command(DIM_AUTO_ROOM, wide_str!("Auto Room Dimensions"), true);
+        if let Some(rooms) = ToolMenu::new() {
+            let types = available_room_types(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+            );
+            for (i, entry) in types
+                .view()
+                .children()
+                .take((WALL_TYPES - ROOM_TYPES) as usize)
+                .enumerate()
+            {
+                let mut label = [0; 128];
+                write_wide(&mut label, entry.text(c"label"));
+                rooms.command(ROOM_TYPES + i as i32, &label, true);
             }
+            menu.submenu(rooms, wide_str!("Room Type"));
         }
-        drop(types);
-        AppendMenuW(menu, 16u32, rooms as u64, wide_ptr!("Room Type"));
     }
-    let mut p: tagPOINT = tagPOINT::default();
-    GetCursorPos(&raw mut p);
-    native_popup(menu, 2u32, p.x, p.y, app().main.get());
-    DestroyMenu(menu);
-    return;
+    let mut p = tagPOINT::default();
+    let owner = app().main.get();
+    if GetCursorPos(&mut p) == 0 || !target.current() {
+        return;
+    }
+    let cmd = menu.choose(owner, p);
+    // Keep asynchronous WM_COMMAND delivery, but never post an action
+    // chosen for a selection retired by the popup's nested message loop.
+    if cmd > 0 && target.current() && owner == app().main.get() {
+        PostMessageW(owner, 273, cmd as u64, 0);
+    }
 }
 
 /* A right press stays undecided until it moves past the tool's drag threshold.

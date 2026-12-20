@@ -754,7 +754,7 @@ fn resolved_type(rows: &mut PlanEdit, key: &CStr, base: PlanRef, changes: PlanRe
     rows.append_owned(row);
 }
 
-fn available_room_types(library: PlanRef, drawing: PlanRef) -> json::Owned {
+pub(crate) fn available_room_types(library: PlanRef, drawing: PlanRef) -> json::Owned {
     let mut result = json::Owned::empty_array();
     let mut rows = result.edit();
     let profiles = RoomProfiles::new(library, library, drawing);

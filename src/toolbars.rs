@@ -789,23 +789,31 @@ pub extern "C" fn toolbar_sizes() -> *mut Json {
     toolbar_choices().into_raw()
 }
 
-unsafe fn append_setting(m: *mut c_void, code: i32, label: *mut u16, active: bool) {
-    AppendMenuW(
-        m,
-        (0 | (if (active as i32) != 0 { 8 } else { 0 })) as u32,
-        code as u64,
-        label,
-    );
+// A detached menu belongs to this thread. After attachment Windows
+// owns it. Only borrow the entries of a menu already owned by Windows.
+pub(crate) struct MenuEntries(std::ptr::NonNull<c_void>);
+pub(crate) struct ToolMenu(MenuEntries);
+
+impl std::ops::Deref for ToolMenu {
+    type Target = MenuEntries;
+    fn deref(&self) -> &MenuEntries {
+        &self.0
+    }
 }
 
-// An uninserted popup always belongs to this thread, including on an
-// early return after a nested menu message. A parent takes it on success.
-pub(crate) struct ToolMenu(std::ptr::NonNull<c_void>);
+pub(crate) enum MenuPlacement {
+    Context,
+    RightAligned,
+    Below,
+    Above,
+}
 
 impl ToolMenu {
     pub(crate) fn bar() -> Option<Self> {
         // SAFETY: Windows transfers ownership just as for a popup.
-        std::ptr::NonNull::new(unsafe { CreateMenu() }).map(Self)
+        std::ptr::NonNull::new(unsafe { CreateMenu() })
+            .map(MenuEntries)
+            .map(Self)
     }
 
     pub(crate) fn into_raw(self) -> *mut c_void {
@@ -816,7 +824,78 @@ impl ToolMenu {
 
     pub(crate) fn new() -> Option<Self> {
         // SAFETY: no inputs. Windows transfers ownership of a new menu.
-        std::ptr::NonNull::new(unsafe { CreatePopupMenu() }).map(Self)
+        std::ptr::NonNull::new(unsafe { CreatePopupMenu() })
+            .map(MenuEntries)
+            .map(Self)
+    }
+
+    /// # Safety
+    /// The owner window must be live on this thread. The popup runs a
+    /// nested message loop. Recheck the target before using the reply.
+    pub(crate) unsafe fn choose(self, owner: *mut c_void, point: tagPOINT) -> i32 {
+        unsafe { self.choose_at(owner, point, MenuPlacement::Context) }
+    }
+
+    /// # Safety
+    /// Same live owner and nested dispatch rules as choose.
+    pub(crate) unsafe fn choose_at(
+        self,
+        owner: *mut c_void,
+        point: tagPOINT,
+        placement: MenuPlacement,
+    ) -> i32 {
+        let alignment = match placement {
+            MenuPlacement::Context => 2,
+            MenuPlacement::RightAligned => 2 | 8,
+            MenuPlacement::Below => 0,
+            MenuPlacement::Above => 32,
+        };
+        unsafe { native_popup(self.raw(), 256 | alignment, point.x, point.y, owner) }
+    }
+}
+
+impl MenuEntries {
+    /// # Safety
+    /// The caller keeps this menu live and editable on its owning thread
+    /// throughout the callback. The borrow cannot escape the callback.
+    pub(crate) unsafe fn with_native(m: *mut c_void, edit: impl FnOnce(&Self)) {
+        if let Some(handle) = std::ptr::NonNull::new(m) {
+            edit(&Self(handle));
+        }
+    }
+
+    pub(crate) fn truncate(&self, first: i32) -> bool {
+        if first < 0 {
+            return false;
+        }
+        loop {
+            // SAFETY: this menu is borrowed for editing. Delete only
+            // existing positions and stop immediately on a native failure.
+            let count = unsafe { GetMenuItemCount(self.raw()) };
+            if count < 0 {
+                return false;
+            }
+            if count <= first {
+                return true;
+            }
+            if unsafe { DeleteMenu(self.raw(), first as u32, 1024) } == 0 {
+                return false;
+            }
+        }
+    }
+
+    pub(crate) fn enable(&self, id: i32, enabled: bool) {
+        // SAFETY: these commands change flags by numeric ID only.
+        unsafe {
+            EnableMenuItem(self.raw(), id as u32, u32::from(!enabled));
+        }
+    }
+
+    pub(crate) fn check(&self, id: i32, checked: bool) {
+        // SAFETY: this only changes the check mark for an existing ID.
+        unsafe {
+            CheckMenuItem(self.raw(), id as u32, 8 * u32::from(checked));
+        }
     }
 
     pub(crate) fn raw(&self) -> *mut c_void {
@@ -855,30 +934,35 @@ impl ToolMenu {
         unsafe { AppendMenuW(self.raw(), flags, id as u64, label.as_ptr().cast_mut()) != 0 }
     }
 
-    pub(crate) fn submenu(&self, child: Self, label: &[u16]) -> bool {
-        if label.contains(&0) {
-            // SAFETY: both menus are uniquely owned. The parent takes
-            // ownership only after a successful append.
-            unsafe { child.attach(self.raw(), 0, label.as_ptr().cast_mut()) }
-        } else {
-            false
-        }
+    pub(crate) fn submenu(&self, child: ToolMenu, label: &[u16]) -> bool {
+        self.checked_submenu(child, label, true, false)
     }
 
-    /// # Safety
-    /// The owner window must be live on this thread. The popup runs a
-    /// nested message loop. Recheck the target before using the reply.
-    pub(crate) unsafe fn choose(self, owner: *mut c_void, point: tagPOINT) -> i32 {
-        unsafe { native_popup(self.raw(), 256 | 2, point.x, point.y, owner) }
-    }
-
-    /// # Safety
-    /// Supply a live parent on this thread, and a terminated label.
-    unsafe fn attach(self, parent: *mut c_void, flags: u32, label: *mut u16) -> bool {
-        if unsafe { AppendMenuW(parent, flags | 16, self.raw() as u64, label) } == 0 {
+    fn checked_submenu(
+        &self,
+        child: ToolMenu,
+        label: &[u16],
+        enabled: bool,
+        checked: bool,
+    ) -> bool {
+        if !label.contains(&0) {
             return false;
         }
-        self.into_raw();
+        let flags = 16 | u32::from(!enabled) | (8 * u32::from(checked));
+        // SAFETY: the parent borrows a terminated label and takes the
+        // owned child only on success. On failure the child drops here.
+        if unsafe {
+            AppendMenuW(
+                self.raw(),
+                flags,
+                child.raw() as u64,
+                label.as_ptr().cast_mut(),
+            )
+        } == 0
+        {
+            return false;
+        }
+        child.into_raw();
         true
     }
 }
@@ -922,11 +1006,6 @@ pub unsafe extern "C" fn tools_menu(m: *mut c_void) {
     if m.is_null() || !editor_available() {
         return;
     }
-    while GetMenuItemCount(m) > 0 {
-        if DeleteMenu(m, 0, 1024) == 0 {
-            return;
-        }
-    }
     let library = PlanRef::from_raw(scene_library().data);
     let prefs = PlanRef::from_raw(app().prefs.get());
     let layout = ToolbarLayout::current(library, prefs);
@@ -948,36 +1027,40 @@ pub unsafe extern "C" fn tools_menu(m: *mut c_void) {
         .field(&layout.key)
         .count()
         > 0;
-    for (i, (mut label, checked)) in configs.into_iter().enumerate() {
-        append_setting(m, BAR_CONFIG + i as i32, label.as_mut_ptr(), checked);
-    }
-    AppendMenuW(m, 2048, 0, null_mut());
-    append_setting(m, BAR_PALETTE, wide_ptr!("Child Tool Palette"), !dropdown);
-    append_setting(m, BAR_DROPDOWN, wide_ptr!("Drop Down"), dropdown);
-    if let Some(size) = ToolMenu::new() {
-        for (i, n) in SIZES.into_iter().enumerate() {
-            let mut text = [0; 32];
-            append_wide(&mut text, &format!("{n} px"));
-            append_setting(
-                size.raw(),
-                BAR_SIZE + i as i32,
-                text.as_mut_ptr(),
-                n == pixels,
+    // SAFETY: the native caller owns the menu. All preference and
+    // catalog data has been copied before publishing the entries.
+    unsafe {
+        MenuEntries::with_native(m, |menu| {
+            if !menu.truncate(0) {
+                return;
+            }
+            for (i, (label, checked)) in configs.iter().enumerate() {
+                menu.checked_command(BAR_CONFIG + i as i32, label, true, *checked);
+            }
+            menu.separator();
+            menu.checked_command(
+                BAR_PALETTE,
+                wide_str!("Child Tool Palette"),
+                true,
+                !dropdown,
             );
-        }
-        size.attach(m, 0, wide_ptr!("Button Size"));
-    }
-    AppendMenuW(m, 2048, 0, null_mut());
-    for (i, (mut label, checked)) in sections.into_iter().enumerate() {
-        append_setting(m, BAR_TOGGLE + i as i32, label.as_mut_ptr(), checked);
-    }
-    AppendMenuW(m, 2048, 0, null_mut());
-    AppendMenuW(
-        m,
-        u32::from(!arranged),
-        BAR_RESET as u64,
-        wide_ptr!("Reset Toolbar Positions"),
-    );
+            menu.checked_command(BAR_DROPDOWN, wide_str!("Drop Down"), true, dropdown);
+            if let Some(size) = ToolMenu::new() {
+                for (i, n) in SIZES.into_iter().enumerate() {
+                    let mut text = [0; 32];
+                    append_wide(&mut text, &format!("{n} px"));
+                    size.checked_command(BAR_SIZE + i as i32, &text, true, n == pixels);
+                }
+                menu.submenu(size, wide_str!("Button Size"));
+            }
+            menu.separator();
+            for (i, (label, checked)) in sections.iter().enumerate() {
+                menu.checked_command(BAR_TOGGLE + i as i32, label, true, *checked);
+            }
+            menu.separator();
+            menu.command(BAR_RESET, wide_str!("Reset Toolbar Positions"), arranged);
+        })
+    };
 }
 
 unsafe fn changed_bars() {
@@ -1441,10 +1524,7 @@ impl EditButton {
         for (cmd, label) in children {
             let mut title = [0; 512];
             write_wide(&mut title, label);
-            // SAFETY: the local menu owns a copy of this terminated label.
-            unsafe {
-                AppendMenuW(menu.raw(), 0, *cmd as u64, title.as_mut_ptr());
-            }
+            menu.command(*cmd, &title, true);
         }
         Some(menu)
     }
@@ -1513,21 +1593,29 @@ pub unsafe extern "C" fn edit_context(m: *mut c_void) {
     if m.is_null() || !editor_available() {
         return;
     }
-    let list = current_edit_buttons();
+    let list = unsafe { current_edit_buttons() };
+    unsafe { MenuEntries::with_native(m, |menu| edit_commands(menu, &list)) };
+}
+
+pub(crate) unsafe fn editing_commands(menu: &MenuEntries) {
+    let list = unsafe { current_edit_buttons() };
+    edit_commands(menu, &list);
+}
+
+fn edit_commands(menu: &MenuEntries, list: &[EditButton]) {
     let mut band = None;
-    for item in list.iter() {
+    for item in list {
         if band.is_some_and(|n| n != item.band) {
-            AppendMenuW(m, 2048, 0, null_mut());
+            menu.separator();
         }
         band = Some(item.band);
-        let mut title = item.title(true);
-        let flags = u32::from(!item.enabled) | 8 * u32::from(item.checked);
+        let title = item.title(true);
         if item.children.is_some() {
-            if let Some(menu) = item.menu() {
-                menu.attach(m, flags, title.as_mut_ptr());
+            if let Some(sub) = item.menu() {
+                menu.checked_submenu(sub, &title, item.enabled, item.checked);
             }
         } else {
-            AppendMenuW(m, flags, item.cmd as u64, title.as_mut_ptr());
+            menu.checked_command(item.cmd, &title, item.enabled, item.checked);
         }
     }
 }
@@ -1568,8 +1656,14 @@ unsafe fn edit_toolbar_command(cmd: i32) -> bool {
         let Some(menu) = entry.menu() else {
             return true;
         };
-        action = native_popup(menu.raw(), 32 | 256, rect.left, rect.top, app().main.get());
-        std::mem::drop(menu);
+        action = menu.choose_at(
+            app().main.get(),
+            tagPOINT {
+                x: rect.left,
+                y: rect.top,
+            },
+            MenuPlacement::Above,
+        );
         if !editing.current(bar, &entries) {
             return true;
         }
@@ -1879,8 +1973,7 @@ unsafe fn bar_context(h: *mut c_void, mut pt: tagPOINT) {
     }
     let Some(menu) = ToolMenu::new() else { return };
     tools_menu(menu.raw());
-    let cmd = native_popup(menu.raw(), 256 | 2, pt.x, pt.y, h);
-    std::mem::drop(menu);
+    let cmd = menu.choose(h, pt);
     if generation == bars.generation.get() {
         run_toolbar(cmd);
     }
@@ -1891,10 +1984,14 @@ unsafe fn family_popup(button: &ToolButton) {
     if button.family.is_none() || !button.current(&bars) {
         return;
     }
-    let children = button.family_view().field(c"children");
+    let children: Vec<_> = button
+        .family_view()
+        .field(c"children")
+        .children()
+        .map(|child| child.as_text().to_owned())
+        .collect();
     let Some(menu) = ToolMenu::new() else { return };
-    for (i, child) in children.children().enumerate() {
-        let key = child.as_text();
+    for (i, key) in children.iter().enumerate() {
         let library = PlanRef::from_raw(scene_library().data);
         let cmd = toolbar_command(library, key);
         let keys = ShortcutMap::new(
@@ -1902,15 +1999,16 @@ unsafe fn family_popup(button: &ToolButton) {
             PlanRef::from_raw(app().prefs.get()),
             shortcut_context(),
         );
-        let mut title = full_label(keys, key, true);
-        let flags = u32::from(!enabled(cmd)) | 8 * u32::from(checked(cmd));
+        let title = full_label(keys, key, true);
+        let active = enabled(cmd);
+        let marked = checked(cmd);
         if !button.current(&bars) {
             return;
         }
-        AppendMenuW(menu.raw(), flags, i as u64 + 1, title.as_mut_ptr());
+        menu.checked_command(i as i32 + 1, &title, active, marked);
     }
-    AppendMenuW(menu.raw(), 2048, 0, null_mut());
-    AppendMenuW(menu.raw(), 0, 1000, wide_ptr!("Default Settings..."));
+    menu.separator();
+    menu.command(1000, wide_str!("Default Settings..."), true);
     let mut rect = tagRECT::default();
     SendMessageW(
         button.bar,
@@ -1922,15 +2020,21 @@ unsafe fn family_popup(button: &ToolButton) {
         return;
     }
     MapWindowPoints(button.bar, null_mut(), (&raw mut rect).cast(), 2);
-    let pos = native_popup(menu.raw(), 256, rect.left, rect.bottom, app().main.get());
-    std::mem::drop(menu);
+    let pos = menu.choose_at(
+        app().main.get(),
+        tagPOINT {
+            x: rect.left,
+            y: rect.bottom,
+        },
+        MenuPlacement::Below,
+    );
     if !button.current(&bars) {
         return;
     }
     if pos == 1000 {
         button_defaults(button);
-    } else if pos > 0 && pos <= children.count() {
-        activate_button(Some(button), children.at(pos - 1).as_text());
+    } else if let Some(key) = pos.checked_sub(1).and_then(|i| children.get(i as usize)) {
+        activate_button(Some(button), key);
     }
 }
 
@@ -1957,24 +2061,25 @@ unsafe fn show_chevron(index: usize, mut rect: tagRECT) {
     };
     let Some(menu) = ToolMenu::new() else { return };
     for slot in bars.members(&group) {
-        let mut button = slot.borrow().clone();
+        let button = slot.borrow().clone();
         if button.key.is_none() {
             continue;
         }
-        let flags = u32::from(!enabled(button.cmd));
+        let active = enabled(button.cmd);
         if !button.current(&bars) {
             return;
         }
-        AppendMenuW(
-            menu.raw(),
-            flags,
-            button.code as u64,
-            button.label.as_mut_ptr(),
-        );
+        menu.command(button.code, &button.label, active);
     }
     MapWindowPoints(bars.rebar.get(), null_mut(), (&raw mut rect).cast(), 2);
-    let cmd = native_popup(menu.raw(), 256, rect.left, rect.bottom, app().main.get());
-    std::mem::drop(menu);
+    let cmd = menu.choose_at(
+        app().main.get(),
+        tagPOINT {
+            x: rect.left,
+            y: rect.bottom,
+        },
+        MenuPlacement::Below,
+    );
     if generation != bars.generation.get() {
         return;
     }

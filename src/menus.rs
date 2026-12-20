@@ -445,28 +445,30 @@ unsafe fn populate(menus: &Menus, pane: &MenuPane, source: &CStr) {
         return;
     }
     let rows = unsafe { menu_choices(source) };
-    while menus.active() && unsafe { GetMenuItemCount(m) } > 0 {
-        if unsafe { DeleteMenu(m, 0, 1024) } == 0 {
-            return;
-        }
-    }
-    for mut row in rows {
-        if !menus.active() {
-            return;
-        }
-        // SAFETY: separators have no text. String entries own their
-        // terminated labels until AppendMenuW copies them.
-        let text = if row.flags == 2048 {
-            null_mut()
-        } else if row.label.contains(&0) {
-            row.label.as_mut_ptr()
-        } else {
-            continue;
-        };
-        unsafe {
-            AppendMenuW(m, row.flags, row.id as u64, text);
-        }
-    }
+    // SAFETY: m belongs to this live registration. These operations
+    // only change native entries and do not run a popup loop.
+    unsafe {
+        MenuEntries::with_native(m, |menu| {
+            if !menus.active() || !menu.truncate(0) {
+                return;
+            }
+            for row in rows {
+                if !menus.active() {
+                    return;
+                }
+                if row.flags == 2048 {
+                    menu.separator();
+                } else {
+                    menu.checked_command(
+                        row.id,
+                        &row.label,
+                        row.flags & 1 == 0,
+                        row.flags & 8 != 0,
+                    );
+                }
+            }
+        })
+    };
 }
 
 fn library_item_command(library: PlanRef<'_>, cmd: i32) -> bool {
