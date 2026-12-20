@@ -1195,6 +1195,7 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
         return;
     }
     let editor = app();
+    let generation = tool_generation();
     let preset = editor.site_preset.get();
     if reset {
         editor.site_preset.set(reset_site_preset(preset, cmd));
@@ -1237,6 +1238,7 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
         if !unsafe {
             fence_fields(height).edit_using(wide_str!("New Fence Settings"), &mut draft, options)
         } || !unsafe { mark.current() }
+            || generation != tool_generation()
             || editor.variant.get() != cmd
             || !same_preset(preset, editor.site_preset.get())
         {
@@ -1257,6 +1259,7 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
         draft.edit().set_text(c"material", &material);
         if !unsafe { fields.edit(wide_str!("New Paving Settings"), &mut draft) }
             || !unsafe { mark.current() }
+            || generation != tool_generation()
             || editor.variant.get() != cmd
             || !same_preset(preset, editor.site_preset.get())
         {
@@ -1486,49 +1489,100 @@ pub unsafe extern "C" fn site_create(p: *mut Json, cmd: i32, pts: *mut Json) -> 
     target.edit(drawing).as_mut_ptr()
 }
 
+/// Sketch points belong to the editor for this call. Take an independent
+/// copy before opening any dialog or changing tools.
 unsafe extern "C" fn finish_site(pts: *mut Json) {
-    let cmd: i32 = app().variant.get();
-    let edit: *mut Json = node(OBJECT);
-    let height: bool = cmd == SITE_LINE || cmd == SITE_SPLINE || cmd == SITE_ELEVATION;
-    if height {
-        let mut q: V = xy(at(pts, 0));
-        if cmd == SITE_ELEVATION && count(pts) == 4 {
-            q = mul(add(q, xy(at(pts, 2))), 0.5f64);
-        }
-        setnum(edit, c"z".as_ptr().cast_mut(), site_default_elevation(q));
-        let mut form = PropertyForm::new(wide_str!("Elevation"));
-        form.add(
-            PropertyTarget::Item,
-            PlanRef::from_raw(edit),
-            c"z",
-            wide_str!("Elevation"),
-            DISTANCE,
-        );
-        if !form.edit_private(PlanEdit::from_raw(edit)) {
-            drop(edit);
-            return;
-        }
+    if !editor_available() {
+        return;
     }
-    let o: *mut Json = site_create(plan(), cmd, pts);
-    if !o.is_null() {
-        if cmd == SITE_PROPERTY {
-            setbool(
-                o,
-                c"closed".as_ptr().cast_mut(),
-                count(pts) > count(get(o, c"pts".as_ptr().cast_mut())),
-            );
-        }
-        if cmd == SITE_BOUNDARY {
-            set_tool(SELECT_TOOL);
-        }
-        if height {
-            site_last_elevation(num(edit, c"z".as_ptr().cast_mut()));
-        }
-        merge_fields(o, edit);
-        select_one(o);
+    if let Some(points) = unsafe { PlanRef::from_raw(pts) }.duplicate() {
+        unsafe { install_site_path(points) };
+    }
+}
+
+fn elevation_sample(points: PlanRef<'_>, cmd: i32) -> V {
+    let start = points.at(0).xy();
+    if cmd == SITE_ELEVATION && points.count() == 4 {
+        mul(add(start, points.at(2).xy()), 0.5)
+    } else {
+        start
+    }
+}
+
+unsafe fn choose_elevation(position: V) -> Option<f64> {
+    let dispatch = PointerDispatch::current();
+    let mark = unsafe { PropertyMark::capture() }?;
+    let mut draft = json::Owned::empty_object();
+    draft
+        .edit()
+        .set_number(c"z", unsafe { site_default_elevation(position) });
+    let mut form = PropertyForm::new(wide_str!("Elevation"));
+    form.add(
+        PropertyTarget::Item,
+        draft.view(),
+        c"z",
+        wide_str!("Elevation"),
+        DISTANCE,
+    );
+    if !unsafe { form.edit_private(draft.edit()) }
+        || dispatch != PointerDispatch::current()
+        || !unsafe { mark.current() }
+    {
+        return None;
+    }
+    Some(draft.view().num(c"z"))
+}
+
+unsafe fn return_to_site_selection() -> bool {
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return false;
+    };
+    unsafe { switch_tool(SELECT_TOOL) && mark.current() }
+}
+
+/// The sketch and dialog data are private. Acquire the drawing for writing
+/// only after any tool or elevation callback has finished.
+unsafe fn install_site_path(points: json::Owned) {
+    let cmd = app().variant.get();
+    let count = points.view().count();
+    if count < sketch_minimum(!open_site_path(cmd)) {
+        return;
+    }
+    let elevation = if matches!(cmd, SITE_LINE | SITE_SPLINE | SITE_ELEVATION) {
+        let Some(z) = (unsafe { choose_elevation(elevation_sample(points.view(), cmd)) }) else {
+            return;
+        };
+        Some(z)
+    } else {
+        None
+    };
+    if cmd == SITE_BOUNDARY && !unsafe { return_to_site_selection() } {
+        return;
+    }
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let Some(target) = add_site_item(
+        library,
+        drawing.reborrow(),
+        &app().site_preset.get(),
+        cmd,
+        points,
+    ) else {
+        return;
+    };
+    let mut row = target.edit(drawing);
+    if cmd == SITE_PROPERTY {
+        let closed = count > row.view().field(c"pts").count();
+        row.set_flag(c"closed", closed);
+    }
+    if let Some(z) = elevation {
+        row.set_number(c"z", z);
+        unsafe { site_last_elevation(z) };
+    }
+    unsafe {
+        select_one(row.as_mut_ptr());
         changed(true);
     }
-    drop(edit);
 }
 
 #[no_mangle]
@@ -1726,42 +1780,56 @@ pub unsafe extern "C" fn site_preview(pts: *mut Json) -> *mut Json {
     preview_outline(drawing, library, points, app().variant.get()).into_raw()
 }
 
+/// # Safety
+/// Run with an active plan and live desktop on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn site_draw(a: V, b: V) -> bool {
-    if !site_shape_tool(app().variant.get()) {
+    if !editor_available() {
         return false;
     }
-    let pts: *mut Json = site_shape(app().variant.get(), a, b);
-    finish_site(pts);
-    drop(pts);
-    return true;
+    let cmd = app().variant.get();
+    if !site_shape_tool(cmd) {
+        return false;
+    }
+    let metric = plan_units(unsafe { PlanRef::from_raw(plan()) }) >= MM;
+    let points = site_shape_points(cmd, a, b, metric, tool_zoom());
+    unsafe { install_site_path(points) };
+    true
 }
 
+/// # Safety
+/// The snap and tool callbacks use the live editor on its owning thread.
+/// Neither may leave a borrow into the original plan in use.
 #[no_mangle]
 pub unsafe extern "C" fn site_click(p: V) -> bool {
-    if app().variant.get() != SITE_SET_REF {
+    if !editor_available() || app().variant.get() != SITE_SET_REF {
         return false;
     }
-    let t: *mut Json = terrain_edit();
-    let q: V = snap_position(p, false, false, false, false);
-    let drawing = PlanRef::from_raw(plan());
-    let height =
-        acquire_terrain(drawing).map_or_else(|| site_grade(drawing), |g| g.view().site_height(q));
-    setpt(t, c"refPoint".as_ptr().cast_mut(), q);
-    setnum(
-        t,
-        c"surfaceAt".as_ptr().cast_mut(),
-        round(height * 100.0f64) / 100.0f64,
-    );
-    setstr(
-        t,
-        c"elevationMode".as_ptr().cast_mut(),
-        c"reference".as_ptr().cast_mut(),
-    );
-    set_tool(SELECT_TOOL);
-    select_one(t);
-    changed(true);
-    return true;
+    let input = PointerDispatch::current();
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return true;
+    };
+    let q = unsafe { snap_position(p, false, false, false, false) };
+    if input != PointerDispatch::current()
+        || !unsafe { mark.current() }
+        || !unsafe { switch_tool(SELECT_TOOL) && mark.current() }
+    {
+        return true;
+    }
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let site = unsafe { PlanRef::from_raw(scene_library().data) }.field(c"site");
+    prepare_terrain(&mut drawing, site);
+    let height = unsafe { acquire_terrain(drawing.view()) }
+        .map_or_else(|| site_grade(drawing.view()), |g| g.view().site_height(q));
+    let mut terrain = drawing.field(c"terrain");
+    terrain.set_point(c"refPoint", q);
+    terrain.set_number(c"surfaceAt", round(height * 100.) / 100.);
+    terrain.set_text(c"elevationMode", c"reference");
+    unsafe {
+        select_one(terrain.as_mut_ptr());
+        changed(true);
+    }
+    true
 }
 
 fn cut_footprints(mut terrain: PlanEdit<'_>, footprints: Vec<Vec<V>>) -> bool {
@@ -1810,108 +1878,104 @@ unsafe fn cut_buildings() {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn site_command(cmd: i32) -> bool {
-    if cmd == NEW_SITE_OPTIONS || cmd == RESET_SITE_OPTIONS {
-        new_site_options(app().variant.get(), cmd == RESET_SITE_OPTIONS);
-        if !visiting_specs() {
-            redraw();
-        }
-        return true;
-    }
-    if cmd == SITE_DELETE {
-        edit_command(SITE_CLEAR);
-        return true;
-    }
-    if cmd == SITE_CONTOURS {
-        let t: *mut Json = get(plan(), c"terrain".as_ptr().cast_mut());
-        if t.is_null() || (item_locked(t) as i32) != 0 {
-            return true;
-        }
-        setbool(
-            t,
-            c"showContours".as_ptr().cast_mut(),
-            !option(t, c"showContours".as_ptr().cast_mut(), true),
-        );
-        changed(true);
-        return true;
-    }
-    if cmd == SITE_DEL_REF {
-        let t: *mut Json = get(plan(), c"terrain".as_ptr().cast_mut());
-        if !get(t, c"refPoint".as_ptr().cast_mut()).is_null() {
-            unset(t, c"refPoint".as_ptr().cast_mut());
-            if is(
-                t,
-                c"elevationMode".as_ptr().cast_mut(),
-                c"reference".as_ptr().cast_mut(),
-            ) {
-                setstr(
-                    t,
-                    c"elevationMode".as_ptr().cast_mut(),
-                    c"auto".as_ptr().cast_mut(),
-                );
-            }
-            changed(true);
-        }
-        return true;
-    }
-    if cmd == SITE_CUT_HOUSE {
-        cut_buildings();
-        return true;
-    }
-    if cmd == SITE_SET_REF {
-        show_site();
-        begin_variant(SITE_POINT, cmd, None);
-        return true;
-    }
-    if cmd == SITE_POINT {
-        show_site();
-        set_tool(cmd);
-        return true;
-    }
-    if cmd != DRIVE
-        && cmd != SIDEWALK
-        && cmd != SITE_POLYGON
-        && cmd != SITE_BOUNDARY
-        && cmd != SITE_LINE
-        && cmd != SITE_HILL
-        && cmd != SITE_VALLEY
-        && (cmd < SITE_SPLINE || cmd > SITE_CURB_CURVE)
-    {
+fn toggle_contours(library: PlanRef<'_>, drawing: PlanEdit<'_>) -> bool {
+    let current = drawing.view().field(c"terrain");
+    if current.is_null() || group_locked(library, drawing.view(), c"terrain", current) {
         return false;
     }
-    show_site();
-    if cmd == SITE_BOUNDARY && get(plan(), c"terrain".as_ptr().cast_mut()).is_null() {
-        let t: *mut Json = terrain_edit();
-        set_tool(SELECT_TOOL);
-        select_one(t);
-        changed(true);
-        return true;
+    let visible = !current.option(c"showContours", true);
+    drawing
+        .into_field(c"terrain")
+        .set_flag(c"showContours", visible);
+    true
+}
+
+fn delete_site_reference(mut terrain: PlanEdit<'_>) -> bool {
+    if terrain.view().field(c"refPoint").is_null() {
+        return false;
     }
-    if site_shape_tool(cmd) {
-        begin_variant(RECT_TOOL, cmd, None);
-    } else {
-        let open: bool = ((path_tool(cmd) as i32) != 0
-            || cmd == SITE_LINE
-            || cmd == SITE_SPLINE
-            || cmd == SITE_BREAK
-            || cmd == SITE_PROPERTY
-            || (cmd >= SITE_FENCE && cmd <= SITE_CURB_CURVE));
-        let mut base: i32 = (if cmd >= SITE_BOUNDARY && cmd <= SITE_VALLEY {
-            cmd
-        } else {
-            (if (open as i32) != 0 {
-                LINE_TOOL
-            } else {
-                RECT_TOOL
-            })
-        });
-        if cmd == DRIVE || cmd == SIDEWALK {
-            base = cmd;
+    terrain.unset(c"refPoint");
+    if terrain.view().is(c"elevationMode", c"reference") {
+        terrain.set_text(c"elevationMode", c"auto");
+    }
+    true
+}
+
+/// # Safety
+/// Requires the active document and desktop on the editor thread. Host
+/// commands can replace either, so resolve editable rows after navigation.
+#[no_mangle]
+pub unsafe extern "C" fn site_command(cmd: i32) -> bool {
+    if !editor_available() {
+        return false;
+    }
+    match cmd {
+        NEW_SITE_OPTIONS | RESET_SITE_OPTIONS => {
+            unsafe { new_site_options(app().variant.get(), cmd == RESET_SITE_OPTIONS) };
+            if editor_available() && !visiting_specs() {
+                unsafe { redraw() };
+            }
         }
-        begin_sketch(base, cmd, !open, Some(finish_site), None);
+        SITE_DELETE => unsafe { edit_command(SITE_CLEAR) },
+        SITE_CONTOURS | SITE_DEL_REF => {
+            let drawing = unsafe { PlanEdit::from_raw(plan()) };
+            let modified = if cmd == SITE_CONTOURS {
+                toggle_contours(unsafe { PlanRef::from_raw(scene_library().data) }, drawing)
+            } else {
+                delete_site_reference(drawing.into_field(c"terrain"))
+            };
+            if modified {
+                unsafe { changed(true) };
+            }
+        }
+        SITE_CUT_HOUSE => unsafe { cut_buildings() },
+        SITE_SET_REF
+        | SITE_POINT
+        | DRIVE
+        | SIDEWALK
+        | SITE_POLYGON
+        | SITE_BOUNDARY
+        | SITE_LINE
+        | SITE_HILL
+        | SITE_VALLEY
+        | SITE_SPLINE..=SITE_CURB_CURVE => {
+            if !unsafe { navigate_site() } {
+                return true;
+            }
+            if cmd == SITE_SET_REF {
+                unsafe { begin_variant(SITE_POINT, cmd, None) };
+            } else if cmd == SITE_POINT {
+                unsafe { set_tool(cmd) };
+            } else if cmd == SITE_BOUNDARY
+                && unsafe { PlanRef::from_raw(plan()) }
+                    .field(c"terrain")
+                    .is_null()
+            {
+                if !unsafe { return_to_site_selection() } {
+                    return true;
+                }
+                let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+                let site = unsafe { PlanRef::from_raw(scene_library().data) }.field(c"site");
+                prepare_terrain(&mut drawing, site);
+                unsafe {
+                    select_one(drawing.field(c"terrain").as_mut_ptr());
+                    changed(true);
+                }
+            } else if site_shape_tool(cmd) {
+                unsafe { begin_variant(RECT_TOOL, cmd, None) };
+            } else {
+                let open = open_site_path(cmd);
+                let base = match cmd {
+                    DRIVE | SIDEWALK | SITE_BOUNDARY..=SITE_VALLEY => cmd,
+                    _ if open => LINE_TOOL,
+                    _ => RECT_TOOL,
+                };
+                unsafe { begin_sketch(base, cmd, !open, Some(finish_site), None) };
+            }
+        }
+        _ => return false,
     }
-    return true;
+    true
 }
 
 #[no_mangle]

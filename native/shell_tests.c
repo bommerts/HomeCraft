@@ -14419,6 +14419,11 @@ static int verify_point_elevation(HWND h) {
     inspector_change(h, 0, L"47 in");
     return IDOK;
 }
+static int replace_elevation_target(HWND h) {
+    inspector_change(h, 0, L"85 in");
+    setstr(get(plan(), "terrain"), "nestedEdit", "newer");
+    return IDOK;
+}
 static void landscape_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -14477,6 +14482,15 @@ static void landscape_commands(void) {
     expect_inspector(L"Elevation Point", verify_point_elevation);
     place_at(v(385, 289));
     CHECK(count(points) == 1 && num(at(points, 0), "z") == 47 && pt(at(points, 0), "p").x == 384);
+    command(SITE_ELEVATION);
+    int before_area = app.doc.current, lines = count(get(t, "lines"));
+    expect_inspector(L"Elevation", replace_elevation_target);
+    CHECK(site_draw(v(80, 40), v(130, 110)));
+    CHECK(is(t, "nestedEdit", "newer") && count(get(t, "lines")) == lines && app.doc.current == before_area);
+    unset(t, "nestedEdit");
+    expect_inspector(L"Elevation", edit_point_elevation);
+    CHECK(site_draw(v(80, 40), v(130, 110)));
+    CHECK(app.sel == at(get(t, "lines"), lines) && num(app.sel, "z") == 22 && flag(app.sel, "closed"));
     const int shapes[] = {SITE_WALK_LINE, SITE_ROUND,      SITE_KIDNEY, SITE_GRASS,     SITE_GRASS_ROUND,
                           SITE_POND,      SITE_POND_ROUND, SITE_STEP,   SITE_STEP_ROUND};
     const char *kinds[] = {"sidewalk", "patio", "patio",    "grass",   "grass",

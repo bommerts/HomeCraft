@@ -827,25 +827,50 @@ pub unsafe extern "C" fn survey_points(
     points
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn show_site() {
+/// # Safety
+/// Use the editing thread and a live document. View and floor changes
+/// can run commands synchronously, including ones that replace the plan.
+pub(crate) unsafe fn navigate_site() -> bool {
+    let Some(mark) = DrawingMark::capture() else {
+        return false;
+    };
+    let generation = tool_generation();
     if app().view.get() != PLAN_VIEW {
-        show_view(PLAN_VIEW);
-    }
-    let l: *mut Json = site_floor(plan());
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    if l != floor_data() {
+        unsafe { show_view(PLAN_VIEW) };
+        if !editor_available()
+            || app().view.get() != PLAN_VIEW
+            || !mark.on_floor(app().level.get()).current()
+            || generation != tool_generation()
         {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(levels) {
-                if at(levels, i) == l {
-                    change_floor(i);
-                    break 'cycle1;
-                }
-                i += 1;
-            }
+            return false;
         }
     }
+    let plan_view = unsafe { PlanRef::from_raw(plan()) };
+    let identity = first_site_floor(plan_view).as_ptr().cast_mut();
+    let Some(index) = plan_view.field(c"levels").child_index(identity) else {
+        return false;
+    };
+    if index == app().level.get() {
+        return true;
+    }
+    let Some(target) = DrawingRow::capture(plan_view, c"levels", identity) else {
+        return false;
+    };
+    let view = ViewMark::capture();
+    unsafe { change_floor(index) };
+    view.current()
+        && generation == tool_generation()
+        && target
+            .on_floor(index)
+            .locate(unsafe { PlanRef::from_raw(plan()) })
+            == Some(index)
+}
+
+/// # Safety
+/// Requires an active document and desktop on the editing thread.
+#[no_mangle]
+pub unsafe extern "C" fn show_site() {
+    unsafe { navigate_site() };
 }
 
 struct SurveyImport {

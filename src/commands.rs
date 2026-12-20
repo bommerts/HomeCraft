@@ -2474,6 +2474,10 @@ pub unsafe extern "C" fn choose_placement_item(item: *mut Json) {
     unsafe { select_placement_item(row) };
 }
 
+pub(crate) fn tool_generation() -> u64 {
+    TOOL_CHANGE.get()
+}
+
 /// A nested command can select the same tool on the same plan. Matching
 /// just the tool number or plan address would overwrite that newer choice.
 #[derive(Clone, Copy)]

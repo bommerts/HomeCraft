@@ -5311,6 +5311,7 @@ pub unsafe fn switch_editor_floor(index: i32) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PointerDispatch {
+    tool_generation: u64,
     sequence: u64,
     mark: Option<DrawingMark>,
     window: *mut c_void,
@@ -5331,6 +5332,7 @@ impl PointerDispatch {
         let editor = app();
         let view = editor.view.get();
         Self {
+            tool_generation: tool_generation(),
             sequence: PRESS_SEQUENCE.get(),
             mark: DrawingMark::capture(),
             window: if view == PLAN_VIEW {

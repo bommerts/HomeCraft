@@ -6103,6 +6103,12 @@ static void test_terrain_field(void) {
     CHECK(site_command(SITE_CUT_HOUSE));
     CHECK(count(get(t, "modifiers")) == 1);
     CHECK(site_command(SITE_SET_REF));
+    uint64_t before_ref = json_stamp(0, t);
+    replace_tool_during_activation = true;
+    CHECK(site_click(v(200, 180)));
+    CHECK(!replace_tool_during_activation && app.variant == GABLE_LINE);
+    CHECK(before_ref == json_stamp(0, t) && app.sel != t);
+    CHECK(site_command(SITE_SET_REF));
     CHECK(site_click(v(200, 180)));
     CHECK(is(t, "elevationMode", "reference") && get(get(t, "refPoint"), "x"));
     CHECK(site_command(SITE_DEL_REF) && !get(t, "refPoint"));
