@@ -2280,123 +2280,160 @@ fn base_shape(cmd: i32) -> bool {
         || cmd == CAD_CIRCLE_RAD;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn cad_hint() -> *mut u16 {
-    let cmd: i32 = app().variant.get();
+fn cad_prompt(
+    cmd: i32,
+    mode: i32,
+    track: PlanRef<'_>,
+    options: PlanRef<'_>,
+    sketching: bool,
+) -> &'static [u16] {
     if cmd == ARC_TOOL {
-        let mode: i32 = cad_arc_mode();
-        let n: i32 = count(app().arc_track.get());
+        let n: i32 = track.count();
         if mode == CAD_ARC_FREE {
-            return if n == 2
-                && !get(app().tool_options.get(), c"clicks".as_ptr().cast_mut()).is_null()
-            {
-                wide_ptr!("Click a point on the arc")
+            return if n == 2 && options.has(c"clicks") {
+                wide_str!("Click a point on the arc")
             } else {
-                wide_ptr!("Drag a curved path or click start, end, then a point on the arc")
+                wide_str!("Drag a curved path or click start, end, then a point on the arc")
             };
         }
         if mode == CAD_ARC_CENTER || mode == CAD_ARC_ABOUT {
             return if n >= 2 {
-                wide_ptr!("Sweep the arc and click its end")
+                wide_str!("Sweep the arc and click its end")
             } else {
                 (if n != 0 {
                     (if mode == CAD_ARC_ABOUT {
-                        wide_ptr!("Drag from the start to the end of the arc or click the start")
+                        wide_str!("Drag from the start to the end of the arc or click the start")
                     } else {
-                        wide_ptr!("Click the start of the arc")
+                        wide_str!("Click the start of the arc")
                     })
                 } else {
-                    wide_ptr!("Click the center of the arc")
+                    wide_str!("Click the center of the arc")
                 })
             };
         }
         return if n >= 2 {
             (if mode == CAD_ARC_TANGENT {
-                wide_ptr!("Click the end of the tangent arc")
+                wide_str!("Click the end of the tangent arc")
             } else {
-                wide_ptr!("Click a point on the arc")
+                wide_str!("Click a point on the arc")
             })
         } else {
             (if n != 0 {
                 (if mode == CAD_ARC_TANGENT {
-                    wide_ptr!("Click in the starting tangent direction")
+                    wide_str!("Click in the starting tangent direction")
                 } else {
-                    wide_ptr!("Click the end of the arc")
+                    wide_str!("Click the end of the arc")
                 })
             } else {
-                wide_ptr!("Click the start of the arc")
+                wide_str!("Click the start of the arc")
             })
         };
     }
     if cmd == CAD_POINT {
-        return wide_ptr!("Click to place temporary snap points");
+        return wide_str!("Click to place temporary snap points");
     }
     if cmd == CAD_CIRCLE_RAD {
-        return if !app().arc_track.get().is_null() {
-            wide_ptr!("Click on the circle or enter a radius and press Enter")
+        return if !track.is_null() {
+            wide_str!("Click on the circle or enter a radius and press Enter")
         } else {
-            wide_ptr!("Click the center or drag out the radius")
+            wide_str!("Click the center or drag out the radius")
         };
     }
     if cmd == CIRCLE_TOOL {
-        return if !app().arc_track.get().is_null() {
-            wide_ptr!("Click the other end of the diameter")
+        return if !track.is_null() {
+            wide_str!("Click the other end of the diameter")
         } else {
-            wide_ptr!("Click or drag across the diameter")
+            wide_str!("Click or drag across the diameter")
         };
     }
     if cmd == CAD_BOX || cmd == CAD_ELLIPSE || cmd == CAD_OVAL {
-        return if !app().arc_track.get().is_null() {
-            wide_ptr!("Click the opposite corner or press Esc to cancel")
+        return if !track.is_null() {
+            wide_str!("Click the opposite corner or press Esc to cancel")
         } else {
-            wide_ptr!("Click or drag from corner to corner")
+            wide_str!("Click or drag from corner to corner")
         };
     }
     if cmd == RECT_TOOL {
-        return wide_ptr!("Click for a 24-inch square or drag from corner to corner");
+        return wide_str!("Click for a 24-inch square or drag from corner to corner");
     }
-    if (cmd == CAD_SPLINE || cmd == CAD_POLY) && !app().sketch.get().is_null() {
-        return wide_ptr!("Click the next point or enter a length. Click the first point to close, Enter to finish");
+    if (cmd == CAD_SPLINE || cmd == CAD_POLY) && sketching {
+        return wide_str!("Click the next point or enter a length. Click the first point to close, Enter to finish");
     }
     if cmd == CAD_INSERT_BLOCK {
-        return wide_ptr!("Click the insertion point for the selected CAD block");
+        return wide_str!("Click the insertion point for the selected CAD block");
     }
     if cmd == CAD_BREAK {
-        return wide_ptr!("Click where the selected shape should break");
+        return wide_str!("Click where the selected shape should break");
     }
     if cmd == CAD_TRIM || cmd == CAD_EXTEND {
-        return if count(get(
-            app().tool_options.get(),
-            c"boundaries".as_ptr().cast_mut(),
-        )) != 0
-        {
-            wide_ptr!("Click each part to trim or extend, then press Esc to finish")
+        return if options.field(c"boundaries").count() != 0 {
+            wide_str!("Click each part to trim or extend, then press Esc to finish")
         } else {
-            wide_ptr!("Click the cutting boundary")
+            wide_str!("Click the cutting boundary")
         };
     }
     if cmd == CAD_JOIN || cmd == CAD_FILLET || cmd == CAD_CHAMFER {
-        return if !get(app().tool_options.get(), c"first".as_ptr().cast_mut()).is_null() {
-            wide_ptr!("Click the second line on the side to keep")
+        return if options.has(c"first") {
+            wide_str!("Click the second line on the side to keep")
         } else {
-            wide_ptr!("Click the first line on the side to keep")
+            wide_str!("Click the first line on the side to keep")
         };
     }
     if cmd == CAD_STRETCH {
-        return if !get(app().tool_options.get(), c"a".as_ptr().cast_mut()).is_null() {
-            wide_ptr!(
+        return if options.has(c"a") {
+            wide_str!(
                 "Drag inside the box to stretch, outside for a new box, or press Esc to clear it"
             )
         } else {
-            wide_ptr!("Drag a box around the points to stretch")
+            wide_str!("Drag a box around the points to stretch")
         };
     }
     if chain_tool(cmd) {
-        return wide_ptr!(
+        return wide_str!(
             "Drag or click successive endpoints. Type a length and press Enter. Esc finishes"
         );
     }
-    return null_mut::<u16>();
+    &[]
+}
+
+/// # Safety
+/// The editor owns its current tool state and preference trees during
+/// this read. Only static text is returned.
+pub(crate) unsafe fn current_cad_hint() -> Option<&'static [u16]> {
+    if !editor_available() {
+        return None;
+    }
+    let editor = app();
+    let text = unsafe {
+        cad_prompt(
+            editor.variant.get(),
+            arc_mode(PlanRef::from_raw(editor.prefs.get())),
+            PlanRef::from_raw(editor.arc_track.get()),
+            PlanRef::from_raw(editor.tool_options.get()),
+            !editor.sketch.get().is_null(),
+        )
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+/// # Safety
+/// Call with readable editor state. The returned text is read-only.
+#[no_mangle]
+pub unsafe extern "C" fn cad_hint() -> *mut u16 {
+    unsafe { current_cad_hint() }.map_or(null_mut(), |hint| hint.as_ptr().cast_mut())
+}
+
+#[test]
+fn cad_hints_use_checked_tool_state_and_static_text() {
+    let arc = json::Owned::from_bytes(b"[1,2]").unwrap();
+    let settings = json::Owned::from_bytes(br#"{"clicks":2,"boundaries":[1]}"#).unwrap();
+    assert_eq!(
+        cad_prompt(ARC_TOOL, CAD_ARC_FREE, arc.view(), settings.view(), false),
+        wide_str!("Click a point on the arc")
+    );
+    assert!(cad_prompt(CAD_TRIM, 0, arc.view(), settings.view(), false)
+        .starts_with(&[67, 108, 105, 99, 107, 32, 101]));
+    assert!(cad_prompt(0, 0, arc.view(), settings.view(), false).is_empty());
 }
 
 unsafe fn arc_reset() {

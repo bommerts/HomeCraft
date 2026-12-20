@@ -302,28 +302,88 @@ pub unsafe extern "C" fn set_layer_locked(key: *mut i8, on: bool) {
     }
 }
 
-unsafe fn layer_entry(key: *mut i8) -> *mut Json {
-    return if strncmp(key, c"user:".as_ptr().cast_mut(), 5usize) == 0 {
-        find_id(
-            get(plan(), c"userLayers".as_ptr().cast_mut()),
-            key.offset(5isize),
-        )
+fn layer_definition<'a>(library: PlanRef<'a>, drawing: PlanRef<'a>, key: &CStr) -> PlanRef<'a> {
+    if let Some(id) = key
+        .to_bytes_with_nul()
+        .strip_prefix(b"user:")
+        .and_then(|s| CStr::from_bytes_with_nul(s).ok())
+    {
+        drawing.field(c"userLayers").find_id(id)
     } else {
-        find_id(
-            get(scene_library().data, c"layers".as_ptr().cast_mut()),
-            key,
-        )
-    };
+        library.field(c"layers").find_id(key)
+    }
 }
 
+pub(crate) fn layer_caption<'a>(
+    library: PlanRef<'a>,
+    drawing: PlanRef<'a>,
+    key: &'a CStr,
+) -> &'a CStr {
+    let name = key
+        .to_bytes_with_nul()
+        .strip_prefix(b"cad:")
+        .and_then(|s| CStr::from_bytes_with_nul(s).ok())
+        .unwrap_or_else(|| layer_definition(library, drawing, key).text(c"name"));
+    if name.is_empty() {
+        key
+    } else {
+        name
+    }
+}
+
+/// # Safety
+/// Keep the drawing, catalog and key alive for lookup and the selected
+/// tree alive for the caller. The result may point into either tree.
+unsafe fn layer_entry(key: *mut i8) -> *mut Json {
+    if key.is_null() {
+        return null_mut();
+    }
+    unsafe {
+        layer_definition(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            CStr::from_ptr(key),
+        )
+    }
+    .as_ptr()
+    .cast_mut()
+}
+
+/// # Safety
+/// The key must be terminated. The result is read-only and may borrow
+/// text from the key, the current drawing or the catalog.
 #[no_mangle]
 pub unsafe extern "C" fn layer_display_name(key: *mut i8) -> *mut i8 {
-    let name: *mut i8 = if strncmp(key, c"cad:".as_ptr().cast_mut(), 4usize) == 0 {
-        key.offset(4isize)
-    } else {
-        text(layer_entry(key), c"name".as_ptr().cast_mut())
-    };
-    return if (*name as i32) != 0 { name } else { key };
+    if key.is_null() {
+        return c"".as_ptr().cast_mut();
+    }
+    unsafe {
+        layer_caption(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            CStr::from_ptr(key),
+        )
+    }
+    .as_ptr()
+    .cast_mut()
+}
+
+#[test]
+fn layer_captions_resolve_custom_names_and_keep_empty_suffixes() {
+    let library =
+        json::Owned::from_bytes(br#"{"layers":[{"id":"walls","name":"Walls"}]}"#).unwrap();
+    let plan = json::Owned::from_bytes(br#"{"userLayers":[{"id":"notes","name":"Annotations"}]}"#)
+        .unwrap();
+    for (key, want) in [
+        (c"walls", c"Walls"),
+        (c"user:notes", c"Annotations"),
+        (c"cad:Lot 1", c"Lot 1"),
+        (c"cad:", c"cad:"),
+        (c"user:", c"user:"),
+        (c"unknown", c"unknown"),
+    ] {
+        assert_eq!(layer_caption(library.view(), plan.view(), key), want);
+    }
 }
 
 #[no_mangle]

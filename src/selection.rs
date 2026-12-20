@@ -1203,72 +1203,107 @@ pub unsafe extern "C" fn align_items(how: i32) -> bool {
     })
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn edit_hint() -> *mut u16 {
-    'cases1: {
-        match app().edit_mode.get() {
-            LAYER_PICK => {
-                return wide_ptr!("Pick the source layer from an object");
-            }
-            LAYER_PAINT => {
-                // The native status bar reads this until the next hint on its UI thread.
-                thread_local! {static BUFFER: std::cell::Cell<[u16;384]>=const {std::cell::Cell::new([0;384])};}
-                let mut hint = [0u16; 384];
-                let mut name: [u16; 256] = [0; 256];
-                wide_source(
-                    &mut name,
-                    if (*(app().picked_layer.as_ptr().cast::<i8>()) as i32) != 0 {
-                        layer_display_name(app().picked_layer.as_ptr().cast::<i8>())
-                    } else {
-                        c"Default layer".as_ptr().cast_mut()
-                    },
-                );
-                swprintf(
-                    &raw mut hint as *mut u16,
-                    (((size_of::<[u16; 384]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("Click objects to move them to %ls. Esc finishes"),
-                    &raw mut name as *mut u16,
-                );
-                return BUFFER.with(|buffer| {
-                    buffer.set(hint);
-                    buffer.as_ptr().cast()
-                });
-            }
-            ADD_BREAK => {
-                return wide_ptr!("Click the point to insert a break");
-            }
-            POSITION_PASTE => {
-                return wide_ptr!("Click the new center for the copy. Esc finishes");
-            }
-            POINT_MOVE => {
-                return if app().edit_step.get() != 0 {
-                    wide_ptr!("Click the destination")
-                } else {
-                    wide_ptr!("Click a reference point to move from")
-                };
-            }
-            CENTER_ITEM => {
-                return wide_ptr!("Click a wall to center the selection along it");
-            }
-            PARALLEL_ITEM => {
-                return wide_ptr!("Click a wall or line to make the selection parallel");
-            }
-            REFLECT_ITEM => {
-                return wide_ptr!("Click a wall or line to reflect across");
-            }
-            ZOOM_REGION => {
-                return wide_ptr!(
-                    "Drag a box or click a point to zoom in. Esc returns to the previous tool"
-                );
-            }
-            PAN_TOOL => {
-                return wide_ptr!("Drag to pan. Esc finishes");
-            }
-            _ => {
-                return wide_ptr!("Select Objects");
-            }
+fn edit_prompt(
+    mode: i32,
+    step: i32,
+    key: &std::ffi::CStr,
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+) -> [u16; 384] {
+    match mode {
+        LAYER_PICK => {
+            return utf16::<384>("Pick the source layer from an object");
+        }
+        LAYER_PAINT => {
+            let label = if key.is_empty() {
+                c"Default layer"
+            } else {
+                layer_caption(library, drawing, key)
+            };
+            let mut name = [0; 256];
+            write_wide(&mut name, label);
+            let mut text = utf16::<384>("Click objects to move them to ");
+            let start = wide_content(&text).len();
+            write_units(&mut text[start..], &name);
+            append_wide(&mut text, ". Esc finishes");
+            return text;
+        }
+        ADD_BREAK => {
+            return utf16::<384>("Click the point to insert a break");
+        }
+        POSITION_PASTE => {
+            return utf16::<384>("Click the new center for the copy. Esc finishes");
+        }
+        POINT_MOVE => {
+            return if step != 0 {
+                utf16::<384>("Click the destination")
+            } else {
+                utf16::<384>("Click a reference point to move from")
+            };
+        }
+        CENTER_ITEM => {
+            return utf16::<384>("Click a wall to center the selection along it");
+        }
+        PARALLEL_ITEM => {
+            return utf16::<384>("Click a wall or line to make the selection parallel");
+        }
+        REFLECT_ITEM => {
+            return utf16::<384>("Click a wall or line to reflect across");
+        }
+        ZOOM_REGION => {
+            return utf16::<384>(
+                "Drag a box or click a point to zoom in. Esc returns to the previous tool",
+            );
+        }
+        PAN_TOOL => {
+            return utf16::<384>("Drag to pan. Esc finishes");
+        }
+        _ => {
+            return utf16::<384>("Select Objects");
         }
     }
+}
+
+/// # Safety
+/// Read the current editor trees before dispatching more window messages.
+pub(crate) unsafe fn current_edit_hint() -> [u16; 384] {
+    let editor = app();
+    unsafe {
+        edit_prompt(
+            editor.edit_mode.get(),
+            editor.edit_step.get(),
+            fixed_cstr(&editor.picked_layer.get()),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+    }
+}
+
+/// # Safety
+/// The result is read-only and valid through the next call on this thread.
+#[no_mangle]
+pub unsafe extern "C" fn edit_hint() -> *mut u16 {
+    thread_local! {static BUFFER:std::cell::Cell<[u16;384]>=const{std::cell::Cell::new([0;384])};}
+    let hint = unsafe { current_edit_hint() };
+    BUFFER.with(|buffer| {
+        buffer.set(hint);
+        buffer.as_ptr().cast()
+    })
+}
+
+#[test]
+fn picked_layer_hint_is_owned_through_a_change_of_layer() {
+    let hint = {
+        let tree =
+            json::Owned::from_bytes(br#"{"userLayers":[{"id":"g","name":"Garden"}]}"#).unwrap();
+        edit_prompt(LAYER_PAINT, 0, c"user:g", tree.view(), tree.view())
+    };
+    assert_eq!(
+        wide_content(&hint),
+        wide_content(wide_str!(
+            "Click objects to move them to Garden. Esc finishes"
+        ))
+    );
 }
 
 #[no_mangle]
