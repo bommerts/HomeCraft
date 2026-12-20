@@ -766,6 +766,14 @@ static void layout_commands(const wchar_t *dir) {
     command(UNDO);
     command(UNDO);
     CHECK(dist(xy(drawing(4)), v(2.25, 1)) < .001);
+    choose_popup(canvas, L"Select all");
+    uint64_t kept = json_stamp(0, page_items(0));
+    before_popup_answer = edit_during_file_selection;
+    choose_popup(canvas, L"Remove");
+    CHECK(!before_popup_answer && is(plan(), "fileEdit", "new history step"));
+    CHECK(kept == json_stamp(0, page_items(0)));
+    command(UNDO);
+    CHECK(!get(plan(), "fileEdit") && kept == json_stamp(0, page_items(0)));
     dialog_test = page_setup;
     SendMessageW(sheets, WM_COMMAND, 28, 0);
     CHECK(!dialog_test && fabs(num(property(plan(), "layout.defaults"), "margin") - .625) < .0001);
@@ -15082,6 +15090,12 @@ static void layout_page_commands(void) {
     expect_prompt(L"New Layout", NULL, IDYES);
     command(LY_NEW);
     CHECK(page(0) && !page(1) && !menu_enabled(LY_UP) && !menu_enabled(LY_DOWN));
+    expect_prompt(L"Remove Page", NULL, IDYES);
+    before_prompt_answer = edit_during_file_selection;
+    command(LY_DELETE);
+    CHECK(!before_prompt_answer && page(0) && is(plan(), "fileEdit", "new history step"));
+    command(UNDO);
+    CHECK(page(0) && !get(plan(), "fileEdit"));
     expect_prompt(L"Remove Page", NULL, IDYES);
     command(LY_DELETE);
     CHECK(!page(0) && !menu_enabled(PDF_FILE) && !menu_enabled(LY_COPY));

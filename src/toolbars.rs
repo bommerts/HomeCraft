@@ -805,6 +805,44 @@ impl ToolMenu {
         self.0.as_ptr()
     }
 
+    pub(crate) fn separator(&self) {
+        // SAFETY: this owner holds the popup. A separator has no label.
+        unsafe {
+            AppendMenuW(self.raw(), 2048, 0, null_mut());
+        }
+    }
+
+    pub(crate) fn command(&self, id: i32, label: &[u16], enabled: bool) {
+        self.checked_command(id, label, enabled, false);
+    }
+
+    pub(crate) fn checked_command(&self, id: i32, label: &[u16], enabled: bool, checked: bool) {
+        if id < 0 || !label.contains(&0) {
+            return;
+        }
+        let flags = u32::from(!enabled) | (8 * u32::from(checked));
+        // SAFETY: these flags select plain copied text. No item data or
+        // owner-draw pointer is passed. The popup stays on its own thread.
+        unsafe {
+            AppendMenuW(self.raw(), flags, id as u64, label.as_ptr().cast_mut());
+        }
+    }
+
+    pub(crate) fn submenu(&self, child: Self, label: &[u16]) {
+        if label.contains(&0) {
+            // SAFETY: both menus are uniquely owned. The parent takes
+            // ownership only after a successful append.
+            unsafe { child.attach(self.raw(), 0, label.as_ptr().cast_mut()) };
+        }
+    }
+
+    /// # Safety
+    /// The owner window must be live on this thread. The popup runs a
+    /// nested message loop. Recheck the target before using the reply.
+    pub(crate) unsafe fn choose(self, owner: *mut c_void, point: tagPOINT) -> i32 {
+        unsafe { native_popup(self.raw(), 256 | 2, point.x, point.y, owner) }
+    }
+
     /// # Safety
     /// Supply a live parent on this thread, and a terminated label.
     unsafe fn attach(self, parent: *mut c_void, flags: u32, label: *mut u16) {
@@ -821,6 +859,23 @@ impl Drop for ToolMenu {
             DestroyMenu(self.raw());
         }
     }
+}
+
+#[test]
+fn popup_menu_requires_terminated_labels_and_attaches_checked_submenus() {
+    let parent = ToolMenu::new().unwrap();
+    let bad = ToolMenu::new().unwrap();
+    parent.command(1, &[65], true);
+    parent.submenu(bad, &[65]);
+    // SAFETY: both queries use a menu owned on this thread.
+    assert_eq!(unsafe { GetMenuItemCount(parent.raw()) }, 0);
+    let child = ToolMenu::new().unwrap();
+    child.checked_command(2, wide_str!("Entry"), false, true);
+    assert_eq!(unsafe { GetMenuState(child.raw(), 2, 0) } & 9, 9);
+    parent.submenu(child, wide_str!("Group"));
+    parent.separator();
+    parent.command(3, wide_str!("Next"), true);
+    assert_eq!(unsafe { GetMenuItemCount(parent.raw()) }, 3);
 }
 
 fn menu_item(entry: PlanRef<'_>, checked: bool) -> ([u16; 256], bool) {

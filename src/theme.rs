@@ -2242,6 +2242,20 @@ impl DialogWindow<'_> {
         (self.is_live() && child == info.hwndItem).then_some(info)
     }
 
+    pub(crate) fn child_screen_rect(self, id: i32) -> Option<tagRECT> {
+        if !self.is_live() {
+            return None;
+        }
+        // SAFETY: the child belongs to this live dialog. Windows fills
+        // a local rectangle synchronously in screen coordinates.
+        let child = unsafe { GetDlgItem(self.handle, id) };
+        let mut rect = tagRECT::default();
+        if child.is_null() || unsafe { GetWindowRect(child, &mut rect) } == 0 || !self.is_live() {
+            return None;
+        }
+        Some(rect)
+    }
+
     pub(crate) fn child_client(self, id: i32) -> Option<tagRECT> {
         if !self.is_live() {
             return None;

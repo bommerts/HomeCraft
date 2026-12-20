@@ -4325,48 +4325,32 @@ fn selecting_visible_sheet_items_and_cutting_keeps_hidden_rows_in_place() {
     ACTIVE_SHEET.set(saved);
 }
 
-unsafe fn pop_command(m: *mut c_void, cmd: i32, caption: *mut u16, enabled: bool) {
-    let mut w: [u16; 256] = [0; 256];
+fn sheet_command(menu: &ToolMenu, library: PlanRef<'_>, cmd: i32, enabled: bool) {
     if cmd == 0 {
-        AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
+        menu.separator();
         return;
     }
-    if caption.is_null() {
-        wide_source(&mut w, action_name(cmd));
-    }
-    AppendMenuW(
-        m,
-        (0 | (if (enabled as i32) != 0 { 0 } else { 1 })) as u32,
-        cmd as u64,
-        if !caption.is_null() {
-            caption
-        } else {
-            (&raw mut w as *mut u16)
-        },
-    );
+    let mut label = [0; 256];
+    write_wide(&mut label, action_label(library, cmd));
+    menu.command(cmd, &label, enabled);
 }
 
-unsafe fn page_popup(m: *mut c_void, e: &mut SheetEditor) {
-    let n: i32 = count(get(e.layout.as_mut_ptr(), c"sheets".as_ptr().cast_mut()));
-    pop_command(
-        m,
-        LY_MASTER,
-        if e.page < 0 {
-            wide_ptr!("Return to pages")
-        } else {
-            null_mut::<u16>()
-        },
-        n > 0 || e.page >= 0,
-    );
-    pop_command(m, LY_CHANGE, null_mut::<u16>(), n > 0);
-    pop_command(
-        m,
+fn page_popup(e: &SheetEditor, library: PlanRef<'_>) -> Option<ToolMenu> {
+    let menu = ToolMenu::new()?;
+    let n = e.layout.view().field(c"sheets").count();
+    if e.page < 0 {
+        menu.command(LY_MASTER, wide_str!("Return to pages"), n > 0);
+    } else {
+        sheet_command(&menu, library, LY_MASTER, true);
+    }
+    sheet_command(&menu, library, LY_CHANGE, n > 0);
+    menu.command(
         LY_SHEET_SETUP,
-        wide_ptr!("Page information..."),
+        wide_str!("Page information..."),
         e.page >= 0,
     );
-    pop_command(m, 0, null_mut::<u16>(), false);
-    let mut cmds: [i32; 10] = [
+    menu.separator();
+    for cmd in [
         LY_AFTER,
         LY_BEFORE,
         LY_COPY,
@@ -4376,34 +4360,23 @@ unsafe fn page_popup(m: *mut c_void, e: &mut SheetEditor) {
         LY_RENUMBER,
         0,
         LY_REVISION,
-        LY_REVISIONS_EDIT,
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[i32; 10]>() / size_of::<i32>()) as i32)) {
-            {
-                let cmd: i32 = cmds[i as usize];
-                let enabled: bool = page_available(cmd, e.page, n);
-                pop_command(
-                    m,
-                    cmd,
-                    if cmd == LY_REVISIONS_EDIT {
-                        wide_ptr!("Manage revisions...")
-                    } else {
-                        null_mut::<u16>()
-                    },
-                    enabled,
-                );
-            }
-            i += 1;
-        }
+    ] {
+        sheet_command(&menu, library, cmd, page_available(cmd, e.page, n));
     }
-    pop_command(m, 0, null_mut::<u16>(), false);
-    pop_command(m, LY_SHEET_PDF, null_mut::<u16>(), e.page >= 0);
+    menu.command(
+        LY_REVISIONS_EDIT,
+        wide_str!("Manage revisions..."),
+        page_available(LY_REVISIONS_EDIT, e.page, n),
+    );
+    menu.separator();
+    sheet_command(&menu, library, LY_SHEET_PDF, e.page >= 0);
+    Some(menu)
 }
 
-unsafe fn view_popup(m: *mut c_void, e: &mut SheetEditor) {
-    let mut cmds: [i32; 8] = [
+fn view_popup(e: &SheetEditor, library: PlanRef<'_>) -> Option<ToolMenu> {
+    let menu = ToolMenu::new()?;
+    let n = e.layout.view().field(c"sheets").count();
+    for cmd in [
         LY_PLAN,
         LY_3D,
         LY_ELEVATION,
@@ -4412,171 +4385,125 @@ unsafe fn view_popup(m: *mut c_void, e: &mut SheetEditor) {
         LY_UPDATE,
         LY_LIVE,
         LY_PLOTS,
-    ];
-    let n: i32 = count(get(e.layout.as_mut_ptr(), c"sheets".as_ptr().cast_mut()));
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[i32; 8]>() / size_of::<i32>()) as i32)) {
-            pop_command(
-                m,
-                cmds[i as usize],
-                null_mut::<u16>(),
-                page_available(cmds[i as usize], e.page, n),
-            );
-            i += 1;
-        }
+    ] {
+        sheet_command(&menu, library, cmd, page_available(cmd, e.page, n));
     }
+    Some(menu)
 }
 
-unsafe fn popup(e: &mut SheetEditor, button: i32, mut point0: tagPOINT) {
-    let menu: *mut c_void = CreatePopupMenu();
-    if menu.is_null() {
+fn item_popup(e: &SheetEditor, library: PlanRef<'_>) -> Option<ToolMenu> {
+    let menu = ToolMenu::new()?;
+    let row = e.item_view();
+    if !row.is_null() {
+        menu.command(LY_EDIT, wide_str!("Edit...\tEnter"), true);
+        menu.command(LY_PROPERTIES, wide_str!("Properties...\tCtrl+E"), true);
+        menu.command(LY_FRAME, wide_str!("Position and size..."), true);
+        match row.text(c"kind").to_bytes() {
+            b"image" => menu.command(LY_REPLACE, wide_str!("Replace picture..."), true),
+            b"schedule" => {
+                menu.command(LY_TABLE_CONTENT, wide_str!("Choose schedule..."), true);
+                menu.command(LY_TABLE_FIT, wide_str!("Fit width to contents"), true);
+            }
+            b"plan" | b"view3d" | b"elevation" => {
+                menu.command(LY_RELINK, wide_str!("Link to a different view..."), true);
+                if !row.is(c"kind", c"view3d") {
+                    menu.command(LY_REFIT, wide_str!("Fit drawing in box"), true);
+                    menu.command(LY_CENTER_VIEW, wide_str!("Center drawing in box"), true);
+                }
+                if !row.is(c"kind", c"plan") {
+                    menu.command(LY_REFRESH_ONE, wide_str!("Refresh view"), true);
+                }
+            }
+            _ => {}
+        }
+        menu.separator();
+    }
+    let n = selected_count0(e);
+    menu.command(LY_CUT, wide_str!("Cut\tCtrl+X"), n > 0);
+    menu.command(LY_COPY_ITEMS, wide_str!("Copy\tCtrl+C"), n > 0);
+    menu.command(
+        LY_PASTE,
+        wide_str!("Paste\tCtrl+V"),
+        e.clipboard.view().count() > 0,
+    );
+    menu.command(LY_DUP_ITEMS, wide_str!("Duplicate"), n > 0);
+    menu.command(LY_REMOVE, wide_str!("Remove\tDel"), n > 0);
+    menu.command(
+        LY_ALL,
+        wide_str!("Select all\tCtrl+A"),
+        e.items().count() > 0,
+    );
+    if n != 0 {
+        menu.separator();
+        menu.command(LY_FRONT, wide_str!("Bring to front"), true);
+        menu.command(LY_BACK, wide_str!("Send to back"), true);
+        if n > 1 {
+            let align = ToolMenu::new()?;
+            let names: [&[u16]; 8] = [
+                wide_str!("Left edges"),
+                wide_str!("Right edges"),
+                wide_str!("Top edges"),
+                wide_str!("Bottom edges"),
+                wide_str!("Horizontal centers"),
+                wide_str!("Vertical centers"),
+                wide_str!("Space horizontally"),
+                wide_str!("Space vertically"),
+            ];
+            for (i, label) in names.into_iter().enumerate() {
+                align.command(LY_LEFT_ALIGN + i as i32, label, i < 6 || n > 2);
+            }
+            menu.submenu(align, wide_str!("Align and space"));
+        }
+    }
+    menu.separator();
+    menu.submenu(page_popup(e, library)?, wide_str!("Page"));
+    menu.submenu(view_popup(e, library)?, wide_str!("View"));
+    let drawing = ToolMenu::new()?;
+    for cmd in LY_TEXT..=LY_REVISIONS {
+        sheet_command(&drawing, library, cmd, true);
+    }
+    menu.submenu(drawing, wide_str!("Draw"));
+    sheet_command(&menu, library, LY_SCHEDULE, true);
+    sheet_command(&menu, library, LY_IMAGE, true);
+    Some(menu)
+}
+
+/// # Safety
+/// Use on the editor thread with a live sheet session. Tracking the
+/// popup can close the owner or change the document under the menu.
+unsafe fn popup(e: &mut SheetEditor, button: i32, mut point: tagPOINT) {
+    let Some(window) = e.window() else { return };
+    let Some(mark) = (unsafe { DocumentMark::capture() }) else {
         return;
-    }
-    let o: *mut Json = primary(e);
-    let n: i32 = selected_count0(e);
-    let linked: bool = (is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut()) as i32)
-        != 0
-        || (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"view3d".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"elevation".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    if button == 12 {
-        page_popup(menu, e);
-    } else if button == 32 {
-        view_popup(menu, e);
-    } else {
-        if !o.is_null() {
-            pop_command(menu, LY_EDIT, wide_ptr!("Edit...\tEnter"), true);
-            pop_command(
-                menu,
-                LY_PROPERTIES,
-                wide_ptr!("Properties...\tCtrl+E"),
-                true,
-            );
-            pop_command(menu, LY_FRAME, wide_ptr!("Position and size..."), true);
-            if is(o, c"kind".as_ptr().cast_mut(), c"image".as_ptr().cast_mut()) {
-                pop_command(menu, LY_REPLACE, wide_ptr!("Replace picture..."), true);
-            }
-            if is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"schedule".as_ptr().cast_mut(),
-            ) {
-                pop_command(
-                    menu,
-                    LY_TABLE_CONTENT,
-                    wide_ptr!("Choose schedule..."),
-                    true,
-                );
-                pop_command(menu, LY_TABLE_FIT, wide_ptr!("Fit width to contents"), true);
-            }
-            if linked {
-                pop_command(
-                    menu,
-                    LY_RELINK,
-                    wide_ptr!("Link to a different view..."),
-                    true,
-                );
-                if !is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"view3d".as_ptr().cast_mut(),
-                ) {
-                    pop_command(menu, LY_REFIT, wide_ptr!("Fit drawing in box"), true);
-                    pop_command(
-                        menu,
-                        LY_CENTER_VIEW,
-                        wide_ptr!("Center drawing in box"),
-                        true,
-                    );
-                }
-                if !is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut()) {
-                    pop_command(menu, LY_REFRESH_ONE, wide_ptr!("Refresh view"), true);
-                }
-            }
-            pop_command(menu, 0, null_mut::<u16>(), false);
-        }
-        pop_command(menu, LY_CUT, wide_ptr!("Cut\tCtrl+X"), n > 0);
-        pop_command(menu, LY_COPY_ITEMS, wide_ptr!("Copy\tCtrl+C"), n > 0);
-        pop_command(
-            menu,
-            LY_PASTE,
-            wide_ptr!("Paste\tCtrl+V"),
-            e.clipboard.view().count() > 0,
-        );
-        pop_command(menu, LY_DUP_ITEMS, wide_ptr!("Duplicate"), n > 0);
-        pop_command(menu, LY_REMOVE, wide_ptr!("Remove\tDel"), n > 0);
-        pop_command(
-            menu,
-            LY_ALL,
-            wide_ptr!("Select all\tCtrl+A"),
-            count(items_of(e)) > 0,
-        );
-        if n != 0 {
-            pop_command(menu, 0, null_mut::<u16>(), false);
-            pop_command(menu, LY_FRONT, wide_ptr!("Bring to front"), true);
-            pop_command(menu, LY_BACK, wide_ptr!("Send to back"), true);
-            if n > 1 {
-                let align: *mut c_void = CreatePopupMenu();
-                let mut names: [*mut u16; 8] = [
-                    wide_ptr!("Left edges"),
-                    wide_ptr!("Right edges"),
-                    wide_ptr!("Top edges"),
-                    wide_ptr!("Bottom edges"),
-                    wide_ptr!("Horizontal centers"),
-                    wide_ptr!("Vertical centers"),
-                    wide_ptr!("Space horizontally"),
-                    wide_ptr!("Space vertically"),
-                ];
-                {
-                    let mut k: i32 = 0;
-                    while (k < ((size_of::<[*mut u16; 8]>() / size_of::<*mut u16>()) as i32)) {
-                        pop_command(align, LY_LEFT_ALIGN + k, names[k as usize], k < 6 || n > 2);
-                        k += 1;
-                    }
-                }
-                AppendMenuW(menu, 16u32, align as u64, wide_ptr!("Align and space"));
-            }
-        }
-        pop_command(menu, 0, null_mut::<u16>(), false);
-        let views: *mut c_void = CreatePopupMenu();
-        let pages: *mut c_void = CreatePopupMenu();
-        let drawing: *mut c_void = CreatePopupMenu();
-        page_popup(pages, e);
-        view_popup(views, e);
-        {
-            let mut k: i32 = LY_TEXT;
-            while k <= LY_REVISIONS {
-                pop_command(drawing, k, null_mut::<u16>(), true);
-                k += 1;
-            }
-        }
-        AppendMenuW(menu, 16u32, pages as u64, wide_ptr!("Page"));
-        AppendMenuW(menu, 16u32, views as u64, wide_ptr!("View"));
-        AppendMenuW(menu, 16u32, drawing as u64, wide_ptr!("Draw"));
-        pop_command(menu, LY_SCHEDULE, null_mut::<u16>(), true);
-        pop_command(menu, LY_IMAGE, null_mut::<u16>(), true);
-    }
+    };
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let menu = match button {
+        12 => page_popup(e, library),
+        32 => view_popup(e, library),
+        _ => item_popup(e, library),
+    };
+    let Some(menu) = menu else { return };
     if button != 0 {
-        let mut r: tagRECT = tagRECT::default();
-        GetWindowRect(GetDlgItem(e.owner, button), &raw mut r);
-        point0 = tagPOINT {
+        let Some(r) = window.child_screen_rect(button) else {
+            return;
+        };
+        point = tagPOINT {
             x: r.left,
             y: r.bottom,
         };
     }
-    let cmd: i32 = native_popup(menu, (256 | 2) as u32, point0.x, point0.y, e.owner);
-    DestroyMenu(menu);
-    action(e, cmd);
+    if !window.is_live() || !e.current() {
+        return;
+    }
+    let cmd = unsafe { menu.choose(window.handle, point) };
+    if window.is_live() && e.current() && unsafe { mark.current() } {
+        unsafe { action(e, cmd) };
+    } else if window.is_live() && e.gesture == IDLE {
+        unsafe {
+            sync_sheet(e, false);
+            reload_sheet(e);
+        }
+    }
 }
 
 /* GDI maps each axis to the rounded paper rectangle. Keep grips and
