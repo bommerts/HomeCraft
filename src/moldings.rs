@@ -4812,7 +4812,7 @@ fn replacement_at(
     faces: FaceView,
     level: PlanRef,
     profile: PlanRef,
-    line: *mut Json,
+    line: Option<i32>,
     pos: V,
     choose: bool,
 ) -> Result<Replacement, &'static [u16]> {
@@ -4820,24 +4820,22 @@ fn replacement_at(
     if profile.is_null() || level.is_null() {
         return Err(no_hit);
     }
-    let room = if line.is_null() {
-        faces.room_at(pos)
-    } else {
-        -1
-    };
-    let place = if line.is_null() {
-        TrimPlace::room(source.drawing, faces.room(room).ok_or(no_hit)?, Some(room))
-            .ok_or(no_hit)?
-    } else {
-        let index = source
-            .drawing
-            .field(PATHS)
-            .child_index(line)
-            .ok_or(no_hit)?;
-        TrimPlace::Row {
-            group: PATHS,
-            index,
+    let (room, place) = if let Some(index) = line {
+        if source.drawing.field(PATHS).at(index).is_null() {
+            return Err(no_hit);
         }
+        (
+            -1,
+            TrimPlace::Row {
+                group: PATHS,
+                index,
+            },
+        )
+    } else {
+        let room = faces.room_at(pos);
+        let place = TrimPlace::room(source.drawing, faces.room(room).ok_or(no_hit)?, Some(room))
+            .ok_or(no_hit)?;
+        (room, place)
     };
     if !place.editable(source, true) {
         return Err(wide_str!("Choose a visible, unlocked room or molding."));
@@ -4943,17 +4941,26 @@ pub unsafe extern "C" fn molding_click(pos: V) -> bool {
         return false;
     }
     let choose = keydown(16);
-    let line = unsafe { pick_molding(pos) };
     let next = unsafe {
         let source = MoldingSource::new(
             PlanRef::from_raw(scene_library().data),
             PlanRef::from_raw(plan()),
         );
         let profile = source.profile(PlanRef::from_raw(app().tool_options.get()).text(c"profile"));
+        let level = source.drawing.field(c"levels").at(app().level.get());
+        let prefs = PlanRef::from_raw(app().prefs.get());
+        let line = molding_at(
+            source.library,
+            source.drawing,
+            level,
+            prefs,
+            pos,
+            tool_zoom(),
+        );
         replacement_at(
             source,
             FaceView::from_raw(app().faces.as_ptr()),
-            PlanRef::from_raw(floor_data()),
+            level,
             profile,
             line,
             pos,

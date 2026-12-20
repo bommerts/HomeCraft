@@ -573,6 +573,76 @@ fn vertex_prefix(points: &[V], count: i32) -> &[V] {
     points.get(..count as usize).unwrap_or_default()
 }
 
+#[derive(Clone, Copy)]
+struct PlanPick {
+    at: V,
+    zoom: f64,
+    radius: f64,
+}
+
+impl PlanPick {
+    fn new(at: V, zoom: f64, prefs: PlanRef<'_>) -> Self {
+        Self {
+            at,
+            zoom,
+            radius: clamp(prefs.number(c"snapRadius", 12.), 1., 80.),
+        }
+    }
+
+    fn distances(
+        self,
+        points: &[V],
+        closed: bool,
+        filled: bool,
+        width: i32,
+        mut hit: impl FnMut(f64),
+    ) {
+        let [first, .., last] = points else {
+            return;
+        };
+        if closed && filled && geometry::contains(points, self.at) {
+            hit(0.);
+        }
+        let tolerance = self.radius.max(f64::from(width) * 0.5);
+        let mut test = |a: V, b: V| {
+            let c = closest(self.at, a, b);
+            let distance = dist(c, self.at) * self.zoom;
+            if distance <= tolerance {
+                hit(distance);
+            }
+        };
+        if closed {
+            test(*first, *last);
+        }
+        for pair in points.windows(2) {
+            test(pair[1], pair[0]);
+        }
+    }
+}
+
+#[test]
+fn path_picking_counts_fills_closing_edges_and_stroke_width() {
+    let pick = PlanPick {
+        at: v(0., 0.),
+        radius: 1.,
+        zoom: 2.,
+    };
+    let path = [v(-10., 0.), v(0., 10.), v(10., 0.)];
+    let mut hits = Vec::new();
+    pick.distances(&path, false, false, 1, |d| hits.push(d));
+    pick.distances(&path[..1], true, true, 1, |d| hits.push(d));
+    assert!(hits.is_empty());
+    pick.distances(&path, true, false, 1, |d| hits.push(d));
+    assert_eq!(hits, [0.]);
+    let inside = PlanPick {
+        at: v(0., 2.),
+        ..pick
+    };
+    inside.distances(&path, true, true, 1, |d| hits.push(d));
+    inside.distances(&path, true, false, 8, |d| hits.push(d));
+    assert_eq!(hits, [0., 0., 4.]);
+}
+
 unsafe fn path(
     d: *mut Draw,
     points: &[V],
@@ -614,23 +684,13 @@ unsafe fn path(
             marquee_geometry(&mut *d, points, closed);
             return;
         }
-        if closed && fill != u32::MAX && crate::geometry::contains(points, (*d).test) {
-            hit_score(&mut *d, 0.0);
-        }
-        let tolerance = clamp(
-            number(app().prefs.get(), c"snapRadius".as_ptr().cast_mut(), 12.0),
-            1.0,
-            80.0,
-        )
-        .max(f64::from(width) * 0.5);
-        for i in usize::from(!closed)..points.len() {
-            let previous = if i == 0 { points.len() - 1 } else { i - 1 };
-            let c = closest((*d).test, points[i], points[previous]);
-            let distance = dist(c, (*d).test) * tool_zoom();
-            if distance <= tolerance {
-                hit_score(&mut *d, distance)
-            }
-        }
+        // SAFETY: these preferences are read once before scoring the path.
+        let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) };
+        let draw = unsafe { &mut *d };
+        let pick = PlanPick::new(draw.test, tool_zoom(), prefs);
+        pick.distances(points, closed, fill != u32::MAX, width, |score| {
+            hit_score(draw, score)
+        });
         return;
     }
     let mut small = [tagPOINT::default(); 96];
@@ -8467,98 +8527,99 @@ unsafe fn kitchen_plan(d: *mut Draw) {
     free_kitchen(&raw mut k);
 }
 
+fn molding_outline(edge: &MoldingEdge, depth: f64) -> [V; 4] {
+    let offset = mul(edge.normal, depth);
+    [edge.a, edge.b, add(edge.b, offset), add(edge.a, offset)]
+}
+
 fn draw_molding_path(canvas: &mut PlanCanvas<'_>, line: PlanRef, depth: f64) {
     let fill = blend_color(PALETTE.get().background, 0x588ab0, 0.28);
-    for MoldingEdge {
-        a,
-        b,
-        normal,
-        hidden,
-    } in molding_edges(line)
-    {
-        if hidden {
+    for edge in molding_edges(line) {
+        if edge.hidden {
             if canvas.selected() {
-                canvas.dash(a, b, PALETTE.get().line);
+                canvas.dash(edge.a, edge.b, PALETTE.get().line);
             }
-            continue;
+        } else {
+            canvas.closed(&molding_outline(&edge, depth), u32::MAX, fill, 1);
+            canvas.line(edge.a, edge.b, 0x2e4f6b, 2);
         }
-        let offset = mul(normal, depth);
-        canvas.path(
-            &[a, b, add(b, offset), add(a, offset)],
-            true,
-            u32::MAX,
-            fill,
-            1,
-        );
-        canvas.line(a, b, 0x2e4f6b, 2);
     }
 }
 
-/// # Safety
-/// The drawing pass and the active drawing stay live, including any hit
-/// owner retained for selection. Output storage is separate from the plan.
-unsafe fn molding_paths(d: &mut Draw, include_locked: bool) {
-    let (drawing, library, level) = unsafe {
-        (
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(floor_data()),
-        )
-    };
+/// Replacement reports locked paths to the caller. Ties go to the last
+/// path as they do for a normal pick. The base stroke is already a side
+/// of the closed strip and both tolerances are at least one pixel.
+pub(crate) fn molding_at(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    level: PlanRef<'_>,
+    prefs: PlanRef<'_>,
+    pos: V,
+    zoom: f64,
+) -> Option<i32> {
+    let pick = PlanPick::new(pos, zoom, prefs);
+    let mut best = None;
+    let mut distance = f64::INFINITY;
     let group = c"moldingPolylines";
-    for line in drawing.field(group).children() {
+    for (i, line) in drawing.field(group).children().enumerate() {
         if !line.is(c"levelId", level.id())
             || !item_visible(drawing, group, line, c"moldings", false)
         {
             continue;
         }
         let depth = trim_depth(library, drawing, line);
-        let mut canvas = if include_locked {
-            // The replacement tool reports locked hits instead of skipping
-            // them. This is a local hit test with no drawing destination.
-            d.owner = line.as_ptr().cast_mut();
-            unsafe { PlanCanvas::bind(d) }
-        } else {
-            unsafe { PlanCanvas::for_owner(d, line, None) }
-        };
-        draw_molding_path(&mut canvas, line, depth);
+        for edge in molding_edges(line).filter(|edge| !edge.hidden) {
+            pick.distances(&molding_outline(&edge, depth), true, true, 1, |d| {
+                if d <= distance {
+                    best = Some(i as i32);
+                    distance = d;
+                }
+            });
+        }
     }
+    best
 }
 
 /// # Safety
-/// The editor owns its active drawing. The returned item borrows it.
+/// The editor keeps its active drawing and settings readable. The
+/// returned path belongs to that drawing and expires on replacement.
 #[no_mangle]
 pub unsafe extern "C" fn pick_molding(pos: V) -> *mut Json {
     if !editor_available() {
         return null_mut();
     }
-    let mut d = Draw {
-        test: pos,
-        ..Default::default()
+    let editor = app();
+    // SAFETY: these editor inputs remain stable through the hit test.
+    let (library, drawing, prefs) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(editor.prefs.get()),
+        )
     };
-    unsafe {
-        molding_paths(&mut d, true);
-    }
-    d.hit
+    let level = drawing.field(c"levels").at(editor.level.get());
+    molding_at(library, drawing, level, prefs, pos, tool_zoom()).map_or(null_mut(), |i| {
+        drawing.field(c"moldingPolylines").at(i).as_ptr().cast_mut()
+    })
 }
 
-/// # Safety
-/// The pass, its drawing and active detection graph are live and stable.
-unsafe fn molding_plan(d: *mut Draw) {
-    let draw = unsafe { &mut *d };
-    unsafe {
-        molding_paths(draw, false);
+fn molding_plan<'a>(canvas: &mut PlanCanvas<'a>, source: FloorPlan<'a>) {
+    let drawing = source.stored.view();
+    let floor = source.level().id();
+    for row in source.stored.rows(c"moldingPolylines") {
+        let line = row.view();
+        if line.is(c"levelId", floor) && row.visible(c"moldings") {
+            canvas.own(row, None);
+            draw_molding_path(canvas, line, trim_depth(source.library, drawing, line));
+        }
     }
-    let (drawing, level) = unsafe { (PlanRef::from_raw(plan()), PlanRef::from_raw(floor_data())) };
-    let group = c"cornerTrims";
-    if drawing.field(group).count() == 0 {
+    if drawing.field(c"cornerTrims").count() == 0 {
         return;
     }
-    let graph = CornerGraph::new(drawing, unsafe { FaceView::from_raw(app().faces.as_ptr()) });
-    for trim in drawing.field(group).children() {
-        if !trim.is(c"levelId", level.id())
-            || !item_visible(drawing, group, trim, c"corner-trim", false)
-        {
+    let graph = CornerGraph::new(drawing, source.faces);
+    for row in source.stored.rows(c"cornerTrims") {
+        let trim = row.view();
+        if !trim.is(c"levelId", floor) || !row.visible(c"corner-trim") {
             continue;
         }
         let Some(points) = graph.outline(drawing, trim) else {
@@ -8569,8 +8630,8 @@ unsafe fn molding_plan(d: *mut Draw) {
         } else {
             0xeef6f8
         };
-        let mut canvas = unsafe { PlanCanvas::for_owner(draw, trim, None) };
-        canvas.path(&points, true, 0x262a2b, fill, 1);
+        canvas.own(row, None);
+        canvas.closed(&points, 0x262a2b, fill, 1);
     }
 }
 
@@ -9721,7 +9782,6 @@ unsafe fn draw_all(draw: &mut Draw) {
     unsafe {
         object_symbols(draw, source.library, drawing);
         kitchen_plan(draw);
-        molding_plan(draw);
     }
     let stored = source.stored;
     let level = source.level().id();
@@ -9729,6 +9789,7 @@ unsafe fn draw_all(draw: &mut Draw) {
         // SAFETY: the current drawing, room graph and cache stay live while
         // laying out the labels. Hits only retain active row identities.
         let mut canvas = unsafe { PlanCanvas::bind(draw) };
+        molding_plan(&mut canvas, source);
         chimney_plan(&mut canvas, source);
         unsafe { opening_labels(&mut canvas, source) };
         source.room_labels(&mut canvas);
