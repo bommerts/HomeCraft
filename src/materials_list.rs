@@ -2181,96 +2181,79 @@ unsafe fn master_table(show: i32) -> json::Owned {
     report
 }
 
+/// # Safety
+/// The owner and the drawing are live on the editor thread. All fields
+/// and the settings draft belong to this one inspector invocation.
 unsafe fn edit_defaults(h: *mut c_void, e: Option<&mut ListEditor>) {
-    let s: *mut Json = get(plan(), c"estimateSettings".as_ptr().cast_mut());
-    let draft: *mut Json = if !s.is_null() && (*s).kind == OBJECT {
-        copy(s)
-    } else {
-        node(OBJECT)
+    let Some(action) = (unsafe { ListAction::capture(h) }) else {
+        return;
     };
-    let mut fields: [Setting; 6] = [
-        Setting {
-            page: wide_ptr!("Estimating"),
-            path: c"markup".as_ptr().cast_mut(),
-            label: wide_ptr!("Markup (%)"),
-            type_: REAL_VALUE,
-            initial: 0.0f64,
-            min: -100i32 as f64,
-            max: 1000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Estimating"),
-            path: c"taxRate".as_ptr().cast_mut(),
-            label: wide_ptr!("Material tax (%)"),
-            type_: REAL_VALUE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 100.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Estimating"),
-            path: c"flooringWaste".as_ptr().cast_mut(),
-            label: wide_ptr!("Floor waste (%)"),
-            type_: REAL_VALUE,
-            initial: 10.0f64,
-            min: 0.0f64,
-            max: 100.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Estimating"),
-            path: c"paintCoverage".as_ptr().cast_mut(),
-            label: wide_ptr!("Paint coverage (sq ft/gal)"),
-            type_: REAL_VALUE,
-            initial: 350.0f64,
-            min: 50.0f64,
-            max: 2000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Estimating"),
-            path: c"paintCoats".as_ptr().cast_mut(),
-            label: wide_ptr!("Paint coats"),
-            type_: INTEGER,
-            initial: 2.0f64,
-            min: 1.0f64,
-            max: 6.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Estimating"),
-            path: c"primer".as_ptr().cast_mut(),
-            label: wide_ptr!("Include drywall primer"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Estimating Defaults"),
-        target: draft,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32),
+    let current = unsafe { PlanRef::from_raw(plan()) }.field(c"estimateSettings");
+    let mut draft = if current.kind() == OBJECT {
+        current
+            .duplicate()
+            .unwrap_or_else(json::Owned::empty_object)
+    } else {
+        json::Owned::empty_object()
+    };
+    let mut fields = InspectorFields::default();
+    let page = wide_str!("Estimating");
+    fields
+        .add(page, c"markup", wide_str!("Markup (%)"), REAL_VALUE)
+        .range(0., -100., 1000.);
+    fields
+        .add(page, c"taxRate", wide_str!("Material tax (%)"), REAL_VALUE)
+        .range(0., 0., 100.);
+    fields
+        .add(
+            page,
+            c"flooringWaste",
+            wide_str!("Floor waste (%)"),
+            REAL_VALUE,
+        )
+        .range(10., 0., 100.);
+    fields
+        .add(
+            page,
+            c"paintCoverage",
+            wide_str!("Paint coverage (sq ft/gal)"),
+            REAL_VALUE,
+        )
+        .range(350., 50., 2000.);
+    fields
+        .add(page, c"paintCoats", wide_str!("Paint coats"), INTEGER)
+        .range(2., 1., 6.);
+    fields
+        .add(
+            page,
+            c"primer",
+            wide_str!("Include drywall primer"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    let dialog = Inspector {
         owner: h,
         ..Default::default()
     };
-    if inspect_settings(&raw mut ui) {
-        put(plan(), c"estimateSettings".as_ptr().cast_mut(), draft);
+    if unsafe {
+        fields.edit_using(wide_str!("Estimating Defaults"), &mut draft, dialog) && action.current()
+    } {
+        unsafe { PlanEdit::from_raw(plan()) }.replace(c"estimateSettings", draft);
         if let Some(e) = e {
-            commit_list(e);
+            unsafe { commit_list(e) }
         } else {
-            changed(true);
+            unsafe { changed(true) };
         }
-    } else {
-        drop(draft);
     }
 }
 
+/// # Safety
+/// The initialized editor lends its main window and active drawing.
 #[no_mangle]
 pub unsafe extern "C" fn estimate_defaults() {
-    edit_defaults(app().main.get(), None);
+    if editor_available() {
+        unsafe { edit_defaults(app().main.get(), None) }
+    }
 }
 
 impl ListEditor {
@@ -2300,560 +2283,395 @@ unsafe fn raw_row(h: *mut c_void, e: &ListEditor, i: i32) -> *mut Json {
     e.row_view(index).as_ptr().cast_mut()
 }
 
-unsafe fn edit_cost(h: *mut c_void, e: &mut ListEditor, add: bool) {
-    let Some(before) = PricePrompt::capture(h) else {
-        return;
-    };
-    let r: *mut Json = (if (add as i32) != 0 {
-        null_mut::<Json>()
-    } else {
-        raw_row(h, e, -1i32)
-    });
-    if r.is_null() && !add {
-        return;
-    }
-    let report: bool = !e.master
-        && (is(
-            e.src.as_mut_ptr(),
-            c"kind".as_ptr().cast_mut(),
-            c"report".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    let manual: bool = !e.master
-        && !report
-        && ((add as i32) != 0 || !get(r, c"manualIndex".as_ptr().cast_mut()).is_null());
-    if (add as i32) != 0
-        && (manual as i32) != 0
-        && ((is(
-            get(e.src.as_mut_ptr(), c"scope".as_ptr().cast_mut()),
-            c"kind".as_ptr().cast_mut(),
-            c"room".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                get(e.src.as_mut_ptr(), c"scope".as_ptr().cast_mut()),
-                c"kind".as_ptr().cast_mut(),
-                c"selection".as_ptr().cast_mut(),
-            ) as i32)
-                != 0)
-    {
-        native_prompt(h, wide_ptr!("Manual items belong to a floor, the whole plan, or a saved report. Generate a report to add a row to this selection."), wide_ptr!("Materials"),  64u32 );
-        return;
-    }
-    let pricebook: *mut Json = get(
-        app().prefs.get(),
-        c"estimatingMasterList".as_ptr().cast_mut(),
-    );
-    let owner: *mut Json = if (report as i32) != 0 {
-        saved_list(e)
-    } else {
-        plan()
-    };
-    let collection: *mut i8 = if (report as i32) != 0 {
-        c"rows".as_ptr().cast_mut()
-    } else {
-        c"materialsListRows".as_ptr().cast_mut()
-    };
-    let typed: *mut Json = get(owner, collection);
-    let index: i32 = clamp(
-        num(
-            r,
-            if (report as i32) != 0 {
-                c"reportIndex".as_ptr().cast_mut()
-            } else {
-                c"manualIndex".as_ptr().cast_mut()
-            },
-        ),
-        0.0f64,
-        MAX_COST_ROWS as f64,
-    ) as i32;
-    let old: *mut Json = (if (add as i32) != 0 {
-        null_mut::<Json>()
-    } else {
-        (if (report as i32) != 0 || (manual as i32) != 0 {
-            at(typed, index)
+#[derive(PartialEq, Eq, Copy, Clone)]
+enum PriceKind {
+    Master,
+    Report,
+    Manual,
+    Calculated,
+}
+
+impl PriceKind {
+    fn of(editor: &ListEditor, row: PlanRef<'_>, add: bool) -> Self {
+        if editor.master {
+            Self::Master
+        } else if editor.src.view().is(c"kind", c"report") {
+            Self::Report
+        } else if add || row.has(c"manualIndex") {
+            Self::Manual
         } else {
-            get(
-                if (e.master as i32) != 0 {
-                    pricebook
-                } else {
-                    get(plan(), c"costs".as_ptr().cast_mut())
-                },
-                text(r, c"code".as_ptr().cast_mut()),
+            Self::Calculated
+        }
+    }
+
+    fn title(self) -> &'static [u16] {
+        match self {
+            Self::Master => wide_str!("Master Price"),
+            Self::Report => wide_str!("Report Item"),
+            Self::Manual => wide_str!("Manual Item"),
+            Self::Calculated => wide_str!("Plan Item Costs"),
+        }
+    }
+    fn name(self) -> &'static CStr {
+        match self {
+            Self::Report => c"item",
+            Self::Calculated => c"descriptionEdit",
+            _ => c"description",
+        }
+    }
+
+    fn fields(self, add: bool, drawing: PlanRef<'_>) -> InspectorFields {
+        let mut fields = InspectorFields::default();
+        let item = wide_str!("Item");
+        let costs = wide_str!("Costs");
+        let vendor = wide_str!("Supplier");
+        let live = self == Self::Calculated;
+        let master = self == Self::Master;
+        fields.add(item, self.name(), wide_str!("Description"), LABEL);
+        fields.add(
+            item,
+            if live { c"sku" } else { c"code" },
+            wide_str!("Code"),
+            if master && !add { READ_FIELD } else { LABEL },
+        );
+        if !master {
+            fields.add(item, c"category", wide_str!("Category"), LABEL);
+            fields.add(item, c"subcategory", wide_str!("Subcategory"), LABEL);
+            fields.add(item, c"label", wide_str!("Plan label"), LABEL);
+            if self == Self::Manual {
+                let mut levels = json::Owned::empty_array();
+                levels.edit().append_owned(named_choice(c"", c"All floors"));
+                for floor in drawing.field(c"levels").children() {
+                    if let Some(copy) = floor.duplicate() {
+                        levels.edit().append_owned(copy);
+                    }
+                }
+                fields
+                    .add(item, c"levelId", wide_str!("Floor"), CHOICE)
+                    .items(levels);
+            }
+            if self == Self::Report {
+                fields.add(item, c"floor", wide_str!("Floor"), LABEL);
+            }
+            fields
+                .add(
+                    item,
+                    c"qty",
+                    wide_str!("Count"),
+                    if live { READ_FIELD } else { REAL_VALUE },
+                )
+                .range(0., 0., 10_000_000.);
+            fields
+                .add(item, c"extra", wide_str!("Extra"), REAL_VALUE)
+                .range(0., 0., 10_000_000.);
+        }
+        let unit = fields.add(
+            item,
+            c"unit",
+            wide_str!("Pricing unit"),
+            if live { READ_FIELD } else { CHOICE },
+        );
+        if !live {
+            unit.options(c"ea|lf|sf|sy|cy|bf|sq|gal|lb|hr");
+        }
+        fields
+            .add(
+                costs,
+                c"unitCost",
+                wide_str!("Price per pricing unit"),
+                REAL_VALUE,
             )
-        })
-    });
-    if ((report as i32) != 0 || (manual as i32) != 0)
-        && (owner.is_null() || ((add as i32) != 0 && count(typed) >= MAX_COST_ROWS))
-    {
-        return;
-    }
-    let draft: *mut Json = if !old.is_null() && (*old).kind == OBJECT {
-        copy(old)
-    } else {
-        node(OBJECT)
-    };
-    let defaults: *mut Json = if !r.is_null() { copy(r) } else { node(OBJECT) };
-    if add {
-        setstr(
-            draft,
-            c"unit".as_ptr().cast_mut(),
-            c"ea".as_ptr().cast_mut(),
-        );
-        if !e.master {
-            setstr(
-                draft,
-                c"category".as_ptr().cast_mut(),
-                c"General".as_ptr().cast_mut(),
-            );
-            setnum(draft, c"qty".as_ptr().cast_mut(), 1.0f64);
-            setnum(
-                draft,
-                c"markup".as_ptr().cast_mut(),
-                num(
-                    get(plan(), c"estimateSettings".as_ptr().cast_mut()),
-                    c"markup".as_ptr().cast_mut(),
-                ),
-            );
-            if (manual as i32) != 0
-                && (is(
-                    get(e.src.as_mut_ptr(), c"scope".as_ptr().cast_mut()),
-                    c"kind".as_ptr().cast_mut(),
-                    c"level".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-            {
-                setstr(
-                    draft,
-                    c"levelId".as_ptr().cast_mut(),
-                    text(
-                        get(e.src.as_mut_ptr(), c"scope".as_ptr().cast_mut()),
-                        c"levelId".as_ptr().cast_mut(),
-                    ),
-                );
-            }
+            .range(0., 0., 10_000_000.);
+        fields
+            .add(costs, c"markup", wide_str!("Markup (%)"), REAL_VALUE)
+            .range(0., -100., 1000.);
+        fields
+            .add(
+                costs,
+                c"labor",
+                wide_str!("Labor per pricing unit"),
+                REAL_VALUE,
+            )
+            .range(0., 0., 10_000_000.);
+        fields
+            .add(
+                costs,
+                c"equipment",
+                wide_str!("Equipment per pricing unit"),
+                REAL_VALUE,
+            )
+            .range(0., 0., 10_000_000.);
+        if live || master {
+            fields
+                .add(costs, c"waste", wide_str!("Waste (%)"), REAL_VALUE)
+                .range(0., 0., 1000.);
         }
-    }
-    let live: bool = !e.master && !report && !manual;
-    if live {
-        setstr(
-            defaults,
-            c"descriptionEdit".as_ptr().cast_mut(),
-            text(r, c"description".as_ptr().cast_mut()),
-        );
-        setstr(
-            defaults,
-            c"sku".as_ptr().cast_mut(),
-            shown_text(PlanRef::from_raw(r), c"code")
-                .as_ptr()
-                .cast_mut(),
-        );
-    }
-    let name: *mut i8 = if (report as i32) != 0 {
-        c"item".as_ptr().cast_mut()
-    } else {
-        (if (live as i32) != 0 {
-            c"descriptionEdit".as_ptr().cast_mut()
-        } else {
-            c"description".as_ptr().cast_mut()
-        })
-    };
-    let levels: *mut Json = node(ARRAY);
-    let floors: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    setstr(
-        list_row(levels, c"All floors".as_ptr().cast_mut(), null_mut::<i8>()),
-        c"id".as_ptr().cast_mut(),
-        c"".as_ptr().cast_mut(),
-    );
-    {
-        let mut j: i32 = 0;
-        while j < count(floors) {
-            push(levels, copy(at(floors, j)));
-            j += 1;
+        if live {
+            fields.add(costs, c"source", wide_str!("Price source"), READ_FIELD);
         }
-    }
-    let mut fields: [Setting; 24] = [Setting::default(); 24];
-    let mut n: i32 = 0;
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Item"),
-        path: name,
-        label: wide_ptr!("Description"),
-        type_: LABEL,
-        ..Default::default()
-    };
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Item"),
-        path: if (live as i32) != 0 {
-            c"sku".as_ptr().cast_mut()
-        } else {
-            c"code".as_ptr().cast_mut()
-        },
-        label: wide_ptr!("Code"),
-        type_: if (e.master as i32) != 0 && !add {
-            READ_FIELD
-        } else {
-            LABEL
-        },
-        ..Default::default()
-    };
-    if !e.master {
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Item"),
-            path: c"category".as_ptr().cast_mut(),
-            label: wide_ptr!("Category"),
-            type_: LABEL,
-            ..Default::default()
-        };
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Item"),
-            path: c"subcategory".as_ptr().cast_mut(),
-            label: wide_ptr!("Subcategory"),
-            type_: LABEL,
-            ..Default::default()
-        };
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Item"),
-            path: c"label".as_ptr().cast_mut(),
-            label: wide_ptr!("Plan label"),
-            type_: LABEL,
-            ..Default::default()
-        };
-        if manual {
-            fields[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Item"),
-                path: c"levelId".as_ptr().cast_mut(),
-                label: wide_ptr!("Floor"),
-                type_: CHOICE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: null_mut::<i8>(),
-                items: levels,
-            };
+        fields.add(vendor, c"supplier", wide_str!("Supplier"), LABEL);
+        fields.add(vendor, c"manufacturer", wide_str!("Manufacturer"), LABEL);
+        fields.add(vendor, c"size", wide_str!("Size"), LABEL);
+        fields.add(vendor, c"notes", wide_str!("Comment"), LABEL);
+        if master {
+            fields.add(vendor, c"sku", wide_str!("Supplier SKU"), LABEL);
         }
-        if report {
-            fields[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Item"),
-                path: c"floor".as_ptr().cast_mut(),
-                label: wide_ptr!("Floor"),
-                type_: LABEL,
-                ..Default::default()
-            };
-        }
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Item"),
-            path: c"qty".as_ptr().cast_mut(),
-            label: wide_ptr!("Count"),
-            type_: if (live as i32) != 0 {
-                READ_FIELD
-            } else {
-                REAL_VALUE
-            },
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        };
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Item"),
-            path: c"extra".as_ptr().cast_mut(),
-            label: wide_ptr!("Extra"),
-            type_: REAL_VALUE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 10000000.0f64,
-            ..Default::default()
-        };
+        fields
     }
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Item"),
-        path: c"unit".as_ptr().cast_mut(),
-        label: wide_ptr!("Pricing unit"),
-        type_: if (live as i32) != 0 {
-            READ_FIELD
-        } else {
-            CHOICE
-        },
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: (if (live as i32) != 0 {
-            null_mut::<i8>()
-        } else {
-            c"ea|lf|sf|sy|cy|bf|sq|gal|lb|hr".as_ptr().cast_mut()
-        }),
-        ..Default::default()
-    };
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Costs"),
-        path: c"unitCost".as_ptr().cast_mut(),
-        label: wide_ptr!("Price per pricing unit"),
-        type_: REAL_VALUE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 10000000.0f64,
-        ..Default::default()
-    };
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Costs"),
-        path: c"markup".as_ptr().cast_mut(),
-        label: wide_ptr!("Markup (%)"),
-        type_: REAL_VALUE,
-        initial: 0.0f64,
-        min: -100i32 as f64,
-        max: 1000.0f64,
-        ..Default::default()
-    };
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Costs"),
-        path: c"labor".as_ptr().cast_mut(),
-        label: wide_ptr!("Labor per pricing unit"),
-        type_: REAL_VALUE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 10000000.0f64,
-        ..Default::default()
-    };
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Costs"),
-        path: c"equipment".as_ptr().cast_mut(),
-        label: wide_ptr!("Equipment per pricing unit"),
-        type_: REAL_VALUE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 10000000.0f64,
-        ..Default::default()
-    };
-    if (live as i32) != 0 || (e.master as i32) != 0 {
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Costs"),
-            path: c"waste".as_ptr().cast_mut(),
-            label: wide_ptr!("Waste (%)"),
-            type_: REAL_VALUE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 1000.0f64,
-            ..Default::default()
-        };
-    }
-    if live {
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Costs"),
-            path: c"source".as_ptr().cast_mut(),
-            label: wide_ptr!("Price source"),
-            type_: READ_FIELD,
-            ..Default::default()
-        };
-    }
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Supplier"),
-        path: c"supplier".as_ptr().cast_mut(),
-        label: wide_ptr!("Supplier"),
-        type_: LABEL,
-        ..Default::default()
-    };
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Supplier"),
-        path: c"manufacturer".as_ptr().cast_mut(),
-        label: wide_ptr!("Manufacturer"),
-        type_: LABEL,
-        ..Default::default()
-    };
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Supplier"),
-        path: c"size".as_ptr().cast_mut(),
-        label: wide_ptr!("Size"),
-        type_: LABEL,
-        ..Default::default()
-    };
-    fields[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Supplier"),
-        path: c"notes".as_ptr().cast_mut(),
-        label: wide_ptr!("Comment"),
-        type_: LABEL,
-        ..Default::default()
-    };
-    if e.master {
-        fields[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Supplier"),
-            path: c"sku".as_ptr().cast_mut(),
-            label: wide_ptr!("Supplier SKU"),
-            type_: LABEL,
-            ..Default::default()
-        };
-    }
-    let mut ui: Inspector = Inspector {
-        title: if (e.master as i32) != 0 {
-            wide_ptr!("Master Price")
-        } else {
-            (if (report as i32) != 0 {
-                wide_ptr!("Report Item")
-            } else {
-                (if (manual as i32) != 0 {
-                    wide_ptr!("Manual Item")
+}
+
+/// Only these owned values cross the modal settings dialog. Row numbers
+/// are applied to the matching document after its contents are checked.
+struct CostForm {
+    kind: PriceKind,
+    add: bool,
+    index: Option<i32>,
+    draft: json::Owned,
+    defaults: json::Owned,
+    fields: InspectorFields,
+}
+
+impl CostForm {
+    fn prepare(
+        kind: PriceKind,
+        add: bool,
+        source: PlanRef<'_>,
+        row: PlanRef<'_>,
+        drawing: PlanRef<'_>,
+        book: PlanRef<'_>,
+    ) -> Option<Self> {
+        let mut index = None;
+        let old = match kind {
+            PriceKind::Manual | PriceKind::Report => {
+                let (rows, key) = if kind == PriceKind::Report {
+                    let saved = drawing.field(LISTS).find_id(source.id());
+                    if source.id().is_empty() || saved.is_null() {
+                        return None;
+                    }
+                    (saved.field(c"rows"), c"reportIndex")
                 } else {
-                    wide_ptr!("Plan Item Costs")
-                })
-            })
-        },
-        target: draft,
-        fields: &raw mut fields as *mut Setting,
-        count: n,
-        owner: h,
-        defaults: defaults,
-        ..Default::default()
-    };
-    'cycle2: while before.current() && inspect_settings(&raw mut ui) && before.current() {
-        if (((manual as i32) != 0 || (report as i32) != 0)
-            && ((*text(draft, name)) == 0 || num(draft, c"qty".as_ptr().cast_mut()) < 0.0f64))
-        {
-            native_prompt(
-                h,
-                wide_ptr!("Enter an item description and a valid count."),
-                ui.title,
-                48u32,
-            );
-            {
-                continue 'cycle2;
-            }
-        }
-        if e.master {
-            let code: *mut i8 = if (add as i32) != 0 {
-                text(draft, c"code".as_ptr().cast_mut())
-            } else {
-                text(r, c"code".as_ptr().cast_mut())
-            };
-            let code = CStr::from_ptr(code);
-            let mut prices = draft_prices();
-            if !price_code(code) || (add && prices.view().has(code)) {
-                native_prompt(h, wide_ptr!("Enter a unique item code."), ui.title, 48);
-                continue 'cycle2;
-            }
-            let Some(mut entry) = PlanRef::from_raw(draft).duplicate() else {
-                break;
-            };
-            entry.edit().unset(c"code");
-            for field in [c"description", c"unit"] {
-                if entry.view().text(field).is_empty() {
-                    entry
-                        .edit()
-                        .set_text(field, PlanRef::from_raw(defaults).text(field));
+                    (drawing.field(MANUAL_ROWS), c"manualIndex")
+                };
+                if !rows.is_null() && rows.kind() != ARRAY {
+                    return None;
+                }
+                if add {
+                    if rows.count() >= MAX_COST_ROWS {
+                        return None;
+                    }
+                    PlanRef::empty()
+                } else {
+                    let i = line_index(row, key)?;
+                    let old = rows.at(i);
+                    if old.kind() != OBJECT {
+                        return None;
+                    }
+                    index = Some(i);
+                    old
                 }
             }
-            prices.edit().replace(code, entry);
-            save_prices(h, prices);
-        } else if (manual as i32) != 0 || (report as i32) != 0 {
-            // The prompt may have rebuilt an identical row with a new address.
-            let current = if report { saved_list(e) } else { plan() };
-            let dest = if add {
-                create(current, collection, null_mut())
-            } else {
-                at(get(current, collection), index)
-            };
-            if dest.is_null() {
-                break;
-            }
-            merge_fields(dest, draft);
-            if (manual as i32) != 0 && (*text(dest, c"levelId".as_ptr().cast_mut())) == 0 {
-                unset(dest, c"levelId".as_ptr().cast_mut());
-            }
-            commit_list(e);
+            PriceKind::Master if add => PlanRef::empty(),
+            PriceKind::Master => book.field(row.text(c"code")),
+            PriceKind::Calculated => drawing.field(c"costs").field(row.text(c"code")),
+        };
+        let mut draft = if old.kind() == OBJECT {
+            old.duplicate()?
         } else {
-            let costs: *mut Json = ensure(plan(), c"costs".as_ptr().cast_mut(), OBJECT);
-            if count(draft) != 0 {
-                put(costs, text(r, c"code".as_ptr().cast_mut()), copy(draft));
+            json::Owned::empty_object()
+        };
+        let mut defaults = row.duplicate().unwrap_or_else(json::Owned::empty_object);
+        if add {
+            draft.edit().set_text(c"unit", c"ea");
+            if kind != PriceKind::Master {
+                let mut edit = draft.edit();
+                edit.set_text(c"category", c"General");
+                edit.set_number(c"qty", 1.);
+                edit.set_number(c"markup", drawing.field(c"estimateSettings").num(c"markup"));
+                let scope = source.field(c"scope");
+                if kind == PriceKind::Manual && scope.is(c"kind", c"level") {
+                    edit.set_text(c"levelId", scope.text(c"levelId"))
+                }
             }
-            commit_list(e);
         }
-        break 'cycle2;
+        if kind == PriceKind::Calculated {
+            defaults
+                .edit()
+                .set_text(c"descriptionEdit", row.text(c"description"));
+            defaults.edit().set_text(c"sku", shown_text(row, c"code"));
+        }
+        Some(Self {
+            kind,
+            add,
+            index,
+            draft,
+            defaults,
+            fields: kind.fields(add, drawing),
+        })
     }
-    drop(levels);
-    drop(draft);
-    drop(defaults);
+
+    fn valid(&self) -> bool {
+        !matches!(self.kind, PriceKind::Manual | PriceKind::Report)
+            || (!self.draft.view().text(self.kind.name()).is_empty()
+                && self.draft.view().num(c"qty") >= 0.)
+    }
+
+    fn price(&self, mut prices: PlanEdit<'_>) -> bool {
+        let code = if self.add {
+            self.draft.view()
+        } else {
+            self.defaults.view()
+        }
+        .text(c"code");
+        if !price_code(code) || (self.add && prices.view().has(code)) {
+            return false;
+        }
+        let Some(mut entry) = self.draft.view().duplicate() else {
+            return false;
+        };
+        entry.edit().unset(c"code");
+        for field in [c"description", c"unit"] {
+            if entry.view().text(field).is_empty() {
+                entry
+                    .edit()
+                    .set_text(field, self.defaults.view().text(field))
+            }
+        }
+        prices.replace(code, entry);
+        true
+    }
+
+    fn apply(self, mut drawing: PlanEdit<'_>, source: PlanRef<'_>) -> bool {
+        let (mut owner, collection) = match self.kind {
+            PriceKind::Master => return false,
+            PriceKind::Calculated => {
+                let code = self.defaults.view().text(c"code");
+                if !price_code(code) {
+                    return false;
+                }
+                let mut costs = drawing.ensure_object(c"costs");
+                if costs.view().is_null() {
+                    return false;
+                }
+                if self.draft.view().count() != 0 {
+                    costs.replace(code, self.draft)
+                }
+                return true;
+            }
+            PriceKind::Manual => (drawing, MANUAL_ROWS),
+            PriceKind::Report => {
+                let Some(i) = drawing.view().field(LISTS).id_index(source.id()) else {
+                    return false;
+                };
+                (drawing.into_field(LISTS).into_at(i), c"rows")
+            }
+        };
+        let mut dest = if let Some(i) = self.index {
+            owner.field(collection).into_at(i)
+        } else {
+            if owner.view().field(collection).count() >= MAX_COST_ROWS {
+                return false;
+            }
+            owner.append_entity(collection, None)
+        };
+        if dest.view().kind() != OBJECT {
+            return false;
+        }
+        dest.merge(self.draft);
+        if self.kind == PriceKind::Manual && dest.view().text(c"levelId").is_empty() {
+            dest.unset(c"levelId")
+        }
+        true
+    }
+}
+
+/// # Safety
+/// The registered tab owns a Unicode list view at 10. Read the drawing
+/// and preferences on the editor thread, separately from each prompt.
+unsafe fn edit_cost(window: DialogWindow<'_>, e: &mut ListEditor, add: bool) {
+    let h = window.handle;
+    let Some(before) = (unsafe { PricePrompt::capture(h) }) else {
+        return;
+    };
+    let row = if add {
+        PlanRef::empty()
+    } else {
+        let Some(index) =
+            unsafe { ReportList::attach(window, 10) }.and_then(|list| list.selected())
+        else {
+            return;
+        };
+        let row = e.row_view(index);
+        if row.is_null() {
+            return;
+        }
+        row
+    };
+    let kind = PriceKind::of(e, row, add);
+    let scope = e.src.view().field(c"scope");
+    if add
+        && kind == PriceKind::Manual
+        && matches!(scope.text(c"kind").to_bytes(), b"room" | b"selection")
+    {
+        unsafe {
+            native_prompt(h,wide_ptr!("Manual items belong to a floor, the whole plan, or a saved report. Generate a report to add a row to this selection."),wide_ptr!("Materials"),64)
+        };
+        return;
+    }
+    if !unsafe { before.current() } {
+        return;
+    }
+    let Some(mut form) = CostForm::prepare(
+        kind,
+        add,
+        e.src.view(),
+        row,
+        unsafe { PlanRef::from_raw(plan()) },
+        unsafe { PlanRef::from_raw(app().prefs.get()) }.field(PRICE_BOOK),
+    ) else {
+        return;
+    };
+    let title = kind.title();
+    while unsafe { before.current() } {
+        let dialog = Inspector {
+            owner: h,
+            defaults: form.defaults.as_mut_ptr(),
+            ..Default::default()
+        };
+        if !unsafe { form.fields.edit_using(title, &mut form.draft, dialog) }
+            || !unsafe { before.current() }
+        {
+            return;
+        }
+        if !form.valid() {
+            unsafe {
+                native_prompt(
+                    h,
+                    wide_ptr!("Enter an item description and a valid count."),
+                    title.as_ptr().cast_mut(),
+                    48,
+                )
+            };
+            continue;
+        }
+        if kind == PriceKind::Master {
+            let mut prices = unsafe { draft_prices() };
+            if !form.price(prices.edit()) {
+                unsafe {
+                    native_prompt(
+                        h,
+                        wide_ptr!("Enter a unique item code."),
+                        title.as_ptr().cast_mut(),
+                        48,
+                    )
+                };
+                continue;
+            }
+            unsafe { save_prices(h, prices) };
+        } else if form.apply(unsafe { PlanEdit::from_raw(plan()) }, e.src.view()) {
+            unsafe { commit_list(e) }
+        }
+        break;
+    }
 }
 
 unsafe fn update_spec(h: *mut c_void, e: &mut ListEditor) {
@@ -5956,7 +5774,7 @@ unsafe fn list_dialog(
                 change_source(h, e, source);
             }
             13 | 14 => {
-                edit_cost(h, e, cmd == 14);
+                edit_cost(window, e, cmd == 14);
             }
             15 => {
                 remove_rows(window, e);
@@ -6335,6 +6153,71 @@ pub unsafe extern "C" fn show_materials_list(list_id: *mut i8) -> bool {
 #[cfg(test)]
 mod order_tests {
     use super::*;
+    #[test]
+    fn cost_form_owns_its_floor_choices_and_manual_defaults() {
+        let mut drawing = json::Owned::from_bytes(
+            br#"{"estimateSettings":{"markup":9},"levels":[{"id":"top","name":"Upper"}]}"#,
+        )
+        .unwrap();
+        let source = floor_list(drawing.view().field(c"levels").at(0));
+        let mut form = CostForm::prepare(
+            PriceKind::Manual,
+            true,
+            source.view(),
+            PlanRef::empty(),
+            drawing.view(),
+            PlanRef::empty(),
+        )
+        .unwrap();
+        assert_eq!(form.draft.view().text(c"levelId"), c"top");
+        assert_eq!(form.draft.view().num(c"markup"), 9.);
+        assert_eq!(form.fields.entry(5).unwrap().3, 2);
+        assert!(!form.valid());
+        form.draft.edit().set_text(c"description", c"Tile");
+        assert!(form.valid());
+        assert!(form.apply(drawing.edit(), source.view()));
+        let item = drawing.view().field(MANUAL_ROWS).at(0);
+        assert_eq!(item.text(c"description"), c"Tile");
+        assert_eq!(item.num(c"qty"), 1.);
+        assert!(!item.id().is_empty())
+    }
+
+    #[test]
+    fn cost_form_uses_the_original_master_code_and_skips_duplicate_additions() {
+        let row =
+            json::Owned::from_bytes(br#"{"code":"A","unit":"lf","description":"Trim"}"#).unwrap();
+        let mut book = json::Owned::empty_object();
+        let mut form = CostForm::prepare(
+            PriceKind::Master,
+            false,
+            PlanRef::empty(),
+            row.view(),
+            PlanRef::empty(),
+            book.view(),
+        )
+        .unwrap();
+        form.draft.edit().set_text(c"code", c"changed");
+        form.draft.edit().set_number(c"unitCost", 8.);
+        assert!(form.price(book.edit()));
+        assert_eq!(book.view().count(), 1);
+        assert_eq!(book.view().field(c"A").num(c"unitCost"), 8.);
+        assert_eq!(book.view().field(c"A").text(c"description"), c"Trim");
+        assert!(!book.view().field(c"A").has(c"code"));
+        let mut add = CostForm::prepare(
+            PriceKind::Master,
+            true,
+            PlanRef::empty(),
+            PlanRef::empty(),
+            PlanRef::empty(),
+            book.view(),
+        )
+        .unwrap();
+        for code in [c"", c"A", c"constructor"] {
+            add.draft.edit().set_text(c"code", code);
+            assert!(!add.price(book.edit()))
+        }
+    }
+
     #[test]
     fn typed_prices_check_utf16_bytes_and_conversion_before_writing() {
         let col = column_for(c"unitCost").unwrap();
