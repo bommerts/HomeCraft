@@ -2667,17 +2667,25 @@ fn refit_plan(o: &mut PlanEdit<'_>, drawn: Bounds) {
     o.set_number(c"cy", center.y);
 }
 
+/// # Safety
+/// The editor owns the live drawing. The detached sheet item must be
+/// independent of any temporarily selected layers.
+pub(crate) unsafe fn refit_sheet_item(mut item: PlanEdit<'_>) {
+    if item.view().is(c"kind", c"elevation") {
+        let size = span(item.view());
+        let drawn = unsafe { sheet_view_extent(item.view()) };
+        fit_elevation(&mut item, drawn, size, metric_plan());
+    } else if item.view().is(c"kind", c"plan") {
+        let drawn = unsafe { measured_sheet_extent(item.view()) };
+        refit_plan(&mut item, drawn)
+    }
+}
+
+/// # Safety
+/// Native callers lend an exclusive sheet item on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn refit_box(o: *mut Json) {
-    let item = PlanRef::from_raw(o);
-    if item.is(c"kind", c"elevation") {
-        let size = span(item);
-        let drawn = unsafe { sheet_view_extent(PlanRef::from_raw(o)) };
-        fit_elevation(&mut PlanEdit::from_raw(o), drawn, size, metric_plan());
-    } else if item.is(c"kind", c"plan") {
-        let drawn = sheet_plan_extent(o);
-        refit_plan(&mut PlanEdit::from_raw(o), drawn);
-    }
+    unsafe { refit_sheet_item(PlanEdit::from_raw(o)) }
 }
 
 fn label_space(o: PlanRef<'_>) -> f64 {
@@ -2718,22 +2726,79 @@ fn corner_within(area: Bounds, b: Bounds, label: f64) -> V {
     )
 }
 
+/// An edit to an ordinary page, the page template, or a separate
+/// native draft. Borrow the layout again after each item changes so
+/// subsequent labels see the scales already chosen on this page.
+pub(crate) enum PaperEdit<'a> {
+    Page(PlanEdit<'a>, i32),
+    Template(PlanEdit<'a>, PlanRef<'a>),
+    Separate(PlanRef<'a>, PlanEdit<'a>),
+}
+
+impl PaperEdit<'_> {
+    fn view(&self) -> (PlanRef<'_>, PlanRef<'_>) {
+        match self {
+            Self::Page(layout, i) => (layout.view(), layout.view().field(c"sheets").at(*i)),
+            Self::Template(layout, page) => (layout.view(), *page),
+            Self::Separate(layout, page) => (*layout, page.view()),
+        }
+    }
+    fn item(&mut self, i: i32) -> PlanEdit<'_> {
+        match self {
+            Self::Page(layout, index) => SheetItem {
+                page: *index,
+                index: i,
+            }
+            .edit(layout.reborrow()),
+            Self::Template(layout, _) => layout.field(c"master").into_at(i),
+            Self::Separate(_, page) => page.field(c"items").into_at(i),
+        }
+    }
+    /// # Safety
+    /// The editor owns the live drawing and measurement caches. No
+    /// callbacks can replace the sheet being adjusted.
+    pub(crate) unsafe fn adjust(mut self) {
+        let (layout, page) = self.view();
+        let area = area_of(layout, page);
+        let size = extent(area);
+        let count = page_items(layout, page).count();
+        for index in 0..count {
+            let mut row = self.item(index);
+            if let Some(dim) = reduced(row.view(), size) {
+                set_span(&mut row, dim);
+                unsafe { refit_sheet_item(row) };
+            }
+            let (layout, page) = self.view();
+            let item = page_items(layout, page).at(index);
+            let b = unsafe { page_item_bounds(layout, page, item) };
+            let corner = corner_within(area, b, label_space(item));
+            let pos = add(item.xy(), sub(corner, b.lo));
+            self.item(index).set_xy(pos);
+        }
+    }
+}
+
+/// # Safety
+/// The editor thread lends a writable layout and a member page, a
+/// template descriptor or a separately allocated editable page.
 #[no_mangle]
 pub unsafe extern "C" fn adjust_paper(layout: *mut Json, s: *mut Json) {
-    let area = content_area(layout, s);
-    let size = extent(area);
-    let items = sheet_items(layout, s);
-    for i in 0..count(items) {
-        let o = at(items, i);
-        if let Some(dim) = reduced(PlanRef::from_raw(o), size) {
-            set_span(&mut PlanEdit::from_raw(o), dim);
-            refit_box(o);
+    if s.is_null() {
+        return;
+    }
+    let (base, page) = unsafe { (PlanRef::from_raw(layout), PlanRef::from_raw(s)) };
+    if is_master(page) {
+        if let Some(copy) = page.duplicate() {
+            unsafe { PaperEdit::Template(PlanEdit::from_raw(layout), copy.view()).adjust() }
         }
-        let b = sheet_bounds(layout, s, o);
-        let item = PlanRef::from_raw(o);
-        let corner = corner_within(area, b, label_space(item));
-        let pos = add(item.xy(), sub(corner, b.lo));
-        PlanEdit::from_raw(o).set_xy(pos);
+    } else if let Some(i) = base
+        .field(c"sheets")
+        .children()
+        .position(|row| row.same_node(page))
+    {
+        unsafe { PaperEdit::Page(PlanEdit::from_raw(layout), i as i32).adjust() }
+    } else {
+        unsafe { PaperEdit::Separate(base, PlanEdit::from_raw(s)).adjust() }
     }
 }
 
@@ -2799,13 +2864,7 @@ impl PageSpace {
             if row.as_ptr() == skip || is_hidden(layout, row) {
                 continue;
             }
-            let bounds = unsafe {
-                sheet_bounds(
-                    layout.as_ptr().cast_mut(),
-                    sheet.as_ptr().cast_mut(),
-                    row.as_ptr().cast_mut(),
-                )
-            };
+            let bounds = unsafe { page_item_bounds(layout, sheet, row) };
             occupied.push((bounds, label_space(row)));
         }
         Self { occupied }

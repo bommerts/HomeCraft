@@ -203,7 +203,9 @@ fn plan_output_fields(drawing: PlanRef<'_>) -> InspectorFields {
         )
         .items(sets);
     fields.add(wide_str!("Plan"),c"scale",wide_str!("Drawing scale"),CHOICE).options(c"auto=Fit at standard scale|1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20");
-    fields.add(wide_str!("Plan"),c"paper",wide_str!("Paper"),CHOICE).options(c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1");
+    fields
+        .add(wide_str!("Plan"), c"paper", wide_str!("Paper"), CHOICE)
+        .options(PAPER_OPTIONS);
     fields
         .add(
             wide_str!("Plan"),
@@ -211,7 +213,7 @@ fn plan_output_fields(drawing: PlanRef<'_>) -> InspectorFields {
             wide_str!("Orientation"),
             CHOICE,
         )
-        .options(c"landscape=Landscape|portrait=Portrait");
+        .options(PAPER_ORIENTATION);
     fields
         .add(
             wide_str!("Plan"),
@@ -590,9 +592,22 @@ fn output_caption_preserves_paper_dimensions_and_reserves_space_for_failure_text
     assert!(text.len() <= 768);
 }
 
+const PAPER_OPTIONS:&std::ffi::CStr=c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1";
+
+const PAPER_ORIENTATION: &std::ffi::CStr = c"landscape=Landscape|portrait=Portrait";
+
+const TITLE_STRIP: &std::ffi::CStr = c"auto=Automatic|right=Right|bottom=Bottom|none=None";
+
 fn drawing_sheet_fields() -> InspectorFields {
     let mut fields = InspectorFields::default();
-    fields.add(wide_str!("Drawing sheet"),c"paper",wide_str!("Paper size"),CHOICE).options(c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1");
+    fields
+        .add(
+            wide_str!("Drawing sheet"),
+            c"paper",
+            wide_str!("Paper size"),
+            CHOICE,
+        )
+        .options(PAPER_OPTIONS);
     fields
         .add(
             wide_str!("Drawing sheet"),
@@ -600,7 +615,7 @@ fn drawing_sheet_fields() -> InspectorFields {
             wide_str!("Orientation"),
             CHOICE,
         )
-        .options(c"landscape=Landscape|portrait=Portrait");
+        .options(PAPER_ORIENTATION);
     fields.add(wide_str!("Drawing sheet"),c"scale",wide_str!("Drawing scale"),CHOICE).initial(4.0).options(c"1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20");
     fields
         .add(
@@ -1795,11 +1810,221 @@ pub unsafe extern "C" fn title_block_dialog(owner: *mut c_void, block: *mut Json
     }
 }
 
+fn paper_fields(command: i32) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    match command {
+        LY_SETUP => {
+            fields
+                .add(
+                    wide_str!("Layout Pages"),
+                    c"paper",
+                    wide_str!("Paper size"),
+                    CHOICE,
+                )
+                .initial(4.0)
+                .options(PAPER_OPTIONS);
+            fields
+                .add(
+                    wide_str!("Layout Pages"),
+                    c"orientation",
+                    wide_str!("Orientation"),
+                    CHOICE,
+                )
+                .options(PAPER_ORIENTATION);
+            fields
+                .add(
+                    wide_str!("Layout Pages"),
+                    c"strip",
+                    wide_str!("Title strip"),
+                    CHOICE,
+                )
+                .options(TITLE_STRIP);
+            fields
+                .add(
+                    wide_str!("Layout Pages"),
+                    c"margin",
+                    wide_str!("Border margin"),
+                    PAPER_LENGTH,
+                )
+                .range(0.5, 0.1, 2.0);
+            fields
+                .add(
+                    wide_str!("Layout Pages"),
+                    c"_note",
+                    wide_str!("Apply changes to"),
+                    READ_FIELD,
+                )
+                .options(c"Every layout page");
+        }
+        LY_PAGE_SETUP => {
+            fields
+                .add(
+                    wide_str!("Paper"),
+                    c"paper",
+                    wide_str!("Default paper"),
+                    CHOICE,
+                )
+                .initial(4.0)
+                .options(PAPER_OPTIONS);
+            fields
+                .add(
+                    wide_str!("Paper"),
+                    c"orientation",
+                    wide_str!("Orientation"),
+                    CHOICE,
+                )
+                .options(PAPER_ORIENTATION);
+            fields.add(
+                wide_str!("Paper"),
+                c"apply",
+                wide_str!("Apply paper to existing pages"),
+                CHECK_BOX,
+            );
+            fields
+                .add(
+                    wide_str!("Paper"),
+                    c"strip",
+                    wide_str!("Title strip"),
+                    CHOICE,
+                )
+                .options(TITLE_STRIP);
+            fields
+                .add(
+                    wide_str!("Paper"),
+                    c"margin",
+                    wide_str!("Margin"),
+                    PAPER_LENGTH,
+                )
+                .range(0.5, 0.1, 2.0);
+            fields
+                .add(
+                    wide_str!("Paper"),
+                    c"border",
+                    wide_str!("Draw border"),
+                    CHECK_BOX,
+                )
+                .initial(1.0);
+        }
+        _ => {
+            fields.add(wide_str!("Page"), c"name", wide_str!("Page title"), LABEL);
+            fields.add(
+                wide_str!("Page"),
+                c"description",
+                wide_str!("Description"),
+                LABEL,
+            );
+            fields.add(
+                wide_str!("Page"),
+                c"number",
+                wide_str!("Page number"),
+                LABEL,
+            );
+            fields.add(
+                wide_str!("Page"),
+                c"customNumber",
+                wide_str!("Keep custom number"),
+                CHECK_BOX,
+            );
+            fields
+                .add(
+                    wide_str!("Page"),
+                    c"inTable",
+                    wide_str!("Include in page table"),
+                    CHECK_BOX,
+                )
+                .initial(1.0);
+            fields.add(
+                wide_str!("Page"),
+                c"noMaster",
+                wide_str!("Hide page template"),
+                CHECK_BOX,
+            );
+            fields
+                .add(wide_str!("Page"), c"paper", wide_str!("Paper"), CHOICE)
+                .initial(4.0)
+                .options(PAPER_OPTIONS);
+            fields
+                .add(
+                    wide_str!("Page"),
+                    c"orientation",
+                    wide_str!("Orientation"),
+                    CHOICE,
+                )
+                .options(PAPER_ORIENTATION);
+        }
+    }
+    fields
+}
+
+fn page_setup_draft(defaults: PlanRef<'_>, current: PlanRef<'_>) -> Option<json::Owned> {
+    let mut draft = defaults.duplicate()?;
+    for key in [c"paper", c"orientation"] {
+        draft.edit().set_text(key, current.text(key));
+    }
+    Some(draft)
+}
+
+/// Changing only the border or title strip leaves every page's individual
+/// paper size and orientation intact.
+fn apply_page_setup(layout: &mut PlanEdit<'_>, before: PlanRef<'_>, after: PlanRef<'_>) -> bool {
+    let mut resize = false;
+    for key in [c"paper", c"orientation", c"strip", c"margin"] {
+        let field = after.field(key);
+        if field.is_null() || field.stamp(0) == before.field(key).stamp(0) {
+            continue;
+        }
+        let Some(value) = field.duplicate() else {
+            continue;
+        };
+        layout.field(c"defaults").replace(key, value);
+        resize = true;
+        if key == c"paper" || key == c"orientation" {
+            let mut pages = layout.field(c"sheets");
+            for i in 0..pages.view().count() {
+                if let Some(copy) = field.duplicate() {
+                    pages.at(i).replace(key, copy);
+                }
+            }
+        }
+    }
+    resize
+}
+
+fn apply_page_information(old: PlanRef<'_>, draft: &mut PlanEdit<'_>) -> bool {
+    let number = fixed_text::<1024>(old.text(c"number"));
+    let old_paper = fixed_text::<64>(old.text(c"paper"));
+    if draft.view().text(c"number").is_empty() {
+        draft.unset(c"customNumber");
+    } else if !draft.view().is(c"number", fixed_cstr(&number)) {
+        draft.set_flag(c"customNumber", true);
+    }
+    if draft.view().text(c"name").is_empty() {
+        draft.set_text(c"name", c"Sheet");
+    }
+    !draft.view().is(c"paper", fixed_cstr(&old_paper))
+        || old.is(c"orientation", c"landscape") != draft.view().is(c"orientation", c"landscape")
+}
+
+impl SheetEditor {
+    /// # Safety
+    /// The active drawing and its projection caches remain available for
+    /// recalculating the size of plans placed on this detached layout.
+    unsafe fn apply_paper(&mut self, all: bool) {
+        if all {
+            for i in 0..self.layout.view().field(c"sheets").count() {
+                unsafe { PaperEdit::Page(self.layout.edit(), i).adjust() }
+            }
+        }
+        rebuild_master(self);
+        unsafe { PaperEdit::Template(self.layout.edit(), self.master.view()).adjust() };
+        home_sheet(self)
+    }
+}
+
+/// # Safety
+/// The editor thread owns the tab and the active drawing. The page may
+/// only be changed after the modal edit returns to the same live tab.
 unsafe fn page_properties(e: &mut SheetEditor, cmd: i32) -> bool {
-    let s: *mut Json = page_of(e);
-    let layout: *mut Json = e.layout.as_mut_ptr();
-    let d: *mut Json = get(layout, c"defaults".as_ptr().cast_mut());
-    let a: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
     if cmd == LY_TITLE || (cmd == LY_PAGE_INFO && e.page < 0) {
         let Some(mut block) = e.layout.view().field(c"titleBlock").duplicate() else {
             return false;
@@ -1810,181 +2035,115 @@ unsafe fn page_properties(e: &mut SheetEditor, cmd: i32) -> bool {
         e.layout.edit().replace(c"titleBlock", block);
         return true;
     }
-    if cmd == LY_SETUP {
-        let mut fields: [Setting; 5] = [Setting { page: wide_ptr!("Layout Pages"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Paper size"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Layout Pages"), path: c"orientation".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"landscape=Landscape|portrait=Portrait".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Layout Pages"), path: c"strip".as_ptr().cast_mut(), label: wide_ptr!("Title strip"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|right=Right|bottom=Bottom|none=None".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Layout Pages"), path: c"margin".as_ptr().cast_mut(), label: wide_ptr!("Border margin"), type_: PAPER_LENGTH, initial: 0.5f64, min: 0.1f64, max: 2.0f64, ..Default::default() }, Setting { page: wide_ptr!("Layout Pages"), path: c"_note".as_ptr().cast_mut(), label: wide_ptr!("Apply changes to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Every layout page".as_ptr().cast_mut(), ..Default::default() }];
-        let draft: *mut Json = copy(d);
-        setstr(
-            draft,
-            c"paper".as_ptr().cast_mut(),
-            text(s, c"paper".as_ptr().cast_mut()),
-        );
-        setstr(
-            draft,
-            c"orientation".as_ptr().cast_mut(),
-            text(s, c"orientation".as_ptr().cast_mut()),
-        );
-        let mut ui: Inspector = Inspector {
-            title: wide_ptr!("Drawing Sheet Setup"),
-            target: draft,
-            fields: &raw mut fields as *mut Setting,
-            count: ((size_of::<[Setting; 5]>() / size_of::<Setting>()) as i32),
-            owner: e.owner,
-            ..Default::default()
-        };
-        let ok: bool = inspect_settings(&raw mut ui);
-        if ok {
-            let mut resize0: bool = false;
-            {
-                let mut j: i32 = 0;
-                'cycle1: while j < 4 {
-                    {
-                        let key: *mut i8 = fields[j as usize].path;
-                        let value: *mut Json = get(draft, key);
-                        if value.is_null()
-                            || json_stamp(0u64, value)
-                                == json_stamp(0u64, get(if j < 2 { s } else { d }, key))
-                        {
-                            {
-                                j += 1;
-                                continue 'cycle1;
-                            }
-                        }
-                        put(d, key, copy(value));
-                        resize0 = true;
-                        if j < 2 {
-                            {
-                                let mut i: i32 = 0;
-                                while i < count(a) {
-                                    put(at(a, i), key, copy(value));
-                                    i += 1;
-                                }
-                            }
-                        }
-                    }
-                    j += 1;
-                }
-            }
-            if resize0 {
-                {
-                    let mut i: i32 = 0;
-                    while i < count(a) {
-                        adjust_paper(layout, at(a, i));
-                        i += 1;
-                    }
-                }
-                rebuild_master(e);
-                adjust_paper(layout, e.master.as_mut_ptr());
-                home_sheet(e);
-            }
-        }
-        drop(draft);
-        return ok;
-    }
-    let mut setup: [Setting; 6] = [Setting { page: wide_ptr!("Paper"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Default paper"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Paper"), path: c"orientation".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"landscape=Landscape|portrait=Portrait".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Paper"), path: c"apply".as_ptr().cast_mut(), label: wide_ptr!("Apply paper to existing pages"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Paper"), path: c"strip".as_ptr().cast_mut(), label: wide_ptr!("Title strip"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|right=Right|bottom=Bottom|none=None".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Paper"), path: c"margin".as_ptr().cast_mut(), label: wide_ptr!("Margin"), type_: PAPER_LENGTH, initial: 0.5f64, min: 0.1f64, max: 2.0f64, ..Default::default() }, Setting { page: wide_ptr!("Paper"), path: c"border".as_ptr().cast_mut(), label: wide_ptr!("Draw border"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }];
-    let mut props: [Setting; 8] = [Setting { page: wide_ptr!("Page"), path: c"name".as_ptr().cast_mut(), label: wide_ptr!("Page title"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"description".as_ptr().cast_mut(), label: wide_ptr!("Description"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"number".as_ptr().cast_mut(), label: wide_ptr!("Page number"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"customNumber".as_ptr().cast_mut(), label: wide_ptr!("Keep custom number"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"inTable".as_ptr().cast_mut(), label: wide_ptr!("Include in page table"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"noMaster".as_ptr().cast_mut(), label: wide_ptr!("Hide page template"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Paper"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"orientation".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"landscape=Landscape|portrait=Portrait".as_ptr().cast_mut(), ..Default::default() }];
-    let defaults: bool = cmd == LY_PAGE_SETUP;
-    if !defaults && e.page < 0 {
-        return false;
-    }
-    let o: *mut Json = if (defaults as i32) != 0 { d } else { s };
-    let horizontal: bool = is(
-        o,
-        c"orientation".as_ptr().cast_mut(),
-        c"landscape".as_ptr().cast_mut(),
-    );
-    let mut paper0: [i8; 64] = [0; 64];
-    snprintf(
-        &raw mut paper0 as *mut i8,
-        size_of::<[i8; 64]>(),
-        c"%s".as_ptr().cast_mut(),
-        text(o, c"paper".as_ptr().cast_mut()),
-    );
-    let mut number0: [i8; 1024] = [0; 1024];
-    snprintf(
-        &raw mut number0 as *mut i8,
-        size_of::<[i8; 1024]>(),
-        c"%s".as_ptr().cast_mut(),
-        text(o, c"number".as_ptr().cast_mut()),
-    );
-    let mut ui: Inspector = Inspector {
-        title: if (defaults as i32) != 0 {
-            wide_ptr!("Layout Page Setup")
-        } else {
-            wide_ptr!("Layout Page Information")
-        },
-        target: o,
-        fields: if (defaults as i32) != 0 {
-            (&raw mut setup as *mut Setting)
-        } else {
-            (&raw mut props as *mut Setting)
-        },
-        count: (if (defaults as i32) != 0 {
-            ((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32)
-        } else {
-            ((size_of::<[Setting; 8]>() / size_of::<Setting>()) as i32)
-        }),
-        owner: e.owner,
-        ..Default::default()
+    let defaults = e.layout.view().field(c"defaults");
+    let title: &[u16] = match cmd {
+        LY_SETUP => wide_str!("Drawing Sheet Setup"),
+        LY_PAGE_SETUP => wide_str!("Layout Page Setup"),
+        _ if e.page >= 0 => wide_str!("Layout Page Information"),
+        _ => return false,
     };
-    if !inspect_settings(&raw mut ui) {
+    let Some(mut draft) = (match cmd {
+        LY_SETUP => page_setup_draft(defaults, e.page_view()),
+        LY_PAGE_SETUP => defaults.duplicate(),
+        _ => e.page_view().duplicate(),
+    }) else {
+        return false;
+    };
+    if !unsafe { inspect_sheet_fields(e.owner, title, paper_fields(cmd), &mut draft) }
+        || !e.current()
+    {
         return false;
     }
-    if defaults {
-        if flag(o, c"apply".as_ptr().cast_mut()) {
-            {
-                let mut i: i32 = 0;
-                while i < count(a) {
-                    {
-                        setstr(
-                            at(a, i),
-                            c"paper".as_ptr().cast_mut(),
-                            text(d, c"paper".as_ptr().cast_mut()),
-                        );
-                        setstr(
-                            at(a, i),
-                            c"orientation".as_ptr().cast_mut(),
-                            text(d, c"orientation".as_ptr().cast_mut()),
-                        );
-                        adjust_paper(layout, at(a, i));
-                    }
-                    i += 1;
-                }
+    match cmd {
+        LY_SETUP => {
+            let Some(before) = page_setup_draft(e.layout.view().field(c"defaults"), e.page_view())
+            else {
+                return false;
+            };
+            if apply_page_setup(&mut e.layout.edit(), before.view(), draft.view()) {
+                unsafe { e.apply_paper(true) }
             }
         }
-        unset(o, c"apply".as_ptr().cast_mut());
-        rebuild_master(e);
-        adjust_paper(layout, e.master.as_mut_ptr());
-        home_sheet(e);
-    } else {
-        if (*text(o, c"number".as_ptr().cast_mut()) as i32) != 0
-            && !is(
-                o,
-                c"number".as_ptr().cast_mut(),
-                &raw mut number0 as *mut i8,
-            )
-        {
-            setbool(o, c"customNumber".as_ptr().cast_mut(), true);
+        LY_PAGE_SETUP => {
+            let apply = draft.view().flag(c"apply");
+            draft.edit().unset(c"apply");
+            if apply {
+                let mut pages = e.layout.edit().into_field(c"sheets");
+                for i in 0..pages.view().count() {
+                    let mut page = pages.at(i);
+                    for key in [c"paper", c"orientation"] {
+                        page.set_text(key, draft.view().text(key));
+                    }
+                }
+            }
+            e.layout.edit().replace(c"defaults", draft);
+            unsafe { e.apply_paper(apply) };
         }
-        if (*text(o, c"number".as_ptr().cast_mut())) == 0 {
-            unset(o, c"customNumber".as_ptr().cast_mut());
+        _ => {
+            let resize = apply_page_information(e.page_view(), &mut draft.edit());
+            if !e
+                .layout
+                .edit()
+                .field(c"sheets")
+                .at(e.page)
+                .replace_contents(draft)
+            {
+                return false;
+            }
+            if resize {
+                unsafe { PaperEdit::Page(e.layout.edit(), e.page).adjust() }
+            }
+            renumber_sheets(&mut e.layout.edit().field(c"sheets"));
+            home_sheet(e);
         }
-        if (*text(o, c"name".as_ptr().cast_mut())) == 0 {
-            setstr(o, c"name".as_ptr().cast_mut(), c"Sheet".as_ptr().cast_mut());
-        }
-        if !is(o, c"paper".as_ptr().cast_mut(), &raw mut paper0 as *mut i8)
-            || (horizontal as i32)
-                != (is(
-                    o,
-                    c"orientation".as_ptr().cast_mut(),
-                    c"landscape".as_ptr().cast_mut(),
-                ) as i32)
-        {
-            adjust_paper(layout, s);
-        }
-        renumber(a);
-        home_sheet(e);
     }
-    return true;
+    true
+}
+
+#[test]
+fn global_margin_edits_leave_individual_sheet_sizes_alone() {
+    let mut layout=json::Owned::from_bytes(br#"{"defaults":{"paper":"a4","orientation":"landscape"},"sheets":[{"paper":"a3","orientation":"portrait"},{"paper":"letter","orientation":"landscape"}]}"#).unwrap();
+    let before = page_setup_draft(
+        layout.view().field(c"defaults"),
+        layout.view().field(c"sheets").at(0),
+    )
+    .unwrap();
+    let mut after = before.view().duplicate().unwrap();
+    after.edit().set_number(c"margin", 0.375);
+    assert!(apply_page_setup(
+        &mut layout.edit(),
+        before.view(),
+        after.view()
+    ));
+    let pages = layout.view().field(c"sheets");
+    assert!(pages.at(0).is(c"paper", c"a3") && pages.at(1).is(c"paper", c"letter"));
+    assert!(layout.view().field(c"defaults").is(c"paper", c"a4"));
+    after.edit().set_text(c"orientation", c"landscape");
+    assert!(apply_page_setup(
+        &mut layout.edit(),
+        before.view(),
+        after.view()
+    ));
+    assert!(layout
+        .view()
+        .field(c"sheets")
+        .children()
+        .all(|s| s.is(c"orientation", c"landscape")));
+}
+
+#[test]
+fn custom_page_numbers_and_empty_titles_follow_the_edited_page() {
+    let before =
+        json::Owned::from_bytes(br#"{"name":"Front","number":"A-1","paper":"a4"}"#).unwrap();
+    let mut draft = before.view().duplicate().unwrap();
+    draft.edit().set_text(c"number", c"X-5");
+    draft.edit().set_text(c"name", c"");
+    assert!(!apply_page_information(before.view(), &mut draft.edit()));
+    assert!(draft.view().flag(c"customNumber") && draft.view().is(c"name", c"Sheet"));
+    draft.edit().unset(c"number");
+    draft.edit().set_text(c"paper", c"a3");
+    assert!(apply_page_information(before.view(), &mut draft.edit()));
+    assert!(!draft.view().flag(c"customNumber"));
 }
 
 unsafe fn layer_display(e: &mut SheetEditor) {
