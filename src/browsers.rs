@@ -728,6 +728,7 @@ struct FinishStrip {
     count: Cell<i32>,
     icons: RefCell<Option<Rc<FinishImages>>>,
     stamp: Cell<u64>,
+    update: Cell<u64>,
     used: Cell<bool>,
     uses: RefCell<Option<Rc<json::Owned>>>,
     revision: Cell<u64>,
@@ -1598,31 +1599,38 @@ unsafe fn read_catalogs<T>(read: impl for<'a> FnOnce(Catalogs<'a>) -> T) -> T {
     }
 }
 
-unsafe fn asset_of(row: *mut Json) -> *mut Json {
-    unsafe { read_catalogs(|data| data.resolve(PlanRef::from_raw(row)).as_ptr().cast_mut()) }
+/// The recent list excludes the active material and entries that no
+/// longer resolve in this drawing, library or user catalog.
+fn recent_finishes<'a>(
+    sources: FinishSources<'a>,
+    settings: PlanRef<'a>,
+) -> impl Iterator<Item = PlanRef<'a>> {
+    let active = current_paint(sources, settings);
+    settings
+        .field(c"recent")
+        .children()
+        .map(move |id| sources.material(id.as_text()))
+        .filter(move |material| !material.is_null() && !material.same_node(active))
+        .take(RECENT_SWATCHES as usize)
 }
 
-unsafe fn recent_finish(mut index: i32) -> *mut Json {
-    let current: *mut Json = paint_current();
-    let recent: *mut Json = property(app().prefs.get(), c"materials.recent".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(recent) {
-            {
-                let m: *mut Json = catalog_material(plan(), str(at(recent, i)));
-                if !m.is_null() && m != current && {
-                    let old = index;
-                    index -= 1;
-                    old
-                } == 0
-                {
-                    return m;
-                }
-            }
-            i += 1;
-        }
+/// # Safety
+/// The editor's material settings and finish sources are stable until
+/// the operation returns its owned result. No window messages during it.
+unsafe fn read_recent<T>(
+    index: i32,
+    read: impl for<'a> FnOnce(FinishSources<'a>, PlanRef<'a>) -> T,
+) -> Option<T> {
+    let i = usize::try_from(index)
+        .ok()
+        .filter(|&i| i < RECENT_SWATCHES as usize)?;
+    unsafe {
+        with_finish_sources(|sources| {
+            let settings = PlanRef::from_raw(app().prefs.get()).field(c"materials");
+            let item = recent_finishes(sources, settings).nth(i)?;
+            Some(read(sources, item))
+        })
     }
-    return null_mut::<Json>();
 }
 
 // Limit each 256-entry thumbnail cache to about 13 MiB, even at the
@@ -1637,19 +1645,12 @@ fn thumbnail_px(size: i32) -> i32 {
 struct BrowserMaterial(MaterialMap);
 
 impl BrowserMaterial {
-    /// # Safety
-    /// On the editor thread, the plan and definition must remain readable
-    /// until their current finish has been prepared.
-    unsafe fn prepare(plan: *mut Json, item: *mut Json, pixels: i32) -> Self {
-        // SAFETY: the catalog and item stay live until the new map owns
-        // both of its decoded images.
-        let (library, definition, drawing) = unsafe {
-            (
-                PlanRef::from_raw(scene_library().data),
-                PlanRef::from_raw(item),
-                PlanRef::from_raw(plan),
-            )
-        };
+    fn prepare(
+        library: PlanRef<'_>,
+        definition: PlanRef<'_>,
+        drawing: PlanRef<'_>,
+        pixels: i32,
+    ) -> Self {
         let mut value = Self(surface_map(library, definition));
         prepare_texture(&mut value.0, library, definition, drawing, pixels, false);
         value.0.def = null_mut();
@@ -1703,43 +1704,71 @@ fn swatch_pixels(sample: &MaterialSample<'_>, size: usize, pixels: &mut [u32]) -
     true
 }
 
-unsafe fn swatch_bitmap(item: *mut Json, size: i32) -> Option<OwnedBitmap> {
-    if item.is_null() || !(1..=112).contains(&size) {
-        return None;
+impl BrowserMaterial {
+    fn bitmap(&self, size: i32) -> Option<OwnedBitmap> {
+        if !(1..=112).contains(&size) {
+            return None;
+        }
+        let mut surface = MemorySurface::dib(size, -size)?;
+        // SAFETY: the private surface has never been selected by another
+        // drawing operation. The slice ends before ownership is transferred.
+        let pixels = unsafe { surface.pixels_mut()? };
+        if !swatch_pixels(&self.sample(), size as usize, pixels) {
+            return None;
+        }
+        Some(surface.finish())
     }
-    // SAFETY: the current plan and catalog remain live through material
-    // preparation. The independent sample no longer needs either of them.
-    let material = unsafe {
-        let user = PlanRef::from_raw(app().catalog.get()).field(c"customMaterials");
-        let in_catalog = user.find_id(PlanRef::from_raw(item).id()).as_ptr() == item;
-        let owner = if in_catalog {
-            app().catalog.get()
-        } else {
-            plan()
-        };
-        BrowserMaterial::prepare(owner, item, size)
-    };
-    let mut surface = MemorySurface::dib(size, -size)?;
-    // SAFETY: no drawing code has seen the new surface.
-    let pixels = unsafe { surface.pixels_mut()? };
-    if !swatch_pixels(&material.sample(), size as usize, pixels) {
-        return None;
-    }
-    Some(surface.finish())
 }
 
-unsafe fn swatch_index(images: &FinishImages, item: *mut Json) -> Option<i32> {
-    if item.is_null() {
-        return None;
+enum FinishPreview {
+    Cached(i32),
+    Sample {
+        stamp: u64,
+        material: BrowserMaterial,
+        size: i32,
+    },
+}
+
+impl FinishPreview {
+    fn prepare(
+        images: &FinishImages,
+        sources: FinishSources<'_>,
+        item: PlanRef<'_>,
+        size: i32,
+    ) -> Option<Self> {
+        if item.is_null() || !(1..=112).contains(&size) {
+            return None;
+        }
+        let stamp = item.stamp(0);
+        if let Some(index) = images.slots.borrow().lookup(stamp) {
+            return Some(Self::Cached(index as i32));
+        }
+        let user = sources.catalog.field(c"customMaterials").find_id(item.id());
+        let owner = if user.same_node(item) {
+            sources.catalog
+        } else {
+            sources.drawing
+        };
+        let material = BrowserMaterial::prepare(sources.library, item, owner, size);
+        Some(Self::Sample {
+            stamp,
+            material,
+            size,
+        })
     }
-    // SAFETY: the incoming material belongs to a live catalog. Resolve its
-    // fingerprint before decoding, without holding a cache borrow.
-    let stamp = unsafe { json_stamp(0, item) };
-    if let Some(index) = images.slots.borrow().lookup(stamp) {
-        return Some(index as i32);
+    fn insert(self, images: &FinishImages) -> Option<i32> {
+        match self {
+            Self::Cached(index) => Some(index),
+            Self::Sample {
+                stamp,
+                material,
+                size,
+            } => {
+                let bitmap = material.bitmap(size)?;
+                images.insert(stamp, &bitmap)
+            }
+        }
     }
-    let bitmap = unsafe { swatch_bitmap(item, thumbnail_px(SWATCH_PIXELS))? };
-    images.insert(stamp, &bitmap)
 }
 
 struct StripSettings {
@@ -1757,12 +1786,9 @@ struct StripSettings {
 }
 
 impl StripSettings {
-    /// # Safety
     /// Read the active editor's materials without processing messages.
-    unsafe fn snapshot(prefs: PlanRef<'_>) -> Self {
-        let material = unsafe { PlanRef::from_raw(paint_current()) };
-        let paint = app().tool.get() == PAINT_TOOL;
-        let variant = app().variant.get();
+    fn snapshot(sources: FinishSources<'_>, prefs: PlanRef<'_>, paint: bool, variant: i32) -> Self {
+        let material = current_paint(sources, prefs);
         let edit = paint && variant == PAINT_EDIT;
         let scopes = [c"component", c"object", c"room", c"floor", c"plan"];
         let key = prefs.text(if edit { c"adjustScope" } else { c"scope" });
@@ -1781,16 +1807,12 @@ impl StripSettings {
             },
         );
         let mut recent = Vec::new();
-        for i in 0..RECENT_SWATCHES {
-            let item = unsafe { PlanRef::from_raw(recent_finish(i)) };
-            if item.is_null() {
-                break;
-            }
+        for item in recent_finishes(sources, prefs) {
             let mut text = [0; 512];
             write_wide(&mut text, item.text(c"name"));
             recent.push(text);
         }
-        let custom = unsafe { PlanRef::from_raw(plan()) }.field(c"customMaterials");
+        let custom = sources.drawing.field(c"customMaterials");
         Self {
             name,
             selected,
@@ -1807,53 +1829,91 @@ impl StripSettings {
     }
 }
 
+/// # Safety
+/// The owner thread holds the registered browser controls. Copy every
+/// label and preference before sending any notification. A nested update
+/// may replace the entire panel or choose a different current finish.
 unsafe fn update_strip(b: *mut Browser, force: bool) {
+    let Some(owner) = browser_owner(b) else {
+        return;
+    };
     let Some(f) = (unsafe { (*b).strip.clone() }) else {
         return;
     };
     if app().prefs.get().is_null() {
         return;
     }
-    // SAFETY: snapshot all labels and options before any button can
-    // dispatch a nested message that changes the current material.
+    let host = unsafe { (*b).host };
+    let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) }.field(c"materials");
+    let stamp = prefs.stamp(0);
+    if !force && stamp == f.stamp.get() {
+        return;
+    }
     let mut state = unsafe {
-        let prefs = PlanRef::from_raw(app().prefs.get()).field(c"materials");
-        let stamp = json_stamp(0, prefs.as_ptr().cast_mut());
-        if !force && stamp == f.stamp.get() {
-            return;
-        }
-        f.stamp.set(stamp);
-        StripSettings::snapshot(prefs)
+        with_finish_sources(|sources| {
+            StripSettings::snapshot(
+                sources,
+                prefs,
+                app().tool.get() == PAINT_TOOL,
+                app().variant.get(),
+            )
+        })
     };
-    // SAFETY: these calls copy the local strings. The strip and browser
-    // stay pinned until this callback returns.
-    unsafe {
-        SetWindowTextW(f.active, state.name.as_mut_ptr());
-        SetWindowTextW(
+    f.stamp.set(stamp);
+    let epoch = f.update.get().wrapping_add(1);
+    f.update.set(epoch);
+    let current = || {
+        f.update.get() == epoch
+            && registered_panel(owner.ticket).is_some_and(|live| Rc::ptr_eq(&live, &owner))
+            && unsafe {
+                (*b).host == host
+                    && (*b)
+                        .strip
+                        .as_ref()
+                        .is_some_and(|active| Rc::ptr_eq(active, &f))
+            }
+    };
+    unsafe { SetWindowTextW(f.active, state.name.as_mut_ptr()) };
+    let labels: [(*mut c_void, &[u16]); 3] = [
+        (
             f.paint,
             if state.paint {
-                wide_ptr!("Stop")
+                wide_str!("Stop")
             } else {
-                wide_ptr!("Paint")
+                wide_str!("Paint")
             },
-        );
-        SetWindowTextW(
+        ),
+        (
             f.pick,
             if state.pick {
-                wide_ptr!("Picking")
+                wide_str!("Picking")
             } else {
-                wide_ptr!("Pick")
+                wide_str!("Pick")
             },
-        );
-        SetWindowTextW(
+        ),
+        (
             f.edit,
             if state.copy {
-                wide_ptr!("Copy...")
+                wide_str!("Copy...")
             } else {
-                wide_ptr!("Edit...")
+                wide_str!("Edit...")
             },
-        );
-        EnableWindow(f.edit, i32::from(state.selected));
+        ),
+    ];
+    for (control, label) in labels {
+        if !current() {
+            return;
+        }
+        unsafe { SetWindowTextW(control, label.as_ptr().cast_mut()) };
+    }
+    if !current() {
+        return;
+    }
+    unsafe { EnableWindow(f.edit, i32::from(state.selected)) };
+    if !current() {
+        return;
+    }
+    unsafe {
         SetWindowTextW(
             f.restore,
             if state.selected {
@@ -1861,24 +1921,43 @@ unsafe fn update_strip(b: *mut Browser, force: bool) {
             } else {
                 wide_ptr!("Previous")
             },
-        );
-        SendMessageW(f.scope, 334, state.scope as u64, 0);
-        CheckDlgButton((*b).host, B_MATCH, u32::from(state.matching));
-        CheckDlgButton((*b).host, B_BLEND, u32::from(state.blend));
-        CheckDlgButton((*b).host, B_ONLY, u32::from(f.used.get()));
-        EnableWindow(
-            f.match_,
-            i32::from(!state.edit && matches!(state.scope, 1 | 2)),
-        );
-        EnableWindow(f.blend, i32::from(state.can_blend));
-        let old = f.count.replace(state.recent.len() as i32);
-        for (&control, label) in f.recent.iter().zip(&mut state.recent) {
-            SetWindowTextW(control, label.as_mut_ptr());
-            InvalidateRect(control, null_mut(), 1);
+        )
+    };
+    if !current() {
+        return;
+    }
+    unsafe { SendMessageW(f.scope, 334, state.scope as u64, 0) };
+    for (id, checked) in [
+        (B_MATCH, state.matching),
+        (B_BLEND, state.blend),
+        (B_ONLY, f.used.get()),
+    ] {
+        if !current() {
+            return;
         }
-        if old != f.count.get() {
-            size_browser(b);
+        unsafe { CheckDlgButton(host, id, u32::from(checked)) };
+    }
+    for (control, enabled) in [
+        (f.match_, !state.edit && matches!(state.scope, 1 | 2)),
+        (f.blend, state.can_blend),
+    ] {
+        if !current() {
+            return;
         }
+        unsafe { EnableWindow(control, i32::from(enabled)) };
+    }
+    for (&control, label) in f.recent.iter().zip(&mut state.recent) {
+        if !current() {
+            return;
+        }
+        unsafe { SetWindowTextW(control, label.as_mut_ptr()) };
+        if !current() {
+            return;
+        }
+        unsafe { InvalidateRect(control, null_mut(), 1) };
+    }
+    if current() && f.count.replace(state.recent.len() as i32) != state.recent.len() as i32 {
+        unsafe { size_browser(b) };
     }
 }
 
@@ -7576,35 +7655,72 @@ fn reduced_thumbnail(large: &OwnedBitmap, size: i32) -> Option<OwnedBitmap> {
     opaque_thumbnail(surface)
 }
 
-unsafe fn catalog_picture(item: *mut Json, source: AssetSource, size: i32) -> Option<OwnedBitmap> {
-    if item.is_null() || !(1..=112).contains(&size) {
-        return None;
-    }
-    if !matches!(source, AssetSource::Object | AssetSource::Style) {
-        return unsafe { swatch_bitmap(item, size) };
-    }
-    let surface = MemorySurface::dib(size, -size)?;
-    let mut rect = tagRECT {
-        left: 0,
-        top: 0,
-        right: size,
-        bottom: size,
-    };
-    // SAFETY: only the independent scene is used for drawing. The item
-    // belongs to the current library during model preparation.
-    unsafe {
-        FillRect(surface.dc(), &raw mut rect, GetStockObject(0));
-        let preview = catalog_model(
-            PlanRef::from_raw(item),
-            source,
-            source == AssetSource::Style,
-            false,
-        );
-        if preview.ready() {
-            preview.paint(surface.dc(), rect);
+enum ThumbnailDraft {
+    Material(BrowserMaterial),
+    Model(ModelPreview),
+}
+
+impl ThumbnailDraft {
+    /// # Safety
+    /// The editor owns the active library and scene while the model
+    /// is measured. The resulting preview owns all its source data.
+    unsafe fn prepare(
+        data: Catalogs<'_>,
+        row: PlanRef<'_>,
+        source: AssetSource,
+        size: i32,
+    ) -> Option<Self> {
+        let item = data.resolve(row);
+        if item.is_null() || !(1..=112).contains(&size) {
+            return None;
+        }
+        if matches!(source, AssetSource::Style | AssetSource::Object) {
+            Some(Self::Model(unsafe {
+                catalog_model(item, source, source == AssetSource::Style, false)
+            }))
+        } else {
+            let root = if source == AssetSource::User {
+                data.user
+            } else {
+                data.plan
+            };
+            Some(Self::Material(BrowserMaterial::prepare(
+                data.library,
+                item,
+                root,
+                size,
+            )))
         }
     }
-    opaque_thumbnail(surface)
+
+    /// # Safety
+    /// Paint on the editor thread with its live scene and preview services.
+    unsafe fn bitmap(self, size: i32) -> Option<OwnedBitmap> {
+        if !(1..=112).contains(&size) {
+            return None;
+        }
+        match self {
+            Self::Material(sample) => sample.bitmap(size),
+            Self::Model(preview) => {
+                let surface = MemorySurface::dib(size, -size)?;
+                let mut rect = tagRECT {
+                    left: 0,
+                    top: 0,
+                    right: size,
+                    bottom: size,
+                };
+                // SAFETY: only the independently prepared model and this
+                // private memory DC are used for the duration of painting.
+                unsafe {
+                    FillRect(surface.dc(), &raw mut rect, GetStockObject(0));
+                    if preview.ready() {
+                        preview.paint(surface.dc(), rect);
+                    }
+                }
+                opaque_thumbnail(surface)
+            }
+        }
+    }
 }
 
 unsafe fn catalog_row(c: &CatalogPane, index: i32) -> RowSnapshot {
@@ -7646,18 +7762,14 @@ unsafe fn catalog_image(b: *mut Browser, index: i32, render: bool) -> i32 {
                 .as_ref()
                 .is_some_and(|active| Rc::ptr_eq(&cache, active))
     };
-    // SAFETY: resolve the item after all list queries. The key belongs to
-    // the owning row snapshot and the catalog is read only in this scope.
-    let (stamp, item) = unsafe {
-        if !current(&*b) {
-            return -2;
-        }
-        let mut stamp = json_stamp(0, row.field(c"id").as_ptr().cast_mut());
-        let item = read_catalogs(|catalogs| catalogs.resolve(row).as_ptr().cast_mut());
-        if matches!(source, AssetSource::Custom | AssetSource::User) {
-            stamp = json_stamp(stamp, item);
-        }
-        (stamp, item)
+    if !current(unsafe { &*b }) {
+        return -2;
+    }
+    let key = row.field(c"id").stamp(0);
+    let stamp = if matches!(source, AssetSource::Custom | AssetSource::User) {
+        unsafe { read_catalogs(|data| data.resolve(row).stamp(key)) }
+    } else {
+        key
     };
     if let Some(i) = cache.slots.borrow().lookup(stamp) {
         return i as i32;
@@ -7682,7 +7794,12 @@ unsafe fn catalog_image(b: *mut Browser, index: i32, render: bool) -> i32 {
     });
     // SAFETY: the item is used to create independent drawing data. No
     // source pointers are used after rendering or a nested callback.
-    let Some(large) = (unsafe { catalog_picture(item, source, side) }) else {
+    let Some(draft) =
+        (unsafe { read_catalogs(|data| ThumbnailDraft::prepare(data, row, source, side)) })
+    else {
+        return -2;
+    };
+    let Some(large) = (unsafe { draft.bitmap(side) }) else {
         return -2;
     };
     let small = cache
@@ -8631,16 +8748,14 @@ unsafe fn preview_selection(b: *mut Browser) {
         );
         if !item.is_null() && (*b).show_preview {
             if material {
-                let root = if source == AssetSource::User {
-                    app().catalog.get()
-                } else {
-                    plan()
-                };
-                let sample = Rc::new(BrowserMaterial::prepare(
-                    root,
-                    item.as_ptr().cast_mut(),
-                    192,
-                ));
+                let sample = Rc::new(with_finish_sources(|sources| {
+                    let owner = if source == AssetSource::User {
+                        sources.catalog
+                    } else {
+                        sources.drawing
+                    };
+                    BrowserMaterial::prepare(sources.library, item, owner, 192)
+                }));
                 if !update.current() {
                     return;
                 }
@@ -10125,9 +10240,10 @@ unsafe fn strip_command(b: *mut Browser, wp: u64) -> bool {
                 dispatch_browser(MAT_PLAN);
             }
             _ => {
-                let m: *mut Json = recent_finish(cmd - B_RECENT);
-                if !m.is_null() {
-                    paint_activate(m);
+                if let Some(key) =
+                    read_recent(cmd - B_RECENT, |_, material| material.id().to_owned())
+                {
+                    select_paint(Some(key));
                 }
                 break 'cases1;
             }
@@ -10141,7 +10257,12 @@ unsafe fn draw_swatch(b: *mut Browser, di: *mut tagDRAWITEMSTRUCT, i: i32) {
     let mut rect: tagRECT = (*di).rcItem;
     let images = (*b).strip.as_ref().and_then(|f| f.icons.borrow().clone());
     if let Some(images) = images {
-        if let Some(index) = swatch_index(&images, recent_finish(i)) {
+        let size = thumbnail_px(SWATCH_PIXELS);
+        let preview = read_recent(i, |sources, item| {
+            FinishPreview::prepare(&images, sources, item, size)
+        })
+        .flatten();
+        if let Some(index) = preview.and_then(|image| image.insert(&images)) {
             ImageList_Draw(
                 images.list.handle(),
                 index,
@@ -11572,11 +11693,22 @@ unsafe extern "C" fn browser_proc(
             let Some(index) = (*b).tagged_index((*item).lParam) else {
                 return 0;
             };
-            let row = (*b).rows_view().at(index as i32).as_ptr().cast_mut();
-            let i: i32 = if let Some(f) = (*b).strip.clone() {
+            let i = if let Some(f) = (*b).strip.clone() {
                 let icons = f.icons.borrow().clone();
+                let size = thumbnail_px(SWATCH_PIXELS);
                 icons
-                    .and_then(|icons| swatch_index(&icons, asset_of(row)))
+                    .and_then(|images| {
+                        let preview = read_catalogs(|data| {
+                            let sources = FinishSources {
+                                library: data.library,
+                                drawing: data.plan,
+                                catalog: data.user,
+                            };
+                            let row = (*b).rows_view().at(index as i32);
+                            FinishPreview::prepare(&images, sources, data.resolve(row), size)
+                        })?;
+                        preview.insert(&images)
+                    })
                     .unwrap_or(-2)
             } else {
                 catalog_image(b, index as i32, false)
@@ -12961,4 +13093,33 @@ fn browser_actions_reject_fractional_steps_and_center_thumbnails_without_overflo
         frame
     )
     .is_none());
+}
+
+#[test]
+fn recent_preview_materials_skip_missing_and_current_ids_in_display_order() {
+    let library = json::Owned::from_bytes(
+        br#"{"materials":{"a":{"id":"a","name":"Oak"},"b":{"id":"b","name":"Green"}}}"#,
+    )
+    .unwrap();
+    let user =
+        json::Owned::from_bytes(br#"{"customMaterials":[{"id":"c","name":"Paper"}]}"#).unwrap();
+    let settings =
+        json::Owned::from_bytes(br#"{"material":"a","recent":["a","ghost","c","b","a"]}"#).unwrap();
+    let sources = FinishSources {
+        library: library.view(),
+        drawing: PlanRef::empty(),
+        catalog: user.view(),
+    };
+    let recent = recent_finishes(sources, settings.view())
+        .map(|item| item.id())
+        .collect::<Vec<_>>();
+    assert_eq!(recent, [c"c", c"b"]);
+    let state = StripSettings::snapshot(sources, settings.view(), true, PAINT_PICK);
+    assert!(state.pick && state.selected && !state.edit);
+    assert_eq!(wide_content(&state.name), wide_content(wide_str!("Oak")));
+    assert_eq!(state.recent.len(), 2);
+    assert_eq!(
+        wide_content(&state.recent[0]),
+        wide_content(wide_str!("Paper"))
+    );
 }

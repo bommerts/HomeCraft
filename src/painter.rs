@@ -33,7 +33,7 @@ unsafe fn with_painter<R>(edit: impl for<'a> FnOnce(PlanEdit<'a>) -> R) -> R {
     }))
 }
 
-fn current_paint<'a>(sources: FinishSources<'a>, state: PlanRef<'_>) -> PlanRef<'a> {
+pub(crate) fn current_paint<'a>(sources: FinishSources<'a>, state: PlanRef<'_>) -> PlanRef<'a> {
     let value = state.field(c"material");
     if !value.is_null() && value.kind() == NIL {
         return PlanRef::empty();

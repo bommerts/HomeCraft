@@ -15302,6 +15302,16 @@ static int edit_paint_definition(HWND h) {
     inspector_change(h, 0, L"Porch wash");
     return IDOK;
 }
+static LRESULT CALLBACK change_active_paint(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id0,
+                                            DWORD_PTR data) {
+    if (msg != WM_SETTEXT)
+        return DefSubclassProc(h, msg, wp, lp);
+    CHECK(RemoveWindowSubclass(h, change_active_paint, id0));
+    LRESULT result = DefSubclassProc(h, msg, wp, lp);
+    setstr((Json *)data, "material", "paint-red");
+    browser_refresh(P_MATERIALS, false);
+    return result;
+}
 static void painter_scope_commands(const wchar_t *dir) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -15357,6 +15367,13 @@ static void painter_scope_commands(const wchar_t *dir) {
     panel(P_MATERIALS);
     HWND h = browser_control(P_MATERIALS, 0);
     CHECK(h && GetDlgItem(h, 15));
+    check_control_text(h, 15, L"Edit...");
+    CHECK(SetWindowSubclass(GetDlgItem(h, 12), change_active_paint, 458, (DWORD_PTR)opts));
+    browser_refresh(P_MATERIALS, true);
+    CHECK(paint_current() == red);
+    check_control_text(h, 15, L"Copy...");
+    setstr(opts, "material", id(at(get(p, "customMaterials"), 0)));
+    browser_refresh(P_MATERIALS, false);
     check_control_text(h, 15, L"Edit...");
     expect_inspector(L"Define Material", edit_paint_definition);
     dialog_press(h, 15);
