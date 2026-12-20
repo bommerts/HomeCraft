@@ -1,175 +1,268 @@
 use crate::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
+use std::fmt::{self, Display};
 const MAX_ENTITIES: i32 = 500000;
 const MAX_PRODUCTS: i32 = 16384;
 const MAX_POINTS: i32 = 4096;
-/// Entity numbers, in the order they were written.
-type Refs = Vec<i32>;
-/// The GlobalIds already used in a file, each with its trailing NUL.
-type GuidSet = HashSet<[i8; 23]>;
-#[derive(Default)]
-struct Assembly {
-    pub type_: *mut Json,
-    pub set: i32,
-    pub thickness: f64,
-    pub walls: [Refs; 2],
-}
-#[derive(Default)]
-struct Writer {
-    pub file: *mut c_void,
-    pub options: *mut Json,
-    pub materials: *mut Json,
-    pub sets: Vec<Assembly>,
-    pub history: i32,
-    pub site: i32,
-    pub site_pl: i32,
-    pub level_index: i32,
-    pub wall_count: i32,
-    pub doors: i32,
-    pub windows: i32,
-    pub objects: i32,
-    pub plants: i32,
-    pub spaces: i32,
-    pub roofs: i32,
-    pub stairs: i32,
-    pub decks: i32,
-    pub railings: i32,
-    pub paving: i32,
-    pub fences: i32,
-    pub slabs: i32,
-    pub piers: i32,
-    pub style: [i32; 18],
-    pub body_ctx: i32,
-    pub axis_ctx: i32,
-    pub footprint_ctx: i32,
-    pub last: i32,
-    pub model: i32,
-    pub vertical: i32,
-    pub origin: i32,
-    pub floor: i32,
-    pub storey: i32,
-    pub seed: *mut i8,
-    pub ids: GuidSet,
-    pub failed: bool,
-}
-unsafe fn write_refs(f: *mut c_void, list: &[i32]) {
-    fputc(40, f);
-    for (i, &item) in list.iter().enumerate() {
-        let comma = if i != 0 { c"," } else { c"" };
-        fprintf(
-            f,
-            c"%s#%d".as_ptr().cast_mut(),
-            comma.as_ptr().cast_mut(),
-            item,
-        );
+/// A model larger than this is not kept.
+const MAX_MODEL_BYTES: i64 = 32 * 1024 * 1024;
+const EAST: V = V { x: 1.0, y: 0.0 };
+
+/// The number of an entity in this file, written as `#12`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Instance(i32);
+impl Display for Instance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{}", self.0)
     }
-    fputc(41, f);
 }
 
-/// The corners of a saved outline.
-unsafe fn ring_points(ring: *mut Json) -> Vec<V> {
-    (0..count(ring)).map(|i| xy(at(ring, i))).collect()
-}
+/// Entities in the order they were written.
+type Refs = Vec<Instance>;
 
-unsafe fn begin_entity(w: *mut Writer, name: *mut i8) -> i32 {
-    if {
-        (*w).last += 1;
-        (*w).last
-    } > MAX_ENTITIES
-        || (((*w).last % 64) == 0 && _ftelli64((*w).file) > ((32u32 * 1024u32 * 1024u32) as i64))
-        || ferror((*w).file) != 0
-    {
-        (*w).failed = true;
-    }
-    fprintf((*w).file, c"#%d=%s(".as_ptr().cast_mut(), (*w).last, name);
-    return (*w).last;
-}
-
-macro_rules! entity {
-    ($writer:expr,$name:expr,$fmt:expr $(,$arg:expr)*) => {{
-        let writer = $writer;
-        let num = begin_entity(writer, $name);
-        fprintf((*writer).file, $fmt $(,$arg)*);
-        fputs(c");\n".as_ptr().cast_mut(), (*writer).file);
-        num
-    }}
-}
-unsafe fn quoted(f: *mut c_void, s: *mut i8) {
-    if s.is_null() || (*s) == 0 {
-        fputc(36, f);
-        return;
-    }
-    let mut buf: [u16; 256] = [0; 256];
-    let n: i32 = MultiByteToWideChar(65001u32, 0u32, s, -1i32, null_mut::<u16>(), 0);
-    let p: *mut u16 = ((if (n > ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32)) {
-        resize(null_mut::<c_void>(), ((n as usize) * size_of::<u16>()))
-    } else {
-        ((&raw mut buf as *mut u16) as *mut c_void)
-    }) as *mut u16);
-    wide(p, n, s);
-    let mut encoded: bool = false;
-    fputc(39, f);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < 255 && (*p.offset(i as isize) as i32) != 0) {
-            {
-                let c: u32 = *p.offset(i as isize) as u32;
-                if i == 254 && c >= 55296u32 && c <= 56319u32 {
-                    break 'cycle1;
-                }
-                if (c >= 55296u32
-                    && c <= 56319u32
-                    && (*p.offset((i + 1) as isize) as i32) >= 56320
-                    && (*p.offset((i + 1) as isize) as i32) <= 57343)
-                {
-                    if encoded {
-                        fputs(c"\\X0\\".as_ptr().cast_mut(), f);
-                    }
-                    encoded = false;
-                    let scalar: u32 = ((65536u32
-                        + ((c - 55296u32) << 10)
-                        + (*p.offset({
-                            i += 1;
-                            i
-                        } as isize) as u32))
-                        - 56320u32);
-                    fprintf(f, c"\\X4\\%08X\\X0\\".as_ptr().cast_mut(), scalar);
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let escape: bool = c < 32u32 || c > 126u32;
-                if (escape as i32) != (encoded as i32) {
-                    fputs(
-                        if (escape as i32) != 0 {
-                            c"\\X2\\".as_ptr().cast_mut()
-                        } else {
-                            c"\\X0\\".as_ptr().cast_mut()
-                        },
-                        f,
-                    );
-                }
-                encoded = escape;
-                if escape {
-                    fprintf(f, c"%04X".as_ptr().cast_mut(), c);
-                } else {
-                    if c == 39u32 || c == 92u32 {
-                        fputc(c as i32, f);
-                    }
-                    fputc(c as i32, f);
-                }
-            }
-            i += 1;
+/// An attribute that is `$` when the entity is missing.
+struct Optional(Option<Instance>);
+impl Display for Optional {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(item) => item.fmt(f),
+            None => f.write_str("$"),
         }
     }
-    if encoded {
-        fputs(c"\\X0\\".as_ptr().cast_mut(), f);
+}
+
+/// Values in parentheses, with commas between them.
+struct List<'a, T>(&'a [T]);
+impl<T: Display> Display for List<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("(")?;
+        for (i, item) in self.0.iter().enumerate() {
+            if i != 0 {
+                f.write_str(",")?;
+            }
+            item.fmt(f)?;
+        }
+        f.write_str(")")
     }
-    fputc(39, f);
-    if p != (&raw mut buf as *mut u16) {
-        free(p as *mut c_void);
+}
+
+/// A decimal with a fixed number of places, spelled as printf does. That
+/// includes the sign of negative zero and the names of non-finite numbers.
+struct Fixed<const PLACES: usize>(f64);
+impl<const PLACES: usize> Display for Fixed<PLACES> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The quiet NaN that invalid arithmetic produces has its own name.
+        const INDEFINITE: u64 = 0xfff8_0000_0000_0000;
+        let x = self.0;
+        if x.is_finite() {
+            return write!(f, "{x:.PLACES$}");
+        }
+        if x.is_sign_negative() {
+            f.write_str("-")?;
+        }
+        f.write_str(match x.is_nan() {
+            true if x.to_bits() == INDEFINITE => "nan(ind)",
+            true => "nan",
+            false => "inf",
+        })
+    }
+}
+
+/// Plans are in inches, and the file is in meters.
+fn meters(inches: f64) -> Fixed<10> {
+    Fixed(inches * 0.0254)
+}
+
+/// A point on the plan seen from above. Y runs down the page in a plan and up
+/// in the file.
+fn raised(p: V, z: f64) -> V3 {
+    V3 { x: p.x, y: -p.y, z }
+}
+
+/// The coordinates of a point that is already turned to the axes of the file.
+struct Point(V3);
+impl Display for Point {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let V3 { x, y, z } = self.0;
+        List(&[meters(x), meters(y), meters(z)]).fmt(f)
+    }
+}
+
+/// A STEP string, or `$` without any text. IFC labels hold 255 UTF-16 units.
+/// Other characters than plain ASCII are written as hexadecimal runs.
+struct Quoted<'a>(&'a CStr);
+impl Display for Quoted<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("$");
+        }
+        f.write_str("'")?;
+        let mut room: usize = 255;
+        let mut encoded = false;
+        for c in char::decode_utf16(windows_units(self.0)) {
+            let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
+            // A pair that does not fit in full ends the text.
+            let Some(left) = room.checked_sub(c.len_utf16()) else {
+                break;
+            };
+            room = left;
+            let code = u32::from(c);
+            let wide = code > 0xffff;
+            let escape = !wide && !matches!(c, ' '..='~');
+            if escape != encoded {
+                f.write_str(if escape { r"\X2\" } else { r"\X0\" })?;
+                encoded = escape;
+            }
+            if wide {
+                write!(f, r"\X4\{code:08X}\X0\")?;
+            } else if escape {
+                write!(f, "{code:04X}")?;
+            } else {
+                if matches!(c, '\'' | '\\') {
+                    write!(f, "{c}")?;
+                }
+                write!(f, "{c}")?;
+            }
+        }
+        if encoded {
+            f.write_str(r"\X0\")?;
+        }
+        f.write_str("'")
+    }
+}
+
+fn text_or<'a>(text: &'a CStr, fallback: &'a CStr) -> &'a CStr {
+    if text.is_empty() {
+        fallback
+    } else {
+        text
+    }
+}
+
+/// Keep at most `limit` bytes, then drop characters that were cut in half.
+fn clipped(text: &[u8], limit: usize) -> CString {
+    let text = &text[..limit.min(text.len())];
+    let whole: String = text.utf8_chunks().map(|part| part.valid()).collect();
+    CString::new(whole).unwrap_or_default()
+}
+
+/// Text built from numbers, names and C strings, none of which hold a NUL.
+fn key_text(args: fmt::Arguments<'_>) -> CString {
+    CString::new(args.to_string()).unwrap_or_default()
+}
+
+/// The data section of an open file. Entities are numbered from 1 in the order
+/// they are written. After a limit or a write error the rest is still numbered,
+/// but the file is reported as failed.
+struct StepFile<'a> {
+    out: &'a NativeOutput,
+    last: i32,
+    failed: bool,
+}
+
+#[forbid(unsafe_code)]
+impl<'a> StepFile<'a> {
+    fn new(out: &'a NativeOutput) -> Self {
+        Self {
+            out,
+            last: 0,
+            failed: false,
+        }
+    }
+
+    fn check_size(&mut self) {
+        if self.out.position().is_some_and(|n| n > MAX_MODEL_BYTES) {
+            self.failed = true;
+        }
+    }
+
+    /// Reserve the next number. Its record must be the next one written.
+    fn begin(&mut self) -> Instance {
+        self.last += 1;
+        if self.last > MAX_ENTITIES || !self.out.ok() {
+            self.failed = true;
+        }
+        if self.last % 64 == 0 {
+            self.check_size();
+        }
+        Instance(self.last)
+    }
+
+    fn put(&self, item: Instance, class: &CStr, attributes: fmt::Arguments<'_>) {
+        let class = class.to_string_lossy();
+        self.out
+            .print(format_args!("{item}={class}({attributes});\n"));
+    }
+
+    fn record(&mut self, class: &CStr, attributes: fmt::Arguments<'_>) -> Instance {
+        let item = self.begin();
+        self.put(item, class, attributes);
+        item
+    }
+
+    fn point(&mut self, p: V, z: f64) -> Instance {
+        let point = Point(raised(p, z));
+        self.record(c"IFCCARTESIANPOINT", format_args!("{point}"))
+    }
+
+    /// An axis system at `p` whose X axis runs along `dir`.
+    fn position(&mut self, vertical: Instance, p: V, z: f64, dir: V) -> Instance {
+        let location = self.point(p, z);
+        let (x, y) = (Fixed::<12>(dir.x), Fixed::<12>(-dir.y));
+        let axis = self.record(c"IFCDIRECTION", format_args!("({x},{y},0.)"));
+        self.record(
+            c"IFCAXIS2PLACEMENT3D",
+            format_args!("{location},{vertical},{axis}"),
+        )
+    }
+
+    /// Write the file header and the author records. Returns the owner history
+    /// that every product and relationship refers to.
+    fn header(&mut self, options: PlanRef<'_>, filename: &CStr) -> Instance {
+        let author = options.text(c"author");
+        let organization = options.text(c"organization");
+        let credit = |text: &CStr| match text.is_empty() {
+            true => "''".to_owned(),
+            false => Quoted(text).to_string(),
+        };
+        let stamp = crate::templates::timestamp();
+        let stamp = stamp.to_string_lossy();
+        // The header holds whole seconds.
+        let seconds = stamp.split('.').next().unwrap_or_default();
+        self.out.print(format_args!(
+            "ISO-10303-21;\nHEADER;\n\
+             FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');\n\
+             FILE_NAME({},'{seconds}',({}),({}),'Open Architect 0.1.0','Open Architect','');\n\
+             FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n",
+            Quoted(text_or(filename, c"House.ifc")),
+            credit(author),
+            credit(organization),
+        ));
+        let person = Quoted(text_or(author, c"Designer"));
+        let person = self.record(c"IFCPERSON", format_args!("$,$,{person},$,$,$,$,$"));
+        let company = Quoted(text_or(organization, c"Unknown"));
+        let company = self.record(c"IFCORGANIZATION", format_args!("$,{company},$,$,$"));
+        let publisher = self.record(c"IFCORGANIZATION", format_args!("$,'Open Architect',$,$,$"));
+        let user = self.record(
+            c"IFCPERSONANDORGANIZATION",
+            format_args!("{person},{company},$"),
+        );
+        let tool = self.record(
+            c"IFCAPPLICATION",
+            format_args!("{publisher},'0.1.0','Open Architect','OpenArchitect'"),
+        );
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |age| age.as_secs());
+        self.record(
+            c"IFCOWNERHISTORY",
+            format_args!("{user},{tool},$,.ADDED.,{time},{user},{tool},{time}"),
+        )
+    }
+
+    fn succeeded(&self) -> bool {
+        !self.failed && self.out.position().is_some_and(|n| n <= MAX_MODEL_BYTES)
     }
 }
 
@@ -620,17 +713,6 @@ fn contains_term(name: &[u8], terms: &[u8]) -> bool {
             .any(|term| !term.is_empty() && found(term))
 }
 
-/// # Safety
-/// `s` must be NUL-terminated text that outlives the result.
-unsafe fn c_bytes<'a>(s: *const i8) -> &'a [u8] {
-    CStr::from_ptr(s).to_bytes()
-}
-
-unsafe fn has_term(name: *mut i8, terms: *mut i8) -> bool {
-    let terms = c_bytes(terms);
-    terms.is_empty() || contains_term(c_bytes(name), terms)
-}
-
 fn object_class(category: &[u8], name: &[u8]) -> &'static ObjectClass {
     let starts = |s: &[u8], p: &[u8]| s.get(..p.len()).is_some_and(|x| x.eq_ignore_ascii_case(p));
     let category = if starts(category, b"Outdoor") {
@@ -644,11 +726,6 @@ fn object_class(category: &[u8], name: &[u8]) -> &'static ObjectClass {
             starts(category, rule.category.to_bytes()) && contains_term(name, rule.terms.to_bytes())
         })
         .expect("last class matches every object")
-}
-
-unsafe fn object_entity(cls: *mut i8) -> bool {
-    let entity = CStr::from_ptr(cls);
-    CLASSES.iter().any(|rule| rule.entity == entity)
 }
 
 const GUID_DIGITS: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
@@ -680,6 +757,7 @@ fn parse_uuid(text: &[u8]) -> Option<u128> {
     (n == 32).then_some(value)
 }
 
+/// The registry's lowercase form of a GUID.
 fn uuid_text(value: u128) -> String {
     format!(
         "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
@@ -691,209 +769,126 @@ fn uuid_text(value: u128) -> String {
     )
 }
 
-unsafe fn guid_valid(s: *mut i8) -> bool {
-    parse_guid(c_bytes(s)).is_some()
+fn new_guid() -> Option<u128> {
+    let mut id = _GUID::default();
+    // SAFETY: CoCreateGuid fills this one record and keeps no pointer to it.
+    if unsafe { CoCreateGuid(&mut id) } < 0 {
+        return None;
+    }
+    Some(
+        (u128::from(id.Data1) << 96)
+            | (u128::from(id.Data2) << 80)
+            | (u128::from(id.Data3) << 64)
+            | u128::from(u64::from_be_bytes(id.Data4)),
+    )
 }
 
+fn set_project_id(plan: &mut PlanEdit<'_>, guid: u128) {
+    plan.set_text(
+        c"ifcProjectId",
+        &key_text(format_args!("{}", uuid_text(guid))),
+    );
+}
+
+/// # Safety
+/// The plan must be null or live, with no other borrow during this call.
 #[no_mangle]
 pub unsafe extern "C" fn assign_project_id(p: *mut Json) {
-    let mut uuid: _GUID = _GUID::default();
-    let mut value: [u16; 40] = [0; 40];
-    let mut code: [i8; 40] = [0; 40];
-    if (CoCreateGuid(&raw mut uuid) >= 0
-        && StringFromGUID2(
-            &raw mut uuid,
-            &raw mut value as *mut u16,
-            ((size_of::<[u16; 40]>() / size_of::<u16>()) as i32),
-        ) == 39)
-    {
-        {
-            let mut i: i32 = 0;
-            while i < 36 {
-                code[i as usize] = tolower((value[(i + 1) as usize] as u8) as i32) as i8;
-                i += 1;
-            }
-        }
-        code[36] = 0 as i8;
-        setstr(
-            p,
-            c"ifcProjectId".as_ptr().cast_mut(),
-            &raw mut code as *mut i8,
-        );
+    if let Some(guid) = new_guid() {
+        // SAFETY: the caller lends the plan for this one edit.
+        set_project_id(&mut unsafe { PlanEdit::from_raw(p) }, guid);
     }
 }
 
-/// Write a GUID as 22 compressed digits and a NUL.
-fn compress(mut value: u128) -> [i8; 23] {
-    let mut code = [0; 23];
-    for digit in code[..22].iter_mut().rev() {
-        *digit = GUID_DIGITS[(value & 63) as usize] as i8;
+/// Write a GUID as 22 compressed digits.
+fn compress(mut value: u128) -> [u8; 22] {
+    let mut code = [0; 22];
+    for digit in code.iter_mut().rev() {
+        *digit = GUID_DIGITS[(value & 63) as usize];
         value >>= 6;
     }
     code
 }
 
-unsafe fn compress_project(uuid: *mut i8, code: *mut i8) -> bool {
-    let Some(value) = parse_uuid(c_bytes(uuid)) else {
-        return false;
-    };
-    code.cast::<[i8; 23]>().write(compress(value));
-    true
+/// A GlobalId in its compressed form.
+struct Guid(u128);
+impl Display for Guid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        compress(self.0)
+            .iter()
+            .try_for_each(|&digit| write!(f, "{}", char::from(digit)))
+    }
 }
 
 fn expand_project(plan: &mut PlanEdit<'_>, guid: &CStr) {
     if let Some(value) = parse_guid(guid.to_bytes()) {
-        let uuid = std::ffi::CString::new(uuid_text(value)).unwrap_or_default();
-        plan.set_text(c"ifcProjectId", &uuid);
+        set_project_id(plan, value);
     }
 }
 
-/* Match the cyrb128 name hash and UTF-16 code units of the original IFC exporter. */
+/// The namespace of a derived ID. It names the role of a part, so that a wall
+/// which becomes a railing keeps its ID.
+fn identity_role(class: &CStr) -> &CStr {
+    match class.to_bytes() {
+        b"IFCWALL" | b"IFCRAILING" => c"wall",
+        b"IFCWINDOW" | b"IFCDOOR" => c"fill",
+        b"IFCOPENINGELEMENT" => c"opening",
+        b"IFCSTAIR" => c"stair",
+        _ if CLASSES.iter().any(|rule| rule.entity == class) => c"object",
+        b"IFCROOF" => c"roof",
+        b"IFCBUILDINGSTOREY" => c"storey",
+        b"IFCSPACE" => c"space",
+        b"IFCRELVOIDSELEMENT" => c"void",
+        b"IFCRELFILLSELEMENT" => c"fills",
+        _ => class,
+    }
+}
 
-unsafe fn derive(seed: *mut i8, cls: *mut i8, key: *mut i8, suffix: i32, code: *mut i8) {
-    let mut a: u32 = 1779033703u32;
-    let mut b: u32 = 3144134277u32;
-    let mut c: u32 = 1013904242u32;
-    let mut d: u32 = 2773480762u32;
-    let prefix: *mut i8 = if strcmp(cls, c"IFCWALL".as_ptr().cast_mut()) == 0
-        || strcmp(cls, c"IFCRAILING".as_ptr().cast_mut()) == 0
-    {
-        c"wall".as_ptr().cast_mut()
-    } else {
-        (if strcmp(cls, c"IFCWINDOW".as_ptr().cast_mut()) == 0
-            || strcmp(cls, c"IFCDOOR".as_ptr().cast_mut()) == 0
-        {
-            c"fill".as_ptr().cast_mut()
-        } else {
-            (if strcmp(cls, c"IFCOPENINGELEMENT".as_ptr().cast_mut()) == 0 {
-                c"opening".as_ptr().cast_mut()
-            } else {
-                (if strcmp(cls, c"IFCSTAIR".as_ptr().cast_mut()) == 0 {
-                    c"stair".as_ptr().cast_mut()
-                } else {
-                    (if (object_entity(cls) as i32) != 0 {
-                        c"object".as_ptr().cast_mut()
-                    } else {
-                        (if strcmp(cls, c"IFCROOF".as_ptr().cast_mut()) == 0 {
-                            c"roof".as_ptr().cast_mut()
-                        } else {
-                            (if strcmp(cls, c"IFCBUILDINGSTOREY".as_ptr().cast_mut()) == 0 {
-                                c"storey".as_ptr().cast_mut()
-                            } else {
-                                (if strcmp(cls, c"IFCSPACE".as_ptr().cast_mut()) == 0 {
-                                    c"space".as_ptr().cast_mut()
-                                } else {
-                                    (if strcmp(cls, c"IFCRELVOIDSELEMENT".as_ptr().cast_mut()) == 0
-                                    {
-                                        c"void".as_ptr().cast_mut()
-                                    } else {
-                                        (if strcmp(cls, c"IFCRELFILLSELEMENT".as_ptr().cast_mut())
-                                            == 0
-                                        {
-                                            c"fills".as_ptr().cast_mut()
-                                        } else {
-                                            cls
-                                        })
-                                    })
-                                })
-                            })
-                        })
-                    })
-                })
-            })
-        })
+/// Derive a stable ID for a part from its project, role and key. The suffix
+/// separates parts that would otherwise share one. This matches the cyrb128
+/// name hash and UTF-16 code units of the original IFC exporter.
+fn derive(seed: &CStr, class: &CStr, key: &CStr, suffix: i32) -> u128 {
+    const FACTORS: [u32; 4] = [597399067, 2869860233, 951274213, 2716044179];
+    let mut a: u32 = 1779033703;
+    let mut b: u32 = 3144134277;
+    let mut c: u32 = 1013904242;
+    let mut d: u32 = 2773480762;
+    let mut mix = |unit: u16| {
+        let k = u32::from(unit);
+        a = b ^ (a ^ k).wrapping_mul(FACTORS[0]);
+        b = c ^ (b ^ k).wrapping_mul(FACTORS[1]);
+        c = d ^ (c ^ k).wrapping_mul(FACTORS[2]);
+        d = a ^ (d ^ k).wrapping_mul(FACTORS[3]);
     };
-    let single: bool = strcmp(cls, c"IFCSITE".as_ptr().cast_mut()) == 0
-        || strcmp(cls, c"IFCBUILDING".as_ptr().cast_mut()) == 0
-        || strcmp(cls, c"IFCPROJECT".as_ptr().cast_mut()) == 0;
-    let mut extra: [i8; 24] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
+    // Only the seed is hashed with its terminator.
+    windows_units(seed).chain([0]).for_each(&mut mix);
+    // A file has one project, site and building, so these need no role.
+    if !matches!(
+        class.to_bytes(),
+        b"IFCSITE" | b"IFCBUILDING" | b"IFCPROJECT"
+    ) {
+        windows_units(identity_role(class))
+            .chain([u16::from(b':')])
+            .for_each(&mut mix);
+    }
+    windows_units(key).for_each(&mut mix);
     if suffix != 0 {
-        snprintf(
-            &raw mut extra as *mut i8,
-            size_of::<[i8; 24]>(),
-            c"#%d".as_ptr().cast_mut(),
-            suffix,
-        );
+        format!("#{suffix}").encode_utf16().for_each(&mut mix);
     }
-    let fields: [*mut i8; 5] = [
-        seed,
-        if (single as i32) != 0 {
-            c"".as_ptr().cast_mut()
-        } else {
-            prefix
-        },
-        if (single as i32) != 0 {
-            c"".as_ptr().cast_mut()
-        } else {
-            c":".as_ptr().cast_mut()
-        },
-        key,
-        &raw mut extra as *mut i8,
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let len: i32 = MultiByteToWideChar(
-                    65001u32,
-                    0u32,
-                    fields[i as usize],
-                    -1i32,
-                    null_mut::<u16>(),
-                    0,
-                );
-                let mut tmp: [u16; 256] = [0; 256];
-                let value: *mut u16 =
-                    ((if (len > ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32)) {
-                        resize(null_mut::<c_void>(), ((len as usize) * size_of::<u16>()))
-                    } else {
-                        ((&raw mut tmp as *mut u16) as *mut c_void)
-                    }) as *mut u16);
-                wide(value, len, fields[i as usize]);
-                {
-                    let mut j: i32 = 0;
-                    while (j < len - ((i != 0) as i32)) {
-                        {
-                            let k: u32 = *value.offset(j as isize) as u32;
-                            a = b ^ ((a ^ k) * 597399067u32);
-                            b = c ^ ((b ^ k) * 2869860233u32);
-                            c = d ^ ((c ^ k) * 951274213u32);
-                            d = a ^ ((d ^ k) * 2716044179u32);
-                        }
-                        j += 1;
-                    }
-                }
-                if value != (&raw mut tmp as *mut u16) {
-                    free(value as *mut c_void);
-                }
-            }
-            i += 1;
-        }
-    }
-    a = (c ^ (a >> 18)) * 597399067u32;
-    b = (d ^ (b >> 22)) * 2869860233u32;
-    c = (a ^ (c >> 17)) * 951274213u32;
-    d = (b ^ (d >> 19)) * 2716044179u32;
-    a ^= (b ^ c) ^ d;
+    a = (c ^ (a >> 18)).wrapping_mul(FACTORS[0]);
+    b = (d ^ (b >> 22)).wrapping_mul(FACTORS[1]);
+    c = (a ^ (c >> 17)).wrapping_mul(FACTORS[2]);
+    d = (b ^ (d >> 19)).wrapping_mul(FACTORS[3]);
+    a ^= b ^ c ^ d;
     b ^= a;
     c ^= a;
     d ^= a;
-    b = (b & 4294905855u32) | 20480u32;
-    c = (c & 1073741823u32) | 2147483648u32;
-    let value = [a, b, c, d]
-        .iter()
-        .fold(0u128, |value, &word| (value << 32) | u128::from(word));
-    code.cast::<[i8; 23]>().write(compress(value));
-}
-
-/// Record a GlobalId. Returns false if the file already uses it.
-///
-/// # Safety
-/// `guid` must point to 22 characters and a NUL.
-unsafe fn remember_guid(used: &mut GuidSet, guid: *const i8) -> bool {
-    used.insert(guid.cast::<[i8; 23]>().read())
+    // Mark the value as a version 5 GUID.
+    b = (b & 0xffff_0fff) | 0x5000;
+    c = (c & 0x3fff_ffff) | 0x8000_0000;
+    [a, b, c, d]
+        .into_iter()
+        .fold(0, |value, word| (value << 32) | u128::from(word))
 }
 
 // A copied object gets a new identity on export. A move within a plan
@@ -961,514 +956,608 @@ pub unsafe extern "C" fn prepare_ifc_copies(copies: *mut Json, move_into: *mut J
     prepare_copied_ids(unsafe { PlanEdit::from_raw(copies) }, destination);
 }
 
-/* Preserve imported GlobalIds. Derive stable IDs for generated parts from their owner and role. */
+/// Everything one export reads. None of it changes until the file is written,
+/// so names and keys are borrowed straight from the plan.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    drawing: PlanRef<'a>,
+    library: PlanRef<'a>,
+    options: PlanRef<'a>,
+    /// The survey, unless the site is left out or has no terrain.
+    terrain: Option<TerrainView<'a>>,
+}
 
-unsafe fn root(
-    w: *mut Writer,
-    cls: *mut i8,
-    key: *mut i8,
-    mut guid: *mut i8,
-    name: *mut i8,
-) -> i32 {
-    let ref_: i32 = begin_entity(w, cls);
-    let mut code: [i8; 23] = [0; 23];
-    if guid.is_null() || !guid_valid(guid) || !remember_guid(&mut (*w).ids, guid) {
+#[forbid(unsafe_code)]
+impl<'a> Source<'a> {
+    fn includes(self, part: &CStr) -> bool {
+        self.options.option(part, true)
+    }
+
+    fn surfaces(self) -> SurfaceLookup<'a> {
+        SurfaceLookup {
+            plan: self.drawing,
+            library: self.library,
+            loaded: self.library,
+        }
+    }
+
+    fn rooms(self) -> RoomProfiles<'a> {
+        RoomProfiles::new(self.library, self.library, self.drawing)
+    }
+
+    /// The tag of a detected room, or empty for a room without one.
+    fn tag(self, room: &Room) -> PlanRef<'a> {
+        self.drawing.field(c"roomTags").resolve_child(room.tag)
+    }
+
+    /// The height of a deck or porch room over its floor.
+    fn platform_height(self, tag: PlanRef<'a>) -> Option<f64> {
+        room_platform_kind(self.library, self.drawing, tag)?;
+        let kind = room_use(self.library, self.drawing, tag);
+        Some(deck_elevation(tag, kind))
+    }
+
+    /// A label from one of the catalog's site tables.
+    fn site_label(self, table: &CStr, kind: &CStr) -> &'a CStr {
+        let site = self.library.field(c"site");
+        site.field(table).field(kind).text(c"label")
+    }
+
+    fn opening_label(self, style: &CStr) -> &'a CStr {
+        let styles = self.library.field(c"styles");
+        styles.find_id(style).text(c"label")
+    }
+}
+
+/// What the file contains, for the message after an export.
+#[derive(Default)]
+struct Totals {
+    floors: i32,
+    walls: i32,
+    doors: i32,
+    windows: i32,
+    rooms: i32,
+    roofs: i32,
+    stairs: i32,
+    railings: i32,
+    decks: i32,
+    objects: i32,
+    paving: i32,
+    fences: i32,
+    plants: i32,
+    slabs: i32,
+    piers: i32,
+}
+impl Display for Totals {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            floors,
+            walls,
+            doors,
+            windows,
+            rooms,
+            roofs,
+            stairs,
+            railings,
+            decks,
+            objects,
+            paving,
+            fences,
+            plants,
+            slabs,
+            piers,
+        } = self;
+        write!(
+            f,
+            "IFC model saved.\n\n\
+             Floors {floors}    Walls {walls}    Doors {doors}    Windows {windows}    Rooms {rooms}\n\
+             Roof planes {roofs}    Stairs {stairs}    Railings {railings}    Decks {decks}    Objects {objects}\n\
+             Paved areas {paving}    Fences {fences}    Plants {plants}\n\
+             Concrete slabs {slabs}    Piers and pads {piers}"
+        )
+    }
+}
+
+/// Default colors, since viewers rarely load the textures of a plan.
+#[derive(Clone, Copy)]
+enum Finish {
+    Wall,
+    Railing,
+    Door,
+    Window,
+    Floor,
+    Roof,
+    Space,
+    Furnishing,
+    Fixture,
+    Equipment,
+    Stair,
+    Decking,
+    Terrain,
+    Paving,
+    Fence,
+    Foliage,
+    Trunk,
+}
+
+impl Finish {
+    const COUNT: usize = Self::Trunk as usize + 1;
+
+    /// The name, color and transparency of a surface style.
+    fn style(self) -> (&'static str, [f64; 3], f64) {
+        match self {
+            Self::Wall => ("Wall", [0.93, 0.92, 0.89], 0.0),
+            Self::Railing => ("Railing", [0.42, 0.4, 0.37], 0.0),
+            Self::Door => ("Door", [0.58, 0.43, 0.29], 0.0),
+            Self::Window => ("Window", [0.62, 0.8, 0.92], 0.55),
+            Self::Floor => ("Floor", [0.74, 0.73, 0.7], 0.0),
+            Self::Roof => ("Roof", [0.33, 0.32, 0.31], 0.0),
+            Self::Space => ("Space", [0.55, 0.75, 0.95], 0.85),
+            Self::Furnishing => ("Furnishing", [0.8, 0.74, 0.64], 0.0),
+            Self::Fixture => ("Fixture", [0.95, 0.95, 0.93], 0.0),
+            Self::Equipment => ("Equipment", [0.72, 0.74, 0.76], 0.0),
+            Self::Stair => ("Stair", [0.66, 0.5, 0.34], 0.0),
+            Self::Decking => ("Decking", [0.55, 0.42, 0.3], 0.0),
+            Self::Terrain => ("Terrain", [0.45, 0.6, 0.32], 0.0),
+            Self::Paving => ("Paving", [0.7, 0.69, 0.66], 0.0),
+            Self::Fence => ("Fence", [0.6, 0.47, 0.32], 0.0),
+            Self::Foliage => ("Foliage", [0.3, 0.52, 0.24], 0.0),
+            Self::Trunk => ("Trunk", [0.42, 0.3, 0.2], 0.0),
+        }
+    }
+}
+
+/// Walls that share a layered construction. The layers of reversed walls are
+/// counted from the other face.
+struct Assembly<'a> {
+    kind: PlanRef<'a>,
+    set: Instance,
+    thickness: f64,
+    walls: [Refs; 2],
+}
+
+/// The attributes every named entity starts with.
+struct Identity<'k> {
+    class: &'k CStr,
+    /// The owner's ID within the plan, from which a GlobalId is derived.
+    key: &'k CStr,
+    /// An ID from an imported file, kept if nothing else uses it.
+    guid: Option<u128>,
+    name: &'k CStr,
+}
+
+impl<'k> Identity<'k> {
+    fn new(class: &'k CStr, key: &'k CStr) -> Self {
+        Self {
+            class,
+            key,
+            guid: None,
+            name: c"",
+        }
+    }
+}
+
+/// A building element with a place and a shape.
+struct Product<'k> {
+    class: &'k CStr,
+    key: &'k CStr,
+    guid: Option<u128>,
+    name: &'k CStr,
+    /// The type in the user's words.
+    kind: &'k CStr,
+    placement: Instance,
+    shape: Option<Instance>,
+    tag: &'k CStr,
+}
+
+impl<'k> Product<'k> {
+    fn new(class: &'k CStr, key: &'k CStr, placement: Instance, shape: Option<Instance>) -> Self {
+        Self {
+            class,
+            key,
+            guid: None,
+            name: c"",
+            kind: c"",
+            placement,
+            shape,
+            tag: c"",
+        }
+    }
+}
+
+fn saved_guid(row: PlanRef<'_>, key: &CStr) -> Option<u128> {
+    parse_guid(row.text(key).to_bytes())
+}
+
+/// One floor of the plan and its place in the file.
+struct Storey<'a> {
+    level: PlanRef<'a>,
+    index: i32,
+    placement: Instance,
+    item: Instance,
+}
+
+impl Storey<'_> {
+    fn holds(&self, row: PlanRef<'_>) -> bool {
+        row.is(c"levelId", self.level.id())
+    }
+}
+
+/// Writes one building. Methods that add an element return its number. Parts
+/// that only exist inside an element, such as its shape, come before it.
+struct Writer<'a> {
+    file: StepFile<'a>,
+    source: Source<'a>,
+    /// The project ID that all derived GlobalIds depend on.
+    seed: &'a CStr,
+    ids: HashSet<u128>,
+    history: Instance,
+    vertical: Instance,
+    origin: Instance,
+    model: Instance,
+    body: Instance,
+    axis: Instance,
+    footprint: Instance,
+    styles: [Option<Instance>; Finish::COUNT],
+    materials: HashMap<&'a CStr, Instance>,
+    assemblies: Vec<Assembly<'a>>,
+    totals: Totals,
+}
+
+#[forbid(unsafe_code)]
+impl<'a> Writer<'a> {
+    /// Write the header and the coordinate systems that everything shares.
+    fn new(out: &'a NativeOutput, source: Source<'a>, filename: &CStr) -> Self {
+        let mut file = StepFile::new(out);
+        let history = file.header(source.options, filename);
+        let vertical = file.record(c"IFCDIRECTION", format_args!("(0.,0.,1.)"));
+        let origin = file.position(vertical, v(0.0, 0.0), 0.0, EAST);
+        let settings = source.drawing.settings();
+        let angle = (settings.num(c"northAngle") * std::f64::consts::PI) / 180.0;
+        let (x, y) = (Fixed::<12>(sin(angle)), Fixed::<12>(cos(angle)));
+        let north = file.record(c"IFCDIRECTION", format_args!("({x},{y})"));
+        let model = file.record(
+            c"IFCGEOMETRICREPRESENTATIONCONTEXT",
+            format_args!("$,'Model',3,0.00001,{origin},{north}"),
+        );
+        let mut context = |name: &str, view: &str| {
+            file.record(
+                c"IFCGEOMETRICREPRESENTATIONSUBCONTEXT",
+                format_args!("'{name}','Model',*,*,*,*,{model},$,.{view}.,$"),
+            )
+        };
+        let body = context("Body", "MODEL_VIEW");
+        let axis = context("Axis", "GRAPH_VIEW");
+        let footprint = context("FootPrint", "PLAN_VIEW");
+        let project = source.drawing.text(c"ifcProjectId");
+        let seed = match project.count_bytes() {
+            1..=128 => project,
+            _ => c"open-3d-house-designer",
+        };
+        Self {
+            file,
+            source,
+            seed,
+            ids: HashSet::new(),
+            history,
+            vertical,
+            origin,
+            model,
+            body,
+            axis,
+            footprint,
+            styles: [None; Finish::COUNT],
+            materials: HashMap::new(),
+            assemblies: Vec::new(),
+            totals: Totals::default(),
+        }
+    }
+
+    /// Preserve an imported GlobalId. Otherwise derive a stable ID from the
+    /// owner and role of the part, changing the suffix until it is unused.
+    fn claim_guid(&mut self, item: Instance, identity: &Identity<'_>) -> u128 {
+        if let Some(guid) = identity.guid.filter(|&guid| self.ids.insert(guid)) {
+            return guid;
+        }
         let mut suffix: i32 = 0;
         loop {
-            {
-                derive((*w).seed, cls, key, suffix, &raw mut code as *mut i8);
-                suffix = ref_ + suffix;
+            let guid = derive(self.seed, identity.class, identity.key, suffix);
+            if self.ids.insert(guid) {
+                return guid;
             }
-            if remember_guid(&mut (*w).ids, &raw mut code as *mut i8) {
+            suffix = suffix.wrapping_add(item.0);
+        }
+    }
+
+    /// Write an entity that has a GlobalId, followed by its own attributes.
+    fn root(&mut self, identity: Identity<'_>, attributes: fmt::Arguments<'_>) -> Instance {
+        let item = self.file.begin();
+        let guid = Guid(self.claim_guid(item, &identity));
+        let history = self.history;
+        let name = Quoted(identity.name);
+        self.file.put(
+            item,
+            identity.class,
+            format_args!("'{guid}',{history},{name},$,{attributes}"),
+        );
+        item
+    }
+
+    fn relate(&mut self, class: &CStr, key: &CStr, a: Instance, b: Instance) {
+        self.root(Identity::new(class, key), format_args!("{a},{b}"));
+    }
+
+    /// Make `parts` the pieces of a larger whole.
+    fn aggregate(&mut self, whole: Instance, parts: &[Instance]) {
+        if parts.is_empty() {
+            return;
+        }
+        let key = key_text(format_args!("{}", whole.0));
+        self.root(
+            Identity::new(c"IFCRELAGGREGATES", &key),
+            format_args!("{whole},{}", List(parts)),
+        );
+    }
+
+    /// Place finished elements on a storey or the site.
+    fn contain(&mut self, place: Instance, elements: &[Instance]) {
+        if elements.is_empty() {
+            return;
+        }
+        let key = key_text(format_args!("{}", place.0));
+        self.root(
+            Identity::new(c"IFCRELCONTAINEDINSPATIALSTRUCTURE", &key),
+            format_args!("{},{place}", List(elements)),
+        );
+    }
+
+    /// Write an element. `details` holds the attributes that only its class
+    /// has, each with its leading comma.
+    fn product(&mut self, product: Product<'_>, details: fmt::Arguments<'_>) -> Instance {
+        let Product {
+            class,
+            key,
+            guid,
+            name,
+            kind,
+            placement,
+            shape,
+            tag,
+        } = product;
+        let identity = Identity {
+            class,
+            key,
+            guid,
+            name,
+        };
+        let (kind, shape, tag) = (Quoted(kind), Optional(shape), Quoted(tag));
+        self.root(
+            identity,
+            format_args!("{kind},{placement},{shape},{tag}{details}"),
+        )
+    }
+
+    fn local(&mut self, parent: Option<Instance>, p: V, z: f64, dir: V) -> Instance {
+        let position = self.file.position(self.vertical, p, z, dir);
+        let parent = Optional(parent);
+        self.file
+            .record(c"IFCLOCALPLACEMENT", format_args!("{parent},{position}"))
+    }
+
+    /// A placement in line with its parent, at a height of `z` over it.
+    fn raise(&mut self, parent: Instance, z: f64) -> Instance {
+        self.local(Some(parent), v(0.0, 0.0), z, EAST)
+    }
+
+    fn polyline(&mut self, q: &[V], closed: bool) -> Instance {
+        let mut points = Refs::with_capacity(q.len() + 1);
+        for (i, &p) in q.iter().enumerate() {
+            if i != 0 && dist(q[i - 1], p) < 1e-05 {
+                continue;
+            }
+            if closed && i + 1 == q.len() && dist(p, q[0]) < 1e-05 {
                 break;
             }
+            let point = [meters(p.x), meters(-p.y)];
+            points.push(
+                self.file
+                    .record(c"IFCCARTESIANPOINT", format_args!("{}", List(&point))),
+            );
         }
-        guid = &raw mut code as *mut i8;
+        if closed {
+            points.extend(points.first().copied());
+        }
+        self.file
+            .record(c"IFCPOLYLINE", format_args!("{}", List(&points)))
     }
-    fprintf(
-        (*w).file,
-        c"'%s',#%d,".as_ptr().cast_mut(),
-        guid,
-        (*w).history,
-    );
-    quoted((*w).file, name);
-    fputs(c",$,".as_ptr().cast_mut(), (*w).file);
-    return ref_;
-}
 
-unsafe fn relate(w: *mut Writer, cls: *mut i8, key: *mut i8, a: i32, b: i32) {
-    root(w, cls, key, null_mut::<i8>(), null_mut::<i8>());
-    fprintf((*w).file, c"#%d,#%d);\n".as_ptr().cast_mut(), a, b);
-}
-
-unsafe fn group(w: *mut Writer, parent: i32, refs: &mut Refs, contained: bool) {
-    if refs.is_empty() {
-        return;
-    }
-    let mut key: [i8; 40] = [0; 40];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 40]>(),
-        c"%d".as_ptr().cast_mut(),
-        parent,
-    );
-    root(
-        w,
-        if (contained as i32) != 0 {
-            c"IFCRELCONTAINEDINSPATIALSTRUCTURE".as_ptr().cast_mut()
+    /// The area inside a closed curve, less any holes.
+    fn profile(&mut self, ring: Instance, holes: &[Instance]) -> Instance {
+        if holes.is_empty() {
+            self.file.record(
+                c"IFCARBITRARYCLOSEDPROFILEDEF",
+                format_args!(".AREA.,$,{ring}"),
+            )
         } else {
-            c"IFCRELAGGREGATES".as_ptr().cast_mut()
-        },
-        &raw mut key as *mut i8,
-        null_mut::<i8>(),
-        null_mut::<i8>(),
-    );
-    if !contained {
-        fprintf((*w).file, c"#%d,".as_ptr().cast_mut(), parent);
-    }
-    write_refs((*w).file, refs);
-    if contained {
-        fprintf((*w).file, c",#%d".as_ptr().cast_mut(), parent);
-    }
-    fputs(c");\n".as_ptr().cast_mut(), (*w).file);
-    refs.clear();
-}
-
-unsafe fn position(w: *mut Writer, p: V, z: f64, dir: V) -> i32 {
-    let loc: i32 = entity!(
-        w,
-        c"IFCCARTESIANPOINT".as_ptr().cast_mut(),
-        c"(%.10f,%.10f,%.10f)".as_ptr().cast_mut(),
-        ((p).x * 0.0254f64),
-        ((-(p).y) * 0.0254f64),
-        (z * 0.0254f64)
-    );
-    let axis: i32 = entity!(
-        w,
-        c"IFCDIRECTION".as_ptr().cast_mut(),
-        c"(%.12f,%.12f,0.)".as_ptr().cast_mut(),
-        (dir).x,
-        (-(dir).y)
-    );
-    return entity!(
-        w,
-        c"IFCAXIS2PLACEMENT3D".as_ptr().cast_mut(),
-        c"#%d,#%d,#%d".as_ptr().cast_mut(),
-        loc,
-        (*w).vertical,
-        axis
-    );
-}
-
-unsafe fn local(w: *mut Writer, parent: i32, p: V, z: f64, dir: V) -> i32 {
-    let pos: i32 = position(w, p, z, dir);
-    return if parent != 0 {
-        entity!(
-            w,
-            c"IFCLOCALPLACEMENT".as_ptr().cast_mut(),
-            c"#%d,#%d".as_ptr().cast_mut(),
-            parent,
-            pos
-        )
-    } else {
-        entity!(
-            w,
-            c"IFCLOCALPLACEMENT".as_ptr().cast_mut(),
-            c"$,#%d".as_ptr().cast_mut(),
-            pos
-        )
-    };
-}
-
-unsafe fn line(w: *mut Writer, q: &[V], closed: bool) -> i32 {
-    let mut list = Refs::with_capacity(q.len() + 1);
-    for (i, &p) in q.iter().enumerate() {
-        if i != 0 && dist(q[i - 1], p) < 1e-05f64 {
-            continue;
+            self.file.record(
+                c"IFCARBITRARYPROFILEDEFWITHVOIDS",
+                format_args!(".AREA.,$,{ring},{}", List(holes)),
+            )
         }
-        if closed && i + 1 == q.len() && dist(p, q[0]) < 1e-05f64 {
-            break;
+    }
+
+    fn representation(
+        &mut self,
+        context: Instance,
+        name: &str,
+        kind: &str,
+        items: &[Instance],
+    ) -> Instance {
+        self.file.record(
+            c"IFCSHAPEREPRESENTATION",
+            format_args!("{context},'{name}','{kind}',{}", List(items)),
+        )
+    }
+
+    fn definition(&mut self, representations: &[Instance]) -> Instance {
+        self.file.record(
+            c"IFCPRODUCTDEFINITIONSHAPE",
+            format_args!("$,$,{}", List(representations)),
+        )
+    }
+
+    /// The shape of an element whose body consists of `items`.
+    fn body_shape(&mut self, items: &[Instance], kind: &str) -> Instance {
+        let body = self.representation(self.body, "Body", kind, items);
+        self.definition(&[body])
+    }
+
+    /// The center line of a wall that starts at its origin.
+    fn axis_line(&mut self, length: f64) -> Instance {
+        let curve = self.polyline(&[v(0.0, 0.0), v(length, 0.0)], false);
+        self.representation(self.axis, "Axis", "Curve2D", &[curve])
+    }
+
+    fn paint(&mut self, item: Instance, finish: Finish) {
+        let style = match self.styles[finish as usize] {
+            Some(style) => style,
+            None => self.surface_style(finish),
+        };
+        self.file
+            .record(c"IFCSTYLEDITEM", format_args!("{item},({style}),$"));
+    }
+
+    fn surface_style(&mut self, finish: Finish) -> Instance {
+        let (label, [r, g, b], transparency) = finish.style();
+        let [r, g, b, transparency] = [r, g, b, transparency].map(Fixed::<3>);
+        let color = self
+            .file
+            .record(c"IFCCOLOURRGB", format_args!("$,{r},{g},{b}"));
+        let shading = self.file.record(
+            c"IFCSURFACESTYLESHADING",
+            format_args!("{color},{transparency}"),
+        );
+        let style = self.file.record(
+            c"IFCSURFACESTYLE",
+            format_args!("'{label}',.BOTH.,({shading})"),
+        );
+        self.styles[finish as usize] = Some(style);
+        style
+    }
+
+    /// Extrude a profile upward. A length above zero adds a center line.
+    fn extrusion(
+        &mut self,
+        profile: Instance,
+        height: f64,
+        length: f64,
+        finish: Option<Finish>,
+    ) -> Instance {
+        let (origin, vertical) = (self.origin, self.vertical);
+        let item = self.file.record(
+            c"IFCEXTRUDEDAREASOLID",
+            format_args!("{profile},{origin},{vertical},{}", meters(height)),
+        );
+        if let Some(finish) = finish {
+            self.paint(item, finish);
         }
-        list.push(entity!(
-            w,
-            c"IFCCARTESIANPOINT".as_ptr().cast_mut(),
-            c"(%.10f,%.10f)".as_ptr().cast_mut(),
-            (p.x * 0.0254f64),
-            ((-p.y) * 0.0254f64)
-        ));
+        let body = self.representation(self.body, "Body", "SweptSolid", &[item]);
+        if length > 0.0 {
+            let axis = self.axis_line(length);
+            return self.definition(&[axis, body]);
+        }
+        self.definition(&[body])
     }
-    if closed {
-        list.extend(list.first().copied());
+
+    fn prism(&mut self, q: &[V], height: f64, length: f64, finish: Option<Finish>) -> Instance {
+        let ring = self.polyline(q, true);
+        let profile = self.profile(ring, &[]);
+        self.extrusion(profile, height, length, finish)
     }
-    reference_list(w, c"IFCPOLYLINE".as_ptr().cast_mut(), &list)
-}
 
-unsafe fn solid(w: *mut Writer, q: &[V], h: f64, pos: i32, direction: i32) -> i32 {
-    let polygon: i32 = line(w, q, true);
-    let profile: i32 = entity!(
-        w,
-        c"IFCARBITRARYCLOSEDPROFILEDEF".as_ptr().cast_mut(),
-        c".AREA.,$,#%d".as_ptr().cast_mut(),
-        polygon
-    );
-    return entity!(
-        w,
-        c"IFCEXTRUDEDAREASOLID".as_ptr().cast_mut(),
-        c"#%d,#%d,#%d,%.10f".as_ptr().cast_mut(),
-        profile,
-        pos,
-        direction,
-        (h * 0.0254f64)
-    );
-}
+    /// A box from `start` along the X axis, with its depth centered on it.
+    fn block(
+        &mut self,
+        start: f64,
+        width: f64,
+        depth: f64,
+        height: f64,
+        finish: Option<Finish>,
+    ) -> Instance {
+        let r = depth / 2.0;
+        let end = start + width;
+        let q = [v(start, -r), v(end, -r), v(end, r), v(start, r)];
+        self.prism(&q, height, 0.0, finish)
+    }
 
-unsafe fn shape(w: *mut Writer, list: &[i32], len: f64) -> i32 {
-    let body: i32 = begin_entity(w, c"IFCSHAPEREPRESENTATION".as_ptr().cast_mut());
-    fprintf(
-        (*w).file,
-        c"#%d,'Body','SweptSolid',".as_ptr().cast_mut(),
-        (*w).body_ctx,
-    );
-    write_refs((*w).file, list);
-    fputs(c");\n".as_ptr().cast_mut(), (*w).file);
-    if len > 0.0f64 {
-        let ends: [V; 2] = [V::default(), V { x: len, y: 0.0f64 }];
-        let curve: i32 = line(w, &ends, false);
-        let axis: i32 = entity!(
-            w,
-            c"IFCSHAPEREPRESENTATION".as_ptr().cast_mut(),
-            c"#%d,'Axis','Curve2D',(#%d)".as_ptr().cast_mut(),
-            (*w).axis_ctx,
-            curve
-        );
-        return entity!(
-            w,
-            c"IFCPRODUCTDEFINITIONSHAPE".as_ptr().cast_mut(),
-            c"$,$,(#%d,#%d)".as_ptr().cast_mut(),
-            axis,
-            body
+    /// Attach a list of properties to an object.
+    fn property_set(&mut self, object: Instance, name: &CStr, list: &[Instance]) {
+        let key = key_text(format_args!("{}/{}", object.0, name.to_string_lossy()));
+        let set = Identity {
+            name,
+            ..Identity::new(c"IFCPROPERTYSET", &key)
+        };
+        let set = self.root(set, format_args!("{}", List(list)));
+        self.define(object, set, &key);
+    }
+
+    /// Attach a list of measured quantities to an object.
+    fn quantity_set(&mut self, object: Instance, name: &CStr, key: &CStr, list: &[Instance]) {
+        let set = Identity {
+            name,
+            ..Identity::new(c"IFCELEMENTQUANTITY", key)
+        };
+        let set = self.root(set, format_args!("$,{}", List(list)));
+        self.define(object, set, key);
+    }
+
+    fn define(&mut self, object: Instance, set: Instance, key: &CStr) {
+        self.root(
+            Identity::new(c"IFCRELDEFINESBYPROPERTIES", key),
+            format_args!("({object}),{set}"),
         );
     }
-    return entity!(
-        w,
-        c"IFCPRODUCTDEFINITIONSHAPE".as_ptr().cast_mut(),
-        c"$,$,(#%d)".as_ptr().cast_mut(),
-        body
-    );
-}
 
-const IS_NONE: i32 = 0;
-const IS_WALL: i32 = 1;
-const IS_RAIL: i32 = 2;
-const IS_DOOR: i32 = 3;
-const IS_WINDOW: i32 = 4;
-const IS_FLOOR: i32 = 5;
-const IS_ROOF: i32 = 6;
-const IS_ROOM: i32 = 7;
-const IS_OBJECT: i32 = 8;
-const IS_FIXTURE: i32 = 9;
-const IS_EQUIPMENT: i32 = 10;
-const IS_STAIR: i32 = 11;
-const IS_DECK: i32 = 12;
-const IS_GROUND: i32 = 13;
-const IS_PAVING: i32 = 14;
-const IS_FENCE: i32 = 15;
-const IS_LEAVES: i32 = 16;
-const IS_TRUNK: i32 = 17;
-unsafe fn style_item(w: *mut Writer, item: i32, kind: i32) {
-    if kind == IS_NONE || item == 0 {
-        return;
+    /// A property whose value is already in STEP form.
+    fn property(&mut self, name: &CStr, value: fmt::Arguments<'_>) -> Instance {
+        let name = name.to_string_lossy();
+        self.file.record(
+            c"IFCPROPERTYSINGLEVALUE",
+            format_args!("'{name}',$,{value},$"),
+        )
     }
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct IfcRecord473 {
-        pub label: *mut i8,
-        pub r: f64,
-        pub g: f64,
-        pub b: f64,
-        pub transparency: f64,
+
+    fn label(&mut self, name: &CStr, text: &CStr) -> Instance {
+        self.property(name, format_args!("IFCLABEL({})", Quoted(text)))
     }
-    const FINISHES: &[IfcRecord473] = &[
-        IfcRecord473 {
-            label: c"".as_ptr().cast_mut(),
-            r: 0.0f64,
-            g: 0.0f64,
-            b: 0.0f64,
-            transparency: 0.0,
-        },
-        IfcRecord473 {
-            label: c"Wall".as_ptr().cast_mut(),
-            r: 0.93f64,
-            g: 0.92f64,
-            b: 0.89f64,
-            transparency: 0.0,
-        },
-        IfcRecord473 {
-            label: c"Railing".as_ptr().cast_mut(),
-            r: 0.42f64,
-            g: 0.4f64,
-            b: 0.37f64,
-            transparency: 0.0,
-        },
-        IfcRecord473 {
-            label: c"Door".as_ptr().cast_mut(),
-            r: 0.58f64,
-            g: 0.43f64,
-            b: 0.29f64,
-            transparency: 0.0,
-        },
-        IfcRecord473 {
-            label: c"Window".as_ptr().cast_mut(),
-            r: 0.62f64,
-            g: 0.8f64,
-            b: 0.92f64,
-            transparency: 0.55f64,
-        },
-        IfcRecord473 {
-            label: c"Floor".as_ptr().cast_mut(),
-            r: 0.74f64,
-            g: 0.73f64,
-            b: 0.7f64,
-            transparency: 0.0,
-        },
-        IfcRecord473 {
-            label: c"Roof".as_ptr().cast_mut(),
-            r: 0.33f64,
-            g: 0.32f64,
-            b: 0.31f64,
-            transparency: 0.0,
-        },
-        IfcRecord473 {
-            label: c"Space".as_ptr().cast_mut(),
-            r: 0.55f64,
-            g: 0.75f64,
-            b: 0.95f64,
-            transparency: 0.85f64,
-        },
-        IfcRecord473 {
-            label: c"Furnishing".as_ptr().cast_mut(),
-            r: 0.8f64,
-            g: 0.74f64,
-            b: 0.64f64,
-            transparency: 0.0,
-        },
-        IfcRecord473 {
-            label: c"Fixture".as_ptr().cast_mut(),
-            r: 0.95f64,
-            g: 0.95f64,
-            b: 0.93f64,
-            transparency: 0.0,
-        },
-        IfcRecord473 {
-            label: c"Equipment".as_ptr().cast_mut(),
-            r: 0.72f64,
-            g: 0.74f64,
-            b: 0.76f64,
-            transparency: 0.0,
-        },
-        IfcRecord473 {
-            label: c"Stair".as_ptr().cast_mut(),
-            r: 0.66f64,
-            g: 0.5f64,
-            b: 0.34f64,
-            transparency: 0.0,
-        },
-        IfcRecord473 {
-            label: c"Decking".as_ptr().cast_mut(),
-            r: 0.55f64,
-            g: 0.42f64,
-            b: 0.3f64,
-            transparency: 0.0,
-        },
-        IfcRecord473 {
-            label: c"Terrain".as_ptr().cast_mut(),
-            r: 0.45f64,
-            g: 0.6f64,
-            b: 0.32f64,
-            transparency: 0.0,
-        },
-        IfcRecord473 {
-            label: c"Paving".as_ptr().cast_mut(),
-            r: 0.7f64,
-            g: 0.69f64,
-            b: 0.66f64,
-            transparency: 0.0,
-        },
-        IfcRecord473 {
-            label: c"Fence".as_ptr().cast_mut(),
-            r: 0.6f64,
-            g: 0.47f64,
-            b: 0.32f64,
-            transparency: 0.0,
-        },
-        IfcRecord473 {
-            label: c"Foliage".as_ptr().cast_mut(),
-            r: 0.3f64,
-            g: 0.52f64,
-            b: 0.24f64,
-            transparency: 0.0,
-        },
-        IfcRecord473 {
-            label: c"Trunk".as_ptr().cast_mut(),
-            r: 0.42f64,
-            g: 0.3f64,
-            b: 0.2f64,
-            transparency: 0.0,
-        },
-    ];
-    let Some(finish) = FINISHES.get(kind as usize) else {
-        return;
-    };
-    if (*w).style[kind as usize] == 0 {
-        let c: i32 = entity!(
-            w,
-            c"IFCCOLOURRGB".as_ptr().cast_mut(),
-            c"$,%.3f,%.3f,%.3f".as_ptr().cast_mut(),
-            finish.r,
-            finish.g,
-            finish.b
-        );
-        let sh: i32 = entity!(
-            w,
-            c"IFCSURFACESTYLESHADING".as_ptr().cast_mut(),
-            c"#%d,%.3f".as_ptr().cast_mut(),
-            c,
-            finish.transparency
-        );
-        (*w).style[kind as usize] = entity!(
-            w,
-            c"IFCSURFACESTYLE".as_ptr().cast_mut(),
-            c"'%s',.BOTH.,(#%d)".as_ptr().cast_mut(),
-            finish.label,
-            sh
-        );
+
+    fn boolean(&mut self, name: &CStr, on: bool) -> Instance {
+        let letter = if on { 'T' } else { 'F' };
+        self.property(name, format_args!("IFCBOOLEAN(.{letter}.)"))
     }
-    entity!(
-        w,
-        c"IFCSTYLEDITEM".as_ptr().cast_mut(),
-        c"#%d,(#%d),$".as_ptr().cast_mut(),
-        item,
-        (*((&raw mut (*w).style) as *mut i32).offset(kind as isize))
-    );
-}
 
-unsafe fn prism(w: *mut Writer, q: &[V], h: f64, len: f64, kind: i32) -> i32 {
-    let item: i32 = solid(w, q, h, (*w).origin, (*w).vertical);
-    style_item(w, item, kind);
-    return shape(w, &[item], len);
-}
-
-unsafe fn box_(w: *mut Writer, start: f64, width: f64, depth: f64, height: f64, kind: i32) -> i32 {
-    let r: f64 = depth / 2.0f64;
-    let q: [V; 4] = [
-        V { x: start, y: -r },
-        V {
-            x: start + width,
-            y: -r,
-        },
-        V {
-            x: start + width,
-            y: r,
-        },
-        V { x: start, y: r },
-    ];
-    return prism(w, &q, height, 0.0f64, kind);
-}
-
-unsafe fn product(
-    w: *mut Writer,
-    cls: *mut i8,
-    key: *mut i8,
-    guid: *mut i8,
-    name: *mut i8,
-    type_: *mut i8,
-    pl: i32,
-    rep: i32,
-    tag: *mut i8,
-) -> i32 {
-    let ref_: i32 = root(w, cls, key, guid, name);
-    quoted((*w).file, type_);
-    fprintf((*w).file, c",#%d,".as_ptr().cast_mut(), pl);
-    if rep != 0 {
-        fprintf((*w).file, c"#%d,".as_ptr().cast_mut(), rep);
-    } else {
-        fputs(c"$,".as_ptr().cast_mut(), (*w).file);
+    fn quantity(&mut self, class: &CStr, name: &str, value: Fixed<10>) -> Instance {
+        self.file
+            .record(class, format_args!("'{name}',$,$,{value},$"))
     }
-    quoted((*w).file, tag);
-    return ref_;
-}
 
-unsafe fn reference_list(w: *mut Writer, name: *mut i8, list: &[i32]) -> i32 {
-    let ref_: i32 = begin_entity(w, name);
-    write_refs((*w).file, list);
-    fputs(c");\n".as_ptr().cast_mut(), (*w).file);
-    return ref_;
-}
-
-unsafe fn representation(
-    w: *mut Writer,
-    context: i32,
-    name: *mut i8,
-    kind: *mut i8,
-    items: &[i32],
-) -> i32 {
-    let ref_: i32 = begin_entity(w, c"IFCSHAPEREPRESENTATION".as_ptr().cast_mut());
-    fprintf(
-        (*w).file,
-        c"#%d,'%s','%s',".as_ptr().cast_mut(),
-        context,
-        name,
-        kind,
-    );
-    write_refs((*w).file, items);
-    fputs(c");\n".as_ptr().cast_mut(), (*w).file);
-    return ref_;
-}
-
-unsafe fn body_items(w: *mut Writer, items: &[i32], kind: *mut i8) -> i32 {
-    let body: i32 = representation(w, (*w).body_ctx, c"Body".as_ptr().cast_mut(), kind, items);
-    return entity!(
-        w,
-        c"IFCPRODUCTDEFINITIONSHAPE".as_ptr().cast_mut(),
-        c"$,$,(#%d)".as_ptr().cast_mut(),
-        body
-    );
-}
-
-unsafe fn properties(w: *mut Writer, object: i32, name: *mut i8, list: &[i32]) {
-    let mut key: [i8; 96] = [0; 96];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 96]>(),
-        c"%d/%s".as_ptr().cast_mut(),
-        object,
-        name,
-    );
-    let ps: i32 = root(
-        w,
-        c"IFCPROPERTYSET".as_ptr().cast_mut(),
-        &raw mut key as *mut i8,
-        null_mut::<i8>(),
-        name,
-    );
-    write_refs((*w).file, list);
-    fputs(c");\n".as_ptr().cast_mut(), (*w).file);
-    root(
-        w,
-        c"IFCRELDEFINESBYPROPERTIES".as_ptr().cast_mut(),
-        &raw mut key as *mut i8,
-        null_mut::<i8>(),
-        null_mut::<i8>(),
-    );
-    fprintf((*w).file, c"(#%d),#%d);\n".as_ptr().cast_mut(), object, ps);
-}
-
-unsafe fn value_property(w: *mut Writer, name: *mut i8, kind: *mut i8, value: *mut i8) -> i32 {
-    let n: i32 = begin_entity(w, c"IFCPROPERTYSINGLEVALUE".as_ptr().cast_mut());
-    fprintf((*w).file, c"'%s',$,%s(".as_ptr().cast_mut(), name, kind);
-    quoted((*w).file, value);
-    fputs(c"),$);\n".as_ptr().cast_mut(), (*w).file);
-    return n;
+    /// The shared property set of a class, with whether the object is outside.
+    fn common_properties(
+        &mut self,
+        object: Instance,
+        name: &CStr,
+        reference: &CStr,
+        external: bool,
+    ) {
+        let mut list = Refs::with_capacity(2);
+        if !reference.is_empty() {
+            let reference = Quoted(reference);
+            let reference = self.property(c"Reference", format_args!("IFCIDENTIFIER({reference})"));
+            list.push(reference);
+        }
+        list.push(self.boolean(c"IsExternal", external));
+        self.property_set(object, name, &list);
+    }
 }
 
 /// These property sets are shared by IFC input and output. Their field
@@ -1668,1122 +1757,637 @@ const PLANE_DESIGN: Design = Design {
     ],
 };
 
-/// # Safety
-/// The writer owns an open CRT stream for the duration of this call.
-unsafe fn control_points(
-    w: *mut Writer,
-    key: &CStr,
-    points: PlanRef<'_>,
-    elevations: bool,
-) -> Option<i32> {
-    if !(1..=MAX_POINTS).contains(&points.count()) || unsafe { (*w).failed } {
-        return None;
-    }
-    // SAFETY: the file is live. The fixed print formats take a terminated
-    // key followed by one pair or triple of double coordinates per sample.
-    let (file, index) = unsafe {
-        let index = begin_entity(w, c"IFCPROPERTYLISTVALUE".as_ptr().cast_mut());
-        let file = (*w).file;
-        fprintf(
-            file,
-            c"'%s','Plan coordinates in project length units',("
-                .as_ptr()
-                .cast_mut(),
-            key.as_ptr(),
-        );
-        (file, index)
-    };
-    for (i, row) in points.children().enumerate() {
-        let q = if elevations {
-            row.point(c"p")
-        } else {
-            row.xy()
-        };
-        unsafe {
-            if i != 0 {
-                fputc(44, file);
-            }
-            fprintf(
-                file,
-                c"IFCLENGTHMEASURE(%.10f),IFCLENGTHMEASURE(%.10f)"
-                    .as_ptr()
-                    .cast_mut(),
-                q.x * 0.0254,
-                q.y * 0.0254,
-            );
-            if elevations {
-                fprintf(
-                    file,
-                    c",IFCLENGTHMEASURE(%.10f)".as_ptr().cast_mut(),
-                    row.num(c"z") * 0.0254,
-                );
-            }
-        }
-    }
-    unsafe { fputs(c"),$);\n".as_ptr().cast_mut(), file) };
-    Some(index)
-}
-
+/// A stored field that has a value to write.
+#[derive(Debug, PartialEq)]
 enum DesignValue<'a> {
     Label(&'a CStr),
     Flag(bool),
-    Number(&'static CStr, f64),
+    Length(f64),
+    Real(f64),
 }
 
 fn design_value<'a>(row: PlanRef<'a>, key: &CStr, kind: DesignKind) -> Option<DesignValue<'a>> {
     let field = row.property(key);
-    match kind {
-        DesignKind::Label if !field.as_text().is_empty() => {
-            Some(DesignValue::Label(field.as_text()))
-        }
-        DesignKind::Flag if field.kind() == J_BOOL => {
-            Some(DesignValue::Flag(field.scalar_number() != 0.))
-        }
-        DesignKind::Length | DesignKind::Real
-            if field.kind() == NUMBER && field.scalar_number().is_finite() =>
-        {
-            let x = field.scalar_number();
-            Some(if kind == DesignKind::Length {
-                DesignValue::Number(c"IFCLENGTHMEASURE", x * 0.0254)
-            } else {
-                DesignValue::Number(c"IFCREAL", x)
-            })
-        }
-        _ => None,
-    }
-}
-
-/// # Safety
-/// The writer exclusively owns the stream. Keys come from the static
-/// design specifications. User text is quoted by value_property.
-unsafe fn write_design_value(w: *mut Writer, key: &CStr, value: DesignValue<'_>) -> i32 {
-    match value {
-        DesignValue::Label(name) => unsafe {
-            value_property(
-                w,
-                key.as_ptr().cast_mut(),
-                c"IFCLABEL".as_ptr().cast_mut(),
-                name.as_ptr().cast_mut(),
-            )
-        },
-        DesignValue::Flag(on) => unsafe {
-            let id = begin_entity(w, c"IFCPROPERTYSINGLEVALUE".as_ptr().cast_mut());
-            fprintf(
-                (*w).file,
-                c"'%s',$,IFCBOOLEAN(.%c.),$);\n".as_ptr().cast_mut(),
-                key.as_ptr(),
-                if on { 84i32 } else { 70i32 },
-            );
-            id
-        },
-        DesignValue::Number(kind, x) => unsafe {
-            let id = begin_entity(w, c"IFCPROPERTYSINGLEVALUE".as_ptr().cast_mut());
-            fprintf(
-                (*w).file,
-                c"'%s',$,%s(%.12f),$);\n".as_ptr().cast_mut(),
-                key.as_ptr(),
-                kind.as_ptr(),
-                x,
-            );
-            id
-        },
-    }
-}
-
-/// # Safety
-/// The drawing and catalog remain readable during this synchronous export.
-/// The writer is live and has exclusive access to its stream.
-unsafe fn write_design(w: *mut Writer, target: i32, row: PlanRef<'_>, spec: Design) {
-    if row.is_null() || target == 0 || unsafe { (*w).failed } {
-        return;
-    }
-    let mut items = Vec::with_capacity(spec.fields.len() + 2);
-    for &(key, kind) in spec.fields {
-        if items.len() == 62 {
-            break;
-        }
-        let value = if spec.name == PAVING_DESIGN.name && key == c"material" {
-            // SAFETY: the active drawing and its catalog cannot change here.
-            let lookup = unsafe { SurfaceLookup::active(plan()) };
-            Some(DesignValue::Label(site_material(lookup, row)))
-        } else {
-            design_value(row, key, kind)
-        };
-        if let Some(value) = value {
-            items.push(unsafe { write_design_value(w, key, value) });
-        }
-    }
-    if spec.name == TERRAIN_DESIGN.name {
-        items.extend(unsafe { control_points(w, c"Perimeter", row.field(c"perimeter"), false) });
-        items.extend(unsafe { control_points(w, c"Survey", row.field(c"points"), true) });
-    } else if spec.name == FENCE_DESIGN.name || spec.name == PAVING_DESIGN.name {
-        items.extend(unsafe { control_points(w, c"Path", row.field(c"pts"), false) });
-    }
-    if !items.is_empty() {
-        unsafe { properties(w, target, spec.name.as_ptr().cast_mut(), &items) }
-    }
-}
-
-unsafe fn external_property(w: *mut Writer, object: i32, name: *mut i8, type_: *mut i8, ext: bool) {
-    let mut props: [i32; 2] = [0; 2];
-    let mut n: i32 = 0;
-    if !type_.is_null() && (*type_ as i32) != 0 {
-        props[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = value_property(
-            w,
-            c"Reference".as_ptr().cast_mut(),
-            c"IFCIDENTIFIER".as_ptr().cast_mut(),
-            type_,
-        );
-    }
-    props[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = entity!(
-        w,
-        c"IFCPROPERTYSINGLEVALUE".as_ptr().cast_mut(),
-        c"'IsExternal',$,IFCBOOLEAN(.%c.),$".as_ptr().cast_mut(),
-        (if ((ext as i32) != 0) { 84 } else { 70 })
-    );
-    properties(w, object, name, &props[..n as usize]);
-}
-
-unsafe fn include_part(w: *mut Writer, key: *mut i8) -> bool {
-    return option((*w).options, key, true);
-}
-
-unsafe fn compound_angle(f: *mut c_void, settings0: *mut Json, key: *mut i8, max_angle: f64) {
-    if get(settings0, key).is_null() || (*get(settings0, key)).kind != NUMBER {
-        fputc(36, f);
-        return;
-    }
-    let d: f64 = clamp(num(settings0, key), -max_angle, max_angle);
-    let i: i64 = round(d * 3600000000.0f64) as i64;
-    fprintf(
-        f,
-        c"(%d,%d,%d,%d)".as_ptr().cast_mut(),
-        (i / 3600000000i64) as i32,
-        ((i / 60000000i64) % 60i64) as i32,
-        ((i / 1000000i64) % 60i64) as i32,
-        (i % 1000000i64) as i32,
-    );
-}
-
-unsafe fn material_ref(w: *mut Writer, key: *mut i8, fallback: *mut i8) -> i32 {
-    let mut name: *mut i8 = text(
-        material_def(scene_library(), plan(), key),
-        c"name".as_ptr().cast_mut(),
-    );
-    if (*name) == 0 {
-        name = if (*fallback as i32) != 0 {
-            fallback
-        } else {
-            c"Generic Wall".as_ptr().cast_mut()
-        };
-    }
-    let mut ref_: i32 = num((*w).materials, name) as i32;
-    if ref_ != 0 {
-        return ref_;
-    }
-    ref_ = begin_entity(w, c"IFCMATERIAL".as_ptr().cast_mut());
-    quoted((*w).file, name);
-    fputs(c",$,$);\n".as_ptr().cast_mut(), (*w).file);
-    setnum((*w).materials, name, ref_ as f64);
-    return ref_;
-}
-
-unsafe fn layer_set(w: *mut Writer, type_: *mut Json, width: f64) -> i32 {
-    let mut layers: Refs = Refs::new();
-    let source: *mut Json = get(type_, c"layers".as_ptr().cast_mut());
-    let n: i32 = count(source);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (if n != 0 { n } else { 1 }) {
-            {
-                let l: *mut Json = at(source, i);
-                let name: *mut i8 = if (*text(l, c"name".as_ptr().cast_mut()) as i32) != 0 {
-                    text(l, c"name".as_ptr().cast_mut())
-                } else {
-                    c"Core".as_ptr().cast_mut()
-                };
-                let th: f64 = number(l, c"thickness".as_ptr().cast_mut(), width);
-                if th <= 0.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mat: i32 = material_ref(
-                    w,
-                    text(l, c"material".as_ptr().cast_mut()),
-                    if n != 0 {
-                        name
-                    } else {
-                        c"Generic Wall".as_ptr().cast_mut()
-                    },
-                );
-                let ref_: i32 = begin_entity(w, c"IFCMATERIALLAYER".as_ptr().cast_mut());
-                fprintf(
-                    (*w).file,
-                    c"#%d,%.10f,%s,".as_ptr().cast_mut(),
-                    mat,
-                    th * 0.0254f64,
-                    if (is(l, c"role".as_ptr().cast_mut(), c"air".as_ptr().cast_mut()) as i32) != 0
-                    {
-                        c".T.".as_ptr().cast_mut()
-                    } else {
-                        c"$".as_ptr().cast_mut()
-                    },
-                );
-                quoted((*w).file, name);
-                fputs(c",$,".as_ptr().cast_mut(), (*w).file);
-                quoted((*w).file, text(l, c"role".as_ptr().cast_mut()));
-                fputs(c",$);\n".as_ptr().cast_mut(), (*w).file);
-                layers.push(ref_);
-            }
-            i += 1;
-        }
-    }
-    let set: i32 = begin_entity(w, c"IFCMATERIALLAYERSET".as_ptr().cast_mut());
-    write_refs((*w).file, &layers);
-    fputc(44, (*w).file);
-    quoted(
-        (*w).file,
-        if (*text(type_, c"name".as_ptr().cast_mut()) as i32) != 0 {
-            text(type_, c"name".as_ptr().cast_mut())
-        } else {
-            c"Generic Wall".as_ptr().cast_mut()
-        },
-    );
-    fputs(c",$);\n".as_ptr().cast_mut(), (*w).file);
-    return set;
-}
-
-unsafe fn wall_assembly(w: *mut Writer, ref_: i32, wall: *mut Json, mut type_: *mut Json) {
-    let mut width: f64 = type_width(type_);
-    if width <= 0.0f64 {
-        width = num(wall, c"thickness".as_ptr().cast_mut());
-        type_ = null_mut::<Json>();
-    }
-    let reversed = !type_.is_null() && flag(wall, c"reverseLayers".as_ptr().cast_mut());
-    let sets = &(*w).sets;
-    let known = sets
-        .iter()
-        .position(|set| set.type_ == type_ && fabs(set.thickness - width) < 1e-07f64);
-    let index = match known {
-        Some(index) => index,
-        None => {
-            let index = sets.len();
-            if index >= MAX_PRODUCTS as usize {
-                (*w).failed = true;
-                return;
-            }
-            let set = layer_set(w, type_, width);
-            let sets = &mut (*w).sets;
-            sets.push(Assembly {
-                type_,
-                set,
-                thickness: width,
-                ..Default::default()
-            });
-            index
-        }
+    let number = || {
+        let x = field.scalar_number();
+        (field.kind() == NUMBER && x.is_finite()).then_some(x)
     };
-    let sets = &mut (*w).sets;
-    sets[index].walls[usize::from(reversed)].push(ref_);
+    match kind {
+        DesignKind::Label => {
+            let text = field.as_text();
+            (!text.is_empty()).then_some(DesignValue::Label(text))
+        }
+        DesignKind::Flag => {
+            (field.kind() == J_BOOL).then(|| DesignValue::Flag(field.scalar_number() != 0.))
+        }
+        DesignKind::Length => number().map(DesignValue::Length),
+        DesignKind::Real => number().map(DesignValue::Real),
+    }
 }
 
-unsafe fn export_assemblies(w: *mut Writer) {
-    for a in std::mem::take(&mut (*w).sets) {
-        for (side, walls) in a.walls.iter().enumerate() {
-            if walls.is_empty() || (*w).failed {
+#[forbid(unsafe_code)]
+impl<'a> Writer<'a> {
+    fn design_field(&mut self, key: &CStr, value: DesignValue<'_>) -> Instance {
+        match value {
+            DesignValue::Label(text) => self.label(key, text),
+            DesignValue::Flag(on) => self.boolean(key, on),
+            DesignValue::Length(x) => {
+                let x = Fixed::<12>(x * 0.0254);
+                self.property(key, format_args!("IFCLENGTHMEASURE({x})"))
+            }
+            DesignValue::Real(x) => {
+                let x = Fixed::<12>(x);
+                self.property(key, format_args!("IFCREAL({x})"))
+            }
+        }
+    }
+
+    /// The saved points of a path, or of a survey with their elevations.
+    fn control_points(
+        &mut self,
+        key: &CStr,
+        points: PlanRef<'_>,
+        elevations: bool,
+    ) -> Option<Instance> {
+        if !(1..=MAX_POINTS).contains(&points.count()) || self.file.failed {
+            return None;
+        }
+        let mut values = Vec::new();
+        for row in points.children() {
+            let q = if elevations {
+                row.point(c"p")
+            } else {
+                row.xy()
+            };
+            values.extend([q.x, q.y]);
+            if elevations {
+                values.push(row.num(c"z"));
+            }
+        }
+        let values: Vec<_> = values.into_iter().map(LengthMeasure).collect();
+        let key = key.to_string_lossy();
+        Some(self.file.record(
+            c"IFCPROPERTYLISTVALUE",
+            format_args!(
+                "'{key}','Plan coordinates in project length units',{},$",
+                List(&values)
+            ),
+        ))
+    }
+
+    /// Store the fields of a plan row that its shape cannot show, so that an
+    /// import brings back the same design.
+    fn describe(&mut self, target: Instance, row: PlanRef<'a>, spec: Design) {
+        if row.is_null() || self.file.failed {
+            return;
+        }
+        let mut list = Refs::with_capacity(spec.fields.len() + 2);
+        for &(key, kind) in spec.fields {
+            let value = if spec.name == PAVING_DESIGN.name && key == c"material" {
+                let material = site_material(self.source.surfaces(), row);
+                Some(DesignValue::Label(material))
+            } else {
+                design_value(row, key, kind)
+            };
+            if let Some(value) = value {
+                list.push(self.design_field(key, value));
+            }
+        }
+        if spec.name == TERRAIN_DESIGN.name {
+            list.extend(self.control_points(c"Perimeter", row.field(c"perimeter"), false));
+            list.extend(self.control_points(c"Survey", row.field(c"points"), true));
+        } else if spec.name == FENCE_DESIGN.name || spec.name == PAVING_DESIGN.name {
+            list.extend(self.control_points(c"Path", row.field(c"pts"), false));
+        }
+        if !list.is_empty() {
+            self.property_set(target, spec.name, &list);
+        }
+    }
+
+    /// Record the material painted on one face of an element.
+    fn surface_finish(&mut self, target: Instance, owner: PlanRef<'a>, slot: &CStr) {
+        let material = self.source.surfaces().override_for(owner, slot);
+        if !material.is_empty() {
+            let field = self.label(c"Finish", material);
+            self.property_set(target, c"O3HD_Surface", &[field]);
+        }
+    }
+}
+
+/// A plan distance as a typed value.
+struct LengthMeasure(f64);
+impl Display for LengthMeasure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IFCLENGTHMEASURE({})", meters(self.0))
+    }
+}
+
+/// The panel layout of a window, or how a door moves.
+fn operation(source: Source<'_>, opening: PlanRef<'_>) -> &'static str {
+    let style = opening.text(c"style");
+    let catalog = source.opening_label(style);
+    let label = format!("{} {}", utf8_prefix(style, 240), utf8_prefix(catalog, 240));
+    let found = |terms: &[u8]| contains_term(label.as_bytes(), terms);
+    if opening.is(c"kind", c"window") {
+        return if style.is_empty()
+            || found(b"double-hung|double hung|single-hung|single hung|awning|hopper")
+        {
+            "DOUBLE_PANEL_HORIZONTAL"
+        } else if found(b"slider|sliding|double casement") {
+            "DOUBLE_PANEL_VERTICAL"
+        } else if found(b"casement|picture|fixed") {
+            "SINGLE_PANEL"
+        } else {
+            "NOTDEFINED"
+        };
+    }
+    if found(b"garage|overhead|roll") {
+        "ROLLINGUP"
+    } else if found(b"bifold|folding") {
+        "FOLDING_TO_LEFT"
+    } else if found(b"pocket|slid|barn|patio") {
+        "SLIDING_TO_LEFT"
+    } else if found(b"double|french") {
+        "DOUBLE_DOOR_SINGLE_SWING"
+    } else if opening.flag(c"hingeAtB") != opening.flag(c"swingRight") {
+        "SINGLE_SWING_LEFT"
+    } else {
+        "SINGLE_SWING_RIGHT"
+    }
+}
+
+/// The detected edges that run along a wall.
+fn wall_edges<'f>(
+    rooms: &'f DetectedFaces,
+    wall: PlanRef<'f>,
+) -> impl Iterator<Item = &'f Stretch> {
+    let wall = wall.as_ptr();
+    rooms
+        .edges()
+        .iter()
+        .filter(move |edge| edge.wall.cast_const() == wall)
+}
+
+/// Whether a wall has a room on one side only, either anywhere or at the given
+/// distance from its start.
+fn exterior(rooms: &DetectedFaces, wall: PlanRef<'_>, offset: Option<f64>) -> bool {
+    let start = wall.point(c"a");
+    let u = unit(wall.direction());
+    wall_edges(rooms, wall)
+        .filter(|edge| (edge.left < 0) != (edge.right < 0))
+        .any(|edge| {
+            offset.is_none_or(|s| {
+                let a = dot(sub(edge.a, start), u);
+                let b = dot(sub(edge.b, start), u);
+                s >= fmin(a, b) - 0.5 && s <= fmax(a, b) + 0.5
+            })
+        })
+}
+
+#[forbid(unsafe_code)]
+impl<'a> Writer<'a> {
+    fn material(&mut self, key: &CStr, fallback: &'a CStr) -> Instance {
+        let Source {
+            library, drawing, ..
+        } = self.source;
+        let name = text_or(
+            material_named(library, drawing, key).text(c"name"),
+            fallback,
+        );
+        if let Some(&material) = self.materials.get(name) {
+            return material;
+        }
+        let material = self
+            .file
+            .record(c"IFCMATERIAL", format_args!("{},$,$", Quoted(name)));
+        self.materials.insert(name, material);
+        material
+    }
+
+    /// The layers of a wall type. A wall without any gets one solid layer.
+    fn layer_set(&mut self, kind: PlanRef<'a>, width: f64) -> Instance {
+        let source = kind.field(c"layers");
+        let mut layers = Refs::new();
+        for i in 0..source.count().max(1) {
+            let layer = source.at(i);
+            let name = text_or(layer.text(c"name"), c"Core");
+            let thickness = layer.number(c"thickness", width);
+            if thickness <= 0.0 {
                 continue;
             }
-            let (sense, offset) = if side != 0 {
-                (c"NEGATIVE", 0.5f64)
+            let fallback = if source.count() == 0 {
+                c"Generic Wall"
             } else {
-                (c"POSITIVE", -0.5f64)
+                name
             };
-            let usage: i32 = entity!(
-                w,
-                c"IFCMATERIALLAYERSETUSAGE".as_ptr().cast_mut(),
-                c"#%d,.AXIS2.,.%s.,%.10f,$".as_ptr().cast_mut(),
-                a.set,
-                sense.as_ptr().cast_mut(),
-                ((offset * 0.0254f64) * a.thickness)
-            );
-            let mut key: [i8; 256] = [0; 256];
-            snprintf(
-                &raw mut key as *mut i8,
-                size_of::<[i8; 256]>(),
-                c"%s/%d/%.6f".as_ptr().cast_mut(),
-                id(a.type_),
-                side as i32,
-                a.thickness,
-            );
-            root(
-                w,
-                c"IFCRELASSOCIATESMATERIAL".as_ptr().cast_mut(),
-                &raw mut key as *mut i8,
-                null_mut::<i8>(),
-                null_mut::<i8>(),
-            );
-            write_refs((*w).file, walls);
-            fprintf((*w).file, c",#%d);\n".as_ptr().cast_mut(), usage);
+            let material = self.material(layer.text(c"material"), fallback);
+            let thickness = meters(thickness);
+            let air = if layer.is(c"role", c"air") {
+                ".T."
+            } else {
+                "$"
+            };
+            let (name, role) = (Quoted(name), Quoted(layer.text(c"role")));
+            layers.push(self.file.record(
+                c"IFCMATERIALLAYER",
+                format_args!("{material},{thickness},{air},{name},$,{role},$"),
+            ));
         }
-    }
-    drop((*w).materials);
-}
-
-unsafe fn operation(o: *mut Json) -> *mut i8 {
-    let style: *mut i8 = text(o, c"style".as_ptr().cast_mut());
-    let mut label0: [i8; 512] = [0; 512];
-    format_utf8!(
-        ((&raw mut label0) as *mut i8),
-        size_of::<[i8; 512]>(),
-        c"%.240s %.240s".as_ptr().cast_mut(),
-        style,
-        text(
-            find_id(
-                get((scene_library()).data, c"styles".as_ptr().cast_mut()),
-                style
-            ),
-            c"label".as_ptr().cast_mut()
+        let name = Quoted(text_or(kind.text(c"name"), c"Generic Wall"));
+        self.file.record(
+            c"IFCMATERIALLAYERSET",
+            format_args!("{},{name},$", List(&layers)),
         )
-    );
-    if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"window".as_ptr().cast_mut(),
-    ) {
-        if (*style) == 0
-            || (has_term(
-                &raw mut label0 as *mut i8,
-                c"double-hung|double hung|single-hung|single hung|awning|hopper"
-                    .as_ptr()
-                    .cast_mut(),
-            ) as i32)
-                != 0
-        {
-            return c"DOUBLE_PANEL_HORIZONTAL".as_ptr().cast_mut();
-        }
-        if has_term(
-            &raw mut label0 as *mut i8,
-            c"slider|sliding|double casement".as_ptr().cast_mut(),
-        ) {
-            return c"DOUBLE_PANEL_VERTICAL".as_ptr().cast_mut();
-        }
-        if has_term(
-            &raw mut label0 as *mut i8,
-            c"casement|picture|fixed".as_ptr().cast_mut(),
-        ) {
-            return c"SINGLE_PANEL".as_ptr().cast_mut();
-        }
-        return c"NOTDEFINED".as_ptr().cast_mut();
     }
-    if has_term(
-        &raw mut label0 as *mut i8,
-        c"garage|overhead|roll".as_ptr().cast_mut(),
-    ) {
-        return c"ROLLINGUP".as_ptr().cast_mut();
-    }
-    if has_term(
-        &raw mut label0 as *mut i8,
-        c"bifold|folding".as_ptr().cast_mut(),
-    ) {
-        return c"FOLDING_TO_LEFT".as_ptr().cast_mut();
-    }
-    if has_term(
-        &raw mut label0 as *mut i8,
-        c"pocket|slid|barn|patio".as_ptr().cast_mut(),
-    ) {
-        return c"SLIDING_TO_LEFT".as_ptr().cast_mut();
-    }
-    if has_term(
-        &raw mut label0 as *mut i8,
-        c"double|french".as_ptr().cast_mut(),
-    ) {
-        return c"DOUBLE_DOOR_SINGLE_SWING".as_ptr().cast_mut();
-    }
-    return if (flag(o, c"hingeAtB".as_ptr().cast_mut()) as i32)
-        != (flag(o, c"swingRight".as_ptr().cast_mut()) as i32)
-    {
-        c"SINGLE_SWING_LEFT".as_ptr().cast_mut()
-    } else {
-        c"SINGLE_SWING_RIGHT".as_ptr().cast_mut()
-    };
-}
 
-unsafe fn outer_stretch(f: *mut Faces, w: *mut Json, opening: *mut Json) -> bool {
-    let start: V = pt(w, c"a".as_ptr().cast_mut());
-    let u: V = unit(vec(w));
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*f).edges {
-            {
-                let e: Stretch = *(*f).edge.offset(i as isize);
-                if (e.wall != w || ((e.left < 0) as i32) == ((e.right < 0) as i32)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if opening.is_null() {
-                    return true;
-                }
-                let a: f64 = dot(sub(e.a, start), u);
-                let b: f64 = dot(sub(e.b, start), u);
-                let s: f64 = num(opening, c"offset".as_ptr().cast_mut());
-                if s >= fmin(a, b) - 0.5f64 && s <= fmax(a, b) + 0.5f64 {
-                    return true;
-                }
-            }
-            i += 1;
-        }
-    }
-    return false;
-}
-
-unsafe fn export_opening(
-    w: *mut Writer,
-    parts: &mut Refs,
-    o: *mut Json,
-    wall: *mut Json,
-    wallref: i32,
-    parent: i32,
-    ext: bool,
-) {
-    let width: f64 = num(o, c"width".as_ptr().cast_mut());
-    let height: f64 = num(o, c"height".as_ptr().cast_mut());
-    if width <= 0.0f64 || height <= 0.0f64 {
-        return;
-    }
-    let east: V = v(1.0f64, 0.0f64);
-    let door: bool = is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut());
-    let empty: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"opening".as_ptr().cast_mut(),
-    );
-    let mut pl: i32 = local(
-        w,
-        parent,
-        v(
-            num(o, c"offset".as_ptr().cast_mut()) - width * 0.5f64,
-            0.0f64,
-        ),
-        num(o, c"sill".as_ptr().cast_mut()),
-        east,
-    );
-    let mut body: i32 = box_(
-        w,
-        0.0f64,
-        width,
-        num(wall, c"thickness".as_ptr().cast_mut()) + 2.0f64,
-        height,
-        IS_NONE,
-    );
-    let opening: i32 = product(
-        w,
-        c"IFCOPENINGELEMENT".as_ptr().cast_mut(),
-        id(o),
-        (if (empty as i32) != 0 {
-            text(o, c"ifcGuid".as_ptr().cast_mut())
+    /// Remember the construction of a wall. All walls that share one are
+    /// connected to it at the end of the file.
+    fn assemble(&mut self, item: Instance, wall: PlanRef<'a>, kind: PlanRef<'a>) {
+        let layered = wall_width(kind);
+        let (kind, thickness) = if layered > 0.0 {
+            (kind, layered)
         } else {
-            null_mut::<i8>()
-        }),
-        c"Opening".as_ptr().cast_mut(),
-        null_mut::<i8>(),
-        pl,
-        body,
-        null_mut::<i8>(),
-    );
-    fputs(c",.OPENING.);\n".as_ptr().cast_mut(), (*w).file);
-    relate(
-        w,
-        c"IFCRELVOIDSELEMENT".as_ptr().cast_mut(),
-        id(o),
-        wallref,
-        opening,
-    );
-    if empty {
-        write_design(w, opening, PlanRef::from_raw(o), OPENING_DESIGN);
-        return;
-    }
-    let reverse: bool = (door as i32) != 0 && !flag(o, c"swingRight".as_ptr().cast_mut());
-    pl = local(
-        w,
-        pl,
-        v(if (reverse as i32) != 0 { width } else { 0.0f64 }, 0.0f64),
-        0.0f64,
-        if (reverse as i32) != 0 {
-            v(-1i32 as f64, 0.0f64)
-        } else {
-            east
-        },
-    );
-    body = box_(
-        w,
-        0.0f64,
-        width,
-        if (door as i32) != 0 { 1.75f64 } else { 3.0f64 },
-        height,
-        if (door as i32) != 0 {
-            IS_DOOR
-        } else {
-            IS_WINDOW
-        },
-    );
-    let style: *mut i8 = text(o, c"style".as_ptr().cast_mut());
-    let mut label0: *mut i8 = text(
-        find_id(
-            get(scene_library().data, c"styles".as_ptr().cast_mut()),
-            style,
-        ),
-        c"label".as_ptr().cast_mut(),
-    );
-    if (*label0) == 0 {
-        label0 = if (door as i32) != 0 {
-            c"Door".as_ptr().cast_mut()
-        } else {
-            c"Window".as_ptr().cast_mut()
+            (PlanRef::empty(), wall.num(c"thickness"))
         };
+        let reversed = !kind.is_null() && wall.flag(c"reverseLayers");
+        let known = self.assemblies.iter().position(|assembly| {
+            assembly.kind.same_node(kind) && fabs(assembly.thickness - thickness) < 1e-07
+        });
+        let index = known.unwrap_or(self.assemblies.len());
+        if known.is_none() {
+            if index >= MAX_PRODUCTS as usize {
+                self.file.failed = true;
+                return;
+            }
+            let set = self.layer_set(kind, thickness);
+            self.assemblies.push(Assembly {
+                kind,
+                set,
+                thickness,
+                walls: Default::default(),
+            });
+        }
+        self.assemblies[index].walls[usize::from(reversed)].push(item);
     }
-    let mut name: [i8; 384] = [0; 384];
-    format_utf8!(
-        ((&raw mut name) as *mut i8),
-        size_of::<[i8; 384]>(),
-        c"%.255s %.0fx%.0f".as_ptr().cast_mut(),
-        label0,
-        width,
-        height
-    );
-    let fill: i32 = product(
-        w,
-        if (door as i32) != 0 {
-            c"IFCDOOR".as_ptr().cast_mut()
-        } else {
-            c"IFCWINDOW".as_ptr().cast_mut()
-        },
-        id(o),
-        text(o, c"ifcGuid".as_ptr().cast_mut()),
-        &raw mut name as *mut i8,
-        label0,
-        pl,
-        body,
-        style,
-    );
-    fprintf(
-        (*w).file,
-        c",%.10f,%.10f,.%s.,.%s.,$);\n".as_ptr().cast_mut(),
-        height * 0.0254f64,
-        width * 0.0254f64,
-        if (door as i32) != 0 {
-            c"DOOR".as_ptr().cast_mut()
-        } else {
-            c"WINDOW".as_ptr().cast_mut()
-        },
-        operation(o),
-    );
-    external_property(
-        w,
-        fill,
-        if (door as i32) != 0 {
-            c"Pset_DoorCommon".as_ptr().cast_mut()
-        } else {
-            c"Pset_WindowCommon".as_ptr().cast_mut()
-        },
-        null_mut::<i8>(),
-        ext,
-    );
-    if door {
-        (*w).doors += 1;
-    } else {
-        (*w).windows += 1;
-    }
-    write_design(w, fill, PlanRef::from_raw(o), OPENING_DESIGN);
-    relate(
-        w,
-        c"IFCRELFILLSELEMENT".as_ptr().cast_mut(),
-        id(o),
-        opening,
-        fill,
-    );
-    parts.push(fill);
-}
 
-unsafe fn export_walls(w: *mut Writer, parts: &mut Refs, level: *mut Json, rooms: *mut Faces) {
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    let ops: *mut Json = get(plan(), c"openings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let obj: *mut Json = at(walls, i);
-                if (*w).failed {
-                    return;
+    fn assemblies(&mut self) {
+        for assembly in std::mem::take(&mut self.assemblies) {
+            let Assembly {
+                kind,
+                set,
+                thickness,
+                walls,
+            } = assembly;
+            for (side, walls) in walls.iter().enumerate() {
+                if walls.is_empty() || self.file.failed {
+                    continue;
                 }
-                if (!is(obj, c"levelId".as_ptr().cast_mut(), id(level))
-                    || (is(
-                        obj,
-                        c"kind".as_ptr().cast_mut(),
-                        c"divider".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || num(obj, c"height".as_ptr().cast_mut()) <= 0.0f64
-                    || num(obj, c"thickness".as_ptr().cast_mut()) <= 0.0f64
-                    || length(vec(obj)) < 0.01f64)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let a: V = pt(obj, c"a".as_ptr().cast_mut());
-                let u: V = unit(vec(obj));
-                let mut q: [V; 4] = [V::default(); 4];
-                outline(walls, obj, &raw mut q as *mut V);
-                {
-                    let mut j: i32 = 0;
-                    while j < 4 {
-                        {
-                            let d: V = sub(q[j as usize], a);
-                            q[j as usize] = v(dot(d, u), cross(u, d));
-                        }
-                        j += 1;
-                    }
-                }
-                let deck: bool = is(
-                    obj,
-                    c"kind".as_ptr().cast_mut(),
-                    c"deck-railing".as_ptr().cast_mut(),
-                );
-                if (deck as i32) != 0 && !include_part(w, c"decks".as_ptr().cast_mut()) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut base: f64 = -(1e+300f64 as f32) as f64;
-                if deck {
-                    {
-                        let mut j: i32 = 0;
-                        'cycle3: while j < (*rooms).edges {
-                            {
-                                let edge: Stretch = *(*rooms).edge.offset(j as isize);
-                                if edge.wall != obj {
-                                    {
-                                        j += 1;
-                                        continue 'cycle3;
-                                    }
-                                }
-                                let adjacent: [i32; 2] = [edge.left, edge.right];
-                                {
-                                    let mut k: i32 = 0;
-                                    while k < 2 {
-                                        {
-                                            let at0: i32 = adjacent[k as usize];
-                                            let tag: *mut Json = (if at0 >= 0 && at0 < (*rooms).n {
-                                                (*(*rooms).room.offset(at0 as isize)).tag
-                                            } else {
-                                                null_mut::<Json>()
-                                            });
-                                            if is_platform(plan(), tag) {
-                                                base = fmax(base, platform_height(plan(), tag));
-                                            }
-                                        }
-                                        k += 1;
-                                    }
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                let pl: i32 = local(
-                    w,
-                    (*w).floor,
-                    a,
-                    (if (fpclassify(2, 1, -1i32, -2i32, 0, base as f64) <= 0) {
-                        base
-                    } else {
-                        0.0f64
-                    }),
-                    u,
-                );
-                let rail: bool = (is(
-                    obj,
-                    c"kind".as_ptr().cast_mut(),
-                    c"railing".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    || (deck as i32) != 0;
-                let ext: bool = outer_stretch(rooms, obj, null_mut::<Json>());
-                let kind: *mut i8 = str(get(
-                    get(scene_library().data, c"wallKinds".as_ptr().cast_mut()),
-                    text(obj, c"kind".as_ptr().cast_mut()),
-                ));
-                let type_: *mut Json = find_id(
-                    get(plan(), c"wallTypes".as_ptr().cast_mut()),
-                    text(obj, c"typeId".as_ptr().cast_mut()),
-                );
-                let mut name: *mut i8 = text(type_, c"name".as_ptr().cast_mut());
-                if (*name) == 0 {
-                    name = if (*kind as i32) != 0 {
-                        kind
-                    } else {
-                        (if (ext as i32) != 0 {
-                            c"Exterior Wall".as_ptr().cast_mut()
-                        } else {
-                            c"Interior Wall".as_ptr().cast_mut()
-                        })
-                    };
-                }
-                let mut body: i32 = 0;
-                let cfg: *mut Json = get(obj, c"deckRail".as_ptr().cast_mut());
-                if (deck as i32) != 0
-                    && ((is(
-                        cfg,
-                        c"edge".as_ptr().cast_mut(),
-                        c"open".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                        || (is(
-                            cfg,
-                            c"edge".as_ptr().cast_mut(),
-                            c"steps".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0)
-                {
-                    let ends: [V; 2] = [v(0.0f64, 0.0f64), v(length(vec(obj)), 0.0f64)];
-                    let curve: i32 = line(w, &ends, false);
-                    let axis: i32 = representation(
-                        w,
-                        (*w).axis_ctx,
-                        c"Axis".as_ptr().cast_mut(),
-                        c"Curve2D".as_ptr().cast_mut(),
-                        &[curve],
-                    );
-                    body = entity!(
-                        w,
-                        c"IFCPRODUCTDEFINITIONSHAPE".as_ptr().cast_mut(),
-                        c"$,$,(#%d)".as_ptr().cast_mut(),
-                        axis
-                    );
+                let (sense, offset) = if side != 0 {
+                    ("NEGATIVE", 0.5)
                 } else {
-                    body = prism(
-                        w,
-                        &q,
-                        num(obj, c"height".as_ptr().cast_mut()),
-                        length(vec(obj)),
-                        if (rail as i32) != 0 { IS_RAIL } else { IS_WALL },
-                    );
-                }
-                let ref_: i32 = product(
-                    w,
-                    if (rail as i32) != 0 {
-                        c"IFCRAILING".as_ptr().cast_mut()
-                    } else {
-                        c"IFCWALL".as_ptr().cast_mut()
-                    },
-                    id(obj),
-                    text(obj, c"ifcGuid".as_ptr().cast_mut()),
-                    name,
-                    if (*kind as i32) != 0 {
-                        kind
-                    } else {
-                        text(type_, c"name".as_ptr().cast_mut())
-                    },
-                    pl,
-                    body,
-                    id(obj),
+                    ("POSITIVE", -0.5)
+                };
+                let offset = Fixed::<10>((offset * 0.0254) * thickness);
+                let usage = self.file.record(
+                    c"IFCMATERIALLAYERSETUSAGE",
+                    format_args!("{set},.AXIS2.,.{sense}.,{offset},$"),
                 );
-                fputs(
-                    if (rail as i32) != 0 {
-                        c",.GUARDRAIL.);\n".as_ptr().cast_mut()
-                    } else {
-                        c",.STANDARD.);\n".as_ptr().cast_mut()
-                    },
-                    (*w).file,
+                // Derived IDs depend on every byte of this key, including a
+                // character that the limit cuts in half.
+                let mut key = kind.id().to_bytes().to_vec();
+                key.extend(format!("/{side}/{}", Fixed::<6>(thickness)).into_bytes());
+                key.truncate(255);
+                let key = CString::new(key).unwrap_or_default();
+                self.root(
+                    Identity::new(c"IFCRELASSOCIATESMATERIAL", &key),
+                    format_args!("{},{usage}", List(walls)),
                 );
-                parts.push(ref_);
-                write_design(w, ref_, PlanRef::from_raw(obj), WALL_DESIGN);
-                if deck {
-                    write_design(w, ref_, PlanRef::from_raw(obj), DECK_EDGE_DESIGN);
-                }
-                if rail {
-                    (*w).railings += 1;
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                (*w).wall_count += 1;
-                wall_assembly(w, ref_, obj, type_);
-                external_property(
-                    w,
-                    ref_,
-                    c"Pset_WallCommon".as_ptr().cast_mut(),
-                    text(type_, c"name".as_ptr().cast_mut()),
-                    ext,
-                );
-                {
-                    let mut j: i32 = 0;
-                    while j < count(ops) {
-                        {
-                            let op: *mut Json = at(ops, j);
-                            if (*w).failed {
-                                return;
-                            }
-                            if is(op, c"wallId".as_ptr().cast_mut(), id(obj)) {
-                                export_opening(
-                                    w,
-                                    parts,
-                                    op,
-                                    obj,
-                                    ref_,
-                                    pl,
-                                    outer_stretch(rooms, obj, op),
-                                );
-                            }
-                        }
-                        j += 1;
-                    }
-                }
             }
-            i += 1;
         }
     }
-}
 
-unsafe fn space_quantities(
-    w: *mut Writer,
-    space: i32,
-    key: *mut i8,
-    height: f64,
-    perimeter: f64,
-    gross: f64,
-    net: f64,
-) {
-    let list: [i32; 6] = [
-        entity!(
-            w,
-            c"IFCQUANTITYLENGTH".as_ptr().cast_mut(),
-            c"'Height',$,$,%.10f,$".as_ptr().cast_mut(),
-            (height * 0.0254f64)
-        ),
-        entity!(
-            w,
-            c"IFCQUANTITYLENGTH".as_ptr().cast_mut(),
-            c"'FinishCeilingHeight',$,$,%.10f,$".as_ptr().cast_mut(),
-            (height * 0.0254f64)
-        ),
-        entity!(
-            w,
-            c"IFCQUANTITYLENGTH".as_ptr().cast_mut(),
-            c"'GrossPerimeter',$,$,%.10f,$".as_ptr().cast_mut(),
-            (perimeter * 0.0254f64)
-        ),
-        entity!(
-            w,
-            c"IFCQUANTITYAREA".as_ptr().cast_mut(),
-            c"'GrossFloorArea',$,$,%.10f,$".as_ptr().cast_mut(),
-            ((gross * 0.0254f64) * 0.0254f64)
-        ),
-        entity!(
-            w,
-            c"IFCQUANTITYAREA".as_ptr().cast_mut(),
-            c"'NetFloorArea',$,$,%.10f,$".as_ptr().cast_mut(),
-            ((net * 0.0254f64) * 0.0254f64)
-        ),
-        entity!(
-            w,
-            c"IFCQUANTITYVOLUME".as_ptr().cast_mut(),
-            c"'NetVolume',$,$,%.10f,$".as_ptr().cast_mut(),
-            ((((net * height) * 0.0254f64) * 0.0254f64) * 0.0254f64)
-        ),
-    ];
-    let qty: i32 = root(
-        w,
-        c"IFCELEMENTQUANTITY".as_ptr().cast_mut(),
-        key,
-        null_mut::<i8>(),
-        c"Qto_SpaceBaseQuantities".as_ptr().cast_mut(),
-    );
-    fputs(c"$,".as_ptr().cast_mut(), (*w).file);
-    write_refs((*w).file, &list);
-    fputs(c");\n".as_ptr().cast_mut(), (*w).file);
-    root(
-        w,
-        c"IFCRELDEFINESBYPROPERTIES".as_ptr().cast_mut(),
-        key,
-        null_mut::<i8>(),
-        null_mut::<i8>(),
-    );
-    fprintf((*w).file, c"(#%d),#%d);\n".as_ptr().cast_mut(), space, qty);
-}
+    /// Cut an opening through a wall, and fill it with a door or window.
+    fn opening(
+        &mut self,
+        parts: &mut Refs,
+        opening: PlanRef<'a>,
+        wall: PlanRef<'a>,
+        host: (Instance, Instance),
+        external: bool,
+    ) {
+        let width = opening.num(c"width");
+        let height = opening.num(c"height");
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let door = opening.is(c"kind", c"door");
+        let empty = opening.is(c"kind", c"opening");
+        let guid = saved_guid(opening, c"ifcGuid");
+        let key = opening.id();
+        let (wall_item, wall_placement) = host;
+        let start = v(opening.num(c"offset") - width * 0.5, 0.0);
+        let placement = self.local(Some(wall_placement), start, opening.num(c"sill"), EAST);
+        let depth = wall.num(c"thickness") + 2.0;
+        let shape = self.block(0.0, width, depth, height, None);
+        let hole = self.product(
+            Product {
+                guid: guid.filter(|_| empty),
+                name: c"Opening",
+                ..Product::new(c"IFCOPENINGELEMENT", key, placement, Some(shape))
+            },
+            format_args!(",.OPENING."),
+        );
+        self.relate(c"IFCRELVOIDSELEMENT", key, wall_item, hole);
+        if empty {
+            self.describe(hole, opening, OPENING_DESIGN);
+            return;
+        }
+        // A door swings away from the X axis of its placement.
+        let reverse = door && !opening.flag(c"swingRight");
+        let (hinge, dir) = if reverse {
+            (v(width, 0.0), v(-1.0, 0.0))
+        } else {
+            (v(0.0, 0.0), EAST)
+        };
+        let placement = self.local(Some(placement), hinge, 0.0, dir);
+        let (class, word, depth, finish, common) = if door {
+            (c"IFCDOOR", "DOOR", 1.75, Finish::Door, c"Pset_DoorCommon")
+        } else {
+            (
+                c"IFCWINDOW",
+                "WINDOW",
+                3.0,
+                Finish::Window,
+                c"Pset_WindowCommon",
+            )
+        };
+        let shape = self.block(0.0, width, depth, height, Some(finish));
+        let style = opening.text(c"style");
+        let fallback = if door { c"Door" } else { c"Window" };
+        let label = text_or(self.source.opening_label(style), fallback);
+        // The label ends after 255 bytes and the whole name after 383.
+        let mut name = label.to_bytes().to_vec();
+        name.truncate(255);
+        name.extend(format!(" {}x{}", Fixed::<0>(width), Fixed::<0>(height)).into_bytes());
+        let name = clipped(&name, 383);
+        let operation = operation(self.source, opening);
+        let fill = self.product(
+            Product {
+                guid,
+                name: &name,
+                kind: label,
+                tag: style,
+                ..Product::new(class, key, placement, Some(shape))
+            },
+            format_args!(
+                ",{},{},.{word}.,.{operation}.,$",
+                meters(height),
+                meters(width)
+            ),
+        );
+        self.common_properties(fill, common, c"", external);
+        if door {
+            self.totals.doors += 1;
+        } else {
+            self.totals.windows += 1;
+        }
+        self.describe(fill, opening, OPENING_DESIGN);
+        self.relate(c"IFCRELFILLSELEMENT", key, hole, fill);
+        parts.push(fill);
+    }
 
-unsafe fn export_rooms(w: *mut Writer, parts: &mut Refs, l: *mut Json, rooms: *mut Faces) {
-    let mut spaces: Refs = Refs::new();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*rooms).n && !(*w).failed {
+    fn walls(&mut self, parts: &mut Refs, storey: &Storey<'a>, rooms: &DetectedFaces) {
+        for wall in self.source.drawing.field(c"walls").children() {
+            if self.file.failed {
+                return;
+            }
+            if storey.holds(wall)
+                && !wall.is(c"kind", c"divider")
+                && wall.num(c"height") > 0.0
+                && wall.num(c"thickness") > 0.0
+                && length(wall.direction()) >= 0.01
             {
-                let r: *mut Room = (*rooms).room.offset(i as isize);
-                if (*r).n < 3 || (*r).n > MAX_POINTS {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut key: [i8; 512] = [0; 512];
-                let mut label0: [i8; 40] = [0; 40];
-                format_utf8!(
-                    ((&raw mut key) as *mut i8),
-                    size_of::<[i8; 512]>(),
-                    c"%.210s/%d/%.210s".as_ptr().cast_mut(),
-                    id(l),
-                    i,
-                    id((*r).tag)
-                );
-                snprintf(
-                    &raw mut label0 as *mut i8,
-                    size_of::<[i8; 40]>(),
-                    c"%d".as_ptr().cast_mut(),
-                    ((*w).level_index + 1) * 100 + i + 1,
-                );
-                let name: *mut i8 = room_name(scene_library(), plan(), (*r).tag);
-                let kind: *mut i8 = room_kind(scene_library(), plan(), (*r).tag);
-                let floor_outline = std::slice::from_raw_parts((*r).p, (*r).n as usize);
-                let mut ring: Vec<V> = Vec::with_capacity(floor_outline.len());
-                let mut height: f64 = 10000000000.0f64;
-                let mut perimeter: f64 = 0.0f64;
-                {
-                    let mut j: i32 = 0;
-                    while j < (*r).n {
-                        {
-                            let edge: i32 = *(*r).edges.offset(j as isize);
-                            let e: Stretch = *(*rooms).edge.offset((edge / 2) as isize);
-                            ring.push(if (edge & 1) != 0 { e.b } else { e.a });
-                            let wall: *mut Json = e.wall;
-                            let start: V = pt(wall, c"a".as_ptr().cast_mut());
-                            let a: f64 = wall_top(wall, dist(e.a, start));
-                            let b: f64 = wall_top(wall, dist(e.b, start));
-                            if a > 0.0f64 && b > 0.0f64 {
-                                height = fmin(height, fmin(a, b));
-                            }
-                            perimeter += dist(
-                                floor_outline[j as usize],
-                                floor_outline[((j + 1) % (*r).n) as usize],
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-                let platform: bool = is_platform(plan(), (*r).tag);
-                let gross: f64 = fabs(outline_area(&ring));
-                let depth: f64 = num(l, c"floorThickness".as_ptr().cast_mut());
-                if height >= 10000000000.0f64 {
-                    height = number(l, c"height".as_ptr().cast_mut(), 96.0f64);
-                }
-                if !platform
-                    && (include_part(w, c"slabs".as_ptr().cast_mut()) as i32) != 0
-                    && depth > 0.0f64
-                    && !(strcmp(kind, c"open-below".as_ptr().cast_mut()) == 0)
-                {
-                    let pl: i32 =
-                        local(w, (*w).floor, v(0.0f64, 0.0f64), -depth, v(1.0f64, 0.0f64));
-                    let mut floor0: [i8; 512] = [0; 512];
-                    format_utf8!(
-                        ((&raw mut floor0) as *mut i8),
-                        size_of::<[i8; 512]>(),
-                        c"Floor: %.480s".as_ptr().cast_mut(),
-                        name
-                    );
-                    let ref_: i32 = product(
-                        w,
-                        c"IFCSLAB".as_ptr().cast_mut(),
-                        &raw mut key as *mut i8,
-                        null_mut::<i8>(),
-                        &raw mut floor0 as *mut i8,
-                        null_mut::<i8>(),
-                        pl,
-                        prism(w, &ring, depth, 0.0f64, IS_FLOOR),
-                        null_mut::<i8>(),
-                    );
-                    fputs(c",.FLOOR.);\n".as_ptr().cast_mut(), (*w).file);
-                    parts.push(ref_);
-                }
-                if !include_part(w, c"spaces".as_ptr().cast_mut())
-                    || ((platform as i32) != 0 && !include_part(w, c"decks".as_ptr().cast_mut()))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let pl: i32 = local(
-                    w,
-                    (*w).floor,
-                    v(0.0f64, 0.0f64),
-                    if (platform as i32) != 0 {
-                        platform_height(plan(), (*r).tag)
-                    } else {
-                        0.0f64
-                    },
-                    v(1.0f64, 0.0f64),
-                );
-                let type_: *mut i8 = text((*r).tag, c"type".as_ptr().cast_mut());
-                let ext: bool = (platform as i32) != 0
-                    || strcmp(kind, c"porch".as_ptr().cast_mut()) == 0
-                    || strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0;
-                let space0: i32 = product(
-                    w,
-                    c"IFCSPACE".as_ptr().cast_mut(),
-                    &raw mut key as *mut i8,
-                    text((*r).tag, c"ifcGuid".as_ptr().cast_mut()),
-                    &raw mut label0 as *mut i8,
-                    type_,
-                    pl,
-                    prism(w, floor_outline, height, 0.0f64, IS_ROOM),
-                    name,
-                );
-                fprintf(
-                    (*w).file,
-                    c",.ELEMENT.,.%s.,$);\n".as_ptr().cast_mut(),
-                    if (ext as i32) != 0 {
-                        c"EXTERNAL".as_ptr().cast_mut()
-                    } else {
-                        c"INTERNAL".as_ptr().cast_mut()
-                    },
-                );
-                spaces.push(space0);
-                (*w).spaces += 1;
-                space_quantities(
-                    w,
-                    space0,
-                    &raw mut key as *mut i8,
-                    height,
-                    perimeter,
-                    gross,
-                    fabs((*r).area),
-                );
-                external_property(
-                    w,
-                    space0,
-                    c"Pset_SpaceCommon".as_ptr().cast_mut(),
-                    type_,
-                    ext,
-                );
+                self.wall(parts, storey, rooms, wall);
             }
-            i += 1;
         }
     }
-    group(w, (*w).storey, &mut spaces, false);
+
+    /// The highest deck or porch next to a deck railing.
+    fn railing_base(&self, rooms: &DetectedFaces, wall: PlanRef<'a>) -> f64 {
+        let room = |index: i32| rooms.rooms().get(usize::try_from(index).ok()?);
+        let base = wall_edges(rooms, wall)
+            .flat_map(|edge| [edge.left, edge.right])
+            .filter_map(|index| self.source.platform_height(self.source.tag(room(index)?)))
+            .fold(f64::NEG_INFINITY, fmax);
+        if base.is_finite() {
+            base
+        } else {
+            0.0
+        }
+    }
+
+    fn wall(
+        &mut self,
+        parts: &mut Refs,
+        storey: &Storey<'a>,
+        rooms: &DetectedFaces,
+        wall: PlanRef<'a>,
+    ) {
+        let Source {
+            drawing, library, ..
+        } = self.source;
+        let deck = wall.is(c"kind", c"deck-railing");
+        if deck && !self.source.includes(c"decks") {
+            return;
+        }
+        let rail = deck || wall.is(c"kind", c"railing");
+        let a = wall.point(c"a");
+        let u = unit(wall.direction());
+        let long = length(wall.direction());
+        // The joined outline, measured along and across the wall.
+        let outline = WallSet::all(drawing.field(c"walls"))
+            .outline(wall)
+            .map(|p| {
+                let d = sub(p, a);
+                v(dot(d, u), cross(u, d))
+            });
+        let base = if deck {
+            self.railing_base(rooms, wall)
+        } else {
+            0.0
+        };
+        let placement = self.local(Some(storey.placement), a, base, u);
+        let external = exterior(rooms, wall, None);
+        let kind = library
+            .field(c"wallKinds")
+            .field(wall.text(c"kind"))
+            .as_text();
+        let construction = drawing.field(c"wallTypes").find_id(wall.text(c"typeId"));
+        let type_name = construction.text(c"name");
+        let usual = if external {
+            c"Exterior Wall"
+        } else {
+            c"Interior Wall"
+        };
+        let edge = wall.field(c"deckRail");
+        let open = deck && (edge.is(c"edge", c"open") || edge.is(c"edge", c"steps"));
+        let shape = if open {
+            // Nothing stands on an open edge, so it is only a line.
+            let axis = self.axis_line(long);
+            self.definition(&[axis])
+        } else {
+            let finish = if rail { Finish::Railing } else { Finish::Wall };
+            self.prism(&outline, wall.num(c"height"), long, Some(finish))
+        };
+        let (class, word) = if rail {
+            (c"IFCRAILING", "GUARDRAIL")
+        } else {
+            (c"IFCWALL", "STANDARD")
+        };
+        let item = self.product(
+            Product {
+                guid: saved_guid(wall, c"ifcGuid"),
+                name: text_or(type_name, text_or(kind, usual)),
+                kind: text_or(kind, type_name),
+                tag: wall.id(),
+                ..Product::new(class, wall.id(), placement, Some(shape))
+            },
+            format_args!(",.{word}."),
+        );
+        parts.push(item);
+        self.describe(item, wall, WALL_DESIGN);
+        if deck {
+            self.describe(item, wall, DECK_EDGE_DESIGN);
+        }
+        if rail {
+            self.totals.railings += 1;
+            return;
+        }
+        self.totals.walls += 1;
+        self.assemble(item, wall, construction);
+        self.common_properties(item, c"Pset_WallCommon", type_name, external);
+        for opening in drawing.field(c"openings").children() {
+            if self.file.failed {
+                return;
+            }
+            if opening.is(c"wallId", wall.id()) {
+                let external = exterior(rooms, wall, Some(opening.num(c"offset")));
+                self.opening(parts, opening, wall, (item, placement), external);
+            }
+        }
+    }
+
+    fn rooms(&mut self, parts: &mut Refs, storey: &Storey<'a>, rooms: &DetectedFaces) {
+        let mut spaces = Refs::new();
+        for (i, room) in rooms.rooms().iter().enumerate() {
+            if self.file.failed {
+                break;
+            }
+            if (3..=MAX_POINTS as usize).contains(&rooms.corners(i).len()) {
+                spaces.extend(self.room(parts, storey, rooms, (i, room)));
+            }
+        }
+        self.aggregate(storey.item, &spaces);
+    }
+
+    /// Write the floor under a room, and the space itself if it is included.
+    fn room(
+        &mut self,
+        parts: &mut Refs,
+        storey: &Storey<'a>,
+        rooms: &DetectedFaces,
+        (index, room): (usize, &Room),
+    ) -> Option<Instance> {
+        let source = self.source;
+        let level = storey.level;
+        let tag = source.tag(room);
+        let key = key_text(format_args!(
+            "{}/{index}/{}",
+            utf8_prefix(level.id(), 210),
+            utf8_prefix(tag.id(), 210)
+        ));
+        let number = key_text(format_args!(
+            "{}",
+            (i64::from(storey.index) + 1) * 100 + index as i64 + 1
+        ));
+        let profiles = source.rooms();
+        let name = profiles.room_name(tag);
+        let kind = profiles.kind(tag);
+        let floor = rooms.corners(index);
+        // A floor reaches to the middle of the walls around it, and a room
+        // is as tall as the lowest of them.
+        let mut ring = Vec::with_capacity(floor.len());
+        let mut height: f64 = 1e10;
+        let mut perimeter = 0.0;
+        let walls = source.drawing.field(c"walls");
+        let faces = FaceView::detected(rooms);
+        for (j, &edge) in rooms.boundary(index).iter().enumerate() {
+            let Some((edge, corner, _)) = faces.directed(edge) else {
+                continue;
+            };
+            ring.push(corner);
+            let wall = walls.resolve_child(edge.wall);
+            let start = wall.point(c"a");
+            let a = wall_height_at(wall, dist(edge.a, start));
+            let b = wall_height_at(wall, dist(edge.b, start));
+            if a > 0.0 && b > 0.0 {
+                height = fmin(height, fmin(a, b));
+            }
+            perimeter += dist(floor[j], floor[(j + 1) % floor.len()]);
+        }
+        if height >= 1e10 {
+            height = level.number(c"height", 96.0);
+        }
+        let platform = source.platform_height(tag);
+        let gross = fabs(outline_area(&ring));
+        let depth = level.num(c"floorThickness");
+        if platform.is_none() && source.includes(c"slabs") && depth > 0.0 && kind != c"open-below" {
+            let placement = self.raise(storey.placement, -depth);
+            let name = key_text(format_args!("Floor: {}", utf8_prefix(name, 480)));
+            let shape = self.prism(&ring, depth, 0.0, Some(Finish::Floor));
+            parts.push(self.product(
+                Product {
+                    name: &name,
+                    ..Product::new(c"IFCSLAB", &key, placement, Some(shape))
+                },
+                format_args!(",.FLOOR."),
+            ));
+        }
+        if !source.includes(c"spaces") || (platform.is_some() && !source.includes(c"decks")) {
+            return None;
+        }
+        let placement = self.raise(storey.placement, platform.unwrap_or(0.0));
+        let external = platform.is_some() || kind == c"porch" || kind == c"exterior";
+        let shape = self.prism(floor, height, 0.0, Some(Finish::Space));
+        let usage = tag.text(c"type");
+        let side = if external { "EXTERNAL" } else { "INTERNAL" };
+        let space = self.product(
+            Product {
+                guid: saved_guid(tag, c"ifcGuid"),
+                name: &number,
+                kind: usage,
+                tag: name,
+                ..Product::new(c"IFCSPACE", &key, placement, Some(shape))
+            },
+            format_args!(",.ELEMENT.,.{side}.,$"),
+        );
+        self.totals.rooms += 1;
+        let net = fabs(room.area);
+        let area = |x: f64| Fixed::<10>((x * 0.0254) * 0.0254);
+        let volume = Fixed::<10>((((net * height) * 0.0254) * 0.0254) * 0.0254);
+        let quantities = [
+            (c"IFCQUANTITYLENGTH", "Height", meters(height)),
+            (c"IFCQUANTITYLENGTH", "FinishCeilingHeight", meters(height)),
+            (c"IFCQUANTITYLENGTH", "GrossPerimeter", meters(perimeter)),
+            (c"IFCQUANTITYAREA", "GrossFloorArea", area(gross)),
+            (c"IFCQUANTITYAREA", "NetFloorArea", area(net)),
+            (c"IFCQUANTITYVOLUME", "NetVolume", volume),
+        ]
+        .map(|(class, name, value)| self.quantity(class, name, value));
+        self.quantity_set(space, c"Qto_SpaceBaseQuantities", &key, &quantities);
+        self.common_properties(space, c"Pset_SpaceCommon", usage, external);
+        Some(space)
+    }
 }
 
 /// The matching edges of a solid, above and below.
@@ -2791,30 +2395,6 @@ unsafe fn export_rooms(w: *mut Writer, parts: &mut Refs, l: *mut Json, rooms: *m
 struct Rim {
     top: Refs,
     bottom: Refs,
-}
-unsafe fn boundary(w: *mut Writer, pts: &[i32], inner: bool) -> i32 {
-    let loop_: i32 = reference_list(w, c"IFCPOLYLOOP".as_ptr().cast_mut(), pts);
-    return entity!(
-        w,
-        (if ((inner as i32) != 0) {
-            c"IFCFACEBOUND".as_ptr().cast_mut()
-        } else {
-            c"IFCFACEOUTERBOUND".as_ptr().cast_mut()
-        }),
-        c"#%d,.T.".as_ptr().cast_mut(),
-        loop_
-    );
-}
-
-unsafe fn shell_point(w: *mut Writer, p: V, z: f64) -> i32 {
-    return entity!(
-        w,
-        c"IFCCARTESIANPOINT".as_ptr().cast_mut(),
-        c"(%.10f,%.10f,%.10f)".as_ptr().cast_mut(),
-        ((p).x * 0.0254f64),
-        ((-(p).y) * 0.0254f64),
-        (z * 0.0254f64)
-    );
 }
 
 /// Turn a ring around while keeping its first point in place.
@@ -2830,7 +2410,7 @@ enum Top<'a> {
     /// One height per corner.
     Heights(&'a [f64]),
     /// The surface of a roof plane, measured from `base`.
-    Roof { plane: *mut Json, base: f64 },
+    Roof { plane: PlanRef<'a>, base: f64 },
 }
 
 /// The corners of a ring in writing order, without repeated points. Outlines
@@ -2853,866 +2433,615 @@ fn rim_order(q: &[V], area: f64, hole: bool) -> Vec<usize> {
     order
 }
 
-unsafe fn prism_brep(w: *mut Writer, q: &[V], top: Top, depth: f64, kind: i32) -> i32 {
-    let holes: *mut Json = match top {
-        Top::Roof { plane, .. } => roof_openings(plane),
-        Top::Heights(_) => null_mut(),
-    };
-    let limit = MAX_POINTS as usize;
-    if !(3..=limit).contains(&q.len())
-        || depth <= 0.0f64
-        || fabs(outline_area(q)) < 1e-08f64
-        || (*w).failed
-    {
-        return 0;
-    }
-    if count(holes) > 256 {
-        (*w).failed = true;
-        return 0;
-    }
-    let mut rims: Vec<Rim> = Vec::with_capacity(count(holes) as usize + 1);
-    let mut upper = Refs::new();
-    let mut lower = Refs::new();
-    for h in -1..count(holes) {
-        if (*w).failed {
-            break;
-        }
-        let inner = h >= 0;
-        let cut = if inner {
-            ring_points(at(holes, h))
+#[forbid(unsafe_code)]
+impl<'a> Writer<'a> {
+    fn face_bound(&mut self, points: &[Instance], inner: bool) -> Instance {
+        let ring = self
+            .file
+            .record(c"IFCPOLYLOOP", format_args!("{}", List(points)));
+        let class = if inner {
+            c"IFCFACEBOUND"
         } else {
-            Vec::new()
+            c"IFCFACEOUTERBOUND"
         };
-        let ring: &[V] = if inner { &cut } else { q };
-        if !(3..=limit).contains(&ring.len()) {
-            continue;
-        }
-        let area: f64 = outline_area(ring);
-        let mut r = Rim::default();
+        self.file.record(class, format_args!("{ring},.T."))
+    }
+
+    fn face(&mut self, bounds: &[Instance]) -> Instance {
+        self.file
+            .record(c"IFCFACE", format_args!("{}", List(bounds)))
+    }
+
+    /// Write the corners of one ring of a solid. `None` if it has no area.
+    fn rim(&mut self, ring: &[V], top: Top<'_>, depth: f64, inner: bool) -> Option<Rim> {
+        let area = outline_area(ring);
+        let mut rim = Rim::default();
         for i in rim_order(ring, area, inner) {
-            let p: V = ring[i];
-            let z: f64 = match top {
-                Top::Roof { plane, base } => roof_z(plane, p) - base,
+            let p = ring[i];
+            let z = match top {
+                Top::Roof { plane, base } => roof_elevation(plane, p) - base,
                 Top::Heights(heights) => heights[i],
             };
-            r.top.push(shell_point(w, p, z));
-            r.bottom.push(shell_point(w, p, z - depth));
+            rim.top.push(self.file.point(p, z));
+            rim.bottom.push(self.file.point(p, z - depth));
         }
-        if r.top.len() < 3 || fabs(area) < 1e-08f64 {
-            if !inner {
-                break;
-            }
-            continue;
-        }
-        upper.push(boundary(w, &r.top, inner));
-        reverse_ring(&mut r.bottom);
-        lower.push(boundary(w, &r.bottom, inner));
-        reverse_ring(&mut r.bottom);
-        rims.push(r);
+        (rim.top.len() >= 3 && fabs(area) >= 1e-08).then_some(rim)
     }
-    let face = c"IFCFACE".as_ptr().cast_mut();
-    let mut faces = Refs::new();
-    if !rims.is_empty() {
-        faces.push(reference_list(w, face, &upper));
-        faces.push(reference_list(w, face, &lower));
-    }
-    for r in &rims {
-        for i in 0..r.top.len() {
-            if (*w).failed {
-                break;
-            }
-            let k = (i + 1) % r.top.len();
-            let side = [r.bottom[i], r.bottom[k], r.top[k], r.top[i]];
-            let border: i32 = boundary(w, &side, false);
-            faces.push(reference_list(w, face, &[border]));
-        }
-    }
-    if rims.is_empty() || (*w).failed {
-        return 0;
-    }
-    let shell: i32 = reference_list(w, c"IFCCLOSEDSHELL".as_ptr().cast_mut(), &faces);
-    let item: i32 = entity!(
-        w,
-        c"IFCFACETEDBREP".as_ptr().cast_mut(),
-        c"#%d".as_ptr().cast_mut(),
-        shell
-    );
-    style_item(w, item, kind);
-    return item;
-}
 
-unsafe fn export_roofs(w: *mut Writer, parts: &mut Refs, l: *mut Json) {
-    if !include_part(w, c"roofs".as_ptr().cast_mut()) {
-        return;
-    }
-    let roofs: *mut Json = get(plan(), c"roofPlanes".as_ptr().cast_mut());
-    let mut slabs: Refs = Refs::new();
-    let mut flat0: bool = true;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(roofs) {
-            {
-                let o: *mut Json = at(roofs, i);
-                let ring: *mut Json = get(o, c"outline".as_ptr().cast_mut());
-                if (*w).failed {
-                    break 'cycle1;
-                }
-                if !is(o, c"levelId".as_ptr().cast_mut(), id(l))
-                    || count(ring) < 3
-                    || count(ring) > MAX_POINTS
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let brep: i32 = prism_brep(
-                    w,
-                    &ring_points(ring),
-                    Top::Roof {
-                        plane: o,
-                        base: num(l, c"elevation".as_ptr().cast_mut()),
-                    },
-                    fmax(0.1f64, number(o, c"thickness".as_ptr().cast_mut(), 8.0f64)),
-                    IS_ROOF,
-                );
-                if brep == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if fabs(num(o, c"pitch".as_ptr().cast_mut())) > 1e-06f64 {
-                    flat0 = false;
-                }
-                let pl: i32 = local(w, (*w).floor, v(0.0f64, 0.0f64), 0.0f64, v(1.0f64, 0.0f64));
-                let mut label0: [i8; 48] = [0; 48];
-                snprintf(
-                    &raw mut label0 as *mut i8,
-                    size_of::<[i8; 48]>(),
-                    c"Roof Plane %d".as_ptr().cast_mut(),
-                    slabs.len() as i32 + 1,
-                );
-                let slab: i32 = product(
-                    w,
-                    c"IFCSLAB".as_ptr().cast_mut(),
-                    id(o),
-                    text(o, c"ifcGuid".as_ptr().cast_mut()),
-                    &raw mut label0 as *mut i8,
-                    null_mut::<i8>(),
-                    pl,
-                    body_items(w, &[brep], c"Brep".as_ptr().cast_mut()),
-                    id(o),
-                );
-                fputs(c",.ROOF.);\n".as_ptr().cast_mut(), (*w).file);
-                write_design(w, slab, PlanRef::from_raw(o), PLANE_DESIGN);
-                slabs.push(slab);
-                (*w).roofs += 1;
-            }
-            i += 1;
-        }
-    }
-    if !slabs.is_empty() {
-        let pl: i32 = local(w, (*w).floor, v(0.0f64, 0.0f64), 0.0f64, v(1.0f64, 0.0f64));
-        let ref_: i32 = product(
-            w,
-            c"IFCROOF".as_ptr().cast_mut(),
-            id(l),
-            null_mut::<i8>(),
-            c"Roof".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-            pl,
-            0,
-            null_mut::<i8>(),
-        );
-        fprintf(
-            (*w).file,
-            c",.%s.);\n".as_ptr().cast_mut(),
-            if (flat0 as i32) != 0 {
-                c"FLAT_ROOF".as_ptr().cast_mut()
-            } else {
-                c"NOTDEFINED".as_ptr().cast_mut()
-            },
-        );
-        group(w, ref_, &mut slabs, false);
-        parts.push(ref_);
-    }
-}
-
-unsafe fn rail_solid(
-    w: *mut Writer,
-    a: V,
-    b: V,
-    za: f64,
-    zb: f64,
-    height: f64,
-    thick: f64,
-    style0: i32,
-) -> i32 {
-    let offset: V = mul(perp(unit(sub(b, a))), thick * 0.5f64);
-    let q: [V; 4] = [
-        add(a, offset),
-        add(b, offset),
-        sub(b, offset),
-        sub(a, offset),
-    ];
-    let z: [f64; 4] = [za + height, zb + height, zb + height, za + height];
-    return prism_brep(w, &q, Top::Heights(&z), height, style0);
-}
-
-unsafe fn export_rail(
-    w: *mut Writer,
-    parts: &mut Refs,
-    owner: *mut Json,
-    rails: RailList,
-    base: f64,
-    deck: bool,
-) {
-    let mut items: Refs = Refs::new();
-    let mut run: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < rails.n && !(*w).failed {
-            {
-                let r: RailRun = *rails.runs.offset(i as isize);
-                let solid0: i32 = rail_solid(
-                    w,
-                    r.a,
-                    r.b,
-                    r.za - base,
-                    r.zb - base,
-                    r.height,
-                    if (deck as i32) != 0 { 2.0f64 } else { 1.5f64 },
-                    IS_RAIL,
-                );
-                if solid0 != 0 {
-                    items.push(solid0);
-                }
-                if items.is_empty() || (!deck && !r.end && i + 1 < rails.n) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let pl: i32 = local(w, (*w).floor, v(0.0f64, 0.0f64), 0.0f64, v(1.0f64, 0.0f64));
-                let mut key: [i8; 384] = [0; 384];
-                let mut label0: [i8; 64] = [0; 64];
-                format_utf8!(
-                    ((&raw mut key) as *mut i8),
-                    size_of::<[i8; 384]>(),
-                    c"%.325s/rail/%d".as_ptr().cast_mut(),
-                    id(owner),
-                    {
-                        let place = (&raw mut run);
-                        *place += 1;
-                        *place
-                    }
-                );
-                snprintf(
-                    &raw mut label0 as *mut i8,
-                    size_of::<[i8; 64]>(),
-                    c"%s %d".as_ptr().cast_mut(),
-                    if (deck as i32) != 0 {
-                        c"Deck Railing".as_ptr().cast_mut()
-                    } else {
-                        c"Handrail".as_ptr().cast_mut()
-                    },
-                    run,
-                );
-                let ref_: i32 = product(
-                    w,
-                    c"IFCRAILING".as_ptr().cast_mut(),
-                    &raw mut key as *mut i8,
-                    null_mut::<i8>(),
-                    &raw mut label0 as *mut i8,
-                    if (deck as i32) != 0 {
-                        c"Deck Rail".as_ptr().cast_mut()
-                    } else {
-                        c"Handrail".as_ptr().cast_mut()
-                    },
-                    pl,
-                    body_items(w, &items, c"Brep".as_ptr().cast_mut()),
-                    null_mut::<i8>(),
-                );
-                fprintf(
-                    (*w).file,
-                    c",.%s.);\n".as_ptr().cast_mut(),
-                    if (deck as i32) != 0 {
-                        c"GUARDRAIL".as_ptr().cast_mut()
-                    } else {
-                        c"HANDRAIL".as_ptr().cast_mut()
-                    },
-                );
-                parts.push(ref_);
-                items.clear();
-                (*w).railings += 1;
-            }
-            i += 1;
-        }
-    }
-}
-
-#[derive(Default)]
-struct StairParts {
-    pub w: *mut Writer,
-    pub o: *mut Json,
-    pub flight: Refs,
-    pub parts: Refs,
-    pub base: f64,
-    pub step: f64,
-    pub length: f64,
-    pub flights: i32,
-    pub landings: i32,
-    pub deck: bool,
-}
-unsafe fn close_flight(s: &mut StairParts) {
-    if s.flight.is_empty() {
-        return;
-    }
-    let w: *mut Writer = s.w;
-    let ramp: bool = is(
-        s.o,
-        c"type".as_ptr().cast_mut(),
-        c"ramp".as_ptr().cast_mut(),
-    );
-    let mut key: [i8; 384] = [0; 384];
-    let mut name: [i8; 64] = [0; 64];
-    format_utf8!(
-        ((&raw mut key) as *mut i8),
-        size_of::<[i8; 384]>(),
-        c"%.320s/flight/%d".as_ptr().cast_mut(),
-        id(s.o),
+    /// A solid whose top may slope, with its bottom `depth` below it. A roof
+    /// plane also brings its openings.
+    fn brep(&mut self, q: &[V], top: Top<'_>, depth: f64, finish: Finish) -> Option<Instance> {
+        let limit = 3..=MAX_POINTS as usize;
+        if !limit.contains(&q.len())
+            || depth <= 0.0
+            || fabs(outline_area(q)) < 1e-08
+            || self.file.failed
         {
-            let place = (&raw mut s.flights);
-            *place += 1;
-            *place
+            return None;
         }
-    );
-    snprintf(
-        &raw mut name as *mut i8,
-        size_of::<[i8; 64]>(),
-        c"Flight %d".as_ptr().cast_mut(),
-        s.flights,
-    );
-    let pl: i32 = local(w, (*w).floor, v(0.0f64, 0.0f64), 0.0f64, v(1.0f64, 0.0f64));
-    let shape0: i32 = body_items(w, &s.flight, c"Brep".as_ptr().cast_mut());
-    let ref_: i32 = product(
-        w,
-        if (ramp as i32) != 0 {
-            c"IFCRAMPFLIGHT".as_ptr().cast_mut()
-        } else {
-            c"IFCSTAIRFLIGHT".as_ptr().cast_mut()
-        },
-        &raw mut key as *mut i8,
-        null_mut::<i8>(),
-        &raw mut name as *mut i8,
-        null_mut::<i8>(),
-        pl,
-        shape0,
-        null_mut::<i8>(),
-    );
-    if ramp {
-        fputs(c",.STRAIGHT.);\n".as_ptr().cast_mut(), (*w).file);
-    } else {
-        let type_: *mut i8 = if (is(
-            s.o,
-            c"type".as_ptr().cast_mut(),
-            c"spiral".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"SPIRAL".as_ptr().cast_mut()
-        } else {
-            (if (is(
-                s.o,
-                c"type".as_ptr().cast_mut(),
-                c"curved".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"CURVED".as_ptr().cast_mut()
-            } else {
-                (if (is(
-                    s.o,
-                    c"type".as_ptr().cast_mut(),
-                    c"winder".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    c"WINDER".as_ptr().cast_mut()
-                } else {
-                    c"STRAIGHT".as_ptr().cast_mut()
-                })
-            })
+        let holes = match top {
+            Top::Roof { plane, .. } => plane_openings(plane),
+            Top::Heights(_) => PlanRef::empty(),
         };
-        fprintf(
-            (*w).file,
-            c",%d,%d,%.10f,%.10f,.%s.);\n".as_ptr().cast_mut(),
-            s.flight.len() as i32 + 1,
-            s.flight.len() as i32,
-            fmax(0.01f64, s.step) * 0.0254f64,
-            fmax(0.01f64, s.length) * 0.0254f64,
-            type_,
-        );
-    }
-    s.parts.push(ref_);
-    s.flight.clear();
-}
-
-unsafe extern "C" fn stair_part(ctx: *mut c_void, t: *mut Tread) {
-    let s: &mut StairParts = &mut *ctx.cast::<StairParts>();
-    let w: *mut Writer = s.w;
-    if ((*t).count < 3 || (*t).count > MAX_POINTS || ((*w).failed as i32) != 0) {
-        return;
-    }
-    let thick: f64 = number(s.o, c"treadThickness".as_ptr().cast_mut(), 1.0f64);
-    let depth: f64 = if ((*t).ramp as i32) != 0 {
-        6.0f64
-    } else {
-        (if ((*t).landing as i32) != 0 {
-            fmax(6.75f64, thick)
-        } else {
-            (if (flag(s.o, c"openRisers".as_ptr().cast_mut()) as i32) != 0 {
-                thick
-            } else {
-                fmax((*t).step, thick)
-            })
-        })
-    };
-    let points = std::slice::from_raw_parts((*t).points, (*t).count as usize);
-    let top: Vec<f64> = (0..points.len())
-        .map(|i| {
-            (*t).top
-                - s.base
-                - if (*t).ramp && i < 2 {
-                    (*t).step
-                } else {
-                    0.0f64
-                }
-        })
-        .collect();
-    let item: i32 = prism_brep(w, points, Top::Heights(&top), depth, IS_STAIR);
-    if item == 0 {
-        return;
-    }
-    if (*t).landing {
-        close_flight(s);
-        let pl: i32 = local(w, (*w).floor, v(0.0f64, 0.0f64), 0.0f64, v(1.0f64, 0.0f64));
-        let mut key: [i8; 384] = [0; 384];
-        let mut name: [i8; 64] = [0; 64];
-        format_utf8!(
-            ((&raw mut key) as *mut i8),
-            size_of::<[i8; 384]>(),
-            c"%.320s/landing/%d".as_ptr().cast_mut(),
-            id(s.o),
-            {
-                let place = (&raw mut s.landings);
-                *place += 1;
-                *place
-            }
-        );
-        snprintf(
-            &raw mut name as *mut i8,
-            size_of::<[i8; 64]>(),
-            c"Landing %d".as_ptr().cast_mut(),
-            s.landings,
-        );
-        let slab: i32 = product(
-            w,
-            c"IFCSLAB".as_ptr().cast_mut(),
-            &raw mut key as *mut i8,
-            null_mut::<i8>(),
-            &raw mut name as *mut i8,
-            null_mut::<i8>(),
-            pl,
-            body_items(w, &[item], c"Brep".as_ptr().cast_mut()),
-            null_mut::<i8>(),
-        );
-        fputs(c",.LANDING.);\n".as_ptr().cast_mut(), (*w).file);
-        s.parts.push(slab);
-    } else {
-        s.step = (*t).step;
-        s.length = (*t).end - (*t).start;
-        s.flight.push(item);
-    }
-}
-
-unsafe fn finish_stair(w: *mut Writer, parts: &mut Refs, s: &mut StairParts) {
-    close_flight(s);
-    if s.parts.is_empty() {
-        return;
-    }
-    if (is(
-        s.o,
-        c"type".as_ptr().cast_mut(),
-        c"landing".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && s.parts.len() == 1
-    {
-        write_design(w, s.parts[0], PlanRef::from_raw(s.o), STAIR_DESIGN);
-        parts.push(s.parts[0]);
-    } else {
-        #[repr(C)]
-        #[derive(Copy, Clone)]
-        struct IfcRecord1221 {
-            pub type_: *mut i8,
-            pub label: *mut i8,
-            pub kind: *mut i8,
+        if holes.count() > 256 {
+            self.file.failed = true;
+            return None;
         }
-        const STAIRS: [IfcRecord1221; 8] = [
-            IfcRecord1221 {
-                type_: c"straight".as_ptr().cast_mut(),
-                label: c"Straight Stair".as_ptr().cast_mut(),
-                kind: c"STRAIGHT_RUN_STAIR".as_ptr().cast_mut(),
+        let mut upper = Refs::new();
+        let mut lower = Refs::new();
+        let mut rims = Vec::with_capacity(holes.count() as usize + 1);
+        for hole in std::iter::once(None).chain(holes.children().map(Some)) {
+            if self.file.failed {
+                return None;
+            }
+            let inner = hole.is_some();
+            let cut = hole.map(outline_points);
+            let ring = cut.as_deref().unwrap_or(q);
+            if !limit.contains(&ring.len()) {
+                continue;
+            }
+            let Some(mut rim) = self.rim(ring, top, depth, inner) else {
+                if inner {
+                    continue;
+                }
+                return None;
+            };
+            upper.push(self.face_bound(&rim.top, inner));
+            // The bottom is seen from the other side.
+            reverse_ring(&mut rim.bottom);
+            lower.push(self.face_bound(&rim.bottom, inner));
+            reverse_ring(&mut rim.bottom);
+            rims.push(rim);
+        }
+        let mut faces = vec![self.face(&upper), self.face(&lower)];
+        for Rim { top, bottom } in &rims {
+            for i in 0..top.len() {
+                if self.file.failed {
+                    return None;
+                }
+                let k = (i + 1) % top.len();
+                let side = self.face_bound(&[bottom[i], bottom[k], top[k], top[i]], false);
+                faces.push(self.face(&[side]));
+            }
+        }
+        if self.file.failed {
+            return None;
+        }
+        let shell = self
+            .file
+            .record(c"IFCCLOSEDSHELL", format_args!("{}", List(&faces)));
+        let item = self.file.record(c"IFCFACETEDBREP", format_args!("{shell}"));
+        self.paint(item, finish);
+        Some(item)
+    }
+
+    fn roofs(&mut self, parts: &mut Refs, storey: &Storey<'a>) {
+        if !self.source.includes(c"roofs") {
+            return;
+        }
+        let base = storey.level.num(c"elevation");
+        let mut slabs = Refs::new();
+        let mut flat = true;
+        for plane in self.source.drawing.field(c"roofPlanes").children() {
+            if self.file.failed {
+                break;
+            }
+            let outline = plane.field(c"outline");
+            if !storey.holds(plane) || !(3..=MAX_POINTS).contains(&outline.count()) {
+                continue;
+            }
+            let Some(solid) = self.brep(
+                &outline_points(outline),
+                Top::Roof { plane, base },
+                fmax(0.1, plane.number(c"thickness", 8.0)),
+                Finish::Roof,
+            ) else {
+                continue;
+            };
+            flat &= fabs(plane.num(c"pitch")) <= 1e-06;
+            let placement = self.raise(storey.placement, 0.0);
+            let name = key_text(format_args!("Roof Plane {}", slabs.len() + 1));
+            let shape = self.body_shape(&[solid], "Brep");
+            let slab = self.product(
+                Product {
+                    guid: saved_guid(plane, c"ifcGuid"),
+                    name: &name,
+                    tag: plane.id(),
+                    ..Product::new(c"IFCSLAB", plane.id(), placement, Some(shape))
+                },
+                format_args!(",.ROOF."),
+            );
+            self.describe(slab, plane, PLANE_DESIGN);
+            slabs.push(slab);
+            self.totals.roofs += 1;
+        }
+        if slabs.is_empty() {
+            return;
+        }
+        let placement = self.raise(storey.placement, 0.0);
+        let kind = if flat { "FLAT_ROOF" } else { "NOTDEFINED" };
+        let roof = self.product(
+            Product {
+                name: c"Roof",
+                ..Product::new(c"IFCROOF", storey.level.id(), placement, None)
             },
-            IfcRecord1221 {
-                type_: c"l".as_ptr().cast_mut(),
-                label: c"L-Shaped Stair".as_ptr().cast_mut(),
-                kind: c"QUARTER_TURN_STAIR".as_ptr().cast_mut(),
-            },
-            IfcRecord1221 {
-                type_: c"u".as_ptr().cast_mut(),
-                label: c"U-Shaped Stair".as_ptr().cast_mut(),
-                kind: c"HALF_TURN_STAIR".as_ptr().cast_mut(),
-            },
-            IfcRecord1221 {
-                type_: c"winder".as_ptr().cast_mut(),
-                label: c"Winder Stair".as_ptr().cast_mut(),
-                kind: c"QUARTER_WINDING_STAIR".as_ptr().cast_mut(),
-            },
-            IfcRecord1221 {
-                type_: c"spiral".as_ptr().cast_mut(),
-                label: c"Spiral Stair".as_ptr().cast_mut(),
-                kind: c"SPIRAL_STAIR".as_ptr().cast_mut(),
-            },
-            IfcRecord1221 {
-                type_: c"curved".as_ptr().cast_mut(),
-                label: c"Curved Stair".as_ptr().cast_mut(),
-                kind: c"CURVED_RUN_STAIR".as_ptr().cast_mut(),
-            },
-            IfcRecord1221 {
-                type_: c"ramp".as_ptr().cast_mut(),
-                label: c"Ramp".as_ptr().cast_mut(),
-                kind: c"STRAIGHT_RUN_RAMP".as_ptr().cast_mut(),
-            },
-            IfcRecord1221 {
-                type_: c"landing".as_ptr().cast_mut(),
-                label: c"Landing".as_ptr().cast_mut(),
-                kind: c"NOTDEFINED".as_ptr().cast_mut(),
-            },
+            format_args!(",.{kind}."),
+        );
+        self.aggregate(roof, &slabs);
+        parts.push(roof);
+    }
+
+    /// One straight piece of a rail or fence. Each end has its own height.
+    fn panel(
+        &mut self,
+        (a, za): (V, f64),
+        (b, zb): (V, f64),
+        height: f64,
+        thickness: f64,
+        finish: Finish,
+    ) -> Option<Instance> {
+        let offset = mul(perp(unit(sub(b, a))), thickness * 0.5);
+        let q = [
+            add(a, offset),
+            add(b, offset),
+            sub(b, offset),
+            sub(a, offset),
         ];
-        let ramp: bool = is(
-            s.o,
-            c"type".as_ptr().cast_mut(),
-            c"ramp".as_ptr().cast_mut(),
-        );
-        let mut k: i32 = 0;
-        {
-            let mut i: i32 = 1;
-            while (i < ((size_of::<[IfcRecord1221; 8]>() / size_of::<IfcRecord1221>()) as i32)) {
-                if is(s.o, c"type".as_ptr().cast_mut(), STAIRS[i as usize].type_) {
-                    k = i;
-                }
-                i += 1;
-            }
-        }
-        let label0: *mut i8 = if (s.deck as i32) != 0 {
-            c"Deck Steps".as_ptr().cast_mut()
+        let heights = [za + height, zb + height, zb + height, za + height];
+        self.brep(&q, Top::Heights(&heights), height, finish)
+    }
+
+    /// Write the rails of a stair or deck. Handrail pieces that follow each
+    /// other become one element, and every deck rail is its own.
+    fn railings(
+        &mut self,
+        parts: &mut Refs,
+        storey: &Storey<'a>,
+        owner: PlanRef<'a>,
+        rails: &Rails<'a>,
+        deck: bool,
+    ) {
+        let base = storey.level.num(c"elevation");
+        let (label, kind, word, thickness) = if deck {
+            ("Deck Railing", c"Deck Rail", "GUARDRAIL", 2.0)
         } else {
-            STAIRS[k as usize].label
+            ("Handrail", c"Handrail", "HANDRAIL", 1.5)
         };
-        let pl: i32 = local(w, (*w).floor, v(0.0f64, 0.0f64), 0.0f64, v(1.0f64, 0.0f64));
-        let whole: i32 = product(
-            w,
-            if (ramp as i32) != 0 {
-                c"IFCRAMP".as_ptr().cast_mut()
-            } else {
-                c"IFCSTAIR".as_ptr().cast_mut()
-            },
-            id(s.o),
-            (if (s.deck as i32) != 0 {
-                null_mut::<i8>()
-            } else {
-                text(s.o, c"ifcGuid".as_ptr().cast_mut())
-            }),
-            label0,
-            text(s.o, c"type".as_ptr().cast_mut()),
-            pl,
-            0,
-            id(s.o),
-        );
-        fprintf(
-            (*w).file,
-            c",.%s.);\n".as_ptr().cast_mut(),
-            STAIRS[k as usize].kind,
-        );
-        if !s.deck {
-            write_design(w, whole, PlanRef::from_raw(s.o), STAIR_DESIGN);
+        let pieces = rails.pieces();
+        let mut items = Refs::new();
+        let mut run = 0;
+        for (i, piece) in pieces.iter().enumerate() {
+            if self.file.failed {
+                break;
+            }
+            let r = piece.run();
+            items.extend(self.panel(
+                (r.a, r.za - base),
+                (r.b, r.zb - base),
+                r.height,
+                thickness,
+                Finish::Railing,
+            ));
+            if items.is_empty() || (!deck && !r.end && i + 1 < pieces.len()) {
+                continue;
+            }
+            let placement = self.raise(storey.placement, 0.0);
+            run += 1;
+            let key = key_text(format_args!("{}/rail/{run}", utf8_prefix(owner.id(), 325)));
+            let name = key_text(format_args!("{label} {run}"));
+            let shape = self.body_shape(&items, "Brep");
+            parts.push(self.product(
+                Product {
+                    name: &name,
+                    kind,
+                    ..Product::new(c"IFCRAILING", &key, placement, Some(shape))
+                },
+                format_args!(",.{word}."),
+            ));
+            items.clear();
+            self.totals.railings += 1;
         }
-        group(w, whole, &mut s.parts, false);
+    }
+}
+
+/// How each kind of stair is named in a file.
+struct StairKind {
+    id: &'static CStr,
+    label: &'static CStr,
+    word: &'static str,
+}
+
+/// Anything not listed is a straight stair.
+const STAIR_KINDS: [StairKind; 8] = [
+    StairKind {
+        id: c"straight",
+        label: c"Straight Stair",
+        word: "STRAIGHT_RUN_STAIR",
+    },
+    StairKind {
+        id: c"l",
+        label: c"L-Shaped Stair",
+        word: "QUARTER_TURN_STAIR",
+    },
+    StairKind {
+        id: c"u",
+        label: c"U-Shaped Stair",
+        word: "HALF_TURN_STAIR",
+    },
+    StairKind {
+        id: c"winder",
+        label: c"Winder Stair",
+        word: "QUARTER_WINDING_STAIR",
+    },
+    StairKind {
+        id: c"spiral",
+        label: c"Spiral Stair",
+        word: "SPIRAL_STAIR",
+    },
+    StairKind {
+        id: c"curved",
+        label: c"Curved Stair",
+        word: "CURVED_RUN_STAIR",
+    },
+    StairKind {
+        id: c"ramp",
+        label: c"Ramp",
+        word: "STRAIGHT_RUN_RAMP",
+    },
+    StairKind {
+        id: c"landing",
+        label: c"Landing",
+        word: "NOTDEFINED",
+    },
+];
+
+/// A stair, or the steps of a deck, while its pieces are collected.
+struct StairParts<'a> {
+    owner: PlanRef<'a>,
+    /// The treads of the flight that is still open.
+    flight: Refs,
+    parts: Refs,
+    /// The rise and tread depth of the last step.
+    step: f64,
+    length: f64,
+    flights: i32,
+    landings: i32,
+    deck: bool,
+}
+
+impl<'a> StairParts<'a> {
+    fn new(owner: PlanRef<'a>, length: f64, deck: bool) -> Self {
+        Self {
+            owner,
+            flight: Refs::new(),
+            parts: Refs::new(),
+            step: 0.0,
+            length,
+            flights: 0,
+            landings: 0,
+            deck,
+        }
+    }
+}
+
+#[forbid(unsafe_code)]
+impl<'a> Writer<'a> {
+    /// Finish the treads so far as one flight.
+    fn close_flight(&mut self, storey: &Storey<'a>, stair: &mut StairParts<'a>) {
+        if stair.flight.is_empty() {
+            return;
+        }
+        let owner = stair.owner;
+        let ramp = owner.is(c"type", c"ramp");
+        stair.flights += 1;
+        let number = stair.flights;
+        let key = key_text(format_args!(
+            "{}/flight/{number}",
+            utf8_prefix(owner.id(), 320)
+        ));
+        let name = key_text(format_args!("Flight {number}"));
+        let placement = self.raise(storey.placement, 0.0);
+        let shape = self.body_shape(&stair.flight, "Brep");
+        let (class, details) = if ramp {
+            (c"IFCRAMPFLIGHT", ",.STRAIGHT.".to_owned())
+        } else {
+            let word = match owner.text(c"type").to_bytes() {
+                b"spiral" => "SPIRAL",
+                b"curved" => "CURVED",
+                b"winder" => "WINDER",
+                _ => "STRAIGHT",
+            };
+            let treads = stair.flight.len();
+            let details = format!(
+                ",{},{treads},{},{},.{word}.",
+                treads + 1,
+                meters(fmax(0.01, stair.step)),
+                meters(fmax(0.01, stair.length)),
+            );
+            (c"IFCSTAIRFLIGHT", details)
+        };
+        stair.parts.push(self.product(
+            Product {
+                name: &name,
+                ..Product::new(class, &key, placement, Some(shape))
+            },
+            format_args!("{details}"),
+        ));
+        stair.flight.clear();
+    }
+
+    /// Add a tread to the open flight. A landing ends the flight before it.
+    fn stair_step(&mut self, storey: &Storey<'a>, stair: &mut StairParts<'a>, step: StairStep<'_>) {
+        if !(3..=MAX_POINTS as usize).contains(&step.points.len()) || self.file.failed {
+            return;
+        }
+        let owner = stair.owner;
+        let thick = owner.number(c"treadThickness", 1.0);
+        let depth = if step.ramp {
+            6.0
+        } else if step.landing {
+            fmax(6.75, thick)
+        } else if owner.flag(c"openRisers") {
+            thick
+        } else {
+            fmax(step.step, thick)
+        };
+        let base = storey.level.num(c"elevation");
+        // A ramp rises from its first two corners.
+        let heights: Vec<f64> = (0..step.points.len())
+            .map(|i| {
+                let rise = if step.ramp && i < 2 { step.step } else { 0.0 };
+                step.top - base - rise
+            })
+            .collect();
+        let top = Top::Heights(&heights);
+        let Some(item) = self.brep(step.points, top, depth, Finish::Stair) else {
+            return;
+        };
+        if !step.landing {
+            stair.step = step.step;
+            stair.length = step.end - step.start;
+            stair.flight.push(item);
+            return;
+        }
+        self.close_flight(storey, stair);
+        let placement = self.raise(storey.placement, 0.0);
+        stair.landings += 1;
+        let number = stair.landings;
+        let key = key_text(format_args!(
+            "{}/landing/{number}",
+            utf8_prefix(owner.id(), 320)
+        ));
+        let name = key_text(format_args!("Landing {number}"));
+        let shape = self.body_shape(&[item], "Brep");
+        stair.parts.push(self.product(
+            Product {
+                name: &name,
+                ..Product::new(c"IFCSLAB", &key, placement, Some(shape))
+            },
+            format_args!(",.LANDING."),
+        ));
+    }
+
+    fn finish_stair(&mut self, parts: &mut Refs, storey: &Storey<'a>, mut stair: StairParts<'a>) {
+        self.close_flight(storey, &mut stair);
+        if stair.parts.is_empty() {
+            return;
+        }
+        self.totals.stairs += 1;
+        let owner = stair.owner;
+        // A landing drawn on its own needs no stair around it.
+        if let (true, &[only]) = (owner.is(c"type", c"landing"), stair.parts.as_slice()) {
+            self.describe(only, owner, STAIR_DESIGN);
+            parts.push(only);
+            return;
+        }
+        let kind = STAIR_KINDS
+            .iter()
+            .find(|kind| owner.is(c"type", kind.id))
+            .unwrap_or(&STAIR_KINDS[0]);
+        let class = if owner.is(c"type", c"ramp") {
+            c"IFCRAMP"
+        } else {
+            c"IFCSTAIR"
+        };
+        let placement = self.raise(storey.placement, 0.0);
+        let whole = self.product(
+            Product {
+                // The saved ID of a deck belongs to its platform.
+                guid: saved_guid(owner, c"ifcGuid").filter(|_| !stair.deck),
+                name: if stair.deck {
+                    c"Deck Steps"
+                } else {
+                    kind.label
+                },
+                kind: owner.text(c"type"),
+                tag: owner.id(),
+                ..Product::new(class, owner.id(), placement, None)
+            },
+            format_args!(",.{}.", kind.word),
+        );
+        if !stair.deck {
+            self.describe(whole, owner, STAIR_DESIGN);
+        }
+        self.aggregate(whole, &stair.parts);
         parts.push(whole);
     }
-    (*w).stairs += 1;
-}
 
-unsafe fn export_stairs(w: *mut Writer, parts: &mut Refs, l: *mut Json) {
-    if !include_part(w, c"stairs".as_ptr().cast_mut()) {
-        return;
-    }
-    let a: *mut Json = get(plan(), c"stairs".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(a) {
-            {
-                let o: *mut Json = at(a, i);
-                if (*w).failed {
-                    break 'cycle1;
-                }
-                if !is(o, c"levelId".as_ptr().cast_mut(), id(l)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut s: StairParts = StairParts {
-                    w: w,
-                    o: o,
-                    base: num(l, c"elevation".as_ptr().cast_mut()),
-                    ..Default::default()
-                };
-                stair_layout(plan(), o, Some(stair_part), &raw mut s as *mut c_void);
-                close_flight(&mut s);
-                if !(*w).failed {
-                    let mut rails: RailList = RailList::default();
-                    stair_rails(plan(), o, &raw mut rails);
-                    export_rail(w, &mut s.parts, o, rails, s.base, false);
-                    free(rails.runs as *mut c_void);
-                }
-                finish_stair(w, parts, &mut s);
+    fn stairs(&mut self, parts: &mut Refs, storey: &Storey<'a>) {
+        if !self.source.includes(c"stairs") {
+            return;
+        }
+        let drawing = self.source.drawing;
+        for owner in drawing.field(c"stairs").children() {
+            if self.file.failed {
+                break;
             }
-            i += 1;
+            if !storey.holds(owner) {
+                continue;
+            }
+            let mut stair = StairParts::new(owner, 0.0, false);
+            visit_stair(drawing, owner, |step| {
+                self.stair_step(storey, &mut stair, step)
+            });
+            self.close_flight(storey, &mut stair);
+            if !self.file.failed {
+                let mut rails = Rails::default();
+                rails.stair(drawing, owner);
+                self.railings(&mut stair.parts, storey, owner, &rails, false);
+            }
+            self.finish_stair(parts, storey, stair);
         }
     }
-}
 
-unsafe fn export_decks(w: *mut Writer, parts: &mut Refs, l: *mut Json, rooms: *mut Faces) {
-    if !include_part(w, c"decks".as_ptr().cast_mut()) {
-        return;
-    }
-    let a: *mut Json = get(plan(), c"decks".as_ptr().cast_mut());
-    let base: f64 = num(l, c"elevation".as_ptr().cast_mut());
-    {
-        let mut i: i32 = -(*rooms).n;
-        'cycle1: while i < count(a) && !(*w).failed {
-            {
-                let platform: bool = i < 0;
-                let room: i32 = if (platform as i32) != 0 {
-                    ((*rooms).n + i)
-                } else {
-                    (-1i32)
-                };
-                let o: *mut Json = if (platform as i32) != 0 {
-                    (*(*rooms).room.offset(room as isize)).tag
-                } else {
-                    at(a, i)
-                };
-                if ((if (platform as i32) != 0 {
-                    (!is_platform(plan(), o) as i32)
-                } else {
-                    ((!is(o, c"levelId".as_ptr().cast_mut(), id(l))
-                        || count(get(o, c"pts".as_ptr().cast_mut())) < 3)
-                        as i32)
-                }) != 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut d: Deck = walking_deck(plan(), o, rooms, room);
-                if (d.n < 3 || (d.limited as i32) != 0) {
-                    if d.limited {
-                        (*w).failed = true;
-                    }
-                    free_deck(&raw mut d);
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let name: *mut i8 = if (d.patio as i32) != 0 {
-                    c"Patio".as_ptr().cast_mut()
-                } else {
-                    (if (d.porch as i32) != 0 {
-                        c"Porch".as_ptr().cast_mut()
-                    } else {
-                        c"Deck".as_ptr().cast_mut()
-                    })
-                };
-                let depth: f64 = if (d.slab as i32) != 0 {
-                    d.thickness
-                } else {
-                    (1.0f64 + d.joist_depth)
-                };
-                let pl: i32 = local(
-                    w,
-                    (*w).floor,
-                    v(0.0f64, 0.0f64),
-                    d.top - base - depth,
-                    v(1.0f64, 0.0f64),
-                );
-                let type_: *mut i8 = if (platform as i32) != 0 {
-                    (if (d.porch as i32) != 0 {
-                        c"Porch Room".as_ptr().cast_mut()
-                    } else {
-                        c"Deck Room".as_ptr().cast_mut()
-                    })
-                } else {
-                    name
-                };
-                let ref_: i32 = product(
-                    w,
-                    c"IFCSLAB".as_ptr().cast_mut(),
-                    id(o),
-                    text(
-                        o,
-                        if (platform as i32) != 0 {
-                            c"ifcPlatformGuid".as_ptr().cast_mut()
-                        } else {
-                            c"ifcGuid".as_ptr().cast_mut()
-                        },
-                    ),
-                    name,
-                    type_,
-                    pl,
-                    prism(
-                        w,
-                        std::slice::from_raw_parts(d.outline, d.n as usize),
-                        depth,
-                        0.0f64,
-                        if (d.slab as i32) != 0 {
-                            IS_FLOOR
-                        } else {
-                            IS_DECK
-                        },
-                    ),
-                    id(o),
-                );
-                fputs(c",.FLOOR.);\n".as_ptr().cast_mut(), (*w).file);
-                parts.push(ref_);
-                write_design(w, ref_, PlanRef::from_raw(d.cfg), DECK_DESIGN);
-                export_finish(w, ref_, o, d.surface_slot);
-                (*w).decks += 1;
-                export_rail(w, parts, o, d.rails, base, true);
-                let mut s: StairParts = StairParts {
-                    w: w,
-                    o: o,
-                    base: base,
-                    length: 11.0f64,
-                    deck: true,
-                    ..Default::default()
-                };
-                let mut previous: f64 = d.top;
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < d.used && !(*w).failed {
-                        {
-                            let t: *mut DeckPart = d.parts.offset(j as isize);
-                            if (*t).type_ != DK_STEP && (*t).type_ != DK_STEP_BLOCK {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if !s.flight.is_empty() && fabs((*t).z - previous) < 0.01f64 {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let z: f64 = (*t).z - base;
-                            let heights: [f64; 4] = [z, z, z, z];
-                            let q: [V; 4] = (*t).q;
-                            let mut ring: [V; 4] = q;
-                            let next: *mut DeckPart = d.parts.wrapping_offset((j + 1) as isize);
-                            if (*t).type_ == DK_STEP
-                                && j + 1 < d.used
-                                && (*next).type_ == DK_STEP
-                                && fabs((*next).z - (*t).z) < 0.01f64
-                            {
-                                let other: [V; 4] = (*next).q;
-                                let shift: V = sub(other[0], q[0]);
-                                let middle: V = mul(add(q[0], q[2]), 0.5f64);
-                                for k in 0..4 {
-                                    if dot(sub(q[k], middle), shift) > 0.0f64 {
-                                        ring[k] = other[k];
-                                    }
-                                }
-                            }
-                            let item: i32 =
-                                prism_brep(w, &ring, Top::Heights(&heights), 1.0f64, IS_DECK);
-                            if item != 0 {
-                                s.step = fabs((*t).z - previous);
-                                previous = (*t).z;
-                                s.flight.push(item);
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                finish_stair(w, parts, &mut s);
-                free_deck(&raw mut d);
+    /// Deck and porch rooms come first, then the decks drawn on their own.
+    fn decks(&mut self, parts: &mut Refs, storey: &Storey<'a>, rooms: &DetectedFaces) {
+        if !self.source.includes(c"decks") {
+            return;
+        }
+        for (room, index) in rooms.rooms().iter().zip(0..) {
+            if self.file.failed {
+                return;
             }
-            i += 1;
+            let tag = self.source.tag(room);
+            if self.source.platform_height(tag).is_some() {
+                self.deck(parts, storey, rooms, tag, Some(index));
+            }
+        }
+        for deck in self.source.drawing.field(c"decks").children() {
+            if self.file.failed {
+                return;
+            }
+            if storey.holds(deck) && deck.field(c"pts").count() >= 3 {
+                self.deck(parts, storey, rooms, deck, None);
+            }
         }
     }
-}
 
-unsafe fn concrete_prism(w: *mut Writer, profile: i32, height: f64) -> i32 {
-    let item: i32 = entity!(
-        w,
-        c"IFCEXTRUDEDAREASOLID".as_ptr().cast_mut(),
-        c"#%d,#%d,#%d,%.10f".as_ptr().cast_mut(),
-        profile,
-        (*w).origin,
-        (*w).vertical,
-        (height * 0.0254f64)
-    );
-    style_item(w, item, IS_FLOOR);
-    return shape(w, &[item], 0.0f64);
-}
-
-unsafe fn concrete_body(w: *mut Writer, outer: &[V], holes: &[i32], height: f64) -> i32 {
-    let ring: i32 = line(w, outer, true);
-    let mut profile: i32 = 0;
-    if !holes.is_empty() {
-        profile = begin_entity(w, c"IFCARBITRARYPROFILEDEFWITHVOIDS".as_ptr().cast_mut());
-        fprintf((*w).file, c".AREA.,$,#%d,".as_ptr().cast_mut(), ring);
-        write_refs((*w).file, holes);
-        fputs(c");\n".as_ptr().cast_mut(), (*w).file);
-    } else {
-        profile = entity!(
-            w,
-            c"IFCARBITRARYCLOSEDPROFILEDEF".as_ptr().cast_mut(),
-            c".AREA.,$,#%d".as_ptr().cast_mut(),
-            ring
+    fn deck(
+        &mut self,
+        parts: &mut Refs,
+        storey: &Storey<'a>,
+        rooms: &DetectedFaces,
+        owner: PlanRef<'a>,
+        room: Option<i32>,
+    ) {
+        let layout = deck_shape(
+            self.source.library,
+            self.source.drawing,
+            owner,
+            Some(FaceView::detected(rooms)),
+            room.unwrap_or(-1),
+            true,
         );
+        let deck = layout.deck;
+        if deck.limited {
+            self.file.failed = true;
+            return;
+        }
+        if layout.outline.len() < 3 {
+            return;
+        }
+        let base = storey.level.num(c"elevation");
+        let name = if deck.patio {
+            c"Patio"
+        } else if deck.porch {
+            c"Porch"
+        } else {
+            c"Deck"
+        };
+        let (kind, guid) = match room {
+            Some(_) if deck.porch => (c"Porch Room", c"ifcPlatformGuid"),
+            Some(_) => (c"Deck Room", c"ifcPlatformGuid"),
+            None => (name, c"ifcGuid"),
+        };
+        let (depth, finish) = if deck.slab {
+            (deck.thickness, Finish::Floor)
+        } else {
+            (1.0 + deck.joist_depth, Finish::Decking)
+        };
+        let placement = self.raise(storey.placement, deck.top - base - depth);
+        let shape = self.prism(&layout.outline, depth, 0.0, Some(finish));
+        let item = self.product(
+            Product {
+                guid: saved_guid(owner, guid),
+                name,
+                kind,
+                tag: owner.id(),
+                ..Product::new(c"IFCSLAB", owner.id(), placement, Some(shape))
+            },
+            format_args!(",.FLOOR."),
+        );
+        parts.push(item);
+        self.describe(item, layout.cfg, DECK_DESIGN);
+        self.surface_finish(item, owner, layout.slot);
+        self.totals.decks += 1;
+        self.railings(parts, storey, owner, &layout.rails, true);
+        let mut steps = StairParts::new(owner, 11.0, true);
+        let mut previous = deck.top;
+        for (i, part) in layout.parts.iter().enumerate() {
+            if self.file.failed {
+                break;
+            }
+            if part.type_ != DK_STEP && part.type_ != DK_STEP_BLOCK {
+                continue;
+            }
+            // The boards of one tread share a height, so only the first counts.
+            if !steps.flight.is_empty() && fabs(part.z - previous) < 0.01 {
+                continue;
+            }
+            let ring = match layout.parts.get(i + 1) {
+                Some(next)
+                    if part.type_ == DK_STEP
+                        && next.type_ == DK_STEP
+                        && fabs(next.z - part.z) < 0.01 =>
+                {
+                    whole_tread(part.q, next.q)
+                }
+                _ => part.q,
+            };
+            let heights = [part.z - base; 4];
+            if let Some(tread) = self.brep(&ring, Top::Heights(&heights), 1.0, Finish::Decking) {
+                steps.step = fabs(part.z - previous);
+                previous = part.z;
+                steps.flight.push(tread);
+            }
+        }
+        self.finish_stair(parts, storey, steps);
     }
-    return concrete_prism(w, profile, height);
 }
 
-unsafe fn export_finish(w: *mut Writer, ref_: i32, o: *mut Json, slot: *mut i8) {
-    let mat: *mut i8 = surface_override(plan(), o, slot);
-    if (*mat) != 0 {
-        let field: i32 = value_property(
-            w,
-            c"Finish".as_ptr().cast_mut(),
-            c"IFCLABEL".as_ptr().cast_mut(),
-            mat,
-        );
-        properties(w, ref_, c"O3HD_Surface".as_ptr().cast_mut(), &[field]);
-    }
+/// Stretch the first board of a tread over the second.
+fn whole_tread(q: [V; 4], other: [V; 4]) -> [V; 4] {
+    let shift = sub(other[0], q[0]);
+    let middle = mul(add(q[0], q[2]), 0.5);
+    std::array::from_fn(|k| {
+        if dot(sub(q[k], middle), shift) > 0.0 {
+            other[k]
+        } else {
+            q[k]
+        }
+    })
 }
 
 /// Move every edge of a ring inward, or None if the ring would collapse.
@@ -3721,320 +3050,222 @@ fn inset_ring(q: &[V], inset: f64) -> Option<Vec<V>> {
     offset_outline(q, inset, &mut out).then_some(out)
 }
 
-unsafe fn export_slab(w: *mut Writer, parts: &mut Refs, slab: *mut Json) {
-    let outline0: *mut Json = get(slab, c"pts".as_ptr().cast_mut());
-    let edge: *mut Json = get(slab, c"footing".as_ptr().cast_mut());
-    let n: i32 = count(outline0);
-    if ((flag(slab, c"hole".as_ptr().cast_mut()) as i32) != 0 || n < 3) {
-        return;
+#[forbid(unsafe_code)]
+impl<'a> Writer<'a> {
+    fn concrete(&mut self, outer: &[V], holes: &[Instance], height: f64) -> Instance {
+        let ring = self.polyline(outer, true);
+        let profile = self.profile(ring, holes);
+        self.extrusion(profile, height, 0.0, Some(Finish::Floor))
     }
-    if n > 2048 {
-        (*w).failed = true;
-        return;
-    }
-    let depth: f64 = clamp(
-        number(slab, c"thickness".as_ptr().cast_mut(), 4.0f64),
-        0.01f64,
-        12000.0f64,
-    );
-    let z: f64 = num(slab, c"top".as_ptr().cast_mut()) - depth;
-    let q: Vec<V> = ring_points(outline0);
-    let mut holes: Refs = Refs::new();
-    let (drawing, piece) = unsafe { (PlanRef::from_raw(plan()), PlanRef::from_raw(slab)) };
-    for cut in slab_openings(drawing, piece) {
-        let points: Vec<_> = cut.children().map(PlanRef::xy).collect();
-        holes.push(line(w, &points, true));
-    }
-    let body: i32 = concrete_body(w, &q, &holes, depth);
-    let pl: i32 = local(w, (*w).floor, v(0.0f64, 0.0f64), z, v(1.0f64, 0.0f64));
-    let ref_: i32 = product(
-        w,
-        c"IFCSLAB".as_ptr().cast_mut(),
-        id(slab),
-        text(slab, c"ifcGuid".as_ptr().cast_mut()),
-        c"Concrete slab".as_ptr().cast_mut(),
-        c"Slab".as_ptr().cast_mut(),
-        pl,
-        body,
-        id(slab),
-    );
-    fputs(c",.BASESLAB.);\n".as_ptr().cast_mut(), (*w).file);
-    parts.push(ref_);
-    (*w).slabs += 1;
-    export_finish(w, ref_, slab, c"surface".as_ptr().cast_mut());
-    write_design(w, ref_, PlanRef::from_raw(slab), SLAB_DESIGN);
-    let width: f64 = num(edge, c"width".as_ptr().cast_mut());
-    let extra: f64 = num(edge, c"depth".as_ptr().cast_mut()) - depth;
-    let offset: f64 = num(edge, c"offset".as_ptr().cast_mut());
-    if width > 0.0f64 && extra > 0.001f64 {
-        let outer = inset_ring(&q, -offset);
-        let cut: Option<i32> = match inset_ring(&q, width - offset) {
-            Some(inner) => Some(line(w, &inner, true)),
-            None => None,
-        };
-        let footing: i32 = concrete_body(w, outer.as_deref().unwrap_or(&q), cut.as_slice(), extra);
-        let base: i32 = local(w, pl, v(0.0f64, 0.0f64), -extra, v(1.0f64, 0.0f64));
-        let item: i32 = product(
-            w,
-            c"IFCFOOTING".as_ptr().cast_mut(),
-            id(slab),
-            null_mut::<i8>(),
-            c"Thickened edge".as_ptr().cast_mut(),
-            c"Slab edge".as_ptr().cast_mut(),
-            base,
-            footing,
-            null_mut::<i8>(),
+
+    fn slab(&mut self, parts: &mut Refs, storey: &Storey<'a>, slab: PlanRef<'a>) {
+        let outline = slab.field(c"pts");
+        if slab.flag(c"hole") || outline.count() < 3 {
+            return;
+        }
+        if outline.count() > 2048 {
+            self.file.failed = true;
+            return;
+        }
+        let depth = clamp(slab.number(c"thickness", 4.0), 0.01, 12000.0);
+        let q = outline_points(outline);
+        let holes: Refs = slab_openings(self.source.drawing, slab)
+            .map(|hole| self.polyline(&outline_points(hole), true))
+            .collect();
+        let shape = self.concrete(&q, &holes, depth);
+        let placement = self.raise(storey.placement, slab.num(c"top") - depth);
+        let item = self.product(
+            Product {
+                guid: saved_guid(slab, c"ifcGuid"),
+                name: c"Concrete slab",
+                kind: c"Slab",
+                tag: slab.id(),
+                ..Product::new(c"IFCSLAB", slab.id(), placement, Some(shape))
+            },
+            format_args!(",.BASESLAB."),
         );
-        fputs(c",.STRIP_FOOTING.);\n".as_ptr().cast_mut(), (*w).file);
-        let mut elements: Refs = Refs::new();
-        elements.push(item);
-        group(w, ref_, &mut elements, false);
+        parts.push(item);
+        self.totals.slabs += 1;
+        self.surface_finish(item, slab, c"surface");
+        self.describe(item, slab, SLAB_DESIGN);
+        let edge = slab.field(c"footing");
+        let width = edge.num(c"width");
+        let extra = edge.num(c"depth") - depth;
+        let offset = edge.num(c"offset");
+        if width <= 0.0 || extra <= 0.001 {
+            return;
+        }
+        // The thickened edge is a ring under the slab, or a full pad if the
+        // slab is too small to leave a middle.
+        let outer = inset_ring(&q, -offset);
+        let cut = inset_ring(&q, width - offset).map(|inner| self.polyline(&inner, true));
+        let shape = self.concrete(outer.as_deref().unwrap_or(&q), cut.as_slice(), extra);
+        let placement = self.raise(placement, -extra);
+        let footing = self.product(
+            Product {
+                name: c"Thickened edge",
+                kind: c"Slab edge",
+                ..Product::new(c"IFCFOOTING", slab.id(), placement, Some(shape))
+            },
+            format_args!(",.STRIP_FOOTING."),
+        );
+        self.aggregate(item, &[footing]);
     }
-}
 
-unsafe fn export_foundations(w: *mut Writer, parts: &mut Refs, l: *mut Json) {
-    if !include_part(w, c"foundations".as_ptr().cast_mut()) {
-        return;
+    fn pier(&mut self, parts: &mut Refs, storey: &Storey<'a>, pier: PlanRef<'a>) {
+        let square = pier.is(c"shape", c"square");
+        let (tall, wide, name) = if square {
+            (8.0, 24.0, c"Square pad")
+        } else {
+            (24.0, 12.0, c"Round pier")
+        };
+        let height = clamp(pier.number(c"height", tall), 0.01, 12000.0);
+        let width = clamp(pier.number(c"width", wide), 0.1, 12000.0);
+        let placement = self.local(
+            Some(storey.placement),
+            pier.xy(),
+            pier.num(c"top") - height,
+            rotate(EAST, pier.num(c"rotation")),
+        );
+        let profile = if square {
+            let side = meters(width);
+            self.file.record(
+                c"IFCRECTANGLEPROFILEDEF",
+                format_args!(".AREA.,$,$,{side},{side}"),
+            )
+        } else {
+            let radius = Fixed::<10>((width * 0.0254) * 0.5);
+            self.file
+                .record(c"IFCCIRCLEPROFILEDEF", format_args!(".AREA.,$,$,{radius}"))
+        };
+        let shape = self.extrusion(profile, height, 0.0, Some(Finish::Floor));
+        let item = self.product(
+            Product {
+                guid: saved_guid(pier, c"ifcGuid"),
+                name,
+                tag: pier.id(),
+                ..Product::new(c"IFCFOOTING", pier.id(), placement, Some(shape))
+            },
+            format_args!(",.PAD_FOOTING."),
+        );
+        parts.push(item);
+        self.totals.piers += 1;
+        self.surface_finish(item, pier, c"body");
     }
-    let slabs: *mut Json = get(plan(), c"slabs".as_ptr().cast_mut());
-    let piers: *mut Json = get(plan(), c"piers".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(slabs) {
-            {
-                let o: *mut Json = at(slabs, i);
-                if (*w).failed {
-                    return;
-                }
-                if is(o, c"levelId".as_ptr().cast_mut(), id(l)) {
-                    export_slab(w, parts, o);
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(piers) {
-            {
-                let o: *mut Json = at(piers, i);
-                if (*w).failed {
-                    return;
-                }
-                if !is(o, c"levelId".as_ptr().cast_mut(), id(l)) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let square: bool = is(
-                    o,
-                    c"shape".as_ptr().cast_mut(),
-                    c"square".as_ptr().cast_mut(),
-                );
-                let height: f64 = clamp(
-                    number(
-                        o,
-                        c"height".as_ptr().cast_mut(),
-                        (if (square as i32) != 0 { 8 } else { 24 }) as f64,
-                    ),
-                    0.01f64,
-                    12000.0f64,
-                );
-                let width: f64 = clamp(
-                    number(
-                        o,
-                        c"width".as_ptr().cast_mut(),
-                        (if (square as i32) != 0 { 24 } else { 12 }) as f64,
-                    ),
-                    0.1f64,
-                    12000.0f64,
-                );
-                let pl: i32 = local(
-                    w,
-                    (*w).floor,
-                    xy(o),
-                    num(o, c"top".as_ptr().cast_mut()) - height,
-                    rotate(v(1.0f64, 0.0f64), num(o, c"rotation".as_ptr().cast_mut())),
-                );
-                let profile: i32 = if (square as i32) != 0 {
-                    entity!(
-                        w,
-                        c"IFCRECTANGLEPROFILEDEF".as_ptr().cast_mut(),
-                        c".AREA.,$,$,%.10f,%.10f".as_ptr().cast_mut(),
-                        (width * 0.0254f64),
-                        (width * 0.0254f64)
-                    )
-                } else {
-                    entity!(
-                        w,
-                        c"IFCCIRCLEPROFILEDEF".as_ptr().cast_mut(),
-                        c".AREA.,$,$,%.10f".as_ptr().cast_mut(),
-                        ((width * 0.0254f64) * 0.5f64)
-                    )
-                };
-                let ref_: i32 = product(
-                    w,
-                    c"IFCFOOTING".as_ptr().cast_mut(),
-                    id(o),
-                    text(o, c"ifcGuid".as_ptr().cast_mut()),
-                    if (square as i32) != 0 {
-                        c"Square pad".as_ptr().cast_mut()
-                    } else {
-                        c"Round pier".as_ptr().cast_mut()
-                    },
-                    null_mut::<i8>(),
-                    pl,
-                    concrete_prism(w, profile, height),
-                    id(o),
-                );
-                fputs(c",.PAD_FOOTING.);\n".as_ptr().cast_mut(), (*w).file);
-                parts.push(ref_);
-                (*w).piers += 1;
-                export_finish(w, ref_, o, c"body".as_ptr().cast_mut());
-            }
-            i += 1;
-        }
-    }
-}
 
-unsafe fn export_parts(w: *mut Writer, parts: &mut Refs, l: *mut Json) {
-    let beams: *mut Json = get(plan(), c"beams".as_ptr().cast_mut());
-    let items: *mut Json = get(plan(), c"objects".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(beams) {
-            {
-                let o: *mut Json = at(beams, i);
-                if (*w).failed {
-                    return;
-                }
-                if !is(o, c"levelId".as_ptr().cast_mut(), id(l)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let width: f64 = num(o, c"width".as_ptr().cast_mut());
-                let h: f64 = num(o, c"depth".as_ptr().cast_mut());
-                let len: f64 = length(vec(o));
-                if width <= 0.0f64 || h <= 0.0f64 || len <= 0.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let pl: i32 = local(
-                    w,
-                    (*w).floor,
-                    pt(o, c"a".as_ptr().cast_mut()),
-                    number(
-                        o,
-                        c"top".as_ptr().cast_mut(),
-                        num(l, c"height".as_ptr().cast_mut()),
-                    ) - h,
-                    unit(vec(o)),
-                );
-                let ref_: i32 = product(
-                    w,
-                    c"IFCBEAM".as_ptr().cast_mut(),
-                    id(o),
-                    text(o, c"ifcGuid".as_ptr().cast_mut()),
-                    c"Beam".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                    pl,
-                    box_(w, 0.0f64, len, width, h, IS_EQUIPMENT),
-                    id(o),
-                );
-                fputs(c",.BEAM.);\n".as_ptr().cast_mut(), (*w).file);
-                parts.push(ref_);
+    fn foundations(&mut self, parts: &mut Refs, storey: &Storey<'a>) {
+        if !self.source.includes(c"foundations") {
+            return;
+        }
+        let drawing = self.source.drawing;
+        for slab in drawing.field(c"slabs").children() {
+            if self.file.failed {
+                return;
             }
-            i += 1;
+            if storey.holds(slab) {
+                self.slab(parts, storey, slab);
+            }
+        }
+        for pier in drawing.field(c"piers").children() {
+            if self.file.failed {
+                return;
+            }
+            if storey.holds(pier) {
+                self.pier(parts, storey, pier);
+            }
         }
     }
-    if !include_part(w, c"objects".as_ptr().cast_mut()) {
-        return;
+
+    fn beam(&mut self, parts: &mut Refs, storey: &Storey<'a>, beam: PlanRef<'a>) {
+        let width = beam.num(c"width");
+        let height = beam.num(c"depth");
+        let long = length(beam.direction());
+        if width <= 0.0 || height <= 0.0 || long <= 0.0 {
+            return;
+        }
+        let top = beam.number(c"top", storey.level.num(c"height"));
+        let placement = self.local(
+            Some(storey.placement),
+            beam.point(c"a"),
+            top - height,
+            unit(beam.direction()),
+        );
+        let shape = self.block(0.0, long, width, height, Some(Finish::Equipment));
+        parts.push(self.product(
+            Product {
+                guid: saved_guid(beam, c"ifcGuid"),
+                name: c"Beam",
+                tag: beam.id(),
+                ..Product::new(c"IFCBEAM", beam.id(), placement, Some(shape))
+            },
+            format_args!(",.BEAM."),
+        ));
     }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(items) {
-            {
-                let o: *mut Json = at(items, i);
-                if (*w).failed {
-                    return;
-                }
-                if !is(o, c"levelId".as_ptr().cast_mut(), id(l)) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let width: f64 = num(o, c"width".as_ptr().cast_mut());
-                let d: f64 = num(o, c"depth".as_ptr().cast_mut());
-                let h: f64 = num(o, c"height".as_ptr().cast_mut());
-                if width <= 0.0f64 || d <= 0.0f64 || h <= 0.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let def: *mut Json = definition(scene_library(), o);
-                let category: *mut i8 = text(def, c"category".as_ptr().cast_mut());
-                let name: *mut i8 = if (*text(o, c"label".as_ptr().cast_mut()) as i32) != 0 {
-                    text(o, c"label".as_ptr().cast_mut())
-                } else {
-                    text(def, c"name".as_ptr().cast_mut())
-                };
-                let catalog_name = c_bytes(text(def, c"name".as_ptr().cast_mut()));
-                let cls = object_class(
-                    c_bytes(category),
-                    if catalog_name.is_empty() {
-                        c_bytes(name)
-                    } else {
-                        catalog_name
-                    },
-                );
-                if cls.entity == c"IFCGEOGRAPHICELEMENT" {
-                    i += 1;
-                    continue 'cycle2;
-                }
-                let kind = if cls.entity.to_bytes().starts_with(b"IFCFURN") {
-                    IS_OBJECT
-                } else if cls.entity == c"IFCSANITARYTERMINAL" || cls.entity == c"IFCLIGHTFIXTURE" {
-                    IS_FIXTURE
-                } else {
-                    IS_EQUIPMENT
-                };
-                let pl: i32 = local(
-                    w,
-                    (*w).floor,
-                    xy(o),
-                    num(o, c"elevation".as_ptr().cast_mut()),
-                    rotate(v(1.0f64, 0.0f64), num(o, c"rotation".as_ptr().cast_mut())),
-                );
-                let ref_: i32 = product(
-                    w,
-                    cls.entity.as_ptr().cast_mut(),
-                    id(o),
-                    text(o, c"ifcGuid".as_ptr().cast_mut()),
-                    if (*name as i32) != 0 {
-                        name
-                    } else {
-                        c"Object".as_ptr().cast_mut()
-                    },
-                    category,
-                    pl,
-                    box_(w, (-width) / 2.0f64, width, d, h, kind),
-                    text(o, c"catalogId".as_ptr().cast_mut()),
-                );
-                if let Some(kind) = cls.kind {
-                    fprintf((*w).file, c",.%s.".as_ptr().cast_mut(), kind.as_ptr());
-                }
-                fputs(c");\n".as_ptr().cast_mut(), (*w).file);
-                parts.push(ref_);
-                (*w).objects += 1;
+
+    /// Write an object from the catalog as a box. Plants belong to the site.
+    fn object(&mut self, parts: &mut Refs, storey: &Storey<'a>, object: PlanRef<'a>) {
+        let width = object.num(c"width");
+        let depth = object.num(c"depth");
+        let height = object.num(c"height");
+        if width <= 0.0 || depth <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let entry = catalog_definition(self.source.library, object);
+        let category = entry.text(c"category");
+        let catalog_name = entry.text(c"name");
+        let name = text_or(object.text(c"label"), catalog_name);
+        let class = object_class(category.to_bytes(), text_or(catalog_name, name).to_bytes());
+        let finish = match class.entity.to_bytes() {
+            b"IFCGEOGRAPHICELEMENT" => return,
+            b"IFCSANITARYTERMINAL" | b"IFCLIGHTFIXTURE" => Finish::Fixture,
+            entity if entity.starts_with(b"IFCFURN") => Finish::Furnishing,
+            _ => Finish::Equipment,
+        };
+        let placement = self.local(
+            Some(storey.placement),
+            object.xy(),
+            object.num(c"elevation"),
+            rotate(EAST, object.num(c"rotation")),
+        );
+        let shape = self.block(-width / 2.0, width, depth, height, Some(finish));
+        // Plain furniture has no predefined type.
+        let kind = class
+            .kind
+            .map(|kind| format!(",.{}.", kind.to_string_lossy()))
+            .unwrap_or_default();
+        parts.push(self.product(
+            Product {
+                guid: saved_guid(object, c"ifcGuid"),
+                name: text_or(name, c"Object"),
+                kind: category,
+                tag: object.text(c"catalogId"),
+                ..Product::new(class.entity, object.id(), placement, Some(shape))
+            },
+            format_args!("{kind}"),
+        ));
+        self.totals.objects += 1;
+    }
+
+    fn contents(&mut self, parts: &mut Refs, storey: &Storey<'a>) {
+        let drawing = self.source.drawing;
+        for beam in drawing.field(c"beams").children() {
+            if self.file.failed {
+                return;
             }
-            i += 1;
+            if storey.holds(beam) {
+                self.beam(parts, storey, beam);
+            }
+        }
+        if !self.source.includes(c"objects") {
+            return;
+        }
+        for object in drawing.field(c"objects").children() {
+            if self.file.failed {
+                return;
+            }
+            if storey.holds(object) {
+                self.object(parts, storey, object);
+            }
         }
     }
 }
@@ -4061,54 +3292,6 @@ impl Tessellation {
             self.faces.push([a, b, c].map(|i| i as i32 + 1));
         }
     }
-}
-
-unsafe fn faceset(w: *mut Writer, t: &Tessellation, closed: bool, kind: i32) -> i32 {
-    if _ftelli64((*w).file) > ((32u32 * 1024u32 * 1024u32) as i64) {
-        (*w).failed = true;
-    }
-    if t.faces.is_empty() || (*w).failed {
-        return 0;
-    }
-    let f: *mut c_void = (*w).file;
-    let comma = |i: usize| if i != 0 { c"," } else { c"" }.as_ptr().cast_mut();
-    let vertex: i32 = begin_entity(w, c"IFCCARTESIANPOINTLIST3D".as_ptr().cast_mut());
-    fputc(40, f);
-    for (i, p) in t.points.iter().enumerate() {
-        fprintf(
-            f,
-            c"%s(%.10f,%.10f,%.10f)".as_ptr().cast_mut(),
-            comma(i),
-            p.x * 0.0254f64,
-            p.y * 0.0254f64,
-            p.z * 0.0254f64,
-        );
-    }
-    fputs(c"));\n".as_ptr().cast_mut(), f);
-    let item: i32 = begin_entity(w, c"IFCTRIANGULATEDFACESET".as_ptr().cast_mut());
-    fprintf(
-        f,
-        c"#%d,$,.%c.,(".as_ptr().cast_mut(),
-        vertex,
-        if closed { 84 } else { 70 },
-    );
-    for (i, &[a, b, c]) in t.faces.iter().enumerate() {
-        fprintf(f, c"%s(%d,%d,%d)".as_ptr().cast_mut(), comma(i), a, b, c);
-    }
-    fputs(c"),$);\n".as_ptr().cast_mut(), f);
-    style_item(w, item, kind);
-    return item;
-}
-
-unsafe fn ground_mesh(w: *mut Writer, field: Option<TerrainView<'_>>) -> i32 {
-    let Some(field) = field else {
-        return 0;
-    };
-    if field.perimeter.count() < 3 || !field.bounds.valid {
-        return 0;
-    }
-    let t = grid_mesh(field.bounds, |p| field.inside(p), |p| field.site_height(p));
-    unsafe { faceset(w, &t, false, IS_GROUND) }
 }
 
 /// Cover a box with triangles, keeping those whose middle is `inside`. Points
@@ -4156,87 +3339,6 @@ fn grid_mesh(area: Bounds, inside: impl Fn(V) -> bool, height: impl Fn(V) -> f64
     t
 }
 
-unsafe fn site_shape_ifc(w: *mut Writer, field: Option<TerrainView<'_>>) -> i32 {
-    let mut reps: [i32; 2] = [0; 2];
-    let mut n: i32 = 0;
-    let terrain: i32 = ground_mesh(w, field);
-    if terrain != 0 {
-        reps[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = representation(
-            w,
-            (*w).body_ctx,
-            c"Body".as_ptr().cast_mut(),
-            c"Tessellation".as_ptr().cast_mut(),
-            &[terrain],
-        );
-    }
-    let lines: *mut Json = get(plan(), c"propertyLines".as_ptr().cast_mut());
-    let mut curves: Refs = Refs::new();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(lines) {
-            {
-                let o: *mut Json = at(lines, i);
-                let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                if (*w).failed {
-                    break 'cycle1;
-                }
-                if count(pts) < 2 || count(pts) > MAX_POINTS {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let closed = flag(o, c"closed".as_ptr().cast_mut()) && count(pts) >= 3;
-                curves.push(line(w, &ring_points(pts), closed));
-            }
-            i += 1;
-        }
-    }
-    if !curves.is_empty() {
-        reps[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = representation(
-            w,
-            (*w).footprint_ctx,
-            c"FootPrint".as_ptr().cast_mut(),
-            c"Curve2D".as_ptr().cast_mut(),
-            &curves,
-        );
-    }
-    if n == 0 {
-        return 0;
-    }
-    let shape0: i32 = begin_entity(w, c"IFCPRODUCTDEFINITIONSHAPE".as_ptr().cast_mut());
-    fputs(c"'Site',$,".as_ptr().cast_mut(), (*w).file);
-    write_refs((*w).file, &reps[..n as usize]);
-    fputs(c");\n".as_ptr().cast_mut(), (*w).file);
-    return shape0;
-}
-
-unsafe fn plant_crown(
-    w: *mut Writer,
-    rx: f64,
-    ry: f64,
-    height: f64,
-    tree: bool,
-    palm: bool,
-) -> i32 {
-    let z: f64 = if palm {
-        0.86f64
-    } else if tree {
-        0.625f64
-    } else {
-        0.5f64
-    };
-    return faceset(w, &crown_mesh(rx, ry, height, z), true, IS_LEAVES);
-}
-
 /// An ellipsoid that reaches up to `height`, with its middle at `z` of it.
 fn crown_mesh(rx: f64, ry: f64, height: f64, z: f64) -> Tessellation {
     const SEG: usize = 12;
@@ -4279,10 +3381,6 @@ fn crown_mesh(rx: f64, ry: f64, height: f64, z: f64) -> Tessellation {
     t
 }
 
-unsafe fn plant_trunk(w: *mut Writer, radius: f64, height: f64) -> i32 {
-    return faceset(w, &trunk_mesh(radius, height), true, IS_TRUNK);
-}
-
 fn trunk_mesh(radius: f64, height: f64) -> Tessellation {
     const SEG: usize = 8;
     let mut t = Tessellation::new(SEG * 2, 4 * SEG - 4);
@@ -4306,29 +3404,6 @@ fn trunk_mesh(radius: f64, height: f64) -> Tessellation {
         }
     }
     t
-}
-
-unsafe fn paving_solid(
-    w: *mut Writer,
-    o: *mut Json,
-    field: Option<TerrainView<'_>>,
-    grade: f64,
-) -> i32 {
-    let mut q = paving_points(PlanRef::from_raw(o));
-    if !(3..=MAX_POINTS as usize).contains(&q.len()) {
-        return 0;
-    }
-    q.dedup_by(|p, last| dist(*last, *p) <= 0.0001f64);
-    if q.len() > 2 && dist(q[0], q[q.len() - 1]) < 0.0001f64 {
-        q.pop();
-    }
-    if q.len() < 3 {
-        return 0;
-    }
-    let depth: f64 = fmax(1.0f64, number(o, c"thickness".as_ptr().cast_mut(), 4.0f64));
-    let item = PlanRef::from_raw(o);
-    let t = paving_mesh(&q, depth, |p| paved_surface(field, item, p, grade));
-    return faceset(w, &t, true, IS_PAVING);
 }
 
 /// Clip convex ears in plan space, then drape both sides over the grade.
@@ -4402,865 +3477,595 @@ fn paving_mesh(q: &[V], depth: f64, height: impl Fn(V) -> f64) -> Tessellation {
     t
 }
 
-unsafe fn export_site(w: *mut Writer, field: Option<TerrainView<'_>>) {
-    let p: *mut Json = plan();
-    let site: *mut Json = get(scene_library().data, c"site".as_ptr().cast_mut());
-    let paved: *mut Json = get(p, c"paved".as_ptr().cast_mut());
-    let fences: *mut Json = get(p, c"fences".as_ptr().cast_mut());
-    let items: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let grade: f64 = grade_height(p);
-    let mut parts: Refs = Refs::new();
-    let zero: V = V::default();
-    let east: V = v(1.0f64, 0.0f64);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(paved) {
-            {
-                if (*w).failed {
-                    break 'cycle1;
-                }
-                let o: *mut Json = at(paved, i);
-                let item: i32 = paving_solid(w, o, field, grade);
-                if item == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut name: *mut i8 = text(o, c"label".as_ptr().cast_mut());
-                if (*name) == 0 {
-                    name = text(
-                        get(
-                            get(site, c"paved".as_ptr().cast_mut()),
-                            text(o, c"kind".as_ptr().cast_mut()),
-                        ),
-                        c"label".as_ptr().cast_mut(),
-                    );
-                }
-                let pl: i32 = local(w, (*w).site_pl, zero, 0.0f64, east);
-                let slab: i32 = product(
-                    w,
-                    c"IFCSLAB".as_ptr().cast_mut(),
-                    id(o),
-                    text(o, c"ifcGuid".as_ptr().cast_mut()),
-                    if (*name as i32) != 0 {
-                        name
-                    } else {
-                        c"Paving".as_ptr().cast_mut()
-                    },
-                    c"PAVING".as_ptr().cast_mut(),
-                    pl,
-                    body_items(w, &[item], c"Tessellation".as_ptr().cast_mut()),
-                    id(o),
-                );
-                fputs(c",.USERDEFINED.);\n".as_ptr().cast_mut(), (*w).file);
-                parts.push(slab);
-                write_design(w, slab, PlanRef::from_raw(o), PAVING_DESIGN);
-                (*w).paving += 1;
-            }
-            i += 1;
+#[forbid(unsafe_code)]
+impl<'a> Writer<'a> {
+    /// Write a mesh. `None` if it has no faces or the file is already full.
+    fn faceset(&mut self, mesh: &Tessellation, closed: bool, finish: Finish) -> Option<Instance> {
+        self.file.check_size();
+        if mesh.faces.is_empty() || self.file.failed {
+            return None;
         }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(fences) {
-            {
-                if (*w).failed {
-                    break 'cycle2;
-                }
-                let o: *mut Json = at(fences, i);
-                let fence = PlanRef::from_raw(o);
-                let closed = fence.flag(c"closed");
-                let path = path_points(fence, closed);
-                let mut solids = Refs::new();
-                let h = fence.number(c"height", 72.);
-                let thick = if matches!(
-                    fence.text(c"style").to_bytes(),
-                    b"chain-link" | b"wrought-iron"
-                ) {
-                    1.
-                } else {
-                    1.5
-                };
-                let edges = if closed {
-                    path.len()
-                } else {
-                    path.len().saturating_sub(1)
-                };
-                for (&a, &b) in path.iter().zip(path.iter().cycle().skip(1)).take(edges) {
-                    if (*w).failed {
-                        break;
-                    }
-                    let panel = rail_solid(
-                        w,
-                        a,
-                        b,
-                        field.map_or(grade, |g| g.site_height(a)),
-                        field.map_or(grade, |g| g.site_height(b)),
-                        h,
-                        thick,
-                        IS_FENCE,
-                    );
-                    if panel != 0 {
-                        solids.push(panel);
-                    }
-                }
-                if solids.is_empty() {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let label0: *mut i8 = text(
-                    get(
-                        get(site, c"styles".as_ptr().cast_mut()),
-                        text(o, c"style".as_ptr().cast_mut()),
-                    ),
-                    c"label".as_ptr().cast_mut(),
-                );
-                let mut name: [i8; 256] = [0; 256];
-                format_utf8!(
-                    ((&raw mut name) as *mut i8),
-                    size_of::<[i8; 256]>(),
-                    c"%.220s Fence".as_ptr().cast_mut(),
-                    (if (((*label0) as i32) != 0) {
-                        label0
-                    } else {
-                        c"Site".as_ptr().cast_mut()
-                    })
-                );
-                let pl: i32 = local(w, (*w).site_pl, zero, 0.0f64, east);
-                let ref_: i32 = product(
-                    w,
-                    c"IFCRAILING".as_ptr().cast_mut(),
-                    id(o),
-                    text(o, c"ifcGuid".as_ptr().cast_mut()),
-                    &raw mut name as *mut i8,
-                    c"FENCE".as_ptr().cast_mut(),
-                    pl,
-                    body_items(w, &solids, c"Brep".as_ptr().cast_mut()),
-                    id(o),
-                );
-                fputs(c",.USERDEFINED.);\n".as_ptr().cast_mut(), (*w).file);
-                parts.push(ref_);
-                write_design(w, ref_, PlanRef::from_raw(o), FENCE_DESIGN);
-                (*w).fences += 1;
-            }
-            i += 1;
-        }
-    }
-    let site0: *mut Json = site_floor(p);
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < count(items) {
-            {
-                if (*w).failed {
-                    break 'cycle4;
-                }
-                let o: *mut Json = at(items, i);
-                let def: *mut Json = definition(scene_library(), o);
-                let category: *mut i8 = text(def, c"category".as_ptr().cast_mut());
-                if _strnicmp(category, c"Plants".as_ptr().cast_mut(), 6usize) != 0 {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let width: f64 = num(o, c"width".as_ptr().cast_mut());
-                let d: f64 = num(o, c"depth".as_ptr().cast_mut());
-                let h: f64 = num(o, c"height".as_ptr().cast_mut());
-                if width <= 0.0f64 || d <= 0.0f64 || h <= 0.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let tree: bool = has_term(category, c"trees".as_ptr().cast_mut());
-                let palm: bool = has_term(category, c"palm".as_ptr().cast_mut());
-                let l: *mut Json = find_id(
-                    get(p, c"levels".as_ptr().cast_mut()),
-                    text(o, c"levelId".as_ptr().cast_mut()),
-                );
-                let ground: bool = l == site0
-                    && (option(
-                        get(o, c"props".as_ptr().cast_mut()),
-                        c"followTerrain".as_ptr().cast_mut(),
-                        true,
-                    ) as i32)
-                        != 0;
-                let z: f64 = if (ground as i32) != 0 {
-                    field.map_or(grade, |g| g.site_height(xy(o)))
-                } else {
-                    (num(l, c"elevation".as_ptr().cast_mut())
-                        + num(o, c"elevation".as_ptr().cast_mut()))
-                };
-                let mut list: [i32; 2] = [0; 2];
-                let mut n: i32 = 0;
-                if (tree as i32) != 0 || (palm as i32) != 0 {
-                    list[{
-                        let old = n;
-                        n += 1;
-                        old
-                    } as usize] = plant_trunk(
-                        w,
-                        fmax(
-                            1.5f64,
-                            fmin(width, d)
-                                * (if (palm as i32) != 0 {
-                                    0.025f64
-                                } else {
-                                    0.035f64
-                                }),
-                        ),
-                        h * (if (palm as i32) != 0 { 0.8f64 } else { 0.45f64 }),
-                    );
-                }
-                list[{
-                    let old = n;
-                    n += 1;
-                    old
-                } as usize] = plant_crown(w, width * 0.5f64, d * 0.5f64, h, tree, palm);
-                let pl: i32 = local(
-                    w,
-                    (*w).site_pl,
-                    xy(o),
-                    z,
-                    rotate(east, num(o, c"rotation".as_ptr().cast_mut())),
-                );
-                let name: *mut i8 = if (*text(o, c"label".as_ptr().cast_mut()) as i32) != 0 {
-                    text(o, c"label".as_ptr().cast_mut())
-                } else {
-                    text(def, c"name".as_ptr().cast_mut())
-                };
-                let ref_: i32 = product(
-                    w,
-                    c"IFCGEOGRAPHICELEMENT".as_ptr().cast_mut(),
-                    id(o),
-                    text(o, c"ifcGuid".as_ptr().cast_mut()),
-                    name,
-                    category,
-                    pl,
-                    body_items(w, &list[..n as usize], c"Tessellation".as_ptr().cast_mut()),
-                    text(o, c"catalogId".as_ptr().cast_mut()),
-                );
-                fputs(c",.NOTDEFINED.);\n".as_ptr().cast_mut(), (*w).file);
-                parts.push(ref_);
-                (*w).plants += 1;
-            }
-            i += 1;
-        }
-    }
-    group(w, (*w).site, &mut parts, true);
-}
-
-unsafe fn ifc_header(w: *mut Writer, filename: *mut i8) {
-    let f: *mut c_void = (*w).file;
-    let o: *mut Json = (*w).options;
-    let mut t: _SYSTEMTIME = _SYSTEMTIME::default();
-    GetSystemTime(&raw mut t);
-    let author: *mut i8 = text(o, c"author".as_ptr().cast_mut());
-    let org: *mut i8 = text(o, c"organization".as_ptr().cast_mut());
-    fputs(c"ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');\nFILE_NAME(".as_ptr().cast_mut(), f);
-    quoted(
-        f,
-        if (*filename as i32) != 0 {
-            filename
-        } else {
-            c"House.ifc".as_ptr().cast_mut()
-        },
-    );
-    fprintf(
-        f,
-        c",'%04u-%02u-%02uT%02u:%02u:%02u',(".as_ptr().cast_mut(),
-        t.wYear as i32,
-        t.wMonth as i32,
-        t.wDay as i32,
-        t.wHour as i32,
-        t.wMinute as i32,
-        t.wSecond as i32,
-    );
-    if (*author) != 0 {
-        quoted(f, author);
-    } else {
-        fputs(c"''".as_ptr().cast_mut(), f);
-    }
-    fputs(c"),(".as_ptr().cast_mut(), f);
-    if (*org) != 0 {
-        quoted(f, org);
-    } else {
-        fputs(c"''".as_ptr().cast_mut(), f);
-    }
-    fputs(
-        c"),'Open Architect 0.1.0','Open Architect','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
-            .as_ptr()
-            .cast_mut(),
-        f,
-    );
-    let person: i32 = begin_entity(w, c"IFCPERSON".as_ptr().cast_mut());
-    fputs(c"$,$,".as_ptr().cast_mut(), f);
-    quoted(
-        f,
-        if (*author as i32) != 0 {
-            author
-        } else {
-            c"Designer".as_ptr().cast_mut()
-        },
-    );
-    fputs(c",$,$,$,$,$);\n".as_ptr().cast_mut(), f);
-    let company: i32 = begin_entity(w, c"IFCORGANIZATION".as_ptr().cast_mut());
-    fputs(c"$,".as_ptr().cast_mut(), f);
-    quoted(
-        f,
-        if (*org as i32) != 0 {
-            org
-        } else {
-            c"Unknown".as_ptr().cast_mut()
-        },
-    );
-    fputs(c",$,$,$);\n".as_ptr().cast_mut(), f);
-    let publisher: i32 = entity!(
-        w,
-        c"IFCORGANIZATION".as_ptr().cast_mut(),
-        c"$,'Open Architect',$,$,$".as_ptr().cast_mut()
-    );
-    let user: i32 = entity!(
-        w,
-        c"IFCPERSONANDORGANIZATION".as_ptr().cast_mut(),
-        c"#%d,#%d,$".as_ptr().cast_mut(),
-        person,
-        company
-    );
-    let tool: i32 = entity!(
-        w,
-        c"IFCAPPLICATION".as_ptr().cast_mut(),
-        c"#%d,'0.1.0','Open Architect','OpenArchitect'"
-            .as_ptr()
-            .cast_mut(),
-        publisher
-    );
-    let timestamp: i64 = time(null_mut::<i64>());
-    (*w).history = entity!(
-        w,
-        c"IFCOWNERHISTORY".as_ptr().cast_mut(),
-        c"#%d,#%d,$,.ADDED.,%lld,#%d,#%d,%lld".as_ptr().cast_mut(),
-        user,
-        tool,
-        timestamp,
-        user,
-        tool,
-        timestamp
-    );
-}
-
-unsafe fn subcontext(w: *mut Writer, name: *mut i8, view: *mut i8) -> i32 {
-    return entity!(
-        w,
-        c"IFCGEOMETRICREPRESENTATIONSUBCONTEXT".as_ptr().cast_mut(),
-        c"'%s','Model',*,*,*,*,#%d,$,.%s.,$".as_ptr().cast_mut(),
-        name,
-        (*w).model,
-        view
-    );
-}
-
-unsafe fn building_model(
-    f: *mut c_void,
-    o: *mut Json,
-    filename: *mut i8,
-    summary: *mut u16,
-) -> bool {
-    let mut w: Writer = Writer {
-        file: f,
-        options: o,
-        materials: node(OBJECT),
-        seed: text(plan(), c"ifcProjectId".as_ptr().cast_mut()),
-        ..Default::default()
-    };
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    let cfg: *mut Json = settings(plan());
-    if (*w.seed) == 0 || strlen(w.seed) > 128usize {
-        w.seed = c"open-3d-house-designer".as_ptr().cast_mut();
-    }
-    ifc_header(&raw mut w, filename);
-    w.vertical = entity!(
-        (&raw mut w),
-        c"IFCDIRECTION".as_ptr().cast_mut(),
-        c"(0.,0.,1.)".as_ptr().cast_mut()
-    );
-    let zero: V = v(0.0f64, 0.0f64);
-    let east: V = v(1.0f64, 0.0f64);
-    w.origin = position(&raw mut w, zero, 0.0f64, east);
-    let a: f64 = (num(cfg, c"northAngle".as_ptr().cast_mut()) * 3.141592653589793f64) / 180.0f64;
-    let north: i32 = entity!(
-        (&raw mut w),
-        c"IFCDIRECTION".as_ptr().cast_mut(),
-        c"(%.12f,%.12f)".as_ptr().cast_mut(),
-        sin(a),
-        cos(a)
-    );
-    w.model = entity!(
-        (&raw mut w),
-        c"IFCGEOMETRICREPRESENTATIONCONTEXT".as_ptr().cast_mut(),
-        c"$,'Model',3,0.00001,#%d,#%d".as_ptr().cast_mut(),
-        (w).origin,
-        north
-    );
-    w.body_ctx = subcontext(
-        &raw mut w,
-        c"Body".as_ptr().cast_mut(),
-        c"MODEL_VIEW".as_ptr().cast_mut(),
-    );
-    w.axis_ctx = subcontext(
-        &raw mut w,
-        c"Axis".as_ptr().cast_mut(),
-        c"GRAPH_VIEW".as_ptr().cast_mut(),
-    );
-    w.footprint_ctx = subcontext(
-        &raw mut w,
-        c"FootPrint".as_ptr().cast_mut(),
-        c"PLAN_VIEW".as_ptr().cast_mut(),
-    );
-    let len: i32 = entity!(
-        (&raw mut w),
-        c"IFCSIUNIT".as_ptr().cast_mut(),
-        c"*,.LENGTHUNIT.,$,.METRE.".as_ptr().cast_mut()
-    );
-    let area: i32 = entity!(
-        (&raw mut w),
-        c"IFCSIUNIT".as_ptr().cast_mut(),
-        c"*,.AREAUNIT.,$,.SQUARE_METRE.".as_ptr().cast_mut()
-    );
-    let vol: i32 = entity!(
-        (&raw mut w),
-        c"IFCSIUNIT".as_ptr().cast_mut(),
-        c"*,.VOLUMEUNIT.,$,.CUBIC_METRE.".as_ptr().cast_mut()
-    );
-    let rad: i32 = entity!(
-        (&raw mut w),
-        c"IFCSIUNIT".as_ptr().cast_mut(),
-        c"*,.PLANEANGLEUNIT.,$,.RADIAN.".as_ptr().cast_mut()
-    );
-    let units0: i32 = entity!(
-        (&raw mut w),
-        c"IFCUNITASSIGNMENT".as_ptr().cast_mut(),
-        c"(#%d,#%d,#%d,#%d)".as_ptr().cast_mut(),
-        len,
-        area,
-        vol,
-        rad
-    );
-    let mut guid: [i8; 23] = [0; 23];
-    let title: *mut i8 = if (*text(o, c"project".as_ptr().cast_mut()) as i32) != 0 {
-        text(o, c"project".as_ptr().cast_mut())
-    } else {
-        c"House".as_ptr().cast_mut()
-    };
-    let project: i32 = root(
-        &raw mut w,
-        c"IFCPROJECT".as_ptr().cast_mut(),
-        c"project".as_ptr().cast_mut(),
-        if (compress_project(w.seed, &raw mut guid as *mut i8) as i32) != 0 {
-            (&raw mut guid as *mut i8)
-        } else {
-            w.seed
-        },
-        title,
-    );
-    fprintf(
-        f,
-        c"$,$,$,(#%d),#%d);\n".as_ptr().cast_mut(),
-        w.model,
-        units0,
-    );
-    let system: i32 = value_property(
-        &raw mut w,
-        c"PlanUnits".as_ptr().cast_mut(),
-        c"IFCLABEL".as_ptr().cast_mut(),
-        if (is(
-            plan(),
-            c"units".as_ptr().cast_mut(),
-            c"metric".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"metric".as_ptr().cast_mut()
-        } else {
-            c"imperial".as_ptr().cast_mut()
-        },
-    );
-    let data: [i32; 2] = [
-        system,
-        entity!(
-            (&raw mut w),
-            c"IFCPROPERTYSINGLEVALUE".as_ptr().cast_mut(),
-            c"'Grade',$,IFCLENGTHMEASURE(%.12f),$".as_ptr().cast_mut(),
-            (number(cfg, c"grade".as_ptr().cast_mut(), grade_height(plan())) * 0.0254f64)
-        ),
-    ];
-    properties(&raw mut w, project, c"O3HD_Plan".as_ptr().cast_mut(), &data);
-    w.site_pl = local(&raw mut w, 0, zero, 0.0f64, east);
-    let site: bool = include_part(&raw mut w, c"site".as_ptr().cast_mut());
-    let held = if site {
-        acquire_terrain(PlanRef::from_raw(plan()))
-    } else {
-        None
-    };
-    let field = held.as_ref().map(TerrainOwner::view);
-    let shape0: i32 = if (site as i32) != 0 {
-        site_shape_ifc(&raw mut w, field)
-    } else {
-        0
-    };
-    w.site = root(
-        &raw mut w,
-        c"IFCSITE".as_ptr().cast_mut(),
-        c"site".as_ptr().cast_mut(),
-        null_mut::<i8>(),
-        if (*text(o, c"siteName".as_ptr().cast_mut()) as i32) != 0 {
-            text(o, c"siteName".as_ptr().cast_mut())
-        } else {
-            c"Site".as_ptr().cast_mut()
-        },
-    );
-    fprintf(f, c"$,#%d,".as_ptr().cast_mut(), w.site_pl);
-    if shape0 != 0 {
-        fprintf(f, c"#%d".as_ptr().cast_mut(), shape0);
-    } else {
-        fputc(36, f);
-    }
-    fputs(c",$,.ELEMENT.,".as_ptr().cast_mut(), f);
-    compound_angle(f, cfg, c"latitude".as_ptr().cast_mut(), 90.0f64);
-    fputc(44, f);
-    compound_angle(f, cfg, c"longitude".as_ptr().cast_mut(), 180.0f64);
-    fputs(c",0.,$,$);\n".as_ptr().cast_mut(), f);
-    if field.is_some() {
-        write_design(
-            &raw mut w,
-            w.site,
-            PlanRef::from_raw(plan()).field(c"terrain"),
-            TERRAIN_DESIGN,
+        let points: Vec<_> = mesh.points.iter().copied().map(Point).collect();
+        let points = List(&points);
+        let points = self
+            .file
+            .record(c"IFCCARTESIANPOINTLIST3D", format_args!("{points}"));
+        let faces: Vec<_> = mesh.faces.iter().map(|face| List(face)).collect();
+        let faces = List(&faces);
+        let closed = if closed { 'T' } else { 'F' };
+        let item = self.file.record(
+            c"IFCTRIANGULATEDFACESET",
+            format_args!("{points},$,.{closed}.,{faces},$"),
         );
+        self.paint(item, finish);
+        Some(item)
     }
-    let buildingpl: i32 = local(&raw mut w, w.site_pl, zero, 0.0f64, east);
-    let building: i32 = root(
-        &raw mut w,
-        c"IFCBUILDING".as_ptr().cast_mut(),
-        c"building".as_ptr().cast_mut(),
-        null_mut::<i8>(),
-        if (*text(o, c"buildingName".as_ptr().cast_mut()) as i32) != 0 {
-            text(o, c"buildingName".as_ptr().cast_mut())
-        } else {
-            title
-        },
-    );
-    fprintf(
-        f,
-        c"$,#%d,$,$,.ELEMENT.,$,$,$);\n".as_ptr().cast_mut(),
-        buildingpl,
-    );
-    let mut list: Refs = Refs::new();
-    list.push(w.site);
-    group(&raw mut w, project, &mut list, false);
-    list.push(building);
-    group(&raw mut w, w.site, &mut list, false);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            {
-                let l: *mut Json = at(levels, i);
-                w.level_index = i;
-                let z: f64 = num(l, c"elevation".as_ptr().cast_mut());
-                w.floor = local(&raw mut w, buildingpl, zero, z, east);
-                w.storey = root(
-                    &raw mut w,
-                    c"IFCBUILDINGSTOREY".as_ptr().cast_mut(),
-                    id(l),
-                    text(l, c"ifcGuid".as_ptr().cast_mut()),
-                    text(l, c"name".as_ptr().cast_mut()),
-                );
-                fprintf(
-                    f,
-                    c"$,#%d,$,$,.ELEMENT.,%.10f);\n".as_ptr().cast_mut(),
-                    w.floor,
-                    z * 0.0254f64,
-                );
-                let above: *mut Json = at(levels, i + 1);
-                let gross: f64 = if !above.is_null() {
-                    (num(above, c"elevation".as_ptr().cast_mut()) - z)
-                } else {
-                    (num(l, c"height".as_ptr().cast_mut())
-                        + num(l, c"floorThickness".as_ptr().cast_mut()))
-                };
-                let quantities: [i32; 2] = [
-                    entity!(
-                        (&raw mut w),
-                        c"IFCQUANTITYLENGTH".as_ptr().cast_mut(),
-                        c"'GrossHeight',$,$,%.10f,$".as_ptr().cast_mut(),
-                        (gross * 0.0254f64)
-                    ),
-                    entity!(
-                        (&raw mut w),
-                        c"IFCQUANTITYLENGTH".as_ptr().cast_mut(),
-                        c"'NetHeight',$,$,%.10f,$".as_ptr().cast_mut(),
-                        (num(l, c"height".as_ptr().cast_mut()) * 0.0254f64)
-                    ),
-                ];
-                let qty: i32 = root(
-                    &raw mut w,
-                    c"IFCELEMENTQUANTITY".as_ptr().cast_mut(),
-                    id(l),
-                    null_mut::<i8>(),
-                    c"Qto_BuildingStoreyBaseQuantities".as_ptr().cast_mut(),
-                );
-                fputs(c"$,".as_ptr().cast_mut(), f);
-                write_refs(f, &quantities);
-                fputs(c");\n".as_ptr().cast_mut(), f);
-                root(
-                    &raw mut w,
-                    c"IFCRELDEFINESBYPROPERTIES".as_ptr().cast_mut(),
-                    id(l),
-                    null_mut::<i8>(),
-                    null_mut::<i8>(),
-                );
-                fprintf(f, c"(#%d),#%d);\n".as_ptr().cast_mut(), w.storey, qty);
-                list.push(w.storey);
-                let mut parts: Refs = Refs::new();
-                let mut rooms: Faces = detect(plan(), id(l));
-                export_walls(&raw mut w, &mut parts, l, &raw mut rooms);
-                export_rooms(&raw mut w, &mut parts, l, &raw mut rooms);
-                export_decks(&raw mut w, &mut parts, l, &raw mut rooms);
-                free_faces(&raw mut rooms);
-                export_foundations(&raw mut w, &mut parts, l);
-                export_parts(&raw mut w, &mut parts, l);
-                export_roofs(&raw mut w, &mut parts, l);
-                export_stairs(&raw mut w, &mut parts, l);
-                group(&raw mut w, w.storey, &mut parts, true);
-                if w.failed {
-                    break 'cycle1;
-                }
+
+    /// The ground surface and the property lines, if there are any.
+    fn site_shape(&mut self) -> Option<Instance> {
+        let mut views = Refs::with_capacity(2);
+        let ground = self.source.terrain.and_then(|field| {
+            if field.perimeter.count() < 3 || !field.bounds.valid {
+                return None;
             }
-            i += 1;
+            let inside = |p| field.inside(p);
+            let mesh = grid_mesh(field.bounds, inside, |p| field.site_height(p));
+            self.faceset(&mesh, false, Finish::Terrain)
+        });
+        if let Some(ground) = ground {
+            views.push(self.representation(self.body, "Body", "Tessellation", &[ground]));
+        }
+        let mut curves = Refs::new();
+        for line in self.source.drawing.field(c"propertyLines").children() {
+            if self.file.failed {
+                break;
+            }
+            let points = outline_points(line.field(c"pts"));
+            if (2..=MAX_POINTS as usize).contains(&points.len()) {
+                let closed = line.flag(c"closed") && points.len() >= 3;
+                curves.push(self.polyline(&points, closed));
+            }
+        }
+        if !curves.is_empty() {
+            views.push(self.representation(self.footprint, "FootPrint", "Curve2D", &curves));
+        }
+        if views.is_empty() {
+            return None;
+        }
+        Some(self.file.record(
+            c"IFCPRODUCTDEFINITIONSHAPE",
+            format_args!("'Site',$,{}", List(&views)),
+        ))
+    }
+
+    fn paving(&mut self, parts: &mut Refs, site: Instance, item: PlanRef<'a>) {
+        let mut q = paving_points(item);
+        if !(3..=MAX_POINTS as usize).contains(&q.len()) {
+            return;
+        }
+        q.dedup_by(|p, last| dist(*last, *p) <= 0.0001);
+        if q.len() > 2 && dist(q[0], q[q.len() - 1]) < 0.0001 {
+            q.pop();
+        }
+        if q.len() < 3 {
+            return;
+        }
+        let field = self.source.terrain;
+        let grade = site_grade(self.source.drawing);
+        let depth = fmax(1.0, item.number(c"thickness", 4.0));
+        let mesh = paving_mesh(&q, depth, |p| paved_surface(field, item, p, grade));
+        let Some(solid) = self.faceset(&mesh, true, Finish::Paving) else {
+            return;
+        };
+        let name = text_or(
+            item.text(c"label"),
+            self.source.site_label(c"paved", item.text(c"kind")),
+        );
+        let placement = self.raise(site, 0.0);
+        let shape = self.body_shape(&[solid], "Tessellation");
+        let slab = self.product(
+            Product {
+                guid: saved_guid(item, c"ifcGuid"),
+                name: text_or(name, c"Paving"),
+                kind: c"PAVING",
+                tag: item.id(),
+                ..Product::new(c"IFCSLAB", item.id(), placement, Some(shape))
+            },
+            format_args!(",.USERDEFINED."),
+        );
+        parts.push(slab);
+        self.describe(slab, item, PAVING_DESIGN);
+        self.totals.paving += 1;
+    }
+
+    fn fence(&mut self, parts: &mut Refs, site: Instance, fence: PlanRef<'a>) {
+        let closed = fence.flag(c"closed");
+        let path = path_points(fence, closed);
+        let height = fence.number(c"height", 72.0);
+        let style = fence.text(c"style");
+        let thickness = match style.to_bytes() {
+            b"chain-link" | b"wrought-iron" => 1.0,
+            _ => 1.5,
+        };
+        let edges = if closed {
+            path.len()
+        } else {
+            path.len().saturating_sub(1)
+        };
+        let mut panels = Refs::new();
+        for (&a, &b) in path.iter().zip(path.iter().cycle().skip(1)).take(edges) {
+            if self.file.failed {
+                break;
+            }
+            let ends = [a, b].map(|p| (p, self.ground(p)));
+            panels.extend(self.panel(ends[0], ends[1], height, thickness, Finish::Fence));
+        }
+        if panels.is_empty() {
+            return;
+        }
+        let label = text_or(self.source.site_label(c"styles", style), c"Site");
+        let name = key_text(format_args!("{} Fence", utf8_prefix(label, 220)));
+        let placement = self.raise(site, 0.0);
+        let shape = self.body_shape(&panels, "Brep");
+        let item = self.product(
+            Product {
+                guid: saved_guid(fence, c"ifcGuid"),
+                name: &name,
+                kind: c"FENCE",
+                tag: fence.id(),
+                ..Product::new(c"IFCRAILING", fence.id(), placement, Some(shape))
+            },
+            format_args!(",.USERDEFINED."),
+        );
+        parts.push(item);
+        self.describe(item, fence, FENCE_DESIGN);
+        self.totals.fences += 1;
+    }
+
+    /// The height of the finished ground.
+    fn ground(&self, p: V) -> f64 {
+        self.source.terrain.map_or_else(
+            || site_grade(self.source.drawing),
+            |field| field.site_height(p),
+        )
+    }
+
+    fn plant(&mut self, parts: &mut Refs, site: Instance, plant: PlanRef<'a>) {
+        let drawing = self.source.drawing;
+        let entry = catalog_definition(self.source.library, plant);
+        let category = entry.text(c"category");
+        let kind = category.to_bytes();
+        let group = kind.get(..6);
+        if !group.is_some_and(|group| group.eq_ignore_ascii_case(b"Plants")) {
+            return;
+        }
+        let width = plant.num(c"width");
+        let depth = plant.num(c"depth");
+        let height = plant.num(c"height");
+        if width <= 0.0 || depth <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let palm = contains_term(kind, b"palm");
+        let tree = contains_term(kind, b"trees");
+        let level = drawing.field(c"levels").find_id(plant.text(c"levelId"));
+        let follows = plant.field(c"props").option(c"followTerrain", true);
+        let z = if follows && level.same_node(first_site_floor(drawing)) {
+            self.ground(plant.xy())
+        } else {
+            level.num(c"elevation") + plant.num(c"elevation")
+        };
+        let mut items = Refs::with_capacity(2);
+        if tree || palm {
+            let (girth, share) = if palm { (0.025, 0.8) } else { (0.035, 0.45) };
+            let radius = fmax(1.5, fmin(width, depth) * girth);
+            let trunk = trunk_mesh(radius, height * share);
+            items.extend(self.faceset(&trunk, true, Finish::Trunk));
+        }
+        let middle = if palm {
+            0.86
+        } else if tree {
+            0.625
+        } else {
+            0.5
+        };
+        let crown = crown_mesh(width * 0.5, depth * 0.5, height, middle);
+        items.extend(self.faceset(&crown, true, Finish::Foliage));
+        let dir = rotate(EAST, plant.num(c"rotation"));
+        let placement = self.local(Some(site), plant.xy(), z, dir);
+        let shape = self.body_shape(&items, "Tessellation");
+        parts.push(self.product(
+            Product {
+                guid: saved_guid(plant, c"ifcGuid"),
+                name: text_or(plant.text(c"label"), entry.text(c"name")),
+                kind: category,
+                tag: plant.text(c"catalogId"),
+                ..Product::new(c"IFCGEOGRAPHICELEMENT", plant.id(), placement, Some(shape))
+            },
+            format_args!(",.NOTDEFINED."),
+        ));
+        self.totals.plants += 1;
+    }
+
+    /// Write what stands on the ground around the building.
+    fn landscape(&mut self, site: Instance, placement: Instance) {
+        let drawing = self.source.drawing;
+        let mut parts = Refs::new();
+        let groups = [
+            (c"paved", Self::paving as fn(&mut Self, &mut Refs, _, _)),
+            (c"fences", Self::fence),
+            (c"objects", Self::plant),
+        ];
+        for (key, write) in groups {
+            for row in drawing.field(key).children() {
+                if self.file.failed {
+                    break;
+                }
+                write(self, &mut parts, placement, row);
+            }
+        }
+        self.contain(site, &parts);
+    }
+
+    /// Write one floor and everything that stands on it. Returns the storey.
+    fn storey(&mut self, building: Instance, index: i32) -> Instance {
+        let levels = self.source.drawing.field(c"levels");
+        let level = levels.at(index);
+        let z = level.num(c"elevation");
+        let height = level.num(c"height");
+        let placement = self.raise(building, z);
+        let identity = Identity {
+            guid: saved_guid(level, c"ifcGuid"),
+            name: level.text(c"name"),
+            ..Identity::new(c"IFCBUILDINGSTOREY", level.id())
+        };
+        let item = self.root(
+            identity,
+            format_args!("$,{placement},$,$,.ELEMENT.,{}", meters(z)),
+        );
+        let above = levels.at(index + 1);
+        let gross = if above.is_null() {
+            height + level.num(c"floorThickness")
+        } else {
+            above.num(c"elevation") - z
+        };
+        let quantities = [
+            self.quantity(c"IFCQUANTITYLENGTH", "GrossHeight", meters(gross)),
+            self.quantity(c"IFCQUANTITYLENGTH", "NetHeight", meters(height)),
+        ];
+        let name = c"Qto_BuildingStoreyBaseQuantities";
+        self.quantity_set(item, name, level.id(), &quantities);
+        let storey = Storey {
+            level,
+            index,
+            placement,
+            item,
+        };
+        let mut parts = Refs::new();
+        let rooms = DetectedFaces::new(self.source.drawing, level.id());
+        self.walls(&mut parts, &storey, &rooms);
+        self.rooms(&mut parts, &storey, &rooms);
+        self.decks(&mut parts, &storey, &rooms);
+        std::mem::drop(rooms);
+        self.foundations(&mut parts, &storey);
+        self.contents(&mut parts, &storey);
+        self.roofs(&mut parts, &storey);
+        self.stairs(&mut parts, &storey);
+        self.contain(item, &parts);
+        item
+    }
+
+    /// Write the project, its units and the settings that only this program
+    /// reads.
+    fn project(&mut self, title: &CStr) -> Instance {
+        let drawing = self.source.drawing;
+        let units = [
+            "*,.LENGTHUNIT.,$,.METRE.",
+            "*,.AREAUNIT.,$,.SQUARE_METRE.",
+            "*,.VOLUMEUNIT.,$,.CUBIC_METRE.",
+            "*,.PLANEANGLEUNIT.,$,.RADIAN.",
+        ]
+        .map(|unit| self.file.record(c"IFCSIUNIT", format_args!("{unit}")));
+        let units = self
+            .file
+            .record(c"IFCUNITASSIGNMENT", format_args!("{}", List(&units)));
+        let seed = self.seed.to_bytes();
+        let identity = Identity {
+            guid: parse_uuid(seed).or_else(|| parse_guid(seed)),
+            name: title,
+            ..Identity::new(c"IFCPROJECT", c"project")
+        };
+        let model = self.model;
+        let project = self.root(identity, format_args!("$,$,$,({model}),{units}"));
+        let system = if drawing.is(c"units", c"metric") {
+            c"metric"
+        } else {
+            c"imperial"
+        };
+        let system = self.label(c"PlanUnits", system);
+        let grade = drawing.settings().number(c"grade", site_grade(drawing));
+        let grade = self.design_field(c"Grade", DesignValue::Length(grade));
+        self.property_set(project, c"O3HD_Plan", &[system, grade]);
+        project
+    }
+
+    /// Write the whole building. This uses up the writer, since an IFC file
+    /// holds exactly one.
+    fn building(mut self) -> Exported {
+        let Source {
+            drawing, options, ..
+        } = self.source;
+        let title = text_or(options.text(c"project"), c"House");
+        let project = self.project(title);
+        let site_placement = self.local(None, v(0.0, 0.0), 0.0, EAST);
+        let included = self.source.includes(c"site");
+        let shape = if included { self.site_shape() } else { None };
+        let settings = drawing.settings();
+        let latitude = compound_angle(settings.field(c"latitude"), 90.0);
+        let longitude = compound_angle(settings.field(c"longitude"), 180.0);
+        let identity = Identity {
+            name: text_or(options.text(c"siteName"), c"Site"),
+            ..Identity::new(c"IFCSITE", c"site")
+        };
+        let shape = Optional(shape);
+        let site = self.root(
+            identity,
+            format_args!("$,{site_placement},{shape},$,.ELEMENT.,{latitude},{longitude},0.,$,$"),
+        );
+        if self.source.terrain.is_some() {
+            self.describe(site, drawing.field(c"terrain"), TERRAIN_DESIGN);
+        }
+        let placement = self.raise(site_placement, 0.0);
+        let identity = Identity {
+            name: text_or(options.text(c"buildingName"), title),
+            ..Identity::new(c"IFCBUILDING", c"building")
+        };
+        let building = self.root(identity, format_args!("$,{placement},$,$,.ELEMENT.,$,$,$"));
+        self.aggregate(project, &[site]);
+        self.aggregate(site, &[building]);
+        let levels = drawing.field(c"levels").count();
+        let mut storeys = Refs::new();
+        for index in 0..levels {
+            storeys.push(self.storey(placement, index));
+            if self.file.failed {
+                break;
+            }
+        }
+        self.aggregate(building, &storeys);
+        if included && !self.file.failed {
+            self.landscape(site, site_placement);
+        }
+        self.assemblies();
+        self.file.out.bytes(b"ENDSEC;\nEND-ISO-10303-21;\n");
+        self.totals.floors = levels;
+        Exported {
+            complete: self.file.succeeded(),
+            totals: self.totals,
         }
     }
-    group(&raw mut w, building, &mut list, false);
-    if (site as i32) != 0 && !w.failed {
-        export_site(&raw mut w, field);
-    }
-    export_assemblies(&raw mut w);
-    fputs(c"ENDSEC;\nEND-ISO-10303-21;\n".as_ptr().cast_mut(), f);
-    if !summary.is_null() {
-        swprintf(summary,  512usize , wide_ptr!("IFC model saved.\n\nFloors %d    Walls %d    Doors %d    Windows %d    Rooms %d\nRoof planes %d    Stairs %d    Railings %d    Decks %d    Objects %d\nPaved areas %d    Fences %d    Plants %d\nConcrete slabs %d    Piers and pads %d"), count(levels),  w .wall_count,  w .doors,  w .windows,  w .spaces,  w .roofs,  w .stairs,  w .railings,  w .decks,  w .objects,  w .paving,  w .fences,  w .plants,  w .slabs,  w .piers);
-    }
-    return (!w.failed
-        && ferror(f) == 0
-        && _ftelli64(f) >= 0i64
-        && _ftelli64(f) <= ((32u32 * 1024u32 * 1024u32) as i64));
 }
 
+/// An angle as degrees, minutes, seconds and millionths, or `$` if it is not
+/// set. All parts of an angle below zero are negative.
+fn compound_angle(value: PlanRef<'_>, limit: f64) -> String {
+    if value.kind() != NUMBER {
+        return "$".to_owned();
+    }
+    let degrees = clamp(value.scalar_number(), -limit, limit);
+    let i = round(degrees * 3600000000.0) as i64;
+    List(&[
+        i / 3600000000,
+        (i / 60000000) % 60,
+        (i / 1000000) % 60,
+        i % 1000000,
+    ])
+    .to_string()
+}
+
+/// The result of one export. The totals are only worth showing if all of the
+/// file was written.
+struct Exported {
+    complete: bool,
+    totals: Totals,
+}
+
+/// Write the open plan to a stream.
+///
+/// # Safety
+/// Call on the editor thread. The open plan, the scene library and the options
+/// must be live, and nothing may change them before this returns. No window
+/// messages are handled in between.
+unsafe fn write_open_plan(out: &NativeOutput, options: PlanRef<'_>, filename: &CStr) -> Exported {
+    // SAFETY: the caller keeps both trees readable and unchanged. The survey
+    // is computed or retained here and outlives the view that borrows it.
+    let (drawing, library, terrain) = unsafe {
+        let drawing = PlanRef::from_raw(plan());
+        let library = PlanRef::from_raw(scene_library().data);
+        let terrain = if options.option(c"site", true) {
+            acquire_terrain(drawing)
+        } else {
+            None
+        };
+        (drawing, library, terrain)
+    };
+    let source = Source {
+        drawing,
+        library,
+        options,
+        terrain: terrain.as_ref().map(TerrainOwner::view),
+    };
+    Writer::new(out, source, filename).building()
+}
+
+/// Write the open plan to a file, which replaces any older one only if the
+/// export succeeds. `None` if no file could be created.
+///
+/// # Safety
+/// As for `write_open_plan`.
+unsafe fn save_open_plan(path: &DrawingPath, options: PlanRef<'_>) -> Option<Exported> {
+    let stage = StagedFile::create(path)?;
+    let filename = String::from_utf16_lossy(path_leaf(path.units()));
+    // A name that is too long for the header is left out.
+    let filename = if filename.len() < 1024 {
+        filename
+    } else {
+        String::new()
+    };
+    let filename = CString::new(filename).unwrap_or_default();
+    let mut totals = Totals::default();
+    let complete = stage.write_with(|out| {
+        // SAFETY: the caller's promise covers this synchronous write.
+        let done = unsafe { write_open_plan(out, options, &filename) };
+        totals = done.totals;
+        done.complete
+    });
+    Some(Exported { complete, totals })
+}
+
+/// # Safety
+/// Pass null or an open binary stream that nothing else uses during this call.
+/// The editor's plan and library must stay live and unchanged until it returns.
 #[no_mangle]
 pub unsafe extern "C" fn write_ifc(f: *mut c_void) -> bool {
-    return building_model(
-        f,
-        null_mut::<Json>(),
-        c"House.ifc".as_ptr().cast_mut(),
-        null_mut::<u16>(),
-    );
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn save_ifc(path: *mut u16, options: *mut Json, summary: *mut u16) -> bool {
-    let mut out: FileOutput = FileOutput::default();
-    let f: *mut c_void = begin_output(&raw mut out, path);
-    if f.is_null() {
+    if !editor_available() {
         return false;
     }
-    let mut filename: [i8; 1024] = [0; 1024];
-    let mut base: *mut u16 = path;
-    {
-        let mut c: *mut u16 = path;
-        while (*c) != 0 {
-            if (*c as i32) == (92u16 as i32) || (*c as i32) == (47u16 as i32) {
-                base = c.offset(1isize);
-            }
-            c = c.add(1);
-        }
-    }
-    if (WideCharToMultiByte(
-        65001u32,
-        0u32,
-        base,
-        -1i32,
-        &raw mut filename as *mut i8,
-        ((size_of::<[i8; 1024]>() / size_of::<i8>()) as i32),
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    ) == 0)
-    {
-        filename[0] = 0 as i8;
-    }
-    return end_output(
-        &raw mut out,
-        building_model(f, options, &raw mut filename as *mut i8, summary),
-    );
+    // SAFETY: the caller reserves the stream, and this is the editor thread.
+    let done = unsafe {
+        NativeOutput::with(f, |out| {
+            write_open_plan(out, PlanRef::empty(), c"House.ifc")
+        })
+    };
+    done.is_some_and(|done| done.complete)
 }
 
+/// # Safety
+/// The path must be terminated, and the options null or a live tree. A
+/// non-null summary needs room for 512 units. The editor's plan and library
+/// must stay live and unchanged until this returns.
+#[no_mangle]
+pub unsafe extern "C" fn save_ifc(path: *mut u16, options: *mut Json, summary: *mut u16) -> bool {
+    if !editor_available() {
+        return false;
+    }
+    // SAFETY: the caller lends the path for this copy and the options for the
+    // whole export.
+    let done = unsafe {
+        DrawingPath::from_native(path)
+            .and_then(|path| save_open_plan(&path, PlanRef::from_raw(options)))
+    };
+    let Some(Exported { complete, totals }) = done else {
+        return false;
+    };
+    if !summary.is_null() {
+        // SAFETY: the caller supplies this many writable units.
+        unsafe { put_wide(summary, SUMMARY_UNITS, &summary_text(&totals)) };
+    }
+    complete
+}
+
+/// The capacity of a summary from a native caller, including its terminator.
+const SUMMARY_UNITS: usize = 512;
+
+fn summary_text(totals: &Totals) -> Vec<u16> {
+    totals.to_string().encode_utf16().collect()
+}
+
+fn export_fields() -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    let page = wide_str!("Project");
+    fields.add(page, c"project", wide_str!("Project name"), LABEL);
+    fields.add(page, c"author", wide_str!("Author"), LABEL);
+    fields.add(page, c"organization", wide_str!("Organization"), LABEL);
+    fields
+        .add(page, c"_info", wide_str!("File format"), READ_FIELD)
+        .options(c"IFC4 in meters");
+    let parts: [(&CStr, &[u16]); 8] = [
+        (c"spaces", wide_str!("Rooms, names and areas")),
+        (c"slabs", wide_str!("Floor slabs under rooms")),
+        (c"roofs", wide_str!("Roofs")),
+        (c"stairs", wide_str!("Stairs, ramps and landings")),
+        (c"decks", wide_str!("Decks, porches and patios")),
+        (c"objects", wide_str!("Fixtures, cabinets, furniture")),
+        (c"site", wide_str!("Terrain and site objects")),
+        (c"foundations", wide_str!("Drawn slabs, piers and pads")),
+    ];
+    for (key, label) in parts {
+        fields
+            .add(wide_str!("Include"), key, label, CHECK_BOX)
+            .initial(1.0);
+    }
+    fields
+}
+
+/// Ask for the export options and a file name, then write the file. Returns
+/// true if the user cancels.
+///
+/// # Safety
+/// Call on the editor thread without any borrow of the plan or preferences,
+/// since the dialogs handle messages.
 #[no_mangle]
 pub unsafe extern "C" fn export_ifc() -> bool {
-    let o: *mut Json = node(OBJECT);
-    let path: *mut u16 = file_buffer();
-    let mut summary: [u16; 512] = [0; 512];
-    export_filename(path, null_mut::<i8>(), null_mut::<i8>(), wide_ptr!(""));
-    let mut title: [i8; 1024] = [0; 1024];
-    if (WideCharToMultiByte(
-        65001u32,
-        0u32,
-        path,
-        -1i32,
-        &raw mut title as *mut i8,
-        ((size_of::<[i8; 1024]>() / size_of::<i8>()) as i32),
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    ) == 0)
-    {
-        strcpy(&raw mut title as *mut i8, c"House".as_ptr().cast_mut());
+    if !editor_available() {
+        return false;
     }
-    merge_fields(o, get(app().prefs.get(), c"ifc".as_ptr().cast_mut()));
-    setstr(o, c"project".as_ptr().cast_mut(), &raw mut title as *mut i8);
-    let mut fields: [Setting; 12] = [
-        Setting {
-            page: wide_ptr!("Project"),
-            path: c"project".as_ptr().cast_mut(),
-            label: wide_ptr!("Project name"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Project"),
-            path: c"author".as_ptr().cast_mut(),
-            label: wide_ptr!("Author"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Project"),
-            path: c"organization".as_ptr().cast_mut(),
-            label: wide_ptr!("Organization"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Project"),
-            path: c"_info".as_ptr().cast_mut(),
-            label: wide_ptr!("File format"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"IFC4 in meters".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Include"),
-            path: c"spaces".as_ptr().cast_mut(),
-            label: wide_ptr!("Rooms, names and areas"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Include"),
-            path: c"slabs".as_ptr().cast_mut(),
-            label: wide_ptr!("Floor slabs under rooms"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Include"),
-            path: c"roofs".as_ptr().cast_mut(),
-            label: wide_ptr!("Roofs"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Include"),
-            path: c"stairs".as_ptr().cast_mut(),
-            label: wide_ptr!("Stairs, ramps and landings"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Include"),
-            path: c"decks".as_ptr().cast_mut(),
-            label: wide_ptr!("Decks, porches and patios"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Include"),
-            path: c"objects".as_ptr().cast_mut(),
-            label: wide_ptr!("Fixtures, cabinets, furniture"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Include"),
-            path: c"site".as_ptr().cast_mut(),
-            label: wide_ptr!("Terrain and site objects"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Include"),
-            path: c"foundations".as_ptr().cast_mut(),
-            label: wide_ptr!("Drawn slabs, piers and pads"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Export IFC"),
-        target: o,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32),
+    let Some(title) = export_name(&DrawingPath::current(&app()), c"", c"", &[]) else {
+        return false;
+    };
+    let title = key_text(format_args!("{}", String::from_utf16_lossy(title.units())));
+    let mut options = json::Owned::empty_object();
+    // SAFETY: the saved choices are copied before any dialog opens.
+    let saved = unsafe { PlanRef::from_raw(app().prefs.get()) }.field(c"ifc");
+    options.edit().merge_from(saved);
+    options.edit().set_text(c"project", &title);
+    let ui = Inspector {
         owner: app().main.get(),
         ..Default::default()
     };
-    let mut ok: bool = true;
-    if inspect_settings(&raw mut ui) {
-        let prefs: *mut Json = copy(o);
-        unset(prefs, c"project".as_ptr().cast_mut());
-        put(app().prefs.get(), c"ifc".as_ptr().cast_mut(), prefs);
-        preferences_save();
-        export_filename(
-            path,
-            text(o, c"project".as_ptr().cast_mut()),
-            null_mut::<i8>(),
-            wide_ptr!(".ifc"),
-        );
-        if select_file(
-            path,
-            true,
-            wide_ptr!("ifc"),
-            wide_ptr!("IFC4 building (*.ifc)\0*.ifc\0"),
-        ) {
-            let cursor_guard = WaitCursor::enter();
-            ok = save_ifc(path, o, &raw mut summary as *mut u16);
-            std::mem::drop(cursor_guard);
-            if ok {
-                notice(&raw mut summary as *mut u16);
-            }
+    // SAFETY: the options are private to this export, and the main window is
+    // the editor's own.
+    if !unsafe { export_fields().edit_using(wide_str!("Export IFC"), &mut options, ui) } {
+        return true;
+    }
+    let options = options.view();
+    if let Some(mut choices) = options.duplicate() {
+        choices.edit().unset(c"project");
+        // SAFETY: no borrow of the preferences is left from before the dialog.
+        unsafe {
+            PlanEdit::from_raw(app().prefs.get()).replace(c"ifc", choices);
+            preferences_save();
         }
     }
-    free(path as *mut c_void);
-    drop(o);
-    return ok;
+    let extension: Vec<u16> = ".ifc".encode_utf16().collect();
+    let Some(suggested) = export_name(
+        &DrawingPath::current(&app()),
+        options.text(c"project"),
+        c"",
+        &extension,
+    ) else {
+        return false;
+    };
+    let filter = "IFC4 building (*.ifc)\0*.ifc\0";
+    // SAFETY: the editor's main window is ready, and no plan is borrowed.
+    let Some(path) = (unsafe { choose_file(suggested.units(), true, "ifc", filter) }) else {
+        return true;
+    };
+    let cursor = WaitCursor::enter();
+    // SAFETY: the plan is read only now, after the last dialog. Writing the
+    // file does not handle messages.
+    let done = unsafe { save_open_plan(&path, options) };
+    std::mem::drop(cursor);
+    let Some(Exported {
+        complete: true,
+        totals,
+    }) = done
+    else {
+        return false;
+    };
+    let mut message = summary_text(&totals);
+    message.push(0);
+    // SAFETY: the message is terminated and stays in place until it closes.
+    unsafe { notice(message.as_mut_ptr()) };
+    true
 }
 
 #[path = "ifc_reader.rs"]
@@ -5308,6 +4113,128 @@ pub unsafe extern "C" fn read_ifc(path: *mut u16, skipped: *mut i32) -> *mut Jso
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PROJECT: &CStr = c"01234567-89ab-cdef-fedc-ba9876543210";
+
+    /// Run a writer on a temporary stream. Returns its result and the text.
+    fn captured<R>(write: impl FnOnce(&NativeOutput) -> R) -> (R, String) {
+        let file = scratch_stream();
+        assert!(!file.is_null());
+        // SAFETY: this test owns the new stream, which is closed once below.
+        let result = unsafe { NativeOutput::with(file, write) }.unwrap();
+        let mut bytes = Vec::new();
+        // SAFETY: the same open stream, read in full into initialized memory.
+        unsafe {
+            bytes.resize(_ftelli64(file) as usize, 0u8);
+            assert_eq!(_fseeki64(file, 0, 0), 0);
+            let n = fread(bytes.as_mut_ptr().cast(), 1, bytes.len(), file);
+            assert_eq!(n, bytes.len());
+            fclose(file);
+        }
+        (result, String::from_utf8(bytes).unwrap())
+    }
+
+    fn tree(text: &str) -> json::Owned {
+        json::Owned::from_bytes(text.as_bytes()).unwrap()
+    }
+
+    fn catalog() -> json::Owned {
+        tree(
+            r#"{"wallKinds":{"railing":"Railing"},
+            "styles":[{"id":"entry","label":"Entry Door"}],
+            "materials":{"osb":{"name":"OSB"}},
+            "rooms":[{"id":"unspecified","fn":"interior"},{"id":"living","label":"Living"}],
+            "items":{"sofa":{"id":"sofa","name":"Sofa","category":"Furniture/Living Room"},
+                "oak":{"id":"oak","name":"Red Oak","category":"Plants/Trees/Deciduous"}},
+            "site":{"paved":{"path":{"label":"Garden Path"}},"styles":{"picket":{"label":"Picket"}}}}"#,
+        )
+    }
+
+    /// One room, with at least one of everything that an export can hold.
+    fn house() -> json::Owned {
+        tree(
+            r#"{"ifcProjectId":"01234567-89ab-cdef-fedc-ba9876543210","units":"metric",
+            "settings":{"latitude":-33.8688,"longitude":151.2093},"materials":{"s:surface":"osb"},
+            "levels":[{"id":"L","name":"Main","kind":"floor","elevation":0,"height":96,"floorThickness":10}],
+            "wallTypes":[{"id":"t","name":"Siding","layers":[{"name":"Sheath","thickness":0.5,"material":"osb"},
+                {"name":"Gap","thickness":1,"role":"air"},{"name":"Studs","thickness":3.5}]}],
+            "walls":[
+                {"id":"a","levelId":"L","a":{"x":0,"y":0},"b":{"x":240,"y":0},"thickness":5,"height":96,"typeId":"t"},
+                {"id":"b","levelId":"L","a":{"x":240,"y":0},"b":{"x":240,"y":180},"thickness":5,"height":96,"typeId":"t","reverseLayers":true},
+                {"id":"c","levelId":"L","a":{"x":240,"y":180},"b":{"x":0,"y":180},"thickness":5,"height":96,"typeId":"x"},
+                {"id":"d","levelId":"L","a":{"x":0,"y":180},"b":{"x":0,"y":0},"thickness":5,"height":96,"typeId":"x","ifcGuid":"0000000000000000000001"}],
+            "openings":[
+                {"id":"o1","wallId":"a","kind":"door","style":"entry","offset":60,"width":30.5,"height":80,"sill":0},
+                {"id":"o2","wallId":"b","kind":"window","offset":90,"width":36,"height":48,"sill":32},
+                {"id":"o3","wallId":"d","kind":"opening","offset":90,"width":36,"height":80,"sill":0,"ifcGuid":"0000000000000000000001"}],
+            "roomTags":[{"id":"r","levelId":"L","at":{"x":100,"y":90},"type":"living","name":"L'\u00e9t\u00e9"}],
+            "objects":[
+                {"id":"j","levelId":"L","catalogId":"sofa","x":100,"y":90,"width":80,"depth":36,"height":34},
+                {"id":"k","levelId":"L","catalogId":"oak","x":-200,"y":0,"width":200,"depth":200,"height":300}],
+            "stairs":[{"id":"s1","levelId":"L","type":"straight","x":40,"y":40,"width":36,"tread":10,"rise":7,"risers":5}],
+            "decks":[{"id":"q","levelId":"L","kind":"patio","pts":[{"x":0,"y":200},{"x":100,"y":200},{"x":100,"y":300},{"x":0,"y":300}]}],
+            "slabs":[{"id":"s","levelId":"L","top":-10,"thickness":4,"footing":{"width":12,"depth":12},
+                "pts":[{"x":0,"y":0},{"x":240,"y":0},{"x":240,"y":180},{"x":0,"y":180}]}],
+            "piers":[{"id":"p","levelId":"L","x":300,"y":40,"top":-10}],
+            "beams":[{"id":"m","levelId":"L","a":{"x":0,"y":90},"b":{"x":240,"y":90},"width":3.5,"depth":9.25}],
+            "roofPlanes":[{"id":"f","levelId":"L","pitch":6,"thickness":8,"baseHeight":96,"baseA":{"x":0,"y":0},
+                "baseB":{"x":240,"y":0},"up":{"x":0,"y":1},
+                "outline":[{"x":0,"y":0},{"x":240,"y":0},{"x":240,"y":180},{"x":0,"y":180}],
+                "holes":[[{"x":20,"y":20},{"x":40,"y":20},{"x":40,"y":40},{"x":20,"y":40}]]}],
+            "paved":[{"id":"v","kind":"path","pts":[{"x":0,"y":-90},{"x":90,"y":-90},{"x":90,"y":-40}]}],
+            "fences":[{"id":"n","style":"picket","height":42,"pts":[{"x":-90,"y":0},{"x":-90,"y":90}]}],
+            "propertyLines":[{"id":"l","closed":true,"pts":[{"x":-900,"y":-900},{"x":900,"y":-900},{"x":900,"y":900}]}]}"#,
+        )
+    }
+
+    /// The house after replacing one field of the first row of a list.
+    fn altered(list: &CStr, key: &CStr, value: json::Owned) -> json::Owned {
+        let mut plan = house();
+        plan.edit().field(list).at(0).replace(key, value);
+        plan
+    }
+
+    fn source<'a>(
+        drawing: &'a json::Owned,
+        library: &'a json::Owned,
+        options: &'a json::Owned,
+    ) -> Source<'a> {
+        Source {
+            drawing: drawing.view(),
+            library: library.view(),
+            options: options.view(),
+            terrain: None,
+        }
+    }
+
+    fn export(drawing: &json::Owned, options: &str) -> (Exported, String) {
+        let (library, options) = (catalog(), tree(options));
+        with_test_editor(|| {
+            captured(|out| {
+                let source = source(drawing, &library, &options);
+                Writer::new(out, source, c"House.ifc").building()
+            })
+        })
+    }
+
+    /// The numbers, classes and attributes in the data section.
+    fn records(file: &str) -> Vec<(i32, &str, &str)> {
+        let data = file.split_once("DATA;\n").unwrap().1;
+        let data = data.split_once("ENDSEC;\n").unwrap().0;
+        data.lines()
+            .map(|line| {
+                let (number, rest) = line.strip_prefix('#').unwrap().split_once('=').unwrap();
+                let (class, attributes) = rest.split_once('(').unwrap();
+                let attributes = attributes.strip_suffix(");").unwrap();
+                (number.parse().unwrap(), class, attributes)
+            })
+            .collect()
+    }
+
+    fn of_class<'f>(records: &[(i32, &str, &'f str)], class: &str) -> Vec<&'f str> {
+        let found = records.iter().filter(|record| record.1 == class);
+        found.map(|record| record.2).collect()
+    }
 
     #[test]
     fn class_rules_keep_prefix_order_and_fallback() {
@@ -5373,12 +4300,517 @@ mod tests {
         assert_eq!(parse_uuid(&uuid.as_bytes()[1..]), None);
         assert_eq!(parse_uuid(format!("{uuid}0").as_bytes()), None);
         for value in [0, 1, value, u128::MAX] {
-            let code = compress(value).map(|b| b as u8);
-            assert_eq!(code[22], 0);
-            assert_eq!(parse_guid(&code[..22]), Some(value));
+            let code = compress(value);
+            assert_eq!(parse_guid(&code), Some(value));
+            assert_eq!(Guid(value).to_string().as_bytes(), code);
         }
         assert_eq!(parse_guid(&[b'0'; 21]), None);
         assert_eq!(parse_guid(b"4000000000000000000000"), None);
         assert_eq!(parse_guid(b"0-00000000000000000000"), None);
+    }
+
+    #[test]
+    fn new_project_ids_are_lowercase_and_unique() {
+        let mut plan = json::Owned::empty_object();
+        let mut ids = HashSet::new();
+        for _ in 0..4 {
+            // SAFETY: this test owns the plan, and no view of it is live.
+            unsafe { assign_project_id(plan.as_mut_ptr()) };
+            let id = plan.view().text(c"ifcProjectId").to_str().unwrap();
+            assert_eq!(id, id.to_lowercase());
+            let value = parse_uuid(id.as_bytes()).unwrap();
+            assert_eq!(uuid_text(value), id);
+            assert!(ids.insert(value));
+        }
+        // SAFETY: a missing plan is ignored.
+        unsafe { assign_project_id(null_mut()) };
+    }
+
+    /// Files that were exported earlier hold these IDs. The values come from
+    /// the native exporter this one replaced.
+    #[test]
+    fn derived_ids_match_earlier_files() {
+        let house = c"open-3d-house-designer";
+        for (seed, class, key, suffix, expected) in [
+            (house, c"IFCWALL", c"w1", 0, "1yUiVb4ZjRwh8tK61S8lBH"),
+            (house, c"IFCRAILING", c"w1", 0, "1yUiVb4ZjRwh8tK61S8lBH"),
+            (house, c"IFCWALL", c"w1", 12, "1$ej7lA_vGKePiGpngsEy8"),
+            (house, c"IFCSITE", c"site", 0, "1RT8qkYerRrAqQiM8jLVmJ"),
+            (
+                PROJECT,
+                c"IFCSPACE",
+                c"L1/0/\xc3\x89tage \xf0\x9f\x98\x80",
+                0,
+                "3voHybvxfLFxcpPv5f$xpi",
+            ),
+            (
+                PROJECT,
+                c"IFCPROPERTYSET",
+                c"9/Pset_WallCommon",
+                0,
+                "0okbF9GhvK4fNxv7VkUERl",
+            ),
+            (
+                PROJECT,
+                c"IFCSLAB",
+                c"cut \xc3",
+                0,
+                "2TgBgRU$1Qy8duMguJWwv1",
+            ),
+            (PROJECT, c"IFCFURNITURE", c"", 345, "1nNec9qCTNJhXxkFGYHENl"),
+        ] {
+            let guid = derive(seed, class, key, suffix);
+            assert_eq!(Guid(guid).to_string(), expected, "{class:?} {key:?}");
+            // Version 5, and the standard variant.
+            assert_eq!((guid >> 76) & 15, 5);
+            assert_eq!((guid >> 62) & 3, 2);
+        }
+    }
+
+    fn printf(format: &CStr, x: f64) -> String {
+        let mut out = [0i8; 400];
+        // SAFETY: the format takes one double, and the buffer holds 400 bytes.
+        let n = unsafe { snprintf(out.as_mut_ptr(), out.len(), format.as_ptr().cast_mut(), x) };
+        let text = &out[..usize::try_from(n).unwrap()];
+        text.iter().map(|&b| char::from(b as u8)).collect()
+    }
+
+    #[test]
+    fn fixed_decimals_match_the_c_runtime() {
+        let mut values = vec![
+            0.0,
+            0.1,
+            0.0254,
+            30.5,
+            31.5,
+            1e-13,
+            4.9e-324,
+            1e22,
+            1e300,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        // Many of these end exactly halfway between two last places.
+        values.extend((1..60).map(|k| 3.0 * 0.5f64.powi(k)));
+        values.extend((0..2000).map(|i| f64::from(i) * 0.125));
+        values.extend((0..2000).map(|i| f64::from(i) * 0.171875 * 0.0254));
+        for x in values.into_iter().flat_map(|x| [x, -x]) {
+            assert_eq!(Fixed::<0>(x).to_string(), printf(c"%.0f", x));
+            assert_eq!(Fixed::<3>(x).to_string(), printf(c"%.3f", x));
+            assert_eq!(Fixed::<6>(x).to_string(), printf(c"%.6f", x));
+            assert_eq!(Fixed::<10>(x).to_string(), printf(c"%.10f", x));
+            assert_eq!(Fixed::<12>(x).to_string(), printf(c"%.12f", x));
+        }
+        assert_eq!(meters(-0.0).to_string(), "-0.0000000000");
+        assert_eq!(meters(100.0).to_string(), "2.5400000000");
+    }
+
+    #[test]
+    fn strings_escape_controls_quotes_and_unicode() {
+        for (text, expected) in [
+            (c"", "$"),
+            (c"Plain ~", "'Plain ~'"),
+            (c"It's \\ a", r"'It''s \\ a'"),
+            (c"\xc3\x89t\xc3\xa9", r"'\X2\00C9\X0\t\X2\00E9\X0\'"),
+            (c"\t\x7f!", r"'\X2\0009007F\X0\!'"),
+            (
+                c"\xc3\xa9\xf0\x9f\x98\x80\xc3\xa9",
+                r"'\X2\00E9\X0\\X4\0001F600\X0\\X2\00E9\X0\'",
+            ),
+            // A byte that is not UTF-8 becomes the replacement character.
+            (c"a\xffb", r"'a\X2\FFFD\X0\b'"),
+        ] {
+            assert_eq!(Quoted(text).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn strings_stop_at_255_units_without_splitting_a_pair() {
+        let quoted = |n: usize, tail: &str| {
+            let text = CString::new("x".repeat(n) + tail).unwrap();
+            let text = Quoted(&text).to_string();
+            let plain = text.matches('x').count();
+            (plain, text.trim_matches(['x', '\'']).to_owned())
+        };
+        assert_eq!(quoted(300, ""), (255, String::new()));
+        assert_eq!(quoted(254, "éé"), (254, r"\X2\00E9\X0\".to_owned()));
+        assert_eq!(quoted(253, "😀é"), (253, r"\X4\0001F600\X0\".to_owned()));
+        // This pair would take units 255 and 256.
+        assert_eq!(quoted(254, "😀é"), (254, String::new()));
+        // Doubled quotes and escapes do not count against the limit.
+        let marks = CString::new("'".repeat(300)).unwrap();
+        assert_eq!(Quoted(&marks).to_string().len(), 2 + 2 * 255);
+    }
+
+    #[test]
+    fn text_is_cut_at_bytes_and_keeps_whole_characters() {
+        assert_eq!(clipped("aéb".as_bytes(), 3).to_bytes(), "aé".as_bytes());
+        assert_eq!(clipped("aéb".as_bytes(), 2).as_c_str(), c"a");
+        assert_eq!(clipped(b"a\xc3 12", 100).as_c_str(), c"a 12");
+        assert_eq!(clipped(b"", 4).as_c_str(), c"");
+    }
+
+    #[test]
+    fn lists_and_missing_values() {
+        let [a, b] = [Instance(3), Instance(40)];
+        assert_eq!(List(&[a, b]).to_string(), "(#3,#40)");
+        assert_eq!(List::<Instance>(&[]).to_string(), "()");
+        let nested = [List(&[1, 2]), List(&[3])];
+        assert_eq!(List(&nested).to_string(), "((1,2),(3))");
+        assert_eq!(Optional(Some(b)).to_string(), "#40");
+        assert_eq!(Optional(None).to_string(), "$");
+        assert_eq!(
+            Point(raised(v(100.0, 100.0), -100.0)).to_string(),
+            "(2.5400000000,-2.5400000000,-2.5400000000)"
+        );
+    }
+
+    #[test]
+    fn angles_split_into_signed_parts() {
+        let angle = |text: &str| {
+            let settings = tree(&format!(r#"{{"latitude":{text}}}"#));
+            compound_angle(settings.view().field(c"latitude"), 90.0)
+        };
+        assert_eq!(angle("47.6062"), "(47,36,22,320000)");
+        assert_eq!(angle("-33.8688"), "(-33,-52,-7,-680000)");
+        assert_eq!(angle("100"), "(90,0,0,0)");
+        assert_eq!(angle("\"47\""), "$");
+        assert_eq!(compound_angle(PlanRef::empty(), 90.0), "$");
+    }
+
+    #[test]
+    fn entities_are_numbered_up_to_the_limit() {
+        let ((), text) = captured(|out| {
+            let mut file = StepFile::new(out);
+            let a = file.record(c"IFCFACE", format_args!("()"));
+            let b = file.record(c"IFCFACE", format_args!("({a})"));
+            assert_eq!((a, b), (Instance(1), Instance(2)));
+            file.last = MAX_ENTITIES - 1;
+            file.record(c"IFCFACE", format_args!("()"));
+            assert!(file.succeeded());
+            file.record(c"IFCFACE", format_args!("()"));
+            assert!(!file.succeeded());
+        });
+        assert!(text.starts_with("#1=IFCFACE(());\n#2=IFCFACE((#1));\n#500000="));
+    }
+
+    #[test]
+    fn a_file_over_32_megabytes_fails() {
+        captured(|out| {
+            let mut file = StepFile::new(out);
+            assert!(out.seek(MAX_MODEL_BYTES));
+            file.check_size();
+            assert!(file.succeeded());
+            file.last = 62;
+            file.record(c"IFCFACE", format_args!("()"));
+            // Only every 64th record looks at the size, but the end always does.
+            assert!(!file.failed && !file.succeeded());
+            file.begin();
+            assert!(file.failed);
+            assert!(out.seek(0));
+        });
+    }
+
+    #[test]
+    fn a_complete_house_refers_only_to_entities_it_has() {
+        let (done, file) = export(&house(), "{}");
+        assert!(done.complete);
+        assert!(file.starts_with("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(("));
+        assert!(file.ends_with(");\nENDSEC;\nEND-ISO-10303-21;\n"));
+        let records = records(&file);
+        let mut guids = HashSet::new();
+        for (&(number, class, attributes), expected) in records.iter().zip(1..) {
+            assert_eq!(number, expected);
+            for reference in attributes.split('#').skip(1) {
+                let end = reference.find(|c: char| !c.is_ascii_digit());
+                let reference = &reference[..end.unwrap_or(reference.len())];
+                let reference: i32 = reference.parse().unwrap();
+                assert!((1..number).contains(&reference), "{class} {number}");
+            }
+            let guid = attributes.strip_prefix('\'').and_then(|s| s.get(..22));
+            if let Some(guid) = guid.and_then(|guid| parse_guid(guid.as_bytes())) {
+                assert!(guids.insert(guid), "{class} {number}");
+            }
+        }
+        let count = |class| of_class(&records, class).len();
+        let Totals {
+            floors,
+            walls,
+            doors,
+            windows,
+            rooms,
+            roofs,
+            stairs,
+            railings,
+            decks,
+            objects,
+            paving,
+            fences,
+            plants,
+            slabs,
+            piers,
+        } = done.totals;
+        assert_eq!([floors, walls, doors, windows], [1, 4, 1, 1]);
+        // The stair has a railing on each side.
+        assert_eq!([rooms, roofs, stairs, railings], [1, 1, 1, 2]);
+        assert_eq!([decks, objects, paving, fences], [1, 1, 1, 1]);
+        assert_eq!([plants, slabs, piers], [1, 1, 1]);
+        for (class, expected) in [
+            ("IFCWALL", 4),
+            ("IFCDOOR", 1),
+            ("IFCWINDOW", 1),
+            ("IFCOPENINGELEMENT", 3),
+            ("IFCSPACE", 1),
+            ("IFCSTAIR", 1),
+            ("IFCROOF", 1),
+            ("IFCBEAM", 1),
+            // The floor, concrete slab, patio, roof plane and paving.
+            ("IFCSLAB", 5),
+            ("IFCFOOTING", 2),
+            // The hole in the roof, from above and below.
+            ("IFCFACEBOUND", 2),
+            // The layers of two walls face opposite ways. Two more have none.
+            ("IFCMATERIALLAYERSET", 2),
+            ("IFCMATERIALLAYERSETUSAGE", 3),
+        ] {
+            assert_eq!(count(class), expected, "{class}");
+        }
+    }
+
+    #[test]
+    fn names_ids_and_details_reach_the_file() {
+        let (_, file) = export(&house(), r#"{"project":"My 'House'","author":"\u00e9"}"#);
+        let records = records(&file);
+        let one = |class: &str| {
+            let found = of_class(&records, class);
+            assert_eq!(found.len(), 1, "{class}");
+            found[0]
+        };
+        let starts = |class: &str, text: &str| assert!(one(class).starts_with(text), "{text}");
+        let holds = |class: &str, text: &str| assert!(one(class).contains(text), "{text}");
+        let ends = |class: &str, text: &str| assert!(one(class).ends_with(text), "{text}");
+        let project = Guid(parse_uuid(PROJECT.to_bytes()).unwrap());
+        starts("IFCPROJECT", &format!("'{project}',#6,'My ''House''',$,"));
+        starts("IFCPERSON", r"$,$,'\X2\00E9\X0\',");
+        ends("IFCSITE", ",(-33,-52,-7,-680000),(151,12,33,480000),0.,$,$");
+        holds("IFCSPACE", ",'101',$,'living',");
+        ends(
+            "IFCSPACE",
+            r",'L''\X2\00E9\X0\t\X2\00E9\X0\',.ELEMENT.,.INTERNAL.,$",
+        );
+        // A width halfway between two inches rounds to the even one.
+        holds("IFCDOOR", ",'Entry Door 30x80',$,'Entry Door',");
+        ends(
+            "IFCDOOR",
+            ",'entry',2.0320000000,0.7747000000,.DOOR.,.SINGLE_SWING_RIGHT.,$",
+        );
+        holds("IFCWINDOW", ",'Window 36x48',$,'Window',");
+        // The wall claims its imported ID before an opening that repeats it.
+        assert_eq!(file.matches("'0000000000000000000001'").count(), 1);
+        let walls = of_class(&records, "IFCWALL");
+        assert!(walls[3].starts_with("'0000000000000000000001',"));
+        let properties = of_class(&records, "IFCPROPERTYSINGLEVALUE");
+        for expected in [
+            "'PlanUnits',$,IFCLABEL('metric'),$",
+            "'Finish',$,IFCLABEL('osb'),$",
+            "'Reference',$,IFCIDENTIFIER('Siding'),$",
+            "'material',$,IFCLABEL('concrete'),$",
+            "'IsExternal',$,IFCBOOLEAN(.T.),$",
+            "'pitch',$,IFCREAL(6.000000000000),$",
+            "'footing.depth',$,IFCLENGTHMEASURE(0.304800000000),$",
+        ] {
+            assert!(properties.contains(&expected), "{expected}");
+        }
+        let layers = of_class(&records, "IFCMATERIALLAYER");
+        assert!(layers[0].ends_with(",0.0127000000,$,'Sheath',$,$,$"));
+        assert!(layers[1].ends_with(",0.0254000000,.T.,'Gap',$,'air',$"));
+        assert!(layers[3].ends_with(",0.1270000000,$,'Core',$,$,$"));
+        let materials = of_class(&records, "IFCMATERIAL");
+        assert_eq!(
+            materials,
+            [
+                "'OSB',$,$",
+                "'Gap',$,$",
+                "'Studs',$,$",
+                "'Generic Wall',$,$"
+            ]
+        );
+        assert!(of_class(&records, "IFCPROPERTYLISTVALUE").contains(
+            &"'Path','Plan coordinates in project length units',\
+              (IFCLENGTHMEASURE(-2.2860000000),IFCLENGTHMEASURE(0.0000000000),\
+              IFCLENGTHMEASURE(-2.2860000000),IFCLENGTHMEASURE(2.2860000000)),$"
+        ));
+    }
+
+    #[test]
+    fn options_leave_out_whole_groups() {
+        let options = r#"{"spaces":false,"slabs":false,"roofs":false,"stairs":false,"decks":false,
+            "objects":false,"site":false,"foundations":false}"#;
+        let (done, file) = export(&house(), options);
+        assert!(done.complete);
+        let records = records(&file);
+        for (class, expected) in [
+            ("IFCWALL", 4),
+            ("IFCBEAM", 1),
+            ("IFCSPACE", 0),
+            ("IFCSLAB", 0),
+            ("IFCROOF", 0),
+            ("IFCSTAIR", 0),
+            ("IFCFURNITURE", 0),
+            ("IFCFOOTING", 0),
+            ("IFCRAILING", 0),
+            ("IFCGEOGRAPHICELEMENT", 0),
+        ] {
+            assert_eq!(of_class(&records, class).len(), expected, "{class}");
+        }
+    }
+
+    #[test]
+    fn repeated_exports_keep_every_id() {
+        let ids = |file: &str| -> Vec<String> {
+            records(file)
+                .iter()
+                .filter_map(|record| record.2.strip_prefix('\'')?.get(..22))
+                .filter(|id| parse_guid(id.as_bytes()).is_some())
+                .map(str::to_owned)
+                .collect()
+        };
+        let (_, first) = export(&house(), "{}");
+        let (_, second) = export(&house(), r#"{"project":"Renamed"}"#);
+        let first = ids(&first);
+        assert!(first.len() > 40);
+        assert_eq!(first, ids(&second));
+    }
+
+    #[test]
+    fn oversized_parts_fail_the_export() {
+        let ring = |n: i32| {
+            let corner = |i| {
+                let angle = f64::from(i) * std::f64::consts::TAU / f64::from(n);
+                let (x, y) = (5000.0 * cos(angle), 5000.0 * sin(angle));
+                format!(r#"{{"x":{x},"y":{y}}}"#)
+            };
+            let corners: Vec<_> = (0..n).map(corner).collect();
+            tree(&format!("[{}]", corners.join(",")))
+        };
+        let holes = |n: usize| tree(&format!("[{}]", vec!["[]"; n].join(",")));
+        for (plan, complete) in [
+            (altered(c"slabs", c"pts", ring(2048)), true),
+            (altered(c"slabs", c"pts", ring(2049)), false),
+            (altered(c"roofPlanes", c"holes", holes(256)), true),
+            (altered(c"roofPlanes", c"holes", holes(257)), false),
+        ] {
+            assert_eq!(export(&plan, "{}").0.complete, complete);
+        }
+    }
+
+    #[test]
+    fn wall_constructions_are_limited() {
+        let (plan, library, options) = (house(), catalog(), tree("{}"));
+        captured(|out| {
+            let mut writer = Writer::new(out, source(&plan, &library, &options), c"");
+            let wall = plan.view().field(c"walls").at(0);
+            let item = Instance(1);
+            for i in 0..MAX_PRODUCTS {
+                writer.assemblies.push(Assembly {
+                    kind: PlanRef::empty(),
+                    set: item,
+                    thickness: 5.0 + f64::from(i),
+                    walls: Default::default(),
+                });
+            }
+            // Walls can still join a known construction, but not add one.
+            let last = writer.file.last;
+            writer.assemble(item, wall, PlanRef::empty());
+            assert!(!writer.file.failed);
+            assert_eq!(writer.assemblies[0].walls, [vec![item], vec![]]);
+            writer.assemble(item, wall, plan.view().field(c"wallTypes").at(0));
+            assert!(writer.file.failed);
+            assert_eq!(writer.file.last, last);
+        });
+    }
+
+    #[test]
+    fn door_and_window_operations() {
+        let library = tree(
+            r#"{"styles":[{"id":"x","label":"French Doors"},{"id":"y","label":"Double Casement"}]}"#,
+        );
+        let options = json::Owned::empty_object();
+        for (opening, expected) in [
+            (r#"{"kind":"window"}"#, "DOUBLE_PANEL_HORIZONTAL"),
+            (r#"{"kind":"window","style":"y"}"#, "DOUBLE_PANEL_VERTICAL"),
+            (r#"{"kind":"window","style":"fixed"}"#, "SINGLE_PANEL"),
+            (r#"{"kind":"window","style":"bay"}"#, "NOTDEFINED"),
+            (r#"{"kind":"door","style":"x"}"#, "DOUBLE_DOOR_SINGLE_SWING"),
+            (r#"{"kind":"door","style":"garage"}"#, "ROLLINGUP"),
+            (r#"{"kind":"door","style":"bifold"}"#, "FOLDING_TO_LEFT"),
+            (r#"{"kind":"door","style":"pocket"}"#, "SLIDING_TO_LEFT"),
+            (r#"{"kind":"door","hingeAtB":true}"#, "SINGLE_SWING_LEFT"),
+            (
+                r#"{"kind":"door","hingeAtB":true,"swingRight":true}"#,
+                "SINGLE_SWING_RIGHT",
+            ),
+        ] {
+            let opening = tree(opening);
+            let source = source(&opening, &library, &options);
+            assert_eq!(operation(source, opening.view()), expected);
+        }
+    }
+
+    #[test]
+    fn the_longest_summary_fits_a_native_buffer() {
+        let (done, _) = export(&house(), "{}");
+        let text = done.totals.to_string();
+        assert!(text.starts_with(
+            "IFC model saved.\n\nFloors 1    Walls 4    Doors 1    Windows 1    Rooms 1\n"
+        ));
+        assert!(text.ends_with("\nConcrete slabs 1    Piers and pads 1"));
+        // Each of the 15 counts could grow from one digit to ten.
+        assert!(text.len() + 15 * 9 < SUMMARY_UNITS);
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_old_file() {
+        let holes = tree(&format!("[{}]", vec!["[]"; 257].join(",")));
+        let (mut good, mut bad) = (house(), altered(c"roofPlanes", c"holes", holes));
+        let mut library = catalog();
+        let name = format!("OpenArchitect-ifc-{}.ifc", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let mut target: Vec<u16> = path.to_str().unwrap().encode_utf16().collect();
+        target.push(0);
+        let mut summary = [7u16; SUMMARY_UNITS];
+        with_test_editor(|| {
+            let editor = app();
+            editor.lib.set(Library {
+                data: library.as_mut_ptr(),
+                ..Default::default()
+            });
+            let mut save = |plan: &mut json::Owned, target: *mut u16, summary: *mut u16| {
+                let blank = editor.doc.get();
+                editor.doc.set(Document {
+                    plan: plan.as_mut_ptr(),
+                    ..blank
+                });
+                // SAFETY: both trees and all buffers outlive this call.
+                let saved = unsafe { save_ifc(target, null_mut(), summary) };
+                editor.doc.set(blank);
+                saved
+            };
+            assert!(save(&mut good, target.as_mut_ptr(), summary.as_mut_ptr()));
+            let file = std::fs::read(&path).unwrap();
+            let message = String::from_utf16_lossy(wide_content(&summary));
+            assert!(message.starts_with("IFC model saved."));
+            assert!(!save(&mut bad, target.as_mut_ptr(), null_mut()));
+            assert_eq!(std::fs::read(&path).unwrap(), file);
+            // Without a path there is no file to describe.
+            summary.fill(7);
+            assert!(!save(&mut good, null_mut(), summary.as_mut_ptr()));
+            assert!(summary.iter().all(|&unit| unit == 7));
+            // SAFETY: a missing stream is refused before the plan is read.
+            assert!(!unsafe { write_ifc(null_mut()) });
+            editor.lib.set(Library::default());
+        });
+        std::fs::remove_file(path).unwrap();
     }
 }

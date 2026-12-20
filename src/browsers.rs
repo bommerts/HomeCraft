@@ -1217,7 +1217,13 @@ impl Browser {
             .copied()
             .unwrap_or(null_mut())
     }
-    fn store_handle(&self, index: usize, handle: *mut c_void) {
+    /// Remember the tree item that shows a row. Safe code sends the
+    /// entries of this table back to the tree, so each one must be real.
+    ///
+    /// # Safety
+    /// `handle` is null or an item this panel's tree returned for the
+    /// rows it shows now. The table is emptied before they are deleted.
+    unsafe fn store_handle(&self, index: usize, handle: *mut c_void) {
         if index >= PANEL_ROWS {
             return;
         }
@@ -1348,12 +1354,16 @@ fn browser_registration_expires_before_callback_storage() {
 fn browser_rows_have_a_hard_limit_and_restart_without_stale_handles() {
     let browser = Browser::default();
     let marker = std::ptr::dangling_mut();
-    browser.store_handle(4095, marker);
-    browser.store_handle(4096, marker);
+    // SAFETY: this panel has no tree window, so no entry is ever sent.
+    unsafe {
+        browser.store_handle(4095, marker);
+        browser.store_handle(4096, marker);
+    }
     assert!(browser.handle(-1).is_null());
     assert_eq!(browser.handle(4095), marker);
     assert!(browser.handle(4096).is_null());
-    browser.store_handle(0, marker);
+    // SAFETY: as above.
+    unsafe { browser.store_handle(0, marker) };
     assert!(browser.handle(4095).is_null());
 }
 
@@ -2248,68 +2258,51 @@ fn panel_rows_bound_parent_positions_and_keep_labels_after_source_changes() {
     assert_eq!(table.parent.len(), PANEL_ROWS);
 }
 
-/// # Safety
-/// The caller owns the registered tree for this dispatch. Resolve the
-/// control's tag after the message, then make a private copy of that row.
-unsafe fn row_of(b: &Browser, handle: *mut c_void) -> RowSnapshot {
-    if handle.is_null() {
-        return RowSnapshot::default();
-    }
+/// Copy the row a tree item stands for. The item is looked up in the
+/// panel's own table before the tree is asked about it, and its tag is
+/// resolved only after that message has returned.
+fn row_of(b: &Browser, item: *mut c_void) -> RowSnapshot {
     let Some(tree) = PanelTree::capture(b) else {
         return RowSnapshot::default();
     };
-    let mut tv = tagTVITEMW {
-        mask: 4,
-        hItem: handle,
-        ..Default::default()
-    };
-    if unsafe { SendMessageW(b.tree.get(), 4352 + 62, 0, &raw mut tv as i64) } == 0
-        || !tree.current()
-    {
-        return RowSnapshot::default();
-    }
-    let panel = b;
-    let Some(index) = panel.tagged_index(tv.lParam) else {
+    let Some(index) = tree.item_tag(item).and_then(|tag| b.tagged_index(tag)) else {
         return RowSnapshot::default();
     };
-    if panel.handle(index as i32) != handle {
+    if b.handle(index as i32) != item {
         return RowSnapshot::default();
     }
-    RowSnapshot::copy(panel.snapshot().view().at(index as i32))
+    RowSnapshot::copy(b.snapshot().view().at(index as i32))
 }
 
-/// # Safety
-/// The registered panel's tree follows the Windows tree control ABI.
-unsafe fn selected_tree_row(b: &Browser) -> RowSnapshot {
+/// The row that has the caret in the panel's tree.
+fn selected_tree_row(b: &Browser) -> RowSnapshot {
     let Some(tree) = PanelTree::capture(b) else {
         return RowSnapshot::default();
     };
-    let item = unsafe { SendMessageW(b.tree.get(), 4352 + 10, 9, 0) } as *mut c_void;
+    let caret = tree.caret();
     if !tree.current() {
         return RowSnapshot::default();
     }
-    unsafe { row_of(b, item) }
+    row_of(b, caret)
 }
 
-/// # Safety
-/// Read the selection from this editor's tree or catalog list.
-unsafe fn current_row(b: &Browser) -> RowSnapshot {
+/// The selected catalog result, or else the row with the caret in the
+/// tree. A selection that changes the rows while it is read yields none.
+fn current_row(b: &Browser) -> RowSnapshot {
     if let Some(c) = b.catalog.get().cloned() {
         let Some(tree) = PanelTree::capture(b) else {
             return RowSnapshot::default();
         };
         let generation = c.generation.get();
-        let item = unsafe { SendMessageW(c.list, 4096 + 12, u64::MAX, 2) };
+        let selected = ResultList::of(b).and_then(|list| list.selected());
         if !tree.current() || c.generation.get() != generation {
             return RowSnapshot::default();
         }
-        if let Ok(i) = i32::try_from(item) {
-            if i >= 0 {
-                return unsafe { catalog_row(&c, i) };
-            }
+        if let Some(row) = selected {
+            return catalog_row(b, row);
         }
     }
-    unsafe { selected_tree_row(b) }
+    selected_tree_row(b)
 }
 
 impl Browser {
@@ -2406,9 +2399,9 @@ impl PanelTree {
         if handle.is_null() || !self.current() || b.tagged_index(tag) != Some(index) {
             return None;
         }
-        {
-            b.store_handle(index, handle);
-        }
+        // SAFETY: the tree just returned this item for a row of the
+        // generation that is still current.
+        unsafe { b.store_handle(index, handle) };
         Some(handle)
     }
 }
@@ -2453,10 +2446,8 @@ unsafe fn favorite(b: &Browser, selection: &RowSnapshot) {
     if !toggle_favorite(unsafe { PlanEdit::from_raw(app().prefs.get()) }, row.id()) {
         return;
     }
-    unsafe {
-        SetTimer(app().main.get(), 8, 300, None);
-        populate(b);
-    }
+    save_settings_soon();
+    unsafe { populate(b) };
 }
 
 struct CatalogFolder {
@@ -4778,7 +4769,7 @@ unsafe fn property_apply(b: &Browser) {
     if unsafe { IsWindowEnabled(ui.apply) } == 0 || !ui.current() {
         return;
     }
-    let row = unsafe { current_row(b) };
+    let row = current_row(b);
     let Some(field) = ui.snapshot(row.view()) else {
         return;
     };
@@ -4926,41 +4917,123 @@ fn placement_command() -> i32 {
     return 0;
 }
 
-/// # Safety
-/// The editor owns its initialized tool state. The property pass uses a
-/// private draft. No drawing references may cross the pass or any UI call.
-unsafe fn next_placement(cmd: i32) -> PropertyPage {
-    let fields = unsafe { PropertySource::Placement(cmd).collect() };
-    let editor = app();
-    let variant = editor.variant.get();
-    let tool = editor.tool.get();
-    let library = unsafe { PlanRef::from_raw(scene_library().data) };
-    let heading = action_label(library, if variant != 0 { variant } else { tool });
+/// The editor state that the page for the next placement describes.
+/// Every label is an owned copy, so building the page borrows nothing
+/// that a later command could change.
+#[derive(Default)]
+struct PlacementFacts {
+    tool: i32,
+    variant: i32,
+    /// The name of the active tool, or empty.
+    heading: CString,
+    /// The painter's material, unless it is the default one.
+    paint: Option<CString>,
+    /// The wall tool has a size or type of its own.
+    wall_overrides: bool,
+    /// The opening style, when no field of the page shows it.
+    opening_style: Option<CString>,
+    opening_overrides: bool,
+    beam_size: CString,
+    beam_overrides: bool,
+    /// What a new staircase would connect, when one fits at the cursor.
+    stair: Option<CString>,
+    stair_kind: i32,
+    stair_down: bool,
+}
+
+impl PlacementFacts {
+    /// Copy what the page for `cmd` needs. `style_shown` says that the
+    /// page's own fields already name the opening style.
+    ///
+    /// # Safety
+    /// No edit of the drawing, the library or the tool options is in
+    /// progress on the editor thread. Every read ends inside this call.
+    unsafe fn read(cmd: i32, style_shown: bool) -> Self {
+        let editor = app();
+        let (tool, variant) = (editor.tool.get(), editor.variant.get());
+        // SAFETY: the library is read only until this function returns.
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        let mut facts = Self {
+            tool,
+            variant,
+            heading: action_label(library, if variant != 0 { variant } else { tool }).to_owned(),
+            ..Self::default()
+        };
+        match cmd {
+            MAT_OPTIONS => {
+                // SAFETY: the name is copied before another action can
+                // change the palette.
+                let paint = unsafe { PlanRef::from_raw(paint_current()) };
+                facts.paint = (!paint.is_null()).then(|| paint.text(c"name").to_owned());
+            }
+            NEW_WALL_OPTIONS => {
+                facts.wall_overrides = WallTool::current()
+                    .preset
+                    .is_some_and(|p| p.width != 0. || p.height != 0. || p.kind != 0);
+            }
+            NEW_OPENING_OPTIONS => {
+                if !style_shown {
+                    // SAFETY: the preset is an owned copy of the tool state.
+                    let opening = unsafe { current_opening_preset() };
+                    let item = opening.as_ref().map_or_else(PlanRef::empty, |v| v.view());
+                    let label = catalog_definition(library, item).text(c"label");
+                    facts.opening_style = Some(label.to_owned());
+                }
+                // SAFETY: the options are read only for these three tests.
+                let options = unsafe { PlanRef::from_raw(editor.tool_options.get()) };
+                facts.opening_overrides = [c"width", c"height", c"sill"]
+                    .into_iter()
+                    .any(|key| options.has(key));
+            }
+            NEW_BEAM_OPTIONS => {
+                let mut beam = json::Owned::empty_object();
+                let at = editor.mouse.get();
+                let preset = editor.beam_preset.get();
+                apply_beam_preset(beam.edit(), preset, at, at);
+                facts.beam_size = beam_description(beam.view(), false);
+                facts.beam_overrides = preset.plies != 0;
+            }
+            NEW_STAIR_OPTIONS => {
+                let point = editor.mouse.get();
+                // SAFETY: the draft is an owned staircase. The drawing is
+                // read only while its description is composed.
+                if let Some(stair) = unsafe { editor_stair_draft(point, point, true, false) } {
+                    let drawing = unsafe { PlanRef::from_raw(plan()) };
+                    let layout = stair_profile(drawing, stair.view());
+                    facts.stair = Some(describe_stair(drawing, stair.view(), layout));
+                }
+                facts.stair_kind = editor.stair_kind.get();
+                facts.stair_down = editor.stair_down.get();
+            }
+            _ => {}
+        }
+        facts
+    }
+}
+
+/// Lay out the page for the next placement. It reads nothing from the
+/// editor: the facts and the field table are all it shows.
+fn placement_page(cmd: i32, facts: &PlacementFacts, fields: Option<json::Owned>) -> PropertyPage {
+    let (tool, variant) = (facts.tool, facts.variant);
     let mut page = PropertyPage {
         placement: cmd,
         ..PropertyPage::default()
     };
     page.group(
         c"placement",
-        if heading.is_empty() {
+        if facts.heading.is_empty() {
             c"New placement"
         } else {
-            heading
+            &facts.heading
         },
         true,
     );
     match cmd {
         MAT_OPTIONS => {
-            // SAFETY: the name is copied before another action can change the palette.
-            let paint = unsafe { PlanRef::from_raw(paint_current()) };
             page.info(
                 c"material",
                 c"Material",
-                if paint.is_null() {
-                    c"Default"
-                } else {
-                    paint.text(c"name")
-                },
+                facts.paint.as_deref().unwrap_or(c"Default"),
             );
             page.command(cmd, c"Material Painter Settings...");
             page.command(MATERIAL_PANEL, c"Open Materials Library");
@@ -4970,7 +5043,6 @@ unsafe fn next_placement(cmd: i32) -> PropertyPage {
         NEW_WALL_OPTIONS => {
             let rail = variant == DRAW_RAILING;
             let foundation = tool == FOUNDATION || variant == SLAB_FOOTING;
-            let preset = WallTool::current().preset;
             page.command(
                 cmd,
                 if rail {
@@ -4979,7 +5051,7 @@ unsafe fn next_placement(cmd: i32) -> PropertyPage {
                     c"New Wall Settings..."
                 },
             );
-            if rail || preset.is_some_and(|p| p.width != 0. || p.height != 0. || p.kind != 0) {
+            if rail || facts.wall_overrides {
                 page.command(RESET_WALL_OPTIONS, c"Use Plan Defaults");
             }
             if foundation {
@@ -4991,36 +5063,19 @@ unsafe fn next_placement(cmd: i32) -> PropertyPage {
             }
         }
         NEW_OPENING_OPTIONS => {
-            if !fields
-                .as_ref()
-                .is_some_and(|table| table.view().has(c"style"))
-            {
-                let opening = unsafe { current_opening_preset() };
-                let item = opening.as_ref().map_or_else(PlanRef::empty, |v| v.view());
-                page.info(
-                    c"style",
-                    c"Style",
-                    catalog_definition(library, item).text(c"label"),
-                );
+            if let Some(style) = &facts.opening_style {
+                page.info(c"style", c"Style", style);
             }
             page.command(cmd, c"New Opening Settings...");
-            let options = unsafe { PlanRef::from_raw(editor.tool_options.get()) };
-            if [c"width", c"height", c"sill"]
-                .into_iter()
-                .any(|key| options.has(key))
-            {
+            if facts.opening_overrides {
                 page.command(RESET_OPENING_OPTIONS, c"Use Plan Defaults");
             }
             page.command(OPENING_DEFAULTS, c"Door and Window Defaults...");
         }
         NEW_BEAM_OPTIONS => {
-            let mut beam = json::Owned::empty_object();
-            let at = editor.mouse.get();
-            let preset = editor.beam_preset.get();
-            apply_beam_preset(beam.edit(), preset, at, at);
-            page.info(c"new-stock", c"Size", &beam_description(beam.view(), false));
+            page.info(c"new-stock", c"Size", &facts.beam_size);
             page.command(cmd, c"New Beam Settings...");
-            if preset.plies != 0 {
+            if facts.beam_overrides {
                 page.command(RESET_BEAM_OPTIONS, c"Restore Beam Defaults");
             }
         }
@@ -5073,14 +5128,10 @@ unsafe fn next_placement(cmd: i32) -> PropertyPage {
             );
         }
         NEW_STAIR_OPTIONS => {
-            let point = editor.mouse.get();
-            if let Some(stair) = unsafe { editor_stair_draft(point, point, true, false) } {
-                let drawing = unsafe { PlanRef::from_raw(plan()) };
-                let label =
-                    describe_stair(drawing, stair.view(), stair_profile(drawing, stair.view()));
-                page.info(c"st-info", c"From this floor", &label);
+            if let Some(label) = &facts.stair {
+                page.info(c"st-info", c"From this floor", label);
             }
-            let kind = editor.stair_kind.get();
+            let kind = facts.stair_kind;
             if matches!(kind, 1 | 2) {
                 page.command(NEW_SHAPED_STAIR, c"New Shaped Staircase...");
             }
@@ -5088,7 +5139,7 @@ unsafe fn next_placement(cmd: i32) -> PropertyPage {
             if matches!(kind, 0 | 6) && variant != STAIR_KIND {
                 page.command(
                     STAIR_DOWN,
-                    if editor.stair_down.get() {
+                    if facts.stair_down {
                         c"Draw Up"
                     } else {
                         c"Draw Down"
@@ -5102,6 +5153,182 @@ unsafe fn next_placement(cmd: i32) -> PropertyPage {
     }
     page.show_fields(fields);
     page
+}
+
+#[test]
+fn placement_pages_are_laid_out_from_owned_facts_alone() {
+    // The commands, the facts shown and the section of the defaults.
+    fn outline(page: &PropertyPage) -> (Vec<(i32, &CStr)>, Vec<&CStr>, Option<&CStr>) {
+        let (mut commands, mut facts, mut section) = (Vec::new(), Vec::new(), None);
+        for line in &page.lines {
+            match line {
+                PanelLine::Command {
+                    cmd,
+                    caption,
+                    section: defaults,
+                    ..
+                } => {
+                    commands.push((*cmd, *caption));
+                    section = section.or(defaults.as_deref());
+                }
+                PanelLine::Info(_, text) => facts.push(text.as_c_str()),
+                _ => {}
+            }
+        }
+        (commands, facts, section)
+    }
+    let heading = |page: &PropertyPage| match page.lines.first() {
+        Some(PanelLine::Group(key, caption, true)) => Some((*key, caption.clone())),
+        _ => None,
+    };
+
+    let railing = PlacementFacts {
+        variant: DRAW_RAILING,
+        heading: c"Railing".to_owned(),
+        ..Default::default()
+    };
+    let page = placement_page(NEW_WALL_OPTIONS, &railing, None);
+    assert_eq!(page.placement, NEW_WALL_OPTIONS);
+    assert_eq!(heading(&page), Some((c"placement", c"Railing".to_owned())));
+    assert_eq!(
+        outline(&page).0,
+        [
+            (NEW_WALL_OPTIONS, c"New Railing Settings..."),
+            (RESET_WALL_OPTIONS, c"Use Plan Defaults"),
+            (STAIR_DEFAULTS, c"Stair and Ramp Defaults..."),
+        ]
+    );
+    assert!(matches!(page.lines.last(), Some(PanelLine::Fields)));
+
+    let footing = PlacementFacts {
+        tool: FOUNDATION,
+        ..Default::default()
+    };
+    let page = placement_page(NEW_WALL_OPTIONS, &footing, None);
+    assert_eq!(
+        heading(&page),
+        Some((c"placement", c"New placement".to_owned()))
+    );
+    assert_eq!(
+        outline(&page).0,
+        [
+            (NEW_WALL_OPTIONS, c"New Wall Settings..."),
+            (FOUNDATION_DEFAULTS, c"Foundation Defaults..."),
+        ]
+    );
+    let sized = PlacementFacts {
+        wall_overrides: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        outline(&placement_page(NEW_WALL_OPTIONS, &sized, None)).0,
+        [
+            (NEW_WALL_OPTIONS, c"New Wall Settings..."),
+            (RESET_WALL_OPTIONS, c"Use Plan Defaults"),
+            (WALL_DEFAULTS, c"Wall Defaults..."),
+        ]
+    );
+
+    // The painter names its material, or says that it is the default.
+    let page = placement_page(MAT_OPTIONS, &PlacementFacts::default(), None);
+    assert_eq!(outline(&page).1, [c"Material   Default"]);
+    assert_eq!(outline(&page).0.len(), 4);
+    let oak = PlacementFacts {
+        paint: Some(c"Oak".to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(
+        outline(&placement_page(MAT_OPTIONS, &oak, None)).1,
+        [c"Material   Oak"]
+    );
+
+    // A style is named only when the caller found no field that shows it.
+    let door = PlacementFacts {
+        opening_style: Some(c"Panel Door".to_owned()),
+        opening_overrides: true,
+        ..Default::default()
+    };
+    let page = placement_page(NEW_OPENING_OPTIONS, &door, None);
+    let (commands, facts, _) = outline(&page);
+    assert_eq!(facts, [c"Style   Panel Door"]);
+    assert_eq!(
+        commands.iter().map(|&(cmd, _)| cmd).collect::<Vec<_>>(),
+        [NEW_OPENING_OPTIONS, RESET_OPENING_OPTIONS, OPENING_DEFAULTS]
+    );
+    let plain = placement_page(NEW_OPENING_OPTIONS, &PlacementFacts::default(), None);
+    assert!(outline(&plain).1.is_empty());
+    assert_eq!(outline(&plain).0.len(), 2);
+
+    let driveway = PlacementFacts {
+        variant: DRIVE,
+        ..Default::default()
+    };
+    let page = placement_page(NEW_SITE_OPTIONS, &driveway, None);
+    let (commands, _, section) = outline(&page);
+    assert_eq!(commands[0], (NEW_SITE_OPTIONS, c"New Paving Settings..."));
+    assert!(!commands.iter().any(|&(cmd, _)| cmd == RESET_SITE_OPTIONS));
+    assert_eq!(section, Some(c"site-driveways"));
+    let fence = PlacementFacts {
+        variant: SITE_FENCE,
+        ..Default::default()
+    };
+    let page = placement_page(NEW_SITE_OPTIONS, &fence, None);
+    let (commands, _, section) = outline(&page);
+    assert_eq!(
+        commands[..2],
+        [
+            (NEW_SITE_OPTIONS, c"New Fence Settings..."),
+            (RESET_SITE_OPTIONS, c"Use Plan Defaults"),
+        ]
+    );
+    assert_eq!(section, Some(c"site-fencing"));
+
+    let stair = PlacementFacts {
+        stair: Some(c"Floor 1 to Floor 2".to_owned()),
+        stair_kind: 0,
+        stair_down: true,
+        ..Default::default()
+    };
+    let page = placement_page(NEW_STAIR_OPTIONS, &stair, None);
+    let (commands, facts, _) = outline(&page);
+    assert_eq!(facts, [c"From this floor   Floor 1 to Floor 2"]);
+    assert_eq!(
+        commands,
+        [
+            (NEW_STAIR_OPTIONS, c"New Placement Settings..."),
+            (STAIR_DOWN, c"Draw Up"),
+            (RESET_STAIR_OPTIONS, c"Use Plan Defaults"),
+            (STAIR_DEFAULTS, c"Stair and Ramp Defaults..."),
+        ]
+    );
+    let shaped = PlacementFacts {
+        stair_kind: 2,
+        ..Default::default()
+    };
+    let page = placement_page(NEW_STAIR_OPTIONS, &shaped, None);
+    let (commands, facts, _) = outline(&page);
+    assert!(facts.is_empty());
+    assert_eq!(commands[0].0, NEW_SHAPED_STAIR);
+    assert!(!commands.iter().any(|&(cmd, _)| cmd == STAIR_DOWN));
+
+    // The field table is handed to the page as it is.
+    let fields = json::Owned::from_bytes(br#"{"width":{"value":3}}"#).unwrap();
+    let page = placement_page(NEW_DECK_OPTIONS, &PlacementFacts::default(), Some(fields));
+    assert!(page.fields.is_some_and(|table| table.view().has(c"width")));
+}
+
+/// # Safety
+/// The editor owns its initialized tool state. The property pass uses a
+/// private draft. No drawing references may cross the pass or any UI call.
+unsafe fn next_placement(cmd: i32) -> PropertyPage {
+    // SAFETY: the collected fields are an owned table.
+    let fields = unsafe { PropertySource::Placement(cmd).collect() };
+    let style_shown = fields
+        .as_ref()
+        .is_some_and(|table| table.view().has(c"style"));
+    // SAFETY: the caller vouches that the editor's documents are readable.
+    let facts = unsafe { PlacementFacts::read(cmd, style_shown) };
+    placement_page(cmd, &facts, fields)
 }
 
 /// # Safety
@@ -5494,35 +5721,115 @@ unsafe fn cost_action(row: PlanRef<'_>) {
     }
 }
 
-unsafe fn draw_cost(b: &Browser, draw: *mut tagNMTVCUSTOMDRAW) -> i64 {
-    let d: *mut tagNMCUSTOMDRAWINFO = &raw mut (*draw).nmcd;
-    if (*d).dwDrawStage == 1u32 {
-        return 32i64;
-    }
-    let rows = b.snapshot();
-    let row = rows.tagged_row((*d).lItemlParam);
-    if row.field(c"share").is_null() {
-        return 0;
-    }
-    let share = row.num(c"share");
-    if (*d).dwDrawStage == ((65536 | 1) as u32) {
-        return 16i64;
-    }
-    if (*d).dwDrawStage == ((65536 | 2) as u32) {
-        let mut client = tagRECT::default();
-        GetClientRect(b.tree.get(), &raw mut client);
-        if let Some(mut line) = tree_item_rect(b.tree.get(), (*d).dwItemSpec as *mut c_void, true) {
-            line.top = line.bottom - 3;
-            line.right = client.right - 9;
-            if line.right <= line.left {
-                return 0i64;
-            }
-            theme_fill((*d).hdc, &raw mut line, ui_colors().border);
-            line.right = line.left + (round(((line.right - line.left) as f64) * share) as i32);
-            theme_fill((*d).hdc, &raw mut line, ui_colors().accent);
+/// What the estimate tree should do at one stage of custom drawing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CostDraw {
+    /// Return this value to the tree.
+    Result(i64),
+    /// Paint a bar for this share of the total under the row's label.
+    Bar(f64),
+}
+
+impl CostDraw {
+    fn for_stage(stage: u32, share: Option<f64>) -> Self {
+        // Ask for item notifications before any row is painted.
+        if stage == 1 {
+            return Self::Result(32);
+        }
+        let Some(share) = share else {
+            return Self::Result(0);
+        };
+        match stage {
+            // Before an item: ask to be called again after it is painted.
+            65537 => Self::Result(16),
+            65538 => Self::Bar(share),
+            _ => Self::Result(0),
         }
     }
-    return 0i64;
+
+    /// The track under a label, and the part of it that is filled.
+    fn bar(label: tagRECT, client_right: i32, share: f64) -> Option<(tagRECT, tagRECT)> {
+        let track = tagRECT {
+            top: label.bottom - 3,
+            right: client_right - 9,
+            ..label
+        };
+        if track.right <= track.left {
+            return None;
+        }
+        let filled = tagRECT {
+            right: track.left + round(f64::from(track.right - track.left) * share) as i32,
+            ..track
+        };
+        Some((track, filled))
+    }
+}
+
+#[test]
+fn estimate_bars_follow_the_draw_stages_and_stay_inside_the_row() {
+    assert_eq!(CostDraw::for_stage(1, None), CostDraw::Result(32));
+    assert_eq!(CostDraw::for_stage(1, Some(0.5)), CostDraw::Result(32));
+    assert_eq!(CostDraw::for_stage(65537, None), CostDraw::Result(0));
+    assert_eq!(CostDraw::for_stage(65537, Some(0.5)), CostDraw::Result(16));
+    assert_eq!(CostDraw::for_stage(65538, Some(0.25)), CostDraw::Bar(0.25));
+    assert_eq!(CostDraw::for_stage(65539, Some(0.25)), CostDraw::Result(0));
+    let label = tagRECT {
+        left: 20,
+        top: 40,
+        right: 90,
+        bottom: 58,
+    };
+    let (track, filled) = CostDraw::bar(label, 229, 0.25).unwrap();
+    assert_eq!(
+        [track.left, track.top, track.right, track.bottom],
+        [20, 55, 220, 58]
+    );
+    assert_eq!(
+        [filled.left, filled.top, filled.right, filled.bottom],
+        [20, 55, 70, 58]
+    );
+    assert!(CostDraw::bar(label, 29, 0.25).is_none());
+}
+
+/// Answer one stage of the estimate tree's custom drawing.
+///
+/// # Safety
+/// `painted` comes from a custom draw notification that the panel's tree
+/// has not returned from, so the context in it is still lent.
+unsafe fn draw_cost(b: &Browser, stage: u32, painted: Option<PaintRow>) -> i64 {
+    let share = painted.and_then(|painted| {
+        let rows = b.snapshot();
+        let row = rows.tagged_row(painted.tag);
+        (!row.field(c"share").is_null()).then(|| row.num(c"share"))
+    });
+    let share = match CostDraw::for_stage(stage, share) {
+        CostDraw::Result(result) => return result,
+        CostDraw::Bar(share) => share,
+    };
+    let Some(PaintRow { dc, item, .. }) = painted else {
+        return 0;
+    };
+    let Some(tree) = PanelTree::capture(b) else {
+        return 0;
+    };
+    let Some(window) = tree.window() else {
+        return 0;
+    };
+    let mut client = tagRECT::default();
+    // SAFETY: the system writes one rectangle on this stack frame.
+    unsafe { GetClientRect(window, &raw mut client) };
+    let Some(label) = tree.item_rect(item, true) else {
+        return 0;
+    };
+    let Some((track, filled)) = CostDraw::bar(label, client.right, share) else {
+        return 0;
+    };
+    // SAFETY: the tree lends the context until this notification returns.
+    if let Some(mut canvas) = unsafe { SavedDc::save(dc) } {
+        canvas.fill(track, ui_colors().border);
+        canvas.fill(filled, ui_colors().accent);
+    }
+    0
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5765,9 +6072,7 @@ unsafe fn apply_palette_family(name: &CStr) {
     if fit {
         unsafe { palette_fit() }
     }
-    if !app().main.get().is_null() {
-        unsafe { SetTimer(app().main.get(), 8, 300, None) };
-    }
+    save_settings_soon();
 }
 
 /// # Safety
@@ -6278,47 +6583,41 @@ impl PaletteList {
         }
     }
 
+    /// Handle a notification the palette's own list sent to the host.
+    ///
     /// # Safety
-    /// The sender lends the structure for the stated notification code
-    /// and a writable tooltip buffer of cchTextMax units when present.
-    unsafe fn notify(&self, hdr: tagNMHDR, lp: i64) {
-        if hdr.hwndFrom != self.list || self.owner.palette.updating.get() {
-            return;
+    /// Run on the editor thread while no borrow of the toolbar library or
+    /// the preferences is held. An activated tool may open a dialog.
+    unsafe fn notify(&self, notice: ListNotice) -> Reply {
+        if self.owner.palette.updating.get() {
+            return Reply::Done(0);
         }
-        let Some(rows) = self.rows() else { return };
-        match hdr.code as i32 {
-            -158 => {
-                let tip = unsafe { (lp as *const tagNMLVGETINFOTIPW).read_unaligned() };
-                if tip.pszText.is_null() || tip.cchTextMax <= 0 {
-                    return;
-                }
+        let Some(rows) = self.rows() else {
+            return Reply::Done(0);
+        };
+        match notice {
+            ListNotice::Tip { row } => {
+                // SAFETY: only the owned label leaves the palette read.
                 let name = unsafe {
                     read_palette(|p| {
                         rows.tip(
                             ShortcutMap::new(p.library, p.prefs, shortcut_context()),
-                            tip.iItem,
+                            row,
                         )
                     })
                 };
-                let cap = tip.cchTextMax as usize;
-                let n = wide_content(&name).len().min(cap - 1);
-                unsafe {
-                    put_wide(tip.pszText, cap, &name[..n]);
+                return Reply::ShortTip(wide_content(&name).to_vec());
+            }
+            ListNotice::Changed { row, state } => {
+                if row >= 0 && state.is_some_and(|(_, new)| new & 2 != 0) {
+                    unsafe { self.detail(&rows, row) }
                 }
             }
-            -101 => {
-                let item = unsafe { (lp as *const tagNMLISTVIEW).read_unaligned() };
-                if item.iItem >= 0 && item.uNewState & 2 != 0 {
-                    unsafe { self.detail(&rows, item.iItem) }
-                }
-            }
-            -2 | -3 => {
-                let action = unsafe { (lp as *const tagNMITEMACTIVATE).read_unaligned() };
-                unsafe { self.activate(Some(action.iItem), hdr.code as i32 == -3) }
-            }
-            -4 => unsafe { self.activate(None, false) },
+            ListNotice::Click { row, double } => unsafe { self.activate(Some(row), double) },
+            ListNotice::Return => unsafe { self.activate(None, false) },
             _ => {}
         }
+        Reply::Done(0)
     }
 }
 
@@ -6360,9 +6659,7 @@ pub unsafe extern "C" fn panel_toolbar(command: i32) {
         .ensure_object(c"lastChildTools")
         .set_text(&key, &value);
     unsafe { apply_palette_family(&key) }
-    if !app().main.get().is_null() {
-        unsafe { SetTimer(app().main.get(), 8, 300, None) };
-    }
+    save_settings_soon();
     if panel_visible(P_PALETTE) {
         unsafe { browser_refresh(P_PALETTE, true) }
     }
@@ -7027,10 +7324,8 @@ fn save_settings(panel: &Browser, mut prefs: PlanEdit<'_>) {
 unsafe fn catalog_save_view(b: &Browser) {
     // SAFETY: the editor owns the preferences. Borrow them only during
     // the synchronous update and end that borrow before scheduling a save.
-    unsafe {
-        edit_catalog_settings(|prefs| save_settings(b, prefs));
-        SetTimer(app().main.get(), 8, 300, None);
-    }
+    unsafe { edit_catalog_settings(|prefs| save_settings(b, prefs)) };
+    save_settings_soon();
 }
 
 struct PaneLayout {
@@ -7117,10 +7412,8 @@ unsafe fn catalog_save_expansion(b: &Browser) {
         return;
     }
     // SAFETY: no control callbacks until ownership has transferred.
-    unsafe {
-        edit_catalog_settings(|mut fields| fields.replace(c"expanded", expanded));
-        SetTimer(app().main.get(), 8, 300, None);
-    }
+    unsafe { edit_catalog_settings(|mut fields| fields.replace(c"expanded", expanded)) };
+    save_settings_soon();
 }
 
 unsafe fn catalog_remember(b: &Browser) {
@@ -7722,10 +8015,15 @@ impl ThumbnailDraft {
     }
 }
 
-unsafe fn catalog_row(c: &CatalogPane, index: i32) -> RowSnapshot {
-    // SAFETY: the pane owns the list. Resolve the result only after the
-    // synchronous message returns and its generation can be checked.
-    unsafe { list_item_tag(c.list, index) }.map_or_else(RowSnapshot::default, |tag| c.snapshot(tag))
+/// Copy one result of the catalog. The list only supplies a tag, which
+/// is resolved after its message returns and the generation is checked.
+fn catalog_row(b: &Browser, index: i32) -> RowSnapshot {
+    let Some(c) = b.catalog.get() else {
+        return RowSnapshot::default();
+    };
+    ResultList::of(b)
+        .and_then(|list| list.tag(index))
+        .map_or_else(RowSnapshot::default, |tag| c.snapshot(tag))
 }
 
 unsafe fn catalog_image(b: &Browser, index: i32, render: bool) -> i32 {
@@ -7736,8 +8034,8 @@ unsafe fn catalog_image(b: &Browser, index: i32, render: bool) -> i32 {
         let Some(cache) = b.pictures.images() else {
             return -2;
         };
-        let snapshot = if let Some(pane) = b.catalog.get().cloned() {
-            catalog_row(&pane, index)
+        let snapshot = if b.catalog.get().is_some() {
+            catalog_row(b, index)
         } else {
             RowSnapshot::copy(b.snapshot().view().at(index))
         };
@@ -7837,110 +8135,102 @@ unsafe fn tree_item_rect(
     }
 }
 
-// Render at most one visible thumbnail per timer tick.
+/// Render at most one visible thumbnail per timer tick.
+///
+/// # Safety
+/// As for [`Panel::message`]. Only numbers and rectangles are kept
+/// across a message to the tree or the result list.
 unsafe fn catalog_load_visible(b: &Browser) {
-    // SAFETY: this timer runs on the panel thread. Keep only handles,
-    // checked positions and rectangles across control callbacks.
-    unsafe {
-        let pane = b.catalog.get().cloned();
-        let control = pane.as_ref().map_or(b.tree.get(), |c| c.list);
-        let mut client = tagRECT::default();
-        GetClientRect(control, &raw mut client);
-        while let Some(request) = b.pictures.pop() {
-            if !b.visible.get() || b.generation.get() != request.generation {
+    let pane = b.catalog.get().cloned();
+    let id = if pane.is_some() { B_RESULTS } else { B_TREE };
+    let mut client = b.client_rect(id).unwrap_or_default();
+    while let Some(request) = b.pictures.pop() {
+        if !b.visible.get() || b.generation.get() != request.generation {
+            continue;
+        }
+        let index = request.row;
+        let item = if let Some(c) = &pane {
+            if !c.results.get() {
                 continue;
             }
-            let index = request.row;
-            let mut item = if let Some(c) = &pane {
-                if !c.results.get() {
-                    continue;
-                }
-                let mut rect = tagRECT::default();
-                if SendMessageW(control, 4096 + 14, index as u64, &raw mut rect as i64) == 0 {
-                    continue;
-                }
-                rect
-            } else {
-                let Some(rect) = tree_item_rect(control, b.handle(index), false) else {
-                    continue;
-                };
-                rect
-            };
-            let mut clip = tagRECT::default();
-            if b.generation.get() != request.generation
-                || IntersectRect(&raw mut clip, &raw mut client, &raw mut item) == 0
-            {
-                continue;
-            }
-            if catalog_image(b, index, true) >= 0 {
-                InvalidateRect(control, &raw mut clip, 0);
-            }
-            break;
+            ResultList::of(b).and_then(|list| list.row_rect(index))
+        } else {
+            PanelTree::capture(b).and_then(|tree| tree.item_rect(b.handle(index), false))
+        };
+        let Some(mut item) = item else {
+            continue;
+        };
+        let mut clip = tagRECT::default();
+        // SAFETY: the three rectangles are locals of this frame.
+        let visible = unsafe { IntersectRect(&raw mut clip, &raw mut client, &raw mut item) } != 0;
+        if b.generation.get() != request.generation || !visible {
+            continue;
         }
-        if b.pictures.pending.borrow().is_empty() {
-            KillTimer(b.host.get(), 3);
+        if unsafe { catalog_image(b, index, true) } >= 0 {
+            b.repaint_part(id, clip);
         }
+        break;
+    }
+    if b.pictures.pending.borrow().is_empty() {
+        b.stop_timer(3);
     }
 }
 
+/// Switch the result list between its tiles and its detailed list.
+///
+/// # Safety
+/// As for [`Panel::message`]. The view is saved and the results are
+/// listed again, which reads the catalogs.
 unsafe fn catalog_mode(b: &Browser, tiles: bool) {
     let Some(c) = b.catalog.get().cloned() else {
         return;
     };
-    if (tiles as i32) == (c.tiles.get() as i32) {
+    if tiles == c.tiles.get() {
         return;
     }
     c.tiles.set(tiles);
-    let style: i64 = GetWindowLongPtrW(c.list, -16i32);
-    SetWindowLongPtrW(
-        c.list,
-        -16i32,
-        (style & (!3i64)) | ((if (tiles as i32) != 0 { 0 } else { 1 }) as i64),
-    );
-    SetWindowPos(
-        c.list,
-        null_mut::<c_void>(),
-        0,
-        0,
-        0,
-        0,
-        ((((32 | 2) | 1) | 4) | 16) as u32,
-    );
-    if tiles {
-        (SendMessageW(
-            c.list,
-            (4096 + 53) as u32,
-            0u64,
-            (((((((ui_px(90) as u64) & 65535u64) as u16) as u32)
-                | (((((ui_px(97) as u64) & 65535u64) as u16) as u32) << 16)) as i32)
-                as i64),
-        ) as u32);
+    if ResultList::of(b).is_some() {
+        let spacing = u32::from(ui_px(90) as u16) | u32::from(ui_px(97) as u16) << 16;
+        // SAFETY: the list was just found to be this panel's live child.
+        // Its style, frame and icon spacing are all passed as numbers.
+        unsafe {
+            let style = GetWindowLongPtrW(c.list, -16);
+            SetWindowLongPtrW(c.list, -16, (style & !3) | i64::from(!tiles));
+            SetWindowPos(c.list, null_mut(), 0, 0, 0, 0, 32 | 2 | 1 | 4 | 16);
+            if tiles {
+                SendMessageW(c.list, 4096 + 53, 0, i64::from(spacing as i32));
+            }
+        }
     }
-    catalog_save_view(b);
-    catalog_results(b);
+    unsafe {
+        catalog_save_view(b);
+        catalog_results(b);
+    }
 }
 
+/// # Safety
+/// Windows calls this for a result list subclassed by [`PanelBuilder`],
+/// with the parameters of one message and the ticket of the registration.
 unsafe extern "C" fn results_proc(
     h: *mut c_void,
     msg: u32,
     wp: u64,
     lp: i64,
-    sid: u64,
+    _sid: u64,
     data: u64,
 ) -> i64 {
-    sid;
-    let Some(owner) = registered_panel(data) else {
-        return DefSubclassProc(h, msg, wp, lp);
-    };
-    let b = &owner.state;
-    if b.catalog_list() != h {
-        return DefSubclassProc(h, msg, wp, lp);
+    // The registry is local to the editor thread. A retired ticket, or a
+    // window that is not this panel's list, leaves the message alone.
+    let owner = registered_panel(data).filter(|owner| owner.state.catalog_list() == h);
+    // The wheel with Ctrl held switches between tiles and the list.
+    if let Some(owner) = owner.filter(|_| msg == 522 && wp & 8 != 0) {
+        // SAFETY: the editor holds no borrow of its documents across a
+        // message, and this is its own thread.
+        unsafe { catalog_mode(&owner.state, (wp >> 16) as i16 > 0) };
+        return 0;
     }
-    if msg == 522 && wp & 8 != 0 {
-        catalog_mode(b, (((((wp >> 16) & 65535u64) as u16) as i16) as i32) > 0);
-        return 0i64;
-    }
-    return DefSubclassProc(h, msg, wp, lp);
+    // SAFETY: forward the original parameters unchanged.
+    unsafe { DefSubclassProc(h, msg, wp, lp) }
 }
 
 #[derive(Default)]
@@ -8038,7 +8328,8 @@ fn tree_state_keeps_expansion_and_selection_without_borrowing_live_rows() {
     .enumerate()
     {
         b.append_row(kind, key, key).unwrap();
-        b.store_handle(i, handles[i]);
+        // SAFETY: this panel has no tree window, so no entry is ever sent.
+        unsafe { b.store_handle(i, handles[i]) };
     }
     let saved = TreePosition {
         first: 1,
@@ -8170,6 +8461,8 @@ impl TreeFill {
         if !self.current() {
             return false;
         }
+        // No remembered item may outlive the rows the tree deletes next.
+        b.handles.borrow_mut().clear();
         unsafe {
             SendMessageW(self.handle, 4352 + 1, 0, -65536);
         }
@@ -8302,9 +8595,15 @@ unsafe fn populate(b: &Browser) {
     }
 }
 
+/// Run one of the editor's commands, as its menus do.
+///
+/// # Safety
+/// No borrow of the drawing, the catalogs or the preferences is held.
+/// The command may change any of them, or rebuild this panel.
 unsafe fn dispatch_browser(cmd: i32) {
     if cmd > 0 {
-        SendMessageW(app().main.get(), 273u32, cmd as u64, 0i64);
+        // SAFETY: the command travels to the main window as a number.
+        unsafe { SendMessageW(app().main.get(), 273, cmd as u64, 0) };
     }
 }
 
@@ -8635,10 +8934,122 @@ fn asset_details(
     }
 }
 
+/// The label of the action button for a row of this kind.
+fn use_caption(kind: i32) -> &'static [u16] {
+    match kind {
+        NODE_FOLDER => wide_str!("Expand"),
+        NODE_ASSET => wide_str!("Place"),
+        NODE_LAYER => wide_str!("Toggle"),
+        NODE_STEP => wide_str!("Go to Step"),
+        NODE_FIELD => wide_str!("Apply"),
+        _ => wide_str!("Open"),
+    }
+}
+
+/// A finish is painted, and an asset that can stand in for the selection
+/// replaces it. Any other asset keeps the label of its row.
+fn asset_caption(material: bool, replace: bool) -> Option<&'static [u16]> {
+    if material {
+        Some(wide_str!("Paint"))
+    } else if replace {
+        Some(wide_str!("Replace"))
+    } else {
+        None
+    }
+}
+
+/// The picture a row of a document panel offers without any preparation.
+fn document_preview(kind: i32) -> Option<i32> {
+    match kind {
+        NODE_CAMERA => Some(SHOW_VIEW),
+        NODE_FLOOR | NODE_SHEET | NODE_LAYER_SET => Some(SHOW_PAGE),
+        _ => None,
+    }
+}
+
+#[test]
+fn action_button_and_preview_follow_the_kind_of_the_selected_row() {
+    let text = |units: &[u16]| String::from_utf16_lossy(wide_content(units));
+    for (kind, label) in [
+        (NODE_FOLDER, "Expand"),
+        (NODE_ASSET, "Place"),
+        (NODE_LAYER, "Toggle"),
+        (NODE_STEP, "Go to Step"),
+        (NODE_FIELD, "Apply"),
+        (NODE_CAMERA, "Open"),
+        (-1, "Open"),
+    ] {
+        let caption = use_caption(kind);
+        assert_eq!(text(caption), label);
+        // Every caption is terminated, as the control requires.
+        assert_eq!(caption.last(), Some(&0));
+    }
+    assert_eq!(
+        asset_caption(true, false).map(text).as_deref(),
+        Some("Paint")
+    );
+    assert_eq!(
+        asset_caption(true, true).map(text).as_deref(),
+        Some("Paint")
+    );
+    assert_eq!(
+        asset_caption(false, true).map(text).as_deref(),
+        Some("Replace")
+    );
+    assert!(asset_caption(false, false).is_none());
+    assert_eq!(document_preview(NODE_CAMERA), Some(SHOW_VIEW));
+    for kind in [NODE_FLOOR, NODE_SHEET, NODE_LAYER_SET] {
+        assert_eq!(document_preview(kind), Some(SHOW_PAGE));
+    }
+    assert_eq!(document_preview(NODE_PATH), None);
+    assert_eq!(document_preview(NODE_ASSET), None);
+}
+
+/// The number of rooms on a floor, and whether the count was cut short.
+///
 /// # Safety
-/// The callback runs on the registered panel's thread. Pin its owner and
-/// copy the list row before notifying controls. After every call that can
-/// change the selection, let the newest request finish the update.
+/// No edit of the drawing is in progress on the editor thread.
+unsafe fn floor_rooms(level: &CStr) -> (usize, bool) {
+    // SAFETY: the read ends before this function returns.
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if drawing.field(c"levels").at(app().level.get()).id() == level {
+        let graph = app().faces.get();
+        (graph.n.max(0) as usize, graph.limited)
+    } else {
+        let graph = DetectedFaces::new(drawing, level);
+        (graph.rooms().len(), graph.limited())
+    }
+}
+
+/// The model the Properties panel shows: the selection, or else the
+/// item or opening style that is about to be placed.
+///
+/// # Safety
+/// No edit of the drawing or of a catalog is in progress on the editor
+/// thread. Only owned copies leave the reads.
+unsafe fn property_model() -> Option<ModelPreview> {
+    if !app().sel.get().is_null() {
+        // SAFETY: the copy is complete before anything else can run.
+        let trial = unsafe { PlanRef::from_raw(plan()) }.duplicate()?;
+        return Some(ModelPreview::selected(trial, SpecPreview::default()));
+    }
+    let (source, key) = if app().tool.get() == PLACE {
+        (AssetSource::Object, app().item.get())
+    } else {
+        (AssetSource::Style, app().style.get())
+    };
+    // SAFETY: only the owned definition leaves the catalog read.
+    let item =
+        unsafe { read_catalogs(|data| data.collection(source).resolve_child(key).duplicate()) }?;
+    // SAFETY: the owned definition stays readable through preparation.
+    Some(unsafe { catalog_model(item.view(), source, false, true) })
+}
+
+/// Show the selected row in the panel's buttons, details and preview.
+///
+/// # Safety
+/// As for [`Panel::message`]. The row is an owned copy. After every call
+/// that can change the selection, only the newest request continues.
 unsafe fn preview_selection(b: &Browser) {
     let Some(update) = PreviewUpdate::begin(b) else {
         return;
@@ -8653,11 +9064,11 @@ unsafe fn preview_selection(b: &Browser) {
     let mut row = selected.view();
     let catalog = b.catalog.get().is_some();
     if catalog {
-        let count = SendMessageW(b.catalog_list(), 4096 + 4, 0, 0) as i32;
+        let count = ResultList::of(b).map_or(0, |list| list.count());
         if !update.current() {
             return;
         }
-        catalog_buttons(b, count);
+        unsafe { catalog_buttons(b, count) };
         if !update.current() {
             return;
         }
@@ -8672,57 +9083,37 @@ unsafe fn preview_selection(b: &Browser) {
         -1
     };
     if b.index != P_PROPERTIES || !b.show_preview.get() {
-        update.clear();
+        unsafe { update.clear() };
         if !update.current() {
             return;
         }
     }
-    let rooms = if kind == NODE_FLOOR && b.show_details.get() {
-        let level = row.text(c"ref");
-        let drawing = PlanRef::from_raw(plan());
-        if drawing.field(c"levels").at(app().level.get()).id() == level {
-            let graph = app().faces.get();
-            Some((graph.n.max(0) as usize, graph.limited))
-        } else {
-            let graph = DetectedFaces::new(drawing, level);
-            Some((graph.rooms().len(), graph.limited()))
-        }
-    } else {
-        None
-    };
+    let rooms = (kind == NODE_FLOOR && b.show_details.get())
+        .then(|| unsafe { floor_rooms(row.text(c"ref")) });
     let mut detail = preview_details(row, rooms);
-    EnableWindow(b.use_.get(), i32::from(!row.is_null()));
+    b.enable(B_USE, !row.is_null());
     if !update.current() {
         return;
     }
-    SetWindowTextW(
-        b.use_.get(),
-        match kind {
-            NODE_FOLDER => wide_ptr!("Expand"),
-            NODE_ASSET => wide_ptr!("Place"),
-            NODE_LAYER => wide_ptr!("Toggle"),
-            NODE_STEP => wide_ptr!("Go to Step"),
-            NODE_FIELD => wide_ptr!("Apply"),
-            _ => wide_ptr!("Open"),
-        },
-    );
+    b.caption(B_USE, use_caption(kind));
     if !update.current() {
         return;
     }
     if asset_panel(b.index) {
-        let favorite = read_catalogs(|data| includes_key(data.favorites, row.id()));
-        SetWindowTextW(
-            b.favorite.get(),
+        // SAFETY: only the answer leaves the catalog read.
+        let favorite = unsafe { read_catalogs(|data| includes_key(data.favorites, row.id())) };
+        b.caption(
+            B_FAV,
             if favorite {
-                wide_ptr!("★")
+                wide_str!("★")
             } else {
-                wide_ptr!("☆")
+                wide_str!("☆")
             },
         );
         if !update.current() {
             return;
         }
-        EnableWindow(b.favorite.get(), i32::from(kind == NODE_ASSET));
+        b.enable(B_FAV, kind == NODE_ASSET);
         if !update.current() {
             return;
         }
@@ -8733,49 +9124,42 @@ unsafe fn preview_selection(b: &Browser) {
             return;
         };
         let material = source.replacement_group().is_none();
-        let replace = !material && replaceable(source as i32) != 0;
-        if material || replace {
-            SetWindowTextW(
-                b.use_.get(),
-                if material {
-                    wide_ptr!("Paint")
-                } else {
-                    wide_ptr!("Replace")
-                },
-            );
+        let replace = !material && unsafe { replaceable(source as i32) } != 0;
+        if let Some(caption) = asset_caption(material, replace) {
+            b.caption(B_USE, caption);
             if !update.current() {
                 return;
             }
         }
         // The row is a snapshot. Resolve its source again after the
         // control messages and keep the definition through preparation.
-        let asset = read_catalogs(|data| data.resolve(row).duplicate());
+        // SAFETY: only the owned definition leaves the catalog read.
+        let asset = unsafe { read_catalogs(|data| data.resolve(row).duplicate()) };
         let item = asset.as_ref().map_or(PlanRef::empty(), json::Owned::view);
-        detail = asset_details(
-            PlanRef::from_raw(plan()),
-            row,
-            item,
-            source,
-            catalog,
-            replace,
-        );
+        // SAFETY: the drawing is read only while the text is composed.
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        detail = asset_details(drawing, row, item, source, catalog, replace);
         if !item.is_null() && b.show_preview.get() {
             if material {
-                let sample = Rc::new(with_finish_sources(|sources| {
-                    let owner = if source == AssetSource::User {
-                        sources.catalog
-                    } else {
-                        sources.drawing
-                    };
-                    BrowserMaterial::prepare(sources.library, item, owner, 192)
-                }));
+                // SAFETY: the sample copies what it needs from the sources.
+                let sample = Rc::new(unsafe {
+                    with_finish_sources(|sources| {
+                        let owner = if source == AssetSource::User {
+                            sources.catalog
+                        } else {
+                            sources.drawing
+                        };
+                        BrowserMaterial::prepare(sources.library, item, owner, 192)
+                    })
+                });
                 if !update.current() {
                     return;
                 }
                 b.map.replace(Some(sample));
                 b.preview_mode.set(SHOW_TEXTURE);
             } else {
-                let model = catalog_model(item, source, false, false);
+                // SAFETY: the owned definition stays readable throughout.
+                let model = unsafe { catalog_model(item, source, false, false) };
                 if !update.current() {
                     return;
                 }
@@ -8792,23 +9176,8 @@ unsafe fn preview_selection(b: &Browser) {
             || (opening_tool() && !app().style.get().is_null()))
     {
         if !b.model.borrow().ready() {
-            let model = if !app().sel.get().is_null() {
-                let Some(trial) = PlanRef::from_raw(plan()).duplicate() else {
-                    return;
-                };
-                ModelPreview::selected(trial, SpecPreview::default())
-            } else {
-                let (source, key) = if app().tool.get() == PLACE {
-                    (AssetSource::Object, app().item.get())
-                } else {
-                    (AssetSource::Style, app().style.get())
-                };
-                let item =
-                    read_catalogs(|data| data.collection(source).resolve_child(key).duplicate());
-                let Some(item) = item else {
-                    return;
-                };
-                catalog_model(item.view(), source, false, true)
+            let Some(model) = (unsafe { property_model() }) else {
+                return;
             };
             if !update.current() {
                 return;
@@ -8819,47 +9188,46 @@ unsafe fn preview_selection(b: &Browser) {
             b.preview_mode.set(SHOW_MODEL);
         }
     } else if b.show_preview.get() {
-        match kind {
-            NODE_CAMERA => b.preview_mode.set(SHOW_VIEW),
-            NODE_FLOOR | NODE_SHEET | NODE_LAYER_SET => b.preview_mode.set(SHOW_PAGE),
-            NODE_PATH => {
+        if let Some(mode) = document_preview(kind) {
+            b.preview_mode.set(mode);
+        } else if kind == NODE_PATH {
+            // SAFETY: the path is located and handed over within this
+            // statement, before any control is notified.
+            let shown = unsafe {
                 let walk = PlanRef::from_raw(plan())
                     .field(c"walkPaths")
                     .find_id(row.text(c"ref"));
-                let shown = show_route(b, walk.as_ptr().cast_mut());
-                if !update.current() {
-                    return;
-                }
-                if shown {
-                    b.preview_mode.set(SHOW_ROUTE);
-                }
+                show_route(b, walk.as_ptr().cast_mut())
+            };
+            if !update.current() {
+                return;
             }
-            _ => {}
+            if shown {
+                b.preview_mode.set(SHOW_ROUTE);
+            }
         }
     }
     if panel_route(b).is_none() {
         let mut label = [0u16; 2048];
         write_wide(&mut label, &detail);
-        SetWindowTextW(b.info.get(), label.as_mut_ptr());
+        b.caption(B_INFO, &label);
         if !update.current() {
             return;
         }
     }
     if !b.value.get().is_null() {
-        property_load(b, row);
+        unsafe { property_load(b, row) };
         if !update.current() {
             return;
         }
     }
     if !b.slider.get().is_null() || !b.value.get().is_null() {
-        size_browser(b);
+        unsafe { size_browser(b) };
         if !update.current() {
             return;
         }
     }
-    if !b.preview.get().is_null() {
-        InvalidateRect(b.preview.get(), null_mut(), 0);
-    }
+    b.repaint(B_PREVIEW);
 }
 
 fn thumbnail_area(rect: tagRECT, frame: PaperFrame) -> Option<tagRECT> {
@@ -8926,132 +9294,237 @@ unsafe fn draw_page_thumb(dc: *mut c_void, rect: tagRECT, row: PlanRef<'_>) -> b
     true
 }
 
+/// Paint the picture of the selected row, or say that there is none.
+///
+/// # Safety
+/// `dc` is the context lent with the WM_DRAWITEM message being handled,
+/// and no edit of the drawing is in progress on the editor thread.
 unsafe fn draw_browser_preview(b: &Browser, dc: *mut c_void, mut r: tagRECT) {
-    let Some(mut saved) = SavedDc::save(dc) else {
+    // SAFETY: the caller vouches for the context. Its state is restored
+    // when `saved` is dropped.
+    let Some(mut saved) = (unsafe { SavedDc::save(dc) }) else {
         return;
     };
     saved.fill(r, ui_colors().field);
     let selected_row = current_row(b);
-    let mut painted: bool = false;
+    let mut painted = false;
     if !b.filling.get() && r.positive_extent().is_some_and(|(w, h)| w > 5 && h > 5) {
-        'cases1: {
-            match b.preview_mode.get() {
-                SHOW_MODEL => {
-                    let frame = b.model.borrow().clone();
-                    painted = frame.paint(dc, r);
+        match b.preview_mode.get() {
+            SHOW_MODEL => {
+                let frame = b.model.borrow().clone();
+                // SAFETY: the owned model paints into the lent context.
+                painted = unsafe { frame.paint(dc, r) };
+            }
+            SHOW_TEXTURE => {
+                if let Some(material) = b.material_preview() {
+                    painted = material.paint(&mut saved, r);
                 }
-                SHOW_TEXTURE => {
-                    if let Some(material) = b.material_preview() {
-                        painted = material.paint(&mut saved, r);
-                    }
-                }
-                SHOW_VIEW => {
+            }
+            SHOW_VIEW => {
+                // SAFETY: the camera is read only while it is painted,
+                // which dispatches no command.
+                painted = unsafe {
                     let camera = PlanRef::from_raw(plan())
                         .field(c"cameras")
                         .find_id(selected_row.view().text(c"ref"));
-                    painted = !camera.is_null() && paint_camera(dc, r, camera);
-                }
-                SHOW_PAGE => {
-                    painted = draw_page_thumb(dc, r, selected_row.view());
-                }
-                SHOW_ROUTE => {
-                    if let Some(frame) = panel_route(b).and_then(|p| p.frame()) {
-                        painted = paint_camera(dc, r, frame.view());
-                    }
-                }
-                _ => {}
+                    !camera.is_null() && paint_camera(dc, r, camera)
+                };
             }
+            SHOW_PAGE => {
+                // SAFETY: the row is an owned copy, and the context is lent.
+                painted = unsafe { draw_page_thumb(dc, r, selected_row.view()) };
+            }
+            SHOW_ROUTE => {
+                if let Some(frame) = panel_route(b).and_then(|p| p.frame()) {
+                    // SAFETY: the owned frame paints into the lent context.
+                    painted = unsafe { paint_camera(dc, r, frame.view()) };
+                }
+            }
+            _ => {}
         }
     }
     if !painted {
-        SetBkMode(dc, 1);
-        SetTextColor(dc, ui_colors().muted);
-        SelectObject(dc, app().font.get());
-        DrawTextW(
-            dc,
-            if b.preview_mode.get() != 0 {
-                wide_ptr!("Preview unavailable")
-            } else {
-                wide_ptr!("Preview")
-            },
-            -1i32,
-            &raw mut r,
-            (((1 | 4) | 32) | 32768) as u32,
-        );
+        // SAFETY: the context is still lent, the text is a constant and
+        // the rectangle is a local. `saved` restores what is selected.
+        unsafe {
+            SetBkMode(dc, 1);
+            SetTextColor(dc, ui_colors().muted);
+            SelectObject(dc, app().font.get());
+            DrawTextW(
+                dc,
+                if b.preview_mode.get() != 0 {
+                    wide_ptr!("Preview unavailable")
+                } else {
+                    wide_ptr!("Preview")
+                },
+                -1,
+                &raw mut r,
+                1 | 4 | 32 | 32768,
+            );
+        }
     }
 }
 
+/// What the pointer asks of a panel's preview picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PreviewInput {
+    /// The picture covers the whole control, so nothing is erased first.
+    Erase,
+    DoubleClick,
+    Press((i32, i32)),
+    Move((i32, i32)),
+    /// The wheel turned by this many notches.
+    Wheel(f64),
+    /// The button was released, or the capture or the focus was lost.
+    Release,
+    Other,
+}
+
+impl PreviewInput {
+    fn decode(msg: u32, wp: u64, lp: i64) -> Self {
+        let at = tagPOINT::from_message(lp);
+        match msg {
+            20 => Self::Erase,
+            515 => Self::DoubleClick,
+            513 => Self::Press((at.x, at.y)),
+            512 => Self::Move((at.x, at.y)),
+            522 => Self::Wheel(f64::from((wp >> 16) as i16) / 120.),
+            514 | 533 | 31 => Self::Release,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Turn a model preview by a drag of this many pixels.
+fn orbit_preview(view: &mut SpecPreview, dx: f64, dy: f64) {
+    view.yaw -= dx * 0.014;
+    view.pitch = clamp(view.pitch + dy * 0.014, -1.5, 1.5);
+}
+
+/// Scale a model preview by this many notches of the wheel.
+fn zoom_preview(view: &mut SpecPreview, notches: f64) {
+    view.scale = clamp(view.scale * pow(1.15, notches), 0.1, 20.);
+}
+
+#[test]
+fn preview_input_is_decoded_and_keeps_the_model_within_its_limits() {
+    assert_eq!(PreviewInput::decode(20, 0, 0), PreviewInput::Erase);
+    assert_eq!(PreviewInput::decode(515, 0, 0), PreviewInput::DoubleClick);
+    // Positions are signed, as they are while the mouse is captured.
+    let at = (7 << 16) | 0xfffe;
+    assert_eq!(
+        PreviewInput::decode(513, 1, at),
+        PreviewInput::Press((-2, 7))
+    );
+    assert_eq!(
+        PreviewInput::decode(512, 1, at),
+        PreviewInput::Move((-2, 7))
+    );
+    assert_eq!(
+        PreviewInput::decode(522, 120 << 16, 0),
+        PreviewInput::Wheel(1.)
+    );
+    assert_eq!(
+        PreviewInput::decode(522, (-240i16 as u16 as u64) << 16, 0),
+        PreviewInput::Wheel(-2.)
+    );
+    for released in [514, 533, 31] {
+        assert_eq!(PreviewInput::decode(released, 0, 0), PreviewInput::Release);
+    }
+    assert_eq!(PreviewInput::decode(15, 0, 0), PreviewInput::Other);
+
+    let mut view = SpecPreview {
+        scale: 1.,
+        ..Default::default()
+    };
+    orbit_preview(&mut view, 100., 50.);
+    assert!((view.yaw + 1.4).abs() < 1e-12 && (view.pitch - 0.7).abs() < 1e-12);
+    orbit_preview(&mut view, 0., 1000.);
+    assert_eq!(view.pitch, 1.5);
+    orbit_preview(&mut view, 0., -5000.);
+    assert_eq!(view.pitch, -1.5);
+    zoom_preview(&mut view, 1.);
+    assert!((view.scale - 1.15).abs() < 1e-12);
+    zoom_preview(&mut view, 100.);
+    assert_eq!(view.scale, 20.);
+    zoom_preview(&mut view, -100.);
+    assert_eq!(view.scale, 0.1);
+}
+
+/// # Safety
+/// Windows calls this for a preview subclassed by [`PanelBuilder`], with
+/// the parameters of one message and the ticket of the registration.
 unsafe extern "C" fn preview_proc(
     h: *mut c_void,
     msg: u32,
     wp: u64,
     lp: i64,
-    sid: u64,
+    _sid: u64,
     data: u64,
 ) -> i64 {
-    sid;
-    let Some(owner) = registered_panel(data) else {
-        return DefSubclassProc(h, msg, wp, lp);
+    // The registry is local to the editor thread. A retired ticket, or a
+    // window that is not this panel's preview, leaves the message alone.
+    let owner = registered_panel(data).filter(|owner| owner.state.preview.get() == h);
+    let Some(owner) = owner else {
+        // SAFETY: forward the original parameters unchanged.
+        return unsafe { DefSubclassProc(h, msg, wp, lp) };
     };
     let b = &owner.state;
-    if h != b.preview.get() {
-        return DefSubclassProc(h, msg, wp, lp);
-    }
-    let q = tagPOINT::from_message(lp);
-    if msg == 20u32 {
-        return 1i64;
-    }
-    if msg == 515u32 {
-        if b.preview_mode.get() == SHOW_MODEL {
-            b.model.borrow_mut().reset();
-            InvalidateRect(h, null_mut::<tagRECT>(), 0);
-        } else {
-            PostMessageW(
-                b.host.get(),
-                (32768 + 67) as u32,
-                b.generation.get() as u64,
-                0i64,
-            );
+    let modeled = b.preview_mode.get() == SHOW_MODEL;
+    // SAFETY: invalidating the window this message is for passes no
+    // rectangle and dispatches nothing.
+    let repaint = || unsafe {
+        InvalidateRect(h, null_mut(), 0);
+    };
+    match PreviewInput::decode(msg, wp, lp) {
+        PreviewInput::Erase => return 1,
+        PreviewInput::DoubleClick => {
+            if modeled {
+                b.model.borrow_mut().reset();
+                repaint();
+            } else {
+                b.defer_open(null_mut());
+            }
+            return 0;
         }
-        return 0i64;
-    }
-    if b.preview_mode.get() == SHOW_MODEL {
-        if msg == 513u32 {
+        PreviewInput::Press((x, y)) if modeled => {
             b.tracking.set(true);
-            b.previous.set(q);
-            SetCapture(h);
-            return 0i64;
+            b.previous.set(tagPOINT { x, y });
+            // SAFETY: the live preview takes the mouse on its own thread.
+            unsafe { SetCapture(h) };
+            return 0;
         }
-        if msg == 512u32 && (b.tracking.get() as i32) != 0 && GetCapture() == h {
-            {
-                let prev = b.previous.get();
-                let dx = f64::from(q.x) - f64::from(prev.x);
-                let dy = f64::from(q.y) - f64::from(prev.y);
-                let mut model = b.model.borrow_mut();
-                model.view.yaw -= dx * 0.014;
-                model.view.pitch = clamp(model.view.pitch + dy * 0.014, -1.5, 1.5);
+        // SAFETY: the capture is only compared with this window.
+        PreviewInput::Move((x, y))
+            if modeled && b.tracking.get() && unsafe { GetCapture() } == h =>
+        {
+            let previous = b.previous.replace(tagPOINT { x, y });
+            orbit_preview(
+                &mut b.model.borrow_mut().view,
+                f64::from(x) - f64::from(previous.x),
+                f64::from(y) - f64::from(previous.y),
+            );
+            repaint();
+            return 0;
+        }
+        PreviewInput::Wheel(notches) if modeled => {
+            zoom_preview(&mut b.model.borrow_mut().view, notches);
+            repaint();
+            return 0;
+        }
+        PreviewInput::Release => {
+            b.tracking.set(false);
+            // SAFETY: the capture is compared and released on this thread.
+            unsafe {
+                if GetCapture() == h {
+                    ReleaseCapture();
+                }
             }
-            b.previous.set(q);
-            InvalidateRect(h, null_mut::<tagRECT>(), 0);
-            return 0i64;
         }
-        if msg == 522u32 {
-            {
-                let mut model = b.model.borrow_mut();
-                let delta = f64::from((wp >> 16) as i16) / 120.;
-                model.view.scale = clamp(model.view.scale * pow(1.15, delta), 0.1, 20.);
-            }
-            InvalidateRect(h, null_mut::<tagRECT>(), 0);
-            return 0i64;
-        }
+        _ => {}
     }
-    if msg == 514u32 || msg == 533u32 || msg == 31u32 {
-        b.tracking.set(false);
-        if GetCapture() == h {
-            ReleaseCapture();
-        }
-    }
-    return DefSubclassProc(h, msg, wp, lp);
+    // SAFETY: forward the original parameters unchanged.
+    unsafe { DefSubclassProc(h, msg, wp, lp) }
 }
 
 const PB_RENAME: i32 = 33;
@@ -9633,7 +10106,7 @@ unsafe fn menu(b: &Browser, pt: tagPOINT, context: bool) {
     let Some(session) = (unsafe { BrowserPopup::capture(b) }) else {
         return;
     };
-    let selected_row = unsafe { current_row(b) };
+    let selected_row = current_row(b);
     if !session.same_panel() || !unsafe { session.target.current() } {
         return;
     }
@@ -9660,7 +10133,7 @@ unsafe fn menu(b: &Browser, pt: tagPOINT, context: bool) {
     if cmd == 0 || !session.same_panel() {
         return;
     }
-    let now = unsafe { current_row(b) };
+    let now = current_row(b);
     if !session.same_panel()
         || !now.view().same_value(row)
         || !unsafe { session.target.current() }
@@ -9669,6 +10142,163 @@ unsafe fn menu(b: &Browser, pt: tagPOINT, context: bool) {
         return;
     }
     unsafe { browser_choice(&session, b, &selected_row, cmd) }
+}
+
+/// A display setting of a panel. Changing one lays the panel out and
+/// fills it again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisplayOption {
+    FavoritesOnly,
+    Subfolders,
+    Preview,
+    Details,
+    CatalogFolders,
+    CatalogResults,
+    /// A preference that filters the layer list.
+    LayerFilter(&'static CStr),
+    Refresh,
+}
+
+/// A command chosen from a panel's menu, decoded from its number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupChoice {
+    /// One of the Project Browser's own commands.
+    Project(i32),
+    /// A tool family for the palette, by its position in the list.
+    Family(i32),
+    Credits,
+    FitPalette,
+    PaletteDefaults,
+    PaletteDisplay(i32),
+    CatalogItem {
+        remove: bool,
+    },
+    Activate,
+    PlaceNew,
+    Favorite,
+    Reveal,
+    Properties,
+    AssignLayer,
+    CopyName,
+    LayerVisibility {
+        three: bool,
+    },
+    LayerLock,
+    FindLayerObjects,
+    LayerSets,
+    LayerTable,
+    CatalogTiles(bool),
+    PlantChooser,
+    AllFolders,
+    ExpandAll(bool),
+    Display(DisplayOption),
+}
+
+impl PopupChoice {
+    /// `None` is a number that no panel menu offers.
+    fn decode(command: i32) -> Option<Self> {
+        use DisplayOption as Show;
+        Some(match command {
+            PB_RENAME..=PB_CLOSE => Self::Project(command),
+            100.. => Self::Family(command - 100),
+            OBJECT_CREDITS => Self::Credits,
+            FIT_TOOLS => Self::FitPalette,
+            DEFAULT_TOOLS => Self::PaletteDefaults,
+            LIST_TOOLS | GRID_TOOLS | KEEP_TOOLS => Self::PaletteDisplay(command),
+            31 => Self::CatalogItem { remove: false },
+            32 => Self::CatalogItem { remove: true },
+            1 => Self::Activate,
+            2 => Self::PlaceNew,
+            3 => Self::Favorite,
+            4 => Self::Reveal,
+            5 => Self::Properties,
+            6 => Self::AssignLayer,
+            7 => Self::CopyName,
+            18 => Self::LayerVisibility { three: false },
+            19 => Self::LayerVisibility { three: true },
+            20 => Self::LayerLock,
+            21 => Self::FindLayerObjects,
+            22 => Self::Display(Show::LayerFilter(c"layersUsedOnly")),
+            23 => Self::Display(Show::LayerFilter(c"layersSelectedOnly")),
+            24 => Self::LayerSets,
+            25 => Self::LayerTable,
+            10 => Self::Display(Show::FavoritesOnly),
+            26 => Self::Display(Show::CatalogFolders),
+            27 => Self::Display(Show::CatalogResults),
+            28 => Self::CatalogTiles(false),
+            29 => Self::CatalogTiles(true),
+            30 => Self::PlantChooser,
+            11 => Self::Display(Show::Subfolders),
+            12 => Self::AllFolders,
+            13 => Self::Display(Show::Preview),
+            14 => Self::Display(Show::Details),
+            15 => Self::ExpandAll(true),
+            16 => Self::ExpandAll(false),
+            17 => Self::Display(Show::Refresh),
+            _ => return None,
+        })
+    }
+}
+
+#[test]
+fn panel_menu_numbers_decode_to_one_command_each() {
+    use DisplayOption as Show;
+    use PopupChoice as Choice;
+    for command in [PB_RENAME, PB_DELETE, PB_FIND, PB_CLOSE] {
+        assert_eq!(Choice::decode(command), Some(Choice::Project(command)));
+    }
+    assert_eq!(Choice::decode(100), Some(Choice::Family(0)));
+    assert_eq!(Choice::decode(163), Some(Choice::Family(63)));
+    assert_eq!(Choice::decode(OBJECT_CREDITS), Some(Choice::Credits));
+    assert_eq!(Choice::decode(FIT_TOOLS), Some(Choice::FitPalette));
+    assert_eq!(Choice::decode(DEFAULT_TOOLS), Some(Choice::PaletteDefaults));
+    for command in [LIST_TOOLS, GRID_TOOLS, KEEP_TOOLS] {
+        assert_eq!(
+            Choice::decode(command),
+            Some(Choice::PaletteDisplay(command))
+        );
+    }
+    assert_eq!(
+        Choice::decode(31),
+        Some(Choice::CatalogItem { remove: false })
+    );
+    assert_eq!(
+        Choice::decode(32),
+        Some(Choice::CatalogItem { remove: true })
+    );
+    assert_eq!(
+        Choice::decode(18),
+        Some(Choice::LayerVisibility { three: false })
+    );
+    assert_eq!(
+        Choice::decode(19),
+        Some(Choice::LayerVisibility { three: true })
+    );
+    assert_eq!(
+        Choice::decode(22),
+        Some(Choice::Display(Show::LayerFilter(c"layersUsedOnly")))
+    );
+    assert_eq!(
+        Choice::decode(23),
+        Some(Choice::Display(Show::LayerFilter(c"layersSelectedOnly")))
+    );
+    assert_eq!(Choice::decode(28), Some(Choice::CatalogTiles(false)));
+    assert_eq!(Choice::decode(29), Some(Choice::CatalogTiles(true)));
+    assert_eq!(Choice::decode(15), Some(Choice::ExpandAll(true)));
+    assert_eq!(Choice::decode(16), Some(Choice::ExpandAll(false)));
+    assert_eq!(Choice::decode(17), Some(Choice::Display(Show::Refresh)));
+    // Every number a panel menu offers is a command, and each is distinct.
+    let offered: Vec<_> = (1..=7).chain(10..=37).chain(40..=44).collect();
+    let decoded: Vec<_> = offered
+        .iter()
+        .map(|&command| Choice::decode(command).unwrap())
+        .collect();
+    for (i, choice) in decoded.iter().enumerate() {
+        assert!(!decoded[..i].contains(choice));
+    }
+    for command in [i32::MIN, -1, 0, 8, 9, 38, 39, 45, 99] {
+        assert_eq!(Choice::decode(command), None);
+    }
 }
 
 /// # Safety
@@ -9680,41 +10310,45 @@ unsafe fn browser_choice(
     selected_row: &RowSnapshot,
     cmd: i32,
 ) {
+    let Some(choice) = PopupChoice::decode(cmd) else {
+        return;
+    };
     let row = selected_row.view();
     let t = row.num(c"type") as i32;
-    if (PB_RENAME..=PB_CLOSE).contains(&cmd) {
-        return unsafe { project_action(b, selected_row, cmd) };
-    }
-    if cmd >= 100 {
-        let name = unsafe {
-            read_palette(|p| {
-                let family = p.families().at(cmd - 100);
-                (!family.is_null()).then(|| family.text(c"family").to_owned())
-            })
-        };
-        if let Some(name) = name.filter(|_| workspace_active().is_null()) {
-            unsafe { apply_palette_family(&name) }
+    let option = match choice {
+        PopupChoice::Display(option) => option,
+        PopupChoice::Project(command) => {
+            return unsafe { project_action(b, selected_row, command) }
         }
-        if !session.same_panel() {
+        PopupChoice::Family(index) => {
+            // SAFETY: only the owned name leaves the palette read.
+            let name = unsafe {
+                read_palette(|p| {
+                    let family = p.families().at(index);
+                    (!family.is_null()).then(|| family.text(c"family").to_owned())
+                })
+            };
+            if let Some(name) = name.filter(|_| workspace_active().is_null()) {
+                unsafe { apply_palette_family(&name) }
+            }
+            if !session.same_panel() {
+                return;
+            }
+            save_settings_soon();
+            b.caption(B_SEARCH, wide_str!(""));
+            if session.same_panel() {
+                b.stop_timer(1);
+                unsafe { populate(b) }
+            }
             return;
         }
-        unsafe {
-            SetTimer(app().main.get(), 8, 300, None);
-            SetWindowTextW(b.search.get(), wide_ptr!(""));
-        }
-        if session.same_panel() {
-            unsafe {
-                KillTimer(b.host.get(), 1);
-                populate(b)
-            }
-        }
-        return;
-    }
-    match cmd {
-        OBJECT_CREDITS => {
-            if let Some(mut text) =
-                unsafe { read_catalogs(|data| object_credits(data.library, data.resolve(row))) }
-            {
+        PopupChoice::Credits => {
+            // SAFETY: only the owned text leaves the catalog read.
+            let credits =
+                unsafe { read_catalogs(|data| object_credits(data.library, data.resolve(row))) };
+            if let Some(mut text) = credits {
+                // SAFETY: the terminated text is owned by this frame for
+                // as long as the prompt is open.
                 unsafe {
                     native_prompt(
                         app().main.get(),
@@ -9726,34 +10360,38 @@ unsafe fn browser_choice(
             }
             return;
         }
-        FIT_TOOLS => return unsafe { palette_fit() },
-        DEFAULT_TOOLS => {
+        PopupChoice::FitPalette => return unsafe { palette_fit() },
+        PopupChoice::PaletteDefaults => {
+            // SAFETY: the request owns everything it takes from the read.
             let request = unsafe { read_palette(|p| p.command_defaults(None)) };
             if let Some(request) = request {
                 unsafe { request.run() }
             }
             return;
         }
-        LIST_TOOLS | GRID_TOOLS | KEEP_TOOLS => {
-            let fit = palette_display(unsafe { PlanEdit::from_raw(app().prefs.get()) }, cmd);
+        PopupChoice::PaletteDisplay(command) => {
+            // SAFETY: the edit ends before the palette is measured.
+            let fit = palette_display(unsafe { PlanEdit::from_raw(app().prefs.get()) }, command);
             if fit {
                 unsafe { palette_fit() }
             }
             if session.same_panel() {
-                unsafe {
-                    SetTimer(app().main.get(), 8, 300, None);
-                    populate(b)
-                }
+                save_settings_soon();
+                unsafe { populate(b) }
             }
             return;
         }
-        31 | 32 => {
-            return unsafe { catalog_item_action(row.text(c"ref").as_ptr().cast_mut(), cmd == 32) }
+        PopupChoice::CatalogItem { remove } => {
+            // The dialog can rebuild the panel, so it gets its own key.
+            let key = row.text(c"ref").to_owned();
+            // SAFETY: the terminated key is owned by this frame, and the
+            // callee only reads it.
+            return unsafe { catalog_item_action(key.as_ptr().cast_mut(), remove) };
         }
-        1 => return unsafe { activate(b, selected_row) },
-        2 => return unsafe { activate_asset(row, true) },
-        3 => return unsafe { favorite(b, selected_row) },
-        4 => {
+        PopupChoice::Activate => return unsafe { activate(b, selected_row) },
+        PopupChoice::PlaceNew => return unsafe { activate_asset(row, true) },
+        PopupChoice::Favorite => return unsafe { favorite(b, selected_row) },
+        PopupChoice::Reveal => {
             let path = if t == NODE_ASSET {
                 row.text(c"path")
             } else {
@@ -9761,7 +10399,7 @@ unsafe fn browser_choice(
             };
             return unsafe { reveal_in_browser(b.index, path) };
         }
-        5 => {
+        PopupChoice::Properties => {
             let key = row.text(c"ref");
             match t {
                 NODE_CAMERA | NODE_PATH => {
@@ -9770,6 +10408,7 @@ unsafe fn browser_choice(
                     } else {
                         c"walkPaths"
                     };
+                    // SAFETY: the read ends with the address of the item.
                     let target = unsafe { PlanRef::from_raw(plan()) }
                         .field(group)
                         .find_id(key)
@@ -9795,7 +10434,7 @@ unsafe fn browser_choice(
             }
             return;
         }
-        6 => {
+        PopupChoice::AssignLayer => {
             if selection_count() > 0 {
                 let applied = unsafe { assign_selection_layer(row.id()) };
                 app().action.set(fixed_text(c"Assign layer"));
@@ -9803,7 +10442,8 @@ unsafe fn browser_choice(
             }
             return;
         }
-        7 => {
+        PopupChoice::CopyName => {
+            // SAFETY: only the owned text leaves the catalog read.
             let block = unsafe {
                 read_catalogs(|data| {
                     let name = if t == NODE_ASSET {
@@ -9814,20 +10454,22 @@ unsafe fn browser_choice(
                     ClipboardBlock::text(name)
                 })
             };
-            if let Some(block) = block {
+            if let Some(block) = block.filter(|_| b.attached()) {
+                // SAFETY: the registered host owns the clipboard request.
                 unsafe { block.give_to(b.host.get()) };
             }
             return;
         }
-        18 | 19 => {
-            let three = cmd == 19;
+        PopupChoice::LayerVisibility { three } => {
+            // SAFETY: the edit ends before the change is announced.
             let drawing = unsafe { PlanEdit::from_raw(plan()) };
             let visible = layer_visible(drawing.view(), row.id(), three);
             set_layer_visibility(drawing, row.id(), three, !visible);
             app().action.set(fixed_text(c"Change layer visibility"));
             return unsafe { changed(true) };
         }
-        20 => {
+        PopupChoice::LayerLock => {
+            // SAFETY: the read ends with the flag.
             let locked = !row.id().is_empty()
                 && unsafe { PlanRef::from_raw(plan()) }
                     .field(c"layerLocks")
@@ -9836,11 +10478,17 @@ unsafe fn browser_choice(
             app().action.set(fixed_text(c"Change layer lock"));
             return unsafe { changed(true) };
         }
-        21 => {
-            let n = unsafe { find_layer_objects(row.id().as_ptr().cast_mut()) };
-            if n <= 0 {
+        PopupChoice::FindLayerObjects => {
+            // Selecting the objects can rebuild the panel, so the search
+            // gets its own key.
+            let key = row.id().to_owned();
+            // SAFETY: the terminated key is owned by this frame, and the
+            // callee only reads it.
+            let found = unsafe { find_layer_objects(key.as_ptr().cast_mut()) };
+            if found <= 0 {
+                // SAFETY: the message is a constant, terminated string.
                 unsafe {
-                    notice(if n != 0 {
+                    notice(if found != 0 {
                         wide_ptr!("More than 4,096 objects are on that layer.")
                     } else {
                         wide_ptr!("No objects are on that layer.")
@@ -9849,48 +10497,53 @@ unsafe fn browser_choice(
             }
             return;
         }
-        22 | 23 => {
-            let name = if cmd == 22 {
-                c"layersUsedOnly"
-            } else {
-                c"layersSelectedOnly"
-            };
-            let mut prefs = unsafe { PlanEdit::from_raw(app().prefs.get()) };
-            prefs.set_flag(name, !prefs.view().flag(name));
-            unsafe {
-                SetTimer(app().main.get(), 8, 300, None);
-            }
-        }
-        25 => {
-            unsafe {
-                SendMessageW(b.host.get(), 32768 + 55, 0, 0);
+        PopupChoice::LayerTable => {
+            if b.attached() {
+                // SAFETY: the registered host takes this private message,
+                // whose parameters are numbers.
+                unsafe { SendMessageW(b.host.get(), PANEL_LAYER_TREE, 0, 0) };
             }
             return;
         }
-        24 => return unsafe { dispatch_browser(LAYER_PRESETS) },
-        10 => {
+        PopupChoice::LayerSets => return unsafe { dispatch_browser(LAYER_PRESETS) },
+        PopupChoice::CatalogTiles(tiles) => return unsafe { catalog_mode(b, tiles) },
+        PopupChoice::PlantChooser => return unsafe { dispatch_browser(PLANT_CHOOSE) },
+        PopupChoice::AllFolders => return unsafe { reveal_in_browser(b.index, c"") },
+        PopupChoice::ExpandAll(expand) => return unsafe { session.expand_folders(expand) },
+    };
+    match option {
+        DisplayOption::LayerFilter(name) => {
+            // SAFETY: the edit ends before the settings are saved.
+            let mut prefs = unsafe { PlanEdit::from_raw(app().prefs.get()) };
+            prefs.set_flag(name, !prefs.view().flag(name));
+            save_settings_soon();
+        }
+        DisplayOption::FavoritesOnly => {
             b.favorites.set(!b.favorites.get());
             if session.catalog.is_some() {
                 return unsafe { catalog_navigate(b) };
             }
         }
-        26 | 27 => {
+        DisplayOption::CatalogFolders | DisplayOption::CatalogResults => {
             if let Some((c, _)) = &session.catalog {
-                let field = if cmd == 26 { &c.folders } else { &c.results };
+                let field = if option == DisplayOption::CatalogFolders {
+                    &c.folders
+                } else {
+                    &c.results
+                };
                 field.set(!field.get())
             }
         }
-        28 | 29 => return unsafe { catalog_mode(b, cmd == 29) },
-        30 => return unsafe { dispatch_browser(PLANT_CHOOSE) },
-        11 => b.deep.set(!b.deep.get()),
-        12 => return unsafe { reveal_in_browser(b.index, c"") },
-        13 => b.show_preview.set(!b.show_preview.get()),
-        14 => b.show_details.set(!b.show_details.get()),
-        15 | 16 => return unsafe { session.expand_folders(cmd == 15) },
-        17 => {}
-        _ => return,
+        DisplayOption::Subfolders => b.deep.set(!b.deep.get()),
+        DisplayOption::Preview => b.show_preview.set(!b.show_preview.get()),
+        DisplayOption::Details => b.show_details.set(!b.show_details.get()),
+        DisplayOption::Refresh => {}
     }
-    if let Some((c, _)) = session.catalog.as_ref().filter(|_| cmd != 17) {
+    if let Some((c, _)) = session
+        .catalog
+        .as_ref()
+        .filter(|_| option != DisplayOption::Refresh)
+    {
         if !c.folders.get() && !c.results.get() && !b.show_preview.get() {
             c.results.set(true)
         }
@@ -9900,13 +10553,14 @@ unsafe fn browser_choice(
         }
         return;
     }
-    if matches!(cmd, 11 | 13 | 14) {
+    if matches!(
+        option,
+        DisplayOption::Subfolders | DisplayOption::Preview | DisplayOption::Details
+    ) {
         // SAFETY: the browser fields are read without dispatch and are
         // independent of the preference object being updated.
-        unsafe {
-            b.save_display(PlanEdit::from_raw(app().prefs.get()));
-            SetTimer(app().main.get(), 8, 300, None);
-        }
+        unsafe { b.save_display(PlanEdit::from_raw(app().prefs.get())) };
+        save_settings_soon();
     }
     unsafe { size_browser(b) }
     if session.same_panel() {
@@ -9975,81 +10629,131 @@ impl BrowserPopup {
     }
 }
 
-unsafe fn strip_command(b: &Browser, wp: u64) -> bool {
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    if cmd < B_PAINT || cmd >= B_RECENT + RECENT_SWATCHES {
-        return false;
+/// A command from the finish strip above the materials tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StripAction {
+    /// A notification the strip consumes without acting on it.
+    Ignore,
+    Scope,
+    UsedOnly,
+    Painter(i32),
+    PaintTool,
+    EditMaterial,
+    Editor(i32),
+    Recent(i32),
+}
+
+impl StripAction {
+    /// `None` leaves a command from outside the strip to the panel.
+    fn decode(id: i32, code: i32) -> Option<Self> {
+        if !(B_PAINT..B_RECENT + RECENT_SWATCHES).contains(&id) {
+            return None;
+        }
+        // The scope list reports a changed selection. Buttons report a click.
+        if code != i32::from(id == B_SCOPE) {
+            return Some(Self::Ignore);
+        }
+        Some(match id {
+            B_SCOPE => Self::Scope,
+            B_ONLY => Self::UsedOnly,
+            B_MATCH => Self::Painter(MAT_MATCH),
+            B_BLEND => Self::Painter(MAT_BLEND),
+            B_PICK => Self::Painter(PAINT_PICK),
+            B_DEFAULT => Self::Painter(MAT_RESTORE),
+            B_PAINT => Self::PaintTool,
+            B_COPY => Self::EditMaterial,
+            B_NEW => Self::Editor(MAT_NEW),
+            B_IMPORT => Self::Editor(MAT_IMPORT),
+            B_PLAN => Self::Editor(MAT_PLAN),
+            _ => Self::Recent(id - B_RECENT),
+        })
     }
-    if cmd == B_SCOPE && ((((wp >> 16) & 65535u64) as u16) as i32) != 1 {
-        return true;
-    }
-    if cmd != B_SCOPE && ((((wp >> 16) & 65535u64) as u16) as i32) != 0 {
-        return true;
-    }
-    let Some(f) = b.strip.get().cloned() else {
+}
+
+#[test]
+fn finish_strip_commands_require_their_own_notification_code() {
+    assert_eq!(StripAction::decode(B_ACTIVE, 0), None);
+    assert_eq!(StripAction::decode(B_RECENT + RECENT_SWATCHES, 0), None);
+    assert_eq!(StripAction::decode(B_SCOPE, 0), Some(StripAction::Ignore));
+    assert_eq!(StripAction::decode(B_SCOPE, 1), Some(StripAction::Scope));
+    assert_eq!(StripAction::decode(B_ONLY, 1), Some(StripAction::Ignore));
+    assert_eq!(StripAction::decode(B_ONLY, 0), Some(StripAction::UsedOnly));
+    assert_eq!(
+        StripAction::decode(B_PICK, 0),
+        Some(StripAction::Painter(PAINT_PICK))
+    );
+    assert_eq!(
+        StripAction::decode(B_PLAN, 0),
+        Some(StripAction::Editor(MAT_PLAN))
+    );
+    assert_eq!(
+        StripAction::decode(B_DEFAULT, 0),
+        Some(StripAction::Painter(MAT_RESTORE))
+    );
+    assert_eq!(
+        StripAction::decode(B_RECENT, 0),
+        Some(StripAction::Recent(0))
+    );
+    assert_eq!(
+        StripAction::decode(B_RECENT + RECENT_SWATCHES - 1, 0),
+        Some(StripAction::Recent(RECENT_SWATCHES - 1))
+    );
+}
+
+/// Run a command from the finish strip. True means it was consumed.
+///
+/// # Safety
+/// As for [`Panel::message`]. A painter command may open a dialog or
+/// change the tool, so nothing is borrowed from the strip across it.
+unsafe fn strip_command(b: &Browser, id: i32, code: i32) -> bool {
+    let Some(action) = StripAction::decode(id, code) else {
         return false;
     };
-    'cases1: {
-        match cmd {
-            B_SCOPE => {
-                let i: i32 = SendMessageW(f.scope, 327u32, 0u64, 0i64) as i32;
-                if i >= 0 && i < 5 {
-                    painter_command(MAT_COMPONENT + i);
-                }
-                break 'cases1;
+    if action == StripAction::Ignore {
+        return true;
+    }
+    let Some(strip) = b.strip.get().cloned() else {
+        return false;
+    };
+    match action {
+        StripAction::Ignore => {}
+        StripAction::Scope => {
+            let choice = b.child(B_SCOPE).map_or(-1, |scope| {
+                // SAFETY: the combo box reports its selection by value.
+                unsafe { SendMessageW(scope, 327, 0, 0) as i32 }
+            });
+            if (0..5).contains(&choice) {
+                unsafe { painter_command(MAT_COMPONENT + choice) };
             }
-            B_ONLY => {
-                f.used.set(IsDlgButtonChecked(b.host.get(), B_ONLY) == 1);
-                populate(b);
-            }
-            B_MATCH => {
-                painter_command(MAT_MATCH);
-            }
-            B_BLEND => {
-                painter_command(MAT_BLEND);
-            }
-            B_PICK => {
-                painter_command(PAINT_PICK);
-            }
-            B_DEFAULT => {
-                painter_command(MAT_RESTORE);
-            }
-            B_PAINT => {
-                set_tool(
-                    if app().tool.get() == PAINT_TOOL && app().variant.get() == 0 {
-                        SELECT_TOOL
-                    } else {
-                        PAINT_TOOL
-                    },
-                );
-            }
-            B_COPY => {
-                edit_paint_material();
-            }
-            B_NEW => {
-                dispatch_browser(MAT_NEW);
-            }
-            B_IMPORT => {
-                dispatch_browser(MAT_IMPORT);
-            }
-            B_PLAN => {
-                dispatch_browser(MAT_PLAN);
-            }
-            _ => {
-                if let Some(key) =
-                    read_recent(cmd - B_RECENT, |_, material| material.id().to_owned())
-                {
-                    select_paint(Some(key));
-                }
-                break 'cases1;
+        }
+        StripAction::UsedOnly => {
+            // SAFETY: the host reports the state of its own check box.
+            let checked = b.attached() && unsafe { IsDlgButtonChecked(b.host.get(), B_ONLY) } == 1;
+            strip.used.set(checked);
+            unsafe { populate(b) };
+        }
+        StripAction::Painter(command) => {
+            unsafe { painter_command(command) };
+        }
+        StripAction::PaintTool => {
+            let painting = app().tool.get() == PAINT_TOOL && app().variant.get() == 0;
+            unsafe { set_tool(if painting { SELECT_TOOL } else { PAINT_TOOL }) };
+        }
+        StripAction::EditMaterial => unsafe { edit_paint_material() },
+        StripAction::Editor(command) => unsafe { dispatch_browser(command) },
+        StripAction::Recent(index) => {
+            // SAFETY: only the owned key leaves the palette read.
+            let key = unsafe { read_recent(index, |_, material| material.id().to_owned()) };
+            if let Some(key) = key {
+                unsafe { select_paint(Some(key)) };
             }
         }
     }
-    update_strip(b, true);
-    return true;
+    unsafe { update_strip(b, true) };
+    true
 }
 
-unsafe fn draw_swatch(b: &Browser, item: tagDRAWITEMSTRUCT, i: i32) {
+unsafe fn draw_swatch(b: &Browser, item: DrawRequest, i: i32) {
     let images = b.strip.get().and_then(|f| f.icons.borrow().clone());
     let icon = images.as_ref().and_then(|images| {
         let size = thumbnail_px(SWATCH_PIXELS);
@@ -10063,10 +10767,10 @@ unsafe fn draw_swatch(b: &Browser, item: tagDRAWITEMSTRUCT, i: i32) {
         .insert(images)
     });
     // SAFETY: WM_DRAWITEM lends its device context through this call.
-    let Some(mut canvas) = (unsafe { SavedDc::save(item.hDC) }) else {
+    let Some(mut canvas) = (unsafe { SavedDc::save(item.dc) }) else {
         return;
     };
-    let rect = item.rcItem;
+    let rect = item.rect;
     if let Some((images, index)) = images.zip(icon) {
         images.list.draw(
             &mut canvas,
@@ -10080,13 +10784,13 @@ unsafe fn draw_swatch(b: &Browser, item: tagDRAWITEMSTRUCT, i: i32) {
     }
     canvas.frame(
         rect,
-        if item.itemState & 1 != 0 {
+        if item.state & 1 != 0 {
             ui_colors().accent
         } else {
             ui_colors().border
         },
     );
-    if item.itemState & 16 != 0 {
+    if item.state & 16 != 0 {
         canvas.focus_rectangle(rect);
     }
 }
@@ -10842,7 +11546,7 @@ unsafe fn size_browser(b: &Browser) {
         return;
     }
     let input = if b.index == P_PROPERTIES {
-        let row = unsafe { current_row(b) };
+        let row = current_row(b);
         b.input_id(row.view())
     } else {
         None
@@ -11015,316 +11719,1412 @@ unsafe fn catalog_commit(b: &Browser) {
     }
 }
 
-unsafe fn catalog_popup(b: &Browser, mut p: tagPOINT) {
-    let list: *mut c_void = b.catalog_list();
-    if p.x == (-1i32) && p.y == (-1i32) {
-        let index: i32 = (SendMessageW(
-            list,
-            (4096 + 12) as u32,
-            -1i32 as u64,
-            (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
-        let mut box_: tagRECT = tagRECT::default();
-        p = (if (index >= 0
-            && (SendMessageW(
-                list,
-                (4096 + 14) as u32,
-                index as u64,
-                (if !(&raw mut box_).is_null() {
-                    {
-                        (*(&raw mut box_)).left = 0;
-                        (&raw mut box_ as i64)
-                    }
-                } else {
-                    ((null_mut::<c_void>() as *mut tagRECT) as i64)
-                }),
-            ) as i32)
-                != 0)
-        {
-            tagPOINT {
-                x: box_.left,
-                y: box_.bottom,
-            }
-        } else {
-            tagPOINT { x: 4, y: 4 }
-        });
-        ClientToScreen(list, &raw mut p);
-    } else {
-        let mut hit: tagLVHITTESTINFO = tagLVHITTESTINFO {
-            pt: p,
-            ..Default::default()
-        };
-        ScreenToClient(list, &raw mut hit.pt);
-        let index: i32 = SendMessageW(list, (4096 + 18) as u32, 0u64, &raw mut hit as i64) as i32;
-        if index >= 0 {
-            {
-                let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                _macro_lvi.stateMask = (2 | 1) as u32;
-                _macro_lvi.state = (2 | 1) as u32;
-                SendMessageW(
-                    list,
-                    (4096 + 43) as u32,
-                    index as u64,
-                    &raw mut _macro_lvi as i64,
-                );
-            }
-        } else {
-            {
-                let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                _macro_lvi.stateMask = 2u32;
-                _macro_lvi.state = 0u32;
-                SendMessageW(
-                    list,
-                    (4096 + 43) as u32,
-                    -1i32 as u64,
-                    &raw mut _macro_lvi as i64,
-                );
-            }
-        }
-    }
-    menu(
-        b,
-        p,
-        (SendMessageW(list, (4096 + 50) as u32, 0u64, 0i64) as u32) > 0u32,
-    );
+// Private messages a panel posts to its own host. Their parameters are
+// numbers that are checked on arrival, never addresses.
+const PANEL_LAYER_TREE: u32 = 32768 + 55;
+const PANEL_OPEN: u32 = 32768 + 67;
+const PANEL_OPEN_RESULT: u32 = 32768 + 68;
+
+/// One message for a panel host, decoded without following any address
+/// it carries. A record lent with the message is read separately, once
+/// its sender is known to be one of the panel's own controls.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PanelEvent {
+    /// The host and all of its children have been destroyed.
+    Destroyed,
+    /// The layer panel switches between its tree and its table.
+    LayerTree(bool),
+    Resized,
+    /// The owner-drawn child with this ID needs painting.
+    Draw(u64),
+    Timer(u64),
+    /// A trackbar moved.
+    Slider(*mut c_void),
+    /// A context menu was requested. The keyboard supplies no position.
+    Menu {
+        source: *mut c_void,
+        at: Option<(i32, i32)>,
+    },
+    /// A child control lends a notification record.
+    Notify,
+    Command {
+        id: i32,
+        code: i32,
+    },
+    /// A deferred request to open a tree row.
+    Open {
+        generation: u64,
+        item: i64,
+    },
+    /// A deferred request to open a catalog result.
+    OpenResult {
+        generation: u64,
+        row: i32,
+    },
+    /// An extended mouse button asks to go back or forward.
+    Travel {
+        back: bool,
+    },
+    Other,
 }
 
-unsafe fn catalog_message(b: &Browser, msg: u32, wp: u64, lp: i64, reply: *mut i64) -> bool {
-    let Some(c) = b.catalog.get().cloned() else {
-        return false;
+impl PanelEvent {
+    fn decode(msg: u32, wp: u64, lp: i64) -> Self {
+        let low = i32::from(wp as u16);
+        let high = i32::from((wp >> 16) as u16);
+        match msg {
+            130 => Self::Destroyed,
+            PANEL_LAYER_TREE => Self::LayerTree(wp != 0),
+            5 => Self::Resized,
+            43 if lp != 0 => Self::Draw(wp),
+            275 => Self::Timer(wp),
+            276 => Self::Slider(lp as *mut c_void),
+            123 => {
+                let at = tagPOINT::from_message(lp);
+                Self::Menu {
+                    source: wp as *mut c_void,
+                    at: (at.x != -1 || at.y != -1).then_some((at.x, at.y)),
+                }
+            }
+            78 if lp != 0 => Self::Notify,
+            273 => Self::Command {
+                id: low,
+                code: high,
+            },
+            PANEL_OPEN => Self::Open {
+                generation: wp,
+                item: lp,
+            },
+            PANEL_OPEN_RESULT => Self::OpenResult {
+                generation: wp,
+                row: lp as i32,
+            },
+            524 => Self::Travel { back: high == 1 },
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Records lent with a message. Nothing outside this module can make a
+/// [`Notice`] or change the address inside it, so every read of a lent
+/// record starts from the parameter of a message being dispatched.
+mod lent {
+    use super::{c_void, tagNMHDR};
+    use std::{marker::PhantomData, ptr::NonNull};
+
+    /// A notification record lent by a child control, which keeps it
+    /// allocated until the host's window procedure returns. Only the
+    /// sender's window and the code are copied here. Any other field is
+    /// read one at a time, by code that knows the sender's class and
+    /// which fields that class fills in for the code.
+    #[derive(Clone, Copy)]
+    pub(super) struct Notice<'m> {
+        record: NonNull<tagNMHDR>,
+        from: *mut c_void,
+        code: i32,
+        lent: PhantomData<&'m tagNMHDR>,
+    }
+
+    impl<'m> Notice<'m> {
+        /// # Safety
+        /// `lp` is zero or the parameter of a WM_NOTIFY message that is
+        /// being dispatched for as long as `_dispatch` is borrowed.
+        pub(super) unsafe fn borrow(_dispatch: &'m (), lp: i64) -> Option<Self> {
+            let record = NonNull::new(lp as *mut tagNMHDR)?;
+            let header = record.as_ptr();
+            // SAFETY: every sender fills in the header that begins its
+            // record. Each field is copied without borrowing the record.
+            let (from, code) = unsafe {
+                (
+                    (&raw const (*header).hwndFrom).read_unaligned(),
+                    (&raw const (*header).code).read_unaligned(),
+                )
+            };
+            Some(Self {
+                record,
+                from,
+                code: code as i32,
+                lent: PhantomData,
+            })
+        }
+
+        /// The window that sent the record.
+        pub(super) fn from(&self) -> *mut c_void {
+            self.from
+        }
+
+        pub(super) fn code(&self) -> i32 {
+            self.code
+        }
+
+        /// The address of the record, typed as the one the sender's class
+        /// documents for this code. Following it is the caller's claim
+        /// about that class, one field at a time.
+        pub(super) fn record<T>(&self) -> *mut T {
+            self.record.as_ptr().cast()
+        }
+    }
+}
+use lent::Notice;
+
+/// What an owner-drawn control of a panel is asked to paint. Only the
+/// fields that every such control fills in are copied from its record.
+#[derive(Clone, Copy)]
+struct DrawRequest {
+    dc: *mut c_void,
+    rect: tagRECT,
+    state: u32,
+}
+
+impl DrawRequest {
+    /// # Safety
+    /// `lp` is zero or the parameter of a WM_DRAWITEM message that is
+    /// being dispatched.
+    unsafe fn read(lp: i64) -> Option<Self> {
+        let record = std::ptr::NonNull::new(lp as *mut tagDRAWITEMSTRUCT)?.as_ptr();
+        // SAFETY: every owner-drawn control states its context, bounds
+        // and state. The item number and item data, which a button or a
+        // static control leaves unused, are never read.
+        unsafe {
+            Some(Self {
+                dc: (&raw const (*record).hDC).read_unaligned(),
+                rect: (&raw const (*record).rcItem).read_unaligned(),
+                state: (&raw const (*record).itemState).read_unaligned(),
+            })
+        }
+    }
+}
+
+/// What came with one message. A notification record stays with its
+/// sender until the host's window procedure returns, and no longer.
+#[derive(Clone, Copy)]
+enum Lent<'m> {
+    Nothing,
+    Draw(DrawRequest),
+    Notice(Notice<'m>),
+}
+
+impl<'m> Lent<'m> {
+    /// # Safety
+    /// `lp` is the unchanged parameter of the message that produced
+    /// `event`, which is being dispatched while `dispatch` is borrowed.
+    unsafe fn read(dispatch: &'m (), event: PanelEvent, lp: i64) -> Self {
+        match event {
+            // SAFETY: WM_DRAWITEM lends one record. Its fields are copied
+            // before any painting can dispatch another message.
+            PanelEvent::Draw(_) => {
+                unsafe { DrawRequest::read(lp) }.map_or(Self::Nothing, Self::Draw)
+            }
+            // SAFETY: WM_NOTIFY lends a record that begins with a header.
+            PanelEvent::Notify => {
+                unsafe { Notice::borrow(dispatch, lp) }.map_or(Self::Nothing, Self::Notice)
+            }
+            _ => Self::Nothing,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NoticeSource {
+    Tree,
+    Results,
+    Palette,
+}
+
+impl NoticeSource {
+    fn id(self) -> i32 {
+        match self {
+            Self::Tree => B_TREE,
+            Self::Results => B_RESULTS,
+            Self::Palette => B_CHILD_LIST,
+        }
+    }
+}
+
+/// The item a tree is painting, with the context it lends for that.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PaintRow {
+    dc: *mut c_void,
+    item: *mut c_void,
+    tag: i64,
+}
+
+/// The custom draw stages that concern one item carry this flag.
+const DRAW_STAGE_ITEM: u32 = 65536;
+
+/// What a tree view reported, copied out of the record it lent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TreeNotice {
+    /// One stage of custom drawing. Only a stage that concerns one item
+    /// names that item.
+    Paint {
+        stage: u32,
+        row: Option<PaintRow>,
+    },
+    /// A tooltip is wanted for this item.
+    Tip(*mut c_void),
+    /// An image is wanted for the row with this tag.
+    Image(i64),
+    Selected,
+    Expanded,
+    Return,
+    Click {
+        double: bool,
+    },
+    Other,
+}
+
+/// What a list view reported, copied out of the record it lent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ListNotice {
+    Image {
+        row: i32,
+        wanted: bool,
+    },
+    Tip {
+        row: i32,
+    },
+    /// A row changed. The old and new states are present only when the
+    /// state is what changed.
+    Changed {
+        row: i32,
+        state: Option<(u32, u32)>,
+    },
+    Click {
+        row: i32,
+        double: bool,
+    },
+    Return,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PanelNotice {
+    Tree(TreeNotice),
+    Results(ListNotice),
+    Palette(ListNotice),
+    /// Not from a control whose records this panel reads.
+    Foreign,
+}
+
+/// The typed result of one message. An answer that belongs in a lent
+/// record is stored by the window procedure, in one place.
+#[derive(Debug, PartialEq)]
+enum Reply {
+    /// Not handled here. Continue with the default procedure.
+    Default,
+    /// Handled, with this result.
+    Done(i64),
+    /// The image a tree or list item asked for.
+    Image(i32),
+    /// Tooltip text that must fit in full or be left empty.
+    Tip(CString),
+    /// Tooltip text cut to the room the control offers.
+    ShortTip(Vec<u16>),
+}
+
+impl Reply {
+    /// The units to store in a tooltip buffer that has room for
+    /// `capacity` units, without their terminator.
+    fn tip(&self, capacity: usize) -> Option<Vec<u16>> {
+        match self {
+            Self::Tip(text) if capacity > 0 => {
+                // The native conversion left an empty tip when the text
+                // did not fit. A larger buffer cannot change the result.
+                let mut units = vec![0; capacity.min(text.count_bytes() + 1)];
+                write_wide(&mut units, text);
+                units.truncate(wide_content(&units).len());
+                Some(units)
+            }
+            Self::ShortTip(units) if capacity > 0 => {
+                let units = wide_content(units);
+                Some(units[..units.len().min(capacity - 1)].to_vec())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// # Safety
+/// `out` is null or writable for `capacity` units.
+unsafe fn put_tip(out: *mut u16, capacity: i32, reply: &Reply) {
+    let Ok(capacity) = usize::try_from(capacity) else {
+        return;
     };
-    if msg == ((32768 + 68) as u32) {
-        let index: i32 = lp as i32;
-        if (wp == (b.generation.get() as u64)
-            && index
-                == (SendMessageW(
-                    c.list,
-                    (4096 + 12) as u32,
-                    -1i32 as u64,
-                    (((((((2u64 & 65535u64) as u16) as u32)
-                        | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                        as i32) as u32) as i64),
-                ) as i32))
-        {
-            let row = catalog_row(&c, index);
-            if wp == u64::from(b.generation.get()) {
-                activate(b, &row);
+    if out.is_null() {
+        return;
+    }
+    if let Some(units) = reply.tip(capacity) {
+        // SAFETY: the text is shorter than the buffer the caller vouches for.
+        unsafe { put_wide(out, capacity, &units) };
+    }
+}
+
+impl Notice<'_> {
+    /// # Safety
+    /// The sender is a tree view control.
+    unsafe fn tree(&self) -> TreeNotice {
+        match self.code() {
+            -12 => {
+                let draw = self.record::<tagNMCUSTOMDRAWINFO>();
+                // SAFETY: a tree's custom draw record begins with this
+                // one, and every stage states which stage it is.
+                let stage = unsafe { (&raw const (*draw).dwDrawStage).read_unaligned() };
+                // The stages for the whole control leave the item fields
+                // unset, so they are read only in a stage for one item.
+                let row = (stage & DRAW_STAGE_ITEM != 0).then(|| {
+                    // SAFETY: an item stage fills in these three fields.
+                    unsafe {
+                        PaintRow {
+                            dc: (&raw const (*draw).hdc).read_unaligned(),
+                            item: (&raw const (*draw).dwItemSpec).read_unaligned() as *mut c_void,
+                            tag: (&raw const (*draw).lItemlParam).read_unaligned(),
+                        }
+                    }
+                });
+                TreeNotice::Paint { stage, row }
+            }
+            -414 => {
+                let tip = self.record::<tagNMTVGETINFOTIPW>();
+                // SAFETY: a request for a tooltip names its item.
+                TreeNotice::Tip(unsafe { (&raw const (*tip).hItem).read_unaligned() })
+            }
+            -452 => {
+                let info = self.record::<tagTVDISPINFOW>();
+                // SAFETY: a request for display data always carries the
+                // number the tree keeps with the item.
+                TreeNotice::Image(unsafe { (&raw const (*info).item.lParam).read_unaligned() })
+            }
+            -451 => TreeNotice::Selected,
+            -455 => TreeNotice::Expanded,
+            -4 => TreeNotice::Return,
+            -2 => TreeNotice::Click { double: false },
+            -3 => TreeNotice::Click { double: true },
+            _ => TreeNotice::Other,
+        }
+    }
+
+    /// # Safety
+    /// The sender is a list view control.
+    unsafe fn list(&self) -> ListNotice {
+        let code = self.code();
+        match code {
+            -177 => {
+                let info = self.record::<tagLVDISPINFOW>();
+                // SAFETY: a request for display data states what it wants
+                // and for which row. The item's later, optional fields
+                // are never read.
+                let (mask, row) = unsafe {
+                    (
+                        (&raw const (*info).item.mask).read_unaligned(),
+                        (&raw const (*info).item.iItem).read_unaligned(),
+                    )
+                };
+                ListNotice::Image {
+                    row,
+                    wanted: mask & 2 != 0,
+                }
+            }
+            -158 => {
+                let tip = self.record::<tagNMLVGETINFOTIPW>();
+                // SAFETY: a request for a tooltip names its row.
+                ListNotice::Tip {
+                    row: unsafe { (&raw const (*tip).iItem).read_unaligned() },
+                }
+            }
+            -101 => {
+                let change = self.record::<tagNMLISTVIEW>();
+                // SAFETY: a change names its row and what changed.
+                let (row, changed) = unsafe {
+                    (
+                        (&raw const (*change).iItem).read_unaligned(),
+                        (&raw const (*change).uChanged).read_unaligned(),
+                    )
+                };
+                // The two states mean something only for a state change.
+                let state = (changed & 8 != 0).then(|| {
+                    // SAFETY: a state change fills in both states.
+                    unsafe {
+                        (
+                            (&raw const (*change).uOldState).read_unaligned(),
+                            (&raw const (*change).uNewState).read_unaligned(),
+                        )
+                    }
+                });
+                ListNotice::Changed { row, state }
+            }
+            -2 | -3 => {
+                let click = self.record::<tagNMITEMACTIVATE>();
+                // SAFETY: a click on a list view names the row under it.
+                ListNotice::Click {
+                    row: unsafe { (&raw const (*click).iItem).read_unaligned() },
+                    double: code == -3,
+                }
+            }
+            -4 => ListNotice::Return,
+            _ => ListNotice::Other,
+        }
+    }
+
+    /// Read the record for the control that sent it. Only this panel's
+    /// own tree and lists are recognized, so their classes are known.
+    fn read(&self, panel: &Browser) -> PanelNotice {
+        let Some(source) = panel.notice_source(self.from()) else {
+            return PanelNotice::Foreign;
+        };
+        // SAFETY: the sender is a tree or list view created by this panel.
+        // Windows delivered its record with the message being handled.
+        unsafe {
+            match source {
+                NoticeSource::Tree => PanelNotice::Tree(self.tree()),
+                NoticeSource::Results => PanelNotice::Results(self.list()),
+                NoticeSource::Palette => PanelNotice::Palette(self.list()),
             }
         }
-        return true;
     }
-    if msg == 275u32 {
-        if wp == 1u64 {
-            if GetWindowTextLengthW(b.search.get()) != 0 {
-                catalog_widen(b);
+
+    /// # Safety
+    /// The sender is a live control of the stated kind that has not yet
+    /// returned from sending this record.
+    unsafe fn store(&self, source: NoticeSource, reply: &Reply) {
+        match (source, self.code(), reply) {
+            (NoticeSource::Tree, -452, &Reply::Image(image)) => {
+                let info = self.record::<tagTVDISPINFOW>();
+                // SAFETY: set only the fields this request asked for,
+                // without forming a reference into the control's record.
+                unsafe {
+                    let mask = (&raw const (*info).item.mask).read_unaligned();
+                    if mask & 2 != 0 {
+                        (&raw mut (*info).item.iImage).write_unaligned(image);
+                    }
+                    if mask & 32 != 0 {
+                        (&raw mut (*info).item.iSelectedImage).write_unaligned(image);
+                    }
+                }
             }
-            catalog_results(b);
-            return true;
+            (NoticeSource::Results, -177, &Reply::Image(image)) => {
+                let info = self.record::<tagLVDISPINFOW>();
+                // SAFETY: as above, for the list view's request.
+                unsafe {
+                    if (&raw const (*info).item.mask).read_unaligned() & 2 != 0 {
+                        (&raw mut (*info).item.iImage).write_unaligned(image);
+                    }
+                }
+            }
+            (NoticeSource::Tree, -414, _) => {
+                let tip = self.record::<tagNMTVGETINFOTIPW>();
+                // SAFETY: the tree lends this buffer and states its size.
+                unsafe {
+                    let out = (&raw const (*tip).pszText).read_unaligned();
+                    let capacity = (&raw const (*tip).cchTextMax).read_unaligned();
+                    put_tip(out, capacity, reply);
+                }
+            }
+            (NoticeSource::Results | NoticeSource::Palette, -158, _) => {
+                let tip = self.record::<tagNMLVGETINFOTIPW>();
+                // SAFETY: the list lends this buffer and states its size.
+                unsafe {
+                    let out = (&raw const (*tip).pszText).read_unaligned();
+                    let capacity = (&raw const (*tip).cchTextMax).read_unaligned();
+                    put_tip(out, capacity, reply);
+                }
+            }
+            _ => {}
         }
     }
-    if msg == 123u32 {
-        if (wp as *mut c_void) == c.list {
-            catalog_popup(
-                b,
-                tagPOINT {
-                    x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
-                    y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
+
+    /// Store an answer in the record or buffer the control lent. Handling
+    /// the request may have destroyed the control along with a buffer it
+    /// allocated, so the sender must still be this panel's own child.
+    fn answer(&self, panel: &Browser, reply: &Reply) {
+        let from = self.from();
+        let Some(source) = panel.notice_source(from) else {
+            return;
+        };
+        if panel.owns(source.id(), from) {
+            // SAFETY: the control is alive inside its own notification,
+            // which keeps the record lent until this procedure returns.
+            unsafe { self.store(source, reply) }
+        }
+    }
+}
+
+impl Browser {
+    /// One of this panel's own children, looked up by number while the
+    /// registration still owns the host.
+    fn child(&self, id: i32) -> Option<*mut c_void> {
+        if !self.attached() {
+            return None;
+        }
+        // SAFETY: the registered host resolves a child ID to its window.
+        let window = unsafe { GetDlgItem(self.host.get(), id) };
+        (!window.is_null()).then_some(window)
+    }
+
+    fn owns(&self, id: i32, window: *mut c_void) -> bool {
+        !window.is_null() && self.child(id) == Some(window)
+    }
+
+    /// Which of this panel's common controls has this window handle.
+    fn notice_source(&self, from: *mut c_void) -> Option<NoticeSource> {
+        if from.is_null() {
+            None
+        } else if from == self.tree.get() {
+            Some(NoticeSource::Tree)
+        } else if from == self.catalog_list() {
+            Some(NoticeSource::Results)
+        } else if from == self.child_list.get() {
+            Some(NoticeSource::Palette)
+        } else {
+            None
+        }
+    }
+
+    fn enable(&self, id: i32, on: bool) {
+        if let Some(control) = self.child(id) {
+            // SAFETY: a live child of this panel takes its state by value.
+            unsafe { EnableWindow(control, i32::from(on)) };
+        }
+    }
+
+    /// Replace a child's text. The control copies it before returning.
+    fn caption(&self, id: i32, text: &[u16]) {
+        if !text.contains(&0) {
+            return;
+        }
+        if let Some(control) = self.child(id) {
+            // SAFETY: the terminated text outlives this synchronous call.
+            unsafe { SetWindowTextW(control, text.as_ptr().cast_mut()) };
+        }
+    }
+
+    fn text_length(&self, id: i32) -> i32 {
+        // SAFETY: the length query passes no addresses.
+        self.child(id)
+            .map_or(0, |control| unsafe { GetWindowTextLengthW(control) })
+    }
+
+    fn repaint(&self, id: i32) {
+        if let Some(control) = self.child(id) {
+            // SAFETY: a null rectangle invalidates the whole live child.
+            unsafe { InvalidateRect(control, null_mut(), 0) };
+        }
+    }
+
+    fn client_rect(&self, id: i32) -> Option<tagRECT> {
+        let control = self.child(id)?;
+        let mut rect = tagRECT::default();
+        // SAFETY: the system writes one rectangle on this stack frame.
+        (unsafe { GetClientRect(control, &raw mut rect) } != 0).then_some(rect)
+    }
+
+    /// Ask a child to paint part of itself again, without erasing it.
+    fn repaint_part(&self, id: i32, mut part: tagRECT) {
+        if let Some(control) = self.child(id) {
+            // SAFETY: the rectangle is read from this frame during the call.
+            unsafe { InvalidateRect(control, &raw mut part, 0) };
+        }
+    }
+
+    fn screen_rect(&self, id: i32) -> Option<tagRECT> {
+        let control = self.child(id)?;
+        let mut rect = tagRECT::default();
+        // SAFETY: the system writes one rectangle on this stack frame.
+        (unsafe { GetWindowRect(control, &raw mut rect) } != 0).then_some(rect)
+    }
+
+    /// Convert a position inside a child to screen units. A child that
+    /// is gone leaves the point as it was.
+    fn to_screen(&self, id: i32, mut point: tagPOINT) -> tagPOINT {
+        if let Some(control) = self.child(id) {
+            // SAFETY: the system converts one point on this stack frame.
+            unsafe { ClientToScreen(control, &raw mut point) };
+        }
+        point
+    }
+
+    /// Start one of the host's numbered timers. It has no callback, so
+    /// Windows keeps no address and only posts WM_TIMER to the host.
+    fn start_timer(&self, id: u64, milliseconds: u32) -> bool {
+        // SAFETY: the registered host receives the timer messages.
+        self.attached() && unsafe { SetTimer(self.host.get(), id, milliseconds, None) } != 0
+    }
+
+    fn stop_timer(&self, id: u64) {
+        if self.attached() {
+            // SAFETY: the registered host owns this numbered timer.
+            unsafe { KillTimer(self.host.get(), id) };
+        }
+    }
+
+    /// Open a tree row once the current notification has returned. The
+    /// item travels as a number and is compared on arrival, never used.
+    fn defer_open(&self, item: *mut c_void) {
+        if self.attached() {
+            let generation = u64::from(self.generation.get());
+            // SAFETY: both parameters of this private message are numbers.
+            unsafe { PostMessageW(self.host.get(), PANEL_OPEN, generation, item as i64) };
+        }
+    }
+
+    fn defer_open_result(&self, row: i32) {
+        if self.attached() {
+            let generation = u64::from(self.generation.get());
+            // SAFETY: both parameters of this private message are numbers.
+            unsafe {
+                PostMessageW(
+                    self.host.get(),
+                    PANEL_OPEN_RESULT,
+                    generation,
+                    i64::from(row),
+                )
+            };
+        }
+    }
+}
+
+/// Ask the main window to save the preferences after a short delay.
+fn save_settings_soon() {
+    let main = app().main.get();
+    if !main.is_null() {
+        // SAFETY: a timer without a callback retains no address.
+        unsafe { SetTimer(main, 8, 300, None) };
+    }
+}
+
+fn cursor_position() -> Option<tagPOINT> {
+    let mut point = tagPOINT::default();
+    // SAFETY: the system writes one point on this stack frame.
+    (unsafe { GetCursorPos(&raw mut point) } != 0).then_some(point)
+}
+
+/// The catalog's result list while it is still a child of its registered
+/// panel. Each request carries numbers or a record on this stack frame,
+/// and the list is checked again before every one of them.
+#[derive(Clone, Copy)]
+struct ResultList<'a> {
+    panel: &'a Browser,
+    list: *mut c_void,
+}
+
+impl<'a> ResultList<'a> {
+    fn of(panel: &'a Browser) -> Option<Self> {
+        let results = Self {
+            panel,
+            list: panel.catalog_list(),
+        };
+        results.live().then_some(results)
+    }
+
+    fn live(&self) -> bool {
+        self.panel.owns(B_RESULTS, self.list)
+    }
+
+    /// The number the list keeps with a row. It is a checked tag, never
+    /// an address.
+    fn tag(&self, row: i32) -> Option<i64> {
+        if !self.live() {
+            return None;
+        }
+        // SAFETY: the live list view fills a record on the callee's stack.
+        unsafe { list_item_tag(self.list, row) }
+    }
+
+    /// The first selected row.
+    fn selected(&self) -> Option<i32> {
+        if !self.live() {
+            return None;
+        }
+        // SAFETY: the list takes a starting row and a flag by value.
+        let row = unsafe { SendMessageW(self.list, 4096 + 12, u64::MAX, 2) } as i32;
+        (row >= 0).then_some(row)
+    }
+
+    fn count(&self) -> i32 {
+        if !self.live() {
+            return 0;
+        }
+        // SAFETY: counting rows passes no addresses.
+        unsafe { SendMessageW(self.list, 4096 + 4, 0, 0) as i32 }
+    }
+
+    fn selected_count(&self) -> u32 {
+        if !self.live() {
+            return 0;
+        }
+        // SAFETY: counting selected rows passes no addresses.
+        unsafe { SendMessageW(self.list, 4096 + 50, 0, 0) as u32 }
+    }
+
+    /// Change the selection and focus bits of one row, or of every row.
+    fn set_state(&self, row: Option<i32>, mask: u32, state: u32) {
+        if !self.live() {
+            return;
+        }
+        let mut item = tagLVITEMW {
+            stateMask: mask,
+            state,
+            ..Default::default()
+        };
+        let row = row.map_or(u64::MAX, |row| row as u64);
+        // SAFETY: the list reads this local record before it returns.
+        unsafe { SendMessageW(self.list, 4096 + 43, row, &raw mut item as i64) };
+    }
+
+    fn row_rect(&self, row: i32) -> Option<tagRECT> {
+        if row < 0 || !self.live() {
+            return None;
+        }
+        // The left edge selects the bounds of the whole row on input.
+        let mut bounds = tagRECT::default();
+        // SAFETY: the list writes one rectangle on this stack frame.
+        let found =
+            unsafe { SendMessageW(self.list, 4096 + 14, row as u64, &raw mut bounds as i64) };
+        (found as i32 != 0).then_some(bounds)
+    }
+
+    /// The row under a screen position.
+    fn hit(&self, screen: tagPOINT) -> Option<i32> {
+        if !self.live() {
+            return None;
+        }
+        let mut hit = tagLVHITTESTINFO {
+            pt: screen,
+            ..Default::default()
+        };
+        // SAFETY: both calls use only this local record.
+        let row = unsafe {
+            ScreenToClient(self.list, &raw mut hit.pt);
+            SendMessageW(self.list, 4096 + 18, 0, &raw mut hit as i64) as i32
+        };
+        (row >= 0).then_some(row)
+    }
+}
+
+impl PanelTree {
+    /// The tree window while this generation of rows is still shown in
+    /// its registered panel.
+    fn window(&self) -> Option<*mut c_void> {
+        let panel = &self.owner.state;
+        let tree = panel.tree.get();
+        (self.current() && panel.owns(B_TREE, tree)).then_some(tree)
+    }
+
+    /// The item that has the caret, or null.
+    fn caret(&self) -> *mut c_void {
+        let Some(tree) = self.window() else {
+            return null_mut();
+        };
+        // SAFETY: asking for the caret passes no item to the tree.
+        unsafe { SendMessageW(tree, 4352 + 10, 9, 0) as *mut c_void }
+    }
+
+    /// The item under a screen position and the part of it that was hit.
+    fn hit(&self, screen: tagPOINT) -> Option<(*mut c_void, u32)> {
+        let tree = self.window()?;
+        let mut hit = tagTVHITTESTINFO {
+            pt: screen,
+            ..Default::default()
+        };
+        // SAFETY: both calls use only this local record.
+        let item = unsafe {
+            ScreenToClient(tree, &raw mut hit.pt);
+            SendMessageW(tree, 4352 + 17, 0, &raw mut hit as i64) as *mut c_void
+        };
+        (!item.is_null()).then_some((item, hit.flags))
+    }
+
+    /// True while `item` shows one of this generation's rows. Every entry
+    /// in the panel's table came from this tree, and the table is emptied
+    /// before the tree deletes its items, so a match is a live item.
+    fn holds(&self, item: *mut c_void) -> bool {
+        !item.is_null()
+            && self.window().is_some()
+            && self.owner.state.handles.borrow().contains(&item)
+    }
+
+    /// The number the tree keeps with one of its rows.
+    fn item_tag(&self, item: *mut c_void) -> Option<i64> {
+        if !self.holds(item) {
+            return None;
+        }
+        let mut row = tagTVITEMW {
+            mask: 4,
+            hItem: item,
+            ..Default::default()
+        };
+        // SAFETY: `holds` found the item among the rows of this live
+        // tree, which fills the local record before it returns.
+        let found = unsafe {
+            SendMessageW(
+                self.owner.state.tree.get(),
+                4352 + 62,
+                0,
+                &raw mut row as i64,
+            )
+        };
+        (found != 0 && self.current()).then_some(row.lParam)
+    }
+
+    /// Move the caret to one of this generation's rows.
+    fn select(&self, item: *mut c_void) {
+        if self.holds(item) {
+            // SAFETY: `holds` found the item among the rows of this live tree.
+            unsafe { SendMessageW(self.owner.state.tree.get(), 4352 + 11, 9, item as i64) };
+        }
+    }
+
+    /// Where the tree draws one of this generation's rows.
+    fn item_rect(&self, item: *mut c_void, text_only: bool) -> Option<tagRECT> {
+        if !self.holds(item) {
+            return None;
+        }
+        // SAFETY: `holds` found the item among the rows of this live tree.
+        unsafe { tree_item_rect(self.owner.state.tree.get(), item, text_only) }
+    }
+}
+
+/// # Safety
+/// As for [`menu`]. The list is asked again after each of its answers.
+unsafe fn catalog_popup(b: &Browser, at: Option<tagPOINT>) {
+    let Some(list) = ResultList::of(b) else {
+        return;
+    };
+    let point = match at {
+        None => {
+            let anchor = list.selected().and_then(|row| list.row_rect(row)).map_or(
+                tagPOINT { x: 4, y: 4 },
+                |row| tagPOINT {
+                    x: row.left,
+                    y: row.bottom,
                 },
             );
-            return true;
+            b.to_screen(B_RESULTS, anchor)
         }
-        if (wp as *mut c_void) == b.tree.get() {
-            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-            _macro_lvi.stateMask = 2u32;
-            _macro_lvi.state = 0u32;
-            SendMessageW(
-                c.list,
-                (4096 + 43) as u32,
-                -1i32 as u64,
-                &raw mut _macro_lvi as i64,
-            );
+        Some(point) => {
+            match list.hit(point) {
+                Some(row) => list.set_state(Some(row), 2 | 1, 2 | 1),
+                None => list.set_state(None, 2, 0),
+            }
+            point
         }
-    }
-    if msg == 524u32 {
-        catalog_go(
-            b,
-            if ((((wp >> 16) & 65535u64) as u16) as i32) == 1 {
-                (-1i32)
-            } else {
-                1
-            },
-        );
-        (*reply) = 1i64;
-        return true;
-    }
-    if msg == 273u32 && ((((wp >> 16) & 65535u64) as u16) as i32) == 0 {
-        'cases1: {
-            match ((wp & 65535u64) as u16) as i32 {
-                B_PREVIOUS => {
-                    catalog_go(b, -1i32);
-                    return true;
+    };
+    let context = list.selected_count() > 0;
+    unsafe { menu(b, point, context) }
+}
+
+/// Handle the messages that belong to the Library Browser's result list,
+/// folder tree and navigation buttons. `None` leaves the message to the
+/// handlers shared by every panel.
+///
+/// # Safety
+/// As for [`Panel::message`]. Every row is copied before it is used, and
+/// the generation is compared again after each message to the list.
+unsafe fn catalog_message(b: &Browser, event: PanelEvent, notice: PanelNotice) -> Option<Reply> {
+    let c = b.catalog.get().cloned()?;
+    match event {
+        PanelEvent::OpenResult { generation, row } => {
+            let current = || generation == u64::from(b.generation.get());
+            if current() && ResultList::of(b).and_then(|list| list.selected()) == Some(row) {
+                let selected = catalog_row(b, row);
+                if current() {
+                    unsafe { activate(b, &selected) };
                 }
-                B_FORWARD => {
-                    catalog_go(b, 1);
-                    return true;
-                }
+            }
+            Some(Reply::Done(0))
+        }
+        PanelEvent::Timer(1) => {
+            if b.text_length(B_SEARCH) != 0 {
+                catalog_widen(b);
+            }
+            unsafe { catalog_results(b) };
+            Some(Reply::Done(0))
+        }
+        PanelEvent::Menu { source, at } if !source.is_null() && source == c.list => {
+            unsafe { catalog_popup(b, at.map(|(x, y)| tagPOINT { x, y })) };
+            Some(Reply::Done(0))
+        }
+        PanelEvent::Menu { source, .. } if !source.is_null() && source == b.tree.get() => {
+            if let Some(list) = ResultList::of(b) {
+                list.set_state(None, 2, 0);
+            }
+            None
+        }
+        PanelEvent::Travel { back } => {
+            unsafe { catalog_go(b, if back { -1 } else { 1 }) };
+            Some(Reply::Done(1))
+        }
+        PanelEvent::Command { id, code: 0 } => {
+            match id {
+                B_PREVIOUS => unsafe { catalog_go(b, -1) },
+                B_FORWARD => unsafe { catalog_go(b, 1) },
                 B_STARRED => {
                     b.favorites.set(!b.favorites.get());
-                    catalog_navigate(b);
-                    return true;
+                    unsafe { catalog_navigate(b) };
                 }
-                B_MODE => {
-                    catalog_mode(b, !c.tiles.get());
-                    return true;
-                }
+                B_MODE => unsafe { catalog_mode(b, !c.tiles.get()) },
                 B_SUBFOLDERS => {
                     c.forced.set(false);
                     b.deep.set(!b.deep.get());
-                    catalog_save_view(b);
-                    catalog_results(b);
-                    return true;
+                    unsafe {
+                        catalog_save_view(b);
+                        catalog_results(b);
+                    }
                 }
-                B_PLANTS => {
-                    dispatch_browser(PLANT_CHOOSE);
-                    return true;
+                B_PLANTS => unsafe { dispatch_browser(PLANT_CHOOSE) },
+                B_PARAMETER => unsafe { catalog_pop(b, c.term_count() - 1) },
+                B_TERMS => unsafe { catalog_filters(b) },
+                _ => return None,
+            }
+            Some(Reply::Done(0))
+        }
+        PanelEvent::Notify => match notice {
+            PanelNotice::Tree(TreeNotice::Selected) => {
+                let folder = selected_tree_row(b);
+                c.forced.set(false);
+                let key = folder.view().id();
+                if !folder.view().is_null() && key != fixed_cstr(&b.filter_path.get()) {
+                    b.filter_path.set(fixed_text(key));
+                    b.selected.set([0; 1024]);
+                    unsafe { catalog_navigate(b) };
                 }
-                B_PARAMETER => {
-                    catalog_pop(b, c.term_count() - 1);
-                    return true;
-                }
-                B_TERMS => {
-                    catalog_filters(b);
-                    return true;
-                }
-                _ => {}
+                Some(Reply::Done(0))
             }
-        }
-    }
-    if msg != 78u32 {
-        return false;
-    }
-    let n: *mut tagNMHDR = lp as *mut tagNMHDR;
-    if (*n).hwndFrom == b.tree.get() {
-        if (*n).code == (-451i32 as u32) {
-            let folder = selected_tree_row(b);
-            c.forced.set(false);
-            if !folder.view().is_null() && folder.view().id() != fixed_cstr(&b.filter_path.get()) {
-                b.filter_path.set(fixed_text(folder.view().id()));
-                b.selected.set([0; 1024]);
-                catalog_navigate(b);
+            PanelNotice::Tree(TreeNotice::Expanded) => {
+                unsafe { catalog_save_expansion(b) };
+                Some(Reply::Done(0))
             }
-            return true;
-        }
-        if (*n).code == (-455i32 as u32) {
-            catalog_save_expansion(b);
-            return true;
-        }
-        return false;
+            PanelNotice::Results(notice) => unsafe { result_notice(b, &c, notice) },
+            _ => None,
+        },
+        _ => None,
     }
-    if (*n).hwndFrom != c.list {
-        return false;
-    }
-    if (*n).code == (-177i32 as u32) {
-        let item: *mut tagLVITEMW = &raw mut (*(lp as *mut tagLVDISPINFOW)).item;
-        if ((*item).mask & 2u32) != 0 {
-            (*item).iImage = catalog_image(b, (*item).iItem, false);
-        }
-        return true;
-    }
-    if (*n).code == (-158i32 as u32) {
-        let tip: *mut tagNMLVGETINFOTIPW = lp as *mut tagNMLVGETINFOTIPW;
-        let snapshot = catalog_row(&c, (*tip).iItem);
-        let row = snapshot.view();
-        if !row.is_null() {
-            let mut details = fixed_text::<2048>(&read_catalogs(|data| {
-                catalog_result_details(data.plan, row, data.resolve(row), false)
-            }));
-            wide(
-                (*tip).pszText,
-                (*tip).cchTextMax,
-                &raw mut details as *mut i8,
-            );
-        }
-        return true;
-    }
-    if (*n).code == (-101i32 as u32) {
-        let lv: *mut tagNMLISTVIEW = lp as *mut tagNMLISTVIEW;
-        if ((*lv).uChanged & 8u32) != 0 && (((*lv).uNewState ^ (*lv).uOldState) & 2u32) != 0 {
-            if (SendMessageW(c.list, (4096 + 50) as u32, 0u64, 0i64) as u32) == 0 {
-                b.selected.set([0; 1024]);
-            }
-            preview_selection(b);
-        }
-        return true;
-    }
-    if (*n).code == (-2i32 as u32) || (*n).code == (-4i32 as u32) {
-        let i: i32 = (if (*n).code == (-4i32 as u32) {
-            (SendMessageW(
-                c.list,
-                (4096 + 12) as u32,
-                -1i32 as u64,
-                (((((((2u64 & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as i64),
-            ) as i32)
-        } else {
-            (*(lp as *mut tagNMITEMACTIVATE)).iItem
-        });
-        if i >= 0 {
-            {
-                let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                _macro_lvi.stateMask = (2 | 1) as u32;
-                _macro_lvi.state = (2 | 1) as u32;
-                SendMessageW(
-                    c.list,
-                    (4096 + 43) as u32,
-                    i as u64,
-                    &raw mut _macro_lvi as i64,
-                );
-            }
-            PostMessageW(
-                b.host.get(),
-                (32768 + 68) as u32,
-                b.generation.get() as u64,
-                i as i64,
-            );
-        }
-        return true;
-    }
-    return false;
 }
 
-unsafe fn tree_menu(b: &Browser, mut point0: tagPOINT) {
-    if point0.x == (-1i32) && point0.y == (-1i32) {
-        let handle = SendMessageW(b.tree.get(), 4352 + 10, 9, 0) as *mut c_void;
-        if let Some(r) = tree_item_rect(b.tree.get(), handle, true) {
-            point0 = tagPOINT {
-                x: r.left,
-                y: r.bottom,
+/// # Safety
+/// As for [`catalog_message`], for a notification from the result list.
+unsafe fn result_notice(b: &Browser, c: &CatalogPane, notice: ListNotice) -> Option<Reply> {
+    match notice {
+        ListNotice::Image { row, wanted } => Some(if wanted {
+            Reply::Image(unsafe { catalog_image(b, row, false) })
+        } else {
+            Reply::Done(0)
+        }),
+        ListNotice::Tip { row } => {
+            let snapshot = catalog_row(b, row);
+            let row = snapshot.view();
+            if row.is_null() {
+                return Some(Reply::Done(0));
+            }
+            // SAFETY: only the owned text leaves the catalog read.
+            let details = unsafe {
+                read_catalogs(|data| {
+                    catalog_result_details(data.plan, row, data.resolve(row), false)
+                })
             };
-            ClientToScreen(b.tree.get(), &raw mut point0);
-        } else {
-            GetCursorPos(&raw mut point0);
+            Some(Reply::Tip(bounded_label(&[details.as_c_str()], 2047)))
         }
-    } else {
-        let mut hit: tagTVHITTESTINFO = tagTVHITTESTINFO {
-            pt: point0,
-            ..Default::default()
-        };
-        ScreenToClient(b.tree.get(), &raw mut hit.pt);
-        let item: *mut c_void =
-            SendMessageW(b.tree.get(), (4352 + 17) as u32, 0u64, &raw mut hit as i64)
-                as *mut c_void;
-        if item.is_null() || (hit.flags & ((((2 | 4) | 64) | 32) as u32)) == 0 {
-            menu(b, point0, false);
-            return;
+        ListNotice::Changed { state, .. } => {
+            if state.is_some_and(|(old, new)| (new ^ old) & 2 != 0) {
+                if ResultList::of(b).is_some_and(|list| list.selected_count() == 0) {
+                    b.selected.set([0; 1024]);
+                }
+                unsafe { preview_selection(b) };
+            }
+            Some(Reply::Done(0))
         }
-        (SendMessageW(b.tree.get(), (4352 + 11) as u32, 9u64, item as i64) as i32);
+        ListNotice::Click { double: false, row } => {
+            open_result(b, Some(row));
+            Some(Reply::Done(0))
+        }
+        ListNotice::Return => {
+            open_result(b, None);
+            Some(Reply::Done(0))
+        }
+        _ => None,
     }
-    menu(b, point0, true);
 }
 
+/// Select a clicked result, or keep the row the keyboard chose, and
+/// open it once the list has finished its own notification.
+fn open_result(b: &Browser, clicked: Option<i32>) {
+    let Some(list) = ResultList::of(b) else {
+        return;
+    };
+    let Some(row) = clicked.or_else(|| list.selected()).filter(|&row| row >= 0) else {
+        return;
+    };
+    list.set_state(Some(row), 2 | 1, 2 | 1);
+    b.defer_open_result(row);
+}
+
+/// # Safety
+/// As for [`menu`]. An item is selected only while the tree that just
+/// reported it still shows the same generation of rows.
+unsafe fn tree_menu(b: &Browser, at: Option<tagPOINT>) {
+    let Some(tree) = PanelTree::capture(b) else {
+        return;
+    };
+    let point = match at {
+        None => match tree.item_rect(tree.caret(), true) {
+            Some(row) => b.to_screen(
+                B_TREE,
+                tagPOINT {
+                    x: row.left,
+                    y: row.bottom,
+                },
+            ),
+            None => cursor_position().unwrap_or(tagPOINT { x: -1, y: -1 }),
+        },
+        Some(point) => {
+            let Some((item, _)) = tree
+                .hit(point)
+                .filter(|&(_, part)| part & (2 | 4 | 64 | 32) != 0)
+            else {
+                return unsafe { menu(b, point, false) };
+            };
+            tree.select(item);
+            point
+        }
+    };
+    unsafe { menu(b, point, true) }
+}
+
+/// # Safety
+/// As for [`Panel::message`]. Each step may close or rebuild the panel.
+unsafe fn layer_tree_mode(b: &Browser, tree: bool) {
+    // SAFETY: the edit ends before the settings are saved or shown.
+    unsafe { PlanEdit::from_raw(app().prefs.get()) }.set_flag(c"layersTree", tree);
+    unsafe {
+        preferences_save();
+    }
+    b.stop_timer(1);
+    unsafe {
+        size_browser(b);
+        browser_refresh(P_LAYERS, true);
+    }
+    if !b.attached() {
+        return;
+    }
+    let target = if tree {
+        b.tree.get()
+    } else {
+        // SAFETY: the layer table resolves one of its own children.
+        unsafe { GetDlgItem(b.layer_grid.get(), 10) }
+    };
+    // SAFETY: the panel still owns the controls it created.
+    unsafe { SetFocus(target) };
+}
+
+/// # Safety
+/// As for [`Panel::message`]. The edit ends before the tree is rebuilt.
+unsafe fn estimate_scope(b: &Browser, whole_plan: bool) {
+    unsafe { PlanEdit::from_raw(app().prefs.get()) }
+        .ensure_object(c"estimatingList")
+        .set_text(c"panelScope", if whole_plan { c"all" } else { c"level" });
+    unsafe { populate(b) };
+    save_settings_soon();
+}
+
+/// The image for one row of a tree that shows finishes or thumbnails.
+///
+/// # Safety
+/// As for [`Panel::message`]. Only owned pixels leave the catalog read.
+unsafe fn tree_image(b: &Browser, index: usize) -> i32 {
+    let Some(strip) = b.strip.get().cloned() else {
+        return unsafe { catalog_image(b, index as i32, false) };
+    };
+    let icons = strip.icons.borrow().clone();
+    let size = thumbnail_px(SWATCH_PIXELS);
+    icons
+        .and_then(|images| {
+            let preview = unsafe {
+                read_catalogs(|data| {
+                    let sources = FinishSources {
+                        library: data.library,
+                        drawing: data.plan,
+                        catalog: data.user,
+                    };
+                    let table = b.snapshot();
+                    let row = table.view().at(index as i32);
+                    FinishPreview::prepare(&images, sources, data.resolve(row), size)
+                })
+            }?;
+            preview.insert(&images)
+        })
+        .unwrap_or(-2)
+}
+
+/// Selecting the clicked item can rebuild the tree, so the item is used
+/// again only while its generation is current.
+fn tree_click(b: &Browser, double: bool) -> Reply {
+    let Some(tree) = PanelTree::capture(b) else {
+        return Reply::Done(0);
+    };
+    let cursor = cursor_position().unwrap_or_default();
+    let Some((item, _)) = tree
+        .hit(cursor)
+        .filter(|&(_, part)| part & (2 | 4 | 64) != 0)
+    else {
+        return Reply::Done(0);
+    };
+    tree.select(item);
+    if !tree.current() {
+        return Reply::Default;
+    }
+    let row = row_of(b, item);
+    let kind = row.view().num(c"type") as i32;
+    let single = matches!(
+        kind,
+        NODE_COST | NODE_ASSET | NODE_LAYER | NODE_STEP | NODE_COMMAND
+    );
+    if kind != NODE_FOLDER && single != double {
+        b.defer_open(item);
+        return Reply::Done(1);
+    }
+    Reply::Default
+}
+
+/// # Safety
+/// As for [`Panel::message`], for a notification from the panel's tree.
+unsafe fn tree_notice(b: &Browser, notice: TreeNotice) -> Reply {
+    match notice {
+        TreeNotice::Paint { stage, row } if b.index == P_ESTIMATE => {
+            // SAFETY: the tree lends the context of a row it is painting.
+            Reply::Done(unsafe { draw_cost(b, stage, row) })
+        }
+        TreeNotice::Tip(item) => {
+            let row = row_of(b, item);
+            let hint = row.view().text(c"hint");
+            if hint.is_empty() {
+                Reply::Done(0)
+            } else {
+                Reply::Tip(hint.to_owned())
+            }
+        }
+        TreeNotice::Image(tag)
+            if b.strip.get().is_some()
+                || (b.catalog.get().is_none() && b.pictures.images().is_some()) =>
+        {
+            match b.tagged_index(tag) {
+                Some(index) => Reply::Image(unsafe { tree_image(b, index) }),
+                None => Reply::Done(0),
+            }
+        }
+        TreeNotice::Selected => {
+            unsafe { preview_selection(b) };
+            Reply::Done(0)
+        }
+        TreeNotice::Return => {
+            b.defer_open(null_mut());
+            Reply::Done(0)
+        }
+        TreeNotice::Click { double } => tree_click(b, double),
+        _ => Reply::Default,
+    }
+}
+
+impl Panel {
+    /// Retire the registration before another message can reuse the
+    /// slot. Callbacks still on the stack keep the panel and its attached
+    /// images alive through their own references.
+    fn retire(&self) {
+        let b = &self.state;
+        b.host.set(null_mut());
+        b.visible.set(false);
+        b.filling.set(true);
+        if let Some(route) = self.route.take() {
+            route.timer.take();
+        }
+        unregister_panel(b.index, self.ticket);
+    }
+
+    /// # Safety
+    /// As for [`Panel::message`], for a command from one of its buttons.
+    unsafe fn command(&self, id: i32, code: i32) -> Reply {
+        let b = &self.state;
+        if b.index == P_WALK && (B_PREV_KEY..=B_KEY_LIST).contains(&id) {
+            if code == i32::from(id == B_KEY_LIST) {
+                unsafe { route_button(b, id) };
+            }
+            return Reply::Done(0);
+        }
+        if b.strip.get().is_some() && unsafe { strip_command(b, id, code) } {
+            return Reply::Done(0);
+        }
+        match id {
+            B_SEARCH => {
+                if code == 768 {
+                    b.start_timer(1, 135);
+                }
+            }
+            B_PLAN_TOTAL | B_FLOOR_TOTAL => {
+                if b.index == P_ESTIMATE && code == 0 {
+                    unsafe { estimate_scope(b, id == B_PLAN_TOTAL) };
+                }
+            }
+            B_VALUE | B_OPTION => {
+                if (id == B_VALUE && code == 768) || (id == B_OPTION && code == 1) {
+                    b.enable(B_USE, true);
+                }
+            }
+            B_USE => {
+                let ui = PropertyControls::capture(b, false);
+                let row = current_row(b);
+                if ui.as_ref().is_some_and(|ui| !ui.current()) {
+                    return Reply::Done(0);
+                }
+                if ui.is_some() && b.property(row.view()).is_some() {
+                    unsafe { property_apply(b) };
+                } else {
+                    unsafe { activate(b, &row) };
+                }
+            }
+            B_FAV => {
+                if b.index == P_HISTORY {
+                    unsafe { dispatch_browser(REDO) };
+                } else {
+                    let row = current_row(b);
+                    unsafe { favorite(b, &row) };
+                }
+            }
+            B_HOME => {
+                if b.index == P_HISTORY {
+                    unsafe { dispatch_browser(UNDO) };
+                } else {
+                    unsafe { reveal_in_browser(b.index, c"") };
+                }
+            }
+            B_MORE => {
+                let button = b.screen_rect(B_MORE).unwrap_or_default();
+                let point = tagPOINT {
+                    x: button.left,
+                    y: button.bottom,
+                };
+                unsafe { menu(b, point, false) };
+            }
+            _ => return Reply::Default,
+        }
+        Reply::Done(0)
+    }
+
+    /// Handle one decoded message for this panel's host.
+    ///
+    /// # Safety
+    /// Called by the host's window procedure on the editor thread, where
+    /// no borrow of the drawing, the catalogs or the preferences is held
+    /// across a message. Any record in `lent` belongs to this message.
+    unsafe fn message(&self, event: PanelEvent, lent: Lent<'_>) -> Reply {
+        let b = &self.state;
+        match event {
+            PanelEvent::Destroyed => {
+                self.retire();
+                return Reply::Default;
+            }
+            PanelEvent::LayerTree(tree) if !b.layer_grid.get().is_null() => {
+                unsafe { layer_tree_mode(b, tree) };
+                return Reply::Done(0);
+            }
+            PanelEvent::Resized if !self.opening.get() => {
+                unsafe { size_browser(b) };
+                return Reply::Done(0);
+            }
+            PanelEvent::Draw(id) => {
+                if let Lent::Draw(item) = lent {
+                    let recent = B_RECENT as u64..(B_RECENT + RECENT_SWATCHES) as u64;
+                    if b.strip.get().is_some() && recent.contains(&id) {
+                        // SAFETY: the context is lent with this message.
+                        unsafe { draw_swatch(b, item, id as i32 - B_RECENT) };
+                        return Reply::Done(1);
+                    }
+                    if id == B_PREVIEW as u64 {
+                        // SAFETY: the context is lent with this message.
+                        unsafe { draw_browser_preview(b, item.dc, item.rect) };
+                        return Reply::Done(1);
+                    }
+                }
+            }
+            PanelEvent::Timer(3) => {
+                unsafe { catalog_load_visible(b) };
+                return Reply::Done(0);
+            }
+            PanelEvent::Timer(2) => {
+                if let Some(route) = panel_route(b) {
+                    unsafe { route.advance(true) };
+                    return Reply::Done(0);
+                }
+            }
+            PanelEvent::Slider(source) if !source.is_null() && source == b.slider.get() => {
+                if let Some(route) = panel_route(b) {
+                    unsafe { route.advance(false) };
+                    return Reply::Done(0);
+                }
+            }
+            _ => {}
+        }
+        if b.filling.get() {
+            return Reply::Default;
+        }
+        let notice = match lent {
+            Lent::Notice(notice) => notice.read(b),
+            _ => PanelNotice::Foreign,
+        };
+        let palette = b.child_list.get();
+        match (event, notice) {
+            (PanelEvent::Menu { source, at }, _) if !palette.is_null() && source == palette => {
+                let point = match at {
+                    Some((x, y)) => tagPOINT { x, y },
+                    None => b.to_screen(B_CHILD_LIST, tagPOINT { x: 12, y: 12 }),
+                };
+                unsafe { menu(b, point, false) };
+                return Reply::Done(0);
+            }
+            (PanelEvent::Notify, PanelNotice::Palette(notice)) => {
+                return match PaletteList::capture(b) {
+                    Some(list) => unsafe { list.notify(notice) },
+                    None => Reply::Done(0),
+                };
+            }
+            _ => {}
+        }
+        if b.catalog.get().is_some() {
+            if let Some(reply) = unsafe { catalog_message(b, event, notice) } {
+                return reply;
+            }
+        }
+        match event {
+            PanelEvent::Open { generation, item } => {
+                let current = || generation == u64::from(b.generation.get());
+                if current() {
+                    let selected = current_row(b);
+                    if current() && (item == 0 || item == b.row_handle(selected.view()) as i64) {
+                        unsafe { activate(b, &selected) };
+                    }
+                }
+                Reply::Done(0)
+            }
+            PanelEvent::Command { id, code } => unsafe { self.command(id, code) },
+            PanelEvent::Timer(1) => {
+                b.stop_timer(1);
+                unsafe { populate(b) };
+                Reply::Done(0)
+            }
+            PanelEvent::Menu { source, at } if !source.is_null() && source == b.tree.get() => {
+                unsafe { tree_menu(b, at.map(|(x, y)| tagPOINT { x, y })) };
+                Reply::Done(0)
+            }
+            PanelEvent::Notify => match notice {
+                PanelNotice::Tree(notice) => unsafe { tree_notice(b, notice) },
+                _ => Reply::Default,
+            },
+            _ => Reply::Default,
+        }
+    }
+}
+
+/// # Safety
+/// Windows calls this for a host subclassed by [`PanelBuilder`], with the
+/// parameters of one message and the ticket of the registration.
 unsafe extern "C" fn browser_proc(
     h: *mut c_void,
     msg: u32,
@@ -11333,326 +13133,419 @@ unsafe extern "C" fn browser_proc(
     sid: u64,
     data: u64,
 ) -> i64 {
-    let Some(owner) = registered_panel(data) else {
-        return DefSubclassProc(h, msg, wp, lp);
+    // The registry is local to the editor thread. Any other caller, or a
+    // retired ticket, finds no panel and leaves the message untouched.
+    let owner = registered_panel(data).filter(|owner| owner.state.host.get() == h && sid == 1);
+    let Some(owner) = owner else {
+        // SAFETY: forward the original parameters unchanged.
+        return unsafe { DefSubclassProc(h, msg, wp, lp) };
     };
-    let b = &owner.state;
-    if b.host.get() != h || sid != 1 {
-        return DefSubclassProc(h, msg, wp, lp);
-    }
-    if msg == 130 {
-        // WM_NCDESTROY retires the registration before another message
-        // can reuse the slot. The callback still owns all attached images.
-        b.host.set(null_mut());
-        b.visible.set(false);
-        b.filling.set(true);
-        if let Some(route) = owner.route.take() {
-            route.timer.take();
+    let event = PanelEvent::decode(msg, wp, lp);
+    let dispatch = ();
+    // SAFETY: Windows lends any record in `lp` to this procedure, which
+    // drops the borrow before it returns.
+    let lent = unsafe { Lent::read(&dispatch, event, lp) };
+    // SAFETY: the editor ends every borrow of its documents before it
+    // sends or dispatches a message, and this is its own thread.
+    match unsafe { owner.message(event, lent) } {
+        // SAFETY: forward the original parameters unchanged.
+        Reply::Default => unsafe { DefSubclassProc(h, msg, wp, lp) },
+        Reply::Done(result) => result,
+        answer => {
+            if let Lent::Notice(notice) = lent {
+                notice.answer(&owner.state, &answer);
+            }
+            0
         }
-        unregister_panel(b.index, owner.ticket);
-        return DefSubclassProc(h, msg, wp, lp);
     }
-    if msg == ((32768 + 55) as u32) && !b.layer_grid.get().is_null() {
-        setbool(
-            app().prefs.get(),
-            c"layersTree".as_ptr().cast_mut(),
-            wp != 0u64,
+}
+
+#[test]
+fn panel_messages_decode_without_following_their_parameters() {
+    let address = std::ptr::without_provenance_mut::<c_void>;
+    assert_eq!(PanelEvent::decode(130, 0, 0), PanelEvent::Destroyed);
+    assert_eq!(PanelEvent::decode(5, 0, 0), PanelEvent::Resized);
+    assert_eq!(
+        PanelEvent::decode(PANEL_LAYER_TREE, 1, 0),
+        PanelEvent::LayerTree(true)
+    );
+    assert_eq!(
+        PanelEvent::decode(PANEL_LAYER_TREE, 0, 9),
+        PanelEvent::LayerTree(false)
+    );
+    // A drawing or notification message without a record is not one.
+    assert_eq!(PanelEvent::decode(43, 3, 0), PanelEvent::Other);
+    assert_eq!(PanelEvent::decode(43, 3, 64), PanelEvent::Draw(3));
+    assert_eq!(PanelEvent::decode(78, 2, 0), PanelEvent::Other);
+    assert_eq!(PanelEvent::decode(78, 2, 64), PanelEvent::Notify);
+    assert_eq!(PanelEvent::decode(275, 3, 0), PanelEvent::Timer(3));
+    assert_eq!(
+        PanelEvent::decode(276, 0, 44),
+        PanelEvent::Slider(address(44))
+    );
+    let command = (768 << 16) | B_SEARCH as u64;
+    assert_eq!(
+        PanelEvent::decode(273, command, 0),
+        PanelEvent::Command {
+            id: B_SEARCH,
+            code: 768
+        }
+    );
+    // The keyboard reports no position. A position keeps its signs.
+    assert_eq!(
+        PanelEvent::decode(123, 5, -1),
+        PanelEvent::Menu {
+            source: address(5),
+            at: None
+        }
+    );
+    assert_eq!(
+        PanelEvent::decode(123, 5, (20 << 16) | 0xfffd),
+        PanelEvent::Menu {
+            source: address(5),
+            at: Some((-3, 20))
+        }
+    );
+    assert_eq!(
+        PanelEvent::decode(524, 1 << 16, 0),
+        PanelEvent::Travel { back: true }
+    );
+    assert_eq!(
+        PanelEvent::decode(524, 2 << 16, 0),
+        PanelEvent::Travel { back: false }
+    );
+    assert_eq!(
+        PanelEvent::decode(PANEL_OPEN, 7, 9),
+        PanelEvent::Open {
+            generation: 7,
+            item: 9
+        }
+    );
+    assert_eq!(
+        PanelEvent::decode(PANEL_OPEN_RESULT, 7, 9),
+        PanelEvent::OpenResult {
+            generation: 7,
+            row: 9
+        }
+    );
+    assert_eq!(PanelEvent::decode(15, 1, 1), PanelEvent::Other);
+}
+
+#[test]
+fn tooltip_replies_never_exceed_the_buffer_a_control_offers() {
+    let wide = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+    // A catalog tip must fit together with its terminator, or stay empty.
+    let whole = Reply::Tip(c"Door".to_owned());
+    assert_eq!(whole.tip(64), Some(wide("Door")));
+    assert_eq!(whole.tip(5), Some(wide("Door")));
+    assert_eq!(whole.tip(4), Some(Vec::new()));
+    assert_eq!(whole.tip(1), Some(Vec::new()));
+    assert_eq!(whole.tip(0), None);
+    // A palette tip is cut to the room that is left for it.
+    let mut name = wide("Window");
+    name.extend([0, 88]);
+    let short = Reply::ShortTip(name);
+    assert_eq!(short.tip(64), Some(wide("Window")));
+    assert_eq!(short.tip(4), Some(wide("Win")));
+    assert_eq!(short.tip(1), Some(Vec::new()));
+    assert_eq!(short.tip(0), None);
+    for other in [Reply::Default, Reply::Done(1), Reply::Image(3)] {
+        assert_eq!(other.tip(64), None);
+    }
+
+    let mut out = [0xffffu16; 6];
+    // SAFETY: the buffer has room for the four units that are offered.
+    unsafe { put_tip(out.as_mut_ptr(), 4, &short) };
+    assert_eq!(out, [87, 105, 110, 0, 0xffff, 0xffff]);
+    let mut out = [0xffffu16; 6];
+    // SAFETY: as above. Text that cannot fit leaves an empty string.
+    unsafe { put_tip(out.as_mut_ptr(), 4, &whole) };
+    assert_eq!(out, [0, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff]);
+    let mut out = [0xffffu16; 6];
+    // SAFETY: nothing is written without room, a buffer or a tip.
+    unsafe {
+        put_tip(out.as_mut_ptr(), 0, &short);
+        put_tip(out.as_mut_ptr(), -1, &short);
+        put_tip(null_mut(), 4, &short);
+        put_tip(out.as_mut_ptr(), 4, &Reply::Done(0));
+    }
+    assert_eq!(out, [0xffff; 6]);
+}
+
+#[test]
+fn lent_records_are_read_one_guaranteed_field_at_a_time() {
+    let dispatch = ();
+    let address = std::ptr::without_provenance_mut::<c_void>;
+    let from = address(0x40);
+    let header = |code: i32| tagNMHDR {
+        hwndFrom: from,
+        idFrom: 0,
+        code: code as u32,
+    };
+    // A missing record is never followed, whatever the message claims.
+    // SAFETY: zero stands for no record at all.
+    unsafe {
+        assert!(Notice::borrow(&dispatch, 0).is_none());
+        assert!(DrawRequest::read(0).is_none());
+        for event in [PanelEvent::Draw(3), PanelEvent::Notify] {
+            assert!(matches!(Lent::read(&dispatch, event, 0), Lent::Nothing));
+        }
+    }
+    // A message that lends nothing does not have its parameter followed.
+    // SAFETY: the dangling address is ignored for this message.
+    assert!(matches!(
+        unsafe { Lent::read(&dispatch, PanelEvent::Timer(1), 8) },
+        Lent::Nothing
+    ));
+
+    // SAFETY: zero is a valid value for every field of these records.
+    let mut draw: tagDRAWITEMSTRUCT = unsafe { zeroed() };
+    draw.hDC = address(0x50);
+    draw.rcItem = tagRECT {
+        left: 1,
+        top: 2,
+        right: 3,
+        bottom: 4,
+    };
+    draw.itemState = 17;
+    draw.itemData = u64::MAX;
+    // SAFETY: the record is a live local for the whole call.
+    let lent = unsafe { Lent::read(&dispatch, PanelEvent::Draw(3), &raw const draw as i64) };
+    let Lent::Draw(request) = lent else {
+        panic!("a drawing request was expected");
+    };
+    assert_eq!((request.dc, request.state), (address(0x50), 17));
+    let rect = request.rect;
+    assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (1, 2, 3, 4));
+
+    // Codes that carry only a header are decoded from a bare header.
+    for (code, tree, list) in [
+        (-4, TreeNotice::Return, ListNotice::Return),
+        (-451, TreeNotice::Selected, ListNotice::Other),
+        (-455, TreeNotice::Expanded, ListNotice::Other),
+        (-2, TreeNotice::Click { double: false }, ListNotice::Other),
+        (-3, TreeNotice::Click { double: true }, ListNotice::Other),
+        (-999, TreeNotice::Other, ListNotice::Other),
+    ] {
+        let bare = header(code);
+        // SAFETY: the header is a live local, and a tree reads no more.
+        let notice = unsafe { Notice::borrow(&dispatch, &raw const bare as i64) }.unwrap();
+        assert_eq!((notice.from(), notice.code()), (from, code));
+        assert_eq!(unsafe { notice.tree() }, tree);
+        if !matches!(code, -2 | -3) {
+            // SAFETY: a list reads no more than the header for these.
+            assert_eq!(unsafe { notice.list() }, list);
+        }
+    }
+
+    // SAFETY: zero is a valid value for every field of this record.
+    let mut paint: tagNMCUSTOMDRAWINFO = unsafe { zeroed() };
+    paint.hdr = header(-12);
+    paint.hdc = address(0x60);
+    paint.dwItemSpec = 0x70;
+    paint.lItemlParam = 77;
+    for (stage, row) in [
+        // Before the whole tree is painted, no item is named.
+        (1, None),
+        (2, None),
+        (
+            65537,
+            Some(PaintRow {
+                dc: address(0x60),
+                item: address(0x70),
+                tag: 77,
+            }),
+        ),
+        (
+            65538,
+            Some(PaintRow {
+                dc: address(0x60),
+                item: address(0x70),
+                tag: 77,
+            }),
+        ),
+    ] {
+        paint.dwDrawStage = stage;
+        // SAFETY: the record is a live local of the type a tree sends.
+        let notice = unsafe { Notice::borrow(&dispatch, &raw const paint as i64) }.unwrap();
+        assert_eq!(unsafe { notice.tree() }, TreeNotice::Paint { stage, row });
+    }
+
+    // SAFETY: zero is a valid value for every field of this record.
+    let mut change: tagNMLISTVIEW = unsafe { zeroed() };
+    change.hdr = header(-101);
+    change.iItem = 3;
+    change.uOldState = 0;
+    change.uNewState = 2;
+    for (changed, state) in [(1, None), (8, Some((0, 2))), (8 | 1, Some((0, 2)))] {
+        change.uChanged = changed;
+        // SAFETY: the record is a live local of the type a list sends.
+        let notice = unsafe { Notice::borrow(&dispatch, &raw const change as i64) }.unwrap();
+        assert_eq!(
+            unsafe { notice.list() },
+            ListNotice::Changed { row: 3, state }
         );
-        preferences_save();
-        KillTimer(h, 1u64);
-        size_browser(b);
-        browser_refresh(P_LAYERS, true);
-        SetFocus(if wp != 0 {
-            b.tree.get()
-        } else {
-            GetDlgItem(b.layer_grid.get(), 10)
-        });
-        return 0i64;
     }
-    if msg == 5u32 && !owner.opening.get() {
-        size_browser(b);
-        return 0i64;
+
+    // SAFETY: zero is a valid value for every field of this record.
+    let mut click: tagNMITEMACTIVATE = unsafe { zeroed() };
+    click.iItem = 9;
+    for (code, double) in [(-2, false), (-3, true)] {
+        click.hdr = header(code);
+        // SAFETY: the record is a live local of the type a list sends.
+        let notice = unsafe { Notice::borrow(&dispatch, &raw const click as i64) }.unwrap();
+        assert_eq!(
+            unsafe { notice.list() },
+            ListNotice::Click { row: 9, double }
+        );
     }
-    if msg == 43 && lp != 0 {
-        // SAFETY: copy the borrowed WM_DRAWITEM record once before
-        // rendering thumbnails or entering a preview callback.
-        let item = unsafe { (lp as *const tagDRAWITEMSTRUCT).read_unaligned() };
-        if b.strip.get().is_some()
-            && (B_RECENT as u64..(B_RECENT + RECENT_SWATCHES) as u64).contains(&wp)
-        {
-            unsafe { draw_swatch(b, item, wp as i32 - B_RECENT) };
-            return 1;
-        }
-        if wp == B_PREVIEW as u64 {
-            unsafe { draw_browser_preview(b, item.hDC, item.rcItem) };
-            return 1;
-        }
-    }
-    if msg == 275u32 && wp == 3u64 {
-        catalog_load_visible(b);
-        return 0i64;
-    }
-    if (msg == 275 && wp == 2)
-        || (msg == 276 && !b.slider.get().is_null() && lp as *mut c_void == b.slider.get())
-    {
-        if let Some(route) = panel_route(b) {
-            route.advance(msg == 275);
-            return 0;
-        }
-    }
-    if b.filling.get() {
-        return DefSubclassProc(h, msg, wp, lp);
-    }
-    if !b.child_list.get().is_null() && msg == 123u32 && (wp as *mut c_void) == b.child_list.get() {
-        let mut pt: tagPOINT = tagPOINT {
-            x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
-            y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
-        };
-        if pt.x == (-1i32) && pt.y == (-1i32) {
-            pt = tagPOINT { x: 12, y: 12 };
-            ClientToScreen(b.child_list.get(), &raw mut pt);
-        }
-        menu(b, pt, false);
-        return 0i64;
-    }
-    if !b.child_list.get().is_null() && msg == 78 && lp != 0 {
-        // SAFETY: WM_NOTIFY lends a header. Check the sending list
-        // before interpreting any notification-specific fields.
-        let header = unsafe { (lp as *const tagNMHDR).read_unaligned() };
-        if header.hwndFrom == b.child_list.get() {
-            if let Some(list) = PaletteList::capture(b) {
-                unsafe { list.notify(header, lp) }
-            }
-            return 0;
-        }
-    }
-    if b.catalog.get().is_some() {
-        let mut reply: i64 = 0i64;
-        if catalog_message(b, msg, wp, lp, &raw mut reply) {
-            return reply;
-        }
-    }
-    if msg == ((32768 + 67) as u32) {
-        if wp == (b.generation.get() as u64) {
-            let selected_row = current_row(b);
-            if wp == u64::from(b.generation.get())
-                && (lp == 0 || lp == (b.row_handle(selected_row.view()) as i64))
-            {
-                activate(b, &selected_row);
-            }
-        }
-        return 0i64;
-    }
-    if msg == 273u32 {
-        if (b.index == P_WALK
-            && (((wp & 65535u64) as u16) as i32) >= B_PREV_KEY
-            && (((wp & 65535u64) as u16) as i32) <= B_KEY_LIST)
-        {
-            if ((((wp >> 16) & 65535u64) as u16) as i32)
-                == (if (((wp & 65535u64) as u16) as i32) == B_KEY_LIST {
-                    1
-                } else {
-                    0
-                })
-            {
-                route_button(b, ((wp & 65535u64) as u16) as i32);
-            }
-            return 0i64;
-        }
-        if b.strip.get().is_some() && (strip_command(b, wp) as i32) != 0 {
-            return 0i64;
-        }
-        'cases1: {
-            match ((wp & 65535u64) as u16) as i32 {
-                B_SEARCH => {
-                    if ((((wp >> 16) & 65535u64) as u16) as i32) == 768 {
-                        SetTimer(h, 1u64, 135u32, None);
-                    }
-                    return 0i64;
-                }
-                B_PLAN_TOTAL | B_FLOOR_TOTAL => {
-                    if b.index == P_ESTIMATE && ((((wp >> 16) & 65535u64) as u16) as i32) == 0 {
-                        setstr(
-                            ensure(
-                                app().prefs.get(),
-                                c"estimatingList".as_ptr().cast_mut(),
-                                OBJECT,
-                            ),
-                            c"panelScope".as_ptr().cast_mut(),
-                            if (((wp & 65535u64) as u16) as i32) == B_PLAN_TOTAL {
-                                c"all".as_ptr().cast_mut()
-                            } else {
-                                c"level".as_ptr().cast_mut()
-                            },
-                        );
-                        populate(b);
-                        SetTimer(app().main.get(), 8u64, 300u32, None);
-                    }
-                    return 0i64;
-                }
-                B_VALUE | B_OPTION => {
-                    if ((((wp & 65535u64) as u16) as i32) == B_VALUE
-                        && ((((wp >> 16) & 65535u64) as u16) as i32) == 768)
-                        || ((((wp & 65535u64) as u16) as i32) == B_OPTION
-                            && ((((wp >> 16) & 65535u64) as u16) as i32) == 1)
-                    {
-                        EnableWindow(b.use_.get(), 1);
-                    }
-                    return 0i64;
-                }
-                B_USE => {
-                    let ui = PropertyControls::capture(b, false);
-                    let row = current_row(b);
-                    if ui.as_ref().is_some_and(|ui| !ui.current()) {
-                        return 0;
-                    }
-                    if ui.is_some() && b.property(row.view()).is_some() {
-                        property_apply(b);
-                    } else {
-                        activate(b, &row);
-                    }
-                    return 0i64;
-                }
-                B_FAV => {
-                    if b.index == P_HISTORY {
-                        dispatch_browser(REDO);
-                    } else {
-                        favorite(b, &current_row(b));
-                    }
-                    return 0i64;
-                }
-                B_HOME => {
-                    if b.index == P_HISTORY {
-                        dispatch_browser(UNDO);
-                    } else {
-                        reveal_in_browser(b.index, c"");
-                    }
-                    return 0i64;
-                }
-                B_MORE => {
-                    let mut r: tagRECT = tagRECT::default();
-                    GetWindowRect(b.more.get(), &raw mut r);
-                    menu(
-                        b,
-                        tagPOINT {
-                            x: r.left,
-                            y: r.bottom,
-                        },
-                        false,
-                    );
-                    return 0i64;
-                }
-                _ => {}
-            }
-        }
-    }
-    if msg == 275u32 && wp == 1u64 {
-        KillTimer(h, 1u64);
-        populate(b);
-        return 0i64;
-    }
-    if msg == 123u32 && (wp as *mut c_void) == b.tree.get() {
-        tree_menu(
-            b,
-            tagPOINT {
-                x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
-                y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
+}
+
+#[test]
+fn answers_touch_only_the_fields_a_request_asked_for() {
+    let dispatch = ();
+    let from = std::ptr::without_provenance_mut::<c_void>(0x40);
+    let header = |code: i32| tagNMHDR {
+        hwndFrom: from,
+        idFrom: 0,
+        code: code as u32,
+    };
+
+    for (mask, image, selected) in [(2, 4, -1), (32, -1, 4), (2 | 32, 4, 4), (1, -1, -1)] {
+        let mut info = tagTVDISPINFOW {
+            hdr: header(-452),
+            item: tagTVITEMW {
+                mask,
+                iImage: -1,
+                iSelectedImage: -1,
+                lParam: 55,
+                ..Default::default()
             },
+        };
+        // SAFETY: the record is a live local of the type a tree sends.
+        let notice = unsafe { Notice::borrow(&dispatch, &raw mut info as i64) }.unwrap();
+        assert_eq!(unsafe { notice.tree() }, TreeNotice::Image(55));
+        // SAFETY: the record stays writable for this call.
+        unsafe { notice.store(NoticeSource::Tree, &Reply::Image(4)) };
+        assert_eq!(
+            (info.item.iImage, info.item.iSelectedImage),
+            (image, selected)
         );
-        return 0i64;
     }
-    if msg == 78u32 {
-        let n: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*n).hwndFrom != b.tree.get() {
-            return DefSubclassProc(h, msg, wp, lp);
+
+    for (mask, wanted, image) in [(2, true, 4), (1, false, -9), (2 | 1, true, 4)] {
+        let mut info = tagLVDISPINFOW {
+            hdr: header(-177),
+            item: tagLVITEMW {
+                mask,
+                iItem: 6,
+                iImage: -9,
+                ..Default::default()
+            },
+        };
+        // SAFETY: the record is a live local of the type a list sends.
+        let notice = unsafe { Notice::borrow(&dispatch, &raw mut info as i64) }.unwrap();
+        assert_eq!(
+            unsafe { notice.list() },
+            ListNotice::Image { row: 6, wanted }
+        );
+        // The palette list never supplies images, so nothing is stored.
+        // SAFETY: the record stays writable for these calls.
+        unsafe {
+            notice.store(NoticeSource::Palette, &Reply::Image(4));
+            notice.store(NoticeSource::Tree, &Reply::Image(4));
+            notice.store(NoticeSource::Results, &Reply::Done(0));
         }
-        if b.index == P_ESTIMATE && (*n).code == (-12i32 as u32) {
-            return draw_cost(b, lp as *mut tagNMTVCUSTOMDRAW);
-        }
-        if (*n).code == (-414i32 as u32) {
-            let tip: *mut tagNMTVGETINFOTIPW = lp as *mut tagNMTVGETINFOTIPW;
-            let row = row_of(b, (*tip).hItem);
-            let hint = row.view().text(c"hint");
-            if !hint.is_empty() {
-                wide((*tip).pszText, (*tip).cchTextMax, hint.as_ptr().cast_mut());
-            }
-            return 0i64;
-        }
-        if (b.strip.get().is_some()
-            || (b.catalog.get().is_none() && b.pictures.cache.borrow().is_some()))
-            && (*n).code == (-452i32 as u32)
-        {
-            let item: *mut tagTVITEMW = &raw mut (*(lp as *mut tagTVDISPINFOW)).item;
-            let Some(index) = b.tagged_index((*item).lParam) else {
-                return 0;
-            };
-            let i = if let Some(f) = b.strip.get().cloned() {
-                let icons = f.icons.borrow().clone();
-                let size = thumbnail_px(SWATCH_PIXELS);
-                icons
-                    .and_then(|images| {
-                        let preview = read_catalogs(|data| {
-                            let sources = FinishSources {
-                                library: data.library,
-                                drawing: data.plan,
-                                catalog: data.user,
-                            };
-                            let table = b.snapshot();
-                            let row = table.view().at(index as i32);
-                            FinishPreview::prepare(&images, sources, data.resolve(row), size)
-                        })?;
-                        preview.insert(&images)
-                    })
-                    .unwrap_or(-2)
-            } else {
-                catalog_image(b, index as i32, false)
-            };
-            if ((*item).mask & 2u32) != 0 {
-                (*item).iImage = i;
-            }
-            if ((*item).mask & 32u32) != 0 {
-                (*item).iSelectedImage = i;
-            }
-            return 0i64;
-        }
-        if (*n).code == (-451i32 as u32) {
-            preview_selection(b);
-            return 0i64;
-        }
-        if (*n).code == (-4i32 as u32) {
-            PostMessageW(h, (32768 + 67) as u32, b.generation.get() as u64, 0i64);
-            return 0i64;
-        }
-        if (*n).code == (-2i32 as u32) || (*n).code == (-3i32 as u32) {
-            let mut hit: tagTVHITTESTINFO = tagTVHITTESTINFO::default();
-            GetCursorPos(&raw mut hit.pt);
-            ScreenToClient(b.tree.get(), &raw mut hit.pt);
-            let item: *mut c_void =
-                SendMessageW(b.tree.get(), (4352 + 17) as u32, 0u64, &raw mut hit as i64)
-                    as *mut c_void;
-            if item.is_null() || (hit.flags & (((2 | 4) | 64) as u32)) == 0 {
-                return 0i64;
-            }
-            (SendMessageW(b.tree.get(), (4352 + 11) as u32, 9u64, item as i64) as i32);
-            let row = row_of(b, item);
-            let type_ = row.view().num(c"type") as i32;
-            let single: bool = type_ == NODE_COST
-                || type_ == NODE_ASSET
-                || type_ == NODE_LAYER
-                || type_ == NODE_STEP
-                || type_ == NODE_COMMAND;
-            if type_ != NODE_FOLDER && (single as i32) == (((*n).code == (-2i32 as u32)) as i32) {
-                PostMessageW(
-                    h,
-                    (32768 + 67) as u32,
-                    b.generation.get() as u64,
-                    item as i64,
-                );
-                return 1i64;
-            }
-        }
+        assert_eq!(info.item.iImage, -9);
+        unsafe { notice.store(NoticeSource::Results, &Reply::Image(4)) };
+        assert_eq!(info.item.iImage, image);
     }
-    return DefSubclassProc(h, msg, wp, lp);
+
+    let mut text = [0xffffu16; 8];
+    // SAFETY: zero is a valid value for every field of this record.
+    let mut tip: tagNMTVGETINFOTIPW = unsafe { zeroed() };
+    tip.hdr = header(-414);
+    tip.pszText = text.as_mut_ptr();
+    tip.cchTextMax = 6;
+    tip.hItem = from;
+    // SAFETY: the record and its buffer are live locals.
+    let notice = unsafe { Notice::borrow(&dispatch, &raw mut tip as i64) }.unwrap();
+    assert_eq!(unsafe { notice.tree() }, TreeNotice::Tip(from));
+    unsafe { notice.store(NoticeSource::Tree, &Reply::Tip(c"Hinge".to_owned())) };
+    assert_eq!(text, [72, 105, 110, 103, 101, 0, 0xffff, 0xffff]);
+    unsafe { notice.store(NoticeSource::Tree, &Reply::Tip(c"Hinges".to_owned())) };
+    assert_eq!(text[0], 0);
+    assert_eq!(text[6..], [0xffff, 0xffff]);
+    // A reply that is not a tip leaves the buffer as it was.
+    text[0] = 72;
+    unsafe { notice.store(NoticeSource::Tree, &Reply::Done(0)) };
+    assert_eq!(text[0], 72);
+
+    let mut text = [0xffffu16; 8];
+    // SAFETY: zero is a valid value for every field of this record.
+    let mut tip: tagNMLVGETINFOTIPW = unsafe { zeroed() };
+    tip.hdr = header(-158);
+    tip.pszText = text.as_mut_ptr();
+    tip.cchTextMax = 4;
+    tip.iItem = 5;
+    // SAFETY: the record and its buffer are live locals.
+    let notice = unsafe { Notice::borrow(&dispatch, &raw mut tip as i64) }.unwrap();
+    assert_eq!(unsafe { notice.list() }, ListNotice::Tip { row: 5 });
+    let name = "Window".encode_utf16().collect();
+    unsafe { notice.store(NoticeSource::Palette, &Reply::ShortTip(name)) };
+    assert_eq!(text[..5], [87, 105, 110, 0, 0xffff]);
+    unsafe { notice.store(NoticeSource::Results, &Reply::Tip(c"Window".to_owned())) };
+    assert_eq!(text[..5], [0, 105, 110, 0, 0xffff]);
+}
+
+#[test]
+fn notices_are_read_and_answered_only_for_the_panels_own_controls() {
+    let dispatch = ();
+    let address = std::ptr::without_provenance_mut::<c_void>;
+    let panel = Browser::default();
+    panel.tree.set(address(0x40));
+    panel.child_list.set(address(0x48));
+    assert_eq!(panel.notice_source(null_mut()), None);
+    assert_eq!(panel.notice_source(address(0x44)), None);
+    assert_eq!(panel.notice_source(address(0x40)), Some(NoticeSource::Tree));
+    assert_eq!(
+        panel.notice_source(address(0x48)),
+        Some(NoticeSource::Palette)
+    );
+
+    let record = |from| tagTVDISPINFOW {
+        hdr: tagNMHDR {
+            hwndFrom: from,
+            idFrom: 0,
+            code: -452i32 as u32,
+        },
+        item: tagTVITEMW {
+            mask: 2,
+            iImage: -1,
+            lParam: 55,
+            ..Default::default()
+        },
+    };
+    // A record from any other window is never interpreted.
+    let mut foreign = record(address(0x44));
+    // SAFETY: the record is a live local.
+    let notice = unsafe { Notice::borrow(&dispatch, &raw mut foreign as i64) }.unwrap();
+    assert_eq!(notice.read(&panel), PanelNotice::Foreign);
+    notice.answer(&panel, &Reply::Image(4));
+    assert_eq!(foreign.item.iImage, -1);
+
+    // The tree's own record is read, but an answer is stored only while
+    // the tree is still a child of the registered host.
+    let mut own = record(address(0x40));
+    // SAFETY: the record is a live local of the type a tree sends.
+    let notice = unsafe { Notice::borrow(&dispatch, &raw mut own as i64) }.unwrap();
+    assert_eq!(
+        notice.read(&panel),
+        PanelNotice::Tree(TreeNotice::Image(55))
+    );
+    assert!(!panel.attached());
+    notice.answer(&panel, &Reply::Image(4));
+    assert_eq!(own.item.iImage, -1);
 }
 
 /// Only these window classes and styles are used by browser panels.
@@ -12188,11 +14081,12 @@ pub unsafe extern "C" fn browser_control(index: i32, id0: i32) -> *mut c_void {
         return null_mut();
     };
     let b = &owner.state;
-    return if id0 != 0 {
-        GetDlgItem(b.host.get(), id0)
+    if id0 != 0 {
+        // SAFETY: resolving a child number passes no addresses.
+        unsafe { GetDlgItem(b.host.get(), id0) }
     } else {
         b.host.get()
-    };
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -12337,17 +14231,26 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
     b.view.set(view);
     b.tool.set(app().tool.get());
     b.variant.set(app().variant.get());
+    // SAFETY: only the comparison leaves the palette read.
+    let same_palette = || {
+        owner
+            .palette
+            .rows
+            .borrow()
+            .as_ref()
+            .is_some_and(|rows| unsafe {
+                read_palette(|p| p.style(p.current(PaletteContext::current())) == rows.style)
+            })
+    };
     if !b.child_list.get().is_null()
         && b.query.get()[0] == 0
         && !model
         && b.rows.is_some()
         && !changed0
         && !tools
-        && owner.palette.rows.borrow().as_ref().is_some_and(|rows| {
-            read_palette(|p| p.style(p.current(PaletteContext::current())) == rows.style)
-        })
+        && same_palette()
     {
-        palette_update(b);
+        unsafe { palette_update(b) };
         return;
     }
     if let Some(f) = b.strip.get().cloned() {
@@ -12357,46 +14260,43 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
             }
             f.uses.take();
         }
-        update_strip(
-            b,
-            (model as i32) != 0 || (changed0 as i32) != 0 || (tools as i32) != 0,
-        );
+        unsafe { update_strip(b, model || changed0 || tools) };
         if f.used.get() && (model || changed0) {
-            populate(b);
+            unsafe { populate(b) };
             return;
         }
         if model {
-            InvalidateRect(b.tree.get(), null_mut::<tagRECT>(), 0);
+            b.repaint(B_TREE);
         }
     }
     if !model
         && !changed0
         && !selection
-        && !((tools as i32) != 0
-            && (index == P_PALETTE || index == P_PROPERTIES || index == P_BROWSER))
+        && !(tools && (index == P_PALETTE || index == P_PROPERTIES || index == P_BROWSER))
     {
         return;
     }
-    if !b.layer_grid.get().is_null() && !flag(app().prefs.get(), c"layersTree".as_ptr().cast_mut())
-    {
-        refresh_layer_panel(b.layer_grid.get());
+    // SAFETY: the preference is read before the layer table is refreshed.
+    let layer_table = !b.layer_grid.get().is_null()
+        && !unsafe { flag(app().prefs.get(), c"layersTree".as_ptr().cast_mut()) };
+    if layer_table {
+        // SAFETY: the table is this panel's own live control.
+        unsafe { refresh_layer_panel(b.layer_grid.get()) };
         return;
     }
-    if (asset_panel(index) as i32) != 0
+    if asset_panel(index)
         && b.rows.is_some()
-        && catalog_stamp(b) == b.catalog_stamp.get()
+        && unsafe { catalog_stamp(b) } == b.catalog_stamp.get()
     {
-        if (selection as i32) != 0 || (changed0 as i32) != 0 || (model as i32) != 0 {
-            preview_selection(b);
-        } else if b.catalog.get().is_some() && (tools as i32) != 0 {
-            catalog_buttons(
-                b,
-                SendMessageW(b.catalog_list(), (4096 + 4) as u32, 0u64, 0i64) as i32,
-            );
+        if selection || changed0 || model {
+            unsafe { preview_selection(b) };
+        } else if b.catalog.get().is_some() && tools {
+            let count = ResultList::of(b).map_or(0, |list| list.count());
+            unsafe { catalog_buttons(b, count) };
         }
         return;
     }
-    populate(b);
+    unsafe { populate(b) };
 }
 
 /// A browser can be asked to reveal another row while its search box or
@@ -12673,7 +14573,7 @@ impl BrowserInput<'_> {
         match self.key.code {
             27 => {
                 if let Some(ui) = PropertyControls::capture(b, true) {
-                    let row = unsafe { current_row(b) };
+                    let row = current_row(b);
                     if let Some(field) = ui.snapshot(row.view()) {
                         let format = PropertyFormat::read(unsafe { PlanRef::from_raw(plan()) });
                         if self.current() {
@@ -12727,35 +14627,34 @@ impl BrowserInput<'_> {
                 unsafe { catalog_pop(b, c.term_count() - 1) };
             }
             (BrowserFocus::Search, 40) if c.results.get() => {
-                let count = unsafe { SendMessageW(c.list, 4096 + 4, 0, 0) };
+                let Some(list) = ResultList::of(b) else {
+                    return !current();
+                };
+                let count = list.count();
                 if !current() {
                     return true;
                 }
                 if count <= 0 {
                     return false;
                 }
+                // SAFETY: the list was just found to be this panel's child.
                 unsafe { SetFocus(c.list) };
                 if !current() {
                     return true;
                 }
-                let selected = unsafe { SendMessageW(c.list, 4096 + 12, u64::MAX, 2) };
-                if selected < 0 && current() {
-                    let mut item = tagLVITEMW {
-                        stateMask: 3,
-                        state: 3,
-                        ..Default::default()
-                    };
-                    unsafe { SendMessageW(c.list, 4096 + 43, 0, &raw mut item as i64) };
+                // Each request checks again that the list is still there.
+                if list.live() && list.selected().is_none() && current() {
+                    list.set_state(Some(0), 3, 3);
                 }
             }
             (BrowserFocus::Item, 13) => {
-                let row = unsafe { current_row(b) };
+                let row = current_row(b);
                 if current() && row.view().num(c"type") == f64::from(NODE_ASSET) {
                     unsafe { activate(b, &row) };
                 }
             }
             (BrowserFocus::Item, 68) if key.ctrl => {
-                let row = unsafe { current_row(b) };
+                let row = current_row(b);
                 if current() {
                     unsafe { favorite(b, &row) };
                 }
@@ -12881,13 +14780,13 @@ impl BrowserInput<'_> {
                 dispatch_browser(if key.shift { SAVE_AS } else { SAVE_PLAN })
             },
             BrowserAction::Open => {
-                let row = unsafe { selected_tree_row(b) };
+                let row = selected_tree_row(b);
                 if self.current() {
                     unsafe { activate(b, &row) };
                 }
             }
             BrowserAction::Project(cmd) => {
-                let row = unsafe { current_row(b) };
+                let row = current_row(b);
                 if self.current() {
                     unsafe { project_action(b, &row, cmd) };
                 }
@@ -12959,11 +14858,15 @@ pub unsafe extern "C" fn browser_dispose() {
             b.visible.set(false);
             let host = b.host.get();
             if !host.is_null() {
-                KillTimer(host, 1);
+                // SAFETY: the host is this editor's own window, and its
+                // registration was removed before it is destroyed.
+                unsafe { KillTimer(host, 1) };
                 if let Some(route) = owner.route.take() {
                     route.timer.take();
                 }
-                DestroyWindow(host);
+                // SAFETY: as above. Callbacks that are still running keep
+                // the panel alive through their own references.
+                unsafe { DestroyWindow(host) };
                 b.host.set(null_mut());
             }
         }

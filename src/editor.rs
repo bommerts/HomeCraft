@@ -2438,210 +2438,164 @@ fn snap_ring(s: &mut Snap, vertices: &[V], drawing: bool) {
     }
 }
 
-unsafe fn snap_features(s: &mut Snap, drawing: bool) {
-    let sets: [*mut i8; 12] = [
-        c"objects".as_ptr().cast_mut(),
-        c"openings".as_ptr().cast_mut(),
-        c"dimensions".as_ptr().cast_mut(),
-        c"annotations".as_ptr().cast_mut(),
-        c"mepRuns".as_ptr().cast_mut(),
-        c"slabs".as_ptr().cast_mut(),
-        c"decks".as_ptr().cast_mut(),
-        c"stairs".as_ptr().cast_mut(),
-        c"countertops".as_ptr().cast_mut(),
-        c"backsplashes".as_ptr().cast_mut(),
-        c"beams".as_ptr().cast_mut(),
-        c"framingLines".as_ptr().cast_mut(),
-    ];
-    let p: *mut Json = plan();
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 12]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let group: *mut i8 = sets[k as usize];
-                let arr: *mut Json = get(p, group);
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(arr) {
-                        {
-                            let o: *mut Json = at(arr, i);
-                            let wall: *mut Json =
-                                if strcmp(group, c"openings".as_ptr().cast_mut()) == 0 {
-                                    host(p, o)
-                                } else {
-                                    null_mut::<Json>()
-                                };
-                            if !here(if !wall.is_null() { wall } else { o })
-                                || (app().tool.get() == SELECT_TOOL
-                                    && ((selected(o) as i32) != 0 || (selected(wall) as i32) != 0))
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if !object_visible(p, o, group_layer(group, o), false) {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if strcmp(group, c"stairs".as_ptr().cast_mut()) == 0 {
-                                let flight: StairLayout =
-                                    stair_layout(p, o, None, null_mut::<c_void>());
-                                if !flight.box_.valid {
-                                    {
-                                        i += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                                snap_segment(
-                                    s,
-                                    flight.bottom[0],
-                                    flight.bottom[1],
-                                    0.0f64,
-                                    drawing,
-                                );
-                                snap_segment(s, flight.top[0], flight.top[1], 0.0f64, drawing);
-                                if is(
-                                    o,
-                                    c"type".as_ptr().cast_mut(),
-                                    c"landing".as_ptr().cast_mut(),
-                                ) {
-                                    {
-                                        let mut side: i32 = 0;
-                                        while side < 2 {
-                                            snap_segment(
-                                                s,
-                                                flight.bottom[side as usize],
-                                                flight.top[side as usize],
-                                                0.0f64,
-                                                drawing,
-                                            );
-                                            side += 1;
-                                        }
-                                    }
-                                }
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if strcmp(group, c"framingLines".as_ptr().cast_mut()) == 0
-                                && (is(
-                                    o,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"reference-marker".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                            {
-                                if s.options.ends {
-                                    snap_candidate(s, pt(o, c"a".as_ptr().cast_mut()), 1, false);
-                                }
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if strcmp(group, c"objects".as_ptr().cast_mut()) == 0
-                                && !cabinet_type(o).is_null()
-                            {
-                                let outline = cabinet_boundary(
-                                    unsafe { SurfaceLookup::active(p) },
-                                    unsafe { PlanRef::from_raw(o) },
-                                    false,
-                                );
-                                snap_ring(s, outline.corners(), drawing);
-                                if s.options.centers {
-                                    snap_to(s, xy(o), 1, false, SNAP_CENTER);
-                                }
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let mut pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                            if pts.is_null() {
-                                pts = get(o, c"points".as_ptr().cast_mut());
-                            }
-                            let n: i32 = count(pts);
-                            if n == 1 {
-                                if s.options.centers {
-                                    snap_to(s, xy(at(pts, 0)), 1, false, SNAP_CENTER);
-                                }
-                            } else if n > 1 {
-                                {
-                                    let mut j: i32 = 1;
-                                    while j < n {
-                                        snap_segment(
-                                            s,
-                                            xy(at(pts, j - 1)),
-                                            xy(at(pts, j)),
-                                            0.0f64,
-                                            drawing,
-                                        );
-                                        j += 1;
-                                    }
-                                }
-                                if (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0
-                                    || strcmp(group, c"slabs".as_ptr().cast_mut()) == 0
-                                    || strcmp(group, c"decks".as_ptr().cast_mut()) == 0
-                                    || strcmp(group, c"countertops".as_ptr().cast_mut()) == 0
-                                {
-                                    snap_segment(
-                                        s,
-                                        xy(at(pts, n - 1)),
-                                        xy(at(pts, 0)),
-                                        0.0f64,
-                                        drawing,
-                                    );
-                                }
-                            } else if !get(o, c"a".as_ptr().cast_mut()).is_null()
-                                && !get(o, c"b".as_ptr().cast_mut()).is_null()
-                            {
-                                snap_segment(
-                                    s,
-                                    pt(o, c"a".as_ptr().cast_mut()),
-                                    pt(o, c"b".as_ptr().cast_mut()),
-                                    0.0f64,
-                                    drawing,
-                                );
-                            } else if !get(o, c"x".as_ptr().cast_mut()).is_null() || !wall.is_null()
-                            {
-                                let center: V = if !wall.is_null() {
-                                    along(wall, num(o, c"offset".as_ptr().cast_mut()))
-                                } else {
-                                    xy(o)
-                                };
-                                let mut corners: [V; 4] = [V::default(); 4];
-                                if s.options.centers {
-                                    snap_to(s, center, 1, false, SNAP_CENTER);
-                                }
-                                footprint(
-                                    center,
-                                    if !wall.is_null() {
-                                        atan2(vec(wall).y, vec(wall).x)
-                                    } else {
-                                        num(o, c"rotation".as_ptr().cast_mut())
-                                    },
-                                    num(o, c"width".as_ptr().cast_mut()),
-                                    if !wall.is_null() {
-                                        num(wall, c"thickness".as_ptr().cast_mut())
-                                    } else {
-                                        num(o, c"depth".as_ptr().cast_mut())
-                                    },
-                                    &raw mut corners as *mut V,
-                                );
-                                snap_ring(s, &corners, drawing);
-                            } else if !get(o, c"at".as_ptr().cast_mut()).is_null() {
-                                snap_candidate(s, pt(o, c"at".as_ptr().cast_mut()), 1, false);
-                            }
-                        }
-                        i += 1;
+/// Plan lists that contribute ordinary object snaps, in search order.
+const FEATURE_GROUPS: [&CStr; 12] = [
+    c"objects",
+    c"openings",
+    c"dimensions",
+    c"annotations",
+    c"mepRuns",
+    c"slabs",
+    c"decks",
+    c"stairs",
+    c"countertops",
+    c"backsplashes",
+    c"beams",
+    c"framingLines",
+];
+
+/// Site lists searched on the site floor, in order: the path of the list,
+/// the group that owns its rows and the layer of a row with no override.
+const SITE_GROUPS: [(&CStr, &CStr, &CStr); 8] = [
+    (c"propertyLines", c"propertyLines", c"site"),
+    (c"terrainWalls", c"terrainWalls", c"site"),
+    (c"fences", c"fences", c"site"),
+    (c"paved", c"paved", c"site"),
+    (c"terrain.lines", c"lines", c"terrain"),
+    (c"terrain.breaks", c"breaks", c"terrain"),
+    (c"terrain.modifiers", c"modifiers", c"terrain"),
+    (c"terrain.points", c"points", c"terrain"),
+];
+
+/// Everything one snap query reads, borrowed for a single synchronous
+/// search. Rows are views into live trees. The selection is compared by
+/// identity, and its fields are read only through a live owner.
+struct SnapScene<'a> {
+    editor: &'a App,
+    plan: PlanRef<'a>,
+    lib: PlanRef<'a>,
+    prefs: PlanRef<'a>,
+    /// Temporary CAD points kept by the editor outside the drawing.
+    points: PlanRef<'a>,
+    /// The primary selected row, or empty when it has been retired.
+    selection: PlanRef<'a>,
+}
+
+impl<'a> SnapScene<'a> {
+    fn floor(&self) -> PlanRef<'a> {
+        self.plan.field(c"levels").at(self.editor.level.get())
+    }
+
+    /// An item being dragged with the select tool must not snap to itself.
+    fn skips(&self, row: PlanRef<'_>) -> bool {
+        self.editor.tool.get() == SELECT_TOOL && self.editor.contains_item(row.as_ptr().cast_mut())
+    }
+
+    fn shows(&self, group: &CStr, row: PlanRef<'_>) -> bool {
+        let layer = group_layer_name(self.lib, self.plan, group, row);
+        item_visible(self.plan, group, row, layer, false)
+    }
+}
+
+fn snap_features(s: &mut Snap, drawing: bool, scene: &SnapScene<'_>, level: &CStr) {
+    let plan = scene.plan;
+    let walls = plan.field(c"walls");
+    for group in FEATURE_GROUPS {
+        let name = group.to_bytes();
+        for o in plan.field(group).children() {
+            let wall = if name == b"openings" {
+                walls.find_id(o.text(c"wallId"))
+            } else {
+                PlanRef::empty()
+            };
+            let owner = if wall.is_null() { o } else { wall };
+            if !owner.is(c"levelId", level) || scene.skips(o) || scene.skips(wall) {
+                continue;
+            }
+            if !scene.shows(group, o) {
+                continue;
+            }
+            if name == b"stairs" {
+                let flight = stair_profile(plan, o);
+                if !flight.box_.valid {
+                    continue;
+                }
+                snap_segment(s, flight.bottom[0], flight.bottom[1], 0.0, drawing);
+                snap_segment(s, flight.top[0], flight.top[1], 0.0, drawing);
+                if o.is(c"type", c"landing") {
+                    for side in 0..2 {
+                        snap_segment(s, flight.bottom[side], flight.top[side], 0.0, drawing);
                     }
                 }
+                continue;
             }
-            k += 1;
+            if name == b"framingLines" && o.is(c"kind", c"reference-marker") {
+                if s.options.ends {
+                    snap_candidate(s, o.point(c"a"), 1, false);
+                }
+                continue;
+            }
+            if name == b"objects" && !cabinet_spec(scene.lib, o).is_null() {
+                let lookup = SurfaceLookup {
+                    plan,
+                    library: scene.lib,
+                    loaded: scene.lib,
+                };
+                let outline = cabinet_boundary(lookup, o, false);
+                snap_ring(s, outline.corners(), drawing);
+                if s.options.centers {
+                    snap_to(s, o.xy(), 1, false, SNAP_CENTER);
+                }
+                continue;
+            }
+            let pts = if o.has(c"pts") {
+                o.field(c"pts")
+            } else {
+                o.field(c"points")
+            };
+            let n = pts.count();
+            if n == 1 {
+                if s.options.centers {
+                    snap_to(s, pts.at(0).xy(), 1, false, SNAP_CENTER);
+                }
+            } else if n > 1 {
+                for j in 1..n {
+                    snap_segment(s, pts.at(j - 1).xy(), pts.at(j).xy(), 0.0, drawing);
+                }
+                if o.flag(c"closed") || matches!(name, b"slabs" | b"decks" | b"countertops") {
+                    snap_segment(s, pts.at(n - 1).xy(), pts.at(0).xy(), 0.0, drawing);
+                }
+            } else if o.has(c"a") && o.has(c"b") {
+                snap_segment(s, o.point(c"a"), o.point(c"b"), 0.0, drawing);
+            } else if o.has(c"x") || !wall.is_null() {
+                let hosted = !wall.is_null();
+                let center = if hosted {
+                    wall.along(o.num(c"offset"))
+                } else {
+                    o.xy()
+                };
+                if s.options.centers {
+                    snap_to(s, center, 1, false, SNAP_CENTER);
+                }
+                let across = wall.direction();
+                let corners = footprint_points(
+                    center,
+                    if hosted {
+                        atan2(across.y, across.x)
+                    } else {
+                        o.num(c"rotation")
+                    },
+                    o.num(c"width"),
+                    if hosted {
+                        wall.num(c"thickness")
+                    } else {
+                        o.num(c"depth")
+                    },
+                );
+                snap_ring(s, &corners, drawing);
+            } else if o.has(c"at") {
+                snap_candidate(s, o.point(c"at"), 1, false);
+            }
         }
     }
 }
@@ -2650,7 +2604,240 @@ fn drawing_wall() -> bool {
     return app().tool.get() >= EXTERIOR && app().tool.get() <= FOUNDATION;
 }
 
+#[derive(Clone, Copy)]
+struct SnapRequest {
+    point: V,
+    drawing: bool,
+    ctrl: bool,
+    suspend: bool,
+    shift: bool,
+}
+
+/// What one query publishes to the editor. An early exit reports no
+/// marker, which leaves the last marker position where it was.
+#[derive(Clone, Copy)]
+struct SnapOutcome {
+    point: V,
+    kind: i32,
+    active: bool,
+    marker: Option<V>,
+}
+
+impl SnapOutcome {
+    fn plain(point: V) -> Self {
+        Self {
+            point,
+            kind: SNAP_END,
+            active: false,
+            marker: None,
+        }
+    }
+}
+
+/// Decide the snapped position from borrowed views alone. Candidates are
+/// offered in a fixed order, and an equally close later one never wins.
+/// The two lookups need the room graph and the terrain cache. Each runs
+/// at most once, at its place in that order.
+fn snap_search<'a>(
+    scene: &SnapScene<'a>,
+    request: SnapRequest,
+    plane_edge: impl FnOnce(V, bool) -> Option<V>,
+    perimeter: impl FnOnce(PlanRef<'a>) -> PlanRef<'a>,
+) -> SnapOutcome {
+    let SnapRequest {
+        point: p,
+        drawing,
+        ctrl,
+        suspend,
+        shift,
+    } = request;
+    let editor = scene.editor;
+    let (plan, prefs, selection) = (scene.plan, scene.prefs, scene.selection);
+    let (tool, variant, handle) = (editor.tool.get(), editor.variant.get(), editor.handle.get());
+    let selecting = tool == SELECT_TOOL;
+    let editing = selecting
+        && (handle == 1 || handle == 2)
+        && selection.has(c"thickness")
+        && selection.has(c"a");
+    let wall = (EXTERIOR..=FOUNDATION).contains(&tool) || editing;
+    if ctrl && !wall {
+        return SnapOutcome::plain(p);
+    }
+    let objects = !ctrl && !suspend && prefs.option(c"objectSnaps", true);
+    if objects
+        && (variant == ROOF_PLANE
+            || variant == CEILING_PLANE
+            || (selecting && handle >= 100 && selection.has(c"outline") && selection.has(c"baseA")))
+    {
+        if let Some(edge) = plane_edge(p, variant == CEILING_PLANE) {
+            return SnapOutcome {
+                point: edge,
+                kind: SNAP_END,
+                active: prefs.option(c"showSnap", true),
+                marker: Some(edge),
+            };
+        }
+    }
+    let grid_on = !ctrl && prefs.option(c"gridSnaps", true);
+    let grid = clamp(
+        prefs.number(
+            c"grid",
+            if plan_units(plan) >= MM {
+                10.0 / 25.4
+            } else {
+                1.0
+            },
+        ),
+        0.001,
+        12000.0,
+    );
+    let angled = drawing
+        && !ctrl
+        && prefs.option(c"angleSnaps", true)
+        && (site_sketch()
+            || variant == CAD_STRETCH
+            || ![ROOM, RECT_TOOL, PATIO, DECK, SITE_BOUNDARY, CIRCLE_TOOL].contains(&tool));
+    let mut q = if grid_on {
+        mul(v(round(p.x / grid), round(p.y / grid)), grid)
+    } else {
+        p
+    };
+    if [DORMER, FLOAT_DORMER, SKY_LIGHT, ROOF_HOLE].contains(&variant) {
+        return SnapOutcome::plain(q);
+    }
+    let start = editor.start.get();
+    let d = sub(p, start);
+    let mut axis = unit(d);
+    if angled {
+        let degrees = if shift {
+            45.0
+        } else {
+            clamp(prefs.number(c"angleStep", 15.0), 0.01, 180.0)
+        };
+        let step = (degrees * std::f64::consts::PI) / 180.0;
+        axis = rotate(v(1.0, 0.0), round(atan2(d.y, d.x) / step) * step);
+        let len = length(d);
+        q = add(
+            start,
+            mul(
+                axis,
+                if grid_on {
+                    round(len / grid) * grid
+                } else {
+                    len
+                },
+            ),
+        );
+        if fabs(q.x - round(q.x)) < 1e-06 {
+            q.x = round(q.x);
+        }
+        if fabs(q.y - round(q.y)) < 1e-06 {
+            q.y = round(q.y);
+        }
+    }
+    let zoom = tool_zoom();
+    let mut s = Snap {
+        options: SnapOptions::read(prefs),
+        start,
+        zoom,
+        input: p,
+        best: q,
+        dir: axis,
+        radius: clamp(prefs.number(c"snapRadius", 12.0), 1.0, 80.0) / fmax(0.002, zoom),
+        priority: 4,
+        ray: wall && angled,
+        objects,
+        intersections: prefs.option(c"intersections", true),
+        constrained: angled && dim_tool(variant),
+        ..Snap::default()
+    };
+    if (CAM_PLACE..=CAM_WALL).contains(&variant) {
+        return SnapOutcome::plain(q);
+    }
+    if !s.objects && !wall {
+        return SnapOutcome::plain(q);
+    }
+    let floor = scene.floor();
+    let level = floor.id();
+    if s.objects {
+        for point in scene.points.children() {
+            if point.is(c"levelId", level) {
+                snap_to(&mut s, point.xy(), 0, false, SNAP_QUAD);
+            }
+        }
+    }
+    let thickness = if editing {
+        fmax(1.0, selection.num(c"thickness"))
+    } else if wall {
+        fmax(1.0, WallTool::current().width(plan))
+    } else {
+        0.0
+    };
+    let faces =
+        !wall && (cad_drawing() || dim_tool(variant) || note_body(variant) || variant == CAD_POINT);
+    let walls = if editor.edit_mode.get() == POSITION_PASTE {
+        PlanRef::empty()
+    } else {
+        plan.field(c"walls")
+    };
+    for w in walls.children() {
+        if !w.is(c"levelId", level) || !scene.shows(c"walls", w) || scene.skips(w) {
+            continue;
+        }
+        let (a, b) = (w.point(c"a"), w.point(c"b"));
+        if faces {
+            let u = mul(perp(unit(w.direction())), w.num(c"thickness") * 0.5);
+            for side in [-1.0, 1.0] {
+                let offset = mul(u, side);
+                snap_segment(&mut s, add(a, offset), add(b, offset), 0.0, drawing);
+            }
+        }
+        let join = if wall {
+            fmax(thickness, w.num(c"thickness"))
+        } else {
+            0.0
+        };
+        snap_segment(&mut s, a, b, join, drawing);
+    }
+    if s.objects && floor.same_node(first_site_floor(plan)) {
+        for (path, group, layer) in SITE_GROUPS {
+            for o in plan.property(path).children() {
+                if scene.skips(o) || !item_visible(plan, group, o, layer, false) {
+                    continue;
+                }
+                for point in o.field(c"pts").children() {
+                    snap_candidate(&mut s, point.xy(), 0, false);
+                }
+                if o.has(c"p") {
+                    snap_candidate(&mut s, o.point(c"p"), 0, false);
+                }
+            }
+        }
+        let terrain = plan.field(c"terrain");
+        if !terrain.is_null() && layer_visible(plan, c"terrain", false) && !scene.skips(terrain) {
+            for point in perimeter(terrain).children() {
+                snap_candidate(&mut s, point.xy(), 0, false);
+            }
+        }
+    }
+    if s.objects && s.priority > 0 {
+        snap_drawing(&mut s, drawing, plan, scene.lib, level, selecting);
+        snap_features(&mut s, drawing, scene, level);
+    }
+    SnapOutcome {
+        point: s.best,
+        kind: s.kind,
+        active: s.priority < 4 && prefs.option(c"showSnap", true),
+        marker: Some(s.best),
+    }
+}
+
+/// # Safety
+/// Call on the editor thread while its drawing, catalog, preferences,
+/// room graph and temporary selections are live. The query edits none of
+/// them, dispatches no message and keeps no view after it returns.
 #[no_mangle]
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe extern "C" fn snap_position(
     p: V,
     drawing: bool,
@@ -2658,336 +2845,77 @@ pub unsafe extern "C" fn snap_position(
     suspend: bool,
     shift: bool,
 ) -> V {
-    app().snap_active.set(false);
-    app().snap_kind.set(SNAP_END);
-    let editing: bool = app().tool.get() == SELECT_TOOL
-        && (app().handle.get() == 1 || app().handle.get() == 2)
-        && !get(app().sel.get(), c"thickness".as_ptr().cast_mut()).is_null()
-        && !get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null();
-    let wall: bool = (drawing_wall() as i32) != 0 || (editing as i32) != 0;
-    if (ctrl as i32) != 0 && !wall {
+    if !editor_available() {
+        // No other thread has an editor to query or a marker to move.
         return p;
     }
-    if !ctrl
-        && !suspend
-        && (option(app().prefs.get(), c"objectSnaps".as_ptr().cast_mut(), true) as i32) != 0
-        && (app().variant.get() == ROOF_PLANE
-            || app().variant.get() == CEILING_PLANE
-            || (app().tool.get() == SELECT_TOOL
-                && app().handle.get() >= 100
-                && !get(app().sel.get(), c"outline".as_ptr().cast_mut()).is_null()
-                && !get(app().sel.get(), c"baseA".as_ptr().cast_mut()).is_null()))
-    {
-        if let Some(edge) = plane_snap_target(p, app().variant.get() == CEILING_PLANE) {
-            app().snapped.set(edge);
-            app().snap_active.set(option(
-                app().prefs.get(),
-                c"showSnap".as_ptr().cast_mut(),
-                true,
-            ));
-            return edge;
-        }
-    }
-    let grid_on: bool =
-        !ctrl && (option(app().prefs.get(), c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0;
-    let grid: f64 = clamp(
-        number(
-            app().prefs.get(),
-            c"grid".as_ptr().cast_mut(),
-            if units(plan()) >= MM {
-                (10.0f64 / 25.4f64)
+    let editor = app();
+    editor.snap_active.set(false);
+    editor.snap_kind.set(SNAP_END);
+    // Only an end or plane grip of the select tool reads the selection.
+    let grip = editor.tool.get() == SELECT_TOOL && editor.handle.get() != 0;
+    // SAFETY: the editor thread owns these roots for this synchronous
+    // query, which edits and releases nothing. The selection is found by
+    // address in a live owner, so a retired address is never read.
+    let scene = unsafe {
+        let plan = PlanRef::from_raw(plan());
+        SnapScene {
+            editor: &editor,
+            plan,
+            lib: PlanRef::from_raw(scene_library().data),
+            prefs: PlanRef::from_raw(editor.prefs.get()),
+            points: PlanRef::from_raw(editor.cad_points.get()),
+            selection: if grip {
+                live_selection(
+                    plan,
+                    PlanRef::from_raw(editor.room_refs.get()),
+                    PlanRef::from_raw(editor.preview_member.get()),
+                    editor.sel.get(),
+                )
             } else {
-                1.0f64
+                PlanRef::empty()
             },
-        ),
-        0.001f64,
-        12000.0f64,
+        }
+    };
+    let request = SnapRequest {
+        point: p,
+        drawing,
+        ctrl,
+        suspend,
+        shift,
+    };
+    let outcome = snap_search(
+        &scene,
+        request,
+        // SAFETY: the room graph belongs to this editor and is only read.
+        |point, ceiling| unsafe { plane_snap_target(point, ceiling) },
+        // SAFETY: the terrain is a live row of this drawing. An automatic
+        // outline lives in the terrain cache, apart from the drawing, and
+        // is read before anything else can reset that cache.
+        |terrain| unsafe { PlanRef::from_raw(site_perimeter(terrain.as_ptr().cast_mut())) },
     );
-    let angled: bool = (drawing as i32) != 0
-        && !ctrl
-        && (option(app().prefs.get(), c"angleSnaps".as_ptr().cast_mut(), true) as i32) != 0
-        && ((site_sketch() as i32) != 0
-            || app().variant.get() == CAD_STRETCH
-            || (app().tool.get() != ROOM
-                && app().tool.get() != RECT_TOOL
-                && app().tool.get() != PATIO
-                && app().tool.get() != DECK
-                && app().tool.get() != SITE_BOUNDARY
-                && app().tool.get() != CIRCLE_TOOL));
-    let mut q: V = if (grid_on as i32) != 0 {
-        mul(v(round(p.x / grid), round(p.y / grid)), grid)
-    } else {
-        p
-    };
-    if app().variant.get() == DORMER
-        || app().variant.get() == FLOAT_DORMER
-        || app().variant.get() == SKY_LIGHT
-        || app().variant.get() == ROOF_HOLE
-    {
-        return q;
+    editor.snap_kind.set(outcome.kind);
+    editor.snap_active.set(outcome.active);
+    if let Some(marker) = outcome.marker {
+        editor.snapped.set(marker);
     }
-    let d: V = sub(p, app().start.get());
-    let mut axis: V = unit(d);
-    if angled {
-        let step: f64 = ((if (shift as i32) != 0 {
-            45.0f64
-        } else {
-            clamp(
-                number(app().prefs.get(), c"angleStep".as_ptr().cast_mut(), 15.0f64),
-                0.01f64,
-                180.0f64,
-            )
-        }) * 3.141592653589793f64)
-            / 180.0f64;
-        axis = rotate(v(1.0f64, 0.0f64), round(atan2(d.y, d.x) / step) * step);
-        let len: f64 = length(d);
-        q = add(
-            app().start.get(),
-            mul(
-                axis,
-                if (grid_on as i32) != 0 {
-                    (round(len / grid) * grid)
-                } else {
-                    len
-                },
-            ),
-        );
-        if fabs(q.x - round(q.x)) < 1e-06f64 {
-            q.x = round(q.x);
-        }
-        if fabs(q.y - round(q.y)) < 1e-06f64 {
-            q.y = round(q.y);
-        }
-    }
-    let mut s = Snap {
-        options: SnapOptions::read(PlanRef::from_raw(app().prefs.get())),
-        start: app().start.get(),
-        zoom: tool_zoom(),
-        input: p,
-        best: q,
-        dir: axis,
-        radius: clamp(
-            number(
-                app().prefs.get(),
-                c"snapRadius".as_ptr().cast_mut(),
-                12.0f64,
-            ),
-            1.0f64,
-            80.0f64,
-        ) / fmax(0.002f64, tool_zoom()),
-        priority: 4,
-        ray: (wall as i32) != 0 && (angled as i32) != 0,
-        objects: !ctrl
-            && !suspend
-            && (option(app().prefs.get(), c"objectSnaps".as_ptr().cast_mut(), true) as i32) != 0,
-        intersections: option(
-            app().prefs.get(),
-            c"intersections".as_ptr().cast_mut(),
-            true,
-        ),
-        constrained: (angled as i32) != 0 && (dim_tool(app().variant.get()) as i32) != 0,
-        ..Snap::default()
-    };
-    if app().variant.get() >= CAM_PLACE && app().variant.get() <= CAM_WALL {
-        return q;
-    }
-    if !s.objects && !wall {
-        return q;
-    }
-    if s.objects {
-        {
-            let mut i: i32 = 0;
-            while i < count(app().cad_points.get()) {
-                {
-                    let t: *mut Json = at(app().cad_points.get(), i);
-                    if here(t) {
-                        snap_to(&mut s, xy(t), 0, false, SNAP_QUAD);
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    let thickness: f64 = if (editing as i32) != 0 {
-        fmax(
-            1.0f64,
-            num(app().sel.get(), c"thickness".as_ptr().cast_mut()),
-        )
-    } else {
-        (if (wall as i32) != 0 {
-            fmax(1.0f64, WallTool::current().width(PlanRef::from_raw(plan())))
-        } else {
-            0.0f64
-        })
-    };
-    let walls: *mut Json = if app().edit_mode.get() == POSITION_PASTE {
-        null_mut::<Json>()
-    } else {
-        get(plan(), c"walls".as_ptr().cast_mut())
-    };
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !here(w)
-                    || !object_visible(
-                        plan(),
-                        w,
-                        group_layer(c"walls".as_ptr().cast_mut(), w),
-                        false,
-                    )
-                    || (app().tool.get() == SELECT_TOOL && (selected(w) as i32) != 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if !wall
-                    && ((cad_drawing() as i32) != 0
-                        || (dim_tool(app().variant.get()) as i32) != 0
-                        || (note_body(app().variant.get()) as i32) != 0
-                        || app().variant.get() == CAD_POINT)
-                {
-                    let u: V = mul(
-                        perp(unit(vec(w))),
-                        num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64,
-                    );
-                    {
-                        let mut side: i32 = -1i32;
-                        while side <= 1 {
-                            {
-                                let offset: V = mul(u, side as f64);
-                                snap_segment(
-                                    &mut s,
-                                    add(pt(w, c"a".as_ptr().cast_mut()), offset),
-                                    add(pt(w, c"b".as_ptr().cast_mut()), offset),
-                                    0.0f64,
-                                    drawing,
-                                );
-                            }
-                            side += 2;
-                        }
-                    }
-                }
-                snap_segment(
-                    &mut s,
-                    pt(w, c"a".as_ptr().cast_mut()),
-                    pt(w, c"b".as_ptr().cast_mut()),
-                    if (wall as i32) != 0 {
-                        fmax(thickness, num(w, c"thickness".as_ptr().cast_mut()))
-                    } else {
-                        0.0f64
-                    },
-                    drawing,
-                );
-            }
-            i += 1;
-        }
-    }
-    if (s.objects as i32) != 0 && floor_data() == site_floor(plan()) {
-        let sets: [*mut i8; 8] = [
-            c"propertyLines".as_ptr().cast_mut(),
-            c"terrainWalls".as_ptr().cast_mut(),
-            c"fences".as_ptr().cast_mut(),
-            c"paved".as_ptr().cast_mut(),
-            c"terrain.lines".as_ptr().cast_mut(),
-            c"terrain.breaks".as_ptr().cast_mut(),
-            c"terrain.modifiers".as_ptr().cast_mut(),
-            c"terrain.points".as_ptr().cast_mut(),
-        ];
-        {
-            let mut k: i32 = 0;
-            while (k < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    let list: *mut Json = property(plan(), sets[k as usize]);
-                    {
-                        let mut i: i32 = 0;
-                        'cycle5: while i < count(list) {
-                            {
-                                let o: *mut Json = at(list, i);
-                                let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                                if (app().tool.get() == SELECT_TOOL && (selected(o) as i32) != 0)
-                                    || !object_visible(
-                                        plan(),
-                                        o,
-                                        if k >= 4 {
-                                            c"terrain".as_ptr().cast_mut()
-                                        } else {
-                                            c"site".as_ptr().cast_mut()
-                                        },
-                                        false,
-                                    )
-                                {
-                                    {
-                                        i += 1;
-                                        continue 'cycle5;
-                                    }
-                                }
-                                {
-                                    let mut j: i32 = 0;
-                                    while j < count(pts) {
-                                        snap_candidate(&mut s, xy(at(pts, j)), 0, false);
-                                        j += 1;
-                                    }
-                                }
-                                if !get(o, c"p".as_ptr().cast_mut()).is_null() {
-                                    snap_candidate(
-                                        &mut s,
-                                        pt(o, c"p".as_ptr().cast_mut()),
-                                        0,
-                                        false,
-                                    );
-                                }
-                            }
-                            i += 1;
-                        }
-                    }
-                }
-                k += 1;
-            }
-        }
-        let t: *mut Json = get(plan(), c"terrain".as_ptr().cast_mut());
-        let per: *mut Json = (if !t.is_null()
-            && (visible(plan(), c"terrain".as_ptr().cast_mut(), false) as i32) != 0
-            && !(app().tool.get() == SELECT_TOOL && (selected(t) as i32) != 0)
-        {
-            site_perimeter(t)
-        } else {
-            null_mut::<Json>()
-        });
-        {
-            let mut j: i32 = 0;
-            while j < count(per) {
-                snap_candidate(&mut s, xy(at(per, j)), 0, false);
-                j += 1;
-            }
-        }
-    }
-    if (s.objects as i32) != 0 && s.priority > 0 {
-        // The snap search is synchronous and cannot edit or switch documents.
-        snap_drawing(
-            &mut s,
-            drawing,
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(floor_data()).id(),
-            app().tool.get() == SELECT_TOOL,
-        );
-        snap_features(&mut s, drawing);
-    }
-    app().snap_kind.set(s.kind);
-    app().snap_active.set(
-        (s.priority < 4
-            && (option(app().prefs.get(), c"showSnap".as_ptr().cast_mut(), true) as i32) != 0),
-    );
-    app().snapped.set(s.best);
-    return s.best;
+    outcome.point
 }
 
+/// # Safety
+/// As for snap_position, with the modifier keys read from the keyboard.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 unsafe fn snap(p: V, drawing: bool) -> V {
-    return snap_position(p, drawing, keydown(17), keydown(83), keydown(16));
+    // SAFETY: the caller upholds the contract of the query itself.
+    unsafe {
+        snap_position(
+            p,
+            drawing,
+            keydown(VK_CONTROL),
+            keydown(KEY_S),
+            keydown(VK_SHIFT),
+        )
+    }
 }
 
 unsafe fn append_points(o: *mut Json, a: V, b: V, rect: bool, arc: bool) {
@@ -5458,315 +5386,587 @@ fn release_editor_capture() {
     }
 }
 
+// Mouse messages, button bits and keys that reach the editor views.
+const WM_MOUSEMOVE: u32 = 512;
+const WM_LBUTTONDOWN: u32 = 513;
+const WM_LBUTTONUP: u32 = 514;
+const WM_LBUTTONDBLCLK: u32 = 515;
+const WM_RBUTTONDOWN: u32 = 516;
+const WM_RBUTTONUP: u32 = 517;
+const WM_MBUTTONDOWN: u32 = 519;
+const WM_MBUTTONUP: u32 = 520;
+const WM_MOUSEWHEEL: u32 = 522;
+const MK_LBUTTON: u32 = 1;
+const MK_RBUTTON: u32 = 2;
+const MK_MBUTTON: u32 = 16;
+const MK_SHIFT: u64 = 4;
+const MK_CONTROL: u64 = 8;
+const VK_SHIFT: i32 = 16;
+const VK_CONTROL: i32 = 17;
+const VK_MENU: i32 = 18;
+const KEY_S: i32 = 83;
+
+/// One decoded mouse message. A move or a double click names the left
+/// button, as the gesture code has always assumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PointerInput {
+    msg: u32,
+    keys: u64,
+    /// The button this message is about.
+    button: u32,
+    /// Every button held, including one that is just going down.
+    buttons: u32,
+    down: bool,
+    up: bool,
+}
+
+impl PointerInput {
+    fn decode(msg: u32, keys: u64) -> Self {
+        let down = matches!(
+            msg,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+        );
+        let up = matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP);
+        let button = match msg {
+            WM_RBUTTONDOWN | WM_RBUTTONUP => MK_RBUTTON,
+            WM_MBUTTONDOWN | WM_MBUTTONUP => MK_MBUTTON,
+            _ => MK_LBUTTON,
+        };
+        let mut buttons = keys as u32 & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON);
+        if down {
+            buttons |= button;
+        }
+        Self {
+            msg,
+            keys,
+            button,
+            buttons,
+            down,
+            up,
+        }
+    }
+
+    /// More than one button is held. With none held there is no chord.
+    /// The former `buttons & (buttons - 1)` overflowed on that case.
+    fn chord(self) -> bool {
+        self.buttons.count_ones() > 1
+    }
+
+    fn ctrl(self) -> bool {
+        self.keys & MK_CONTROL != 0
+    }
+
+    fn shift(self) -> bool {
+        self.keys & MK_SHIFT != 0
+    }
+}
+
+/// Zoom ratio of one wheel message: 15 percent for each signed detent.
+fn wheel_factor(keys: u64) -> f64 {
+    let delta = (keys >> 16) as u16 as i16;
+    pow(1.15, f64::from(delta) / 120.0)
+}
+
+/// Releasing a zoom box either doubles the scale at a click or fits the box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RegionZoom {
+    Closer(f64),
+    Fit(f64),
+}
+
+fn region_zoom(extent: V, scale: f64, zoom: f64, width: i32, height: i32) -> RegionZoom {
+    if fabs(extent.x) * scale < 6.0 || fabs(extent.y) * scale < 6.0 {
+        RegionZoom::Closer(clamp(zoom * 2.0, 0.002, 80.0))
+    } else {
+        RegionZoom::Fit(clamp(
+            fmin(
+                f64::from(width) / fabs(extent.x),
+                f64::from(height) / fabs(extent.y),
+            ),
+            0.002,
+            80.0,
+        ))
+    }
+}
+
+/// A drag too short to draw anything selects the item under the pointer.
+/// Tools that take a single click as their own input never do.
+fn short_drag_selects(tool: i32, variant: i32, sketching: bool, length: f64) -> bool {
+    !sketching
+        && tool != SELECT_TOOL
+        && tool != STAIR
+        && length < 0.5
+        && !(COUNTER_DRAW..=SPLASH_DRAW).contains(&variant)
+        && ![
+            WALL_REGION,
+            SKY_LIGHT,
+            ROOF_HOLE,
+            ROOF_PLANE,
+            CEILING_PLANE,
+            GABLE_LINE,
+            LINE_TOOL,
+            CAD_ARROW,
+            CAD_GUIDE,
+            ARC_TOOL,
+            CAM_WALL,
+        ]
+        .contains(&variant)
+        && !site_shape_tool(variant)
+        && !note_body(variant)
+        && !dim_tool(variant)
+}
+
+/// Index of the stored point nearest the pointer. The first wins a tie.
+fn nearest_point(points: PlanRef<'_>, target: V) -> Option<i32> {
+    let mut best = f64::INFINITY;
+    let mut index = None;
+    for (i, point) in (0..).zip(points.children()) {
+        let gap = dist(point.xy(), target);
+        if gap < best {
+            best = gap;
+            index = Some(i);
+        }
+    }
+    index
+}
+
+/// # Safety
+/// The editor owns its detached tool options. A handler may replace the
+/// root, so the view ends with this call and is never kept across one.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn read_tool_options<R>(editor: &App, read: impl FnOnce(PlanRef<'_>) -> R) -> R {
+    // SAFETY: the root is null or live, and nothing runs during the read.
+    read(unsafe { PlanRef::from_raw(editor.tool_options.get()) })
+}
+
+/// # Safety
+/// The editor owns its detached sketch. Only the count leaves this call.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn sketch_count(editor: &App) -> i32 {
+    // SAFETY: the root is null or live, and nothing runs during the read.
+    unsafe { PlanRef::from_raw(editor.sketch.get()) }.count()
+}
+
+/// Name of the group that owns a picked row. The address is compared
+/// with live rows and never read, so a retired one names no group.
+///
+/// # Safety
+/// Run on the editor thread with a live drawing and temporary room list.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn picked_group(hit: *mut Json) -> &'static CStr {
+    // SAFETY: the lookup returns one of its own static group names.
+    unsafe { CStr::from_ptr(entity_group(plan(), hit)) }
+}
+
+/// True while a picked address still names a row of the drawing, a
+/// temporary room label or the framing preview. Null picks nothing.
+///
+/// # Safety
+/// Run on the editor thread with those three owners live.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn pick_is_live(editor: &App, hit: *mut Json) -> bool {
+    // SAFETY: the owners are only searched for the address.
+    hit.is_null()
+        || !unsafe {
+            live_selection(
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(editor.room_refs.get()),
+                PlanRef::from_raw(editor.preview_member.get()),
+                hit,
+            )
+        }
+        .is_null()
+}
+
 /// # Safety
 /// The editor thread owns the active views and document. Native calls can
 /// synchronously dispatch messages and change either before returning.
+/// Every stage reads the editor by value and resolves rows again after
+/// such a call. No view of the drawing is held across one.
 #[no_mangle]
-pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+pub unsafe extern "C" fn process_pointer(msg: u32, keys: u64, pos: i64) {
     if !editor_available() {
         return;
     }
+    let editor = app();
     let h = PointerDispatch::current().window;
     let point = tagPOINT::from_message(pos);
     let pixel = v(f64::from(point.x), f64::from(point.y));
-    if app().view.get() != PLAN_VIEW
-        && msg == 513u32
-        && (solar_drag(app().mouse_nav.get()) as i32) != 0
-        && ((keys & 8u64) != 0 || (keydown(17) as i32) != 0)
+    // SAFETY: each handler below runs on the editor thread with the live
+    // document, borrows nothing from this frame and may reenter it.
+    if editor.view.get() != PLAN_VIEW
+        && msg == WM_LBUTTONDOWN
+        && solar_drag(editor.mouse_nav.get())
+        && (keys & MK_CONTROL != 0 || keydown(VK_CONTROL))
     {
-        place_sky_body(pixel);
+        unsafe { place_sky_body(pixel) };
         return;
     }
-    if app().view.get() != PLAN_VIEW
-        && app().variant.get() == WALL_REGION
-        && (region_pointer(msg, pixel) as i32) != 0
+    if editor.view.get() != PLAN_VIEW
+        && editor.variant.get() == WALL_REGION
+        && unsafe { region_pointer(msg, pixel) }
     {
         return;
     }
-    if app().view.get() != PLAN_VIEW && (section_pointer(msg, keys, pixel) as i32) != 0 {
+    if editor.view.get() != PLAN_VIEW && unsafe { section_pointer(msg, keys, pixel) } {
         return;
     }
-    if msg == 522u32 {
-        let mut q: tagPOINT = tagPOINT {
-            x: ((((pos as u64) & 65535u64) as u16) as i16) as i32,
-            y: (((((pos as u64) >> 16) & 65535u64) as u16) as i16) as i32,
-        };
-        ScreenToClient(h, &raw mut q);
-        let at0: V = v(q.x as f64, q.y as f64);
-        let before: V = world(at0);
-        let factor: f64 = pow(
-            1.15f64,
-            ((((((keys >> 16) & 65535u64) as u16) as i16) as i32) as f64) / 120.0f64,
-        );
-        if app().view.get() == PLAN_VIEW {
-            let now: u64 = GetTickCount64();
-            if app().wheel_tick.get() == 0 || now - app().wheel_tick.get() > 600u64 {
-                remember_zoom();
-            }
-            app().wheel_tick.set(now);
-            app()
-                .zoom
-                .set(clamp(app().zoom.get() * factor, 0.002f64, 80.0f64));
-            app()
-                .center
-                .set(add(app().center.get(), sub(before, world(at0))));
-        } else if app().view.get() == WALK_VIEW {
-            move_camera(if factor > 1.0f64 { 87 } else { 83 });
-        } else {
-            app()
-                .distance
-                .set(clamp(app().distance.get() / factor, 6.0f64, 10000000.0f64));
-            app().camera_moved.set(true);
-        }
-        redraw();
+    if msg == WM_MOUSEWHEEL {
+        // SAFETY: the window is the live view of this editor, or null.
+        unsafe { wheel_zoom(&editor, h, point, keys) };
         return;
     }
-    app().mouse.set(world(pixel));
-    let t: i32 = app().tool.get();
-    let down: bool = msg == 513u32 || msg == 515u32 || msg == 516u32 || msg == 519u32;
-    let up: bool = msg == 514u32 || msg == 517u32 || msg == 520u32;
-    let mut buttons: u32 = (keys as u32) & (((1 | 2) | 16) as u32);
-    let button: u32 = (if msg == 516u32 || msg == 517u32 {
-        2
-    } else {
-        (if msg == 519u32 || msg == 520u32 {
-            16
-        } else {
-            1
-        })
-    }) as u32;
-    if down {
-        buttons |= button;
-    }
-    if (buttons & (buttons - 1u32)) != 0 && (app().drag.get() != 0 || (down as i32) != 0) {
-        if !app().chorded.get() {
-            chord_cancel();
+    editor.mouse.set(world(pixel));
+    let t = editor.tool.get();
+    let input = PointerInput::decode(msg, keys);
+    if input.chord() && (editor.drag.get() != 0 || input.down) {
+        if !editor.chorded.get() {
+            // SAFETY: nothing is borrowed while the gesture is cancelled.
+            unsafe { chord_cancel() };
         }
         return;
     }
-    if app().chorded.get() {
-        if buttons == 0 || (down as i32) != 0 {
-            app().chorded.set(false);
+    if editor.chorded.get() {
+        if input.buttons == 0 || input.down {
+            editor.chorded.set(false);
         }
-        if !down {
+        if !input.down {
             return;
         }
     }
-    if app().drag.get() != 0
-        && ((down as i32) != 0 || (msg == 512u32 && (buttons & app().press_button.get()) == 0))
+    if editor.drag.get() != 0
+        && (input.down || (msg == WM_MOUSEMOVE && input.buttons & editor.press_button.get() == 0))
     {
-        abort_pointer();
+        // SAFETY: nothing is borrowed while the gesture is cancelled.
+        unsafe { abort_pointer() };
+        // Cancelling releases capture and refreshes the interface. Either
+        // can run another handler. Go on only for the same view and tool.
+        if PointerDispatch::current().window != h || editor.tool.get() != t {
+            return;
+        }
     }
-    if down {
+    if input.down {
         retire_press();
-        if msg == 515u32 && (app().deselected.get() as i32) != 0 {
-            app().deselected.set(false);
+        if msg == WM_LBUTTONDBLCLK && editor.deselected.get() {
+            editor.deselected.set(false);
             return;
         }
-        if msg != 515u32 {
-            app().suppress_double.set(false);
+        if msg != WM_LBUTTONDBLCLK {
+            editor.suppress_double.set(false);
         }
-        app().deselected.set(false);
-        app().press_pixel.set(pixel);
-        app().press_button.set(button);
-        app().press_keys.set(keys);
-        app().press_moved.set(false);
-        app().press_alt.set(keydown(18));
-        if msg == 516u32 && app().view.get() == PLAN_VIEW {
-            if !PointerDispatch::focus(h) {
-                return;
-            }
-            if cad_picking() {
-                set_tool(SELECT_TOOL);
-                return;
-            }
-            if t == WIRE
-                || (run_drawing() as i32) != 0
-                || (dim_tool(app().variant.get()) as i32) != 0
-                || (note_body(app().variant.get()) as i32) != 0
-                || app().variant.get() == NOTE_LEADER
-            {
-                cancel_drag();
-                update_ui();
-                return;
-            }
-            if plane_pending() {
-                tool_escape(false);
-                return;
-            }
-            app().drag.set(4);
-            app().last.set(pixel);
-            PointerDispatch::acquire(h);
+        editor.deselected.set(false);
+        editor.press_pixel.set(pixel);
+        editor.press_button.set(input.button);
+        editor.press_keys.set(keys);
+        editor.press_moved.set(false);
+        editor.press_alt.set(keydown(VK_MENU));
+        if msg == WM_RBUTTONDOWN && editor.view.get() == PLAN_VIEW {
+            // SAFETY: the press state above is complete and held by value.
+            unsafe { right_press(&editor, h, t, pixel) };
             return;
         }
-    } else if (up as i32) != 0 && app().drag.get() != 0 && app().press_button.get() != button {
-        chord_cancel();
+    } else if input.up && editor.drag.get() != 0 && editor.press_button.get() != input.button {
+        // SAFETY: nothing is borrowed while the gesture is cancelled.
+        unsafe { chord_cancel() };
         return;
     }
-    if app().drag.get() != 0 && dist(pixel, app().press_pixel.get()) > (ui_px(3) as f64) {
-        app().press_moved.set(true);
+    if editor.drag.get() != 0 && dist(pixel, editor.press_pixel.get()) > f64::from(ui_px(3)) {
+        editor.press_moved.set(true);
     }
-    if app().drag.get() == 4 {
-        let camera: bool = app().variant.get() >= CAM_PLACE && app().variant.get() <= CAM_WALL;
-        let draws: bool =
-            ((camera as i32) != 0 || (chain_tool() as i32) != 0) && app().edit_mode.get() == 0;
-        if (draws as i32) != 0
-            && dist(pixel, app().press_pixel.get())
-                > (ui_px(if (camera as i32) != 0 { 4 } else { 6 }) as f64)
-        {
+    // SAFETY: each stage receives the message by value and reads the
+    // editor again after every call that can dispatch.
+    unsafe {
+        if editor.drag.get() == 4 && !pending_right(&editor, h, input, t, pixel) {
+            return;
+        }
+        if msg == WM_MOUSEMOVE {
+            pointer_move(&editor, t, pixel, keys);
+        } else if input.up {
+            pointer_release(&editor, h, input, t, pixel);
+        } else {
+            pointer_press(&editor, h, input, t, pixel);
+        }
+    }
+}
+
+/// # Safety
+/// `window` is the live view that received the wheel message, or null.
+/// Run on the editor thread, which a redraw request may reenter.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn wheel_zoom(editor: &App, window: *mut c_void, mut cursor: tagPOINT, keys: u64) {
+    // SAFETY: Windows checks the handle and writes only this local point.
+    unsafe { ScreenToClient(window, &raw mut cursor) };
+    let at = v(f64::from(cursor.x), f64::from(cursor.y));
+    let before = world(at);
+    let factor = wheel_factor(keys);
+    if editor.view.get() == PLAN_VIEW {
+        let now = GetTickCount64();
+        if editor.wheel_tick.get() == 0 || now.wrapping_sub(editor.wheel_tick.get()) > 600 {
+            // SAFETY: the zoom history and menu belong to this thread.
+            unsafe { remember_zoom() };
+        }
+        editor.wheel_tick.set(now);
+        editor
+            .zoom
+            .set(clamp(editor.zoom.get() * factor, 0.002, 80.0));
+        editor
+            .center
+            .set(add(editor.center.get(), sub(before, world(at))));
+    } else if editor.view.get() == WALK_VIEW {
+        // SAFETY: the walk camera belongs to this thread.
+        unsafe { move_camera(if factor > 1.0 { 87 } else { 83 }) };
+    } else {
+        editor
+            .distance
+            .set(clamp(editor.distance.get() / factor, 6.0, 10000000.0));
+        editor.camera_moved.set(true);
+    }
+    // SAFETY: only invalidates the live views of this editor.
+    unsafe { redraw() };
+}
+
+/// A right press in the plan either ends the current input or waits to
+/// become a drag or a context click.
+///
+/// # Safety
+/// Run on the editor thread with the press already recorded. Taking focus
+/// or capture can dispatch, so nothing is borrowed here.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn right_press(editor: &App, h: *mut c_void, t: i32, pixel: V) {
+    // SAFETY: the dispatch checks the editor again after taking focus.
+    if !unsafe { PointerDispatch::focus(h) } {
+        return;
+    }
+    if cad_picking() {
+        // SAFETY: the tool change owns its own reentry checks.
+        unsafe { set_tool(SELECT_TOOL) };
+        return;
+    }
+    let variant = editor.variant.get();
+    if t == WIRE
+        || run_drawing()
+        || dim_tool(variant)
+        || note_body(variant)
+        || variant == NOTE_LEADER
+    {
+        // SAFETY: both run with no editor data borrowed.
+        unsafe {
+            cancel_drag();
+            update_ui();
+        }
+        return;
+    }
+    // SAFETY: both read and change only editor state on this thread.
+    if unsafe { plane_pending() } {
+        unsafe { tool_escape(false) };
+        return;
+    }
+    editor.drag.set(4);
+    editor.last.set(pixel);
+    // SAFETY: the dispatch checks the editor again after taking capture.
+    unsafe { PointerDispatch::acquire(h) };
+}
+
+/// A right press that is not yet a drag or a context click. Returns true
+/// once it has become a drawing drag for the caller to carry on with.
+///
+/// # Safety
+/// Run on the editor thread during a pending right press. The handlers
+/// can dispatch, so nothing is borrowed across them.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn pending_right(
+    editor: &App,
+    h: *mut c_void,
+    input: PointerInput,
+    t: i32,
+    pixel: V,
+) -> bool {
+    let camera = (CAM_PLACE..=CAM_WALL).contains(&editor.variant.get());
+    let draws = (camera || chain_tool()) && editor.edit_mode.get() == 0;
+    if draws && dist(pixel, editor.press_pixel.get()) > f64::from(ui_px(if camera { 4 } else { 6 }))
+    {
+        // SAFETY: the snap query and the wall press read live state only.
+        // Selection and motion take the editor by value.
+        unsafe {
             if camera {
-                app().alternate_camera.set(true);
-                app().start.set(snap(world(app().press_pixel.get()), false));
+                editor.alternate_camera.set(true);
+                editor
+                    .start
+                    .set(snap(world(editor.press_pixel.get()), false));
             } else {
                 start_wall_press(true);
             }
-            select_one(null_mut::<Json>());
-            app().drag.set(1);
-            pointer_motion(app().mouse.get(), keys);
+            select_one(null_mut());
+            editor.drag.set(1);
+            pointer_motion(editor.mouse.get(), input.keys);
+        }
+        return true;
+    }
+    if input.msg != WM_RBUTTONUP {
+        return false;
+    }
+    // SAFETY: the dispatch verifies the same tool, view and drawing after
+    // capture has been released, so `t` is still the active tool below.
+    if !unsafe { PointerDispatch::release(h, 4) } {
+        return false;
+    }
+    if !draws && editor.press_moved.get() {
+        return false;
+    }
+    let variant = editor.variant.get();
+    // SAFETY: each branch hands over to one handler with nothing borrowed.
+    // The option test finishes before that handler starts.
+    unsafe {
+        if editor.edit_mode.get() != 0 {
+            edit_mode(0);
+        } else if cad_drawing()
+            && (!editor.sketch.get().is_null()
+                || !editor.arc_track.get().is_null()
+                || (variant == CAD_STRETCH && read_tool_options(editor, |o| o.has(c"a"))))
+        {
+            cad_finish();
+        } else if editor.sketch_done.get().is_some() && !editor.sketch.get().is_null() {
+            sketch_key(13);
+        } else if t == WALK_PATH && !editor.draft_path.get().is_null() {
+            media_command(WALK_PATH);
+        } else if editor.chain.get()
+            && (t == ROOM
+                || t == BEAM
+                || frame_tool()
+                || variant == MOLD_LINE
+                || variant == MOLD_PATH)
+        {
+            cancel_drag();
+        } else if editor.chain.get() {
+            wall_release(pixel, input.keys, true);
         } else {
-            if msg == 517u32 {
-                if !PointerDispatch::release(h, 4) {
-                    return;
-                }
-                if (draws as i32) != 0 || !app().press_moved.get() {
-                    if app().edit_mode.get() != 0 {
-                        edit_mode(0);
-                    } else if (cad_drawing() as i32) != 0
-                        && (!app().sketch.get().is_null()
-                            || !app().arc_track.get().is_null()
-                            || (app().variant.get() == CAD_STRETCH
-                                && !get(app().tool_options.get(), c"a".as_ptr().cast_mut())
-                                    .is_null()))
-                    {
-                        cad_finish();
-                    } else if app().sketch_done.get().is_some() && !app().sketch.get().is_null() {
-                        sketch_key(13);
-                    } else if t == WALK_PATH && !app().draft_path.get().is_null() {
-                        media_command(WALK_PATH);
-                    } else if (app().chain.get() as i32) != 0
-                        && (t == ROOM
-                            || t == BEAM
-                            || (frame_tool() as i32) != 0
-                            || app().variant.get() == MOLD_LINE
-                            || app().variant.get() == MOLD_PATH)
-                    {
-                        cancel_drag();
-                    } else if app().chain.get() {
-                        wall_release(pixel, keys, true);
-                    } else {
-                        context_click();
-                    }
-                }
-            }
-            return;
+            context_click();
         }
     }
-    if msg == 512u32 {
-        let diff: V = sub(pixel, app().last.get());
-        if camera_placement(app().tool.get()) {
-            app().model_pixel.set(pixel);
-            app().model_hover.set(true);
+    false
+}
+
+/// # Safety
+/// Run on the editor thread for a mouse move. Hover handlers read the
+/// live drawing and may request a redraw.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn pointer_move(editor: &App, t: i32, pixel: V, keys: u64) {
+    let diff = sub(pixel, editor.last.get());
+    if camera_placement(editor.tool.get()) {
+        editor.model_pixel.set(pixel);
+        editor.model_hover.set(true);
+    }
+    let drag = editor.drag.get();
+    // SAFETY: navigation and drag motion take their inputs by value.
+    if drag == 2 {
+        if editor.view.get() == PLAN_VIEW {
+            editor
+                .center
+                .set(sub(editor.center.get(), mul(diff, 1.0 / editor.zoom.get())));
+        } else {
+            unsafe { nav_drag(2, diff) };
         }
-        if app().drag.get() == 2 {
-            if app().view.get() == PLAN_VIEW {
-                app().center.set(sub(
-                    app().center.get(),
-                    mul(diff, 1.0f64 / app().zoom.get()),
-                ));
-            } else {
-                nav_drag(2, diff);
-            }
-        } else if app().drag.get() == 3 {
-            if dist(app().start.get(), pixel) > (ui_px(4) as f64)
-                || dist(app().start.get(), app().last.get()) > (ui_px(4) as f64)
-            {
-                nav_drag(3, diff);
-            }
-        } else if app().drag.get() == 1 || (app().chain.get() as i32) != 0 {
-            pointer_motion(app().mouse.get(), keys);
-        }
-        app().last.set(pixel);
-        let marker: bool = app().snap_active.get();
-        app().corner_hover.set(corner_tool());
-        tool_hover(pixel, keys);
-        if (app().model_hover.get() as i32) != 0
-            || (app().bending.get() as i32) != 0
-            || app().drag.get() != 0
-            || (app().chain.get() as i32) != 0
-            || t == PLACE
-            || t == STAIR
-            || t == WIRE
-            || app().variant.get() == EL_AUTO_OUTLET
-            || app().variant.get() == WALL_REGION
-            || (opening_tool() as i32) != 0
-            || app().variant.get() == FRAME_REF
-            || app().edit_mode.get() == POSITION_PASTE
-            || !app().draft_path.get().is_null()
-            || !app().sketch.get().is_null()
-            || !app().arc_track.get().is_null()
-            || (dim_tool(app().variant.get()) as i32) != 0
-            || (note_body(app().variant.get()) as i32) != 0
-            || app().variant.get() == NOTE_POINT
-            || app().variant.get() == NOTE_MARK
-            || app().variant.get() == NOTE_LIST
-            || app().variant.get() == CAM_WALL
-            || app().variant.get() == CAD_INSERT_BLOCK
-            || app().variant.get() == WALK_KEY_ADD
-            || (plane_pending() as i32) != 0
-            || (roof_placement() as i32) != 0
-            || (app().crosshairs.get() as i32) != 0
-            || (marker as i32) != 0
-            || (app().snap_active.get() as i32) != 0
-            || (app().corner_hover.get() as i32) != 0
-            || (t == PAINT_TOOL && app().view.get() == PLAN_VIEW)
+    } else if drag == 3 {
+        if dist(editor.start.get(), pixel) > f64::from(ui_px(4))
+            || dist(editor.start.get(), editor.last.get()) > f64::from(ui_px(4))
         {
-            redraw();
+            unsafe { nav_drag(3, diff) };
         }
-        status();
+    } else if drag == 1 || editor.chain.get() {
+        unsafe { pointer_motion(editor.mouse.get(), keys) };
+    }
+    editor.last.set(pixel);
+    let marker = editor.snap_active.get();
+    editor.corner_hover.set(corner_tool());
+    // SAFETY: hover reads the live editor and keeps nothing.
+    unsafe { tool_hover(pixel, keys) };
+    let variant = editor.variant.get();
+    if editor.model_hover.get()
+        || editor.bending.get()
+        || editor.drag.get() != 0
+        || editor.chain.get()
+        || t == PLACE
+        || t == STAIR
+        || t == WIRE
+        || variant == EL_AUTO_OUTLET
+        || variant == WALL_REGION
+        || opening_tool()
+        || variant == FRAME_REF
+        || editor.edit_mode.get() == POSITION_PASTE
+        || !editor.draft_path.get().is_null()
+        || !editor.sketch.get().is_null()
+        || !editor.arc_track.get().is_null()
+        || dim_tool(variant)
+        || note_body(variant)
+        || variant == NOTE_POINT
+        || variant == NOTE_MARK
+        || variant == NOTE_LIST
+        || variant == CAM_WALL
+        || variant == CAD_INSERT_BLOCK
+        || variant == WALK_KEY_ADD
+        // SAFETY: a read of editor state on its own thread.
+        || unsafe { plane_pending() }
+        || roof_placement()
+        || editor.crosshairs.get()
+        || marker
+        || editor.snap_active.get()
+        || editor.corner_hover.get()
+        || (t == PAINT_TOOL && editor.view.get() == PLAN_VIEW)
+    {
+        // SAFETY: only invalidates the live views of this editor.
+        unsafe { redraw() };
+    }
+    // SAFETY: the status line reads the live editor and keeps nothing.
+    unsafe { status() };
+}
+
+/// # Safety
+/// Run on the editor thread for a button release. Every handler can edit
+/// the drawing or dispatch, so rows are named by address and resolved
+/// again by whichever handler reads them.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn pointer_release(editor: &App, h: *mut c_void, input: PointerInput, t: i32, pixel: V) {
+    let (msg, keys) = (input.msg, input.keys);
+    let drag = editor.drag.get();
+    if drag == 0 {
         return;
     }
-    if msg == 514u32 || msg == 520u32 || msg == 517u32 {
-        if app().drag.get() == 0 {
-            return;
-        }
-        let drag: i32 = app().drag.get();
-        if drag == 1
-            && app().marquee.get() == 0
-            && app().edit_mode.get() != ZOOM_REGION
-            && ((app().press_moved.get() as i32) != 0
-                || (app().chain_press.get() as i32) != 0
-                || app().tool.get() == SELECT_TOOL
-                || t == STAIR)
-        {
-            pointer_motion(app().mouse.get(), keys);
-        }
-        if !PointerDispatch::release(h, drag) {
-            return;
-        }
+    if drag == 1
+        && editor.marquee.get() == 0
+        && editor.edit_mode.get() != ZOOM_REGION
+        && (editor.press_moved.get()
+            || editor.chain_press.get()
+            || editor.tool.get() == SELECT_TOOL
+            || t == STAIR)
+    {
+        // SAFETY: motion reads the editor by value. It drops a stale
+        // selection and its drag, which the release below then refuses.
+        unsafe { pointer_motion(editor.mouse.get(), keys) };
+    }
+    // SAFETY: the dispatch verifies the same tool, view, drawing and
+    // selection after capture has been released.
+    if !unsafe { PointerDispatch::release(h, drag) } {
+        return;
+    }
+    let dragged = dist(editor.press_pixel.get(), pixel) > f64::from(ui_px(6));
+    // SAFETY: each finished gesture hands over to one handler with
+    // nothing borrowed. Counts and flags are read between those calls.
+    unsafe {
         if drag == DRAG_NOTE {
-            note_release(
-                app().mouse.get(),
-                keys,
-                dist(app().press_pixel.get(), pixel) > (ui_px(6) as f64),
-            );
+            note_release(editor.mouse.get(), keys, dragged);
             return;
         }
         if drag == DRAG_CAD {
-            cad_release(
-                app().mouse.get(),
-                keys,
-                dist(app().press_pixel.get(), pixel) > (ui_px(6) as f64),
-            );
+            cad_release(editor.mouse.get(), keys, dragged);
             return;
         }
         if drag == DRAG_SITE {
-            if !app().sketch.get().is_null()
-                && dist(app().press_pixel.get(), pixel) > (ui_px(6) as f64)
-            {
-                let n: i32 = count(app().sketch.get());
-                site_vertex(app().mouse.get(), keys);
-                if count(app().sketch.get()) > n
-                    && (app().variant.get() == DRIVE || app().variant.get() == SIDEWALK)
+            if !editor.sketch.get().is_null() && dragged {
+                let n = sketch_count(editor);
+                site_vertex(editor.mouse.get(), keys);
+                if sketch_count(editor) > n
+                    && (editor.variant.get() == DRIVE || editor.variant.get() == SIDEWALK)
                 {
                     sketch_key(13);
                 }
@@ -5776,127 +5976,120 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             return;
         }
         if drag == DRAG_RUN {
-            if app().press_moved.get() {
-                run_click(app().mouse.get(), keys);
+            if editor.press_moved.get() {
+                run_click(editor.mouse.get(), keys);
             }
             redraw();
             return;
         }
         if drag == DRAG_CONNECTION {
             wire_release(
-                app().mouse.get(),
-                ((keys | app().press_keys.get()) & 4u64) != 0u64 || (keydown(16) as i32) != 0,
-                app().handle.get() == GRIP_CONNECT,
+                editor.mouse.get(),
+                (keys | editor.press_keys.get()) & MK_SHIFT != 0 || keydown(VK_SHIFT),
+                editor.handle.get() == GRIP_CONNECT,
             );
-            app().handle.set(0);
+            editor.handle.set(0);
             return;
         }
-        if drag == 3 && (solar_drag(app().drag_nav.get()) as i32) != 0 {
+        if drag == 3 && solar_drag(editor.drag_nav.get()) {
             nav_release();
             return;
         }
-        if drag == 3 && msg == 514u32 && dist(pixel, app().start.get()) > (ui_px(4) as f64) {
-            nav_release();
-        }
-        if (drag == 3
-            && msg == 514u32
-            && app().view.get() != PLAN_VIEW
-            && dist(pixel, app().start.get()) <= (ui_px(4) as f64))
+        if drag == 3 && msg == WM_LBUTTONUP && dist(pixel, editor.start.get()) > f64::from(ui_px(4))
         {
-            if nav_click(pixel.x as i32, pixel.y as i32) {
+            nav_release();
+        }
+        if drag == 3
+            && msg == WM_LBUTTONUP
+            && editor.view.get() != PLAN_VIEW
+            && dist(pixel, editor.start.get()) <= f64::from(ui_px(4))
+        {
+            let (x, y) = (pixel.x as i32, pixel.y as i32);
+            if nav_click(x, y) {
                 return;
             }
-            if app().variant.get() >= EL_OUTLET && app().variant.get() <= EL_ADD_LIGHT {
-                device_3d(pixel.x as i32, pixel.y as i32, false);
+            if (EL_OUTLET..=EL_ADD_LIGHT).contains(&editor.variant.get()) {
+                device_3d(x, y, false);
                 return;
             }
-            if camera_placement(app().tool.get()) {
+            if camera_placement(editor.tool.get()) {
                 model_place(pixel, false);
                 return;
             }
-            if (walker_view() as i32) != 0
-                && app().tool.get() == SELECT_TOOL
-                && app().variant.get() == 0
-            {
-                if !device_3d(pixel.x as i32, pixel.y as i32, true) {
+            if walker_view() && editor.tool.get() == SELECT_TOOL && editor.variant.get() == 0 {
+                if !device_3d(x, y, true) {
                     walker_lock();
                 }
                 return;
             }
-            if app().variant.get() == MOLD_REPLACE {
-                if let Some(hit) = surface_pick(pixel.x as i32, pixel.y as i32) {
+            if editor.variant.get() == MOLD_REPLACE {
+                if let Some(hit) = surface_pick(x, y) {
                     molding_hit(hit);
                 }
                 return;
             }
-            if app().tool.get() == SELECT_TOOL && app().variant.get() == 0 && !walker_view() {
-                model_selection(
-                    pixel.x as i32,
-                    pixel.y as i32,
-                    (keys & ((4 | 8) as u64)) != 0u64,
-                );
+            if editor.tool.get() == SELECT_TOOL && editor.variant.get() == 0 && !walker_view() {
+                model_selection(x, y, input.shift() || input.ctrl());
                 return;
             }
         }
-        if drag == 1 && (app().marquee.get() != 0 || app().edit_mode.get() == ZOOM_REGION) {
-            if app().edit_mode.get() == ZOOM_REGION {
-                let extent: V = sub(app().mouse.get(), app().start.get());
+        if drag == 1 && (editor.marquee.get() != 0 || editor.edit_mode.get() == ZOOM_REGION) {
+            if editor.edit_mode.get() == ZOOM_REGION {
+                let extent = sub(editor.mouse.get(), editor.start.get());
                 remember_zoom();
-                if fabs(extent.x) * tool_zoom() < 6.0f64 || fabs(extent.y) * tool_zoom() < 6.0f64 {
-                    app()
-                        .zoom
-                        .set(clamp(app().zoom.get() * 2.0f64, 0.002f64, 80.0f64));
-                    app().center.set(add(
-                        app().center.get(),
-                        sub(app().mouse.get(), world(pixel)),
-                    ));
-                } else {
-                    app()
-                        .center
-                        .set(mul(add(app().start.get(), app().mouse.get()), 0.5f64));
-                    app().zoom.set(clamp(
-                        fmin(
-                            (app().width.get() as f64) / fabs(extent.x),
-                            (app().height.get() as f64) / fabs(extent.y),
-                        ),
-                        0.002f64,
-                        80.0f64,
-                    ));
+                let (width, height) = (editor.width.get(), editor.height.get());
+                match region_zoom(extent, tool_zoom(), editor.zoom.get(), width, height) {
+                    RegionZoom::Closer(zoom) => {
+                        editor.zoom.set(zoom);
+                        editor.center.set(add(
+                            editor.center.get(),
+                            sub(editor.mouse.get(), world(pixel)),
+                        ));
+                    }
+                    RegionZoom::Fit(zoom) => {
+                        editor
+                            .center
+                            .set(mul(add(editor.start.get(), editor.mouse.get()), 0.5));
+                        editor.zoom.set(zoom);
+                    }
                 }
                 edit_mode(0);
-            } else if !app().press_moved.get() {
-                let mut hit: *mut Json = pick(app().start.get());
+            } else if !editor.press_moved.get() {
+                // The pick is an address. Selection compares and stores
+                // it, and every later reader finds it through its owner.
+                let mut hit = pick(editor.start.get());
                 if hit.is_null() {
-                    hit = room_at_point(app().start.get());
+                    hit = room_at_point(editor.start.get());
                 }
-                if app().marquee.get() == 3 {
+                if editor.marquee.get() == 3 {
                     select_one(hit);
-                } else if !hit.is_null() && (app().marquee.get() == 2 || !selected(hit)) {
+                } else if !hit.is_null() && (editor.marquee.get() == 2 || !selected(hit)) {
                     toggle_selection(hit);
                 }
             } else {
                 marquee_select(
-                    app().start.get(),
-                    app().mouse.get(),
-                    if app().marquee.get() == 3 {
+                    editor.start.get(),
+                    editor.mouse.get(),
+                    if editor.marquee.get() == 3 {
                         0
                     } else {
-                        app().marquee.get()
+                        editor.marquee.get()
                     },
                 );
             }
-            app().marquee.set(0);
+            editor.marquee.set(0);
             update_ui();
             redraw();
             return;
         }
-        if drag == 1 && (wall_gesture() as i32) != 0 {
-            wall_release(pixel, keys, msg == 517u32);
+        if drag == 1 && wall_gesture() {
+            wall_release(pixel, keys, msg == WM_RBUTTONUP);
             return;
         }
-        if drag == 1 && (opening_tool() as i32) != 0 {
+        if drag == 1 && opening_tool() {
+            // The candidate ends as owned data before the drawing is edited.
             let placement =
-                OpeningTool::active().plan_placement(app().start.get(), Some(app().end.get()));
+                OpeningTool::active().plan_placement(editor.start.get(), Some(editor.end.get()));
             if !PendingOpening::place(placement) {
                 notice(wide_ptr!(
                     "Choose a clear section of an unlocked wall long enough for this opening."
@@ -5906,551 +6099,597 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             return;
         }
         if drag == 1 {
-            if t == SELECT_TOOL && !app().press_moved.get() {
-                app().drag_copy.set(false);
-                if (app().handle.get() >= DIM_LABEL_GRIP
-                    && app().handle.get() < DIM_ROTATE_GRIP
-                    && (measure_click(app().start.get()) as i32) != 0)
+            if t == SELECT_TOOL && !editor.press_moved.get() {
+                editor.drag_copy.set(false);
+                let handle = editor.handle.get();
+                if (DIM_LABEL_GRIP..DIM_ROTATE_GRIP).contains(&handle)
+                    && measure_click(editor.start.get())
                 {
                     return;
                 }
                 redraw();
                 return;
             }
-            let end: V = app().end.get();
-            if (((frame_tool() as i32) != 0
-                || app().variant.get() == MOLD_LINE
-                || app().variant.get() == MOLD_PATH)
-                && dist(pixel, app().press_pixel.get()) < (ui_px(6) as f64))
+            let end = editor.end.get();
+            let variant = editor.variant.get();
+            if (frame_tool() || variant == MOLD_LINE || variant == MOLD_PATH)
+                && dist(pixel, editor.press_pixel.get()) < f64::from(ui_px(6))
             {
-                app().chain.set(true);
+                editor.chain.set(true);
                 status();
                 redraw();
                 return;
             }
-            if app().variant.get() == 0
-                && ((t == BEAM && dist(app().start.get(), end) < 12.0f64)
+            let start = editor.start.get();
+            if variant == 0
+                && ((t == BEAM && dist(start, end) < 12.0)
                     || (t == ROOM
-                        && (fabs(app().start.get().x - end.x) < 12.0f64
-                            || fabs(app().start.get().y - end.y) < 12.0f64)))
+                        && (fabs(start.x - end.x) < 12.0 || fabs(start.y - end.y) < 12.0)))
             {
-                app().chain.set(true);
+                editor.chain.set(true);
                 status();
                 redraw();
                 return;
             }
-            if app().sketch_done.get().is_none()
-                && t != SELECT_TOOL
-                && t != STAIR
-                && dist(app().start.get(), end) < 0.5f64
-                && (app().variant.get() < COUNTER_DRAW || app().variant.get() > SPLASH_DRAW)
-                && app().variant.get() != WALL_REGION
-                && app().variant.get() != SKY_LIGHT
-                && app().variant.get() != ROOF_HOLE
-                && app().variant.get() != ROOF_PLANE
-                && app().variant.get() != CEILING_PLANE
-                && app().variant.get() != GABLE_LINE
-                && !site_shape_tool(app().variant.get())
-                && app().variant.get() != LINE_TOOL
-                && app().variant.get() != CAD_ARROW
-                && app().variant.get() != CAD_GUIDE
-                && app().variant.get() != ARC_TOOL
-                && app().variant.get() != CAM_WALL
-                && !note_body(app().variant.get())
-                && !dim_tool(app().variant.get())
-            {
-                select_one(pick(app().mouse.get()));
+            let sketching = editor.sketch_done.get().is_some();
+            if short_drag_selects(t, variant, sketching, dist(start, end)) {
+                select_one(pick(editor.mouse.get()));
                 update_ui();
             } else {
-                finish_line(app().start.get(), end);
+                finish_line(start, end);
             }
-            app().alternate_camera.set(false);
-            app().chain.set(false);
-            app().start.set({
-                let value = end;
-                app().end.set(value);
-                value
-            });
-            app().clear_typed();
+            editor.alternate_camera.set(false);
+            editor.chain.set(false);
+            editor.end.set(end);
+            editor.start.set(end);
+            editor.clear_typed();
         }
         redraw();
+    }
+}
+
+/// Start a gesture for one of the four press messages.
+///
+/// # Safety
+/// Run on the editor thread with the press recorded. Tool handlers can
+/// edit the drawing, open a dialog or dispatch, so every editor value is
+/// read again after each one and no view of the drawing is kept.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn pointer_press(editor: &App, h: *mut c_void, input: PointerInput, t: i32, pixel: V) {
+    let (msg, keys) = (input.msg, input.keys);
+    let ctrl = || input.ctrl() || keydown(VK_CONTROL);
+    let shift = || input.shift() || keydown(VK_SHIFT);
+    let plan_view = || editor.view.get() == PLAN_VIEW;
+    // Start and end both move to the same point, end first.
+    let anchor = |point: V| {
+        editor.end.set(point);
+        editor.start.set(point);
+    };
+    // SAFETY: the dispatch checks the editor again after taking focus,
+    // so `t` is the active tool from here on.
+    if !unsafe { PointerDispatch::focus(h) } {
         return;
     }
-    if !PointerDispatch::focus(h) {
-        return;
-    }
-    app().last.set(pixel);
-    if ((t == BEAM && app().variant.get() == 0)
-        || (frame_tool() as i32) != 0
-        || app().variant.get() == MOLD_LINE
-        || app().variant.get() == MOLD_PATH)
-        && app().view.get() == PLAN_VIEW
-        && (app().chain.get() as i32) != 0
-        && msg == 513u32
-    {
-        pointer_motion(app().mouse.get(), keys);
-        app().chain.set(false);
-        app().clear_typed();
-        finish_line(app().start.get(), app().end.get());
-        status();
-        redraw();
-        return;
-    }
-    if t == ROOM
-        && app().variant.get() == 0
-        && app().view.get() == PLAN_VIEW
-        && (app().chain.get() as i32) != 0
-        && msg == 513u32
-    {
-        let a: V = app().start.get();
-        let b: V = snap(app().mouse.get(), false);
-        app().chain.set(false);
-        if fabs(a.x - b.x) >= 12.0f64 && fabs(a.y - b.y) >= 12.0f64 {
-            finish_line(a, b);
-        }
-        redraw();
-        return;
-    }
-    if msg == 513u32
-        && app().edit_mode.get() == 0
-        && app().view.get() == PLAN_VIEW
-        && (end_selection() as i32) != 0
-    {
-        return;
-    }
-    if msg == 513u32 && app().edit_mode.get() != 0 {
-        if edit_click(app().mouse.get()) {
-            return;
-        }
-        if app().edit_mode.get() == PAN_TOOL || app().edit_mode.get() == ZOOM_REGION {
-            remember_zoom();
-            app().drag.set(if app().edit_mode.get() == PAN_TOOL {
-                2
-            } else {
-                1
-            });
-            app().start.set({
-                let value = app().mouse.get();
-                app().end.set(value);
-                value
-            });
-            PointerDispatch::acquire(h);
-            return;
-        }
-    }
-    if t == PAINT_TOOL && msg == 513u32 {
-        if app().view.get() != PLAN_VIEW {
-            paint_model_hit(pixel.x as i32, pixel.y as i32);
-        } else {
-            paint_click(app().mouse.get());
-        }
-        return;
-    }
-    if msg == 519u32 || app().view.get() != PLAN_VIEW {
-        if msg == 515u32
-            && !walker_view()
-            && app().tool.get() == SELECT_TOOL
-            && app().variant.get() == 0
+    editor.last.set(pixel);
+    // SAFETY: each tool below hands over to its own handlers with nothing
+    // borrowed. Detached options are read between those calls.
+    unsafe {
+        if ((t == BEAM && editor.variant.get() == 0)
+            || frame_tool()
+            || editor.variant.get() == MOLD_LINE
+            || editor.variant.get() == MOLD_PATH)
+            && plan_view()
+            && editor.chain.get()
+            && msg == WM_LBUTTONDOWN
         {
-            if model_selection(pixel.x as i32, pixel.y as i32, false) {
-                properties(SPEC);
-            }
-            return;
-        }
-        if app().view.get() == PLAN_VIEW {
-            remember_zoom();
-        }
-        if app().view.get() != PLAN_VIEW {
-            nav_press(msg);
-            app().start.set(pixel);
-        }
-        app().drag.set(if msg == 519u32 { 2 } else { 3 });
-        PointerDispatch::acquire(h);
-        return;
-    }
-    if note_sketch() {
-        if msg == 515u32 && app().variant.get() == NOTE_LEADER && !app().sketch.get().is_null() {
-            note_press(app().mouse.get(), keys);
-        } else if msg == 515u32 {
-            sketch_key(13);
-        } else if msg == 513u32 {
-            note_press(app().mouse.get(), keys);
-        }
-        return;
-    }
-    if note_body(app().variant.get()) {
-        if (msg == 513u32
-            || (msg == 515u32
-                && !get(app().tool_options.get(), c"a".as_ptr().cast_mut()).is_null()))
-            && !note_click(app().mouse.get())
-        {
-            app().start.set({
-                let value = pt(app().tool_options.get(), c"from".as_ptr().cast_mut());
-                app().end.set(value);
-                value
-            });
-            select_one(null_mut::<Json>());
-            app().drag.set(1);
-            PointerDispatch::acquire(h);
-            redraw();
-        }
-        return;
-    }
-    if dim_tool(app().variant.get()) {
-        if msg == 513u32 && !dim_click(app().mouse.get()) {
-            app().start.set({
-                let value = pt(app().tool_options.get(), c"press".as_ptr().cast_mut());
-                app().end.set(value);
-                value
-            });
-            select_one(null_mut::<Json>());
-            app().drag.set(1);
-            PointerDispatch::acquire(h);
-            redraw();
-        }
-        return;
-    }
-    if cad_drawing() {
-        if msg == 515u32 && app().variant.get() != ARC_TOOL {
-            cad_finish();
-        } else if msg == 513u32 {
-            cad_press(app().mouse.get(), keys);
-        }
-        return;
-    }
-    if run_drawing() {
-        if msg == 515u32 {
-            cancel_drag();
+            pointer_motion(editor.mouse.get(), keys);
+            editor.chain.set(false);
+            editor.clear_typed();
+            finish_line(editor.start.get(), editor.end.get());
             status();
-        } else if msg == 513u32 {
-            let first: bool = app().sketch.get().is_null();
-            run_click(app().mouse.get(), keys);
-            if (first as i32) != 0 && !app().sketch.get().is_null() {
-                app().drag.set(DRAG_RUN);
-                PointerDispatch::acquire(h);
-            }
-        }
-        return;
-    }
-    if site_sketch() {
-        if msg == 515u32 {
-            sketch_key(13);
-        } else if msg == 513u32 {
-            site_vertex(app().mouse.get(), keys);
-            if !app().sketch.get().is_null() {
-                app().drag.set(DRAG_SITE);
-                PointerDispatch::acquire(h);
-            }
-        }
-        status();
-        redraw();
-        return;
-    }
-    if app().sketch_done.get().is_some() && !app().sketch.get().is_null() {
-        if msg == 515u32 || msg == 516u32 {
-            sketch_key(13);
+            redraw();
             return;
         }
-        if msg == 513u32 {
-            sketch_point(snap(app().mouse.get(), true));
+        if t == ROOM
+            && editor.variant.get() == 0
+            && plan_view()
+            && editor.chain.get()
+            && msg == WM_LBUTTONDOWN
+        {
+            let a = editor.start.get();
+            let b = snap(editor.mouse.get(), false);
+            editor.chain.set(false);
+            if fabs(a.x - b.x) >= 12.0 && fabs(a.y - b.y) >= 12.0 {
+                finish_line(a, b);
+            }
+            redraw();
             return;
         }
-    }
-    if app().variant.get() == GABLE_LINE && msg == 513u32 {
-        app()
-            .drag_ctrl
-            .set((keys & 8u64) != 0u64 || (keydown(17) as i32) != 0);
-    }
-    if app().variant.get() != 0
-        && msg == 513u32
-        && (extra_click(
-            if (plane_pending() as i32) != 0
-                || app().variant.get() == DORMER
-                || app().variant.get() == FLOAT_DORMER
-                || app().variant.get() == FRAME_REF
-            {
-                snap_position(
-                    app().mouse.get(),
-                    false,
-                    (keys & 8u64) != 0u64 || (keydown(17) as i32) != 0,
-                    keydown(83),
-                    false,
-                )
+        if msg == WM_LBUTTONDOWN && editor.edit_mode.get() == 0 && plan_view() && end_selection() {
+            return;
+        }
+        if msg == WM_LBUTTONDOWN && editor.edit_mode.get() != 0 {
+            if edit_click(editor.mouse.get()) {
+                return;
+            }
+            if editor.edit_mode.get() == PAN_TOOL || editor.edit_mode.get() == ZOOM_REGION {
+                remember_zoom();
+                editor.drag.set(if editor.edit_mode.get() == PAN_TOOL {
+                    2
+                } else {
+                    1
+                });
+                anchor(editor.mouse.get());
+                PointerDispatch::acquire(h);
+                return;
+            }
+        }
+        if t == PAINT_TOOL && msg == WM_LBUTTONDOWN {
+            if !plan_view() {
+                paint_model_hit(pixel.x as i32, pixel.y as i32);
             } else {
-                app().mouse.get()
-            },
-        ) as i32)
-            != 0
-    {
-        return;
-    }
-    if t == WALK_PATH {
-        if msg == 513u32 {
-            pointer_motion(app().mouse.get(), keys);
-            let n: i32 = draft_point_count();
-            if n == 0
-                || !app().walk_click_valid.get()
-                || dist(app().mouse.get(), app().last_walk_click.get()) * tool_zoom() >= 8.0f64
+                paint_click(editor.mouse.get());
+            }
+            return;
+        }
+        if msg == WM_MBUTTONDOWN || !plan_view() {
+            if msg == WM_LBUTTONDBLCLK
+                && !walker_view()
+                && editor.tool.get() == SELECT_TOOL
+                && editor.variant.get() == 0
             {
-                walk_click(app().end.get());
-                if draft_point_count() > n {
-                    app().last_walk_click.set(app().mouse.get());
-                    app().walk_click_valid.set(true);
+                if model_selection(pixel.x as i32, pixel.y as i32, false) {
+                    properties(SPEC);
+                }
+                return;
+            }
+            if plan_view() {
+                remember_zoom();
+            }
+            if !plan_view() {
+                nav_press(msg);
+                editor.start.set(pixel);
+            }
+            editor.drag.set(if msg == WM_MBUTTONDOWN { 2 } else { 3 });
+            PointerDispatch::acquire(h);
+            return;
+        }
+        if note_sketch() {
+            if msg == WM_LBUTTONDBLCLK
+                && editor.variant.get() == NOTE_LEADER
+                && !editor.sketch.get().is_null()
+            {
+                note_press(editor.mouse.get(), keys);
+            } else if msg == WM_LBUTTONDBLCLK {
+                sketch_key(13);
+            } else if msg == WM_LBUTTONDOWN {
+                note_press(editor.mouse.get(), keys);
+            }
+            return;
+        }
+        if note_body(editor.variant.get()) {
+            if (msg == WM_LBUTTONDOWN
+                || (msg == WM_LBUTTONDBLCLK && read_tool_options(editor, |o| o.has(c"a"))))
+                && !note_click(editor.mouse.get())
+            {
+                // The click may have replaced the options. Read them now.
+                anchor(read_tool_options(editor, |o| o.point(c"from")));
+                select_one(null_mut());
+                editor.drag.set(1);
+                PointerDispatch::acquire(h);
+                redraw();
+            }
+            return;
+        }
+        if dim_tool(editor.variant.get()) {
+            if msg == WM_LBUTTONDOWN && !dim_click(editor.mouse.get()) {
+                // The click may have replaced the options. Read them now.
+                anchor(read_tool_options(editor, |o| o.point(c"press")));
+                select_one(null_mut());
+                editor.drag.set(1);
+                PointerDispatch::acquire(h);
+                redraw();
+            }
+            return;
+        }
+        if cad_drawing() {
+            if msg == WM_LBUTTONDBLCLK && editor.variant.get() != ARC_TOOL {
+                cad_finish();
+            } else if msg == WM_LBUTTONDOWN {
+                cad_press(editor.mouse.get(), keys);
+            }
+            return;
+        }
+        if run_drawing() {
+            if msg == WM_LBUTTONDBLCLK {
+                cancel_drag();
+                status();
+            } else if msg == WM_LBUTTONDOWN {
+                let first = editor.sketch.get().is_null();
+                run_click(editor.mouse.get(), keys);
+                if first && !editor.sketch.get().is_null() {
+                    editor.drag.set(DRAG_RUN);
+                    PointerDispatch::acquire(h);
                 }
             }
-        } else if msg == 515u32 && draft_point_count() >= 2 {
-            media_command(WALK_PATH);
+            return;
         }
-        return;
-    }
-    if msg == 515u32 {
-        if wall_gesture() {
-            if (app().chain.get() as i32) != 0 || (app().suppress_double.get() as i32) != 0 {
+        if site_sketch() {
+            if msg == WM_LBUTTONDBLCLK {
+                sketch_key(13);
+            } else if msg == WM_LBUTTONDOWN {
+                site_vertex(editor.mouse.get(), keys);
+                if !editor.sketch.get().is_null() {
+                    editor.drag.set(DRAG_SITE);
+                    PointerDispatch::acquire(h);
+                }
+            }
+            status();
+            redraw();
+            return;
+        }
+        if editor.sketch_done.get().is_some() && !editor.sketch.get().is_null() {
+            if msg == WM_LBUTTONDBLCLK || msg == WM_RBUTTONDOWN {
+                sketch_key(13);
+                return;
+            }
+            if msg == WM_LBUTTONDOWN {
+                sketch_point(snap(editor.mouse.get(), true));
+                return;
+            }
+        }
+        if editor.variant.get() == GABLE_LINE && msg == WM_LBUTTONDOWN {
+            editor.drag_ctrl.set(ctrl());
+        }
+        if editor.variant.get() != 0 && msg == WM_LBUTTONDOWN {
+            let variant = editor.variant.get();
+            let at = if plane_pending()
+                || variant == DORMER
+                || variant == FLOAT_DORMER
+                || variant == FRAME_REF
+            {
+                snap_position(editor.mouse.get(), false, ctrl(), keydown(KEY_S), false)
+            } else {
+                editor.mouse.get()
+            };
+            if extra_click(at) {
+                return;
+            }
+        }
+        if t == WALK_PATH {
+            if msg == WM_LBUTTONDOWN {
+                pointer_motion(editor.mouse.get(), keys);
+                let n = draft_point_count();
+                if n == 0
+                    || !editor.walk_click_valid.get()
+                    || dist(editor.mouse.get(), editor.last_walk_click.get()) * tool_zoom() >= 8.0
+                {
+                    walk_click(editor.end.get());
+                    if draft_point_count() > n {
+                        editor.last_walk_click.set(editor.mouse.get());
+                        editor.walk_click_valid.set(true);
+                    }
+                }
+            } else if msg == WM_LBUTTONDBLCLK && draft_point_count() >= 2 {
+                media_command(WALK_PATH);
+            }
+            return;
+        }
+        if msg == WM_LBUTTONDBLCLK {
+            if !wall_gesture() {
+                open_double_click(editor);
+                return;
+            }
+            if editor.chain.get() || editor.suppress_double.get() {
                 cancel_drag();
                 return;
             }
-            app().double_wall.set(true);
-            msg = 513u32;
+            // The release reads this to open the wall it lands on.
+            editor.double_wall.set(true);
+        }
+        if opening_tool() {
+            // The candidate borrows the drawing. It becomes owned data, or
+            // is dropped, before the drawing is edited or capture changes.
+            let candidate = OpeningTool::active().plan_candidate(editor.mouse.get(), None);
+            if candidate.wall.is_null() {
+                return;
+            }
+            if !candidate.can_drag() {
+                if !PendingOpening::place(candidate.pending()) {
+                    notice(wide_ptr!(
+                        "Choose a clear section of an unlocked wall long enough for this opening."
+                    ));
+                }
+                return;
+            }
+            std::mem::drop(candidate);
+            anchor(editor.mouse.get());
+            editor.snap_active.set(false);
+            editor.drag.set(1);
+            PointerDispatch::acquire(h);
+            redraw();
+            return;
+        }
+        if t == WIRE {
+            editor.handle.set(0);
+            wire_click(editor.mouse.get(), shift());
+            if !editor.wire_press.get().is_null() {
+                editor.drag.set(DRAG_CONNECTION);
+                PointerDispatch::acquire(h);
+            }
+            return;
+        }
+        if t == PLACE || t == PAINT_TOOL || t == TEXT_TOOL || t == BREAK_TOOL || t == SITE_POINT {
+            place_at(editor.mouse.get());
+            return;
+        }
+        editor.handle.set(0);
+        if t == SELECT_TOOL {
+            if !select_press(editor, h, keys) {
+                return;
+            }
+        } else if wall_gesture() {
+            start_wall_press(false);
+        } else if editor.variant.get() == WALL_REGION {
+            editor.snap_active.set(false);
+            editor.start.set(editor.mouse.get());
+            select_one(null_mut());
         } else {
-            cancel_drag();
-            select_one(pick_frame_member(
-                app().mouse.get(),
-                pick(app().mouse.get()),
+            if t == STAIR {
+                editor.drag_ctrl.set(ctrl());
+            }
+            editor.start.set(snap_position(
+                editor.mouse.get(),
+                false,
+                ctrl(),
+                keydown(KEY_S),
+                shift(),
             ));
-            if (is(
-                app().sel.get(),
-                c"kind".as_ptr().cast_mut(),
-                c"text".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-                && (note_inline(app().sel.get()) as i32) != 0
-            {
-                return;
-            }
-            if (app().sel.get().is_null()
-                && (room_specification(
-                    null_mut::<Json>(),
-                    room_at(app().faces.as_ptr(), app().mouse.get()),
-                ) as i32)
-                    != 0)
-            {
-                return;
-            }
-            properties(SPEC);
-            return;
+            select_one(null_mut());
         }
-    }
-    if opening_tool() {
-        let candidate = OpeningTool::active().plan_candidate(app().mouse.get(), None);
-        if candidate.wall.is_null() {
-            return;
+        if !wall_gesture() {
+            editor.end.set(editor.start.get());
         }
-        if !candidate.can_drag() {
-            if !PendingOpening::place(candidate.pending()) {
-                notice(wide_ptr!(
-                    "Choose a clear section of an unlocked wall long enough for this opening."
-                ));
-            }
-            return;
-        }
-        std::mem::drop(candidate);
-        app().start.set({
-            let value = app().mouse.get();
-            app().end.set(value);
-            value
-        });
-        app().snap_active.set(false);
-        app().drag.set(1);
+        editor.drag.set(1);
         PointerDispatch::acquire(h);
         redraw();
-        return;
     }
-    if t == WIRE {
-        app().handle.set(0);
-        wire_click(
-            app().mouse.get(),
-            (keys & 4u64) != 0u64 || (keydown(16) as i32) != 0,
-        );
-        if !app().wire_press.get().is_null() {
-            app().drag.set(DRAG_CONNECTION);
-            PointerDispatch::acquire(h);
+}
+
+/// A double click outside the wall tools selects what it hits and opens
+/// that item, or the room under the pointer.
+///
+/// # Safety
+/// Run on the editor thread. The selection is read through its live
+/// owner straight after the pick, before any dialog can retire it.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn open_double_click(editor: &App) {
+    // SAFETY: cancelling and picking borrow nothing from this frame. The
+    // inline note editor receives the address that was just resolved.
+    unsafe {
+        cancel_drag();
+        select_one(pick_frame_member(
+            editor.mouse.get(),
+            pick(editor.mouse.get()),
+        ));
+        if with_selected(|row| row.is(c"kind", c"text")) && note_inline(editor.sel.get()) {
+            return;
         }
-        return;
+        if editor.sel.get().is_null()
+            && room_specification(
+                null_mut(),
+                room_at(editor.faces.as_ptr(), editor.mouse.get()),
+            )
+        {
+            return;
+        }
+        properties(SPEC);
     }
-    if t == PLACE || t == PAINT_TOOL || t == TEXT_TOOL || t == BREAK_TOOL || t == SITE_POINT {
-        place_at(app().mouse.get());
-        return;
-    }
-    app().handle.set(0);
-    if t == SELECT_TOOL {
-        let mut hit: *mut Json = pick(app().mouse.get());
-        app().last_click.set(app().mouse.get());
-        app().have_click.set(true);
-        // Finish borrowing the selected object before capture can reenter.
-        let mut special = handle_at(app().mouse.get());
-        if special == 0 && selection_count() == 1 {
+}
+
+/// Left press with the select tool. Returns true when the press goes on
+/// to become an ordinary drag of the selection.
+///
+/// # Safety
+/// Run on the editor thread straight after the view took focus. A pick
+/// is only an address: it is compared, stored as the selection or found
+/// again in a live owner, and never read after a call that can dispatch.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+unsafe fn select_press(editor: &App, h: *mut c_void, keys: u64) -> bool {
+    let anchor = |point: V| {
+        editor.end.set(point);
+        editor.start.set(point);
+    };
+    // SAFETY: picking and grip tests read the live editor and return
+    // values or addresses. Nothing here dispatches.
+    let mut hit = unsafe { pick(editor.mouse.get()) };
+    editor.last_click.set(editor.mouse.get());
+    editor.have_click.set(true);
+    // Finish borrowing the selected object before capture can reenter.
+    let mut special = unsafe { handle_at(editor.mouse.get()) };
+    if special == 0 && selection_count() == 1 {
+        // SAFETY: the row was just found in a live owner and is used at
+        // once, before anything else runs.
+        unsafe {
             let row = with_selected(|row| row.as_ptr().cast_mut());
             if row.is_null() {
                 select_one(null_mut());
             } else {
-                special = selected_grip(row, app().mouse.get());
+                special = selected_grip(row, editor.mouse.get());
             }
         }
-        if special == GRIP_CONNECT {
-            reset_wiring();
-            app().wire_first.set({
-                let value = {
-                    let value = app().sel.get();
-                    app().wire.set(value);
-                    value
-                };
-                app().wire_press.set(value);
-                value
-            });
-            app().handle.set(GRIP_CONNECT);
-            app().drag.set(DRAG_CONNECTION);
+    }
+    if special == GRIP_CONNECT {
+        reset_wiring();
+        let source = editor.sel.get();
+        editor.wire.set(source);
+        editor.wire_press.set(source);
+        editor.wire_first.set(source);
+        editor.handle.set(GRIP_CONNECT);
+        editor.drag.set(DRAG_CONNECTION);
+        // SAFETY: the dispatch checks the editor again after capture.
+        unsafe {
             PointerDispatch::acquire(h);
             redraw();
-            return;
         }
-        if special == GRIP_CURVE_A || special == GRIP_CURVE_B {
-            let walls = PlanRef::from_raw(plan()).field(c"walls");
-            let wall = walls.resolve_child(app().sel.get());
-            let Some((row, code)) =
-                WallChain::read(walls, wall).and_then(|chain| chain.end(special == GRIP_CURVE_B))
-            else {
-                return;
+        return false;
+    }
+    if special == GRIP_CURVE_A || special == GRIP_CURVE_B {
+        let end = {
+            // SAFETY: the wall list is live and read before the selection
+            // changes. Only an address and a grip code leave this block.
+            let walls = unsafe { PlanRef::from_raw(plan()) }.field(c"walls");
+            let wall = walls.resolve_child(editor.sel.get());
+            WallChain::read(walls, wall)
+                .and_then(|chain| chain.end(special == GRIP_CURVE_B))
+                .map(|(row, code)| (walls.at(row).as_ptr().cast_mut(), code))
+        };
+        let Some((row, code)) = end else {
+            return false;
+        };
+        // SAFETY: the address was resolved from the live list above.
+        unsafe { select_one(row) };
+        special = code;
+    }
+    if special == 0 && keys & (MK_SHIFT | MK_CONTROL) != 0 {
+        editor
+            .marquee
+            .set(if keys & MK_CONTROL != 0 { 2 } else { 1 });
+        editor.drag.set(1);
+        anchor(editor.mouse.get());
+        // SAFETY: the dispatch checks the editor again after capture.
+        unsafe { PointerDispatch::acquire(h) };
+        return false;
+    }
+    if editor.copy_mode.get() != 0 && (selected(hit) || special == GRIP_MOVE) {
+        editor.drag_copy.set(true);
+        anchor(editor.mouse.get());
+        editor.drag.set(1);
+        // SAFETY: the dispatch checks the editor again after capture.
+        unsafe {
+            PointerDispatch::acquire(h);
+            redraw();
+        }
+        return false;
+    }
+    // SAFETY: the group lookup compares addresses only.
+    let on_object =
+        !hit.is_null() && hit == editor.sel.get() && unsafe { picked_group(hit) } == c"objects";
+    if special == 0 && !on_object {
+        let before = PointerDispatch::current();
+        // SAFETY: nothing is borrowed while the dimension prompt runs.
+        if unsafe { measure_click(editor.mouse.get()) } {
+            return false;
+        }
+        // A declined prompt ran a message loop. Carry on only with the
+        // same tool, view and drawing, and with a pick that still exists.
+        // SAFETY: the liveness test compares addresses only.
+        if PointerDispatch::current() != before || !unsafe { pick_is_live(editor, hit) } {
+            return false;
+        }
+    }
+    editor.handle.set(special);
+    // SAFETY: the grip ends are copied out of the live selection.
+    let grips = unsafe { with_selected(grip_ends) };
+    if let Some((grip_a, grip_b)) = grips.filter(|_| {
+        editor.handle.get() == 0 && !editor.dim_extensions.get() && selection_count() == 1
+    }) {
+        // SAFETY: reads the handle size from live preferences.
+        let reach = f64::from(unsafe { handle_radius() } + 4);
+        if dist(editor.mouse.get(), grip_a) * tool_zoom() < reach {
+            editor.handle.set(1);
+        } else if dist(editor.mouse.get(), grip_b) * tool_zoom() < reach {
+            editor.handle.set(2);
+        }
+    }
+    if editor.handle.get() == 0 && (!selected(hit) || selection_count() == 1) {
+        // SAFETY: the pick is null or live, as established above.
+        hit = unsafe { pick_frame_member(editor.mouse.get(), hit) };
+    }
+    if editor.handle.get() == 0 && (selection_count() <= 1 || !selected(hit)) && !hit.is_null() {
+        let corner = {
+            // SAFETY: both trees are live and only read. The wall leaves
+            // this block as an address.
+            let (drawing, library) = unsafe {
+                (
+                    PlanRef::from_raw(plan()),
+                    PlanRef::from_raw(scene_library().data),
+                )
             };
-            select_one(walls.at(row).as_ptr().cast_mut());
-            special = code;
-        }
-        if special == 0 && (keys & ((4 | 8) as u64)) != 0 {
-            app().marquee.set(if (keys & 8u64) != 0 { 2 } else { 1 });
-            app().drag.set(1);
-            app().start.set({
-                let value = app().mouse.get();
-                app().end.set(value);
-                value
-            });
-            PointerDispatch::acquire(h);
-            return;
-        }
-        if app().copy_mode.get() != 0 && ((selected(hit) as i32) != 0 || special == GRIP_MOVE) {
-            app().drag_copy.set(true);
-            app().start.set({
-                let value = app().mouse.get();
-                app().end.set(value);
-                value
-            });
-            app().drag.set(1);
-            PointerDispatch::acquire(h);
-            redraw();
-            return;
-        }
-        let on_object: bool = !hit.is_null()
-            && hit == app().sel.get()
-            && strcmp(entity_group(plan(), hit), c"objects".as_ptr().cast_mut()) == 0;
-        if special == 0 && !on_object && (measure_click(app().mouse.get()) as i32) != 0 {
-            return;
-        }
-        app().handle.set(special);
-        let grips = with_selected(grip_ends);
-        if let Some((grip_a, grip_b)) = grips.filter(|_| {
-            app().handle.get() == 0 && !app().dim_extensions.get() && selection_count() == 1
-        }) {
-            if (dist(app().mouse.get(), grip_a) * tool_zoom() < ((handle_radius() + 4) as f64)) {
-                app().handle.set(1);
-            } else if (dist(app().mouse.get(), grip_b) * tool_zoom()
-                < ((handle_radius() + 4) as f64))
-            {
-                app().handle.set(2);
-            }
-        }
-        if app().handle.get() == 0 && (!selected(hit) || selection_count() == 1) {
-            hit = pick_frame_member(app().mouse.get(), hit);
-        }
-        if app().handle.get() == 0 && (selection_count() <= 1 || !selected(hit)) && !hit.is_null() {
-            if let Some((wall, corner)) = wall_corner(
-                PlanRef::from_raw(plan()),
-                PlanRef::from_raw(scene_library().data),
-                app().level.get(),
+            wall_corner(
+                drawing,
+                library,
+                editor.level.get(),
                 hit,
-                app().mouse.get(),
+                editor.mouse.get(),
                 tool_zoom(),
-            ) {
-                hit = wall.as_ptr().cast_mut();
-                select_one(hit);
-                app().handle.set(corner);
-            }
+            )
+            .map(|(wall, corner)| (wall.as_ptr().cast_mut(), corner))
+        };
+        if let Some((wall, corner)) = corner {
+            hit = wall;
+            // SAFETY: the address was resolved from the live list above.
+            unsafe { select_one(hit) };
+            editor.handle.set(corner);
         }
-        if app().handle.get() == 0
+    }
+    // SAFETY: the room label test and the selection take the pick as an
+    // address and find its row themselves.
+    unsafe {
+        if editor.handle.get() == 0
             && (hit.is_null()
-                || (strcmp(entity_group(plan(), hit), c"roomTags".as_ptr().cast_mut()) == 0
-                    && !hit_room_label(hit, app().mouse.get())))
+                || (picked_group(hit) == c"roomTags" && !hit_room_label(hit, editor.mouse.get())))
         {
-            app().marquee.set(3);
-        } else if app().handle.get() == 0 && (!selected(hit) || selection_count() == 1) {
+            editor.marquee.set(3);
+        } else if editor.handle.get() == 0 && (!selected(hit) || selection_count() == 1) {
             select_one(hit);
         }
-        if app().handle.get() == 0 && !get(hit, c"curve".as_ptr().cast_mut()).is_null() {
-            select_curve(hit);
-        }
-        if app().handle.get() == 0
-            && !hit.is_null()
-            && hit == get(plan(), c"foundation".as_ptr().cast_mut())
-            && selection_count() == 1
-        {
+    }
+    // SAFETY: the drawing is live. The pick is looked up in the wall list
+    // and the foundation is compared by address. Neither view is kept.
+    let (curved, foundation) = unsafe {
+        let drawing = PlanRef::from_raw(plan());
+        (
+            drawing.field(c"walls").resolve_child(hit).has(c"curve"),
+            drawing.field(c"foundation").as_ptr().cast_mut(),
+        )
+    };
+    if editor.handle.get() == 0 && curved {
+        // SAFETY: selecting the curve resolves the wall again by address.
+        unsafe { select_curve(hit) };
+    }
+    if editor.handle.get() == 0 && !hit.is_null() && hit == foundation && selection_count() == 1 {
+        // SAFETY: both refresh with nothing borrowed.
+        unsafe {
             update_ui();
             redraw();
-            return;
         }
-        if selection_count() == 1 && !get(app().sel.get(), c"speed".as_ptr().cast_mut()).is_null() {
-            let pts: *mut Json = get(app().sel.get(), c"points".as_ptr().cast_mut());
-            let mut best: f64 = f64::INFINITY;
-            {
-                let mut i: i32 = 0;
-                while i < count(pts) {
-                    {
-                        let gap: f64 = dist(xy(at(pts, i)), app().mouse.get());
-                        if gap < best {
-                            best = gap;
-                            app().picked_frame.set(i);
-                        }
-                    }
-                    i += 1;
+        return false;
+    }
+    if selection_count() == 1 {
+        let mouse = editor.mouse.get();
+        // SAFETY: the selected path is found in its live owner and only
+        // an index leaves the read.
+        let frame = unsafe {
+            with_selected(|row| {
+                if row.has(c"speed") {
+                    nearest_point(row.field(c"points"), mouse)
+                } else {
+                    None
                 }
-            }
+            })
+        };
+        if let Some(index) = frame {
+            editor.picked_frame.set(index);
         }
-        app().start.set(app().mouse.get());
+    }
+    editor.start.set(editor.mouse.get());
+    // SAFETY: both refresh with nothing borrowed.
+    unsafe {
         update_ui();
         redraw();
-    } else if wall_gesture() {
-        start_wall_press(false);
-    } else if app().variant.get() == WALL_REGION {
-        app().snap_active.set(false);
-        app().start.set(app().mouse.get());
-        select_one(null_mut::<Json>());
-    } else {
-        if t == STAIR {
-            app()
-                .drag_ctrl
-                .set((keys & 8u64) != 0u64 || (keydown(17) as i32) != 0);
-        }
-        app().start.set(snap_position(
-            app().mouse.get(),
-            false,
-            (keys & 8u64) != 0 || (keydown(17) as i32) != 0,
-            keydown(83),
-            (keys & 4u64) != 0 || (keydown(16) as i32) != 0,
-        ));
-        select_one(null_mut::<Json>());
     }
-    if !wall_gesture() {
-        app().end.set(app().start.get());
-    }
-    app().drag.set(1);
-    PointerDispatch::acquire(h);
-    redraw();
+    true
 }
 
 #[cfg(test)]
@@ -6513,5 +6752,314 @@ mod snap_tests {
         assert_eq!(snap.best.x, 1.0);
         assert!(!snap_import(&mut snap, e, false, &mut left));
         assert_eq!(left, 0);
+    }
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    /// One thread can run several cases, so each starts from known state.
+    fn plan_editor() -> std::rc::Rc<App> {
+        let editor = app();
+        editor.clear_selection();
+        editor.view.set(PLAN_VIEW);
+        editor.tool.set(SELECT_TOOL);
+        editor.variant.set(0);
+        editor.edit_mode.set(0);
+        editor.handle.set(0);
+        editor.drag.set(0);
+        editor.press_button.set(0);
+        editor.chorded.set(false);
+        editor.chain.set(false);
+        editor.printing.set(false);
+        editor.dpi.set(96);
+        editor.zoom.set(1.0);
+        editor.center.set(V::default());
+        editor.start.set(V::default());
+        editor.width.set(0);
+        editor.height.set(0);
+        editor.level.set(0);
+        editor.wheel_tick.set(0);
+        editor.zoom_count.set(0);
+        editor
+    }
+
+    #[test]
+    fn a_move_with_no_button_is_not_a_chord() {
+        let plain = PointerInput::decode(WM_MOUSEMOVE, 0);
+        assert_eq!(
+            (plain.button, plain.buttons, plain.down, plain.up),
+            (MK_LBUTTON, 0, false, false)
+        );
+        assert!(!plain.chord());
+        let modified = PointerInput::decode(WM_MOUSEMOVE, MK_SHIFT | MK_CONTROL);
+        assert_eq!(modified.buttons, 0);
+        assert!(modified.shift() && modified.ctrl() && !modified.chord());
+    }
+
+    #[test]
+    fn a_press_counts_its_own_button_and_chords_match_the_wrapping_test() {
+        let right = PointerInput::decode(WM_RBUTTONDOWN, 0);
+        assert_eq!((right.button, right.buttons), (MK_RBUTTON, MK_RBUTTON));
+        assert!(right.down && !right.up && !right.chord());
+        assert!(PointerInput::decode(WM_RBUTTONDOWN, u64::from(MK_LBUTTON)).chord());
+        let double = PointerInput::decode(WM_LBUTTONDBLCLK, 0);
+        assert!(double.down && double.button == MK_LBUTTON);
+        let middle = PointerInput::decode(WM_MBUTTONUP, 0);
+        assert_eq!((middle.button, middle.buttons), (MK_MBUTTON, 0));
+        assert!(middle.up && !middle.down && !middle.chord());
+        // A release build wrapped the subtraction. Every state must agree
+        // with that result, including no buttons at all.
+        for keys in 0..32u64 {
+            for msg in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_RBUTTONUP, WM_MBUTTONDOWN] {
+                let input = PointerInput::decode(msg, keys);
+                let wrapped = input.buttons & input.buttons.wrapping_sub(1) != 0;
+                assert_eq!(input.chord(), wrapped, "message {msg} keys {keys}");
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_detents_are_signed_and_ignore_the_key_bits() {
+        let forward = wheel_factor(120 << 16 | MK_CONTROL);
+        assert!((forward - 1.15).abs() < 1e-12);
+        let back = wheel_factor(u64::from(-120i16 as u16) << 16);
+        assert!((back * 1.15 - 1.0).abs() < 1e-12);
+        assert_eq!(wheel_factor(MK_SHIFT), 1.0);
+        // Only the high word of the low half carries the rotation.
+        assert_eq!(wheel_factor(1 << 32 | 240 << 16), wheel_factor(240 << 16));
+    }
+
+    #[test]
+    fn a_zoom_box_fits_and_a_click_doubles_within_the_limits() {
+        assert_eq!(
+            region_zoom(v(3.0, 100.0), 1.0, 1.5, 800, 600),
+            RegionZoom::Closer(3.0)
+        );
+        assert_eq!(
+            region_zoom(v(-200.0, 1.0), 4.0, 60.0, 800, 600),
+            RegionZoom::Closer(80.0)
+        );
+        // The same box is large enough once it spans six pixels.
+        assert_eq!(
+            region_zoom(v(-200.0, 2.0), 4.0, 60.0, 800, 600),
+            RegionZoom::Fit(4.0)
+        );
+        assert_eq!(
+            region_zoom(v(-200.0, 100.0), 1.0, 1.5, 800, 600),
+            RegionZoom::Fit(4.0)
+        );
+    }
+
+    #[test]
+    fn only_a_short_drag_of_a_drawing_tool_selects() {
+        assert!(short_drag_selects(PLACE, 0, false, 0.25));
+        assert!(!short_drag_selects(PLACE, 0, false, 0.5));
+        assert!(!short_drag_selects(PLACE, 0, true, 0.25));
+        assert!(!short_drag_selects(SELECT_TOOL, 0, false, 0.0));
+        assert!(!short_drag_selects(STAIR, 0, false, 0.0));
+        for variant in [COUNTER_DRAW, SPLASH_DRAW, WALL_REGION, LINE_TOOL, CAM_WALL] {
+            assert!(!short_drag_selects(PLACE, variant, false, 0.0));
+        }
+        assert!(!short_drag_selects(PLACE, 0, false, f64::NAN));
+    }
+
+    #[test]
+    fn the_first_of_two_equally_near_path_points_is_picked() {
+        let path =
+            json::Owned::from_bytes(br#"{"points":[{"x":9},{"x":-2},{"x":2},{"x":2,"y":0}]}"#)
+                .unwrap();
+        let points = path.view().field(c"points");
+        assert_eq!(nearest_point(points, V::default()), Some(1));
+        assert_eq!(nearest_point(points, v(8.0, 0.0)), Some(0));
+        assert_eq!(nearest_point(PlanRef::empty(), V::default()), None);
+    }
+
+    #[test]
+    fn a_plain_move_ends_a_chord_and_starts_no_gesture() {
+        let editor = plan_editor();
+        editor.chorded.set(true);
+        editor.center.set(v(5.0, -3.0));
+        // SAFETY: this thread's editor has no document or windows, and
+        // the message returns before any tool handler runs.
+        unsafe { process_pointer(WM_MOUSEMOVE, 0, 0) };
+        assert!(!editor.chorded.get());
+        assert_eq!((editor.drag.get(), editor.press_button.get()), (0, 0));
+        let mouse = editor.mouse.get();
+        assert_eq!((mouse.x, mouse.y), (5.0, -3.0));
+
+        // The chord lasts while a button is still held.
+        editor.chorded.set(true);
+        let held = tagPOINT { x: -20, y: 7 }.message_bits();
+        // SAFETY: as above.
+        unsafe { process_pointer(WM_MOUSEMOVE, u64::from(MK_LBUTTON), held) };
+        assert!(editor.chorded.get());
+        assert_eq!(editor.drag.get(), 0);
+        let mouse = editor.mouse.get();
+        assert_eq!((mouse.x, mouse.y), (-15.0, 4.0));
+        editor.chorded.set(false);
+    }
+
+    #[test]
+    fn the_wheel_zooms_the_plan_about_the_pointer_and_records_history() {
+        let editor = plan_editor();
+        // SAFETY: with no window the cursor conversion fails harmlessly
+        // and the redraw request has nothing to invalidate.
+        unsafe { process_pointer(WM_MOUSEWHEEL, 120 << 16, 0) };
+        assert!((editor.zoom.get() - 1.15).abs() < 1e-12);
+        let center = editor.center.get();
+        assert_eq!((center.x, center.y), (0.0, 0.0));
+        assert_eq!(editor.zoom_entries().len(), 1);
+        assert_ne!(editor.wheel_tick.get(), 0);
+        assert_eq!(editor.drag.get(), 0);
+        editor.zoom.set(1.0);
+        editor.zoom_count.set(0);
+        editor.wheel_tick.set(0);
+    }
+}
+
+#[cfg(test)]
+mod snap_scene_tests {
+    use super::*;
+
+    fn drawing_editor(tool: i32) -> std::rc::Rc<App> {
+        let editor = app();
+        editor.clear_selection();
+        editor.tool.set(tool);
+        editor.variant.set(0);
+        editor.edit_mode.set(0);
+        editor.handle.set(0);
+        editor.printing.set(false);
+        editor.dpi.set(96);
+        editor.zoom.set(1.0);
+        editor.start.set(V::default());
+        editor.level.set(0);
+        editor
+    }
+
+    fn scene<'a>(editor: &'a App, plan: &'a json::Owned) -> SnapScene<'a> {
+        SnapScene {
+            editor,
+            plan: plan.view(),
+            lib: PlanRef::empty(),
+            prefs: PlanRef::empty(),
+            points: PlanRef::empty(),
+            selection: PlanRef::empty(),
+        }
+    }
+
+    fn at(point: V) -> SnapRequest {
+        SnapRequest {
+            point,
+            drawing: false,
+            ctrl: false,
+            suspend: false,
+            shift: false,
+        }
+    }
+
+    fn search(scene: &SnapScene<'_>, request: SnapRequest) -> SnapOutcome {
+        snap_search(
+            scene,
+            request,
+            |_, _| None,
+            |terrain| terrain.field(c"perimeter"),
+        )
+    }
+
+    #[test]
+    fn walls_are_offered_in_plan_order_and_an_equal_later_end_never_wins() {
+        let plan = json::Owned::from_bytes(
+            br#"{"levels":[{"id":"L1"},{"id":"L2"}],"walls":[
+            {"id":"w1","levelId":"L1","thickness":6,"a":{"x":10,"y":0},"b":{"x":10,"y":50}},
+            {"id":"w2","levelId":"L1","thickness":6,"a":{"x":-10,"y":0},"b":{"x":-10,"y":50}},
+            {"id":"w3","levelId":"L2","thickness":6,"a":{"x":1,"y":0},"b":{"x":1,"y":50}}]}"#,
+        )
+        .unwrap();
+        let editor = drawing_editor(PLACE);
+        let found = search(&scene(&editor, &plan), at(V::default()));
+        assert_eq!((found.point.x, found.point.y), (10.0, 0.0));
+        assert_eq!((found.kind, found.active), (SNAP_END, true));
+        assert_eq!(found.marker.map(|m| (m.x, m.y)), Some((10.0, 0.0)));
+
+        // The select tool never snaps an item to itself. The selection is
+        // only compared by address.
+        editor.tool.set(SELECT_TOOL);
+        let first = plan.view().field(c"walls").at(0).as_ptr().cast_mut();
+        editor.sel.set(first);
+        let other = search(&scene(&editor, &plan), at(V::default()));
+        assert_eq!((other.point.x, other.point.y), (-10.0, 0.0));
+        editor.clear_selection();
+    }
+
+    #[test]
+    fn hosted_openings_and_objects_snap_only_on_the_active_floor() {
+        let plan = json::Owned::from_bytes(
+            br#"{"levels":[{"id":"L1"},{"id":"L2"}],
+            "walls":[{"id":"w","levelId":"L1","thickness":6,"a":{"x":0,"y":100},"b":{"x":100,"y":100}}],
+            "openings":[{"id":"o","wallId":"w","offset":40,"width":30}],
+            "objects":[
+            {"id":"t","levelId":"L1","x":200,"y":200,"width":20,"depth":10,"rotation":0},
+            {"id":"u","levelId":"L2","x":300.5,"y":300.5,"width":20,"depth":10}]}"#,
+        )
+        .unwrap();
+        let editor = drawing_editor(PLACE);
+        let view = scene(&editor, &plan);
+        // An opening has no position of its own. Its host wall supplies
+        // the floor, the center and the footprint.
+        let opening = search(&view, at(v(40.0, 100.5)));
+        assert_eq!((opening.point.x, opening.point.y), (40.0, 100.0));
+        assert_eq!(opening.kind, SNAP_CENTER);
+        let object = search(&view, at(v(200.4, 200.0)));
+        assert_eq!((object.point.x, object.point.y), (200.0, 200.0));
+        assert_eq!(object.kind, SNAP_CENTER);
+        let upstairs = search(&view, at(v(300.4, 300.4)));
+        assert_eq!((upstairs.point.x, upstairs.point.y), (300.0, 300.0));
+        assert!(!upstairs.active);
+    }
+
+    #[test]
+    fn early_exits_report_no_marker_and_a_plane_edge_reports_its_own() {
+        let plan = json::Owned::from_bytes(br#"{"levels":[{"id":"L1"}]}"#).unwrap();
+        let editor = drawing_editor(PLACE);
+        let view = scene(&editor, &plan);
+        let free = search(
+            &view,
+            SnapRequest {
+                ctrl: true,
+                ..at(v(3.4, 7.6))
+            },
+        );
+        assert_eq!((free.point.x, free.point.y), (3.4, 7.6));
+        assert!(free.marker.is_none() && !free.active);
+
+        editor.variant.set(ROOF_PLANE);
+        let edge = snap_search(
+            &view,
+            at(v(3.4, 7.6)),
+            |_, ceiling| (!ceiling).then_some(v(7.0, 8.0)),
+            |terrain| terrain,
+        );
+        assert_eq!((edge.point.x, edge.point.y), (7.0, 8.0));
+        assert_eq!(edge.marker.map(|m| (m.x, m.y)), Some((7.0, 8.0)));
+        assert!(edge.active);
+        editor.variant.set(0);
+    }
+
+    #[test]
+    fn a_retired_selection_is_compared_but_never_read() {
+        let editor = drawing_editor(SELECT_TOOL);
+        editor.handle.set(1);
+        editor.sel.set(std::ptr::dangling_mut());
+        // SAFETY: this thread's editor has no drawing. The selection is an
+        // invalid address on purpose, which the query may only compare.
+        let q = unsafe { snap_position(v(3.4, 7.6), false, false, false, false) };
+        assert_eq!((q.x, q.y), (3.0, 8.0));
+        let marker = editor.snapped.get();
+        assert_eq!((marker.x, marker.y), (3.0, 8.0));
+        assert!(!editor.snap_active.get());
+        editor.clear_selection();
+        editor.handle.set(0);
     }
 }

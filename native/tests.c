@@ -299,6 +299,28 @@ static DWORD WINAPI second_editor_thread(void *unused) {
     mirrors_reset();
     effects_reset();
     drop(d.plan);
+    V pos = (V){12.5, -7.25}, snapped = snap_position(pos, true, false, false, false);
+    if (snapped.x != pos.x || snapped.y != pos.y)
+        return 1;
+    V3 ray_pos = {0}, ray_dir = {0}, surface_hit = {0};
+    wchar_t summary[512] = {L'!'};
+    Json *opts = node(OBJECT), *cam = node(OBJECT);
+    if (!opts || !cam) {
+        drop(opts);
+        drop(cam);
+        return 1;
+    }
+    bool rejected = preview_trace(opts, cam, 1000) || trace_samples() != 0 ||
+                    save_live_preview(L"offthread_preview.png", opts) ||
+                    view_ray((V){10, 10}, &ray_pos, &ray_dir) ||
+                    walk_surface((V3){0, 1, 0}, (V3){0, -1, 0}, &surface_hit) ||
+                    model_selection(10, 10, false) || write_ifc(NULL) ||
+                    save_ifc(L"offthread_export.ifc", opts, summary) || summary[0] != L'!' ||
+                    export_ifc();
+    drop(opts);
+    drop(cam);
+    if (rejected)
+        return 1;
     process_pointer(WM_MOUSEMOVE, 0, 0);
     return selected(NULL) || camera_placement(SELECT_TOOL) || opening_tool() || cad_drawing() ||
            note_sketch() || walker_view() || paint_preview() || trace_progress() || shortcut_context();

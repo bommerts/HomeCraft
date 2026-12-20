@@ -92,6 +92,30 @@ struct Lens {
     ortho: bool,
 }
 
+/// The size of an image with at least one pixel, whose whole buffer can be
+/// addressed. Buffers and copies take their lengths from here.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct ImageSize {
+    width: i32,
+    height: i32,
+    pixels: usize,
+}
+impl ImageSize {
+    fn new(width: i32, height: i32) -> Option<Self> {
+        let pixels = gl::pixel_count(width, height)?;
+        Some(Self {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    /// Columns and rows. Neither is zero.
+    fn sides(self) -> (usize, usize) {
+        (self.width as usize, self.height as usize)
+    }
+}
+
 /// Progress and cancellation, shared by the interface and every worker.
 #[derive(Default)]
 struct Control {
@@ -290,13 +314,25 @@ struct Job {
     render: Owned,
     ground: Option<RenderTerrain>,
 }
-// SAFETY: all mutable trees, terrain (including its caches), material
-// buffers and sky are private to the job. No HWND or graphics context
-// crosses threads. The only shared inputs are atomics and the frozen
-// catalog, which the desktop keeps until all its render workers are joined.
+// SAFETY: a job moves whole, and only one thread uses it at a time. These
+// are the fields that are not Send by themselves:
+// - options, walk, model, camera and render are detached trees with no
+//   other owner. Nothing in the editor points into them.
+// - data.book owns its images. Its finishes name rows of the job's own
+//   model or of the frozen catalog.
+// - data.sky keeps its picture in an Arc of immutable data. The native
+//   image fields of its header stay null.
+// - ground holds the only count of its terrain, including the caches.
+// - inputs.library names the frozen catalog. Nobody writes to it, and the
+//   desktop keeps it until all render workers are joined.
+// No window, graphics context or editor state is reachable from a job.
+// Job is deliberately not Sync. Tracing helpers borrow TraceMaps instead.
 unsafe impl Send for Job {}
 
 impl Job {
+    /// Copy the view, light settings and terrain that go with the model.
+    /// Nothing here dispatches messages, so they all describe one moment.
+    ///
     /// # Safety
     /// Create on the editor thread with a live catalog and preferences.
     /// The desktop must join workers before releasing its catalog.
@@ -1344,7 +1380,11 @@ fn denoise(job: &mut Job) {
     let width = set.width as usize;
     let size = width * frame.rows as usize;
     if frame.filtered.is_empty() {
-        frame.filtered = vec![0; width * frame.capacity_rows as usize];
+        // Without room for a second image, this one is left unsmoothed.
+        let Some(filtered) = zero_buffer(frame.pixels.len()) else {
+            return;
+        };
+        frame.filtered = filtered;
     }
     smooth_surfaces(
         width,
@@ -1505,11 +1545,13 @@ unsafe extern "C" fn closest_model(data: *mut c_void, a: V3, b: V3, c: V3, rgb: 
     }
 }
 
+/// Finds nothing off the editor thread.
+///
 /// # Safety
 /// The drawing, active scene and library must be live for the synchronous
 /// triangle pass. No references to the ray or book escape that pass.
 pub(crate) unsafe fn walk_target(start: V3, direction: V3) -> Option<V3> {
-    if dot3(direction, direction) < 1e-10 {
+    if !editor_available() || dot3(direction, direction) < 1e-10 {
         return None;
     }
     let mut pick = PointerRay {
@@ -1576,9 +1618,14 @@ fn ray_for_pixel(camera: PlanRef<'_>, width: i32, height: i32, pixel: V) -> Opti
     Some((ray.origin, ray.dir))
 }
 
+/// There is no ray in a plan view, or off the editor thread.
+///
 /// # Safety
-/// Call on the editor thread with a live drawing and lens.
+/// On the editor thread, the drawing and lens must be live.
 pub(crate) unsafe fn camera_ray(pixel: V) -> Option<(V3, V3)> {
+    if !editor_available() {
+        return None;
+    }
     let (width, height) = (app().width.get(), app().height.get());
     if width <= 0 || height <= 0 || app().view.get() == PLAN_VIEW {
         return None;
@@ -1755,8 +1802,15 @@ pub unsafe extern "C" fn view_surface(x: i32, y: i32, picked: *mut PaintHit) -> 
     true
 }
 
+/// Selects nothing off the editor thread.
+///
+/// # Safety
+/// On the editor thread, the drawing, lens and catalog must be live.
 #[no_mangle]
 pub unsafe extern "C" fn model_selection(x: i32, y: i32, extend: bool) -> bool {
+    if !editor_available() {
+        return false;
+    }
     let mut o: *mut Json = room_card_hit(x, y);
     let mut hit = PaintHit::default();
     if o.is_null() {
@@ -1802,7 +1856,15 @@ fn walk_pose(job: &Job, route: &mut Playback, fraction: f64) -> Lens {
     )
 }
 
-unsafe fn trace_settings(job: &mut Job, options: PlanRef<'_>) {
+/// Copy the settings into the job and load its sky. Decoding the picture
+/// can dispatch messages, so the editor is only read before that, and the
+/// options must be the caller's own copy.
+///
+/// # Safety
+/// Call on the editor thread with a live drawing.
+unsafe fn trace_settings(job: &mut Job, options: &Owned) {
+    let options = options.view();
+    let distance = app().distance.get();
     job.render = options.duplicate().unwrap_or_else(Owned::empty_object);
     unsafe { apply_display_slices(job.render.view(), job.camera.edit()) };
     let eye = vector3(job.camera.view().field(c"position"));
@@ -1819,11 +1881,7 @@ unsafe fn trace_settings(job: &mut Job, options: PlanRef<'_>) {
     job.data.sky = request.load();
     apply_lighting(job, options);
     if !job.camera.view().is(c"kind", c"orthographic") {
-        job.data.set.near_clip = near_clip(
-            job.view == WALK_VIEW,
-            app().distance.get(),
-            job.camera.view(),
-        );
+        job.data.set.near_clip = near_clip(job.view == WALK_VIEW, distance, job.camera.view());
     }
 }
 
@@ -1951,8 +2009,8 @@ unsafe fn trace_scene(job: &mut Job, eye: V3, walk: bool, movie: bool) -> Option
     } else {
         set.height
     };
-    let capacity = (set.width as usize) * (frame.capacity_rows as usize);
-    frame.pixels = vec![0; capacity];
+    let capacity = ImageSize::new(set.width, frame.capacity_rows)?.pixels;
+    frame.pixels = zero_buffer(capacity)?;
     if !movie && (set.samples > 1 || live) && set.bounces != 0 && job.denoising {
         // Without room for surface numbers, the image is only left unsmoothed.
         frame.surfaces = zero_buffer(capacity);
@@ -2195,8 +2253,7 @@ unsafe fn draw_sequence(job: &mut Job) -> bool {
 struct PreviewImage {
     control: Arc<Control>,
     front: RwLock<Arc<[u32]>>,
-    width: i32,
-    height: i32,
+    size: ImageSize,
     limit: i32,
     view: i32,
     level: i32,
@@ -2207,23 +2264,31 @@ impl PreviewImage {
         self.control.published.load(Ordering::Acquire)
     }
 
+    /// The newest whole image and the number of samples in it, or nothing
+    /// before the first sample. The count changes only under the write lock,
+    /// so the two always belong together.
+    ///
     /// Never keep the read lock across a call to OpenGL. The driver can
     /// dispatch a stop request that joins a worker waiting to publish.
-    fn snapshot(&self) -> Arc<[u32]> {
-        Arc::clone(&self.front.read().unwrap_or_else(PoisonError::into_inner))
+    fn latest(&self) -> Option<(Arc<[u32]>, i32)> {
+        let front = self.front.read().unwrap_or_else(PoisonError::into_inner);
+        let samples = self.published();
+        (samples > 0).then(|| (Arc::clone(&front), samples))
     }
 
-    /// Replace the visible image and count the sample as published.
-    fn publish(&self, pixels: &[u32], samples: i32) {
+    /// Replace the visible image and count the sample as published. An image
+    /// of another size changes nothing and returns false.
+    fn publish(&self, pixels: &[u32], samples: i32) -> bool {
         let mut front = self.front.write().unwrap_or_else(PoisonError::into_inner);
         if pixels.len() != front.len() {
-            return;
+            return false;
         }
         for (shown, &pixel) in Arc::make_mut(&mut front).iter_mut().zip(pixels) {
             *shown = 0xff000000 | swap_channels(pixel);
         }
         // Still under the lock, so a reader never sees the count without its image.
         self.control.published.store(samples, Ordering::SeqCst);
+        true
     }
 }
 
@@ -2242,6 +2307,11 @@ impl LivePreview {
     fn finish(&mut self) -> Option<Box<Job>> {
         self.worker.take()?.join().ok()
     }
+
+    /// No more samples will be published, for whatever reason.
+    fn ended(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+    }
 }
 impl Drop for LivePreview {
     fn drop(&mut self) {
@@ -2250,22 +2320,125 @@ impl Drop for LivePreview {
     }
 }
 
-struct LiveState {
-    preview: Option<LivePreview>,
+/// One request for a live preview, from the first frame that asks for it
+/// until the view changes or the preview stops. The id is never reused, so
+/// restarting the same view at the same tick is still a different run.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct PreviewRun {
+    id: u64,
     signature: u64,
     moved: u64,
+}
+
+struct LiveState {
+    issued: u64,
+    run: Option<PreviewRun>,
+    /// Cancels the scene being loaded, which may be for an earlier run.
+    building: Option<Arc<Control>>,
+    /// The current run could not start, and is not tried again.
+    failed: bool,
+    preview: Option<LivePreview>,
+    /// The sample count when the timer last refreshed the window.
     sample: i32,
+}
+impl LiveState {
+    /// End the run and cancel any scene still loading. Returns whether
+    /// there was a run. Dropping the preview joins its worker, so release
+    /// the borrow of this state first.
+    #[must_use]
+    fn end(&mut self) -> (bool, Option<LivePreview>) {
+        if let Some(control) = &self.building {
+            control.stop();
+        }
+        self.failed = false;
+        self.sample = 0;
+        (self.run.take().is_some(), self.preview.take())
+    }
 }
 // A worker only receives the Arc<PreviewImage>. The state of the desktop
 // and responsibility for joining a worker stay on the thread that started it.
 thread_local! {
     static LIVE: RefCell<LiveState> = const {RefCell::new(LiveState {
-        preview: None, signature: 0, moved: 0, sample: 0,
+        issued: 0, run: None, building: None, failed: false, preview: None, sample: 0,
     })};
+    /// Set while a single picture is traced for a printer or an image.
+    static SINGLE: Cell<bool> = const { Cell::new(false) };
 }
 
 fn live_image() -> Option<Arc<PreviewImage>> {
     LIVE.with_borrow(|state| state.preview.as_ref().map(|p| Arc::clone(&p.image)))
+}
+
+fn current_run(run: PreviewRun) -> bool {
+    LIVE.with_borrow(|state| state.run == Some(run))
+}
+
+/// Replace whatever is running with a run that waits for the view to settle.
+fn restart_preview(signature: u64, moved: u64) -> PreviewRun {
+    let (run, old) = LIVE.with_borrow_mut(|state| {
+        let (_, old) = state.end();
+        state.issued += 1;
+        let run = PreviewRun {
+            id: state.issued,
+            signature,
+            moved,
+        };
+        state.run = Some(run);
+        (run, old)
+    });
+    // Join the old worker only after the borrow ends.
+    core::mem::drop(old);
+    run
+}
+
+/// The one scene being loaded for the live preview on this thread. Loading
+/// can dispatch messages. Until this is dropped, however loading ends, no
+/// nested frame can start a second scene, and commands that edit or close
+/// the drawing are held back.
+struct PreviewBuild {
+    control: Arc<Control>,
+    _busy: EditorGuard,
+}
+impl PreviewBuild {
+    fn enter(run: PreviewRun) -> Option<Self> {
+        let control = LIVE.with_borrow_mut(|state| {
+            let free = state.building.is_none() && state.preview.is_none() && !state.failed;
+            (free && state.run == Some(run))
+                .then(|| Arc::clone(state.building.insert(Arc::default())))
+        })?;
+        Some(Self {
+            control,
+            _busy: EditorGuard::enter(),
+        })
+    }
+}
+impl Drop for PreviewBuild {
+    fn drop(&mut self) {
+        LIVE.with_borrow_mut(|state| state.building = None);
+    }
+}
+
+/// Load a scene for the run, and keep it only if the same run is still
+/// current afterwards. Returns true if that run failed to start, so that it
+/// no longer needs its timer.
+fn start_preview(run: PreviewRun, load: impl FnOnce(Arc<Control>) -> Option<LivePreview>) -> bool {
+    let Some(build) = PreviewBuild::enter(run) else {
+        return false;
+    };
+    let mut preview = load(Arc::clone(&build.control));
+    core::mem::drop(build);
+    let failed = LIVE.with_borrow_mut(|state| {
+        if state.run != Some(run) {
+            return false;
+        }
+        core::mem::swap(&mut state.preview, &mut preview);
+        state.failed = state.preview.is_none();
+        state.failed
+    });
+    // This is empty unless a message replaced the run while its scene was
+    // loading. Cancel and join that worker only after the borrow ends.
+    core::mem::drop(preview);
+    failed
 }
 
 /// # Safety
@@ -2286,83 +2459,130 @@ unsafe fn progressive(job: &mut Job, image: &PreviewImage) {
         if job.control.canceled() {
             return;
         }
-        image.publish(&job.frame.pixels, sample + 1);
+        if !image.publish(&job.frame.pixels, sample + 1) {
+            return;
+        }
     }
 }
 
+/// Stop the live preview and wait for its worker. A scene still being
+/// loaded further up the stack is canceled, and its loader drops it.
+/// Does nothing off the editor thread.
+///
+/// # Safety
+/// On the editor thread, the main window must be live or null.
 #[no_mangle]
 pub unsafe extern "C" fn preview_stop() {
     if !editor_available() {
         return;
     }
-    let (preview, was_running) = LIVE.with_borrow_mut(|state| {
-        let running = state.signature != 0 || state.preview.is_some();
-        state.signature = 0;
-        state.moved = 0;
-        state.sample = 0;
-        (state.preview.take(), running)
-    });
-    if !was_running {
-        return;
-    }
-    if !app().main.get().is_null() {
-        KillTimer(app().main.get(), 7);
+    let (running, preview) = LIVE.with_borrow_mut(LiveState::end);
+    if running {
+        unsafe { stop_timer() };
     }
     core::mem::drop(preview);
 }
 
-unsafe fn begin_preview(o: *mut Json, camera: *mut Json, single: bool) -> Option<LivePreview> {
-    let scale = fmin(
-        1.0,
-        ((if single { 4194304.0 } else { 1600000.0 })
-            / ((app().width.get() as f64) * (app().height.get() as f64)))
-            .sqrt(),
-    );
-    let width = fmax(1.0, ((app().width.get() as f64) * scale).round()) as i32;
-    let height = fmax(1.0, ((app().height.get() as f64) * scale).round()) as i32;
-    let bounces = clamp(num(o, c"ptBounces".as_ptr().cast_mut()), 1.0, 20.0) as i32;
-    // Every early return below drops the job, which frees whatever it has so far.
-    let mut job = Job::new(
-        TraceSettings::new(R_PBR, width, height, 1, bounces),
-        PlanRef::from_raw(plan()).duplicate()?,
-        PlanRef::from_raw(camera).duplicate()?,
-    );
+/// # Safety
+/// Call on the editor thread. Its main window must be live or null.
+unsafe fn stop_timer() {
+    let window = app().main.get();
+    if !window.is_null() {
+        unsafe { KillTimer(window, 7) };
+    }
+}
+
+/// The size to trace for a window. A live preview is kept small enough to
+/// refresh quickly. A single picture has more detail.
+fn preview_size(window: ImageSize, single: bool) -> Option<ImageSize> {
+    let limit = if single { 4194304.0 } else { 1600000.0 };
+    let (width, height) = (f64::from(window.width), f64::from(window.height));
+    let scale = fmin(1.0, (limit / (width * height)).sqrt());
+    ImageSize::new(
+        fmax(1.0, (width * scale).round()) as i32,
+        fmax(1.0, (height * scale).round()) as i32,
+    )
+}
+
+/// Settings and camera copied from the native caller, who may release or
+/// change the originals while the scene is loading.
+struct PreviewInputs {
+    window: ImageSize,
+    options: Owned,
+    camera: Owned,
+}
+impl PreviewInputs {
+    /// # Safety
+    /// Both trees must be readable or null for this call.
+    unsafe fn copy(window: ImageSize, o: *mut Json, camera: *mut Json) -> Option<Self> {
+        Some(Self {
+            window,
+            options: unsafe { PlanRef::from_raw(o) }.duplicate()?,
+            camera: unsafe { PlanRef::from_raw(camera) }.duplicate()?,
+        })
+    }
+}
+
+/// Collect a scene and start tracing it. Every early return drops the job,
+/// which frees whatever it has so far.
+///
+/// # Safety
+/// Call on the editor thread with a live drawing, preferences and catalog.
+unsafe fn begin_preview(
+    inputs: PreviewInputs,
+    single: bool,
+    control: Arc<Control>,
+) -> Option<LivePreview> {
+    let PreviewInputs {
+        window,
+        options,
+        camera,
+    } = inputs;
+    let size = preview_size(window, single)?;
+    let eye = vector3(camera.view().field(c"position"));
+    let target = vector3(camera.view().field(c"target"));
+    let lens = aim(false, eye, target, camera.view().num(c"fov"), false);
+    let bounces = clamp(options.view().num(c"ptBounces"), 1.0, 20.0) as i32;
+    let set = TraceSettings::new(R_PBR, size.width, size.height, 1, bounces);
+    // SAFETY: the drawing is live. Finish reading it, and everything else in
+    // the editor, before loading the sky or a texture can dispatch messages.
+    let model = unsafe { PlanRef::from_raw(plan()) }.duplicate()?;
+    let mut job = unsafe { Job::new(set, model, camera) };
+    job.control = control;
     job.limit = clamp(
-        num(o, c"ptMaxSamples".as_ptr().cast_mut()),
+        options.view().num(c"ptMaxSamples"),
         1.0,
         if single { 4.0 } else { 100000.0 },
     ) as i32;
-    let eye: V3 = vector3(PlanRef::from_raw(camera).field(c"position"));
-    let target: V3 = vector3(PlanRef::from_raw(camera).field(c"target"));
-    trace_settings(&mut job, PlanRef::from_raw(o));
-    let scene = trace_scene(&mut job, eye, false, false)?;
-    job.data.set.lens = aim(
-        false,
-        eye,
-        target,
-        num(camera, c"fov".as_ptr().cast_mut()),
-        false,
-    );
-    auto_focus(&mut job.data);
-    if !scene.framing && interior_lights(plan(), app().view.get()) {
-        job.data.lights = scene_lamps(
-            job.model.as_mut_ptr(),
-            eye,
-            light_limit(job.model.as_mut_ptr()),
-        );
+    let lit = job.view != FRAME_VIEW && unsafe { interior_lights(plan(), job.view) };
+    unsafe { trace_settings(&mut job, &options) };
+    if job.control.canceled() {
+        return None;
     }
-    let n = (width as usize) * (height as usize);
-    job.frame.radiance = Some(zero_buffer(n * 3)?);
+    unsafe { trace_scene(&mut job, eye, false, false) }?;
+    job.data.set.lens = lens;
+    auto_focus(&mut job.data);
+    if lit {
+        // SAFETY: the job owns its model. Like an exported image, use the
+        // light settings it started with.
+        job.data.lights = scoped_value(&INPUTS, Some(job.inputs), || unsafe {
+            let model = job.model.as_mut_ptr();
+            scene_lamps(model, eye, light_limit(model))
+        });
+    }
+    job.frame.radiance = Some(zero_buffer(size.pixels.checked_mul(3)?)?);
     let image = Arc::new(PreviewImage {
         control: Arc::clone(&job.control),
-        front: RwLock::new(vec![0; n].into()),
-        width,
-        height,
+        front: RwLock::new(zero_buffer::<u32>(size.pixels)?.into()),
+        size,
         limit: job.limit,
         view: job.view,
         level: job.level,
-        forward: job.data.set.lens.forward,
+        forward: lens.forward,
     });
+    if job.control.canceled() {
+        return None;
+    }
     let shared = Arc::clone(&image);
     let worker = thread::Builder::new()
         .spawn(move || {
@@ -2377,51 +2597,68 @@ unsafe fn begin_preview(o: *mut Json, camera: *mut Json, single: bool) -> Option
     })
 }
 
+/// Show new samples as they arrive, and stop the timer when there will be
+/// no more. Does nothing off the editor thread.
+///
+/// # Safety
+/// On the editor thread, the main and drawing windows must be live or null.
 #[no_mangle]
 pub unsafe extern "C" fn preview_timer() {
-    if !editor_available() {
+    if !editor_available() || app().printing.get() {
         return;
     }
-    let (signature, seen) = LIVE.with_borrow(|state| (state.signature, state.sample));
-    if app().printing.get() || signature == 0 {
+    let Some(run) = LIVE.with_borrow(|state| state.run) else {
+        // A message posted before the timer stopped can still arrive.
+        unsafe { stop_timer() };
         return;
-    }
+    };
     if app().view.get() == PLAN_VIEW && !app().tiled.get() {
-        preview_stop();
+        unsafe { preview_stop() };
         return;
     }
-    let image = live_image();
+    let (building, image, ended, seen) = LIVE.with_borrow(|state| {
+        // Ask whether the worker has ended before reading its last count.
+        let ended = match &state.preview {
+            Some(preview) => preview.ended(),
+            None => state.failed,
+        };
+        let image = state.preview.as_ref().map(|p| Arc::clone(&p.image));
+        (state.building.is_some(), image, ended, state.sample)
+    });
+    if building {
+        // There is nothing new to show until the scene has loaded.
+        return;
+    }
     let published = image.as_ref().map(|p| p.published());
     if published.is_none_or(|n| n != seen) {
         if let Some(n) = published {
             LIVE.with_borrow_mut(|state| state.sample = n);
         }
         if !app().gl.get().is_null() {
-            InvalidateRect(app().gl.get(), null_mut::<tagRECT>(), 0);
+            unsafe { InvalidateRect(app().gl.get(), null_mut::<tagRECT>(), 0) };
         }
         if image.is_some() && app().view.get() != PLAN_VIEW {
-            status();
+            unsafe { status() };
         }
     }
-    if image.is_some_and(|p| published >= Some(p.limit))
-        && !app().main.get().is_null()
-        && LIVE.with_borrow(|state| state.signature == signature)
-    {
-        KillTimer(app().main.get(), 7);
+    let complete = ended || image.is_some_and(|p| published >= Some(p.limit));
+    // Refreshing can replace the run, and the new one still needs the timer.
+    if complete && current_run(run) {
+        unsafe { stop_timer() };
     }
 }
 
 fn show_preview(image: &PreviewImage) -> bool {
-    if image.published() == 0 {
+    let Some((front, _)) = image.latest() else {
         return false;
-    }
-    let front = image.snapshot();
+    };
+    let ImageSize { width, height, .. } = image.size;
     show_image(
         &front,
-        image.width,
-        image.height,
-        (app().width.get() as f64) / (image.width as f64),
-        (-(app().height.get() as f64)) / (image.height as f64),
+        width,
+        height,
+        f64::from(app().width.get()) / f64::from(width),
+        -f64::from(app().height.get()) / f64::from(height),
     )
 }
 
@@ -2430,9 +2667,15 @@ pub extern "C" fn tracing_view() -> bool {
     LIVE.with_borrow(|state| state.preview.is_some())
 }
 
-unsafe fn preview_key(o: *mut Json, camera: *mut Json) -> u64 {
-    let mut key: u64 = json_stamp(json_stamp(drawing_revision(app().doc.as_ptr()), camera), o);
-    key = json_stamp(key, get(app().prefs.get(), c"lighting".as_ptr().cast_mut()));
+/// Identify everything on screen that a preview depends on. Never zero.
+///
+/// # Safety
+/// Call on the editor thread with a live drawing and preferences.
+unsafe fn preview_key(options: PlanRef<'_>, camera: PlanRef<'_>) -> u64 {
+    let drawing = unsafe { drawing_revision(app().doc.as_ptr()) };
+    let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) };
+    let mut key = options.stamp(camera.stamp(drawing));
+    key = prefs.field(c"lighting").stamp(key);
     key = (key ^ (app().doc.get().instance as u64)).wrapping_mul(1099511628211);
     for field in [
         app().width.get(),
@@ -2450,6 +2693,7 @@ unsafe fn preview_key(o: *mut Json, camera: *mut Json) -> u64 {
     }
 }
 
+/// Samples traced for this view and floor, or 0 off the editor thread.
 #[no_mangle]
 pub extern "C" fn trace_progress() -> i32 {
     if !editor_available() {
@@ -2463,16 +2707,22 @@ pub extern "C" fn trace_progress() -> i32 {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn trace_samples() -> i32 {
-    let Some(image) = live_image() else {
-        return 0;
-    };
+/// The live image, if it has samples and they still match the view on
+/// screen. There is none off the editor thread.
+///
+/// # Safety
+/// On the editor thread, the drawing, camera and preferences must be live.
+unsafe fn matching_image() -> Option<Arc<PreviewImage>> {
+    if !editor_available() {
+        return None;
+    }
+    let (run, image) =
+        LIVE.with_borrow(|state| Some((state.run?, Arc::clone(&state.preview.as_ref()?.image))))?;
     if image.published() == 0 || app().view.get() != image.view || app().level.get() != image.level
     {
-        return 0;
+        return None;
     }
-    let mut options = active_render_settings();
+    let mut options = unsafe { active_render_settings() };
     let mut camera = unsafe { captured_camera() };
     unsafe { apply_display_slices(options.view(), camera.edit()) };
     scene_sun(
@@ -2481,101 +2731,132 @@ pub unsafe extern "C" fn trace_samples() -> i32 {
         image.forward,
     )
     .apply(options.edit());
-    let current = preview_key(options.as_mut_ptr(), camera.as_mut_ptr())
-        == LIVE.with_borrow(|state| state.signature);
-    if current {
-        image.published()
-    } else {
-        0
-    }
+    let signature = unsafe { preview_key(options.view(), camera.view()) };
+    (signature == run.signature && current_run(run)).then_some(image)
 }
 
-/// Resize with the nearest pixel, swapping red and blue. Sizes are width, height.
-fn resample(source: &[u32], from: (usize, usize), out: &mut [u32], to: (usize, usize)) {
-    for (y, line) in out.chunks_exact_mut(to.0).enumerate() {
-        let start = ((2 * y + 1) * from.1) / (2 * to.1) * from.0;
-        let row = &source[start..start + from.0];
+/// Samples that match the view on screen, or 0 off the editor thread.
+///
+/// # Safety
+/// On the editor thread, the drawing, camera and preferences must be live.
+#[no_mangle]
+pub unsafe extern "C" fn trace_samples() -> i32 {
+    unsafe { matching_image() }.map_or(0, |image| image.published())
+}
+
+/// Resize to the nearest pixels, swapping red and blue. Fails if the source
+/// is not exactly the size it claims, or without room for the result.
+fn resample(source: &[u32], from: ImageSize, to: ImageSize) -> Option<Vec<u32>> {
+    if source.len() != from.pixels {
+        return None;
+    }
+    let mut out = zero_buffer(to.pixels)?;
+    let (columns, rows) = from.sides();
+    let (width, height) = to.sides();
+    for (y, line) in out.chunks_exact_mut(width).enumerate() {
+        let start = ((2 * y + 1) * rows) / (2 * height) * columns;
+        let row = &source[start..start + columns];
         for (x, pixel) in line.iter_mut().enumerate() {
-            *pixel = swap_channels(row[((2 * x + 1) * from.0) / (2 * to.0)]);
+            *pixel = swap_channels(row[((2 * x + 1) * columns) / (2 * width)]);
         }
     }
+    Some(out)
 }
 
+/// Save the samples on screen at the size of the window. Fails if they no
+/// longer match the view, and off the editor thread.
+///
+/// # Safety
+/// Supply a terminated path and readable options, or null. Both are copied
+/// before the view is checked. On the editor thread, the drawing, camera and
+/// preferences must be live.
 #[no_mangle]
 pub unsafe extern "C" fn save_live_preview(path: *mut u16, options: *mut Json) -> bool {
-    let w = app().width.get();
-    let h = app().height.get();
-    if trace_samples() == 0
-        || w < 1
-        || w > 8192
-        || h < 1
-        || h > 8192
-        || (w as usize) * (h as usize) > 16777216
-    {
+    if !editor_available() {
         return false;
     }
-    let size = (w as usize, h as usize);
-    let (Some(image), Some(mut pixels)) = (live_image(), zero_buffer::<u32>(size.0 * size.1))
-    else {
+    let size = ImageSize::new(app().width.get(), app().height.get())
+        .filter(|s| s.width <= 8192 && s.height <= 8192 && s.pixels <= 16777216);
+    let Some(size) = size else { return false };
+    let Some(path) = (unsafe { DrawingPath::from_native(path) }) else {
         return false;
     };
-    {
-        let front = image.snapshot();
-        let from = (image.width as usize, image.height as usize);
-        resample(&front, from, &mut pixels, size);
-    }
-    let Some(path) = DrawingPath::from_native(path) else {
+    let options = unsafe { PlanRef::from_raw(options) };
+    let Some(spec) = ImageSpec::new(size.width, size.height, options) else {
         return false;
     };
-    let Some(spec) = ImageSpec::new(w, h, PlanRef::from_raw(options)) else {
-        return false;
-    };
-    save_pixels(&path, spec, &pixels, || false)
+    // Save the same image that was just checked, even if the preview is
+    // replaced before the file is written.
+    let pixels = unsafe { matching_image() }
+        .and_then(|image| resample(&image.latest()?.0, image.size, size));
+    pixels.is_some_and(|pixels| save_pixels(&path, spec, &pixels, || false))
 }
 
+/// Show traced samples for this view, starting them once the view has been
+/// still for a moment. Returns false when there is nothing to show yet, and
+/// off the editor thread. A picture for a printer, or without a main window,
+/// is finished before this returns.
+///
+/// # Safety
+/// The settings and camera must be readable or null. They are copied before
+/// a scene is loaded and are not used after that. On the editor thread, the
+/// drawing, preferences, catalog and windows must be live.
 #[no_mangle]
 pub unsafe extern "C" fn preview_trace(o: *mut Json, camera: *mut Json, now: u64) -> bool {
-    if app().width.get() <= 0 || app().height.get() <= 0 || camera.is_null() || o.is_null() {
+    if !editor_available() || o.is_null() || camera.is_null() {
         return false;
     }
+    let Some(window) = ImageSize::new(app().width.get(), app().height.get()) else {
+        return false;
+    };
     if app().printing.get() || app().main.get().is_null() {
-        let Some(mut single) = begin_preview(o, camera, true) else {
+        return single_picture(|| unsafe {
+            let inputs = PreviewInputs::copy(window, o, camera)?;
+            begin_preview(inputs, true, Arc::default())
+        });
+    }
+    // SAFETY: nothing can release the trees while the key is computed.
+    let signature = unsafe { preview_key(PlanRef::from_raw(o), PlanRef::from_raw(camera)) };
+    let same = LIVE.with_borrow(|state| state.run.filter(|run| run.signature == signature));
+    let Some(run) = same else {
+        let run = restart_preview(signature, now);
+        if unsafe { SetTimer(app().main.get(), 7, 90, None) } == 0 && current_run(run) {
+            unsafe { preview_stop() };
+        }
+        return false;
+    };
+    if now.wrapping_sub(run.moved) >= 160 && app().drag.get() == 0 && app().spin.get() == 0.0 {
+        let failed = start_preview(run, |control| unsafe {
+            let inputs = PreviewInputs::copy(window, o, camera)?;
+            begin_preview(inputs, false, control)
+        });
+        if failed {
+            unsafe { stop_timer() };
+        }
+    }
+    // Loading can change what is on screen. Only show this run's own image.
+    let image = LIVE.with_borrow(|state| {
+        let preview = state.preview.as_ref().filter(|_| state.run == Some(run))?;
+        Some(Arc::clone(&preview.image))
+    });
+    image.is_some_and(|image| show_preview(&image))
+}
+
+/// Load one picture, trace it to the end and show it. A frame painted in the
+/// middle of this shows nothing instead of loading another.
+fn single_picture(load: impl FnOnce() -> Option<LivePreview>) -> bool {
+    if SINGLE.get() {
+        return false;
+    }
+    let _busy = EditorGuard::enter();
+    scoped_value(&SINGLE, true, || {
+        let Some(mut single) = load() else {
             return false;
         };
         // Free the job only after the picture is shown.
         let _job = single.finish();
-        return show_preview(&single.image);
-    }
-    let signature = preview_key(o, camera);
-    if signature != LIVE.with_borrow(|state| state.signature) {
-        preview_stop();
-        LIVE.with_borrow_mut(|state| {
-            state.signature = signature;
-            state.moved = now;
-        });
-        if SetTimer(app().main.get(), 7, 90, None) == 0 {
-            preview_stop();
-        }
-        return false;
-    }
-    let (idle, moved) = LIVE.with_borrow(|state| (state.preview.is_none(), state.moved));
-    if idle && now.wrapping_sub(moved) >= 160 && app().drag.get() == 0 && app().spin.get() == 0.0 {
-        let mut preview = begin_preview(o, camera, false);
-        let failed = LIVE.with_borrow_mut(|state| {
-            if state.signature != signature || state.moved != moved || state.preview.is_some() {
-                return false;
-            }
-            state.preview = preview.take();
-            state.preview.is_none()
-        });
-        // A callback could have replaced the preview while building a scene.
-        // Stop and join the discarded worker only after the TLS borrow ends.
-        std::mem::drop(preview);
-        if failed {
-            KillTimer(app().main.get(), 7);
-        }
-    }
-    live_image().is_some_and(|image| show_preview(&image))
+        show_preview(&single.image)
+    })
 }
 
 /// # Safety
@@ -2607,11 +2888,17 @@ impl MediaTask {
         }
     }
 
+    /// Move the job to its worker. Returns whether there is a worker to wait
+    /// for, so asking twice is harmless. A canceled task does not start.
+    ///
     /// # Safety
     /// The frozen catalog remains live until the worker is joined.
     unsafe fn start(&self) -> bool {
-        let Some(mut job) = self.job.take() else {
+        if self.control.canceled() {
             return false;
+        }
+        let Some(mut job) = self.job.take() else {
+            return self.worker.borrow().is_some();
         };
         let worker = thread::Builder::new().spawn(move || {
             // SAFETY: the job moved to this thread. The dialog owner joins
@@ -2624,7 +2911,9 @@ impl MediaTask {
         true
     }
 
+    /// Wait for the worker, then release its job on this thread.
     fn finish(&self) -> bool {
+        // The cell is free again before the wait.
         let worker = self.worker.take();
         worker.and_then(|w| w.join().ok()).is_some_and(|(_, ok)| ok)
     }
@@ -2715,28 +3004,17 @@ fn whole(n: f64, lo: i32, hi: i32) -> bool {
     n >= (lo as f64) && n <= (hi as f64) && n == n.floor()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn render_media(
-    path: *mut u16,
-    command: i32,
-    opt: *mut Json,
-    walk: *mut Json,
-) -> bool {
-    if !editor_available() {
-        return false;
-    }
+/// Check the size and quality of an image or movie. Also returns its frames
+/// per second.
+fn media_settings(options: PlanRef<'_>, command: i32) -> Option<(TraceSettings, i32)> {
     let movie = command == ORBIT_FILE || command == WALK_FILE;
     let pan = command == PANORAMA_FILE;
-    let w = num(opt, c"width".as_ptr().cast_mut());
-    let h = if pan {
-        w / 2.0
-    } else {
-        num(opt, c"height".as_ptr().cast_mut())
-    };
-    let samples = number(opt, c"samples".as_ptr().cast_mut(), 1.0);
-    let bounces = number(opt, c"bounces".as_ptr().cast_mut(), 0.0);
-    let fps = number(opt, c"fps".as_ptr().cast_mut(), 24.0);
-    let ev = num(opt, c"exposure".as_ptr().cast_mut());
+    let w = options.num(c"width");
+    let h = if pan { w / 2.0 } else { options.num(c"height") };
+    let samples = options.number(c"samples", 1.0);
+    let bounces = options.number(c"bounces", 0.0);
+    let fps = options.number(c"fps", 24.0);
+    let ev = options.num(c"exposure");
     let minimum = if command == R_EXPORT { 16 } else { 64 };
     let (side, area) = if movie {
         (4096, 4096 * 2304)
@@ -2747,33 +3025,60 @@ pub unsafe extern "C" fn render_media(
     };
     if !whole(w, minimum, side)
         || !whole(h, minimum, side)
-        || w * h > (area as f64)
+        || w * h > f64::from(area)
         || !whole(samples, 1, if command == R_EXPORT { 100000 } else { 256 })
         || !whole(bounces, 0, 20)
         || !whole(fps, 1, 60)
         || fabs(ev) > 10.0
         || (movie && (((w as i32) | (h as i32)) & 1) != 0)
     {
-        return false;
+        return None;
     }
     let mut set = TraceSettings::new(command, w as i32, h as i32, samples as i32, bounces as i32);
     set.exposure = ev.exp2();
-    let Some(model) = PlanRef::from_raw(plan()).duplicate() else {
+    Some((set, fps as i32))
+}
+
+/// Trace a still or a movie to a file, with a progress window if there is a
+/// main window. Also returns true when the user cancels. Fails off the
+/// editor thread.
+///
+/// # Safety
+/// Supply a terminated path, readable options, and a walk that is readable
+/// or null. They are copied before anything else runs. On the editor thread,
+/// the drawing, camera, preferences and catalog must be live.
+#[no_mangle]
+pub unsafe extern "C" fn render_media(
+    path: *mut u16,
+    command: i32,
+    opt: *mut Json,
+    walk: *mut Json,
+) -> bool {
+    if !editor_available() {
+        return false;
+    }
+    // SAFETY: copy the native inputs and the drawing before loading the sky
+    // or opening a window can dispatch messages. Only use the copies below.
+    let Some(options) = (unsafe { PlanRef::from_raw(opt) }).duplicate() else {
         return false;
     };
-    let Some(options) = PlanRef::from_raw(opt).duplicate() else {
+    let Some((set, fps)) = media_settings(options.view(), command) else {
         return false;
     };
-    let Some(path) = DrawingPath::from_native(path).filter(|p| !p.is_empty()) else {
+    let walk = unsafe { PlanRef::from_raw(walk) }.duplicate();
+    let path = unsafe { DrawingPath::from_native(path) }.filter(|p| !p.is_empty());
+    let model = unsafe { PlanRef::from_raw(plan()) }.duplicate();
+    let (Some(path), Some(model)) = (path, model) else {
         return false;
     };
-    let mut job = Job::new(set, model, Owned::empty_object());
-    job.fps = fps as i32;
+    let _busy = EditorGuard::enter();
+    let mut job = unsafe { Job::new(set, model, Owned::empty_object()) };
+    job.fps = fps;
     job.path = path;
     job.options = options;
-    job.walk = PlanRef::from_raw(walk).duplicate();
+    job.walk = walk;
     let snapshot = recent_camera();
-    let recent = if pan && app().view.get() == PLAN_VIEW {
+    let recent = if command == PANORAMA_FILE && app().view.get() == PLAN_VIEW {
         snapshot.view()
     } else {
         PlanRef::empty()
@@ -2789,22 +3094,23 @@ pub unsafe extern "C" fn render_media(
     } else {
         unsafe { CapturedView::capture() }.write_to(job.camera.edit());
     }
-    let options = if !recent.is_null() {
-        render_settings_for(PlanRef::from_raw(plan()), job.camera.view())
+    let settings = if !recent.is_null() {
+        unsafe { render_settings_for(PlanRef::from_raw(plan()), job.camera.view()) }
     } else {
-        active_render_settings()
+        unsafe { active_render_settings() }
     };
-    trace_settings(&mut job, options.view());
+    unsafe { trace_settings(&mut job, &settings) };
     let control = Arc::clone(&job.control);
     let success = if app().main.get().is_null() {
-        run_job(&mut job)
+        unsafe { run_job(&mut job) }
     } else {
-        let _busy = EditorGuard::enter();
         let task = Rc::new(MediaTask::new(job));
         let dialog = Rc::clone(&task);
-        run_dialog(app().main.get(), 204, move |window, msg, wp, _| {
-            dialog.message(window, msg, wp)
-        });
+        unsafe {
+            run_dialog(app().main.get(), 204, move |window, msg, wp, _| {
+                dialog.message(window, msg, wp)
+            })
+        };
         // A host may close the progress window before the last frame is
         // written. Join before releasing either the job or its catalog.
         task.finish()
@@ -4355,51 +4661,495 @@ mod tests {
         assert!(out[5] > 0x101010);
     }
 
+    fn size(width: i32, height: i32) -> ImageSize {
+        ImageSize::new(width, height).unwrap()
+    }
+
+    #[test]
+    fn image_sizes_are_positive_and_countable() {
+        assert_eq!(size(3, 5).pixels, 15);
+        assert_eq!(size(3, 5).sides(), (3, 5));
+        for (w, h) in [(0, 5), (5, 0), (-3, -5), (i32::MIN, 1), (i32::MAX, 1)] {
+            assert_eq!(ImageSize::new(w, h), None);
+        }
+        // A count past 32 bits is still exact.
+        let wide = size(i32::MAX / 4, i32::MAX);
+        assert_eq!(wide.pixels as u128, 536870911 * 2147483647);
+    }
+
+    #[test]
+    fn preview_sizes_stay_within_their_budget() {
+        for single in [false, true] {
+            assert_eq!(preview_size(size(640, 480), single), Some(size(640, 480)));
+        }
+        assert_eq!(preview_size(size(1920, 1080), false), Some(size(1687, 949)));
+        assert_eq!(preview_size(size(3840, 2160), true), Some(size(2731, 1536)));
+        // The short side of an extreme window never rounds to nothing.
+        let strip = preview_size(size(32767, 1), false).unwrap();
+        assert_eq!(strip, size(32767, 1));
+        let strip = preview_size(size(100_000_000, 1), false).unwrap();
+        assert_eq!((strip.width, strip.height), (12649111, 1));
+    }
+
     #[test]
     fn resampling_covers_both_sizes() {
         let source = [0x010203, 0x040506, 0x070809, 0x0a0b0c];
-        let mut out = [0; 8];
-        resample(&source, (2, 2), &mut out, (4, 2));
+        let out = resample(&source, size(2, 2), size(4, 2)).unwrap();
+        assert_eq!(out.len(), 8);
         assert_eq!(out[..4], [0x030201, 0x030201, 0x060504, 0x060504]);
-        let mut out = [0];
-        resample(&source, (2, 2), &mut out, (1, 1));
+        let out = resample(&source, size(2, 2), size(1, 1)).unwrap();
         assert_eq!(out, [0x0c0b0a]);
+        // The source must hold exactly the size it claims.
+        for claimed in [size(1, 1), size(3, 1), size(3, 2)] {
+            assert!(resample(&source, claimed, size(4, 2)).is_none());
+        }
+        assert!(resample(&[], size(1, 1), size(1, 1)).is_none());
+    }
+
+    fn preview_image(control: Arc<Control>, size: ImageSize, limit: i32) -> PreviewImage {
+        PreviewImage {
+            control,
+            front: RwLock::new(vec![0; size.pixels].into()),
+            size,
+            limit,
+            view: 0,
+            level: 0,
+            forward: ZERO,
+        }
     }
 
     #[test]
     fn published_images_swap_channels_and_count_samples() {
-        let image = PreviewImage {
-            control: Arc::default(),
-            front: RwLock::new(vec![0; 2].into()),
-            width: 2,
-            height: 1,
-            limit: 4,
-            view: 0,
-            level: 0,
-            forward: ZERO,
-        };
-        image.publish(&[0x112233, 0xff0000], 3);
+        let image = preview_image(Arc::default(), size(2, 1), 4);
+        assert!(image.latest().is_none());
+        assert!(image.publish(&[0x112233, 0xff0000], 3));
         assert_eq!(image.published(), 3);
-        let shown = image.snapshot();
-        assert_eq!(*shown, [0xff332211, 0xff0000ff]);
+        let (shown, samples) = image.latest().unwrap();
+        assert_eq!((&*shown, samples), (&[0xff332211, 0xff0000ff][..], 3));
         assert!(image.front.try_write().is_ok());
-        image.publish(&[0xabcdef, 0x0], 4);
+        assert!(image.publish(&[0xabcdef, 0x0], 4));
         assert_eq!(*shown, [0xff332211, 0xff0000ff]);
-        assert_eq!(*image.snapshot(), [0xffefcdab, 0xff000000]);
-        image.publish(&[0x111111], 5);
-        assert_eq!(image.published(), 4);
+        assert_eq!(*image.latest().unwrap().0, [0xffefcdab, 0xff000000]);
+        // Another size changes neither the picture nor the count.
+        assert!(!image.publish(&[0x111111], 5));
+        let (shown, samples) = image.latest().unwrap();
+        assert_eq!((&*shown, samples), (&[0xffefcdab, 0xff000000][..], 4));
+    }
+
+    #[test]
+    fn a_sample_count_is_read_together_with_its_pixels() {
+        const LAST: i32 = 400;
+        let image = preview_image(Arc::default(), size(64, 32), LAST);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 1..=LAST {
+                    assert!(image.publish(&[n as u32; 64 * 32], n));
+                }
+            });
+            let mut seen = 0;
+            while seen < LAST {
+                let Some((front, samples)) = image.latest() else {
+                    continue;
+                };
+                assert!(samples >= seen);
+                seen = samples;
+                let expected = 0xff000000 | swap_channels(samples as u32);
+                assert!(front.iter().all(|&pixel| pixel == expected));
+            }
+        });
+    }
+
+    fn test_job() -> Box<Job> {
+        // SAFETY: the editor of this test is empty and stays on this thread.
+        unsafe {
+            Job::new(
+                settings_for(8, 4),
+                Owned::empty_object(),
+                Owned::empty_object(),
+            )
+        }
+    }
+
+    /// A preview that publishes one sample, then runs until it is canceled
+    /// and counts itself as ended.
+    fn waiting_preview(control: Arc<Control>, ended: &Arc<AtomicI32>) -> LivePreview {
+        let image = Arc::new(preview_image(Arc::clone(&control), size(2, 1), 4));
+        assert!(image.publish(&[0, 0], 1));
+        let (job, ended) = (test_job(), Arc::clone(ended));
+        let worker = thread::spawn(move || {
+            while !control.canceled() {
+                thread::yield_now();
+            }
+            ended.fetch_add(1, Ordering::SeqCst);
+            job
+        });
+        LivePreview {
+            image,
+            worker: Some(worker),
+        }
+    }
+
+    #[test]
+    fn a_restart_at_the_same_tick_does_not_adopt_the_old_scene() {
+        let ended = Arc::default();
+        let count = || AtomicI32::load(&ended, Ordering::SeqCst);
+        let first = restart_preview(42, 7);
+        let failed = start_preview(first, |control| {
+            assert!(editor_busy() && !control.canceled());
+            let preview = waiting_preview(Arc::clone(&control), &ended);
+            // While the scene loads, a message stops this view and then asks
+            // for the same one again at the same tick.
+            unsafe { preview_stop() };
+            assert!(control.canceled());
+            let second = restart_preview(42, 7);
+            assert_eq!((second.signature, second.moved), (42, 7));
+            assert_ne!(first, second);
+            for run in [first, second] {
+                assert!(!start_preview(run, |_| panic!("loaded two scenes at once")));
+            }
+            assert!(live_image().is_none());
+            Some(preview)
+        });
+        // The old worker is joined, not shown, and the new run is unharmed.
+        assert_eq!((failed, count()), (false, 1));
+        assert!(!tracing_view() && !editor_busy());
+        let second = LIVE.with_borrow(|state| state.run).unwrap();
+        assert!(!start_preview(first, |_| panic!("loaded a stale scene")));
+        assert!(!start_preview(second, |control| Some(waiting_preview(
+            control, &ended
+        ))));
+        assert!(tracing_view() && count() == 1);
+        // Only one preview can run at a time.
+        assert!(!start_preview(second, |_| panic!(
+            "replaced a live preview"
+        )));
+        unsafe { preview_stop() };
+        assert!(!tracing_view() && count() == 2);
+        assert!(!start_preview(second, |_| panic!("started after a stop")));
+    }
+
+    #[test]
+    fn restarting_a_preview_joins_the_one_it_replaces() {
+        let ended = Arc::default();
+        let run = restart_preview(1, 0);
+        assert!(!start_preview(run, |control| Some(waiting_preview(
+            control, &ended
+        ))));
+        LIVE.with_borrow_mut(|state| state.sample = 1);
+        let next = restart_preview(2, 0);
+        assert_eq!(AtomicI32::load(&ended, Ordering::SeqCst), 1);
+        LIVE.with_borrow(|state| {
+            assert_eq!((state.run, state.sample), (Some(next), 0));
+            assert!(state.preview.is_none());
+        });
+        unsafe { preview_stop() };
+    }
+
+    #[test]
+    fn a_failed_load_is_not_repeated_and_always_frees_the_slot() {
+        let run = restart_preview(1, 0);
+        let panicked = std::panic::catch_unwind(|| start_preview(run, |_| panic!("no scene")));
+        assert!(panicked.is_err() && !editor_busy());
+        LIVE.with_borrow(|state| assert!(state.building.is_none() && !state.failed));
+        assert!(start_preview(run, |_| None));
+        assert!(!editor_busy());
+        assert!(!start_preview(run, |_| panic!(
+            "loaded a failed scene again"
+        )));
+        // A failure after a nested stop belongs to nobody.
+        let run = restart_preview(1, 0);
+        assert!(!start_preview(run, |_| {
+            unsafe { preview_stop() };
+            None
+        }));
+        LIVE.with_borrow(|state| assert!(state.run.is_none() && !state.failed));
+        // The same view can be tried again as a new run.
+        let ended = Arc::default();
+        let run = restart_preview(1, 0);
+        assert!(!start_preview(run, |control| Some(waiting_preview(
+            control, &ended
+        ))));
+        assert!(tracing_view());
+        unsafe { preview_stop() };
+    }
+
+    #[test]
+    fn a_dead_worker_counts_as_ended() {
+        let mut preview = LivePreview {
+            image: Arc::new(preview_image(Arc::default(), size(2, 1), 4)),
+            worker: Some(thread::spawn(|| panic!("worker failed"))),
+        };
+        while !preview.ended() {
+            thread::yield_now();
+        }
+        assert!(preview.finish().is_none() && preview.ended());
+        assert_eq!(preview.image.published(), 0);
+    }
+
+    struct TestWindow(*mut c_void);
+    impl TestWindow {
+        fn new() -> Self {
+            const MESSAGE_ONLY: isize = -3;
+            // SAFETY: an invisible window of a system class, without context.
+            let handle = unsafe {
+                CreateWindowExW(
+                    0,
+                    wide_ptr!("STATIC"),
+                    wide_ptr!(""),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    MESSAGE_ONLY as *mut c_void,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            assert!(!handle.is_null());
+            Self(handle)
+        }
+
+        /// Stopping a timer that is not running fails.
+        fn stop_timer(&self) -> bool {
+            // SAFETY: the window is live and belongs to this thread.
+            unsafe { KillTimer(self.0, 7) != 0 }
+        }
+    }
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            // SAFETY: created on this thread and destroyed once.
+            unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    /// Show one wall in a walkthrough view of this test's own editor.
+    fn with_wall_on_screen(run: impl FnOnce(&TestWindow)) {
+        let mut drawing = Owned::from_bytes(
+            br#"{"levels":[{"id":"f","elevation":0,"height":96}],
+                "walls":[{"id":"w","levelId":"f","a":{"x":0,"y":0},"b":{"x":200,"y":0},"thickness":6,"height":96}],
+                "rendering":{"ptMaxSamples":2,"ptBounces":1,"shadows":true,"reflections":true}}"#,
+        )
+        .unwrap();
+        let mut library = Owned::empty_object();
+        let window = TestWindow::new();
+        with_test_editor(|| {
+            let editor = app();
+            let document = Document {
+                plan: drawing.as_mut_ptr(),
+                ..editor.doc.get()
+            };
+            let catalog = Library {
+                data: library.as_mut_ptr(),
+                ..editor.lib.get()
+            };
+            let _drawing = TemporaryCell::new(&editor.doc, document);
+            let _library = TemporaryCell::new(&editor.lib, catalog);
+            let _window = TemporaryCell::new(&editor.main, window.0);
+            editor.view.set(WALK_VIEW);
+            editor.width.set(40);
+            editor.height.set(24);
+            editor.target.set(v(100.0, 150.0));
+            editor.eye.set(60.0);
+            editor.fov.set(60.0);
+            run(&window);
+            unsafe { preview_stop() };
+        });
+    }
+
+    /// The settings and camera that the view passes for the current frame.
+    fn frame_inputs() -> (Owned, Owned) {
+        // SAFETY: the test editor owns a live drawing.
+        unsafe {
+            let mut options = active_render_settings();
+            let mut camera = captured_camera();
+            apply_display_slices(options.view(), camera.edit());
+            let forward = camera_lens(camera.view()).forward;
+            let sun = scene_sun(options.view(), PlanRef::from_raw(plan()), forward);
+            sun.apply(options.edit());
+            (options, camera)
+        }
+    }
+
+    /// Ask for a preview as a frame at this tick does, then free the inputs.
+    fn paint_at(now: u64) {
+        let (mut options, mut camera) = frame_inputs();
+        // Nothing is shown without a graphics context.
+        assert!(!unsafe { preview_trace(options.as_mut_ptr(), camera.as_mut_ptr(), now) });
+    }
+
+    fn wait_for_samples() {
+        while !LIVE.with_borrow(|state| state.preview.as_ref().unwrap().ended()) {
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_live_preview_owns_its_inputs_and_only_serves_its_own_view() {
+        with_wall_on_screen(|window| {
+            paint_at(100);
+            paint_at(259);
+            assert!(!tracing_view());
+            paint_at(260);
+            assert!(tracing_view() && !editor_busy());
+            wait_for_samples();
+            assert_eq!((trace_progress(), unsafe { trace_samples() }), (2, 2));
+            let (front, _) = live_image().unwrap().latest().unwrap();
+            assert!(front.iter().any(|&pixel| pixel != front[0]));
+
+            // The timer refreshes once more, then stops itself.
+            unsafe { preview_timer() };
+            assert_eq!(LIVE.with_borrow(|state| state.sample), 2);
+            assert!(!window.stop_timer());
+            assert!(tracing_view());
+
+            let mut name = std::env::temp_dir();
+            name.push(format!("oa-preview-{}.png", std::process::id()));
+            let units: Vec<u16> = name.to_str().unwrap().encode_utf16().collect();
+            let path = DrawingPath::new(&units).unwrap();
+            let mut options = Owned::empty_object();
+            let mut save = || unsafe { save_live_preview(path.as_ptr(), options.as_mut_ptr()) };
+            assert!(save());
+            assert!(std::fs::read(&name).unwrap().starts_with(b"\x89PNG"));
+            std::fs::remove_file(&name).unwrap();
+
+            // Another camera, floor or light setting does not match.
+            let editor = app();
+            let yaw = editor.yaw.replace(0.4);
+            assert!(unsafe { trace_samples() } == 0 && !save());
+            editor.yaw.set(yaw);
+            editor.level.set(1);
+            assert!(unsafe { trace_samples() } == 0 && trace_progress() == 0);
+            editor.level.set(0);
+            let mode = editor.lights_mode.replace(1);
+            assert_eq!(unsafe { trace_samples() }, 0);
+            editor.lights_mode.set(mode);
+            assert_eq!(unsafe { trace_samples() }, 2);
+            assert!(unsafe { save_live_preview(null_mut(), null_mut()) } == false);
+            editor.width.set(8193);
+            assert!(!save() && !name.exists());
+            editor.width.set(40);
+
+            // The same view at the same tick is a new run after a stop.
+            unsafe { preview_stop() };
+            paint_at(100);
+            assert!(!tracing_view() && unsafe { trace_samples() } == 0);
+            paint_at(260);
+            assert!(tracing_view());
+            unsafe { preview_stop() };
+            assert!(!window.stop_timer() && !tracing_view());
+        });
+    }
+
+    #[test]
+    fn preview_timers_run_only_while_a_run_needs_them() {
+        with_wall_on_screen(|window| {
+            paint_at(100);
+            unsafe { preview_timer() };
+            assert!(window.stop_timer());
+            // Printing leaves the live preview alone. A plan view ends it.
+            unsafe { preview_stop() };
+            paint_at(100);
+            let editor = app();
+            editor.view.set(PLAN_VIEW);
+            editor.printing.set(true);
+            unsafe { preview_timer() };
+            assert!(LIVE.with_borrow(|state| state.run.is_some()));
+            editor.printing.set(false);
+            unsafe { preview_timer() };
+            assert!(LIVE.with_borrow(|state| state.run.is_none()) && !window.stop_timer());
+            editor.view.set(WALK_VIEW);
+
+            // A scene without faces fails once, without a timer or a retry.
+            let full = editor.doc.get();
+            let mut empty = Owned::from_bytes(br#"{"rendering":{"ptOnlyBackdrop":true}}"#).unwrap();
+            let bare = Document {
+                plan: empty.as_mut_ptr(),
+                ..full
+            };
+            editor.doc.set(bare);
+            paint_at(100);
+            paint_at(260);
+            assert!(LIVE.with_borrow(|state| state.failed) && !tracing_view());
+            assert!(!window.stop_timer());
+            paint_at(500);
+            assert!(LIVE.with_borrow(|state| state.failed));
+            editor.doc.set(full);
+            paint_at(600);
+            paint_at(760);
+            assert!(tracing_view());
+
+            // A late timer message without a run cannot leave one behind.
+            unsafe { preview_stop() };
+            assert_ne!(unsafe { SetTimer(window.0, 7, 10000, None) }, 0);
+            unsafe { preview_timer() };
+            assert!(!window.stop_timer());
+        });
+    }
+
+    #[test]
+    fn a_canceled_scene_never_reaches_a_worker() {
+        with_wall_on_screen(|_| {
+            let begin = |control| {
+                let (mut options, mut camera) = frame_inputs();
+                // SAFETY: both trees are live for the copy.
+                unsafe {
+                    let inputs = PreviewInputs::copy(
+                        size(40, 24),
+                        options.as_mut_ptr(),
+                        camera.as_mut_ptr(),
+                    );
+                    begin_preview(inputs.unwrap(), false, control)
+                }
+            };
+            let control = Arc::<Control>::default();
+            control.stop();
+            assert!(begin(Arc::clone(&control)).is_none());
+            // Nothing that was started still holds the control.
+            assert_eq!(Arc::strong_count(&control), 1);
+            assert!(begin(Arc::default()).is_some());
+            // Missing inputs are refused before anything is read.
+            assert!(unsafe { PreviewInputs::copy(size(1, 1), null_mut(), null_mut()) }.is_none());
+        });
+    }
+
+    #[test]
+    fn single_pictures_do_not_nest_or_disturb_the_live_preview() {
+        with_wall_on_screen(|_| {
+            paint_at(100);
+            let run = LIVE.with_borrow(|state| state.run);
+            let editor = app();
+            let _printing = TemporaryCell::new(&editor.printing, true);
+            paint_at(100);
+            assert!(!SINGLE.get() && !editor_busy());
+            let mut loaded = 0;
+            assert!(!single_picture(|| {
+                loaded += 1;
+                assert!(editor_busy());
+                // A frame painted while this scene loads is refused.
+                assert!(!single_picture(|| panic!("loaded a second picture")));
+                paint_at(100);
+                None
+            }));
+            assert!(!single_picture(|| {
+                loaded += 1;
+                None
+            }));
+            assert!(loaded == 2 && !SINGLE.get() && !editor_busy());
+            assert!(LIVE.with_borrow(|state| state.run) == run && !tracing_view());
+        });
+    }
+
+    fn task_for(job: Box<Job>) -> MediaTask {
+        MediaTask::new(job)
     }
 
     #[test]
     fn media_progress_is_bounded_and_cancellation_is_idempotent() {
-        let task = MediaTask {
-            control: Arc::default(),
-            width: 640,
-            height: 480,
-            job: Cell::new(None),
-            worker: RefCell::default(),
-            updating: Cell::new(false),
-        };
+        let mut job = test_job();
+        job.data.set.height = 480;
+        let task = task_for(job);
         assert_eq!(task.percent(), None);
         task.control.frames.store(10, Ordering::Release);
         task.control.completed.store(2400, Ordering::Release);
@@ -4409,24 +5159,138 @@ mod tests {
         task.control.stop();
         task.control.stop();
         assert_eq!(task.percent(), None);
+        // A canceled task keeps its job instead of starting a worker.
+        assert!(!unsafe { task.start() });
+        assert!(task.worker.borrow().is_none());
+        assert!(task.job.take().is_some());
         assert!(!task.finish());
         assert!(!task.finish());
     }
 
     #[test]
+    fn a_media_task_starts_once_and_is_joined_when_dropped() {
+        let task = task_for(test_job());
+        // SAFETY: the job has no catalog, and the worker is joined below.
+        assert!(unsafe { task.start() });
+        assert!(unsafe { task.start() });
+        assert!(task.job.take().is_none());
+        // An empty model has nothing to draw.
+        assert!(!task.finish());
+        assert!(!unsafe { task.start() });
+
+        let task = task_for(test_job());
+        let (control, job) = (Arc::clone(&task.control), task.job.take().unwrap());
+        let ended = Arc::new(AtomicI32::new(0));
+        let counter = Arc::clone(&ended);
+        task.worker.replace(Some(thread::spawn(move || {
+            while !control.canceled() {
+                thread::yield_now();
+            }
+            counter.store(1, Ordering::SeqCst);
+            (job, false)
+        })));
+        core::mem::drop(task);
+        assert_eq!(ended.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn media_settings_reject_sizes_the_renderer_cannot_hold() {
+        let check = |json: &str, command| {
+            let options = Owned::from_bytes(json.as_bytes()).unwrap();
+            media_settings(options.view(), command).map(|(set, fps)| (set.width, set.height, fps))
+        };
+        let still = r#"{"width":8192,"height":2048}"#;
+        assert_eq!(check(still, R_EXPORT), Some((8192, 2048, 24)));
+        assert_eq!(check(still, PANORAMA_FILE), Some((8192, 4096, 24)));
+        assert_eq!(check(still, ORBIT_FILE), None);
+        for bad in [
+            r#"{}"#,
+            r#"{"width":8192,"height":2049}"#,
+            r#"{"width":-64,"height":-64}"#,
+            r#"{"width":64.5,"height":64}"#,
+            r#"{"width":1e300,"height":1e300}"#,
+            r#"{"width":64,"height":64,"samples":0}"#,
+            r#"{"width":64,"height":64,"bounces":21}"#,
+            r#"{"width":64,"height":64,"fps":61}"#,
+            r#"{"width":64,"height":64,"exposure":-11}"#,
+        ] {
+            assert_eq!(check(bad, R_EXPORT), None, "{bad}");
+        }
+        assert_eq!(check(r#"{"width":65,"height":64}"#, WALK_FILE), None);
+        // No options at all are refused before the drawing is read.
+        assert!(!unsafe { render_media(null_mut(), R_EXPORT, null_mut(), null_mut()) });
+    }
+
+    /// Every field of a job is named here. One that is not sendable by itself
+    /// must be explained where Job promises that it can move.
+    #[test]
+    fn the_promise_to_move_a_job_covers_only_known_fields() {
+        fn sendable<T: Send>(_: &T) {}
+        let job = test_job();
+        let Job {
+            control,
+            data:
+                TraceData {
+                    set,
+                    sky: _,
+                    lights,
+                    book: _,
+                    faces,
+                    tree,
+                },
+            frame,
+            fps,
+            limit,
+            view,
+            level,
+            strips,
+            denoising,
+            path,
+            inputs:
+                SceneInputs {
+                    library: _,
+                    view: scene,
+                    lighting,
+                },
+            options: _,
+            walk: _,
+            model: _,
+            camera: _,
+            render: _,
+            ground: _,
+        } = &*job;
+        sendable(control);
+        sendable(set);
+        sendable(lights);
+        sendable(faces);
+        sendable(tree);
+        sendable(frame);
+        sendable(&[fps, limit, view, level, scene]);
+        sendable(&[strips, denoising]);
+        sendable(path);
+        sendable(lighting);
+        // The sky's picture is shared with the editor, but never changes.
+        fn shareable<T: Send + Sync>() {}
+        shareable::<Arc<Backdrop>>();
+        shareable::<Arc<PreviewImage>>();
+    }
+
+    #[test]
     fn live_previews_are_confined_to_their_desktop_thread() {
-        LIVE.with_borrow_mut(|state| state.signature = 123);
-        thread::spawn(|| {
-            assert_eq!(LIVE.with_borrow(|state| state.signature), 0);
+        let run = restart_preview(123, 5);
+        thread::spawn(move || {
+            assert!(!current_run(run));
             assert!(!tracing_view());
             assert_eq!(trace_progress(), 0);
+            // Nothing done here reaches the preview of the other thread.
+            assert!(!start_preview(run, |_| panic!("started on another thread")));
+            unsafe { preview_stop() };
         })
         .join()
         .unwrap();
-        LIVE.with_borrow_mut(|state| {
-            assert_eq!(state.signature, 123);
-            state.signature = 0;
-        });
+        assert!(current_run(run));
+        unsafe { preview_stop() };
+        assert!(!current_run(run));
     }
 
     #[test]
