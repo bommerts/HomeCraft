@@ -17,22 +17,54 @@ struct Border {
 }
 /* Most edges one boundary holds. */
 const BOUNDARY_LIMIT: usize = 1024;
-/* Fixed-capacity edge set: `edge` always has BOUNDARY_LIMIT slots and the
-first `n` are live. */
+
+#[derive(Default)]
 struct Boundary {
-    pub edge: Vec<Border>,
-    pub n: i32,
-    pub overflow: bool,
+    edge: Vec<Border>,
+    overflow: bool,
 }
+
 impl Boundary {
-    fn new() -> Boundary {
-        Boundary {
-            edge: vec![Border::default(); BOUNDARY_LIMIT],
-            n: 0,
-            overflow: false,
+    fn new() -> Self {
+        Self::default()
+    }
+
+    // Follow a single loop. Each edge is used at most once, including
+    // on malformed input where the loop never comes back to its start.
+    fn take_loop(&mut self, start: usize, limit: usize) -> Option<Vec<Border>> {
+        let mut ring = Vec::new();
+        let mut current = start;
+        while ring.len() < limit.min(ROOF_EDGES as usize) {
+            let entry = self.edge.get_mut(current)?;
+            if entry.used {
+                return None;
+            }
+            let edge = *entry;
+            entry.used = true;
+            ring.push(edge);
+            if dist(edge.b, ring[0].a) < 0.02 {
+                return Some(ring);
+            }
+            let direction = edge_dir(edge);
+            let mut next = None;
+            let mut best = -10.;
+            for (j, &candidate) in self.edge.iter().enumerate() {
+                if candidate.used || dist(edge.b, candidate.a) > 0.02 {
+                    continue;
+                }
+                let d = edge_dir(candidate);
+                let angle = atan2(cross(direction, d), dot(direction, d));
+                if angle > best {
+                    best = angle;
+                    next = Some(j);
+                }
+            }
+            current = next?;
         }
+        None
     }
 }
+
 fn rounded_point(p: V) -> V {
     return v(
         round(p.x * 10000.0f64) / 10000.0f64,
@@ -60,51 +92,13 @@ fn line_cross(p: V, u: V, q: V, d: V) -> Option<V> {
 }
 
 fn add_edge(set: &mut Boundary, edge: Border) {
-    if dist(edge.a, edge.b) < 0.001f64 {
+    if dist(edge.a, edge.b) < 0.001 {
         return;
     }
-    if set.n as usize >= BOUNDARY_LIMIT {
-        (*set).overflow = true;
-        return;
-    }
-    (*set).edge[{
-        let old = (*set).n;
-        (*set).n += 1;
-        old
-    } as usize] = edge;
-}
-
-/* Walk one closed loop from `start` into `out`, marking edges used. Returns
-the loop size or -1 when it does not close within ROOF_EDGES (or `out`). */
-fn next_loop(set: &mut Boundary, start: i32, out: &mut [Border]) -> i32 {
-    let mut current: i32 = start;
-    let mut n: i32 = 0;
-    loop {
-        if current < 0 || n >= ROOF_EDGES || n as usize >= out.len() {
-            return -1i32;
-        }
-        let e: &mut Border = &mut set.edge[current as usize];
-        out[n as usize] = *e;
-        n += 1;
-        e.used = true;
-        let e: Border = *e;
-        if dist(e.b, out[0].a) < 0.02f64 {
-            return n;
-        }
-        current = -1i32;
-        let mut best: f64 = -10i32 as f64;
-        for (j, t) in set.edge[..set.n as usize].iter().enumerate() {
-            if t.used || dist(e.b, t.a) > 0.02f64 {
-                continue;
-            }
-            let d: V = edge_dir(e);
-            let v0: V = edge_dir(*t);
-            let angle: f64 = atan2(cross(d, v0), dot(d, v0));
-            if angle > best {
-                best = angle;
-                current = j as i32;
-            }
-        }
+    if set.edge.len() >= BOUNDARY_LIMIT {
+        set.overflow = true;
+    } else {
+        set.edge.push(edge);
     }
 }
 
@@ -198,16 +192,18 @@ fn footprint_borders(
             return false;
         }
     }
-    let mut ring = vec![Border::default(); ROOF_EDGES as usize];
-    for i in 0..raw.n {
-        if raw.edge[i as usize].used {
+
+    for i in 0..raw.edge.len() {
+        if raw.edge[i].used {
             continue;
         }
-        let count = next_loop(&mut raw, i, &mut ring);
-        if count < 3 {
+        let Some(ring) = raw.take_loop(i, ROOF_EDGES as usize) else {
+            return false;
+        };
+        let n = ring.len();
+        if n < 3 {
             return false;
         }
-        let n = count as usize;
         let first = usize::from(ring[0].forward);
         for k in 0..n {
             let j = (k + first) % n;
@@ -225,91 +221,80 @@ fn footprint_borders(
     !all.overflow
 }
 
-unsafe fn gable_bumps(p: *mut Json, level: *mut Json, all: &mut Boundary) {
-    let lines: *mut Json = get(p, c"gableLines".as_ptr().cast_mut());
-    let original: i32 = (*all).n;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(lines) {
-            {
-                let line: *mut Json = at(lines, i);
-                if !is(line, c"levelId".as_ptr().cast_mut(), id(level)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let a: V = pt(line, c"a".as_ptr().cast_mut());
-                let b: V = pt(line, c"b".as_ptr().cast_mut());
-                let center: V = center_of(a, b);
-                let u: V = unit(sub(b, a));
-                let mut hit: Option<Border> = None;
-                let mut best: f64 = 120.01f64;
-                let mut alcove: bool = false;
-                for e in &all.edge[..original as usize] {
-                    let d: V = edge_dir(*e);
-                    if e.upper || fabs(cross(d, u)) > 0.02f64 {
-                        continue;
-                    }
-                    let x: f64 = dot(sub(a, e.a), d);
-                    let y: f64 = dot(sub(b, e.a), d);
-                    let height: f64 = -dot(sub(center, e.a), perp(d));
-                    let overlap: f64 = fmin(dist(e.a, e.b), fmax(x, y)) - fmax(0.0f64, fmin(x, y));
-                    if fabs(height) <= 0.5f64 && overlap > (-1i32 as f64) {
-                        alcove = true;
-                    }
-                    if overlap < 6.0f64 || height <= 0.5f64 || height > 120.0f64 || height >= best {
-                        continue;
-                    }
-                    best = height;
-                    hit = Some(*e);
-                }
-                let Some(hit) = hit.filter(|_| dist(a, b) >= 12.0f64) else {
-                    i += 1;
-                    continue 'cycle1;
-                };
-                let d: V = edge_dir(hit);
-                let up: V = perp(d);
-                let left: V = if dot(d, u) > 0.0f64 { a } else { b };
-                let right: V = if dot(d, u) > 0.0f64 { b } else { a };
-                let q: [V; 4] = [
-                    add(left, mul(up, best)),
-                    left,
-                    right,
-                    add(right, mul(up, best)),
-                ];
-                let h: f64 = if hit.bearing > 0.0f64 {
-                    hit.bearing
-                } else {
-                    num(level, c"height".as_ptr().cast_mut())
-                };
-                {
-                    let mut k: i32 = 0;
-                    while k < 4 {
-                        add_edge(
-                            all,
-                            Border {
-                                a: q[k as usize],
-                                b: q[((k + 1) % 4) as usize],
-                                line: if k == 3 { null_mut::<Json>() } else { line },
-                                gable: k == 1 && !alcove,
-                                line_depth: best,
-                                bearing: h,
-                                ..Default::default()
-                            },
-                        );
-                        k += 1;
-                    }
-                }
+fn gable_bumps(drawing: PlanRef<'_>, level: PlanRef<'_>, all: &mut Boundary) {
+    // Added gables can share the original bearing wall, but never each other.
+    let original = all.edge.len();
+    for line in drawing.field(c"gableLines").children() {
+        if !line.is(c"levelId", level.id()) {
+            continue;
+        }
+        let a = line.point(c"a");
+        let b = line.point(c"b");
+        if dist(a, b) < 12. {
+            continue;
+        }
+        let center = center_of(a, b);
+        let u = unit(sub(b, a));
+        let mut hit = None;
+        let mut best = 120.01;
+        let mut alcove = false;
+        for &e in &all.edge[..original] {
+            let d = edge_dir(e);
+            if e.upper || fabs(cross(d, u)) > 0.02 {
+                continue;
             }
-            i += 1;
+            let x = dot(sub(a, e.a), d);
+            let y = dot(sub(b, e.a), d);
+            let height = -dot(sub(center, e.a), perp(d));
+            let overlap = fmin(dist(e.a, e.b), fmax(x, y)) - fmax(0., fmin(x, y));
+            if fabs(height) <= 0.5 && overlap > -1. {
+                alcove = true;
+            }
+            if overlap < 6. || height <= 0.5 || height > 120. || height >= best {
+                continue;
+            }
+            best = height;
+            hit = Some(e);
+        }
+        let Some(hit) = hit else {
+            continue;
+        };
+        let d = edge_dir(hit);
+        let shift = mul(perp(d), best);
+        let (left, right) = if dot(d, u) > 0. { (a, b) } else { (b, a) };
+        let q = [add(left, shift), left, right, add(right, shift)];
+        let bearing = if hit.bearing > 0. {
+            hit.bearing
+        } else {
+            level.num(c"height")
+        };
+        for k in 0..q.len() {
+            add_edge(
+                all,
+                Border {
+                    a: q[k],
+                    b: q[(k + 1) % q.len()],
+                    line: if k == 3 {
+                        null_mut()
+                    } else {
+                        line.as_ptr().cast_mut()
+                    },
+                    gable: k == 1 && !alcove,
+                    line_depth: best,
+                    bearing,
+                    ..Default::default()
+                },
+            );
+        }
+        if all.overflow {
+            return;
         }
     }
 }
 
 fn region_inside(all: &Boundary, q: V) -> bool {
     let mut winding: [i32; 2] = [0; 2];
-    for e in &all.edge[..all.n as usize] {
+    for e in &all.edge {
         if (e.a.y > q.y) == (e.b.y > q.y) {
             continue;
         }
@@ -327,7 +312,7 @@ fn difference(all: &Boundary, result: &mut Boundary) -> bool {
     if all.overflow {
         return false;
     }
-    let edges = &all.edge[..all.n as usize];
+    let edges = &all.edge;
     let mut cuts: Vec<f64> = Vec::with_capacity(2 + 2 * edges.len());
     for (i, &e) in edges.iter().enumerate() {
         let axis: V = edge_dir(e);
@@ -374,8 +359,8 @@ fn difference(all: &Boundary, result: &mut Boundary) -> bool {
             let mut item: Border = e;
             item.a = if left { a } else { b };
             item.b = if left { b } else { a };
-            let n = result.n as usize;
-            match result.edge[..n]
+            match result
+                .edge
                 .iter_mut()
                 .find(|prev| dist(prev.a, item.a) < 0.01f64 && dist(prev.b, item.b) < 0.01f64)
             {
@@ -654,7 +639,7 @@ unsafe fn set_style(loop_: *mut Border, n: i32, style: *mut i8, s: *mut Json, so
                 }
                 {
                     let mut j: i32 = 0;
-                    'cycle3: while j < (*source).n {
+                    'cycle3: while j < source.edge.len() as i32 {
                         {
                             let part: Border = (*source).edge[j as usize];
                             if part.wall.is_null()
@@ -1847,13 +1832,8 @@ fn seam_run_end(edges: &[Seam], i: usize) -> usize {
 
 /* Chain the outer seams of one merged group into a single simplified ring.
 None when they do not form exactly one closed loop within the limits. */
-fn merged_outline(
-    seams: &[Seam],
-    loops: &mut Boundary,
-    chain: &mut [Border],
-    points: &mut [V],
-) -> Option<usize> {
-    loops.n = 0;
+fn merged_outline(seams: &[Seam], loops: &mut Boundary, points: &mut [V]) -> Option<usize> {
+    loops.edge.clear();
     loops.overflow = false;
     let mut joined: bool = false;
     for edge in seams {
@@ -1870,18 +1850,19 @@ fn merged_outline(
             );
         }
     }
-    if !joined
-        || loops.overflow
-        || loops.n < 3
-        || loops.n > ROOF_EDGES
-        || next_loop(loops, 0, chain) != loops.n
-    {
+
+    let n = loops.edge.len();
+    if !joined || loops.overflow || n < 3 || n > points.len() {
         return None;
     }
-    for k in 0..loops.n as usize {
-        points[k] = chain[k].a;
+    let chain = loops.take_loop(0, points.len())?;
+    if chain.len() != n {
+        return None;
     }
-    let size: i32 = simplify(points, loops.n);
+    for (point, edge) in points.iter_mut().zip(chain) {
+        *point = edge.a;
+    }
+    let size = simplify(points, n as i32);
     if size >= 3 && outline_area(&points[..size as usize]) > 0.0f64 {
         Some(size as usize)
     } else {
@@ -1951,7 +1932,6 @@ unsafe fn merge_slopes(out: *mut Json, start: i32) {
     }
     crt_sort(&mut edges, |a, b| a.group.cmp(&b.group));
     let mut loops = Boundary::new();
-    let mut chain: Vec<Border> = vec![Border::default(); ROOF_EDGES as usize];
     let mut points: Vec<V> = vec![V::default(); ROOF_EDGES as usize];
     {
         let mut i: usize = 0;
@@ -1961,7 +1941,7 @@ unsafe fn merge_slopes(out: *mut Json, start: i32) {
             while j < total && edges[j].group == group {
                 j += 1;
             }
-            if let Some(size) = merged_outline(&edges[i..j], &mut loops, &mut chain, &mut points) {
+            if let Some(size) = merged_outline(&edges[i..j], &mut loops, &mut points) {
                 let ring: *mut Json = node(ARRAY);
                 for &p in &points[..size] {
                     push(ring, point(p));
@@ -2091,7 +2071,7 @@ unsafe fn build_level_roofs(
         if !footprint_borders(library, drawing, PlanRef::from_raw(l), false, &mut all) {
             return false;
         }
-        gable_bumps(p, l, &mut all);
+        gable_bumps(drawing, PlanRef::from_raw(l), &mut all);
         if !footprint_borders(library, drawing, PlanRef::from_raw(above), true, &mut all)
             || !difference(&all, &mut result)
         {
@@ -2105,46 +2085,37 @@ unsafe fn build_level_roofs(
     let mut ordered: Vec<Border> = Vec::new();
     let mut buf: Vec<Border> = vec![Border::default(); ROOF_EDGES as usize];
     let mut q: Vec<V> = vec![V::default(); ROOF_EDGES as usize];
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < result.n {
-            {
-                if result.edge[i as usize].used {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut n: i32 = next_loop(&mut result, i, &mut buf);
-                if n < 3 || rings.len() >= ROOF_EDGES as usize {
-                    ok = false;
-                    break 'cycle1;
-                }
-                n = clean_loop(&mut buf, n, s);
-                let size: usize = n.max(0) as usize;
-                for j in 0..size {
-                    q[j] = buf[j].a;
-                }
-                let area: f64 = outline_area(&q[..size]);
-                if fabs(area) < 1.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if area > 0.0f64 {
-                    set_style(buf.as_mut_ptr(), n, style, s, &all);
-                }
-                rings.push(RegionRing {
-                    start: ordered.len() as i32,
-                    n: n,
-                    parent: -1i32,
-                    area: area,
-                });
-                ordered.extend_from_slice(&buf[..size]);
-            }
-            i += 1;
+
+    for i in 0..result.edge.len() {
+        if result.edge[i].used {
+            continue;
         }
+        let Some(mut ring) = result.take_loop(i, ROOF_EDGES as usize) else {
+            return false;
+        };
+        if ring.len() < 3 || rings.len() >= ROOF_EDGES as usize {
+            return false;
+        }
+        let count = ring.len() as i32;
+        let n = clean_loop(&mut ring, count, s);
+        ring.truncate(n as usize);
+        for (p, e) in q.iter_mut().zip(&ring) {
+            *p = e.a;
+        }
+        let area = outline_area(&q[..ring.len()]);
+        if fabs(area) < 1. {
+            continue;
+        }
+        if area > 0. {
+            set_style(ring.as_mut_ptr(), n, style, s, &all);
+        }
+        rings.push(RegionRing {
+            start: ordered.len() as i32,
+            n,
+            parent: -1,
+            area,
+        });
+        ordered.extend(ring);
     }
     nest_rings(&mut rings, &ordered, &mut q);
     let mut d: Draft = Draft {
@@ -7485,9 +7456,7 @@ pub(crate) fn roof_coverage(library: PlanRef<'_>, drawing: PlanRef<'_>, index: i
     {
         return 0.;
     }
-    let sum = out.edge[..out.n as usize]
-        .iter()
-        .fold(0., |value, e| value + cross(e.a, e.b));
+    let sum = out.edge.iter().fold(0., |value, e| value + cross(e.a, e.b));
     fabs(sum) * 0.5
 }
 
@@ -7659,10 +7628,7 @@ mod tests {
     }
 
     fn twice_area(set: &Boundary) -> f64 {
-        set.edge[..set.n as usize]
-            .iter()
-            .map(|e| cross(e.a, e.b))
-            .sum()
+        set.edge.iter().map(|e| cross(e.a, e.b)).sum()
     }
 
     #[test]
@@ -7694,15 +7660,35 @@ mod tests {
     fn boundary_skips_tiny_edges_and_caps_size() {
         let mut set = Boundary::new();
         add_edge(&mut set, border((0.0, 0.0), (0.0005, 0.0), false));
-        assert_eq!(set.n, 0);
+        assert_eq!(set.edge.len(), 0);
         for i in 0..BOUNDARY_LIMIT + 3 {
             add_edge(
                 &mut set,
                 border((i as f64, 0.0), (i as f64 + 1.0, 0.0), false),
             );
         }
-        assert_eq!(set.n as usize, BOUNDARY_LIMIT);
+        assert_eq!(set.edge.len(), BOUNDARY_LIMIT);
         assert!(set.overflow);
+    }
+
+    #[test]
+    fn gable_extensions_only_use_original_walls_on_their_level() {
+        let p = json::Owned::from_bytes(
+            br#"{"id":"L","height":100,"gableLines":[
+            {"levelId":"U","a":{"x":5,"y":-7},"b":{"x":35,"y":-7}},
+            {"levelId":"L","a":{"x":5,"y":-7},"b":{"x":35,"y":-7}},
+            {"levelId":"L","a":{"x":32,"y":-13},"b":{"x":10,"y":-13}},
+            {"levelId":"L","a":{"x":5,"y":-2},"b":{"x":9,"y":-2}}
+        ]}"#,
+        )
+        .unwrap();
+        let mut b = Boundary::new();
+        add_edge(&mut b, border((0., 0.), (40., 0.), false));
+        gable_bumps(p.view(), p.view(), &mut b);
+        assert_eq!(b.edge.len(), 9);
+        assert!(b.edge[2].gable && b.edge[6].gable);
+        assert_eq!((b.edge[6].a.x, b.edge[6].b.x), (10., 32.));
+        assert_eq!((b.edge[6].line_depth, b.edge[6].bearing), (13., 100.));
     }
 
     #[test]
@@ -7712,8 +7698,10 @@ mod tests {
         for i in [0usize, 2, 1, 3] {
             add_edge(&mut set, border(p[i], p[(i + 1) % 4], false));
         }
-        let mut out = vec![Border::default(); ROOF_EDGES as usize];
-        assert_eq!(next_loop(&mut set, 0, &mut out), 4);
+        assert!(set.take_loop(usize::MAX, 4).is_none());
+        let out = set.take_loop(0, 4).unwrap();
+        assert_eq!(out.len(), 4);
+        assert!(set.take_loop(0, 4).is_none());
         for (i, e) in out[..4].iter().enumerate() {
             assert_eq!((e.a.x, e.a.y), p[i]);
         }
@@ -7722,10 +7710,10 @@ mod tests {
         let mut open = Boundary::new();
         add_edge(&mut open, border(p[0], p[1], false));
         add_edge(&mut open, border(p[1], p[2], false));
-        assert_eq!(next_loop(&mut open, 0, &mut out), -1);
+        assert!(open.take_loop(0, 4).is_none());
         let mut short = Boundary::new();
         square(&mut short, 0.0, 10.0, false);
-        assert_eq!(next_loop(&mut short, 0, &mut out[..2]), -1);
+        assert!(short.take_loop(0, 2).is_none());
     }
 
     #[test]
@@ -7734,13 +7722,13 @@ mod tests {
         square(&mut all, 0.0, 10.0, false);
         let mut result = Boundary::new();
         assert!(difference(&all, &mut result));
-        assert_eq!(result.n, 4);
+        assert_eq!(result.edge.len(), 4);
         assert!((twice_area(&result) - 200.0).abs() < 1e-9);
 
         square(&mut all, 5.0, 10.0, true);
         let mut result = Boundary::new();
         assert!(difference(&all, &mut result));
-        assert_eq!(result.n, 4);
+        assert_eq!(result.edge.len(), 4);
         assert!((twice_area(&result) - 100.0).abs() < 1e-9);
         assert!(region_inside(&all, v(2.0, 5.0)));
         assert!(!region_inside(&all, v(7.0, 5.0)));
@@ -8049,22 +8037,21 @@ mod tests {
         }
         crt_sort(&mut edges, |a, b| a.group.cmp(&b.group));
         let mut loops = Boundary::new();
-        let mut chain = vec![Border::default(); ROOF_EDGES as usize];
         let mut ring = vec![V::default(); ROOF_EDGES as usize];
-        let size = merged_outline(&edges, &mut loops, &mut chain, &mut ring).unwrap();
+        let size = merged_outline(&edges, &mut loops, &mut ring).unwrap();
         /* The two straight-through corners on the shared side are gone. */
         assert_eq!(size, 4);
         assert!((outline_area(&ring[..size]) - 200.0).abs() < 0.05);
 
         /* Nothing shared: no merge. A gap in the outline: no merge either. */
         let apart = square_seams(0.0, 0);
-        assert!(merged_outline(&apart, &mut loops, &mut chain, &mut ring).is_none());
+        assert!(merged_outline(&apart, &mut loops, &mut ring).is_none());
         let open: Vec<Seam> = edges
             .iter()
             .filter(|e| e.internal || e.a.y != 0.0 || e.b.y != 0.0)
             .copied()
             .collect();
-        assert!(merged_outline(&open, &mut loops, &mut chain, &mut ring).is_none());
+        assert!(merged_outline(&open, &mut loops, &mut ring).is_none());
     }
 
     #[test]
