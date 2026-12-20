@@ -487,26 +487,7 @@ pub unsafe extern "C" fn show_view(view: i32) {
 
 #[no_mangle]
 pub unsafe extern "C" fn set_tool(command: i32) {
-    activate_tool(command);
-    if !workspace_active().is_null() {
-        show_view(PLAN_VIEW);
-    }
-    if app().view.get() != PLAN_VIEW
-        && command != PAINT_TOOL
-        && command != SELECT_TOOL
-        && !camera_placement(command)
-        && !(command == PLACE
-            && !get(app().item.get(), c"electrical".as_ptr().cast_mut()).is_null())
-    {
-        show_view(PLAN_VIEW);
-    }
-    update_ui();
-    SetFocus(if app().view.get() == PLAN_VIEW {
-        app().canvas.get()
-    } else {
-        app().gl.get()
-    });
-    redraw();
+    unsafe { select_desktop_tool(command) };
 }
 
 #[no_mangle]

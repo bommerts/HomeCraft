@@ -389,9 +389,15 @@ void update_ui(void) {
 }
 void status(void) {
 }
-static bool remove_import_in_tool;
+static bool remove_import_in_tool, replace_tool_during_activation;
 void set_tool(int t) {
     activate_tool(t);
+    if (replace_tool_during_activation) {
+        replace_tool_during_activation = false;
+        Json *replacement = node(OBJECT);
+        setstr(replacement, "owner", "nested tool");
+        start_variant(t, GABLE_LINE, replacement);
+    }
     if (remove_import_in_tool) {
         remove_import_in_tool = false;
         select_one(NULL);
@@ -12155,11 +12161,23 @@ static void test_editor_gestures(void) {
     drop(app.prefs);
     app.prefs = prefs;
 }
+static void retired_finish(Json *points) {
+    (void)points;
+    CHECK(false);
+}
 static void test_tool_steps(void) {
     CHECK(load_doc(&app.doc, empty_plan()));
     app.level = 0;
     app.view = PLAN_VIEW;
     Json *p = plan(), *w = wall(p, 0, 0, 240, 0, 6);
+    set_tool(SELECT_TOOL);
+    app.sketch_closed = false;
+    replace_tool_during_activation = true;
+    start_sketch(LINE_TOOL, CAD_POLY, true, retired_finish, node(OBJECT));
+    CHECK(!replace_tool_during_activation && app.tool == LINE_TOOL && app.variant == GABLE_LINE);
+    CHECK(!app.sketch_done && !app.sketch_closed && is(app.tool_options, "owner", "nested tool"));
+    set_tool(SELECT_TOOL);
+    reset_tool_history();
     int modes[] = {ADD_BREAK,     POINT_MOVE,    CENTER_ITEM, PARALLEL_ITEM,
                    COPY_POSITION, MULTIPLE_COPY, CAD_BREAK,   JOIN_ROOFS};
     for (int i = 0; i < COUNT(modes); i++) {

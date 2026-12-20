@@ -2353,6 +2353,7 @@ thread_local! {
     static RESTORING_TOOL: Cell<bool> = const { Cell::new(false) };
     static ACTIVATING_VARIANT: Cell<i32> = const { Cell::new(0) };
     static ACTIVE_ITEM: Cell<i32> = const { Cell::new(-1) };
+    static TOOL_CHANGE: Cell<u64> = const { Cell::new(0) };
 }
 
 fn item_index(library: PlanRef<'_>, key: &CStr, item: *mut Json) -> i32 {
@@ -2473,15 +2474,54 @@ pub unsafe extern "C" fn choose_placement_item(item: *mut Json) {
     unsafe { select_placement_item(row) };
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn activate_tool(base: i32) {
-    let variant = ACTIVATING_VARIANT.get();
+/// A nested command can select the same tool on the same plan. Matching
+/// just the tool number or plan address would overwrite that newer choice.
+#[derive(Clone, Copy)]
+struct ToolChange {
+    generation: u64,
+    plan: *mut Json,
+    instance: u32,
+}
+
+impl ToolChange {
+    fn next() -> Self {
+        let doc = app().doc.get();
+        Self {
+            generation: TOOL_CHANGE.get().wrapping_add(1),
+            plan: doc.plan,
+            instance: doc.instance,
+        }
+    }
+    fn begin() -> Self {
+        let pending = Self::next();
+        TOOL_CHANGE.set(pending.generation);
+        pending
+    }
+    fn current(self) -> bool {
+        if !editor_available() || TOOL_CHANGE.get() != self.generation {
+            return false;
+        }
+        let doc = app().doc.get();
+        doc.plan == self.plan && doc.instance == self.instance
+    }
+    fn selected(self, base: i32) -> bool {
+        self.current() && app().tool.get() == base
+    }
+}
+
+unsafe fn activate(base: i32) -> Option<ToolChange> {
+    if !editor_available() {
+        return None;
+    }
+    let request = ToolChange::begin();
+    let variant = ACTIVATING_VARIANT.replace(0);
+    let editor = app();
     if !RESTORING_TOOL.get()
-        && !app().resume_tool.get()
-        && (SELECT_TOOL..END_TOOLS).contains(&app().tool.get())
+        && !editor.resume_tool.get()
+        && (SELECT_TOOL..END_TOOLS).contains(&editor.tool.get())
         && !edit_variant(variant)
     {
-        let choice = tool_choice();
+        let choice = unsafe { tool_choice() };
         if choice.tool != base || choice.variant != variant {
             TOOL_HISTORY.with_borrow_mut(|history| {
                 history.push(false, choice);
@@ -2489,25 +2529,86 @@ pub unsafe extern "C" fn activate_tool(base: i32) {
             });
         }
     }
+    unsafe { cancel_drag() };
+    if !request.current() {
+        return None;
+    }
+    if solar_drag(editor.mouse_nav.get()) {
+        unsafe { nav_reset() };
+        if !request.current() {
+            return None;
+        }
+    }
     ACTIVE_ITEM.set(if base == PLACE {
         item_index(
-            PlanRef::from_raw(scene_library().data),
+            unsafe { PlanRef::from_raw(scene_library().data) },
             c"items",
-            app().item.get(),
+            editor.item.get(),
         )
     } else {
         -1
     });
-    cancel_drag();
-    if solar_drag(app().mouse_nav.get()) {
-        nav_reset();
-    }
-    reset_variant();
-    app().tool.set(base);
-    app().stair_kind.set(0);
-    app().style.set(null_mut::<Json>());
+    unsafe { clear_variant() };
+    editor.tool.set(base);
+    editor.stair_kind.set(0);
+    editor.style.set(null_mut());
     if base != SELECT_TOOL {
-        select_one(null_mut::<Json>());
+        editor.clear_selection();
+    }
+    Some(request)
+}
+
+/// # Safety
+/// The native host owns the desktop and its tool state on this thread.
+#[no_mangle]
+pub unsafe extern "C" fn activate_tool(base: i32) {
+    unsafe { activate(base) };
+}
+
+/// # Safety
+/// Called by the desktop host with live control handles and document.
+/// Each control call may synchronously start a different tool.
+pub unsafe fn select_desktop_tool(command: i32) {
+    let Some(request) = (unsafe { activate(command) }) else {
+        return;
+    };
+    if !workspace_active().is_null() {
+        unsafe { show_view(PLAN_VIEW) };
+        if !request.selected(command) {
+            return;
+        }
+    }
+    let editor = app();
+    if editor.view.get() != PLAN_VIEW
+        && !matches!(command, PAINT_TOOL | SELECT_TOOL)
+        && !camera_placement(command)
+    {
+        let electrical = command == PLACE
+            && unsafe { PlanRef::from_raw(scene_library().data) }
+                .field(c"items")
+                .resolve_child(editor.item.get())
+                .has(c"electrical");
+        if !electrical {
+            unsafe { show_view(PLAN_VIEW) };
+            if !request.selected(command) {
+                return;
+            }
+        }
+    }
+    unsafe { update_ui() };
+    if !request.selected(command) {
+        return;
+    }
+    let focus = if editor.view.get() == PLAN_VIEW {
+        editor.canvas.get()
+    } else {
+        editor.gl.get()
+    };
+    if !focus.is_null() {
+        unsafe { SetFocus(focus) };
+    }
+    if request.selected(command) {
+        unsafe { redraw() };
     }
 }
 
@@ -2518,10 +2619,11 @@ unsafe fn step_tool(forward: bool) -> bool {
     // Take ownership before dispatch. set_tool may pump window messages,
     // change the document or clear the history while restoring this tool.
     while let Some(c) = TOOL_HISTORY.with_borrow_mut(|history| history.pop(forward)) {
-        let item = at(
-            get(scene_library().data, c"items".as_ptr().cast_mut()),
-            c.item,
-        );
+        let item = unsafe { PlanRef::from_raw(scene_library().data) }
+            .field(c"items")
+            .at(c.item)
+            .as_ptr()
+            .cast_mut();
         if (c.tool == app().tool.get() && c.variant == app().variant.get())
             || (c.tool == PLACE && item.is_null())
         {
@@ -2542,23 +2644,21 @@ unsafe fn step_tool(forward: bool) -> bool {
             TOOL_HISTORY.with_borrow_mut(|history| history.push(!forward, current));
         }
         let restored = scoped_value(&RESTORING_TOOL, true, || {
-            let drawing = plan();
+            let pending = ToolChange::next();
             if c.tool == PLACE {
                 app().item.set(item);
             }
             set_tool(c.tool);
-            if plan() != drawing || app().tool.get() != c.tool {
+            if !pending.selected(c.tool) {
                 return false;
             }
             app().stair_kind.set(c.stair);
-            app().style.set(at(
-                get(scene_library().data, c"styles".as_ptr().cast_mut()),
-                c.style,
-            ));
+            let style = unsafe { PlanRef::from_raw(scene_library().data) }
+                .field(c"styles")
+                .at(c.style);
+            app().style.set(style.as_ptr().cast_mut());
             app().variant.set(c.variant);
-            app()
-                .tool_options
-                .set(c.defaults.map_or(null_mut(), json::Owned::into_raw));
+            unsafe { replace_tool_options(c.defaults) };
             app().placement_angle.set(c.angle);
             app().sketch_closed.set(c.closed);
             app().sketch_done.set(c.finish);
@@ -2670,31 +2770,104 @@ pub unsafe extern "C" fn tool_escape(forward: bool) -> bool {
     return true;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn reset_variant() {
-    drop(app().arc_track.take());
-    drop(app().sketch.take());
-    app().sketch_done.set(None);
-    drop(app().tool_options.take());
-    app().variant.set(0);
-    app().corner_hover.set(false);
-    app().placement_angle.set(0.0f64);
-    app().bending.set(false);
+/// Detach all three native ownership slots before retiring them.
+unsafe fn clear_variant() {
+    let editor = app();
+    let retired = [
+        editor.arc_track.take(),
+        editor.sketch.take(),
+        editor.tool_options.take(),
+    ];
+    editor.sketch_done.set(None);
+    editor.variant.set(0);
+    editor.corner_hover.set(false);
+    editor.placement_angle.set(0.0);
+    editor.bending.set(false);
+    for root in retired {
+        // Each slot holds its own detached tree or null.
+        std::mem::drop(unsafe { json::Owned::take_root(root) });
+    }
 }
 
+/// # Safety
+/// Clear only the active editor's exclusively owned tool state.
+#[no_mangle]
+pub unsafe extern "C" fn reset_variant() {
+    if !editor_available() {
+        return;
+    }
+    ToolChange::begin();
+    unsafe { clear_variant() };
+}
+
+/// # Safety
+/// Both roots must be independent of the document and any active callback.
+unsafe fn replace_tool_options(next: Option<json::Owned>) {
+    let previous = app()
+        .tool_options
+        .replace(next.map_or(null_mut(), json::Owned::into_raw));
+    std::mem::drop(unsafe { json::Owned::take_root(previous) });
+}
+
+/// Retain ownership until the host has completed the intended activation.
+/// In particular, an intervening activation with the same base tool wins.
+unsafe fn begin_tool(
+    base: i32,
+    cmd: i32,
+    options: Option<json::Owned>,
+    sketch: Option<(bool, Option<SketchDone>)>,
+) {
+    if !editor_available() {
+        return;
+    }
+    let pending = ToolChange::next();
+    scoped_value(&ACTIVATING_VARIANT, cmd, || unsafe { set_tool(base) });
+    if !pending.selected(base) {
+        return;
+    }
+    let editor = app();
+    editor.variant.set(cmd);
+    unsafe { replace_tool_options(options) };
+    if let Some((closed, finish)) = sketch {
+        editor.sketch_closed.set(closed);
+        editor.sketch_done.set(finish);
+    }
+    unsafe {
+        remember_action(cmd);
+        update_ui();
+    }
+    if pending.selected(base) {
+        unsafe { redraw() };
+    }
+}
+
+/// # Safety
+/// Run on the editing thread. No drawing or selection borrow may span
+/// the host's set_tool call.
+pub(crate) unsafe fn begin_variant(base: i32, cmd: i32, options: Option<json::Owned>) {
+    unsafe { begin_tool(base, cmd, options, None) };
+}
+
+/// # Safety
+/// The finish procedure must accept a temporary, exclusively borrowed
+/// point list on the editing thread and must not retain or release it.
+pub(crate) unsafe fn begin_sketch(
+    base: i32,
+    cmd: i32,
+    closed: bool,
+    finish: Option<SketchDone>,
+    options: Option<json::Owned>,
+) {
+    unsafe { begin_tool(base, cmd, options, Some((closed, finish))) };
+}
+
+/// # Safety
+/// The host transfers a detached, editable options root or null. The
+/// caller must not access it again, even when activation is interrupted.
 #[no_mangle]
 pub unsafe extern "C" fn start_variant(base: i32, cmd: i32, options: *mut Json) {
-    scoped_value(&ACTIVATING_VARIANT, cmd, || set_tool(base));
-    app().variant.set(cmd);
-    app().tool_options.set(options);
-    snprintf(
-        app().action.as_ptr().cast::<i8>(),
-        size_of::<[i8; 128]>(),
-        c"%s".as_ptr().cast_mut(),
-        action_name(cmd),
-    );
-    update_ui();
-    redraw();
+    let options = unsafe { json::Owned::take_root(options) };
+    unsafe { begin_variant(base, cmd, options) };
 }
 
 #[no_mangle]

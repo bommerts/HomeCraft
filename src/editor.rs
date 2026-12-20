@@ -3080,6 +3080,9 @@ unsafe fn append_points(o: *mut Json, a: V, b: V, rect: bool, arc: bool) {
     }
 }
 
+/// # Safety
+/// The editor thread takes ownership of the detached options root or
+/// null. The callback can borrow the point list only until it returns.
 #[no_mangle]
 pub unsafe extern "C" fn start_sketch(
     base: i32,
@@ -3088,9 +3091,8 @@ pub unsafe extern "C" fn start_sketch(
     done: Option<SketchDone>,
     options: *mut Json,
 ) {
-    start_variant(base, cmd, options);
-    app().sketch_closed.set(closed);
-    app().sketch_done.set(done);
+    let options = unsafe { json::Owned::take_root(options) };
+    unsafe { begin_sketch(base, cmd, closed, done, options) };
 }
 
 #[no_mangle]
