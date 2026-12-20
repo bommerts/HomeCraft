@@ -332,8 +332,7 @@ impl App {
     }
 
     pub fn current_snapshot(&self) -> Option<Snapshot> {
-        let doc = self.doc.get();
-        doc.history.get(usize::try_from(doc.current).ok()?).copied()
+        self.doc.get().current_step().copied()
     }
 
     pub fn selection_len(&self) -> usize {

@@ -184,8 +184,10 @@ fn full_path(path: &[u16]) -> Option<Vec<u16>> {
 }
 
 fn save(path: &Wide, data: &CStr) -> bool {
-    // SAFETY: both strings are terminated and live until the save finishes.
-    unsafe { save_bytes(path.as_ptr(), data.as_ptr().cast_mut()) }
+    let Some(target) = DrawingPath::new(path.units()) else {
+        return false;
+    };
+    StagedFile::create(&target).is_some_and(|out| out.write_all(data.to_bytes()))
 }
 
 fn folder(path: &Wide, create: bool) -> bool {
@@ -1179,26 +1181,37 @@ fn save_locked(path: &Wide, data: &CStr, stamp: Option<_SYSTEMTIME>, size: u32) 
     Some(backup(&base, path, data, stamp, size).unwrap_or_else(|| save_only(path, data)))
 }
 
+/// # Safety
+/// On the editor thread lend terminated input strings and, if supplied,
+/// a readable timestamp. The archive code does not retain any of them.
 #[no_mangle]
 pub unsafe extern "C" fn save_with_archive(
     path: *mut u16,
     data: *mut i8,
     stamp: *mut _SYSTEMTIME,
 ) -> i32 {
-    if !plan_target(path) || data.is_null() {
+    if data.is_null() || !editor_available() {
         return SAVE_ERROR;
     }
-    let path = Wide::new(wide_units(path));
-    let data = CStr::from_ptr(data);
-    if data.count_bytes() as u64 > PLAN_BYTES {
+    let Some(target) = (unsafe { DrawingPath::from_native(path) }) else {
+        return SAVE_ERROR;
+    };
+    // SAFETY: both remaining inputs are read only for this operation.
+    let (bytes, time) = unsafe { (CStr::from_ptr(data), stamp.as_ref().copied()) };
+    save_archive(&target, bytes, time)
+}
+
+pub(crate) fn save_archive(target: &DrawingPath, data: &CStr, stamp: Option<_SYSTEMTIME>) -> i32 {
+    if !target.allowed_target() || data.count_bytes() as u64 > PLAN_BYTES || !editor_available() {
         return SAVE_ERROR;
     }
-    let previous = file_info(&path)
+    let path = &target.0;
+    let previous = file_info(path)
         .ok()
         .filter(|_| archive_mode() != ArchiveMode::Off);
     let Some(info) = previous else {
         // No backup is needed for a new file, or wanted with archives off.
-        return if save(&path, data) {
+        return if save(path, data) {
             SAVE_COMPLETE
         } else {
             SAVE_ERROR
@@ -1208,9 +1221,9 @@ pub unsafe extern "C" fn save_with_archive(
         && info.nFileSizeHigh == 0
         && u64::from(info.nFileSizeLow) <= PLAN_BYTES;
     usable
-        .then(|| save_locked(&path, data, stamp.as_ref().copied(), info.nFileSizeLow))
+        .then(|| save_locked(path, data, stamp, info.nFileSizeLow))
         .flatten()
-        .unwrap_or_else(|| save_only(&path, data))
+        .unwrap_or_else(|| save_only(path, data))
 }
 
 fn live_path(path: &Wide) -> Wide {
@@ -1433,11 +1446,6 @@ fn plan_path() -> Wide {
     Wide::new(&app().path.get())
 }
 
-fn current_snapshot() -> Option<(*mut i8, u64)> {
-    let state = app().current_snapshot()?;
-    Some((state.json, state.revision))
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn recovery_close(discard: bool) {
     let guard = lock(&LIVE).take();
@@ -1485,20 +1493,27 @@ fn new_recovery() -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn recovery_due(now: u64, blur: bool) -> bool {
-    if !option(app().prefs.get(), key(c"autosave"), true)
-        || !dirty(app().doc.as_ptr())
+    if !editor_available() {
+        return false;
+    }
+    // SAFETY: the editor owns the current preferences for this short read.
+    let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) };
+    if !prefs.option(c"autosave", true)
+        || !app().doc.get().unsaved()
         || app().spec_edit.get()
         || visiting_specs()
         || app().drag.get() != 0
         || plan().is_null()
-        || current_snapshot().is_none_or(|(_, revision)| revision == app().recovery_revision.get())
+        || app()
+            .current_snapshot()
+            .is_none_or(|step| step.revision == app().recovery_revision.get())
     {
         return false;
     }
     let wait = if blur {
         15_000
     } else {
-        let minutes = number(app().prefs.get(), key(c"recoveryMinutes"), 10.0);
+        let minutes = prefs.number(c"recoveryMinutes", 10.0);
         clamp(minutes, 1.0, 120.0) as u64 * 60_000
     };
     now.checked_sub(app().recovery_time.get())
@@ -1520,14 +1535,20 @@ pub unsafe extern "C" fn recovery_update(now: u64, blur: bool) -> bool {
     if !claimed && !new_recovery() {
         return false;
     }
-    let (Some(path), Some((json, revision))) = (recovery_path(), current_snapshot()) else {
+    let Some(path) = recovery_path() else {
         return false;
     };
-    if json.is_null() || !save(&path, CStr::from_ptr(json)) {
+    // SAFETY: copy the committed bytes before the first file operation.
+    let Some(image) = (unsafe { app().doc.get().committed_drawing() }) else {
+        return false;
+    };
+    if !save(&path, &image.text) || !image.position.active() {
         return false;
     }
     app().recovery_time.set(now);
-    app().recovery_revision.set(revision);
+    app()
+        .recovery_revision
+        .set(image.position.selected_revision);
     trim_recoveries()
 }
 
@@ -1580,8 +1601,8 @@ pub unsafe extern "C" fn recovery_dialog(mut startup: bool) -> bool {
             if restored && copy.owned {
                 *lock(&LIVE) = guard;
                 set_recovery_path(copy.path.units());
-                if let Some((_, revision)) = current_snapshot() {
-                    app().recovery_revision.set(revision);
+                if let Some(step) = app().current_snapshot() {
+                    app().recovery_revision.set(step.revision);
                 }
             }
             return restored;

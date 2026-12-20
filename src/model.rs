@@ -1445,9 +1445,49 @@ fn travel_target(current: i32, last: i32, delta: i32) -> Option<usize> {
         .then(|| usize::try_from(next).ok())?
 }
 
+/// Bytes for disk writes own their storage. A dialog or an undo operation
+/// can release the history slot before Windows finishes with the file.
+pub(crate) struct CommittedDrawing {
+    pub(crate) text: CString,
+    pub(crate) position: HistoryPosition,
+}
+
 impl Document {
-    fn current_step(&self) -> Option<&Snapshot> {
+    pub(crate) fn current_step(&self) -> Option<&Snapshot> {
         self.history.get(travel_target(self.current, self.last, 0)?)
+    }
+
+    pub(crate) fn unsaved(&self) -> bool {
+        self.current_step()
+            .is_some_and(|step| step.revision != self.saved)
+    }
+
+    /// # Safety
+    /// The active document must own the current step's encoded text for
+    /// this read. A copied Document does not extend that allocation's life.
+    unsafe fn committed_text(&self) -> Option<&CStr> {
+        let text = self.current_step()?.json;
+        if text.is_null() {
+            return None;
+        }
+        // SAFETY: capture_fields and travel store a terminated encoding.
+        let bytes = unsafe { CStr::from_ptr(text) };
+        (bytes.count_bytes() <= PLAN_BYTES).then_some(bytes)
+    }
+
+    /// # Safety
+    /// Read the live history before the next call that can edit the document.
+    pub(crate) unsafe fn committed_drawing(&self) -> Option<CommittedDrawing> {
+        Some(CommittedDrawing {
+            position: HistoryPosition::read(self)?,
+            text: unsafe { self.committed_text() }?.to_owned(),
+        })
+    }
+
+    /// # Safety
+    /// The current history allocation must remain readable for this query.
+    pub(crate) unsafe fn committed_size(&self) -> usize {
+        unsafe { self.committed_text() }.map_or(0, CStr::count_bytes)
     }
 }
 
@@ -1457,14 +1497,14 @@ impl Document {
 pub(crate) struct HistoryPosition {
     instance: u32,
     revision: u64,
-    selected_revision: u64,
+    pub(crate) selected_revision: u64,
     pub(crate) current: i32,
     pub(crate) last: i32,
     pub(crate) limit: i32,
 }
 
 impl HistoryPosition {
-    fn read(doc: &Document) -> Option<Self> {
+    pub(crate) fn read(doc: &Document) -> Option<Self> {
         Some(Self {
             instance: doc.instance,
             revision: doc.revision,
@@ -1986,8 +2026,7 @@ pub unsafe extern "C" fn dirty(d: *mut Document) -> bool {
     let Some(doc) = (unsafe { d.as_ref() }) else {
         return false;
     };
-    doc.current_step()
-        .is_some_and(|step| step.revision != doc.saved)
+    doc.unsaved()
 }
 
 #[no_mangle]
@@ -4951,6 +4990,32 @@ mod tests {
 
     fn label(text: &[i8]) -> &[u8] {
         unsafe { c_bytes(text.as_ptr()) }
+    }
+
+    #[test]
+    fn save_text_outlives_history_replacement_and_checks_both_ends_of_the_cursor() {
+        let mut doc = TestDoc::new(r#"{"n":1}"#);
+        let image = unsafe { doc.0.committed_drawing() }.unwrap();
+        assert_eq!(image.text.to_bytes(), br#"{"n":1}"#);
+        assert_eq!(unsafe { doc.0.committed_size() }, 7);
+        doc.save(r#"{"n":2}"#);
+        assert_ne!(Some(image.position), HistoryPosition::read(&doc.0));
+        let saved = (doc.0.current, doc.0.last);
+        for (current, last) in [
+            (0, -1),
+            (1, 0),
+            (0, MAX_UNDOS + 1),
+            (-1, 1),
+            (i32::MAX, i32::MAX),
+        ] {
+            doc.0.current = current;
+            doc.0.last = last;
+            assert!(unsafe { doc.0.committed_drawing() }.is_none());
+            assert_eq!(unsafe { doc.0.committed_size() }, 0);
+        }
+        (doc.0.current, doc.0.last) = saved;
+        std::mem::drop(doc);
+        assert_eq!(image.text.to_bytes(), br#"{"n":1}"#);
     }
 
     #[test]
