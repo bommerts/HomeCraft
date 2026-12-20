@@ -10,13 +10,6 @@ pub(crate) fn current_light_set(plan: PlanRef<'_>) -> PlanRef<'_> {
         .find_id(plan.settings().field(c"electrical").text(c"lightSet"))
 }
 
-unsafe fn active_set(p: *mut Json) -> *mut Json {
-    // SAFETY: the caller keeps the document live.
-    current_light_set(unsafe { PlanRef::from_raw(p) })
-        .as_ptr()
-        .cast_mut()
-}
-
 pub(crate) fn provides_light(lib: PlanRef<'_>, item: PlanRef<'_>) -> bool {
     catalog_definition(lib, item).field(c"lights").count() > 0
         || item.field(c"props").field(c"lightSources").count() > 0
@@ -907,14 +900,21 @@ pub unsafe extern "C" fn interior_lights(p: *mut Json, view: i32) -> bool {
     lights.enabled(drawing, view, active)
 }
 
+/// # Safety
+/// The active render job must keep its settings and drawing readable.
 #[no_mangle]
 pub unsafe extern "C" fn light_limit(p: *mut Json) -> i32 {
-    let max0 = LightSettings::current().limit;
-    return if !active_set(p).is_null() && max0 < 32 {
-        32
-    } else {
-        max0
-    };
+    // SAFETY: the active scene and settings belong to the current render job.
+    unsafe { LightSettings::current().limit_for(PlanRef::from_raw(p)) }
+}
+impl LightSettings {
+    fn limit_for(self, drawing: PlanRef<'_>) -> i32 {
+        if !current_light_set(drawing).is_null() {
+            self.limit.max(32)
+        } else {
+            self.limit
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1081,20 +1081,28 @@ pub extern "C" fn draw_light_positions() {
     });
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn light_gl(eye: V3) {
-    let view = app().view.get();
-    let enabled = interior_lights(plan(), view) && view != FRAME_VIEW;
-    let rebuild = app().rebuild.get()
+fn frame_lamps(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    settings: LightSettings,
+    eye: V3,
+    enabled: bool,
+    rebuild: bool,
+) -> Lamps {
+    let refresh = rebuild
         || SCENE_LIGHTS.with_borrow(|cache| {
-            let d = plus(cache.eye, times(eye, -1.));
-            enabled && (!cache.enabled || (cache.data.lamps.count == 64 && dot3(d, d) > 24. * 24.))
+            let delta = plus(cache.eye, times(eye, -1.));
+            enabled
+                && (!cache.enabled
+                    || (cache.data.lamps.count == 64 && dot3(delta, delta) > 24. * 24.))
         });
-    if rebuild {
-        let visible = visible(plan(), c"electrical".as_ptr().cast_mut(), true);
-        let emission = if enabled || visible {
-            collect_emission(
-                plan(),
+    if refresh {
+        let visible = layer_visible(drawing, c"electrical", true);
+        let data = if enabled || visible {
+            emission(
+                library,
+                drawing,
+                settings.brightness,
                 eye,
                 enabled.then_some(64),
                 if visible { 4096 } else { 0 },
@@ -1105,50 +1113,61 @@ pub unsafe extern "C" fn light_gl(eye: V3) {
         SCENE_LIGHTS.set(LightCache {
             enabled,
             eye,
-            data: std::rc::Rc::new(emission),
+            data: std::rc::Rc::new(data),
         });
     }
     let pool = SCENE_LIGHTS.with_borrow_mut(|cache| {
         cache.enabled = enabled;
         std::rc::Rc::clone(&cache.data)
     });
-    let cap = light_limit(plan()).clamp(0, 7) as usize;
+    let cap = settings.limit_for(drawing).clamp(0, 7) as usize;
     let mut ranked = RankedLights::default();
     if enabled {
         for &lamp in pool.lamps.items() {
             ranked.insert(lamp, eye, cap);
         }
     }
-    apply_lamps(ranked.choose(cap).items());
+    ranked.choose(cap)
 }
 
-fn apply_lamps(lamps: &[Lamp]) {
-    for k in 0..7 {
-        let id = 16385 + k as u32;
-        let Some(l) = lamps.get(k) else {
-            glDisable(id);
-            continue;
+/// # Safety
+/// The drawing, library and lighting preferences are pinned by this view.
+pub(crate) unsafe fn illuminate_view(frame: &gl::Frame, eye: V3) {
+    // SAFETY: read all editor data before entering the driver. The cache
+    // holds copied lamp values and positions only.
+    let lamps = {
+        let (library, drawing, settings) = unsafe {
+            (
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+                LightSettings::current(),
+            )
         };
-        let pos = [l.point.x as f32, l.point.y as f32, l.point.z as f32, 1.];
-        let dir = [l.dir.x as f32, l.dir.y as f32, l.dir.z as f32];
-        let rgb = [l.rgb.x as f32, l.rgb.y as f32, l.rgb.z as f32, 1.];
-        glEnable(id);
-        gl::light(id, gl::Light::Position, &pos);
-        gl::spot_direction(id, &dir);
-        glLightf(
-            id,
-            4614,
-            if l.spot {
-                (acos(l.cosine) * 180. / std::f64::consts::PI) as f32
-            } else {
-                180.
-            },
-        );
-        glLightf(id, 4613, (l.dropoff * 6.) as f32);
-        gl::light(id, gl::Light::Diffuse, &rgb);
-        gl::light(id, gl::Light::Specular, &rgb);
-        glLightf(id, 4615, 1.);
-        glLightf(id, 4617, (1. / fmax(l.gain, 0.01)) as f32);
+        let view = app().view.get();
+        let enabled = settings.enabled(
+            drawing,
+            view,
+            (!rendering_copy())
+                .then_some(|| (unsafe { active_render_settings() }, app().yaw.get())),
+        ) && view != FRAME_VIEW;
+        frame_lamps(
+            library,
+            drawing,
+            settings,
+            eye,
+            enabled,
+            app().rebuild.get(),
+        )
+    };
+    frame.interior_lamps(lamps.items());
+}
+
+/// # Safety
+/// Use a live editor and a current scene on its owning thread.
+#[no_mangle]
+pub unsafe extern "C" fn light_gl(eye: V3) {
+    if let Some(frame) = gl::Frame::begin() {
+        unsafe { illuminate_view(&frame, eye) };
     }
 }
 

@@ -240,7 +240,7 @@ enum Activity {
     Switching,
     Drawing,
     Recording,
-    Playback,
+    Commands,
     Overlay,
     Vertices,
     Transfer,
@@ -272,7 +272,7 @@ impl Access {
                     Activity::Switching | Activity::Drawing | Activity::Transfer
                 ) | (Activity::Idle | Activity::Drawing, Activity::Overlay)
                     | (Activity::Drawing | Activity::Overlay, Activity::Transfer)
-                    | (Activity::Drawing, Activity::Recording | Activity::Playback)
+                    | (Activity::Drawing, Activity::Recording | Activity::Commands)
                     | (Activity::Overlay | Activity::Recording, Activity::Vertices)
             )
         {
@@ -852,7 +852,7 @@ impl Frame {
     }
 
     pub(crate) fn present(&self) {
-        if ACTIVITY.get() == Activity::Drawing && self.context.is_current() {
+        if let Some(_access) = self.commands() {
             // SAFETY: the DC belongs to this frame and is still bound.
             unsafe {
                 SwapBuffers(self.context.device.dc.as_ptr());
@@ -861,9 +861,9 @@ impl Frame {
     }
 
     pub(crate) fn reset_scene(&self) {
-        if ACTIVITY.get() != Activity::Drawing || !self.context.is_current() {
+        let Some(_access) = self.commands() else {
             return;
-        }
+        };
         let scene = self.context.scene.take();
         self.context.scene.borrow_mut().headset = scene.headset;
         let editor = app();
@@ -1035,10 +1035,10 @@ impl Frame {
         if name == 0 || target == DisplayList::Model && !self.context.model_ready.get() {
             return false;
         }
-        let Some(_access) = Access::begin(Activity::Playback) else {
+        let Some(_access) = self.commands() else {
             return false;
         };
-        if !self.context.is_current() || !Stack::Attributes.space() {
+        if !Stack::Attributes.space() {
             return false;
         }
         glCallList(name);
@@ -1244,29 +1244,154 @@ pub(crate) fn update_card(index: usize, card: RoomCard) {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Projection {
+    Perspective {
+        degrees: f64,
+        near: f64,
+    },
+    Orthographic {
+        half_height: f64,
+    },
+    Headset {
+        left: f64,
+        right: f64,
+        down: f64,
+        top: f64,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Camera {
+    pub(crate) projection: Projection,
+    pub(crate) eye: V3,
+    pub(crate) look: V3,
+    pub(crate) up: V3,
+    pub(crate) far: f64,
+}
+
+impl Frame {
+    fn commands(&self) -> Option<Access> {
+        let access = Access::begin(Activity::Commands)?;
+        self.context.is_current().then_some(access)
+    }
+
+    pub(crate) fn camera(&self, width: i32, height: i32, bg: u32, camera: Camera) -> bool {
+        if width < 1 || height < 1 {
+            return false;
+        }
+        let Some(_access) = self.commands() else {
+            return false;
+        };
+        let aspect = width as f64 / height as f64;
+        let [b, g, r, _] = bg.to_le_bytes();
+        glViewport(0, 0, width, height);
+        glClearColor(r as f32 / 255., g as f32 / 255., b as f32 / 255., 1.);
+        glClear(16384 | 256);
+        glMatrixMode(5889);
+        glLoadIdentity();
+        let Camera {
+            projection,
+            eye,
+            look,
+            up,
+            far,
+        } = camera;
+        match projection {
+            Projection::Headset {
+                left,
+                right,
+                down,
+                top,
+            } => glFrustum(left, right, down, top, 1., far),
+            Projection::Orthographic { half_height: h } => {
+                glOrtho(-h * aspect, h * aspect, -h, h, -far, far)
+            }
+            Projection::Perspective { degrees, near } => gluPerspective(degrees, aspect, near, far),
+        }
+        glMatrixMode(5888);
+        glLoadIdentity();
+        gluLookAt(
+            eye.x, eye.y, eye.z, look.x, look.y, look.z, up.x, up.y, up.z,
+        );
+        true
+    }
+
+    pub(crate) fn sunlight(&self, fill: [f32; 4], power: [f32; 4], direction: [f32; 4]) {
+        let Some(_access) = self.commands() else {
+            return;
+        };
+        ambient(&fill);
+        light(16384, Light::Diffuse, &power);
+        light(16384, Light::Specular, &power);
+        light(16384, Light::Position, &direction);
+    }
+
+    pub(crate) fn interior_lamps(&self, lamps: &[Lamp]) {
+        let Some(_access) = self.commands() else {
+            return;
+        };
+
+        for k in 0..7 {
+            let id = 16385 + k as u32;
+            let Some(l) = lamps.get(k) else {
+                glDisable(id);
+                continue;
+            };
+            let pos = [l.point.x as f32, l.point.y as f32, l.point.z as f32, 1.];
+            let dir = [l.dir.x as f32, l.dir.y as f32, l.dir.z as f32];
+            let rgb = [l.rgb.x as f32, l.rgb.y as f32, l.rgb.z as f32, 1.];
+            glEnable(id);
+            light(id, Light::Position, &pos);
+            spot_direction(id, &dir);
+            glLightf(
+                id,
+                4614,
+                if l.spot {
+                    (acos(l.cosine) * 180. / std::f64::consts::PI) as f32
+                } else {
+                    180.
+                },
+            );
+            glLightf(id, 4613, (l.dropoff * 6.) as f32);
+            light(id, Light::Diffuse, &rgb);
+            light(id, Light::Specular, &rgb);
+            glLightf(id, 4615, 1.);
+            glLightf(id, 4617, (1. / fmax(l.gain, 0.01)) as f32);
+        }
+    }
+
+    pub(crate) fn solid_polygons(&self) {
+        let Some(_access) = self.commands() else {
+            return;
+        };
+        glPolygonMode(1032, 6914);
+    }
+}
+
 // Fixed selectors make the number of elements consumed by GL part of the
 // Rust type. In particular a spot direction is shorter than a position.
-pub(crate) enum Light {
+enum Light {
     Diffuse = 0x1201,
     Specular = 0x1202,
     Position = 0x1203,
 }
 
-pub(crate) fn light(id: u32, kind: Light, value: &[f32; 4]) {
+fn light(id: u32, kind: Light, value: &[f32; 4]) {
     // SAFETY: the three supported selectors read four floats synchronously.
     unsafe {
         glLightfv(id, kind as u32, value.as_ptr());
     }
 }
 
-pub(crate) fn spot_direction(id: u32, direction: &[f32; 3]) {
+fn spot_direction(id: u32, direction: &[f32; 3]) {
     // SAFETY: GL_SPOT_DIRECTION reads exactly three floats.
     unsafe {
         glLightfv(id, 0x1204, direction.as_ptr());
     }
 }
 
-pub(crate) fn ambient(value: &[f32; 4]) {
+fn ambient(value: &[f32; 4]) {
     // SAFETY: GL_LIGHT_MODEL_AMBIENT reads exactly four floats.
     unsafe {
         glLightModelfv(0x0b53, value.as_ptr());
@@ -1759,6 +1884,47 @@ fn overlays_restore_the_incoming_view_and_reject_nested_draws() {
         std::mem::drop(frame);
         release_gl();
     })
+}
+
+#[test]
+fn camera_and_lighting_cannot_interrupt_an_open_list() {
+    with_bitmap_editor(32, || {
+        let frame = Frame::begin().unwrap();
+        let camera = Camera {
+            projection: Projection::Perspective {
+                degrees: 49.,
+                near: 2.,
+            },
+            far: 1600.,
+            eye: V3 {
+                z: 100.,
+                ..Default::default()
+            },
+            look: V3::default(),
+            up: V3 {
+                y: 1.,
+                ..Default::default()
+            },
+        };
+        assert!(!frame.camera(0, 32, 0, camera));
+        assert!(!frame.camera(32, -1, 0, camera));
+        assert!(frame.camera(32, 32, 0, camera));
+        let mut recording = frame.record(DisplayList::Model).unwrap();
+        let name = compiling();
+        assert_ne!(name, 0);
+        assert!(!frame.camera(32, 32, 0, camera));
+        recording.triangles().unwrap().point(V3::default());
+        frame.reset_scene();
+        frame.solid_polygons();
+        frame.interior_lamps(&[]);
+        frame.sunlight([1.; 4], [1.; 4], [1.; 4]);
+        assert!(!frame.camera(32, 32, 0, camera));
+        std::mem::drop(recording);
+        assert_eq!(compiling(), 0);
+        assert!(frame.play(DisplayList::Model));
+        assert!(frame.camera(32, 32, 0, camera));
+        assert_eq!(glGetError(), 0);
+    });
 }
 
 #[test]

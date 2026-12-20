@@ -2248,6 +2248,113 @@ impl Drop for FrameSky {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ViewPose {
+    target: V3,
+    distance: f64,
+    yaw: f64,
+    pitch: f64,
+    fov: f64,
+    walk: bool,
+    ortho: bool,
+}
+impl ViewPose {
+    fn camera(self, head: Option<HeadView>, lens: PlanRef<'_>) -> (gl::Camera, V3) {
+        let far = fmax(1600., self.distance * 4.);
+        if let Some(head) = head {
+            let projection = gl::Projection::Headset {
+                left: head.left,
+                right: head.right,
+                down: head.down,
+                top: head.top,
+            };
+            return (
+                gl::Camera {
+                    projection,
+                    eye: head.eye,
+                    look: plus(head.eye, head.forward),
+                    up: head.up,
+                    far: fmax(12000., far),
+                },
+                head.forward,
+            );
+        }
+        let forward = V3 {
+            x: -sin(self.yaw) * cos(self.pitch),
+            y: -sin(self.pitch),
+            z: -cos(self.yaw) * cos(self.pitch),
+        };
+        let (eye, look) = if self.walk {
+            (self.target, plus(self.target, forward))
+        } else {
+            (
+                plus(self.target, times(forward, -self.distance)),
+                self.target,
+            )
+        };
+        let projection = if self.ortho {
+            gl::Projection::Orthographic {
+                half_height: self.distance * 0.52,
+            }
+        } else {
+            gl::Projection::Perspective {
+                degrees: if self.fov > 0. {
+                    self.fov
+                } else if self.walk {
+                    67.
+                } else {
+                    49.
+                },
+                near: near_clip(self.walk, self.distance, lens),
+            }
+        };
+        let up = V3 {
+            x: 0.,
+            y: 1.,
+            z: 0.,
+        };
+        (
+            gl::Camera {
+                projection,
+                eye,
+                look,
+                up,
+                far,
+            },
+            forward,
+        )
+    }
+}
+
+fn daylight(frame: &gl::Frame, sky: &Sky, options: PlanRef<'_>, walk: bool, mode: i32) {
+    let light = [sky.key.x as f32, sky.key.y as f32, sky.key.z as f32, 0.];
+    let contrast = options.flag(c"shadingContrast");
+    let gain = (if contrast { 0.72 } else { 0.46 }) * (sky.intensity / 2.6);
+    let power = [
+        (gain * sky.tint.x) as f32,
+        (gain * sky.tint.y * 0.97) as f32,
+        (gain * sky.tint.z * 0.95) as f32,
+        1.,
+    ];
+    let mut ambient = if walk {
+        options.num(c"interiorAmbient") * (0.2 + 0.31 * sky.day)
+    } else {
+        0.18 * (1. - sky.day) * options.num(c"nighttimeAmbient")
+            + 0.52 * sky.day * options.num(c"daytimeAmbient")
+    };
+    if !contrast {
+        ambient += 0.15;
+    }
+    if matches!(mode, LINE_MODE | R_HAND) {
+        ambient = 0.77;
+    }
+    let fill = [ambient as f32, ambient as f32, (ambient + 0.015) as f32, 1.];
+    frame.sunlight(fill, power, light);
+}
+
+/// # Safety
+/// The frame pins the editor, its active drawing, scene sources and
+/// callbacks. The input headset pose is copied before any driver call.
 pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
     let walk = head.is_some() || app().view.get() == WALK_VIEW;
     let ortho = head.is_none() && orthographic_view();
@@ -2288,145 +2395,34 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
         app().rebuild.set(true);
         app().mode.set(mode);
     }
-    let forward: V3 = if let Some(head) = head {
-        head.forward
-    } else {
-        V3 {
-            x: (-sin(app().yaw.get())) * cos(app().pitch.get()),
-            y: -sin(app().pitch.get()),
-            z: (-cos(app().yaw.get())) * cos(app().pitch.get()),
-        }
+    let pose = ViewPose {
+        target: V3 {
+            x: app().target.get().x,
+            y: app().eye.get(),
+            z: app().target.get().y,
+        },
+        distance: app().distance.get(),
+        yaw: app().yaw.get(),
+        pitch: app().pitch.get(),
+        fov: app().fov.get(),
+        walk,
+        ortho,
     };
+    let (view, forward) = pose.camera(head, camera.view());
     let mut backdrop = FrameSky(Sky::default());
     let sky = &mut backdrop.0;
-    sky_build(sky, plan(), options, lens, forward, head.is_none());
-    let aspect: f64 = (width as f64) / (height as f64);
-    let far_clip: f64 = fmax(1600.0f64, app().distance.get() * 4.0f64);
-    glViewport(0, 0, width, height);
-    let bg: u32 = sky.background;
-    glClearColor(
-        (((bg >> 16) & 255u32) as f32) / 255.0f32,
-        (((bg >> 8) & 255u32) as f32) / 255.0f32,
-        ((bg & 255u32) as f32) / 255.0f32,
-        1.0f32,
-    );
-    glClear((16384 | 256) as u32);
-    glMatrixMode(5889u32);
-    glLoadIdentity();
-    if let Some(head) = head {
-        glFrustum(
-            head.left,
-            head.right,
-            head.down,
-            head.top,
-            1.0f64,
-            fmax(12000.0f64, far_clip),
-        );
-    } else if ortho {
-        let half: f64 = app().distance.get() * 0.52f64;
-        glOrtho(
-            (-half) * aspect,
-            half * aspect,
-            -half,
-            half,
-            -far_clip,
-            far_clip,
-        );
-    } else {
-        gluPerspective(
-            if app().fov.get() > 0.0f64 {
-                app().fov.get()
-            } else {
-                ((if (walk as i32) != 0 { 67 } else { 49 }) as f64)
-            },
-            aspect,
-            near_clip(walk, app().distance.get(), PlanRef::from_raw(lens)),
-            far_clip,
-        );
+    // SAFETY: these owned inputs and the frame's drawing remain live
+    // until the backdrop is released at the end of this view.
+    unsafe { sky_build(sky, plan(), options, lens, forward, head.is_none()) };
+    if !frame.camera(width, height, sky.background, view) {
+        return;
     }
-    glMatrixMode(5888u32);
-    glLoadIdentity();
-    let dx: f64 = sin(app().yaw.get()) * cos(app().pitch.get());
-    let dy: f64 = sin(app().pitch.get());
-    let dz: f64 = cos(app().yaw.get()) * cos(app().pitch.get());
-    let mut x: f64 = app().target.get().x;
-    let mut y: f64 = app().eye.get();
-    let mut z: f64 = app().target.get().y;
-    let r: f64 = app().distance.get();
-    if let Some(head) = head {
-        x = head.eye.x;
-        y = head.eye.y;
-        z = head.eye.z;
-        let look: V3 = plus(head.eye, head.forward);
-        gluLookAt(
-            x, y, z, look.x, look.y, look.z, head.up.x, head.up.y, head.up.z,
-        );
-    } else if walk {
-        gluLookAt(x, y, z, x - dx, y - dy, z - dz, 0.0f64, 1.0f64, 0.0f64);
-    } else {
-        gluLookAt(
-            x + dx * r,
-            y + dy * r,
-            z + dz * r,
-            x,
-            y,
-            z,
-            0.0f64,
-            1.0f64,
-            0.0f64,
-        );
-    }
-    let light: [f32; 4] = [sky.key.x as f32, sky.key.y as f32, sky.key.z as f32, 0.0f32];
-    let mut gain: f64 = if (flag(options, c"shadingContrast".as_ptr().cast_mut()) as i32) != 0 {
-        0.72f64
-    } else {
-        0.46f64
-    };
-    gain *= sky.intensity / 2.6f64;
-    let power: [f32; 4] = [
-        (gain * sky.tint.x) as f32,
-        (gain * sky.tint.y * 0.97f64) as f32,
-        (gain * sky.tint.z * 0.95f64) as f32,
-        1.0f32,
-    ];
-    let mut ambient: f64 = if (walk as i32) != 0 {
-        (num(options, c"interiorAmbient".as_ptr().cast_mut()) * (0.2f64 + 0.31f64 * sky.day))
-    } else {
-        (0.18f64 * (1.0f64 - sky.day) * num(options, c"nighttimeAmbient".as_ptr().cast_mut())
-            + 0.52f64 * sky.day * num(options, c"daytimeAmbient".as_ptr().cast_mut()))
-    };
-    if !flag(options, c"shadingContrast".as_ptr().cast_mut()) {
-        ambient += 0.15f64;
-    }
-    if mode == LINE_MODE || mode == R_HAND {
-        ambient = 0.77f64;
-    }
-    let fill: [f32; 4] = [
-        ambient as f32,
-        ambient as f32,
-        (ambient + 0.015f64) as f32,
-        1.0f32,
-    ];
-    gl::ambient(&fill);
-    gl::light(16384u32, gl::Light::Diffuse, &power);
-    gl::light(16384u32, gl::Light::Specular, &power);
-    gl::light(16384u32, gl::Light::Position, &light);
-    let eye: V3 = if (walk as i32) != 0 {
-        V3 { x: x, y: y, z: z }
-    } else {
-        V3 {
-            x: x + dx * r,
-            y: y + dy * r,
-            z: z + dz * r,
-        }
-    };
-    light_gl(eye);
-    glPolygonMode(1032u32, 6914u32);
-    let mut rebuilt: bool = false;
-    let camera_xz: V = v(
-        x + (if (walk as i32) != 0 { 0.0f64 } else { (dx * r) }),
-        z + (if (walk as i32) != 0 { 0.0f64 } else { (dz * r) }),
-    );
+    daylight(frame, sky, settings.view(), walk, mode);
+    let eye = view.eye;
+    unsafe { illuminate_view(frame, eye) };
+    frame.solid_polygons();
+    let mut rebuilt = false;
+    let camera_xz = v(eye.x, eye.z);
     let selection: u64 = if head.is_none() && !app().printing.get() && !walker_view() {
         selected_key()
     } else {
@@ -3087,6 +3083,107 @@ pub(crate) fn camera_color(color: u32, monochrome: bool) -> u32 {
     let [red, green, blue, alpha] = color.to_le_bytes();
     let level = ((u32::from(red) * 30 + u32::from(green) * 59 + u32::from(blue) * 11) / 100) as u8;
     u32::from_le_bytes([level, level, level, alpha])
+}
+
+#[test]
+fn each_view_uses_its_own_clip_distances_and_camera_basis() {
+    let orbit = ViewPose {
+        target: V3 {
+            x: 5.,
+            y: 10.,
+            z: 7.,
+        },
+        distance: 100.,
+        yaw: 0.,
+        pitch: 0.,
+        fov: 0.,
+        walk: false,
+        ortho: false,
+    };
+    let (view, direction) = orbit.camera(None, PlanRef::empty());
+    assert_eq!((view.eye.x, view.eye.y, view.eye.z), (5., 10., 107.));
+    assert_eq!((view.look.z, direction.z, view.far), (7., -1., 1600.));
+    assert!(matches!(
+        view.projection,
+        gl::Projection::Perspective {
+            degrees: 49.,
+            near: 8.
+        }
+    ));
+    let settings = json::Owned::from_bytes(br#"{"clipWithin":3.5}"#).unwrap();
+    let walk = ViewPose {
+        walk: true,
+        ..orbit
+    };
+    let (view, _) = walk.camera(None, settings.view());
+    assert_eq!((view.eye.z, view.look.z), (7., 6.));
+    assert!(matches!(
+        view.projection,
+        gl::Projection::Perspective {
+            degrees: 67.,
+            near: 3.5
+        }
+    ));
+    let (view, _) = ViewPose {
+        ortho: true,
+        ..orbit
+    }
+    .camera(None, settings.view());
+    assert!(matches!(
+        view.projection,
+        gl::Projection::Orthographic { half_height: 52. }
+    ));
+    let (view, _) = ViewPose {
+        fov: 75.,
+        distance: 5000.,
+        ..orbit
+    }
+    .camera(None, PlanRef::empty());
+    assert_eq!(view.far, 20000.);
+    assert!(matches!(
+        view.projection,
+        gl::Projection::Perspective {
+            degrees: 75.,
+            near: 400.
+        }
+    ));
+    let head = HeadView {
+        eye: V3 {
+            x: 100.,
+            y: 20.,
+            z: 30.,
+        },
+        forward: V3 {
+            x: -1.,
+            y: 0.,
+            z: 0.,
+        },
+        up: V3 {
+            x: 0.,
+            y: 0.,
+            z: 1.,
+        },
+        left: -0.8,
+        right: 1.,
+        down: -1.,
+        top: 0.9,
+        width: 320,
+        height: 240,
+    };
+    let (view, direction) = walk.camera(Some(head), settings.view());
+    assert_eq!(
+        (view.eye.x, view.look.x, view.up.z, direction.x, view.far),
+        (100., 99., 1., -1., 12000.)
+    );
+    assert!(matches!(
+        view.projection,
+        gl::Projection::Headset {
+            left: -0.8,
+            right: 1.,
+            down: -1.,
+            top: 0.9
+        }
+    ));
 }
 
 #[test]
