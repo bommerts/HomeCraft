@@ -227,9 +227,7 @@ unsafe fn active_extent(library: PlanRef<'_>, drawing: PlanRef<'_>, row: PlanRef
                     Bounds::default()
                 }
             }
-            CachedLayout::Schedule => unsafe {
-                schedule_bounds(drawing.as_ptr().cast_mut(), row.as_ptr().cast_mut())
-            },
+            CachedLayout::Schedule => unsafe { placed_bounds(drawing, row) },
             CachedLayout::RoomLabel => {
                 let graph = unsafe { FaceView::from_raw(app().faces.as_ptr()) };
                 let pos = graph

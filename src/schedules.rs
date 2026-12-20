@@ -904,93 +904,145 @@ pub unsafe extern "C" fn schedule_csv(f: *mut c_void, table: *mut Json) -> bool 
     }) == Some(true)
 }
 
-fn cell_count(t: PlanRef<'_>) -> i32 {
-    t.field(c"rows").count() * t.field(c"columns").count()
+fn cell_count(t: PlanRef<'_>) -> u64 {
+    u64::from(t.field(c"rows").count() as u32) * u64::from(t.field(c"columns").count() as u32)
 }
 
 /// Everything besides the plan that changes a placed schedule.
-fn content_signature(p: PlanItem<'_>, o: PlanRef<'_>, spec: PlanItem<'_>, sum: bool) -> CString {
-    let display = p.item(c"settings").item(c"unitDisplay");
+fn content_signature(p: PlanRef<'_>, o: PlanRef<'_>, spec: PlanRef<'_>, sum: bool) -> CString {
+    let display = p.settings().field(c"unitDisplay");
     let stamp = display.stamp(spec.stamp(0));
-    // SAFETY: the plan is a live node or null.
-    let units = unsafe { units(p.raw()) };
+    let units = plan_units(p);
     let similar = i32::from(o.flag(c"sumSimilar"));
     let code = format!("{stamp:x}/{units}/{similar}/{}", i32::from(sum));
     CString::new(code).unwrap_or_default()
 }
 
-/// Borrowed until the document changes or the next schedule is requested.
-#[no_mangle]
-pub unsafe extern "C" fn schedule_content(p: *mut Json, o: *mut Json) -> *mut Json {
-    if p != plan() {
-        return null_mut();
+fn cache_table<'a>(
+    tables: &'a mut PlanEdit<'_>,
+    key: &CStr,
+    signature: &CStr,
+    build: impl FnOnce() -> ScheduleTree,
+) -> PlanEdit<'a> {
+    let hit = tables
+        .view()
+        .children()
+        .position(|t| t.is(c"id", key) && t.is(c"signature", signature));
+    if let Some(index) = hit {
+        return tables.at(index as i32);
     }
-    let (p, o) = (PlanItem::from_raw(p), PlanItem::from_raw(o));
-    let key = o.text(c"scheduleId");
-    let mut spec = o.item(c"spec");
-    if spec.is_null() {
-        spec = p.item(c"scheduleSpecs").item(key);
+    let mut table = build();
+    let mut data = table.edit();
+    if data.view().is_null() {
+        return PlanEdit::missing();
     }
-    let sum = sum_openings(PlanRef::from_raw(app().prefs.get()));
-    let code = content_signature(p, o.view(), spec, sum);
-    if app().doc.get().schedule_cache.is_null() {
-        {
-            let value = node(OBJECT);
-            app().doc.update(|mut state| {
-                state.schedule_cache = value;
-                state
-            });
-        };
-    }
-    let cache = ensure(
-        app().doc.get().schedule_cache,
-        c"tables".as_ptr().cast_mut(),
-        ARRAY,
-    );
-    let tables = PlanItem::from_raw(cache);
-    if let Some(t) = tables
-        .items()
-        .find(|t| t.is(c"id", key) && t.is(c"signature", &code))
-    {
-        return t.raw();
-    }
-    let mut cells: i32 = tables.children().map(cell_count).sum();
-    // SAFETY: the drawing and the editor catalog outlive this synchronous call.
-    let mut t = unsafe { current_table(p.view(), key, spec.view(), o.flag(c"sumSimilar")) };
-
-    cells += cell_count(t.item().view());
-    let mut t_edit = t.edit();
-    t_edit.set_text(c"id", key);
-    t_edit.set_text(c"signature", &code);
-    // Keep the newest few tables, within the cell limit of a single one.
-    let mut tables = PlanEdit::from_raw(cache);
-    while tables.view().count() != 0 && (tables.view().count() >= 8 || cells > MAX_CELLS) {
-        cells -= cell_count(tables.view().at(0));
+    data.set_text(c"id", key);
+    data.set_text(c"signature", signature);
+    // Keep at most eight tables, also bounded by the capacity of one
+    // full schedule. The estimate excludes the cached width metadata.
+    let mut cells = tables
+        .view()
+        .children()
+        .map(cell_count)
+        .fold(cell_count(data.view()), u64::saturating_add);
+    while tables.view().count() != 0 && (tables.view().count() >= 8 || cells > MAX_CELLS as u64) {
+        cells = cells.saturating_sub(cell_count(tables.view().at(0)));
         tables.remove(0);
     }
-    push_tree(&mut tables, t).as_mut_ptr()
+    push_tree(tables, table)
+}
+
+/// # Safety
+/// The editor thread exclusively lends its document cache. Neither the
+/// operation nor the row builder may dispatch messages, change drawings
+/// or request another cache entry. No cached node may be used as input.
+pub(crate) unsafe fn with_schedule_cache<R>(
+    use_cache: impl for<'a> FnOnce(PlanEdit<'a>) -> R,
+) -> R {
+    if !on_editor_thread() {
+        return use_cache(PlanEdit::missing());
+    }
+    let mut cache = app().doc.get().schedule_cache;
+    if cache.is_null() {
+        cache = json::Owned::empty_object().into_raw();
+        app().doc.update(|mut doc| {
+            doc.schedule_cache = cache;
+            doc
+        });
+    }
+    // SAFETY: the document owns this root until invalidation. The scoped
+    // edit cannot be returned by the closure or held across eviction.
+    use_cache(unsafe { PlanEdit::from_raw(cache) })
+}
+
+/// # Safety
+/// The active drawing, preferences and catalog must stay readable. Do
+/// not dispatch messages or access the cache again in the operation.
+pub(crate) unsafe fn with_placed_table<R>(
+    drawing: PlanRef<'_>,
+    item: PlanRef<'_>,
+    operation: impl for<'a> FnOnce(PlanEdit<'a>) -> R,
+) -> R {
+    if !on_editor_thread() || drawing.is_null() || drawing.as_ptr() != plan() {
+        return operation(PlanEdit::missing());
+    }
+    let key = item.text(c"scheduleId");
+    let mut spec = item.field(c"spec");
+    if spec.is_null() {
+        spec = drawing.field(c"scheduleSpecs").field(key);
+    }
+    let sum = sum_openings(unsafe { PlanRef::from_raw(app().prefs.get()) });
+    let code = content_signature(drawing, item, spec, sum);
+    // SAFETY: the builder depends only on the drawing and catalog. The
+    // operation finishes before another table can be requested.
+    unsafe {
+        with_schedule_cache(|mut cache| {
+            let mut tables = cache.require_array(c"tables");
+            let table = cache_table(&mut tables, key, &code, || {
+                current_table(drawing, key, spec, item.flag(c"sumSimilar"))
+            });
+            operation(table)
+        })
+    }
+}
+
+/// # Safety
+/// Use live drawing and placement nodes on the editor thread. The
+/// returned native borrow ends at the next cache request or document edit.
+#[no_mangle]
+pub unsafe extern "C" fn schedule_content(p: *mut Json, o: *mut Json) -> *mut Json {
+    unsafe {
+        with_placed_table(PlanRef::from_raw(p), PlanRef::from_raw(o), |mut t| {
+            t.as_mut_ptr()
+        })
+    }
 }
 
 /// # Safety
 /// Resolve the live editor's schedule cache on its owner thread. No
 /// previous borrower may be using the cache during a width calculation.
 pub(crate) unsafe fn placed_schedule_size(item: PlanRef<'_>) -> V {
-    let table = unsafe { schedule_content(plan(), item.as_ptr().cast_mut()) };
-    let mut table = unsafe { PlanEdit::from_raw(table) };
-    let metrics = ScheduleMetrics::new(&mut table);
-    metrics.size(item)
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    unsafe {
+        with_placed_table(drawing, item, |mut t| {
+            ScheduleMetrics::new(&mut t).size(item)
+        })
+    }
 }
 
 /// # Safety
 /// The editor owns the schedule cache on this thread. Copy a complete
 /// result before GDI can dispatch callbacks that replace a cached table.
 pub(crate) unsafe fn placed_schedule(item: PlanRef<'_>) -> Option<json::Owned> {
-    let source = unsafe { schedule_content(plan(), item.as_ptr().cast_mut()) };
-    let table = unsafe { PlanRef::from_raw(source) };
-    if table.flag(c"limited") {
-        return None;
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    unsafe {
+        with_placed_table(drawing, item, |table| {
+            if table.view().flag(c"limited") {
+                return None;
+            }
+            table.view().duplicate()
+        })
     }
-    table.duplicate()
 }
 
 /// The layout of a placed table. `x` holds the edges of every column.
@@ -1132,16 +1184,9 @@ fn layout_grid(widths: &[f64], t: PlanRef<'_>, o: PlanRef<'_>, on_sheet: bool) -
     }
 }
 
-/// # Safety
-/// Both nodes are live or null, and nothing else is using the table.
-unsafe fn grid(t: *mut Json, o: *mut Json, on_sheet: bool) -> Grid {
-    let widths = column_widths(&mut PlanEdit::from_raw(t));
-    layout_grid(
-        &widths,
-        PlanRef::from_raw(t),
-        PlanRef::from_raw(o),
-        on_sheet,
-    )
+fn table_grid(t: &mut PlanEdit<'_>, o: PlanRef<'_>, on_sheet: bool) -> Grid {
+    let widths = column_widths(t);
+    layout_grid(&widths, t.view(), o, on_sheet)
 }
 
 impl Grid {
@@ -1169,9 +1214,12 @@ impl Grid {
     }
 }
 
+/// # Safety
+/// Lend a separate readable item and an editable table for width caching.
 #[no_mangle]
 pub unsafe extern "C" fn schedule_dimensions(t: *mut Json, o: *mut Json, on_sheet: bool) -> V {
-    grid(t, o, on_sheet).extent()
+    let (mut table, item) = unsafe { (PlanEdit::from_raw(t), PlanRef::from_raw(o)) };
+    table_grid(&mut table, item, on_sheet).extent()
 }
 
 /// One borrowed table, with column widths calculated before the first
@@ -1238,38 +1286,64 @@ pub unsafe extern "C" fn schedule_split(table: *mut Json, o: *mut Json, space: V
         .unwrap_or(-1)
 }
 
+/// # Safety
+/// Lend a separate readable item and an editable table for width caching.
 #[no_mangle]
 pub unsafe extern "C" fn schedule_columns(table: *mut Json, o: *mut Json) -> i32 {
-    grid(table, o, true).blocks
+    let (mut table, item) = unsafe { (PlanEdit::from_raw(table), PlanRef::from_raw(o)) };
+    table_grid(&mut table, item, true).blocks
 }
 
+/// # Safety
+/// The drawing and placement must be independent of the live table cache.
+/// This query only reads the drawing and populates missing widths.
+pub(crate) unsafe fn placed_bounds(drawing: PlanRef<'_>, item: PlanRef<'_>) -> Bounds {
+    let pos = item.point(c"at");
+    let size = unsafe {
+        with_placed_table(drawing, item, |mut table| {
+            table_grid(&mut table, item, false).extent()
+        })
+    };
+    let mut bounds = Bounds::default();
+    grow(&mut bounds, pos);
+    grow(&mut bounds, add(pos, size));
+    bounds
+}
+
+/// # Safety
+/// Use readable nodes on the editor thread with exclusive cache access.
 #[no_mangle]
 pub unsafe extern "C" fn schedule_bounds(p: *mut Json, o: *mut Json) -> Bounds {
-    let t = schedule_content(p, o);
-    let mut b = Bounds::default();
-    let pos = PlanRef::from_raw(o).point(c"at");
-    include(&raw mut b, pos);
-    include(&raw mut b, add(pos, schedule_dimensions(t, o, false)));
-    b
+    unsafe { placed_bounds(PlanRef::from_raw(p), PlanRef::from_raw(o)) }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn drawing_bounds(p: *mut Json, level: *mut i8) -> Bounds {
-    let floor = (!level.is_null()).then(|| CStr::from_ptr(level));
-    let mut b = drawing_extent(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(p),
-        floor,
-    );
-    for o in PlanItem::from_raw(p).item(c"planSchedules").items() {
-        if floor.is_some_and(|id| !o.is(c"levelId", id)) {
+/// # Safety
+/// The editor thread lends its catalog and schedule cache for the
+/// duration of these measurements. No UI messages run here.
+pub(crate) unsafe fn drawing_with_schedules(drawing: PlanRef<'_>, floor: Option<&CStr>) -> Bounds {
+    if !on_editor_thread() {
+        return Bounds::default();
+    }
+    let catalog = unsafe { PlanRef::from_raw(scene_library().data) };
+    let mut bounds = drawing_extent(catalog, drawing, floor);
+    for item in drawing.field(c"planSchedules").children() {
+        if floor.is_some_and(|id| !item.is(c"levelId", id)) {
             continue;
         }
-        let placed = schedule_bounds(p, o.raw());
-        include(&raw mut b, placed.lo);
-        include(&raw mut b, placed.hi);
+        let placed = unsafe { placed_bounds(drawing, item) };
+        grow(&mut bounds, placed.lo);
+        grow(&mut bounds, placed.hi);
     }
-    b
+    bounds
+}
+
+/// # Safety
+/// Supply a readable plan and a null or terminated floor ID on the
+/// editor thread. No other operation may use the schedule cache.
+#[no_mangle]
+pub unsafe extern "C" fn drawing_bounds(p: *mut Json, level: *mut i8) -> Bounds {
+    let floor = (!level.is_null()).then(|| unsafe { CStr::from_ptr(level) });
+    unsafe { drawing_with_schedules(PlanRef::from_raw(p), floor) }
 }
 
 /// # Safety
@@ -1291,7 +1365,7 @@ unsafe fn new_plan_schedule<'a>(
     }
     let spec = source.field(c"scheduleSpecs").field(key).duplicate();
     // SAFETY: bounds are read before inserting the new entity.
-    let bounds = unsafe { drawing_bounds(source.as_ptr().cast_mut(), level.as_ptr().cast_mut()) };
+    let bounds = unsafe { drawing_with_schedules(source, Some(level)) };
     let at = if bounds.valid {
         v(bounds.hi.x + 48., bounds.lo.y)
     } else {
@@ -1412,7 +1486,7 @@ pub unsafe extern "C" fn schedule_draw(
     if r.right <= r.left || r.bottom <= r.top || RectVisible(dc, &raw mut r) == 0 {
         return;
     }
-    let g = grid(t, o, on_sheet);
+    let g = table_grid(&mut PlanEdit::from_raw(t), PlanRef::from_raw(o), on_sheet);
     let t = PlanRef::from_raw(t);
     let scale = f64::from(r.right - r.left) / g.extent().x;
     let sy = f64::from(r.bottom - r.top) / g.h;
@@ -1554,7 +1628,7 @@ pub unsafe extern "C" fn schedule_dxf(w: *mut DxfWriter, t: *mut Json, o: *mut J
     let Some(writer) = (unsafe { w.as_mut() }) else {
         return;
     };
-    let g = unsafe { grid(t, o, false) };
+    let g = unsafe { table_grid(&mut PlanEdit::from_raw(t), PlanRef::from_raw(o), false) };
     let (table, object) = unsafe { (PlanRef::from_raw(t), PlanRef::from_raw(o)) };
     write_schedule_rows(writer, table, object, ink, g);
 }
@@ -2121,10 +2195,14 @@ impl ScheduleChange {
     unsafe fn sheet(self, mut item: PlanEdit<'_>) {
         self.place(item.reborrow());
         // SAFETY: the cached widths are independent of this private item.
-        let mut table = unsafe { PlanEdit::from_raw(schedule_content(plan(), item.as_mut_ptr())) };
-        let metrics = ScheduleMetrics::new(&mut table);
-        let height = metrics.size(item.view()).y;
-        item.set_text(c"title", metrics.title());
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let (title, height) = unsafe {
+            with_placed_table(drawing, item.view(), |mut table| {
+                let metrics = ScheduleMetrics::new(&mut table);
+                (metrics.title().to_owned(), metrics.size(item.view()).y)
+            })
+        };
+        item.set_text(c"title", &title);
         item.set_number(c"h", height);
     }
 }
@@ -2419,33 +2497,53 @@ pub(crate) unsafe fn measure_schedule(mut item: PlanEdit<'_>, sizing: TableSizin
     }
     // SAFETY: finish using this cached table before the next request
     // or UI event, neither of which occurs while calculating dimensions.
-    let mut table = unsafe { PlanEdit::from_raw(schedule_content(plan(), item.as_mut_ptr())) };
-    if table.view().is_null() || table.view().flag(c"limited") {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some((title, width, height)) = (unsafe {
+        with_placed_table(drawing, item.view(), |table| {
+            table_measurements(table, item.view(), sizing)
+        })
+    }) else {
         return false;
-    }
-    item.set_text(c"title", table.view().text(c"title"));
-    let widths = column_widths(&mut table);
-    let grid = layout_grid(&widths, table.view(), item.view(), true);
-    let extent = grid.extent();
-    let height = match sizing {
-        TableSizing::New => {
-            item.set_number(c"w", extent.x);
-            extent.y
-        }
-        TableSizing::Contents => extent.y,
-        TableSizing::Fit => {
-            if grid.blocks <= 0 {
-                return false;
-            }
-            let width = (extent.x - 0.25 * f64::from(grid.blocks - 1)) / f64::from(grid.blocks);
-            item.set_number(c"w", clamp(width, 0.1, 240.));
-            layout_grid(&widths, table.view(), item.view(), true)
-                .extent()
-                .y
-        }
     };
+    item.set_text(c"title", &title);
+    if let Some(width) = width {
+        item.set_number(c"w", width);
+    }
     item.set_number(c"h", height);
     true
+}
+
+fn table_measurements(
+    mut table: PlanEdit<'_>,
+    item: PlanRef<'_>,
+    sizing: TableSizing,
+) -> Option<(CString, Option<f64>, f64)> {
+    if table.view().is_null() || table.view().flag(c"limited") {
+        return None;
+    }
+    let widths = column_widths(&mut table);
+    let grid = layout_grid(&widths, table.view(), item, true);
+    let extent = grid.extent();
+    let (width, height) = match sizing {
+        TableSizing::New => (Some(extent.x), extent.y),
+        TableSizing::Contents => (None, extent.y),
+        TableSizing::Fit => {
+            if grid.blocks <= 0 {
+                return None;
+            }
+            let width = (extent.x - 0.25 * f64::from(grid.blocks - 1)) / f64::from(grid.blocks);
+            let width = clamp(width, 0.1, 240.);
+            let mut draft = item.duplicate()?;
+            draft.edit().set_number(c"w", width);
+            (
+                Some(width),
+                layout_grid(&widths, table.view(), draft.view(), true)
+                    .extent()
+                    .y,
+            )
+        }
+    };
+    Some((table.view().text(c"title").to_owned(), width, height))
 }
 
 #[test]
@@ -3328,6 +3426,48 @@ pub unsafe extern "C" fn open_schedule_key(key: *mut i8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_tables_reuse_exact_inputs_and_evict_older_settings() {
+        let mut cache = json::Owned::empty_array();
+        let mut entries = cache.edit();
+        for i in 0..9 {
+            let version = CString::new(format!("{i}")).unwrap();
+            let mut row = cache_table(&mut entries, c"doors", &version, ScheduleTree::object);
+            row.set_number(c"width", 12.);
+            let hit = cache_table(&mut entries, c"doors", &version, || panic!("cache miss"));
+            assert_eq!(hit.view().num(c"width"), 12.);
+        }
+        assert_eq!(entries.view().count(), 8);
+        assert!(entries.view().at(0).is(c"signature", c"1"));
+        let copy = entries.view().at(0).duplicate().unwrap();
+        cache_table(&mut entries, c"windows", c"1", ScheduleTree::object);
+        assert!(entries.view().at(0).is(c"signature", c"2"));
+        assert!(copy.view().is(c"id", c"doors"));
+        assert!(copy.view().is(c"signature", c"1"));
+    }
+
+    #[test]
+    fn schedule_cache_limits_total_cells_even_below_the_table_count_limit() {
+        let mut tables = json::Owned::empty_array();
+        let mut entries = tables.edit();
+        for version in [c"1", c"2", c"3"] {
+            cache_table(&mut entries, c"doors", version, || {
+                let mut table = ScheduleTree::object();
+                for (key, count) in [(c"columns", 64), (c"rows", 1024)] {
+                    let mut data = table.edit();
+                    let mut values = data.require_array(key);
+                    for _ in 0..count {
+                        values.append_object();
+                    }
+                }
+                table
+            });
+        }
+        assert_eq!(entries.view().count(), 2);
+        assert!(entries.view().at(0).is(c"signature", c"2"));
+        assert!(entries.view().at(1).is(c"signature", c"3"));
+    }
 
     fn cells(table: &ScheduleTree) -> Vec<Vec<String>> {
         table_lines(table.item().view())

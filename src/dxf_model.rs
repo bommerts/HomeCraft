@@ -1327,7 +1327,7 @@ unsafe fn apply_drawing(src: Source, name: &CStr, options: PlanRef) -> Option<Pl
     }
     let bounds = if options.is(c"placement", c"beside") {
         // SAFETY: layout reads the drawing and caches table sizes separately.
-        unsafe { drawing_bounds(current, target.id().as_ptr().cast_mut()) }
+        unsafe { drawing_with_schedules(PlanRef::from_raw(current), Some(target.id())) }
     } else {
         Bounds::default()
     };
@@ -1881,7 +1881,7 @@ pub unsafe fn import_drawing_file(path: &DrawingPath, converter: Option<&Drawing
     // SAFETY: the current floor and drawing are read only during setup.
     let active = unsafe { PlanRef::from_raw(plan()) };
     let level = active.field(c"levels").at(app().level.get()).id();
-    let beside = unsafe { drawing_bounds(plan(), level.as_ptr().cast_mut()) }.valid;
+    let beside = unsafe { drawing_with_schedules(active, Some(level)) }.valid;
     let mut options = drawing_defaults(Source::decoded(&file), used.edit(), level, beside);
     let mut fields = import_controls(&name, &file.header, used.view().count(), active);
     let layers = CadLayers::read(used.view(), PlanRef::empty());

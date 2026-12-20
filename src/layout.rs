@@ -1568,9 +1568,12 @@ pub(crate) unsafe fn resize_page_item(
     if old.is(c"kind", c"schedule") {
         // SAFETY: the source is the private pre-drag copy. No Windows
         // message or second cache lookup occurs during measurement.
-        let raw = unsafe { schedule_content(plan(), old.as_ptr().cast_mut()) };
-        let mut table = unsafe { PlanEdit::from_raw(raw) };
-        resize_schedule(item, old, handle, to, &ScheduleMetrics::new(&mut table));
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        unsafe {
+            with_placed_table(drawing, old, |mut table| {
+                resize_schedule(item, old, handle, to, &ScheduleMetrics::new(&mut table));
+            })
+        };
     } else {
         resize_item(&mut item, old, handle, to, aspect);
     }
