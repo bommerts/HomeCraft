@@ -731,6 +731,16 @@ pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: 
             (!level.is_null()).then(|| CStr::from_ptr(level)),
         )
     };
+    // SAFETY: only the separate report is written.
+    electrical_bill(lib, plan, level, unsafe { PlanEdit::from_raw(report) });
+}
+
+pub(crate) fn electrical_bill(
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    level: Option<&CStr>,
+    report: PlanEdit<'_>,
+) {
     if plan.field(c"objects").count() == 0 {
         return;
     }
@@ -752,15 +762,7 @@ pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: 
             brick += amount;
         }
     }
-    // SAFETY: only the separate report is written.
-    electrical_cost_rows(
-        lib,
-        plan,
-        level,
-        unsafe { PlanEdit::from_raw(report) },
-        brick,
-        pipe,
-    );
+    electrical_cost_rows(lib, plan, level, report, brick, pipe);
 }
 
 #[test]

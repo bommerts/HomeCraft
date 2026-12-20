@@ -5504,375 +5504,444 @@ fn subfloor_share(
     }
 }
 
-unsafe fn in_room(o: *mut Json, room: Room, level: *mut i8) -> bool {
-    if !is(o, c"levelId".as_ptr().cast_mut(), level)
-        || (*text(o, c"wallId".as_ptr().cast_mut()) as i32) != 0
-    {
-        return false;
+fn cost_position(object: PlanRef<'_>) -> Option<V> {
+    let point = |item: PlanRef<'_>| item.has(c"x") && item.has(c"y");
+    if point(object) {
+        return Some(object.xy());
     }
-    let mut points: [*mut i8; 5] = [
-        c"at".as_ptr().cast_mut(),
-        c"p".as_ptr().cast_mut(),
-        c"position".as_ptr().cast_mut(),
-        c"center".as_ptr().cast_mut(),
-        c"centre".as_ptr().cast_mut(),
-    ];
-    let mut v0: *mut Json = o;
-    {
-        let mut j: i32 = 0;
-        while (j < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)
-            && (get(v0, c"x".as_ptr().cast_mut()).is_null()
-                || get(v0, c"y".as_ptr().cast_mut()).is_null()))
-        {
-            v0 = get(o, points[j as usize]);
-            j += 1;
+    for name in [c"at", c"p", c"position", c"center", c"centre"] {
+        let item = object.field(name);
+        if point(item) {
+            return Some(item.xy());
         }
     }
-    let mut pos: V = V::default();
-    if !get(v0, c"x".as_ptr().cast_mut()).is_null() && !get(v0, c"y".as_ptr().cast_mut()).is_null()
-    {
-        pos = xy(v0);
-    } else if !get(o, c"a".as_ptr().cast_mut()).is_null()
-        && !get(o, c"b".as_ptr().cast_mut()).is_null()
-    {
-        pos = mul(
-            add(
-                pt(o, c"a".as_ptr().cast_mut()),
-                pt(o, c"b".as_ptr().cast_mut()),
-            ),
-            0.5f64,
-        );
-    } else {
-        let mut keys: [*mut i8; 6] = [
-            c"points".as_ptr().cast_mut(),
-            c"outline".as_ptr().cast_mut(),
-            c"pts".as_ptr().cast_mut(),
-            c"polygon".as_ptr().cast_mut(),
-            c"poly".as_ptr().cast_mut(),
-            c"path".as_ptr().cast_mut(),
-        ];
-        let mut n: i32 = 0;
-        pos = V::default();
-        {
-            let mut k: i32 = 0;
-            while (k < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32) && n == 0) {
-                {
-                    let a: *mut Json = get(o, keys[k as usize]);
-                    {
-                        let mut i: i32 = 0;
-                        while i < count(a) {
-                            {
-                                let item: *mut Json = at(a, i);
-                                if !get(item, c"x".as_ptr().cast_mut()).is_null()
-                                    && !get(item, c"y".as_ptr().cast_mut()).is_null()
-                                {
-                                    pos = add(pos, xy(item));
-                                    n += 1;
-                                }
-                            }
-                            i += 1;
-                        }
-                    }
-                }
-                k += 1;
-            }
-        }
-        if n == 0 {
-            return false;
-        }
-        pos = mul(pos, 1.0f64 / (n as f64));
+    if object.has(c"a") && object.has(c"b") {
+        return Some(mul(add(object.point(c"a"), object.point(c"b")), 0.5));
     }
-    return inside(pos, room.p, room.n);
+    for key in [c"points", c"outline", c"pts", c"polygon", c"poly", c"path"] {
+        let mut sum = V::default();
+        let mut n = 0;
+        for item in object.field(key).children().filter(|&item| point(item)) {
+            sum = add(sum, item.xy());
+            n += 1;
+        }
+        if n > 0 {
+            return Some(mul(sum, 1. / f64::from(n)));
+        }
+    }
+    None
 }
 
-/* A working plan contains selected entities and hosted children. Exclude
-bulky pictures, snapshots and layouts, which have no bearing on costs. */
-
-unsafe fn takeoff_subset(p: *mut Json, scope: *mut Json) -> *mut Json {
-    let work: *mut Json = node(OBJECT);
-    let mut groups: [*mut i8; 24] = [
-        c"walls".as_ptr().cast_mut(),
-        c"openings".as_ptr().cast_mut(),
-        c"objects".as_ptr().cast_mut(),
-        c"roofPlanes".as_ptr().cast_mut(),
-        c"stairs".as_ptr().cast_mut(),
-        c"beams".as_ptr().cast_mut(),
-        c"mepRuns".as_ptr().cast_mut(),
-        c"decks".as_ptr().cast_mut(),
-        c"slabs".as_ptr().cast_mut(),
-        c"piers".as_ptr().cast_mut(),
-        c"paved".as_ptr().cast_mut(),
-        c"fences".as_ptr().cast_mut(),
-        c"terrainWalls".as_ptr().cast_mut(),
-        c"skylights".as_ptr().cast_mut(),
-        c"dormers".as_ptr().cast_mut(),
-        c"countertops".as_ptr().cast_mut(),
-        c"backsplashes".as_ptr().cast_mut(),
-        c"framingLines".as_ptr().cast_mut(),
-        c"framingMembers".as_ptr().cast_mut(),
-        c"wires".as_ptr().cast_mut(),
-        c"ceilingPlanes".as_ptr().cast_mut(),
-        c"cornerTrims".as_ptr().cast_mut(),
-        c"moldingPolylines".as_ptr().cast_mut(),
-        c"roomTags".as_ptr().cast_mut(),
+/// A working drawing owns only selected entities, their hosted children,
+/// and the settings needed for quantities. No saved lists or image data.
+fn takeoff_subset(drawing: PlanRef<'_>, scope: PlanRef<'_>) -> json::Owned {
+    const GROUPS: [&CStr; 24] = [
+        c"walls",
+        c"openings",
+        c"objects",
+        c"roofPlanes",
+        c"stairs",
+        c"beams",
+        c"mepRuns",
+        c"decks",
+        c"slabs",
+        c"piers",
+        c"paved",
+        c"fences",
+        c"terrainWalls",
+        c"skylights",
+        c"dormers",
+        c"countertops",
+        c"backsplashes",
+        c"framingLines",
+        c"framingMembers",
+        c"wires",
+        c"ceilingPlanes",
+        c"cornerTrims",
+        c"moldingPolylines",
+        c"roomTags",
     ];
-    let by_room: bool = is(
-        scope,
-        c"kind".as_ptr().cast_mut(),
-        c"room".as_ptr().cast_mut(),
-    );
-    let tag: *mut Json = (if (by_room as i32) != 0 {
-        find_id(
-            get(p, c"roomTags".as_ptr().cast_mut()),
-            text(scope, c"roomId".as_ptr().cast_mut()),
-        )
+    let by_room = scope.is(c"kind", c"room");
+    let tag = if by_room {
+        drawing.field(c"roomTags").find_id(scope.text(c"roomId"))
     } else {
-        null_mut::<Json>()
-    });
-    let level: *mut i8 = text(tag, c"levelId".as_ptr().cast_mut());
-    let mut f: Faces = if !tag.is_null() {
-        detect(p, level)
-    } else {
-        Faces::default()
+        PlanRef::empty()
     };
-    let ri: i32 = if !tag.is_null() {
-        room_at(&raw mut f, pt(tag, c"at".as_ptr().cast_mut()))
-    } else {
-        (-1i32)
-    };
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(p) {
-            {
-                let item: *mut Json = at(p, i);
-                let key: *mut i8 = (*item).key;
-                if strcmp(key, c"materialsLists".as_ptr().cast_mut()) == 0
-                    || strcmp(key, c"materialsListRows".as_ptr().cast_mut()) == 0
-                    || strcmp(key, c"textures".as_ptr().cast_mut()) == 0
-                    || strcmp(key, c"layout".as_ptr().cast_mut()) == 0
-                    || strcmp(key, c"framing".as_ptr().cast_mut()) == 0
-                    || strcmp(key, c"cameras".as_ptr().cast_mut()) == 0
-                    || strcmp(key, c"walkPaths".as_ptr().cast_mut()) == 0
-                    || strcmp(key, c"cadBlocks".as_ptr().cast_mut()) == 0
-                    || strcmp(key, c"cadBlockDefs".as_ptr().cast_mut()) == 0
-                    || strcmp(key, c"annotations".as_ptr().cast_mut()) == 0
-                    || strcmp(key, c"cadShapes".as_ptr().cast_mut()) == 0
-                    || strcmp(key, c"dimensions".as_ptr().cast_mut()) == 0
-                    || strcmp(key, c"cadImports".as_ptr().cast_mut()) == 0
-                    || strcmp(key, c"cadData".as_ptr().cast_mut()) == 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if strcmp(key, c"terrain".as_ptr().cast_mut()) == 0 {
-                    let mut keep: bool = false;
-                    let refs: *mut Json = get(scope, c"refs".as_ptr().cast_mut());
-                    {
-                        let mut j: i32 = 0;
-                        while j < count(refs) {
-                            if is(
-                                at(refs, j),
-                                c"type".as_ptr().cast_mut(),
-                                c"terrain".as_ptr().cast_mut(),
-                            ) {
-                                keep = true;
-                            }
-                            j += 1;
-                        }
-                    }
-                    if !keep {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                }
-                let mut filter: bool = false;
-                {
-                    let mut j: i32 = 0;
-                    while (j < ((size_of::<[*mut i8; 24]>() / size_of::<*mut i8>()) as i32)) {
-                        if strcmp(key, groups[j as usize]) == 0 {
-                            filter = true;
-                        }
-                        j += 1;
-                    }
-                }
-                if !filter {
-                    put(work, key, copy(item));
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let arr: *mut Json = put(work, key, node(ARRAY));
-                {
-                    let mut j: i32 = 0;
-                    while j < count(item) {
-                        {
-                            let o: *mut Json = at(item, j);
-                            let include: bool = (if (by_room as i32) != 0 {
-                                ((ri >= 0
-                                    && !(strcmp(key, c"walls".as_ptr().cast_mut()) == 0)
-                                    && !(strcmp(key, c"roomTags".as_ptr().cast_mut()) == 0)
-                                    && (in_room(o, *f.room.offset(ri as isize), level) as i32) != 0)
-                                    as i32)
-                            } else {
-                                (((includes_item(scope, o) as i32) != 0
-                                    || ((*text(o, c"wallId".as_ptr().cast_mut()) as i32) != 0
-                                        && !find_id(
-                                            get(scope, c"refs".as_ptr().cast_mut()),
-                                            text(o, c"wallId".as_ptr().cast_mut()),
-                                        )
-                                        .is_null())
-                                    || ((*text(o, c"dormerId".as_ptr().cast_mut()) as i32) != 0
-                                        && !find_id(
-                                            get(scope, c"refs".as_ptr().cast_mut()),
-                                            text(o, c"dormerId".as_ptr().cast_mut()),
-                                        )
-                                        .is_null())) as i32)
-                            }) != 0;
-                            if include {
-                                push(arr, copy(o));
-                            }
-                        }
-                        j += 1;
-                    }
+    let level = tag.text(c"levelId");
+    let graph = (!tag.is_null()).then(|| DetectedFaces::new(drawing, level));
+    let ring = graph
+        .as_ref()
+        .and_then(|graph| graph.room_at(tag.point(c"at")).map(|i| graph.corners(i)));
+    let refs = scope.field(c"refs");
+    let terrain = refs.children().any(|row| row.is(c"type", c"terrain"));
+    let mut work = json::Owned::empty_object();
+    for item in drawing.children() {
+        let Some(key) = item.key() else {
+            continue;
+        };
+        match key.to_bytes() {
+            b"materialsLists" | b"materialsListRows" | b"textures" | b"layout" | b"framing"
+            | b"cameras" | b"walkPaths" | b"cadBlocks" | b"cadBlockDefs" | b"annotations"
+            | b"cadShapes" | b"dimensions" | b"cadImports" | b"cadData" => continue,
+            b"terrain" if !terrain => continue,
+            _ => {}
+        }
+        if !GROUPS.contains(&key) {
+            work.edit().copy_value(key, item);
+            continue;
+        }
+        let mut selected = json::Owned::empty_array();
+        for object in item.children() {
+            let include = if by_room {
+                key != c"walls"
+                    && key != c"roomTags"
+                    && object.is(c"levelId", level)
+                    && object.text(c"wallId").is_empty()
+                    && ring.is_some_and(|ring| {
+                        cost_position(object).is_some_and(|p| contains(ring, p))
+                    })
+            } else {
+                scope_includes(scope, object)
+                    || [c"wallId", c"dormerId"].iter().any(|key| {
+                        let id = object.text(key);
+                        !id.is_empty() && !refs.find_id(id).is_null()
+                    })
+            };
+            if include {
+                if let Some(row) = object.duplicate() {
+                    selected.edit().append_owned(row);
                 }
             }
-            i += 1;
         }
+        work.edit().replace(key, selected);
     }
-    free_faces(&raw mut f);
-    return work;
+    work
 }
 
-/* An opening needs its host to calculate the header, jacks and short
-studs. Compare the same walls with and without those openings. Charge
-only the extra stock. A selected wall already owns its full framing. */
-
-unsafe fn opening_frame_costs(report: *mut Json, plan0: *mut Json, work: *mut Json) {
-    let ops: *mut Json = get(work, c"openings".as_ptr().cast_mut());
-    let walls: *mut Json = get(work, c"walls".as_ptr().cast_mut());
-    let mut local: *mut Json = null_mut::<Json>();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(ops) {
-            {
-                let o: *mut Json = at(ops, i);
-                if !find_id(walls, text(o, c"wallId".as_ptr().cast_mut())).is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let w: *mut Json = host(plan0, o);
-                if !framed_wall(plan0, w) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if local.is_null() {
-                    local = node(OBJECT);
-                    let mut keys: [*mut i8; 3] = [
-                        c"levels".as_ptr().cast_mut(),
-                        c"settings".as_ptr().cast_mut(),
-                        c"wallTypes".as_ptr().cast_mut(),
-                    ];
-                    {
-                        let mut k: i32 = 0;
-                        while (k < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                            if !get(plan0, keys[k as usize]).is_null() {
-                                put(local, keys[k as usize], copy(get(plan0, keys[k as usize])));
-                            }
-                            k += 1;
-                        }
-                    }
-                }
-                let hosts: *mut Json = ensure(local, c"walls".as_ptr().cast_mut(), ARRAY);
-                if find_id(hosts, id(w)).is_null() {
-                    push(hosts, copy(w));
-                }
-                push(
-                    ensure(local, c"openings".as_ptr().cast_mut(), ARRAY),
-                    copy(o),
-                );
+/// An opening selected without its host contributes only the additional
+/// stock needed for the header, jacks and short studs.
+///
+/// # Safety
+/// Framing uses the editor's catalog. Keep it live during both passes.
+unsafe fn opening_frame_costs(mut report: PlanEdit<'_>, drawing: PlanRef<'_>, work: PlanRef<'_>) {
+    let walls = work.field(c"walls");
+    let openings: Vec<_> = work
+        .field(c"openings")
+        .children()
+        .filter(|o| walls.find_id(o.text(c"wallId")).is_null())
+        .collect();
+    let mut local = None;
+    for opening in openings.iter().copied() {
+        let wall = drawing.field(c"walls").find_id(opening.text(c"wallId"));
+        if !has_wall_frame(drawing, wall) {
+            continue;
+        }
+        let plan = local.get_or_insert_with(|| {
+            let mut plan = json::Owned::empty_object();
+            for key in [c"levels", c"settings", c"wallTypes"] {
+                plan.edit().copy_field(drawing, key);
             }
-            i += 1;
+            plan
+        });
+        let mut edit = plan.edit();
+        let mut hosts = edit.ensure_array(c"walls");
+        if hosts.view().find_id(wall.id()).is_null() {
+            if let Some(row) = wall.duplicate() {
+                hosts.append_owned(row);
+            }
+        }
+        if let Some(row) = opening.duplicate() {
+            edit.ensure_array(c"openings").append_owned(row);
         }
     }
-    if local.is_null() {
+    let Some(mut local) = local else {
         return;
-    }
-    let with: *mut Json = node(OBJECT);
-    let before: *mut Json = node(OBJECT);
-    {
-        let mut pass: i32 = 0;
-        while pass < 2 {
-            {
-                if pass != 0 {
-                    unset(local, c"openings".as_ptr().cast_mut());
-                }
-                let frame =
-                    FrameParts::build(PlanRef::from_raw(local), FRAME_WALL as u32, false, None);
-                if frame.limited() {
-                    setbool(report, c"limited".as_ptr().cast_mut(), true)
-                }
-                let mut target = PlanEdit::from_raw(if pass != 0 { before } else { with });
-                for member in frame.members() {
-                    takeoff_member(&mut target, member)
-                }
-            }
-            pass += 1;
+    };
+    let mut stock = |plan: PlanRef<'_>| {
+        // SAFETY: the private plan and active library stay in scope while
+        // reading the members. Only the independent bill escapes this pass.
+        let frame = unsafe { FrameParts::build(plan, FRAME_WALL as u32, false, None) };
+        if frame.limited() {
+            report.set_flag(c"limited", true);
+        }
+        let mut bill = json::Owned::empty_object();
+        for member in frame.members() {
+            takeoff_member(&mut bill.edit(), member);
+        }
+        bill
+    };
+    let with = stock(local.view());
+    local.edit().unset(c"openings");
+    let before = stock(local.view());
+    let mut rows = report.field(c"rows");
+    for part in with.view().children() {
+        let Some(key) = part.key() else {
+            continue;
+        };
+        let diff =
+            (part.num(c"qty") - 1e-6).ceil() - (before.view().field(key).num(c"qty") - 1e-6).ceil();
+        let Some(mut row) = priced_quantity(
+            &mut rows,
+            part.text(c"category"),
+            key,
+            part.text(c"description"),
+            part.text(c"unit"),
+            diff,
+            part.num(c"unitCost"),
+        ) else {
+            continue;
+        };
+        for &opening in &openings {
+            reference_item(&mut row, opening);
         }
     }
-    let rows: *mut Json = get(report, c"rows".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle5: while i < count(with) {
-            {
-                let r: *mut Json = at(with, i);
-                let diff: f64 = ceil(num(r, c"qty".as_ptr().cast_mut()) - 1e-06f64)
-                    - ceil(num(get(before, (*r).key), c"qty".as_ptr().cast_mut()) - 1e-06f64);
-                let line: *mut Json = quantity(
-                    rows,
-                    text(r, c"category".as_ptr().cast_mut()),
-                    (*r).key,
-                    text(r, c"description".as_ptr().cast_mut()),
-                    text(r, c"unit".as_ptr().cast_mut()),
-                    diff,
+}
+
+struct BuildingCosts {
+    enclosed: json::Owned,
+    perimeter: bool,
+    foundation: bool,
+    slab: f64,
+    crawl: f64,
+}
+
+impl BuildingCosts {
+    fn new(drawing: PlanRef<'_>, scope: PlanRef<'_>) -> Self {
+        let foundation = drawing.field(c"foundation");
+        Self {
+            enclosed: json::Owned::empty_array(),
+            perimeter: false,
+            foundation: !scope.is_null()
+                && foundation.flag(c"built")
+                && scope_includes(scope, foundation),
+            slab: 0.,
+            crawl: 0.,
+        }
+    }
+
+    fn room(
+        &mut self,
+        floor: FloorTakeoff<'_>,
+        tag: PlanRef<'_>,
+        area: f64,
+        first: bool,
+        included: bool,
+        perimeter: bool,
+    ) {
+        if perimeter {
+            self.perimeter = true;
+            if !included {
+                if let Some(copy) = tag.duplicate() {
+                    self.enclosed.edit().append_owned(copy);
+                }
+            }
+        }
+        let base = floor.drawing.field(c"foundation");
+        if (!floor.scope.is_null() && !perimeter && !self.foundation)
+            || !base.flag(c"built")
+            || base.is(c"type", c"slab")
+        {
+            return;
+        }
+        if first && floor.profiles.kind(tag) == c"garage" {
+            self.slab += area.abs();
+        }
+        if base.is(c"levelId", floor.level.id()) && !tag.is(c"name", c"Garage Slab") {
+            if base.is(c"type", c"basement") {
+                self.slab += area.abs();
+            } else {
+                self.crawl += area.abs();
+            }
+        }
+    }
+}
+
+impl<'a> FloorTakeoff<'a> {
+    fn rooms(
+        self,
+        mut rows: PlanEdit<'_>,
+        mut detail: Option<&mut CostDetails>,
+        building: &mut BuildingCosts,
+        mut selected: Option<&mut FinishRooms>,
+        measures: &[RoomMeasure],
+        first: bool,
+    ) {
+        if let Some(details) = detail.as_deref_mut() {
+            self.object_parts(details);
+        }
+        for (i, (room, &measure)) in self.graph.rooms().iter().zip(measures).enumerate() {
+            let index = i as i32;
+            let source = self.room(index);
+            let platform = room_platform_kind(self.library, self.drawing, source.tag).is_some();
+            if let Some(selected) = selected.as_deref_mut().filter(|_| !platform) {
+                selected.ceiling_share(source.tag, measure);
+            }
+            let included = scope_includes(self.scope, source.tag);
+            let perimeter = selected_perimeter(self.drawing, self.scope, self.graph, index);
+            building.room(self, source.tag, room.area, first, included, perimeter);
+            if !included && !perimeter {
+                continue;
+            }
+            if platform {
+                if self.scope.is_null() || perimeter {
+                    let deck = deck_shape(
+                        self.library,
+                        self.drawing,
+                        PlanRef::empty(),
+                        Some(self.graph),
+                        index,
+                        false,
+                    );
+                    deck_cost(self.library, self.drawing, &mut rows, &deck);
+                }
+            } else {
+                self.room_lines(
+                    rows.reborrow(),
+                    detail.as_deref_mut(),
+                    source,
+                    measure,
+                    !included,
                 );
-                if line.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle5;
-                    }
-                }
-                rate(line, num(r, c"unitCost".as_ptr().cast_mut()));
-                {
-                    let mut k: i32 = 0;
-                    while k < count(ops) {
-                        if find_id(walls, text(at(ops, k), c"wallId".as_ptr().cast_mut())).is_null()
-                        {
-                            cost_ref(line, at(ops, k));
-                        }
-                        k += 1;
-                    }
-                }
             }
-            i += 1;
         }
     }
-    drop(before);
-    drop(with);
-    drop(local);
+
+    fn walls(
+        self,
+        mut rows: PlanEdit<'_>,
+        mut detail: Option<&mut CostDetails>,
+        mut selected: Option<&mut FinishRooms>,
+        foundation: bool,
+        search: &mut WallSearch<'_>,
+        index: i32,
+        active: PlanRef<'_>,
+    ) {
+        let walls = self.drawing.field(c"walls");
+        for wall in walls
+            .children()
+            .filter(|wall| wall.is(c"levelId", self.level.id()))
+        {
+            let include = scope_includes(self.scope, wall)
+                || (foundation
+                    && wall.flag(c"foundationAuto")
+                    && self
+                        .drawing
+                        .field(c"foundation")
+                        .is(c"levelId", self.level.id()));
+            let neighbors = search.nearby(wall);
+            self.wall_paint(
+                rows.reborrow(),
+                detail.as_deref_mut(),
+                selected.as_deref_mut(),
+                neighbors,
+                wall,
+                index > 0,
+                include,
+            );
+            if !include {
+                continue;
+            }
+            match wall.text(c"kind").to_bytes() {
+                b"deck-railing" => {
+                    let deck = deck_rails(self.library, self.drawing, wall, Some(self.graph));
+                    deck_cost(self.library, self.drawing, &mut rows, &deck);
+                }
+                b"railing" => {
+                    let mut rails = Rails::default();
+                    rails.wall(self.drawing, wall);
+                    rail_cost(&mut rows, &rails, true);
+                }
+                _ => wall_lines(
+                    self.drawing,
+                    self.library,
+                    &mut rows,
+                    neighbors,
+                    wall,
+                    self.graph,
+                ),
+            }
+        }
+        for opening in self.drawing.field(c"openings").children() {
+            let wall = walls.find_id(opening.text(c"wallId"));
+            if wall.is(c"levelId", self.level.id())
+                && (scope_includes(self.scope, wall) || scope_includes(self.scope, opening))
+            {
+                opening_bill(
+                    rows.reborrow(),
+                    self.library,
+                    active,
+                    self.graph,
+                    wall,
+                    opening,
+                    |i| self.room(i).tag,
+                );
+            }
+        }
+        if self.scope.is_null() {
+            let mut rails = Rails::default();
+            rails.guards(self.library, self.drawing, index, Some(self.graph));
+            rail_cost(&mut rows, &rails, true);
+        }
+        corner_quantities(self.drawing, self.level, self.graph, rows, self.scope);
+    }
+}
+
+fn add_manual_rows(mut rows: PlanEdit<'_>, drawing: PlanRef<'_>, floor: Option<&CStr>) {
+    for (i, item) in drawing.field(c"materialsListRows").children().enumerate() {
+        if item.kind() != OBJECT || floor.is_some_and(|id| !item.is(c"levelId", id)) {
+            continue;
+        }
+        if rows.view().count() >= REPORT_LIMIT {
+            break;
+        }
+        if let Some(mut copy) = item.duplicate() {
+            copy.edit().set_number(c"manualIndex", i as f64);
+            let key = CString::new(format!("#manual{i}")).expect("manual cost index");
+            rows.replace(&key, copy);
+        }
+    }
+}
+
+fn label_floor(mut row: PlanEdit<'_>, levels: PlanRef<'_>, floor: Option<&CStr>) {
+    let line = row.view();
+    let manual = line.has(c"manualIndex");
+    let default = if levels.count() == 1 {
+        levels.at(0).id()
+    } else {
+        c""
+    };
+    let id = if manual {
+        line.text(c"levelId")
+    } else {
+        floor.unwrap_or(default)
+    };
+    let level = levels.find_id(id);
+    if !level.is_null() && !manual {
+        row.set_text(c"levelId", level.id());
+    }
+    let name = if !level.is_null() {
+        level.text(c"name")
+    } else if manual {
+        c""
+    } else {
+        c"All floors"
+    };
+    row.set_text(c"floor", name);
+    let code = row.view().text(c"code");
+    if !manual
+        && (code_prefix(code, c"drywall-ceiling")
+            || matches!(
+                code.to_bytes(),
+                b"crown-tray" | b"coffer-beam" | b"trim-corner-board"
+            ))
+    {
+        row.set_number(c"qty", (row.view().num(c"qty") - 1e-7).ceil());
+    }
 }
 
 /// # Safety
-/// The editor thread must keep its catalog and estimating preferences
-/// available until this read-only calculation completes.
+/// The editor thread must keep the drawing, catalog and estimating
+/// preferences readable until this synchronous calculation completes.
 unsafe fn calculate(
     drawing: PlanRef<'_>,
     floor: Option<&CStr>,
@@ -5881,512 +5950,177 @@ unsafe fn calculate(
     frame: Option<&FrameParts<'_>>,
     catalog: bool,
 ) -> json::Owned {
-    let p = drawing.as_ptr().cast_mut();
-    let level = floor.map_or(null_mut(), |id| id.as_ptr().cast_mut());
-    let scope = selection.as_ptr().cast_mut();
-    let mut result = json::Owned::empty_object();
-    let report = result.as_mut_ptr();
-
-    let rows: *mut Json = put(report, c"rows".as_ptr().cast_mut(), node(OBJECT));
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let manual: *mut Json = get(p, c"materialsListRows".as_ptr().cast_mut());
-    let base: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-    let floor1: *mut Json = site_floor(p);
-    let by_room: bool = is(
-        scope,
-        c"kind".as_ptr().cast_mut(),
-        c"room".as_ptr().cast_mut(),
-    );
-    let refs: *mut Json = get(scope, c"refs".as_ptr().cast_mut());
-    let mut has_rooms: bool = by_room;
-    let enclosed: *mut Json = if !scope.is_null() {
-        node(ARRAY)
-    } else {
-        null_mut::<Json>()
-    };
-    let mut has_perimeter: bool = false;
-    let selected_base: bool = !scope.is_null()
-        && (flag(base, c"built".as_ptr().cast_mut()) as i32) != 0
-        && (includes_item(scope, base) as i32) != 0;
-    {
-        let mut k: i32 = 0;
-        while k < count(refs) {
-            if is(
-                at(refs, k),
-                c"type".as_ptr().cast_mut(),
-                c"room".as_ptr().cast_mut(),
-            ) {
-                has_rooms = true;
-            }
-            k += 1;
-        }
-    }
-    let mut index = WallSearch::new(PlanRef::from_raw(walls));
-    let mut room = has_rooms.then(FinishRooms::new);
-    // Resolve boundary identities only against this drawing. A wall may
-    // contribute to multiple rooms and either side of many finish spans.
-    let wall_nodes: std::collections::HashMap<_, _> = drawing
-        .field(c"walls")
+    // SAFETY: the supplied drawing can be a temporary copy. Opening
+    // defaults still come from the active drawing and shared catalog.
+    let (lib, active) = unsafe { (scene_library(), PlanRef::from_raw(plan())) };
+    let library = unsafe { PlanRef::from_raw(lib.data) };
+    let levels = drawing.field(c"levels");
+    let first = first_site_floor(drawing);
+    let single = selection.is(c"kind", c"room");
+    let has_rooms = single
+        || selection
+            .field(c"refs")
+            .children()
+            .any(|row| row.is(c"type", c"room"));
+    let mut selected = has_rooms.then(FinishRooms::new);
+    let mut building = BuildingCosts::new(drawing, selection);
+    let mut search = WallSearch::new(drawing.field(c"walls"));
+    let wall_nodes: std::collections::HashMap<_, _> = search
+        .walls()
         .children()
         .map(|wall| (wall.as_ptr(), wall))
         .collect();
 
-    let mut slab_area: f64 = 0.0f64;
-    let mut crawl_area: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(levels) {
-            {
-                let l: *mut i8 = id(at(levels, i));
-                if !has_rooms && !level.is_null() && !(strcmp(level, l) == 0) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut faces: Faces = detect(p, l);
-                if faces.limited {
-                    setbool(report, c"limited".as_ptr().cast_mut(), true);
-                }
-
-                // SAFETY: this detection pass and its plan rows stay live
-                // through the read-only takeoff for this floor.
-                let (plan, catalog, selection, graph) = unsafe {
-                    (
-                        PlanRef::from_raw(p),
-                        PlanRef::from_raw(scene_library().data),
-                        PlanRef::from_raw(scope),
-                        FaceView::from_raw(&faces),
-                    )
-                };
-                let level_node = drawing.field(c"levels").at(i);
-                let heights: Vec<_> = (0..graph.rooms().len())
-                    .map(|j| {
-                        height_along_boundary(graph, j as i32, level_node.num(c"height"), |wall| {
-                            wall_nodes
-                                .get(&wall.cast_const())
-                                .copied()
-                                .unwrap_or_else(PlanRef::empty)
-                        })
-                    })
-                    .collect();
-                let costs = FloorTakeoff {
-                    drawing,
-                    library: catalog,
-                    level: level_node,
-                    profiles: RoomProfiles::new(catalog, catalog, drawing),
-                    graph,
-                    scope: selection,
-                    heights: &heights,
-                };
-                if let Some(details) = detail.as_deref_mut() {
-                    costs.object_parts(details);
-                }
-                let measures = unsafe { room_measures(scene_library(), plan, i, &raw mut faces) };
-
-                for (j, (&r, &measure)) in graph.rooms().iter().zip(&measures).enumerate() {
-                    let j = j as i32;
-                    let tag = plan.field(c"roomTags").resolve_child(r.tag);
-                    let platform = room_platform_kind(catalog, plan, tag).is_some();
-                    if let Some(selected) = room.as_mut().filter(|_| !platform) {
-                        selected.ceiling_share(tag, measure);
-                    }
-                    let included = scope_includes(selection, tag);
-                    let perimeter = selected_perimeter(plan, selection, graph, j);
-                    if perimeter {
-                        has_perimeter = true;
-                        if !r.tag.is_null() && !included {
-                            push(enclosed, copy(r.tag));
-                        }
-                    }
-                    if (scope.is_null() || (perimeter as i32) != 0 || (selected_base as i32) != 0)
-                        && (flag(base, c"built".as_ptr().cast_mut()) as i32) != 0
-                        && !is(
-                            base,
-                            c"type".as_ptr().cast_mut(),
-                            c"slab".as_ptr().cast_mut(),
-                        )
-                    {
-                        if at(levels, i) == floor1
-                            && RoomProfiles::new(catalog, catalog, plan).kind(tag) == c"garage"
-                        {
-                            slab_area += fabs(r.area);
-                        }
-                        if (is(base, c"levelId".as_ptr().cast_mut(), l) as i32) != 0
-                            && !is(
-                                r.tag,
-                                c"name".as_ptr().cast_mut(),
-                                c"Garage Slab".as_ptr().cast_mut(),
-                            )
-                        {
-                            if is(
-                                base,
-                                c"type".as_ptr().cast_mut(),
-                                c"basement".as_ptr().cast_mut(),
-                            ) {
-                                slab_area += fabs(r.area);
-                            } else {
-                                crawl_area += fabs(r.area);
-                            }
-                        }
-                    }
-                    if !included && !perimeter {
-                        continue;
-                    }
-                    if platform {
-                        if scope.is_null() || (perimeter as i32) != 0 {
-                            let (lib, plan) = (
-                                PlanRef::from_raw(scene_library().data),
-                                PlanRef::from_raw(p),
-                            );
-                            let deck = deck_shape(
-                                lib,
-                                plan,
-                                PlanRef::empty(),
-                                Some(FaceView::from_raw(&faces)),
-                                j,
-                                false,
-                            );
-                            deck_cost(lib, plan, &mut PlanEdit::from_raw(rows), &deck);
-                        }
-                    } else {
-                        costs.room_lines(
-                            PlanEdit::from_raw(rows),
-                            detail.as_deref_mut(),
-                            costs.room(j),
-                            measure,
-                            !included,
-                        );
-                    }
-                }
-                if let Some(selected) = room.as_mut() {
-                    subfloor_share(selected, catalog, plan, i, graph, selection);
-                }
-
-                if !level.is_null() && !(strcmp(level, l) == 0) {
-                    free_faces(&raw mut faces);
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                {
-                    let mut k: i32 = 0;
-                    'cycle4: while k < count(walls) {
-                        {
-                            let w: *mut Json = at(walls, k);
-                            if !is(w, c"levelId".as_ptr().cast_mut(), l) {
-                                {
-                                    k += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            let include: bool = (includes_item(scope, w) as i32) != 0
-                                || ((selected_base as i32) != 0
-                                    && (flag(w, c"foundationAuto".as_ptr().cast_mut()) as i32)
-                                        != 0
-                                    && (is(base, c"levelId".as_ptr().cast_mut(), l) as i32) != 0);
-                            let neighbors = index.nearby(PlanRef::from_raw(w));
-                            costs.wall_paint(
-                                PlanEdit::from_raw(rows),
-                                detail.as_deref_mut(),
-                                room.as_mut(),
-                                neighbors,
-                                PlanRef::from_raw(w),
-                                i > 0,
-                                include,
-                            );
-
-                            if !include {
-                                {
-                                    k += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            if is(
-                                w,
-                                c"kind".as_ptr().cast_mut(),
-                                c"deck-railing".as_ptr().cast_mut(),
-                            ) {
-                                let (lib, plan) = (
-                                    PlanRef::from_raw(scene_library().data),
-                                    PlanRef::from_raw(p),
-                                );
-                                let deck = deck_rails(
-                                    lib,
-                                    plan,
-                                    PlanRef::from_raw(w),
-                                    Some(FaceView::from_raw(&faces)),
-                                );
-                                deck_cost(lib, plan, &mut PlanEdit::from_raw(rows), &deck);
-                            } else if PlanRef::from_raw(w).is(c"kind", c"railing") {
-                                let mut rails = Rails::default();
-                                rails.wall(PlanRef::from_raw(p), PlanRef::from_raw(w));
-                                rail_cost(&mut PlanEdit::from_raw(rows), &rails, true);
-                            } else {
-                                // SAFETY: the detected graph and wall belong to
-                                // this floor. The report is edited separately.
-                                let (drawing, library, mut table, wall, graph) = unsafe {
-                                    (
-                                        PlanRef::from_raw(p),
-                                        PlanRef::from_raw(scene_library().data),
-                                        PlanEdit::from_raw(rows),
-                                        PlanRef::from_raw(w),
-                                        FaceView::from_raw(&raw const faces),
-                                    )
-                                };
-                                wall_lines(drawing, library, &mut table, neighbors, wall, graph);
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                // SAFETY: opening defaults belong to the active drawing even
-                // when this takeoff uses a local plan with temporary tags.
-                let active = unsafe { PlanRef::from_raw(crate::plan()) };
-                for opening in drawing.field(c"openings").children() {
-                    let wall = drawing.field(c"walls").find_id(opening.text(c"wallId"));
-                    if wall.is(c"levelId", level_node.id())
-                        && (scope_includes(selection, wall) || scope_includes(selection, opening))
-                    {
-                        opening_bill(
-                            PlanEdit::from_raw(rows),
-                            catalog,
-                            active,
-                            graph,
-                            wall,
-                            opening,
-                            |i| costs.room(i).tag,
-                        );
-                    }
-                }
-                if scope.is_null() {
-                    let mut rails = Rails::default();
-                    rails.guards(
-                        PlanRef::from_raw(scene_library().data),
-                        PlanRef::from_raw(p),
-                        i,
-                        Some(FaceView::from_raw(&faces)),
-                    );
-                    rail_cost(&mut PlanEdit::from_raw(rows), &rails, true);
-                }
-                corner_quantities(
-                    PlanRef::from_raw(p),
-                    PlanRef::from_raw(levels).at(i),
-                    FaceView::from_raw(&faces),
-                    PlanEdit::from_raw(rows),
-                    PlanRef::from_raw(scope),
-                );
-                free_faces(&raw mut faces);
-            }
-            i += 1;
+    let mut result = json::Owned::empty_object();
+    let mut report = result.edit();
+    report.ensure_object(c"rows");
+    for (i, level) in levels.children().enumerate() {
+        let i = i as i32;
+        let requested = floor.is_none_or(|id| id == level.id());
+        if !has_rooms && !requested {
+            continue;
         }
-    }
-    finish_wall_counts(PlanEdit::from_raw(rows));
-    if let Some(selected) = room {
-        selected.finish(
-            PlanRef::from_raw(scene_library().data),
-            drawing,
-            PlanEdit::from_raw(rows),
-            selection,
-        );
-    }
-
-    // SAFETY: the output rows are separate from the read-only scope,
-    // drawing and catalog for the duration of this calculation.
-    unsafe {
-        trim_costs(
-            PlanEdit::from_raw(rows),
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(p),
-            (!level.is_null()).then(|| CStr::from_ptr(level)),
-            PlanRef::from_raw(scope),
-            has_rooms,
-        );
-    }
-    let work: *mut Json = if !scope.is_null() {
-        takeoff_subset(p, scope)
-    } else {
-        p
-    };
-    {
-        let mut i: i32 = 0;
-        while i < count(enclosed) {
-            push(
-                ensure(work, c"roomTags".as_ptr().cast_mut(), ARRAY),
-                copy(at(enclosed, i)),
-            );
-            i += 1;
+        let mut faces = DetectedFaces::new(drawing, level.id());
+        if faces.limited() {
+            report.set_flag(c"limited", true);
         }
-    }
-    drop(enclosed);
-    if !by_room && (level.is_null() || strcmp(level, id(floor1)) == 0) {
-        selected_landscape(p, rows, scope);
-    }
-    other_lines(work, rows, level);
-    electrical_costs(work, level, report);
-    {
-        let drawing = PlanRef::from_raw(work);
-        let generated;
-        let frame = match frame {
-            Some(frame) => frame,
-            None => {
-                generated = FrameParts::build(drawing, FRAME_EVERY as u32, false, None);
-                &generated
-            }
-        };
-        let level = (!level.is_null()).then(|| CStr::from_ptr(level));
-        frame_costs(
-            PlanEdit::from_raw(report),
+        // SAFETY: these room and boundary arrays belong to this floor.
+        // The native ceiling reader finishes before the checked graph is
+        // borrowed and no array or drawing pointer escapes the calculation.
+        let measures = unsafe { room_measures(lib, drawing, i, faces.as_ptr_for_read()) };
+        let graph = FaceView::detected(&faces);
+        let heights: Vec<_> = (0..graph.rooms().len())
+            .map(|j| {
+                height_along_boundary(graph, j as i32, level.num(c"height"), |wall| {
+                    wall_nodes
+                        .get(&wall.cast_const())
+                        .copied()
+                        .unwrap_or_else(PlanRef::empty)
+                })
+            })
+            .collect();
+        let costs = FloorTakeoff {
             drawing,
+            library,
             level,
-            scope.is_null(),
-            frame,
-        );
-    }
-    if is(
-        scope,
-        c"kind".as_ptr().cast_mut(),
-        c"selection".as_ptr().cast_mut(),
-    ) {
-        opening_frame_costs(report, p, work);
-    }
-    {
-        // SAFETY: the report owns its table, separate from the plan and
-        // the optional filtered copy. Finish all reads before dropping work.
-        let (mut table, drawing, filtered, library) = unsafe {
-            (
-                PlanEdit::from_raw(rows),
-                PlanRef::from_raw(p),
-                PlanRef::from_raw(work),
-                PlanRef::from_raw(scene_library().data),
-            )
+            profiles: RoomProfiles::new(library, library, drawing),
+            graph,
+            scope: selection,
+            heights: &heights,
         };
-        let filter = (!level.is_null()).then(|| unsafe { CStr::from_ptr(level) });
-        pier_costs(filtered, filter, &mut table);
-        if scope.is_null() || has_perimeter || selected_base {
-            foundation_cost(
-                library,
-                if selected_base { drawing } else { filtered },
-                &mut table,
-                filter,
-                slab_area,
-                crawl_area,
+        costs.rooms(
+            report.field(c"rows"),
+            detail.as_deref_mut(),
+            &mut building,
+            selected.as_mut(),
+            &measures,
+            level.same_node(first),
+        );
+        if let Some(room) = selected.as_mut() {
+            subfloor_share(room, library, drawing, i, graph, selection);
+        }
+        if requested {
+            costs.walls(
+                report.field(c"rows"),
+                detail.as_deref_mut(),
+                selected.as_mut(),
+                building.foundation,
+                &mut search,
+                i,
+                active,
             );
         }
-        finish_foundation_counts(&mut table);
     }
-    if !scope.is_null() {
-        drop(work);
+    finish_wall_counts(report.field(c"rows"));
+    if let Some(room) = selected {
+        room.finish(library, drawing, report.field(c"rows"), selection);
     }
-    if scope.is_null() && !catalog {
-        {
-            let mut i: i32 = 0;
-            'cycle12: while i < count(manual) {
-                {
-                    let m: *mut Json = at(manual, i);
-                    if (*m).kind != OBJECT
-                        || (!level.is_null() && !is(m, c"levelId".as_ptr().cast_mut(), level))
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle12;
-                        }
-                    }
-                    if count(rows) >= 4096 {
-                        break 'cycle12;
-                    }
-                    let mut key: [i8; 40] = [0; 40];
-                    snprintf(
-                        &raw mut key as *mut i8,
-                        size_of::<[i8; 40]>(),
-                        c"#manual%d".as_ptr().cast_mut(),
-                        i,
-                    );
-                    let r: *mut Json = put(rows, &raw mut key as *mut i8, copy(m));
-                    setnum(r, c"manualIndex".as_ptr().cast_mut(), i as f64);
-                }
-                i += 1;
-            }
+    trim_costs(
+        report.field(c"rows"),
+        library,
+        drawing,
+        floor,
+        selection,
+        has_rooms,
+    );
+    let subset = (!selection.is_null()).then(|| {
+        let mut subset = takeoff_subset(drawing, selection);
+        if building.enclosed.view().count() > 0 {
+            subset
+                .edit()
+                .ensure_array(c"roomTags")
+                .append_rows(building.enclosed);
+        }
+        subset
+    });
+    let work = subset.as_ref().map_or(drawing, json::Owned::view);
+    if !single && floor.is_none_or(|id| id == first.id()) {
+        // SAFETY: the estimate table is disjoint from both source trees.
+        unsafe {
+            selected_landscape(
+                drawing.as_ptr().cast_mut(),
+                report.field(c"rows").as_mut_ptr(),
+                selection.as_ptr().cast_mut(),
+            );
         }
     }
-    if count(rows) >= 4096 {
-        setbool(report, c"limited".as_ptr().cast_mut(), true);
+    // SAFETY: the private selection, if any, stays alive until every
+    // calculation below has finished. No source tree is edited.
+    unsafe {
+        other_lines(
+            work.as_ptr().cast_mut(),
+            report.field(c"rows").as_mut_ptr(),
+            floor.map_or(null_mut(), |id| id.as_ptr().cast_mut()),
+        );
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            {
-                let r: *mut Json = at(rows, i);
-                let lid: *mut i8 = if !get(r, c"manualIndex".as_ptr().cast_mut()).is_null() {
-                    text(r, c"levelId".as_ptr().cast_mut())
-                } else {
-                    (if !level.is_null() {
-                        level
-                    } else {
-                        (if count(levels) == 1 {
-                            id(at(levels, 0))
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        })
-                    })
-                };
-                let l: *mut Json = find_id(levels, lid);
-                if !l.is_null() && get(r, c"manualIndex".as_ptr().cast_mut()).is_null() {
-                    setstr(r, c"levelId".as_ptr().cast_mut(), id(l));
-                }
-                setstr(
-                    r,
-                    c"floor".as_ptr().cast_mut(),
-                    if !l.is_null() {
-                        text(l, c"name".as_ptr().cast_mut())
-                    } else {
-                        (if !get(r, c"manualIndex".as_ptr().cast_mut()).is_null() {
-                            c"".as_ptr().cast_mut()
-                        } else {
-                            c"All floors".as_ptr().cast_mut()
-                        })
-                    },
-                );
-                if get(r, c"manualIndex".as_ptr().cast_mut()).is_null()
-                    && ((prefix(
-                        text(r, c"code".as_ptr().cast_mut()),
-                        c"drywall-ceiling".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                        || (is(
-                            r,
-                            c"code".as_ptr().cast_mut(),
-                            c"crown-tray".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        || (is(
-                            r,
-                            c"code".as_ptr().cast_mut(),
-                            c"coffer-beam".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        || (is(
-                            r,
-                            c"code".as_ptr().cast_mut(),
-                            c"trim-corner-board".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0)
-                {
-                    setnum(
-                        r,
-                        c"qty".as_ptr().cast_mut(),
-                        ceil(num(r, c"qty".as_ptr().cast_mut()) - 1e-07f64),
-                    );
-                }
-                price_line(p, r, catalog);
-            }
-            i += 1;
+    electrical_bill(library, work, floor, report.reborrow());
+    let generated;
+    let frame = match frame {
+        Some(frame) => frame,
+        None => {
+            // SAFETY: the editor catalog and selected drawing remain live
+            // until all borrowed frame members have been consumed.
+            generated = unsafe { FrameParts::build(work, FRAME_EVERY as u32, false, None) };
+            &generated
+        }
+    };
+    frame_costs(report.reborrow(), work, floor, selection.is_null(), frame);
+    if selection.is(c"kind", c"selection") {
+        // SAFETY: both drawings and the active catalog stay in scope.
+        unsafe {
+            opening_frame_costs(report.reborrow(), drawing, work);
         }
     }
-    PlanEdit::from_raw(rows).sort_rows(category_order);
-    summarize(&mut result.edit(), tax_rate(drawing));
+    let mut rows = report.field(c"rows");
+    pier_costs(work, floor, &mut rows);
+    if selection.is_null() || building.perimeter || building.foundation {
+        foundation_cost(
+            library,
+            if building.foundation { drawing } else { work },
+            &mut rows,
+            floor,
+            building.slab,
+            building.crawl,
+        );
+    }
+    finish_foundation_counts(&mut rows);
+    if selection.is_null() && !catalog {
+        add_manual_rows(rows.reborrow(), drawing, floor);
+    }
+    if rows.view().count() >= REPORT_LIMIT {
+        report.set_flag(c"limited", true);
+    }
+    let mut rows = report.field(c"rows");
+    for index in 0..rows.view().count() {
+        let mut row = rows.at(index);
+        label_floor(row.reborrow(), levels, floor);
+        // SAFETY: only this report row is changed while reading prices.
+        unsafe {
+            price_line(drawing.as_ptr().cast_mut(), row.as_mut_ptr(), catalog);
+        }
+    }
+    rows.sort_rows(category_order);
+    summarize(&mut report, tax_rate(drawing));
     result
 }
 
@@ -7293,6 +7027,40 @@ mod order_tests {
 
     fn tree(input: &str) -> json::Owned {
         json::Owned::from_bytes(input.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn cost_subset_keeps_hosted_openings_without_borrowing_source_rows() {
+        let source = tree(
+            r#"{"walls":[{"id":"a"},{"id":"b"}],"openings":[{"id":"win","wallId":"a"},{"id":"door","wallId":"b"}],
+            "roomTags":[{"id":"other"}],"textures":[{"id":"large"}],"materialsLists":[{}],"layout":{},
+            "terrain":{"elevation":8},"settings":{"scale":2}}"#,
+        );
+        let scope = tree(r#"{"kind":"selection","refs":[{"id":"a","type":"wall"}]}"#);
+        let mut work = takeoff_subset(source.view(), scope.view());
+        assert_eq!(work.view().field(c"walls").count(), 1);
+        assert_eq!(work.view().field(c"openings").count(), 1);
+        assert_eq!(work.view().field(c"openings").at(0).id(), c"win");
+        assert_eq!(work.view().field(c"roomTags").count(), 0);
+        for key in [c"textures", c"layout", c"terrain", c"materialsLists"] {
+            assert!(!work.view().has(key));
+        }
+        work.edit().field(c"settings").set_number(c"scale", 5.);
+        work.edit().field(c"walls").remove(0);
+        assert_eq!(source.view().field(c"walls").count(), 2);
+        assert_eq!(source.view().field(c"settings").num(c"scale"), 2.);
+    }
+
+    #[test]
+    fn cost_positions_check_both_coordinates_and_skip_empty_outlines() {
+        let object =
+            tree(r#"{"at":{"x":1},"points":[{"x":7}],"poly":[{"x":1,"y":2},null,{"x":3,"y":6}]}"#);
+        let center = cost_position(object.view()).unwrap();
+        assert_eq!((center.x, center.y), (2., 4.));
+        assert!(cost_position(PlanRef::empty()).is_none());
+        let line = tree(r#"{"a":{"x":2,"y":6},"b":{"x":4,"y":4}}"#);
+        let center = cost_position(line.view()).unwrap();
+        assert_eq!((center.x, center.y), (3., 5.));
     }
 
     #[test]
