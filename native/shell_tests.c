@@ -8432,6 +8432,20 @@ static int check_rear_link(HWND h) {
     CHECK(current == 1);
     return 0;
 }
+static int move_layout_floors(HWND h) {
+    inspector_page(h, L"Item");
+    check_combo_value(h, 3, L"Floor 2");
+    /* Same content and history step, different addresses. Both the
+       choices and the old title must survive replacing the floor list. */
+    Json *levels = get(plan(), "levels");
+    uint64_t stamp = json_stamp(0, plan());
+    Json *replacement = copy(levels);
+    CHECK(replacement && replacement != levels);
+    put(plan(), "levels", replacement);
+    CHECK(json_stamp(0, plan()) == stamp);
+    inspector_choose(h, 3, L"Floor 1");
+    return IDOK;
+}
 static int pick_saved_elevation(HWND h) {
     inspector_page(h, L"Item");
     check_combo_value(h, 3, L"Rear elevation");
@@ -8483,6 +8497,9 @@ static void relink_commands(void) {
     choose_popup(canvas, L"Link to a different view");
     CHECK(is(drawing(0), "title", "Second Floor Plan") && is(drawing(0), "levelId", id(l)) &&
           num(drawing(0), "cx") > 200);
+    expect_inspector(L"Layout Item", move_layout_floors);
+    choose_popup(canvas, L"Properties");
+    CHECK(is(drawing(0), "title", "First Floor Plan") && is(drawing(0), "levelId", level_id()));
     select_drawing(sheets, 1);
     expect_choice(NULL, L"Rear elevation");
     choose_popup(canvas, L"Link to a different view");

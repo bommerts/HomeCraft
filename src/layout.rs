@@ -252,7 +252,7 @@ fn is_master(sheet: PlanRef<'_>) -> bool {
     sheet.is(c"id", MASTER)
 }
 
-fn is_two_point(o: PlanRef<'_>) -> bool {
+pub(crate) fn is_two_point(o: PlanRef<'_>) -> bool {
     kind_is(o, &[c"line", c"dim"])
 }
 
@@ -2531,7 +2531,7 @@ pub unsafe extern "C" fn layout_picture(
     .is_some()
 }
 
-fn side_title(side: &CStr) -> &'static CStr {
+pub(crate) fn side_title(side: &CStr) -> &'static CStr {
     match side.to_bytes() {
         b"back" => c"Rear Elevation",
         b"left" => c"Left Elevation",
@@ -2548,7 +2548,7 @@ pub unsafe extern "C" fn elevation_title(side: *mut i8) -> *mut i8 {
 }
 
 /// Name a plan after its floor, spelling out the first ten numbers.
-fn floor_title(name: &CStr) -> CString {
+pub(crate) fn floor_title(name: &CStr) -> CString {
     const ORDINALS: [&str; 10] = [
         "First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh", "Eighth", "Ninth",
         "Tenth",
@@ -3006,8 +3006,19 @@ pub unsafe extern "C" fn sheet_grips(
 /* Store a compact fallback with the link. The camera still owns its
 notes, image assets and render settings. */
 
+/// # Safety
+/// The item must be editable and the camera must be readable for this
+/// call. A native camera may come from the item's previous pose.
 #[no_mangle]
 pub unsafe extern "C" fn link_sheet_camera(o: *mut Json, source: *mut Json) {
+    let camera = unsafe { PlanRef::from_raw(source) }.duplicate();
+    let source = camera
+        .as_ref()
+        .map_or_else(PlanRef::empty, json::Owned::view);
+    link_sheet_source(unsafe { PlanEdit::from_raw(o) }, source)
+}
+
+pub(crate) fn link_sheet_source(mut item: PlanEdit<'_>, camera: PlanRef<'_>) {
     const KEYS: [&CStr; 9] = [
         c"kind",
         c"view",
@@ -3019,21 +3030,17 @@ pub unsafe extern "C" fn link_sheet_camera(o: *mut Json, source: *mut Json) {
         c"levelId",
         c"showCeilings",
     ];
-    let camera = PlanRef::from_raw(source);
-    let mut item = PlanEdit::from_raw(o);
     item.set_text(c"cameraId", camera.id());
     if camera.field(c"position").is_null() || camera.field(c"target").is_null() {
         return;
     }
-    let mut pose = OwnedTree::new(OBJECT);
+    let mut pose = json::Owned::empty_object();
     for name in KEYS {
-        put_tree(
-            &mut pose.edit(),
-            name,
-            OwnedTree::copy(get(source, key(name))),
-        );
+        if let Some(value) = camera.field(name).duplicate() {
+            pose.edit().replace(name, value);
+        }
     }
-    put_tree(&mut item, c"pose", pose);
+    item.replace(c"pose", pose);
 }
 
 /// The width to height ratio of the 3D window, within sensible limits.

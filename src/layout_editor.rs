@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::{CStr, CString};
 #[no_mangle]
 pub unsafe extern "C" fn sheet_editor() {
     open_sheets(SHEETS);
@@ -2456,703 +2457,395 @@ unsafe fn edit_revision(e: &mut SheetEditor, choose: bool) {
 /* Layer sets are shared across undo steps. Keep the drawing's original
 reference when one disappears, and show how the view is being drawn. */
 
-unsafe fn drawing_layer_options(o: *mut Json) -> *mut Json {
-    let sets: *mut Json = get(plan(), c"layerSets".as_ptr().cast_mut());
-    let options: *mut Json = node(ARRAY);
-    let key: *mut i8 = text(o, c"layerSetId".as_ptr().cast_mut());
-    setstr(
-        list_row(
-            options,
-            c"Active layer set".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-        ),
-        c"id".as_ptr().cast_mut(),
-        c"".as_ptr().cast_mut(),
-    );
-    {
-        let mut i: i32 = 0;
-        while i < count(sets) {
-            {
-                let set: *mut Json = at(sets, i);
-                setstr(
-                    list_row(
-                        options,
-                        text(set, c"name".as_ptr().cast_mut()),
-                        null_mut::<i8>(),
-                    ),
-                    c"id".as_ptr().cast_mut(),
-                    id(set),
-                );
-            }
-            i += 1;
-        }
+fn drawing_layer_options(drawing: PlanRef<'_>, item: PlanRef<'_>) -> json::Owned {
+    let sets = drawing.field(c"layerSets");
+    let mut options = json::Owned::empty_array();
+    options
+        .edit()
+        .append_owned(named_choice(c"", c"Active layer set"));
+    for set in sets.children() {
+        options
+            .edit()
+            .append_owned(named_choice(set.id(), set.text(c"name")));
     }
-    if (*key as i32) != 0 && find_id(sets, key).is_null() {
-        setstr(
-            list_row(
-                options,
-                c"Deleted layer set (using active set)".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            ),
-            c"id".as_ptr().cast_mut(),
-            key,
-        );
+    let key = item.text(c"layerSetId");
+    if !key.is_empty() && sets.find_id(key).is_null() {
+        options
+            .edit()
+            .append_owned(named_choice(key, c"Deleted layer set (using active set)"));
     }
-    return options;
+    options
 }
 
-unsafe fn edit_item(e: &mut SheetEditor, cmd: i32) {
-    let o: *mut Json = primary(e);
-    if o.is_null() {
-        return;
-    }
-    let two: bool = two_point_item(o);
-    let view: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"view3d".as_ptr().cast_mut(),
-    );
-    let plan0: bool = is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut());
-    let elev: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"elevation".as_ptr().cast_mut(),
-    );
-    if (is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"schedule".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && cmd != LY_FRAME
-    {
-        let mut sum: bool = flag(o, c"sumSimilar".as_ptr().cast_mut());
-        schedule_options(
-            e.owner,
-            o,
-            text(o, c"scheduleId".as_ptr().cast_mut()),
-            &raw mut sum,
-        );
-        return;
-    }
-    if (is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) as i32) != 0
-        && cmd == LY_EDIT
-    {
-        edit_note_text(e.owner, o, false);
-        return;
-    }
-    let mut f: [Setting; 32] = [Setting::default(); 32];
-    let mut n: i32 = 0;
-    let mut tab: *mut u16 = wide_ptr!("Item");
-    let layers: *mut Json = (if (plan0 as i32) != 0 {
-        drawing_layer_options(o)
-    } else {
-        null_mut::<Json>()
-    });
-    let sources: *mut Json = (if (view as i32) != 0 || (elev as i32) != 0 {
-        node(ARRAY)
-    } else {
-        null_mut::<Json>()
-    });
-    let initial: i32 = if !sources.is_null() {
-        drawing_sources(o, sources)
-    } else {
-        (-1i32)
-    };
-    if (view as i32) != 0 || (plan0 as i32) != 0 || (elev as i32) != 0 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"title".as_ptr().cast_mut(),
-            label: wide_ptr!("View title"),
-            type_: LABEL,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"showTitle".as_ptr().cast_mut(),
-            label: wide_ptr!("Show title"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"border".as_ptr().cast_mut(),
-            label: wide_ptr!("Draw border"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        if !sources.is_null() {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: tab,
-                path: c"_sourceView".as_ptr().cast_mut(),
-                label: wide_ptr!("Source view"),
-                type_: CHOICE,
-                initial: initial as f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: null_mut::<i8>(),
-                items: sources,
-            };
-        }
-        if plan0 {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: tab,
-                path: c"levelId".as_ptr().cast_mut(),
-                label: wide_ptr!("Floor"),
-                type_: CHOICE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: null_mut::<i8>(),
-                items: get(plan(), c"levels".as_ptr().cast_mut()),
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: tab,
-                path: c"layerSetId".as_ptr().cast_mut(),
-                label: wide_ptr!("Layer set"),
-                type_: CHOICE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: null_mut::<i8>(),
-                items: layers,
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: tab,
-                path: c"mono".as_ptr().cast_mut(),
-                label: wide_ptr!("Black and white"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            };
-        }
-        if (plan0 as i32) != 0 || (elev as i32) != 0 {
-            (*(( &raw mut f  as *mut Setting)).offset({ let place =  &raw mut n ; let old = *place; *place += 1; old } as isize)) = Setting { page: tab, path: c"scale".as_ptr().cast_mut(), label: wide_ptr!("Scale"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20".as_ptr().cast_mut(), ..Default::default() };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: tab,
-                path: c"cx".as_ptr().cast_mut(),
-                label: wide_ptr!("View center X"),
-                type_: DISTANCE,
-                ..Default::default()
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: tab,
-                path: c"cy".as_ptr().cast_mut(),
-                label: wide_ptr!("View center Y"),
-                type_: DISTANCE,
-                ..Default::default()
-            };
-        }
-        if view {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: tab,
-                path: c"style".as_ptr().cast_mut(),
-                label: wide_ptr!("Drawing style"),
-                type_: CHOICE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: c"image=Live image|lines=Plot lines".as_ptr().cast_mut(),
-                ..Default::default()
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: tab,
-                path: c"always".as_ptr().cast_mut(),
-                label: wide_ptr!("Always update"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            };
-        }
-    } else if is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"bold".as_ptr().cast_mut(),
-            label: wide_ptr!("Bold"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"italic".as_ptr().cast_mut(),
-            label: wide_ptr!("Italic"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"underline".as_ptr().cast_mut(),
-            label: wide_ptr!("Underline"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"align".as_ptr().cast_mut(),
-            label: wide_ptr!("Alignment"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"left=Left|center=Center|right=Right".as_ptr().cast_mut(),
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"border".as_ptr().cast_mut(),
-            label: wide_ptr!("Draw border"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"color".as_ptr().cast_mut(),
-            label: wide_ptr!("Text color"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"help".as_ptr().cast_mut(),
-            label: wide_ptr!("Double-click to edit text"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"%project%   %page%   %sheet_name%   %scale%"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        };
-    } else if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"callout".as_ptr().cast_mut(),
-    ) {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"shape".as_ptr().cast_mut(),
-            label: wide_ptr!("Shape"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"circle=Circle|split=Split circle|box=Box|hexagon=Hexagon"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"text".as_ptr().cast_mut(),
-            label: wide_ptr!("Main text"),
-            type_: LABEL,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"sub".as_ptr().cast_mut(),
-            label: wide_ptr!("Lower text"),
-            type_: LABEL,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"weight".as_ptr().cast_mut(),
-            label: wide_ptr!("Line weight (mm)"),
-            type_: REAL_VALUE,
-            initial: 0.35f64,
-            min: 0.05f64,
-            max: 4.0f64,
-            ..Default::default()
-        };
-    } else if is(o, c"kind".as_ptr().cast_mut(), c"dim".as_ptr().cast_mut()) {
-        (*(( &raw mut f  as *mut Setting)).offset({ let place =  &raw mut n ; let old = *place; *place += 1; old } as isize)) = Setting { page: tab, path: c"measure".as_ptr().cast_mut(), label: wide_ptr!("Measure at scale"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|page=Paper inches|1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20".as_ptr().cast_mut(), ..Default::default() };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"offset".as_ptr().cast_mut(),
-            label: wide_ptr!("Dimension offset"),
-            type_: PAPER_LENGTH,
-            initial: 0.375f64,
-            min: -100i32 as f64,
-            max: 100.0f64,
-            ..Default::default()
-        };
-    } else if is(o, c"kind".as_ptr().cast_mut(), c"table".as_ptr().cast_mut()) {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"table".as_ptr().cast_mut(),
-            label: wide_ptr!("Contents"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"pages=Page index|revisions=Revisions".as_ptr().cast_mut(),
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"showTitle".as_ptr().cast_mut(),
-            label: wide_ptr!("Show title"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-    } else if is(o, c"kind".as_ptr().cast_mut(), c"image".as_ptr().cast_mut()) {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"border".as_ptr().cast_mut(),
-            label: wide_ptr!("Draw border"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-    } else if !is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"schedule".as_ptr().cast_mut(),
-    ) {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"color".as_ptr().cast_mut(),
-            label: wide_ptr!("Line color"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"weight".as_ptr().cast_mut(),
-            label: wide_ptr!("Line weight (mm)"),
-            type_: REAL_VALUE,
-            initial: 0.35f64,
-            min: 0.05f64,
-            max: 4.0f64,
-            ..Default::default()
-        };
-        if is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: tab,
-                path: c"dash".as_ptr().cast_mut(),
-                label: wide_ptr!("Dashed line"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: tab,
-                path: c"arrowStart".as_ptr().cast_mut(),
-                label: wide_ptr!("Start arrow"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: tab,
-                path: c"arrowEnd".as_ptr().cast_mut(),
-                label: wide_ptr!("End arrow"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            };
-        } else if !is(o, c"kind".as_ptr().cast_mut(), c"cloud".as_ptr().cast_mut()) {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: tab,
-                path: c"fill".as_ptr().cast_mut(),
-                label: wide_ptr!("Fill (blank for none)"),
-                type_: HEX_COLOR,
-                ..Default::default()
-            };
-        }
-    }
-    if !get(o, c"fontSize".as_ptr().cast_mut()).is_null()
-        || (is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) as i32) != 0
-        || (is(o, c"kind".as_ptr().cast_mut(), c"dim".as_ptr().cast_mut()) as i32) != 0
-        || (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"callout".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(o, c"kind".as_ptr().cast_mut(), c"table".as_ptr().cast_mut()) as i32) != 0
-    {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"fontSize".as_ptr().cast_mut(),
-            label: wide_ptr!("Character height"),
-            type_: PAPER_HEIGHT,
-            initial: 10.0f64,
-            min: 3.0f64,
-            max: 144.0f64,
-            ..Default::default()
-        };
-    }
-    tab = wide_ptr!("Frame");
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: tab,
-        path: c"x".as_ptr().cast_mut(),
-        label: wide_ptr!("Left"),
-        type_: PAPER_LENGTH,
-        initial: 0.0f64,
-        min: -5000i32 as f64,
-        max: 5000.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: tab,
-        path: c"y".as_ptr().cast_mut(),
-        label: wide_ptr!("Top"),
-        type_: PAPER_LENGTH,
-        initial: 0.0f64,
-        min: -5000i32 as f64,
-        max: 5000.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: tab,
-        path: c"w".as_ptr().cast_mut(),
-        label: if (two as i32) != 0 {
-            wide_ptr!("Horizontal span")
-        } else {
-            wide_ptr!("Width")
-        },
-        type_: PAPER_LENGTH,
-        initial: 4.0f64,
-        min: if (two as i32) != 0 {
-            (-5000i32 as f64)
-        } else {
-            0.05f64
-        },
-        max: 5000.0f64,
-        ..Default::default()
-    };
-    if !is(o, c"kind".as_ptr().cast_mut(), c"table".as_ptr().cast_mut())
-        && !is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"schedule".as_ptr().cast_mut(),
-        )
-        && !is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut())
-    {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: tab,
-            path: c"h".as_ptr().cast_mut(),
-            label: if (two as i32) != 0 {
-                wide_ptr!("Vertical span")
-            } else {
-                wide_ptr!("Height")
-            },
-            type_: PAPER_LENGTH,
-            initial: 3.0f64,
-            min: if (two as i32) != 0 {
-                (-5000i32 as f64)
-            } else {
-                0.05f64
-            },
-            max: 5000.0f64,
-            ..Default::default()
-        };
-    }
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Layout Item"),
-        target: o,
-        fields: &raw mut f as *mut Setting,
-        count: n,
-        owner: e.owner,
-        initial_page: if cmd == LY_FRAME {
-            tab
-        } else {
-            null_mut::<u16>()
-        },
-        ..Default::default()
-    };
-    let old: *mut Json =
-        (if (is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut()) as i32) != 0 {
-            find_id(
-                get(plan(), c"levels".as_ptr().cast_mut()),
-                text(o, c"levelId".as_ptr().cast_mut()),
-            )
-        } else {
-            null_mut::<Json>()
-        });
-    if inspect_settings(&raw mut ui) {
-        if (*text(o, c"fill".as_ptr().cast_mut())) == 0 {
-            unset(o, c"fill".as_ptr().cast_mut());
-        }
-        if !sources.is_null() && !get(o, c"_sourceView".as_ptr().cast_mut()).is_null() {
-            let key: *mut i8 = text(o, c"_sourceView".as_ptr().cast_mut());
-            if !(strcmp(key, id(at(sources, initial))) == 0) && !find_id(sources, key).is_null() {
-                change_drawing_view(o, key, false);
+fn sheet_item_fields(
+    drawing: PlanRef<'_>,
+    item: PlanRef<'_>,
+) -> (InspectorFields, Option<DrawingSources>) {
+    let mut fields = InspectorFields::default();
+    let kind = item.text(c"kind").to_bytes();
+    let sources =
+        matches!(kind, b"view3d" | b"elevation").then(|| DrawingSources::read(drawing, item));
+    match kind {
+        b"view3d" | b"plan" | b"elevation" => {
+            fields.add(wide_str!("Item"), c"title", wide_str!("View title"), LABEL);
+            fields
+                .add(
+                    wide_str!("Item"),
+                    c"showTitle",
+                    wide_str!("Show title"),
+                    CHECK_BOX,
+                )
+                .initial(1.0);
+            fields.add(
+                wide_str!("Item"),
+                c"border",
+                wide_str!("Draw border"),
+                CHECK_BOX,
+            );
+
+            if let Some(choices) = &sources {
+                let rows = choices
+                    .rows
+                    .view()
+                    .duplicate()
+                    .unwrap_or_else(json::Owned::empty_array);
+                fields
+                    .add(
+                        wide_str!("Item"),
+                        c"_sourceView",
+                        wide_str!("Source view"),
+                        CHOICE,
+                    )
+                    .initial(f64::from(choices.selected))
+                    .items(rows);
             }
-            unset(o, c"_sourceView".as_ptr().cast_mut());
-        }
-        if (is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut()) as i32) != 0
-            && (old.is_null() || !is(o, c"levelId".as_ptr().cast_mut(), id(old)))
-        {
-            let mut title: [i8; 256] = [0; 256];
-            plan_title(old, &raw mut title as *mut i8);
-            if (*text(o, c"title".as_ptr().cast_mut())) == 0
-                || old.is_null()
-                || _stricmp(
-                    text(o, c"title".as_ptr().cast_mut()),
-                    &raw mut title as *mut i8,
-                ) == 0
-            {
-                plan_title(
-                    find_id(
-                        get(plan(), c"levels".as_ptr().cast_mut()),
-                        text(o, c"levelId".as_ptr().cast_mut()),
-                    ),
-                    &raw mut title as *mut i8,
+            if kind == b"plan" {
+                let levels = drawing
+                    .field(c"levels")
+                    .duplicate()
+                    .unwrap_or_else(json::Owned::empty_array);
+                fields
+                    .add(wide_str!("Item"), c"levelId", wide_str!("Floor"), CHOICE)
+                    .items(levels);
+                fields
+                    .add(
+                        wide_str!("Item"),
+                        c"layerSetId",
+                        wide_str!("Layer set"),
+                        CHOICE,
+                    )
+                    .items(drawing_layer_options(drawing, item));
+                fields.add(
+                    wide_str!("Item"),
+                    c"mono",
+                    wide_str!("Black and white"),
+                    CHECK_BOX,
                 );
-                setstr(o, c"title".as_ptr().cast_mut(), &raw mut title as *mut i8);
+            }
+            if kind != b"view3d" {
+                fields.add(wide_str!("Item"),c"scale",wide_str!("Scale"),CHOICE).initial(4.0).options(c"1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20");
+                fields.add(
+                    wide_str!("Item"),
+                    c"cx",
+                    wide_str!("View center X"),
+                    DISTANCE,
+                );
+                fields.add(
+                    wide_str!("Item"),
+                    c"cy",
+                    wide_str!("View center Y"),
+                    DISTANCE,
+                );
+            } else {
+                fields
+                    .add(
+                        wide_str!("Item"),
+                        c"style",
+                        wide_str!("Drawing style"),
+                        CHOICE,
+                    )
+                    .options(c"image=Live image|lines=Plot lines");
+                fields.add(
+                    wide_str!("Item"),
+                    c"always",
+                    wide_str!("Always update"),
+                    CHECK_BOX,
+                );
+            }
+        }
+        b"text" => {
+            fields.add(wide_str!("Item"), c"bold", wide_str!("Bold"), CHECK_BOX);
+            fields.add(wide_str!("Item"), c"italic", wide_str!("Italic"), CHECK_BOX);
+            fields.add(
+                wide_str!("Item"),
+                c"underline",
+                wide_str!("Underline"),
+                CHECK_BOX,
+            );
+            fields
+                .add(wide_str!("Item"), c"align", wide_str!("Alignment"), CHOICE)
+                .options(c"left=Left|center=Center|right=Right");
+            fields.add(
+                wide_str!("Item"),
+                c"border",
+                wide_str!("Draw border"),
+                CHECK_BOX,
+            );
+            fields.add(
+                wide_str!("Item"),
+                c"color",
+                wide_str!("Text color"),
+                HEX_COLOR,
+            );
+            fields
+                .add(
+                    wide_str!("Item"),
+                    c"help",
+                    wide_str!("Double-click to edit text"),
+                    READ_FIELD,
+                )
+                .options(c"%project%   %page%   %sheet_name%   %scale%");
+        }
+        b"callout" => {
+            fields
+                .add(wide_str!("Item"), c"shape", wide_str!("Shape"), CHOICE)
+                .options(c"circle=Circle|split=Split circle|box=Box|hexagon=Hexagon");
+            fields.add(wide_str!("Item"), c"text", wide_str!("Main text"), LABEL);
+            fields.add(wide_str!("Item"), c"sub", wide_str!("Lower text"), LABEL);
+            fields
+                .add(
+                    wide_str!("Item"),
+                    c"weight",
+                    wide_str!("Line weight (mm)"),
+                    REAL_VALUE,
+                )
+                .range(0.35, 0.05, 4.0);
+        }
+        b"dim" => {
+            fields.add(wide_str!("Item"),c"measure",wide_str!("Measure at scale"),CHOICE).options(c"auto=Automatic|page=Paper inches|1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20");
+            fields
+                .add(
+                    wide_str!("Item"),
+                    c"offset",
+                    wide_str!("Dimension offset"),
+                    PAPER_LENGTH,
+                )
+                .range(0.375, -100., 100.0);
+        }
+        b"table" => {
+            fields
+                .add(wide_str!("Item"), c"table", wide_str!("Contents"), CHOICE)
+                .options(c"pages=Page index|revisions=Revisions");
+            fields
+                .add(
+                    wide_str!("Item"),
+                    c"showTitle",
+                    wide_str!("Show title"),
+                    CHECK_BOX,
+                )
+                .initial(1.0);
+        }
+        b"image" => {
+            fields.add(
+                wide_str!("Item"),
+                c"border",
+                wide_str!("Draw border"),
+                CHECK_BOX,
+            );
+        }
+        b"schedule" => {}
+        _ => {
+            fields.add(
+                wide_str!("Item"),
+                c"color",
+                wide_str!("Line color"),
+                HEX_COLOR,
+            );
+            fields
+                .add(
+                    wide_str!("Item"),
+                    c"weight",
+                    wide_str!("Line weight (mm)"),
+                    REAL_VALUE,
+                )
+                .range(0.35, 0.05, 4.0);
+            if kind == b"line" {
+                fields.add(
+                    wide_str!("Item"),
+                    c"dash",
+                    wide_str!("Dashed line"),
+                    CHECK_BOX,
+                );
+                fields.add(
+                    wide_str!("Item"),
+                    c"arrowStart",
+                    wide_str!("Start arrow"),
+                    CHECK_BOX,
+                );
+                fields.add(
+                    wide_str!("Item"),
+                    c"arrowEnd",
+                    wide_str!("End arrow"),
+                    CHECK_BOX,
+                );
+            } else if kind != b"cloud" {
+                fields.add(
+                    wide_str!("Item"),
+                    c"fill",
+                    wide_str!("Fill (blank for none)"),
+                    HEX_COLOR,
+                );
             }
         }
     }
-    drop(layers);
-    drop(sources);
+    if item.has(c"fontSize") || matches!(kind, b"text" | b"dim" | b"callout" | b"table") {
+        fields
+            .add(
+                wide_str!("Item"),
+                c"fontSize",
+                wide_str!("Character height"),
+                PAPER_HEIGHT,
+            )
+            .range(10.0, 3.0, 144.0);
+    }
+    fields
+        .add(wide_str!("Frame"), c"x", wide_str!("Left"), PAPER_LENGTH)
+        .range(0.0, -5000., 5000.0);
+    fields
+        .add(wide_str!("Frame"), c"y", wide_str!("Top"), PAPER_LENGTH)
+        .range(0.0, -5000., 5000.0);
+
+    let two = is_two_point(item);
+    let min = if two { -5000. } else { 0.05 };
+    let width: &[u16] = if two {
+        wide_str!("Horizontal span")
+    } else {
+        wide_str!("Width")
+    };
+    fields
+        .add(wide_str!("Frame"), c"w", width, PAPER_LENGTH)
+        .range(4., min, 5000.);
+    if !matches!(kind, b"table" | b"schedule" | b"text") {
+        let height: &[u16] = if two {
+            wide_str!("Vertical span")
+        } else {
+            wide_str!("Height")
+        };
+        fields
+            .add(wide_str!("Frame"), c"h", height, PAPER_LENGTH)
+            .range(3., min, 5000.);
+    }
+    (fields, sources)
+}
+
+/// # Safety
+/// Only the editor thread can sample the live drawing or camera. No
+/// references into the drawing are kept while a modal form is running.
+unsafe fn edit_item(e: &mut SheetEditor, cmd: i32) {
+    let index = e.item;
+    let Some(mut draft) = e.item_view().duplicate() else {
+        return;
+    };
+    let Some(document) = (unsafe { DocumentMark::capture() }) else {
+        return;
+    };
+    let view = ViewMark::capture();
+    let valid = || e.current() && view.current() && unsafe { document.current() };
+    let accepted = match draft.view().text(c"kind").to_bytes() {
+        b"schedule" if cmd != LY_FRAME => {
+            let mut sum = draft.view().flag(c"sumSimilar");
+            let key = draft.view().text(c"scheduleId").to_owned();
+            unsafe {
+                schedule_options(
+                    e.owner,
+                    draft.as_mut_ptr(),
+                    key.as_ptr().cast_mut(),
+                    &mut sum,
+                )
+            }
+        }
+        b"text" if cmd == LY_EDIT => unsafe { edit_note_text(e.owner, draft.as_mut_ptr(), false) },
+        _ => {
+            let previous = draft.view().text(c"levelId").to_owned();
+            let (mut fields, sources) =
+                sheet_item_fields(unsafe { PlanRef::from_raw(plan()) }, draft.view());
+            let options = Inspector {
+                owner: e.owner,
+                initial_page: if cmd == LY_FRAME {
+                    wide_ptr!("Frame")
+                } else {
+                    null_mut()
+                },
+                ..Default::default()
+            };
+            if !unsafe { fields.edit_using(wide_str!("Layout Item"), &mut draft, options) }
+                || !valid()
+            {
+                return;
+            }
+            if draft.view().text(c"fill").is_empty() {
+                draft.edit().unset(c"fill");
+            }
+            if let Some(choices) = sources {
+                let key = draft.view().text(c"_sourceView").to_owned();
+                if choices.changed(&key) {
+                    unsafe { select_drawing_view(draft.edit(), &key) }
+                }
+                draft.edit().unset(c"_sourceView");
+            }
+            if draft.view().is(c"kind", c"plan") {
+                let levels = unsafe { PlanRef::from_raw(plan()) }.field(c"levels");
+                if levels.find_id(&previous).is_null() || !draft.view().is(c"levelId", &previous) {
+                    update_floor_title(draft.edit(), levels, &previous, true);
+                }
+            }
+            true
+        }
+    };
+    if accepted && valid() {
+        e.items_edit().at(index).replace_contents(draft);
+    }
+}
+
+#[test]
+fn sheet_source_rows_own_their_names_and_check_camera_indices() {
+    let mut drawing=json::Owned::from_bytes(br#"{"cameras":[{"id":"a","name":"Front"},{"id":"b","name":"Side","kind":"orthographic"}]}"#).unwrap();
+    let mut item = json::Owned::from_bytes(br#"{"kind":"elevation","cameraId":"b"}"#).unwrap();
+    let choices = DrawingSources::read(drawing.view(), item.view());
+    drawing.edit().unset(c"cameras");
+    let selected = choices.rows.view().at(choices.selected);
+    assert_eq!(selected.text(c"label"), c"Saved view: Side");
+    assert_eq!(camera_index(selected.id()), Some(1));
+    assert!(!choices.changed(selected.id()));
+    assert!(!choices.changed(c"cam:0"));
+    for key in [c"cam:", c"cam:-1", c"cam:1x", c"cam:2147483648", c"cam:+1"] {
+        assert_eq!(camera_index(key), None);
+    }
+    let missing = DrawingSources::read(drawing.view(), item.view());
+    assert_eq!(missing.rows.view().at(missing.selected).id(), c"missing");
+    change_drawing_view(item.edit(), drawing.view(), c"missing", None);
+    assert_eq!(item.view().text(c"cameraId"), c"b");
+}
+
+#[test]
+fn sheet_view_relink_keeps_only_the_camera_pose_and_preserves_a_custom_title() {
+    let drawing=json::Owned::from_bytes(br#"{"cameras":[{"id":"cam","name":"Camera","position":[1,2],"target":[3,4],"notes":"Notes"}],"levels":[{"id":"1","name":"Floor 1"},{"id":"2","name":"Floor 2"}]}"#).unwrap();
+    let mut item =
+        json::Owned::from_bytes(br#"{"kind":"view3d","title":"3D View","imageId":"old"}"#).unwrap();
+    change_drawing_view(item.edit(), drawing.view(), c"cam:0", None);
+    assert_eq!(item.view().text(c"title"), c"Camera");
+    assert!(!item.view().has(c"imageId"));
+    let pose = item.view().field(c"pose");
+    assert!(pose.has(c"position") && pose.has(c"target"));
+    assert!(!pose.has(c"id") && !pose.has(c"notes"));
+    let mut floor =
+        json::Owned::from_bytes(br#"{"kind":"plan","levelId":"2","title":"FIRST FLOOR PLAN"}"#)
+            .unwrap();
+    update_floor_title(floor.edit(), drawing.view().field(c"levels"), c"1", true);
+    assert_eq!(floor.view().text(c"title"), c"Second Floor Plan");
+    floor.edit().set_text(c"title", c"Site details");
+    update_floor_title(floor.edit(), drawing.view().field(c"levels"), c"1", true);
+    assert_eq!(floor.view().text(c"title"), c"Site details");
 }
 
 fn refresh_primary(e: &mut SheetEditor) {
@@ -3449,114 +3142,42 @@ thread_local! {
     });
 }
 
-unsafe fn view_choices(rows: *mut Json, elevation: bool, insert: bool) {
+fn view_choices(mut rows: PlanEdit<'_>, drawing: PlanRef<'_>, elevation: bool, insert: bool) {
+    let mut add = |id: &CStr, label: &CStr| {
+        rows.append_owned(named_choice(id, label));
+    };
     if elevation {
         if insert {
-            setstr(
-                list_row(
-                    rows,
-                    c"All four exterior elevations".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                ),
-                c"id".as_ptr().cast_mut(),
-                c"all".as_ptr().cast_mut(),
-            );
+            add(c"all", c"All four exterior elevations");
         }
-        let mut sides: [*mut i8; 4] = [
-            c"front".as_ptr().cast_mut(),
-            c"back".as_ptr().cast_mut(),
-            c"left".as_ptr().cast_mut(),
-            c"right".as_ptr().cast_mut(),
-        ];
-        let mut names: [*mut i8; 4] = [
-            c"Front elevation".as_ptr().cast_mut(),
-            c"Rear elevation".as_ptr().cast_mut(),
-            c"Left elevation".as_ptr().cast_mut(),
-            c"Right elevation".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while i < 4 {
-                setstr(
-                    list_row(rows, names[i as usize], null_mut::<i8>()),
-                    c"id".as_ptr().cast_mut(),
-                    sides[i as usize],
-                );
-                i += 1;
-            }
-        }
+        add(c"front", c"Front elevation");
+        add(c"back", c"Rear elevation");
+        add(c"left", c"Left elevation");
+        add(c"right", c"Right elevation");
     } else {
         if insert {
-            setstr(
-                list_row(
-                    rows,
-                    c"Front perspective (whole house)".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                ),
-                c"id".as_ptr().cast_mut(),
-                c"front".as_ptr().cast_mut(),
-            );
-            setstr(
-                list_row(
-                    rows,
-                    c"Rear perspective (whole house)".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                ),
-                c"id".as_ptr().cast_mut(),
-                c"rear".as_ptr().cast_mut(),
-            );
+            add(c"front", c"Front perspective (whole house)");
+            add(c"rear", c"Rear perspective (whole house)");
         }
-        setstr(
-            list_row(
-                rows,
-                c"Current 3D view".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            ),
-            c"id".as_ptr().cast_mut(),
-            c"current".as_ptr().cast_mut(),
-        );
+        add(c"current", c"Current 3D view");
     }
-    let cams: *mut Json = get(plan(), c"cameras".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(cams) {
-            {
-                let c: *mut Json = at(cams, i);
-                if (elevation as i32) != 0
-                    && !is(
-                        c,
-                        c"kind".as_ptr().cast_mut(),
-                        c"orthographic".as_ptr().cast_mut(),
-                    )
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut key: [i8; 64] = [0; 64];
-                let mut label: [i8; 512] = [0; 512];
-                snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 64]>(),
-                    c"cam:%d".as_ptr().cast_mut(),
-                    i,
-                );
-                format_utf8!(
-                    ((&raw mut label) as *mut i8),
-                    size_of::<[i8; 512]>(),
-                    c"Saved view: %.460s".as_ptr().cast_mut(),
-                    text(c, c"name".as_ptr().cast_mut())
-                );
-                setstr(
-                    list_row(rows, &raw mut label as *mut i8, null_mut::<i8>()),
-                    c"id".as_ptr().cast_mut(),
-                    &raw mut key as *mut i8,
-                );
-            }
-            i += 1;
+    for (i, camera) in drawing.field(c"cameras").children().enumerate() {
+        if elevation && !camera.is(c"kind", c"orthographic") {
+            continue;
         }
+        let key = CString::new(format!("cam:{i}")).unwrap();
+        let mut label = b"Saved view: ".to_vec();
+        label.extend(camera.text(c"name").to_bytes().iter().take(460));
+        add(&key, &CString::new(label).unwrap());
     }
+}
+
+fn camera_index(key: &CStr) -> Option<i32> {
+    let digits = key.to_bytes().strip_prefix(b"cam:")?;
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 unsafe fn view_source(
@@ -3740,7 +3361,12 @@ unsafe fn send_options(
             c"current".as_ptr().cast_mut(),
         );
     } else {
-        view_choices(views, elevation, true);
+        view_choices(
+            unsafe { PlanEdit::from_raw(views) },
+            unsafe { PlanRef::from_raw(plan()) },
+            elevation,
+            true,
+        );
         setstr(options, c"view".as_ptr().cast_mut(), id(at(views, 0)));
         fields[{
             let old = n;
@@ -4143,224 +3769,200 @@ unsafe fn send_layout_view(owner: *mut c_void, cmd: i32, editing: Option<&mut Sh
     drop(options);
 }
 
-unsafe fn drawing_sources(o: *mut Json, rows: *mut Json) -> i32 {
-    let elevation: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"elevation".as_ptr().cast_mut(),
-    );
-    if is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut()) {
-        let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while i < count(levels) {
-                setstr(
-                    list_row(
-                        rows,
-                        text(at(levels, i), c"name".as_ptr().cast_mut()),
-                        null_mut::<i8>(),
-                    ),
-                    c"id".as_ptr().cast_mut(),
-                    id(at(levels, i)),
-                );
-                i += 1;
-            }
-        }
-        {
-            let mut i: i32 = 0;
-            while i < count(rows) {
-                if is(o, c"levelId".as_ptr().cast_mut(), id(at(rows, i))) {
-                    return i;
-                }
-                i += 1;
-            }
-        }
-        return -1i32;
-    }
-    if !elevation
-        && (!get(o, c"pose".as_ptr().cast_mut()).is_null()
-            || (*text(o, c"imageId".as_ptr().cast_mut()) as i32) != 0)
-    {
-        setstr(
-            list_row(rows, c"Captured view".as_ptr().cast_mut(), null_mut::<i8>()),
-            c"id".as_ptr().cast_mut(),
-            c"captured".as_ptr().cast_mut(),
-        );
-    }
-    view_choices(rows, elevation, false);
-    let linked: bool = (*text(o, c"cameraId".as_ptr().cast_mut()) as i32) != 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            {
-                let key: *mut i8 = id(at(rows, i));
-                if !linked
-                    && (if (elevation as i32) != 0 {
-                        (is(o, c"side".as_ptr().cast_mut(), key) as i32)
-                    } else {
-                        ((strcmp(key, c"captured".as_ptr().cast_mut()) == 0) as i32)
-                    }) != 0
-                {
-                    return i;
-                }
-                if (linked as i32) != 0
-                    && strncmp(key, c"cam:".as_ptr().cast_mut(), 4usize) == 0
-                    && (is(
-                        o,
-                        c"cameraId".as_ptr().cast_mut(),
-                        id(at(
-                            get(plan(), c"cameras".as_ptr().cast_mut()),
-                            atoi(key.offset(4isize)),
-                        )),
-                    ) as i32)
-                        != 0
-                {
-                    return i;
-                }
-            }
-            i += 1;
-        }
-    }
-    if linked {
-        setstr(
-            list_row(
-                rows,
-                c"Deleted saved view".as_ptr().cast_mut(),
-                null_mut::<i8>(),
-            ),
-            c"id".as_ptr().cast_mut(),
-            c"missing".as_ptr().cast_mut(),
-        );
-        return count(rows) - 1;
-    }
-    return -1i32;
+struct DrawingSources {
+    rows: json::Owned,
+    selected: i32,
 }
 
-unsafe fn change_drawing_view(o: *mut Json, key: *mut i8, fit: bool) {
-    if (*key) == 0 || strcmp(key, c"missing".as_ptr().cast_mut()) == 0 {
+impl DrawingSources {
+    fn read(drawing: PlanRef<'_>, item: PlanRef<'_>) -> Self {
+        let mut rows = json::Owned::empty_array();
+        if item.is(c"kind", c"plan") {
+            for level in drawing.field(c"levels").children() {
+                rows.edit()
+                    .append_owned(named_choice(level.id(), level.text(c"name")));
+            }
+            let selected = rows.view().id_index(item.text(c"levelId")).unwrap_or(-1);
+            return Self { rows, selected };
+        }
+
+        let elevation = item.is(c"kind", c"elevation");
+        if !elevation && (item.has(c"pose") || !item.text(c"imageId").is_empty()) {
+            rows.edit()
+                .append_owned(named_choice(c"captured", c"Captured view"));
+        }
+        view_choices(rows.edit(), drawing, elevation, false);
+        let camera = item.text(c"cameraId");
+        let selected = if camera.is_empty() {
+            let id = if elevation {
+                item.text(c"side")
+            } else {
+                c"captured"
+            };
+            rows.view().id_index(id).unwrap_or(-1)
+        } else {
+            let cameras = drawing.field(c"cameras");
+            let position = rows.view().children().position(|row| {
+                camera_index(row.id()).is_some_and(|i| cameras.at(i).id() == camera)
+            });
+            if let Some(index) = position {
+                index as i32
+            } else {
+                rows.edit()
+                    .append_owned(named_choice(c"missing", c"Deleted saved view"));
+                rows.view().count() - 1
+            }
+        };
+        Self { rows, selected }
+    }
+
+    fn changed(&self, key: &CStr) -> bool {
+        key != self.rows.view().at(self.selected).id() && self.rows.view().id_index(key).is_some()
+    }
+}
+
+fn automatic_view_title(item: PlanRef<'_>, old: PlanRef<'_>) -> bool {
+    let title = item.text(c"title").to_bytes();
+    let matches = |s: &CStr| title.eq_ignore_ascii_case(s.to_bytes());
+    if title.is_empty() || (!old.is_null() && matches(old.text(c"name"))) {
+        return true;
+    }
+    if item.is(c"kind", c"elevation") {
+        let side = item.text(c"side");
+        !side.is_empty() && matches(side_title(side))
+    } else {
+        [
+            c"3D View",
+            c"Rear Perspective",
+            c"Front Perspective",
+            item.field(c"pose").text(c"name"),
+        ]
+        .into_iter()
+        .any(matches)
+    }
+}
+
+fn change_drawing_view(
+    mut item: PlanEdit<'_>,
+    drawing: PlanRef<'_>,
+    key: &CStr,
+    current: Option<json::Owned>,
+) {
+    if key.is_empty() || key == c"missing" {
         return;
     }
-    let elevation: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"elevation".as_ptr().cast_mut(),
-    );
-    let current: bool = strcmp(key, c"current".as_ptr().cast_mut()) == 0;
-    let captured: bool = strcmp(key, c"captured".as_ptr().cast_mut()) == 0;
-    let cameras: *mut Json = get(plan(), c"cameras".as_ptr().cast_mut());
-    let old: *mut Json = find_id(cameras, text(o, c"cameraId".as_ptr().cast_mut()));
-    let recent = recent_camera();
-    let source: *mut Json = (if current {
-        recent.as_ptr()
-    } else {
-        (if strncmp(key, c"cam:".as_ptr().cast_mut(), 4usize) == 0 {
-            at(cameras, atoi(key.offset(4isize)))
-        } else {
-            null_mut::<Json>()
-        })
-    });
-    let title: *mut i8 = text(o, c"title".as_ptr().cast_mut());
-    let automatic: bool = (*title) == 0
-        || (!old.is_null() && _stricmp(title, text(old, c"name".as_ptr().cast_mut())) == 0)
-        || ((elevation as i32) != 0
-            && (*text(o, c"side".as_ptr().cast_mut()) as i32) != 0
-            && _stricmp(title, elevation_title(text(o, c"side".as_ptr().cast_mut()))) == 0)
-        || (!elevation
-            && (_stricmp(title, c"3D View".as_ptr().cast_mut()) == 0
-                || _stricmp(title, c"Rear Perspective".as_ptr().cast_mut()) == 0
-                || _stricmp(title, c"Front Perspective".as_ptr().cast_mut()) == 0
-                || _stricmp(
-                    title,
-                    text(
-                        get(o, c"pose".as_ptr().cast_mut()),
-                        c"name".as_ptr().cast_mut(),
-                    ),
-                ) == 0));
-    unset(o, c"cameraId".as_ptr().cast_mut());
-    unset(o, c"side".as_ptr().cast_mut());
-    if !captured {
-        unset(o, c"imageId".as_ptr().cast_mut());
-        unset(o, c"pose".as_ptr().cast_mut());
-        if current {
-            let mut pose = unsafe { PlanRef::from_raw(source) }
-                .duplicate()
-                .unwrap_or_else(|| unsafe { captured_camera() });
+    let elevation = item.view().is(c"kind", c"elevation");
+    let cameras = drawing.field(c"cameras");
+    let old = cameras.find_id(item.view().text(c"cameraId"));
+    let automatic = automatic_view_title(item.view(), old);
+    let source = camera_index(key).map_or_else(PlanRef::empty, |i| cameras.at(i));
+    if key == c"current" && current.is_none() {
+        return;
+    }
+    item.unset(c"cameraId");
+    item.unset(c"side");
+    if key != c"captured" {
+        item.unset(c"imageId");
+        item.unset(c"pose");
+        if let Some(mut pose) = current.filter(|_| key == c"current") {
             pose.edit().unset(c"id");
-            unsafe { PlanEdit::from_raw(o) }.replace(c"pose", pose);
+            item.replace(c"pose", pose);
         } else if !source.is_null() {
-            link_sheet_camera(o, source);
+            link_sheet_source(item.reborrow(), source);
         } else if elevation {
-            setstr(o, c"side".as_ptr().cast_mut(), key);
+            item.set_text(c"side", key);
         }
     }
     if automatic {
-        let name: *mut i8 = if !source.is_null() && !current {
-            text(source, c"name".as_ptr().cast_mut())
+        let title = if !source.is_null() {
+            source.text(c"name")
+        } else if elevation {
+            side_title(key)
         } else {
-            (if (elevation as i32) != 0 {
-                elevation_title(key)
-            } else {
-                c"3D View".as_ptr().cast_mut()
-            })
+            c"3D View"
         };
-        setstr(o, c"title".as_ptr().cast_mut(), name);
-    }
-    if fit {
-        refit_box(o);
+        item.set_text(c"title", title);
     }
 }
 
+/// # Safety
+/// The live camera and drawing belong to this editor thread. The item
+/// is a private draft and has no shared children with either source.
+unsafe fn select_drawing_view(item: PlanEdit<'_>, key: &CStr) {
+    let pose = (key == c"current").then(|| {
+        recent_camera()
+            .view()
+            .duplicate()
+            .unwrap_or_else(|| unsafe { captured_camera() })
+    });
+    change_drawing_view(item, unsafe { PlanRef::from_raw(plan()) }, key, pose)
+}
+
+fn update_floor_title(
+    mut item: PlanEdit<'_>,
+    levels: PlanRef<'_>,
+    previous: &CStr,
+    replace_missing: bool,
+) {
+    let old = levels.find_id(previous);
+    let title = item.view().text(c"title").to_bytes();
+    if title.is_empty()
+        || (replace_missing && old.is_null())
+        || title.eq_ignore_ascii_case(floor_title(old.text(c"name")).to_bytes())
+    {
+        let level = levels.find_id(item.view().text(c"levelId"));
+        item.set_text(c"title", &floor_title(level.text(c"name")));
+    }
+}
+
+/// # Safety
+/// Dispatch on the editor thread while the sheet host holds its edit
+/// guard. The chooser may switch documents or close this workspace.
 unsafe fn relink_view(e: &mut SheetEditor) {
-    let o: *mut Json = primary(e);
-    let floor0: bool = is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut());
-    if !floor0
-        && !is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"elevation".as_ptr().cast_mut(),
+    let row = e.item_view();
+    let floor = row.is(c"kind", c"plan");
+    if !floor && !row.is(c"kind", c"elevation") && !row.is(c"kind", c"view3d") {
+        return;
+    }
+    let Some(mut draft) = row.duplicate() else {
+        return;
+    };
+    let sources = DrawingSources::read(unsafe { PlanRef::from_raw(plan()) }, row);
+    let Some(document) = (unsafe { DocumentMark::capture() }) else {
+        return;
+    };
+    let view = ViewMark::capture();
+    let picked = unsafe {
+        ChoicePrompt::read(
+            wide_str!("Choose a View"),
+            sources.rows.view(),
+            sources.selected.max(0),
+            wide_str!("Choose"),
         )
-        && !is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"view3d".as_ptr().cast_mut(),
-        )
+        .show(e.owner)
+    };
+    let choice = sources.rows.view().at(picked);
+    if choice.is_null()
+        || picked == sources.selected
+        || !e.current()
+        || !view.current()
+        || !unsafe { document.current() }
     {
         return;
     }
-    let rows: *mut Json = node(ARRAY);
-    let start: i32 = drawing_sources(o, rows);
-    let index: i32 = ChoicePrompt::read(
-        wide_str!("Choose a View"),
-        PlanRef::from_raw(rows),
-        if start < 0 { 0 } else { start },
-        wide_str!("Choose"),
-    )
-    .show(e.owner);
-    if index >= 0 && index != start {
-        let key: *mut i8 = id(at(rows, index));
-        if floor0 {
-            let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-            let mut title: [i8; 256] = [0; 256];
-            plan_title(
-                find_id(levels, text(o, c"levelId".as_ptr().cast_mut())),
-                &raw mut title as *mut i8,
-            );
-            if (*text(o, c"title".as_ptr().cast_mut())) == 0
-                || _stricmp(
-                    text(o, c"title".as_ptr().cast_mut()),
-                    &raw mut title as *mut i8,
-                ) == 0
-            {
-                plan_title(find_id(levels, key), &raw mut title as *mut i8);
-                setstr(o, c"title".as_ptr().cast_mut(), &raw mut title as *mut i8);
-            }
-            setstr(o, c"levelId".as_ptr().cast_mut(), key);
-            refit_box(o);
-        } else {
-            change_drawing_view(o, key, true);
-        }
+    if floor {
+        let previous = draft.view().text(c"levelId").to_owned();
+        draft.edit().set_text(c"levelId", choice.id());
+        let levels = unsafe { PlanRef::from_raw(plan()) }.field(c"levels");
+        update_floor_title(draft.edit(), levels, &previous, false);
+    } else {
+        unsafe { select_drawing_view(draft.edit(), choice.id()) };
     }
-    drop(rows);
+    unsafe { refit_sheet_item(draft.edit()) };
+    let index = e.item;
+    if e.current() {
+        e.items_edit().at(index).replace_contents(draft);
+    }
 }
 
 /// # Safety
