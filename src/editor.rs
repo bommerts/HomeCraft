@@ -1539,82 +1539,15 @@ pub unsafe extern "C" fn edit_command(command: i32) {
     let mut ok: bool = true;
     'cases2: {
         match command {
-            CAD_TERRAIN => {
-                let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                if selection_count() != 1
-                    || !flag(o, c"closed".as_ptr().cast_mut())
-                    || !is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"polyline".as_ptr().cast_mut(),
-                    )
-                    || count(pts) < 3
-                    || count(pts) > 256
-                {
-                    notice(wide_ptr!(
-                        "Select one closed CAD polyline with 3 to 256 corners."
-                    ));
+            CAD_TERRAIN | SITE_BUILD | SITE_SETUP | SITE_CLEAR | SITE_UNDO_POINT => {
+                if !unsafe { edit_terrain(command) } {
                     return;
                 }
-                put(terrain_edit(), c"perimeter".as_ptr().cast_mut(), copy(pts));
-                break 'cases2;
             }
             CAD_WALLS => {
                 if !convert_cad_walls() {
                     return;
                 }
-            }
-            SITE_BUILD => {
-                show_site();
-                let t: *mut Json = terrain_edit();
-                fit_terrain(p);
-                terrain_rebuild(app().doc.as_ptr());
-                set_tool(SELECT_TOOL);
-                select_one(t);
-                break 'cases2;
-            }
-            SITE_CLEAR => {
-                if get(p, c"terrain".as_ptr().cast_mut()).is_null()
-                    || (item_locked(get(p, c"terrain".as_ptr().cast_mut())) as i32) != 0
-                    || (flag(
-                        get(p, c"terrain".as_ptr().cast_mut()),
-                        c"cleared".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    return;
-                }
-                setbool(
-                    get(p, c"terrain".as_ptr().cast_mut()),
-                    c"cleared".as_ptr().cast_mut(),
-                    true,
-                );
-            }
-            SITE_SETUP => {
-                if get(p, c"terrain".as_ptr().cast_mut()).is_null()
-                    || (item_locked(get(p, c"terrain".as_ptr().cast_mut())) as i32) != 0
-                {
-                    return;
-                }
-                show_site();
-                set_tool(SELECT_TOOL);
-                select_one(get(p, c"terrain".as_ptr().cast_mut()));
-                update_ui();
-                redraw();
-                if !terrain_settings() {
-                    return;
-                }
-            }
-            SITE_UNDO_POINT => {
-                let a: *mut Json = get(
-                    get(p, c"terrain".as_ptr().cast_mut()),
-                    c"points".as_ptr().cast_mut(),
-                );
-                if count(a) == 0 {
-                    return;
-                }
-                remove_at(a, count(a) - 1);
-                break 'cases2;
             }
             SPEC | DEFAULTS | SAVE_CAMERA => {
                 properties(command);

@@ -18125,6 +18125,10 @@ static int stale_terrain_panel(HWND h) {
     return IDOK;
 }
 
+static void discard_switched_terrain(void) {
+    select_one(NULL);
+    unset(plan(), "terrain");
+}
 static void test_terrain_rebuild(void) {
     Json *p = empty_plan();
     Json *t = put(p, "terrain",
@@ -18157,6 +18161,10 @@ static void test_terrain_rebuild(void) {
     TerrainField *old = terrain_field(p);
     CHECK(old == f);
     terrain_free(old);
+    replace_tool_during_activation = true;
+    edit_command(SITE_BUILD);
+    CHECK(!replace_tool_during_activation && app.variant == GABLE_LINE && app.sel != t);
+    CHECK(terrain_outdated(&app.doc));
     edit_command(SITE_BUILD);
     CHECK(!terrain_outdated(&app.doc) && app.sel == t);
     TerrainField *g = terrain_field(p);
@@ -18219,6 +18227,11 @@ static void test_terrain_rebuild(void) {
     CHECK(load_doc(&app.doc, empty_plan()));
     CHECK(site_command(SITE_BOUNDARY) && app.sel == get(plan(), "terrain") && app.tool == SELECT_TOOL);
     CLOSE_TO(site_default_elevation(v(0, 0)), 0);
+    CHECK(new_floor(plan(), 1, NULL, NULL));
+    app.level = 1;
+    during_floor_change = discard_switched_terrain;
+    edit_command(SITE_SETUP);
+    CHECK(!during_floor_change && app.level == 0 && !app.sel && !get(plan(), "terrain"));
     select_one(NULL);
     release_doc(&app.doc);
 }

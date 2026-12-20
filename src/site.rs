@@ -1878,6 +1878,128 @@ unsafe fn cut_buildings() {
     }
 }
 
+fn cad_boundary(drawing: PlanRef<'_>, editor: &App) -> Option<json::Owned> {
+    if editor.selection_len() != 1 {
+        return None;
+    }
+    let shape = drawing.field(c"cadShapes").resolve_child(editor.sel.get());
+    let points = shape.field(c"pts");
+    if !shape.is(c"kind", c"polyline")
+        || !shape.flag(c"closed")
+        || points.kind() != ARRAY
+        || !(3..=256).contains(&points.count())
+    {
+        return None;
+    }
+    points.duplicate()
+}
+
+fn terrain_unlocked(library: PlanRef<'_>, drawing: PlanRef<'_>) -> bool {
+    let terrain = drawing.field(c"terrain");
+    terrain.kind() == OBJECT && !group_locked(library, drawing, c"terrain", terrain)
+}
+
+fn clear_terrain(library: PlanRef<'_>, mut drawing: PlanEdit<'_>) -> bool {
+    if !terrain_unlocked(library, drawing.view())
+        || drawing.view().field(c"terrain").flag(c"cleared")
+    {
+        return false;
+    }
+    drawing.field(c"terrain").set_flag(c"cleared", true);
+    true
+}
+
+fn remove_last_survey_point(drawing: PlanEdit<'_>) -> bool {
+    let mut points = drawing.into_field(c"terrain").into_field(c"points");
+    let last = points.view().count() - 1;
+    if last < 0 || points.view().kind() != ARRAY {
+        return false;
+    }
+    points.remove(last);
+    true
+}
+
+/// Navigate first, then obtain the destination again. Even if the active
+/// floor changes as requested, a callback may have removed the terrain.
+unsafe fn activate_terrain(build: bool) -> bool {
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    if !build && !terrain_unlocked(library, drawing) {
+        return false;
+    }
+    let original = drawing.field(c"terrain").as_ptr();
+    let stamp = drawing.stamp(0);
+    if !unsafe { navigate_site() && return_to_site_selection() } {
+        return false;
+    }
+    let (library, mut drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(plan()),
+        )
+    };
+    if drawing.view().field(c"terrain").as_ptr() != original || drawing.view().stamp(0) != stamp {
+        return false;
+    }
+    if build {
+        prepare_terrain(&mut drawing, library.field(c"site"));
+        fit_boundary(library, drawing.reborrow());
+        unsafe { terrain_rebuild(app().doc.as_ptr()) };
+    } else if !terrain_unlocked(library, drawing.view()) {
+        return false;
+    }
+    unsafe { select_one(drawing.field(c"terrain").as_mut_ptr()) };
+    if build {
+        return true;
+    }
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return false;
+    };
+    let generation = tool_generation();
+    unsafe { update_ui() };
+    if generation != tool_generation() || !unsafe { mark.current() } {
+        return false;
+    }
+    unsafe { redraw() };
+    generation == tool_generation() && unsafe { mark.current() && terrain_settings() }
+}
+
+/// # Safety
+/// Run on the editing thread with a valid drawing, scene catalog and
+/// selection. No caller may keep a pointer across a tool or UI change.
+pub(crate) unsafe fn edit_terrain(command: i32) -> bool {
+    match command {
+        SITE_SETUP | SITE_BUILD => unsafe { activate_terrain(command == SITE_BUILD) },
+        SITE_CLEAR => unsafe {
+            clear_terrain(
+                PlanRef::from_raw(scene_library().data),
+                PlanEdit::from_raw(plan()),
+            )
+        },
+        SITE_UNDO_POINT => remove_last_survey_point(unsafe { PlanEdit::from_raw(plan()) }),
+        CAD_TERRAIN => {
+            let Some(points) = cad_boundary(unsafe { PlanRef::from_raw(plan()) }, &app()) else {
+                unsafe {
+                    notice(wide_ptr!(
+                        "Select one closed CAD polyline with 3 to 256 corners."
+                    ))
+                };
+                return false;
+            };
+            let site = unsafe { PlanRef::from_raw(scene_library().data) }.field(c"site");
+            let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+            prepare_terrain(&mut drawing, site);
+            drawing.field(c"terrain").replace(c"perimeter", points);
+            true
+        }
+        _ => false,
+    }
+}
+
 fn toggle_contours(library: PlanRef<'_>, drawing: PlanEdit<'_>) -> bool {
     let current = drawing.view().field(c"terrain");
     if current.is_null() || group_locked(library, drawing.view(), c"terrain", current) {
@@ -2588,7 +2710,7 @@ impl TerrainForm {
 /// change or replace the drawing, so no borrowed rows cross the modal call.
 #[no_mangle]
 pub unsafe extern "C" fn terrain_settings() -> bool {
-    let Some(mark) = DrawingMark::capture() else {
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
         return false;
     };
     let mut form = {
@@ -2610,7 +2732,7 @@ pub unsafe extern "C" fn terrain_settings() -> bool {
     if !unsafe {
         form.fields
             .edit(wide_str!("Terrain Specification"), &mut form.draft)
-    } || !mark.current()
+    } || !unsafe { mark.current() }
     {
         return false;
     }
