@@ -2380,8 +2380,34 @@ static int trim_during_history(HWND h) {
     CHECK(app.doc.current == 1 && app.doc.last == 1);
     return 1; // Trimming moved the entries without changing the revision.
 }
+static HWND interrupted_history;
+static LRESULT CALLBACK reject_history_tree(int code, WPARAM wp, LPARAM lp) {
+    if (code == HCBT_CREATEWND) {
+        CREATESTRUCTW *create = ((CBT_CREATEWNDW *)lp)->lpcs;
+        HWND host = browser_control(P_HISTORY, 0);
+        if (host && create->hwndParent == host && (INT_PTR)create->hMenu == 2) {
+            interrupted_history = host;
+            return 1;
+        }
+    }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
 static void history_commands(void) {
     command(NEW_PLAN);
+    HWND previous = browser_control(P_HISTORY, 0);
+    if (previous)
+        CHECK(DestroyWindow(previous));
+    CHECK(!browser_control(P_HISTORY, 0));
+    interrupted_history = NULL;
+    HHOOK previous_hook = SetWindowsHookExW(WH_CBT, reject_history_tree, NULL, GetCurrentThreadId());
+    CHECK(previous_hook);
+    browser_init(P_HISTORY, app.main);
+    CHECK(UnhookWindowsHookEx(previous_hook));
+    CHECK(interrupted_history && !IsWindow(interrupted_history) && !browser_control(P_HISTORY, 0));
+    browser_init(P_HISTORY, app.main);
+    HWND retry = browser_control(P_HISTORY, 0);
+    CHECK(retry && GetDlgItem(retry, 2));
+    CHECK(DestroyWindow(retry) && !browser_control(P_HISTORY, 0));
     panel(P_HISTORY);
     HWND h = browser_control(P_HISTORY, 0), tree = GetDlgItem(h, 2);
     CHECK(tree && !IsWindowEnabled(GetDlgItem(h, 5)) && !IsWindowEnabled(GetDlgItem(h, 9)));

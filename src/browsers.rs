@@ -1356,15 +1356,15 @@ fn browser_rows_have_a_hard_limit_and_restart_without_stale_handles() {
 }
 
 fn asset_panel(p: i32) -> bool {
-    return p == P_BROWSER || p == P_MATERIALS || p == P_LIBRARY || p == P_OPENINGS;
+    matches!(p, P_BROWSER | P_MATERIALS | P_LIBRARY | P_OPENINGS)
 }
 
 fn doc_panel(p: i32) -> bool {
-    return p == P_PROJECT || p == P_WALK || p == P_CAMERAS;
+    matches!(p, P_PROJECT | P_WALK | P_CAMERAS)
 }
 
 fn has_preview(p: i32) -> bool {
-    return (asset_panel(p) as i32) != 0 || (doc_panel(p) as i32) != 0 || p == P_PROPERTIES;
+    asset_panel(p) || doc_panel(p) || p == P_PROPERTIES
 }
 
 #[derive(Clone, Copy)]
@@ -2772,9 +2772,11 @@ unsafe fn catalog_rows(b: &Browser) {
             None
         };
         let uses = assignments.as_ref().map(|rows| rows.view());
-        let saved = pane
-            .as_ref()
-            .map(|_| PlanRef::from_raw(catalog_prefs()).field(c"expanded"));
+        let saved = pane.as_ref().map(|_| {
+            PlanRef::from_raw(app().prefs.get())
+                .field(c"libraryBrowser")
+                .field(c"expanded")
+        });
         let panel = b;
         let folder_text = panel.filter_path.get();
         let folder = fixed_cstr(&folder_text);
@@ -5777,34 +5779,6 @@ pub unsafe extern "C" fn palette_family(f: *mut Json) {
     unsafe { apply_palette_family(&name) }
 }
 
-unsafe fn palette_init(b: &Browser) {
-    b.child_list.set(part(
-        b,
-        wide_ptr!("SysListView32"),
-        wide_ptr!("Child Tool Palette"),
-        (((((((65536 | 8388608) | 256) | 16384) | 4) | 64) | 8) | 0) as u32,
-        B_CHILD_LIST,
-    ));
-    (SendMessageW(
-        b.child_list.get(),
-        (4096 + 54) as u32,
-        0u64,
-        (((65536 | 32) | 16384) | 1024) as i64,
-    ) as u32);
-    let mut col: tagLVCOLUMNW = tagLVCOLUMNW {
-        mask: (4 | 2) as u32,
-        cx: 195,
-        pszText: wide_ptr!("Tool"),
-        ..Default::default()
-    };
-    (SendMessageW(
-        b.child_list.get(),
-        (4096 + 97) as u32,
-        0u64,
-        &raw mut col as i64,
-    ) as i32);
-}
-
 #[derive(Default)]
 struct PalettePane {
     rows: RefCell<Option<Rc<PaletteRows>>>,
@@ -6988,21 +6962,16 @@ unsafe fn free_preview(b: &Browser) {
 result list changes. Only small identifiers and presentation state
 are retained here. The catalog and the plan still own the objects. */
 
-unsafe fn catalog_prefs() -> *mut Json {
-    let prefs: *mut Json = ensure(
-        app().prefs.get(),
-        c"libraryBrowser".as_ptr().cast_mut(),
-        OBJECT,
-    );
-    return if !prefs.is_null() {
-        prefs
-    } else {
-        put(
-            app().prefs.get(),
-            c"libraryBrowser".as_ptr().cast_mut(),
-            node(OBJECT),
-        )
-    };
+/// # Safety
+/// The editor grants exclusive access to the settings tree. The
+/// operation must finish before dispatching any messages.
+unsafe fn edit_catalog_settings<T>(edit: impl for<'a> FnOnce(PlanEdit<'a>) -> T) -> T {
+    let mut prefs = unsafe { PlanEdit::from_raw(app().prefs.get()) };
+    let key = c"libraryBrowser";
+    if prefs.view().field(key).kind() != OBJECT {
+        prefs.replace_object(key);
+    }
+    edit(prefs.field(key))
 }
 
 fn catalog_settings(panel: &Browser, prefs: PlanRef<'_>) -> CatalogPane {
@@ -7057,7 +7026,7 @@ unsafe fn catalog_save_view(b: &Browser) {
     // SAFETY: the editor owns the preferences. Borrow them only during
     // the synchronous update and end that borrow before scheduling a save.
     unsafe {
-        save_settings(b, PlanEdit::from_raw(catalog_prefs()));
+        edit_catalog_settings(|prefs| save_settings(b, prefs));
         SetTimer(app().main.get(), 8, 300, None);
     }
 }
@@ -7124,42 +7093,30 @@ impl PaneLayout {
 }
 
 unsafe fn catalog_save_expansion(b: &Browser) {
-    // copy the keys and handles before asking the control for its
-    // state. Do not retain a preferences pointer across a callback.
-    let (tree, generation, folders) = {
-        let panel = b;
-        let folders: Vec<_> = panel
-            .snapshot()
-            .view()
-            .children()
-            .enumerate()
-            .map(|(i, row)| (panel.handle(i as i32), row.id().to_owned()))
-            .collect();
-        (panel.tree.get(), panel.tree_generation.get(), folders)
-    };
-    let mut open = Vec::new();
-    for (handle, key) in folders {
-        // SAFETY: TVM_GETITEMSTATE consumes only scalar values.
-        if unsafe { SendMessageW(tree, 4352 + 39, handle as u64, 32) } & 32 != 0 {
-            open.push(key);
-            if open.len() == 256 {
+    let tree = b.tree.get();
+    let generation = b.tree_generation.get();
+    let current = || b.attached() && b.tree.get() == tree && b.tree_generation.get() == generation;
+    let rows = b.snapshot();
+    let mut expanded = json::Owned::empty_array();
+    for (i, row) in rows.view().children().enumerate() {
+        if !current() {
+            return;
+        }
+        let item = b.handle(i as i32);
+        // SAFETY: query only the expanded bit of an item from this tree.
+        if unsafe { SendMessageW(tree, 4352 + 39, item as u64, 32) } & 32 != 0 {
+            expanded.edit().append_owned(json::Owned::text(row.id()));
+            if expanded.view().count() == 256 {
                 break;
             }
         }
     }
-    // SAFETY: revalidate the table before committing the independent keys.
+    if !current() {
+        return;
+    }
+    // SAFETY: no control callbacks until ownership has transferred.
     unsafe {
-        if b.tree_generation.get() != generation {
-            return;
-        }
-        let expanded = put(
-            catalog_prefs(),
-            c"expanded".as_ptr().cast_mut(),
-            node(ARRAY),
-        );
-        for key in open {
-            push(expanded, string_value(key.as_ptr().cast_mut()));
-        }
+        edit_catalog_settings(|mut fields| fields.replace(c"expanded", expanded));
         SetTimer(app().main.get(), 8, 300, None);
     }
 }
@@ -8000,7 +7957,10 @@ unsafe extern "C" fn results_proc(
         return DefSubclassProc(h, msg, wp, lp);
     };
     let b = &owner.state;
-    if msg == 522u32 && ((((wp & 65535u64) as u16) as i32) & 8) != 0 {
+    if b.catalog_list() != h {
+        return DefSubclassProc(h, msg, wp, lp);
+    }
+    if msg == 522 && wp & 8 != 0 {
         catalog_mode(b, (((((wp >> 16) & 65535u64) as u16) as i16) as i32) > 0);
         return 0i64;
     }
@@ -8148,7 +8108,7 @@ impl TreeFill {
     /// # Safety
     /// The UI thread is ready to mutate this panel. Never borrow the
     /// browser or one of its rows across a control message.
-    unsafe fn begin(b: &Browser) -> Option<Self> {
+    fn begin(b: &Browser) -> Option<Self> {
         let tree = PanelTree::capture(b)?;
         let panel = b;
         if panel.filling.get() || panel.tree.get().is_null() || plan().is_null() {
@@ -8314,7 +8274,7 @@ impl Drop for TreeFill {
 /// The editor thread owns the browser and its child controls. Each
 /// generator must end its document reads before dispatching messages.
 unsafe fn populate(b: &Browser) {
-    let Some(mut fill) = (unsafe { TreeFill::begin(b) }) else {
+    let Some(mut fill) = (TreeFill::begin(b)) else {
         return;
     };
     unsafe {
@@ -9058,10 +9018,10 @@ unsafe extern "C" fn preview_proc(
         return DefSubclassProc(h, msg, wp, lp);
     };
     let b = &owner.state;
-    let q: tagPOINT = tagPOINT {
-        x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
-        y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
-    };
+    if h != b.preview.get() {
+        return DefSubclassProc(h, msg, wp, lp);
+    }
+    let q = tagPOINT::from_message(lp);
     if msg == 20u32 {
         return 1i64;
     }
@@ -10065,123 +10025,6 @@ unsafe fn place_control(h: *mut c_void, x: i32, y: i32, w: i32, cy: i32, show: b
     place_pixels(h, left, top, ui_px(x + w) - left, ui_px(y + cy) - top, show);
 }
 
-unsafe fn init_strip(b: &Browser) {
-    let mut f = FinishStrip::default();
-    f.active = part(
-        b,
-        wide_ptr!("STATIC"),
-        wide_ptr!(""),
-        (((12 | 512) | 128) | 16384) as u32,
-        B_ACTIVE,
-    );
-    f.paint = part(
-        b,
-        wide_ptr!("BUTTON"),
-        wide_ptr!("Paint"),
-        (0 | 65536) as u32,
-        B_PAINT,
-    );
-    f.pick = part(
-        b,
-        wide_ptr!("BUTTON"),
-        wide_ptr!("Pick"),
-        (0 | 65536) as u32,
-        B_PICK,
-    );
-    f.edit = part(
-        b,
-        wide_ptr!("BUTTON"),
-        wide_ptr!("Copy..."),
-        (0 | 65536) as u32,
-        B_COPY,
-    );
-    f.restore = part(
-        b,
-        wide_ptr!("BUTTON"),
-        wide_ptr!("Default"),
-        (0 | 65536) as u32,
-        B_DEFAULT,
-    );
-    f.scope = part(
-        b,
-        wide_ptr!("COMBOBOX"),
-        wide_ptr!(""),
-        ((3 | 2097152) | 65536) as u32,
-        B_SCOPE,
-    );
-    let scopes: [*mut u16; 5] = [
-        wide_ptr!("Component"),
-        wide_ptr!("Object"),
-        wide_ptr!("Room"),
-        wide_ptr!("Floor"),
-        wide_ptr!("Plan"),
-    ];
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut u16; 5]>() / size_of::<*mut u16>()) as i32)) {
-            SendMessageW(f.scope, 323u32, 0u64, scopes[k as usize] as i64);
-            k += 1;
-        }
-    }
-    f.only = part(
-        b,
-        wide_ptr!("BUTTON"),
-        wide_ptr!("In plan"),
-        (3 | 65536) as u32,
-        B_ONLY,
-    );
-    f.match_ = part(
-        b,
-        wide_ptr!("BUTTON"),
-        wide_ptr!("Match only"),
-        (3 | 65536) as u32,
-        B_MATCH,
-    );
-    f.blend = part(
-        b,
-        wide_ptr!("BUTTON"),
-        wide_ptr!("Blend"),
-        (3 | 65536) as u32,
-        B_BLEND,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < RECENT_SWATCHES {
-            f.recent[i as usize] = part(
-                b,
-                wide_ptr!("BUTTON"),
-                wide_ptr!(""),
-                (11 | 65536) as u32,
-                B_RECENT + i,
-            );
-            i += 1;
-        }
-    }
-    f.make = part(
-        b,
-        wide_ptr!("BUTTON"),
-        wide_ptr!("New..."),
-        (0 | 65536) as u32,
-        B_NEW,
-    );
-    f.load = part(
-        b,
-        wide_ptr!("BUTTON"),
-        wide_ptr!("Import..."),
-        (0 | 65536) as u32,
-        B_IMPORT,
-    );
-    f.plan0 = part(
-        b,
-        wide_ptr!("BUTTON"),
-        wide_ptr!("Plan..."),
-        (0 | 65536) as u32,
-        B_PLAN,
-    );
-    let _ = b.strip.set(Rc::new(f));
-    update_strip(b, true);
-}
-
 unsafe fn size_strip(f: &FinishStrip, w: i32, top: &mut i32, bottom: &mut i32) {
     let h: i32 = (*bottom) - (*top);
     let room: bool = h >= 235 && w >= 160;
@@ -10535,6 +10378,9 @@ unsafe extern "C" fn catalog_sash(
     let Some(c) = b.catalog.get().cloned() else {
         return unsafe { DefSubclassProc(h, msg, wp, lp) };
     };
+    if c.split.get(sid as usize) != Some(&h) {
+        return unsafe { DefSubclassProc(h, msg, wp, lp) };
+    }
     // SAFETY: the subclass receives a live window and the packed mouse
     // coordinates. MapWindowPoints writes just the one local point.
     unsafe {
@@ -10697,162 +10543,6 @@ unsafe fn browser_scale(b: &Browser) {
             b.dpi.set(dpi);
         }
     }
-}
-
-unsafe fn catalog_init(b: &Browser) {
-    let pref = PlanRef::from_raw(catalog_prefs());
-    let mut c = catalog_settings(b, pref);
-    c.list = part(
-        b,
-        wide_ptr!("SysListView32"),
-        wide_ptr!(""),
-        (((((((8388608 | 65536) | 256) | 64) | 4) | 8) | 16384)
-            | (if (c.tiles.get() as i32) != 0 { 0 } else { 1 })) as u32,
-        B_RESULTS,
-    );
-    SetWindowSubclass(c.list, results_proc, 1u64, b.ticket);
-    (SendMessageW(
-        c.list,
-        (4096 + 54) as u32,
-        0u64,
-        (((65536 | 32) | 16384) | 1024) as i64,
-    ) as u32);
-    {
-        let mut i: i32 = 0;
-        while i < 2 {
-            {
-                let mut col: tagLVCOLUMNW = tagLVCOLUMNW {
-                    mask: (4 | 2) as u32,
-                    cx: if i != 0 { 0 } else { 200 },
-                    pszText: if i != 0 {
-                        wide_ptr!("Size")
-                    } else {
-                        wide_ptr!("Name")
-                    },
-                    ..Default::default()
-                };
-                (SendMessageW(c.list, (4096 + 97) as u32, i as u64, &raw mut col as i64) as i32);
-                c.split[i as usize] =
-                    part(b, wide_ptr!("STATIC"), wide_ptr!(""), 256u32, B_SPLIT0 + i);
-                SetWindowSubclass(c.split[i as usize], catalog_sash, i as u64, b.ticket);
-            }
-            i += 1;
-        }
-    }
-    let pushstyle: u32 = (0 | 65536) as u32;
-    let checkstyle: u32 = ((2 | 4096) | 65536) as u32;
-    c.previous = part(
-        b,
-        wide_ptr!("BUTTON"),
-        wide_ptr!("←"),
-        pushstyle,
-        B_PREVIOUS,
-    );
-    c.forward = part(b, wide_ptr!("BUTTON"), wide_ptr!("→"), pushstyle, B_FORWARD);
-    c.starred = part(
-        b,
-        wide_ptr!("BUTTON"),
-        wide_ptr!("☆"),
-        checkstyle,
-        B_STARRED,
-    );
-    c.mode = part(b, wide_ptr!("BUTTON"), wide_ptr!("List"), pushstyle, B_MODE);
-    c.subfolders = part(
-        b,
-        wide_ptr!("BUTTON"),
-        wide_ptr!("Subfolders"),
-        checkstyle,
-        B_SUBFOLDERS,
-    );
-    c.plants = part(
-        b,
-        wide_ptr!("BUTTON"),
-        wide_ptr!("Plants"),
-        pushstyle,
-        B_PLANTS,
-    );
-    c.parameter = part(
-        b,
-        wide_ptr!("BUTTON"),
-        wide_ptr!(""),
-        pushstyle,
-        B_PARAMETER,
-    );
-    c.terms = part(
-        b,
-        wide_ptr!("BUTTON"),
-        wide_ptr!("Filters"),
-        pushstyle,
-        B_TERMS,
-    );
-    c.folders_title = part(
-        b,
-        wide_ptr!("STATIC"),
-        wide_ptr!("Folders"),
-        (12 | 512) as u32,
-        B_FOLDERS_TITLE,
-    );
-    c.results_title = part(
-        b,
-        wide_ptr!("STATIC"),
-        wide_ptr!("Filter Results"),
-        ((12 | 512) | 16384) as u32,
-        B_RESULTS_TITLE,
-    );
-    let tips: *mut c_void = CreateWindowExW(
-        0u32,
-        wide_ptr!("tooltips_class32"),
-        null_mut::<u16>(),
-        (2147483648u32 | 1u32) | 2u32,
-        2147483648u32 as i32,
-        2147483648u32 as i32,
-        2147483648u32 as i32,
-        2147483648u32 as i32,
-        b.host.get(),
-        null_mut::<c_void>(),
-        app().instance.get(),
-        null_mut::<c_void>(),
-    );
-    control_tip(tips, b.host.get(), c.previous, wide_ptr!("Back"));
-    control_tip(tips, b.host.get(), c.forward, wide_ptr!("Forward"));
-    control_tip(
-        tips,
-        b.host.get(),
-        b.home.get(),
-        wide_ptr!("Show all folders and clear filters"),
-    );
-    control_tip(
-        tips,
-        b.host.get(),
-        c.starred,
-        wide_ptr!("Show favorites only"),
-    );
-    control_tip(
-        tips,
-        b.host.get(),
-        b.favorite.get(),
-        wide_ptr!("Add or remove the selected favorite"),
-    );
-    control_tip(
-        tips,
-        b.host.get(),
-        c.terms,
-        wide_ptr!("Remove search filters"),
-    );
-    control_tip(
-        tips,
-        b.host.get(),
-        c.subfolders,
-        wide_ptr!("Search subfolders"),
-    );
-    control_tip(tips, b.host.get(), c.plants, wide_ptr!("Plant Chooser"));
-    control_tip(
-        tips,
-        b.host.get(),
-        b.more.get(),
-        wide_ptr!("Library Browser settings"),
-    );
-    let _ = b.catalog.set(Rc::new(c));
 }
 
 unsafe fn size_browser(b: &Browser) {
@@ -11199,7 +10889,7 @@ unsafe fn catalog_filters(b: &Browser) {
     }
 }
 
-unsafe fn catalog_widen(b: &Browser) {
+fn catalog_widen(b: &Browser) {
     let panel = b;
     if panel.catalog.get().is_some_and(|c| c.forced.replace(false)) {
         panel.filter_path.set([0; 1024]);
@@ -11585,7 +11275,7 @@ unsafe extern "C" fn browser_proc(
         });
         return 0i64;
     }
-    if msg == 5u32 {
+    if msg == 5u32 && !owner.opening.get() {
         size_browser(b);
         return 0i64;
     }
@@ -11871,317 +11561,528 @@ unsafe extern "C" fn browser_proc(
     return DefSubclassProc(h, msg, wp, lp);
 }
 
-unsafe fn part(
-    b: &Browser,
-    cls: *mut u16,
-    label: *mut u16,
-    style: u32,
-    control: i32,
-) -> *mut c_void {
-    let h: *mut c_void = CreateWindowExW(
-        0u32,
-        cls,
-        label,
-        ((1073741824 | 67108864) as u32) | style,
-        0,
-        0,
-        1,
-        1,
-        b.host.get(),
-        (control as i64) as *mut c_void,
-        app().instance.get(),
-        null_mut::<c_void>(),
-    );
-    SendMessageW(h, 48u32, app().font.get() as u64, 0i64);
-    return h;
+/// Only these window classes and styles are used by browser panels.
+/// Keeping style choices with the class prevents accidentally creating
+/// a list view that takes ownership of a shared image list.
+enum PanelPart {
+    Button,
+    Check,
+    Toggle,
+    Radio(bool),
+    Swatch,
+    Combo,
+    Search,
+    Details,
+    Label,
+    Status,
+    Title(bool),
+    Preview,
+    Splitter,
+    Slider(bool),
+    Tree,
+    List(bool),
+}
+impl PanelPart {
+    fn spec(self) -> (&'static [u16], u32) {
+        const TAB: u32 = 65536;
+        const BORDER: u32 = 8388608;
+        const SCROLL: u32 = 2097152;
+        match self {
+            Self::Button => (wide_str!("BUTTON"), TAB),
+            Self::Check => (wide_str!("BUTTON"), 3 | TAB),
+            Self::Toggle => (wide_str!("BUTTON"), 2 | 4096 | TAB),
+            Self::Radio(first) => (
+                wide_str!("BUTTON"),
+                4 | 4096 | TAB | if first { 131072 } else { 0 },
+            ),
+            Self::Swatch => (wide_str!("BUTTON"), 11 | TAB),
+            Self::Combo => (wide_str!("COMBOBOX"), 3 | SCROLL | TAB),
+            Self::Search => (wide_str!("EDIT"), 128 | BORDER | TAB),
+            Self::Details => (wide_str!("EDIT"), 4 | 2048 | 64 | SCROLL),
+            Self::Label => (wide_str!("STATIC"), 128 | 16384),
+            Self::Status => (wide_str!("STATIC"), 12 | 512 | 128 | 16384),
+            Self::Title(ellipsis) => (
+                wide_str!("STATIC"),
+                12 | 512 | if ellipsis { 16384 } else { 0 },
+            ),
+            Self::Preview => (wide_str!("STATIC"), 13 | 256 | BORDER),
+            Self::Splitter => (wide_str!("STATIC"), 256),
+            Self::Slider(walk) => (
+                wide_str!("msctls_trackbar32"),
+                TAB | if walk { 0 } else { 16 },
+            ),
+            Self::Tree => (
+                wide_str!("SysTreeView32"),
+                1 | 4 | 2 | 32 | 2048 | BORDER | TAB,
+            ),
+            Self::List(tiles) => (
+                wide_str!("SysListView32"),
+                BORDER | TAB | 256 | 64 | 4 | 8 | 16384 | u32::from(!tiles),
+            ),
+        }
+    }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn browser_init(index: i32, parent: *mut c_void) {
-    if parent.is_null() || !on_editor_thread() {
-        return;
-    }
-    let Some(owner) = register_panel(index) else {
-        return;
-    };
-    let b = &owner.state;
-    let prefs: *mut Json = get(
-        get(app().prefs.get(), c"panelDisplay".as_ptr().cast_mut()),
-        panel_id(index),
-    );
-    b.show_preview.set(
-        (has_preview(index) as i32) != 0
-            && (option(prefs, c"preview".as_ptr().cast_mut(), true) as i32) != 0,
-    );
-    b.show_details
-        .set(option(prefs, c"details".as_ptr().cast_mut(), true));
-    b.deep
-        .set(option(prefs, c"subfolders".as_ptr().cast_mut(), true));
-    b.host.set(CreateWindowExW(
-        65536u32,
-        wide_ptr!("STATIC"),
-        wide_ptr!(""),
-        (((1073741824 | 67108864) | 33554432) | 256) as u32,
-        0,
-        0,
-        1,
-        1,
-        parent,
-        null_mut::<c_void>(),
-        app().instance.get(),
-        null_mut::<c_void>(),
-    ));
-    if b.host.get().is_null() {
-        unregister_panel(index, owner.ticket);
-        return;
-    }
-    if SetWindowSubclass(b.host.get(), browser_proc, 1, owner.ticket) == 0 {
-        unregister_panel(index, owner.ticket);
-        DestroyWindow(b.host.get());
-        return;
-    }
-    b.search.set(part(
-        b,
-        wide_ptr!("EDIT"),
-        wide_ptr!(""),
-        ((128 | 8388608) | 65536) as u32,
-        B_SEARCH,
-    ));
-    SendMessageW(b.search.get(), 197u32, (512 - 1) as u64, 0i64);
-    SendMessageW(
-        b.search.get(),
-        (5376 + 1) as u32,
-        1u64,
-        (if (asset_panel(index) as i32) != 0 {
-            wide_ptr!("Search items or path:")
-        } else {
-            wide_ptr!("Search")
-        }) as i64,
-    );
-    b.more.set(part(
-        b,
-        wide_ptr!("BUTTON"),
-        wide_ptr!("..."),
-        (0 | 65536) as u32,
-        B_MORE,
-    ));
-    if index == P_HISTORY {
-        b.home.set(part(
-            b,
-            wide_ptr!("BUTTON"),
-            wide_ptr!("Undo"),
-            (0 | 65536) as u32,
-            B_HOME,
-        ));
-        b.favorite.set(part(
-            b,
-            wide_ptr!("BUTTON"),
-            wide_ptr!("Redo"),
-            (0 | 65536) as u32,
-            B_FAV,
-        ));
-    }
-    if asset_panel(index) {
-        b.home.set(part(
-            b,
-            wide_ptr!("BUTTON"),
-            wide_ptr!("↑"),
-            (0 | 65536) as u32,
-            B_HOME,
-        ));
-        b.favorite.set(part(
-            b,
-            wide_ptr!("BUTTON"),
-            wide_ptr!("☆"),
-            (0 | 65536) as u32,
-            B_FAV,
-        ));
-    }
-    b.tree.set(part(
-        b,
-        wide_ptr!("SysTreeView32"),
-        wide_ptr!(""),
-        ((((((1 | 4) | 2) | 32) | 2048) | 8388608) | 65536) as u32,
-        B_TREE,
-    ));
-    if has_preview(index) {
-        b.preview.set(part(
-            b,
-            wide_ptr!("STATIC"),
-            wide_ptr!(""),
-            ((13 | 256) | 8388608) as u32,
-            B_PREVIEW,
-        ));
-        SetWindowSubclass(b.preview.get(), preview_proc, 1u64, b.ticket);
-    }
-    if doc_panel(index) {
-        b.slider.set(part(
-            b,
-            wide_ptr!("msctls_trackbar32"),
-            wide_ptr!(""),
-            ((0 | (if index == P_WALK { 0 } else { 16 })) | 65536) as u32,
-            B_SLIDER,
-        ));
-        SendMessageW(
-            b.slider.get(),
-            (1024 + 6) as u32,
-            1u64,
-            (((((((0u64 & 65535u64) as u16) as u32)
-                | ((((1000u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                as i64),
-        );
-    }
-    if index == P_WALK {
-        const LABELS: [*mut u16; 10] = [
-            wide_ptr!("|<"),
-            wide_ptr!("<"),
-            wide_ptr!(">"),
-            wide_ptr!(">|"),
-            wide_ptr!("|▶"),
-            wide_ptr!("Play"),
-            wide_ptr!("Define..."),
-            wide_ptr!("Camera"),
-            wide_ptr!("Record..."),
-            wide_ptr!("Edit key..."),
-        ];
-        const HINTS: [*mut u16; 10] = [
-            wide_ptr!("Previous key frame"),
-            wide_ptr!("Previous frame"),
-            wide_ptr!("Next frame"),
-            wide_ptr!("Next key frame"),
-            wide_ptr!("Play from the beginning"),
-            wide_ptr!("Play or pause the preview"),
-            wide_ptr!("Walkthrough Path Specification"),
-            wide_ptr!("Create Camera View from this frame"),
-            wide_ptr!("Record a walkthrough along this path"),
-            wide_ptr!("Edit or clear this key frame"),
-        ];
-        let tips: *mut c_void = CreateWindowExW(
-            0u32,
-            wide_ptr!("tooltips_class32"),
-            null_mut::<u16>(),
-            (2147483648u32 | 1u32) | 2u32,
-            2147483648u32 as i32,
-            2147483648u32 as i32,
-            2147483648u32 as i32,
-            2147483648u32 as i32,
-            b.host.get(),
-            null_mut::<c_void>(),
-            app().instance.get(),
-            null_mut::<c_void>(),
-        );
-        {
-            let mut k: i32 = 0;
-            while (k < ((size_of::<[*mut u16; 10]>() / size_of::<*mut u16>()) as i32)) {
-                {
-                    let button: *mut c_void = part(
-                        b,
-                        wide_ptr!("BUTTON"),
-                        LABELS[k as usize],
-                        (0 | 65536) as u32,
-                        B_PREV_KEY + k,
-                    );
-                    control_tip(tips, b.host.get(), button, HINTS[k as usize]);
-                }
-                k += 1;
-            }
+#[derive(Clone, Copy)]
+struct PanelChild {
+    id: i32,
+    window: *mut c_void,
+}
+
+/// A registration is provisional until all required controls are ready.
+/// On failure, first make callbacks inert, then close the partial window.
+/// The Rc keeps application-owned images live until destruction finishes.
+struct PanelBuilder {
+    owner: Rc<Panel>,
+    host: *mut c_void,
+    finished: bool,
+}
+impl Drop for PanelBuilder {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
         }
-        b.key_list.set(part(
-            b,
-            wide_ptr!("COMBOBOX"),
-            wide_ptr!(""),
-            ((3 | 2097152) | 65536) as u32,
-            B_KEY_LIST,
-        ));
+        let b = &self.owner.state;
+        unregister_panel(b.index, b.ticket);
+        if !self.host.is_null() && b.host.get() == self.host {
+            b.host.set(null_mut());
+            // SAFETY: the editor owns this provisional host. Destruction
+            // through another callback would already have cleared its cell.
+            unsafe { DestroyWindow(self.host) };
+        }
     }
-    b.info
-        .set(if index == P_BROWSER || (doc_panel(index) as i32) != 0 {
-            part(
-                b,
-                wide_ptr!("EDIT"),
-                wide_ptr!(""),
-                (((4 | 2048) | 64) | 2097152) as u32,
-                B_INFO,
-            )
-        } else {
-            part(
-                b,
+}
+impl PanelBuilder {
+    /// # Safety
+    /// The caller provides the editor's live main window as parent.
+    unsafe fn begin(index: i32, parent: *mut c_void) -> Option<Self> {
+        if !on_editor_thread() || parent.is_null() {
+            return None;
+        }
+        let owner = register_panel(index)?;
+        let mut setup = Self {
+            owner,
+            host: null_mut(),
+            finished: false,
+        };
+        let b = &setup.owner.state;
+        {
+            // SAFETY: no callbacks until these settings have been copied.
+            let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) }
+                .field(c"panelDisplay")
+                .field(panel_key(index));
+            b.show_preview
+                .set(has_preview(index) && prefs.option(c"preview", true));
+            b.show_details.set(prefs.option(c"details", true));
+            b.deep.set(prefs.option(c"subfolders", true));
+        }
+        // SAFETY: the host is created on the owner's thread with no
+        // retained Rust data. The subclass receives only a numeric ticket.
+        let host = unsafe {
+            CreateWindowExW(
+                65536,
                 wide_ptr!("STATIC"),
                 wide_ptr!(""),
-                ((0 | 128) | 16384) as u32,
-                B_INFO,
+                1073741824 | 67108864 | 33554432 | 256,
+                0,
+                0,
+                1,
+                1,
+                parent,
+                null_mut(),
+                app().instance.get(),
+                null_mut(),
             )
-        });
-    b.status.set(part(
-        b,
-        wide_ptr!("STATIC"),
-        wide_ptr!(""),
-        (((12 | 512) | 128) | 16384) as u32,
-        B_STATUS,
-    ));
-    b.use_.set(part(
-        b,
-        wide_ptr!("BUTTON"),
-        wide_ptr!("Open"),
-        (0 | 65536) as u32,
-        B_USE,
-    ));
-    if index == P_ESTIMATE {
-        part(
-            b,
-            wide_ptr!("BUTTON"),
-            wide_ptr!("All floors"),
-            (((4 | 4096) | 65536) | 131072) as u32,
-            B_PLAN_TOTAL,
-        );
-        part(
-            b,
-            wide_ptr!("BUTTON"),
-            wide_ptr!("This floor"),
-            ((4 | 4096) | 65536) as u32,
-            B_FLOOR_TOTAL,
-        );
+        };
+        setup.host = host;
+        b.host.set(host);
+        if !setup.live() || unsafe { SetWindowSubclass(host, browser_proc, 1, b.ticket) } == 0 {
+            return None;
+        }
+        Some(setup)
     }
-    if index == P_PROPERTIES {
-        b.value.set(part(
-            b,
-            wide_ptr!("EDIT"),
-            wide_ptr!(""),
-            ((65536 | 8388608) | 128) as u32,
-            B_VALUE,
-        ));
-        SendMessageW(b.value.get(), 197u32, 1023u64, 0i64);
-        b.option.set(part(
-            b,
-            wide_ptr!("COMBOBOX"),
-            wide_ptr!(""),
-            ((3 | 2097152) | 65536) as u32,
-            B_OPTION,
-        ));
+
+    fn live(&self) -> bool {
+        self.host == self.owner.state.host.get() && self.owner.state.attached()
     }
-    if index == P_MATERIALS {
-        init_strip(b);
+    fn current(&self, child: PanelChild) -> bool {
+        self.live()
+            && !child.window.is_null()
+            && unsafe { GetDlgItem(self.host, child.id) } == child.window
     }
-    if index == P_BROWSER {
-        catalog_init(b);
+    fn add(&self, id: i32, kind: PanelPart, text: &'static [u16]) -> Option<PanelChild> {
+        if !self.live() || id <= 0 || text.last() != Some(&0) {
+            return None;
+        }
+        let (class, style) = kind.spec();
+        // SAFETY: class and title are terminated static strings. Windows
+        // owns the child and destroys it along with this panel's host.
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr().cast_mut(),
+                text.as_ptr().cast_mut(),
+                1073741824 | 67108864 | style,
+                0,
+                0,
+                1,
+                1,
+                self.host,
+                id as usize as *mut c_void,
+                app().instance.get(),
+                null_mut(),
+            )
+        };
+        let child = PanelChild { id, window };
+        if !self.current(child) {
+            return None;
+        }
+        // SAFETY: the editor owns the font for all child windows.
+        unsafe { SendMessageW(window, 48, app().font.get() as u64, 0) };
+        self.current(child).then_some(child)
     }
-    if index == P_PALETTE {
-        palette_init(b);
+    fn part(&self, id: i32, kind: PanelPart, text: &'static [u16]) -> Option<*mut c_void> {
+        Some(self.add(id, kind, text)?.window)
     }
-    if index == P_LAYERS {
-        b.layer_grid.set(create_layer_panel(b.host.get()));
+    fn blank(&self, id: i32, kind: PanelPart) -> Option<*mut c_void> {
+        self.part(id, kind, wide_str!(""))
     }
-    if !b.attached() {
-        return;
+    fn button(&self, id: i32, label: &'static [u16]) -> Option<*mut c_void> {
+        self.part(id, PanelPart::Button, label)
     }
-    browser_scale(b);
-    if !b.attached() {
-        return;
+    fn watch(&self, child: PanelChild) -> Option<()> {
+        let (callback, slot): (SubclassProc, u64) = match child.id {
+            B_PREVIEW => (preview_proc, 1),
+            B_RESULTS => (results_proc, 1),
+            B_SPLIT0 | B_SPLIT1 => (catalog_sash, (child.id - B_SPLIT0) as u64),
+            _ => return None,
+        };
+        if !self.current(child) {
+            return None;
+        }
+        // SAFETY: the callback checks this registration before use.
+        (unsafe { SetWindowSubclass(child.window, callback, slot, self.owner.ticket) } != 0)
+            .then_some(())
     }
-    theme_apply(b.host.get());
-    b.filling.set(false);
-    owner.opening.set(false);
-    owner.place();
+    fn edit(&self, id: i32, limit: u64) -> Option<*mut c_void> {
+        let control = self.add(id, PanelPart::Search, wide_str!(""))?;
+        // SAFETY: EM_SETLIMITTEXT consumes a character count.
+        unsafe { SendMessageW(control.window, 197, limit, 0) };
+        self.current(control).then_some(control.window)
+    }
+
+    fn hints(&self, entries: &[(*mut c_void, &'static [u16])]) -> Option<()> {
+        if !self.live() {
+            return None;
+        }
+        // SAFETY: the panel owns this optional tooltip popup. Windows
+        // closes it with the panel. Text pointers live for the process.
+        let tips = unsafe {
+            CreateWindowExW(
+                0,
+                wide_ptr!("tooltips_class32"),
+                null_mut(),
+                0x80000000 | 1 | 2,
+                i32::MIN,
+                i32::MIN,
+                i32::MIN,
+                i32::MIN,
+                self.host,
+                null_mut(),
+                app().instance.get(),
+                null_mut(),
+            )
+        };
+        if tips.is_null() {
+            return self.live().then_some(());
+        }
+        for &(handle, label) in entries {
+            if !self.live()
+                || label.last() != Some(&0)
+                || unsafe { IsChild(self.host, handle) } == 0
+            {
+                return None;
+            }
+            unsafe { control_tip(tips, self.host, handle, label.as_ptr().cast_mut()) };
+        }
+        self.live().then_some(())
+    }
+
+    fn list(&self, id: i32, title: &'static [u16], tiles: bool) -> Option<PanelChild> {
+        let list = self.add(id, PanelPart::List(tiles), title)?;
+        if id == B_RESULTS {
+            self.watch(list)?;
+        }
+        // SAFETY: set only the original list-view style flags.
+        unsafe { SendMessageW(list.window, 4096 + 54, 0, 65536 | 32 | 16384 | 1024) };
+        self.current(list).then_some(list)
+    }
+
+    fn column(&self, list: PanelChild, i: u64, title: &'static [u16], width: i32) -> Option<()> {
+        if !self.current(list)
+            || title.last() != Some(&0)
+            || !matches!(list.id, B_RESULTS | B_CHILD_LIST)
+        {
+            return None;
+        }
+        let mut col = tagLVCOLUMNW {
+            mask: 4 | 2,
+            cx: width,
+            pszText: title.as_ptr().cast_mut(),
+            ..Default::default()
+        };
+        // SAFETY: the list reads the complete local record and copies
+        // the static title before returning.
+        let n = unsafe { SendMessageW(list.window, 4096 + 97, i, &raw mut col as i64) };
+        (n >= 0 && self.current(list)).then_some(())
+    }
+    fn palette(&self) -> Option<()> {
+        let list = self.list(B_CHILD_LIST, wide_str!("Child Tool Palette"), true)?;
+        self.owner.state.child_list.set(list.window);
+        self.column(list, 0, wide_str!("Tool"), 195)
+    }
+
+    fn strip(&self) -> Option<()> {
+        use PanelPart::*;
+        let mut f = FinishStrip::default();
+        f.active = self.blank(B_ACTIVE, Status)?;
+        f.paint = self.button(B_PAINT, wide_str!("Paint"))?;
+        f.pick = self.button(B_PICK, wide_str!("Pick"))?;
+        f.edit = self.button(B_COPY, wide_str!("Copy..."))?;
+        f.restore = self.button(B_DEFAULT, wide_str!("Default"))?;
+        let scope = self.add(B_SCOPE, Combo, wide_str!(""))?;
+        f.scope = scope.window;
+        let scopes: [&[u16]; 5] = [
+            wide_str!("Component"),
+            wide_str!("Object"),
+            wide_str!("Room"),
+            wide_str!("Floor"),
+            wide_str!("Plan"),
+        ];
+        for label in scopes {
+            // SAFETY: the drop list copies the terminated static string.
+            let index = unsafe { SendMessageW(f.scope, 323, 0, label.as_ptr() as i64) };
+            if index < 0 || !self.current(scope) {
+                return None;
+            }
+        }
+        f.only = self.part(B_ONLY, Check, wide_str!("In plan"))?;
+        f.match_ = self.part(B_MATCH, Check, wide_str!("Match only"))?;
+        f.blend = self.part(B_BLEND, Check, wide_str!("Blend"))?;
+        for (i, slot) in f.recent.iter_mut().enumerate() {
+            *slot = self.blank(B_RECENT + i as i32, Swatch)?;
+        }
+        f.make = self.button(B_NEW, wide_str!("New..."))?;
+        f.load = self.button(B_IMPORT, wide_str!("Import..."))?;
+        f.plan0 = self.button(B_PLAN, wide_str!("Plan..."))?;
+        self.owner.state.strip.set(Rc::new(f)).ok()
+    }
+
+    fn catalog(&self, mut c: CatalogPane) -> Option<()> {
+        use PanelPart::*;
+        let b = &self.owner.state;
+        let list = self.list(B_RESULTS, wide_str!(""), c.tiles.get())?;
+        c.list = list.window;
+        let headings: [(&[u16], i32); 2] = [(wide_str!("Name"), 200), (wide_str!("Size"), 0)];
+        for (i, (title, width)) in headings.into_iter().enumerate() {
+            self.column(list, i as u64, title, width)?;
+            let sash = self.add(B_SPLIT0 + i as i32, Splitter, wide_str!(""))?;
+            self.watch(sash)?;
+            c.split[i] = sash.window;
+        }
+        c.previous = self.button(B_PREVIOUS, wide_str!("←"))?;
+        c.forward = self.button(B_FORWARD, wide_str!("→"))?;
+        c.starred = self.part(B_STARRED, Toggle, wide_str!("☆"))?;
+        c.mode = self.button(B_MODE, wide_str!("List"))?;
+        c.subfolders = self.part(B_SUBFOLDERS, Toggle, wide_str!("Subfolders"))?;
+        c.plants = self.button(B_PLANTS, wide_str!("Plants"))?;
+        c.parameter = self.button(B_PARAMETER, wide_str!(""))?;
+        c.terms = self.button(B_TERMS, wide_str!("Filters"))?;
+        c.folders_title = self.part(B_FOLDERS_TITLE, Title(false), wide_str!("Folders"))?;
+        c.results_title = self.part(B_RESULTS_TITLE, Title(true), wide_str!("Filter Results"))?;
+        self.hints(&[
+            (c.previous, wide_str!("Back")),
+            (c.forward, wide_str!("Forward")),
+            (
+                b.home.get(),
+                wide_str!("Show all folders and clear filters"),
+            ),
+            (c.starred, wide_str!("Show favorites only")),
+            (
+                b.favorite.get(),
+                wide_str!("Add or remove the selected favorite"),
+            ),
+            (c.terms, wide_str!("Remove search filters")),
+            (c.subfolders, wide_str!("Search subfolders")),
+            (c.plants, wide_str!("Plant Chooser")),
+            (b.more.get(), wide_str!("Library Browser settings")),
+        ])?;
+        b.catalog.set(Rc::new(c)).ok()
+    }
+
+    fn walkthrough(&self) -> Option<()> {
+        const KEYS: [(&[u16], &[u16]); 10] = [
+            (wide_str!("|<"), wide_str!("Previous key frame")),
+            (wide_str!("<"), wide_str!("Previous frame")),
+            (wide_str!(">"), wide_str!("Next frame")),
+            (wide_str!(">|"), wide_str!("Next key frame")),
+            (wide_str!("|▶"), wide_str!("Play from the beginning")),
+            (wide_str!("Play"), wide_str!("Play or pause the preview")),
+            (
+                wide_str!("Define..."),
+                wide_str!("Walkthrough Path Specification"),
+            ),
+            (
+                wide_str!("Camera"),
+                wide_str!("Create Camera View from this frame"),
+            ),
+            (
+                wide_str!("Record..."),
+                wide_str!("Record a walkthrough along this path"),
+            ),
+            (
+                wide_str!("Edit key..."),
+                wide_str!("Edit or clear this key frame"),
+            ),
+        ];
+        let mut hints = Vec::with_capacity(KEYS.len());
+        for (i, (label, hint)) in KEYS.into_iter().enumerate() {
+            hints.push((self.button(B_PREV_KEY + i as i32, label)?, hint));
+        }
+        self.hints(&hints)?;
+        self.owner
+            .state
+            .key_list
+            .set(self.blank(B_KEY_LIST, PanelPart::Combo)?);
+        Some(())
+    }
+
+    fn common(&self) -> Option<()> {
+        use PanelPart::*;
+        let b = &self.owner.state;
+        let p = b.index;
+        b.search.set(self.edit(B_SEARCH, 511)?);
+        let cue: &[u16] = if asset_panel(p) {
+            wide_str!("Search items or path:")
+        } else {
+            wide_str!("Search")
+        };
+        // SAFETY: EM_SETCUEBANNER reads the terminated static cue.
+        unsafe { SendMessageW(b.search.get(), 5376 + 1, 1, cue.as_ptr() as i64) };
+        b.more.set(self.button(B_MORE, wide_str!("..."))?);
+        if p == P_HISTORY {
+            b.home.set(self.button(B_HOME, wide_str!("Undo"))?);
+            b.favorite.set(self.button(B_FAV, wide_str!("Redo"))?);
+        } else if asset_panel(p) {
+            b.home.set(self.button(B_HOME, wide_str!("↑"))?);
+            b.favorite.set(self.button(B_FAV, wide_str!("☆"))?);
+        }
+        b.tree.set(self.blank(B_TREE, Tree)?);
+        if has_preview(p) {
+            let preview = self.add(B_PREVIEW, Preview, wide_str!(""))?;
+            b.preview.set(preview.window);
+            self.watch(preview)?;
+        }
+        if doc_panel(p) {
+            let slider = self.add(B_SLIDER, Slider(p == P_WALK), wide_str!(""))?;
+            b.slider.set(slider.window);
+            // SAFETY: TBM_SETRANGE receives the range 0 to 1000 by value.
+            unsafe { SendMessageW(slider.window, 1024 + 6, 1, 1000 << 16) };
+            if !self.current(slider) {
+                return None;
+            }
+        }
+        if p == P_WALK {
+            self.walkthrough()?;
+        }
+        b.info.set(self.blank(
+            B_INFO,
+            if p == P_BROWSER || doc_panel(p) {
+                Details
+            } else {
+                Label
+            },
+        )?);
+        b.status.set(self.blank(B_STATUS, Status)?);
+        b.use_.set(self.button(B_USE, wide_str!("Open"))?);
+        match p {
+            P_ESTIMATE => {
+                self.part(B_PLAN_TOTAL, Radio(true), wide_str!("All floors"))?;
+                self.part(B_FLOOR_TOTAL, Radio(false), wide_str!("This floor"))?;
+            }
+            P_PROPERTIES => {
+                b.value.set(self.edit(B_VALUE, 1023)?);
+                b.option.set(self.blank(B_OPTION, Combo)?);
+            }
+            P_MATERIALS => self.strip()?,
+            P_PALETTE => self.palette()?,
+            _ => {}
+        }
+        self.live().then_some(())
+    }
+
+    /// # Safety
+    /// The editor has initialized preferences, resources and the document.
+    unsafe fn finish(mut self) -> Option<()> {
+        self.common()?;
+        let b = &self.owner.state;
+        match b.index {
+            P_MATERIALS => unsafe { update_strip(b, true) },
+            P_BROWSER => {
+                // SAFETY: copy all settings before creating native controls.
+                let pane = unsafe {
+                    edit_catalog_settings(|settings| catalog_settings(b, settings.view()))
+                };
+                self.catalog(pane)?;
+            }
+            P_LAYERS => {
+                let grid = unsafe { create_layer_panel(self.host) };
+                if grid.is_null() {
+                    return None;
+                }
+                b.layer_grid.set(grid);
+            }
+            _ => {}
+        }
+        if !self.live() {
+            return None;
+        }
+        unsafe { browser_scale(b) };
+        if !self.live() {
+            return None;
+        }
+        unsafe { theme_apply(self.host) };
+        if !self.live() {
+            return None;
+        }
+        b.filling.set(false);
+        self.owner.opening.set(false);
+        self.finished = true;
+        unsafe { self.owner.place() };
+        Some(())
+    }
+}
+
+/// # Safety
+/// The live editor parent owns all child windows. The document and
+/// preferences must be ready before opening the first panel.
+#[no_mangle]
+pub unsafe extern "C" fn browser_init(index: i32, parent: *mut c_void) {
+    if let Some(setup) = unsafe { PanelBuilder::begin(index, parent) } {
+        unsafe { setup.finish() };
+    }
+}
+
+#[test]
+fn browser_list_styles_keep_shared_icons_in_both_layouts() {
+    for tiles in [true, false] {
+        let (class, style) = PanelPart::List(tiles).spec();
+        assert_eq!(class, wide_str!("SysListView32"));
+        assert_eq!(style & 64, 64);
+        assert_eq!(style & 3, u32::from(!tiles));
+    }
+    assert_eq!(PanelPart::Slider(true).spec().1, 65536);
+    assert_eq!(PanelPart::Slider(false).spec().1, 65536 | 16);
 }
 
 #[no_mangle]
