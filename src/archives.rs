@@ -1557,7 +1557,7 @@ pub unsafe extern "C" fn recovery_dialog(mut startup: bool) -> bool {
     let Some(action) = FileAction::begin() else {
         return false;
     };
-    let Some(before) = (unsafe { FileMark::capture() }) else {
+    let Some(before) = (unsafe { DocumentMark::capture() }) else {
         return false;
     };
     const YES: i32 = 6;

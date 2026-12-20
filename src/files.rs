@@ -729,9 +729,9 @@ pub unsafe extern "C" fn read_plan(path: *mut u16) -> *mut Json {
     read_json_file(unsafe { wide_units(path) }).map_or(null_mut(), json::Owned::into_raw)
 }
 
-/// A Windows file prompt can run more editor code before returning. Keep
+/// A Windows prompt can run more editor code before returning. Keep
 /// identities and a content stamp only, including edits outside undo history.
-pub(crate) struct FileMark {
+pub(crate) struct DocumentMark {
     drawing: DrawingMark,
     history: HistoryPosition,
     path: DrawingPath,
@@ -739,7 +739,7 @@ pub(crate) struct FileMark {
     stamp: u64,
 }
 
-impl FileMark {
+impl DocumentMark {
     /// # Safety
     /// The editor owns a live drawing and its current history.
     pub(crate) unsafe fn capture() -> Option<Self> {
@@ -793,7 +793,7 @@ impl FileAction {
         if !unsafe { finish_measure(true, true) } || app().doc.get().instance != instance {
             return false;
         }
-        let Some(before) = (unsafe { FileMark::capture() }) else {
+        let Some(before) = (unsafe { DocumentMark::capture() }) else {
             return false;
         };
         let selected;
@@ -884,7 +884,7 @@ impl FileAction {
         if !doc.unsaved() {
             return true;
         }
-        let Some(before) = (unsafe { FileMark::capture() }) else {
+        let Some(before) = (unsafe { DocumentMark::capture() }) else {
             return false;
         };
         let answer = unsafe {
@@ -1109,7 +1109,7 @@ impl FileAction {
     /// # Safety
     /// The editor and its in-process import dialogs must be initialized.
     unsafe fn import_building(&self, path: &DrawingPath) -> bool {
-        let Some(mark) = (unsafe { FileMark::capture() }) else {
+        let Some(mark) = (unsafe { DocumentMark::capture() }) else {
             return false;
         };
         let mut summary = [0; 2048];
@@ -1219,7 +1219,7 @@ pub unsafe fn choose_and_open_drawing(command: i32) -> bool {
     let Some(action) = FileAction::begin() else {
         return false;
     };
-    let Some(before) = (unsafe { FileMark::capture() }) else {
+    let Some(before) = (unsafe { DocumentMark::capture() }) else {
         return false;
     };
     let Some(path) = (unsafe { choose_drawing(command, &DrawingPath::default()) }) else {

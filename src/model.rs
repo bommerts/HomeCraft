@@ -2138,11 +2138,25 @@ unsafe fn save_step(d: *mut Document, label: [i8; 128]) -> bool {
     true
 }
 
+/// # Safety
+/// The document must be editable or null. A non-null label must be
+/// readable and terminated on entry, even when it belongs to a history row.
 #[no_mangle]
 pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool {
-    // The caller may borrow the label from a row removed during
-    // normalization or from a step that saving is about to release.
-    let label = step_label(c_bytes(label));
+    let label = step_label(unsafe { c_bytes(label) });
+    unsafe { commit_step(d, label) }
+}
+
+/// # Safety
+/// The caller owns an initialized document and its drawing for this edit.
+/// The label must belong to independent storage.
+pub(crate) unsafe fn commit_labeled(d: *mut Document, label: &CStr) -> bool {
+    unsafe { commit_step(d, step_label(label.to_bytes())) }
+}
+
+/// # Safety
+/// The document and its drawing must be exclusively editable or null.
+unsafe fn commit_step(d: *mut Document, label: [i8; 128]) -> bool {
     if d.as_ref().and_then(Document::current_step).is_none() {
         return false;
     }
@@ -2247,7 +2261,7 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
 
 #[no_mangle]
 pub unsafe extern "C" fn commit(d: *mut Document) -> bool {
-    return commit_action(d, c"Edit plan".as_ptr().cast_mut());
+    unsafe { commit_labeled(d, c"Edit plan") }
 }
 
 unsafe fn remove_from(a: *mut Json, obj: *mut Json) {

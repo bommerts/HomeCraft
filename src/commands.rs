@@ -805,6 +805,25 @@ pub(crate) fn action_label(library: PlanRef<'_>, cmd: i32) -> &CStr {
 }
 
 /// # Safety
+/// The scene catalog must remain readable while copying its label.
+pub unsafe fn remember_action(cmd: i32) {
+    if on_editor_thread() {
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        app().action.set(fixed_text(action_label(library, cmd)));
+    }
+}
+
+pub fn remember_selection_action(open: bool) {
+    if on_editor_thread() {
+        app().action.set(fixed_text(if open {
+            c"Object specification"
+        } else {
+            c"Move or resize"
+        }));
+    }
+}
+
+/// # Safety
 /// Call on the editor thread. The label is read-only and valid while the catalog is loaded.
 #[no_mangle]
 pub unsafe extern "C" fn action_name(cmd: i32) -> *mut i8 {

@@ -650,6 +650,15 @@ mod tests {
 }
 
 impl App {
+    pub(crate) fn clear_selection(&self) {
+        self.context_selection.set(false);
+        self.dim_extensions.set(false);
+        self.picked_frame.set(-1);
+        self.copy_mode.set(0);
+        self.sel.set(null_mut());
+        self.others_count.set(0);
+    }
+
     pub fn contains_item(&self, item: *mut Json) -> bool {
         !item.is_null()
             && !self.sel.get().is_null()

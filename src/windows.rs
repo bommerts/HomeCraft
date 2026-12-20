@@ -2007,107 +2007,11 @@ pub unsafe extern "C" fn refresh() {
     redraw();
 }
 
-unsafe fn confirm_floor_height() -> bool {
-    let mut hits: i32 = 0;
-    let mut top: f64 = 0.0f64;
-    let index: i32 = raised_floor(app().doc.as_ptr(), &raw mut top, &raw mut hits);
-    if index < 0 {
-        return true;
-    }
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    let mut height: [i8; 64] = [0; 64];
-    plan_length(&raw mut height as *mut i8, top, plan());
-    let mut note: [u16; 1024] = [0; 1024];
-    let mut name: [u16; 256] = [0; 256];
-    let mut level: [u16; 256] = [0; 256];
-    let mut value: [u16; 64] = [0; 64];
-    wide_source(
-        &mut name,
-        text(at(levels, index + 1), c"name".as_ptr().cast_mut()),
-    );
-    wide_source(
-        &mut level,
-        text(at(levels, index), c"name".as_ptr().cast_mut()),
-    );
-    write_wide(&mut value, fixed_cstr(&height));
-    swprintf(  &raw mut note  as *mut u16 , (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%d %ls on %ls now %ls into the floor above. Raise %ls so the ceiling below it reaches %ls?\n\nChoose No to keep the floor where it is. Cancel undoes this edit."), hits,  if  hits == 1  { wide_ptr!("wall") } else { wide_ptr!("walls") } ,   &raw mut level  as *mut u16 ,  if  hits == 1  { wide_ptr!("extends") } else { wide_ptr!("extend") } ,   &raw mut name  as *mut u16 ,   &raw mut value  as *mut u16 );
-    let answer: i32 = native_prompt(
-        app().main.get(),
-        &raw mut note as *mut u16,
-        wide_ptr!("Floor Height"),
-        (3 | 32) as u32,
-    );
-    if answer == 7 {
-        return true;
-    }
-    if answer != 6 {
-        return false;
-    }
-    let options: *mut Json = node(OBJECT);
-    setnum(options, c"height".as_ptr().cast_mut(), top);
-    let ok: bool = floor_settings(plan(), index, options);
-    drop(options);
-    if !ok {
-        notice(wide_ptr!(
-            "The floor cannot be raised to this height. The edit has been canceled."
-        ));
-    }
-    return ok;
-}
-
+/// # Safety
+/// The native editor must own a live, editable drawing on its UI thread.
 #[no_mangle]
 pub unsafe extern "C" fn changed(ok: bool) {
-    if spec_result(ok) {
-        return;
-    }
-    if (ok as i32) != 0 && !confirm_floor_height() {
-        travel(app().doc.as_ptr(), 0);
-        select_one(null_mut::<Json>());
-        refresh();
-        return;
-    }
-    let active: *mut Json = floor_data();
-    if !ok || !commit_action(app().doc.as_ptr(), app().action.as_ptr().cast::<i8>()) {
-        if !ok {
-            travel(app().doc.as_ptr(), 0);
-        }
-        select_one(null_mut::<Json>());
-        refresh();
-        notice(
-            if (ok as i32) != 0 && !app().doc.get().edit_error.is_null() {
-                app().doc.get().edit_error
-            } else {
-                wide_ptr!(
-                    "The edit does not fit this plan. Check the dimensions, walls and openings."
-                )
-            },
-        );
-        return;
-    }
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            if at(levels, i) == active {
-                app().level.set(i);
-                break 'cycle1;
-            }
-            i += 1;
-        }
-    }
-    if !app().sel.get().is_null() && (*entity_group(plan(), app().sel.get())) == 0 {
-        select_one(null_mut::<Json>());
-    } else {
-        let editor = app();
-        for j in (0..editor.secondary_count()).rev() {
-            let o = editor.others.as_array_of_cells()[j].get();
-            if *entity_group(plan(), o) == 0 {
-                editor.remove_secondary(j);
-            }
-        }
-    }
-    clear_locked_selection();
-    refresh();
+    unsafe { publish_edit(ok) }
 }
 
 #[no_mangle]
@@ -2217,12 +2121,7 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
         return;
     }
     finish_cost_edit();
-    snprintf(
-        app().action.as_ptr().cast::<i8>(),
-        size_of::<[i8; 128]>(),
-        c"%s".as_ptr().cast_mut(),
-        action_name(cmd),
-    );
+    remember_action(cmd);
     if (view_command(cmd) as i32) != 0
         || (tools_command(cmd) as i32) != 0
         || (dock_command(cmd) as i32) != 0
@@ -2923,24 +2822,16 @@ unsafe extern "C" fn canvas_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                     TrackMouseEvent(&raw mut track);
                 }
                 if app().edit_mode.get() == 0 && (msg == 513u32 || msg == 515u32) {
-                    snprintf(
-                        app().action.as_ptr().cast::<i8>(),
-                        size_of::<[i8; 128]>(),
-                        c"%s".as_ptr().cast_mut(),
-                        if app().tool.get() == SELECT_TOOL {
-                            (if msg == 515u32 {
-                                c"Object specification".as_ptr().cast_mut()
-                            } else {
-                                c"Move or resize".as_ptr().cast_mut()
-                            })
+                    if app().tool.get() == SELECT_TOOL {
+                        remember_selection_action(msg == 515);
+                    } else {
+                        let variant = app().variant.get();
+                        remember_action(if variant != 0 {
+                            variant
                         } else {
-                            action_name(if app().variant.get() != 0 {
-                                app().variant.get()
-                            } else {
-                                app().tool.get()
-                            })
-                        },
-                    );
+                            app().tool.get()
+                        });
+                    }
                 }
                 process_pointer(msg, wp, lp);
                 return 0i64;

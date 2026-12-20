@@ -9126,6 +9126,70 @@ static void switch_floor_in_delete_prompt(void) {
     app.level = 2;
 }
 
+static void edit_during_height_prompt(void) {
+    edit_during_file_selection();
+    setstr(plan(), "newDraft", "still pending");
+}
+
+static void change_action_during_height_prompt(void) {
+    strcpy(app.action, "Nested action");
+    changed(false);
+    changed(true);
+}
+
+static void floor_prompt_commands(void) {
+    command(NEW_PLAN);
+    room_box(0, 0, 216, 168);
+    CHECK(new_floor(plan(), 1, NULL, NULL));
+    app.level = 1;
+    room_box(-12, -12, 240, 192);
+    app.level = 0;
+    changed(true);
+    int first = app.doc.current;
+    double original = num(floor_data(), "height");
+    const char *saved = app.doc.history[first].json;
+    Json *expected = parse(saved, strlen(saved));
+    CHECK(expected);
+    uint64_t stamp = json_stamp(0, expected);
+    drop(expected);
+    setnum(at(get(plan(), "walls"), 0), "height", original + 24);
+    expect_prompt(L"Floor Height", L"now extends", IDCANCEL);
+    changed(true);
+    CHECK(app.doc.current == first);
+    CHECK(num(at(get(plan(), "walls"), 0), "height") == original);
+    CHECK(json_stamp(0, plan()) == stamp);
+
+    setnum(at(get(plan(), "walls"), 0), "height", original + 24);
+    strcpy(app.action, "Raise ceiling");
+    before_prompt_answer = change_action_during_height_prompt;
+    expect_prompt(L"Floor Height", L"1 wall on ", IDYES);
+    changed(true);
+    CHECK(!before_prompt_answer && app.doc.current == first + 1);
+    CHECK(SAME(app.doc.history[app.doc.current].label, "Raise ceiling"));
+    CHECK(num(floor_data(), "height") == original + 24);
+
+    setnum(at(get(plan(), "walls"), 0), "height", original + 36);
+    setnum(at(get(plan(), "walls"), 1), "height", original + 36);
+    expect_prompt(L"Floor Height", L"now extend into", IDNO);
+    changed(true);
+    CHECK(app.doc.current == first + 2 && num(floor_data(), "height") == original + 24);
+
+    setnum(at(get(plan(), "walls"), 0), "height", original + 40);
+    before_prompt_answer = edit_during_save_prompt;
+    expect_prompt(L"Floor Height", L"now extends", IDYES);
+    changed(true);
+    CHECK(!before_prompt_answer && app.doc.current == first + 2);
+    CHECK(is(plan(), "promptDraft", "pending") && num(floor_data(), "height") == original + 24);
+    before_prompt_answer = edit_during_height_prompt;
+    expect_prompt(L"Floor Height", L"now extends", IDCANCEL);
+    changed(true);
+    CHECK(!before_prompt_answer && app.doc.current == first + 3);
+    CHECK(is(plan(), "fileEdit", "new history step") && is(plan(), "newDraft", "still pending"));
+    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
+
 static void level_commands(void) {
     command(NEW_PLAN);
     bool previous_ghost = app.ghost, previous_above = app.above;
@@ -16190,6 +16254,7 @@ int main(int argc, char **argv) {
     RUN_TEST(template_commands(dir));
     RUN_TEST(template_library_commands(dir));
     RUN_TEST(level_commands());
+    RUN_TEST(floor_prompt_commands());
     RUN_TEST(structure_commands());
     RUN_TEST(property_commands());
     RUN_TEST(estimate_panel_commands());

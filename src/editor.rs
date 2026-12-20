@@ -1,6 +1,84 @@
 use crate::*;
 use std::ffi::{CStr, CString};
 
+thread_local! {
+    static ASKING_HEIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Recover the active floor by identity after sorting. Check selection
+/// identities against the surviving rows and the transient room list.
+fn reconcile_edit(editor: &App, drawing: PlanRef<'_>, rooms: PlanRef<'_>, active: *mut Json) {
+    if let Some(index) = drawing.field(c"levels").child_index(active) {
+        editor.level.set(index);
+    }
+    let tags = rooms.field(c"roomTags");
+    let lost = |id| stored_location(drawing, id).is_none() && tags.child_index(id).is_none();
+    if !editor.sel.get().is_null() && lost(editor.sel.get()) {
+        editor.clear_selection();
+        return;
+    }
+    for j in (0..editor.secondary_count()).rev() {
+        if lost(editor.others.as_array_of_cells()[j].get()) {
+            editor.remove_secondary(j);
+        }
+    }
+}
+
+/// # Safety
+/// The native host must supply a live editor and exclusively editable
+/// drawing. Finish every drawing borrow before invoking another callback.
+pub unsafe fn publish_edit(ok: bool) {
+    if !on_editor_thread() || spec_result(ok) || ASKING_HEIGHT.get() {
+        return;
+    }
+    let label = app().action.get();
+    if ok {
+        match scoped_value(&ASKING_HEIGHT, true, || unsafe { confirm_floor_height() }) {
+            HeightDecision::Continue => {}
+            HeightDecision::Superseded => return,
+            HeightDecision::Cancel => {
+                unsafe { travel(app().doc.as_ptr(), 0) };
+                app().clear_selection();
+                unsafe { refresh() };
+                return;
+            }
+        }
+    }
+    let active = unsafe { PlanRef::from_raw(plan()) }
+        .field(c"levels")
+        .at(app().level.get())
+        .as_ptr()
+        .cast_mut();
+    if !ok || !unsafe { commit_labeled(app().doc.as_ptr(), fixed_cstr(&label)) } {
+        if !ok {
+            unsafe { travel(app().doc.as_ptr(), 0) };
+        }
+        let error = app().doc.get().edit_error;
+        let message = if ok && !error.is_null() {
+            // The commit routine supplies terminated static UTF-16 text.
+            error
+        } else {
+            wide_ptr!("The edit does not fit this plan. Check the dimensions, walls and openings.")
+        };
+        app().clear_selection();
+        unsafe {
+            refresh();
+            notice(message);
+        }
+        return;
+    }
+    unsafe {
+        reconcile_edit(
+            &app(),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().room_refs.get()),
+            active,
+        );
+        clear_locked_selection();
+        refresh();
+    }
+}
+
 pub(crate) fn grip_ends(item: PlanRef<'_>) -> Option<(V, V)> {
     if item.field(c"a").is_null() {
         member_ends(item)

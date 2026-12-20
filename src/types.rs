@@ -879,16 +879,18 @@ pub unsafe extern "C" fn window_dpi(h: *mut c_void) -> i32 {
 
 #[inline]
 pub unsafe extern "C" fn select_one(o: *mut Json) {
-    app().context_selection.set(false);
-    if o.is_null() || app().sel.get() != o {
-        app().dim_extensions.set(false);
-        app().picked_frame.set(-1i32);
-    }
+    let editor = app();
     if o.is_null() {
-        app().copy_mode.set(0);
+        editor.clear_selection();
+        return;
     }
-    app().sel.set(o);
-    app().others_count.set(0);
+    editor.context_selection.set(false);
+    if editor.sel.get() != o {
+        editor.dim_extensions.set(false);
+        editor.picked_frame.set(-1);
+    }
+    editor.sel.set(o);
+    editor.others_count.set(0);
 }
 
 #[inline]

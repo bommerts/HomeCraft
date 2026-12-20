@@ -452,6 +452,88 @@ fn follows_height(w: PlanRef<'_>, floor: PlanRef<'_>) -> bool {
         && full_wall(w)
 }
 
+pub(crate) enum HeightDecision {
+    Continue,
+    Cancel,
+    Superseded,
+}
+
+fn height_question(drawing: PlanRef<'_>, change: &FloorRaise) -> Option<[u16; 1024]> {
+    let levels = drawing.field(c"levels");
+    let name = |i| {
+        let mut out = [0; 256];
+        write_wide(&mut out, levels.at(i).text(c"name"));
+        String::from_utf16_lossy(wide_content(&out))
+    };
+    let lower = name(change.index);
+    let upper = name(change.index + 1);
+    let height = plan_length_text(drawing, change.top);
+    let hits = change.hits;
+    let (noun, verb) = if hits == 1 {
+        ("wall", "extends")
+    } else {
+        ("walls", "extend")
+    };
+    let mut note = [0; 1024];
+    append_wide(&mut note, &format!(
+        "{hits} {noun} on {lower} now {verb} into the floor above. Raise {upper} so the ceiling below it reaches {height}?\n\nChoose No to keep the floor where it is. Cancel undoes this edit."
+    )).then_some(note)
+}
+
+/// # Safety
+/// Run on the owning editor thread with a live drawing and undo history.
+/// The host may deliver nested messages at either prompt.
+pub(crate) unsafe fn confirm_floor_height() -> HeightDecision {
+    use HeightDecision::*;
+    let Some(change) = (unsafe { floor_raise(&app().doc.get()) }) else {
+        return Continue;
+    };
+    let Some(before) = (unsafe { DocumentMark::capture() }) else {
+        return Superseded;
+    };
+    let Some(mut note) = height_question(unsafe { PlanRef::from_raw(plan()) }, &change) else {
+        return Cancel;
+    };
+    let _busy = EditorGuard::enter();
+    // Both the question and the mark own their data. No drawing borrow
+    // survives a call into the host, even if it closes or edits the plan.
+    let answer = unsafe {
+        native_prompt(
+            app().main.get(),
+            note.as_mut_ptr(),
+            wide_ptr!("Floor Height"),
+            3 | 32,
+        )
+    };
+    if !unsafe { before.current() } {
+        return Superseded;
+    }
+    match answer {
+        7 => return Continue,
+        6 => {}
+        _ => return Cancel,
+    }
+    let mut options = json::Owned::empty_object();
+    options.edit().set_number(c"height", change.top);
+    if apply_floor_settings(
+        unsafe { PlanEdit::from_raw(plan()) },
+        change.index,
+        options.view(),
+    ) {
+        return Continue;
+    }
+    unsafe {
+        notice(wide_ptr!(
+            "The floor cannot be raised to this height. The edit has been canceled."
+        ))
+    };
+    if unsafe { before.current() } {
+        Cancel
+    } else {
+        Superseded
+    }
+}
+
 fn height_fits(plan: PlanRef<'_>, level: PlanRef<'_>, height: f64) -> bool {
     if !(1.0..=12000.).contains(&height) {
         return false;
