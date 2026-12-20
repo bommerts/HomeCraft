@@ -20,16 +20,6 @@ fn option_listed(options: &[u8], key: &[u8]) -> bool {
     false
 }
 
-unsafe fn allowed(options: *mut i8, key: *mut i8) -> bool {
-    // SAFETY: callers pass terminated text. A field without options is null.
-    let options = if options.is_null() {
-        &[][..]
-    } else {
-        CStr::from_ptr(options).to_bytes()
-    };
-    option_listed(options, CStr::from_ptr(key).to_bytes())
-}
-
 const MATERIAL_CLASSES: &CStr = c"general=General Material|matte=Matte|plastic=Plastic|polished=Polished|mirror=Mirror|metal=Shiny Metal|translucent=Translucent|transparent=Transparent|water=Water";
 const MATERIAL_PATTERNS: &CStr = c"none=No pattern|lines=Parallel lines|crosshatch=Crosshatch|grid=Grid|grid-offset=Offset grid|grid-step=Step grid|brick=Brick|tile=Tile|shingles=Shingles|siding=Siding|herringbone=Herringbone|stone=Stone|concrete=Concrete|sand=Sand";
 
@@ -2184,542 +2174,412 @@ pub unsafe extern "C" fn catalog_take(p: *mut Json, m: *mut Json, folder: *mut i
     job.is_some_and(|job| job.apply(unsafe { PlanEdit::from_raw(dest) }))
 }
 
-unsafe fn texture_options(draft: *mut Json) -> *mut Json {
-    let rows: *mut Json = node(ARRAY);
-    setstr(
-        list_row(rows, c"Solid color".as_ptr().cast_mut(), null_mut::<i8>()),
-        c"id".as_ptr().cast_mut(),
-        c"".as_ptr().cast_mut(),
-    );
-    let items: *mut Json = get(scene_library().data, c"generators".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(items) {
-            {
-                let g: *mut Json = at(items, i);
-                setstr(
-                    list_row(
-                        rows,
-                        text(g, c"label".as_ptr().cast_mut()),
-                        null_mut::<i8>(),
-                    ),
-                    c"id".as_ptr().cast_mut(),
-                    id(g),
-                );
-            }
-            i += 1;
+#[derive(Clone, Copy)]
+struct FinishSources<'a> {
+    library: PlanRef<'a>,
+    drawing: PlanRef<'a>,
+    catalog: PlanRef<'a>,
+}
+
+impl FinishSources<'_> {
+    fn texture_options(self, draft: PlanRef<'_>) -> json::Owned {
+        let mut rows = json::Owned::empty_array();
+        let mut list = rows.edit();
+        list.append_owned(named_choice(c"", c"Solid color"));
+        for generator in self.library.field(c"generators").children() {
+            list.append_owned(named_choice(generator.id(), generator.text(c"label")));
         }
-    }
-    let mut sources: [*mut Json; 2] = [
-        get(plan(), c"textures".as_ptr().cast_mut()),
-        get(app().catalog.get(), c"textures".as_ptr().cast_mut()),
-    ];
-    {
-        let mut j: i32 = 0;
-        while (j < ((size_of::<[*mut Json; 2]>() / size_of::<*mut Json>()) as i32)) {
-            {
-                let mut i: i32 = 0;
-                while (i < count(sources[j as usize])) {
-                    {
-                        let asset: *mut Json = at(sources[j as usize], i);
-                        let mut key: [i8; 256] = [0; 256];
-                        snprintf(
-                            &raw mut key as *mut i8,
-                            size_of::<[i8; 256]>(),
-                            c"asset:%s".as_ptr().cast_mut(),
-                            id(asset),
-                        );
-                        if find_id(rows, &raw mut key as *mut i8).is_null()
-                            && (j == 0
-                                || (is(
-                                    draft,
-                                    c"texture".as_ptr().cast_mut(),
-                                    &raw mut key as *mut i8,
-                                ) as i32)
-                                    != 0)
-                        {
-                            setstr(
-                                list_row(
-                                    rows,
-                                    text(asset, c"name".as_ptr().cast_mut()),
-                                    null_mut::<i8>(),
-                                ),
-                                c"id".as_ptr().cast_mut(),
-                                &raw mut key as *mut i8,
-                            );
-                        }
-                    }
-                    i += 1;
+        let texture = draft.text(c"texture");
+        for (source, current_only) in [(self.drawing, false), (self.catalog, true)] {
+            for asset in source.field(c"textures").children() {
+                let key = bounded_label(&[c"asset:", asset.id()], 255);
+                if (!current_only || texture == key.as_c_str())
+                    && list.view().find_id(&key).is_null()
+                {
+                    list.append_owned(named_choice(&key, asset.text(c"name")));
                 }
             }
-            j += 1;
+        }
+        if !texture.is_empty() && list.view().find_id(texture).is_null() {
+            list.append_owned(named_choice(texture, draft.text(c"name")));
+        }
+        rows
+    }
+
+    fn init_texture(self, mut material: PlanEdit<'_>) {
+        let generator = texture_generator(self.library, material.view());
+        material.unset(c"textureParams");
+        if material.view().text(c"texture").is_empty() {
+            for key in [c"texture", c"tile", c"offset", c"angle", c"bump", c"tint"] {
+                material.unset(key);
+            }
+            material.field(c"_edit").set_flag(c"blend", false);
+            return;
+        }
+        if !generator.is_null() {
+            let params = generator.field(c"defaults");
+            material.replace(
+                c"textureParams",
+                params.duplicate().unwrap_or_else(json::Owned::empty_object),
+            );
+            let primary = params.text(generator.text(c"primary"));
+            let accent = params.text(generator.text(c"accent"));
+            if !material.view().field(c"_edit").flag(c"touched")
+                && parse_color(primary.to_bytes(), false).is_some()
+            {
+                material.set_text(c"color", primary);
+            }
+            if material.view().text(c"accent").is_empty()
+                && parse_color(accent.to_bytes(), false).is_some()
+            {
+                material.set_text(c"accent", accent);
+            }
+            material.set_number(c"bump", generator.num(c"bump"));
+            pair_value(
+                read_pair(generator, c"tile", v(48., 48.)),
+                material,
+                c"tile",
+            );
+        } else if let Some(id) = picture_id(material.view()) {
+            let photo = material.view().property(c"_edit.photo");
+            let mut image = if photo.is(c"id", id) {
+                photo
+            } else {
+                self.drawing.field(c"textures").find_id(id)
+            };
+            if image.is_null() {
+                image = self.catalog.field(c"textures").find_id(id);
+            }
+            if !image.is_null() {
+                let size = v(image.number(c"width", 48.), image.number(c"height", 48.));
+                pair_value(size, material.reborrow(), c"tile");
+            }
+            if !material.view().has(c"tint") {
+                material.set_text(c"tint", c"#ffffff");
+            }
         }
     }
-    let texture: *mut i8 = text(draft, c"texture".as_ptr().cast_mut());
-    if (*texture as i32) != 0 && find_id(rows, texture).is_null() {
-        setstr(
-            list_row(
-                rows,
-                text(draft, c"name".as_ptr().cast_mut()),
-                null_mut::<i8>(),
-            ),
-            c"id".as_ptr().cast_mut(),
-            texture,
-        );
-    }
-    return rows;
 }
 
-unsafe fn apply_colors(m: *mut Json) {
-    let g: *mut Json = texture_generator(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(m),
-    )
-    .as_ptr()
-    .cast_mut();
-    if g.is_null() {
+// Each read is scoped to a private draft update before any messages run.
+/// # Safety
+/// The drawing, catalog and scene library must remain readable throughout
+/// this operation. The operation cannot dispatch editor commands.
+unsafe fn with_finish_sources<R>(read: impl for<'a> FnOnce(FinishSources<'a>) -> R) -> R {
+    let sources = unsafe {
+        FinishSources {
+            library: PlanRef::from_raw(scene_library().data),
+            drawing: PlanRef::from_raw(plan()),
+            catalog: PlanRef::from_raw(app().catalog.get()),
+        }
+    };
+    read(sources)
+}
+
+fn apply_colors(library: PlanRef<'_>, mut material: PlanEdit<'_>) {
+    let generator = texture_generator(library, material.view());
+    if generator.is_null() {
         return;
     }
-    let mut par: *mut Json = ensure(m, c"textureParams".as_ptr().cast_mut(), OBJECT);
-    if par.is_null() {
-        par = put(m, c"textureParams".as_ptr().cast_mut(), node(OBJECT));
+    if material.view().field(c"textureParams").kind() != OBJECT {
+        material.replace_object(c"textureParams");
     }
-    setstr(
-        par,
-        text(g, c"primary".as_ptr().cast_mut()),
-        text(m, c"color".as_ptr().cast_mut()),
-    );
-    if (*text(g, c"accent".as_ptr().cast_mut()) as i32) != 0
-        && (valid_color(text(m, c"accent".as_ptr().cast_mut())) as i32) != 0
-    {
-        setstr(
-            par,
-            text(g, c"accent".as_ptr().cast_mut()),
-            text(m, c"accent".as_ptr().cast_mut()),
-        );
+    let color = material.view().text(c"color").to_owned();
+    let accent = material.view().text(c"accent").to_owned();
+    let mut params = material.field(c"textureParams");
+    params.set_text(generator.text(c"primary"), &color);
+    let key = generator.text(c"accent");
+    if !key.is_empty() && parse_color(accent.to_bytes(), false).is_some() {
+        params.set_text(key, &accent);
     }
 }
 
-unsafe fn pattern_height(p: *mut Json) -> bool {
-    return allowed(
-        c"grid|grid-offset|grid-step|brick|tile|shingles|herringbone"
-            .as_ptr()
-            .cast_mut(),
-        text(p, c"type".as_ptr().cast_mut()),
-    );
+fn pattern_height(pattern: PlanRef<'_>) -> bool {
+    matches!(
+        pattern.text(c"type").to_bytes(),
+        b"grid" | b"grid-offset" | b"grid-step" | b"brick" | b"tile" | b"shingles" | b"herringbone"
+    )
 }
 
 fn finish_size(x: V, min: f64, max: f64) -> V {
-    return v(
-        clamp(round(x.x * 1000.0f64) / 1000.0f64, min, max),
-        clamp(round(x.y * 1000.0f64) / 1000.0f64, min, max),
-    );
-}
-
-unsafe fn change_pattern_type(p: *mut Json) {
-    let k: *mut i8 = text(p, c"type".as_ptr().cast_mut());
-    let mut size: V = v(12.0f64, 12.0f64);
-    unset(p, c"rowOffset".as_ptr().cast_mut());
-    if allowed(c"lines|crosshatch|siding|concrete".as_ptr().cast_mut(), k) {
-        size = v(6.0f64, 6.0f64);
-    } else if allowed(c"grid-offset|grid-step".as_ptr().cast_mut(), k) {
-        size.y = 6.0f64;
-        setnum(p, c"rowOffset".as_ptr().cast_mut(), 0.25f64);
-    } else if strcmp(k, c"brick".as_ptr().cast_mut()) == 0 {
-        size = v(8.0f64, 2.667f64);
-    } else if strcmp(k, c"shingles".as_ptr().cast_mut()) == 0 {
-        size.y = 5.0f64;
-    } else if strcmp(k, c"herringbone".as_ptr().cast_mut()) == 0 {
-        size.y = 3.0f64;
-    } else if strcmp(k, c"sand".as_ptr().cast_mut()) == 0 {
-        size = v(3.0f64, 3.0f64);
-    }
-    setnum(p, c"width".as_ptr().cast_mut(), size.x);
-    setnum(p, c"height".as_ptr().cast_mut(), size.y);
-}
-
-unsafe fn change_class(m: *mut Json) {
-    let c: *mut i8 = text(m, c"materialClass".as_ptr().cast_mut());
-    if num(m, c"opacity".as_ptr().cast_mut()) > 0.8f64
-        && (allowed(c"transparent|water".as_ptr().cast_mut(), c) as i32) != 0
-    {
-        setnum(
-            m,
-            c"opacity".as_ptr().cast_mut(),
-            if strcmp(c, c"water".as_ptr().cast_mut()) == 0 {
-                0.7f64
-            } else {
-                0.3f64
-            },
-        );
-    }
-    if num(m, c"opacity".as_ptr().cast_mut()) > 0.95f64
-        && strcmp(c, c"translucent".as_ptr().cast_mut()) == 0
-    {
-        setnum(m, c"opacity".as_ptr().cast_mut(), 0.75f64);
-    }
-    if num(m, c"roughness".as_ptr().cast_mut()) > 0.6f64
-        && (allowed(c"plastic|metal".as_ptr().cast_mut(), c) as i32) != 0
-    {
-        setnum(
-            m,
-            c"roughness".as_ptr().cast_mut(),
-            if strcmp(c, c"plastic".as_ptr().cast_mut()) == 0 {
-                0.4f64
-            } else {
-                0.3f64
-            },
-        );
-    }
-}
-
-unsafe fn init_texture(m: *mut Json, edit: *mut Json) {
-    let g: *mut Json = texture_generator(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(m),
+    v(
+        clamp(round(x.x * 1000.) / 1000., min, max),
+        clamp(round(x.y * 1000.) / 1000., min, max),
     )
-    .as_ptr()
-    .cast_mut();
-    let params: *mut Json = get(g, c"defaults".as_ptr().cast_mut());
-    unset(m, c"textureParams".as_ptr().cast_mut());
-    if (*text(m, c"texture".as_ptr().cast_mut())) == 0 {
-        let mut clear: [*mut i8; 6] = [
-            c"texture".as_ptr().cast_mut(),
-            c"tile".as_ptr().cast_mut(),
-            c"offset".as_ptr().cast_mut(),
-            c"angle".as_ptr().cast_mut(),
-            c"bump".as_ptr().cast_mut(),
-            c"tint".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                unset(m, clear[i as usize]);
-                i += 1;
-            }
+}
+
+fn set_finish_size(mut item: PlanEdit<'_>, size: V) {
+    item.set_number(c"width", size.x);
+    item.set_number(c"height", size.y);
+}
+
+fn change_pattern_type(mut pattern: PlanEdit<'_>) {
+    pattern.unset(c"rowOffset");
+    let size = match pattern.view().text(c"type").to_bytes() {
+        b"lines" | b"crosshatch" | b"siding" | b"concrete" => v(6., 6.),
+        b"grid-offset" | b"grid-step" => {
+            pattern.set_number(c"rowOffset", 0.25);
+            v(12., 6.)
         }
-        setbool(edit, c"blend".as_ptr().cast_mut(), false);
-        return;
-    }
-    if !g.is_null() {
-        put(
-            m,
-            c"textureParams".as_ptr().cast_mut(),
-            if !params.is_null() {
-                copy(params)
-            } else {
-                node(OBJECT)
-            },
-        );
-        if !flag(edit, c"touched".as_ptr().cast_mut())
-            && (valid_color(text(params, text(g, c"primary".as_ptr().cast_mut()))) as i32) != 0
-        {
-            setstr(
-                m,
-                c"color".as_ptr().cast_mut(),
-                text(params, text(g, c"primary".as_ptr().cast_mut())),
-            );
-        }
-        if (*text(m, c"accent".as_ptr().cast_mut())) == 0
-            && (valid_color(text(params, text(g, c"accent".as_ptr().cast_mut()))) as i32) != 0
-        {
-            setstr(
-                m,
-                c"accent".as_ptr().cast_mut(),
-                text(params, text(g, c"accent".as_ptr().cast_mut())),
-            );
-        }
-        setnum(
-            m,
-            c"bump".as_ptr().cast_mut(),
-            num(g, c"bump".as_ptr().cast_mut()),
-        );
-        pair_value(
-            read_pair(PlanRef::from_raw(g), c"tile", v(48.0f64, 48.0f64)),
-            PlanEdit::from_raw(m),
-            c"tile",
-        );
-    } else if strncmp(
-        text(m, c"texture".as_ptr().cast_mut()),
-        c"asset:".as_ptr().cast_mut(),
-        6usize,
-    ) == 0
-    {
-        let id0: *mut i8 = text(m, c"texture".as_ptr().cast_mut()).offset(6isize);
-        let mut image0: *mut Json = get(edit, c"photo".as_ptr().cast_mut());
-        if !is(image0, c"id".as_ptr().cast_mut(), id0) {
-            image0 = find_id(get(plan(), c"textures".as_ptr().cast_mut()), id0);
-        }
-        if image0.is_null() {
-            image0 = find_id(
-                get(app().catalog.get(), c"textures".as_ptr().cast_mut()),
-                id0,
-            );
-        }
-        if !image0.is_null() {
-            pair_value(
-                v(
-                    number(image0, c"width".as_ptr().cast_mut(), 48.0f64),
-                    number(image0, c"height".as_ptr().cast_mut(), 48.0f64),
-                ),
-                PlanEdit::from_raw(m),
-                c"tile",
-            );
-        }
-        if get(m, c"tint".as_ptr().cast_mut()).is_null() {
-            setstr(
-                m,
-                c"tint".as_ptr().cast_mut(),
-                c"#ffffff".as_ptr().cast_mut(),
-            );
-        }
+        b"brick" => v(8., 2.667),
+        b"shingles" => v(12., 5.),
+        b"herringbone" => v(12., 3.),
+        b"sand" => v(3., 3.),
+        _ => v(12., 12.),
+    };
+    set_finish_size(pattern, size);
+}
+
+fn change_class(mut material: PlanEdit<'_>) {
+    let value = material.view();
+    let opacity = value.num(c"opacity");
+    let roughness = value.num(c"roughness");
+    match value.text(c"materialClass").to_bytes() {
+        b"water" if opacity > 0.8 => material.set_number(c"opacity", 0.7),
+        b"transparent" if opacity > 0.8 => material.set_number(c"opacity", 0.3),
+        b"translucent" if opacity > 0.95 => material.set_number(c"opacity", 0.75),
+        b"plastic" if roughness > 0.6 => material.set_number(c"roughness", 0.4),
+        b"metal" if roughness > 0.6 => material.set_number(c"roughness", 0.3),
+        _ => {}
     }
 }
 
-unsafe fn update_finish_fields(m: *mut Json) {
-    let edit: *mut Json = get(m, c"_edit".as_ptr().cast_mut());
-    let pat: *mut Json = material_pattern(m);
-    let tile: V = read_pair(
-        PlanRef::from_raw(m),
+fn update_finish_fields(library: PlanRef<'_>, mut material: PlanEdit<'_>) {
+    let definition = material.view();
+    let pattern = finish_pattern(definition);
+    let tile = read_pair(
+        definition,
         c"tile",
-        read_pair(
-            texture_generator(
-                PlanRef::from_raw(scene_library().data),
-                PlanRef::from_raw(m),
-            ),
-            c"tile",
-            v(48.0f64, 48.0f64),
-        ),
+        read_pair(texture_generator(library, definition), c"tile", v(48., 48.)),
     );
-    let offset0: V = read_pair(PlanRef::from_raw(m), c"offset", v(0.0f64, 0.0f64));
-    let shift: V = read_pair(PlanRef::from_raw(pat), c"offset", v(0.0f64, 0.0f64));
-    setnum(edit, c"width".as_ptr().cast_mut(), tile.x);
-    setnum(edit, c"height".as_ptr().cast_mut(), tile.y);
-    setnum(edit, c"x".as_ptr().cast_mut(), offset0.x);
-    setnum(edit, c"y".as_ptr().cast_mut(), offset0.y);
-    setnum(edit, c"patternX".as_ptr().cast_mut(), shift.x);
-    setnum(edit, c"patternY".as_ptr().cast_mut(), shift.y);
-    setbool(
-        edit,
-        c"automatic".as_ptr().cast_mut(),
-        get(m, c"pattern".as_ptr().cast_mut()).is_null(),
-    );
-    put(edit, c"pattern".as_ptr().cast_mut(), pat);
+    let offset = read_pair(definition, c"offset", v(0., 0.));
+    let shift = read_pair(pattern.view(), c"offset", v(0., 0.));
+    let automatic = !definition.has(c"pattern");
+    let mut edit = material.field(c"_edit");
+    set_finish_size(edit.reborrow(), tile);
+    edit.set_number(c"x", offset.x);
+    edit.set_number(c"y", offset.y);
+    edit.set_number(c"patternX", shift.x);
+    edit.set_number(c"patternY", shift.y);
+    edit.set_flag(c"automatic", automatic);
+    edit.replace(c"pattern", pattern);
 }
 
-unsafe fn place_finish(m: *mut Json, pos: V, mut angle: f64) {
-    if pos.x != 0.0 || pos.y != 0.0 {
-        pair_value(pos, PlanEdit::from_raw(m), c"offset");
+fn place_finish(mut item: PlanEdit<'_>, pos: V, angle: f64) {
+    if pos.x != 0. || pos.y != 0. {
+        pair_value(pos, item.reborrow(), c"offset");
     } else {
-        unset(m, c"offset".as_ptr().cast_mut());
+        item.unset(c"offset");
     }
-    angle = fmod(fmod(angle, 360.0f64) + 360.0f64, 360.0f64);
-    if angle != 0.0 {
-        setnum(m, c"angle".as_ptr().cast_mut(), angle);
+    let angle = fmod(fmod(angle, 360.) + 360., 360.);
+    if angle != 0. {
+        item.set_number(c"angle", angle);
     } else {
-        unset(m, c"angle".as_ptr().cast_mut());
+        item.unset(c"angle");
     }
 }
 
-// Apply one control change to the isolated dialog copy. All dependent values are
-// updated together, so switching pages, previewing and accepting see the same data.
+/// Store geometry by value. Assigning a property can replace the pattern
+/// or a parent object, so no path into the draft survives that assignment.
+struct FinishGeometry {
+    tile: V,
+    size: V,
+    offset: V,
+    origin: V,
+    angle: f64,
+    turn: f64,
+    sync: bool,
+}
 
-#[no_mangle]
-pub unsafe extern "C" fn change_finish(m: *mut Json, key: *mut i8, value: *mut Json) {
-    let edit: *mut Json = get(m, c"_edit".as_ptr().cast_mut());
-    let pat: *mut Json = get(edit, c"pattern".as_ptr().cast_mut());
-    let tile: V = v(
-        num(edit, c"width".as_ptr().cast_mut()),
-        num(edit, c"height".as_ptr().cast_mut()),
-    );
-    let size: V = v(
-        num(pat, c"width".as_ptr().cast_mut()),
-        num(pat, c"height".as_ptr().cast_mut()),
-    );
-    let offset0: V = v(
-        num(edit, c"x".as_ptr().cast_mut()),
-        num(edit, c"y".as_ptr().cast_mut()),
-    );
-    let origin: V = v(
-        num(edit, c"patternX".as_ptr().cast_mut()),
-        num(edit, c"patternY".as_ptr().cast_mut()),
-    );
-    let angle: f64 = num(m, c"angle".as_ptr().cast_mut());
-    let turn: f64 = num(pat, c"angle".as_ptr().cast_mut());
-    let sync: bool = (flag(m, c"patternSync".as_ptr().cast_mut()) as i32) != 0
-        && (*text(m, c"texture".as_ptr().cast_mut()) as i32) != 0;
-    let type_: bool = strcmp(key, c"_edit.pattern.type".as_ptr().cast_mut()) == 0
-        && !is(pat, c"type".as_ptr().cast_mut(), str(value));
-    assign_property(m, key, value);
-    if strcmp(key, c"texture".as_ptr().cast_mut()) == 0 {
-        init_texture(m, edit);
-    }
-    if strcmp(key, c"materialClass".as_ptr().cast_mut()) == 0 {
-        change_class(m);
-    }
-    if strcmp(key, c"color".as_ptr().cast_mut()) == 0 {
-        setbool(edit, c"touched".as_ptr().cast_mut(), true);
-    }
-    if strcmp(key, c"tint".as_ptr().cast_mut()) == 0 {
-        setbool(edit, c"blend".as_ptr().cast_mut(), true);
-    }
-    if strcmp(key, c"_edit.blend".as_ptr().cast_mut()) == 0 {
-        if (flag(edit, c"blend".as_ptr().cast_mut()) as i32) != 0
-            || strncmp(
-                text(m, c"texture".as_ptr().cast_mut()),
-                c"asset:".as_ptr().cast_mut(),
-                6usize,
-            ) == 0
-        {
-            setstr(
-                m,
-                c"tint".as_ptr().cast_mut(),
-                c"#ffffff".as_ptr().cast_mut(),
-            );
-        } else {
-            unset(m, c"tint".as_ptr().cast_mut());
+fn finish_dimensions(item: PlanRef<'_>) -> V {
+    v(item.num(c"width"), item.num(c"height"))
+}
+
+fn proportional_size(original: V, current: V, width: bool, minimum: f64) -> V {
+    let scale = if width {
+        current.x / fmax(minimum, original.x)
+    } else {
+        current.y / fmax(minimum, original.y)
+    };
+    mul(original, scale)
+}
+
+impl FinishGeometry {
+    fn read(material: PlanRef<'_>) -> Self {
+        let edit = material.field(c"_edit");
+        let pattern = edit.field(c"pattern");
+        Self {
+            tile: finish_dimensions(edit),
+            size: finish_dimensions(pattern),
+            offset: edit.xy(),
+            origin: v(edit.num(c"patternX"), edit.num(c"patternY")),
+            angle: material.num(c"angle"),
+            turn: pattern.num(c"angle"),
+            sync: material.flag(c"patternSync") && !material.text(c"texture").is_empty(),
         }
     }
-    if strcmp(key, c"_edit.useImage".as_ptr().cast_mut()) == 0
-        && (flag(edit, c"useImage".as_ptr().cast_mut()) as i32) != 0
-        && (valid_color(text(m, c"imageColor".as_ptr().cast_mut())) as i32) != 0
-    {
-        setstr(
-            m,
-            c"color".as_ptr().cast_mut(),
-            text(m, c"imageColor".as_ptr().cast_mut()),
-        );
-    }
-    if strcmp(key, c"_edit.automatic".as_ptr().cast_mut()) == 0 {
-        if flag(edit, c"automatic".as_ptr().cast_mut()) {
-            unset(m, c"pattern".as_ptr().cast_mut());
-        } else {
-            put(m, c"pattern".as_ptr().cast_mut(), copy(pat));
+
+    fn pattern(&self, mut material: PlanEdit<'_>, key: &CStr, change_type: bool) {
+        if change_type {
+            change_pattern_type(material.field(c"_edit").field(c"pattern"));
         }
-    } else if strncmp(key, c"_edit.pattern".as_ptr().cast_mut(), 13usize) == 0 {
-        if type_ {
-            change_pattern_type(pat);
-        }
-        if strcmp(key, c"_edit.pattern.width".as_ptr().cast_mut()) == 0
-            || strcmp(key, c"_edit.pattern.height".as_ptr().cast_mut()) == 0
-        {
-            let x: bool = strcmp(key, c"_edit.pattern.width".as_ptr().cast_mut()) == 0;
-            let mut cur: V = v(
-                num(pat, c"width".as_ptr().cast_mut()),
-                num(pat, c"height".as_ptr().cast_mut()),
-            );
-            if !pattern_height(pat) {
-                cur.x = {
-                    let value = if (x as i32) != 0 { cur.x } else { cur.y };
-                    cur.y = value;
-                    value
-                };
-            } else if flag(edit, c"retainPattern".as_ptr().cast_mut()) {
-                cur = mul(
-                    size,
-                    if (x as i32) != 0 {
-                        (cur.x / fmax(0.05f64, size.x))
-                    } else {
-                        (cur.y / fmax(0.05f64, size.y))
-                    },
-                );
+        if matches!(
+            key.to_bytes(),
+            b"_edit.pattern.width" | b"_edit.pattern.height"
+        ) {
+            let width = key == c"_edit.pattern.width";
+            let edit = material.view().field(c"_edit");
+            let pattern = edit.field(c"pattern");
+            let mut size = finish_dimensions(pattern);
+            if !pattern_height(pattern) {
+                let length = if width { size.x } else { size.y };
+                size = v(length, length);
+            } else if edit.flag(c"retainPattern") {
+                size = proportional_size(self.size, size, width, 0.05);
             }
-            cur = finish_size(cur, 0.05f64, 10000.0f64);
-            setnum(pat, c"width".as_ptr().cast_mut(), cur.x);
-            setnum(pat, c"height".as_ptr().cast_mut(), cur.y);
-            if sync {
+            size = finish_size(size, 0.05, 10000.);
+            set_finish_size(material.field(c"_edit").field(c"pattern"), size);
+            if self.sync {
+                let tile = v(
+                    self.tile.x * size.x / fmax(0.05, self.size.x),
+                    self.tile.y * size.y / fmax(0.05, self.size.y),
+                );
                 pair_value(
-                    finish_size(
-                        v(
-                            (tile.x * cur.x) / fmax(0.05f64, size.x),
-                            (tile.y * cur.y) / fmax(0.05f64, size.y),
-                        ),
-                        0.1f64,
-                        100000.0f64,
-                    ),
-                    PlanEdit::from_raw(m),
+                    finish_size(tile, 0.1, 100000.),
+                    material.reborrow(),
                     c"tile",
                 );
             }
         }
-        let next: V = v(
-            num(edit, c"patternX".as_ptr().cast_mut()),
-            num(edit, c"patternY".as_ptr().cast_mut()),
-        );
-        let next_turn: f64 = num(pat, c"angle".as_ptr().cast_mut());
-        if (sync as i32) != 0 && (dist(next, origin) > 0.0f64 || next_turn != turn) {
+        let edit = material.view().field(c"_edit");
+        let next = v(edit.num(c"patternX"), edit.num(c"patternY"));
+        let turn = edit.field(c"pattern").num(c"angle");
+        if self.sync && (dist(next, self.origin) > 0. || turn != self.turn) {
             place_finish(
-                m,
-                add(offset0, sub(next, origin)),
-                (angle + next_turn) - turn,
+                material.reborrow(),
+                add(self.offset, sub(next, self.origin)),
+                self.angle + turn - self.turn,
             );
         }
-        place_finish(pat, next, next_turn);
-        put(m, c"pattern".as_ptr().cast_mut(), copy(pat));
-    } else if strcmp(key, c"_edit.width".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"_edit.height".as_ptr().cast_mut()) == 0
-    {
-        let mut next: V = v(
-            num(edit, c"width".as_ptr().cast_mut()),
-            num(edit, c"height".as_ptr().cast_mut()),
-        );
-        if flag(edit, c"retain".as_ptr().cast_mut()) {
-            next = mul(
-                tile,
-                if strcmp(key, c"_edit.width".as_ptr().cast_mut()) == 0 {
-                    (next.x / fmax(0.1f64, tile.x))
-                } else {
-                    (next.y / fmax(0.1f64, tile.y))
-                },
-            );
+        place_finish(material.field(c"_edit").field(c"pattern"), next, turn);
+        if let Some(copy) = material.view().property(c"_edit.pattern").duplicate() {
+            material.replace(c"pattern", copy);
         }
-        next = finish_size(next, 0.1f64, 100000.0f64);
-        pair_value(next, PlanEdit::from_raw(m), c"tile");
-        if (sync as i32) != 0 && !get(m, c"pattern".as_ptr().cast_mut()).is_null() {
-            let sx: f64 = next.x / fmax(tile.x, 0.1f64);
-            let sy: f64 = if (pattern_height(pat) as i32) != 0 {
-                (next.y / fmax(tile.y, 0.1f64))
+    }
+
+    fn resize(&self, mut material: PlanEdit<'_>, width: bool) {
+        let edit = material.view().field(c"_edit");
+        let mut next = finish_dimensions(edit);
+        if edit.flag(c"retain") {
+            next = proportional_size(self.tile, next, width, 0.1);
+        }
+        next = finish_size(next, 0.1, 100000.);
+        pair_value(next, material.reborrow(), c"tile");
+        if self.sync && material.view().has(c"pattern") {
+            let sx = next.x / fmax(self.tile.x, 0.1);
+            let sy = if pattern_height(material.view().property(c"_edit.pattern")) {
+                next.y / fmax(self.tile.y, 0.1)
             } else {
                 sx
             };
-            let shape: V = finish_size(v(size.x * sx, size.y * sy), 0.05f64, 10000.0f64);
-            setnum(
-                get(m, c"pattern".as_ptr().cast_mut()),
-                c"width".as_ptr().cast_mut(),
-                shape.x,
-            );
-            setnum(
-                get(m, c"pattern".as_ptr().cast_mut()),
-                c"height".as_ptr().cast_mut(),
-                shape.y,
-            );
+            let size = finish_size(v(self.size.x * sx, self.size.y * sy), 0.05, 10000.);
+            set_finish_size(material.field(c"pattern"), size);
         }
-    } else if strcmp(key, c"angle".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"_edit.x".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"_edit.y".as_ptr().cast_mut()) == 0
-    {
-        let next: V = v(
-            num(edit, c"x".as_ptr().cast_mut()),
-            num(edit, c"y".as_ptr().cast_mut()),
-        );
-        let next_angle: f64 = num(m, c"angle".as_ptr().cast_mut());
-        if (sync as i32) != 0 && !get(m, c"pattern".as_ptr().cast_mut()).is_null() {
+    }
+
+    fn move_tile(&self, mut material: PlanEdit<'_>) {
+        let next = material.view().field(c"_edit").xy();
+        let angle = material.view().num(c"angle");
+        if self.sync && material.view().has(c"pattern") {
             place_finish(
-                get(m, c"pattern".as_ptr().cast_mut()),
-                add(origin, sub(next, offset0)),
-                (turn + next_angle) - angle,
+                material.field(c"pattern"),
+                add(self.origin, sub(next, self.offset)),
+                self.turn + angle - self.angle,
             );
         }
-        place_finish(m, next, next_angle);
+        place_finish(material, next, angle);
     }
-    if strcmp(key, c"texture".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"color".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"accent".as_ptr().cast_mut()) == 0
-    {
-        apply_colors(m);
+}
+
+impl FinishSources<'_> {
+    fn change(self, mut material: PlanEdit<'_>, key: &CStr, value: Option<json::Owned>) {
+        let before = FinishGeometry::read(material.view());
+        let change_type = key == c"_edit.pattern.type"
+            && !material
+                .view()
+                .property(c"_edit.pattern")
+                .is(c"type", value.as_ref().map_or(c"", |v| v.view().as_text()));
+        material.replace_property(key, value);
+        match key.to_bytes() {
+            b"texture" => self.init_texture(material.reborrow()),
+            b"materialClass" => change_class(material.reborrow()),
+            b"color" => material.field(c"_edit").set_flag(c"touched", true),
+            b"tint" => material.field(c"_edit").set_flag(c"blend", true),
+            b"_edit.blend" => {
+                if material.view().field(c"_edit").flag(c"blend")
+                    || picture_id(material.view()).is_some()
+                {
+                    material.set_text(c"tint", c"#ffffff");
+                } else {
+                    material.unset(c"tint");
+                }
+            }
+            b"_edit.useImage" => {
+                let color = material.view().text(c"imageColor");
+                if material.view().field(c"_edit").flag(c"useImage")
+                    && parse_color(color.to_bytes(), false).is_some()
+                {
+                    let color = color.to_owned();
+                    material.set_text(c"color", &color);
+                }
+            }
+            b"_edit.automatic" => {
+                let edit = material.view().field(c"_edit");
+                if edit.flag(c"automatic") {
+                    material.unset(c"pattern");
+                } else if let Some(pattern) = edit.field(c"pattern").duplicate() {
+                    material.replace(c"pattern", pattern);
+                }
+            }
+            name if name.starts_with(b"_edit.pattern") => {
+                before.pattern(material.reborrow(), key, change_type)
+            }
+            b"_edit.width" | b"_edit.height" => {
+                before.resize(material.reborrow(), key == c"_edit.width")
+            }
+            b"angle" | b"_edit.x" | b"_edit.y" => before.move_tile(material.reborrow()),
+            _ => {}
+        }
+        if matches!(key.to_bytes(), b"texture" | b"color" | b"accent") {
+            apply_colors(self.library, material.reborrow());
+        }
+        sanitize_material(material.reborrow());
+        update_finish_fields(self.library, material);
     }
-    sanitize_material(PlanEdit::from_raw(m));
-    update_finish_fields(m);
+}
+
+/// # Safety
+/// On the editor thread, the private working copy must not overlap the
+/// active plan, catalog or scene library.
+pub(crate) unsafe fn update_material_input(
+    work: PlanEdit<'_>,
+    key: &CStr,
+    value: Option<json::Owned>,
+) {
+    unsafe { with_finish_sources(|sources| sources.change(work, key, value)) };
+}
+
+/// # Safety
+/// The caller supplies an editable private material and a terminated path
+/// on the editor thread. A non-null value transfers one detached JSON root.
+#[no_mangle]
+pub unsafe extern "C" fn change_finish(m: *mut Json, key: *mut i8, value: *mut Json) {
+    let value = unsafe { json::Owned::take_root(value) };
+    if m.is_null() || key.is_null() || !on_editor_thread() {
+        return;
+    }
+    let key = unsafe { CStr::from_ptr(key) }.to_owned();
+    unsafe { update_material_input(PlanEdit::from_raw(m), &key, value) };
 }
 
 // Defaults mirror the selected generator. Leave absent parameters absent until
@@ -3032,7 +2892,12 @@ unsafe fn browse_finish(ctx: &mut FinishEdit<'_>) -> bool {
     setnum(asset, c"width".as_ptr().cast_mut(), tile.x);
     setnum(asset, c"height".as_ptr().cast_mut(), tile.y);
     setbool(edit, c"touched".as_ptr().cast_mut(), true);
-    update_finish_fields(work);
+    unsafe {
+        update_finish_fields(
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(work),
+        )
+    };
     return true;
 }
 
@@ -3126,9 +2991,8 @@ unsafe fn edit_finish(
     importing: bool,
     catalog: Option<&mut Option<json::Owned>>,
 ) -> bool {
-    let Some(mut options) = json::Owned::take_root(texture_options(draft)) else {
-        return false;
-    };
+    let mut options =
+        unsafe { with_finish_sources(|sources| sources.texture_options(PlanRef::from_raw(draft))) };
     let Some(mut working) = PlanRef::from_raw(draft).duplicate() else {
         return false;
     };
@@ -3160,7 +3024,12 @@ unsafe fn edit_finish(
     );
     setbool(edit, c"retain".as_ptr().cast_mut(), true);
     setbool(edit, c"retainPattern".as_ptr().cast_mut(), true);
-    update_finish_fields(work);
+    unsafe {
+        update_finish_fields(
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(work),
+        )
+    };
     let mut context: FinishEdit = FinishEdit {
         work: work,
         textures: textures,

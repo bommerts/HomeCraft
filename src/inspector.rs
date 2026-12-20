@@ -2274,8 +2274,15 @@ unsafe fn collect_fields(h: *mut c_void, state: &InspectorState) -> bool {
                     }
                 }
                 if state.options.material {
-                    change_finish(state.options.target, f.path, value.into_raw());
-                    if strcmp(f.path, c"texture".as_ptr().cast_mut()) == 0 {
+                    // The private material and owned field value are edited
+                    // before any page-list messages can run callbacks.
+                    let key = CStr::from_ptr(f.path);
+                    update_material_input(
+                        PlanEdit::from_raw(state.options.target),
+                        key,
+                        Some(value),
+                    );
+                    if key == c"texture" {
                         update_texture_fields(state);
                         page_list(h, state);
                     }
