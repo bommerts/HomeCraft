@@ -4595,7 +4595,7 @@ fn draw_sheet_grips(e: &SheetEditor, dc: &mut gdi::SavedDc, grips: &[V], highlig
 unsafe fn overlay(e: &SheetEditor, dc: &mut gdi::SavedDc) {
     let layout = e.layout.view();
     let page = e.page_view();
-    let highlight = unsafe { GetSysColor(13) };
+    let highlight = GetSysColor(13);
     if let Some(dotted) = gdi::Pen::dashed(true, highlight) {
         if let Some(mut pen) = dc.pen(&dotted) {
             pen.transparent();
@@ -5892,7 +5892,7 @@ pub unsafe extern "C" fn open_sheets(cmd: i32) {
             PlanRef::from_raw(plan()),
         )
     };
-    let Some(mut layout) = draft_layout(library, drawing) else {
+    let Some(layout) = draft_layout(library, drawing) else {
         unsafe {
             warning(
                 owner,

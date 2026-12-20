@@ -1254,7 +1254,7 @@ unsafe fn foundation_defaults(f: *mut Json) {
             hi: 120000.0f64,
         },
     ];
-    let mut flags: [*mut i8; 6] = [
+    let flags: [*mut i8; 6] = [
         c"auto".as_ptr().cast_mut(),
         c"built".as_ptr().cast_mut(),
         c"sillPlate".as_ptr().cast_mut(),
@@ -1321,7 +1321,7 @@ pub unsafe extern "C" fn normalize_foundation(p: *mut Json, old: bool) {
         setbool(f, c"auto".as_ptr().cast_mut(), automatic);
     }
     foundation_defaults(f);
-    let mut keys: [*mut i8; 2] = [c"slabs".as_ptr().cast_mut(), c"piers".as_ptr().cast_mut()];
+    let keys: [*mut i8; 2] = [c"slabs".as_ptr().cast_mut(), c"piers".as_ptr().cast_mut()];
     {
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {

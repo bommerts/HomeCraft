@@ -1813,7 +1813,7 @@ pub unsafe extern "C" fn selection_command(cmd: i32) -> bool {
                     notice(wide_ptr!("Select two or more objects."));
                     return true;
                 }
-                let mut names: [*mut i8; 8] = [
+                let names: [*mut i8; 8] = [
                     c"Align left edges".as_ptr().cast_mut(),
                     c"Align right edges".as_ptr().cast_mut(),
                     c"Align top edges".as_ptr().cast_mut(),

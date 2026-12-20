@@ -1778,8 +1778,7 @@ impl SavedDc {
     }
 
     pub(crate) fn window_colors(&self) -> (u32, u32) {
-        // SAFETY: both indices name process-independent system colors.
-        unsafe { (GetSysColor(8), GetSysColor(5)) }
+        (GetSysColor(8), GetSysColor(5))
     }
 
     pub(crate) fn text_at(&mut self, at: tagPOINT, ink: u32, text: &[u16]) -> bool {
@@ -1799,8 +1798,7 @@ impl SavedDc {
     }
 
     pub(crate) fn gray_text(&self) -> u32 {
-        // SAFETY: COLOR_GRAYTEXT has no other inputs or borrowed handles.
-        unsafe { GetSysColor(17) }
+        GetSysColor(17)
     }
 
     fn draw_window_text(&mut self, mut bounds: tagRECT, text: &[u16], layout: u32) {

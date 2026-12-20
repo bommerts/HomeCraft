@@ -206,7 +206,7 @@ fn windows_order(a: &[u8], b: &[u8], sort: bool) -> Option<Ordering> {
         &mut large[..]
     };
     let (left, right) = buffer.split_at_mut(a.len());
-    let mut decode = |s: &[u8], out: &mut [u16]| {
+    let decode = |s: &[u8], out: &mut [u16]| {
         let (n, room) = (s.len() as i32, out.len() as i32);
         let s = s.as_ptr().cast::<i8>().cast_mut();
         // SAFETY: both lengths describe live slices, and the text is only read.

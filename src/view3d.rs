@@ -2420,14 +2420,14 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
             0.0f64,
         );
     }
-    let mut light: [f32; 4] = [sky.key.x as f32, sky.key.y as f32, sky.key.z as f32, 0.0f32];
+    let light: [f32; 4] = [sky.key.x as f32, sky.key.y as f32, sky.key.z as f32, 0.0f32];
     let mut gain: f64 = if (flag(options, c"shadingContrast".as_ptr().cast_mut()) as i32) != 0 {
         0.72f64
     } else {
         0.46f64
     };
     gain *= sky.intensity / 2.6f64;
-    let mut power: [f32; 4] = [
+    let power: [f32; 4] = [
         (gain * sky.tint.x) as f32,
         (gain * sky.tint.y * 0.97f64) as f32,
         (gain * sky.tint.z * 0.95f64) as f32,
@@ -2445,7 +2445,7 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
     if mode == LINE_MODE || mode == R_HAND {
         ambient = 0.77f64;
     }
-    let mut fill: [f32; 4] = [
+    let fill: [f32; 4] = [
         ambient as f32,
         ambient as f32,
         (ambient + 0.015f64) as f32,

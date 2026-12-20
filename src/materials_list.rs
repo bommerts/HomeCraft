@@ -4913,7 +4913,7 @@ pub unsafe fn route_materials_input(mut message: tagMSG) -> bool {
             unsafe { active.finish(key) }
             return true;
         }
-        if unsafe { GetKeyState(17) < 0 && !alt_graph() } {
+        if (GetKeyState(17) < 0 && !alt_graph()) {
             match key {
                 65 if !combo => {
                     host.update(|e| {
@@ -5584,7 +5584,7 @@ unsafe fn locate_cost(window: DialogWindow<'_>, e: &ListEditor) {
         return;
     }
     unsafe { show_view(PLAN_VIEW) };
-    if !still_current() || !unsafe { workspace_active() }.is_null() {
+    if !still_current() || !workspace_active().is_null() {
         return;
     }
     if floor != app().level.get() {

@@ -2198,7 +2198,7 @@ unsafe fn cad_dialog(o: *mut Json) {
                     text(draft, c"_displayLayer".as_ptr().cast_mut()),
                 );
             }
-            let mut keys: [*mut i8; 8] = [
+            let keys: [*mut i8; 8] = [
                 c"first".as_ptr().cast_mut(),
                 c"last".as_ptr().cast_mut(),
                 c"_length".as_ptr().cast_mut(),

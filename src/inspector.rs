@@ -2987,14 +2987,14 @@ unsafe fn preview_controls(
         width - 41,
         100,
     );
-    let mut modes: [*mut u16; 4] = [
+    let modes: [*mut u16; 4] = [
         wide_ptr!("Standard"),
         wide_ptr!("Vector View"),
         wide_ptr!("Glass House"),
         wide_ptr!("Plan View"),
     ];
     if s.options.material {
-        let mut shapes: [*mut u16; 6] = [
+        let shapes: [*mut u16; 6] = [
             wide_ptr!("Teapot"),
             wide_ptr!("Sphere"),
             wide_ptr!("Cube"),
@@ -3193,7 +3193,7 @@ unsafe fn setup_preview(h: *mut c_void, s: &InspectorState) {
 }
 
 unsafe fn place_preview(h: *mut c_void, s: &InspectorState, dx: i32, dy: i32) {
-    let mut c = s.columns.get();
+    let c = s.columns.get();
     let small: bool = c.compact;
     let x: i32 = if (small as i32) != 0 { 8 } else { 439 };
     let y: i32 = if (small as i32) != 0 { 103 } else { 8 };
@@ -4084,17 +4084,16 @@ pub unsafe extern "C" fn inspect_settings(options: *mut Inspector) -> bool {
     let editor = app();
     let preview = editor.spec_edit.get();
     let _restore = TemporaryCell::new(&editor.spec_edit, false);
-    let schema =
-        if !ui.material && ui.diagram.is_none() && preview && unsafe { selection_count() } != 0 {
-            if ui.preview_fields.is_null() {
-                // SAFETY: the current editor owns the active selection.
-                Some(unsafe { selected_fields() })
-            } else {
-                unsafe { PlanRef::from_raw(ui.preview_fields) }.duplicate()
-            }
+    let schema = if !ui.material && ui.diagram.is_none() && preview && selection_count() != 0 {
+        if ui.preview_fields.is_null() {
+            // SAFETY: the current editor owns the active selection.
+            Some(unsafe { selected_fields() })
         } else {
-            None
-        };
+            unsafe { PlanRef::from_raw(ui.preview_fields) }.duplicate()
+        }
+    } else {
+        None
+    };
     // SAFETY: every fixed path is non-null and terminated by the caller.
     let descriptions = fields
         .into_iter()

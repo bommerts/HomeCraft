@@ -251,7 +251,7 @@ struct Spheres {
 
 static SPHERES: LazyLock<Spheres> = LazyLock::new(|| {
     let t: f64 = (1.0f64 + sqrt(5.0f64)) / 2.0f64;
-    let mut p: [V3; 12] = [
+    let p: [V3; 12] = [
         V3 {
             x: -1i32 as f64,
             y: t,
@@ -2446,7 +2446,7 @@ pub unsafe extern "C" fn plant_model(s: *mut Scene, o: *mut Json, def: *mut Json
             );
     }
     let m = plant_mesh(key, PlanRef::from_raw(sp));
-    let mut slots: [*mut i8; 3] = [
+    let slots: [*mut i8; 3] = [
         c"trunk".as_ptr().cast_mut(),
         if (fall as i32) != 0 {
             c"fall".as_ptr().cast_mut()

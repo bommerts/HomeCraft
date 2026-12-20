@@ -12790,8 +12790,8 @@ pub(crate) unsafe fn route_browser_key(event: tagMSG) -> bool {
         let key = BrowserKey {
             code: event.wParam,
             focus: browser.control(event.hwnd),
-            ctrl: unsafe { GetKeyState(17) } < 0,
-            shift: unsafe { GetKeyState(16) } < 0,
+            ctrl: GetKeyState(17) < 0,
+            shift: GetKeyState(16) < 0,
             repeat: event.lParam & (1 << 30) != 0,
         };
         let input = BrowserInput {

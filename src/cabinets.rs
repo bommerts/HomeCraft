@@ -1053,7 +1053,7 @@ pub unsafe extern "C" fn cabinet_fit(
                         continue 'cycle3;
                     }
                 }
-                let mut shift: [f64; 2] = [b.left - c.width * 0.5f64, b.right + c.width * 0.5f64];
+                let shift: [f64; 2] = [b.left - c.width * 0.5f64, b.right + c.width * 0.5f64];
                 {
                     let mut k: i32 = 0;
                     'cycle4: while k < 2 {
@@ -1176,7 +1176,7 @@ pub unsafe extern "C" fn cabinet_fit(
                         continue 'cycle6;
                     }
                 }
-                let mut options: [f64; 2] = [
+                let options: [f64; 2] = [
                     if (b.wall as i32) != 0 {
                         (b.front + c.depth * 0.5f64)
                     } else {
@@ -1524,7 +1524,7 @@ unsafe fn migrate_cabinet_settings(p: *mut Json) {
         unset(settings(p), c"cabinets".as_ptr().cast_mut());
         return;
     }
-    let mut families: [*mut i8; 3] = [
+    let families: [*mut i8; 3] = [
         c"base".as_ptr().cast_mut(),
         c"wall".as_ptr().cast_mut(),
         c"tall".as_ptr().cast_mut(),
@@ -1535,7 +1535,7 @@ unsafe fn migrate_cabinet_settings(p: *mut Json) {
         pub key: *mut i8,
         pub families: u32,
     }
-    let mut legacy: [CabinetsRecord615; 8] = [
+    let legacy: [CabinetsRecord615; 8] = [
         CabinetsRecord615 {
             key: c"doorStyle".as_ptr().cast_mut(),
             families: 7u32,
@@ -1655,7 +1655,7 @@ pub unsafe extern "C" fn normalize_cabinets(p: *mut Json) {
             i += 1;
         }
     }
-    let mut groups: [*mut i8; 2] = [
+    let groups: [*mut i8; 2] = [
         c"countertops".as_ptr().cast_mut(),
         c"backsplashes".as_ptr().cast_mut(),
     ];
@@ -2212,7 +2212,7 @@ pub unsafe extern "C" fn cabinet_faces(
         || strcmp(c.type_, c"wall-corner".as_ptr().cast_mut()) == 0
         || strcmp(c.type_, c"end".as_ptr().cast_mut()) == 0
     {
-        let mut fp: Footprint = cabinet_outline(c, false);
+        let fp: Footprint = cabinet_outline(c, false);
         let mirrored: bool = cross(c.u, c.d) < 0.0f64;
         {
             let mut e: i32 = 0;
@@ -2505,7 +2505,7 @@ pub unsafe extern "C" fn cabinet_faces(
     }
     let sides: *mut Json = get(c.props, c"sides".as_ptr().cast_mut());
     if !sides.is_null() && (editable_front(c) as i32) != 0 {
-        let mut keys: [*mut i8; 3] = [
+        let keys: [*mut i8; 3] = [
             c"back".as_ptr().cast_mut(),
             c"left".as_ptr().cast_mut(),
             c"right".as_ptr().cast_mut(),
@@ -2514,8 +2514,8 @@ pub unsafe extern "C" fn cabinet_faces(
         let backR: V = cabinet_xy(c, w, (-d) + c.seat);
         let left: V = cabinet_xy(c, -w, d);
         let right: V = cabinet_xy(c, w, d);
-        let mut starts: [V; 3] = [backR, backL, right];
-        let mut ends: [V; 3] = [backL, left, backR];
+        let starts: [V; 3] = [backR, backL, right];
+        let ends: [V; 3] = [backL, left, backR];
         let front: i32 = f.n;
         let ends_visible: CabinetEnds = exposed_ends(p, c);
         {
@@ -3836,7 +3836,7 @@ unsafe fn set_common_value(p: *mut Json, o: *mut Json, key: *mut i8, value: *mut
 unsafe fn copy_cabinet_style(p: *mut Json, src: *mut Json) {
     let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
     let style: *mut Json = get(src, c"props".as_ptr().cast_mut());
-    let mut keys: [*mut i8; 6] = [
+    let keys: [*mut i8; 6] = [
         c"doorStyle".as_ptr().cast_mut(),
         c"drawerStyle".as_ptr().cast_mut(),
         c"hardware".as_ptr().cast_mut(),
@@ -3946,7 +3946,7 @@ unsafe fn run_members(p: *mut Json, o: *mut Json) -> *mut Json {
 }
 
 unsafe fn apply_cabinet_options(p: *mut Json, old: Cabinet, draft: *mut Json) {
-    let mut run_keys: [*mut i8; 6] = [
+    let run_keys: [*mut i8; 6] = [
         c"counterThickness".as_ptr().cast_mut(),
         c"counterEdge".as_ptr().cast_mut(),
         c"backsplash".as_ptr().cast_mut(),
@@ -4010,8 +4010,8 @@ unsafe fn apply_cabinet_options(p: *mut Json, old: Cabinet, draft: *mut Json) {
             }
         }
     }
-    let mut sizes: [*mut i8; 2] = [c"width".as_ptr().cast_mut(), c"height".as_ptr().cast_mut()];
-    let mut fields: [*mut i8; 2] = [
+    let sizes: [*mut i8; 2] = [c"width".as_ptr().cast_mut(), c"height".as_ptr().cast_mut()];
+    let fields: [*mut i8; 2] = [
         c"_width".as_ptr().cast_mut(),
         c"_height".as_ptr().cast_mut(),
     ];
@@ -4084,7 +4084,7 @@ unsafe fn apply_cabinet_options(p: *mut Json, old: Cabinet, draft: *mut Json) {
     }
     if !get(props, c"sides".as_ptr().cast_mut()).is_null() {
         let panels: *mut Json = get(own_props, c"sides".as_ptr().cast_mut());
-        let mut keys: [*mut i8; 3] = [
+        let keys: [*mut i8; 3] = [
             c"left".as_ptr().cast_mut(),
             c"right".as_ptr().cast_mut(),
             c"back".as_ptr().cast_mut(),
@@ -4152,7 +4152,7 @@ unsafe fn apply_cabinet_options(p: *mut Json, old: Cabinet, draft: *mut Json) {
             c"overhangSides".as_ptr().cast_mut(),
             OBJECT,
         );
-        let mut keys: [*mut i8; 4] = [
+        let keys: [*mut i8; 4] = [
             c"left".as_ptr().cast_mut(),
             c"right".as_ptr().cast_mut(),
             c"back".as_ptr().cast_mut(),
@@ -4849,7 +4849,7 @@ unsafe fn face_option(
     current: *mut i8,
     label: *mut u16,
 ) -> bool {
-    let mut f: Setting = Setting {
+    let f: Setting = Setting {
         options: options,
         ..Default::default()
     };
@@ -4953,7 +4953,7 @@ unsafe fn face_enable(d: *mut FaceEditor) {
             c"appliance".as_ptr().cast_mut(),
         );
     let cells: f64 = clamp(number(r, c"n".as_ptr().cast_mut(), 1.0f64), 1.0f64, 6.0f64);
-    let mut enabled: [bool; 9] = [
+    let enabled: [bool; 9] = [
         ((can as i32) != 0 && n < 32),
         (can as i32) != 0 && n > 1,
         (can as i32) != 0 && k > 0,
@@ -5427,7 +5427,7 @@ unsafe fn face_finish(d: *mut FaceEditor) {
     if (*d).side == 0 || !(*d).editable || sel < 0 {
         return;
     }
-    let mut f: Setting = Setting { options: c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel".as_ptr().cast_mut(), ..Default::default() };
+    let f: Setting = Setting { options: c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel".as_ptr().cast_mut(), ..Default::default() };
     let mut label: [u16; 256] = [0; 256];
     let mut value: [i8; 512] = [0; 512];
     if !Choices::for_setting(&f).write(sel, &mut value, &mut label) {
@@ -5756,7 +5756,7 @@ unsafe extern "C" fn face_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
             lp,
         );
         (*d).layout = dialog_layout(h, &anchors);
-        let mut titles: [*mut u16; 4] = [
+        let titles: [*mut u16; 4] = [
             wide_ptr!("Front"),
             wide_ptr!("Back"),
             wide_ptr!("Left"),

@@ -937,8 +937,7 @@ unsafe fn paint_room_section(view: &SpecPreview, dc: *mut c_void, r: tagRECT) ->
     let colors = ui_colors();
     let (mut background, mut ink, mut mark) = (colors.field, colors.text, colors.accent);
     if background == ink {
-        // SAFETY: these are process-owned system colors.
-        (background, ink, mark) = unsafe { (GetSysColor(5), GetSysColor(8), GetSysColor(13)) };
+        (background, ink, mark) = (GetSysColor(5), GetSysColor(8), GetSysColor(13));
     }
     if view.monochrome {
         background = grayscale(background);

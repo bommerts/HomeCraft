@@ -1121,7 +1121,7 @@ unsafe fn layer_props(mode: i32) {
             mode == LAYER_PAINT,
         )
     };
-    let choice = if mode == LAYER_PAINT && unsafe { panel_visible(P_PROPERTIES) } && current > 0 {
+    let choice = if mode == LAYER_PAINT && panel_visible(P_PROPERTIES) && current > 0 {
         current
     } else {
         let title: &[u16] = if mode == LAYER_PAINT {

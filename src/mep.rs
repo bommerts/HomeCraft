@@ -896,7 +896,7 @@ unsafe fn rectangular_leg(s: *mut Scene, a: V3, b: V3, side: V3, w: f64, h: f64,
     x = times(x, w * 0.5f64);
     let v0: V3 = plus(x, y);
     let v1: V3 = plus(x, times(y, -1i32 as f64));
-    let mut shift: [V3; 4] = [v0, v1, times(v0, -1i32 as f64), times(v1, -1i32 as f64)];
+    let shift: [V3; 4] = [v0, v1, times(v0, -1i32 as f64), times(v1, -1i32 as f64)];
     let mut lo: [V3; 4] = [V3::default(); 4];
     let mut hi: [V3; 4] = [V3::default(); 4];
     {

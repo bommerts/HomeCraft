@@ -4942,7 +4942,7 @@ pub unsafe extern "C" fn molding_click(pos: V) -> bool {
     if app().variant.get() != MOLD_REPLACE {
         return false;
     }
-    let choose = unsafe { keydown(16) };
+    let choose = keydown(16);
     let line = unsafe { pick_molding(pos) };
     let next = unsafe {
         let source = MoldingSource::new(

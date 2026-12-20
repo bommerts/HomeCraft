@@ -5954,7 +5954,7 @@ impl RoomTypePanel {
                 }) if row >= 0 => 1,
                 Some(ReportEvent::Key(46)) => 14,
                 Some(ReportEvent::Key(113)) => 18,
-                Some(ReportEvent::Key(65)) if unsafe { GetKeyState(17) } < 0 => 16,
+                Some(ReportEvent::Key(65)) if GetKeyState(17) < 0 => 16,
                 _ => return 0,
             },
             273 => i32::from(wp as u16),

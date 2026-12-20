@@ -1140,7 +1140,7 @@ impl DefaultTree {
                 1
             }) != 0;
         }
-        if msg == 256 && wp == 70 && unsafe { GetKeyState(17) } < 0 {
+        if msg == 256 && wp == 70 && GetKeyState(17) < 0 {
             window.focus_edit(SEARCH_ID, true);
             return true;
         }
@@ -1196,8 +1196,7 @@ impl DefaultTree {
                 };
                 if header.code as i32 == -451 {
                     if tree.selected() == Some(TreeNode(node as i64)) {
-                        // SAFETY: read the command's current keyboard modifiers.
-                        let (ctrl, shift) = unsafe { (GetKeyState(17) < 0, GetKeyState(16) < 0) };
+                        let (ctrl, shift) = (GetKeyState(17) < 0, GetKeyState(16) < 0);
                         self.select(window, index, ctrl, shift);
                     }
                 } else {

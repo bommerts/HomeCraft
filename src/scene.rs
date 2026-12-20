@@ -4437,14 +4437,14 @@ unsafe fn deck_model(s: *mut Scene, mut d: Deck) {
 unsafe fn extras(s: *mut Scene, l: *mut Json, f: *mut Faces) {
     let p: *mut Json = (*s).plan;
     let base: f64 = num(l, c"elevation".as_ptr().cast_mut());
-    let mut sets: [*mut i8; 5] = [
+    let sets: [*mut i8; 5] = [
         c"roofPlanes".as_ptr().cast_mut(),
         c"decks".as_ptr().cast_mut(),
         c"beams".as_ptr().cast_mut(),
         c"mepRuns".as_ptr().cast_mut(),
         c"stairs".as_ptr().cast_mut(),
     ];
-    let mut layers: [*mut i8; 5] = [
+    let layers: [*mut i8; 5] = [
         c"roof".as_ptr().cast_mut(),
         c"decks".as_ptr().cast_mut(),
         c"beams".as_ptr().cast_mut(),
@@ -7513,7 +7513,7 @@ pub unsafe extern "C" fn scene_build(s: *mut Scene) {
                     let mut j: i32 = 0;
                     'cycle5: while j < count(walls) {
                         {
-                            let mut w: *mut Json = at(walls, j);
+                            let w: *mut Json = at(walls, j);
                             if is(
                                 w,
                                 c"kind".as_ptr().cast_mut(),

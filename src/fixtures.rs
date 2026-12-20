@@ -920,7 +920,7 @@ pub unsafe extern "C" fn fixture_command(cmd: i32) -> bool {
             }
             FX_LAND => {
                 let lib = unsafe { PlanRef::from_raw(scene_library().data) };
-                let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+                let drawing = unsafe { PlanEdit::from_raw(plan()) };
                 let landing = drawing
                     .view()
                     .field(c"objects")
@@ -1707,7 +1707,7 @@ unsafe fn shelf_model(s: *mut Scene, o: *mut Json, base: f64) {
         }
     }
     let step: f64 = (c.height - thick) / ((n + 1) as f64);
-    let mut slots: [*mut i8; 3] = [
+    let slots: [*mut i8; 3] = [
         c"books".as_ptr().cast_mut(),
         c"books2".as_ptr().cast_mut(),
         c"books3".as_ptr().cast_mut(),

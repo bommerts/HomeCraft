@@ -2275,7 +2275,7 @@ unsafe fn cabinet_price(c: Cabinet) -> f64 {
 }
 
 unsafe fn counter_price(mat: *mut i8) -> f64 {
-    let mut codes: [*mut i8; 9] = [
+    let codes: [*mut i8; 9] = [
         c"counter-quartz-white".as_ptr().cast_mut(),
         c"counter-quartz-gray".as_ptr().cast_mut(),
         c"counter-granite-black".as_ptr().cast_mut(),
@@ -2286,7 +2286,7 @@ unsafe fn counter_price(mat: *mut i8) -> f64 {
         c"counter-concrete".as_ptr().cast_mut(),
         c"counter-soapstone".as_ptr().cast_mut(),
     ];
-    let mut price: [f64; 9] = [
+    let price: [f64; 9] = [
         75.0f64, 75.0f64, 62.0f64, 58.0f64, 95.0f64, 48.0f64, 28.0f64, 85.0f64, 90.0f64,
     ];
     {
@@ -3816,7 +3816,7 @@ unsafe fn run_cost(p: *mut Json, rows: *mut Json, o: *mut Json, tees: i32) {
 }
 
 unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
-    let mut groups: [*mut i8; 7] = [
+    let groups: [*mut i8; 7] = [
         c"objects".as_ptr().cast_mut(),
         c"roofPlanes".as_ptr().cast_mut(),
         c"stairs".as_ptr().cast_mut(),
@@ -4099,7 +4099,7 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
                                         let plies: f64 = num(o, c"plies".as_ptr().cast_mut());
                                         let beam = PlanRef::from_raw(o);
                                         let size = nominal_beam_size(beam);
-                                        let mut price: [f64; 5] =
+                                        let price: [f64; 5] =
                                             [0.7f64, 1.05f64, 1.35f64, 1.75f64, 2.4f64];
                                         if size != 0 {
                                             snprintf(

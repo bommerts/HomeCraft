@@ -69,7 +69,7 @@ unsafe fn nav_spin(speed: f64) {
     {
         return;
     }
-    app().nav_time.set(unsafe { GetTickCount64() });
+    app().nav_time.set(GetTickCount64());
     if !app().main.get().is_null() {
         let Some(timer) = NavigationTimer::start(2) else {
             return;

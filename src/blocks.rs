@@ -491,7 +491,7 @@ unsafe fn expand_blocks(
     interactive: bool,
 ) -> Result<(), ExpansionError> {
     let lib = unsafe { PlanRef::from_raw(scene_library().data) };
-    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let drawing = unsafe { PlanEdit::from_raw(plan()) };
     let changes = BlockExpansion::prepare(lib, drawing.view(), selection, interactive)?;
     let added = changes.apply(lib, drawing);
     // SAFETY: selection updates only write editor cells. All new rows are

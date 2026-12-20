@@ -196,7 +196,7 @@ unsafe fn menu_glyph(menus: &Menus, index: i32) -> Option<Rc<OwnedBitmap>> {
         return Some(Rc::clone(bitmap));
     }
     // Windows supplies the menu background independently of the canvas theme.
-    let [r, g, b, _] = unsafe { GetSysColor(4) }.to_le_bytes();
+    let [r, g, b, _] = GetSysColor(4).to_le_bytes();
     let dark = u32::from(r) + 2 * u32::from(g) + u32::from(b) < 512;
     let px = menus.px.get();
     // SAFETY: indices and icon sheet dimensions are checked before copying.

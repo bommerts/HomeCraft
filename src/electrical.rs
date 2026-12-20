@@ -2072,7 +2072,7 @@ unsafe fn delete_floor_wiring() {
     if WiringDeletion::read(current.view(), level).as_ref() != Some(&request) {
         return;
     }
-    unsafe { reset_wiring() };
+    reset_wiring();
     compact_connections(current, &request.keep, true);
     unsafe { changed(true) };
 }
@@ -2670,7 +2670,7 @@ pub unsafe extern "C" fn electrical_command(cmd: i32) -> bool {
                             ok = electrical_set_default(p, o, exterior_device(o));
                         }
                     } else {
-                        let mut plan = PlanEdit::from_raw(p);
+                        let plan = PlanEdit::from_raw(p);
                         if let Some(index) = plan.view().field(c"objects").child_index(o) {
                             ok |= convert_outlet(
                                 PlanRef::from_raw(scene_library().data),
@@ -2812,7 +2812,7 @@ mod circuit_tests {
         let line = shape.trimmed();
         assert_eq!(line.len(), 20);
         assert_eq!((line[0].x, line[19].x), (2.0, 21.0));
-        let mut curve = wire_path(a, b, 2.0);
+        let curve = wire_path(a, b, 2.0);
         assert_eq!(curve[12].y, 24.0);
         assert_eq!(visible_samples(&curve, [a, b], [100., 100.]), 0..25);
         assert_eq!((curve[0].x, curve[24].x), (0.0, 24.0));

@@ -4125,7 +4125,7 @@ pub unsafe extern "C" fn settings_action(cmd: i32) -> bool {
         pub key: *mut i8,
         pub initial: bool,
     }
-    let mut toggles: [SettingsRecord1165; 11] = [
+    let toggles: [SettingsRecord1165; 11] = [
         SettingsRecord1165 {
             cmd: GRID,
             key: c"showGrid".as_ptr().cast_mut(),

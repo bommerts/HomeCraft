@@ -57,7 +57,7 @@ fn closest_edge(pts: PlanRef<'_>, closed: bool, p: V) -> Option<(i32, V)> {
 }
 
 unsafe fn clear_shape(o: *mut Json) {
-    let mut keys: [*mut i8; 12] = [
+    let keys: [*mut i8; 12] = [
         c"r".as_ptr().cast_mut(),
         c"rx".as_ptr().cast_mut(),
         c"ry".as_ptr().cast_mut(),
@@ -92,7 +92,7 @@ unsafe fn piece(
         c"cadShapes".as_ptr().cast_mut(),
         text(src, c"levelId".as_ptr().cast_mut()),
     );
-    let mut keys: [*mut i8; 8] = [
+    let keys: [*mut i8; 8] = [
         c"color".as_ptr().cast_mut(),
         c"weight".as_ptr().cast_mut(),
         c"dash".as_ptr().cast_mut(),

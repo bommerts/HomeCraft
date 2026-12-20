@@ -1212,7 +1212,7 @@ pub unsafe extern "C" fn walk_play(walk: *mut Json, repeating: bool, speed: f64)
             camera.set_text(c"name", &name);
             camera.set_flag(c"playback", true);
         }
-        let now = unsafe { GetTickCount64() };
+        let now = GetTickCount64();
         play.now = now;
         let timer = if app().main.get().is_null() {
             None

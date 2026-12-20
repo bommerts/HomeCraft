@@ -1646,7 +1646,7 @@ unsafe fn model_pick(x: i32, y: i32, select_member: bool) -> Option<PaintHit> {
         return None;
     }
     let mut camera = unsafe { captured_camera() };
-    let mut options = unsafe { active_render_settings() };
+    let options = unsafe { active_render_settings() };
     unsafe { apply_display_slices(options.view(), camera.edit()) };
     let ortho = camera.view().is(c"kind", c"orthographic");
     let walk = view == WALK_VIEW;
@@ -3539,8 +3539,7 @@ impl PathForm {
                 let Some((start, offset)) = self.playing else {
                     return 0;
                 };
-                let time =
-                    offset + unsafe { GetTickCount64() }.saturating_sub(start) as f64 * 0.001;
+                let time = offset + GetTickCount64().saturating_sub(start) as f64 * 0.001;
                 self.seek(window, time);
                 if time >= self.duration() {
                     self.pause(window);
@@ -3598,7 +3597,7 @@ impl PathForm {
                             if self.elapsed >= self.duration() {
                                 self.seek(window, 0.);
                             }
-                            self.playing = Some((unsafe { GetTickCount64() }, self.elapsed));
+                            self.playing = Some((GetTickCount64(), self.elapsed));
                             window.child_text(17, wide_str!("Pause"));
                         }
                     }

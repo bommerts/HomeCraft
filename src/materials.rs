@@ -4662,7 +4662,7 @@ impl FinishManager {
                     unsafe { self.buttons(window, list) };
                 }
                 Some(ReportEvent::Key(46)) => unsafe { self.action(window, list, 17) },
-                Some(ReportEvent::Key(65)) if unsafe { keydown(17) } => {
+                Some(ReportEvent::Key(65)) if keydown(17) => {
                     list.mark_all(true);
                     unsafe { self.buttons(window, list) };
                 }

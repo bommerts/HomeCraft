@@ -3389,9 +3389,7 @@ unsafe fn reset_views(book: &Windows) -> bool {
             ReleaseCapture();
         }
     }
-    unsafe {
-        section_reset();
-    }
+    section_reset();
     for slot in 0..book.entries.len() {
         unsafe {
             release_view(slot as i32);

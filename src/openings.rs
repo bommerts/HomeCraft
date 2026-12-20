@@ -439,7 +439,7 @@ unsafe fn validate_options(o: *mut Json) {
             i += 1;
         }
     }
-    let mut bool_keys: [*mut i8; 12] = [
+    let bool_keys: [*mut i8; 12] = [
         c"garageWindows".as_ptr().cast_mut(),
         c"reverseSides".as_ptr().cast_mut(),
         c"showOpen2d".as_ptr().cast_mut(),
@@ -465,7 +465,7 @@ unsafe fn validate_options(o: *mut Json) {
             i += 1;
         }
     }
-    let mut groups: [*mut i8; 5] = [
+    let groups: [*mut i8; 5] = [
         c"arch".as_ptr().cast_mut(),
         c"casing".as_ptr().cast_mut(),
         c"lintel".as_ptr().cast_mut(),
@@ -680,7 +680,7 @@ pub unsafe extern "C" fn normalize_openings(p: *mut Json, loading: bool) {
                     );
                     let trim: *mut Json = get(mats, &raw mut k as *mut i8);
                     if !trim.is_null() {
-                        let mut slots: [*mut i8; 2] =
+                        let slots: [*mut i8; 2] =
                             [c"casing".as_ptr().cast_mut(), c"frame".as_ptr().cast_mut()];
                         {
                             let mut j: i32 = 0;

@@ -262,7 +262,7 @@ unsafe fn gable_bumps(p: *mut Json, level: *mut Json, all: &mut Boundary) {
                 let up: V = perp(d);
                 let left: V = if dot(d, u) > 0.0f64 { a } else { b };
                 let right: V = if dot(d, u) > 0.0f64 { b } else { a };
-                let mut q: [V; 4] = [
+                let q: [V; 4] = [
                     add(left, mul(up, best)),
                     left,
                     right,
@@ -1264,7 +1264,7 @@ unsafe fn make_returns(d: *mut Draft, n: i32) {
                                 let mut k: i32 = 0;
                                 'cycle3: while (k < (if (hip as i32) != 0 { 2 } else { 1 })) {
                                     {
-                                        let mut corners: [V; 4] = [
+                                        let corners: [V; 4] = [
                                             if k != 0 { e } else { a },
                                             if k != 0 { b } else { c },
                                             if k != 0 { x } else { e },
@@ -1494,7 +1494,7 @@ unsafe fn collapse_bays(ring: *mut Border, mut n: i32, out: *mut Extension, nr: 
                                         continue 'cycle2;
                                     }
                                 }
-                                let mut q: [V; 4] = [
+                                let q: [V; 4] = [
                                     before.b,
                                     add(before.b, mul(outward, depth)),
                                     add(after.a, mul(outward, depth)),
@@ -2446,7 +2446,7 @@ pub unsafe extern "C" fn rebuild_roofs(p: *mut Json, style: *mut i8, fallback: *
                         continue 'cycle5;
                     }
                 }
-                let mut generated: [*mut i8; 3] = [
+                let generated: [*mut i8; 3] = [
                     c"clipWalls".as_ptr().cast_mut(),
                     c"cutouts".as_ptr().cast_mut(),
                     c"returnOf".as_ptr().cast_mut(),
@@ -3664,7 +3664,7 @@ unsafe extern "C" fn roof_example(
             (*e).draft = value;
             value
         };
-        let mut sets: [*mut i8; 9] = [
+        let sets: [*mut i8; 9] = [
             c"walls".as_ptr().cast_mut(),
             c"wallTypes".as_ptr().cast_mut(),
             c"roomTags".as_ptr().cast_mut(),
@@ -4079,7 +4079,7 @@ unsafe fn roof_readings(e: *mut RoofEdit, h: *mut c_void) {
         (atan(pitch / 12.0f64) * 180.0f64) / 3.141592653589793f64,
     );
     if !h.is_null() {
-        let mut names: [*mut i8; 6] = [
+        let names: [*mut i8; 6] = [
             c"_angle".as_ptr().cast_mut(),
             c"_perimeter".as_ptr().cast_mut(),
             c"_area".as_ptr().cast_mut(),
@@ -4105,7 +4105,7 @@ unsafe fn slope_values(e: *mut RoofEdit, h: *mut c_void, changes: *mut Json) {
     let base: f64 = num(o, c"baseHeight".as_ptr().cast_mut());
     let pitch: f64 = num(o, c"pitch".as_ptr().cast_mut());
     let t: f64 = num(o, c"thickness".as_ptr().cast_mut());
-    let mut values: [f64; 8] = [
+    let values: [f64; 8] = [
         pitch,
         base,
         base + (hi * pitch) / 12.0f64,
@@ -4302,7 +4302,7 @@ unsafe extern "C" fn roof_changed(h: *mut c_void, changes: *mut Json, context: *
     (*e).raise = raise;
     slope_values(e, h, changes);
     let geometry: *mut Json = put(changes, c"_roofGeometry".as_ptr().cast_mut(), node(OBJECT));
-    let mut paths: [*mut i8; 4] = [
+    let paths: [*mut i8; 4] = [
         c"baseHeight".as_ptr().cast_mut(),
         c"pitch".as_ptr().cast_mut(),
         c"thickness".as_ptr().cast_mut(),
@@ -4327,7 +4327,7 @@ unsafe fn apply_roof_options(plane: *mut Json, changes: *mut Json) {
     if flag(changes, c"reset".as_ptr().cast_mut()) {
         unset(plane, c"options".as_ptr().cast_mut());
     } else if !options.is_null() {
-        let mut names: [*mut i8; 8] = [
+        let names: [*mut i8; 8] = [
             c"soffit".as_ptr().cast_mut(),
             c"cut".as_ptr().cast_mut(),
             c"flushEave".as_ptr().cast_mut(),
@@ -4337,7 +4337,7 @@ unsafe fn apply_roof_options(plane: *mut Json, changes: *mut Json) {
             c"rafterTails".as_ptr().cast_mut(),
             c"ridgeCaps".as_ptr().cast_mut(),
         ];
-        let mut keys: [*mut i8; 8] = [
+        let keys: [*mut i8; 8] = [
             c"soffit".as_ptr().cast_mut(),
             c"roofCut".as_ptr().cast_mut(),
             c"roofFlushEave".as_ptr().cast_mut(),
@@ -5000,7 +5000,7 @@ unsafe fn dormer_dimensions(
         refresh_inspector_field(h, c"pitch".as_ptr().cast_mut());
     }
     if (*e).last_pitch != def {
-        let mut keys: [*mut i8; 2] = [
+        let keys: [*mut i8; 2] = [
             c"upperPitch".as_ptr().cast_mut(),
             c"inFromEave".as_ptr().cast_mut(),
         ];
@@ -5203,7 +5203,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
             );
         }
     }
-    let mut fields: [*mut i8; 3] = [
+    let fields: [*mut i8; 3] = [
         c"_walls".as_ptr().cast_mut(),
         c"_frame".as_ptr().cast_mut(),
         c"_glass".as_ptr().cast_mut(),
@@ -6206,7 +6206,7 @@ pub unsafe extern "C" fn roof_draft(a: V, b: V, plane: *mut *mut Json) -> *mut J
             pub lo: f64,
             pub hi: f64,
         }
-        let mut fields: [RoofsRecord2531; 8] = [
+        let fields: [RoofsRecord2531; 8] = [
             RoofsRecord2531 {
                 name: c"width".as_ptr().cast_mut(),
                 initial: 66.0f64,

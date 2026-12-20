@@ -1293,7 +1293,7 @@ pub unsafe extern "C" fn draw_railing(
         return null_mut();
     }
     let variant = if deck { DECK_RAIL } else { DRAW_RAILING };
-    let tool = (p == unsafe { plan() } && app().variant.get() == variant).then(WallTool::current);
+    let tool = (p == plan() && app().variant.get() == variant).then(WallTool::current);
     let level_id = unsafe { PlanRef::from_raw(level) }.id().to_owned();
     let (options, width) = railing_parameters(
         unsafe { PlanRef::from_raw(p) },

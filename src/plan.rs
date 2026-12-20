@@ -718,7 +718,7 @@ fn path_pen(ink: u32, width: i32, dash: i32, selected: bool) -> Option<Pen> {
 }
 
 unsafe fn segment(d: *mut Draw, a: V, b: V, ink: u32, width: i32) {
-    let mut q: [V; 2] = [a, b];
+    let q: [V; 2] = [a, b];
     path(d, &q, false, ink, 4294967295u32, width);
 }
 
@@ -2934,7 +2934,7 @@ unsafe fn dashed(d: *mut Draw, a: V, b: V, ink: u32) {
         return;
     }
     if let Some(writer) = (*d).writer.as_mut() {
-        let mut q: [V; 2] = [a, b];
+        let q: [V; 2] = [a, b];
         writer.path(vertex_prefix(&q, 2), false, ink, 4294967295u32, 1.0f64, 1);
         return;
     }
@@ -4033,7 +4033,7 @@ unsafe fn pitch_arrow(d: *mut Draw, arrow: &PitchArrow, ring: &[V], ink: u32) {
     let end: V = add(c, mul(u, span - 5.0f64));
     let base: V = sub(end, mul(u, 6.0f64));
     let side: V = mul(perp(u), 2.8f64);
-    let mut a: [V; 3] = [end, add(base, side), sub(base, side)];
+    let a: [V; 3] = [end, add(base, side), sub(base, side)];
     segment(d, add(c, mul(u, gap)), end, ink, 1);
     path(d, &a, true, ink, ink, 1);
 }
@@ -4191,7 +4191,7 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                 }
                 owner(d, o);
                 let pts: *mut Json = get(r, c"outline".as_ptr().cast_mut());
-                let mut q = points(pts);
+                let q = points(pts);
                 if (*d).dc.is_null() {
                     path(
                         d,
@@ -4241,7 +4241,7 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                     while j < count(holes) {
                         {
                             let loop_: *mut Json = at(holes, j);
-                            let mut cut = points(loop_);
+                            let cut = points(loop_);
                             path(
                                 d,
                                 vertex_prefix(&cut, count(loop_)),
@@ -6216,8 +6216,8 @@ unsafe fn locate_living(f: *mut Faces) {
                 i += 1;
             }
         }
-        let mut dx: [f64; 5] = [0.0f64, 48.0f64, -48i32 as f64, 96.0f64, -96i32 as f64];
-        let mut dy: [f64; 7] = [
+        let dx: [f64; 5] = [0.0f64, 48.0f64, -48i32 as f64, 96.0f64, -96i32 as f64];
+        let dy: [f64; 7] = [
             0.0f64,
             30.0f64,
             -30i32 as f64,
@@ -6514,7 +6514,7 @@ unsafe fn ceiling_arrow(d: *mut Draw, r: *mut Room, a: V, b: V, head: f64) {
     let u: V = unit(sub(b, a));
     let base: V = sub(b, mul(u, head));
     let side: V = mul(perp(u), head * 0.35f64);
-    let mut tri: [V; 3] = [b, add(base, side), sub(base, side)];
+    let tri: [V; 3] = [b, add(base, side), sub(base, side)];
     segment(d, a, base, rgb(7104347u32), 1);
     path(d, &tri, true, rgb(7104347u32), rgb(7104347u32), 1);
 }
@@ -6817,7 +6817,7 @@ unsafe fn draw_ceiling_slope(d: *mut Draw, q: *mut V, pitch: f64, c: u32) {
     let head: f64 = fmin(9.0f64, depth * 0.08f64);
     let base: V = sub(tip, mul(up, head));
     let wing: V = mul(n, head * 0.35f64);
-    let mut arrow: [V; 3] = [tip, add(base, wing), sub(base, wing)];
+    let arrow: [V; 3] = [tip, add(base, wing), sub(base, wing)];
     segment(d, a, base, c, 1);
     path(d, &arrow, true, c, c, 1);
     let mut label: [i8; 64] = [0; 64];
@@ -7455,7 +7455,7 @@ unsafe fn foundation_plan(d: *mut Draw) {
 unsafe fn arrow_head(d: *mut Draw, tip: V, dir: V, size: f64, ink: u32) {
     let back: V = sub(tip, mul(dir, size));
     let off: V = mul(perp(dir), size * 0.36f64);
-    let mut q: [V; 3] = [tip, add(back, off), sub(back, off)];
+    let q: [V; 3] = [tip, add(back, off), sub(back, off)];
     path(d, &q, true, ink, ink, 1);
 }
 
@@ -7933,7 +7933,7 @@ unsafe fn framing_plan(d: *mut Draw) {
 
 unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
     let c: Cabinet = cabinet(plan(), o);
-    let mut fp: Footprint = cabinet_outline(c, false);
+    let fp: Footprint = cabinet_outline(c, false);
     let ink: u32 =
         ((((73u8 as i32) | (((67u8 as u16) as i32) << 8)) as u32) | ((59u8 as u32) << 16));
     let fill: u32 = (if (c.wall as i32) != 0 {
@@ -8015,7 +8015,7 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
     let bowls = layout.as_slice();
     for &b in bowls {
         let pts: *mut Json = basin_outline(c, b, 0.0f64);
-        let mut q = points(pts);
+        let q = points(pts);
         path(
             d,
             vertex_prefix(&q, count(pts)),
@@ -8171,7 +8171,7 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
                             perp(unit(sub(b, a))),
                             sign * fmax(1.0f64, c.depth - 4.0f64) * 0.75f64,
                         );
-                        let mut drawer: [V; 4] = [a, b, add(b, reach), add(a, reach)];
+                        let drawer: [V; 4] = [a, b, add(b, reach), add(a, reach)];
                         path(d, &drawer, true, ink, 4294967295u32, 1);
                     }
                 }
@@ -8218,7 +8218,7 @@ unsafe fn kitchen_plan(d: *mut Draw) {
         let mut i: i32 = 0;
         'cycle1: while i < k.nf {
             {
-                let mut f: Filler = *k.fill.offset(i as isize);
+                let f: Filler = *k.fill.offset(i as isize);
                 if !object_visible(plan(), f.owner, c"cabinets".as_ptr().cast_mut(), false) {
                     {
                         i += 1;
@@ -8267,7 +8267,7 @@ unsafe fn kitchen_plan(d: *mut Draw) {
                         o
                     }),
                 );
-                let mut q = points((*t).outline);
+                let q = points((*t).outline);
                 let n: i32 = count((*t).outline);
                 path(
                     d,
@@ -8329,7 +8329,7 @@ unsafe fn kitchen_plan(d: *mut Draw) {
                 }
                 owner(d, o);
                 let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                let mut q = points(pts);
+                let q = points(pts);
                 path(
                     d,
                     vertex_prefix(&q, count(pts)),
@@ -8363,7 +8363,7 @@ unsafe fn kitchen_plan(d: *mut Draw) {
                     },
                 );
                 let shift: V = mul(sp.n, -sp.thickness);
-                let mut pts: [V; 4] = [sp.a, sp.b, add(sp.b, shift), add(sp.a, shift)];
+                let pts: [V; 4] = [sp.a, sp.b, add(sp.b, shift), add(sp.a, shift)];
                 path(
                     d,
                     &pts,
@@ -8752,7 +8752,7 @@ unsafe fn solar_plan(d: *mut Draw, shadows: bool) {
                                         continue 'cycle2;
                                     }
                                 }
-                                let mut q = points(loop_);
+                                let q = points(loop_);
                                 path(d, vertex_prefix(&q, n), true, shade, fill, 1);
                                 if let Some(writer) = (*d).writer.as_mut() {
                                     writer.pattern(
@@ -8816,7 +8816,7 @@ unsafe fn solar_plan(d: *mut Draw, shadows: bool) {
                 } else {
                     segment(d, a, foot, ink, 2);
                 }
-                let mut tip: [V; 3] = [head, add(foot, side), sub(foot, side)];
+                let tip: [V; 3] = [head, add(foot, side), sub(foot, side)];
                 path(d, &tip, true, ink, ink, 1);
                 disk_plan(d, a, size * 0.12f64, ink, ink, 1);
                 disk_plan(
@@ -10058,7 +10058,7 @@ impl PlanOutput {
             ..Default::default()
         };
         let mono = options.monochrome;
-        let root = unsafe { plan() };
+        let root = plan();
         let layer = options
             .selected(unsafe { PlanRef::from_raw(root) })
             .and_then(|replacement| {
@@ -10250,7 +10250,7 @@ fn sampling_overrides(users: PlanRef<'_>) -> json::Owned {
 pub(crate) unsafe fn sample_layer_styles(mut room_uses: PlanEdit<'_>) -> json::Owned {
     let mut samples = json::Owned::empty_object();
     let _guard = EditorGuard::enter();
-    let root = unsafe { plan() };
+    let root = plan();
     let drawing = unsafe { PlanRef::from_raw(root) };
     let floors = drawing.field(c"levels").count();
     let Some(index) = drawing
@@ -10875,7 +10875,7 @@ unsafe fn plan_axes(d: *mut Draw, base: V) {
                 let tip: V = add(base, mul(u, 40.0f64));
                 let a: V = sub(tip, mul(u, 7.0f64));
                 let n: V = mul(perp(u), 3.5f64);
-                let mut pts: [V; 3] = [tip, add(a, n), sub(a, n)];
+                let pts: [V; 3] = [tip, add(a, n), sub(a, n)];
                 segment(d, base, tip, ink, 2);
                 path(d, &pts, true, ink, ink, 1);
                 styled_caption(
@@ -10923,7 +10923,7 @@ pub unsafe extern "C" fn sheet_outline(dc: *mut c_void) {
         while i < 2 {
             {
                 let b: Bounds = if i != 0 { printable } else { outer };
-                let mut q: [V; 4] = [b.lo, v(b.hi.x, b.lo.y), b.hi, v(b.lo.x, b.hi.y)];
+                let q: [V; 4] = [b.lo, v(b.hi.x, b.lo.y), b.hi, v(b.lo.x, b.hi.y)];
                 d.dash = i;
                 path(
                     &raw mut d,
@@ -12618,7 +12618,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 || app().marquee.get() != 0
                 || app().edit_mode.get() == ZOOM_REGION)
         {
-            let mut rect0: [V; 4] = [a, v(b.x, a.y), b, v(a.x, b.y)];
+            let rect0: [V; 4] = [a, v(b.x, a.y), b, v(a.x, b.y)];
             path(
                 &raw mut d,
                 &rect0,
@@ -13034,7 +13034,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     app().drag_ctrl.get(),
                     app().drag_shift.get(),
                 );
-                let mut fp: Footprint = cabinet_outline(cabinet(plan(), draft), false);
+                let fp: Footprint = cabinet_outline(cabinet(plan(), draft), false);
                 path(
                     &raw mut d,
                     vertex_prefix(&fp.pt, fp.n),
@@ -13093,7 +13093,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         } else if app().variant.get() >= CAM_PLACE && app().variant.get() <= CAM_WALL {
         } else if note_body(app().variant.get()) {
             if app().variant.get() == NOTE_RICH {
-                let mut outline0: [V; 4] = [a, v(b.x, a.y), b, v(a.x, b.y)];
+                let outline0: [V; 4] = [a, v(b.x, a.y), b, v(a.x, b.y)];
                 path(
                     &raw mut d,
                     &outline0,
@@ -13194,7 +13194,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             || app().tool.get() == DECK
             || app().tool.get() == SITE_BOUNDARY
         {
-            let mut box_: [V; 4] = [a, v(b.x, a.y), b, v(a.x, b.y)];
+            let box_: [V; 4] = [a, v(b.x, a.y), b, v(a.x, b.y)];
             path(
                 &raw mut d,
                 &box_,
@@ -13359,7 +13359,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 ((((188u8 as i32) | (((45u8 as u16) as i32) << 8)) as u32) | ((31u8 as u32) << 16))
             });
             if !cabinet_type(preview).is_null() {
-                let mut fp: Footprint = cabinet_outline(cabinet(plan(), preview), false);
+                let fp: Footprint = cabinet_outline(cabinet(plan(), preview), false);
                 path(
                     &raw mut d,
                     vertex_prefix(&fp.pt, fp.n),

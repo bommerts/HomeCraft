@@ -2499,7 +2499,7 @@ pub unsafe extern "C" fn region_pointer(msg: u32, pixel: V) -> bool {
     if msg == 513
         && editor.drag.get() == 0
         && editor.click_nav.get() == 0
-        && !unsafe { walker_view() }
+        && !walker_view()
         && editor.view.get() != FRAME_VIEW
     {
         return unsafe { region_start(pixel) };

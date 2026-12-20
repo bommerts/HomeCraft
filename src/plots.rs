@@ -515,7 +515,7 @@ fn project_triangle(p: &mut Projection, src: [V3; 3], rgb: u32) {
         canonical = times(normal, -1i32 as f64);
     }
     let mut surface: u32 = rgb;
-    let mut values: [f64; 4] = [
+    let values: [f64; 4] = [
         canonical.x * 10000.0f64,
         canonical.y * 10000.0f64,
         canonical.z * 10000.0f64,

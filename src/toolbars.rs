@@ -2124,7 +2124,7 @@ pub unsafe extern "C" fn tools_command(cmd: i32) -> bool {
             SIZES[(cmd - BAR_SIZE) as usize] as f64,
         );
     } else if cmd >= BAR_TOGGLE && cmd < BAR_TOGGLE + 48 {
-        let mut prefs = PlanEdit::from_raw(app().prefs.get());
+        let prefs = PlanEdit::from_raw(app().prefs.get());
         let layout = ToolbarLayout::current(PlanRef::from_raw(scene_library().data), prefs.view());
         if let Some(spec) = layout.sections().nth((cmd - BAR_TOGGLE) as usize) {
             toggle_bar(prefs, spec.id())

@@ -1675,7 +1675,7 @@ pub extern "C" fn herringbone(x: f64, y: f64, mut rows: i32, ratio: i32) -> Plan
     let b: f64 = (y - x) / sqrt(2.0f64);
     let m0: i32 = floor(((a - b) + w + l) / (2.0f64 * l)) as i32;
     let bands: i32 = rows / ratio;
-    let mut tries: [i32; 4] = [0, -1i32, 1, -2i32];
+    let tries: [i32; 4] = [0, -1i32, 1, -2i32];
     {
         let mut i: i32 = 0;
         while i < 4 {
@@ -2183,7 +2183,7 @@ pub extern "C" fn card_uv(p: V3, normal: V3, a: V3, b: V3, c: V3) -> V {
         y: 0.0f64,
         z: -normal.x,
     };
-    let mut q: [V3; 3] = [a, b, c];
+    let q: [V3; 3] = [a, b, c];
     let mut left: f64 = f64::INFINITY;
     let mut right: f64 = -(1e+300f64 as f32) as f64;
     let mut low: f64 = f64::INFINITY;

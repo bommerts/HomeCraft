@@ -418,7 +418,7 @@ pub unsafe extern "C" fn update_ui() {
         // updates on every write cannot grow the stack or spin the editor.
         for _ in 0..2 {
             UPDATE_PENDING.set(false);
-            let editor = unsafe { app() };
+            let editor = app();
             let main = editor.main.get();
             let live = || {
                 !main.is_null()

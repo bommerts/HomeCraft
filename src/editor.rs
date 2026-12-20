@@ -2437,7 +2437,7 @@ fn snap_ring(s: &mut Snap, vertices: &[V], drawing: bool) {
 }
 
 unsafe fn snap_features(s: &mut Snap, drawing: bool) {
-    let mut sets: [*mut i8; 12] = [
+    let sets: [*mut i8; 12] = [
         c"objects".as_ptr().cast_mut(),
         c"openings".as_ptr().cast_mut(),
         c"dimensions".as_ptr().cast_mut(),
@@ -2485,7 +2485,7 @@ unsafe fn snap_features(s: &mut Snap, drawing: bool) {
                                 }
                             }
                             if strcmp(group, c"stairs".as_ptr().cast_mut()) == 0 {
-                                let mut flight: StairLayout =
+                                let flight: StairLayout =
                                     stair_layout(p, o, None, null_mut::<c_void>());
                                 if !flight.box_.valid {
                                     {
@@ -2886,7 +2886,7 @@ pub unsafe extern "C" fn snap_position(
         }
     }
     if (s.objects as i32) != 0 && floor_data() == site_floor(plan()) {
-        let mut sets: [*mut i8; 8] = [
+        let sets: [*mut i8; 8] = [
             c"propertyLines".as_ptr().cast_mut(),
             c"terrainWalls".as_ptr().cast_mut(),
             c"fences".as_ptr().cast_mut(),
@@ -3457,7 +3457,7 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
     }
     if t >= EXTERIOR && t <= ROOM {
         if t == ROOM {
-            let mut q: [V; 4] = [a, v(b.x, a.y), b, v(a.x, b.y)];
+            let q: [V; 4] = [a, v(b.x, a.y), b, v(a.x, b.y)];
             {
                 let mut i: i32 = 0;
                 while i < 4 {
@@ -3584,7 +3584,7 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
         o = create(p, c"beams".as_ptr().cast_mut(), l);
         apply_beam_preset(PlanEdit::from_raw(o), app().beam_preset.get(), a, b);
     } else if t >= COLD && t <= DUCT {
-        let mut kinds: [*mut i8; 4] = [
+        let kinds: [*mut i8; 4] = [
             c"cold".as_ptr().cast_mut(),
             c"hot".as_ptr().cast_mut(),
             c"drain".as_ptr().cast_mut(),

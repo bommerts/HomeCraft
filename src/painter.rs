@@ -1454,7 +1454,7 @@ pub unsafe extern "C" fn paint_hit(hit: PaintHit) -> bool {
             )
         })
     };
-    if variant == PAINT_PICK || (!edit && unsafe { keydown(18) }) {
+    if variant == PAINT_PICK || (!edit && keydown(18)) {
         let current = unsafe { shown_material(p, hit) };
         if current.is_null() {
             unsafe { notice(wide_ptr!("Select a surface with a material to sample.")) };
@@ -1650,8 +1650,8 @@ unsafe fn describe_paint(hit: PaintHit) {
     let hover = PAINT_HOVER.with(Rc::clone);
     let current = unsafe { PlanRef::from_raw(shown_material(plan(), hit)) };
     let next = unsafe { PlanRef::from_raw(paint_current()) };
-    let pick = app().variant.get() == PAINT_PICK
-        || (unsafe { keydown(18) } && app().variant.get() != PAINT_EDIT);
+    let pick =
+        app().variant.get() == PAINT_PICK || (keydown(18) && app().variant.get() != PAINT_EDIT);
     let name = |m: PlanRef<'_>| {
         if m.is_null() {
             c"Default finish".to_owned()
@@ -1814,7 +1814,7 @@ pub unsafe extern "C" fn paint_motion(pos: V, pixel: V) {
             )
         })
     };
-    let pick = app().variant.get() == PAINT_PICK || (unsafe { keydown(18) } && !edit);
+    let pick = app().variant.get() == PAINT_PICK || (keydown(18) && !edit);
     let previous = hover.hit.get();
     let changed = !hover.ready.get()
         || hover.pick0.get() != pick

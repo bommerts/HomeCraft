@@ -183,7 +183,7 @@ unsafe fn graded_bar(
         return;
     }
     let off: V = mul(perp(unit(sub(b, a))), w * 0.5f64);
-    let mut q: [V; 4] = [add(a, off), add(b, off), sub(b, off), sub(a, off)];
+    let q: [V; 4] = [add(a, off), add(b, off), sub(b, off), sub(a, off)];
     let mut top: [V3; 4] = [V3::default(); 4];
     let mut base: [V3; 4] = [V3::default(); 4];
     {
@@ -699,7 +699,7 @@ unsafe fn paved_top(h: *mut Hardscape, p: V) -> f64 {
 unsafe extern "C" fn slab_face(context: *mut c_void, a: V, b: V, c: V) {
     let h: *mut Hardscape = context as *mut Hardscape;
     let s: *mut Scene = (*h).scene;
-    let mut pts: [V; 3] = [a, b, c];
+    let pts: [V; 3] = [a, b, c];
     let mut upper: [V3; 3] = [V3::default(); 3];
     let mut lower: [V3; 3] = [V3::default(); 3];
     {
@@ -1273,7 +1273,7 @@ pub(crate) unsafe fn walking_height(plan: PlanRef<'_>, floor: PlanRef<'_>, pos: 
 
 #[no_mangle]
 pub unsafe extern "C" fn landscape_model(s: *mut Scene) {
-    let mut sets: [*mut i8; 3] = [
+    let sets: [*mut i8; 3] = [
         c"paved".as_ptr().cast_mut(),
         c"terrainWalls".as_ptr().cast_mut(),
         c"fences".as_ptr().cast_mut(),

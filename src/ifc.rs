@@ -817,7 +817,7 @@ unsafe fn derive(seed: *mut i8, cls: *mut i8, key: *mut i8, suffix: i32, code: *
             suffix,
         );
     }
-    let mut fields: [*mut i8; 5] = [
+    let fields: [*mut i8; 5] = [
         seed,
         if (single as i32) != 0 {
             c"".as_ptr().cast_mut()
@@ -1132,7 +1132,7 @@ unsafe fn shape(w: *mut Writer, list: &[i32], len: f64) -> i32 {
     write_refs((*w).file, list);
     fputs(c");\n".as_ptr().cast_mut(), (*w).file);
     if len > 0.0f64 {
-        let mut ends: [V; 2] = [V::default(), V { x: len, y: 0.0f64 }];
+        let ends: [V; 2] = [V::default(), V { x: len, y: 0.0f64 }];
         let curve: i32 = line(w, &ends, false);
         let axis: i32 = entity!(
             w,
@@ -1360,7 +1360,7 @@ unsafe fn prism(w: *mut Writer, q: &[V], h: f64, len: f64, kind: i32) -> i32 {
 
 unsafe fn box_(w: *mut Writer, start: f64, width: f64, depth: f64, height: f64, kind: i32) -> i32 {
     let r: f64 = depth / 2.0f64;
-    let mut q: [V; 4] = [
+    let q: [V; 4] = [
         V { x: start, y: -r },
         V {
             x: start + width,
@@ -2381,7 +2381,7 @@ unsafe fn export_walls(w: *mut Writer, parts: &mut Refs, level: *mut Json, rooms
                                         continue 'cycle3;
                                     }
                                 }
-                                let mut adjacent: [i32; 2] = [edge.left, edge.right];
+                                let adjacent: [i32; 2] = [edge.left, edge.right];
                                 {
                                     let mut k: i32 = 0;
                                     while k < 2 {
@@ -2459,7 +2459,7 @@ unsafe fn export_walls(w: *mut Writer, parts: &mut Refs, level: *mut Json, rooms
                         ) as i32)
                             != 0)
                 {
-                    let mut ends: [V; 2] = [v(0.0f64, 0.0f64), v(length(vec(obj)), 0.0f64)];
+                    let ends: [V; 2] = [v(0.0f64, 0.0f64), v(length(vec(obj)), 0.0f64)];
                     let curve: i32 = line(w, &ends, false);
                     let axis: i32 = representation(
                         w,
@@ -2569,7 +2569,7 @@ unsafe fn space_quantities(
     gross: f64,
     net: f64,
 ) {
-    let mut list: [i32; 6] = [
+    let list: [i32; 6] = [
         entity!(
             w,
             c"IFCQUANTITYLENGTH".as_ptr().cast_mut(),
@@ -3670,7 +3670,7 @@ unsafe fn export_decks(w: *mut Writer, parts: &mut Refs, l: *mut Json, rooms: *m
 }
 
 unsafe fn concrete_prism(w: *mut Writer, profile: i32, height: f64) -> i32 {
-    let mut item: i32 = entity!(
+    let item: i32 = entity!(
         w,
         c"IFCEXTRUDEDAREASOLID".as_ptr().cast_mut(),
         c"#%d,#%d,#%d,%.10f".as_ptr().cast_mut(),
@@ -4888,7 +4888,7 @@ unsafe fn building_model(
             c"imperial".as_ptr().cast_mut()
         },
     );
-    let mut data: [i32; 2] = [
+    let data: [i32; 2] = [
         system,
         entity!(
             (&raw mut w),
@@ -4991,7 +4991,7 @@ unsafe fn building_model(
                     (num(l, c"height".as_ptr().cast_mut())
                         + num(l, c"floorThickness".as_ptr().cast_mut()))
                 };
-                let mut quantities: [i32; 2] = [
+                let quantities: [i32; 2] = [
                     entity!(
                         (&raw mut w),
                         c"IFCQUANTITYLENGTH".as_ptr().cast_mut(),

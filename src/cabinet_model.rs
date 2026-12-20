@@ -907,7 +907,7 @@ unsafe fn carcass(m: *mut Casework) {
     let h: f64 = z + c.height;
     let mut low: f64 = z + c.toe;
     let board: f64 = fmin(0.75f64, 0.25f64 * fmin(c.width, c.depth));
-    let mut f: Footprint = cabinet_outline(c, false);
+    let f: Footprint = cabinet_outline(c, false);
     let box_: Panel = Panel {
         a: c.center,
         u: c.u,

@@ -2212,7 +2212,7 @@ pub unsafe extern "C" fn solar_arrange(view: tagRECT) -> i32 {
         return 0;
     }
     let width = view.right.saturating_sub(view.left).max(1);
-    let span = unsafe { MulDiv(width, 400, scale.right) };
+    let span = MulDiv(width, 400, scale.right);
     let (controls, y) = study_layout(span, study.timing.get().year);
     for (id, mut r) in controls {
         if !window.is_live() {
@@ -2240,7 +2240,7 @@ pub unsafe extern "C" fn solar_arrange(view: tagRECT) -> i32 {
     if !window.is_live() {
         return 0;
     }
-    let height = unsafe { MulDiv(y, scale.bottom, 400) }.max(0);
+    let height = MulDiv(y, scale.bottom, 400).max(0);
     unsafe {
         MoveWindow(
             h,
@@ -3147,7 +3147,7 @@ impl ShadowSheet {
         true
     }
 
-    fn save(mut self, path: &DrawingPath) -> bool {
+    fn save(self, path: &DrawingPath) -> bool {
         if !self.complete() || !self.current() {
             return false;
         }
