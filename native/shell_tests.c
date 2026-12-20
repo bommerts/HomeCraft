@@ -2766,6 +2766,18 @@ static bool status_has(const wchar_t *part) {
     }
     return false;
 }
+static unsigned status_writes, status_reads;
+static LRESULT CALLBACK nested_status(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+    (void)id;
+    (void)data;
+    if (msg == SB_GETTEXTW || msg == SB_GETTEXTLENGTHW)
+        status_reads++;
+    if (msg == SB_SETTEXTW && wp == 0 && ++status_writes == 1) {
+        strcpy_s(app.typed, COUNT(app.typed), "nested update");
+        status();
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
 static void status_commands(void) {
     command(NEW_PLAN);
     update_ui();
@@ -2776,6 +2788,25 @@ static void status_commands(void) {
     CHECK(status_has(L"New Plan") && status_has(L"Floor 1"));
     SendMessageW(app.main, WM_EXITMENULOOP, 0, 0);
     CHECK(!status_has(L"New Plan"));
+    wchar_t external[3000];
+    for (size_t i = 0; i + 1 < COUNT(external); i++)
+        external[i] = L'X';
+    external[COUNT(external) - 1] = 0;
+    CHECK(SendMessageW(app.status, SB_SETTEXTW, 0, (LPARAM)external));
+    status_writes = status_reads = 0;
+    CHECK(SetWindowSubclass(app.status, nested_status, 112, 0));
+    status();
+    CHECK(RemoveWindowSubclass(app.status, nested_status, 112));
+    CHECK(status_writes == 2 && status_reads == 0 && status_has(L"nested update"));
+    app.typed[0] = 0;
+    status();
+    CHECK(!status_has(L"nested update"));
+    int prior_variant = app.variant;
+    app.variant = DRAW_RAILING;
+    status();
+    CHECK(status_has(L"Click to start a railing. Click each corner or type a length. Esc finishes"));
+    app.variant = prior_variant;
+    status();
     choose_popup(app.status, L"Coordinates");
     CHECK(!status_has(L"X  "));
     choose_popup(app.status, L"View Window Size");
