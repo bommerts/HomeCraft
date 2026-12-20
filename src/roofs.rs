@@ -5002,72 +5002,65 @@ pub unsafe extern "C" fn gable_target(a: V, b: V, freehand: bool) -> V {
     gable_alignment(a, b, &borders)
 }
 
-unsafe fn manual_plane(a: V, b: V, q: V) -> *mut Json {
-    let d: f64 = dist(a, b);
-    if d < 6.0f64 {
-        return null_mut::<Json>();
+fn manual_plane(
+    drawing: PlanRef<'_>,
+    level: i32,
+    preset: AppPart1,
+    three: bool,
+    a: V,
+    b: V,
+    q: V,
+) -> Option<json::Owned> {
+    if dist(a, b) < 6. {
+        return None;
     }
-    let mut u: V = perp(unit(sub(b, a)));
-    let mut h: f64 = dot(sub(q, a), u);
-    if h < 0.0f64 {
-        u = mul(u, -1i32 as f64);
+    let mut normal = perp(unit(sub(b, a)));
+    let mut h = dot(sub(q, a), normal);
+    if h < 0. {
+        normal = mul(normal, -1.);
         h = -h;
     }
-    if h < 6.0f64 {
-        return null_mut::<Json>();
+    if h < 6. {
+        return None;
     }
-    let p: *mut Json = plan();
-    let s: *mut Json = settings(p);
-    let over = plane_overhang();
-    let pitch = plane_pitch();
+    let s = drawing.settings();
+    let over = plane_overhang_for(drawing, preset);
+    let pitch = plane_pitch_for(drawing, preset, false);
     let mut ring = owned_ring([
-        sub(a, mul(u, over)),
-        sub(b, mul(u, over)),
-        add(b, mul(u, h)),
-        add(a, mul(u, h)),
+        sub(a, mul(normal, over)),
+        sub(b, mul(normal, over)),
+        add(b, mul(normal, h)),
+        add(a, mul(normal, h)),
     ]);
     if !normalize_ring(ring.edit()) {
-        return null_mut();
+        return None;
     }
-    let l: *mut Json = floor_data();
-    let mut z: f64 = num(l, c"elevation".as_ptr().cast_mut())
-        + num(l, c"height".as_ptr().cast_mut())
-        + square_depth(
-            PlanRef::from_raw(s),
-            number(s, c"roofPitch".as_ptr().cast_mut(), 6.0f64),
-        )
-        + rise_allowance(PlanRef::from_raw(s));
-    let w: *mut Json = nearest_wall(center_of(a, b), 18.0f64, null_mut::<Json>());
-    if !w.is_null() {
-        z += wall_top(
-            w,
-            dist(
-                pt(w, c"a".as_ptr().cast_mut()),
-                closest(
-                    center_of(a, b),
-                    pt(w, c"a".as_ptr().cast_mut()),
-                    pt(w, c"b".as_ptr().cast_mut()),
-                ),
-            ),
-        ) - num(l, c"height".as_ptr().cast_mut());
+    let floor = drawing.field(c"levels").at(level);
+    let mut base = floor.num(c"elevation")
+        + floor.num(c"height")
+        + square_depth(s, s.number(c"roofPitch", 6.))
+        + rise_allowance(s);
+    let center = center_of(a, b);
+    if let Some(i) = nearest_wall_slot(drawing, floor.id(), three, center, 18., None) {
+        let wall = drawing.field(c"walls").at(i);
+        let start = wall.point(c"a");
+        let run = dist(start, closest(center, start, wall.point(c"b")));
+        base += wall_height_at(wall, run) - floor.num(c"height");
     }
-    let under: *mut Json = roof_at(p, level_id(), a, null_mut::<i8>());
+    let under = roof_above(drawing, floor.id(), a, None);
     if !under.is_null() {
-        z = roof_z(under, a);
+        base = roof_elevation(under, a);
     }
-
-    let plane = RoofSurface {
+    let mut plane = RoofSurface {
         a,
         b,
-        normal: u,
-        base: z,
+        normal,
+        base,
         pitch,
     }
-    .plane(PlanRef::from_raw(s), PlanRef::from_raw(l).id(), ring);
-    let r = create(p, c"roofPlanes".as_ptr().cast_mut(), level_id());
-    PlanEdit::from_raw(r).merge(plane);
-    setbool(r, c"auto".as_ptr().cast_mut(), false);
-    return r;
+    .plane(s, floor.id(), ring);
+    plane.edit().set_flag(c"auto", false);
+    Some(plane)
 }
 
 pub(crate) fn default_dormer_pitch(o: PlanRef<'_>) -> f64 {
@@ -5134,17 +5127,25 @@ pub unsafe extern "C" fn plane_pitch() -> f64 {
     )
 }
 
+pub(crate) fn plane_overhang_for(drawing: PlanRef<'_>, preset: AppPart1) -> f64 {
+    if preset.overhang_set {
+        preset.overhang
+    } else {
+        drawing.settings().number(c"eaveOverhang", 18.)
+    }
+}
+
+/// # Safety
+/// The current drawing remains readable for the preset lookup.
 #[no_mangle]
 pub unsafe extern "C" fn plane_overhang() -> f64 {
-    return if (app().roof_preset.get().overhang_set as i32) != 0 {
-        app().roof_preset.get().overhang
-    } else {
-        number(
-            settings(plan()),
-            c"eaveOverhang".as_ptr().cast_mut(),
-            18.0f64,
-        )
-    };
+    if !editor_available() {
+        return 18.;
+    }
+    plane_overhang_for(
+        unsafe { PlanRef::from_raw(plan()) },
+        app().roof_preset.get(),
+    )
 }
 
 #[no_mangle]
@@ -5372,277 +5373,217 @@ unsafe fn edit_roof_preset(reset: bool) {
     redraw();
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn roof_draft(a: V, b: V, plane: *mut *mut Json) -> *mut Json {
-    let r: *mut Json = roof_at(plan(), level_id(), a, null_mut::<i8>());
-    if !plane.is_null() {
-        (*plane) = r;
-    }
-    let dormer: bool = app().variant.get() == DORMER || app().variant.get() == FLOAT_DORMER;
-    if (r.is_null()
-        || ((dormer as i32) != 0 && num(r, c"pitch".as_ptr().cast_mut()) < 2.0f64)
-        || (!dormer && app().variant.get() != SKY_LIGHT && app().variant.get() != ROOF_HOLE))
+pub(crate) struct OpeningDraft<'a> {
+    pub(crate) host: PlanRef<'a>,
+    pub(crate) item: Option<json::Owned>,
+}
+
+pub(crate) fn opening_draft(
+    drawing: PlanRef<'_>,
+    index: i32,
+    variant: i32,
+    preset: AppPart1,
+    a: V,
+    b: V,
+) -> OpeningDraft<'_> {
+    let level = drawing.field(c"levels").at(index).id();
+    let host = roof_above(drawing, level, a, None);
+    let dormer = matches!(variant, DORMER | FLOAT_DORMER);
+    if host.is_null()
+        || (dormer && host.num(c"pitch") < 2.)
+        || (!dormer && !matches!(variant, SKY_LIGHT | ROOF_HOLE))
     {
-        return null_mut::<Json>();
+        return OpeningDraft { host, item: None };
     }
-    let o: *mut Json = node(OBJECT);
-    setstr(o, c"levelId".as_ptr().cast_mut(), level_id());
-    setstr(o, c"planeId".as_ptr().cast_mut(), id(r));
+    let mut item = json::Owned::empty_object();
+    let mut row = item.edit();
+    row.set_text(c"levelId", level);
+    row.set_text(c"planeId", host.id());
     if dormer {
-        let defaults: *mut Json = get(settings(plan()), c"roofDormerDefaults".as_ptr().cast_mut());
-        let mut kind: *mut i8 = text(defaults, c"type".as_ptr().cast_mut());
-        if !is(
-            defaults,
-            c"type".as_ptr().cast_mut(),
-            c"hip".as_ptr().cast_mut(),
-        ) && !is(
-            defaults,
-            c"type".as_ptr().cast_mut(),
-            c"shed".as_ptr().cast_mut(),
-        ) && !is(
-            defaults,
-            c"type".as_ptr().cast_mut(),
-            c"mansard".as_ptr().cast_mut(),
-        ) && !is(
-            defaults,
-            c"type".as_ptr().cast_mut(),
-            c"barrel".as_ptr().cast_mut(),
-        ) && !is(
-            defaults,
-            c"type".as_ptr().cast_mut(),
-            c"gambrel".as_ptr().cast_mut(),
-        ) {
-            kind = c"gable".as_ptr().cast_mut();
-        }
-        setpt(o, c"at".as_ptr().cast_mut(), a);
-        setstr(o, c"type".as_ptr().cast_mut(), kind);
-        setbool(
-            o,
-            c"floating".as_ptr().cast_mut(),
-            app().variant.get() == FLOAT_DORMER,
-        );
-        #[repr(C)]
-        #[derive(Copy, Clone)]
-        struct RoofsRecord2531 {
-            pub name: *mut i8,
-            pub initial: f64,
-            pub lo: f64,
-            pub hi: f64,
-        }
-        let fields: [RoofsRecord2531; 8] = [
-            RoofsRecord2531 {
-                name: c"width".as_ptr().cast_mut(),
-                initial: 66.0f64,
-                lo: 24.0f64,
-                hi: 360.0f64,
-            },
-            RoofsRecord2531 {
-                name: c"wallHeight".as_ptr().cast_mut(),
-                initial: 48.0f64,
-                lo: 18.0f64,
-                hi: 144.0f64,
-            },
-            RoofsRecord2531 {
-                name: c"pitch".as_ptr().cast_mut(),
-                initial: dormer_pitch(o),
-                lo: 0.5f64,
-                hi: 24.0f64,
-            },
-            RoofsRecord2531 {
-                name: c"overhang".as_ptr().cast_mut(),
-                initial: 6.0f64,
-                lo: 0.0f64,
-                hi: 36.0f64,
-            },
-            RoofsRecord2531 {
-                name: c"windowWidth".as_ptr().cast_mut(),
-                initial: 36.0f64,
-                lo: 0.0f64,
-                hi: 240.0f64,
-            },
-            RoofsRecord2531 {
-                name: c"windowHeight".as_ptr().cast_mut(),
-                initial: 30.0f64,
-                lo: 0.0f64,
-                hi: 120.0f64,
-            },
-            RoofsRecord2531 {
-                name: c"upperPitch".as_ptr().cast_mut(),
-                initial: 5.0f64,
-                lo: 0.5f64,
-                hi: 24.0f64,
-            },
-            RoofsRecord2531 {
-                name: c"inFromEave".as_ptr().cast_mut(),
-                initial: 18.0f64,
-                lo: 2.0f64,
-                hi: 120.0f64,
-            },
-        ];
-        {
-            let mut i: i32 = 0;
-            'cycle1: while (i
-                < ((size_of::<[RoofsRecord2531; 8]>() / size_of::<RoofsRecord2531>()) as i32))
-            {
-                {
-                    let key: *mut i8 = fields[i as usize].name;
-                    if i >= 6 && get(defaults, key).is_null() {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    setnum(
-                        o,
-                        key,
-                        clamp(
-                            number(defaults, key, fields[i as usize].initial),
-                            fields[i as usize].lo,
-                            fields[i as usize].hi,
-                        ),
-                    );
-                }
-                i += 1;
+        let defaults = drawing.settings().field(c"roofDormerDefaults");
+        let kind = defaults.text(c"type");
+        let kind = if choice_listed(c"hip|shed|mansard|barrel|gambrel", kind) {
+            kind
+        } else {
+            c"gable"
+        };
+        row.set_point(c"at", a);
+        row.set_text(c"type", kind);
+        row.set_flag(c"floating", variant == FLOAT_DORMER);
+        let pitch = default_dormer_pitch(row.view());
+        for (key, initial, lo, hi) in [
+            (c"width", 66., 24., 360.),
+            (c"wallHeight", 48., 18., 144.),
+            (c"pitch", pitch, 0.5, 24.),
+            (c"overhang", 6., 0., 36.),
+            (c"windowWidth", 36., 0., 240.),
+            (c"windowHeight", 30., 0., 120.),
+            (c"upperPitch", 5., 0.5, 24.),
+            (c"inFromEave", 18., 2., 120.),
+        ] {
+            if (key == c"upperPitch" || key == c"inFromEave") && !defaults.has(key) {
+                continue;
             }
+            row.set_number(key, clamp(defaults.number(key, initial), lo, hi));
         }
     } else {
-        let drag: bool = dist(a, b) >= 6.0f64;
-        let hole: bool = app().variant.get() == ROOF_HOLE;
-        let d: V = sub(b, a);
-        let up: V = pt(r, c"up".as_ptr().cast_mut());
-        let w: f64 = if (drag as i32) != 0 {
-            fmax(8.0f64, round(fabs(dot(d, perp(up)))))
+        let drag = dist(a, b) >= 6.;
+        let hole = variant == ROOF_HOLE;
+        let delta = sub(b, a);
+        let up = host.point(c"up");
+        let width = if drag {
+            fmax(8., round(fabs(dot(delta, perp(up)))))
         } else {
-            24.0f64
+            24.
         };
-        let h: f64 = if (drag as i32) != 0 {
+        let height = if drag {
             fmax(
-                8.0f64,
-                round(
-                    fabs(dot(d, up))
-                        * hypot(1.0f64, num(r, c"pitch".as_ptr().cast_mut()) / 12.0f64),
-                ),
+                8.,
+                round(fabs(dot(delta, up)) * hypot(1., host.num(c"pitch") / 12.)),
             )
         } else {
-            24.0f64
+            24.
         };
-        setpt(
-            o,
-            c"center".as_ptr().cast_mut(),
-            if (drag as i32) != 0 {
-                center_of(a, b)
-            } else {
-                a
-            },
-        );
-        setstr(
-            o,
-            c"shape".as_ptr().cast_mut(),
-            if (*(&raw mut (*app().roof_preset.as_ptr()).shape as *mut i8) as i32) != 0 {
-                (&raw mut (*app().roof_preset.as_ptr()).shape as *mut i8)
-            } else {
-                c"rect".as_ptr().cast_mut()
-            },
-        );
-        setnum(o, c"width".as_ptr().cast_mut(), w);
-        setnum(
-            o,
-            c"length".as_ptr().cast_mut(),
-            if (is(
-                o,
-                c"shape".as_ptr().cast_mut(),
-                c"circle".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                w
-            } else {
-                h
-            },
-        );
+        let shape = fixed_cstr(&preset.shape);
+        let shape = if shape.is_empty() { c"rect" } else { shape };
+        row.set_point(c"center", if drag { center_of(a, b) } else { a });
+        row.set_text(c"shape", shape);
+        row.set_number(c"width", width);
+        row.set_number(c"length", if shape == c"circle" { width } else { height });
         if !hole {
-            setnum(o, c"curb".as_ptr().cast_mut(), 5.0f64);
+            row.set_number(c"curb", 5.);
         }
-        setbool(o, c"hole".as_ptr().cast_mut(), hole);
-        setbool(
-            o,
-            c"shaft".as_ptr().cast_mut(),
-            app().roof_preset.get().shaft,
-        );
+        row.set_flag(c"hole", hole);
+        row.set_flag(c"shaft", preset.shaft);
     }
-    return o;
+    OpeningDraft {
+        host,
+        item: Some(item),
+    }
+}
+
+/// # Safety
+/// The editor owns the current drawing. A non-null output must be writable.
+/// The host belongs to the drawing and the caller owns the returned draft.
+#[no_mangle]
+pub unsafe extern "C" fn roof_draft(a: V, b: V, plane: *mut *mut Json) -> *mut Json {
+    if !editor_available() {
+        if !plane.is_null() {
+            unsafe { plane.write(null_mut()) };
+        }
+        return null_mut();
+    }
+    let editor = app();
+    let draft = opening_draft(
+        unsafe { PlanRef::from_raw(plan()) },
+        editor.level.get(),
+        editor.variant.get(),
+        editor.roof_preset.get(),
+        a,
+        b,
+    );
+    if !plane.is_null() {
+        unsafe {
+            plane.write(draft.host.as_ptr().cast_mut());
+        }
+    }
+    draft.item.map_or(null_mut(), json::Owned::into_raw)
+}
+
+// The new row is acquired only after all input geometry is detached.
+unsafe fn place_roof_row(group: &CStr, draft: json::Owned) {
+    let mut row = unsafe { PlanEdit::from_raw(plan()) }
+        .into_new_entity(group, Some(draft.view().text(c"levelId")));
+    if row.view().is_null() {
+        return;
+    }
+    row.merge(draft);
+    unsafe {
+        select_one(row.as_mut_ptr());
+        changed(true);
+    }
 }
 
 unsafe fn place_roof_opening(a: V, b: V) {
-    let dormer: bool = app().variant.get() == DORMER || app().variant.get() == FLOAT_DORMER;
-    let draft: *mut Json = roof_draft(a, b, null_mut::<*mut Json>());
-    if draft.is_null() {
-        notice(if (dormer as i32) != 0 {
-            wide_ptr!("Place the dormer on a roof with a pitch of at least 2 in 12.")
-        } else {
-            wide_ptr!("Draw inside a roof plane.")
-        });
-        return;
-    }
-    let o: *mut Json = create(
-        plan(),
-        if (dormer as i32) != 0 {
-            c"dormers".as_ptr().cast_mut()
-        } else {
-            c"skylights".as_ptr().cast_mut()
-        },
-        level_id(),
+    let editor = app();
+    let variant = editor.variant.get();
+    let dormer = matches!(variant, DORMER | FLOAT_DORMER);
+    let draft = opening_draft(
+        unsafe { PlanRef::from_raw(plan()) },
+        editor.level.get(),
+        variant,
+        editor.roof_preset.get(),
+        a,
+        b,
     );
-    merge_fields(o, draft);
-    drop(draft);
-    select_one(o);
-    changed(true);
+    let Some(item) = draft.item else {
+        unsafe {
+            notice(if dormer {
+                wide_ptr!("Place the dormer on a roof with a pitch of at least 2 in 12.")
+            } else {
+                wide_ptr!("Draw inside a roof plane.")
+            });
+        }
+        return;
+    };
+    unsafe {
+        place_roof_row(if dormer { c"dormers" } else { c"skylights" }, item);
+    }
 }
 
+/// # Safety
+/// The active editor must have a live drawing, tool and detected graph.
 #[no_mangle]
-pub unsafe extern "C" fn roof_draw(a: V, mut b: V) -> bool {
-    let p: *mut Json = plan();
-    if app().variant.get() == ROOF_PLANE || app().variant.get() == CEILING_PLANE {
-        if dist(a, b) >= 6.0f64 {
-            unset(app().tool_options.get(), c"firstPt".as_ptr().cast_mut());
-            setpt(app().tool_options.get(), c"a".as_ptr().cast_mut(), a);
-            setpt(app().tool_options.get(), c"b".as_ptr().cast_mut(), b);
-        } else if !plane_pending() {
-            setpt(app().tool_options.get(), c"firstPt".as_ptr().cast_mut(), a);
-        }
-        redraw();
-        status();
-        return true;
+pub unsafe extern "C" fn roof_draw(a: V, b: V) -> bool {
+    if !editor_available() {
+        return false;
     }
-    if app().variant.get() == GABLE_LINE {
-        b = gable_target(
-            a,
-            b,
-            (app().drag_ctrl.get() as i32) != 0 || (keydown(17) as i32) != 0,
-        );
-        let pending: bool = (get(app().tool_options.get(), c"firstPt".as_ptr().cast_mut())
-            != (null_mut::<c_void>() as *mut Json));
-        unset(app().tool_options.get(), c"firstPt".as_ptr().cast_mut());
-        if dist(a, b) < 12.0f64 {
-            if !pending {
-                setpt(app().tool_options.get(), c"firstPt".as_ptr().cast_mut(), a);
+    let editor = app();
+    match editor.variant.get() {
+        ROOF_PLANE | CEILING_PLANE => {
+            let mut data = unsafe { PlanEdit::from_raw(editor.tool_options.get()) };
+            if dist(a, b) >= 6. {
+                data.unset(c"firstPt");
+                data.set_point(c"a", a);
+                data.set_point(c"b", b);
+            } else if !data.view().has(c"a") && !data.view().has(c"firstPt") {
+                data.set_point(c"firstPt", a);
             }
-            status();
-            redraw();
-            return true;
+            unsafe {
+                redraw();
+                status();
+            }
         }
-        let g: *mut Json = create(p, c"gableLines".as_ptr().cast_mut(), level_id());
-        setpt(g, c"a".as_ptr().cast_mut(), a);
-        setpt(g, c"b".as_ptr().cast_mut(), b);
-        select_one(g);
-        changed(true);
-        return true;
+        GABLE_LINE => {
+            let b = unsafe { gable_target(a, b, editor.drag_ctrl.get() || keydown(17)) };
+            let mut data = unsafe { PlanEdit::from_raw(editor.tool_options.get()) };
+            let pending = data.view().has(c"firstPt");
+            data.unset(c"firstPt");
+            if dist(a, b) < 12. {
+                if !pending {
+                    data.set_point(c"firstPt", a);
+                }
+                unsafe {
+                    status();
+                    redraw();
+                }
+            } else {
+                let mut draft = json::Owned::empty_object();
+                let level = unsafe { PlanRef::from_raw(plan()) }
+                    .field(c"levels")
+                    .at(editor.level.get());
+                draft.edit().set_text(c"levelId", level.id());
+                draft.edit().set_point(c"a", a);
+                draft.edit().set_point(c"b", b);
+                unsafe {
+                    place_roof_row(c"gableLines", draft);
+                }
+            }
+        }
+        SKY_LIGHT | ROOF_HOLE => unsafe { place_roof_opening(a, b) },
+        _ => return false,
     }
-    if app().variant.get() == SKY_LIGHT || app().variant.get() == ROOF_HOLE {
-        place_roof_opening(a, b);
-        return true;
-    }
-    return false;
+    true
 }
 
 fn roof_target_allowed(
@@ -5796,18 +5737,25 @@ pub unsafe extern "C" fn roof_click(p: V) -> bool {
     if !editor_available() {
         return false;
     }
-    let data: *mut Json = app().tool_options.get();
-    if app().variant.get() == ROOF_PLANE && !get(data, c"a".as_ptr().cast_mut()).is_null() {
-        let o: *mut Json = manual_plane(
-            pt(data, c"a".as_ptr().cast_mut()),
-            pt(data, c"b".as_ptr().cast_mut()),
+
+    let editor = app();
+    let data = unsafe { PlanRef::from_raw(editor.tool_options.get()) };
+    if editor.variant.get() == ROOF_PLANE && data.has(c"a") {
+        if let Some(plane) = manual_plane(
+            unsafe { PlanRef::from_raw(plan()) },
+            editor.level.get(),
+            editor.roof_preset.get(),
+            editor.view.get() != PLAN_VIEW,
+            data.point(c"a"),
+            data.point(c"b"),
             p,
-        );
-        if !o.is_null() {
-            unset(data, c"a".as_ptr().cast_mut());
-            unset(data, c"b".as_ptr().cast_mut());
-            select_one(o);
-            changed(true);
+        ) {
+            let mut options = unsafe { PlanEdit::from_raw(editor.tool_options.get()) };
+            options.unset(c"a");
+            options.unset(c"b");
+            unsafe {
+                place_roof_row(c"roofPlanes", plane);
+            }
         }
         return true;
     }
@@ -6792,6 +6740,36 @@ pub unsafe extern "C" fn roof_covered(p: *mut Json, index: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_roof_and_opening_previews_keep_dimensions_after_the_drawing_is_gone() {
+        let drawing = json::Owned::from_bytes(
+            br#"{"levels":[{"id":"L","height":96}],
+           "settings":{"roofPitch":4,"eaveOverhang":20},
+           "roofPlanes":[{"id":"host","levelId":"L","pitch":1,"up":{"y":1},"baseHeight":110,
+               "outline":[{},{"x":100},{"x":100,"y":100},{"y":100}]}]}"#,
+        )
+        .unwrap();
+        let mut preset = app().roof_preset.get();
+        preset.shape = fixed_text(c"circle");
+        preset.shaft = true;
+        let (a, b) = (v(10., 12.), v(65., 12.));
+        let rejected = opening_draft(drawing.view(), 0, DORMER, preset, a, b);
+        assert_eq!(rejected.host.id(), c"host");
+        assert!(rejected.item.is_none());
+        let hole = opening_draft(drawing.view(), 0, ROOF_HOLE, preset, a, b)
+            .item
+            .unwrap();
+        assert!(manual_plane(drawing.view(), 0, preset, false, a, b, v(30., 17.)).is_none());
+        let roof = manual_plane(drawing.view(), 0, preset, false, a, b, v(30., 74.)).unwrap();
+        std::mem::drop(drawing);
+        assert_eq!(hole.view().text(c"planeId"), c"host");
+        assert_eq!(hole.view().num(c"length"), 55.);
+        assert!(hole.view().flag(c"shaft") && !hole.view().has(c"curb"));
+        assert_eq!(roof.view().num(c"pitch"), 4.);
+        assert_eq!(roof.view().num(c"baseHeight"), 111.);
+        assert_eq!(roof.view().field(c"outline").at(0).xy().y, -8.);
+    }
 
     #[test]
     fn barrel_profiles_close_their_openings_without_duplicating_original_cuts() {

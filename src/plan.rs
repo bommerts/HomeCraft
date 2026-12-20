@@ -4113,6 +4113,35 @@ pub unsafe extern "C" fn draw_roof_example(
     }
 }
 
+fn roof_opening_preview(
+    canvas: &mut PlanCanvas<'_>,
+    drawing: PlanRef<'_>,
+    draft: OpeningDraft<'_>,
+    a: V,
+    ink: u32,
+) {
+    let Some(item) = draft.item else {
+        return;
+    };
+    let host = draft.host;
+    if item.view().has(c"at") {
+        if let Some(model) = build_dormer(drawing, item.view(), host) {
+            for plane in model.view().field(c"planes").children() {
+                let outline = plane.field(c"outline");
+                let n = outline.count();
+                for j in 0..n {
+                    canvas.dash(outline.at(j).xy(), outline.at((j + 1) % n).xy(), ink);
+                }
+            }
+        }
+        let half = mul(perp(host.point(c"up")), item.view().num(c"width") * 0.5);
+        canvas.line(add(a, half), sub(a, half), ink, 2);
+    } else {
+        let outline = SkyOutline::read(item.view(), host);
+        canvas.path(outline.points(), true, ink, u32::MAX, 2);
+    }
+}
+
 unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
     let p: *mut Json = plan();
     let ink: u32 =
@@ -12073,7 +12102,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         let over: f64 = if app().variant.get() == CEILING_PLANE {
             0.0f64
         } else {
-            plane_overhang()
+            plane_overhang_for(PlanRef::from_raw(plan()), app().roof_preset.get())
         };
         let mut q: [V; 4] = [
             sub(a, mul(u, over)),
@@ -12085,7 +12114,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             draw_ceiling_slope(
                 &raw mut d,
                 &raw mut q as *mut V,
-                plane_pitch(),
+                plane_pitch_for(PlanRef::from_raw(plan()), app().roof_preset.get(), true),
                 PALETTE.get().line,
             );
         } else {
@@ -12462,50 +12491,23 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         } else {
             a
         };
-        let mut r: *mut Json = null_mut::<Json>();
-        let o: *mut Json = roof_draft(a, b, &raw mut r);
-        if !o.is_null() && !get(o, c"at".as_ptr().cast_mut()).is_null() {
-            if let Some(model) = build_dormer(
-                PlanRef::from_raw(plan()),
-                PlanRef::from_raw(o),
-                PlanRef::from_raw(r),
-            ) {
-                for plane in model.view().field(c"planes").children() {
-                    let outline = plane.field(c"outline");
-                    let n = outline.count();
-                    for j in 0..n {
-                        dashed(
-                            &raw mut d,
-                            outline.at(j).xy(),
-                            outline.at((j + 1) % n).xy(),
-                            PALETTE.get().line,
-                        );
-                    }
-                }
-            }
-            let half: V = mul(
-                perp(pt(r, c"up".as_ptr().cast_mut())),
-                num(o, c"width".as_ptr().cast_mut()) * 0.5f64,
-            );
-            segment(
-                &raw mut d,
-                add(a, half),
-                sub(a, half),
-                PALETTE.get().line,
-                2,
-            );
-        } else if !o.is_null() {
-            let outline = SkyOutline::read(PlanRef::from_raw(o), PlanRef::from_raw(r));
-            path(
-                &raw mut d,
-                outline.points(),
-                true,
-                PALETTE.get().line,
-                4294967295u32,
-                2,
-            );
-        }
-        drop(o);
+
+        let drawing = PlanRef::from_raw(plan());
+        let draft = opening_draft(
+            drawing,
+            app().level.get(),
+            app().variant.get(),
+            app().roof_preset.get(),
+            a,
+            b,
+        );
+        roof_opening_preview(
+            &mut PlanCanvas::bind(&mut d),
+            drawing,
+            draft,
+            a,
+            PALETTE.get().line,
+        );
     } else if (opening_tool() as i32) != 0
         && app().edit_mode.get() == 0
         && !app().chorded.get()
