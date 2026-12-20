@@ -579,11 +579,7 @@ struct PlanFacts {
 }
 
 impl PlanFacts {
-    /// # Safety
-    /// Both pointers must be live trees.
-    unsafe fn new(p: *mut Json, layout: *mut Json) -> Self {
-        let drawing = PlanRef::from_raw(p);
-        let layout = PlanRef::from_raw(layout);
+    fn new(library: PlanRef<'_>, drawing: PlanRef<'_>, layout: PlanRef<'_>) -> Self {
         let wanted = once(layout.field(c"master"))
             .chain(
                 layout
@@ -596,7 +592,7 @@ impl PlanFacts {
             first_level: drawing.field(c"levels").at(0).id().to_owned(),
             layer_set: drawing.text(c"activeLayerSet").to_owned(),
             overview: if wanted {
-                drawing_extent(PlanRef::from_raw(scene_library().data), drawing, None)
+                drawing_extent(library, drawing, None)
             } else {
                 Bounds::default()
             },
@@ -800,45 +796,70 @@ fn remove_unused_pictures(images: &mut PlanEdit<'_>, used: &HashSet<CString>) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn normalize_layout(p: *mut Json, loading: bool) {
-    if loading {
-        print_layers(p);
+fn clean_drawing_sheets(drawing: &mut PlanEdit<'_>, library: Option<PlanRef<'_>>) {
+    if let Some(library) = library {
+        print_layers(drawing, library)
     }
-    let layout = get(p, key(c"layout"));
-    if PlanRef::from_raw(layout).kind() != OBJECT {
+    let layout = drawing.view().field(c"layout");
+    if layout.kind() != OBJECT {
         return;
     }
-    let facts = loading.then(|| PlanFacts::new(p, layout));
-    let mut drawing = PlanEdit::from_raw(p);
+    let facts = library.map(|lib| PlanFacts::new(lib, drawing.view(), layout));
     let used = clean_layout(&mut drawing.field(c"layout"), facts.as_ref());
     remove_unused_pictures(&mut drawing.field(c"layoutImages"), &used);
 }
 
+/// # Safety
+/// The drawing is exclusively editable. Loading may read the current
+/// scene's library, which must remain live for the duration of this call.
 #[no_mangle]
-pub unsafe extern "C" fn layout_draft(p: *mut Json) -> *mut Json {
-    let original = get(p, key(c"layout"));
-    let mut layout = if original.is_null() {
-        OwnedTree::new(OBJECT)
-    } else if PlanRef::from_raw(original).kind() == OBJECT {
-        OwnedTree::copy(original)
-    } else {
-        return null_mut();
-    };
-    let facts = PlanFacts::new(p, layout.raw());
-    clean_layout(&mut layout.edit(), Some(&facts));
-    layout.into_raw()
+pub unsafe extern "C" fn normalize_layout(p: *mut Json, loading: bool) {
+    let library = loading.then(|| unsafe { PlanRef::from_raw(scene_library().data) });
+    clean_drawing_sheets(&mut unsafe { PlanEdit::from_raw(p) }, library);
 }
 
+pub(crate) fn draft_layout(library: PlanRef<'_>, drawing: PlanRef<'_>) -> Option<json::Owned> {
+    let original = drawing.field(c"layout");
+    let mut layout = if original.is_null() {
+        json::Owned::empty_object()
+    } else if original.kind() == OBJECT {
+        original.duplicate()?
+    } else {
+        return None;
+    };
+    let facts = PlanFacts::new(library, drawing, layout.view());
+    clean_layout(&mut layout.edit(), Some(&facts));
+    Some(layout)
+}
+
+/// # Safety
+/// The drawing and scene library are readable for the call. The caller
+/// owns the returned draft and may pass it to apply_layout.
 #[no_mangle]
-pub unsafe extern "C" fn apply_layout(p: *mut Json, layout: *mut Json) -> bool {
-    let draft = PlanRef::from_raw(layout);
-    if draft.kind() != OBJECT || draft.field(c"sheets").count() > MAX_SHEETS {
+pub unsafe extern "C" fn layout_draft(p: *mut Json) -> *mut Json {
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+        )
+    };
+    draft_layout(library, drawing).map_or(null_mut(), json::Owned::into_raw)
+}
+
+fn accepted_layout(draft: PlanRef<'_>) -> bool {
+    draft.kind() == OBJECT && draft.field(c"sheets").count() <= MAX_SHEETS
+}
+
+pub(crate) fn install_layout(
+    mut drawing: PlanEdit<'_>,
+    library: PlanRef<'_>,
+    mut layout: json::Owned,
+) -> bool {
+    if !accepted_layout(layout.view()) || drawing.view().kind() != OBJECT {
         return false;
     }
-    let extra = draft.field(c"_pictures");
+    let extra = layout.view().field(c"_pictures");
     if extra.count() != 0 {
-        let mut drawing = PlanEdit::from_raw(p);
         require_kind(&mut drawing, c"layoutImages", OBJECT);
         let mut images = drawing.field(c"layoutImages");
         for picture in extra.children() {
@@ -847,69 +868,82 @@ pub unsafe extern "C" fn apply_layout(p: *mut Json, layout: *mut Json) -> bool {
             }
         }
     }
-    if draft.flag(c"_printLayers") {
-        print_layers(p);
+    if layout.view().flag(c"_printLayers") {
+        print_layers(&mut drawing, library)
     }
-    let mut draft = PlanEdit::from_raw(layout);
-    draft.unset(c"_printLayers");
-    draft.unset(c"_pictures");
-    // The plan owns the draft from here.
-    put(p, key(c"layout"), layout);
-    normalize_layout(p, false);
+    layout.edit().unset(c"_printLayers");
+    layout.edit().unset(c"_pictures");
+    drawing.replace(c"layout", layout);
+    clean_drawing_sheets(&mut drawing, None);
     true
 }
 
-fn items_of<'a>(layout: PlanRef<'a>, s: PlanRef<'a>) -> PlanRef<'a> {
-    if is_master(s) {
+/// # Safety
+/// The drawing is exclusively editable and the draft is a separate
+/// owned tree. On success the drawing consumes the draft. On failure
+/// its caller retains ownership. The scene library must remain live.
+#[no_mangle]
+pub unsafe extern "C" fn apply_layout(p: *mut Json, layout: *mut Json) -> bool {
+    if !accepted_layout(unsafe { PlanRef::from_raw(layout) })
+        || unsafe { PlanRef::from_raw(p) }.kind() != OBJECT
+    {
+        return false;
+    }
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let Some(layout) = (unsafe { json::Owned::take_root(layout) }) else {
+        return false;
+    };
+    install_layout(unsafe { PlanEdit::from_raw(p) }, library, layout)
+}
+
+pub(crate) fn page_items<'a>(layout: PlanRef<'a>, sheet: PlanRef<'a>) -> PlanRef<'a> {
+    if is_master(sheet) {
         layout.field(c"master")
     } else {
-        s.field(c"items")
+        sheet.field(c"items")
     }
 }
 
+/// # Safety
+/// Both trees are readable. The result borrows their item array.
 #[no_mangle]
 pub unsafe extern "C" fn sheet_items(layout: *mut Json, s: *mut Json) -> *mut Json {
-    if is_master(PlanRef::from_raw(s)) {
-        get(layout, key(c"master"))
-    } else {
-        get(s, key(c"items"))
-    }
+    let (layout, page) = unsafe { (PlanRef::from_raw(layout), PlanRef::from_raw(s)) };
+    page_items(layout, page).as_ptr().cast_mut()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn layout_page_zero(layout: *mut Json) -> *mut Json {
-    let defaults = PlanRef::from_raw(layout).field(c"defaults");
-    let mut page = OwnedTree::new(OBJECT);
+pub(crate) fn page_template(layout: PlanRef<'_>) -> json::Owned {
+    let mut page = json::Owned::empty_object();
     let mut s = page.edit();
     s.set_text(c"id", MASTER);
     s.set_text(c"number", c"0");
     s.set_text(c"name", c"Page Template");
     s.set_flag(c"noMaster", true);
-    PaperDefaults::new(defaults).apply(&mut s);
-    page.into_raw()
+    PaperDefaults::new(layout.field(c"defaults")).apply(&mut s);
+    page
 }
 
-/// Move one entry, keeping the rest in order.
-fn move_entry<T>(entries: &mut [T], from: usize, to: usize) {
-    if from < to {
-        entries[from..=to].rotate_left(1);
-    } else {
-        entries[to..=from].rotate_right(1);
-    }
-}
-
+/// # Safety
+/// The layout must be readable. The caller owns the independent template.
 #[no_mangle]
-pub unsafe extern "C" fn exchange_sheet(layout: *mut Json, index: i32, dest: i32) -> bool {
-    let a = get(layout, key(c"sheets"));
-    if at(a, index).is_null() || at(a, dest).is_null() || dest == index {
+pub unsafe extern "C" fn layout_page_zero(layout: *mut Json) -> *mut Json {
+    page_template(unsafe { PlanRef::from_raw(layout) }).into_raw()
+}
+
+pub(crate) fn move_sheet(mut layout: PlanEdit<'_>, from: i32, to: i32) -> bool {
+    let mut sheets = layout.field(c"sheets");
+    if from == to || !sheets.move_slot(from, to) {
         return false;
     }
-    // SAFETY: the lookups prove that the array is live and both indices are
-    // within its slots. No view of the array remains.
-    let slots = std::slice::from_raw_parts_mut((*a).child, (*a).n as usize);
-    move_entry(slots, index as usize, dest as usize);
-    renumber(a);
+    renumber_sheets(&mut sheets);
     true
+}
+
+/// # Safety
+/// The layout must be exclusively editable.
+#[no_mangle]
+pub unsafe extern "C" fn exchange_sheet(layout: *mut Json, index: i32, dest: i32) -> bool {
+    move_sheet(unsafe { PlanEdit::from_raw(layout) }, index, dest)
 }
 
 #[no_mangle]
@@ -1508,7 +1542,7 @@ pub unsafe extern "C" fn sheet_dimension(
     out: *mut i8,
 ) {
     let item = PlanRef::from_raw(o);
-    let items = items_of(PlanRef::from_raw(layout), PlanRef::from_raw(s));
+    let items = page_items(PlanRef::from_raw(layout), PlanRef::from_raw(s));
     let len = length(span(item));
     let divisor = dimension_scale(items, item);
     if divisor == 1.0 {
@@ -3052,27 +3086,25 @@ fn hide_service_roofs(sets: &mut PlanEdit<'_>) {
 }
 
 /// Add the layer sets used by printed plans.
-///
-/// # Safety
-/// The plan must be live with no views in use.
-unsafe fn print_layers(p: *mut Json) {
-    let a = ensure(p, key(c"layerSets"), ARRAY);
-    let templates = get(scene_library().data, key(c"templates"));
-    let blank = get(find_id(templates, key(c"blank")), key(c"plan"));
-    let stock = get(blank, key(c"layerSets"));
-    for i in 0..count(stock) {
-        let set = at(stock, i);
-        let view = PlanRef::from_raw(set);
+fn print_layers(drawing: &mut PlanEdit<'_>, library: PlanRef<'_>) {
+    let mut sets = drawing.ensure_array(c"layerSets");
+    let stock = library
+        .field(c"templates")
+        .find_id(c"blank")
+        .property(c"plan.layerSets");
+    for row in stock.children() {
         if one_of(
-            view,
+            row,
             c"id",
             &[c"floor-plan", c"foundation-plan", c"roof-plan"],
-        ) && PlanRef::from_raw(a).find_id(view.id()).is_null()
+        ) && sets.view().find_id(row.id()).is_null()
         {
-            push(a, copy(set));
+            if let Some(set) = row.duplicate() {
+                sets.append_owned(set);
+            }
         }
     }
-    hide_service_roofs(&mut PlanEdit::from_raw(a));
+    hide_service_roofs(&mut sets);
 }
 
 #[cfg(test)]
@@ -3368,11 +3400,23 @@ mod tests {
 
     #[test]
     fn sheets_move_and_renumber() {
-        let mut order = [0, 1, 2, 3, 4];
-        move_entry(&mut order, 1, 3);
-        assert_eq!(order, [0, 2, 3, 1, 4]);
-        move_entry(&mut order, 3, 1);
-        assert_eq!(order, [0, 1, 2, 3, 4]);
+        let mut order =
+            tree(r#"{"sheets":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"},{"id":"e"}]}"#);
+        let ids = |order: &OwnedTree| {
+            order
+                .view()
+                .field(c"sheets")
+                .children()
+                .map(|row| row.id().to_bytes()[0])
+                .collect::<Vec<_>>()
+        };
+        assert!(move_sheet(order.edit(), 1, 3));
+        assert_eq!(ids(&order), b"acdbe");
+        assert!(move_sheet(order.edit(), 3, 1));
+        for (a, b) in [(-1, 2), (0, 5), (i32::MAX, 0), (2, 2)] {
+            assert!(!move_sheet(order.edit(), a, b))
+        }
+        assert_eq!(ids(&order), b"abcde");
 
         let mut layout = tree(
             r#"{"sheets":[{"id":"a","number":"A-1"},{"id":"b","number":"A-2"},{"id":"c","number":"S-3"}],
@@ -3386,6 +3430,34 @@ mod tests {
         assert!(sheets.count() == 2 && sheets.at(1).is(c"id", c"b"));
         assert!(sheets.at(1).is(c"number", c"A-2"));
         assert_eq!(layout.view().field(c"revisions").count(), 2);
+    }
+
+    #[test]
+    fn layout_drafts_keep_ownership_until_they_are_accepted() {
+        let mut drawing = tree(r#"{"layout":{"sheets":[]},"layoutImages":"broken"}"#);
+        let library = tree(
+            r#"{"templates":[{"id":"blank","plan":{"layerSets":[{"id":"floor-plan"},{"id":"other"}]}}]}"#,
+        );
+        let mut draft = draft_layout(library.view(), drawing.view()).unwrap();
+        let template = page_template(draft.view());
+        assert!(template.view().is(c"number", c"0"));
+        draft.edit().set_flag(c"_printLayers", true);
+        assert!(drawing.view().field(c"layerSets").is_null());
+        assert!(install_layout(drawing.edit(), library.view(), draft));
+        assert_eq!(drawing.view().field(c"layerSets").count(), 1);
+        assert!(!drawing.view().field(c"layout").has(c"_printLayers"));
+        let stamp = drawing.view().stamp(0);
+        let mut large = json::Owned::empty_object();
+        for _ in 0..=MAX_SHEETS {
+            large.edit().ensure_array(c"sheets").append_object();
+        }
+        assert!(!install_layout(drawing.edit(), library.view(), large));
+        assert!(!install_layout(
+            drawing.edit(),
+            library.view(),
+            json::Owned::empty_array()
+        ));
+        assert_eq!(drawing.view().stamp(0), stamp);
     }
 
     #[test]

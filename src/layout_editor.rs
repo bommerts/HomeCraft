@@ -953,27 +953,13 @@ pub extern "C" fn reset_sheet_selection() {
     ACTIVE_SHEET.set([0; 512]);
 }
 
-unsafe fn current_sheet(sheets: *mut Json) -> i32 {
-    let mut active_sheet = ACTIVE_SHEET.get();
-    if count(sheets) == 0
-        || strcmp(active_sheet.as_mut_ptr(), c"__master__".as_ptr().cast_mut()) == 0
-    {
-        return -1i32;
+fn current_sheet(sheets: PlanRef<'_>) -> i32 {
+    let saved = ACTIVE_SHEET.get();
+    let id = fixed_cstr(&saved);
+    if sheets.count() == 0 || id == c"__master__" {
+        return -1;
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(sheets) {
-            if is(
-                at(sheets, i),
-                c"id".as_ptr().cast_mut(),
-                active_sheet.as_mut_ptr(),
-            ) {
-                return i;
-            }
-            i += 1;
-        }
-    }
-    return 0;
+    sheets.id_index(id).unwrap_or(0)
 }
 
 fn page_available(cmd: i32, page: i32, n: i32) -> bool {
@@ -1007,9 +993,9 @@ fn page_available(cmd: i32, page: i32, n: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn layout_checks(menu: *mut c_void) {
-    let sheets: *mut Json = property(plan(), c"layout.sheets".as_ptr().cast_mut());
-    let page: i32 = current_sheet(sheets);
-    let n: i32 = count(sheets);
+    let sheets = PlanRef::from_raw(plan()).property(c"layout.sheets");
+    let page = current_sheet(sheets);
+    let n = sheets.count();
     let mut commands: [i32; 15] = [
         LY_BEFORE,
         LY_AFTER,
@@ -4083,7 +4069,7 @@ switch_sheet(e, index);
 LY_UP | LY_DOWN => {
 {
 let to: i32 =  index + (if  cmd == LY_UP  { (-1i32) } else { 1 }) ;
-if exchange_sheet(layout, index, to) {
+if move_sheet(PlanEdit::from_raw(layout), index, to) {
 switch_sheet(e, to);
 }
 break 'cases1;
@@ -5897,7 +5883,7 @@ pub unsafe extern "C" fn open_sheets(cmd: i32) {
         return;
     }
     let a: *mut Json = get(e.layout, c"sheets".as_ptr().cast_mut());
-    let current: i32 = current_sheet(a);
+    let current = current_sheet(PlanRef::from_raw(a));
     if !page_available(cmd, current, count(a)) {
         drop(e.layout);
         return;
