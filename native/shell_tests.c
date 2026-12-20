@@ -1229,6 +1229,12 @@ static int settings_markup(HWND h) {
     inspector_change(h, 1, L"4.5");
     return IDOK;
 }
+static void change_saved_list_in_prompt(void) {
+    Json *row = at(get(plan(), "materialsLists"), 1);
+    CHECK(row);
+    setstr(row, "note", "Edited while confirming");
+}
+
 static void replace_master_price_in_prompt(void) {
     Json *prices = ensure(app.prefs, "estimatingMasterList", OBJECT);
     setnum(ensure(prices, "DURING", OBJECT), "unitCost", 19.25);
@@ -1290,6 +1296,12 @@ static void saved_list_commands(const wchar_t *dir) {
     SendMessageW(h, WM_COMMAND, 18, 0);
     CHECK(count(lists) == 2 && is(at(lists, 1), "name", "Room estimate copy") &&
           !is(at(lists, 1), "id", id(saved)));
+    expect_choice(L"Materials List Management", L"Room estimate copy");
+    expect_choice(L"Saved List", L"Delete");
+    before_prompt_answer = change_saved_list_in_prompt;
+    expect_prompt(L"Materials", L"Delete this saved list", IDYES);
+    SendMessageW(h, WM_COMMAND, 18, 0);
+    CHECK(!before_prompt_answer && count(lists) == 2 && is(at(lists, 1), "note", "Edited while confirming"));
     expect_choice(L"Materials List Management", L"Room estimate copy");
     expect_choice(L"Saved List", L"Delete");
     expect_prompt(L"Materials", L"Delete this saved list", IDYES);

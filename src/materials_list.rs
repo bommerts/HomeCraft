@@ -2259,17 +2259,29 @@ unsafe fn saved_list(e: &mut ListEditor) -> *mut Json {
     });
 }
 
+fn saved_source(drawing: PlanRef<'_>, source: PlanRef<'_>) -> Option<json::Owned> {
+    if source.id().is_empty() {
+        return None;
+    }
+    Some(
+        drawing
+            .field(LISTS)
+            .find_id(source.id())
+            .duplicate()
+            .unwrap_or_else(all_floors),
+    )
+}
+
+/// # Safety
+/// Called just after writing the active drawing. Read its current list
+/// again after commit, which may dispatch to other parts of the editor.
 unsafe fn commit_list(e: &mut ListEditor) {
-    changed(true);
-    let saved: *mut Json = saved_list(e);
-    if !saved.is_null() {
-        e.replace_source(
-            PlanRef::from_raw(saved)
-                .duplicate()
-                .unwrap_or_else(all_floors),
-        );
-    } else if (*id(e.src.as_mut_ptr())) != 0 {
-        e.replace_source(all_floors());
+    let original = DrawingMark::capture();
+    unsafe { changed(true) };
+    if original.is_some_and(DrawingMark::same_drawing) {
+        if let Some(source) = saved_source(unsafe { PlanRef::from_raw(plan()) }, e.src.view()) {
+            e.replace_source(source)
+        }
     }
 }
 
@@ -2288,41 +2300,77 @@ unsafe fn active_spec(e: &mut ListEditor) -> *mut Json {
 
 const PRICE_BOOK: &CStr = c"estimatingMasterList";
 
+/// A list command can start in the main menu or in a workspace tab.
+/// Keep the tab's identity, since Windows can reuse a closed handle.
+struct ListAction {
+    owner: *mut c_void,
+    host: Option<std::rc::Rc<ListHost>>,
+    drawing: DocumentMark,
+}
+
+impl ListAction {
+    /// # Safety
+    /// The editor lends its current document and main window.
+    unsafe fn capture(owner: *mut c_void) -> Option<Self> {
+        let drawing = unsafe { DocumentMark::capture() }?;
+        let host = if owner == app().main.get() {
+            None
+        } else {
+            Some(workspace_state::<ListHost>(owner)?)
+        };
+        Some(Self {
+            owner,
+            host,
+            drawing,
+        })
+    }
+
+    fn open(&self) -> bool {
+        match &self.host {
+            Some(host) => {
+                !host.closed.get()
+                    && workspace_state::<ListHost>(self.owner)
+                        .is_some_and(|current| std::rc::Rc::ptr_eq(&current, host))
+            }
+            None => on_editor_thread() && self.owner == app().main.get(),
+        }
+    }
+
+    /// # Safety
+    /// Recheck the current editor after a dialog or message.
+    unsafe fn current(&self) -> bool {
+        self.open() && unsafe { self.drawing.current() }
+    }
+}
+
 /// A price answer belongs to one open tab and one version of the shared
 /// prices. Edits to unrelated preferences need not cancel the operation.
 struct PricePrompt {
-    owner: *mut c_void,
-    host: std::rc::Rc<ListHost>,
+    action: ListAction,
     keys: json::Owned,
     profile: ProfileRevision,
-    drawing: DocumentMark,
 }
 
 impl PricePrompt {
     /// # Safety
     /// The current drawing and profile must be readable on the UI thread.
     unsafe fn capture(owner: *mut c_void) -> Option<Self> {
-        let host = workspace_state::<ListHost>(owner)?;
+        let action = unsafe { ListAction::capture(owner) }?;
         let mut keys = json::Owned::empty_object();
         keys.edit().set_flag(PRICE_BOOK, true);
         let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) };
         let profile = ProfileRevision::capture_fields(ProfileFile::Settings, prefs, keys.view());
         Some(Self {
-            owner,
-            host,
+            action,
             keys,
             profile,
-            drawing: unsafe { DocumentMark::capture() }?,
         })
     }
 
     /// # Safety
     /// Read only the current profile and drawing after dispatch returns.
     unsafe fn current(&self) -> bool {
-        !self.host.closed.get()
-            && workspace_state::<ListHost>(self.owner)
-                .is_some_and(|host| std::rc::Rc::ptr_eq(&host, &self.host))
-            && unsafe { self.profile.current_fields(self.keys.view()) && self.drawing.current() }
+        unsafe { self.action.current() && self.profile.current_fields(self.keys.view()) }
     }
 }
 
@@ -2479,16 +2527,7 @@ fn master_rows(
         }
         let own = local.has(c"unitCost");
         let suffix = if own { c" + plan" } else { c"" };
-        let category: Vec<_> = row
-            .view()
-            .text(c"source")
-            .to_bytes()
-            .iter()
-            .chain(suffix.to_bytes())
-            .take(127)
-            .copied()
-            .collect();
-        let label = CString::new(category).expect("source and suffix have no internal zero");
+        let label = bounded_label(&[row.view().text(c"source"), suffix], 127);
         row.set_text(c"category", &label);
         if own {
             row.set_number(c"_planPrice", local.num(c"unitCost"))
@@ -3545,44 +3584,54 @@ unsafe fn update_spec(h: *mut c_void, e: &mut ListEditor) {
     drop(suppliers);
 }
 
-unsafe fn name_list(h: *mut c_void, data: *mut Json, title: *mut u16) -> bool {
-    let mut f: [Setting; 1] = [Setting {
-        page: wide_ptr!("Materials list"),
-        path: c"name".as_ptr().cast_mut(),
-        label: wide_ptr!("Name"),
-        type_: LABEL,
-        ..Default::default()
-    }];
-    let mut ui: Inspector = Inspector {
-        title: title,
-        target: data,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 1]>() / size_of::<Setting>()) as i32),
-        owner: h,
-        ..Default::default()
-    };
-    while inspect_settings(&raw mut ui) {
-        let name: *mut i8 = text(data, c"name".as_ptr().cast_mut());
-        let mut ok: bool =
-            (*name.offset(strspn(name, c" \t\r\n".as_ptr().cast_mut()) as isize) as i32) != 0;
-        let lists: *mut Json = get(plan(), c"materialsLists".as_ptr().cast_mut());
+fn unique_list_name(lists: PlanRef<'_>, draft: PlanRef<'_>) -> bool {
+    let name = draft.text(c"name");
+    name.to_bytes()
+        .iter()
+        .any(|b| !matches!(b, b' ' | b'\r' | b'\n' | b'\t'))
+        && !lists.children().any(|row| {
+            row.id() != draft.id() && caseless_order(row.text(c"name"), name) == Ordering::Equal
+        })
+}
+
+/// # Safety
+/// The supplied owner and editor belong to this UI thread. The name
+/// draft is independent of the tab and any saved list being renamed.
+unsafe fn name_list(
+    action: &ListAction,
+    title: &'static [u16],
+    mut draft: json::Owned,
+) -> Option<CString> {
+    let mut fields = InspectorFields::default();
+    fields.add(
+        wide_str!("Materials list"),
+        c"name",
+        wide_str!("Name"),
+        LABEL,
+    );
+    while unsafe { action.current() } {
+        let dialog = Inspector {
+            owner: action.owner,
+            ..Default::default()
+        };
+        if !unsafe { fields.edit_using(title, &mut draft, dialog) } || !unsafe { action.current() }
         {
-            let mut i: i32 = 0;
-            while i < count(lists) {
-                if !is(at(lists, i), c"id".as_ptr().cast_mut(), id(data))
-                    && _stricmp(text(at(lists, i), c"name".as_ptr().cast_mut()), name) == 0
-                {
-                    ok = false;
-                }
-                i += 1;
-            }
+            break;
         }
-        if ok {
-            return true;
+        let lists = unsafe { PlanRef::from_raw(plan()) }.field(LISTS);
+        if unique_list_name(lists, draft.view()) {
+            return Some(draft.view().text(c"name").to_owned());
         }
-        native_prompt(h, wide_ptr!("Enter a unique list name."), title, 48u32);
+        unsafe {
+            native_prompt(
+                action.owner,
+                wide_ptr!("Enter a unique list name."),
+                title.as_ptr().cast_mut(),
+                48,
+            )
+        };
     }
-    return false;
+    None
 }
 
 unsafe fn export_costs(e: &mut ListEditor, report: bool) -> *mut Json {
@@ -3603,232 +3652,252 @@ unsafe fn export_costs(e: &mut ListEditor, report: bool) -> *mut Json {
     return data;
 }
 
-unsafe fn save_as(h: *mut c_void, e: &mut ListEditor, report: bool) {
-    let name: *mut Json = node(OBJECT);
-    let copying: bool = !report
-        && (is(
-            e.src.as_mut_ptr(),
-            c"kind".as_ptr().cast_mut(),
-            c"report".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    let mut temp: [i8; 640] = [0; 640];
-    if !report && (*id(e.src.as_mut_ptr()) as i32) != 0 {
-        format_utf8!(
-            ((&raw mut temp) as *mut i8),
-            size_of::<[i8; 640]>(),
-            c"%.520s copy".as_ptr().cast_mut(),
-            text(e.src.as_mut_ptr(), c"name".as_ptr().cast_mut())
-        );
+fn suggested_name(source: PlanRef<'_>, report: bool) -> json::Owned {
+    let name = if !report && !source.id().is_empty() {
+        let base = bounded_label(&[source.text(c"name")], 520);
+        bounded_label(&[&base, c" copy"], 639)
     } else {
-        format_utf8!(
-            ((&raw mut temp) as *mut i8),
-            size_of::<[i8; 640]>(),
-            c"%s - %.520s".as_ptr().cast_mut(),
-            (if ((report as i32) != 0) {
-                c"Report".as_ptr().cast_mut()
-            } else {
-                c"Materials List".as_ptr().cast_mut()
-            }),
-            text(e.src.as_mut_ptr(), c"scopeLabel".as_ptr().cast_mut())
-        );
+        let prefix = if report {
+            c"Report - "
+        } else {
+            c"Materials List - "
+        };
+        let scope = bounded_label(&[source.text(c"scopeLabel")], 520);
+        bounded_label(&[prefix, &scope], 639)
+    };
+    let mut draft = json::Owned::empty_object();
+    draft.edit().set_text(c"name", &name);
+    draft
+}
+
+/// # Safety
+/// This tab belongs to the UI thread. Snapshot the rows and edit the
+/// drawing only after checking the response against the original tab.
+unsafe fn save_as(h: *mut c_void, e: &mut ListEditor, report: bool) {
+    let Some(before) = (unsafe { PricePrompt::capture(h) }) else {
+        return;
+    };
+    let title: &[u16] = if report {
+        wide_str!("Generate Report")
+    } else {
+        wide_str!("Save Materials List")
+    };
+    let draft = suggested_name(e.src.view(), report);
+    let Some(name) = (unsafe { name_list(&before.action, title, draft) }) else {
+        return;
+    };
+    if !unsafe { before.current() } {
+        return;
     }
-    setstr(name, c"name".as_ptr().cast_mut(), &raw mut temp as *mut i8);
-    if name_list(
-        h,
-        name,
-        if (report as i32) != 0 {
-            wide_ptr!("Generate Report")
-        } else {
-            wide_ptr!("Save Materials List")
-        },
-    ) {
-        let data: *mut Json = (if (report as i32) != 0 {
-            export_costs(e, true)
-        } else {
-            null_mut::<Json>()
-        });
-        let saved: *mut Json = store_list(
-            plan(),
-            e.src.as_mut_ptr(),
-            if (copying as i32) != 0 {
-                e.raw.as_mut_ptr()
-            } else {
-                data
-            },
-            text(name, c"name".as_ptr().cast_mut()),
-        );
-        drop(data);
-        if !saved.is_null() {
-            e.replace_source(
-                PlanRef::from_raw(saved)
-                    .duplicate()
-                    .unwrap_or_else(all_floors),
-            );
-            commit_list(e);
-            // The editor already holds this message. Reset the filter here
-            // without relying on a recursive EN_CHANGE notification.
+    let data = if report {
+        unsafe { json::Owned::take_root(export_costs(e, true)) }
+    } else {
+        None
+    };
+    let lines = if report {
+        let Some(data) = data.as_ref() else { return };
+        data.view()
+    } else if e.src.view().is(c"kind", c"report") {
+        e.raw.view()
+    } else {
+        PlanRef::empty()
+    };
+    let saved = StoredList::capture(e.src.view(), lines, &name)
+        .and_then(|list| list.append(unsafe { PlanEdit::from_raw(plan()) }))
+        .and_then(|item| item.view().duplicate());
+    if let Some(saved) = saved {
+        e.replace_source(saved);
+        unsafe { commit_list(e) }
+        if before.action.open() {
+            // This action holds the tab's only editor borrow. Reset the
+            // filter without relying on a recursive EN_CHANGE notification.
             e.query.fill(0);
-            SetDlgItemTextW(h, 22, wide_ptr!(""));
-        } else {
+            unsafe { SetDlgItemTextW(h, 22, wide_ptr!("")) };
+        }
+    } else {
+        unsafe {
             native_prompt(
                 h,
                 wide_ptr!("Cannot save an incomplete list or more than 128 lists in one plan."),
                 wide_ptr!("Materials"),
-                48u32,
-            );
-        }
+                48,
+            )
+        };
     }
-    drop(name);
 }
 
-unsafe fn manage_lists(h: *mut c_void) -> *mut Json {
-    'cycle1: loop {
-        let lists: *mut Json = get(plan(), c"materialsLists".as_ptr().cast_mut());
-        let mut rows: *mut Json = node(ARRAY);
-        {
-            let mut i: i32 = 0;
-            while i < count(lists) {
-                {
-                    let a: *mut Json = at(lists, i);
-                    let mut hint: [i8; 512] = [0; 512];
-                    format_utf8!(
-                        ((&raw mut hint) as *mut i8),
-                        size_of::<[i8; 512]>(),
-                        c"%s   %s   %.10s".as_ptr().cast_mut(),
-                        (if ((is(
-                            a,
-                            c"kind".as_ptr().cast_mut(),
-                            c"report".as_ptr().cast_mut()
-                        ) as i32)
-                            != 0)
-                        {
-                            c"Report".as_ptr().cast_mut()
-                        } else {
-                            c"Live list".as_ptr().cast_mut()
-                        }),
-                        text(a, c"scopeLabel".as_ptr().cast_mut()),
-                        text(a, c"created".as_ptr().cast_mut())
-                    );
-                    list_row(
-                        rows,
-                        text(a, c"name".as_ptr().cast_mut()),
-                        &raw mut hint as *mut i8,
-                    );
-                }
-                i += 1;
+fn saved_choices(lists: PlanRef<'_>) -> Vec<ListChoice> {
+    lists
+        .children()
+        .enumerate()
+        .map(|(i, row)| {
+            let kind = if row.is(c"kind", c"report") {
+                c"Report"
+            } else {
+                c"Live list"
+            };
+            let date = bounded_label(&[row.text(c"created")], 10);
+            let hint = bounded_label(&[kind, c"   ", row.text(c"scopeLabel"), c"   ", &date], 511);
+            ListChoice::new(row.text(c"name"), &hint, i as i32, !row.is_null())
+        })
+        .collect()
+}
+
+enum ListChange<'a> {
+    Rename(&'a CStr),
+    Duplicate(&'a CStr),
+    Delete,
+}
+
+fn change_saved_list(
+    mut drawing: PlanEdit<'_>,
+    index: i32,
+    mut source: json::Owned,
+    change: ListChange<'_>,
+) -> bool {
+    let lists = drawing.view().field(LISTS);
+    if lists.kind() != ARRAY
+        || source.view().kind() != OBJECT
+        || !lists.at(index).same_value(source.view())
+    {
+        return false;
+    }
+    match change {
+        ListChange::Delete => drawing.field(LISTS).remove(index),
+        ListChange::Rename(name) => drawing.field(LISTS).at(index).set_text(c"name", name),
+        ListChange::Duplicate(name) => {
+            if lists.count() >= MAX_LISTS {
+                return false;
             }
-        }
-        if count(rows) == 0 {
-            drop(rows);
-            native_prompt(
-                h,
-                wide_ptr!("No saved lists. Use Save as or Report in the materials list."),
-                wide_ptr!("Materials List Management"),
-                64u32,
-            );
-            return null_mut::<Json>();
-        }
-        let i: i32 = ChoicePrompt::read(
-            wide_str!("Materials List Management"),
-            PlanRef::from_raw(rows),
-            0,
-            wide_str!("Choose"),
-        )
-        .show(h);
-        drop(rows);
-        let src: *mut Json = at(lists, i);
-        if src.is_null() {
-            return null_mut::<Json>();
-        }
-        rows = node(ARRAY);
-        list_row(
-            rows,
-            c"Open".as_ptr().cast_mut(),
-            text(src, c"name".as_ptr().cast_mut()),
-        );
-        list_row(rows, c"Rename".as_ptr().cast_mut(), null_mut::<i8>());
-        list_row(rows, c"Duplicate".as_ptr().cast_mut(), null_mut::<i8>());
-        list_row(rows, c"Delete".as_ptr().cast_mut(), null_mut::<i8>());
-        let op: i32 = ChoicePrompt::read(
-            wide_str!("Saved List"),
-            PlanRef::from_raw(rows),
-            0,
-            wide_str!("OK"),
-        )
-        .show(h);
-        drop(rows);
-        if op == 0 {
-            return copy(src);
-        }
-        if op == 3
-            && native_prompt(
-                h,
-                wide_ptr!("Delete this saved list from the plan?"),
-                wide_ptr!("Materials"),
-                (4 | 256) as u32,
-            ) == 6
-        {
-            remove_at(lists, i);
-            changed(true);
-        } else if op == 1 || op == 2 {
-            let name: *mut Json = node(OBJECT);
-            if op == 1 {
-                setstr(name, c"id".as_ptr().cast_mut(), id(src));
+            source.edit().unset(c"id");
+            source.edit().set_text(c"name", name);
+            let mut copy = drawing.append_entity(LISTS, None);
+            if copy.view().is_null() {
+                return false;
             }
-            setstr(
-                name,
-                c"name".as_ptr().cast_mut(),
-                text(src, c"name".as_ptr().cast_mut()),
-            );
-            if name_list(
-                h,
-                name,
-                if op == 1 {
-                    wide_ptr!("Rename List")
-                } else {
-                    wide_ptr!("Duplicate List")
-                },
-            ) {
-                let mut dest: *mut Json = src;
-                if op == 2 {
-                    if count(lists) >= MAX_LISTS {
-                        native_prompt(
-                            h,
-                            wide_ptr!("This plan already has 128 saved lists."),
-                            wide_ptr!("Materials"),
-                            48u32,
-                        );
-                        drop(name);
-                        {
-                            continue 'cycle1;
-                        }
-                    }
-                    dest = create(
-                        plan(),
-                        c"materialsLists".as_ptr().cast_mut(),
-                        null_mut::<i8>(),
-                    );
-                    {
-                        let mut j: i32 = 0;
-                        while j < count(src) {
-                            if !(strcmp((*at(src, j)).key, c"id".as_ptr().cast_mut()) == 0) {
-                                put(dest, (*at(src, j)).key, copy(at(src, j)));
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                setstr(
-                    dest,
-                    c"name".as_ptr().cast_mut(),
-                    text(name, c"name".as_ptr().cast_mut()),
-                );
-                changed(true);
-            }
-            drop(name);
+            copy.merge(source);
         }
     }
+    true
+}
+
+/// # Safety
+/// Called for the current editor or its live materials tab. No references
+/// into the drawing survive the choice, name or confirmation dialogs.
+unsafe fn manage_lists(h: *mut c_void) -> Option<json::Owned> {
+    let original = DrawingMark::capture()?;
+    while original.same_drawing() {
+        let action = unsafe { ListAction::capture(h) }?;
+        let rows = saved_choices(unsafe { PlanRef::from_raw(plan()) }.field(LISTS));
+        if rows.is_empty() {
+            unsafe {
+                native_prompt(
+                    h,
+                    wide_ptr!("No saved lists. Use Save as or Report in the materials list."),
+                    wide_ptr!("Materials List Management"),
+                    64,
+                )
+            };
+            return None;
+        }
+        let prompt = ChoicePrompt::new(
+            wide_str!("Materials List Management"),
+            rows,
+            0,
+            wide_str!("Choose"),
+        );
+        let index = unsafe { prompt.show(h) };
+        if index < 0 || !unsafe { action.current() } {
+            return None;
+        }
+        let source = unsafe { PlanRef::from_raw(plan()) }
+            .field(LISTS)
+            .at(index)
+            .duplicate()?;
+        let actions = [c"Open", c"Rename", c"Duplicate", c"Delete"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let hint = if i == 0 {
+                    source.view().text(c"name")
+                } else {
+                    c""
+                };
+                ListChoice::new(item, hint, i as i32, true)
+            })
+            .collect();
+        let dialog = ChoicePrompt::new(wide_str!("Saved List"), actions, 0, wide_str!("OK"));
+        let op = unsafe { dialog.show(h) };
+        if !unsafe { action.current() } {
+            return None;
+        }
+        let name;
+        let change = match op {
+            0 => return Some(source),
+            3 => {
+                let answer = unsafe {
+                    native_prompt(
+                        h,
+                        wide_ptr!("Delete this saved list from the plan?"),
+                        wide_ptr!("Materials"),
+                        4 | 256,
+                    )
+                };
+                if !unsafe { action.current() } {
+                    return None;
+                }
+                if answer != 6 {
+                    continue;
+                }
+                ListChange::Delete
+            }
+            1 | 2 => {
+                let mut draft = json::Owned::empty_object();
+                if op == 1 {
+                    draft.edit().set_text(c"id", source.view().id())
+                }
+                draft.edit().set_text(c"name", source.view().text(c"name"));
+                let title: &[u16] = if op == 1 {
+                    wide_str!("Rename List")
+                } else {
+                    wide_str!("Duplicate List")
+                };
+                let answer = unsafe { name_list(&action, title, draft) };
+                if !unsafe { action.current() } {
+                    return None;
+                }
+                let Some(answer) = answer else { continue };
+                name = answer;
+                if op == 1 {
+                    ListChange::Rename(&name)
+                } else {
+                    if unsafe { PlanRef::from_raw(plan()) }.field(LISTS).count() >= MAX_LISTS {
+                        unsafe {
+                            native_prompt(
+                                h,
+                                wide_ptr!("This plan already has 128 saved lists."),
+                                wide_ptr!("Materials"),
+                                48,
+                            )
+                        };
+                        if !unsafe { action.current() } {
+                            return None;
+                        }
+                        continue;
+                    }
+                    ListChange::Duplicate(&name)
+                }
+            }
+            _ => continue,
+        };
+        if change_saved_list(unsafe { PlanEdit::from_raw(plan()) }, index, source, change) {
+            unsafe { changed(true) };
+            if !action.open() {
+                return None;
+            }
+        }
+    }
+    None
 }
 
 /// # Safety
@@ -6280,17 +6349,14 @@ unsafe fn list_dialog(
                 return 1i64;
             }
             18 => {
-                let mut s: *mut Json = manage_lists(h);
-                if s.is_null() && (*id(e.src.as_mut_ptr()) as i32) != 0 {
-                    let old: *mut Json = saved_list(e);
-                    s = if !old.is_null() {
-                        copy(old)
-                    } else {
-                        all_floors().into_raw()
-                    };
-                }
-                if let Some(src) = json::Owned::take_root(s) {
-                    change_source(h, e, src);
+                let original = DrawingMark::capture();
+                let chosen = manage_lists(h);
+                if window.is_live() && original.is_some_and(DrawingMark::same_drawing) {
+                    if let Some(source) =
+                        chosen.or_else(|| saved_source(PlanRef::from_raw(plan()), e.src.view()))
+                    {
+                        change_source(h, e, source)
+                    }
                 }
                 break 'cases1;
             }
@@ -6571,7 +6637,7 @@ pub unsafe extern "C" fn costs_command(cmd: i32) -> bool {
         return true;
     }
     let source = match cmd {
-        COST_MANAGE => unsafe { json::Owned::take_root(manage_lists(app().main.get())) },
+        COST_MANAGE => unsafe { manage_lists(app().main.get()) },
         ESTIMATE_FILE => unsafe { choose_scope(app().main.get()) },
         _ => unsafe { current_list(cmd) },
     };
@@ -6668,6 +6734,47 @@ pub unsafe extern "C" fn show_materials_list(list_id: *mut i8) -> bool {
 #[cfg(test)]
 mod order_tests {
     use super::*;
+    #[test]
+    fn saved_actions_reject_changed_rows_and_allow_case_only_renames() {
+        let mut drawing = json::Owned::from_bytes(
+            br#"{"materialsLists":[{"id":"1","name":"Bid","rows":[{}]},{"id":"2","name":"Memo"}]}"#,
+        )
+        .unwrap();
+        let lists = drawing.view().field(LISTS);
+        let old = lists.at(0).duplicate().unwrap();
+        let mut name = old.view().duplicate().unwrap();
+        for (text, allowed) in [(c"BID", true), (c"MEMO", false), (c"\r\t ", false)] {
+            name.edit().set_text(c"name", text);
+            assert_eq!(unique_list_name(lists, name.view()), allowed)
+        }
+        drawing.edit().field(LISTS).at(0).set_text(c"name", c"New");
+        assert!(!change_saved_list(
+            drawing.edit(),
+            0,
+            old,
+            ListChange::Delete
+        ));
+        let saved = drawing.view().field(LISTS).at(0).duplicate().unwrap();
+        assert!(change_saved_list(
+            drawing.edit(),
+            0,
+            saved,
+            ListChange::Duplicate(c"Copy")
+        ));
+        let copy = drawing.view().field(LISTS).at(2);
+        assert!(!copy.id().is_empty() && copy.id() != c"1");
+        assert_eq!(copy.text(c"name"), c"Copy");
+        assert_eq!(copy.field(c"rows").count(), 1);
+        let saved = copy.duplicate().unwrap();
+        assert!(change_saved_list(
+            drawing.edit(),
+            2,
+            saved,
+            ListChange::Rename(c"COPY")
+        ));
+        assert_eq!(drawing.view().field(LISTS).at(2).text(c"name"), c"COPY");
+    }
+
     #[test]
     fn prices_keep_manual_codes_and_skip_missing_and_frozen_rows() {
         let book=json::Owned::from_bytes(br#"{"a":{"unitCost":5,"sku":"A-1","waste":10},"desc:mixed":{"labor":2,"supplier":"Shop"}}"#).unwrap();
