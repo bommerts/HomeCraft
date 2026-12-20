@@ -8225,191 +8225,344 @@ unsafe extern "C" fn results_proc(
     return DefSubclassProc(h, msg, wp, lp);
 }
 
-unsafe fn populate(b: *mut Browser) {
-    if ((*b).filling as i32) != 0 || (*b).tree.is_null() || plan().is_null() {
-        return;
-    }
-    (*b).filling = true;
-    (*b).generation = (*b).generation.wrapping_add(1);
-    (*b).pictures.pending.clear();
-    KillTimer((*b).host, 3u64);
-    if (*b).strip.is_some() {
-        update_strip(b, true);
-    }
-    let expanded: *mut Json = node(OBJECT);
-    let mut first: i32 = 0;
-    let top: *mut c_void = (SendMessageW(
-        (*b).tree,
-        (4352 + 10) as u32,
-        5u64,
-        (null_mut::<c_void>() as i64),
-    ) as *mut c_void);
-    {
-        let mut i: i32 = 0;
-        while i < (*b).rows_view().count() {
-            {
-                let row: *mut Json = (*b).rows_view().at(i).as_ptr().cast_mut();
-                if top == ((*b).handle(i)) {
-                    first = i;
-                }
-                if num(row, c"type".as_ptr().cast_mut()) == (NODE_FOLDER as f64) {
-                    setbool(
-                        expanded,
-                        id(row),
-                        ((SendMessageW((*b).tree, (4352 + 39) as u32, (*b).handle(i) as u64, 32i64)
-                            as u32)
-                            & 32u32)
-                            != 0u32,
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    GetWindowTextW(
-        (*b).search,
-        &raw mut (*b).query as *mut u16,
-        ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-    );
-    SendMessageW((*b).tree, 11u32, 0u64, 0i64);
-    (SendMessageW(
-        (*b).tree,
-        (4352 + 1) as u32,
-        0u64,
-        ((-65536i32 as u64) as *mut c_void) as i64,
-    ) as i32);
-    free_preview(b);
-    (*b).start_rows();
-    if asset_panel((*b).index) {
-        catalog_rows(b);
-    } else if doc_panel((*b).index) {
-        project_rows(b);
-    } else {
-        'cases2: {
-            match (*b).index {
-                P_LAYERS => {
-                    layer_rows(b);
-                }
-                P_HISTORY => {
-                    history_rows(b);
-                }
-                P_PALETTE => {
-                    palette_rows(b);
-                }
-                P_PROPERTIES => {
-                    property_rows(b);
-                }
-                P_ESTIMATE => {
-                    estimate_rows(b);
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut results: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < (*b).rows_view().count() {
-            {
-                let row: *mut Json = (*b).rows_view().at(i).as_ptr().cast_mut();
-                if num(row, c"type".as_ptr().cast_mut()) == (NODE_FOLDER as f64) {
-                    if ((*b).catalog.is_none()
-                        && ((*(&raw mut (*b).query as *mut u16) as i32) != 0
-                            || ((*b).favorites as i32) != 0))
-                        || (option(
-                            expanded,
-                            id(row),
-                            flag(row, c"expanded".as_ptr().cast_mut()),
-                        ) as i32)
-                            != 0
-                    {
-                        (SendMessageW((*b).tree, (4352 + 2) as u32, 2u64, (*b).handle(i) as i64)
-                            as i32);
-                    }
-                } else {
-                    results += 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    drop(expanded);
-    if (*b).catalog.is_some() {
-        SendMessageW((*b).tree, 11u32, 1u64, 0i64);
-        InvalidateRect((*b).tree, null_mut::<tagRECT>(), 1);
-        (*b).filling = false;
-        catalog_results(b);
-        return;
-    }
-    let mut choice: *mut Json = (*b)
-        .rows_view()
-        .find_id(fixed_cstr(&(*b).selected))
-        .as_ptr()
-        .cast_mut();
-    if ((*(&raw mut (*b).query as *mut u16)) == 0 && first > 0 && first < (*b).rows_view().count())
-    {
-        (SendMessageW(
-            (*b).tree,
-            (4352 + 11) as u32,
-            5u64,
-            (*b).handle(first) as i64,
-        ) as i32);
-    }
-    if (*b).index == P_WALK && choice.is_null() && (*(&raw mut (*b).query as *mut u16)) == 0 {
-        {
-            let mut k: i32 = 0;
-            'cycle4: while k < (*b).rows_view().count() {
-                if num(
-                    (*b).rows_view().at(k).as_ptr().cast_mut(),
-                    c"type".as_ptr().cast_mut(),
-                ) == (NODE_PATH as f64)
+#[derive(Default)]
+struct TreePosition {
+    first: usize,
+    expanded: std::collections::HashMap<CString, bool>,
+}
+
+struct TreeRestore {
+    expand: Vec<*mut c_void>,
+    top: Option<*mut c_void>,
+    selected: Option<*mut c_void>,
+    status: Vec<u16>,
+}
+
+impl Browser {
+    fn tree_restore(&self, saved: &TreePosition) -> TreeRestore {
+        let rows = self.rows_view();
+        let filter = self.query[0] != 0;
+        let open_all = self.catalog.is_none() && (filter || self.favorites);
+        let mut results = 0;
+        let mut expand = Vec::new();
+        let mut first_path = None;
+        let mut selected = None;
+        let key = fixed_cstr(&self.selected);
+        for (i, row) in rows.children().enumerate() {
+            let kind = row.num(c"type") as i32;
+            let handle = self.handle(i as i32);
+            if kind == NODE_FOLDER {
+                if open_all
+                    || saved
+                        .expanded
+                        .get(row.id())
+                        .copied()
+                        .unwrap_or_else(|| row.flag(c"expanded"))
                 {
-                    choice = (*b).rows_view().at(k).as_ptr().cast_mut();
-                    break 'cycle4;
+                    expand.push(handle)
                 }
-                k += 1;
+            } else {
+                results += 1;
+                if kind == NODE_PATH && first_path.is_none() {
+                    first_path = Some(handle);
+                }
+            }
+            if selected.is_none() && row.id() == key {
+                selected = Some(handle);
+            }
+        }
+        if selected.is_none() && self.index == P_WALK && !filter {
+            selected = first_path
+        }
+        let top = (!filter && saved.first > 0)
+            .then(|| self.handles.get(saved.first).copied())
+            .flatten();
+        let name = if results == 1 { "item" } else { "items" };
+        let favorite = if self.favorites { "   Favorites" } else { "" };
+        let limit = if rows.count() >= PANEL_ROWS as i32 {
+            "   Refine search to see more"
+        } else {
+            ""
+        };
+        let status = format!("{results} {name}{favorite}{limit}")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        TreeRestore {
+            expand,
+            top,
+            selected,
+            status,
+        }
+    }
+}
+
+#[test]
+fn tree_state_keeps_expansion_and_selection_without_borrowing_live_rows() {
+    let mut b = Browser::default();
+    b.index = P_WALK;
+    b.start_rows();
+    let handles = [1, 2, 3].map(std::ptr::without_provenance_mut::<c_void>);
+    for (i, (kind, key)) in [
+        (NODE_FOLDER, c"a"),
+        (NODE_PATH, c"walk"),
+        (NODE_FOLDER, c"b"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        b.append_row(kind, key, key).unwrap();
+        b.store_handle(i, handles[i]);
+    }
+    let saved = TreePosition {
+        first: 1,
+        expanded: [(c"a".to_owned(), true)].into(),
+    };
+    let state = b.tree_restore(&saved);
+    assert_eq!(state.expand, [handles[0]]);
+    assert_eq!(state.top, Some(handles[1]));
+    assert_eq!(state.selected, Some(handles[1]));
+    assert_eq!(
+        wide_content(&state.status),
+        wide_content(wide_str!("1 item"))
+    );
+    b.query[0] = 32;
+    let state = b.tree_restore(&saved);
+    assert_eq!(state.expand, [handles[0], handles[2]]);
+    assert!(state.top.is_none() && state.selected.is_none());
+    b.selected = fixed_text(c"b");
+    b.favorites = true;
+    let state = b.tree_restore(&saved);
+    b.start_rows();
+    assert_eq!(state.selected, Some(handles[2]));
+    assert_eq!(
+        wide_content(&state.status),
+        wide_content(wide_str!("1 item   Favorites"))
+    );
+}
+
+// Only the owning pass may restore redraw or finish filling a panel.
+// Nested callbacks can retire a panel, or replace just the tree contents.
+struct TreeFill {
+    tree: PanelTree,
+    handle: *mut c_void,
+    generation: u32,
+    frozen: bool,
+}
+
+impl TreeFill {
+    /// # Safety
+    /// The UI thread is ready to mutate this panel. Never borrow the
+    /// browser or one of its rows across a control message.
+    unsafe fn begin(b: *mut Browser) -> Option<Self> {
+        let tree = PanelTree::capture(b)?;
+        let panel = unsafe { &mut *b };
+        if panel.filling || panel.tree.is_null() || plan().is_null() {
+            return None;
+        }
+        panel.filling = true;
+        panel.generation = panel.generation.wrapping_add(1);
+        panel.pictures.pending.clear();
+        Some(Self {
+            tree,
+            handle: panel.tree,
+            generation: panel.generation,
+            frozen: false,
+        })
+    }
+
+    fn current(&self) -> bool {
+        if !self.tree.current() {
+            return false;
+        }
+        let b = self.tree.owner.state.as_ptr();
+        // SAFETY: registration pins the state for these scalar reads.
+        unsafe { (*b).generation == self.generation && (*b).tree == self.handle }
+    }
+
+    fn position(&self) -> Option<TreePosition> {
+        if !self.current() {
+            return None;
+        }
+        let b = self.tree.owner.state.as_ptr();
+        // SAFETY: copy only the top handle and the keys of folders. The
+        // control receives no addresses into the panel or its JSON table.
+        let top = unsafe { SendMessageW(self.handle, 4352 + 10, 5, 0) as *mut c_void };
+        if !self.current() {
+            return None;
+        }
+        let (first, folders) = unsafe {
+            let panel = &*b;
+            let first = panel.handles.iter().rposition(|&h| h == top).unwrap_or(0);
+            let folders: Vec<_> = panel
+                .rows_view()
+                .children()
+                .enumerate()
+                .filter(|(_, r)| r.num(c"type") == NODE_FOLDER as f64)
+                .map(|(i, r)| (panel.handle(i as i32), r.id().to_owned()))
+                .collect();
+            (first, folders)
+        };
+        let mut expanded = std::collections::HashMap::new();
+        for (handle, key) in folders {
+            let open = unsafe { SendMessageW(self.handle, 4352 + 39, handle as u64, 32) } & 32 != 0;
+            if !self.current() {
+                return None;
+            }
+            expanded.insert(key, open);
+        }
+        Some(TreePosition { first, expanded })
+    }
+
+    /// # Safety
+    /// This pass owns the registered tree. The preview may close its
+    /// controls and dispatch notifications while the old rows retire.
+    unsafe fn clear(&mut self) -> bool {
+        let b = self.tree.owner.state.as_ptr();
+        let mut query = [0; 512];
+        unsafe {
+            GetWindowTextW((*b).search, query.as_mut_ptr(), query.len() as i32);
+        }
+        if !self.current() {
+            return false;
+        }
+        unsafe { (*b).query = query };
+        self.frozen = true;
+        unsafe {
+            SendMessageW(self.handle, 11, 0, 0);
+        }
+        if !self.current() {
+            return false;
+        }
+        unsafe {
+            SendMessageW(self.handle, 4352 + 1, 0, -65536);
+        }
+        if !self.current() {
+            return false;
+        }
+        unsafe { free_preview(b) }
+        if !self.current() {
+            return false;
+        }
+        unsafe {
+            (*b).start_rows();
+            self.tree.generation = (*b).tree_generation;
+        }
+        true
+    }
+
+    fn redraw(&mut self) {
+        if std::mem::take(&mut self.frozen) && self.current() {
+            // SAFETY: only the same registered tree receives these scalar
+            // requests, including if a notification interrupted filling.
+            unsafe {
+                SendMessageW(self.handle, 11, 1, 0);
+            }
+            if self.current() {
+                unsafe {
+                    InvalidateRect(self.handle, null_mut(), 1);
+                }
             }
         }
     }
-    if !choice.is_null() {
-        (SendMessageW(
-            (*b).tree,
-            (4352 + 11) as u32,
-            9u64,
-            handle_of(b, choice) as i64,
-        ) as i32);
+
+    fn restore(&mut self, mut state: TreeRestore, catalog: bool) {
+        for handle in state.expand {
+            if !self.current() {
+                return;
+            }
+            // SAFETY: the row still belongs to this tree generation.
+            unsafe {
+                SendMessageW(self.handle, 4352 + 2, 2, handle as i64);
+            }
+        }
+        if !catalog {
+            for (which, handle) in [(5, state.top), (9, state.selected)] {
+                if !self.current() {
+                    return;
+                }
+                if let Some(handle) = handle {
+                    unsafe {
+                        SendMessageW(self.handle, 4352 + 11, which, handle as i64);
+                    }
+                }
+            }
+        }
+        self.redraw();
+        if !catalog && self.current() {
+            let b = self.tree.owner.state.as_ptr();
+            // SAFETY: the owned, terminated label is copied synchronously.
+            unsafe {
+                SetWindowTextW((*b).status, state.status.as_mut_ptr());
+            }
+        }
     }
-    SendMessageW((*b).tree, 11u32, 1u64, 0i64);
-    InvalidateRect((*b).tree, null_mut::<tagRECT>(), 1);
-    let mut status: [u16; 260] = [0; 260];
-    swprintf(
-        &raw mut status as *mut u16,
-        (((size_of::<[u16; 260]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("%d %ls%ls%ls"),
-        results,
-        if results == 1 {
-            wide_ptr!("item")
-        } else {
-            wide_ptr!("items")
-        },
-        if ((*b).favorites as i32) != 0 {
-            wide_ptr!("   Favorites")
-        } else {
-            wide_ptr!("")
-        },
-        if (*b).rows_view().count() >= 4096 {
-            wide_ptr!("   Refine search to see more")
-        } else {
-            wide_ptr!("")
-        },
-    );
-    SetWindowTextW((*b).status, &raw mut status as *mut u16);
-    (*b).filling = false;
-    preview_selection(b);
-    if !(*b).child_list.is_null() {
-        size_browser(b);
-        if (*(&raw mut (*b).query as *mut u16)) == 0 {
-            palette_update(b);
+}
+
+impl Drop for TreeFill {
+    fn drop(&mut self) {
+        self.redraw();
+        if self.current() {
+            // SAFETY: release only the fill flag this pass acquired.
+            unsafe {
+                (*self.tree.owner.state.as_ptr()).filling = false;
+            }
+        }
+    }
+}
+
+/// # Safety
+/// The editor thread owns the browser and its child controls. Each
+/// generator must end its document reads before dispatching messages.
+unsafe fn populate(b: *mut Browser) {
+    let Some(mut fill) = (unsafe { TreeFill::begin(b) }) else {
+        return;
+    };
+    unsafe {
+        KillTimer((*b).host, 3);
+    }
+    if unsafe { (*b).strip.is_some() } {
+        unsafe { update_strip(b, true) }
+    }
+    let Some(saved) = fill.position() else { return };
+    if !unsafe { fill.clear() } {
+        return;
+    }
+    // SAFETY: these routines receive the registered panel pinned by fill.
+    unsafe {
+        match (*b).index {
+            p if asset_panel(p) => catalog_rows(b),
+            p if doc_panel(p) => project_rows(b),
+            P_LAYERS => layer_rows(b),
+            P_HISTORY => history_rows(b),
+            P_PALETTE => palette_rows(b),
+            P_PROPERTIES => property_rows(b),
+            P_ESTIMATE => estimate_rows(b),
+            _ => {}
+        }
+    }
+    if !fill.current() {
+        return;
+    }
+    let (state, catalog) = unsafe { ((*b).tree_restore(&saved), (*b).catalog.is_some()) };
+    fill.restore(state, catalog);
+    if !fill.current() {
+        return;
+    }
+    let tree = PanelTree::capture(b);
+    std::mem::drop(fill);
+    let Some(tree) = tree else { return };
+    if !tree.current() {
+        return;
+    }
+    if catalog {
+        return unsafe { catalog_results(b) };
+    }
+    unsafe { preview_selection(b) }
+    if tree.current() && !unsafe { (*b).child_list.is_null() } {
+        unsafe { size_browser(b) }
+        if tree.current() && unsafe { (*b).query[0] == 0 } {
+            unsafe { palette_update(b) }
         }
     }
 }
