@@ -7236,6 +7236,11 @@ static int size_block(HWND h) {
     check_dimension(h, 1, 80);
     return IDOK;
 }
+static int change_sibling_during_size(HWND h) {
+    size_block(h);
+    setstr(at(get(plan(), "cadBlockDefs"), 0), "name", "Newer block name");
+    return IDOK;
+}
 static int reset_block_size(HWND h) {
     inspector_page(h, L"Size");
     check_combo_value(h, 2, L"-2");
@@ -7274,6 +7279,10 @@ static void block_commands(void) {
     command(CAD_BLOCKS);
     CHECK(is(at(defs, 0), "name", "Section mark"));
     select_one(b);
+    expect_inspector(L"CAD Block Specification", change_sibling_during_size);
+    command(SPEC);
+    CHECK(is(at(defs, 0), "name", "Newer block name") && !get(b, "sx") && !get(b, "sy"));
+    setstr(at(defs, 0), "name", "Section mark");
     expect_inspector(L"CAD Block Specification", size_block);
     command(SPEC);
     CHECK(num(b, "sx") == -2 && !get(b, "sy") && fabs(num(b, "angle") + PI / 6) < 1e-6);

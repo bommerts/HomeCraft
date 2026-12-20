@@ -529,353 +529,317 @@ unsafe fn explode_selection() -> bool {
     true
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct BlockEdit {
-    pub ui: *mut Inspector,
-    pub span: [f64; 2],
-    pub scale: [f64; 2],
-}
-unsafe fn save_block_name(def: *mut Json, mut name: *mut i8) -> bool {
-    {
-        let place = &raw mut name;
-        *place = (*place).offset(strspn(name, c" \t\r\n".as_ptr().cast_mut()) as isize);
-        *place
-    };
-    let mut n: usize = strlen(name);
-    while n != 0
-        && !strchr(
-            c" \t\r\n".as_ptr().cast_mut(),
-            *name.offset((n - 1usize) as isize) as i32,
-        )
-        .is_null()
-    {
-        n -= 1;
-    }
-    if n == 0 || n >= 4096usize {
-        return false;
-    }
-    let mut buf: [i8; 4096] = [0; 4096];
-    memcpy(
-        (&raw mut buf as *mut i8) as *mut c_void,
-        name as *mut c_void,
-        n,
-    );
-    buf[n as usize] = 0 as i8;
-    setstr(def, c"name".as_ptr().cast_mut(), &raw mut buf as *mut i8);
-    return true;
+const BLOCK_AXES: [(&CStr, &CStr); 2] = [(c"sx", c"_width"), (c"sy", c"_height")];
+
+struct BlockSize {
+    span: [f64; 2],
+    scale: std::cell::Cell<[f64; 2]>,
 }
 
-unsafe extern "C" fn resize_block(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    let e: *mut BlockEdit = context as *mut BlockEdit;
-    let restore: bool = flag(edits, c"_original".as_ptr().cast_mut());
-    let name: *mut i8 = text(edits, c"definitionName".as_ptr().cast_mut());
-    (*(*e).ui).validation_error = (if !get(edits, c"definitionName".as_ptr().cast_mut()).is_null()
-        && (*name.offset(strspn(name, c" \t\r\n".as_ptr().cast_mut()) as isize)) == 0
-    {
-        wide_ptr!("Enter a block name.")
-    } else {
-        null_mut::<u16>()
-    });
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < 2 {
-            {
-                let key: *mut i8 = if i != 0 {
-                    c"sy".as_ptr().cast_mut()
-                } else {
-                    c"sx".as_ptr().cast_mut()
-                };
-                let size: *mut i8 = if i != 0 {
-                    c"_height".as_ptr().cast_mut()
-                } else {
-                    c"_width".as_ptr().cast_mut()
-                };
-                let before: f64 = (*e).scale[i as usize];
-                let span: f64 = (*e).span[i as usize];
-                let displayed: f64 = span * fabs(before);
-                let mut next: f64 = number(edits, key, before);
-                let length0: f64 = number(edits, size, displayed);
-                let resized: bool = span > 0.0001f64 && fabs(length0 - displayed) > 1e-07f64;
-                if restore {
-                    next = copysign(1.0f64, next);
-                } else if resized {
-                    next = copysign(length0 / span, next);
-                } else if fabs(next - before) < 1e-10f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if fabs(next) < 0.001f64 || fabs(next) > 1000.0f64 {
-                    (*(*e).ui).validation_error = wide_ptr!(
-                        "Use a scale from 0.001 to 1,000. A negative scale mirrors the block."
-                    );
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                (*e).scale[i as usize] = next;
-                setnum(edits, key, next);
-                if (resized as i32) != 0 || (restore as i32) != 0 {
-                    refresh_inspector_field(h, key);
-                }
-                if span > 0.0001f64 {
-                    setnum(edits, size, span * fabs(next));
-                    if !resized || (restore as i32) != 0 {
-                        refresh_inspector_field(h, size);
-                    }
+struct SizeFeedback {
+    error: Option<&'static [u16]>,
+    refresh: Vec<&'static CStr>,
+}
+
+impl BlockSize {
+    fn new(lib: PlanRef<'_>, drawing: PlanRef<'_>, row: PlanRef<'_>, def: PlanRef<'_>) -> Self {
+        let local = definition_bounds(lib, drawing, def);
+        Self {
+            span: [local.hi.x - local.lo.x, local.hi.y - local.lo.y],
+            scale: std::cell::Cell::new([row.number(c"sx", 1.), row.number(c"sy", 1.)]),
+        }
+    }
+
+    /// Calculate both dependent values without sending control messages.
+    /// Remember the last accepted scale so editing the size can preserve
+    /// the direction of a mirrored block.
+    fn change(&self, mut changes: PlanEdit<'_>) -> SizeFeedback {
+        let restore = changes.view().flag(c"_original");
+        let mut result = SizeFeedback {
+            error: None,
+            refresh: Vec::new(),
+        };
+        if changes.view().has(c"definitionName")
+            && trimmed_name(changes.view().text(c"definitionName")).is_empty()
+        {
+            result.error = Some(wide_str!("Enter a block name."));
+        }
+        let mut scale = self.scale.get();
+        for (i, (key, size)) in BLOCK_AXES.into_iter().enumerate() {
+            let before = scale[i];
+            let span = self.span[i];
+            let displayed = span * before.abs();
+            let mut next = changes.view().number(key, before);
+            let length = changes.view().number(size, displayed);
+            let resized = span > 0.0001 && (length - displayed).abs() > 1e-7;
+            if restore {
+                next = 1_f64.copysign(next);
+            } else if resized {
+                next = (length / span).copysign(next);
+            } else if (next - before).abs() < 1e-10 {
+                continue;
+            }
+            if !(0.001..=1000.).contains(&next.abs()) {
+                result.error = Some(wide_str!(
+                    "Use a scale from 0.001 to 1,000. A negative scale mirrors the block."
+                ));
+                continue;
+            }
+            scale[i] = next;
+            changes.set_number(key, next);
+            if resized || restore {
+                result.refresh.push(key);
+            }
+            if span > 0.0001 {
+                changes.set_number(size, span * next.abs());
+                if !resized || restore {
+                    result.refresh.push(size);
                 }
             }
-            i += 1;
+        }
+        self.scale.set(scale);
+        result
+    }
+
+    fn final_scales(&self, draft: PlanRef<'_>) -> Option<[f64; 2]> {
+        let mut scale = [1.; 2];
+        for (i, (key, size)) in BLOCK_AXES.into_iter().enumerate() {
+            let value = draft.number(key, 1.);
+            let span = self.span[i];
+            let next = if draft.flag(c"_original") {
+                1_f64.copysign(value)
+            } else if span > 0.0001 && draft.has(size) {
+                (draft.num(size) / span).copysign(value)
+            } else {
+                value
+            };
+            if !next.is_finite() || next.abs() < 0.001 {
+                return None;
+            }
+            scale[i] = next;
+        }
+        Some(scale)
+    }
+}
+
+unsafe extern "C" fn resize_block(h: *mut c_void, edits: *mut Json, token: *mut c_void) {
+    let Some(size) = InspectorContext::<BlockSize>::lookup(token) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, token) else {
+        return;
+    };
+    let Some(result) = ui.edit(|change| size.change(change)) else {
+        return;
+    };
+    ui.validation(result.error);
+    for field in result.refresh {
+        ui.refresh(field);
+    }
+}
+
+fn block_fields(
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    block: PlanRef<'_>,
+    def: PlanRef<'_>,
+    size: &BlockSize,
+    visiting: bool,
+) -> InspectorFields {
+    let info = CString::new(format!(
+        "{} shapes, {} text notes",
+        def.field(c"shapes").count(),
+        def.field(c"texts").count()
+    ))
+    .expect("numeric counts");
+    let mut fields = InspectorFields::default();
+    let general = wide_str!("Block");
+    fields.add(
+        general,
+        c"definitionName",
+        wide_str!("Name for all instances"),
+        LABEL,
+    );
+    fields
+        .add(general, c"_parts", wide_str!("Parts"), READ_FIELD)
+        .options(&info);
+    fields.add(general, c"at.x", wide_str!("Insertion X"), DISTANCE);
+    fields.add(general, c"at.y", wide_str!("Insertion Y"), DISTANCE);
+    fields
+        .add(general, c"_rotation", wide_str!("Angle (degrees)"), DEGREES)
+        .initial(-block.num(c"angle"));
+    if !visiting {
+        let fallback = group_layer_name(lib, drawing, c"cadBlocks", block);
+        let layer =
+            assigned_layer(drawing, c"cadBlocks", block, Some(fallback)).unwrap_or(fallback);
+        fields
+            .add(general, c"_displayLayer", wide_str!("Layer"), CHOICE)
+            .options(layer)
+            .items(cad_layers(lib, drawing, layer));
+    }
+    let page = wide_str!("Size");
+    for (i, (_, key)) in BLOCK_AXES.into_iter().enumerate() {
+        let span = size.span[i];
+        if span > 0.0001 {
+            fields
+                .add(
+                    page,
+                    key,
+                    if i == 0 {
+                        wide_str!("Width")
+                    } else {
+                        wide_str!("Height")
+                    },
+                    POSITIVE,
+                )
+                .range(span * size.scale.get()[i].abs(), 0.1, 1000. * span);
+        }
+    }
+    fields
+        .add(page, c"sx", wide_str!("X scale"), REAL_VALUE)
+        .range(1., -1000., 1000.);
+    fields
+        .add(page, c"sy", wide_str!("Y scale"), REAL_VALUE)
+        .range(1., -1000., 1000.);
+    fields.add(
+        page,
+        c"_original",
+        wide_str!("Restore original size"),
+        if visiting { CHECK_BOX } else { ACTION_FIELD },
+    );
+    fields
+}
+
+fn apply_block_edit(
+    mut drawing: PlanEdit<'_>,
+    block: i32,
+    def: i32,
+    draft: PlanRef<'_>,
+    name: &CStr,
+    scale: [f64; 2],
+) {
+    drawing
+        .field(c"cadBlockDefs")
+        .at(def)
+        .set_text(c"name", name);
+    if draft.has(c"_displayLayer") {
+        clear_row_layer(&mut drawing, c"cadBlocks", block);
+    }
+    let mut row = drawing.into_field(c"cadBlocks").into_at(block);
+    row.copy_field(draft, c"at");
+    if draft.has(c"_displayLayer") {
+        row.set_text(c"layer", draft.text(c"_displayLayer"));
+    }
+    if draft.has(c"_rotation") {
+        row.set_number(c"angle", -draft.num(c"_rotation"));
+    }
+    for ((key, _), value) in BLOCK_AXES.into_iter().zip(scale) {
+        if value == 1. {
+            row.unset(key);
+        } else {
+            row.set_number(key, value);
         }
     }
 }
 
+/// # Safety
+/// Use the current editor's drawing and catalog. Treat the input as an
+/// identity only, including when a dialog or property visit returns.
 #[no_mangle]
 pub unsafe extern "C" fn cad_block_spec(o: *mut Json) -> bool {
-    if get(o, c"def".as_ptr().cast_mut()).is_null()
-        || !(strcmp(entity_group(plan(), o), c"cadBlocks".as_ptr().cast_mut()) == 0)
-    {
+    if !on_editor_thread() {
         return false;
     }
-    let def: *mut Json = find_id(
-        get(plan(), c"cadBlockDefs".as_ptr().cast_mut()),
-        text(o, c"def".as_ptr().cast_mut()),
-    );
-    let draft: *mut Json = copy(o);
-    let layer: *mut i8 = object_layer(plan(), o, default_layer(o));
-    let layers: *mut Json = cad_layer_choices(layer);
-    let local = definition_bounds(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(plan()),
-        PlanRef::from_raw(def),
-    );
-    let w: f64 = local.hi.x - local.lo.x;
-    let h: f64 = local.hi.y - local.lo.y;
-    let sx: f64 = number(o, c"sx".as_ptr().cast_mut(), 1.0f64);
-    let sy: f64 = number(o, c"sy".as_ptr().cast_mut(), 1.0f64);
-    let mut info: [i8; 100] = [0; 100];
-    snprintf(
-        &raw mut info as *mut i8,
-        size_of::<[i8; 100]>(),
-        c"%d shapes, %d text notes".as_ptr().cast_mut(),
-        count(get(def, c"shapes".as_ptr().cast_mut())),
-        count(get(def, c"texts".as_ptr().cast_mut())),
-    );
-    setstr(
-        draft,
-        c"definitionName".as_ptr().cast_mut(),
-        text(def, c"name".as_ptr().cast_mut()),
-    );
-    let mut f: [Setting; 14] = {
-        let mut values = [Setting::default(); 14];
-        values[0] = Setting {
-            page: wide_ptr!("Block"),
-            path: c"definitionName".as_ptr().cast_mut(),
-            label: wide_ptr!("Name for all instances"),
-            type_: LABEL,
-            ..Default::default()
-        };
-        values[1] = Setting {
-            page: wide_ptr!("Block"),
-            path: c"_parts".as_ptr().cast_mut(),
-            label: wide_ptr!("Parts"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut info as *mut i8,
-            ..Default::default()
-        };
-        values[2] = Setting {
-            page: wide_ptr!("Block"),
-            path: c"at.x".as_ptr().cast_mut(),
-            label: wide_ptr!("Insertion X"),
-            type_: DISTANCE,
-            ..Default::default()
-        };
-        values[3] = Setting {
-            page: wide_ptr!("Block"),
-            path: c"at.y".as_ptr().cast_mut(),
-            label: wide_ptr!("Insertion Y"),
-            type_: DISTANCE,
-            ..Default::default()
-        };
-        values[4] = Setting {
-            page: wide_ptr!("Block"),
-            path: c"_rotation".as_ptr().cast_mut(),
-            label: wide_ptr!("Angle (degrees)"),
-            type_: DEGREES,
-            initial: -num(o, c"angle".as_ptr().cast_mut()),
-            ..Default::default()
-        };
-        values
-    };
-    let mut n: i32 = 5;
-    if !visiting_specs() {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Block"),
-            path: c"_displayLayer".as_ptr().cast_mut(),
-            label: wide_ptr!("Layer"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: layer,
-            items: layers,
-        };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let block = drawing.field(c"cadBlocks").resolve_child(o);
+    if !block.has(c"def") {
+        return false;
     }
-    if w > 0.0001f64 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Size"),
-            path: c"_width".as_ptr().cast_mut(),
-            label: wide_ptr!("Width"),
-            type_: POSITIVE,
-            initial: w * fabs(sx),
-            min: 0.1f64,
-            max: 1000.0f64 * w,
-            ..Default::default()
-        };
-    }
-    if h > 0.0001f64 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Size"),
-            path: c"_height".as_ptr().cast_mut(),
-            label: wide_ptr!("Height"),
-            type_: POSITIVE,
-            initial: h * fabs(sy),
-            min: 0.1f64,
-            max: 1000.0f64 * h,
-            ..Default::default()
-        };
-    }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Size"),
-        path: c"sx".as_ptr().cast_mut(),
-        label: wide_ptr!("X scale"),
-        type_: REAL_VALUE,
-        initial: 1.0f64,
-        min: -1000i32 as f64,
-        max: 1000.0f64,
-        ..Default::default()
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return true;
     };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Size"),
-        path: c"sy".as_ptr().cast_mut(),
-        label: wide_ptr!("Y scale"),
-        type_: REAL_VALUE,
-        initial: 1.0f64,
-        min: -1000i32 as f64,
-        max: 1000.0f64,
-        ..Default::default()
+    let Some(target) = DrawingRow::capture(drawing, c"cadBlocks", o) else {
+        return true;
     };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Size"),
-        path: c"_original".as_ptr().cast_mut(),
-        label: wide_ptr!("Restore original size"),
-        type_: if (visiting_specs() as i32) != 0 {
-            CHECK_BOX
-        } else {
-            ACTION_FIELD
-        },
-        ..Default::default()
+    let def = definition(drawing, block);
+    let source = DrawingRow::capture(drawing, c"cadBlockDefs", def.as_ptr().cast_mut());
+    let Some(mut draft) = block.duplicate() else {
+        return true;
     };
-    let mut edit: BlockEdit = BlockEdit {
-        span: [w, h],
-        scale: [sx, sy],
-        ..Default::default()
+    draft.edit().set_text(c"definitionName", def.text(c"name"));
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let size = std::rc::Rc::new(BlockSize::new(library, drawing, block, def));
+    let mut fields = block_fields(library, drawing, block, def, &size, visiting_specs());
+    let Some(callback) = InspectorContext::register(size.clone()) else {
+        return true;
     };
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("CAD Block Specification"),
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: n,
-        context: &raw mut edit as *mut c_void,
+    let options = Inspector {
+        context: callback.token(),
         on_edit: Some(resize_block),
         ..Default::default()
     };
-    edit.ui = &raw mut ui;
-    if inspect_settings(&raw mut ui) {
-        let mut x: f64 = number(draft, c"sx".as_ptr().cast_mut(), 1.0f64);
-        let mut y: f64 = number(draft, c"sy".as_ptr().cast_mut(), 1.0f64);
-        if !get(draft, c"_width".as_ptr().cast_mut()).is_null() && w > 0.0001f64 {
-            x = copysign(num(draft, c"_width".as_ptr().cast_mut()) / w, x);
-        }
-        if !get(draft, c"_height".as_ptr().cast_mut()).is_null() && h > 0.0001f64 {
-            y = copysign(num(draft, c"_height".as_ptr().cast_mut()) / h, y);
-        }
-        if flag(draft, c"_original".as_ptr().cast_mut()) {
-            x = copysign(1.0f64, x);
-            y = copysign(1.0f64, y);
-        }
-        if fabs(x) < 0.001f64
-            || fabs(y) < 0.001f64
-            || !save_block_name(def, text(draft, c"definitionName".as_ptr().cast_mut()))
-        {
-            notice(wide_ptr!("Provide a block name and nonzero scale factors."));
-        } else {
-            put(
-                o,
-                c"at".as_ptr().cast_mut(),
-                copy(get(draft, c"at".as_ptr().cast_mut())),
-            );
-            if !get(draft, c"_displayLayer".as_ptr().cast_mut()).is_null() {
-                clear_layer(plan(), o);
-                setstr(
-                    o,
-                    c"layer".as_ptr().cast_mut(),
-                    text(draft, c"_displayLayer".as_ptr().cast_mut()),
-                );
-            }
-            if !get(draft, c"_rotation".as_ptr().cast_mut()).is_null() {
-                setnum(
-                    o,
-                    c"angle".as_ptr().cast_mut(),
-                    -num(draft, c"_rotation".as_ptr().cast_mut()),
-                );
-            }
-            if x == 1.0f64 {
-                unset(o, c"sx".as_ptr().cast_mut());
-            } else {
-                setnum(o, c"sx".as_ptr().cast_mut(), x);
-            }
-            if y == 1.0f64 {
-                unset(o, c"sy".as_ptr().cast_mut());
-            } else {
-                setnum(o, c"sy".as_ptr().cast_mut(), y);
-            }
-            changed(true);
-        }
+    if !unsafe { fields.edit_using(wide_str!("CAD Block Specification"), &mut draft, options) }
+        || !unsafe { mark.current() }
+    {
+        return true;
     }
-    drop(layers);
-    drop(draft);
-    return true;
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(block) = target.locate(drawing) else {
+        return true;
+    };
+    let Some(def) = source.and_then(|source| source.locate(drawing)) else {
+        return true;
+    };
+    let name = checked_block_name(draft.view().text(c"definitionName"));
+    if let (Some(name), Some(scale)) = (name, size.final_scales(draft.view())) {
+        apply_block_edit(
+            unsafe { PlanEdit::from_raw(plan()) },
+            block,
+            def,
+            draft.view(),
+            &name,
+            scale,
+        );
+        unsafe { changed(true) };
+    } else {
+        unsafe { notice(wide_ptr!("Provide a block name and nonzero scale factors.")) };
+    }
+    true
+}
+
+#[test]
+fn block_sizes_preserve_mirroring_and_ignore_unusable_spans() {
+    let size = BlockSize {
+        span: [40., 0.],
+        scale: std::cell::Cell::new([-1., 1.]),
+    };
+    let mut changes = json::Owned::empty_object();
+    changes.edit().set_number(c"_width", 60.);
+    changes.edit().set_number(c"_height", 18.);
+    let report = size.change(changes.edit());
+    assert_eq!(report.refresh, vec![c"sx"]);
+    assert_eq!(size.final_scales(changes.view()), Some([-1.5, 1.]));
+    changes.edit().set_number(c"sy", 0.);
+    assert!(size.change(changes.edit()).error.is_some());
+    assert_eq!(size.final_scales(changes.view()), None);
+    changes.edit().set_flag(c"_original", true);
+    assert!(size.change(changes.edit()).error.is_none());
+    assert_eq!(size.final_scales(changes.view()), Some([-1., 1.]));
+    assert_eq!(changes.view().num(c"_width"), 40.);
+    assert_eq!(changes.view().num(c"_height"), 18.);
+    changes.edit().set_text(c"definitionName", c" \t\r\n ");
+    assert!(size.change(changes.edit()).error.is_some());
+}
+
+#[test]
+fn block_names_use_the_original_trim_and_byte_limit() {
+    assert_eq!(
+        checked_block_name(c" \tExample \r\n").as_deref(),
+        Some(c"Example")
+    );
+    assert!(checked_block_name(c"\t\r ").is_none());
+    assert!(checked_block_name(&CString::new("a".repeat(4095)).unwrap()).is_some());
+    assert!(checked_block_name(&CString::new("a".repeat(4096)).unwrap()).is_none());
 }
 
 /// # Safety
