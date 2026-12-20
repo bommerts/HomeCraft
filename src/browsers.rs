@@ -8245,19 +8245,7 @@ unsafe fn activate(b: *mut Browser, r: *mut Json) {
                 );
             }
             NODE_FLOOR => {
-                let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(levels) {
-                        if is(at(levels, i), c"id".as_ptr().cast_mut(), ref_) {
-                            show_view(PLAN_VIEW);
-                            change_floor(i);
-                            break 'cycle2;
-                        }
-                        i += 1;
-                    }
-                }
-                break 'cases1;
+                show_project_floor(CStr::from_ptr(ref_));
             }
             NODE_ASSET => {
                 activate_asset(r, false);
@@ -8853,31 +8841,37 @@ const PB_RENAME: i32 = 33;
 const PB_DELETE: i32 = 34;
 const PB_FIND: i32 = 35;
 const PB_CLOSE: i32 = 36;
-unsafe fn project_can_delete(r: *mut Json) -> bool {
-    let key: *mut i8 = text(r, c"ref".as_ptr().cast_mut());
-    'cases1: {
-        match num(r, c"type".as_ptr().cast_mut()) as i32 {
+impl Catalogs<'_> {
+    fn project_can_delete(self, row: PlanRef<'_>) -> bool {
+        let key = row.text(c"ref");
+        match row.num(c"type") as i32 {
             NODE_CAMERA => {
-                let cam: *mut Json = find_id(get(plan(), c"cameras".as_ptr().cast_mut()), key);
-                return !cam.is_null() && !item_locked(cam);
+                let camera = self.plan.field(c"cameras").find_id(key);
+                !camera.is_null() && !group_locked(self.library, self.plan, c"cameras", camera)
             }
-            NODE_LAYER_SET => {
-                return count(get(plan(), c"layerSets".as_ptr().cast_mut())) > 1;
-            }
+            NODE_LAYER_SET => self.plan.field(c"layerSets").count() > 1,
             NODE_FLOOR => {
-                return can_delete_level(
-                    plan(),
-                    find_id(get(plan(), c"levels".as_ptr().cast_mut()), key),
-                );
+                let levels = self.plan.field(c"levels");
+                levels
+                    .id_index(key)
+                    .is_some_and(|i| removable_level(levels, i))
             }
-            NODE_SHEET => {
-                return (find_id(property(plan(), c"layout.sheets".as_ptr().cast_mut()), key)
-                    != (null_mut::<c_void>() as *mut Json));
-            }
-            _ => {
-                return false;
-            }
+            NODE_SHEET => !self.plan.property(c"layout.sheets").find_id(key).is_null(),
+            _ => false,
         }
+    }
+
+    fn editable_camera(self, target: DrawingRow) -> Option<i32> {
+        let index = target.locate(self.plan)?;
+        let camera = self.plan.field(c"cameras").at(index);
+        (!group_locked(self.library, self.plan, c"cameras", camera)).then_some(index)
+    }
+
+    fn camera_target(self, key: &CStr) -> Option<(DrawingRow, CString)> {
+        let camera = self.plan.field(c"cameras").find_id(key);
+        let target = DrawingRow::capture(self.plan, c"cameras", camera.as_ptr().cast_mut())?;
+        self.editable_camera(target)?;
+        Some((target, camera.text(c"name").to_owned()))
     }
 }
 
@@ -8935,7 +8929,9 @@ unsafe fn project_options(m: *mut c_void, r: *mut Json) {
         }
         AppendMenuW(
             m,
-            (0 | (if (project_can_delete(r) as i32) != 0 {
+            (0 | (if (read_catalogs(|data| data.project_can_delete(PlanRef::from_raw(r))) as i32)
+                != 0
+            {
                 0
             } else {
                 1
@@ -8959,157 +8955,222 @@ unsafe fn project_options(m: *mut c_void, r: *mut Json) {
     }
 }
 
-unsafe fn project_action(b: *mut Browser, r: *mut Json, cmd: i32) {
-    if r.is_null() || (cmd == PB_DELETE && !project_can_delete(r)) {
+/// # Safety
+/// Called on the editor thread. Each view, floor or tool change may
+/// dispatch messages. Resolve the camera again from the current drawing.
+unsafe fn find_camera_in_plan(target: DrawingRow) {
+    unsafe { show_view(PLAN_VIEW) }
+    let target = target.on_floor(app().level.get());
+    if app().view.get() != PLAN_VIEW
+        || unsafe { read_catalogs(|data| data.editable_camera(target)) }.is_none()
+    {
         return;
     }
-    let type_: i32 = num(r, c"type".as_ptr().cast_mut()) as i32;
-    let mut key: [i8; 1024] = [0; 1024];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 1024]>(),
-        c"%s".as_ptr().cast_mut(),
-        text(r, c"ref".as_ptr().cast_mut()),
-    );
-    if cmd == PB_CLOSE {
-        if type_ == NODE_CAMERA {
-            close_saved_camera(&raw mut key as *mut i8);
-        } else {
-            workspace_close(workspace_find(
-                if type_ == NODE_LIST || num(r, c"command".as_ptr().cast_mut()) == (ESTIMATE as f64)
-                {
-                    ESTIMATE
-                } else {
-                    SHEETS
-                },
-            ));
-        }
-    } else if type_ == NODE_LAYER_SET && (cmd == PB_RENAME || cmd == PB_DELETE) {
-        edit_saved_plan_view(&raw mut key as *mut i8, cmd == PB_DELETE);
-    } else if type_ == NODE_FLOOR && cmd == PB_DELETE {
-        activate(b, r);
-        if strcmp(level_id(), &raw mut key as *mut i8) == 0 {
-            dispatch_browser(REMOVE_LEVEL);
-        }
-    } else if type_ == NODE_SHEET && cmd == PB_DELETE {
-        if show_layout_page(&raw mut key as *mut i8) {
-            dispatch_browser(LY_DELETE);
-        }
-    } else if type_ == NODE_CAMERA {
-        let mut cam: *mut Json = find_id(
-            get(plan(), c"cameras".as_ptr().cast_mut()),
-            &raw mut key as *mut i8,
-        );
-        if cam.is_null() || (item_locked(cam) as i32) != 0 {
-            return;
-        }
-        if cmd == PB_FIND {
-            show_view(PLAN_VIEW);
-            set_tool(SELECT_TOOL);
-            let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-            cam = find_id(
-                get(plan(), c"cameras".as_ptr().cast_mut()),
-                &raw mut key as *mut i8,
-            );
-            {
-                let mut i: i32 = 0;
-                'cycle1: while i < count(levels) {
-                    if (is(cam, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) as i32) != 0
-                        && app().level.get() != i
-                    {
-                        change_floor(i);
-                        break 'cycle1;
-                    }
-                    i += 1;
-                }
-            }
-            select_one(find_id(
-                get(plan(), c"cameras".as_ptr().cast_mut()),
-                &raw mut key as *mut i8,
-            ));
-            update_ui();
-            redraw();
-        } else if cmd == PB_RENAME {
-            let draft: *mut Json = node(OBJECT);
-            setstr(
-                draft,
-                c"name".as_ptr().cast_mut(),
-                text(cam, c"name".as_ptr().cast_mut()),
-            );
-            let mut f: [Setting; 1] = [Setting {
-                page: wide_ptr!("View"),
-                path: c"name".as_ptr().cast_mut(),
-                label: wide_ptr!("View name"),
-                type_: LABEL,
-                ..Default::default()
-            }];
-            let mut ui: Inspector = Inspector {
-                title: wide_ptr!("Rename View"),
-                target: draft,
-                fields: &raw mut f as *mut Setting,
-                count: ((size_of::<[Setting; 1]>() / size_of::<Setting>()) as i32),
-                ..Default::default()
-            };
-            if (inspect_settings(&raw mut ui) as i32) != 0
-                && (*text(draft, c"name".as_ptr().cast_mut()) as i32) != 0
-                && !is(
-                    cam,
-                    c"name".as_ptr().cast_mut(),
-                    text(draft, c"name".as_ptr().cast_mut()),
-                )
-            {
-                setstr(
-                    cam,
-                    c"name".as_ptr().cast_mut(),
-                    text(draft, c"name".as_ptr().cast_mut()),
-                );
-                snprintf(
-                    app().action.as_ptr().cast::<i8>(),
-                    size_of::<[i8; 128]>(),
-                    c"Rename saved camera".as_ptr().cast_mut(),
-                );
-                changed(true);
-            }
-            drop(draft);
-        } else if cmd == PB_DELETE {
-            let mut name: [u16; 320] = [0; 320];
-            let mut question: [u16; 512] = [0; 512];
-            write_wide(&mut name, PlanRef::from_raw(cam).text(c"name"));
-            swprintf(
-                &raw mut question as *mut u16,
-                (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-                wide_ptr!("Delete the saved view \"%ls\"?"),
-                &raw mut name as *mut u16,
-            );
-            if native_prompt(
-                app().main.get(),
-                &raw mut question as *mut u16,
-                wide_ptr!("Delete View"),
-                ((4 | 32) | 256) as u32,
-            ) != 6
-            {
+    unsafe { set_tool(SELECT_TOOL) }
+    let Some(level) = (unsafe {
+        read_catalogs(|data| {
+            let index = data.editable_camera(target)?;
+            let camera = data.plan.field(c"cameras").at(index);
+            Some(
+                data.plan
+                    .field(c"levels")
+                    .id_index(camera.text(c"levelId"))
+                    .unwrap_or(app().level.get()),
+            )
+        })
+    }) else {
+        return;
+    };
+    if level != app().level.get() {
+        unsafe { change_floor(level) }
+    }
+    if app().tool.get() != SELECT_TOOL || app().view.get() != PLAN_VIEW {
+        return;
+    }
+    let Some(camera) = (unsafe {
+        read_catalogs(|data| {
+            let index = data.editable_camera(target.on_floor(level))?;
+            Some(data.plan.field(c"cameras").at(index).as_ptr().cast_mut())
+        })
+    }) else {
+        return;
+    };
+    // SAFETY: the identity has just been resolved without dispatch.
+    unsafe {
+        select_one(camera);
+        update_ui();
+        redraw()
+    }
+}
+
+/// # Safety
+/// A browser command owns the editor thread. Only the copied name and
+/// opaque identities survive a prompt. A replaced or newly locked target
+/// never receives changes intended for the original camera.
+unsafe fn camera_action(key: &CStr, cmd: i32) {
+    let Some((target, name)) = (unsafe { read_catalogs(|data| data.camera_target(key)) }) else {
+        return;
+    };
+    let view = ViewMark::capture();
+    if cmd == PB_FIND {
+        return unsafe { find_camera_in_plan(target) };
+    }
+    let replacement = match cmd {
+        PB_RENAME => {
+            let mut draft = json::Owned::empty_object();
+            draft.edit().set_text(c"name", &name);
+            let mut fields = InspectorFields::default();
+            fields.add(wide_str!("View"), c"name", wide_str!("View name"), LABEL);
+            if !unsafe { fields.edit(wide_str!("Rename View"), &mut draft) } {
                 return;
             }
-            if selected(cam) {
-                toggle_selection(cam);
+            let updated = draft.view().text(c"name");
+            if updated.is_empty() || updated == name.as_c_str() {
+                return;
             }
-            erase(plan(), cam);
-            snprintf(
-                app().action.as_ptr().cast::<i8>(),
-                size_of::<[i8; 128]>(),
-                c"Delete saved camera".as_ptr().cast_mut(),
-            );
-            changed(true);
-            if find_id(
-                get(plan(), c"cameras".as_ptr().cast_mut()),
-                &raw mut key as *mut i8,
-            )
-            .is_null()
-            {
-                close_saved_camera(&raw mut key as *mut i8);
+            Some(updated.to_owned())
+        }
+        PB_DELETE => {
+            let mut label = [0; 320];
+            write_wide(&mut label, &name);
+            let mut question = utf16::<512>("Delete the saved view \"");
+            let pos = wide_content(&question).len();
+            if !write_units(&mut question[pos..], &label) || !append_wide(&mut question, "\"?") {
+                return;
             }
+            let answer = unsafe {
+                native_prompt(
+                    app().main.get(),
+                    question.as_mut_ptr(),
+                    wide_ptr!("Delete View"),
+                    4 | 32 | 256,
+                )
+            };
+            if answer != 6 {
+                return;
+            }
+            None
+        }
+        _ => return,
+    };
+    if !view.current() {
+        return;
+    }
+    let Some(index) = (unsafe { read_catalogs(|data| data.editable_camera(target)) }) else {
+        return;
+    };
+    // SAFETY: these local edits do not send messages. Finish them before
+    // notifying other controls or looking up the saved tab again.
+    let Some(document) = DrawingMark::capture() else {
+        return;
+    };
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let closing = if let Some(new_name) = replacement {
+        drawing
+            .field(c"cameras")
+            .at(index)
+            .set_text(c"name", &new_name);
+        app().action.set(fixed_text(c"Rename saved camera"));
+        None
+    } else {
+        let camera = drawing
+            .view()
+            .field(c"cameras")
+            .at(index)
+            .as_ptr()
+            .cast_mut();
+        if selected(camera) {
+            unsafe { toggle_selection(camera) };
+        }
+        if !erase_row(PlanRef::empty(), &mut drawing, c"cameras", index) {
+            return;
+        }
+        app().action.set(fixed_text(c"Delete saved camera"));
+        unsafe { SavedCameraTab::capture(key, PlanRef::from_raw(app().lens.get())) }
+    };
+    unsafe { changed(true) }
+    if let Some(tab) = closing {
+        if document.same_drawing()
+            && unsafe { PlanRef::from_raw(plan()) }
+                .field(c"cameras")
+                .find_id(key)
+                .is_null()
+        {
+            unsafe { tab.close(key) }
         }
     }
+}
+
+/// # Safety
+/// The browser registration pins the panel during dispatch. The row
+/// snapshot is owned independently of the tree and its replacements.
+unsafe fn project_action(b: *mut Browser, snapshot: &RowSnapshot, cmd: i32) {
+    let row = snapshot.view();
+    if row.is_null()
+        || (cmd == PB_DELETE && !unsafe { read_catalogs(|data| data.project_can_delete(row)) })
+    {
+        return;
+    }
+    let kind = row.num(c"type") as i32;
+    let key = row.text(c"ref");
+    if cmd == PB_CLOSE {
+        if kind == NODE_CAMERA {
+            if let Some(tab) =
+                SavedCameraTab::capture(key, unsafe { PlanRef::from_raw(app().lens.get()) })
+            {
+                unsafe { tab.close(key) }
+            }
+        } else {
+            let kind = if kind == NODE_LIST || row.num(c"command") == ESTIMATE as f64 {
+                ESTIMATE
+            } else {
+                SHEETS
+            };
+            unsafe { workspace_close(workspace_find(kind)) }
+        }
+    } else if kind == NODE_LAYER_SET && matches!(cmd, PB_RENAME | PB_DELETE) {
+        unsafe { edit_saved_plan_view(key.as_ptr().cast_mut(), cmd == PB_DELETE) }
+    } else if kind == NODE_FLOOR && cmd == PB_DELETE {
+        if !unsafe { (*b).filling } && unsafe { show_project_floor(key) } {
+            unsafe { dispatch_browser(REMOVE_LEVEL) }
+        }
+    } else if kind == NODE_SHEET && cmd == PB_DELETE {
+        if unsafe { show_layout_page(key.as_ptr().cast_mut()) } {
+            unsafe { dispatch_browser(LY_DELETE) }
+        }
+    } else if kind == NODE_CAMERA {
+        unsafe { camera_action(key, cmd) }
+    }
+}
+
+/// # Safety
+/// The editor may change views. Recheck the current floor's ID after
+/// switching, including when the new view moved to another floor.
+unsafe fn show_project_floor(key: &CStr) -> bool {
+    let Some(target) = (unsafe {
+        read_catalogs(|data| {
+            let level = data.plan.field(c"levels").find_id(key);
+            DrawingRow::capture(data.plan, c"levels", level.as_ptr().cast_mut())
+        })
+    }) else {
+        return false;
+    };
+    unsafe { show_view(PLAN_VIEW) }
+    let Some(index) = target
+        .on_floor(app().level.get())
+        .locate(unsafe { PlanRef::from_raw(plan()) })
+    else {
+        return false;
+    };
+    if app().view.get() != PLAN_VIEW {
+        return false;
+    }
+    unsafe { change_floor(index) }
+    app().view.get() == PLAN_VIEW
+        && target
+            .on_floor(index)
+            .locate(unsafe { PlanRef::from_raw(plan()) })
+            == Some(index)
 }
 
 const OBJECT_CREDITS: i32 = 37;
@@ -9447,7 +9508,7 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
         return;
     }
     if cmd >= PB_RENAME && cmd <= PB_CLOSE {
-        project_action(b, r, cmd);
+        project_action(b, &selected_row, cmd);
         return;
     }
     if cmd >= 100 {
@@ -12230,7 +12291,7 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
                 {
                     project_action(
                         b,
-                        current_row(b).raw(),
+                        &current_row(b),
                         if (*m).wParam == 113u64 {
                             PB_RENAME
                         } else {

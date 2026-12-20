@@ -651,13 +651,16 @@ pub unsafe extern "C" fn saved_camera_slot(key: *mut i8) -> i32 {
     if key.is_null() || !editor_available() {
         return -1;
     }
-    let key = CStr::from_ptr(key);
-    if key.is_empty() {
+    // SAFETY: the native key is terminated and this scan does not dispatch.
+    unsafe { saved_camera_index(CStr::from_ptr(key), PlanRef::from_raw(app().lens.get())) }
+}
+
+pub(crate) fn saved_camera_index(key: &CStr, lens: PlanRef<'_>) -> i32 {
+    if key.is_empty() || !editor_available() {
         return -1;
     }
     let book = BOOK.with(Rc::clone);
     let tabs = book.tabs.get();
-    let lens = PlanRef::from_raw(app().lens.get());
     for &slot in &tabs.order[..tabs.len().unwrap_or(0)] {
         let Some(view) = book.snapshot(slot) else {
             continue;
@@ -2014,9 +2017,37 @@ unsafe fn close_view(slot: i32) {
     }
 }
 
+/// Keep a tab identity as well as the camera ID. A notification can
+/// close and reopen a camera in exactly the same tab slot.
+pub(crate) struct SavedCameraTab(TabTarget);
+
+impl SavedCameraTab {
+    pub(crate) fn capture(key: &CStr, lens: PlanRef<'_>) -> Option<Self> {
+        let slot = saved_camera_index(key, lens);
+        (slot > 0)
+            .then(|| BOOK.with(|book| book.target(slot)))
+            .flatten()
+            .map(Self)
+    }
+
+    /// # Safety
+    /// The editor thread owns the current lens and may close a view.
+    pub(crate) unsafe fn close(self, key: &CStr) {
+        if BOOK.with(|book| self.0.current(book))
+            && saved_camera_index(key, unsafe { PlanRef::from_raw(app().lens.get()) })
+                == self.0.slot
+        {
+            unsafe { close_view(self.0.slot) }
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn close_saved_camera(key: *mut i8) {
-    close_view(saved_camera_slot(key));
+    if !key.is_null() && editor_available() {
+        let slot = unsafe { saved_camera_slot(key) };
+        unsafe { close_view(slot) }
+    }
 }
 
 unsafe fn tile_views(mode: i32) {

@@ -1987,6 +1987,18 @@ static int missing_layout_set(HWND h) {
     inspector_choose(h, 4, L"Active layer set");
     return IDOK;
 }
+/* Replace the inactive saved view without changing the drawing revision.
+   Neither a matching ID nor identical contents authorize the old dialog. */
+static void replace_browser_camera(void) {
+    Json *cameras = get(plan(), "cameras"), *old = at(cameras, 0);
+    CHECK(old && !selected(old) && current_camera() != old);
+    cameras->child[0] = copy(old);
+    drop(old);
+}
+static int replace_while_renaming_camera(HWND h) {
+    replace_browser_camera();
+    return name_set(h);
+}
 static void project_commands(void) {
     command(NEW_PLAN);
     Json *p = plan(), *lower = floor_data(), *upper = add_level(p, NULL, false);
@@ -2017,6 +2029,17 @@ static void project_commands(void) {
     project_select("doc/cameras", first_id, L"Back porch", true);
     expect_inspector(L"Specification", NULL);
     choose_popup(tree, L"Edit View");
+    int before = app.doc.current;
+    expect_inspector(L"Rename View", replace_while_renaming_camera);
+    key_event(tree, VK_F2, false, false, false);
+    first = find_id(get(p, "cameras"), first_id);
+    CHECK(!step_count && is(first, "name", "Back porch") && app.doc.current == before);
+    before_prompt_answer = replace_browser_camera;
+    expect_prompt(L"Delete View", L"Back porch", IDYES);
+    key_event(tree, VK_DELETE, false, false, false);
+    first = find_id(get(p, "cameras"), first_id);
+    CHECK(!before_prompt_answer && is(first, "name", "Back porch") && app.doc.current == before);
+    CHECK(view_count() == 3 && saved_camera_slot(first_id) > 0 && current_camera() == second);
     expect_inspector(L"Rename View", name_set);
     choose_popup(tree, L"Rename");
     CHECK(!step_count && is(first, "name", "Permit set") && current_camera() == second);
