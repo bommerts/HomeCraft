@@ -25,6 +25,9 @@ impl<'a> PlanItem<'a> {
         Self(unsafe { PlanRef::from_raw(raw) })
     }
 
+    pub(crate) fn from_view(view: PlanRef<'a>) -> Self {
+        Self(view)
+    }
     pub(crate) fn none() -> Self {
         Self(PlanRef::empty())
     }
@@ -1603,6 +1606,22 @@ fn build_rows(src: Source<'_>, key: &CStr, sum: bool, limited: &mut bool) -> Sch
 }
 
 /// # Safety
+/// The drawing and current scene must remain stable while building
+/// these independent rows. Only the editor thread reads preferences.
+pub(crate) unsafe fn schedule_rows_for(drawing: PlanRef<'_>, key: &CStr) -> (ScheduleTree, bool) {
+    let mut limited = false;
+    // SAFETY: all borrowers finish before this function returns.
+    let (source, prefs) = unsafe {
+        (
+            Source::new(drawing.as_ptr().cast_mut()),
+            PlanRef::from_raw(app().prefs.get()),
+        )
+    };
+    let rows = build_rows(source, key, sum_openings(prefs), &mut limited);
+    (rows, limited)
+}
+
+/// # Safety
 /// `p` is a live plan, `key` is terminated text and `limited` is null or
 /// writable. The caller owns the result.
 #[no_mangle]
@@ -1611,9 +1630,7 @@ pub unsafe extern "C" fn schedule_data(
     key: *mut i8,
     limited: *mut bool,
 ) -> *mut Json {
-    let mut capped = false;
-    let sum = sum_openings(PlanRef::from_raw(app().prefs.get()));
-    let rows = build_rows(Source::new(p), borrowed(key), sum, &mut capped);
+    let (rows, capped) = unsafe { schedule_rows_for(PlanRef::from_raw(p), borrowed(key)) };
     if !limited.is_null() {
         limited.write(capped);
     }

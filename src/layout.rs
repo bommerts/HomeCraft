@@ -2382,7 +2382,7 @@ impl SheetItem {
                 .into_field(c"items")
         }
     }
-    fn find(layout: PlanRef<'_>, item: *const Json) -> Option<Self> {
+    pub(crate) fn find(layout: PlanRef<'_>, item: *const Json) -> Option<Self> {
         if item.is_null() {
             return None;
         }

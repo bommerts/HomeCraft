@@ -21589,6 +21589,27 @@ static int edit_paper_schedule(HWND h) {
     inspector_change(h, 5, L"6");
     return IDOK;
 }
+static int replace_schedule_during_edit(HWND h) {
+    Json *list = get(plan(), "planSchedules"), *original = at(list, 0);
+    Json *replacement = copy(original);
+    CHECK(original && replacement && original != replacement);
+    uint64_t before = json_stamp(0, plan());
+    remove_at(list, 0);
+    push(list, replacement);
+    CHECK(json_stamp(0, plan()) == before);
+    inspector_page(h, L"General");
+    inspector_change(h, 0, L"Old dialog");
+    CheckDlgButton(h, 301, BST_CHECKED);
+    return IDOK;
+}
+static int change_schedule_defaults_during_edit(HWND h) {
+    Json *spec = get(get(plan(), "scheduleSpecs"), "door-schedule");
+    setstr(spec, "title", "Nested title");
+    inspector_page(h, L"General");
+    inspector_change(h, 0, L"Original dialog");
+    CheckDlgButton(h, 301, BST_CHECKED);
+    return IDOK;
+}
 static int keep_schedule(HWND h) {
     (void)h;
     return IDOK;
@@ -21642,6 +21663,15 @@ static void test_schedule_inspector(void) {
           num(on_page, "fontSize") == 10);
     CLOSE_TO(num(on_page, "h"), schedule_dimensions(schedule_content(p, on_page), on_page, true).y);
     CHECK(!dialog_test);
+    sum = false;
+    dialog_test = replace_schedule_during_edit;
+    CHECK(!schedule_options(NULL, o, text(o, "scheduleId"), &sum));
+    CHECK(!sum && !dialog_test && !get(at(get(p, "planSchedules"), 0), "spec"));
+    dialog_test = change_schedule_defaults_during_edit;
+    CHECK(!schedule_options(NULL, NULL, key, &sum));
+    CHECK(!sum && !dialog_test && is(spec, "title", "Nested title"));
+    CHECK(!schedule_options(NULL, NULL, NULL, &sum) && !schedule_options(NULL, NULL, key, NULL));
+    CHECK(!schedule_table(p, NULL, NULL, false));
     drop(on_page);
     drop(app.prefs);
     app.prefs = prefs;

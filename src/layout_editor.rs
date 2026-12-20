@@ -2653,18 +2653,7 @@ unsafe fn edit_item(e: &mut SheetEditor, cmd: i32) {
     let view = ViewMark::capture();
     let valid = || e.current() && view.current() && unsafe { document.current() };
     let accepted = match draft.view().text(c"kind").to_bytes() {
-        b"schedule" if cmd != LY_FRAME => {
-            let mut sum = draft.view().flag(c"sumSimilar");
-            let key = draft.view().text(c"scheduleId").to_owned();
-            unsafe {
-                schedule_options(
-                    e.owner,
-                    draft.as_mut_ptr(),
-                    key.as_ptr().cast_mut(),
-                    &mut sum,
-                )
-            }
-        }
+        b"schedule" if cmd != LY_FRAME => unsafe { sheet_schedule_options(e.owner, &mut draft) },
         b"text" if cmd == LY_EDIT => unsafe { edit_note_text(e.owner, draft.as_mut_ptr(), false) },
         _ => {
             let previous = draft.view().text(c"levelId").to_owned();

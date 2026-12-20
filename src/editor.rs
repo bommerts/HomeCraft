@@ -1067,7 +1067,7 @@ pub unsafe extern "C" fn single_properties(command: i32) {
         && ((solar_specification(app().sel.get()) as i32) != 0
             || (walk_specification(app().sel.get()) as i32) != 0
             || (camera_specification(app().sel.get()) as i32) != 0
-            || (schedule_specification(app().sel.get()) as i32) != 0
+            || edit_plan_schedule(app().sel.get())
             || (dim_specification(app().sel.get()) as i32) != 0
             || (note_spec(app().sel.get()) as i32) != 0
             || (cad_specification(app().sel.get()) as i32) != 0

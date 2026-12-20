@@ -613,6 +613,35 @@ pub unsafe extern "C" fn schedule_build(
     build_table(p, def, rows, PlanRef::from_raw(spec), sum).into_raw()
 }
 
+/// # Safety
+/// The editor's live catalog, drawing and preferences stay readable
+/// until the report owns a complete copy of the requested rows.
+unsafe fn current_table(
+    drawing: PlanRef<'_>,
+    key: &CStr,
+    spec: PlanRef<'_>,
+    sum: bool,
+) -> ScheduleTree {
+    // SAFETY: neither the active catalog nor the drawing can be replaced
+    // during synchronous row generation.
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let def = PlanItem::from_view(library.field(c"schedules").find_id(key));
+    let (rows, limited) = unsafe { schedule_rows_for(drawing, key) };
+    let spec = if spec.is_null() {
+        drawing.field(c"scheduleSpecs").field(key)
+    } else {
+        spec
+    };
+    let mut table = build_table(PlanItem::from_view(drawing), def, rows.item(), spec, sum);
+    if limited || def.is_null() {
+        table.edit().set_flag(c"limited", true);
+    }
+    table
+}
+
+/// # Safety
+/// Called on the editor thread with readable input trees and a
+/// terminated ID. The caller takes ownership of the result.
 #[no_mangle]
 pub unsafe extern "C" fn schedule_table(
     p: *mut Json,
@@ -620,20 +649,18 @@ pub unsafe extern "C" fn schedule_table(
     spec: *mut Json,
     sum: bool,
 ) -> *mut Json {
-    let mut limited = false;
-    let def = PlanItem::from_raw(schedule_definition(key));
-    let rows = ScheduleTree::from_raw(schedule_data(p, key, &raw mut limited));
-    let p = PlanItem::from_raw(p);
-    let spec = if spec.is_null() {
-        p.field(c"scheduleSpecs").field(CStr::from_ptr(key))
-    } else {
-        PlanRef::from_raw(spec)
-    };
-    let mut table = build_table(p, def, rows.item(), spec, sum);
-    if limited || def.is_null() {
-        table.edit().set_flag(c"limited", true);
+    if key.is_null() || !on_editor_thread() {
+        return null_mut();
     }
-    table.into_raw()
+    unsafe {
+        current_table(
+            PlanRef::from_raw(p),
+            CStr::from_ptr(key),
+            PlanRef::from_raw(spec),
+            sum,
+        )
+        .into_raw()
+    }
 }
 
 /// # Safety
@@ -928,12 +955,9 @@ pub unsafe extern "C" fn schedule_content(p: *mut Json, o: *mut Json) -> *mut Js
         return t.raw();
     }
     let mut cells: i32 = tables.children().map(cell_count).sum();
-    let mut t = ScheduleTree::from_raw(schedule_table(
-        p.raw(),
-        key.as_ptr().cast_mut(),
-        spec.raw(),
-        o.flag(c"sumSimilar"),
-    ));
+    // SAFETY: the drawing and the editor catalog outlive this synchronous call.
+    let mut t = unsafe { current_table(p.view(), key, spec.view(), o.flag(c"sumSimilar")) };
+
     cells += cell_count(t.item().view());
     let mut t_edit = t.edit();
     t_edit.set_text(c"id", key);
@@ -1599,7 +1623,7 @@ fn store_filter(spec: &mut PlanEdit<'_>, name: &CStr, line: &CStr) {
     }
 }
 
-/// Dialog text for one column. Settings point into this until it closes.
+/// Keep the original column caption and generated draft paths together.
 struct ColumnField {
     title: [u16; 256],
     order: CString,
@@ -1618,11 +1642,6 @@ impl ColumnField {
             label: name("label"),
             total: name("total"),
         }
-    }
-
-    /// The title's pointer. The dialog only reads it.
-    fn heading(&self) -> *mut u16 {
-        self.title.as_ptr().cast_mut()
     }
 }
 
@@ -1664,7 +1683,7 @@ fn load_columns(
 /// Build the edited specification. Returns false when every column is hidden.
 /// `filters` holds the floor and room lines as they were first shown.
 fn store_columns(
-    draft: &mut ScheduleTree,
+    mut draft: PlanEdit<'_>,
     all: PlanRef<'_>,
     fields: &[ColumnField],
     filters: [(&CStr, &CStr); 2],
@@ -1672,7 +1691,7 @@ fn store_columns(
     let mut columns = ScheduleTree::array();
     let mut labels = ScheduleTree::object();
     let mut totals = ScheduleTree::array();
-    let edited = draft.item();
+    let edited = draft.view();
     for position in 1..=fields.len() {
         for (c, field) in all.children().zip(fields) {
             if edited.num(&field.order) == position as f64 {
@@ -1699,8 +1718,7 @@ fn store_columns(
         (name, (line != before).then(|| line.to_owned()))
     });
 
-    let mut edit = draft.edit();
-    let mut spec = edit.field(c"spec");
+    let mut spec = draft.field(c"spec");
     if let Some(title) = title {
         set_heading(&mut spec, c"title", &title, Some(c""));
     }
@@ -1722,8 +1740,8 @@ fn store_columns(
     visible
 }
 
-fn sort_choices(all: PlanRef<'_>) -> ScheduleTree {
-    let mut tree = ScheduleTree::array();
+fn sort_choices(all: PlanRef<'_>) -> json::Owned {
+    let mut tree = json::Owned::empty_array();
     let mut choices = tree.edit();
     let mut add = |id: &CStr, label: &CStr| {
         let mut row = choices.append_object();
@@ -1737,139 +1755,153 @@ fn sort_choices(all: PlanRef<'_>) -> ScheduleTree {
     tree
 }
 
-fn setting(page: *mut u16, path: &CStr, label: *mut u16, type_: i32) -> Setting {
-    Setting {
-        page,
-        path: path.as_ptr().cast_mut(),
-        label,
-        type_,
-        ..Default::default()
-    }
-}
-
-fn limits(initial: f64, min: f64, max: f64, setting: Setting) -> Setting {
-    Setting {
-        initial,
-        min,
-        max,
-        ..setting
-    }
-}
-
-/// Settings for a schedule placed on a sheet or in the plan.
-fn placement_settings(on_sheet: bool) -> Vec<Setting> {
-    let page = wide_ptr!("Placement");
-    let field = |path, label, type_, initial, min, max| {
-        limits(initial, min, max, setting(page, path, label, type_))
-    };
-    let most = f64::from(MAX_SCHEDULE_ROWS);
-    let title = wide_ptr!("Show title");
-    let mut f = vec![field(c"display.showTitle", title, CHECK_BOX, 1.0, 0.0, 0.0)];
-    if on_sheet {
-        let height = wide_ptr!("Character height");
-        let width = wide_ptr!("Table width");
-        let wrap = wide_ptr!("Wrap at height (0 off)");
-        let from = wide_ptr!("Skip first rows");
-        let to = wide_ptr!("Last row (0 to end)");
-        f.extend([
-            field(c"display.fontSize", height, PAPER_HEIGHT, 9.0, 4.0, 144.0),
-            field(c"display.w", width, PAPER_LENGTH, 8.0, 0.1, 240.0),
-            field(c"display.wrap", wrap, PAPER_LENGTH, 0.0, 0.0, 240.0),
-            field(c"display.rowFrom", from, INTEGER, 0.0, 0.0, most),
-            field(c"display.rowTo", to, INTEGER, 0.0, 0.0, most),
-        ]);
-    } else {
-        let height = wide_ptr!("Text height");
-        let width = wide_ptr!("Width (0 for automatic)");
-        f.extend([
-            field(c"display.size", height, POSITIVE, 6.0, 0.125, 480.0),
-            field(c"display.width", width, DISTANCE, 0.0, 0.0, 1000000.0),
-        ]);
-    }
-    f
-}
-
-fn numbering_settings() -> [Setting; 4] {
-    let page = wide_ptr!("Numbering");
-    let first = wide_ptr!("First number");
-    [
-        setting(page, c"custom", wide_ptr!("Use custom numbers"), CHECK_BOX),
-        setting(page, c"spec.prefix", wide_ptr!("Prefix"), LABEL),
-        limits(
-            1.0,
-            0.0,
-            1000000.0,
-            setting(page, c"spec.start", first, INTEGER),
-        ),
-        setting(
+fn placement_settings(fields: &mut InspectorFields, on_sheet: bool) {
+    let page = wide_str!("Placement");
+    fields
+        .add(
             page,
-            c"spec.leadingZero",
-            wide_ptr!("Leading zero"),
+            c"display.showTitle",
+            wide_str!("Show title"),
             CHECK_BOX,
-        ),
-    ]
+        )
+        .initial(1.);
+    if on_sheet {
+        let most = f64::from(MAX_SCHEDULE_ROWS);
+        fields
+            .add(
+                page,
+                c"display.fontSize",
+                wide_str!("Character height"),
+                PAPER_HEIGHT,
+            )
+            .range(9., 4., 144.);
+        fields
+            .add(page, c"display.w", wide_str!("Table width"), PAPER_LENGTH)
+            .range(8., 0.1, 240.);
+        fields
+            .add(
+                page,
+                c"display.wrap",
+                wide_str!("Wrap at height (0 off)"),
+                PAPER_LENGTH,
+            )
+            .range(0., 0., 240.);
+        fields
+            .add(
+                page,
+                c"display.rowFrom",
+                wide_str!("Skip first rows"),
+                INTEGER,
+            )
+            .range(0., 0., most);
+        fields
+            .add(
+                page,
+                c"display.rowTo",
+                wide_str!("Last row (0 to end)"),
+                INTEGER,
+            )
+            .range(0., 0., most);
+    } else {
+        fields
+            .add(page, c"display.size", wide_str!("Text height"), POSITIVE)
+            .range(6., 0.125, 480.);
+        fields
+            .add(
+                page,
+                c"display.width",
+                wide_str!("Width (0 for automatic)"),
+                DISTANCE,
+            )
+            .range(0., 0., 1000000.);
+    }
 }
 
-/// The General page. The result points into the title and sort choices.
-fn general_settings(
-    all: PlanItem<'_>,
-    title: &CStr,
-    sort: PlanItem<'_>,
-    placed: bool,
-) -> Vec<Setting> {
-    let page = wide_ptr!("General");
-    let check = |path, label| setting(page, path, label, CHECK_BOX);
-    let line = |path, label| setting(page, path, label, LABEL);
-    let headings = check(c"spec.headings", wide_ptr!("Column headings"));
-    let minimum = setting(page, c"spec.minRows", wide_ptr!("Minimum rows"), INTEGER);
-    let mut f = vec![
-        Setting {
-            options: title.as_ptr().cast_mut(),
-            ..line(c"spec.title", wide_ptr!("Title"))
-        },
-        check(c"sum", wide_ptr!("Sum similar rows")),
-        limits(1.0, 0.0, 0.0, headings),
-        limits(0.0, 0.0, 200.0, minimum),
-        Setting {
-            items: sort.raw(),
-            ..setting(page, c"spec.sortBy", wide_ptr!("Sort by"), CHOICE)
-        },
-        check(c"spec.sortDesc", wide_ptr!("Descending")),
-    ];
+fn numbering_settings(fields: &mut InspectorFields) {
+    let page = wide_str!("Numbering");
+    fields.add(page, c"custom", wide_str!("Use custom numbers"), CHECK_BOX);
+    fields.add(page, c"spec.prefix", wide_str!("Prefix"), LABEL);
+    fields
+        .add(page, c"spec.start", wide_str!("First number"), INTEGER)
+        .range(1., 0., 1000000.);
+    fields.add(
+        page,
+        c"spec.leadingZero",
+        wide_str!("Leading zero"),
+        CHECK_BOX,
+    );
+}
+
+fn general_settings(all: PlanItem<'_>, title: &CStr, placed: bool) -> InspectorFields {
+    let page = wide_str!("General");
+    let mut fields = InspectorFields::default();
+    fields
+        .add(page, c"spec.title", wide_str!("Title"), LABEL)
+        .options(title);
+    fields.add(page, c"sum", wide_str!("Sum similar rows"), CHECK_BOX);
+    fields
+        .add(
+            page,
+            c"spec.headings",
+            wide_str!("Column headings"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(page, c"spec.minRows", wide_str!("Minimum rows"), INTEGER)
+        .range(0., 0., 200.);
+    fields
+        .add(page, c"spec.sortBy", wide_str!("Sort by"), CHOICE)
+        .items(sort_choices(all.view()));
+    fields.add(page, c"spec.sortDesc", wide_str!("Descending"), CHECK_BOX);
     if filter_key(all, FLOOR_KEYS).is_some() {
-        let label = wide_ptr!("Floor names, comma separated");
-        f.push(line(c"floors", label));
+        fields.add(
+            page,
+            c"floors",
+            wide_str!("Floor names, comma separated"),
+            LABEL,
+        );
     }
     if filter_key(all, ROOM_KEYS).is_some() {
-        let label = wide_ptr!("Rooms or locations, comma separated");
-        f.push(line(c"rooms", label));
+        fields.add(
+            page,
+            c"rooms",
+            wide_str!("Rooms or locations, comma separated"),
+            LABEL,
+        );
     }
-    let reset = if placed {
-        wide_ptr!("Use schedule defaults")
+    let reset: &[u16] = if placed {
+        wide_str!("Use schedule defaults")
     } else {
-        wide_ptr!("Reset to original defaults")
+        wide_str!("Reset to original defaults")
     };
-    f.push(check(c"reset", reset));
-    f
+    fields.add(page, c"reset", reset, CHECK_BOX);
+    fields
 }
 
-/// Three pages with one setting per column, borrowed from `fields`.
-fn column_settings(fields: &[ColumnField]) -> Vec<Setting> {
-    let order = wide_ptr!("Order (0 hides a column)");
-    let heading = wide_ptr!("Column headings");
-    let total = wide_ptr!("Calculate totals");
-    let most = fields.len() as f64;
-    let orders = fields.iter().map(|f| {
-        let field = setting(order, &f.order, f.heading(), INTEGER);
-        limits(0.0, 0.0, most, field)
-    });
-    let labels = fields
-        .iter()
-        .map(|f| setting(heading, &f.label, f.heading(), LABEL));
-    let totals = fields
-        .iter()
-        .map(|f| setting(total, &f.total, f.heading(), CHECK_BOX));
-    orders.chain(labels).chain(totals).collect()
+fn column_settings(fields: &mut InspectorFields, columns: &[ColumnField]) {
+    let most = columns.len() as f64;
+    for col in columns {
+        fields
+            .add(
+                wide_str!("Order (0 hides a column)"),
+                &col.order,
+                &col.title,
+                INTEGER,
+            )
+            .range(0., 0., most);
+    }
+    for col in columns {
+        fields.add(wide_str!("Column headings"), &col.label, &col.title, LABEL);
+    }
+    for col in columns {
+        fields.add(
+            wide_str!("Calculate totals"),
+            &col.total,
+            &col.title,
+            CHECK_BOX,
+        );
+    }
 }
 
 /// Placement fields edited beside the specification of a placed schedule.
@@ -1884,6 +1916,311 @@ const DISPLAY_KEYS: [&CStr; 8] = [
     c"rowTo",
 ];
 
+/// Everything Windows needs is owned by this invocation. No drawing
+/// nodes, catalog titles or child pointers live across the inspector.
+struct ScheduleForm {
+    fields: InspectorFields,
+    draft: json::Owned,
+    columns: Vec<ColumnField>,
+    all: ScheduleTree,
+    floors: CString,
+    rooms: CString,
+    original: PropertyMark,
+}
+
+impl ScheduleForm {
+    /// # Safety
+    /// Capture the editor's current drawing, selection and catalog on
+    /// their owner thread. The supplied item may also be a private draft.
+    unsafe fn prepare(placed: PlanRef<'_>, key: &CStr, sum: bool) -> Option<Self> {
+        let original = unsafe { PropertyMark::capture() }?;
+        // SAFETY: gather the form before dispatching any messages.
+        let (source, library) = unsafe {
+            (
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(scene_library().data),
+            )
+        };
+        let def = PlanItem::from_view(library.field(c"schedules").find_id(key));
+        if def.is_null() {
+            return None;
+        }
+        let (rows, _) = unsafe { schedule_rows_for(source, key) };
+        let mut base = placed.field(c"spec");
+        if base.is_null() {
+            base = source.field(c"scheduleSpecs").field(key);
+        }
+        let spec = if base.kind() == OBJECT {
+            base.duplicate()?
+        } else {
+            json::Owned::empty_object()
+        };
+        let all = available_columns(source, def, rows.item().view(), true);
+        let shown = chosen_columns(
+            source,
+            def,
+            rows.item().view(),
+            all.item(),
+            spec.view(),
+            false,
+        );
+        let floors = filter_text(base.field(c"floors"));
+        let rooms = filter_text(base.field(c"rooms"));
+        let custom = spec.view().has(c"prefix") || spec.view().has(c"start");
+        let mut draft = json::Owned::empty_object();
+        let mut edit = draft.edit();
+        edit.replace(c"spec", spec);
+        edit.set_text(c"floors", &floors);
+        edit.set_text(c"rooms", &rooms);
+        edit.set_flag(c"sum", sum);
+        let mut fields = general_settings(all.item(), def.text(c"title"), !placed.is_null());
+        if all.item().children().any(|c| mark_key(c.text(c"key"))) {
+            edit.set_flag(c"custom", custom);
+            numbering_settings(&mut fields);
+        }
+        if !placed.is_null() {
+            let mut display = json::Owned::empty_object();
+            for key in DISPLAY_KEYS {
+                display.edit().copy_field(placed, key);
+            }
+            edit.replace(c"display", display);
+            placement_settings(&mut fields, placed.is(c"kind", c"schedule"));
+        }
+        let columns = load_columns(&mut edit, all.item().view(), shown.item().view());
+        column_settings(&mut fields, &columns);
+        Some(Self {
+            fields,
+            draft,
+            columns,
+            all,
+            floors,
+            rooms,
+            original,
+        })
+    }
+
+    /// # Safety
+    /// The owner is a live editor window or null. An inspector may replace
+    /// the document or the selection, including during validation.
+    unsafe fn show(mut self, owner: *mut c_void) -> Option<ScheduleChange> {
+        let before = self.draft.view().stamp(0);
+        let options = Inspector {
+            owner,
+            ..Default::default()
+        };
+        let accepted = unsafe {
+            self.fields.edit_using(
+                wide_str!("Schedule Specification"),
+                &mut self.draft,
+                options,
+            )
+        };
+        if !accepted || before == self.draft.view().stamp(0) || !unsafe { self.original.current() }
+        {
+            return None;
+        }
+        let reset = self.draft.view().flag(c"reset");
+        if !reset {
+            let filters = [
+                (c"floors", self.floors.as_c_str()),
+                (c"rooms", self.rooms.as_c_str()),
+            ];
+            if !store_columns(
+                self.draft.edit(),
+                self.all.item().view(),
+                &self.columns,
+                filters,
+            ) {
+                if !spec_result(false) {
+                    unsafe {
+                        native_prompt(
+                            owner,
+                            wide_ptr!("Keep at least one column visible."),
+                            wide_ptr!("Schedule Specification"),
+                            48,
+                        );
+                    }
+                }
+                return None;
+            }
+        }
+        let value = self.draft.view();
+        Some(ScheduleChange {
+            sum: value.flag(c"sum"),
+            spec: if reset {
+                None
+            } else {
+                Some(value.field(c"spec").duplicate()?)
+            },
+            display: value.field(c"display").duplicate(),
+        })
+    }
+}
+
+struct ScheduleChange {
+    sum: bool,
+    spec: Option<json::Owned>,
+    display: Option<json::Owned>,
+}
+
+impl ScheduleChange {
+    fn write_spec(&mut self, mut destination: PlanEdit<'_>, key: &CStr) {
+        if let Some(spec) = self.spec.take() {
+            destination.replace(key, spec);
+        } else {
+            destination.unset(key);
+        }
+    }
+
+    fn place(mut self, mut item: PlanEdit<'_>) {
+        self.write_spec(item.reborrow(), c"spec");
+        if let Some(fields) = self.display {
+            item.merge(fields);
+        }
+        if item.view().num(c"rowTo") <= 0. {
+            item.unset(c"rowTo");
+        }
+        if !item.view().is(c"kind", c"schedule") && item.view().num(c"width") <= 0. {
+            item.unset(c"width");
+        }
+        item.set_flag(c"sumSimilar", self.sum);
+    }
+
+    /// # Safety
+    /// Apply to an independently held sheet draft. This thread owns the
+    /// live schedule cache. No messages run during measurement.
+    unsafe fn sheet(self, mut item: PlanEdit<'_>) {
+        self.place(item.reborrow());
+        // SAFETY: the cached widths are independent of this private item.
+        let mut table = unsafe { PlanEdit::from_raw(schedule_content(plan(), item.as_mut_ptr())) };
+        let metrics = ScheduleMetrics::new(&mut table);
+        let height = metrics.size(item.view()).y;
+        item.set_text(c"title", metrics.title());
+        item.set_number(c"h", height);
+    }
+}
+
+/// # Safety
+/// The owner may open a modal inspector on the current editor thread.
+/// The supplied draft is private to the calling sheet editor.
+pub(crate) unsafe fn sheet_schedule_options(owner: *mut c_void, item: &mut json::Owned) -> bool {
+    let value = item.view();
+    let Some(form) = (unsafe {
+        ScheduleForm::prepare(value, value.text(c"scheduleId"), value.flag(c"sumSimilar"))
+    }) else {
+        return false;
+    };
+    let Some(change) = (unsafe { form.show(owner) }) else {
+        return false;
+    };
+    unsafe {
+        change.sheet(item.edit());
+    }
+    true
+}
+
+/// # Safety
+/// The editor and optional owner are live. The key is copied before
+/// dispatch because its original storage might be replaced by the dialog.
+unsafe fn schedule_defaults(owner: *mut c_void, key: CString, sum: bool) -> Option<bool> {
+    let form = unsafe { ScheduleForm::prepare(PlanRef::empty(), &key, sum) }?;
+    let mut change = unsafe { form.show(owner) }?;
+    // SAFETY: the form revalidated the drawing, view and selection.
+    let mut current = unsafe { PlanEdit::from_raw(plan()) };
+    change.write_spec(current.ensure_object(c"scheduleSpecs"), &key);
+    unsafe {
+        changed(true);
+    }
+    Some(change.sum)
+}
+
+/// # Safety
+/// This is an editor command. A live plan schedule is identified by
+/// membership and re-resolved before any fields are written.
+unsafe fn plan_schedule_options(
+    owner: *mut c_void,
+    identity: *mut Json,
+    key: &CStr,
+    sum: bool,
+) -> Option<bool> {
+    let current = unsafe { PlanRef::from_raw(plan()) };
+    let row = DrawingRow::capture(current, c"planSchedules", identity)?;
+    let item = current.field(c"planSchedules").resolve_child(identity);
+    let form = unsafe { ScheduleForm::prepare(item, key, sum) }?;
+    let change = unsafe { form.show(owner) }?;
+    let sum = change.sum;
+    // SAFETY: look up the original row only through the current root.
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let index = row.locate(drawing.view())?;
+    change.place(drawing.field(c"planSchedules").at(index));
+    Some(sum)
+}
+
+/// # Safety
+/// The owner is live on the editor thread. A detached native item
+/// belongs to the caller for the whole modal call. Drawing rows are
+/// never dereferenced by identity after Windows has handled messages.
+unsafe fn native_schedule_options(
+    owner: *mut c_void,
+    identity: *mut Json,
+    key: CString,
+    sum: bool,
+) -> Option<bool> {
+    if identity.is_null() {
+        return unsafe { schedule_defaults(owner, key, sum) };
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if drawing
+        .field(c"planSchedules")
+        .child_index(identity)
+        .is_some()
+    {
+        return unsafe { plan_schedule_options(owner, identity, &key, sum) };
+    }
+    let slot = SheetItem::find(drawing.field(c"layout"), identity);
+    // SAFETY: the item is live on entry, whether placed or detached.
+    let placed = unsafe { PlanRef::from_raw(identity) };
+    let before = placed.stamp(0);
+    let form = unsafe { ScheduleForm::prepare(placed, &key, sum) }?;
+    let change = unsafe { form.show(owner) }?;
+    let sum = change.sum;
+    if let Some(slot) = slot {
+        let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+        let current = slot.edit(drawing.field(c"layout"));
+        if current.view().as_ptr() != identity || current.view().stamp(0) != before {
+            return None;
+        }
+        // Measure against a detached copy to avoid overlapping the
+        // layout edit with a fresh read of the active plan.
+        let mut copy = current.view().duplicate()?;
+        unsafe {
+            change.sheet(copy.edit());
+        }
+        let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+        if !slot.edit(drawing.field(c"layout")).replace_contents(copy) {
+            return None;
+        }
+    } else {
+        // SAFETY: callers retain independent drafts across the dialog.
+        let current = unsafe { PlanEdit::from_raw(identity) };
+        if current.view().stamp(0) != before {
+            return None;
+        }
+        if current.view().is(c"kind", c"schedule") {
+            unsafe {
+                change.sheet(current);
+            }
+        } else {
+            change.place(current);
+        }
+    }
+    Some(sum)
+}
+
+/// # Safety
+/// The key is terminated and the writable sum flag is independent of
+/// the drawing and lives through the dialog. The item is a placed
+/// schedule, a caller-owned draft that remains live, or null.
 #[no_mangle]
 pub unsafe extern "C" fn schedule_options(
     h: *mut c_void,
@@ -1891,140 +2228,62 @@ pub unsafe extern "C" fn schedule_options(
     key: *mut i8,
     sum: *mut bool,
 ) -> bool {
-    let p = plan();
-    let def = PlanItem::from_raw(schedule_definition(key));
-    if def.is_null() {
+    if !on_editor_thread() || key.is_null() || sum.is_null() {
         return false;
     }
-    let rows = ScheduleTree::from_raw(schedule_data(p, key, null_mut()));
-    let source = PlanItem::from_raw(p).view();
-    let placed = PlanItem::from_raw(item);
-    let key = CStr::from_ptr(key);
-    let mut base = placed.item(c"spec");
-    if base.is_null() {
-        base = PlanItem::from_raw(p).item(c"scheduleSpecs").item(key);
-    }
-    let spec = if base.kind() == OBJECT {
-        base.duplicate()
-    } else {
-        ScheduleTree::object()
-    };
-    let all = available_columns(source, def, rows.item().view(), true);
-    let shown = chosen_columns(
-        source,
-        def,
-        rows.item().view(),
-        all.item(),
-        spec.item().view(),
-        false,
-    );
-    let sort = sort_choices(all.item().view());
-    let floors = filter_text(base.field(c"floors"));
-    let rooms = filter_text(base.field(c"rooms"));
-    let custom = !spec.item().field(c"prefix").is_null() || !spec.item().field(c"start").is_null();
-    let marks = all.item().children().any(|c| mark_key(c.text(c"key")));
-    let on_sheet = placed.is(c"kind", c"schedule");
-
-    let mut draft = ScheduleTree::object();
-    let mut edit = draft.edit();
-    put_tree(&mut edit, c"spec", spec);
-    edit.set_text(c"floors", &floors);
-    edit.set_text(c"rooms", &rooms);
-    edit.set_flag(c"sum", *sum);
-    let title = def.text(c"title");
-    let mut settings = general_settings(all.item(), title, sort.item(), !item.is_null());
-    if marks {
-        edit.set_flag(c"custom", custom);
-        settings.extend(numbering_settings());
-    }
-    if !item.is_null() {
-        let mut display = ScheduleTree::object();
-        for name in DISPLAY_KEYS {
-            let field = placed.item(name);
-            if !field.is_null() {
-                put_tree(&mut display.edit(), name, field.duplicate());
-            }
-        }
-        put_tree(&mut edit, c"display", display);
-        settings.extend(placement_settings(on_sheet));
-    }
-    let fields = load_columns(&mut edit, all.item().view(), shown.item().view());
-    settings.extend(column_settings(&fields));
-
-    let before = draft.item().stamp(0);
-    // The dialog edits the draft through this pointer. No view of it is live,
-    // and `fields`, `sort` and the catalog outlive every setting.
-    let mut ui = Inspector {
-        title: wide_ptr!("Schedule Specification"),
-        target: draft.item().raw(),
-        fields: settings.as_mut_ptr(),
-        count: settings.len() as i32,
-        owner: h,
-        ..Default::default()
-    };
-    if !inspect_settings(&raw mut ui) || before == draft.item().stamp(0) {
+    let (key, initial) = unsafe { (CStr::from_ptr(key).to_owned(), sum.read()) };
+    let Some(value) = (unsafe { native_schedule_options(h, item, key, initial) }) else {
         return false;
-    }
-    let reset = draft.item().flag(c"reset");
-    if !reset {
-        let filters = [(c"floors", &*floors), (c"rooms", &*rooms)];
-        if !store_columns(&mut draft, all.item().view(), &fields, filters) {
-            if !spec_result(false) {
-                native_prompt(
-                    h,
-                    wide_ptr!("Keep at least one column visible."),
-                    wide_ptr!("Schedule Specification"),
-                    48,
-                );
-            }
-            return false;
-        }
-    }
-    *sum = draft.item().flag(c"sum");
-    let (dest, field) = if item.is_null() {
-        let specs = c"scheduleSpecs".as_ptr().cast_mut();
-        (ensure(p, specs, OBJECT), key)
-    } else {
-        (item, c"spec")
     };
-    let mut dest = PlanEdit::from_raw(dest);
-    if reset {
-        dest.unset(field);
-    } else {
-        put_tree(&mut dest, field, draft.item().item(c"spec").duplicate());
-    }
-    if item.is_null() {
-        changed(true);
-        return true;
-    }
-    merge_fields(item, draft.item().item(c"display").raw());
-    if dest.view().num(c"rowTo") <= 0.0 {
-        dest.unset(c"rowTo");
-    }
-    if !on_sheet && dest.view().num(c"width") <= 0.0 {
-        dest.unset(c"width");
-    }
-    dest.set_flag(c"sumSimilar", *sum);
-    if on_sheet {
-        let t = schedule_content(p, item);
-        let height = schedule_dimensions(t, item, true).y;
-        let mut dest = PlanEdit::from_raw(item);
-        dest.set_text(c"title", PlanRef::from_raw(t).text(c"title"));
-        dest.set_number(c"h", height);
+    unsafe {
+        sum.write(value);
     }
     true
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn schedule_specification(o: *mut Json) -> bool {
-    let item = PlanRef::from_raw(o);
-    if item.field(c"scheduleId").is_null() || item.field(c"at").is_null() {
+/// # Safety
+/// Open a property inspector on the editor thread. Match the selection
+/// against this drawing before reading even the schedule ID.
+pub(crate) unsafe fn edit_plan_schedule(identity: *mut Json) -> bool {
+    if !on_editor_thread() {
         return false;
     }
-    let mut sum = item.flag(c"sumSimilar");
-    let key = item.text(c"scheduleId").as_ptr().cast_mut();
-    if schedule_options(app().main.get(), o, key, &raw mut sum) {
-        changed(true);
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let item = drawing.field(c"planSchedules").resolve_child(identity);
+    if !item.has(c"scheduleId") || !item.has(c"at") {
+        return false;
+    }
+    let key = item.text(c"scheduleId").to_owned();
+    let sum = item.flag(c"sumSimilar");
+    if unsafe { plan_schedule_options(app().main.get(), identity, &key, sum) }.is_some() {
+        unsafe {
+            changed(true);
+        }
+    }
+    true
+}
+
+/// # Safety
+/// The item is a live placed schedule or an independent native draft
+/// valid until the call returns.
+#[no_mangle]
+pub unsafe extern "C" fn schedule_specification(o: *mut Json) -> bool {
+    if !on_editor_thread() || o.is_null() {
+        return false;
+    }
+    if unsafe { edit_plan_schedule(o) } {
+        return true;
+    }
+    let item = unsafe { PlanRef::from_raw(o) };
+    if !item.has(c"scheduleId") || !item.has(c"at") {
+        return false;
+    }
+    let key = item.text(c"scheduleId").to_owned();
+    let sum = item.flag(c"sumSimilar");
+    if unsafe { native_schedule_options(app().main.get(), o, key, sum) }.is_some() {
+        unsafe {
+            changed(true);
+        }
     }
     true
 }
@@ -2762,6 +3021,9 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
     } else {
         dialog_key(e)
     };
+    if key.is_null() && matches!(cmd, 12 | 15 | 19 | 21) {
+        return 0;
+    }
     'cases3: {
         match cmd {
             21 => {
@@ -2819,10 +3081,13 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
             }
             12 => {
                 let index = (*e).index;
-                let mut sum = sum_choice(index);
-                if !schedule_options(h, null_mut(), key, &raw mut sum) {
-                    return 1;
+                if key.is_null() {
+                    return 0;
                 }
+                let name = CStr::from_ptr(key).to_owned();
+                let Some(sum) = schedule_defaults(h, name, sum_choice(index)) else {
+                    return 1;
+                };
                 remember_sum(index, sum);
             }
             13 => {
@@ -3247,7 +3512,7 @@ mod tests {
         assert!(draft.item().flag(c"total2"));
         draft.edit().set_number(c"order2", 3.0);
         let filters = [(c"floors", c"1"), (c"rooms", c"Old")];
-        assert!(store_columns(&mut draft, view, &fields, filters));
+        assert!(store_columns(draft.edit(), view, &fields, filters));
         let spec = draft.item().field(c"spec");
         let keys: Vec<_> = spec
             .field(c"columns")
@@ -3264,6 +3529,6 @@ mod tests {
         for field in &fields {
             draft.edit().set_number(&field.order, 0.0);
         }
-        assert!(!store_columns(&mut draft, view, &fields, filters));
+        assert!(!store_columns(draft.edit(), view, &fields, filters));
     }
 }
