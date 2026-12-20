@@ -1,183 +1,233 @@
 use crate::*;
-/* Outlines use a local elevation. X runs across the opening and Y is
-height above the sill. The last edge returns to the first point. */
+use std::ffi::CStr;
 
+const MAX_PANE_POINTS: usize = 64;
+
+// The outline is local to the opening. X runs across it and Y measures
+// height above the sill. The last edge returns to the first point.
+fn pane_outline(
+    shape: &CStr,
+    arch: &CStr,
+    width: f64,
+    height: f64,
+    mut rise: f64,
+    q: &mut [V; MAX_PANE_POINTS],
+) -> usize {
+    if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
+        return 0;
+    }
+    let half = width * 0.5;
+    if shape == c"round" {
+        for (index, p) in q[..48].iter_mut().enumerate() {
+            let a = std::f64::consts::PI * (index as f64 / 24. - 0.5);
+            *p = v(half * cos(a), height * 0.5 * (1. + sin(a)));
+        }
+        return 48;
+    }
+    if shape == c"octagon" {
+        let d = width.min(height) / (2. + sqrt(2.));
+        q[..8].copy_from_slice(&[
+            v(-half + d, 0.),
+            v(half - d, 0.),
+            v(half, d),
+            v(half, height - d),
+            v(half - d, height),
+            v(-half + d, height),
+            v(-half, height - d),
+            v(-half, d),
+        ]);
+        return 8;
+    }
+    q[0] = v(-half, 0.);
+    q[1] = v(half, 0.);
+    rise = match arch.to_bytes() {
+        b"round" => half,
+        b"segment" => half.min(rise),
+        _ => rise,
+    }
+    .min(height - 1.);
+    if rise <= 0.25 || arch == c"none" || arch.is_empty() {
+        q[2] = v(half, height);
+        q[3] = v(-half, height);
+        return 4;
+    }
+    let spring = height - rise;
+    for i in 0..=12 {
+        let t = i as f64 / 12.;
+        let (x, y) = match arch.to_bytes() {
+            _ if i == 0 => (half, 0.),
+            _ if i == 12 => (0., rise),
+            b"round" | b"segment" => {
+                let radius = (half * half + rise * rise) / (2. * rise);
+                let cy = rise - radius;
+                let angle = std::f64::consts::PI / 2. - (1. - t) * atan2(half, -cy);
+                (radius * cos(angle), cy + radius * sin(angle))
+            }
+            b"gothic" if rise > half => {
+                let cx = (rise * rise - half * half) / width;
+                let angle = t * atan2(rise, cx);
+                ((cx + half) * cos(angle) - cx, (cx + half) * sin(angle))
+            }
+            b"tudor" | b"gothic" => (half * (1. - t * t), rise * t),
+            _ => {
+                let angle = t * std::f64::consts::PI * 0.5;
+                (half * cos(angle), rise * sin(angle))
+            }
+        };
+        q[2 + i] = v(x, spring + y);
+        q[26 - i] = v(-x, spring + y);
+    }
+    27
+}
+
+/// # Safety
+/// The names are null or terminated. A non-null output accepts the
+/// 64 points reserved by the C interface. Only the result is written.
 #[no_mangle]
 pub unsafe extern "C" fn opening_outline(
     shape: *mut i8,
     arch: *mut i8,
     width: f64,
     height: f64,
-    mut rise: f64,
+    rise: f64,
     q: *mut V,
 ) -> i32 {
-    if !(width > 0.0f64 && height > 0.0f64) {
+    if q.is_null() {
         return 0;
     }
-    let half: f64 = width * 0.5f64;
-    if strcmp(shape, c"round".as_ptr().cast_mut()) == 0 {
-        {
-            let mut i: i32 = 0;
-            while i < 48 {
-                {
-                    let a: f64 = 3.141592653589793f64 * ((i as f64) / 24.0f64 - 0.5f64);
-                    (*q.offset(i as isize)) = v(half * cos(a), height * 0.5f64 * (1.0f64 + sin(a)));
-                }
-                i += 1;
+    let shape = if shape.is_null() {
+        c""
+    } else {
+        unsafe { CStr::from_ptr(shape) }
+    };
+    let arch = if arch.is_null() {
+        c""
+    } else {
+        unsafe { CStr::from_ptr(arch) }
+    };
+    let mut points = [V::default(); MAX_PANE_POINTS];
+    let count = pane_outline(shape, arch, width, height, rise, &mut points);
+    // SAFETY: count is bounded by points and the caller's output capacity.
+    unsafe { q.copy_from_nonoverlapping(points.as_ptr(), count) };
+    count as i32
+}
+
+fn clip_lite(pane: &[V], start: V, end: V) -> Option<LiteLine> {
+    let d = sub(end, start);
+    let mut lo: f64 = 0.;
+    let mut hi: f64 = 1.;
+    for (&a, &b) in pane.iter().zip(pane.iter().cycle().skip(1)) {
+        let side = sub(b, a);
+        let t = cross(side, sub(start, a));
+        let step = cross(side, d);
+        if step.abs() < 1e-9 {
+            if t < -1e-5 {
+                return None;
             }
+        } else if step > 0. {
+            lo = lo.max(-t / step);
+        } else {
+            hi = hi.min(-t / step);
         }
-        return 48;
+        if lo >= hi {
+            return None;
+        }
     }
-    if strcmp(shape, c"octagon".as_ptr().cast_mut()) == 0 {
-        let d: f64 = fmin(width, height) / (2.0f64 + sqrt(2.0f64));
-        let mut oct: [V; 8] = [
-            V {
-                x: (-half) + d,
-                y: 0.0f64,
-            },
-            V {
-                x: half - d,
-                y: 0.0f64,
-            },
-            V { x: half, y: d },
-            V {
-                x: half,
-                y: height - d,
-            },
-            V {
-                x: half - d,
-                y: height,
-            },
-            V {
-                x: (-half) + d,
-                y: height,
-            },
-            V {
-                x: -half,
-                y: height - d,
-            },
-            V { x: -half, y: d },
-        ];
-        memcpy(
-            q as *mut c_void,
-            (&raw mut oct as *mut V) as *mut c_void,
-            size_of::<[V; 8]>(),
-        );
-        return 8;
-    }
-    (*q.offset(0isize)) = v(-half, 0.0f64);
-    (*q.offset(1isize)) = v(half, 0.0f64);
-    if strcmp(arch, c"round".as_ptr().cast_mut()) == 0 {
-        rise = half;
-    }
-    if strcmp(arch, c"segment".as_ptr().cast_mut()) == 0 {
-        rise = fmin(half, rise);
-    }
-    rise = fmin(rise, height - 1.0f64);
-    if rise <= 0.25f64 || strcmp(arch, c"none".as_ptr().cast_mut()) == 0 || (*arch) == 0 {
-        (*q.offset(2isize)) = v(half, height);
-        (*q.offset(3isize)) = v(-half, height);
-        return 4;
-    }
-    let spring: f64 = height - rise;
+    let a = add(start, mul(d, lo));
+    let b = add(start, mul(d, hi));
+    (dist(a, b) > 1.).then_some(LiteLine { a, b })
+}
+
+fn pane_grid(options: PlanRef<'_>, pane: &[V], sash: i32, lines: &mut [LiteLine]) -> usize {
+    if !(3..=MAX_PANE_POINTS).contains(&pane.len())
+        || options.is(c"lites", c"none")
+        || (sash < 0 && options.flag(c"topSashOnly"))
     {
-        let mut i: i32 = 0;
-        while i <= 12 {
-            {
-                let t: f64 = (i as f64) / 12.0f64;
-                let mut x: f64 = 0.0;
-                let mut y: f64 = 0.0;
-                if strcmp(arch, c"round".as_ptr().cast_mut()) == 0
-                    || strcmp(arch, c"segment".as_ptr().cast_mut()) == 0
-                {
-                    let radius: f64 = (half * half + rise * rise) / (2.0f64 * rise);
-                    let cy: f64 = rise - radius;
-                    let angle: f64 =
-                        3.141592653589793f64 / 2.0f64 - (1.0f64 - t) * atan2(half, -cy);
-                    x = radius * cos(angle);
-                    y = cy + radius * sin(angle);
-                } else if strcmp(arch, c"gothic".as_ptr().cast_mut()) == 0 && rise > half {
-                    let cx: f64 = (rise * rise - half * half) / width;
-                    let angle: f64 = t * atan2(rise, cx);
-                    x = (cx + half) * cos(angle) - cx;
-                    y = (cx + half) * sin(angle);
-                } else if strcmp(arch, c"tudor".as_ptr().cast_mut()) == 0
-                    || strcmp(arch, c"gothic".as_ptr().cast_mut()) == 0
-                {
-                    x = half * (1.0f64 - t * t);
-                    y = rise * t;
-                } else {
-                    x = half * cos(t * 3.141592653589793f64 * 0.5f64);
-                    y = rise * sin(t * 3.141592653589793f64 * 0.5f64);
-                }
-                if i == 0 {
-                    x = half;
-                    y = 0.0f64;
-                }
-                if i == 12 {
-                    x = 0.0f64;
-                    y = rise;
-                }
-                (*q.offset((2 + i) as isize)) = v(x, spring + y);
-                (*q.offset((26 - i) as isize)) = v(-x, spring + y);
+        return 0;
+    }
+    let mut bounds = Bounds::default();
+    for &point in pane {
+        grow(&mut bounds, point);
+    }
+    let (left, right, bottom, top) = (bounds.lo.x, bounds.hi.x, bounds.lo.y, bounds.hi.y);
+    let w = right - left;
+    let h = top - bottom;
+    if w < 4. || h < 4. {
+        return 0;
+    }
+    let mut count = 0;
+    let mut add_line = |a, b| {
+        if let Some(dst) = lines.get_mut(count) {
+            if let Some(line) = clip_lite(pane, a, b) {
+                *dst = line;
+                count += 1;
             }
-            i += 1;
         }
-    }
-    return 27;
-}
-
-unsafe fn clip_lite(q: *mut V, n: i32, a: *mut V, b: *mut V) -> bool {
-    let d: V = sub(*b, *a);
-    let mut lo: f64 = 0.0f64;
-    let mut hi: f64 = 1.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let side: V = sub(*q.offset(((i + 1) % n) as isize), *q.offset(i as isize));
-                let t: f64 = cross(side, sub(*a, *q.offset(i as isize)));
-                let step: f64 = cross(side, d);
-                if fabs(step) < 1e-09f64 {
-                    if t < (-1e-05f64) {
-                        return false;
-                    }
-                } else if step > 0.0f64 {
-                    lo = fmax(lo, (-t) / step);
-                } else {
-                    hi = fmin(hi, (-t) / step);
-                }
-                if lo >= hi {
-                    return false;
+    };
+    match options.text(c"lites").to_bytes() {
+        b"colonial" => {
+            let divisions = |key: &CStr, auto| {
+                let n = options.num(key);
+                clamp(round(if n > 0. { n } else { auto }), 1., 64.) as i32
+            };
+            let cols = divisions(c"liteCols", w / 12.);
+            let rows = divisions(c"liteRows", h / 13.);
+            for i in 1..cols {
+                let x = left + f64::from(i) * w / f64::from(cols);
+                add_line(v(x, bottom), v(x, top));
+            }
+            for i in 1..rows {
+                let y = bottom + f64::from(i) * h / f64::from(rows);
+                add_line(v(left, y), v(right, y));
+            }
+        }
+        b"prairie" => {
+            let m = (w.min(h) / 5.).min(3.5);
+            for x in [left + m, right - m] {
+                add_line(v(x, bottom), v(x, top));
+            }
+            if sash >= 0 {
+                add_line(v(left, top - m), v(right, top - m));
+            }
+            if sash <= 0 {
+                add_line(v(left, bottom + m), v(right, bottom + m));
+            }
+        }
+        b"craftsman" if sash >= 0 => {
+            let from = if sash != 0 {
+                bottom
+            } else {
+                top - (h * 0.3).min(16.)
+            };
+            let bars = if w > 40. { 3 } else { 2 };
+            for i in 1..=bars {
+                let x = left + f64::from(i) * w / f64::from(bars + 1);
+                add_line(v(x, from), v(x, top));
+            }
+            if sash == 0 {
+                add_line(v(left, from), v(right, from));
+            }
+        }
+        b"diamond" => {
+            let step = clamp(w / 3., 5., 8.).max((w + h) / f64::from((MAX_LITE_LINES - 4) / 2));
+            let mid = (left + right) * 0.5;
+            for (sign, before, after) in [(1., h, 0.), (-1., 0., h)] {
+                let first = ceil((left - mid - before) / step) as i32;
+                let last = floor((right - mid + after) / step) as i32;
+                for k in first..=last {
+                    let x = mid + f64::from(k) * step;
+                    add_line(v(x, bottom), v(x + sign * h, top));
                 }
             }
-            i += 1;
         }
+        _ => {}
     }
-    (*b) = add(*a, mul(d, hi));
-    (*a) = add(*a, mul(d, lo));
-    return dist(*a, *b) > 1.0f64;
+    count
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct GridLines {
-    pub pane: *mut V,
-    pub count: i32,
-    pub lines: *mut LiteLine,
-    pub n: i32,
-}
-unsafe fn grid_line(g: *mut GridLines, mut a: V, mut b: V) {
-    if (*g).n >= MAX_LITE_LINES || !clip_lite((*g).pane, (*g).count, &raw mut a, &raw mut b) {
-        return;
-    }
-    (*(*g).lines.offset({
-        let old = (*g).n;
-        (*g).n += 1;
-        old
-    } as isize)) = LiteLine { a: a, b: b };
-}
-
+/// # Safety
+/// The settings are readable and q contains n initialized points when
+/// n is in 3..=64. A non-null lines buffer accepts MAX_LITE_LINES entries.
 #[no_mangle]
 pub unsafe extern "C" fn opening_grid(
     r: *mut Json,
@@ -186,155 +236,65 @@ pub unsafe extern "C" fn opening_grid(
     sash: i32,
     lines: *mut LiteLine,
 ) -> i32 {
-    if (n < 3
-        || n > 64
-        || (is(r, c"lites".as_ptr().cast_mut(), c"none".as_ptr().cast_mut()) as i32) != 0
-        || (sash < 0 && (flag(r, c"topSashOnly".as_ptr().cast_mut()) as i32) != 0))
-    {
+    if q.is_null() || lines.is_null() || !(3..=MAX_PANE_POINTS as i32).contains(&n) {
         return 0;
     }
-    let mut bounds0: Bounds = Bounds::default();
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            include(&raw mut bounds0, *q.offset(i as isize));
-            i += 1;
-        }
-    }
-    let left: f64 = bounds0.lo.x;
-    let right: f64 = bounds0.hi.x;
-    let bottom: f64 = bounds0.lo.y;
-    let top: f64 = bounds0.hi.y;
-    let w: f64 = right - left;
-    let h: f64 = top - bottom;
-    if w < 4.0f64 || h < 4.0f64 {
-        return 0;
-    }
-    let mut g: GridLines = GridLines {
-        pane: q,
-        count: n,
-        lines: lines,
-        n: 0,
+    let mut result = [LiteLine::default(); MAX_LITE_LINES as usize];
+    let count = unsafe {
+        let pane = std::slice::from_raw_parts(q, n as usize);
+        pane_grid(PlanRef::from_raw(r), pane, sash, &mut result)
     };
-    if is(
-        r,
-        c"lites".as_ptr().cast_mut(),
-        c"colonial".as_ptr().cast_mut(),
-    ) {
-        let cols: i32 = clamp(
-            if num(r, c"liteCols".as_ptr().cast_mut()) > 0.0f64 {
-                round(num(r, c"liteCols".as_ptr().cast_mut()))
-            } else {
-                round(w / 12.0f64)
-            },
-            1.0f64,
-            64.0f64,
-        ) as i32;
-        let rows: i32 = clamp(
-            if num(r, c"liteRows".as_ptr().cast_mut()) > 0.0f64 {
-                round(num(r, c"liteRows".as_ptr().cast_mut()))
-            } else {
-                round(h / 13.0f64)
-            },
-            1.0f64,
-            64.0f64,
-        ) as i32;
-        {
-            let mut i: i32 = 1;
-            while i < cols {
-                {
-                    let x: f64 = left + ((i as f64) * w) / (cols as f64);
-                    grid_line(&raw mut g, v(x, bottom), v(x, top));
+    // SAFETY: result is separate, and only its initialized prefix is returned.
+    unsafe { lines.copy_from_nonoverlapping(result.as_ptr(), count) };
+    count as i32
+}
+
+#[test]
+fn pane_grids_limit_both_input_and_output_and_preserve_unused_entries() {
+    let options =
+        json::Owned::from_bytes(br#"{"lites":"colonial","liteCols":128,"liteRows":130}"#).unwrap();
+    let marker = v(501., 708.);
+    let mut pane = [marker; MAX_PANE_POINTS];
+    let n = pane_outline(c"", c"", 200., 100., 0., &mut pane);
+    assert_eq!(n, 4);
+    assert_eq!(pane[n].x, marker.x);
+    let mut lines = [LiteLine {
+        a: marker,
+        b: marker,
+    }; MAX_LITE_LINES as usize];
+    assert_eq!(pane_grid(options.view(), &pane[..n], 0, &mut lines[..1]), 1);
+    assert_eq!(lines[1].a.y, marker.y);
+    let nlines = pane_grid(options.view(), &pane[..n], 0, &mut lines);
+    assert_eq!(nlines, 126);
+    assert_eq!(lines[nlines].b.x, marker.x);
+    assert_eq!(pane_grid(options.view(), &pane[..2], 0, &mut lines), 0);
+    assert_eq!(pane_grid(options.view(), &[marker; 65], 0, &mut lines), 0);
+    assert_eq!(pane_grid(options.view(), &pane[..n], 0, &mut []), 0);
+    for width in [0., -1., f64::NAN, f64::INFINITY] {
+        assert_eq!(pane_outline(c"round", c"", width, 24., 0., &mut pane), 0);
+    }
+}
+
+#[test]
+fn pane_clipping_stays_inside_each_arch() {
+    let options = json::Owned::from_bytes(br#"{"lites":"diamond"}"#).unwrap();
+    let mut pane = [V::default(); MAX_PANE_POINTS];
+    let mut lines = [LiteLine::default(); MAX_LITE_LINES as usize];
+    for arch in [c"round", c"segment", c"elliptical", c"gothic", c"tudor"] {
+        let count = pane_outline(c"", arch, 48., 72., 42., &mut pane);
+        assert_eq!(count, 27);
+        let shape = &pane[..count];
+        let n = pane_grid(options.view(), shape, 0, &mut lines);
+        assert!((9..=lines.len()).contains(&n));
+        for line in &lines[..n] {
+            assert!(dist(line.a, line.b) > 1.);
+            for (&a, &b) in shape.iter().zip(shape.iter().cycle().skip(1)) {
+                for point in [line.a, line.b] {
+                    assert!(cross(sub(b, a), sub(point, a)) >= -1e-5);
                 }
-                i += 1;
-            }
-        }
-        {
-            let mut i: i32 = 1;
-            while i < rows {
-                {
-                    let y: f64 = bottom + ((i as f64) * h) / (rows as f64);
-                    grid_line(&raw mut g, v(left, y), v(right, y));
-                }
-                i += 1;
-            }
-        }
-    } else if is(
-        r,
-        c"lites".as_ptr().cast_mut(),
-        c"prairie".as_ptr().cast_mut(),
-    ) {
-        let m: f64 = fmin(3.5f64, fmin(w, h) / 5.0f64);
-        grid_line(&raw mut g, v(left + m, bottom), v(left + m, top));
-        grid_line(&raw mut g, v(right - m, bottom), v(right - m, top));
-        if sash >= 0 {
-            grid_line(&raw mut g, v(left, top - m), v(right, top - m));
-        }
-        if sash <= 0 {
-            grid_line(&raw mut g, v(left, bottom + m), v(right, bottom + m));
-        }
-    } else if (is(
-        r,
-        c"lites".as_ptr().cast_mut(),
-        c"craftsman".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && sash >= 0
-    {
-        let from: f64 = if sash != 0 {
-            bottom
-        } else {
-            (top - fmin(h * 0.3f64, 16.0f64))
-        };
-        let bars: i32 = if w > 40.0f64 { 3 } else { 2 };
-        {
-            let mut i: i32 = 1;
-            while i <= bars {
-                {
-                    let x: f64 = left + ((i as f64) * w) / ((bars + 1) as f64);
-                    grid_line(&raw mut g, v(x, from), v(x, top));
-                }
-                i += 1;
-            }
-        }
-        if sash == 0 {
-            grid_line(&raw mut g, v(left, from), v(right, from));
-        }
-    } else if is(
-        r,
-        c"lites".as_ptr().cast_mut(),
-        c"diamond".as_ptr().cast_mut(),
-    ) {
-        let step: f64 = fmax(
-            clamp(w / 3.0f64, 5.0f64, 8.0f64),
-            (w + h) / (((MAX_LITE_LINES - 4) / 2) as f64),
-        );
-        let mid: f64 = (left + right) * 0.5f64;
-        {
-            let mut i: i32 = 0;
-            while i < 2 {
-                {
-                    let sign: f64 = (if i != 0 { (-1i32) } else { 1 }) as f64;
-                    let first: i32 =
-                        ceil((left - mid - (if i != 0 { 0.0f64 } else { h })) / step) as i32;
-                    let last: i32 =
-                        floor(((right - mid) + (if i != 0 { h } else { 0.0f64 })) / step) as i32;
-                    {
-                        let mut k: i32 = first;
-                        while k <= last {
-                            {
-                                let x: f64 = mid + (k as f64) * step;
-                                grid_line(&raw mut g, v(x, bottom), v(x + sign * h, top));
-                            }
-                            k += 1;
-                        }
-                    }
-                }
-                i += 1;
             }
         }
     }
-    return g.n;
 }
 
 #[repr(C)]
@@ -721,28 +681,26 @@ unsafe fn glass_pane(
         thickness * 0.5f64,
         (*b).glass,
     );
-    let mut lines: [LiteLine; 192] = [LiteLine::default(); 192];
-    let count0: i32 = opening_grid((*b).r, pane, n, sash, &raw mut lines as *mut LiteLine);
-    let width: f64 = clamp(
-        num((*b).r, c"muntinWidth".as_ptr().cast_mut()),
-        0.25f64,
-        3.0f64,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < count0 {
-            profile_bar(
-                b,
-                e,
-                lines[i as usize].a,
-                lines[i as usize].b,
-                width,
-                (-thickness) * 0.5f64 - 0.17f64,
-                thickness * 0.5f64 + 0.17f64,
-                (*b).frame,
-            );
-            i += 1;
-        }
+    if !(3..=MAX_PANE_POINTS as i32).contains(&n) {
+        return;
+    }
+    // SAFETY: pane is an initialized profile supplied by the panel builder.
+    let pane = unsafe { std::slice::from_raw_parts(pane, n as usize) };
+    let options = unsafe { PlanRef::from_raw((*b).r) };
+    let mut lines = [LiteLine::default(); MAX_LITE_LINES as usize];
+    let count = pane_grid(options, pane, sash, &mut lines);
+    let width = clamp(options.num(c"muntinWidth"), 0.25, 3.);
+    for line in &lines[..count] {
+        profile_bar(
+            b,
+            e,
+            line.a,
+            line.b,
+            width,
+            -thickness * 0.5 - 0.17,
+            thickness * 0.5 + 0.17,
+            (*b).frame,
+        );
     }
 }
 
@@ -3553,14 +3511,15 @@ pub unsafe extern "C" fn opening_model(s: *mut Scene, o: *mut Json, w: *mut Json
     );
     let mut outline: [V; 64] = [V::default(); 64];
     let mut inner: [V; 64] = [V::default(); 64];
-    let n: i32 = opening_outline(
-        text(def, c"shape".as_ptr().cast_mut()),
-        text(r, c"arch".as_ptr().cast_mut()),
+    let style = PlanRef::from_raw(def);
+    let n = pane_outline(
+        style.text(c"shape"),
+        details.view().text(c"arch"),
         b.width,
         b.height,
-        num(r, c"rise".as_ptr().cast_mut()),
-        &raw mut outline as *mut V,
-    );
+        details.view().num(c"rise"),
+        &mut outline,
+    ) as i32;
     let profile = BayProfile::read(PlanRef::from_raw(o), details.view());
     let jamb: f64 = if (b.window as i32) != 0 {
         number(r, c"frameWidth".as_ptr().cast_mut(), 1.5f64)
