@@ -2300,101 +2300,245 @@ mod record_tests {
 /* Flow complete rows across the available columns, then onto adjacent
 pages. Do all work on a draft so a sheet limit cannot leave half a table. */
 
-unsafe fn place_table(
-    layout: *mut Json,
-    s: *mut Json,
-    o: *mut Json,
-    t: *mut Json,
+fn place_table(
+    layout: PlanRef<'_>,
+    sheet: PlanRef<'_>,
+    space: &PageSpace,
+    mut item: PlanEdit<'_>,
+    table: &ScheduleMetrics<'_>,
     from: i32,
-    to: *mut i32,
-) -> bool {
-    if (count(sheet_items(layout, s)) >= 2048) {
-        return false;
+) -> Option<i32> {
+    if page_items(layout, sheet).count() >= 2048 {
+        return None;
     }
-    let b: PaperFrame = sheet_frame(layout, s);
-    let inset: f64 = ((b).m + (b).pad);
-    let width: f64 = (((b).w - (2.0f64 * inset)) - (b).right);
-    let height: f64 = (((b).h - (2.0f64 * inset)) - (b).bottom);
-    let mut pos: V = v(inset, inset);
-    setnum(
-        o,
-        c"fontSize".as_ptr().cast_mut(),
-        ((if (fmax((b).w, (b).h) >= 30.0f64) {
-            10
+    let frame = frame_of(layout, sheet);
+    let inset = frame.m + frame.pad;
+    let width = frame.w - 2. * inset - frame.right;
+    let height = frame.h - 2. * inset - frame.bottom;
+    let area = area_of(layout, sheet);
+    let long = fmax(frame.w, frame.h);
+    item.set_number(
+        c"fontSize",
+        if long >= 30. {
+            10.
+        } else if long >= 22. {
+            9.
         } else {
-            (if (fmax((b).w, (b).h) >= 22.0f64) {
-                9
-            } else {
-                7
-            })
-        }) as f64),
+            7.
+        },
     );
-    if (from != 0) {
-        setnum(o, c"rowFrom".as_ptr().cast_mut(), (from as f64));
+    if from != 0 {
+        item.set_number(c"rowFrom", from as f64)
     }
-    let natural: f64 = (schedule_dimensions(t, o, true)).x;
-    setnum(
-        o,
-        c"w".as_ptr().cast_mut(),
-        fmin(width, fmax(2.0f64, natural)),
-    );
-    let mut size: V = schedule_dimensions(t, o, true);
-    if ((size).x > (width + 1e-06f64)) {
-        return false;
+    let natural = table.size(item.view()).x;
+    item.set_number(c"w", fmin(width, fmax(2., natural)));
+    let mut size = table.size(item.view());
+    if size.x > width + 1e-6 {
+        return None;
     }
-    (*to) = count(get(t, c"rows".as_ptr().cast_mut()));
-    if ((size).y <= (height + 1e-06f64)) {
-        if !sheet_space(layout, s, null_mut::<Json>(), size, 0.45f64, (&raw mut pos)) {
-            return false;
-        }
+    let (position, to) = if size.y <= height + 1e-6 {
+        (space.position(area, size, 0.45)?, table.rows())
     } else {
-        if !sheet_space(
-            layout,
-            s,
-            null_mut::<Json>(),
-            v((size).x, height),
-            0.45f64,
-            (&raw mut pos),
-        ) {
-            return false;
+        let pos = space.position(area, v(size.x, height), 0.45)?;
+        let right = space.right_edge(pos.x, inset, width, height, 0.45);
+        let to = table.split(&mut item, v(right - pos.x, height))?;
+        if to <= from {
+            return None;
         }
-        let mut right: f64 = (inset + width);
-        let items: *mut Json = sheet_items(layout, s);
-        {
-            let mut i: i32 = 0;
-            'cycle1: while (i < count(items)) {
-                {
-                    let other: *mut Json = at(items, i);
-                    if sheet_hidden(layout, other) {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let a: Bounds = sheet_bounds(layout, s, other);
-                    if (((((a).lo).x > (pos).x) && (((a).hi).y > inset))
-                        && (((a).lo).y < (inset + height)))
-                    {
-                        right = fmin(right, (((a).lo).x - 0.45f64));
-                    }
-                }
-                i += 1;
-            }
+        size = table.size(item.view());
+        if size.x > right - pos.x + 1e-6 || size.y > height + 1e-6 {
+            return None;
         }
-        (*to) = schedule_split(t, o, v((right - (pos).x), height));
-        if ((*to) <= from) {
-            return false;
-        }
-        size = schedule_dimensions(t, o, true);
-        if (((size).x > ((right - (pos).x) + 1e-06f64)) || ((size).y > (height + 1e-06f64))) {
-            return false;
-        }
-    }
-    setxy(o, pos);
-    setnum(o, c"h".as_ptr().cast_mut(), (size).y);
-    return true;
+        (pos, to)
+    };
+    item.set_xy(position);
+    item.set_number(c"h", size.y);
+    Some(to)
 }
 
+struct SchedulePages {
+    first: Option<json::Owned>,
+    pages: Vec<json::Owned>,
+    index: i32,
+}
+
+impl SchedulePages {
+    fn stage(
+        layout: PlanRef<'_>,
+        index: i32,
+        space: &PageSpace,
+        table: &ScheduleMetrics<'_>,
+        key: &std::ffi::CStr,
+        spec: PlanRef<'_>,
+        sum: bool,
+    ) -> Option<Self> {
+        let sheets = layout.field(c"sheets");
+        let existing = sheets.at(index);
+        let mut pending = json::Owned::empty_object();
+        pending
+            .edit()
+            .replace(c"sheets", json::Owned::empty_array());
+        if let Some(defaults) = layout.field(c"defaults").duplicate() {
+            pending.edit().replace(c"defaults", defaults)
+        }
+        let mut first = None;
+        let mut from = 0;
+        let mut reuse = !existing.is_null();
+        let blank = PageSpace::default();
+        loop {
+            let page = if !reuse {
+                if sheets.count() + pending.view().field(c"sheets").count() >= 128 {
+                    return None;
+                }
+                let slot = append_page(&mut pending.edit(), table.title())?;
+                let mut layout = pending.edit();
+                let mut sheets = layout.field(c"sheets");
+                let mut page = sheets.at(slot);
+                if !existing.is_null() {
+                    for key in [c"paper", c"orientation"] {
+                        page.set_text(key, existing.text(key));
+                    }
+                }
+                Some(slot)
+            } else {
+                None
+            };
+            let mut row = json::Owned::empty_object();
+            let mut item = row.edit();
+            item.set_text(c"id", &entity_name(b't'));
+            item.set_text(c"kind", c"schedule");
+            item.set_text(c"scheduleId", key);
+            item.set_text(c"title", table.title());
+            item.set_flag(c"sumSimilar", sum);
+            item.set_flag(c"showTitle", true);
+            if let Some(spec) = spec.duplicate() {
+                item.replace(c"spec", spec)
+            }
+            if let Some(slot) = page {
+                let sheet = pending.view().field(c"sheets").at(slot);
+                from = place_table(layout, sheet, &blank, item, table, from)?;
+                pending
+                    .edit()
+                    .field(c"sheets")
+                    .at(slot)
+                    .field(c"items")
+                    .append_owned(row);
+            } else {
+                // An existing page may be full. Start a new sheet with
+                // the same row, preserving the original paper settings.
+                if let Some(to) = place_table(layout, existing, space, item, table, from) {
+                    first = Some(row);
+                    from = to;
+                }
+                reuse = false;
+            }
+            if from >= table.rows() {
+                break;
+            }
+        }
+        let pages = pending.edit().field(c"sheets").take_rows();
+        Some(Self {
+            first,
+            pages,
+            index,
+        })
+    }
+
+    fn install(self, mut layout: PlanEdit<'_>) -> bool {
+        let mut sheets = layout.ensure_array(c"sheets");
+        let count = sheets.view().count();
+        if sheets.view().is_null() || self.pages.len() + count as usize > 128 {
+            return false;
+        }
+        let start = if self.index >= 0 {
+            self.index + 1
+        } else {
+            count
+        };
+        if start > count {
+            return false;
+        }
+        if let Some(first) = self.first {
+            let mut existing = sheets.at(self.index);
+            let mut items = existing.field(c"items");
+            if items.view().count() >= 2048 || !items.append_owned(first) {
+                return false;
+            }
+        }
+        for (i, page) in self.pages.into_iter().enumerate() {
+            // The range was checked before insertion. Untouched page
+            // nodes keep their addresses as the slot array grows.
+            if !sheets.insert_owned(start + i as i32, page) {
+                return false;
+            }
+        }
+        renumber_sheets(&mut sheets);
+        true
+    }
+}
+
+/// # Safety
+/// Reading schedule data and measuring existing page contents requires
+/// the editor's current plan and catalog. Both are read synchronously,
+/// before the destination receives any of the prepared pages.
+unsafe fn prepare_schedule(
+    layout: PlanRef<'_>,
+    index: i32,
+    key: &std::ffi::CStr,
+    sum: bool,
+) -> Option<SchedulePages> {
+    let sheets = layout.field(c"sheets");
+    let existing = sheets.at(index);
+    if layout.kind() != OBJECT
+        || (!sheets.is_null() && sheets.kind() != ARRAY)
+        || sheets.count() > 128
+        || (index >= 0 && existing.field(c"items").kind() != ARRAY)
+    {
+        return None;
+    }
+    // SAFETY: schedule_table gives the caller an independent table.
+    let mut table = unsafe {
+        json::Owned::take_root(schedule_table(
+            plan(),
+            key.as_ptr().cast_mut(),
+            null_mut(),
+            sum,
+        ))
+    }?;
+    if table.view().flag(c"limited") {
+        return None;
+    }
+    let mut edit = table.edit();
+    let metrics = ScheduleMetrics::new(&mut edit);
+    let space = if existing.is_null() {
+        PageSpace::default()
+    } else {
+        unsafe { PageSpace::measure(layout, existing, std::ptr::null()) }
+    };
+    let spec = unsafe { PlanRef::from_raw(plan()) }
+        .field(c"scheduleSpecs")
+        .field(key);
+    SchedulePages::stage(layout, index, &space, &metrics, key, spec, sum)
+}
+
+/// # Safety
+/// The caller holds a private layout draft and the editor's active
+/// drawing, catalog and schedule cache are available to the measuring pass.
+pub(crate) unsafe fn add_sheet_schedule(
+    layout: PlanEdit<'_>,
+    index: i32,
+    key: &std::ffi::CStr,
+    sum: bool,
+) -> bool {
+    let Some(pages) = (unsafe { prepare_schedule(layout.view(), index, key, sum) }) else {
+        return false;
+    };
+    pages.install(layout)
+}
+
+/// # Safety
+/// The layout must be editable and the schedule key terminated. The
+/// layout may be part of the current drawing. Complete all reads first.
 #[no_mangle]
 pub unsafe extern "C" fn schedule_on_sheets(
     layout: *mut Json,
@@ -2402,131 +2546,70 @@ pub unsafe extern "C" fn schedule_on_sheets(
     key: *mut i8,
     sum: bool,
 ) -> bool {
-    let sheets: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-    let existing: *mut Json = at(sheets, index);
-    if (((((layout).is_null() || ((*layout).kind != OBJECT))
-        || (!(sheets).is_null() && ((*sheets).kind != ARRAY)))
-        || (count(sheets) > 128))
-        || ((index >= 0)
-            && (((existing).is_null() || (get(existing, c"items".as_ptr().cast_mut())).is_null())
-                || ((*get(existing, c"items".as_ptr().cast_mut())).kind != ARRAY))))
-    {
+    if key.is_null() || !on_editor_thread() {
         return false;
     }
-    let t: *mut Json = schedule_table(plan(), key, null_mut::<Json>(), sum);
-    if flag(t, c"limited".as_ptr().cast_mut()) {
-        drop(t);
+    let Some(pages) = (unsafe {
+        prepare_schedule(
+            PlanRef::from_raw(layout),
+            index,
+            std::ffi::CStr::from_ptr(key),
+            sum,
+        )
+    }) else {
         return false;
+    };
+    pages.install(unsafe { PlanEdit::from_raw(layout) })
+}
+
+#[test]
+fn schedules_only_install_complete_sets_and_retain_following_pages() {
+    let mut table = json::Owned::from_bytes(
+        br#"{"title":"Opening List","columns":[{"label":"Size","_width":20}],"rows":[]}"#,
+    )
+    .unwrap();
+    for _ in 0..250 {
+        table
+            .edit()
+            .field(c"rows")
+            .append_owned(json::Owned::empty_array());
     }
-    let pending: *mut Json = node(OBJECT);
-    let pages: *mut Json = put(pending, c"sheets".as_ptr().cast_mut(), node(ARRAY));
-    let defaults: *mut Json = get(layout, c"defaults".as_ptr().cast_mut());
-    let spec: *mut Json = get(get(plan(), c"scheduleSpecs".as_ptr().cast_mut()), key);
-    if !(defaults).is_null() {
-        put(pending, c"defaults".as_ptr().cast_mut(), copy(defaults));
+    let mut t = table.edit();
+    let metrics = ScheduleMetrics::new(&mut t);
+    let mut layout=json::Owned::from_bytes(br#"{"defaults":{"paper":"letter"},"sheets":[{"items":[],"paper":"letter","orientation":"portrait"},{"id":"last","items":[]}]}"#).unwrap();
+    let stage = |layout: PlanRef<'_>| {
+        SchedulePages::stage(
+            layout,
+            0,
+            &PageSpace::default(),
+            &metrics,
+            c"table",
+            PlanRef::empty(),
+            false,
+        )
+    };
+    let stamp = layout.view().stamp(0);
+    let pages = stage(layout.view()).unwrap();
+    assert!(!pages.pages.is_empty());
+    assert_eq!(layout.view().stamp(0), stamp);
+    let last = layout.view().field(c"sheets").at(1).as_ptr();
+    assert!(pages.install(layout.edit()));
+    let sheets = layout.view().field(c"sheets");
+    assert_eq!(sheets.at(sheets.count() - 1).as_ptr(), last);
+    let mut next = 0;
+    for page in sheets.children().take(sheets.count() as usize - 1) {
+        let part = page.field(c"items").at(0);
+        assert_eq!(part.num(c"rowFrom") as i32, next);
+        next = part.number(c"rowTo", 250.) as i32;
+        assert!(part.num(c"h") > 0.);
     }
-    let mut from: i32 = 0;
-    let n: i32 = count(get(t, c"rows".as_ptr().cast_mut()));
-    let mut ok: bool = true;
-    let mut current: *mut Json = existing;
-    let mut first: *mut Json = null_mut::<Json>();
-    'cycle1: loop {
-        {
-            if (current).is_null() {
-                if ((count(sheets) + count(pages)) >= 128) {
-                    ok = false;
-                    break 'cycle1;
-                }
-                current = new_sheet(pending, false);
-                setstr(
-                    current,
-                    c"name".as_ptr().cast_mut(),
-                    text(t, c"title".as_ptr().cast_mut()),
-                );
-                if !(existing).is_null() {
-                    setstr(
-                        current,
-                        c"paper".as_ptr().cast_mut(),
-                        text(existing, c"paper".as_ptr().cast_mut()),
-                    );
-                    setstr(
-                        current,
-                        c"orientation".as_ptr().cast_mut(),
-                        text(existing, c"orientation".as_ptr().cast_mut()),
-                    );
-                }
-            }
-            let o: *mut Json = create(pending, c"tables".as_ptr().cast_mut(), null_mut::<i8>());
-            setstr(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"schedule".as_ptr().cast_mut(),
-            );
-            setstr(o, c"scheduleId".as_ptr().cast_mut(), key);
-            setstr(
-                o,
-                c"title".as_ptr().cast_mut(),
-                text(t, c"title".as_ptr().cast_mut()),
-            );
-            setbool(o, c"sumSimilar".as_ptr().cast_mut(), sum);
-            setbool(o, c"showTitle".as_ptr().cast_mut(), true);
-            if !(spec).is_null() {
-                put(o, c"spec".as_ptr().cast_mut(), copy(spec));
-            }
-            let mut to: i32 = 0;
-            if !place_table(layout, current, o, t, from, (&raw mut to)) {
-                if (current == existing) {
-                    current = null_mut::<Json>();
-                    {
-                        if !(from < n) {
-                            break;
-                        }
-                        continue 'cycle1;
-                    }
-                }
-                ok = false;
-                break 'cycle1;
-            }
-            if (current == existing) {
-                first = o;
-            } else {
-                push(get(current, c"items".as_ptr().cast_mut()), copy(o));
-            }
-            current = null_mut::<Json>();
-            from = to;
-        }
-        if !(from < n) {
-            break;
-        }
+    assert_eq!(next, 250);
+    while layout.view().field(c"sheets").count() < 128 {
+        layout.edit().field(c"sheets").append_object();
     }
-    if ok {
-        if !(first).is_null() {
-            push(get(existing, c"items".as_ptr().cast_mut()), copy(first));
-        }
-        let dest: *mut Json = ensure(layout, c"sheets".as_ptr().cast_mut(), ARRAY);
-        let mut insert: i32 = (if !(existing).is_null() {
-            (index + 1)
-        } else {
-            count(dest)
-        });
-        {
-            let mut i: i32 = 0;
-            while (i < count(pages)) {
-                {
-                    push(dest, copy(at(pages, i)));
-                    if (insert < (count(dest) - 1)) {
-                        exchange_sheet(layout, (count(dest) - 1), insert);
-                    }
-                    insert += 1;
-                }
-                i += 1;
-            }
-        }
-        renumber(dest);
-    }
-    drop(pending);
-    drop(t);
-    return ok;
+    let stamp = layout.view().stamp(0);
+    assert!(stage(layout.view()).is_none());
+    assert_eq!(layout.view().stamp(0), stamp)
 }
 
 #[no_mangle]

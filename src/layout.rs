@@ -473,7 +473,7 @@ fn sheet_number(number: &CStr, page: i32) -> CString {
     c_string(out)
 }
 
-fn renumber_sheets(sheets: &mut PlanEdit<'_>) {
+pub(crate) fn renumber_sheets(sheets: &mut PlanEdit<'_>) {
     for i in 0..sheets.view().count() {
         let mut sheet = sheets.at(i);
         if !sheet.view().flag(c"customNumber") {
@@ -2202,7 +2202,7 @@ pub unsafe extern "C" fn plan_title(l: *mut Json, buf: *mut i8) {
     write_text(buf, 256, &floor_title(PlanRef::from_raw(l).text(c"name")));
 }
 
-fn area_of(layout: PlanRef<'_>, s: PlanRef<'_>) -> Bounds {
+pub(crate) fn area_of(layout: PlanRef<'_>, s: PlanRef<'_>) -> Bounds {
     let b = frame_of(layout, s);
     let start = b.m + b.pad;
     Bounds {
@@ -2380,8 +2380,69 @@ fn vacant_position(area: Bounds, taken: &mut [Bounds], size: V, gap: f64) -> Opt
     best
 }
 
+/// Measured once before trying size alternatives. Keep the space for
+/// captions separate from the drawing bounds used by wrapped tables.
+#[derive(Default)]
+pub(crate) struct PageSpace {
+    occupied: Vec<(Bounds, f64)>,
+}
+
+impl PageSpace {
+    /// # Safety
+    /// Computing text and schedule sizes uses the current drawing and
+    /// schedule cache on the editor thread. No sheet item is edited.
+    pub(crate) unsafe fn measure(
+        layout: PlanRef<'_>,
+        sheet: PlanRef<'_>,
+        skip: *const Json,
+    ) -> Self {
+        let mut occupied = Vec::new();
+        for row in page_items(layout, sheet).children() {
+            if row.as_ptr() == skip || is_hidden(layout, row) {
+                continue;
+            }
+            let bounds = unsafe {
+                sheet_bounds(
+                    layout.as_ptr().cast_mut(),
+                    sheet.as_ptr().cast_mut(),
+                    row.as_ptr().cast_mut(),
+                )
+            };
+            occupied.push((bounds, label_space(row)));
+        }
+        Self { occupied }
+    }
+
+    pub(crate) fn position(&self, area: Bounds, size: V, gap: f64) -> Option<V> {
+        let most = extent(area);
+        if size.x > most.x + EPSILON || size.y > most.y + EPSILON {
+            return None;
+        }
+        let mut taken = self
+            .occupied
+            .iter()
+            .map(|&(mut bounds, height)| {
+                bounds.hi.y += height;
+                bounds
+            })
+            .collect::<Vec<_>>();
+        vacant_position(area, &mut taken, size, gap)
+    }
+
+    pub(crate) fn right_edge(&self, x: f64, inset: f64, width: f64, height: f64, gap: f64) -> f64 {
+        let mut right = inset + width;
+        for &(rect, _) in &self.occupied {
+            if rect.lo.x > x && rect.hi.y > inset && rect.lo.y < inset + height {
+                right = fmin(right, rect.lo.x - gap);
+            }
+        }
+        right
+    }
+}
+
 /// # Safety
-/// `pos` must be writable. `skip` is only compared with the items.
+/// The layout, page and current drawing must remain readable. The
+/// optional skip pointer is only compared. The output slot is writable.
 #[no_mangle]
 pub unsafe extern "C" fn sheet_space(
     layout: *mut Json,
@@ -2391,50 +2452,55 @@ pub unsafe extern "C" fn sheet_space(
     gap: f64,
     pos: *mut V,
 ) -> bool {
-    let area = content_area(layout, s);
+    if pos.is_null() {
+        return false;
+    }
+    let (layout, page) = unsafe { (PlanRef::from_raw(layout), PlanRef::from_raw(s)) };
+    let area = area_of(layout, page);
     let most = extent(area);
     if size.x > most.x + EPSILON || size.y > most.y + EPSILON {
         return false;
     }
-    let items = sheet_items(layout, s);
-    let mut taken = Vec::with_capacity(count(items) as usize);
-    for i in 0..count(items) {
-        let o = at(items, i);
-        if o != skip && !sheet_hidden(layout, o) {
-            let mut b = sheet_bounds(layout, s, o);
-            b.hi.y += label_space(PlanRef::from_raw(o));
-            taken.push(b);
-        }
-    }
-    let found = vacant_position(area, &mut taken, size, gap);
-    if let Some(p) = found {
-        *pos = p;
-    }
-    found.is_some()
+    let space = unsafe { PageSpace::measure(layout, page, skip) };
+    let Some(origin) = space.position(area, size, gap) else {
+        return false;
+    };
+    unsafe { pos.write(origin) };
+    true
 }
 
+pub(crate) fn free_placement(space: &PageSpace, area: Bounds, item: PlanRef<'_>) -> Option<(V, V)> {
+    let full = span(item);
+    let label = v(0., label_space(item));
+    let factors: &[f64] = if is_picture(item) {
+        &[1., 0.75, 0.55, 0.4]
+    } else {
+        &[1.]
+    };
+    factors.iter().find_map(|&factor| {
+        let dim = mul(full, factor);
+        space
+            .position(area, add(dim, label), 0.12)
+            .map(|pos| (pos, dim))
+    })
+}
+
+/// # Safety
+/// The layout and page are readable and the indicated item is editable.
+/// Reading the other items uses the editor's current drawing.
 #[no_mangle]
 pub unsafe extern "C" fn free_position(layout: *mut Json, s: *mut Json, o: *mut Json) {
-    if o.is_null() || count(sheet_items(layout, s)) < 2 {
+    let (layout, sheet) = unsafe { (PlanRef::from_raw(layout), PlanRef::from_raw(s)) };
+    if o.is_null() || page_items(layout, sheet).count() < 2 {
         return;
     }
-    let item = PlanRef::from_raw(o);
-    let full = span(item);
-    let label = v(0.0, label_space(item));
-    let factors: &[f64] = if is_picture(item) {
-        &[1.0, 0.75, 0.55, 0.4]
-    } else {
-        &[1.0]
-    };
-    for &factor in factors {
-        let dim = mul(full, factor);
-        let mut p = V::default();
-        if sheet_space(layout, s, o, add(dim, label), 0.12, &raw mut p) {
-            let mut item = PlanEdit::from_raw(o);
-            item.set_xy(p);
-            set_span(&mut item, dim);
-            return;
-        }
+    let space = unsafe { PageSpace::measure(layout, sheet, o) };
+    if let Some((pos, dim)) = free_placement(&space, area_of(layout, sheet), unsafe {
+        PlanRef::from_raw(o)
+    }) {
+        let mut item = unsafe { PlanEdit::from_raw(o) };
+        item.set_xy(pos);
+        set_span(&mut item, dim);
     }
 }
 
@@ -3122,7 +3188,7 @@ unsafe fn default_schedules(layout: *mut Json, p: *mut Json) -> bool {
                 continue;
             }
         }
-        if !schedule_on_sheets(layout, page, key(id), !finishes) {
+        if !add_sheet_schedule(PlanEdit::from_raw(layout), page, id, !finishes) {
             return false;
         }
         let sheets = get(layout, key(c"sheets"));

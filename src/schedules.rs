@@ -1128,31 +1128,65 @@ pub unsafe extern "C" fn schedule_dimensions(t: *mut Json, o: *mut Json, on_shee
     grid(t, o, on_sheet).extent()
 }
 
-/// Size a sheet placement in complete blocks. Include the last data row on
-/// the same page as the total and reserve a title band on every column.
+/// One borrowed table, with column widths calculated before the first
+/// page is laid out. Row splitting modifies only the pending sheet item.
+pub(crate) struct ScheduleMetrics<'a> {
+    data: PlanRef<'a>,
+    widths: Vec<f64>,
+}
+impl<'a> ScheduleMetrics<'a> {
+    pub(crate) fn new(table: &'a mut PlanEdit<'_>) -> Self {
+        let widths = column_widths(table);
+        Self {
+            data: table.view(),
+            widths,
+        }
+    }
+    pub(crate) fn title(&self) -> &CStr {
+        self.data.text(c"title")
+    }
+    pub(crate) fn rows(&self) -> i32 {
+        self.data.field(c"rows").count()
+    }
+    fn grid(&self, item: PlanRef<'_>) -> Grid {
+        layout_grid(&self.widths, self.data, item, true)
+    }
+    pub(crate) fn size(&self, item: PlanRef<'_>) -> V {
+        self.grid(item).extent()
+    }
+
+    /// Include the last data row on the same page as the total and
+    /// reserve a title band on every column.
+    pub(crate) fn split(&self, item: &mut PlanEdit<'_>, space: V) -> Option<i32> {
+        item.unset(c"wrap");
+        item.unset(c"rowTo");
+        let grid = self.grid(item.view());
+        if grid.w > space.x + 1e-6 {
+            return None;
+        }
+        if grid.h <= space.y + 1e-6 {
+            return Some(grid.end);
+        }
+        let (columns, to) = grid.split(space)?;
+        if to < grid.end {
+            item.set_number(c"rowTo", f64::from(to))
+        }
+        if columns > 1 {
+            item.set_number(c"wrap", space.y)
+        }
+        Some(to)
+    }
+}
+
+/// # Safety
+/// Both table and item are live and separately editable. The table
+/// stores calculated widths and the item receives the row range.
 #[no_mangle]
 pub unsafe extern "C" fn schedule_split(table: *mut Json, o: *mut Json, space: V) -> i32 {
-    let mut edit = PlanEdit::from_raw(o);
-    edit.unset(c"wrap");
-    edit.unset(c"rowTo");
-    let g = grid(table, o, true);
-    if g.w > space.x + 1e-6 {
-        return -1;
-    }
-    if g.h <= space.y + 1e-6 {
-        return g.end;
-    }
-    let Some((columns, to)) = g.split(space) else {
-        return -1;
-    };
-    let mut edit = PlanEdit::from_raw(o);
-    if to < g.end {
-        edit.set_number(c"rowTo", f64::from(to));
-    }
-    if columns > 1 {
-        edit.set_number(c"wrap", space.y);
-    }
-    to
+    let (mut table, mut item) = unsafe { (PlanEdit::from_raw(table), PlanEdit::from_raw(o)) };
+    ScheduleMetrics::new(&mut table)
+        .split(&mut item, space)
+        .unwrap_or(-1)
 }
 
 #[no_mangle]
@@ -2450,57 +2484,58 @@ unsafe fn print_schedule(h: *mut c_void, t: *mut Json) {
     }
 }
 
-unsafe fn send_schedule(h: *mut c_void, key: *mut i8, sum: bool) -> bool {
-    let layout: *mut Json = if !get(plan(), c"layout".as_ptr().cast_mut()).is_null() {
-        copy(get(plan(), c"layout".as_ptr().cast_mut()))
-    } else {
-        node(OBJECT)
+/// # Safety
+/// The caller owns a live schedule window on the editor thread. Snapshot
+/// the layout and key before opening the modal destination picker.
+unsafe fn send_schedule(h: *mut c_void, key: &CStr, sum: bool) -> bool {
+    let Some(mark) = (unsafe { DocumentMark::capture() }) else {
+        return false;
     };
-    let a: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-    let mut index: i32 = -1i32;
-    if count(a) != 0 {
-        let choices: *mut Json = node(ARRAY);
-        list_row(
-            choices,
-            c"New sheet".as_ptr().cast_mut(),
-            c"Add pages at the end of the set".as_ptr().cast_mut(),
-        );
-        {
-            let mut i: i32 = 0;
-            while i < count(a) {
-                {
-                    let s: *mut Json = at(a, i);
-                    list_row(
-                        choices,
-                        text(s, c"name".as_ptr().cast_mut()),
-                        text(s, c"number".as_ptr().cast_mut()),
-                    );
-                }
-                i += 1;
-            }
+    let mut layout = unsafe { PlanRef::from_raw(plan()) }
+        .field(c"layout")
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_object);
+    let pages = layout.view().field(c"sheets");
+    let mut index = -1;
+    if pages.count() != 0 {
+        let mut choices = vec![ListChoice::new(
+            c"New sheet",
+            c"Add pages at the end of the set",
+            0,
+            true,
+        )];
+        for (i, page) in pages.children().enumerate() {
+            choices.push(ListChoice::new(
+                page.text(c"name"),
+                page.text(c"number"),
+                i as i32 + 1,
+                true,
+            ));
         }
-        let which: i32 = ChoicePrompt::read(
+        let prompt = ChoicePrompt::new(
             wide_str!("Send Schedule to Layout"),
-            PlanRef::from_raw(choices),
+            choices,
             0,
             wide_str!("Place"),
-        )
-        .show(h);
-        drop(choices);
-        if which < 0 {
-            drop(layout);
+        );
+        let which = unsafe { prompt.show(h) };
+        if which < 0 || !unsafe { mark.current() } {
             return false;
         }
         index = which - 1;
     }
-    if !schedule_on_sheets(layout, index, key, sum) {
-        drop(layout);
-        native_prompt(h, wide_ptr!("The schedule does not fit in this sheet set. Try a larger paper size or fewer columns."), wide_ptr!("Schedules"),  48u32 );
+    if !unsafe { add_sheet_schedule(layout.edit(), index, key, sum) } {
+        unsafe {
+            native_prompt(h,wide_ptr!("The schedule does not fit in this sheet set. Try a larger paper size or fewer columns."),wide_ptr!("Schedules"),48)
+        };
         return false;
     }
-    put(plan(), c"layout".as_ptr().cast_mut(), layout);
-    changed(true);
-    return true;
+    if !unsafe { mark.current() } {
+        return false;
+    }
+    unsafe { PlanEdit::from_raw(plan()) }.replace(c"layout", layout);
+    unsafe { changed(true) };
+    true
 }
 
 unsafe fn report_selection(h: *mut c_void, e: *mut ScheduleDialog, index: i32, open: bool) {
@@ -2782,7 +2817,8 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
                 return 1i64;
             }
             19 => {
-                if send_schedule(h, key, sum_choice((*e).index)) {
+                let name = CStr::from_ptr(key).to_owned();
+                if send_schedule(h, &name, sum_choice((*e).index)) {
                     EndDialog(h, 19i64);
                 }
                 return 1i64;

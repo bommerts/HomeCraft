@@ -4130,14 +4130,7 @@ unsafe fn add_table(e: &mut SheetEditor) {
         }
         let item = e.items_edit().at(count).as_mut_ptr();
         unsafe { free_position(e.layout.as_mut_ptr(), page_of(e), item) };
-    } else if !unsafe {
-        schedule_on_sheets(
-            e.layout.as_mut_ptr(),
-            e.page,
-            choice.key.as_ptr().cast_mut(),
-            choice.sum,
-        )
-    } {
+    } else if !unsafe { add_sheet_schedule(e.layout.edit(), e.page, &choice.key, choice.sum) } {
         unsafe {
             warning(e.owner,wide_ptr!("The schedule does not fit on these pages. Check the paper size and page count."))
         };
