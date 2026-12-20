@@ -1021,12 +1021,17 @@ fn opening_rows(src: Source<'_>, window: bool, sum: bool, limited: &mut bool) ->
     tree
 }
 
-/// Marks by opening ID, including the separate units of a bay.
-#[no_mangle]
-pub unsafe extern "C" fn opening_marks(p: *mut Json) -> *mut Json {
-    let src = Source::new(p);
-    let sum = sum_openings(PlanRef::from_raw(app().prefs.get()));
-    let mut marks = ScheduleTree::object();
+/// Marks by opening ID, including each separate unit of a bay.
+pub(crate) fn opening_mark_table(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    sum: bool,
+) -> json::Owned {
+    let src = Source {
+        plan: PlanItem::from_view(drawing),
+        catalog: library,
+    };
+    let mut marks = json::Owned::empty_object();
     let mut edit = marks.edit();
     for window in [false, true] {
         let rows = opening_rows(src, window, sum, &mut false);
@@ -1036,7 +1041,25 @@ pub unsafe extern "C" fn opening_marks(p: *mut Json) -> *mut Json {
             }
         }
     }
-    marks.into_raw()
+    marks
+}
+
+/// # Safety
+/// The editor's catalog and preferences and the given drawing must
+/// remain live during row generation. The caller owns the result.
+#[no_mangle]
+pub unsafe extern "C" fn opening_marks(p: *mut Json) -> *mut Json {
+    if !on_editor_thread() {
+        return null_mut();
+    }
+    let (library, drawing, prefs) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(app().prefs.get()),
+        )
+    };
+    opening_mark_table(library, drawing, sum_openings(prefs)).into_raw()
 }
 
 #[derive(Clone, Copy)]

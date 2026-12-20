@@ -1214,7 +1214,7 @@ unsafe fn floor_of(group: *mut i8, item: *mut Json) -> *mut i8 {
     .cast_mut()
 }
 
-fn opening_label_key(library: PlanRef<'_>, item: PlanRef<'_>) -> &'static CStr {
+pub(crate) fn opening_label_key(library: PlanRef<'_>, item: PlanRef<'_>) -> &'static CStr {
     if !item.is(c"kind", c"window") {
         c"door-labels"
     } else if catalog_definition(library, item).is(c"family", c"niche") {

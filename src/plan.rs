@@ -3490,6 +3490,10 @@ mod canvas {
             }
         }
 
+        pub(super) fn obstacle(&mut self, bounds: FrameLabelBox) {
+            self.0.add_obstacle(bounds);
+        }
+
         pub(super) fn schedule(&mut self, table: PlanSchedule<'_>) {
             const INK: u32 = 0x262a2b;
             let corners = table.corners();
@@ -8188,7 +8192,7 @@ unsafe fn caption_obstacles() -> Draw {
     let p: *mut Json = plan();
     let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
     opening_symbols(&raw mut d, p, ops);
-    opening_labels(&raw mut d, p, ops);
+    opening_labels(&mut d, PlanRef::from_raw(p));
     d.selecting = {
         let value = false;
         d.measuring = value;
@@ -9881,309 +9885,289 @@ fn opening_title(library: PlanRef<'_>, item: PlanRef<'_>, unit: i32) -> std::ffi
     }
 }
 
-unsafe fn opening_code(d: *mut Draw, item: PlanRef<'_>, pos: V, axis: V, size: f64) {
-    // SAFETY: the drawing owns the current plan. Keep only the resulting
-    // text across the native drawing calls.
-    let code = unsafe {
-        opening_title(
-            PlanRef::from_raw(scene_library().data),
-            item,
-            plan_units(PlanRef::from_raw(plan())),
-        )
-    };
-    let mut a: f64 = atan2(axis.y, axis.x);
-    if a >= 3.141592653589793f64 * 0.5f64 - 1e-06f64 {
-        a -= 3.141592653589793f64;
-    } else if a < (-3.141592653589793f64) * 0.5f64 - 1e-06f64 {
-        a += 3.141592653589793f64;
+const OPENING_INK: u32 = 0x262a2b;
+
+fn opening_angle(axis: V) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let angle = atan2(axis.y, axis.x);
+    if angle >= FRAC_PI_2 - 1e-6 {
+        angle - PI
+    } else if angle < -FRAC_PI_2 - 1e-6 {
+        angle + PI
+    } else {
+        angle
     }
-    note_obstacle(
-        d,
-        FrameLabelBox {
-            center: pos,
-            axis: axis,
-            half_width: paper_width(&code, false, false) * size * 0.53f64 + 1.5f64,
-            half_height: size * 0.67f64 + 1.5f64,
-            wall: false,
-        },
-    );
-    styled_caption(
-        d,
-        pos,
-        code.as_ptr().cast_mut(),
-        px(clamp(size * tool_zoom(), 3.0f64, 512.0f64)),
-        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-        a,
-        false,
-        false,
-        true,
-    );
 }
 
-unsafe fn opening_callout(d: *mut Draw, o: *mut Json, pos: V, marks: *mut Json) {
-    let s: *mut i8 = text(marks, id(o));
-    if (*s) == 0 {
+fn opening_callout(canvas: &mut PlanCanvas<'_>, item: PlanRef<'_>, pos: V, marks: PlanRef<'_>) {
+    let text = marks.text(item.id());
+    if text.is_empty() {
         return;
     }
-    let mut q: [V; 32] = [V::default(); 32];
-    let n: i32 = if (is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"window".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        6
-    } else {
-        32
-    };
-    let r: f64 = fmax(6.5f64, 2.4f64 + (strlen(s) as f64) * 2.1f64);
-    note_obstacle(
-        d,
-        FrameLabelBox {
-            center: pos,
-            axis: v(1.0f64, 0.0f64),
-            half_width: r + 1.0f64,
-            half_height: r + 1.0f64,
-            wall: false,
-        },
-    );
-    {
-        let mut j: i32 = 0;
-        while j < n {
-            q[j as usize] = add(
-                pos,
-                mul(
-                    v(
-                        cos((2.0f64 * 3.141592653589793f64 * (j as f64)) / (n as f64)),
-                        sin((2.0f64 * 3.141592653589793f64 * (j as f64)) / (n as f64)),
-                    ),
-                    r,
-                ),
-            );
-            j += 1;
-        }
+    let radius = 6.5_f64.max(2.4 + text.to_bytes().len() as f64 * 2.1);
+    canvas.obstacle(FrameLabelBox {
+        center: pos,
+        axis: v(1., 0.),
+        half_width: radius + 1.,
+        half_height: radius + 1.,
+        wall: false,
+    });
+    let sides = if item.is(c"kind", c"window") { 6 } else { 32 };
+    let mut ring = [V::default(); 32];
+    let outline = &mut ring[..sides];
+    for (i, vertex) in outline.iter_mut().enumerate() {
+        let angle = std::f64::consts::TAU * i as f64 / sides as f64;
+        *vertex = add(pos, mul(v(cos(angle), sin(angle)), radius));
     }
-    path(
-        d,
-        vertex_prefix(&q, n),
-        true,
-        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-        ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32) | ((255u8 as u32) << 16)),
-        1,
-    );
-    styled_caption(
-        d,
+    canvas.closed(outline, OPENING_INK, 0xffffff, 1);
+    canvas.caption(
         pos,
-        s,
-        px(clamp(4.6f64 * tool_zoom(), 3.0f64, 512.0f64)),
-        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-        0.0f64,
+        text,
+        px(clamp(4.6 * tool_zoom(), 3., 512.)),
+        OPENING_INK,
+        0.,
         true,
         false,
         false,
+        6,
     );
 }
 
-unsafe fn opening_labels(d: *mut Draw, p: *mut Json, ops: *mut Json) {
-    (*d).spans[2] = (*d).obstacles.len() as i32;
-    (*d).openings = true;
-    let mut marks: *mut Json = null_mut::<Json>();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(ops) {
-            {
-                let o: *mut Json = at(ops, i);
-                let w: *mut Json = host(p, o);
-                let spec: *mut Json = definition(scene_library(), o);
-                if w.is_null() || !here(w) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let window: bool = is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"window".as_ptr().cast_mut(),
-                );
-                let layer: *mut i8 = opening_label_layer(o);
-                if !object_visible(p, o, layer, false) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let cfg: *mut Json = get(
-                    get(settings(p), c"scheduleLabels".as_ptr().cast_mut()),
-                    if (window as i32) != 0 {
-                        c"window".as_ptr().cast_mut()
-                    } else {
-                        c"door".as_ptr().cast_mut()
-                    },
-                );
-                let label: bool = !is(
-                    cfg,
-                    c"format".as_ptr().cast_mut(),
-                    c"callout".as_ptr().cast_mut(),
-                );
-                let callout: bool = !is(
-                    cfg,
-                    c"format".as_ptr().cast_mut(),
-                    c"label".as_ptr().cast_mut(),
-                );
-                let projects: bool = (is(
-                    spec,
-                    c"family".as_ptr().cast_mut(),
-                    c"bay".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    || (is(
-                        spec,
-                        c"family".as_ptr().cast_mut(),
-                        c"bow".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || (is(
-                        spec,
-                        c"family".as_ptr().cast_mut(),
-                        c"box".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0;
-                let details =
-                    (projects || PlanRef::from_raw(spec).is(c"family", c"garden")).then(|| {
-                        resolved_opening(
-                            PlanRef::from_raw(plan()).settings(),
-                            PlanRef::from_raw(spec),
-                            PlanRef::from_raw(o),
-                        )
-                    });
-                let resolved = details.as_ref().map(|item| item.view()).unwrap_or_default();
-                if projects && resolved.is(c"bayLabel", c"none") {
-                    i += 1;
-                    continue 'cycle1;
-                }
-                let r = resolved.as_ptr().cast_mut();
-                if (callout as i32) != 0 && marks.is_null() {
-                    if app().doc.get().schedule_cache.is_null() {
-                        {
-                            let value = node(OBJECT);
-                            app().doc.update(|mut state| {
-                                state.schedule_cache = value;
-                                state
-                            });
-                        };
-                    }
-                    let cache: *mut Json = app().doc.get().schedule_cache;
-                    let sum: bool = option(
-                        get(app().prefs.get(), c"doorWindowLibrary".as_ptr().cast_mut()),
-                        c"sumSimilar".as_ptr().cast_mut(),
-                        option(
-                            app().prefs.get(),
-                            c"doorWindowLibrary.sumSimilar".as_ptr().cast_mut(),
-                            true,
-                        ),
-                    );
-                    marks = get(cache, c"marks".as_ptr().cast_mut());
-                    if marks.is_null()
-                        || (flag(cache, c"sum".as_ptr().cast_mut()) as i32) != (sum as i32)
-                    {
-                        marks = put(cache, c"marks".as_ptr().cast_mut(), opening_marks(p));
-                        setbool(cache, c"sum".as_ptr().cast_mut(), sum);
-                    }
-                }
-                owner_layer(d, o, (!layer.is_null()).then(|| CStr::from_ptr(layer)));
-                let c: V = along(w, num(o, c"offset".as_ptr().cast_mut()));
-                let axis: V = unit(vec(w));
-                let normal: V = perp(axis);
-                let away: i32 = if (flag(o, c"swingRight".as_ptr().cast_mut()) as i32) != 0 {
-                    1
-                } else {
-                    (-1i32)
-                };
-                let exterior =
-                    read_opening_sides(scene_library(), p, app().faces.as_ptr(), w, o).direction;
-                let side: i32 = if (window as i32) != 0
-                    || (is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"opening".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || (is(
-                        spec,
-                        c"family".as_ptr().cast_mut(),
-                        c"garage".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    (-exterior)
-                } else {
-                    away
-                };
-                let half: f64 = num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64;
-                let parts_owner =
-                    projected_windows(PlanRef::from_raw(spec), PlanRef::from_raw(o), resolved);
-                if let Some(parts) = parts_owner.filter(|parts| parts.view().count() != 0) {
-                    let n = mul(normal, exterior as f64);
-                    for part in parts.view().children() {
-                        let a = part.point(c"a");
-                        let b = part.point(c"b");
-                        let mid = mul(add(a, b), 0.5);
-                        let u = unit(sub(b, a));
-                        let dir = add(mul(axis, u.x), mul(n, u.y));
-                        let out = mul(perp(dir), exterior as f64);
-                        let center = add(c, add(mul(axis, mid.x), mul(n, half + mid.y)));
-                        if label {
-                            opening_code(d, part, add(center, mul(out, 9.)), dir, 5.);
-                        }
-                        if callout {
-                            opening_callout(
-                                d,
-                                part.as_ptr().cast_mut(),
-                                add(center, mul(out, if label { 21. } else { 9. })),
-                                marks,
-                            );
-                        }
-                    }
-                } else {
-                    if label {
-                        opening_code(
-                            d,
-                            PlanRef::from_raw(o),
-                            add(c, mul(normal, (side as f64) * (half + 8.0f64))),
-                            axis,
-                            5.5f64,
-                        );
-                    }
-                    let extra: f64 = if (projects as i32) != 0
-                        || (is(
-                            spec,
-                            c"family".as_ptr().cast_mut(),
-                            c"garden".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                    {
-                        (num(r, c"bayDepth".as_ptr().cast_mut()) + 4.0f64)
-                    } else {
-                        0.0f64
-                    };
-                    let off: f64 = if (window as i32) != 0 {
-                        ((exterior as f64) * (half + 12.0f64 + extra))
-                    } else {
-                        ((side as f64)
-                            * (half + ((if (label as i32) != 0 { 23 } else { 10 }) as f64)))
-                    };
-                    if callout {
-                        opening_callout(d, o, add(c, mul(normal, off)), marks);
-                    }
-                }
-            }
-            i += 1;
+#[derive(Clone, Copy)]
+struct PlanOpenings<'a> {
+    drawing: PlanRef<'a>,
+    library: PlanRef<'a>,
+    faces: FaceView<'a>,
+    floor: &'a CStr,
+}
+
+impl<'a> PlanOpenings<'a> {
+    /// # Safety
+    /// The supplied drawing, room graph and scene catalog are the active,
+    /// read-only sources for this entire plan pass on the editor thread.
+    unsafe fn current(drawing: PlanRef<'a>) -> Self {
+        let (library, faces) = unsafe {
+            (
+                PlanRef::from_raw(scene_library().data),
+                FaceView::from_raw(app().faces.as_ptr()),
+            )
+        };
+        let floor = drawing.field(c"levels").at(app().level.get()).id();
+        Self {
+            drawing,
+            library,
+            faces,
+            floor,
         }
     }
-    (*d).openings = false;
-    (*d).spans[3] = (*d).obstacles.len() as i32;
+
+    fn items(self) -> impl Iterator<Item = (PlanRef<'a>, PlanRef<'a>)> {
+        let walls = self.drawing.field(c"walls");
+        self.drawing
+            .field(c"openings")
+            .children()
+            .filter_map(move |item| {
+                let wall = walls.find_id(item.text(c"wallId"));
+                (!wall.is_null() && wall.is(c"levelId", self.floor)).then_some((item, wall))
+            })
+    }
+
+    fn facing(self, wall: PlanRef<'_>, item: PlanRef<'_>) -> OpeningSides {
+        let profiles = RoomProfiles::new(self.library, self.library, self.drawing);
+        let tags = self.drawing.field(c"roomTags");
+        opening_facing(self.faces, wall, item, |index| {
+            let ptr = self
+                .faces
+                .rooms()
+                .get(index)
+                .map_or(null_mut(), |room| room.tag);
+            profiles.kind(tags.resolve_child(ptr))
+        })
+    }
+
+    fn code(self, canvas: &mut PlanCanvas<'_>, item: PlanRef<'_>, pos: V, axis: V, size: f64) {
+        let code = opening_title(self.library, item, plan_units(self.drawing));
+        canvas.obstacle(FrameLabelBox {
+            center: pos,
+            axis,
+            half_width: paper_width(&code, false, false) * size * 0.53 + 1.5,
+            half_height: size * 0.67 + 1.5,
+            wall: false,
+        });
+        canvas.caption(
+            pos,
+            &code,
+            px(clamp(size * tool_zoom(), 3., 512.)),
+            OPENING_INK,
+            opening_angle(axis),
+            false,
+            false,
+            true,
+            6,
+        );
+    }
+
+    fn marks<'b>(self, mut cache: PlanEdit<'b>, sum: bool) -> PlanRef<'b> {
+        if cache.view().field(c"marks").is_null() || cache.view().flag(c"sum") != sum {
+            cache.replace(
+                c"marks",
+                opening_mark_table(self.library, self.drawing, sum),
+            );
+            cache.set_flag(c"sum", sum);
+        }
+        cache.into_view().field(c"marks")
+    }
+
+    fn label(self, item: PlanRef<'a>, wall: PlanRef<'a>) -> Option<OpeningLabel<'a>> {
+        let layer = opening_label_key(self.library, item);
+        if !item_visible(self.drawing, c"openings", item, layer, false) {
+            return None;
+        }
+        let spec = catalog_definition(self.library, item);
+        let window = item.is(c"kind", c"window");
+        let group = if window { c"window" } else { c"door" };
+        let style = self
+            .drawing
+            .settings()
+            .field(c"scheduleLabels")
+            .field(group);
+        let projects = matches!(spec.text(c"family").to_bytes(), b"bay" | b"bow" | b"box");
+        let details = (projects || spec.is(c"family", c"garden"))
+            .then(|| resolved_opening(self.drawing.settings(), spec, item));
+        if projects
+            && details
+                .as_ref()
+                .is_some_and(|o| o.view().is(c"bayLabel", c"none"))
+        {
+            return None;
+        }
+        Some(OpeningLabel {
+            source: self,
+            item,
+            wall,
+            layer,
+            spec,
+            window,
+            details,
+            label: !style.is(c"format", c"callout"),
+            callout: !style.is(c"format", c"label"),
+        })
+    }
+}
+
+struct OpeningLabel<'a> {
+    source: PlanOpenings<'a>,
+    item: PlanRef<'a>,
+    wall: PlanRef<'a>,
+    layer: &'static CStr,
+    spec: PlanRef<'a>,
+    window: bool,
+    details: Option<json::Owned>,
+    label: bool,
+    callout: bool,
+}
+
+impl OpeningLabel<'_> {
+    fn draw(&self, canvas: &mut PlanCanvas<'_>, marks: PlanRef<'_>) {
+        let item = self.item;
+        let center = self.wall.along(item.num(c"offset"));
+        let axis = unit(self.wall.direction());
+        let normal = perp(axis);
+        let exterior = f64::from(self.source.facing(self.wall, item).direction);
+        let half = self.wall.num(c"thickness") * 0.5;
+        let resolved = self
+            .details
+            .as_ref()
+            .map(json::Owned::view)
+            .unwrap_or_default();
+        let parts = projected_windows(self.spec, item, resolved);
+        if let Some(parts) = parts.filter(|rows| rows.view().count() != 0) {
+            let n = mul(normal, exterior);
+            for part in parts.view().children() {
+                let a = part.point(c"a");
+                let b = part.point(c"b");
+                let mid = mul(add(a, b), 0.5);
+                let u = unit(sub(b, a));
+                let dir = add(mul(axis, u.x), mul(n, u.y));
+                let out = mul(perp(dir), exterior);
+                let at = add(center, add(mul(axis, mid.x), mul(n, half + mid.y)));
+                if self.label {
+                    self.source
+                        .code(canvas, part, add(at, mul(out, 9.)), dir, 5.);
+                }
+                if self.callout {
+                    let space = if self.label { 21. } else { 9. };
+                    opening_callout(canvas, part, add(at, mul(out, space)), marks);
+                }
+            }
+            return;
+        }
+        let side =
+            if self.window || item.is(c"kind", c"opening") || self.spec.is(c"family", c"garage") {
+                -exterior
+            } else if item.flag(c"swingRight") {
+                1.
+            } else {
+                -1.
+            };
+        if self.label {
+            self.source.code(
+                canvas,
+                item,
+                add(center, mul(normal, side * (half + 8.))),
+                axis,
+                5.5,
+            );
+        }
+        if self.callout {
+            let extra = if self.details.is_some() {
+                resolved.num(c"bayDepth") + 4.
+            } else {
+                0.
+            };
+            let distance = if self.window {
+                exterior * (half + 12. + extra)
+            } else {
+                side * (half + if self.label { 23. } else { 10. })
+            };
+            opening_callout(canvas, item, add(center, mul(normal, distance)), marks);
+        }
+    }
+}
+
+/// # Safety
+/// The editor owns this draw pass and its hit destinations. The active
+/// drawing, catalog and graph stay live until all captions are consumed.
+unsafe fn opening_labels(draw: &mut Draw, drawing: PlanRef<'_>) {
+    draw.spans[2] = draw.obstacles.len() as i32;
+    draw.openings = true;
+    let source = unsafe { PlanOpenings::current(drawing) };
+    let sum = sum_openings(unsafe { PlanRef::from_raw(app().prefs.get()) });
+    // SAFETY: only real plan items own hits. Each code and callout is
+    // drawn before the private marks or temporary bay parts are freed.
+    let mut labels = source
+        .items()
+        .filter_map(|(item, wall)| source.label(item, wall))
+        .peekable();
+    if labels.peek().is_some() {
+        unsafe {
+            with_drawing_cache(|cache| {
+                let mut available = Some(cache);
+                let mut marks = PlanRef::empty();
+                for label in labels {
+                    if label.callout {
+                        if let Some(cache) = available.take() {
+                            marks = source.marks(cache, sum);
+                        }
+                    }
+                    let mut canvas = PlanCanvas::for_owner(draw, label.item, Some(label.layer));
+                    label.draw(&mut canvas, marks);
+                }
+            });
+        }
+    }
+    draw.openings = false;
+    draw.spans[3] = draw.obstacles.len() as i32;
 }
 
 /// # Safety
@@ -10940,7 +10924,7 @@ unsafe fn draw_all(d: *mut Draw) {
             segment(d, *b, *d0, edge, 1);
         }
     }
-    opening_labels(d, p, ops);
+    opening_labels(&mut *d, PlanRef::from_raw(p));
     {
         let mut i: i32 = 0;
         'cycle8: while i < app().faces.get().n {
@@ -14657,6 +14641,19 @@ mod path_tests {
         let curve = flex_curve(v(0., 0.), v(10000., 0.), 5., 1.).unwrap();
         assert_eq!(curve.len(), 2049);
         assert!(flex_curve(v(0., 0.), v(500., 0.), 4., 0.1).is_none());
+    }
+
+    #[test]
+    fn opening_angles_follow_the_existing_vertical_label_tolerance() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let angle = |a: f64| opening_angle(v(cos(a), sin(a)));
+        assert_eq!(angle(FRAC_PI_2), -FRAC_PI_2);
+        assert_eq!(angle(-FRAC_PI_2), -FRAC_PI_2);
+        assert!(angle(FRAC_PI_2 - 2e-6) > 0.);
+        assert!(angle(FRAC_PI_2 - 0.5e-6) < 0.);
+        assert!(angle(-FRAC_PI_2 - 2e-6) > 0.);
+        assert!(angle(-FRAC_PI_2 - 0.5e-6) < 0.);
+        assert!(angle(PI).abs() < 1e-9);
     }
 
     #[test]

@@ -979,7 +979,7 @@ pub(crate) unsafe fn with_schedule_cache<R>(
 /// Only the editor thread may take the current document's cache. End
 /// any previous native borrows first. The operation may draw or write
 /// the table, but may not keep references to its contents.
-unsafe fn with_drawing_cache<R>(paint: impl for<'a> FnOnce(PlanEdit<'a>) -> R) -> R {
+pub(crate) unsafe fn with_drawing_cache<R>(paint: impl for<'a> FnOnce(PlanEdit<'a>) -> R) -> R {
     let Some(mark) = DrawingMark::capture() else {
         return paint(PlanEdit::missing());
     };
