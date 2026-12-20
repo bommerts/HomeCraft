@@ -1366,6 +1366,16 @@ impl Owned {
         unsafe { push(self.0.as_ptr(), child.into_raw()) };
     }
 
+    /// Consume an object, retaining just one named child with its original
+    /// key. Other children are still released by the normal destructor.
+    pub(crate) fn into_field(mut self, name: &CStr) -> Option<Self> {
+        if self.view().kind() != OBJECT {
+            return None;
+        }
+        let index = self.node().position(name.into())?;
+        self.take_child(index)
+    }
+
     /// Detach one entry, leaving a null slot for the normal destructor.
     fn take_child(&mut self, index: usize) -> Option<Self> {
         self.node().slots().get(index)?;

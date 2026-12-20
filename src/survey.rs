@@ -461,37 +461,60 @@ fn parse_row(
     if first && valid < n.min(3) {
         on_header(cells);
     } else {
-        state.skipped += 1;
+        state.skipped = state.skipped.saturating_add(1);
     }
     false
 }
 
-/// Read up to the next row of coordinates, or return false at the end.
-///
-/// # Safety
-/// `file` must be an open CRT stream.
-unsafe fn survey_row(
-    file: *mut c_void,
-    state: &mut RowState,
-    values: &mut Row,
-    on_header: &mut dyn FnMut(&[&[u8]]),
-) -> bool {
-    let mut buffer = [0u8; SURVEY_LINE];
-    loop {
-        // SAFETY: the stream is open, and the length is that of the buffer.
-        if unsafe { fgets(buffer.as_mut_ptr().cast(), SURVEY_LINE as i32, file) }.is_null() {
-            return false;
+trait SurveyInput: std::io::Read {
+    fn restart(&mut self) -> bool;
+}
+
+impl SurveyInput for std::fs::File {
+    fn restart(&mut self) -> bool {
+        std::io::Seek::rewind(self).is_ok()
+    }
+}
+
+/// Read one physical line at a time, with the same payload limit as the
+/// desktop import. Drain excess bytes without growing the line buffer.
+struct SurveyRows<'a> {
+    input: std::io::BufReader<&'a mut dyn SurveyInput>,
+    buffer: Vec<u8>,
+}
+
+impl<'a> SurveyRows<'a> {
+    fn new(file: &'a mut dyn SurveyInput) -> Self {
+        Self {
+            input: std::io::BufReader::new(file),
+            buffer: Vec::with_capacity(SURVEY_LINE),
         }
-        let line = CStr::from_bytes_until_nul(&buffer).map_or(&buffer[..], CStr::to_bytes);
-        // SAFETY: the stream is open.
-        if !line.contains(&b'\n') && unsafe { feof(file) } == 0 {
-            // SAFETY: the stream is open.
-            while !matches!(unsafe { fgetc(file) }, -1 | 10) {}
-            state.skipped += 1;
-            continue;
-        }
-        if parse_row(line, state, values, on_header) {
-            return true;
+    }
+
+    fn next(
+        &mut self,
+        state: &mut RowState,
+        values: &mut Row,
+        on_header: &mut dyn FnMut(&[&[u8]]),
+    ) -> std::io::Result<bool> {
+        use std::io::{BufRead, Read};
+        loop {
+            self.buffer.clear();
+            let n = (&mut self.input)
+                .take((SURVEY_LINE - 1) as u64)
+                .read_until(b'\n', &mut self.buffer)?;
+            if n == 0 {
+                return Ok(false);
+            }
+            if n == SURVEY_LINE - 1 && !self.buffer.ends_with(b"\n") {
+                self.input.skip_until(b'\n')?;
+                state.skipped = state.skipped.saturating_add(1);
+                continue;
+            }
+            let line = self.buffer.split(|&b| b == 0).next().unwrap_or_default();
+            if parse_row(line, state, values, on_header) {
+                return Ok(true);
+            }
         }
     }
 }
@@ -512,10 +535,8 @@ fn guess_axes(samples: &[Row], columns: usize) -> [usize; 3] {
 }
 
 /// Work out the layout from the first rows, then rewind.
-///
-/// # Safety
-/// `file` must be an open CRT stream.
-unsafe fn survey_guess(file: *mut c_void) -> Option<SurveyFile> {
+fn survey_guess(file: &mut dyn SurveyInput) -> Option<SurveyFile> {
+    let mut rows = SurveyRows::new(file);
     let mut info = SurveyFile::default();
     let mut samples: Vec<Row> = Vec::with_capacity(SURVEY_SAMPLES);
     let mut row: Row = [0.0; SURVEY_COLUMNS];
@@ -530,13 +551,11 @@ unsafe fn survey_guess(file: *mut c_void) -> Option<SurveyFile> {
         }
     };
     while samples.len() < SURVEY_SAMPLES
-        // SAFETY: the stream is open.
-        && unsafe { survey_row(file, &mut info.rows, &mut row, &mut on_header) }
+        && rows.next(&mut info.rows, &mut row, &mut on_header).ok()?
     {
         samples.push(row);
     }
-    // SAFETY: the stream is open.
-    if samples.is_empty() || unsafe { fseek(file, 0, 0) } != 0 {
+    if samples.is_empty() || !file.restart() {
         return None;
     }
     if info.axis.contains(&None) {
@@ -631,7 +650,7 @@ fn round_hundredths(x: f64) -> f64 {
 impl SurveyCloud {
     fn add_row(&mut self, row: &Row, transform: &SurveyTransform) -> Result<(), SurveyError> {
         let Some(point) = transform.apply(row) else {
-            self.skipped += 1;
+            self.skipped = self.skipped.saturating_add(1);
             return Ok(());
         };
         let far = |k: usize| row[transform.axis[k]].abs() > 20000.0;
@@ -707,124 +726,152 @@ fn survey_axis(options: PlanRef<'_>, axis: &CStr, fallback: Option<usize>) -> Op
     valid.then(|| x as usize - 1)
 }
 
-/// Read every point of the file with the chosen columns, units and placement.
-///
-/// # Safety
-/// `file` must be an open CRT stream. `options` and `summary` must each be null
-/// or a live tree that nothing else edits during the call.
-unsafe fn scan_cloud(
-    file: *mut c_void,
-    source: &SurveyFile,
-    options: *mut Json,
-    out: &mut SurveyCloud,
-    summary: *mut Json,
-) -> Result<(), SurveyError> {
-    // SAFETY: the options are live. Each view is dropped before the summary
-    // changes, as the caller may pass one tree for both.
-    let view = || unsafe { PlanRef::from_raw(options) };
-    let set = |key: &CStr, x: f64| {
-        if !summary.is_null() {
-            // SAFETY: the summary is live, and no view is held across this.
-            unsafe { setnum(summary, key.as_ptr().cast_mut(), x) };
+struct SurveyChoices {
+    axis: [Option<usize>; 3],
+    scale: f64,
+    north_up: bool,
+    origin: Option<V>,
+}
+
+impl SurveyChoices {
+    fn read(options: PlanRef<'_>, source: &SurveyFile) -> Self {
+        let center = if options.field(c"place").is_null() {
+            options.flag(c"center")
+        } else {
+            !options.is(c"place", c"keep")
+        };
+        Self {
+            axis: std::array::from_fn(|i| survey_axis(options, AXES[i], source.axis[i])),
+            scale: survey_scale(options),
+            north_up: options.option(c"northUp", true),
+            origin: center.then(|| {
+                options.point(if options.is(c"place", c"view") {
+                    c"view"
+                } else {
+                    c"origin"
+                })
+            }),
         }
-    };
-    // SAFETY: the stream is open.
-    if unsafe { fseek(file, 0, 0) } != 0 {
+    }
+}
+
+/// Collect the positions and heights before changing the plan. The
+/// optional summary receives even partial results for a failed scan.
+fn scan_cloud(
+    file: &mut dyn SurveyInput,
+    source: &SurveyFile,
+    choices: SurveyChoices,
+    out: &mut SurveyCloud,
+    mut summary: PlanEdit<'_>,
+) -> Result<(), SurveyError> {
+    if !file.restart() {
         return Err(SurveyError::Reread);
     }
     let mut state = source.rows;
     let mut axis = [0; 3];
     for (i, key) in AXES.into_iter().enumerate() {
-        axis[i] = survey_axis(view(), key, source.axis[i])
+        axis[i] = choices.axis[i]
             .filter(|&k| k < state.columns)
             .ok_or(SurveyError::Column)?;
-        set(key, (axis[i] + 1) as f64);
+        summary.set_number(key, (axis[i] + 1) as f64);
     }
     if axis[0] == axis[1] || axis[1] == axis[2] || axis[2] == axis[0] {
         return Err(SurveyError::SharedColumn);
     }
     let transform = SurveyTransform {
         axis,
-        scale: survey_scale(view()),
-        north_up: view().option(c"northUp", true),
+        scale: choices.scale,
+        north_up: choices.north_up,
     };
-    let center = if view().field(c"place").is_null() {
-        view().flag(c"center")
-    } else {
-        !view().is(c"place", c"keep")
-    };
-    let mut row: Row = [0.0; SURVEY_COLUMNS];
-    // SAFETY: the stream is open.
-    while unsafe { survey_row(file, &mut state, &mut row, &mut |_| {}) } {
-        if let Err(error) = out.add_row(&row, &transform) {
-            // As before, rows skipped so far are not reported past the limit.
-            out.skipped = 0;
-            if !summary.is_null() {
-                // SAFETY: the summary is live, and no view is held.
-                unsafe { setbool(summary, c"limited".as_ptr().cast_mut(), true) };
+    let mut rows = SurveyRows::new(file);
+    let mut row = [0.; SURVEY_COLUMNS];
+    let status = loop {
+        match rows.next(&mut state, &mut row, &mut |_| {}) {
+            Ok(false) => break Ok(()),
+            Err(_) => break Err(SurveyError::Read),
+            Ok(true) => {
+                if let Err(error) = out.add_row(&row, &transform) {
+                    out.skipped = 0;
+                    summary.set_flag(c"limited", true);
+                    return Err(error);
+                }
             }
-            return Err(error);
         }
+    };
+    out.skipped = out.skipped.saturating_add(state.skipped);
+    summary.set_number(c"skipped", out.skipped as f64);
+    summary.set_number(c"columns", state.columns as f64);
+    status?;
+    out.place(choices.origin)
+}
+
+fn append_survey(mut terrain: PlanEdit<'_>, points: &[SurveyPoint]) {
+    for point in points {
+        let mut row = terrain.append_entity(c"points", None);
+        row.set_point(c"p", point.p);
+        row.set_number(c"z", point.z);
     }
-    out.skipped += state.skipped;
-    set(c"skipped", out.skipped as f64);
-    set(c"columns", state.columns as f64);
-    // SAFETY: the stream is open.
-    if unsafe { ferror(file) } != 0 {
-        return Err(SurveyError::Read);
-    }
-    let origin = center.then(|| {
-        let options = view();
-        options.point(if options.is(c"place", c"view") {
-            c"view"
-        } else {
-            c"origin"
-        })
-    });
-    out.place(origin)
 }
 
 /// # Safety
-/// `terrain` must be a live, editable object.
-unsafe fn append_survey(terrain: *mut Json, points: &[SurveyPoint]) {
-    for point in points {
-        // SAFETY: the caller provides the terrain, which owns each new node.
-        unsafe {
-            let o = create(terrain, c"points".as_ptr().cast_mut(), null_mut());
-            setpt(o, c"p".as_ptr().cast_mut(), point.p);
-            setnum(o, c"z".as_ptr().cast_mut(), point.z);
-        }
-    }
-}
-
+/// The native caller lends an open readable CRT stream for the duration
+/// of the call. Options are readable and summary is writable, or either
+/// can be null. They may be the same object. Clearing summary fields
+/// must not destroy the options root. The caller owns the point list.
 #[no_mangle]
 pub unsafe extern "C" fn survey_points(
     file: *mut c_void,
     options: *mut Json,
     summary: *mut Json,
 ) -> *mut Json {
-    if !summary.is_null() {
-        for key in [c"x", c"y", c"z", c"skipped", c"columns", c"limited"] {
-            unset(summary, key.as_ptr().cast_mut());
+    // This adapter cannot escape into the desktop dialog or take ownership
+    // of the host's file. Each read is bounded by the supplied slice.
+    struct BorrowedFile(std::ptr::NonNull<c_void>);
+    impl std::io::Read for BorrowedFile {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            // SAFETY: the caller keeps this CRT stream open and exclusive.
+            let file = self.0.as_ptr();
+            let n = unsafe { fread(buffer.as_mut_ptr().cast(), 1, buffer.len(), file) };
+            if n == 0 && unsafe { ferror(file) } != 0 {
+                return Err(std::io::Error::other("Cannot read survey"));
+            }
+            Ok(n)
         }
     }
-    if file.is_null() {
-        return null_mut::<Json>();
+    impl SurveyInput for BorrowedFile {
+        fn restart(&mut self) -> bool {
+            // SAFETY: this adapter only exists inside the host's loan.
+            unsafe { fseek(self.0.as_ptr(), 0, 0) == 0 }
+        }
     }
-    let Some(info) = survey_guess(file) else {
-        return null_mut::<Json>();
+
+    {
+        let mut output = unsafe { PlanEdit::from_raw(summary) };
+        for key in [c"x", c"y", c"z", c"skipped", c"columns", c"limited"] {
+            output.unset(key);
+        }
+    }
+    let Some(stream) = std::ptr::NonNull::new(file) else {
+        return null_mut();
     };
+    let mut reader = BorrowedFile(stream);
+    let Some(info) = survey_guess(&mut reader) else {
+        return null_mut();
+    };
+    let choices = SurveyChoices::read(unsafe { PlanRef::from_raw(options) }, &info);
     let mut cloud = SurveyCloud::default();
-    if scan_cloud(file, &info, options, &mut cloud, summary).is_err() {
-        return null_mut::<Json>();
+    let output = unsafe { PlanEdit::from_raw(summary) };
+    if scan_cloud(&mut reader, &info, choices, &mut cloud, output).is_err() {
+        return null_mut();
     }
-    let owner: *mut Json = node(OBJECT);
-    append_survey(owner, &cloud.data);
-    let points: *mut Json = get(owner, c"points".as_ptr().cast_mut());
-    // Release the holder without the points it was used to build.
-    (*owner).n = 0;
-    drop(owner);
-    points
+    let mut owner = json::Owned::empty_object();
+    append_survey(owner.edit(), &cloud.data);
+    owner
+        .into_field(c"points")
+        .map_or(null_mut(), json::Owned::into_raw)
 }
 
 /// # Safety
@@ -874,7 +921,7 @@ pub unsafe extern "C" fn show_site() {
 }
 
 struct SurveyImport {
-    file: *mut c_void,
+    file: std::fs::File,
     info: SurveyFile,
     cloud: SurveyCloud,
     stamp: u64,
@@ -892,7 +939,14 @@ unsafe fn survey_update(d: &mut SurveyImport, options: *mut Json) -> *mut u16 {
     if stamp != d.stamp || (d.cloud.data.is_empty() && d.cloud.error.is_none()) {
         d.stamp = stamp;
         d.cloud = SurveyCloud::default();
-        d.cloud.error = scan_cloud(d.file, &d.info, options, &mut d.cloud, null_mut()).err();
+        d.cloud.error = scan_cloud(
+            &mut d.file,
+            &d.info,
+            SurveyChoices::read(PlanRef::from_raw(options), &d.info),
+            &mut d.cloud,
+            PlanEdit::missing(),
+        )
+        .err();
     }
     if let Some(error) = d.cloud.error {
         return error.message();
@@ -1066,24 +1120,20 @@ unsafe fn set_survey_extent(terrain: *mut Json, mut box_: Bounds) {
 }
 
 unsafe fn import_data() {
-    let path: *mut u16 = select_path(false, wide_ptr!("csv"), wide_ptr!("Elevation data (*.csv, *.txt, *.xyz, *.tsv)\0*.csv;*.txt;*.xyz;*.tsv\0All files\0*.*\0\0"));
-    if path.is_null() {
+    use std::os::windows::ffi::OsStringExt;
+    let Some(path) = (unsafe {
+        choose_file(&[],false,"csv","Elevation data (*.csv, *.txt, *.xyz, *.tsv)\0*.csv;*.txt;*.xyz;*.tsv\0All files\0*.*\0")
+    }) else {
         return;
-    }
-    let file: *mut c_void = _wfopen(path, wide_ptr!("rb"));
-    let info = if file.is_null() {
-        None
-    } else {
-        survey_guess(file)
     };
-    let Some(info) = info else {
-        free(path as *mut c_void);
-        if !file.is_null() {
-            fclose(file);
-        }
-        notice(wide_ptr!(
-            "Select a text file with at least three numeric columns for east, north and elevation."
-        ));
+    let source = std::ffi::OsString::from_wide(path.units());
+    let Some((file, info)) = std::fs::File::open(source).ok().and_then(|mut file| {
+        let info = survey_guess(&mut file)?;
+        Some((file, info))
+    }) else {
+        unsafe {
+            notice(wide_ptr!("Select a text file with at least three numeric columns for east, north and elevation."))
+        };
         return;
     };
     let opts: *mut Json = node(OBJECT);
@@ -1266,19 +1316,18 @@ unsafe fn import_data() {
         },
     ];
     let mut caption: [u16; 512] = [0; 512];
-    let base: *mut u16 = wcsrchr(path, 92u16);
-    swprintf(
-        &raw mut caption as *mut u16,
-        (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("Import Terrain Data (%d columns)   %.460ls"),
-        d.info.rows.columns as i32,
-        if !base.is_null() {
-            base.offset(1isize)
-        } else {
-            path
-        },
-    );
-    free(path as *mut c_void);
+    let base = path
+        .units()
+        .rsplit(|&unit| unit == 92)
+        .next()
+        .unwrap_or_default();
+    let title = format!("Import Terrain Data ({} columns)   ", d.info.rows.columns);
+    for (unit, value) in caption
+        .iter_mut()
+        .zip(title.encode_utf16().chain(base.iter().copied().take(460)))
+    {
+        *unit = value;
+    }
     let mut ui: Inspector = Inspector {
         title: &raw mut caption as *mut u16,
         target: opts,
@@ -1302,7 +1351,7 @@ unsafe fn import_data() {
         if flag(opts, c"replace".as_ptr().cast_mut()) {
             put(t, c"points".as_ptr().cast_mut(), node(ARRAY));
         }
-        append_survey(t, &d.cloud.data);
+        append_survey(PlanEdit::from_raw(t), &d.cloud.data);
         if flag(opts, c"linear".as_ptr().cast_mut()) {
             setstr(
                 t,
@@ -1340,7 +1389,6 @@ unsafe fn import_data() {
     }
     drop(names);
     drop(opts);
-    fclose(file);
 }
 
 #[repr(C)]
@@ -2091,7 +2139,7 @@ mod tests {
         s.as_ptr().cast_mut()
     }
 
-    /// A survey on disk, read through the same CRT stream as the app.
+    /// Exercise desktop file reading and the borrowed CRT entry point on one file.
     struct File {
         path: std::path::PathBuf,
         stream: *mut c_void,
@@ -2110,16 +2158,20 @@ mod tests {
         }
 
         fn layout(&self) -> SurveyFile {
-            unsafe {
-                assert_eq!(fseek(self.stream, 0, 0), 0);
-                survey_guess(self.stream).unwrap()
-            }
+            survey_guess(&mut std::fs::File::open(&self.path).unwrap()).unwrap()
         }
 
-        fn scan(&self, options: *mut Json) -> (SurveyCloud, Result<(), SurveyError>) {
+        fn scan(&self, options: PlanRef<'_>) -> (SurveyCloud, Result<(), SurveyError>) {
+            let mut file = std::fs::File::open(&self.path).unwrap();
+            let info = survey_guess(&mut file).unwrap();
             let mut cloud = SurveyCloud::default();
-            let info = self.layout();
-            let result = unsafe { scan_cloud(self.stream, &info, options, &mut cloud, null_mut()) };
+            let result = scan_cloud(
+                &mut file,
+                &info,
+                SurveyChoices::read(options, &info),
+                &mut cloud,
+                PlanEdit::missing(),
+            );
             (cloud, result)
         }
     }
@@ -2346,7 +2398,7 @@ mod tests {
         assert_eq!(info.axis, [Some(2), Some(1), Some(3)]);
         assert_eq!(info.rows.columns, 4);
         assert_eq!(info.headings[1].as_c_str(), c"Northing");
-        let (cloud, result) = file.scan(null_mut());
+        let (cloud, result) = file.scan(PlanRef::empty());
         assert_eq!(result, Ok(()));
         assert_eq!((cloud.data.len(), cloud.skipped), (2, 2));
         assert_eq!((cloud.data[1].p.x, cloud.data[1].p.y), (120.0, -240.0));
@@ -2362,16 +2414,25 @@ mod tests {
             setnum(options, key(c"z"), 1.0);
             setstr(options, key(c"unit"), key(c"in"));
             setstr(options, key(c"place"), key(c"keep"));
-            let (cloud, result) = file.scan(options);
+            let (cloud, result) = file.scan(PlanRef::from_raw(options));
             assert_eq!(result, Ok(()));
             let first = cloud.data[0];
             assert_eq!((first.p.x, first.p.y, first.z), (3.0, -2.0, 1.0));
             setstr(options, key(c"x"), key(c"2"));
-            assert_eq!(file.scan(options).1, Err(SurveyError::SharedColumn));
+            assert_eq!(
+                file.scan(PlanRef::from_raw(options)).1,
+                Err(SurveyError::SharedColumn)
+            );
             setstr(options, key(c"x"), key(c"4"));
-            assert_eq!(file.scan(options).1, Err(SurveyError::Column));
+            assert_eq!(
+                file.scan(PlanRef::from_raw(options)).1,
+                Err(SurveyError::Column)
+            );
             setstr(options, key(c"x"), key(c""));
-            assert_eq!(file.scan(options).1, Err(SurveyError::Column));
+            assert_eq!(
+                file.scan(PlanRef::from_raw(options)).1,
+                Err(SurveyError::Column)
+            );
             drop(options);
         }
     }
