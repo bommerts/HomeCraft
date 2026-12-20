@@ -1,9 +1,5 @@
 use crate::*;
 use std::ffi::{CStr, CString};
-unsafe fn specs() -> *mut Json {
-    return get(scene_library().data, c"cabinets".as_ptr().cast_mut());
-}
-
 unsafe fn item_by_id(key: *mut i8) -> *mut Json {
     return get(get(scene_library().data, c"items".as_ptr().cast_mut()), key);
 }
@@ -3087,44 +3083,6 @@ fn anchored_center(unit: CabinetUnit<'_>, changes: PlanRef<'_>) -> Option<V> {
     )))
 }
 
-/// # Safety
-/// Only the old dimensions and catalog type are retained from before
-/// the edit. The current owner and independent change list are live.
-unsafe fn fix_anchor(old: Cabinet, o: *mut Json, changes: *mut Json) {
-    // SAFETY: reacquire current properties after the item was changed.
-    let mut unit =
-        unsafe { CabinetUnit::read(SurfaceLookup::active(plan()), PlanRef::from_raw(o)) };
-    unit.body = old;
-    if !old.type_.is_null() {
-        unit.kind = unsafe { CStr::from_ptr(old.type_) };
-    }
-    let changes = unsafe { PlanRef::from_raw(changes) };
-    let Some(center) = anchored_center(unit, changes) else {
-        return;
-    };
-    // SAFETY: the read-only fit has completed before this edit.
-    let mut edit = unsafe { PlanEdit::from_raw(o) };
-    if !changes.has(c"x") {
-        edit.set_number(c"x", center.x);
-    }
-    if !changes.has(c"y") {
-        edit.set_number(c"y", center.y);
-    }
-}
-
-unsafe fn same_value(a: *mut Json, b: *mut Json) -> bool {
-    if a.is_null() || b.is_null() || (*a).kind != (*b).kind {
-        return false;
-    }
-    if (*a).kind == NUMBER {
-        return fabs((*a).number - (*b).number) < 1e-06f64;
-    }
-    if (*a).kind == STRING {
-        return strcmp(str(a), str(b)) == 0;
-    }
-    return (*a).kind == J_BOOL && (*a).number == (*b).number;
-}
-
 fn may_fill(k: PlanRef<'_>) -> bool {
     return ((k.is(c"family", c"wall") as i32) != 0
         || (k.is(c"family", c"base") as i32) != 0
@@ -3459,222 +3417,148 @@ fn cabinet_fields(
     fields
 }
 
-unsafe fn change_type(o: *mut Json, next: *mut Json, keep_size: bool) {
-    let old: *mut Json = cabinet_type(o);
-    let props: *mut Json = ensure(o, c"props".as_ptr().cast_mut(), OBJECT);
-    if old.is_null() || next.is_null() || next == old {
+fn same_setting(a: PlanRef<'_>, b: PlanRef<'_>) -> bool {
+    if a.kind() != b.kind() {
+        return false;
+    }
+    match a.kind() {
+        NUMBER => fabs(a.scalar_number() - b.scalar_number()) < 1e-6,
+        STRING => a.as_text() == b.as_text(),
+        J_BOOL => a.scalar_number() == b.scalar_number(),
+        _ => false,
+    }
+}
+
+fn change_type(mut item: PlanEdit<'_>, library: PlanRef<'_>, next: PlanRef<'_>, keep_size: bool) {
+    let old = cabinet_spec(library, item.view());
+    let mut props = item.ensure_object(c"props");
+    if old.is_null() || next.is_null() || old.same_node(next) {
         return;
     }
-    let mut defaults: *mut Json = get(old, c"defaultProps".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(defaults) {
-            {
-                let d: *mut Json = at(defaults, i);
-                if same_value(d, get(props, (*d).key)) {
-                    unset(props, (*d).key);
-                }
-            }
-            i += 1;
+    for d in old.field(c"defaultProps").children() {
+        let Some(key) = d.key() else { continue };
+        if same_setting(d, props.view().field(key)) {
+            props.unset(key);
         }
     }
-    defaults = get(next, c"defaultProps".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(defaults) {
-            {
-                let d: *mut Json = at(defaults, i);
-                if get(props, (*d).key).is_null() {
-                    put(props, (*d).key, copy(d));
-                }
+    for d in next.field(c"defaultProps").children() {
+        let Some(key) = d.key() else { continue };
+        if !props.view().has(key) {
+            if let Some(value) = d.duplicate() {
+                props.replace(key, value);
             }
-            i += 1;
         }
     }
-    if !is(
-        next,
-        c"type".as_ptr().cast_mut(),
-        text(old, c"type".as_ptr().cast_mut()),
-    ) {
-        unset(props, c"face".as_ptr().cast_mut());
+    if !next.is(c"type", old.text(c"type")) {
+        props.unset(c"face");
     }
-    setstr(o, c"catalogId".as_ptr().cast_mut(), id(next));
+    item.set_text(c"catalogId", next.id());
     if keep_size {
         return;
     }
-    let widths: *mut Json = get(next, c"widths".as_ptr().cast_mut());
-    let corner: bool = (is(
-        next,
-        c"type".as_ptr().cast_mut(),
-        c"corner".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            next,
-            c"type".as_ptr().cast_mut(),
-            c"wall-corner".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            old,
-            c"type".as_ptr().cast_mut(),
-            c"corner".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            old,
-            c"type".as_ptr().cast_mut(),
-            c"wall-corner".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    if ((corner as i32) != 0
-        || !is(
-            old,
-            c"family".as_ptr().cast_mut(),
-            text(next, c"family".as_ptr().cast_mut()),
-        )
-        || count(widths) == 0
-        || num(o, c"width".as_ptr().cast_mut()) < (*at(widths, 0)).number
-        || num(o, c"width".as_ptr().cast_mut()) > (*at(widths, count(widths) - 1)).number)
+    let widths = next.field(c"widths");
+    let corner =
+        |kind: PlanRef<'_>| matches!(kind.text(c"type").to_bytes(), b"corner" | b"wall-corner");
+    let width = item.view().num(c"width");
+    if corner(old)
+        || corner(next)
+        || !old.is(c"family", next.text(c"family"))
+        || widths.count() == 0
+        || width < widths.at(0).scalar_number()
+        || width > widths.at(widths.count() - 1).scalar_number()
     {
-        setnum(
-            o,
-            c"width".as_ptr().cast_mut(),
-            num(next, c"width".as_ptr().cast_mut()),
-        );
+        item.set_number(c"width", next.num(c"width"));
     }
-    setnum(
-        o,
-        c"depth".as_ptr().cast_mut(),
-        num(next, c"depth".as_ptr().cast_mut()),
-    );
-    setnum(
-        o,
-        c"height".as_ptr().cast_mut(),
-        num(next, c"height".as_ptr().cast_mut()),
-    );
-    setnum(
-        o,
-        c"elevation".as_ptr().cast_mut(),
-        num(next, c"elevation".as_ptr().cast_mut()),
-    );
-}
-
-unsafe fn clear_painted_slot(p: *mut Json, o: *mut Json, slot: *mut i8) {
-    let mut name: [i8; 768] = [0; 768];
-    let n: i32 = snprintf(
-        &raw mut name as *mut i8,
-        size_of::<[i8; 768]>(),
-        c"%s:%s".as_ptr().cast_mut(),
-        id(o),
-        slot,
-    );
-    if (n >= 0 && n < ((size_of::<[i8; 768]>() / size_of::<i8>()) as i32)) {
-        unset(
-            get(p, c"materials".as_ptr().cast_mut()),
-            &raw mut name as *mut i8,
-        );
+    for name in [c"depth", c"height", c"elevation"] {
+        item.set_number(name, next.num(name));
     }
 }
 
-unsafe fn set_common_value(p: *mut Json, o: *mut Json, key: *mut i8, value: *mut Json) {
-    if value.is_null() {
-        return;
-    }
-    let props: *mut Json = ensure(o, c"props".as_ptr().cast_mut(), OBJECT);
-    if strncmp(key, c"mat.".as_ptr().cast_mut(), 4usize) == 0 {
-        clear_painted_slot(p, o, key.offset(4isize));
-    }
-    let mut reset: bool =
-        (*value).kind == STRING && strcmp(str(value), c"$default".as_ptr().cast_mut()) == 0;
-    if (*value).kind == NUMBER || (*value).kind == J_BOOL {
-        unset(props, key);
-        reset = same_value(value, cabinet_setting(p, o, key));
-    }
-    assign_property(
-        props,
-        key,
-        (if (reset as i32) != 0 {
-            null_mut::<Json>()
-        } else {
-            copy(value)
-        }),
-    );
-    if count(get(props, c"mat".as_ptr().cast_mut())) == 0 {
-        unset(props, c"mat".as_ptr().cast_mut());
-    }
+/// Object positions stay fixed throughout an edit. Reborrow the current
+/// row after changes to its properties, paint, or family defaults.
+struct CabinetChange<'d, 'l> {
+    drawing: PlanEdit<'d>,
+    library: PlanRef<'l>,
 }
+impl CabinetChange<'_, '_> {
+    fn lookup(&self) -> SurfaceLookup<'_> {
+        SurfaceLookup {
+            plan: self.drawing.view(),
+            library: self.library,
+            loaded: self.library,
+        }
+    }
+    fn item(&self, index: i32) -> PlanRef<'_> {
+        self.drawing.view().field(c"objects").at(index)
+    }
+    fn row(&mut self, index: i32) -> PlanEdit<'_> {
+        self.drawing.field(c"objects").into_at(index)
+    }
 
-unsafe fn copy_cabinet_style(p: *mut Json, src: *mut Json) {
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let style: *mut Json = get(src, c"props".as_ptr().cast_mut());
-    let keys: [*mut i8; 6] = [
-        c"doorStyle".as_ptr().cast_mut(),
-        c"drawerStyle".as_ptr().cast_mut(),
-        c"hardware".as_ptr().cast_mut(),
-        c"mat.door".as_ptr().cast_mut(),
-        c"mat.box".as_ptr().cast_mut(),
-        c"mat.hardware".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                let kind: *mut Json = cabinet_type(o);
-                if o == src || kind.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while (j < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32))
-                    {
-                        {
-                            if j == 0
-                                && ((is(
-                                    kind,
-                                    c"type".as_ptr().cast_mut(),
-                                    c"wall-open".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                    || (is(
-                                        kind,
-                                        c"type".as_ptr().cast_mut(),
-                                        c"shelf-end".as_ptr().cast_mut(),
-                                    ) as i32)
-                                        != 0)
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let value: *mut Json = property(style, keys[j as usize]);
-                            let paint: *mut i8 = if j >= 3 {
-                                surface_override(p, src, keys[j as usize].offset(4isize))
-                            } else {
-                                c"".as_ptr().cast_mut()
-                            };
-                            let setting: *mut Json = if (*paint as i32) != 0 {
-                                string_value(paint)
-                            } else {
-                                (if !value.is_null() {
-                                    copy(value)
-                                } else {
-                                    string_value(c"$default".as_ptr().cast_mut())
-                                })
-                            };
-                            set_common_value(p, o, keys[j as usize], setting);
-                            drop(setting);
-                        }
-                        j += 1;
-                    }
-                }
+    fn set_value(&mut self, index: i32, key: &CStr, value: PlanRef<'_>) {
+        if value.is_null() {
+            return;
+        }
+        if let Some(slot) = material_slot(key) {
+            if let Some(name) = paint_key(self.item(index).id(), slot) {
+                self.drawing.field(c"materials").unset(&name);
             }
-            i += 1;
+        }
+        let reset = if matches!(value.kind(), NUMBER | J_BOOL) {
+            // Compare the new number or checkmark with the inherited
+            // value, without accidentally reading the old override.
+            self.row(index).ensure_object(c"props").unset(key);
+            same_setting(value, self.lookup().cabinet_setting(self.item(index), key))
+        } else {
+            value.as_text() == c"$default"
+        };
+        let mut row = self.row(index);
+        let mut props = row.ensure_object(c"props");
+        props.replace_property(key, if reset { None } else { value.duplicate() });
+        if props.view().field(c"mat").count() == 0 {
+            props.unset(c"mat");
+        }
+    }
+
+    fn copy_style(&mut self, source: i32) {
+        let item = self.item(source);
+        let style = item.field(c"props");
+        let keys = [
+            c"doorStyle",
+            c"drawerStyle",
+            c"hardware",
+            c"mat.door",
+            c"mat.box",
+            c"mat.hardware",
+        ];
+        let choices = keys.map(|key| {
+            let paint =
+                material_slot(key).map_or(c"", |slot| self.lookup().override_for(item, slot));
+            let value = if !paint.is_empty() {
+                json::Owned::text(paint)
+            } else {
+                style
+                    .property(key)
+                    .duplicate()
+                    .unwrap_or_else(|| json::Owned::text(c"$default"))
+            };
+            (key, value)
+        });
+        for index in 0..self.drawing.view().field(c"objects").count() {
+            if index == source {
+                continue;
+            }
+            let kind = cabinet_spec(self.library, self.item(index));
+            if kind.is_null() {
+                continue;
+            }
+            let open = matches!(kind.text(c"type").to_bytes(), b"wall-open" | b"shelf-end");
+            for (key, value) in &choices {
+                if open && *key == c"doorStyle" {
+                    continue;
+                }
+                self.set_value(index, key, value.view());
+            }
         }
     }
 }
@@ -3701,216 +3585,160 @@ fn run_members<'a>(lookup: SurfaceLookup<'a>, item: PlanRef<'a>) -> Vec<CString>
     Vec::new()
 }
 
-unsafe fn apply_cabinet_options(p: *mut Json, old: Cabinet, draft: *mut Json) {
-    let run_keys: [*mut i8; 6] = [
-        c"counterThickness".as_ptr().cast_mut(),
-        c"counterEdge".as_ptr().cast_mut(),
-        c"backsplash".as_ptr().cast_mut(),
-        c"backsplashHeight".as_ptr().cast_mut(),
-        c"mat.countertop".as_ptr().cast_mut(),
-        c"mat.backsplash".as_ptr().cast_mut(),
-    ];
-    let o: *mut Json = old.owner;
-    let props: *mut Json = get(draft, c"props".as_ptr().cast_mut());
-    let types: *mut Json = get(specs(), c"types".as_ptr().cast_mut());
-    let mut shared: bool = false;
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-            if !property(props, run_keys[i as usize]).is_null() {
-                shared = true;
-            }
-            i += 1;
-        }
+fn apply_cabinet_options(
+    drawing: PlanEdit<'_>,
+    library: PlanRef<'_>,
+    index: i32,
+    mut draft: json::Owned,
+) {
+    let mut edit = CabinetChange { drawing, library };
+    let item = edit.item(index);
+    let kind = cabinet_spec(library, item);
+    if kind.is_null() {
+        return;
     }
+    let old = cabinet_dimensions(edit.lookup(), item);
+    let run_keys = [
+        c"counterThickness",
+        c"counterEdge",
+        c"backsplash",
+        c"backsplashHeight",
+        c"mat.countertop",
+        c"mat.backsplash",
+    ];
+    let props = draft.view().field(c"props");
+    let shared = run_keys.iter().any(|key| !props.property(key).is_null());
     let members = if shared && old.top {
-        run_members(SurfaceLookup::active(p), PlanRef::from_raw(o))
+        run_members(edit.lookup(), item)
     } else {
         Vec::new()
     };
-    if !get(draft, c"catalogId".as_ptr().cast_mut()).is_null() {
-        change_type(
-            o,
-            get(types, text(draft, c"catalogId".as_ptr().cast_mut())),
-            false,
-        );
-        unset(draft, c"catalogId".as_ptr().cast_mut());
+    let types = library.property(c"cabinets.types");
+    if draft.view().has(c"catalogId") {
+        let next = types.field(draft.view().text(c"catalogId"));
+        change_type(edit.row(index), library, next, false);
+        draft.edit().unset(c"catalogId");
     }
-    if !get(draft, c"_filler".as_ptr().cast_mut()).is_null()
-        && (may_fill(PlanRef::from_raw(cabinet_type(o))) as i32) != 0
-    {
-        let family: *mut i8 = family_of(PlanRef::from_raw(cabinet_type(o)))
-            .as_ptr()
-            .cast_mut();
-        {
-            let mut i: i32 = 0;
-            'cycle2: while i < count(types) {
-                {
-                    let k: *mut Json = at(types, i);
-                    if (is(k, c"family".as_ptr().cast_mut(), family) as i32) != 0
-                        && (if (flag(draft, c"_filler".as_ptr().cast_mut()) as i32) != 0 {
-                            (is(
-                                k,
-                                c"type".as_ptr().cast_mut(),
-                                c"filler".as_ptr().cast_mut(),
-                            ) as i32)
-                        } else {
-                            (flag(k, c"standard".as_ptr().cast_mut()) as i32)
-                        }) != 0
-                    {
-                        change_type(o, k, true);
-                        break 'cycle2;
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    let sizes: [*mut i8; 2] = [c"width".as_ptr().cast_mut(), c"height".as_ptr().cast_mut()];
-    let fields: [*mut i8; 2] = [
-        c"_width".as_ptr().cast_mut(),
-        c"_height".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                if !get(draft, fields[i as usize]).is_null()
-                    && get(draft, sizes[i as usize]).is_null()
-                {
-                    let value: f64 = strtod(text(draft, fields[i as usize]), null_mut::<*mut i8>());
-                    if value >= 0.25f64 && value <= 600.0f64 {
-                        setnum(draft, sizes[i as usize], value);
-                    }
-                }
-                unset(draft, fields[i as usize]);
-            }
-            i += 1;
-        }
-    }
-    if (is(
-        cabinet_type(o),
-        c"type".as_ptr().cast_mut(),
-        c"corner".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && !get(props, c"cornerType".as_ptr().cast_mut()).is_null()
-        && !is(
-            get(o, c"props".as_ptr().cast_mut()),
-            c"cornerType".as_ptr().cast_mut(),
-            text(props, c"cornerType".as_ptr().cast_mut()),
-        )
-    {
-        let blind: bool = is(
-            props,
-            c"cornerType".as_ptr().cast_mut(),
-            c"blind".as_ptr().cast_mut(),
-        );
-        if get(draft, c"width".as_ptr().cast_mut()).is_null() {
-            setnum(
-                draft,
-                c"width".as_ptr().cast_mut(),
-                if (blind as i32) != 0 {
-                    fmax(42.0f64, num(o, c"width".as_ptr().cast_mut()))
+    let current = cabinet_spec(library, edit.item(index));
+    if draft.view().has(c"_filler") && may_fill(current) {
+        let family = family_of(current);
+        let filler = draft.view().flag(c"_filler");
+        if let Some(next) = types.children().find(|k| {
+            k.is(c"family", family)
+                && if filler {
+                    k.is(c"type", c"filler")
                 } else {
-                    36.0f64
-                },
-            );
-        }
-        if get(draft, c"depth".as_ptr().cast_mut()).is_null() {
-            setnum(
-                draft,
-                c"depth".as_ptr().cast_mut(),
-                (if (blind as i32) != 0 { 24 } else { 36 }) as f64,
-            );
-        }
-    }
-    let uniform: bool = flag(draft, c"uniform".as_ptr().cast_mut());
-    let sides: bool = !get(draft, c"uniform".as_ptr().cast_mut()).is_null() && !uniform;
-    let all: bool = flag(draft, c"_styleAll".as_ptr().cast_mut());
-    unset(draft, c"_styleAll".as_ptr().cast_mut());
-    unset(draft, c"uniform".as_ptr().cast_mut());
-    unset(draft, c"_filler".as_ptr().cast_mut());
-    merge_fields(o, draft);
-    let own_props: *mut Json = get(o, c"props".as_ptr().cast_mut());
-    if !get(props, c"face".as_ptr().cast_mut()).is_null()
-        && count(get(props, c"face".as_ptr().cast_mut())) == 0
-    {
-        unset(own_props, c"face".as_ptr().cast_mut());
-    }
-    if !get(props, c"sides".as_ptr().cast_mut()).is_null() {
-        let panels: *mut Json = get(own_props, c"sides".as_ptr().cast_mut());
-        let keys: [*mut i8; 3] = [
-            c"left".as_ptr().cast_mut(),
-            c"right".as_ptr().cast_mut(),
-            c"back".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                if is(panels, keys[i as usize], c"default".as_ptr().cast_mut()) {
-                    unset(panels, keys[i as usize]);
+                    k.flag(c"standard")
                 }
-                i += 1;
-            }
-        }
-        if count(panels) == 0 {
-            unset(own_props, c"sides".as_ptr().cast_mut());
+        }) {
+            change_type(edit.row(index), library, next, true);
         }
     }
-    {
-        let mut i: i32 = 0;
-        while (i < (COMMON_FIELDS.len() as i32)) {
-            {
-                let key: *mut i8 = COMMON_FIELDS[i as usize].key.as_ptr().cast_mut();
-                set_common_value(p, o, key, property(props, key));
+
+    for (key, size) in [(c"_width", c"width"), (c"_height", c"height")] {
+        if draft.view().has(key) && !draft.view().has(size) {
+            if let Some((value, _)) = numeric_prefix(draft.view().text(key)) {
+                if (0.25..=600.).contains(&value) {
+                    draft.edit().set_number(size, value);
+                }
             }
-            i += 1;
         }
+        draft.edit().unset(key);
+    }
+    let item = edit.item(index);
+    let props = draft.view().field(c"props");
+    if cabinet_spec(library, item).is(c"type", c"corner")
+        && props.has(c"cornerType")
+        && !item
+            .field(c"props")
+            .is(c"cornerType", props.text(c"cornerType"))
+    {
+        let blind = props.is(c"cornerType", c"blind");
+        draft.edit().default_number(
+            c"width",
+            if blind {
+                fmax(42., item.num(c"width"))
+            } else {
+                36.
+            },
+        );
+        draft
+            .edit()
+            .default_number(c"depth", if blind { 24. } else { 36. });
+    }
+    let uniform = draft
+        .view()
+        .has(c"uniform")
+        .then(|| draft.view().flag(c"uniform"));
+    let all = draft.view().flag(c"_styleAll");
+    for key in [c"_styleAll", c"uniform", c"_filler"] {
+        draft.edit().unset(key);
+    }
+    let changes = draft.view();
+    let props = changes.field(c"props");
+    {
+        let mut row = edit.row(index);
+        row.merge_from(changes);
+        let mut saved = row.field(c"props");
+        if props.has(c"face") && props.field(c"face").count() == 0 {
+            saved.unset(c"face");
+        }
+        if props.has(c"sides") {
+            let mut panels = saved.field(c"sides");
+            for key in [c"left", c"right", c"back"] {
+                if panels.view().is(key, c"default") {
+                    panels.unset(key);
+                }
+            }
+            if panels.view().count() == 0 {
+                saved.unset(c"sides");
+            }
+        }
+    }
+    for option in &COMMON_FIELDS {
+        edit.set_value(index, option.key, props.property(option.key));
     }
     for id in members {
-        let other = find_id(
-            get(p, c"objects".as_ptr().cast_mut()),
-            id.as_ptr().cast_mut(),
-        );
-        if other == o || cabinet_type(other).is_null() {
+        let Some(other) = edit.drawing.view().field(c"objects").id_index(&id) else {
+            continue;
+        };
+        if other == index || cabinet_spec(library, edit.item(other)).is_null() {
             continue;
         }
         for key in run_keys {
-            set_common_value(p, other, key, property(props, key));
+            edit.set_value(other, key, props.property(key));
         }
     }
-    if uniform {
-        unset(
-            get(o, c"props".as_ptr().cast_mut()),
-            c"overhangSides".as_ptr().cast_mut(),
-        );
-    } else if sides {
-        let side: *mut Json = ensure(
-            ensure(o, c"props".as_ptr().cast_mut(), OBJECT),
-            c"overhangSides".as_ptr().cast_mut(),
-            OBJECT,
-        );
-        let keys: [*mut i8; 4] = [
-            c"left".as_ptr().cast_mut(),
-            c"right".as_ptr().cast_mut(),
-            c"back".as_ptr().cast_mut(),
-            c"front".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-                if get(side, keys[i as usize]).is_null() {
-                    setnum(side, keys[i as usize], cabinet(p, o).overhang);
-                }
-                i += 1;
+    if let Some(uniform) = uniform {
+        if uniform {
+            edit.row(index).field(c"props").unset(c"overhangSides");
+        } else {
+            let value = cabinet_dimensions(edit.lookup(), edit.item(index)).overhang;
+            let mut row = edit.row(index);
+            let mut props = row.ensure_object(c"props");
+            let mut side = props.ensure_object(c"overhangSides");
+            for key in [c"left", c"right", c"back", c"front"] {
+                side.default_number(key, value);
             }
         }
     }
     if all {
-        copy_cabinet_style(p, o);
+        edit.copy_style(index);
     }
-    fix_anchor(old, o, draft);
+    // Contacts come from the updated drawing. Only the original body
+    // dimensions and its stable catalog type determine the fixed edge.
+    let mut unit = CabinetUnit::read(edit.lookup(), edit.item(index));
+    unit.body = old;
+    unit.kind = kind.text(c"type");
+    if let Some(center) = anchored_center(unit, changes) {
+        let mut saved = edit.row(index);
+        if !changes.has(c"x") {
+            saved.set_number(c"x", center.x);
+        }
+        if !changes.has(c"y") {
+            saved.set_number(c"y", center.y);
+        }
+    }
 }
 
 /// # Safety
@@ -3974,8 +3802,10 @@ pub(crate) unsafe fn edit_cabinet(identity: *mut Json) -> bool {
     let Some(index) = target.locate(drawing) else {
         return true;
     };
-    let item = drawing.field(c"objects").at(index).as_ptr().cast_mut();
-    unsafe { apply_cabinet_options(p, cabinet(p, item), draft.as_mut_ptr()) };
+    // SAFETY: release the drawing view before borrowing its writable
+    // root. The catalog is independent and no callback runs during apply.
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    apply_cabinet_options(unsafe { PlanEdit::from_raw(p) }, library, index, draft);
     unsafe { changed(true) };
     true
 }
@@ -5025,18 +4855,13 @@ struct CabinetSession {
 }
 
 impl CabinetSession {
-    /// # Safety
-    /// The active editor supplies a live cabinet catalog for this read.
-    unsafe fn finish_draft(&self, changes: PlanRef<'_>) -> Option<json::Owned> {
+    fn finish_draft(&self, library: PlanRef<'_>, changes: PlanRef<'_>) -> Option<json::Owned> {
         let mut draft = self.initial.view().duplicate()?;
         if changes.has(c"catalogId") {
-            // SAFETY: only the private draft is changed. The catalog entry
-            // is borrowed for this synchronous type change.
-            let library = unsafe { PlanRef::from_raw(scene_library().data) };
             let next = library
                 .property(c"cabinets.types")
                 .field(changes.text(c"catalogId"));
-            unsafe { change_type(draft.as_mut_ptr(), next.as_ptr().cast_mut(), false) };
+            change_type(draft.edit(), library, next, false);
         }
         let mut out = draft.edit();
         for value in changes.children() {
@@ -5075,7 +4900,9 @@ unsafe extern "C" fn cabinet_face_action(h: *mut c_void, edits: *mut Json, conte
             if !changes.flag(c"_editFace") {
                 return None;
             }
-            Some((changes.stamp(0), unsafe { session.finish_draft(changes) }?))
+            // SAFETY: the active catalog is only borrowed during this read.
+            let library = unsafe { PlanRef::from_raw(scene_library().data) };
+            Some((changes.stamp(0), session.finish_draft(library, changes)?))
         })
         .flatten()
     else {
@@ -5452,6 +5279,77 @@ pub unsafe extern "C" fn cabinet_draw(a: V, b: V) -> bool {
 #[cfg(test)]
 mod cabinet_code_tests {
     use super::*;
+
+    #[test]
+    fn type_switch_replaces_only_original_defaults_and_removes_incompatible_fronts() {
+        let lib=json::Owned::from_bytes(br#"{"cabinets":{"types":{
+            "old":{"id":"old","type":"base","family":"base","defaultProps":{"drawers":2,"inset":true,"panel":"open"}},
+            "new":{"id":"new","type":"drawer","family":"base","defaultProps":{"drawers":4,"inset":false,"panel":"frame"},"widths":[12,36],"width":18,"depth":24,"height":36}
+        }}}"#).unwrap();
+        let mut row=json::Owned::from_bytes(br#"{"catalogId":"old","width":30,"props":{"drawers":2.00000001,"inset":true,"panel":"glass","face":[{}]}}"#).unwrap();
+        change_type(
+            row.edit(),
+            lib.view(),
+            lib.view().property(c"cabinets.types.new"),
+            false,
+        );
+        let result = row.view();
+        assert_eq!(result.text(c"catalogId"), c"new");
+        assert_eq!(result.num(c"width"), 30.);
+        assert_eq!(result.num(c"depth"), 24.);
+        let props = result.field(c"props");
+        assert_eq!(props.num(c"drawers"), 4.);
+        assert!(!props.flag(c"inset"));
+        assert_eq!(props.text(c"panel"), c"glass");
+        assert!(!props.has(c"face"));
+    }
+
+    #[test]
+    fn cabinet_resize_keeps_the_fixed_edge_and_respects_an_explicit_center() {
+        let lib = json::Owned::from_bytes(
+            br#"{"cabinets":{"types":{"cab":{"type":"base","family":"base"}}}}"#,
+        )
+        .unwrap();
+        let mut plan = json::Owned::from_bytes(
+            br#"{"objects":[{"id":"a","catalogId":"cab","width":24,"depth":18,"x":24,"y":10}]}"#,
+        )
+        .unwrap();
+        let changes = json::Owned::from_bytes(br#"{"_width":"36","depth":24,"y":32}"#).unwrap();
+        apply_cabinet_options(plan.edit(), lib.view(), 0, changes);
+        let saved = plan.view().field(c"objects").at(0);
+        assert_eq!(saved.num(c"x") - saved.num(c"width") * 0.5, 12.);
+        assert_eq!(saved.num(c"y"), 32.);
+        assert_eq!(saved.num(c"depth"), 24.);
+        assert!(!saved.has(c"_width"));
+    }
+
+    #[test]
+    fn apply_style_keeps_open_cabinet_door_style_and_unrelated_paint() {
+        let lib = json::Owned::from_bytes(
+            br#"{"cabinets":{"types":{"cab":{"type":"base"},"open":{"type":"wall-open"}}}}"#,
+        )
+        .unwrap();
+        let mut plan = json::Owned::from_bytes(
+            br#"{"objects":[
+            {"id":"a","catalogId":"cab","props":{"doorStyle":"glass","mat":{"box":"oak"}}},
+            {"id":"b","catalogId":"open","props":{"doorStyle":"open"}},
+            {"id":"other","props":{"doorStyle":"slab"}}
+        ],"materials":{"a:door":"white","b:box":"blue","b:sink":"steel","other:door":"black"}}"#,
+        )
+        .unwrap();
+        let changes = json::Owned::from_bytes(br#"{"_styleAll":true}"#).unwrap();
+        apply_cabinet_options(plan.edit(), lib.view(), 0, changes);
+        let rows = plan.view().field(c"objects");
+        let props = rows.at(1).field(c"props");
+        assert_eq!(props.text(c"doorStyle"), c"open");
+        assert_eq!(props.property(c"mat.box").as_text(), c"oak");
+        assert_eq!(props.property(c"mat.door").as_text(), c"white");
+        assert_eq!(rows.at(2).field(c"props").text(c"doorStyle"), c"slab");
+        let paint = plan.view().field(c"materials");
+        assert!(!paint.has(c"b:box"));
+        assert_eq!(paint.text(c"b:sink"), c"steel");
+        assert_eq!(paint.text(c"other:door"), c"black");
+    }
 
     #[test]
     fn default_forms_own_unique_paths_and_keep_family_dimensions_separate() {
