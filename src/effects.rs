@@ -727,15 +727,17 @@ fn reflection(normal: V3, k: f64, eye: V3) -> ([f64; 4], [f64; 16]) {
 
 #[no_mangle]
 pub extern "C" fn draw_reflections(eye: V3) {
-    if !gl::is_current() {
-        return;
+    if let Some(frame) = gl::Frame::begin() {
+        reflect_scene(&frame, eye);
     }
-    let list = app().list.get();
-    if list == 0 {
+}
+
+pub(crate) fn reflect_scene(frame: &gl::Frame, eye: V3) {
+    if !gl::DisplayList::Model.available() {
         return;
     }
     let Some(book) = gl::mirrors() else {
-        glCallList(list);
+        frame.play(gl::DisplayList::Model);
         return;
     };
     let model = gl::modelview();
@@ -744,13 +746,13 @@ pub extern "C" fn draw_reflections(eye: V3) {
     let maximum = gl::max_texture_size();
     let size = if maximum >= 1024 { 1024 } else { maximum };
     if size <= 0 {
-        glCallList(list);
+        frame.play(gl::DisplayList::Model);
         return;
     }
     let scale = fmin(1.0, (size as f64) / fmax(vp[2] as f64, vp[3] as f64));
     let w = fmax(1.0, (vp[2] as f64) * scale) as i32;
     let h = fmax(1.0, (vp[3] as f64) * scale) as i32;
-    let Some(reflections) = gl::draw_layer(gl::Layer::Scene, |_| {
+    let Some(reflections) = gl::draw_layer(gl::Layer::Scene, |pass| {
         glViewport(0, 0, w, h);
         let mut reflections = Vec::with_capacity(6);
         for m in &book.items {
@@ -764,7 +766,7 @@ pub extern "C" fn draw_reflections(eye: V3) {
                 continue;
             };
             let (plane, matrix) = reflection(m.normal, m.k, eye);
-            if !gl::reflected(&matrix, &plane, list) {
+            if !pass.reflected(&matrix, &plane) {
                 continue;
             }
             glCopyTexSubImage2D(3553, 0, 0, 0, 0, 0, w, h);
@@ -772,11 +774,11 @@ pub extern "C" fn draw_reflections(eye: V3) {
         }
         reflections
     }) else {
-        glCallList(list);
+        frame.play(gl::DisplayList::Model);
         return;
     };
     glClear(16384 | 256);
-    glCallList(list);
+    frame.play(gl::DisplayList::Model);
     gl::draw_layer(gl::Layer::Scene, |pass| {
         glEnable(3553);
         glDisable(2896);
@@ -1551,7 +1553,7 @@ pub unsafe extern "C" fn render_effects(
         cue: num(o, c"depthOpacity".as_ptr().cast_mut()),
         start: num(o, c"depthStart".as_ptr().cast_mut()),
         end: num(o, c"depthEnd".as_ptr().cast_mut()),
-        edge: if app().feature_list.get() != 0 && !app().feature_limited.get() {
+        edge: if gl::DisplayList::Features.available() && !app().feature_limited.get() {
             0.0
         } else {
             lines.alpha

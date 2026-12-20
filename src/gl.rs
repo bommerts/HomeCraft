@@ -16,10 +16,10 @@ use std::rc::Rc;
 pub(crate) mod fixed {
     unsafe extern "system" {
         pub(crate) safe fn glAlphaFunc(a0: u32, a1: f32);
-        pub(crate) safe fn glBegin(a0: u32);
+        pub(super) safe fn glBegin(a0: u32);
         pub(crate) safe fn glBindTexture(a0: u32, a1: u32);
         pub(crate) safe fn glBlendFunc(a0: u32, a1: u32);
-        pub(crate) safe fn glCallList(a0: u32);
+        pub(super) safe fn glCallList(a0: u32);
         pub(crate) safe fn glClear(a0: u32);
         pub(crate) safe fn glClearColor(a0: f32, a1: f32, a2: f32, a3: f32);
         pub(crate) safe fn glColor3ub(a0: u8, a1: u8, a2: u8);
@@ -36,18 +36,18 @@ pub(crate) mod fixed {
             a7: i32,
         );
         pub(crate) safe fn glCullFace(a0: u32);
-        pub(crate) safe fn glDeleteLists(a0: u32, a1: i32);
+        pub(super) safe fn glDeleteLists(a0: u32, a1: i32);
         pub(crate) safe fn glDepthFunc(a0: u32);
         pub(crate) safe fn glDepthMask(a0: u8);
         pub(crate) safe fn glDepthRange(a0: f64, a1: f64);
         pub(crate) safe fn glDisable(a0: u32);
         pub(crate) safe fn glEnable(a0: u32);
-        pub(crate) safe fn glEnd();
-        pub(crate) safe fn glEndList();
+        pub(super) safe fn glEnd();
+        pub(super) safe fn glEndList();
         pub(crate) safe fn glFinish();
         pub(crate) safe fn glFlush();
         pub(crate) safe fn glFrustum(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64);
-        pub(crate) safe fn glGenLists(a0: i32) -> u32;
+        pub(super) safe fn glGenLists(a0: i32) -> u32;
         pub(crate) safe fn glGetError() -> u32;
         pub(crate) safe fn glLightModeli(a0: u32, a1: i32);
         pub(crate) safe fn glLightf(a0: u32, a1: u32, a2: f32);
@@ -55,16 +55,16 @@ pub(crate) mod fixed {
         pub(crate) safe fn glLoadIdentity();
         pub(crate) safe fn glMaterialf(a0: u32, a1: u32, a2: f32);
         pub(crate) safe fn glMatrixMode(a0: u32);
-        pub(crate) safe fn glNewList(a0: u32, a1: u32);
-        pub(crate) safe fn glNormal3d(a0: f64, a1: f64, a2: f64);
+        pub(super) safe fn glNewList(a0: u32, a1: u32);
+        pub(super) safe fn glNormal3d(a0: f64, a1: f64, a2: f64);
         pub(crate) safe fn glOrtho(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64);
         pub(crate) safe fn glPixelZoom(a0: f32, a1: f32);
         pub(crate) safe fn glPolygonMode(a0: u32, a1: u32);
         pub(crate) safe fn glPolygonOffset(a0: f32, a1: f32);
-        pub(crate) safe fn glPopAttrib();
-        pub(crate) safe fn glPopMatrix();
-        pub(crate) safe fn glPushAttrib(a0: u32);
-        pub(crate) safe fn glPushMatrix();
+        pub(super) safe fn glPopAttrib();
+        pub(super) safe fn glPopMatrix();
+        pub(super) safe fn glPushAttrib(a0: u32);
+        pub(super) safe fn glPushMatrix();
         pub(crate) safe fn glRasterPos2d(a0: f64, a1: f64);
         pub(crate) safe fn glRasterPos2i(a0: i32, a1: i32);
         pub(crate) safe fn glRecti(a0: i32, a1: i32, a2: i32, a3: i32);
@@ -72,14 +72,14 @@ pub(crate) mod fixed {
         pub(crate) safe fn glScaled(a0: f64, a1: f64, a2: f64);
         pub(crate) safe fn glScalef(a0: f32, a1: f32, a2: f32);
         pub(crate) safe fn glScissor(a0: i32, a1: i32, a2: i32, a3: i32);
-        pub(crate) safe fn glTexCoord2d(a0: f64, a1: f64);
-        pub(crate) safe fn glTexCoord2i(a0: i32, a1: i32);
-        pub(crate) safe fn glTexCoord4d(a0: f64, a1: f64, a2: f64, a3: f64);
+        pub(super) safe fn glTexCoord2d(a0: f64, a1: f64);
+        pub(super) safe fn glTexCoord2i(a0: i32, a1: i32);
+        pub(super) safe fn glTexCoord4d(a0: f64, a1: f64, a2: f64, a3: f64);
         pub(crate) safe fn glTexParameteri(a0: u32, a1: u32, a2: i32);
         pub(crate) safe fn glTranslated(a0: f64, a1: f64, a2: f64);
-        pub(crate) safe fn glVertex2d(a0: f64, a1: f64);
-        pub(crate) safe fn glVertex2i(a0: i32, a1: i32);
-        pub(crate) safe fn glVertex3d(a0: f64, a1: f64, a2: f64);
+        pub(super) safe fn glVertex2d(a0: f64, a1: f64);
+        pub(super) safe fn glVertex2i(a0: i32, a1: i32);
+        pub(super) safe fn glVertex3d(a0: f64, a1: f64, a2: f64);
         pub(crate) safe fn glViewport(a0: i32, a1: i32, a2: i32, a3: i32);
         pub(crate) safe fn gluLookAt(
             a0: f64,
@@ -105,6 +105,8 @@ unsafe extern "system" {
     fn glGenTextures(a0: i32, a1: *mut u32);
     #[cfg(test)]
     safe fn glIsTexture(name: u32) -> u8;
+    #[cfg(test)]
+    safe fn glIsList(name: u32) -> u8;
     fn glGetDoublev(a0: u32, a1: *mut f64);
     fn glGetIntegerv(a0: u32, a1: *mut i32);
     fn glGetString(a0: u32) -> *const u8;
@@ -200,6 +202,8 @@ struct Context {
     version: (u32, u32),
     pixel_buffers: bool,
     xr: Cell<bool>,
+    lists: [Cell<u32>; 4],
+    model_ready: Cell<bool>,
     scene: RefCell<Scene>,
 }
 
@@ -235,6 +239,8 @@ enum Activity {
     Idle,
     Switching,
     Drawing,
+    Recording,
+    Playback,
     Overlay,
     Vertices,
     Transfer,
@@ -266,7 +272,8 @@ impl Access {
                     Activity::Switching | Activity::Drawing | Activity::Transfer
                 ) | (Activity::Idle | Activity::Drawing, Activity::Overlay)
                     | (Activity::Drawing | Activity::Overlay, Activity::Transfer)
-                    | (Activity::Overlay, Activity::Vertices)
+                    | (Activity::Drawing, Activity::Recording | Activity::Playback)
+                    | (Activity::Overlay | Activity::Recording, Activity::Vertices)
             )
         {
             return None;
@@ -467,6 +474,12 @@ impl<'a> Vertices<'a> {
         Triangle::new(draw)
     }
 
+    pub(crate) fn normal(&self, n: V3) {
+        glNormal3d(n.x, n.y, n.z);
+    }
+    pub(crate) fn tex_coord(&self, uv: V) {
+        glTexCoord2d(uv.x, uv.y);
+    }
     pub(crate) fn point(&self, p: V3) {
         glVertex3d(p.x, p.y, p.z);
     }
@@ -519,19 +532,29 @@ pub(crate) fn draw_layer<T>(layer: Layer, draw: impl FnOnce(&LayerPass) -> T) ->
 
 /// Mirror rendering needs one temporary model matrix per surface. Draw
 /// only inside an active scene layer so the context cannot be replaced.
-pub(crate) fn reflected(matrix: &[f64; 16], plane: &[f64; 4], list: u32) -> bool {
-    if ACTIVITY.get() != Activity::Overlay || !is_current() || !Stack::Model.space() {
-        return false;
+impl LayerPass {
+    pub(crate) fn reflected(&self, matrix: &[f64; 16], plane: &[f64; 4]) -> bool {
+        if !self.context.model_ready.get() {
+            return false;
+        }
+        let list = DisplayList::Model.name(&self.context);
+        if ACTIVITY.get() != Activity::Overlay
+            || !is_current()
+            || !Stack::Model.space()
+            || !Stack::Attributes.space()
+        {
+            return false;
+        }
+        glMatrixMode(5888);
+        glPushMatrix();
+        reflection(matrix, plane);
+        glEnable(12288);
+        glClear(16384 | 256);
+        glCallList(list);
+        glDisable(12288);
+        glPopMatrix();
+        true
     }
-    glMatrixMode(5888);
-    glPushMatrix();
-    reflection(matrix, plane);
-    glEnable(12288);
-    glClear(16384 | 256);
-    glCallList(list);
-    glDisable(12288);
-    glPopMatrix();
-    true
 }
 
 /// OpenXR function pointers and framebuffer names belong to the context
@@ -655,6 +678,8 @@ fn create(device: Device, bitmap: bool) -> Option<Rc<Context>> {
         version: (0, 0),
         pixel_buffers: false,
         xr: Cell::new(false),
+        lists: Default::default(),
+        model_ready: Cell::new(false),
         scene: RefCell::default(),
     };
     if !context.bind() {
@@ -739,7 +764,7 @@ fn initialize(device: Device, bitmap: bool, _access: &Access) -> bool {
     clear_scene_fields(&editor);
     editor.dc.set(context.device.dc.as_ptr());
     editor.rc.set(context.rc.as_ptr());
-    editor.list.set(list);
+    DisplayList::Model.publish(&context, list);
     ACTIVE.set(Some(context));
     true
 }
@@ -827,7 +852,7 @@ impl Frame {
     }
 
     pub(crate) fn present(&self) {
-        if self.context.is_current() {
+        if ACTIVITY.get() == Activity::Drawing && self.context.is_current() {
             // SAFETY: the DC belongs to this frame and is still bound.
             unsafe {
                 SwapBuffers(self.context.device.dc.as_ptr());
@@ -836,24 +861,188 @@ impl Frame {
     }
 
     pub(crate) fn reset_scene(&self) {
-        if !self.context.is_current() {
+        if ACTIVITY.get() != Activity::Drawing || !self.context.is_current() {
             return;
         }
         let scene = self.context.scene.take();
         self.context.scene.borrow_mut().headset = scene.headset;
         let editor = app();
-        let lists = [
-            editor.pane_list.get(),
-            editor.feature_list.get(),
-            editor.outline_list.get(),
-        ];
+        self.context.model_ready.set(false);
         clear_scene_fields(&editor);
-        for list in lists {
+        for slot in [
+            DisplayList::Panes,
+            DisplayList::Features,
+            DisplayList::Outline,
+        ] {
+            let list = slot.name(&self.context);
+            slot.publish(&self.context, 0);
             if list != 0 {
                 glDeleteLists(list, 1);
             }
         }
         delete_textures(&scene.textures);
+    }
+}
+
+/// Names belong to a single WGL context. The native editor fields mirror
+/// these slots for callers that inspect them, never as deletion targets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DisplayList {
+    Model,
+    Panes,
+    Features,
+    Outline,
+}
+impl DisplayList {
+    fn name(self, context: &Context) -> u32 {
+        context.lists[self as usize].get()
+    }
+
+    fn publish(self, context: &Context, name: u32) {
+        context.lists[self as usize].set(name);
+        let editor = app();
+        match self {
+            Self::Model => editor.list.set(name),
+            Self::Panes => editor.pane_list.set(name),
+            Self::Features => editor.feature_list.set(name),
+            Self::Outline => editor.outline_list.set(name),
+        }
+    }
+
+    fn attributes(self) -> u32 {
+        match self {
+            Self::Model => 8192 | 64 | 262144 | 16384 | 1 | 256 | 8 | 4,
+            _ => 0x000f_ffff,
+        }
+    }
+
+    pub(crate) fn available(self) -> bool {
+        current().is_some_and(|context| self.name(&context) != 0)
+    }
+}
+
+fn compiling() -> u32 {
+    let mut name = 0;
+    // SAFETY: GL_LIST_INDEX writes exactly one GLint.
+    unsafe {
+        glGetIntegerv(0x0b33, &mut name);
+    }
+    name as u32
+}
+
+/// A list may contain several batches of triangles. Close the active
+/// primitive before restoring attributes, including on an interrupted draw.
+pub(crate) struct Recording<'frame> {
+    context: &'frame Context,
+    target: DisplayList,
+    name: u32,
+    open: Option<Vertices<'frame>>,
+    access: Access,
+}
+impl Recording<'_> {
+    pub(crate) fn vertices<T>(
+        &self,
+        kind: Primitive,
+        draw: impl FnOnce(&Vertices<'_>) -> T,
+    ) -> Option<T> {
+        let points = Vertices::begin(self.context, kind)?;
+        Some(draw(&points))
+    }
+
+    pub(crate) fn triangles(&mut self) -> Option<&Vertices<'_>> {
+        if self.open.is_none() {
+            self.open = Vertices::begin(self.context, Primitive::Triangles);
+        }
+        self.open.as_ref()
+    }
+
+    pub(crate) fn end_batch(&mut self) {
+        self.open = None;
+    }
+
+    pub(crate) fn reserve_texture(&self) -> u32 {
+        if self.open.is_some() || ACTIVITY.get() != Activity::Recording {
+            return 0;
+        }
+        FrameTexture::allocate(&self.access)
+            .and_then(FrameTexture::retain)
+            .unwrap_or(0)
+    }
+}
+impl Drop for Recording<'_> {
+    fn drop(&mut self) {
+        self.end_batch();
+        if !self.context.is_current() {
+            return;
+        }
+        glPopAttrib();
+        glEndList();
+        if std::thread::panicking() {
+            // A partial list must never be replayed as a finished frame.
+            app().rebuild.set(true);
+            if self.target != DisplayList::Model {
+                glDeleteLists(self.name, 1);
+            }
+            return;
+        }
+        if self.target == DisplayList::Model {
+            self.context.model_ready.set(true);
+        }
+        self.target.publish(self.context, self.name);
+    }
+}
+
+impl Frame {
+    pub(crate) fn record(&self, target: DisplayList) -> Option<Recording<'_>> {
+        let access = Access::begin(Activity::Recording)?;
+        let context = &self.context;
+        if !context.is_current() || !Stack::Attributes.space() || compiling() != 0 {
+            return None;
+        }
+        let name = if target == DisplayList::Model {
+            target.name(context)
+        } else {
+            if target.name(context) != 0 {
+                return None;
+            }
+            glGenLists(1)
+        };
+        if name == 0 {
+            return None;
+        }
+        if target == DisplayList::Model {
+            context.model_ready.set(false);
+        }
+        glNewList(name, 0x1300);
+        if compiling() != name {
+            if target != DisplayList::Model {
+                glDeleteLists(name, 1);
+            }
+            return None;
+        }
+        glPushAttrib(target.attributes());
+        Some(Recording {
+            context,
+            target,
+            name,
+            open: None,
+            access,
+        })
+    }
+
+    pub(crate) fn play(&self, target: DisplayList) -> bool {
+        let name = target.name(&self.context);
+        if name == 0 || target == DisplayList::Model && !self.context.model_ready.get() {
+            return false;
+        }
+        let Some(_access) = Access::begin(Activity::Playback) else {
+            return false;
+        };
+        if !self.context.is_current() || !Stack::Attributes.space() {
+            return false;
+        }
+        glCallList(name);
+        true
     }
 }
 
@@ -1003,7 +1192,8 @@ pub(crate) fn headset_changed(headset: bool) -> bool {
     std::mem::replace(&mut scene.headset, headset) != headset
 }
 
-pub(crate) fn new_texture() -> u32 {
+#[cfg(test)]
+fn new_texture() -> u32 {
     let Some(access) = Access::begin(Activity::Transfer) else {
         return 0;
     };
@@ -1569,6 +1759,76 @@ fn overlays_restore_the_incoming_view_and_reject_nested_draws() {
         std::mem::drop(frame);
         release_gl();
     })
+}
+
+#[test]
+fn interrupted_scene_closes_the_active_batch_and_cannot_be_replayed() {
+    with_bitmap_editor(32, || {
+        let result = std::panic::catch_unwind(|| {
+            let frame = Frame::begin().unwrap();
+            let mut recording = frame.record(DisplayList::Model).unwrap();
+            assert_eq!(compiling(), app().list.get());
+            assert!(frame.record(DisplayList::Features).is_none());
+            assert!(draw_layer(Layer::Lines, |_| ()).is_none());
+            assert!(!frame.play(DisplayList::Model));
+            recording.triangles().unwrap().point(V3::default());
+            assert_eq!(ACTIVITY.get(), Activity::Vertices);
+            panic!("interrupt the model batch");
+        });
+        assert!(result.is_err());
+        assert_eq!(compiling(), 0);
+        assert_eq!(glGetError(), 0);
+        assert_eq!(ACTIVITY.get(), Activity::Idle);
+        let frame = Frame::begin().unwrap();
+        assert!(!frame.play(DisplayList::Model));
+        let mut recording = frame.record(DisplayList::Model).unwrap();
+        for p in [
+            V3::default(),
+            V3 {
+                x: 1.,
+                ..Default::default()
+            },
+            V3 {
+                y: 1.,
+                ..Default::default()
+            },
+        ] {
+            recording.triangles().unwrap().point(p);
+        }
+        std::mem::drop(recording);
+        assert!(frame.play(DisplayList::Model));
+        assert_eq!(glGetError(), 0);
+    });
+}
+
+#[test]
+fn scene_cleanup_uses_context_owned_names_even_when_the_editor_mirror_is_stale() {
+    with_bitmap_editor(32, || {
+        let frame = Frame::begin().unwrap();
+        let model = app().list.get();
+        std::mem::drop(frame.record(DisplayList::Model).unwrap());
+        let record = frame.record(DisplayList::Features).unwrap();
+        record.vertices(Primitive::Lines, |points| {
+            points.line(
+                V3::default(),
+                V3 {
+                    x: 1.,
+                    ..Default::default()
+                },
+            )
+        });
+        std::mem::drop(record);
+        let lines = app().feature_list.get();
+        assert_ne!(model, lines);
+        assert_ne!(glIsList(lines), 0);
+        assert_ne!(glIsList(model), 0);
+        app().feature_list.set(model);
+        frame.reset_scene();
+        assert_eq!(glIsList(lines), 0);
+        assert_ne!(glIsList(model), 0);
+        assert_eq!(app().feature_list.get(), 0);
+        assert_eq!(glGetError(), 0);
+    });
 }
 
 #[test]

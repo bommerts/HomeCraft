@@ -106,39 +106,11 @@ struct Display {
 
 /// The scene builder writes the current member and material arrays directly.
 /// Keep their slots separate from the state borrowed by a triangle callback.
-struct TriangleSink {
+struct TriangleSink<'a> {
+    recording: gl::Recording<'a>,
     book: *mut MaterialBook,
     member: *const *mut Timber,
     display: Display,
-}
-
-/// Close a list and restore attributes on the same frame that opened it.
-/// A zero list selects immediate drawing, still with balanced attributes.
-struct Recording<'a> {
-    _frame: &'a gl::Frame,
-    list: u32,
-}
-
-impl<'a> Recording<'a> {
-    fn begin(frame: &'a gl::Frame, list: u32, attributes: u32) -> Self {
-        if list != 0 {
-            glNewList(list, 4864);
-        }
-        glPushAttrib(attributes);
-        Self {
-            _frame: frame,
-            list,
-        }
-    }
-}
-
-impl Drop for Recording<'_> {
-    fn drop(&mut self) {
-        glPopAttrib();
-        if self.list != 0 {
-            glEndList();
-        }
-    }
 }
 
 pub(crate) fn swap_red_blue(c: u32) -> u32 {
@@ -200,7 +172,13 @@ fn bind_xray(look: Look) {
     }
 }
 
-fn draw_vertex(map: Option<&MaterialMap>, pos: V3, normal: V3, triangle: &[V3; 3]) {
+fn draw_vertex(
+    vertices: &gl::Vertices<'_>,
+    map: Option<&MaterialMap>,
+    pos: V3,
+    normal: V3,
+    triangle: &[V3; 3],
+) {
     if let Some(map) = map.filter(|map| map.texture != 0) {
         let uv = if map.flame {
             let [a, b, c] = *triangle;
@@ -208,9 +186,9 @@ fn draw_vertex(map: Option<&MaterialMap>, pos: V3, normal: V3, triangle: &[V3; 3
         } else {
             textures::map_uv(map, pos, normal)
         };
-        glTexCoord2d(uv.x, uv.y);
+        vertices.tex_coord(uv);
     }
-    glVertex3d(pos.x, pos.y, pos.z);
+    vertices.point(pos);
 }
 
 fn selected_key() -> u64 {
@@ -247,11 +225,6 @@ unsafe fn member_selected(member: Option<&Timber>, proxy: Option<&Timber>) -> bo
     let a = plus(m.a, times(proxy.a, -1.));
     let b = plus(m.b, times(proxy.b, -1.));
     dot3(a, a) + dot3(b, b) < 1e-5
-}
-
-fn draw_edge(a: V3, b: V3) {
-    glVertex3d(a.x, a.y, a.z);
-    glVertex3d(b.x, b.y, b.z);
 }
 
 fn edge_style(mode: i32, options: PlanRef<'_>) -> DrawingEdges {
@@ -393,12 +366,9 @@ fn record_features(frame: &gl::Frame, mesh: DrawingMesh, options: PlanRef<'_>) {
         amplitude: options.num(c"hdAmplitude"),
         frequency: options.num(c"hdFrequency"),
     });
-    let list = glGenLists(1);
-    app().feature_list.set(list);
-    if list == 0 {
+    let Some(recording) = frame.record(gl::DisplayList::Features) else {
         return;
-    }
-    let _recording = Recording::begin(frame, list, 1048575);
+    };
     glDisable(2896);
     glDisable(3553);
     glDisable(3008);
@@ -411,22 +381,24 @@ fn record_features(frame: &gl::Frame, mesh: DrawingMesh, options: PlanRef<'_>) {
     glColor4ub(r, g, b, (255. * style.alpha) as u8);
     glLineWidth(style.width as f32);
     let mut emitted = 0;
-    glBegin(1);
-    let limited = mesh.draw(pen, |a, b| {
-        if emitted >= 1_000_000 {
-            app().feature_limited.set(true);
-            return;
-        }
-        emitted += 1;
-        draw_edge(a, b);
-    });
-    glEnd();
+    let limited = recording
+        .vertices(gl::Primitive::Lines, |vertices| {
+            mesh.draw(pen, |a, b| {
+                if emitted >= 1_000_000 {
+                    app().feature_limited.set(true);
+                    return;
+                }
+                emitted += 1;
+                vertices.line(a, b);
+            })
+        })
+        .unwrap_or(true);
     if limited {
         app().feature_limited.set(true);
     }
 }
 
-fn ghost_edges(mesh: DrawingMesh) {
+fn ghost_edges(recording: &gl::Recording<'_>, mesh: DrawingMesh) {
     if mesh.len() == 0 {
         return;
     }
@@ -438,21 +410,18 @@ fn ghost_edges(mesh: DrawingMesh) {
     glBlendFunc(770, 771);
     glLineWidth(1.);
     glColor4ub(111, 122, 135, 102);
-    glBegin(1);
-    mesh.draw(None, draw_edge);
-    glEnd();
+    recording.vertices(gl::Primitive::Lines, |vertices| {
+        mesh.draw(None, |a, b| vertices.line(a, b))
+    });
 }
 
 fn record_outline(frame: &gl::Frame, selection: Outline, ink: u32) {
     if selection.edges.len() == 0 {
         return;
     }
-    let list = glGenLists(1);
-    app().outline_list.set(list);
-    if list == 0 {
+    let Some(recording) = frame.record(gl::DisplayList::Outline) else {
         return;
-    }
-    let _recording = Recording::begin(frame, list, 1048575);
+    };
     glDisable(2896);
     glDisable(2929);
     glDisable(3553);
@@ -462,17 +431,17 @@ fn record_outline(frame: &gl::Frame, selection: Outline, ink: u32) {
     let [r, g, b, _] = ink.to_le_bytes();
     let corners = selection.corners();
     glColor4ub(r, g, b, 235);
-    glBegin(1);
-    selection.edges.draw(None, draw_edge);
-    glColor4ub(r, g, b, 140);
-    for (i, &corner) in corners.iter().enumerate() {
-        for bit in [1, 2, 4] {
-            if i & bit != 0 {
-                draw_edge(corner, corners[i ^ bit]);
+    recording.vertices(gl::Primitive::Lines, |vertices| {
+        selection.edges.draw(None, |a, b| vertices.line(a, b));
+        glColor4ub(r, g, b, 140);
+        for (i, &corner) in corners.iter().enumerate() {
+            for bit in [1, 2, 4] {
+                if i & bit != 0 {
+                    vertices.line(corner, corners[i ^ bit]);
+                }
             }
         }
-    }
-    glEnd();
+    });
 }
 
 fn special_look(code: u32, slot: &CStr) -> Option<Look> {
@@ -583,20 +552,19 @@ impl Display {
         }
     }
 
-    fn end_batch(&mut self) {
-        if self.batch.take().is_some() {
-            glEnd();
-        }
-    }
-
     /// # Safety
     /// The book belongs to the active scene. Its definitions and their
     /// source plan are live for the duration of texture preparation.
-    unsafe fn begin_batch(&mut self, book: &mut SceneBook, batch: Batch) {
+    unsafe fn begin_batch<'a>(
+        &mut self,
+        recording: &'a mut gl::Recording<'_>,
+        book: &mut SceneBook,
+        batch: Batch,
+    ) -> Option<&'a gl::Vertices<'a>> {
         if self.batch == Some(batch) {
-            return;
+            return recording.triangles();
         }
-        self.end_batch();
+        recording.end_batch();
         if batch.look == Look::Solid {
             if self.ghost.is_some() {
                 glEnable(2896);
@@ -605,17 +573,16 @@ impl Display {
             }
             let i = batch.index;
             if book.table().map(i).is_some_and(|m| !m.prepared)
-                && app().list.get() != 0
                 && unsafe { book.prepare(i, plan(), 256, false) }
             {
-                book.set_texture(i, gl::new_texture());
+                book.set_texture(i, recording.reserve_texture());
             }
             bind_surface(book.table().map(i), self.opaque, batch.transparent);
         } else {
             bind_xray(batch.look);
         }
         self.batch = Some(batch);
-        glBegin(4);
+        recording.triangles()
     }
 }
 
@@ -656,27 +623,24 @@ fn record_panes(frame: &gl::Frame, panes: &[Pane]) {
     if panes.is_empty() {
         return;
     }
-    let list = glGenLists(1);
-    app().pane_list.set(list);
-    if list == 0 {
+    let Some(recording) = frame.record(gl::DisplayList::Panes) else {
         return;
-    }
-    let _recording = Recording::begin(frame, list, 1048575);
+    };
     glDisable(2896);
     glDisable(3553);
     glDisable(3008);
     glEnable(3042);
     glBlendFunc(770, 771);
     glDepthMask(0);
-    glBegin(4);
-    for pane in panes {
-        let [b, g, r, alpha] = pane.rgba.to_le_bytes();
-        glColor4ub(r, g, b, alpha);
-        for vertex in [pane.a, pane.b, pane.c] {
-            glVertex3d(vertex.x, vertex.y, vertex.z);
+    recording.vertices(gl::Primitive::Triangles, |vertices| {
+        for pane in panes {
+            let [b, g, r, alpha] = pane.rgba.to_le_bytes();
+            glColor4ub(r, g, b, alpha);
+            for vertex in [pane.a, pane.b, pane.c] {
+                vertices.point(vertex);
+            }
         }
-    }
-    glEnd();
+    });
 }
 
 /// # Safety
@@ -685,7 +649,7 @@ fn record_panes(frame: &gl::Frame, panes: &[Pane]) {
 unsafe extern "C" fn triangle(arg: *mut c_void, a: V3, b: V3, c: V3, code: u32) {
     // SAFETY: TriangleSink and the book are separate locals kept alive by
     // the caller. Neither is borrowed elsewhere during this invocation.
-    let sink = unsafe { &mut *arg.cast::<TriangleSink>() };
+    let sink = unsafe { &mut *arg.cast::<TriangleSink<'_>>() };
     let Some(book) = (unsafe { SceneBook::borrow(sink.book) }) else {
         return;
     };
@@ -786,12 +750,12 @@ unsafe extern "C" fn triangle(arg: *mut c_void, a: V3, b: V3, c: V3, code: u32) 
         index,
         transparent,
     };
-    unsafe {
-        d.begin_batch(book, batch);
-    }
+    let Some(vertices) = (unsafe { d.begin_batch(&mut sink.recording, book, batch) }) else {
+        return;
+    };
     let map = book.table().map(index);
     let normal = normalized(normal3(plus(b, times(a, -1.)), plus(c, times(a, -1.))));
-    glNormal3d(normal.x, normal.y, normal.z);
+    vertices.normal(normal);
     let rgb = d.surface_color(mode, batch, rgb, map, glass, ground, glowing);
     let alpha = d.opacity(mode, batch, map);
     glColor4ub(
@@ -801,7 +765,7 @@ unsafe extern "C" fn triangle(arg: *mut c_void, a: V3, b: V3, c: V3, code: u32) 
         clamp(round(255. * alpha), 0., 255.) as u8,
     );
     for vertex in points {
-        draw_vertex(map, vertex, normal, &points);
+        draw_vertex(vertices, map, vertex, normal, &points);
     }
 }
 
@@ -2469,7 +2433,7 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
         0u64
     };
     if (app().rebuild.get() as i32) != 0
-        || app().list.get() == 0
+        || !gl::DisplayList::Model.available()
         || selection != app().outline_selection.get()
         || (((app().turning_plants.get() as i32) != 0
             || (flag(lens, c"hideFacing".as_ptr().cast_mut()) as i32) != 0)
@@ -2483,7 +2447,12 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
         let raw = book.as_mut_ptr();
         let mut member: *mut Timber = null_mut();
         let member_slot = &raw mut member;
+        let Some(recording) = frame.record(gl::DisplayList::Model) else {
+            app().rebuild.set(true);
+            return;
+        };
         let mut sink = TriangleSink {
+            recording,
             book: raw,
             member: member_slot,
             display: Display {
@@ -2503,11 +2472,6 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
         if head.is_none() && !app().printing.get() {
             section_mark_reset();
         }
-        let recording = Recording::begin(
-            frame,
-            app().list.get(),
-            8192 | 64 | 262144 | 16384 | 1 | 256 | 8 | 4,
-        );
         if matches!(mode, R_GLASS | LINE_MODE | R_TECH | R_HAND) {
             glDisable(2896);
         }
@@ -2548,12 +2512,12 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
         build_view(&raw mut s, lens);
         app().image_eye.set(camera_xz);
         app().turning_plants.set(s.turning_plants);
-        let mut display = sink.display;
-        display.end_batch();
+        let display = sink.display;
+        sink.recording.end_batch();
         if let Some(ghost) = display.ghost {
-            ghost_edges(ghost);
+            ghost_edges(&sink.recording, ghost);
         }
-        std::mem::drop(recording);
+        std::mem::drop(sink.recording);
         record_panes(frame, &display.panes);
         if display.selection.edges.len() > 0 {
             record_outline(
@@ -2593,9 +2557,9 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
         && (flag(options, c"reflections".as_ptr().cast_mut()) as i32) != 0
         && !app().mirrors.get().is_null()
     {
-        draw_reflections(eye);
-    } else if app().list.get() != 0 {
-        glCallList(app().list.get());
+        reflect_scene(frame, eye);
+    } else {
+        frame.play(gl::DisplayList::Model);
     }
     let trace: bool = head.is_none()
         && app().mode.get() == R_PBR
@@ -2611,11 +2575,11 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
     if head.is_none() && !xray && !traced {
         render_effects(options, lens, sky, rebuilt);
     }
-    if app().pane_list.get() != 0 && !traced {
-        glCallList(app().pane_list.get());
+    if !traced {
+        frame.play(gl::DisplayList::Panes);
     }
-    if app().feature_list.get() != 0 && head.is_none() && !xray {
-        glCallList(app().feature_list.get());
+    if head.is_none() && !xray {
+        frame.play(gl::DisplayList::Features);
     }
     draw_room_cards(walk);
     if head.is_none()
@@ -2625,8 +2589,8 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
     {
         draw_light_positions();
     }
-    if selection != 0 && app().outline_list.get() != 0 {
-        glCallList(app().outline_list.get());
+    if selection != 0 {
+        frame.play(gl::DisplayList::Outline);
     }
     if head.is_none() {
         sky_indicator(PlanRef::from_raw(plan()), settings.edit());
