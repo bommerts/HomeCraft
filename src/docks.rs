@@ -924,17 +924,28 @@ pub unsafe extern "C" fn dock_refresh(model: bool) {
     }
 }
 
+/// # Safety
+/// A non-null pointer is readable until the native message is copied.
 #[no_mangle]
 pub unsafe extern "C" fn dock_input(m: *mut tagMSG) -> bool {
-    let dock = DOCK.with(Rc::clone);
-    if m.is_null() {
+    if m.is_null() || !on_editor_thread() {
         return false;
     }
-    if dock.mode.get() != 0 && (*m).message == 256u32 && (*m).wParam == 27u64 {
-        stop_drag(false);
+    unsafe { route_dock_input(m.read_unaligned()) }
+}
+
+/// # Safety
+/// The editor thread supplies a genuine message for its current dock.
+pub unsafe fn route_dock_input(event: tagMSG) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
+    let dock = DOCK.with(Rc::clone);
+    if dock.mode.get() != 0 && event.message == 256 && event.wParam == 27 {
+        unsafe { stop_drag(false) };
         return true;
     }
-    return (dock.ready.get() as i32) != 0 && (browser_input(m) as i32) != 0;
+    dock.ready.get() && unsafe { route_browser_key(event) }
 }
 
 unsafe fn window_menu(f: Frame, p: i32, screen: tagPOINT) {

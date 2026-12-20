@@ -1927,7 +1927,7 @@ pub unsafe extern "C" fn desktop_input(m: *mut tagMSG) -> bool {
         || (system_key(m) as i32) != 0
         || (tools_input(m) as i32) != 0
         || (workspace_input(m) as i32) != 0
-        || (dock_input(m) as i32) != 0
+        || route_dock_input(m.read_unaligned())
     {
         if (*m).message == 256u32 && prior != GetFocus() {
             workspace_focus(GetFocus());

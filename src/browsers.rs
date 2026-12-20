@@ -11207,79 +11207,6 @@ unsafe fn catalog_commit(b: &Browser) {
     }
 }
 
-unsafe fn catalog_key(b: &Browser, m: *mut tagMSG, ctrl: bool, shift: bool) -> bool {
-    let Some(c) = b.catalog.get().cloned() else {
-        return false;
-    };
-    let key: i32 = (*m).wParam as i32;
-    if (*m).hwnd == b.search.get() {
-        if key == 13 {
-            if shift {
-                SetFocus(if (c.results.get() as i32) != 0 {
-                    c.list
-                } else {
-                    b.tree.get()
-                });
-            } else {
-                catalog_commit(b);
-            }
-            return true;
-        }
-        if key == 8 && GetWindowTextLengthW(b.search.get()) == 0 && c.term_count() != 0 {
-            catalog_pop(b, c.term_count() - 1);
-            return true;
-        }
-        if key == 40
-            && (c.results.get() as i32) != 0
-            && (SendMessageW(c.list, (4096 + 4) as u32, 0u64, 0i64) as i32) != 0
-        {
-            SetFocus(c.list);
-            if ((SendMessageW(
-                c.list,
-                (4096 + 12) as u32,
-                -1i32 as u64,
-                (((((((2u64 & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as i64),
-            ) as i32)
-                < 0)
-            {
-                let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                _macro_lvi.stateMask = (2 | 1) as u32;
-                _macro_lvi.state = (2 | 1) as u32;
-                SendMessageW(c.list, (4096 + 43) as u32, 0u64, &raw mut _macro_lvi as i64);
-            }
-            return true;
-        }
-    }
-    if (*m).hwnd == c.list {
-        if key == 13 {
-            let selected_row = current_row(b);
-            if selected_row.view().num(c"type") == f64::from(NODE_ASSET) {
-                activate(b, &selected_row);
-            }
-            return true;
-        }
-        if (ctrl as i32) != 0 && key == 68 {
-            favorite(b, &current_row(b));
-            return true;
-        }
-        if key == 8 {
-            catalog_go(b, -1i32);
-            return true;
-        }
-    }
-    if (ctrl as i32) != 0 && (key == 219 || key == 221) {
-        catalog_go(b, if key == 219 { (-1i32) } else { 1 });
-        return true;
-    }
-    if key == 13 && (*m).hwnd != b.tree.get() && (*m).hwnd != b.info.get() {
-        SendMessageW((*m).hwnd, 245u32, 0u64, 0i64);
-        return true;
-    }
-    return false;
-}
-
 unsafe fn catalog_popup(b: &Browser, mut p: tagPOINT) {
     let list: *mut c_void = b.catalog_list();
     if p.x == (-1i32) && p.y == (-1i32) {
@@ -12515,189 +12442,415 @@ pub unsafe extern "C" fn browser_reveal(index: i32, key: *mut i8) {
     unsafe { reveal_in_browser(index, fixed_cstr(&path)) };
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
-    if (*m).hwnd.is_null() || (*m).message != 256u32 {
-        return false;
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < PANEL_COUNT {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BrowserFocus {
+    Search,
+    Tree,
+    Item,
+    PropertyText,
+    PropertyChoice,
+    Palette,
+    Details,
+    Button,
+}
+#[derive(Clone, Copy)]
+struct BrowserKey {
+    code: u64,
+    focus: BrowserFocus,
+    ctrl: bool,
+    shift: bool,
+    repeat: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BrowserAction {
+    Native,
+    Palette,
+    Escape,
+    Search,
+    Tab,
+    Refresh,
+    Find,
+    Save,
+    Open,
+    Project(i32),
+    AllText,
+}
+
+impl BrowserKey {
+    fn action(self, index: i32) -> BrowserAction {
+        use BrowserAction::*;
+        match self.code {
+            13 | 32 if self.focus == BrowserFocus::Palette => Palette,
+            27 => Escape,
+            13 if self.focus == BrowserFocus::Search => Search,
+            9 if !self.ctrl => Tab,
+            116 => Refresh,
+            70 if self.ctrl => Find,
+            83 if self.ctrl => Save,
+            13 if self.focus == BrowserFocus::Tree => Open,
+            113 | 46
+                if self.focus == BrowserFocus::Tree
+                    && !self.ctrl
+                    && !self.shift
+                    && matches!(index, P_PROJECT | P_CAMERAS) =>
             {
-                let Some(owner) = panel(i) else {
-                    i += 1;
-                    continue 'cycle1;
-                };
-                let b = &owner.state;
-                if b.host.get().is_null()
-                    || !b.visible.get()
-                    || IsChild(b.host.get(), (*m).hwnd) == 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let ctrl: bool = ((GetKeyState(17) as i32) < 0);
-                let shift: bool = ((GetKeyState(16) as i32) < 0);
-                if view_shortcut(
-                    (*m).wParam as i32,
-                    ctrl,
-                    shift,
-                    ((GetKeyState(18) as i32) < 0),
-                ) {
-                    return true;
-                }
-                if !b.value.get().is_null()
-                    && ((*m).hwnd == b.value.get() || (*m).hwnd == b.option.get())
-                {
-                    if (*m).hwnd == b.option.get()
-                        && ((SendMessageW(b.option.get(), 343u32, 0u64, 0i64) as u32) as i32) != 0
-                    {
-                        TranslateMessage(m);
-                        DispatchMessageW(m);
-                        return true;
-                    }
-                    if (*m).wParam == 27u64 {
-                        if let Some(ui) = PropertyControls::capture(b, true) {
-                            let row = current_row(b);
-                            if let Some(field) = ui.snapshot(row.view()) {
-                                ui.restore(
-                                    field.view(),
-                                    PropertyFormat::read(PlanRef::from_raw(plan())),
-                                );
-                            }
-                        }
-                        return true;
-                    }
-                    if (*m).wParam == 13u64 {
-                        property_apply(b);
-                        return true;
-                    }
-                    if (*m).hwnd == b.value.get() && (ctrl as i32) != 0 && (*m).wParam == 65u64 {
-                        SendMessageW((*m).hwnd, 177u32, 0u64, -1i32 as i64);
-                        return true;
-                    }
-                }
-                if !b.layer_grid.get().is_null()
-                    && (layer_panel_key(b.layer_grid.get(), m) as i32) != 0
-                {
-                    return true;
-                }
-                if i == P_HISTORY
-                    && (*m).hwnd == b.tree.get()
-                    && ((*m).wParam == 38u64 || (*m).wParam == 40u64)
-                {
-                    dispatch_browser(if (*m).wParam == 38u64 { UNDO } else { REDO });
-                    return true;
-                }
-                if b.catalog.get().is_some() && (catalog_key(b, m, ctrl, shift) as i32) != 0 {
-                    return true;
-                }
-                if !b.child_list.get().is_null()
-                    && (*m).hwnd == b.child_list.get()
-                    && ((*m).wParam == 13u64 || (*m).wParam == 32u64)
-                {
-                    if (((*m).lParam & ((1 << 30) as i64)) == 0) {
-                        if let Some(list) = PaletteList::capture(b) {
-                            list.activate(None, ctrl || shift)
-                        }
-                    }
-                    return true;
-                }
-                if (*m).wParam == 27u64 {
-                    if (*m).hwnd == b.search.get() && GetWindowTextLengthW(b.search.get()) != 0 {
-                        SetWindowTextW(b.search.get(), wide_ptr!(""));
-                    } else {
-                        SetFocus(if !workspace_active().is_null() {
-                            workspace_active()
-                        } else {
-                            (if app().view.get() == PLAN_VIEW {
-                                app().canvas.get()
-                            } else {
-                                app().gl.get()
-                            })
-                        });
-                    }
-                    return true;
-                }
-                if (*m).wParam == 13u64 && (*m).hwnd == b.search.get() {
-                    KillTimer(b.host.get(), 1u64);
-                    if ((asset_panel(i) as i32) != 0
-                        && GetWindowTextLengthW(b.search.get()) < 512 - 3
-                        && !shift)
-                    {
-                        SendMessageW(b.search.get(), 177u32, -1i32 as u64, -1i32 as i64);
-                        SendMessageW(b.search.get(), 194u32, 1u64, wide_ptr!("; ") as i64);
-                    } else {
-                        SetFocus(
-                            if !b.child_list.get().is_null()
-                                && GetWindowTextLengthW(b.search.get()) == 0
-                            {
-                                b.child_list.get()
-                            } else {
-                                b.tree.get()
-                            },
-                        );
-                    }
-                    populate(b);
-                    return true;
-                }
-                if (*m).wParam == 9u64 && !ctrl {
-                    SetFocus(GetNextDlgTabItem(b.host.get(), (*m).hwnd, shift as i32));
-                    return true;
-                }
-                if (*m).wParam == 116u64 {
-                    populate(b);
-                    return true;
-                }
-                if (ctrl as i32) != 0 && (*m).wParam == 70u64 {
-                    SetFocus(b.search.get());
-                    SendMessageW(b.search.get(), 177u32, 0u64, -1i32 as i64);
-                    return true;
-                }
-                if (ctrl as i32) != 0 && (*m).wParam == 83u64 {
-                    dispatch_browser(if (shift as i32) != 0 {
-                        SAVE_AS
-                    } else {
-                        SAVE_PLAN
-                    });
-                    return true;
-                }
-                if (*m).hwnd == b.tree.get() && (*m).wParam == 13u64 {
-                    let row = selected_tree_row(b);
-                    activate(b, &row);
-                    return true;
-                }
-                if (*m).hwnd == b.tree.get()
-                    && !ctrl
-                    && !shift
-                    && (i == P_PROJECT || i == P_CAMERAS)
-                    && ((*m).wParam == 113u64 || (*m).wParam == 46u64)
-                {
-                    project_action(
-                        b,
-                        &current_row(b),
-                        if (*m).wParam == 113u64 {
-                            PB_RENAME
-                        } else {
-                            PB_DELETE
-                        },
-                    );
-                    return true;
-                }
-                if (*m).hwnd == b.search.get() && (ctrl as i32) != 0 && (*m).wParam == 65u64 {
-                    SendMessageW(b.search.get(), 177u32, 0u64, -1i32 as i64);
-                    return true;
-                }
-                TranslateMessage(m);
-                DispatchMessageW(m);
-                return true;
+                Project(if self.code == 113 {
+                    PB_RENAME
+                } else {
+                    PB_DELETE
+                })
             }
-            i += 1;
+            65 if self.ctrl && self.focus == BrowserFocus::Search => AllText,
+            _ => Native,
         }
     }
-    return false;
+}
+
+struct BrowserInput<'a> {
+    browser: &'a Browser,
+    host: *mut c_void,
+    event: tagMSG,
+    key: BrowserKey,
+}
+
+impl Browser {
+    fn control(&self, window: *mut c_void) -> BrowserFocus {
+        if window == self.search.get() {
+            BrowserFocus::Search
+        } else if window == self.tree.get() {
+            BrowserFocus::Tree
+        } else if !self.value.get().is_null() && window == self.value.get() {
+            BrowserFocus::PropertyText
+        } else if !self.value.get().is_null() && window == self.option.get() {
+            BrowserFocus::PropertyChoice
+        } else if window == self.child_list.get() {
+            BrowserFocus::Palette
+        } else if window == self.catalog_list() {
+            BrowserFocus::Item
+        } else if window == self.info.get() {
+            BrowserFocus::Details
+        } else {
+            BrowserFocus::Button
+        }
+    }
+}
+
+impl BrowserInput<'_> {
+    fn current(&self) -> bool {
+        let b = self.browser;
+        b.visible.get() && self.host==b.host.get() && browser_owner(b).is_some() &&
+            b.control(self.event.hwnd)==self.key.focus &&
+            // SAFETY: IsChild only compares window handles. The original
+            // panel registration must still be on this thread.
+            unsafe{IsChild(self.host,self.event.hwnd)}!=0
+    }
+
+    /// # Safety
+    /// The input comes from this thread's message loop. Deliver it only
+    /// while the panel and the child that received it still match.
+    unsafe fn forward(&self) {
+        let mut event = self.event;
+        if self.current() {
+            unsafe { TranslateMessage(&raw mut event) };
+        }
+        if self.current() {
+            unsafe { DispatchMessageW(&raw mut event) };
+        }
+    }
+
+    /// # Safety
+    /// The property controls follow the editor's edit and combo protocols.
+    unsafe fn property(&self) -> bool {
+        let b = self.browser;
+        if !matches!(
+            self.key.focus,
+            BrowserFocus::PropertyText | BrowserFocus::PropertyChoice
+        ) {
+            return false;
+        }
+        if self.key.focus == BrowserFocus::PropertyChoice {
+            let open = unsafe { SendMessageW(self.event.hwnd, 343, 0, 0) } != 0;
+            if !self.current() {
+                return true;
+            }
+            if open {
+                unsafe { self.forward() };
+                return true;
+            }
+        }
+        match self.key.code {
+            27 => {
+                if let Some(ui) = PropertyControls::capture(b, true) {
+                    let row = unsafe { current_row(b) };
+                    if let Some(field) = ui.snapshot(row.view()) {
+                        let format = PropertyFormat::read(unsafe { PlanRef::from_raw(plan()) });
+                        if self.current() {
+                            unsafe { ui.restore(field.view(), format) };
+                        }
+                    }
+                }
+            }
+            13 => unsafe { property_apply(b) },
+            65 if self.key.ctrl && self.key.focus == BrowserFocus::PropertyText => {
+                unsafe { SendMessageW(self.event.hwnd, 177, 0, -1) };
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// # Safety
+    /// The control handles identify this registered browser's catalog.
+    /// List notifications may synchronously replace its result set.
+    unsafe fn catalog(&self) -> bool {
+        let b = self.browser;
+        let Some(c) = b.catalog.get() else {
+            return false;
+        };
+        let generation = c.generation.get();
+        let current = || self.current() && generation == c.generation.get();
+        let key = self.key;
+        match (key.focus, key.code) {
+            (BrowserFocus::Search, 13) => {
+                if key.shift {
+                    unsafe {
+                        SetFocus(if c.results.get() {
+                            c.list
+                        } else {
+                            b.tree.get()
+                        })
+                    };
+                } else {
+                    unsafe { catalog_commit(b) };
+                }
+            }
+            (BrowserFocus::Search, 8) => {
+                let length = unsafe { GetWindowTextLengthW(self.event.hwnd) };
+                if !current() {
+                    return true;
+                }
+                if length != 0 || c.term_count() == 0 {
+                    return false;
+                }
+                unsafe { catalog_pop(b, c.term_count() - 1) };
+            }
+            (BrowserFocus::Search, 40) if c.results.get() => {
+                let count = unsafe { SendMessageW(c.list, 4096 + 4, 0, 0) };
+                if !current() {
+                    return true;
+                }
+                if count <= 0 {
+                    return false;
+                }
+                unsafe { SetFocus(c.list) };
+                if !current() {
+                    return true;
+                }
+                let selected = unsafe { SendMessageW(c.list, 4096 + 12, u64::MAX, 2) };
+                if selected < 0 && current() {
+                    let mut item = tagLVITEMW {
+                        stateMask: 3,
+                        state: 3,
+                        ..Default::default()
+                    };
+                    unsafe { SendMessageW(c.list, 4096 + 43, 0, &raw mut item as i64) };
+                }
+            }
+            (BrowserFocus::Item, 13) => {
+                let row = unsafe { current_row(b) };
+                if current() && row.view().num(c"type") == f64::from(NODE_ASSET) {
+                    unsafe { activate(b, &row) };
+                }
+            }
+            (BrowserFocus::Item, 68) if key.ctrl => {
+                let row = unsafe { current_row(b) };
+                if current() {
+                    unsafe { favorite(b, &row) };
+                }
+            }
+            (BrowserFocus::Item, 8) => unsafe { catalog_go(b, -1) },
+            (_, 219 | 221) if key.ctrl => unsafe {
+                catalog_go(b, if key.code == 219 { -1 } else { 1 })
+            },
+            (focus, 13) if !matches!(focus, BrowserFocus::Tree | BrowserFocus::Details) => {
+                unsafe { SendMessageW(self.event.hwnd, 245, 0, 0) };
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// # Safety
+    /// The input targets the active search edit. EM_REPLACESEL takes a
+    /// terminated string which remains live until the message returns.
+    unsafe fn search(&self) {
+        let b = self.browser;
+        let edit = self.event.hwnd;
+        unsafe { KillTimer(self.host, 1) };
+        let length = unsafe { GetWindowTextLengthW(edit) };
+        if !self.current() {
+            return;
+        }
+        if asset_panel(b.index) && length < 509 && !self.key.shift {
+            unsafe { SendMessageW(edit, 177, u64::MAX, -1) };
+            if !self.current() {
+                return;
+            }
+            unsafe { SendMessageW(edit, 194, 1, wide_ptr!("; ") as i64) };
+        } else {
+            let list = b.child_list.get();
+            unsafe {
+                SetFocus(if !list.is_null() && length == 0 {
+                    list
+                } else {
+                    b.tree.get()
+                })
+            };
+        }
+        if self.current() {
+            unsafe { populate(b) };
+        }
+    }
+
+    /// # Safety
+    /// Handle a copied keydown for the active registered browser. Later
+    /// operations cannot assume focus or the panel survived an earlier one.
+    unsafe fn dispatch(&self) {
+        let b = self.browser;
+        let key = self.key;
+        if let Ok(code) = i32::try_from(key.code) {
+            if unsafe { view_shortcut(code, key.ctrl, key.shift, GetKeyState(18) < 0) } {
+                return;
+            }
+        }
+        if !self.current() || unsafe { self.property() } || !self.current() {
+            return;
+        }
+        let grid = b.layer_grid.get();
+        if !grid.is_null() && unsafe { route_layer_key(grid, self.event) } {
+            return;
+        }
+        if !self.current() {
+            return;
+        }
+        if b.index == P_HISTORY && key.focus == BrowserFocus::Tree && matches!(key.code, 38 | 40) {
+            unsafe { dispatch_browser(if key.code == 38 { UNDO } else { REDO }) };
+            return;
+        }
+        if unsafe { self.catalog() } || !self.current() {
+            return;
+        }
+        let window = self.event.hwnd;
+        match key.action(b.index) {
+            BrowserAction::Native => unsafe { self.forward() },
+            BrowserAction::Palette => {
+                if !key.repeat {
+                    if let Some(list) = PaletteList::capture(b) {
+                        unsafe { list.activate(None, key.ctrl || key.shift) };
+                    }
+                }
+            }
+            BrowserAction::Escape => {
+                let clear = key.focus == BrowserFocus::Search
+                    && unsafe { GetWindowTextLengthW(window) } != 0;
+                if !self.current() {
+                    return;
+                }
+                if clear {
+                    unsafe { SetWindowTextW(window, wide_ptr!("")) };
+                } else {
+                    let editor = workspace_active();
+                    let target = if !editor.is_null() {
+                        editor
+                    } else if app().view.get() == PLAN_VIEW {
+                        app().canvas.get()
+                    } else {
+                        app().gl.get()
+                    };
+                    unsafe { SetFocus(target) };
+                }
+            }
+            BrowserAction::Search => unsafe { self.search() },
+            BrowserAction::Tab => {
+                let next = unsafe { GetNextDlgTabItem(self.host, window, i32::from(key.shift)) };
+                if self.current() {
+                    unsafe { SetFocus(next) };
+                }
+            }
+            BrowserAction::Refresh => unsafe { populate(b) },
+            BrowserAction::Find => {
+                let search = b.search.get();
+                unsafe { SetFocus(search) };
+                if self.current() && search == b.search.get() {
+                    unsafe { SendMessageW(search, 177, 0, -1) };
+                }
+            }
+            BrowserAction::Save => unsafe {
+                dispatch_browser(if key.shift { SAVE_AS } else { SAVE_PLAN })
+            },
+            BrowserAction::Open => {
+                let row = unsafe { selected_tree_row(b) };
+                if self.current() {
+                    unsafe { activate(b, &row) };
+                }
+            }
+            BrowserAction::Project(cmd) => {
+                let row = unsafe { current_row(b) };
+                if self.current() {
+                    unsafe { project_action(b, &row, cmd) };
+                }
+            }
+            BrowserAction::AllText => {
+                unsafe { SendMessageW(window, 177, 0, -1) };
+            }
+        }
+    }
+}
+
+/// # Safety
+/// The message comes from the editor's Windows message loop and may
+/// be dispatched synchronously. Its original storage is never retained.
+pub(crate) unsafe fn route_browser_key(event: tagMSG) -> bool {
+    if !on_editor_thread() || event.hwnd.is_null() || event.message != 256 {
+        return false;
+    }
+    for index in 0..PANEL_COUNT {
+        let Some(owner) = panel(index) else {
+            continue;
+        };
+        let browser = &owner.state;
+        let host = browser.host.get();
+        if host.is_null() || !browser.visible.get() || unsafe { IsChild(host, event.hwnd) } == 0 {
+            continue;
+        }
+        let key = BrowserKey {
+            code: event.wParam,
+            focus: browser.control(event.hwnd),
+            ctrl: unsafe { GetKeyState(17) } < 0,
+            shift: unsafe { GetKeyState(16) } < 0,
+            repeat: event.lParam & (1 << 30) != 0,
+        };
+        let input = BrowserInput {
+            browser,
+            host,
+            event,
+            key,
+        };
+        unsafe { input.dispatch() };
+        return true;
+    }
+    false
+}
+
+/// # Safety
+/// Supply a readable native message from the editor thread's queue.
+#[no_mangle]
+pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
+    if m.is_null() || !on_editor_thread() {
+        return false;
+    }
+    unsafe { route_browser_key(m.read_unaligned()) }
 }
 
 #[no_mangle]
@@ -13374,4 +13527,32 @@ fn recursive_browser_paths_cannot_reopen_retired_panels() {
     let replacement = register_panel(P_PROJECT).unwrap();
     assert!(!active.current());
     unregister_panel(P_PROJECT, replacement.ticket);
+}
+
+#[test]
+fn shortcuts_distinguish_search_tree_and_control_focus() {
+    let mut key = BrowserKey {
+        code: 113,
+        focus: BrowserFocus::Tree,
+        ctrl: false,
+        shift: false,
+        repeat: false,
+    };
+    assert_eq!(key.action(P_PROJECT), BrowserAction::Project(PB_RENAME));
+    assert_eq!(key.action(P_BROWSER), BrowserAction::Native);
+    key.code = 46;
+    assert_eq!(key.action(P_CAMERAS), BrowserAction::Project(PB_DELETE));
+    key.shift = true;
+    assert_eq!(key.action(P_PROJECT), BrowserAction::Native);
+    key.code = 13;
+    assert_eq!(key.action(P_PROJECT), BrowserAction::Open);
+    key.focus = BrowserFocus::Palette;
+    assert_eq!(key.action(P_PALETTE), BrowserAction::Palette);
+    key.focus = BrowserFocus::Search;
+    assert_eq!(key.action(P_PROJECT), BrowserAction::Search);
+    key.ctrl = true;
+    key.code = 65;
+    assert_eq!(key.action(P_PROJECT), BrowserAction::AllText);
+    key.code = u64::MAX;
+    assert_eq!(key.action(P_PROJECT), BrowserAction::Native);
 }

@@ -2048,6 +2048,33 @@ static LRESULT CALLBACK redirect_project_search(HWND h, UINT msg, WPARAM wp, LPA
     browser_reveal(P_PROJECT, "doc");
     return result;
 }
+static LRESULT CALLBACK intercept_browser_key(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR tag,
+                                             DWORD_PTR data) {
+    if (msg != WM_GETTEXTLENGTH)
+        return DefSubclassProc(h, msg, wp, lp);
+    CHECK(RemoveWindowSubclass(h, intercept_browser_key, tag));
+    LRESULT length = DefSubclassProc(h, msg, wp, lp);
+    ((MSG *)data)->hwnd = NULL;
+    if (tag == 612)
+        panel_close(P_PROJECT);
+    return length;
+}
+static void browser_key_reentry(void) {
+    HWND search = browser_control(P_PROJECT, 1);
+    CHECK(!browser_input(NULL) && !dock_input(NULL));
+    MSG key = {.hwnd = search, .message = WM_KEYDOWN, .wParam = VK_ESCAPE};
+    CHECK(SetWindowTextW(search, L"Kitchen"));
+    CHECK(SetWindowSubclass(search, intercept_browser_key, 611, (DWORD_PTR)&key));
+    CHECK(browser_input(&key) && !key.hwnd);
+    CHECK(GetWindowTextLengthW(search) == 0);
+    key.hwnd = search;
+    CHECK(SetWindowTextW(search, L"Room"));
+    CHECK(SetWindowSubclass(search, intercept_browser_key, 612, (DWORD_PTR)&key));
+    CHECK(dock_input(&key) && !key.hwnd);
+    CHECK(!panel_visible(P_PROJECT) && GetWindowTextLengthW(search) == 4);
+    panel(P_PROJECT);
+    CHECK(panel_visible(P_PROJECT) && SetWindowTextW(search, L""));
+}
 static void project_commands(void) {
     command(NEW_PLAN);
     Json *p = plan(), *lower = floor_data(), *upper = add_level(p, NULL, false);
@@ -2065,6 +2092,7 @@ static void project_commands(void) {
     panel(P_PROJECT);
     HWND tree = browser_control(P_PROJECT, 2);
     CHECK(tree && panel_visible(P_PROJECT));
+    browser_key_reentry();
     CHECK(SetWindowSubclass(browser_control(P_PROJECT, 1), redirect_project_search, 482, 0));
     browser_reveal(P_PROJECT, "doc/schedules/door-schedule");
     wchar_t redirected[2048];

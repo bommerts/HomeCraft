@@ -4416,38 +4416,49 @@ pub unsafe extern "C" fn create_layer_panel(parent: *mut c_void) -> *mut c_void 
 }
 
 /// # Safety
-/// Supply a writable live Windows message on the editor thread. Windows
-/// may process and modify it during dialog keyboard navigation.
-#[no_mangle]
-pub unsafe extern "C" fn layer_panel_key(h: *mut c_void, m: *mut tagMSG) -> bool {
+/// The active layer panel and message belong to the editor thread.
+/// Windows may change its local message during dialog navigation.
+pub(crate) unsafe fn route_layer_key(h: *mut c_void, mut msg: tagMSG) -> bool {
+    if msg.message != 256 || msg.hwnd.is_null() {
+        return false;
+    }
     let Some(host) = LayerHost::lookup(h) else {
         return false;
     };
     let Some(window) = host.dialog.window() else {
         return false;
     };
-    let Some(msg) = (unsafe { m.as_ref() }) else {
-        return false;
-    };
-    if msg.message != 256 || unsafe { IsChild(h, msg.hwnd) } == 0 {
+    if unsafe { IsChild(h, msg.hwnd) } == 0 {
         return false;
     }
-    let action = unsafe { host.session.update(window, |table| table.key(window, msg)) };
+    let action = unsafe { host.session.update(window, |table| table.key(window, &msg)) };
     match action {
         Some(PanelKey::Forward) | None => false,
         Some(PanelKey::Handled) => true,
         Some(PanelKey::Dialog) => {
-            // Release the table borrow before dispatching a key. Editing
-            // the filter emits synchronous EN_CHANGE notifications.
-            if window.is_live() && unsafe { IsDialogMessageW(h, m) } == 0 && window.is_live() {
-                unsafe {
-                    TranslateMessage(m);
-                    DispatchMessageW(m);
+            // The table borrow ends before an EN_CHANGE can reach it.
+            if window.is_live()
+                && unsafe { IsDialogMessageW(h, &raw mut msg) } == 0
+                && window.is_live()
+            {
+                unsafe { TranslateMessage(&raw mut msg) };
+                if window.is_live() {
+                    unsafe { DispatchMessageW(&raw mut msg) };
                 }
             }
             true
         }
     }
+}
+
+/// # Safety
+/// Supply a readable native message from the editor's message loop.
+#[no_mangle]
+pub unsafe extern "C" fn layer_panel_key(h: *mut c_void, m: *mut tagMSG) -> bool {
+    if m.is_null() || !on_editor_thread() {
+        return false;
+    }
+    unsafe { route_layer_key(h, m.read_unaligned()) }
 }
 
 #[test]
