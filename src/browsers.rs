@@ -1161,11 +1161,6 @@ struct Browser {
     pub defaults_key: [i8; 64],
     pub tool_stamp: u64,
     fields: Option<json::Owned>,
-    pub child_family: *mut Json,
-    child_icons: Option<Rc<BrowserImages>>,
-    pub child_dark: bool,
-    pub child_tiles: bool,
-    pub child_dpi: i32,
     pub key_list: *mut c_void,
     pub preview_shown: bool,
     pub preview_mode: i32,
@@ -1229,11 +1224,6 @@ impl Default for Browser {
             defaults_key: [0; 64],
             tool_stamp: Default::default(),
             fields: Default::default(),
-            child_family: Default::default(),
-            child_icons: Default::default(),
-            child_dark: Default::default(),
-            child_tiles: Default::default(),
-            child_dpi: Default::default(),
             key_list: Default::default(),
             preview_shown: Default::default(),
             preview_mode: Default::default(),
@@ -1285,6 +1275,7 @@ struct Panel {
     resume: RefCell<Option<(std::ffi::CString, f64)>>,
     preview_epoch: Cell<u64>,
     property_epoch: Cell<u64>,
+    palette: PalettePane,
     applying: Cell<bool>,
 }
 
@@ -1333,6 +1324,7 @@ fn register_panel(index: i32) -> Option<Rc<Panel>> {
             resume: RefCell::default(),
             preview_epoch: Cell::new(0),
             property_epoch: Cell::new(0),
+            palette: PalettePane::default(),
             applying: Cell::new(false),
         });
         *slot = Some(Rc::clone(&owner));
@@ -6054,326 +6046,563 @@ unsafe fn palette_init(b: *mut Browser) {
     ) as i32);
 }
 
-unsafe fn palette_width(b: *mut Browser) {
-    let list: *mut c_void = (*b).child_list;
-    if !palette_grid() {
-        let mut r: tagRECT = tagRECT::default();
-        GetClientRect(list, &raw mut r);
-        (SendMessageW(
-            list,
-            (4096 + 30) as u32,
-            0u64,
-            (((((((((fmax(1.0f64, r.right as f64) as i32) as u64) & 65535u64) as u16) as u32)
-                | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32) as i64),
-        ) as i32);
+#[derive(Default)]
+struct PalettePane {
+    rows: RefCell<Option<Rc<PaletteRows>>>,
+    images: RefCell<Option<BrowserImages>>,
+    updating: Cell<bool>,
+    pending: Cell<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PaletteStyle {
+    family: Option<u64>,
+    dpi: i32,
+    tiles: bool,
+    dark: bool,
+}
+
+struct PaletteTool {
+    key: CString,
+    command: i32,
+    icon: i32,
+    label: Vec<u16>,
+}
+
+struct PaletteRows {
+    style: PaletteStyle,
+    title: [u16; 256],
+    name: CString,
+    tools: Vec<PaletteTool>,
+}
+
+impl Palette<'_> {
+    fn style(self, family: PlanRef<'_>) -> PaletteStyle {
+        PaletteStyle {
+            family: (!family.is_null()).then(|| family.stamp(0)),
+            tiles: self.grid(),
+            dpi: ui_dpi(),
+            dark: ui_colors().dark,
+        }
     }
-}
 
-unsafe fn palette_key(b: *mut Browser, index: i32) -> *mut i8 {
-    return str(at(
-        get((*b).child_family, c"children".as_ptr().cast_mut()),
-        index,
-    ));
-}
-
-unsafe fn palette_detail(b: *mut Browser, index: i32) {
-    let key: *mut i8 = palette_key(b, index);
-    let a: *mut Json = find_id(
-        get(scene_library().data, c"actions".as_ptr().cast_mut()),
-        key,
-    );
-    let mut label: [u16; 512] = [0; 512];
-    let mut hint: [u16; 768] = [0; 768];
-    let mut detail: [u16; 1400] = [0; 1400];
-    toolbar_child_info(key, &raw mut label as *mut u16, true, null_mut::<bool>());
-    write_wide(&mut hint, PlanRef::from_raw(a).text(c"hint"));
-    swprintf(
-        &raw mut detail as *mut u16,
-        (((size_of::<[u16; 1400]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("%ls\r\n%ls"),
-        &raw mut label as *mut u16,
-        &raw mut hint as *mut u16,
-    );
-    SetWindowTextW((*b).info, &raw mut detail as *mut u16);
-}
-
-/* A family contains at most a few dozen tools. Only keep its images,
-independent of the main rebar's lifetime, size and current view. */
-
-unsafe fn palette_update(b: *mut Browser) {
-    let list: *mut c_void = (*b).child_list;
-    let family: *mut Json = palette_current();
-    let kids: *mut Json = get(family, c"children".as_ptr().cast_mut());
-    let tiles: bool = palette_grid();
-    let rebuild: bool = (*b).child_family != family
-        || ((*b).child_dark as i32) != (ui_colors().dark as i32)
-        || ((*b).child_tiles as i32) != (tiles as i32)
-        || (*b).child_dpi != ui_dpi()
-        || (SendMessageW(list, (4096 + 4) as u32, 0u64, 0i64) as i32) != count(kids);
-    if rebuild {
-        (*b).child_family = family;
-        (*b).child_dark = ui_colors().dark;
-        (*b).child_tiles = tiles;
-        (*b).child_dpi = ui_dpi();
-        SendMessageW(list, 11u32, 0u64, 0i64);
-        (SendMessageW(list, (4096 + 9) as u32, 0u64, 0i64) as i32);
-        (SendMessageW(list, (4096 + 3) as u32, 0u64, (null_mut::<c_void>() as i64)) as *mut c_void);
-        (SendMessageW(list, (4096 + 3) as u32, 1u64, (null_mut::<c_void>() as i64)) as *mut c_void);
-        (*b).child_icons = None;
-        let style: i64 = GetWindowLongPtrW(list, -16i32);
-        SetWindowLongPtrW(
-            list,
-            -16i32,
-            (style & (!3i64)) | ((if (tiles as i32) != 0 { 0 } else { 1 }) as i64),
+    fn rows(self, family: PlanRef<'_>, keys: ShortcutMap<'_>) -> PaletteRows {
+        let mut title = [0; 256];
+        write_wide(
+            &mut title,
+            if family.is_null() {
+                c"Materials List"
+            } else {
+                family.text(c"label")
+            },
         );
-        if !family.is_null() {
-            let px: i32 = fmin(
-                96.0f64,
-                ui_px(if (tiles as i32) != 0 { 24 } else { 18 }) as f64,
-            ) as i32;
-            let icons = BrowserImages::new(px, count(kids), 1).map(Rc::new);
-            (*b).child_icons = icons.clone();
-            (SendMessageW(
-                list,
-                (4096 + 3) as u32,
-                (if (tiles as i32) != 0 { 0 } else { 1 }) as u64,
-                icons.as_ref().map_or(0, |list| list.handle() as i64),
-            ) as *mut c_void);
-            if tiles {
-                (SendMessageW(
-                    list,
-                    (4096 + 53) as u32,
-                    0u64,
-                    (((((((ui_px(34) as u64) & 65535u64) as u16) as u32)
-                        | (((((ui_px(36) as u64) & 65535u64) as u16) as u32) << 16))
-                        as i32) as i64),
-                ) as u32);
-            }
-            {
-                let mut i: i32 = 0;
-                while i < count(kids) {
-                    {
-                        let key: *mut i8 = str(at(kids, i));
-                        let img = icons
-                            .as_ref()
-                            .and_then(|list| {
-                                let index = icon_number(
-                                    PlanRef::from_raw(scene_library().data),
-                                    CStr::from_ptr(key),
-                                );
-                                let bitmap = action_surface(index, px, (*b).child_dark)?.finish();
-                                list.add(&bitmap).map(|index| index as i32)
-                            })
-                            .unwrap_or(-1);
-                        let mut label: [u16; 512] = [0; 512];
-                        toolbar_child_info(
-                            key,
-                            &raw mut label as *mut u16,
-                            false,
-                            null_mut::<bool>(),
-                        );
-                        let mut item: tagLVITEMW = tagLVITEMW {
-                            mask: (1 | 2) as u32,
-                            iItem: i,
-                            pszText: if (tiles as i32) != 0 && img >= 0 {
-                                wide_ptr!("")
-                            } else {
-                                (&raw mut label as *mut u16)
-                            },
-                            iImage: img,
-                            ..Default::default()
-                        };
-                        (SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut item as i64) as i32);
-                    }
-                    i += 1;
+        let tools = family
+            .field(c"children")
+            .children()
+            .take(PANEL_ROWS)
+            .map(|entry| {
+                let key = entry.as_text();
+                let label = full_label(keys, key, false);
+                PaletteTool {
+                    key: key.to_owned(),
+                    command: toolbar_command(self.library, key),
+                    icon: icon_number(self.library, key),
+                    label: label[..=wide_content(&label).len().min(label.len() - 1)].to_vec(),
                 }
-            }
-        }
-        SendMessageW(list, 11u32, 1u64, 0i64);
-        InvalidateRect(list, null_mut::<tagRECT>(), 1);
-        palette_width(b);
-    }
-    let mut label: [u16; 256] = [0; 256];
-    wide_source(
-        &mut label,
-        if !family.is_null() {
-            text(family, c"label".as_ptr().cast_mut())
-        } else {
-            c"Materials List".as_ptr().cast_mut()
-        },
-    );
-    SetWindowTextW((*b).status, &raw mut label as *mut u16);
-    if family.is_null() {
-        SetWindowTextW((*b).info, wide_ptr!("The Materials List has no child tools. Use the Materials List toolbar for its commands."));
-        return;
-    }
-    let mut selected0: i32 = -1i32;
-    let mut last: i32 = -1i32;
-    {
-        let mut i: i32 = 0;
-        while i < count(kids) {
-            {
-                let key: *mut i8 = str(at(kids, i));
-                let mut active: bool = false;
-                let cmd: i32 = toolbar_child_info(key, null_mut::<u16>(), false, &raw mut active);
-                if (active as i32) != 0 && cmd != 0 {
-                    selected0 = i;
-                }
-                if cmd != 0
-                    && (is(
-                        get(app().prefs.get(), c"lastChildTools".as_ptr().cast_mut()),
-                        text(family, c"family".as_ptr().cast_mut()),
-                        key,
-                    ) as i32)
-                        != 0
-                {
-                    last = i;
-                }
-                let state: u32 = (if cmd != 0 { 0 } else { 4 }) as u32;
-                if (SendMessageW(list, (4096 + 44) as u32, i as u64, 4i64) as u32) != state {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.stateMask = 4u32;
-                    _macro_lvi.state = state;
-                    SendMessageW(
-                        list,
-                        (4096 + 43) as u32,
-                        i as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-            }
-            i += 1;
+            })
+            .collect();
+        PaletteRows {
+            style: self.style(family),
+            title,
+            name: family.text(c"family").to_owned(),
+            tools,
         }
     }
-    if selected0 < 0 {
-        selected0 = last;
+
+    fn command_defaults(self, key: Option<&CStr>) -> Option<FamilyDefaults> {
+        let family = self.current(PaletteContext::current());
+        (!family.is_null()).then(|| family_defaults(family, self.library, self.prefs, key))
     }
-    if (rebuild as i32) != 0 || GetFocus() != list {
-        let old: i32 = (SendMessageW(
-            list,
-            (4096 + 12) as u32,
-            -1i32 as u64,
-            (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
-        if old != selected0 {
-            {
-                let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                _macro_lvi.stateMask = (2 | 1) as u32;
-                _macro_lvi.state = 0u32;
-                SendMessageW(
-                    list,
-                    (4096 + 43) as u32,
-                    -1i32 as u64,
-                    &raw mut _macro_lvi as i64,
-                );
-            }
-            if selected0 >= 0 {
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.stateMask = (2 | 1) as u32;
-                    _macro_lvi.state = (2 | 1) as u32;
-                    SendMessageW(
-                        list,
-                        (4096 + 43) as u32,
-                        selected0 as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                (SendMessageW(
-                    list,
-                    (4096 + 19) as u32,
-                    selected0 as u64,
-                    (((((((0u64 & 65535u64) as u16) as u32)
-                        | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                        as i32) as u32) as i64),
-                ) as i32);
-            }
-        }
-    }
-    let pos: i32 = (SendMessageW(
-        list,
-        (4096 + 12) as u32,
-        -1i32 as u64,
-        (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-    palette_detail(b, if pos < 0 { 0 } else { pos });
 }
 
-unsafe fn palette_activate(b: *mut Browser, index: i32, defaults: bool) {
-    let f: *mut Json = (*b).child_family;
-    if f.is_null()
-        || f != palette_current()
-        || index < 0
-        || index >= count(get(f, c"children".as_ptr().cast_mut()))
-    {
-        return;
+impl PaletteRows {
+    fn tool(&self, index: i32) -> Option<&PaletteTool> {
+        self.tools.get(usize::try_from(index).ok()?)
     }
-    let key: *mut i8 = palette_key(b, index);
-    let cmd: i32 = toolbar_child_info(key, null_mut::<u16>(), false, null_mut::<bool>());
-    if cmd == 0 {
-        return;
+    fn selected(&self, last: &CStr, states: &[(i32, bool)]) -> Option<usize> {
+        let mut active = None;
+        let mut fallback = None;
+        for (i, (tool, &(cmd, checked))) in self.tools.iter().zip(states).enumerate() {
+            if cmd == 0 {
+                continue;
+            }
+            if checked {
+                active = Some(i);
+            }
+            if tool.key.as_c_str() == last {
+                fallback = Some(i);
+            }
+        }
+        active.or(fallback)
     }
-    if defaults {
-        toolbar_defaults(f, key);
-        return;
+    fn tip(&self, keys: ShortcutMap<'_>, index: i32) -> [u16; 512] {
+        self.tool(index)
+            .map_or([0; 512], |tool| full_label(keys, &tool.key, true))
     }
-    setstr(
-        ensure(
-            app().prefs.get(),
-            c"lastChildTools".as_ptr().cast_mut(),
-            OBJECT,
-        ),
-        text(f, c"family".as_ptr().cast_mut()),
-        key,
-    );
-    SetTimer(app().main.get(), 8u64, 300u32, None);
-    PostMessageW(app().main.get(), 273u32, cmd as u64, 0i64);
-}
-
-unsafe fn palette_notify(b: *mut Browser, n: *mut tagNMHDR) {
-    if (*n).code == (-158i32 as u32) {
-        let tip: *mut tagNMLVGETINFOTIPW = n as *mut tagNMLVGETINFOTIPW;
-        let mut label: [u16; 512] = [0; 512];
-        toolbar_child_info(
-            palette_key(b, (*tip).iItem),
-            &raw mut label as *mut u16,
-            true,
-            null_mut::<bool>(),
-        );
-        if !(*tip).pszText.is_null() && (*tip).cchTextMax > 0 {
-            wcsncpy_s(
-                (*tip).pszText,
-                (*tip).cchTextMax as usize,
-                &raw mut label as *mut u16,
-                -1i32 as usize,
+    fn detail(&self, keys: ShortcutMap<'_>, index: i32) -> Vec<u16> {
+        let tip = self.tip(keys, index);
+        let mut hint = [0; 768];
+        if let Some(tool) = self.tool(index) {
+            write_wide(
+                &mut hint,
+                keys.library
+                    .field(c"actions")
+                    .find_id(&tool.key)
+                    .text(c"hint"),
             );
         }
-    } else if (*n).code == (-101i32 as u32) {
-        let item: *mut tagNMLISTVIEW = n as *mut tagNMLISTVIEW;
-        if (*item).iItem >= 0 && ((*item).uNewState & 2u32) != 0 {
-            palette_detail(b, (*item).iItem);
+        wide_content(&tip)
+            .iter()
+            .copied()
+            .chain([13, 10])
+            .chain(wide_content(&hint).iter().copied())
+            .chain([0])
+            .collect()
+    }
+}
+
+#[test]
+fn palette_rows_own_keys_and_use_only_available_tools_for_fallback() {
+    let rows = {
+        let lib =
+            json::Owned::from_bytes(br#"{"actions":[{"id":"panel.layers","toolbar":"Layers"}]}"#)
+                .unwrap();
+        let family = json::Owned::from_bytes(
+            br#"{"family":"family.test","children":["missing","panel.layers","last"]}"#,
+        )
+        .unwrap();
+        let palette = Palette {
+            library: lib.view(),
+            prefs: PlanRef::empty(),
+        };
+        palette.rows(
+            family.view(),
+            ShortcutMap::new(lib.view(), PlanRef::empty(), 0),
+        )
+    };
+    assert_eq!(rows.name.as_c_str(), c"family.test");
+    assert_eq!(rows.tool(1).unwrap().command, DOCK_FIRST + P_LAYERS);
+    assert_eq!(
+        wide_content(&rows.tool(1).unwrap().label),
+        wide_content(wide_str!("Layers"))
+    );
+    assert!(rows.tool(-1).is_none() && rows.tool(3).is_none());
+    assert_eq!(
+        rows.selected(c"last", &[(0, true), (3, false), (7, false)]),
+        Some(2)
+    );
+    assert_eq!(
+        rows.selected(c"last", &[(0, true), (3, true), (7, false)]),
+        Some(1)
+    );
+    assert_eq!(rows.selected(c"last", &[(0, true)]), None);
+}
+
+struct PaletteList {
+    owner: Rc<Panel>,
+    list: *mut c_void,
+}
+
+impl PaletteList {
+    fn capture(b: *mut Browser) -> Option<Self> {
+        let owner = browser_owner(b)?;
+        // SAFETY: read only the scalar in the pinned, registered panel.
+        let list = unsafe { (*owner.state.as_ptr()).child_list };
+        (!list.is_null()).then_some(Self { owner, list })
+    }
+
+    fn live(&self) -> bool {
+        if registered_panel(self.owner.ticket).is_none() {
+            return false;
         }
-    } else if (*n).code == (-2i32 as u32) || (*n).code == (-3i32 as u32) {
-        palette_activate(
-            b,
-            (*(n as *mut tagNMITEMACTIVATE)).iItem,
-            (*n).code == (-3i32 as u32),
-        );
-    } else if (*n).code == (-4i32 as u32) {
-        palette_activate(
-            b,
-            (SendMessageW(
-                (*n).hwndFrom,
-                (4096 + 12) as u32,
-                -1i32 as u64,
-                (((((((1u64 & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as i64),
-            ) as i32),
-            false,
-        );
+        let b = self.owner.state.as_ptr();
+        // SAFETY: the registration still owns this control. The ID and
+        // current parent must match, including after nested destruction.
+        unsafe {
+            (*b).child_list == self.list
+                && !(*b).host.is_null()
+                && GetDlgItem((*b).host, B_CHILD_LIST) == self.list
+        }
+    }
+
+    fn rows(&self) -> Option<Rc<PaletteRows>> {
+        self.owner.palette.rows.borrow().clone()
+    }
+
+    fn same(&self, rows: &Rc<PaletteRows>) -> bool {
+        self.live()
+            && self
+                .rows()
+                .is_some_and(|current| Rc::ptr_eq(&current, rows))
+    }
+
+    fn width(&self) {
+        let mut rect = tagRECT::default();
+        // SAFETY: the list gets a bounded column width and retains no address.
+        if self.live() && unsafe { GetClientRect(self.list, &raw mut rect) } != 0 && self.live() {
+            unsafe {
+                SendMessageW(
+                    self.list,
+                    4096 + 30,
+                    0,
+                    i64::from(rect.right.clamp(1, 65535)),
+                );
+            }
+        }
+    }
+
+    fn selection(&self, focused: bool) -> i32 {
+        if !self.live() {
+            return -1;
+        }
+        // SAFETY: request the first focused or selected list row by number.
+        unsafe { SendMessageW(self.list, 4096 + 12, u64::MAX, if focused { 1 } else { 2 }) as i32 }
+    }
+
+    fn set_state(&self, index: Option<usize>, mask: u32, state: u32) {
+        if !self.live() {
+            return;
+        }
+        let mut item = tagLVITEMW {
+            stateMask: mask,
+            state,
+            ..Default::default()
+        };
+        // SAFETY: the native list reads this local state synchronously.
+        unsafe {
+            SendMessageW(
+                self.list,
+                4096 + 43,
+                index.map_or(u64::MAX, |i| i as u64),
+                &raw mut item as i64,
+            );
+        }
+    }
+
+    /// # Safety
+    /// The UI thread owns shortcuts and the registered list. Finish the
+    /// catalog read before posting the text to its companion control.
+    unsafe fn detail(&self, rows: &Rc<PaletteRows>, index: i32) {
+        if !self.same(rows) {
+            return;
+        }
+        let mut detail = unsafe {
+            read_palette(|p| {
+                rows.detail(
+                    ShortcutMap::new(p.library, p.prefs, shortcut_context()),
+                    index,
+                )
+            })
+        };
+        if self.same(rows) {
+            unsafe {
+                SetWindowTextW((*self.owner.state.as_ptr()).info, detail.as_mut_ptr());
+            }
+        }
+    }
+}
+
+unsafe fn palette_width(b: *mut Browser) {
+    if !unsafe { palette_grid() } {
+        if let Some(list) = PaletteList::capture(b) {
+            list.width()
+        }
+    }
+}
+
+impl PaletteList {
+    /// # Safety
+    /// Rebuild the registered UI-thread list from owned rows. The list
+    /// uses LVS_SHAREIMAGELISTS. Detach both image sizes before dropping
+    /// the previous owner, and retain the new one before installation.
+    unsafe fn rebuild(&self, rows: &PaletteRows) {
+        if !self.live() {
+            return;
+        }
+        let list = self.list;
+        unsafe {
+            SendMessageW(list, 11, 0, 0);
+        }
+        if !self.live() {
+            return;
+        }
+        unsafe {
+            SendMessageW(list, 4096 + 9, 0, 0);
+        }
+        for size in [0, 1] {
+            if !self.live() {
+                return;
+            }
+            unsafe {
+                SendMessageW(list, 4096 + 3, size, 0);
+            }
+        }
+        if !self.live() {
+            return;
+        }
+        std::mem::drop(self.owner.palette.images.take());
+        let tiles = rows.style.tiles;
+        let old = unsafe { GetWindowLongPtrW(list, -16) };
+        unsafe {
+            SetWindowLongPtrW(list, -16, (old & !3) | i64::from(!tiles));
+        }
+        if rows.style.family.is_some() {
+            let px = MulDiv(if tiles { 24 } else { 18 }, rows.style.dpi, 96).min(96);
+            let icons = BrowserImages::new(px, rows.tools.len() as i32, 1);
+            let mut images = Vec::with_capacity(rows.tools.len());
+            for tool in &rows.tools {
+                let img = icons
+                    .as_ref()
+                    .and_then(|icons| {
+                        // SAFETY: the active catalog is available during icon
+                        // extraction. The image list copies a finished bitmap.
+                        let bitmap =
+                            unsafe { action_surface(tool.icon, px, rows.style.dark) }?.finish();
+                        icons.add(&bitmap).map(|i| i as i32)
+                    })
+                    .unwrap_or(-1);
+                images.push(img);
+            }
+            if !self.live() {
+                return;
+            }
+            let handle = icons.as_ref().map_or(0, |images| images.handle() as i64);
+            self.owner.palette.images.replace(icons);
+            unsafe {
+                SendMessageW(list, 4096 + 3, u64::from(!tiles), handle);
+            }
+            if tiles && self.live() {
+                let dimension = |n| i64::from(MulDiv(n, rows.style.dpi, 96));
+                unsafe {
+                    SendMessageW(list, 4096 + 53, 0, dimension(34) | (dimension(36) << 16));
+                }
+            }
+            for (i, (tool, img)) in rows.tools.iter().zip(images).enumerate() {
+                if !self.live() {
+                    return;
+                }
+                let mut item = tagLVITEMW {
+                    mask: 1 | 2,
+                    iItem: i as i32,
+                    iImage: img,
+                    pszText: if tiles && img >= 0 {
+                        wide_ptr!("")
+                    } else {
+                        tool.label.as_ptr().cast_mut()
+                    },
+                    ..Default::default()
+                };
+                // SAFETY: LVM_INSERTITEMW copies the label before returning.
+                unsafe {
+                    SendMessageW(list, 4096 + 77, 0, &raw mut item as i64);
+                }
+            }
+        }
+        if self.live() {
+            unsafe {
+                SendMessageW(list, 11, 1, 0);
+            }
+        }
+        if self.live() {
+            unsafe {
+                InvalidateRect(list, null_mut(), 1);
+            }
+        }
+        if !tiles {
+            self.width()
+        }
+    }
+
+    /// # Safety
+    /// An update pass has exclusive use of the list's image binding.
+    /// Refreshes requested by nested messages wait for the pass to end.
+    unsafe fn update(&self) {
+        let previous = self.rows();
+        let (rows, last) = unsafe {
+            read_palette(|p| {
+                let family = p.current(PaletteContext::current());
+                let style = p.style(family);
+                let rows = previous
+                    .as_ref()
+                    .filter(|r| r.style == style)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        Rc::new(p.rows(
+                            family,
+                            ShortcutMap::new(p.library, p.prefs, shortcut_context()),
+                        ))
+                    });
+                let last = p.prefs.field(c"lastChildTools").text(&rows.name).to_owned();
+                (rows, last)
+            })
+        };
+        if !self.live() {
+            return;
+        }
+        let rebuild = previous.is_none_or(|old| !Rc::ptr_eq(&old, &rows))
+            || unsafe { SendMessageW(self.list, 4096 + 4, 0, 0) } != rows.tools.len() as i64;
+        if rebuild {
+            self.owner.palette.rows.replace(Some(rows.clone()));
+            unsafe { self.rebuild(&rows) }
+        }
+        if !self.same(&rows) {
+            return;
+        }
+        let b = self.owner.state.as_ptr();
+        unsafe {
+            SetWindowTextW((*b).status, rows.title.as_ptr().cast_mut());
+        }
+        if !self.same(&rows) {
+            return;
+        }
+        if rows.style.family.is_none() {
+            unsafe {
+                SetWindowTextW((*b).info,wide_ptr!("The Materials List has no child tools. Use the Materials List toolbar for its commands."));
+            }
+            return;
+        }
+        let states: Vec<_> = rows
+            .tools
+            .iter()
+            .map(|item| child_status(item.command))
+            .collect();
+        let selected = rows.selected(&last, &states);
+        for (i, &(cmd, _)) in states.iter().enumerate() {
+            if !self.live() {
+                return;
+            }
+            let state = if cmd == 0 { 4 } else { 0 };
+            if unsafe { SendMessageW(self.list, 4096 + 44, i as u64, 4) } as u32 != state {
+                self.set_state(Some(i), 4, state)
+            }
+        }
+        if (rebuild || unsafe { GetFocus() } != self.list)
+            && usize::try_from(self.selection(false)).ok() != selected
+        {
+            self.set_state(None, 3, 0);
+            if let Some(i) = selected {
+                self.set_state(selected, 3, 3);
+                if self.live() {
+                    unsafe {
+                        SendMessageW(self.list, 4096 + 19, i as u64, 0);
+                    }
+                }
+            }
+        }
+        unsafe { self.detail(&rows, self.selection(false).max(0)) }
+    }
+
+    /// # Safety
+    /// This editor command may open a modal dialog. Recheck the active
+    /// family after querying the list and before remembering any choice.
+    unsafe fn activate(&self, index: Option<i32>, defaults: bool) {
+        if self.owner.palette.updating.get() {
+            return;
+        }
+        let Some(rows) = self.rows() else { return };
+        let index = index.unwrap_or_else(|| self.selection(true));
+        let Some(tool) = rows.tool(index) else { return };
+        if !self.same(&rows)
+            || !unsafe {
+                read_palette(|p| p.style(p.current(PaletteContext::current())) == rows.style)
+            }
+        {
+            return;
+        }
+        let (cmd, _) = child_status(tool.command);
+        if cmd == 0 {
+            return;
+        }
+        if defaults {
+            let action = unsafe { read_palette(|p| p.command_defaults(Some(&tool.key))) };
+            if let Some(action) = action {
+                unsafe { action.run() }
+            }
+            return;
+        }
+        unsafe { PlanEdit::from_raw(app().prefs.get()) }
+            .ensure_object(c"lastChildTools")
+            .set_text(&rows.name, &tool.key);
+        let host = app().main.get();
+        if !host.is_null() {
+            unsafe {
+                SetTimer(host, 8, 300, None);
+                PostMessageW(host, 273, cmd as u64, 0);
+            }
+        }
+    }
+
+    /// # Safety
+    /// The sender lends the structure for the stated notification code
+    /// and a writable tooltip buffer of cchTextMax units when present.
+    unsafe fn notify(&self, hdr: tagNMHDR, lp: i64) {
+        if hdr.hwndFrom != self.list || self.owner.palette.updating.get() {
+            return;
+        }
+        let Some(rows) = self.rows() else { return };
+        match hdr.code as i32 {
+            -158 => {
+                let tip = unsafe { (lp as *const tagNMLVGETINFOTIPW).read_unaligned() };
+                if tip.pszText.is_null() || tip.cchTextMax <= 0 {
+                    return;
+                }
+                let name = unsafe {
+                    read_palette(|p| {
+                        rows.tip(
+                            ShortcutMap::new(p.library, p.prefs, shortcut_context()),
+                            tip.iItem,
+                        )
+                    })
+                };
+                let cap = tip.cchTextMax as usize;
+                let n = wide_content(&name).len().min(cap - 1);
+                unsafe {
+                    put_wide(tip.pszText, cap, &name[..n]);
+                }
+            }
+            -101 => {
+                let item = unsafe { (lp as *const tagNMLISTVIEW).read_unaligned() };
+                if item.iItem >= 0 && item.uNewState & 2 != 0 {
+                    unsafe { self.detail(&rows, item.iItem) }
+                }
+            }
+            -2 | -3 => {
+                let action = unsafe { (lp as *const tagNMITEMACTIVATE).read_unaligned() };
+                unsafe { self.activate(Some(action.iItem), hdr.code as i32 == -3) }
+            }
+            -4 => unsafe { self.activate(None, false) },
+            _ => {}
+        }
+    }
+}
+
+/// # Safety
+/// Called by the editor thread. A nested refresh gets one final pass
+/// using the latest data, without swapping an image list in mid-use.
+unsafe fn palette_update(b: *mut Browser) {
+    let Some(list) = PaletteList::capture(b) else {
+        return;
+    };
+    let pane = &list.owner.palette;
+    if pane.updating.get() {
+        pane.pending.set(true);
+        return;
+    }
+    let _guard = TemporaryCell::new(&pane.updating, true);
+    pane.pending.set(false);
+    unsafe { list.update() }
+    if pane.pending.replace(false) && list.live() {
+        unsafe { list.update() }
     }
 }
 
@@ -9560,9 +9789,9 @@ unsafe fn browser_choice(
         }
         FIT_TOOLS => return unsafe { palette_fit() },
         DEFAULT_TOOLS => {
-            let family = unsafe { palette_current() };
-            if !family.is_null() {
-                unsafe { toolbar_defaults(family, null_mut()) }
+            let request = unsafe { read_palette(|p| p.command_defaults(None)) };
+            if let Some(request) = request {
+                unsafe { request.run() }
             }
             return;
         }
@@ -11373,12 +11602,16 @@ unsafe extern "C" fn browser_proc(
         menu(b, pt, false);
         return 0i64;
     }
-    if !(*b).child_list.is_null()
-        && msg == 78u32
-        && (*(lp as *mut tagNMHDR)).hwndFrom == (*b).child_list
-    {
-        palette_notify(b, lp as *mut tagNMHDR);
-        return 0i64;
+    if !(*b).child_list.is_null() && msg == 78 && lp != 0 {
+        // SAFETY: WM_NOTIFY lends a header. Check the sending list
+        // before interpreting any notification-specific fields.
+        let header = unsafe { (lp as *const tagNMHDR).read_unaligned() };
+        if header.hwndFrom == (*b).child_list {
+            if let Some(list) = PaletteList::capture(b) {
+                unsafe { list.notify(header, lp) }
+            }
+            return 0;
+        }
     }
     if (*b).catalog.is_some() {
         let mut reply: i64 = 0i64;
@@ -12007,7 +12240,9 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
         && (*b).rows.is_some()
         && !changed0
         && !tools
-        && palette_current() == (*b).child_family
+        && owner.palette.rows.borrow().as_ref().is_some_and(|rows| {
+            read_palette(|p| p.style(p.current(PaletteContext::current())) == rows.style)
+        })
     {
         palette_update(b);
         return;
@@ -12211,18 +12446,9 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
                     && ((*m).wParam == 13u64 || (*m).wParam == 32u64)
                 {
                     if (((*m).lParam & ((1 << 30) as i64)) == 0) {
-                        palette_activate(
-                            b,
-                            (SendMessageW(
-                                (*m).hwnd,
-                                (4096 + 12) as u32,
-                                -1i32 as u64,
-                                (((((((1u64 & 65535u64) as u16) as u32)
-                                    | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                                    as i32) as u32) as i64),
-                            ) as i32),
-                            (ctrl as i32) != 0 || (shift as i32) != 0,
-                        );
+                        if let Some(list) = PaletteList::capture(b) {
+                            list.activate(None, ctrl || shift)
+                        }
                     }
                     return true;
                 }

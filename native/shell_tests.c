@@ -2156,6 +2156,17 @@ static int cancel_wall_defaults(HWND h) {
     inspector_page(h, L"Walls");
     return IDCANCEL;
 }
+static LRESULT CALLBACK change_palette_on_rebuild(HWND list, UINT msg, WPARAM wp, LPARAM lp,
+                                                 UINT_PTR token, DWORD_PTR data) {
+    if (msg == LVM_DELETEALLITEMS) {
+        CHECK(RemoveWindowSubclass(list, change_palette_on_rebuild, token));
+        *(bool *)data = true;
+        child_click(list, 0, false);
+        setstr(app.prefs, "paletteFamily", "family.cad");
+        browser_refresh(P_PALETTE, true);
+    }
+    return DefSubclassProc(list, msg, wp, lp);
+}
 static void palette_commands(void) {
     command(NEW_PLAN);
     command(BAR_PALETTE);
@@ -2176,6 +2187,24 @@ static void palette_commands(void) {
         .hdr = {list, 74, LVN_GETINFOTIPW}, .pszText = buf, .cchTextMax = COUNT(buf), .iItem = 0};
     SendMessageW(h, WM_NOTIFY, 74, (LPARAM)&tip);
     CHECK(wcsstr(buf, L"Straight Exterior Wall"));
+    wchar_t limited[5] = L"xxxx";
+    tip.cchTextMax = 3;
+    tip.pszText = limited;
+    SendMessageW(h, WM_NOTIFY, 74, (LPARAM)&tip);
+    CHECK(!wcscmp(limited, L"St") && limited[3] == L'x');
+    tip.iItem = -1;
+    SendMessageW(h, WM_NOTIFY, 74, (LPARAM)&tip);
+    CHECK(!limited[0] && limited[3] == L'x');
+    bool nested = false;
+    CHECK(SetWindowSubclass(list, change_palette_on_rebuild, 612, (DWORD_PTR)&nested));
+    choose_popup(list, L"Door");
+    CHECK(nested && is(app.prefs, "paletteFamily", "family.cad") && ListView_GetItemCount(list) == 14);
+    icons = ListView_GetImageList(list, LVSIL_NORMAL);
+    CHECK(icons && ImageList_GetImageCount(icons) == 14);
+    MSG stray;
+    CHECK(!PeekMessageW(&stray, app.main, WM_COMMAND, WM_COMMAND, PM_NOREMOVE));
+    choose_popup(list, L"Wall");
+    CHECK(ListView_GetItemCount(list) == 21);
     child_click(list, 1, false);
     posted_command(INTERIOR);
     CHECK(app.tool == INTERIOR && ListView_GetNextItem(list, -1, LVNI_SELECTED) == 1);

@@ -1155,18 +1155,28 @@ unsafe fn run_toolbar(cmd: i32) {
     }
 }
 
-unsafe fn enabled(cmd: i32) -> bool {
-    if cmd == 0 {
-        return false;
+fn menu_state(cmd: i32) -> Option<u32> {
+    if !editor_available() || cmd < 0 {
+        return None;
     }
-    let state: u32 = GetMenuState(GetMenu(app().main.get()), cmd as u32, 0u32);
-    if state != (-1i32 as u32) && (state & ((1 | 2) as u32)) != 0 {
-        return false;
+    let owner = app().main.get();
+    if owner.is_null() {
+        return None;
     }
-    return true;
+    // SAFETY: query a menu on its owning thread. Both calls take only
+    // Windows handles and scalar values. A missing entry returns -1.
+    let state = unsafe { GetMenuState(GetMenu(owner), cmd as u32, 0) };
+    (state != u32::MAX).then_some(state)
 }
 
-unsafe fn checked(cmd: i32) -> bool {
+fn enabled(cmd: i32) -> bool {
+    editor_available() && cmd != 0 && menu_state(cmd).is_none_or(|state| state & 3 == 0)
+}
+
+fn checked(cmd: i32) -> bool {
+    if !editor_available() {
+        return false;
+    }
     if cmd == LAYER_PAINT || cmd == LAYER_PICK || cmd == ZOOM_REGION || cmd == PAN_TOOL {
         return app().edit_mode.get() == cmd;
     }
@@ -1185,8 +1195,7 @@ unsafe fn checked(cmd: i32) -> bool {
     if cmd >= SELECT_TOOL && cmd < END_TOOLS {
         return app().variant.get() == 0 && cmd == app().tool.get();
     }
-    let state: u32 = GetMenuState(GetMenu(app().main.get()), cmd as u32, 0u32);
-    return state != (-1i32 as u32) && (state & 8u32) != 0;
+    menu_state(cmd).is_some_and(|s| s & 8 != 0)
 }
 
 // Resolve all document and catalog keys before dispatching the command.
@@ -1272,22 +1281,38 @@ pub unsafe extern "C" fn toolbar_defaults(f: *mut Json, child: *mut i8) {
     if !editor_available() {
         return;
     }
-    let family = PlanRef::from_raw(f);
-    let library = PlanRef::from_raw(scene_library().data);
-    let child = if child.is_null() {
-        active_child(
-            family,
-            library,
-            PlanRef::from_raw(app().prefs.get()),
-            active_tool(),
-        )
-    } else {
-        CStr::from_ptr(child)
-    };
-    dispatch_defaults(default_for(family, library, child, shaped_stair()));
+    let child = (!child.is_null()).then(|| unsafe { CStr::from_ptr(child) });
+    let request = family_defaults(
+        unsafe { PlanRef::from_raw(f) },
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        unsafe { PlanRef::from_raw(app().prefs.get()) },
+        child,
+    );
+    unsafe { request.run() }
 }
 
-fn toolbar_command(library: PlanRef<'_>, key: &CStr) -> i32 {
+pub(crate) struct FamilyDefaults(ToolbarDefault);
+
+pub(crate) fn family_defaults(
+    family: PlanRef<'_>,
+    library: PlanRef<'_>,
+    prefs: PlanRef<'_>,
+    child: Option<&CStr>,
+) -> FamilyDefaults {
+    let key = child.unwrap_or_else(|| active_child(family, library, prefs, active_tool()));
+    FamilyDefaults(default_for(family, library, key, shaped_stair()))
+}
+
+impl FamilyDefaults {
+    /// # Safety
+    /// Run only on the editor thread after ending local reads of the
+    /// family and preferences. Opening defaults can enter a modal dialog.
+    pub(crate) unsafe fn run(self) {
+        unsafe { dispatch_defaults(self.0) }
+    }
+}
+
+pub(crate) fn toolbar_command(library: PlanRef<'_>, key: &CStr) -> i32 {
     match key.to_bytes() {
         b"interior.library" => DOCK_FIRST + P_BROWSER,
         b"cameras.panel" => DOCK_FIRST + P_PROJECT,
@@ -1329,7 +1354,7 @@ fn active_tool() -> i32 {
     }
 }
 
-fn full_label(keys: ShortcutMap<'_>, key: &CStr, hotkey: bool) -> [u16; 512] {
+pub(crate) fn full_label(keys: ShortcutMap<'_>, key: &CStr, hotkey: bool) -> [u16; 512] {
     let actions = keys.library.field(c"actions");
     let a = actions.find_id(key);
     let mut name = a.text(c"toolbar");
@@ -1352,6 +1377,10 @@ fn full_label(keys: ShortcutMap<'_>, key: &CStr, hotkey: bool) -> [u16; 512] {
     let mut label = [0; 512];
     write_wide(&mut label, &line);
     label
+}
+
+pub(crate) fn child_status(cmd: i32) -> (i32, bool) {
+    (if enabled(cmd) { cmd } else { 0 }, checked(cmd))
 }
 
 /// # Safety
@@ -2820,7 +2849,7 @@ unsafe fn update_button(bars: &Toolbars, index: usize, mut button: ToolButton) {
         return;
     }
     slot.replace(button.clone());
-    let state = 4 * i32::from(unsafe { enabled(cmd) }) | i32::from(unsafe { checked(cmd) });
+    let state = 4 * i32::from(enabled(cmd)) | i32::from(checked(cmd));
     if !current() {
         return;
     }
