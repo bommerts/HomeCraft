@@ -609,7 +609,11 @@ unsigned 16-bit triples of vertex indices and a material slot per face. */
 
 unsafe fn model(s: *mut Scene, o: *mut Json, w: *mut Json, base: f64) {
     if w.is_null() && !cabinet_type(o).is_null() {
-        cabinet_model(s, o, base);
+        // SAFETY: the active model pass keeps the scene, library and
+        // material owner (or its proxy) live through emission.
+        let mut out = unsafe { SceneOutput::bind(s, o) };
+        let cab = CabinetUnit::read(unsafe { SurfaceLookup::active((*s).plan) }, out.owner());
+        draw_casework(&mut out, cab, base);
         return;
     }
     if w.is_null() && (item_mesh(s, o, base) as i32) != 0 {
@@ -1882,6 +1886,57 @@ mod output {
                     layer.as_ptr().cast_mut(),
                 )
             }
+        }
+
+        /// The room influences material selection and section output. The
+        /// previous value must survive nested draws and early returns.
+        pub(crate) fn with_room_at<R>(&mut self, at: V, draw: impl FnOnce(&mut Self) -> R) -> R {
+            struct Restore {
+                scene: std::ptr::NonNull<Scene>,
+                room: i32,
+            }
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    // SAFETY: this private guard stays inside its bound pass.
+                    unsafe {
+                        (*self.scene.as_ptr()).room = self.room;
+                    }
+                }
+            }
+            let ptr = self.scene.as_ptr();
+            // SAFETY: bind keeps the graph alive. Never hold a reference
+            // into the scene across a call to the triangle sink.
+            let (faces, room) = unsafe { ((*ptr).faces, (*ptr).room) };
+            let _restore = Restore {
+                scene: self.scene,
+                room,
+            };
+            if !faces.is_null() {
+                let index = unsafe { FaceView::from_raw(faces) }.room_at(at);
+                unsafe {
+                    (*ptr).room = index;
+                }
+            }
+            draw(self)
+        }
+
+        pub(crate) fn solid(
+            &mut self,
+            ring: &[V],
+            lo: f64,
+            hi: f64,
+            color: u32,
+            cuts: PlanRef<'_>,
+        ) {
+            if !(3..=8192).contains(&ring.len()) || hi <= lo {
+                return;
+            }
+            self.sheet(
+                &SheetProfile::new(ring).openings(cuts.children()),
+                hi,
+                hi - lo,
+                color,
+            );
         }
 
         pub(crate) fn material(&mut self, slot: &'static std::ffi::CStr, fallback: u32) -> u32 {
@@ -7851,6 +7906,23 @@ mod geometry_tests {
 
     fn xyzs<const N: usize>(q: [V3; N]) -> [(f64, f64, f64); N] {
         q.map(|p| (p.x, p.y, p.z))
+    }
+
+    #[test]
+    fn room_scopes_restore_the_scene_after_nested_exit() {
+        let mut faces = Faces::default();
+        let mut scene = Scene {
+            room: 5,
+            faces: &mut faces,
+            ..Default::default()
+        };
+        // SAFETY: no callback is made. Both records stay in this scope.
+        let mut output = unsafe { SceneOutput::local(&mut scene, null_mut()) };
+        let value = output.with_room_at(V::default(), |out| {
+            out.with_room_at(V::default(), |_| None::<i32>)
+        });
+        assert!(value.is_none());
+        assert_eq!(scene.room, 5);
     }
 
     #[test]
