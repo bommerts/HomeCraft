@@ -976,9 +976,39 @@ pub(crate) unsafe fn with_schedule_cache<R>(
 }
 
 /// # Safety
-/// The active drawing, preferences and catalog must stay readable. Do
-/// not dispatch messages or access the cache again in the operation.
-pub(crate) unsafe fn with_placed_table<R>(
+/// Only the editor thread may take the current document's cache. End
+/// any previous native borrows first. The operation may draw or write
+/// the table, but may not keep references to its contents.
+unsafe fn with_drawing_cache<R>(paint: impl for<'a> FnOnce(PlanEdit<'a>) -> R) -> R {
+    let Some(mark) = DrawingMark::capture() else {
+        return paint(PlanEdit::missing());
+    };
+    let editor = app();
+    let raw = editor.doc.get().schedule_cache;
+    editor.doc.update(|mut doc| {
+        doc.schedule_cache = null_mut();
+        doc
+    });
+    // SAFETY: the document just transferred its sole ownership. Nested
+    // painting and invalidation can only reach a new, separate cache.
+    let mut owned =
+        unsafe { json::Owned::take_root(raw) }.unwrap_or_else(json::Owned::empty_object);
+    let result = paint(owned.edit());
+    if mark.current() && editor.doc.get().schedule_cache.is_null() {
+        editor.doc.update(|mut doc| {
+            doc.schedule_cache = owned.into_raw();
+            doc
+        });
+    }
+    result
+}
+
+/// # Safety
+/// The active drawing, preferences and catalog must stay readable until
+/// the table is complete. The operation receives an exclusive cache entry
+/// while the cache is either detached for drawing or borrowed for a query.
+unsafe fn load_table<R>(
+    mut cache: PlanEdit<'_>,
     drawing: PlanRef<'_>,
     item: PlanRef<'_>,
     operation: impl for<'a> FnOnce(PlanEdit<'a>) -> R,
@@ -993,17 +1023,28 @@ pub(crate) unsafe fn with_placed_table<R>(
     }
     let sum = sum_openings(unsafe { PlanRef::from_raw(app().prefs.get()) });
     let code = content_signature(drawing, item, spec, sum);
-    // SAFETY: the builder depends only on the drawing and catalog. The
-    // operation finishes before another table can be requested.
-    unsafe {
-        with_schedule_cache(|mut cache| {
-            let mut tables = cache.require_array(c"tables");
-            let table = cache_table(&mut tables, key, &code, || {
-                current_table(drawing, key, spec, item.flag(c"sumSimilar"))
-            });
-            operation(table)
-        })
+    let mut tables = cache.require_array(c"tables");
+    let table = cache_table(&mut tables, key, &code, || {
+        // SAFETY: row generation is synchronous and uses only the active
+        // drawing, the catalog and the editor preferences.
+        unsafe { current_table(drawing, key, spec, item.flag(c"sumSimilar")) }
+    });
+    operation(table)
+}
+
+/// # Safety
+/// The active drawing, preferences and catalog must stay readable. Do
+/// not dispatch messages or access the cache again in the operation.
+pub(crate) unsafe fn with_placed_table<R>(
+    drawing: PlanRef<'_>,
+    item: PlanRef<'_>,
+    operation: impl for<'a> FnOnce(PlanEdit<'a>) -> R,
+) -> R {
+    if !on_editor_thread() || drawing.is_null() || drawing.as_ptr() != plan() {
+        return operation(PlanEdit::missing());
     }
+    // SAFETY: this measurement or copy finishes before the next lookup.
+    unsafe { with_schedule_cache(|cache| load_table(cache, drawing, item, operation)) }
 }
 
 /// # Safety
@@ -1647,6 +1688,57 @@ impl GridBlock<'_> {
     }
 }
 
+/// Layout and data for one output pass. The table belongs to a detached
+/// cache and all placement coordinates are copied before painting.
+pub(crate) struct PlanSchedule<'a> {
+    table: PlanRef<'a>,
+    grid: Grid,
+    at: V,
+}
+
+impl PlanSchedule<'_> {
+    pub(crate) fn corners(&self) -> [V; 4] {
+        let at = self.at;
+        let end = add(at, self.grid.extent());
+        [at, v(end.x, at.y), end, v(at.x, end.y)]
+    }
+
+    pub(crate) fn paint(&self, dc: &mut SavedDc, rect: tagRECT, ink: u32) {
+        if dc.visible(rect) {
+            draw_table(dc, rect, self.table, &self.grid, ink);
+        }
+    }
+
+    pub(crate) fn export(self, writer: &mut DxfWriter, ink: u32) {
+        write_schedule_rows(writer, self.table, self.at, ink, self.grid);
+    }
+}
+
+/// # Safety
+/// This thread owns the drawing, scene and schedule cache for the plan
+/// pass. The output closure only gets the measured, privately held table.
+pub(crate) unsafe fn render_plan_schedule(
+    drawing: PlanRef<'_>,
+    item: PlanRef<'_>,
+    output: impl for<'a> FnOnce(PlanSchedule<'a>),
+) {
+    // SAFETY: the exclusive cache is returned after the output finishes
+    // only if the current document still owns this revision.
+    unsafe {
+        with_drawing_cache(|cache| {
+            load_table(cache, drawing, item, |mut table| {
+                let grid = table_grid(&mut table, item, false);
+                let at = item.point(c"at");
+                output(PlanSchedule {
+                    table: table.view(),
+                    grid,
+                    at,
+                });
+            })
+        });
+    }
+}
+
 /// # Safety
 /// Lend an exclusive writer and schedule table for the column width cache.
 /// The placed schedule is readable throughout the call.
@@ -1657,11 +1749,10 @@ pub unsafe extern "C" fn schedule_dxf(w: *mut DxfWriter, t: *mut Json, o: *mut J
     };
     let g = unsafe { table_grid(&mut PlanEdit::from_raw(t), PlanRef::from_raw(o), false) };
     let (table, object) = unsafe { (PlanRef::from_raw(t), PlanRef::from_raw(o)) };
-    write_schedule_rows(writer, table, object, ink, g);
+    write_schedule_rows(writer, table, object.point(c"at"), ink, g);
 }
 
-fn write_schedule_rows(w: &mut DxfWriter, t: PlanRef<'_>, o: PlanRef<'_>, ink: u32, g: Grid) {
-    let origin = o.point(c"at");
+fn write_schedule_rows(w: &mut DxfWriter, t: PlanRef<'_>, origin: V, ink: u32, g: Grid) {
     let caption = |w: &mut DxfWriter, p: V, s: &CStr, size: f64, align: u32| {
         w.caption(p, s, size, 0., ink, align, 1)
     };
@@ -3453,6 +3544,57 @@ pub unsafe extern "C" fn open_schedule_key(key: *mut i8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_paint_keeps_both_tables_alive_and_keeps_the_newer_cache() {
+        with_test_editor(|| {
+            let mut model = json::Owned::empty_object();
+            // SAFETY: the test owns its thread-local drawing. Each paint
+            // gets a different tree. TrialDrawing frees the remaining one.
+            unsafe {
+                let _trial = TrialDrawing::install(model.edit());
+                with_drawing_cache(|mut t| t.set_text(c"mark", c"first"));
+                let first = app().doc.get().schedule_cache;
+                assert!(!first.is_null());
+                with_drawing_cache(|mut held| {
+                    assert_eq!(held.as_mut_ptr(), first);
+                    assert!(app().doc.get().schedule_cache.is_null());
+                    with_drawing_cache(|mut nested| nested.set_text(c"mark", c"second"));
+                    assert!(held.view().is(c"mark", c"first"));
+                    assert_ne!(app().doc.get().schedule_cache, first);
+                });
+                with_drawing_cache(|held| assert!(held.view().is(c"mark", c"second")));
+            }
+        });
+    }
+
+    #[test]
+    fn stale_or_interrupted_paint_does_not_restore_the_old_cache() {
+        with_test_editor(|| {
+            let mut model = json::Owned::empty_object();
+            // SAFETY: the trial owns all cache roots and no raw cache
+            // borrow overlaps the revision change or the interrupted paint.
+            unsafe {
+                let _trial = TrialDrawing::install(model.edit());
+                with_drawing_cache(|mut cache| {
+                    cache.set_text(c"mark", c"old");
+                    app().doc.update(|mut doc| {
+                        doc.revision = doc.revision.wrapping_add(1);
+                        doc
+                    });
+                });
+                assert!(app().doc.get().schedule_cache.is_null());
+                let exit = std::panic::catch_unwind(|| {
+                    with_drawing_cache(|mut cache| {
+                        cache.set_text(c"mark", c"discard");
+                        panic!("cancel painting")
+                    });
+                });
+                assert!(exit.is_err());
+                assert!(app().doc.get().schedule_cache.is_null());
+            }
+        });
+    }
 
     #[test]
     fn cached_tables_reuse_exact_inputs_and_evict_older_settings() {

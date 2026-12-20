@@ -3490,6 +3490,39 @@ mod canvas {
             }
         }
 
+        pub(super) fn schedule(&mut self, table: PlanSchedule<'_>) {
+            const INK: u32 = 0x262a2b;
+            let corners = table.corners();
+            self.closed(&corners, INK, 0xffffff, 1);
+            if let Some(writer) = self.writer() {
+                table.export(writer, INK);
+            } else if self.on_dc() && !self.measuring() {
+                let ink = if self.selected() {
+                    PALETTE.get().line
+                } else if app().monochrome.get() {
+                    0
+                } else {
+                    INK
+                };
+                let a = pixel(corners[0]);
+                let b = pixel(corners[2]);
+                // SAFETY: this canvas owns the live destination until the
+                // pass finishes. A separate saved level scopes the clip.
+                if let Some(mut saved) = unsafe { SavedDc::save(self.0.dc) } {
+                    table.paint(
+                        &mut saved,
+                        tagRECT {
+                            left: a.x,
+                            top: a.y,
+                            right: b.x,
+                            bottom: b.y,
+                        },
+                        ink,
+                    );
+                }
+            }
+        }
+
         pub(super) fn connection(&mut self, points: &[V], ink: u32, style: i32) {
             if let Some(writer) = self.writer() {
                 writer.path(points, false, ink, u32::MAX, 1., style);
@@ -10153,72 +10186,21 @@ unsafe fn opening_labels(d: *mut Draw, p: *mut Json, ops: *mut Json) {
     (*d).spans[3] = (*d).obstacles.len() as i32;
 }
 
-unsafe fn plan_tables(d: *mut Draw, p: *mut Json) {
-    let a: *mut Json = get(p, c"planSchedules".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(a) {
-            {
-                let o: *mut Json = at(a, i);
-                if !here(o) || !object_visible(p, o, c"schedules".as_ptr().cast_mut(), false) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                owner(d, o);
-                let t: *mut Json = schedule_content(p, o);
-                let pos: V = pt(o, c"at".as_ptr().cast_mut());
-                let end: V = add(pos, schedule_dimensions(t, o, false));
-                let mut q: [V; 4] = [pos, v(end.x, pos.y), end, v(pos.x, end.y)];
-                path(
-                    d,
-                    &q,
-                    true,
-                    ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                        | ((38u8 as u32) << 16)),
-                    ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                        | ((255u8 as u32) << 16)),
-                    1,
-                );
-                if !(*d).writer.is_null() {
-                    schedule_dxf(
-                        (*d).writer,
-                        t,
-                        o,
-                        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                            | ((38u8 as u32) << 16)),
-                    );
-                } else if !(*d).dc.is_null() && !(*d).measuring {
-                    let a0: tagPOINT = pixel(pos);
-                    let b: tagPOINT = pixel(end);
-                    schedule_draw(
-                        (*d).dc,
-                        tagRECT {
-                            left: a0.x,
-                            top: a0.y,
-                            right: b.x,
-                            bottom: b.y,
-                        },
-                        t,
-                        o,
-                        (if ((*d).selected as i32) != 0 {
-                            PALETTE.get().line
-                        } else {
-                            (if (app().monochrome.get() as i32) != 0 {
-                                ((((0u8 as i32) | (((0u8 as u16) as i32) << 8)) as u32)
-                                    | ((0u8 as u32) << 16))
-                            } else {
-                                ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                                    | ((38u8 as u32) << 16))
-                            })
-                        }),
-                        false,
-                    );
-                }
-            }
-            i += 1;
+/// # Safety
+/// The editor owns this pass, including any hit records, DC or DXF
+/// writer. The active plan stays readable until the pass finishes.
+unsafe fn plan_tables(draw: &mut Draw, drawing: PlanRef<'_>) {
+    let floor = drawing.field(c"levels").at(app().level.get()).id();
+    for item in drawing.field(c"planSchedules").children() {
+        if !item.is(c"levelId", floor)
+            || !item_visible(drawing, c"planSchedules", item, c"schedules", false)
+        {
+            continue;
         }
+        // SAFETY: only a real schedule in the active plan can own a hit.
+        // The table cache is held privately during painting and export.
+        let mut canvas = unsafe { PlanCanvas::for_owner(draw, item, None) };
+        unsafe { render_plan_schedule(drawing, item, |table| canvas.schedule(table)) };
     }
 }
 
@@ -11021,7 +11003,7 @@ unsafe fn draw_all(d: *mut Draw) {
     (*d).obstacles = Vec::new();
     (*d).has_roof = false;
     (*d).spans.fill(0);
-    plan_tables(d, p);
+    plan_tables(&mut *d, PlanRef::from_raw(p));
     camera_plan(&mut *d);
     solar_plan(d, false);
     (*d).switches = None;
