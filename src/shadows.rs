@@ -79,6 +79,13 @@ impl Grid {
         self.width * self.height
     }
 
+    /// The same, or None for sizes that `covering` never makes.
+    fn checked_cells(self) -> Option<usize> {
+        let cells = self.width.checked_mul(self.height)?;
+        let usable = cells > 0 && cells <= CELL_LIMIT as usize;
+        (usable && self.cell.is_finite() && self.cell > 0.).then_some(cells)
+    }
+
     /// Position in cells, with cell centers at one half.
     fn locate(self, p: V) -> V {
         mul(sub(p, self.origin), 1.0 / self.cell)
@@ -157,11 +164,16 @@ struct HeightMap<'a> {
 }
 
 impl<'a> HeightMap<'a> {
+    /// None unless the heights fill the grid exactly.
+    fn new(sun: Sun, grid: Grid, heights: &'a [f32]) -> Option<Self> {
+        (grid.checked_cells()? == heights.len()).then_some(HeightMap { sun, grid, heights })
+    }
+
     /// # Safety
     /// `m` must be a map whose `height_map` is null or holds
     /// `width * height` heights, unchanged for `'a`.
     unsafe fn from_raw(m: &'a SunMap) -> Option<Self> {
-        if m.height_map.is_null() {
+        if m.height_map.is_null() || !m.height_map.is_aligned() {
             return None;
         }
         let grid = Grid {
@@ -170,23 +182,15 @@ impl<'a> HeightMap<'a> {
             width: usize::try_from(m.width).ok()?,
             height: usize::try_from(m.height).ok()?,
         };
-        let len = grid.width.checked_mul(grid.height)?;
-        if len == 0
-            || len > CELL_LIMIT as usize
-            || !grid.cell.is_finite()
-            || grid.cell <= 0.
-            || !m.height_map.is_aligned()
-        {
-            return None;
-        }
-        Some(HeightMap {
-            sun: Sun {
-                offset: m.offset,
-                grade: m.grade,
-            },
-            grid,
-            heights: core::slice::from_raw_parts(m.height_map, len),
-        })
+        let cells = grid.checked_cells()?;
+        // SAFETY: the pointer is aligned and not null. The caller provides a
+        // height for each cell of these dimensions.
+        let heights = unsafe { core::slice::from_raw_parts(m.height_map, cells) };
+        let sun = Sun {
+            offset: m.offset,
+            grade: m.grade,
+        };
+        Self::new(sun, grid, heights)
     }
 
     /// Shadowed cells, with the inside of narrow gaps filled.
@@ -351,29 +355,74 @@ fn simplify_loop(ring: &mut Vec<V>, tolerance: f64) {
 
 extern "C" fn ignore_glass(_: *mut c_void, _: V3, _: V3, _: V3, _: u32) {}
 
+/// # Safety
+/// `data` must be the visitor that `Casters::each` registered with this callback.
 unsafe extern "C" fn send_face<F: FnMut([V3; 3])>(data: *mut c_void, a: V3, b: V3, c: V3, _: u32) {
-    // SAFETY: each_face provides a live, local visitor for the duration
-    // of this traversal. A nested callback cannot borrow it twice.
-    let visitor = unsafe { &*data.cast::<std::cell::RefCell<F>>() };
+    // SAFETY: the visitor outlives the pass that calls this, and everyone
+    // reaches it through a shared reference.
+    let visitor = unsafe { &*data.cast_const().cast::<std::cell::RefCell<F>>() };
+    // A face sent while the visitor is still running is left out.
     if let Ok(mut visit) = visitor.try_borrow_mut() {
         visit([a, b, c]);
     }
 }
 
-/// Build the view and pass each solid face to `visit`.
-///
-/// # Safety
-/// The scene and camera must be valid for build_view. It must call the
-/// visitor synchronously on this thread and never retain its address.
-unsafe fn each_face<F: FnMut([V3; 3])>(scene: &mut Scene, camera: *mut Json, visit: F) {
-    let visitor = std::cell::RefCell::new(visit);
-    scene.triangle = Triangle::new(send_face::<F>);
-    scene.user = std::ptr::from_ref(&visitor).cast_mut().cast();
-    unsafe {
-        build_view(scene, camera);
+type DrawScene = unsafe extern "C" fn(*mut Scene);
+
+/// Everything that blocks the sun. The record here never holds a visitor. Each
+/// pass copies it, so no exit can leave a pointer to a visitor behind.
+struct Casters<'a> {
+    scene: Scene,
+    camera: PlanRef<'a>,
+    draw: DrawScene,
+}
+
+impl<'a> Casters<'a> {
+    /// # Safety
+    /// The drawing, camera and library must satisfy `draw`, and neither they nor
+    /// anything they refer to may change for `'a`. `draw` must satisfy
+    /// slice_model and keep no pointer from the scene it is given.
+    unsafe fn bind(
+        library: Library,
+        drawing: PlanRef<'a>,
+        camera: PlanRef<'a>,
+        ceilings: bool,
+        draw: DrawScene,
+    ) -> Self {
+        let mut scene = Scene {
+            lib: library,
+            plan: drawing.as_ptr().cast_mut(),
+            ceilings,
+            glass: Triangle::new(ignore_glass),
+            skip_terrain: true,
+            ..Default::default()
+        };
+        if !camera.field(c"position").is_null() {
+            scene.camera = camera_plan_point(camera, c"position");
+            scene.camera_known = true;
+        }
+        Self {
+            scene,
+            camera,
+            draw,
+        }
     }
-    scene.triangle = Triangle::default();
-    scene.user = null_mut();
+
+    /// Pass each solid face to `visit`, in drawing order.
+    fn each<F: FnMut([V3; 3])>(&self, visit: F) {
+        let visitor = std::cell::RefCell::new(visit);
+        let mut pass = Scene {
+            triangle: Triangle::new(send_face::<F>),
+            user: std::ptr::from_ref(&visitor).cast_mut().cast(),
+            ..self.scene
+        };
+        // SAFETY: `bind` covers the trees and the library. This pass has a record
+        // of its own, whose context matches its callback. Both outlive the call,
+        // which keeps neither.
+        unsafe {
+            slice_model(&raw mut pass, self.camera.as_ptr().cast_mut(), self.draw);
+        }
+    }
 }
 
 /// Rust consumers own the storage while sampling a map or tracing its outline.
@@ -385,12 +434,32 @@ pub(crate) struct ShadowMap {
 }
 
 impl ShadowMap {
+    /// Measure the shadow, then draw the same faces into a map that covers it.
+    fn cast(sun: Sun, casters: &Casters<'_>, plan_only: bool) -> Self {
+        let mut bounds = Bounds::default();
+        casters.each(|face| {
+            for q in sun.project_face(face).into_iter().flatten() {
+                grow(&mut bounds, q);
+            }
+        });
+        if !bounds.valid {
+            return Self {
+                sun,
+                ..Default::default()
+            };
+        }
+        let grid = Grid::covering(&bounds, plan_only);
+        let mut heights = vec![f32::MIN; grid.cells()];
+        casters.each(|face| draw_face(sun, grid, &mut heights, face));
+        Self {
+            sun,
+            grid: Some(grid),
+            heights,
+        }
+    }
+
     fn view(&self) -> Option<HeightMap<'_>> {
-        Some(HeightMap {
-            sun: self.sun,
-            grid: self.grid?,
-            heights: &self.heights,
-        })
+        HeightMap::new(self.sun, self.grid?, &self.heights)
     }
 
     pub(crate) fn shade(&self) -> SunShade<'_> {
@@ -422,59 +491,48 @@ impl ShadowMap {
     }
 }
 
+/// The editor thread has a scene library, and so does a render worker that is
+/// drawing its own copy. No other thread can walk a scene.
+fn scene_access() -> bool {
+    editor_available() || rendering_copy()
+}
+
+/// None when the sun is too low for a useful map.
+fn sun_over(drawing: PlanRef<'_>, direction: V3, plan_only: bool) -> Option<Sun> {
+    let lowest = if plan_only { 3.0 } else { 1.0 };
+    if direction.y <= sin((lowest * std::f64::consts::PI) / 180.0) {
+        return None;
+    }
+    Some(Sun {
+        offset: v(direction.x / direction.y, direction.z / direction.y),
+        grade: site_grade(drawing),
+    })
+}
+
+/// Needs `scene_access`.
+///
 /// # Safety
-/// The drawing and camera (if present) must remain live for both scene visits.
+/// The drawing must satisfy scene_build. It, the camera and the scene library
+/// must stay live and unchanged until this returns.
 pub(crate) unsafe fn build_shadow_map(
-    p: *mut Json,
-    camera: *mut Json,
+    drawing: PlanRef<'_>,
+    camera: PlanRef<'_>,
     direction: V3,
     plan_only: bool,
 ) -> ShadowMap {
-    let lowest = if plan_only { 3.0 } else { 1.0 };
-    if direction.y <= sin((lowest * std::f64::consts::PI) / 180.0) {
+    let Some(sun) = sun_over(drawing, direction, plan_only) else {
         return ShadowMap::default();
-    }
-    let sun = Sun {
-        offset: v(direction.x / direction.y, direction.z / direction.y),
-        grade: site_grade(unsafe { PlanRef::from_raw(p) }),
     };
-    let view = unsafe { PlanRef::from_raw(camera) };
-    let mut scene = Scene {
-        lib: scene_library(),
-        plan: p,
-        ceilings: !plan_only && view.is(c"view", c"camera"),
-        glass: Triangle::new(ignore_glass),
-        skip_terrain: true,
-        ..Default::default()
-    };
-    if !view.field(c"position").is_null() {
-        scene.camera = camera_plan_point(view, c"position");
-        scene.camera_known = true;
-    }
-    let mut bounds = Bounds::default();
-    each_face(&mut scene, camera, |face| {
-        for q in sun.project_face(face).into_iter().flatten() {
-            grow(&mut bounds, q);
-        }
-    });
-    if !bounds.valid {
-        return ShadowMap {
-            sun,
-            ..Default::default()
-        };
-    }
-    let grid = Grid::covering(&bounds, plan_only);
-    let mut heights = vec![f32::MIN; grid.cells()];
-    each_face(&mut scene, camera, |face| {
-        draw_face(sun, grid, &mut heights, face)
-    });
-    ShadowMap {
-        sun,
-        grid: Some(grid),
-        heights,
-    }
+    let ceilings = !plan_only && camera.is(c"view", c"camera");
+    // SAFETY: the caller keeps all three live and unchanged. scene_build calls
+    // back only during the pass, and keeps no pointer from its scene.
+    let casters = unsafe { Casters::bind(scene_library(), drawing, camera, ceilings, scene_build) };
+    ShadowMap::cast(sun, &casters, plan_only)
 }
 
+/// Returns false with an empty map if there is no shadow, or on a thread that is
+/// neither the editor's nor a render worker's.
+///
 /// # Safety
 /// The plan must be live, the camera live or null, and the output writable.
 /// This overwrites the output without releasing an older allocation.
@@ -489,7 +547,22 @@ pub unsafe extern "C" fn sun_map(
     if out.is_null() {
         return false;
     }
-    let result = unsafe { build_shadow_map(p, camera, direction, plan_only) }.into_native();
+    if !scene_access() {
+        // SAFETY: the output is writable.
+        unsafe { out.write(SunMap::default()) };
+        return false;
+    }
+    // SAFETY: the caller keeps both trees live, and nothing edits them here.
+    let map = unsafe {
+        build_shadow_map(
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(camera),
+            direction,
+            plan_only,
+        )
+    };
+    let result = map.into_native();
+    // SAFETY: the output is writable, and no view of either tree remains.
     unsafe {
         out.write(result);
     }
@@ -500,8 +573,11 @@ pub unsafe extern "C" fn sun_map(
 /// `m` must be a map from `sun_map` or an empty one.
 #[no_mangle]
 pub unsafe extern "C" fn sun_map_drop(m: *mut SunMap) {
+    // SAFETY: the caller lends its map for this call.
     if let Some(map) = unsafe { m.as_mut() } {
         let previous = std::mem::take(map);
+        // SAFETY: the heights are null or a CRT block from `into_native`. The
+        // record no longer refers to them.
         unsafe {
             free(previous.height_map.cast());
         }
@@ -517,13 +593,6 @@ pub(crate) struct SunShade<'a> {
 }
 
 impl<'a> SunShade<'a> {
-    /// # Safety
-    /// The height buffer must be absent or initialized for the map dimensions
-    /// and remain allocated and unchanged for the whole borrow.
-    pub(crate) unsafe fn new(source: &'a SunMap) -> Self {
-        Self::from_map(unsafe { HeightMap::from_raw(source) })
-    }
-
     fn from_map(map: Option<HeightMap<'a>>) -> Self {
         let cell = map.map_or(1., |view| view.grid.cell);
         Self {
@@ -568,8 +637,9 @@ impl<'a> SunShade<'a> {
 /// `m` must be null or a map from `sun_map` that nothing is changing.
 #[no_mangle]
 pub unsafe extern "C" fn sun_visibility(m: *mut SunMap, point: V3) -> f64 {
-    m.as_ref()
-        .map_or(1.0, |source| SunShade::new(source).visibility(point))
+    // SAFETY: the caller keeps the map and its heights unchanged for this call.
+    let map = unsafe { m.as_ref().and_then(|map| HeightMap::from_raw(map)) };
+    SunShade::from_map(map).visibility(point)
 }
 
 fn ring_list(rings: Vec<Vec<V>>) -> json::Owned {
@@ -598,15 +668,15 @@ impl ShadowSource {
     pub(crate) fn key(&self) -> &std::ffi::CStr {
         &self.key
     }
+    /// None when the outline is too detailed to save.
+    ///
     /// # Safety
-    /// The drawing and scene resources must remain live through the two
-    /// synchronous passes. No angle references are retained for the draw.
-    unsafe fn project(&self, p: *mut Json) -> Option<Vec<Vec<V>>> {
-        let map = unsafe { build_shadow_map(p, null_mut(), self.direction, true) };
-        match map.view() {
-            None => Some(Vec::new()),
-            Some(view) => view.outlines(),
-        }
+    /// As for `build_shadow_map`. This keeps no reference to the angle.
+    unsafe fn project(&self, drawing: PlanRef<'_>) -> Option<Vec<Vec<V>>> {
+        // SAFETY: forwarded from the caller.
+        let map = unsafe { build_shadow_map(drawing, PlanRef::empty(), self.direction, true) };
+        map.view()
+            .map_or_else(|| Some(Vec::new()), |view| view.outlines())
     }
     /// # Safety
     /// The editor lends its live scene exclusively for the projection.
@@ -615,7 +685,9 @@ impl ShadowSource {
             return None;
         }
         let rings = if make {
-            Some(unsafe { self.project(p) }?)
+            // SAFETY: the editor lends the scene, so nothing changes it while
+            // this view exists.
+            Some(unsafe { self.project(PlanRef::from_raw(p)) }?)
         } else {
             None
         };
@@ -665,23 +737,37 @@ impl ShadowChange {
     }
 }
 
+/// Null if the outline is too detailed to save, or on a thread that is neither
+/// the editor's nor a render worker's.
+///
 /// # Safety
 /// Borrow a live scene and an optional angle. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn shadow_loops(p: *mut Json, angle: *mut Json) -> *mut Json {
-    let source = ShadowSource::read(unsafe { PlanRef::from_raw(p) }, unsafe {
-        PlanRef::from_raw(angle)
-    });
-    unsafe { source.project(p) }
+    if !scene_access() {
+        return null_mut();
+    }
+    // SAFETY: the caller lends both trees, and nothing edits them here.
+    let rings = unsafe {
+        let drawing = PlanRef::from_raw(p);
+        ShadowSource::read(drawing, PlanRef::from_raw(angle)).project(drawing)
+    };
+    rings
         .map(ring_list)
         .map_or(null_mut(), json::Owned::into_raw)
 }
 
+/// The number of rings stored. On failure, and on a thread that is neither the
+/// editor's nor a render worker's, this returns -1 and leaves the plan alone.
+///
 /// # Safety
 /// The plan must be live and editable. The angle may be a child and
 /// need only stay readable for the initial snapshot.
 #[no_mangle]
 pub unsafe extern "C" fn shadow_set(p: *mut Json, angle: *mut Json, enabled: bool) -> i32 {
+    if !scene_access() {
+        return -1;
+    }
     let source = ShadowSource::read(unsafe { PlanRef::from_raw(p) }, unsafe {
         PlanRef::from_raw(angle)
     });
@@ -725,36 +811,52 @@ pub unsafe extern "C" fn shadow_revision(p: *mut Json) -> u64 {
     shadow_stamp(unsafe { PlanRef::from_raw(p) })
 }
 
+/// Does nothing on a thread that is neither the editor's nor a render worker's.
+/// The old stamp stays, so the outlines still count as out of date.
+///
 /// # Safety
 /// The document must have exclusive use of the plan through all scene
 /// visits. Rebuild one outline at a time to limit temporary storage.
 #[no_mangle]
 pub unsafe extern "C" fn update_shadows(d: *mut Document) {
-    if d.is_null() {
+    if d.is_null() || !scene_access() {
         return;
     }
     // SAFETY: copy the fields before projection. Never borrow the document
     // or a child of its plan across a call into the scene renderer.
     let (p, before) = unsafe { ((*d).plan, (*d).shadow_stamp) };
-    let drawing = unsafe { PlanRef::from_raw(p) };
-    let stamp = shadow_stamp(drawing);
-    if stamp != 0 && before != 0 && stamp != before {
-        let shadows = drawing.field(c"sunShadows");
-        let sources: Vec<_> = drawing
-            .field(c"sunAngles")
-            .children()
-            .filter(|angle| angle.flag(c"alwaysUpdate") && shadows.has(angle.id()))
-            .map(|angle| ShadowSource::read(drawing, angle))
-            .collect();
-        for source in sources {
-            if let Some(change) = unsafe { source.prepare(p, true) } {
-                change.apply(unsafe { PlanEdit::from_raw(p) });
+    // SAFETY: the plan stays unchanged until this view has been read.
+    let (stamp, sources) = outdated_shadows(unsafe { PlanRef::from_raw(p) }, before);
+    for source in sources {
+        // SAFETY: the document owns the plan exclusively. Each projection ends
+        // before its outline is stored.
+        unsafe {
+            if let Some(change) = source.prepare(p, true) {
+                change.apply(PlanEdit::from_raw(p));
             }
         }
     }
+    // SAFETY: the caller's document is live and writable.
     unsafe {
         (*d).shadow_stamp = stamp;
     }
+}
+
+/// The stamp of the drawing as it is now, and the outlines that have to follow
+/// a change since `before`.
+fn outdated_shadows(drawing: PlanRef<'_>, before: u64) -> (u64, Vec<ShadowSource>) {
+    let stamp = shadow_stamp(drawing);
+    if stamp == 0 || before == 0 || stamp == before {
+        return (stamp, Vec::new());
+    }
+    let shadows = drawing.field(c"sunShadows");
+    let sources = drawing
+        .field(c"sunAngles")
+        .children()
+        .filter(|angle| angle.flag(c"alwaysUpdate") && shadows.has(angle.id()))
+        .map(|angle| ShadowSource::read(drawing, angle))
+        .collect();
+    (stamp, sources)
 }
 
 #[cfg(test)]
@@ -890,7 +992,7 @@ mod tests {
             height_map: heights.as_mut_ptr(),
             ..Default::default()
         };
-        let shared = unsafe { SunShade::new(&map) };
+        let shared = SunShade::from_map(unsafe { HeightMap::from_raw(&map) });
         std::thread::scope(|scope| {
             for x in [1.0, 1.75, 3.0] {
                 let shade = &shared;
@@ -1057,5 +1159,267 @@ mod tests {
         assert_eq!(drawing.view().property(c"sunShadows.a").kind(), ARRAY);
         change(None).apply(drawing.edit());
         assert!(!drawing.view().field(c"sunShadows").has(c"a"));
+    }
+
+    /// Everything a map holds, for exact comparison.
+    fn contents(map: &ShadowMap) -> (Option<[f64; 3]>, [usize; 2], &[f32]) {
+        let grid = map.grid;
+        (
+            grid.map(|g| [g.origin.x, g.origin.y, g.cell]),
+            grid.map_or([0, 0], |g| [g.width, g.height]),
+            &map.heights,
+        )
+    }
+
+    thread_local! {
+        static PASS: std::cell::Cell<*mut Scene> = const { std::cell::Cell::new(null_mut()) };
+        static PASSES: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    }
+
+    const TABLE: [[V3; 3]; 2] = [
+        [
+            V3 {
+                x: 0.,
+                y: 10.,
+                z: 0.,
+            },
+            V3 {
+                x: 20.,
+                y: 10.,
+                z: 0.,
+            },
+            V3 {
+                x: 20.,
+                y: 10.,
+                z: 30.,
+            },
+        ],
+        [
+            V3 {
+                x: 20.,
+                y: 10.,
+                z: 30.,
+            },
+            V3 {
+                x: 0.,
+                y: 10.,
+                z: 30.,
+            },
+            V3 {
+                x: 0.,
+                y: 10.,
+                z: 0.,
+            },
+        ],
+    ];
+
+    /// A table top under a much larger pane.
+    unsafe extern "C" fn draw_table(s: *mut Scene) {
+        PASS.set(s);
+        PASSES.set(PASSES.get() + 1);
+        for [a, b, c] in TABLE {
+            ((*s).triangle).emit((*s).user, a, b, c, 7);
+            let far = |q| times(q, 50.);
+            ((*s).glass).emit((*s).user, far(a), far(b), far(c), 7);
+        }
+        PASS.set(null_mut());
+    }
+
+    /// The casters of `draw_table`, or of any other test scene.
+    fn casters(draw: DrawScene) -> Casters<'static> {
+        // SAFETY: there are no trees, and the test scenes read none.
+        unsafe {
+            Casters::bind(
+                Library::default(),
+                PlanRef::empty(),
+                PlanRef::empty(),
+                false,
+                draw,
+            )
+        }
+    }
+
+    #[test]
+    fn maps_measure_then_draw_the_solid_faces() {
+        PASSES.set(0);
+        let map = ShadowMap::cast(OVERHEAD, &casters(draw_table), true);
+        assert_eq!(PASSES.get(), 2);
+        // Two-inch cells with a margin of two. The pane adds nothing.
+        let (origin, size, heights) = contents(&map);
+        assert_eq!((origin, size), (Some([-4., -4., 2.]), [14, 19]));
+        assert_eq!(heights.iter().filter(|&&h| h == 10.).count(), 10 * 15);
+        let shade = map.shade();
+        assert_eq!(shade.visibility(at_height(10., 0., 15.)), 0.);
+        assert_eq!(shade.visibility(at_height(10., 10., 15.)), 1.);
+        assert_eq!(shade.visibility(at_height(40., 0., 15.)), 1.);
+    }
+
+    #[test]
+    fn nested_passes_keep_their_own_visitor() {
+        let table = casters(draw_table);
+        let mut faces = Vec::new();
+        let mut nested = Vec::new();
+        table.each(|face| {
+            let outer = PASS.get();
+            table.each(|inner| nested.push(inner[0].x));
+            PASS.set(outer);
+            faces.push(face[0].x);
+        });
+        assert_eq!(faces, [0., 20.]);
+        assert_eq!(nested, [0., 20., 0., 20.]);
+        // Only the copy made for a pass ever pointed to a visitor.
+        assert!(table.scene.triangle.is_null() && table.scene.user.is_null());
+    }
+
+    #[test]
+    fn faces_sent_to_a_running_visitor_are_left_out() {
+        let mut faces = 0;
+        casters(draw_table).each(|[a, b, c]| {
+            faces += 1;
+            let s = PASS.get();
+            // SAFETY: the pass that is calling this visitor owns the scene.
+            unsafe { (*s).triangle.emit((*s).user, a, b, c, 7) };
+        });
+        assert_eq!(faces, 2);
+    }
+
+    #[test]
+    fn empty_scenes_and_low_suns_have_no_map() {
+        unsafe extern "C" fn nothing(_: *mut Scene) {}
+        let map = ShadowMap::cast(OVERHEAD, &casters(nothing), false);
+        assert!(map.view().is_none() && map.heights.is_empty());
+        assert_eq!(map.shade().visibility(ZERO), 1.);
+        for (degrees, scene, plan) in [(0.5, false, false), (2., true, false), (4., true, true)] {
+            let high = f64::to_radians(degrees);
+            let sun = |plan_only| {
+                let direction = at_height(high.cos(), high.sin(), 0.);
+                sun_over(PlanRef::empty(), direction, plan_only).is_some()
+            };
+            assert_eq!([sun(false), sun(true)], [scene, plan]);
+        }
+    }
+
+    #[test]
+    fn native_maps_match_the_owned_map() {
+        let mut house = json::Owned::from_bytes(
+            br#"{"levels":[{"id":"L1","elevation":0,"height":96}],"walls":[
+            {"id":"a","levelId":"L1","a":{"x":0,"y":0},"b":{"x":240,"y":0},"thickness":6,"height":96},
+            {"id":"b","levelId":"L1","a":{"x":240,"y":0},"b":{"x":240,"y":120},"thickness":6,"height":96}]}"#,
+        )
+        .unwrap();
+        let mut camera =
+            json::Owned::from_bytes(br#"{"view":"camera","position":{"x":50,"y":60,"z":70}}"#)
+                .unwrap();
+        let sun = at_height(0.36, 0.8, -0.48);
+        for plan_only in [true, false] {
+            let mut native = SunMap::default();
+            let made = unsafe {
+                sun_map(
+                    house.as_mut_ptr(),
+                    camera.as_mut_ptr(),
+                    sun,
+                    plan_only,
+                    &mut native,
+                )
+            };
+            let owned = unsafe { build_shadow_map(house.view(), camera.view(), sun, plan_only) };
+            let view = unsafe { HeightMap::from_raw(&native) }.unwrap();
+            assert!(made && view.heights.iter().any(|&h| h > 90.));
+            let copy = ShadowMap {
+                sun: view.sun,
+                grid: Some(view.grid),
+                heights: view.heights.to_vec(),
+            };
+            assert!(contents(&copy) == contents(&owned));
+            let shade = owned.shade();
+            for i in 0..200 {
+                let p = at_height(f64::from(i * 3 - 150), f64::from(i % 5 * 20), 40.);
+                assert_eq!(shade.visibility(p), unsafe {
+                    sun_visibility(&raw mut native, p)
+                });
+            }
+            unsafe { sun_map_drop(&raw mut native) };
+            assert!(native.height_map.is_null() && native.width == 0);
+        }
+        // Nothing is written for a sun below the horizon.
+        let mut native = SunMap::default();
+        let down = at_height(0., -1., 0.);
+        assert!(!unsafe { sun_map(house.as_mut_ptr(), null_mut(), down, true, &mut native) });
+        assert!(native.height_map.is_null());
+    }
+
+    #[test]
+    fn malformed_maps_are_ignored() {
+        let mut heights = [10f32; 16];
+        let valid = SunMap {
+            cell: 1.0,
+            width: 4,
+            height: 4,
+            height_map: heights.as_mut_ptr(),
+            ..Default::default()
+        };
+        let look = |mut map: SunMap| unsafe { sun_visibility(&raw mut map, at_height(2., 0., 2.)) };
+        assert_eq!(look(valid), 0.);
+        for (width, height) in [
+            (0, 4),
+            (4, 0),
+            (-4, 4),
+            (4, -4),
+            (-4, -4),
+            (4_000_001, 1),
+            (2001, 2000),
+            (i32::MAX, i32::MAX),
+            (i32::MIN, i32::MIN),
+        ] {
+            assert_eq!(
+                look(SunMap {
+                    width,
+                    height,
+                    ..valid
+                }),
+                1.
+            );
+        }
+        for cell in [0., -1., f64::NAN, f64::INFINITY] {
+            let map = SunMap { cell, ..valid };
+            assert!(unsafe { HeightMap::from_raw(&map) }.is_none());
+            assert_eq!(look(map), 1.);
+        }
+        let height_map = heights.as_mut_ptr().cast::<u8>().wrapping_add(1).cast();
+        assert_eq!(
+            look(SunMap {
+                height_map,
+                ..valid
+            }),
+            1.
+        );
+        for count in [0, 15, 17] {
+            let map = ShadowMap {
+                sun: OVERHEAD,
+                grid: Some(grid(4, 4)),
+                heights: vec![10.; count],
+            };
+            assert!(map.view().is_none());
+            assert_eq!(map.shade().visibility(at_height(2., 0., 2.)), 1.);
+        }
+    }
+
+    #[test]
+    fn only_outlines_that_follow_the_drawing_are_outdated() {
+        let drawing = json::Owned::from_bytes(
+            br#"{"sunShadows":{"a":[],"b":[]},"walls":[],"sunAngles":[
+            {"id":"a","alwaysUpdate":true},{"id":"b"},{"id":"c","alwaysUpdate":true}]}"#,
+        )
+        .unwrap();
+        let now = shadow_stamp(drawing.view());
+        assert_ne!(now, 0);
+        for (before, keys) in [(0, vec![]), (now, vec![]), (now ^ 1, vec![c"a"])] {
+            let (stamp, sources) = outdated_shadows(drawing.view(), before);
+            assert_eq!(stamp, now);
+            let found: Vec<_> = sources.iter().map(ShadowSource::key).collect();
+            assert_eq!(found, keys);
+        }
+        let (stamp, sources) = outdated_shadows(PlanRef::empty(), 5);
+        assert!(stamp == 0 && sources.is_empty());
     }
 }

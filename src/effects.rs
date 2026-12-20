@@ -1,6 +1,8 @@
 use crate::gl;
 use crate::*;
 use std::alloc::{alloc_zeroed, Layout};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::{Mutex, PoisonError};
 /* Pixel colors are kept in display RGB for the Windows bitmap and OpenGL
 previews. The path tracer converts the sampled sky to light intensity. */
@@ -607,8 +609,6 @@ pub unsafe extern "C" fn sky_color(s: *mut Sky, ray: V3, u: f64, v0: f64) -> V3 
     unsafe { SkyShade::native(sky) }.color(ray, u, v0)
 }
 
-/// # Safety
-/// `o` must be null or a live JSON tree.
 pub(crate) fn tone_mapping(options: PlanRef<'_>) -> i32 {
     match options.text(c"toneMapping").to_bytes() {
         b"hable" => 1,
@@ -618,8 +618,11 @@ pub(crate) fn tone_mapping(options: PlanRef<'_>) -> i32 {
     }
 }
 
+/// # Safety
+/// `o` must be null or a live JSON tree.
 #[no_mangle]
 pub unsafe extern "C" fn film_type(o: *mut Json) -> i32 {
+    // SAFETY: the caller keeps the settings readable for this call.
     tone_mapping(unsafe { PlanRef::from_raw(o) })
 }
 
@@ -878,40 +881,77 @@ struct Effects {
     sine: f64,
     saturation: f64,
 }
+
 struct CachedShadow {
     map: ShadowMap,
     sun: V3,
     context: *mut c_void,
 }
 
-thread_local! {
-    static SHADOW: std::cell::RefCell<Option<std::rc::Rc<CachedShadow>>>=const {std::cell::RefCell::new(None)};
+/// The shadow map of the last frame. A frame keeps its own reference, so a
+/// reset during the frame only takes away the copy kept here.
+struct ShadowCache {
+    entry: RefCell<Option<Rc<CachedShadow>>>,
+    /// Counts resets. A map whose build was interrupted by one is out of date.
+    resets: Cell<u64>,
 }
 
-#[no_mangle]
-pub extern "C" fn effects_reset() {
-    SHADOW.take();
-}
-
-unsafe fn frame_shadow(camera: *mut Json, sun: V3, rebuilt: bool) -> std::rc::Rc<CachedShadow> {
-    let context = app().rc.get();
-    if !rebuilt {
-        if let Some(cached) = SHADOW.with_borrow(|slot| {
-            slot.as_ref()
-                .filter(|entry| entry.context == context && dot3(entry.sun, sun) >= 0.9999999)
-                .cloned()
-        }) {
-            return cached;
+impl ShadowCache {
+    const fn new() -> Self {
+        Self {
+            entry: RefCell::new(None),
+            resets: Cell::new(0),
         }
     }
-    effects_reset();
-    let result = std::rc::Rc::new(CachedShadow {
-        map: build_shadow_map(plan(), camera, sun, false),
-        sun,
-        context,
-    });
-    SHADOW.set(Some(std::rc::Rc::clone(&result)));
-    result
+
+    fn reset(&self) {
+        self.resets.set(self.resets.get().wrapping_add(1));
+        self.entry.take();
+    }
+
+    fn find(&self, context: *mut c_void, sun: V3) -> Option<Rc<CachedShadow>> {
+        self.entry
+            .borrow()
+            .as_ref()
+            .filter(|entry| entry.context == context && dot3(entry.sun, sun) >= 0.9999999)
+            .cloned()
+    }
+
+    /// The map for this frame. `build` walks the scene, so it may come back here
+    /// or reset the cache. Nothing is borrowed while it runs, and its map is
+    /// kept only if the cache was left alone.
+    fn frame(
+        &self,
+        context: *mut c_void,
+        sun: V3,
+        rebuilt: bool,
+        build: impl FnOnce() -> ShadowMap,
+    ) -> Rc<CachedShadow> {
+        if !rebuilt {
+            if let Some(cached) = self.find(context, sun) {
+                return cached;
+            }
+        }
+        self.reset();
+        let started = self.resets.get();
+        let map = build();
+        let result = Rc::new(CachedShadow { map, sun, context });
+        if self.resets.get() == started {
+            self.entry.replace(Some(Rc::clone(&result)));
+        }
+        result
+    }
+}
+
+thread_local! {
+    static SHADOW: ShadowCache = const { ShadowCache::new() };
+}
+
+/// Each thread has its own map, and only the editor's is ever filled. This does
+/// nothing to it from another thread.
+#[no_mangle]
+pub extern "C" fn effects_reset() {
+    SHADOW.with(ShadowCache::reset);
 }
 
 fn world_axis(m: &[f64; 16], x: f64, y: f64, z: f64) -> V3 {
@@ -1330,7 +1370,7 @@ fn run_shared<F: Fn() + Sync>(workers: u32, job: &F) {
     ) {
         // SAFETY: the context is the `&F` below. PoolWork outlives every callback,
         // and F is Sync. A panic aborts at this boundary instead of unwinding.
-        (*context.cast_const().cast::<F>())()
+        unsafe { (*context.cast_const().cast::<F>())() }
     }
     let mut pool = None;
     if workers > 0 {
@@ -1471,9 +1511,11 @@ fn tone_table(mode: i32, exposure: f64, tone: i32, brightness: f64) -> [u8; 256]
     })
 }
 
+/// Draws nothing for a size that cannot be drawn, off the editor thread, or
+/// unless the editor's OpenGL context is current.
+///
 /// # Safety
-/// `pixels` must hold `width * height` pixels, and an OpenGL context must be
-/// current. The pixels are only read.
+/// `pixels` must be null or hold `width * height` pixels. They are only read.
 #[no_mangle]
 pub unsafe extern "C" fn show_pixels(pixels: *mut u32, width: i32, height: i32, sx: f64, sy: f64) {
     let Some(n) = gl::pixel_count(width, height) else {
@@ -1483,22 +1525,322 @@ pub unsafe extern "C" fn show_pixels(pixels: *mut u32, width: i32, height: i32, 
         return;
     }
     // SAFETY: native callers provide n initialized pixels, borrowed only for this call.
-    show_image(
-        unsafe { std::slice::from_raw_parts(pixels, n) },
-        width,
-        height,
-        sx,
-        sy,
-    );
+    let pixels = unsafe { std::slice::from_raw_parts(pixels, n) };
+    show_image(pixels, width, height, sx, sy);
 }
 
 pub(crate) fn show_image(pixels: &[u32], width: i32, height: i32, sx: f64, sy: f64) -> bool {
     gl::Raster::new(width, height, pixels).is_some_and(|image| image.show(sx, sy))
 }
 
+/// The most pixels in an exported image, and in a window.
+const IMAGE_PIXELS: usize = 8192 * 8192;
+const SCREEN_PIXELS: usize = 16777216;
+
+fn frame_pixels(width: i32, height: i32, output: bool) -> Option<usize> {
+    let limit = if output { IMAGE_PIXELS } else { SCREEN_PIXELS };
+    gl::pixel_count(width, height).filter(|&n| n <= limit)
+}
+
+/// The editor state behind one frame, copied before the scene is walked for
+/// shadows. A nested redraw cannot change the rest of this frame.
+#[derive(Copy, Clone)]
+struct Preview {
+    width: i32,
+    height: i32,
+    count: usize,
+    mode: i32,
+    view: i32,
+    distance: f64,
+    output: bool,
+    printing: bool,
+    proj: [f64; 16],
+    model: [f64; 16],
+}
+
+impl Preview {
+    /// None off the editor thread, without a frame to work on, or with one that
+    /// is too large.
+    fn capture() -> Option<Self> {
+        if !editor_available() {
+            return None;
+        }
+        let editor = app();
+        let (width, height) = (editor.width.get(), editor.height.get());
+        let output = editor.image_output.get();
+        let count = frame_pixels(width, height, output)?;
+        let transform = gl::Transform::capture()?;
+        if transform.projection[0] == 0.0 || transform.projection[5] == 0.0 {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            count,
+            mode: editor.mode.get(),
+            view: editor.view.get(),
+            distance: editor.distance.get(),
+            output,
+            printing: editor.printing.get(),
+            proj: transform.projection,
+            model: transform.model,
+        })
+    }
+
+    /// The map for a sun that casts shadows in this view. `build` runs only if
+    /// the last map no longer fits.
+    fn shadow(
+        &self,
+        sky: &Sky,
+        rebuilt: bool,
+        build: impl FnOnce() -> ShadowMap,
+    ) -> Option<Rc<CachedShadow>> {
+        if sky.casts && self.mode != R_HAND && self.mode != R_GLASS && self.view != FRAME_VIEW {
+            let context = app().rc.get();
+            return Some(SHADOW.with(|cache| cache.frame(context, sky.key, rebuilt, build)));
+        }
+        if rebuilt {
+            effects_reset();
+        }
+        None
+    }
+
+    /// # Safety
+    /// The active drawing and library must stay live and unchanged until this
+    /// returns. Nothing else in a frame needs them.
+    unsafe fn scene_shadow(
+        &self,
+        camera: PlanRef<'_>,
+        sky: &Sky,
+        rebuilt: bool,
+    ) -> Option<Rc<CachedShadow>> {
+        self.shadow(sky, rebuilt, || {
+            // SAFETY: the caller gives the same guarantees.
+            unsafe { build_shadow_map(PlanRef::from_raw(plan()), camera, sky.key, false) }
+        })
+    }
+
+    /// The rest of the frame, once the scene has been walked.
+    fn draw(
+        &self,
+        options: PlanRef<'_>,
+        key: V3,
+        sky: &SkyShade,
+        shadow: Option<Rc<CachedShadow>>,
+        ortho: bool,
+    ) {
+        let map = shadow.as_ref().map(|entry| &entry.map);
+        if !self.render(options, key, sky, map, ortho) && self.output {
+            app().image_failed.set(true);
+        }
+        // A printed page has no next frame to keep the map for.
+        if self.printing {
+            effects_reset();
+        }
+    }
+
+    /// Read the frame back, process it, and show the result. False when there is
+    /// no memory for it or OpenGL does not return it.
+    fn render(
+        &self,
+        options: PlanRef<'_>,
+        key: V3,
+        sky: &SkyShade,
+        shadow: Option<&ShadowMap>,
+        ortho: bool,
+    ) -> bool {
+        let inked = gl::DisplayList::Features.available() && !app().feature_limited.get();
+        let f = Effects::read(options, self, key, shadow.is_some(), ortho, inked);
+        let Some(mut buffers) = FrameBuffers::new(self.count, tone_curve_only(&f)) else {
+            return false;
+        };
+        let (w, h) = (self.width, self.height);
+        if !gl::read_color(0, 0, w, h, &mut buffers.pixels)
+            || !gl::read_depth(0, 0, w, h, &mut buffers.depth)
+        {
+            return false;
+        }
+        let film = Film::read(options, self);
+        let shade = shadow.map(ShadowMap::shade);
+        let Some(shown) = buffers.process(f, film, sky, shade.as_ref(), effect_workers(&f)) else {
+            return false;
+        };
+        show_image(shown, w, h, 1.0, 1.0);
+        true
+    }
+}
+
+impl Effects {
+    /// `inked` is true when the edges are already drawn as lines.
+    fn read(
+        o: PlanRef<'_>,
+        preview: &Preview,
+        key: V3,
+        shadowed: bool,
+        ortho: bool,
+        inked: bool,
+    ) -> Self {
+        let mode = preview.mode;
+        let color =
+            |name, fallback| rgb(parse_color(o.text(name).to_bytes(), true).unwrap_or(fallback));
+        let number_if = |used: bool, name| if used { o.num(name) } else { 0.0 };
+        let lines = edge_style(mode, o);
+        let (light, dark) = if mode == R_DUO {
+            (c"duoLight", c"duoDark")
+        } else {
+            (c"warmColor", c"coolColor")
+        };
+        let hue = (o.num(c"hue") * 3.141592653589793) / 180.0;
+        Effects {
+            width: preview.width,
+            height: preview.height,
+            mode,
+            radius: clamp((lines.width * 0.65).round(), 1.0, 4.0) as i32,
+            proj: preview.proj,
+            model: preview.model,
+            key,
+            shadow: number_if(shadowed, c"shadowIntensity"),
+            ao: number_if(o.flag(c"ao") || mode == CLAY, c"aoIntensity"),
+            bloom: number_if(
+                o.flag(c"bloom") && mode != LINE_MODE && mode != R_TECH,
+                c"bloomStrength",
+            ),
+            focus: o.num(c"focusDistance"),
+            aperture: if o.flag(c"dof") && !ortho {
+                24.0 / fmax(0.5, o.num(c"fStop"))
+            } else {
+                0.0
+            },
+            cue: o.num(c"depthOpacity"),
+            start: o.num(c"depthStart"),
+            end: o.num(c"depthEnd"),
+            edge: if inked { 0.0 } else { lines.alpha },
+            paper: o.num(c"watercolorGrain"),
+            bleed: number_if(mode == R_WATER, c"watercolorBleed") * 2.4,
+            light_mix: o.num(c"warmBlend"),
+            dark_mix: o.num(c"coolBlend"),
+            tone_balance: o.num(c"duoTone"),
+            desat: o.num(c"duoDesaturation"),
+            overrun: o.num(c"hdExtend"),
+            amplitude: o.num(c"hdAmplitude"),
+            frequency: o.num(c"hdFrequency"),
+            depth_color: color(c"depthColor", 0xffffff),
+            light: color(light, 16772567),
+            dark: color(dark, 2503237),
+            ink: rgb(lines.ink),
+            ortho,
+            hand: lines.hand,
+            denoise: o.flag(c"_denoise"),
+            depth_cue: o.flag(c"depthCue"),
+            contrast: o.flag(c"shadingContrast"),
+            cosine: hue.cos(),
+            sine: hue.sin(),
+            saturation: o.num(c"saturation"),
+        }
+    }
+}
+
+/// What happens to a color after the filters.
+#[derive(Copy, Clone)]
+struct Film {
+    exposure: f64,
+    metered: bool,
+    tone: i32,
+    brightness: f64,
+    /// Focus when nothing is at the center of the frame.
+    distance: f64,
+}
+
+impl Film {
+    fn read(o: PlanRef<'_>, preview: &Preview) -> Self {
+        Self {
+            exposure: o.number(c"exposure", 1.05),
+            metered: o.flag(c"autoExposure") && preview.mode != LINE_MODE && preview.mode != R_HAND,
+            tone: tone_mapping(o),
+            brightness: o.number(c"brightness", 1.0),
+            distance: if preview.view == WALK_VIEW {
+                120.0
+            } else {
+                preview.distance
+            },
+        }
+    }
+}
+
+/// Color and depth as OpenGL returns them, and room for a filtered copy unless
+/// the colors can change in place.
+struct FrameBuffers {
+    pixels: Vec<u32>,
+    depth: Vec<f32>,
+    filtered: Option<Vec<u32>>,
+}
+
+impl FrameBuffers {
+    /// None when there is not enough memory.
+    fn new(n: usize, in_place: bool) -> Option<Self> {
+        Some(Self {
+            pixels: zero_buffer(n)?,
+            depth: zero_buffer(n)?,
+            filtered: if in_place {
+                None
+            } else {
+                Some(zero_buffer(n)?)
+            },
+        })
+    }
+
+    fn fit(&self, f: &Effects) -> bool {
+        let filtered = self.filtered.as_ref();
+        gl::pixel_count(f.width, f.height).is_some_and(|n| {
+            self.pixels.len() == n
+                && self.depth.len() == n
+                && filtered.map_or(tone_curve_only(f), |dest| dest.len() == n)
+        })
+    }
+
+    /// Everything the processor does to a frame. None if the buffers do not
+    /// match it.
+    fn process(
+        &mut self,
+        mut f: Effects,
+        film: Film,
+        sky: &SkyShade,
+        shade: Option<&SunShade>,
+        workers: u32,
+    ) -> Option<&[u32]> {
+        if !self.fit(&f) {
+            return None;
+        }
+        world_pass(&f, sky, shade, workers, &mut self.pixels, &mut self.depth);
+        if f.focus <= 0.0 {
+            let center = (f.height as usize / 2) * f.width as usize + f.width as usize / 2;
+            f.focus = self.depth[center] as f64;
+            if f.focus > FAR_LIMIT || f.focus < 1.0 {
+                f.focus = film.distance;
+            }
+        }
+        let mut exposure = film.exposure;
+        if film.metered {
+            exposure *= metered_gain(&self.pixels, &self.depth);
+        }
+        let table = tone_table(f.mode, exposure, film.tone, film.brightness);
+        if let Some(dest) = &mut self.filtered {
+            let frame = FrameView::new(&f, &self.pixels, &self.depth);
+            filter_pass(frame, &table, workers, dest);
+            return Some(dest);
+        }
+        tone_pass(&f, &table, workers, &mut self.pixels);
+        Some(&self.pixels)
+    }
+}
+
+/// Draws nothing unless this is the editor thread and the preview's OpenGL
+/// context is current. Render workers have no preview to draw either.
+///
 /// # Safety
-/// Call on the interface thread with the preview's OpenGL context current. The
-/// JSON pointers must be null or live trees, and `sky` must come from sky_build.
+/// The JSON pointers must be null or live trees, and `sky` must come from
+/// sky_build. The active drawing and library must stay unchanged until this
+/// returns.
 #[no_mangle]
 pub unsafe extern "C" fn render_effects(
     o: *mut Json,
@@ -1506,22 +1848,29 @@ pub unsafe extern "C" fn render_effects(
     sky: *mut Sky,
     rebuilt: bool,
 ) {
-    let Some(sky) = (unsafe { sky.as_ref() }) else {
+    // SAFETY: the caller's sky is null or readable. Copy its header.
+    let Some(sky) = (unsafe { sky.as_ref() }).copied() else {
         return;
     };
-    // SAFETY: these native inputs and their images remain live through
-    // the final worker join and upload.
-    unsafe {
-        apply_effects(
+    let Some(preview) = Preview::capture() else {
+        return;
+    };
+    // SAFETY: the caller keeps the camera and the active scene live.
+    let shadow = unsafe { preview.scene_shadow(PlanRef::from_raw(camera), &sky, rebuilt) };
+    // SAFETY: the scene walk is over. The settings, the picture and the editor's
+    // lens stay live until the workers have finished.
+    let (options, picture, ortho) = unsafe {
+        (
             PlanRef::from_raw(o),
-            PlanRef::from_raw(camera),
-            sky,
-            SkyShade::native(sky),
-            rebuilt,
-        );
-    }
+            SkyShade::native(&sky),
+            orthographic_view(),
+        )
+    };
+    preview.draw(options, sky.key, &picture, shadow, ortho);
 }
 
+/// As for `render_effects`, this needs the editor thread.
+///
 /// # Safety
 /// Keep the drawing and active scene available for shadow generation.
 pub(crate) unsafe fn view_effects(
@@ -1530,187 +1879,15 @@ pub(crate) unsafe fn view_effects(
     sky: &SceneSky,
     rebuilt: bool,
 ) {
-    // SAFETY: the effect pass only reads these views. Workers borrow the
-    // picture directly from the scene and finish before returning.
-    unsafe {
-        apply_effects(options, camera, sky.light(), sky.shade(), rebuilt);
-    }
-}
-
-unsafe fn apply_effects(
-    o: PlanRef<'_>,
-    camera: PlanRef<'_>,
-    sky: &Sky,
-    picture: SkyShade<'_>,
-    rebuilt: bool,
-) {
-    let width = app().width.get();
-    let height = app().height.get();
-    let mode = app().mode.get();
-    let limit = if app().image_output.get() {
-        8192 * 8192
-    } else {
-        16777216
-    };
-    if width <= 0 || height <= 0 || (width as usize) * (height as usize) > limit {
-        return;
-    }
-    let n = (width as usize) * (height as usize);
-    let Some(transform) = gl::Transform::capture() else {
+    let Some(preview) = Preview::capture() else {
         return;
     };
-    let proj = transform.projection;
-    let model = transform.model;
-    if proj[0] == 0.0 || proj[5] == 0.0 {
-        return;
-    }
-    // The frame retains its own map through both passes. Invalidation during
-    // a nested redraw only removes the cache's copy of the reference.
-    let cached = if sky.casts && mode != R_HAND && mode != R_GLASS && app().view.get() != FRAME_VIEW
-    {
-        Some(unsafe { frame_shadow(camera.as_ptr().cast_mut(), sky.key, rebuilt) })
-    } else {
-        if rebuilt {
-            effects_reset();
-        }
-        None
-    };
-    let shade = cached.as_ref().map(|entry| entry.map.shade());
-    let shadow = if shade.is_some() {
-        o.num(c"shadowIntensity")
-    } else {
-        0.
-    };
+    let light = sky.light();
+    // SAFETY: the caller keeps the active scene live.
+    let shadow = unsafe { preview.scene_shadow(camera, light, rebuilt) };
+    // SAFETY: the editor's lens is null or live.
     let ortho = unsafe { orthographic_view() };
-    let lines: DrawingEdges = edge_style(mode, o);
-    let (light, dark) = if mode == R_DUO {
-        (c"duoLight", c"duoDark")
-    } else {
-        (c"warmColor", c"coolColor")
-    };
-    let hue = (o.num(c"hue") * 3.141592653589793) / 180.0;
-    let mut f = Effects {
-        width,
-        height,
-        mode,
-        radius: clamp((lines.width * 0.65).round(), 1.0, 4.0) as i32,
-        proj,
-        model,
-        key: sky.key,
-        shadow,
-        ao: if o.flag(c"ao") || mode == CLAY {
-            o.num(c"aoIntensity")
-        } else {
-            0.0
-        },
-        bloom: if o.flag(c"bloom") && mode != LINE_MODE && mode != R_TECH {
-            o.num(c"bloomStrength")
-        } else {
-            0.0
-        },
-        focus: o.num(c"focusDistance"),
-        aperture: if o.flag(c"dof") && !ortho {
-            24.0 / fmax(0.5, o.num(c"fStop"))
-        } else {
-            0.0
-        },
-        cue: o.num(c"depthOpacity"),
-        start: o.num(c"depthStart"),
-        end: o.num(c"depthEnd"),
-        edge: if gl::DisplayList::Features.available() && !app().feature_limited.get() {
-            0.0
-        } else {
-            lines.alpha
-        },
-        paper: o.num(c"watercolorGrain"),
-        bleed: if mode == R_WATER {
-            o.num(c"watercolorBleed") * 2.4
-        } else {
-            0.0
-        },
-        light_mix: o.num(c"warmBlend"),
-        dark_mix: o.num(c"coolBlend"),
-        tone_balance: o.num(c"duoTone"),
-        desat: o.num(c"duoDesaturation"),
-        overrun: o.num(c"hdExtend"),
-        amplitude: o.num(c"hdAmplitude"),
-        frequency: o.num(c"hdFrequency"),
-        depth_color: rgb(parse_color(o.text(c"depthColor").to_bytes(), true).unwrap_or(0xffffff)),
-        light: rgb(parse_color(o.text(light).to_bytes(), true).unwrap_or(16772567)),
-        dark: rgb(parse_color(o.text(dark).to_bytes(), true).unwrap_or(2503237)),
-        ink: rgb(lines.ink),
-        ortho,
-        hand: lines.hand,
-        denoise: o.flag(c"_denoise"),
-        depth_cue: o.flag(c"depthCue"),
-        contrast: o.flag(c"shadingContrast"),
-        cosine: hue.cos(),
-        sine: hue.sin(),
-        saturation: o.num(c"saturation"),
-    };
-    let in_place = tone_curve_only(&f);
-    let (Some(mut pixels), Some(mut depth), Some(mut dest)) = (
-        zero_buffer::<u32>(n),
-        zero_buffer::<f32>(n),
-        zero_buffer::<u32>(if in_place { 0 } else { n }),
-    ) else {
-        if app().printing.get() {
-            effects_reset();
-        }
-        if app().image_output.get() {
-            app().image_failed.set(true);
-        }
-        return;
-    };
-    if !gl::read_color(0, 0, width, height, &mut pixels)
-        || !gl::read_depth(0, 0, width, height, &mut depth)
-    {
-        if app().image_output.get() {
-            app().image_failed.set(true);
-        }
-        return;
-    }
-    let workers = effect_workers(&f);
-    world_pass(
-        &f,
-        &picture,
-        shade.as_ref(),
-        workers,
-        &mut pixels,
-        &mut depth,
-    );
-    if f.focus <= 0.0 {
-        f.focus = depth[(height as usize / 2) * width as usize + width as usize / 2] as f64;
-        if f.focus > FAR_LIMIT || f.focus < 1.0 {
-            f.focus = if app().view.get() == WALK_VIEW {
-                120.0
-            } else {
-                app().distance.get()
-            };
-        }
-    }
-    let mut exposure = o.number(c"exposure", 1.05);
-    if o.flag(c"autoExposure") && mode != LINE_MODE && mode != R_HAND {
-        exposure *= metered_gain(&pixels, &depth);
-    }
-    let table = tone_table(
-        mode,
-        exposure,
-        tone_mapping(o),
-        o.number(c"brightness", 1.0),
-    );
-    let shown = if in_place {
-        tone_pass(&f, &table, workers, &mut pixels);
-        &mut pixels
-    } else {
-        let frame = FrameView::new(&f, &pixels, &depth);
-        filter_pass(frame, &table, workers, &mut dest);
-        &mut dest
-    };
-    show_image(shown, width, height, 1.0, 1.0);
-    if app().printing.get() {
-        effects_reset();
-    }
+    preview.draw(options, light.key, &sky.shade(), shadow, ortho);
 }
 
 #[cfg(test)]
@@ -2052,5 +2229,351 @@ mod tests {
         assert_eq!(metered_gain(&[0xffffff], &[FAR_DEPTH]), 1.0);
         assert_eq!(metered_gain(&[0xffffff], &[5.0]), 0.78);
         assert_eq!(metered_gain(&[0], &[5.0]), 1.72);
+    }
+
+    /// An OpenGL context that is only ever compared.
+    fn context(n: usize) -> *mut c_void {
+        std::ptr::without_provenance_mut(n)
+    }
+
+    const NOON: V3 = V3 {
+        x: 0.0,
+        y: 1.0,
+        z: 0.0,
+    };
+    const EAST: V3 = V3 {
+        x: 1.0,
+        y: 0.0,
+        z: 0.0,
+    };
+
+    #[test]
+    fn shadows_are_reused_for_the_same_sun_and_context() {
+        let cache = ShadowCache::new();
+        let builds = Cell::new(0);
+        let frame = |rc, sun, rebuilt| {
+            cache.frame(context(rc), sun, rebuilt, || {
+                builds.set(builds.get() + 1);
+                ShadowMap::default()
+            })
+        };
+        let first = frame(1, NOON, false);
+        let nearly = V3 { x: 1e-9, ..NOON };
+        assert!(Rc::ptr_eq(&first, &frame(1, nearly, false)));
+        assert_eq!(builds.get(), 1);
+        for (rc, sun, rebuilt) in [(1, NOON, true), (2, NOON, false), (2, EAST, false)] {
+            let kept = cache.entry.borrow().clone().unwrap();
+            let next = frame(rc, sun, rebuilt);
+            assert!(!Rc::ptr_eq(&kept, &next));
+            assert!(Rc::ptr_eq(&next, &frame(rc, sun, false)));
+        }
+        assert_eq!(builds.get(), 4);
+        // A frame in progress keeps the map that it started with.
+        cache.reset();
+        assert!(cache.entry.borrow().is_none());
+        assert_eq!(Rc::strong_count(&first), 1);
+    }
+
+    #[test]
+    fn resets_during_a_build_are_not_undone() {
+        let cache = ShadowCache::new();
+        for resets in 1..4 {
+            let interrupted = cache.frame(context(1), NOON, false, || {
+                for _ in 0..resets {
+                    cache.reset();
+                }
+                ShadowMap::default()
+            });
+            assert_eq!(Rc::strong_count(&interrupted), 1);
+            assert!(cache.find(context(1), NOON).is_none());
+        }
+        let kept = cache.frame(context(1), NOON, false, ShadowMap::default);
+        assert!(Rc::ptr_eq(&kept, &cache.find(context(1), NOON).unwrap()));
+    }
+
+    #[test]
+    fn a_nested_frame_replaces_the_map_it_interrupts() {
+        let cache = ShadowCache::new();
+        cache.frame(context(1), NOON, false, ShadowMap::default);
+        // The nested frame sees no old map, even with the sun of the outer one.
+        for (sun, rebuilt) in [(EAST, false), (NOON, false), (NOON, true)] {
+            let mut nested = None;
+            let outer = cache.frame(context(1), NOON, true, || {
+                assert!(cache.find(context(1), NOON).is_none());
+                nested = Some(cache.frame(context(1), sun, rebuilt, ShadowMap::default));
+                ShadowMap::default()
+            });
+            let nested = nested.unwrap();
+            assert!(!Rc::ptr_eq(&outer, &nested));
+            assert!(Rc::ptr_eq(&nested, &cache.find(context(1), sun).unwrap()));
+        }
+        // Both are out of date once the nested frame is followed by an edit.
+        cache.frame(context(1), NOON, true, || {
+            cache.frame(context(1), NOON, false, ShadowMap::default);
+            cache.reset();
+            ShadowMap::default()
+        });
+        assert!(cache.entry.borrow().is_none());
+    }
+
+    fn preview(mode: i32) -> Preview {
+        let f = effects(4, 3);
+        Preview {
+            width: f.width,
+            height: f.height,
+            count: 12,
+            mode,
+            view: ORBIT_VIEW,
+            distance: 300.0,
+            output: false,
+            printing: false,
+            proj: f.proj,
+            model: f.model,
+        }
+    }
+
+    #[test]
+    fn views_without_shadows_only_clear_the_map_of_an_old_scene() {
+        effects_reset();
+        let lit = Sky {
+            casts: true,
+            key: NOON,
+            ..Default::default()
+        };
+        let cached = || SHADOW.with(|cache| cache.entry.borrow().is_some());
+        let hidden = || -> ShadowMap { panic!("no map is needed") };
+        assert!(preview(CLAY)
+            .shadow(&lit, false, ShadowMap::default)
+            .is_some());
+        assert!(preview(CLAY).shadow(&lit, false, hidden).is_some());
+        let mut framing = preview(CLAY);
+        framing.view = FRAME_VIEW;
+        for (view, sky) in [
+            (preview(CLAY), Sky::default()),
+            (preview(R_HAND), lit),
+            (preview(R_GLASS), lit),
+            (framing, lit),
+        ] {
+            assert!(view.shadow(&sky, false, hidden).is_none() && cached());
+        }
+        assert!(framing.shadow(&lit, true, hidden).is_none() && !cached());
+        // The exported reset counts as an interruption too.
+        let shadow = preview(CLAY).shadow(&lit, false, || {
+            effects_reset();
+            ShadowMap::default()
+        });
+        assert!(shadow.is_some() && !cached());
+    }
+
+    #[test]
+    fn frames_have_a_bounded_positive_size() {
+        for (width, height) in [
+            (0, 5),
+            (5, 0),
+            (-5, 5),
+            (-5, -5),
+            (i32::MIN, i32::MIN),
+            (i32::MAX, i32::MAX),
+            (i32::MAX, 1),
+            (8192, 8193),
+        ] {
+            assert_eq!(frame_pixels(width, height, true), None);
+        }
+        assert_eq!(frame_pixels(8192, 8192, true), Some(IMAGE_PIXELS));
+        assert_eq!(frame_pixels(8192, 8192, false), None);
+        assert_eq!(frame_pixels(4096, 4096, false), Some(SCREEN_PIXELS));
+        assert_eq!(frame_pixels(4096, 4097, false), None);
+    }
+
+    #[test]
+    fn settings_apply_only_where_the_view_uses_them() {
+        let options = json::Owned::from_bytes(
+            br##"{"shadowIntensity":0.6,"aoIntensity":0.7,"bloom":true,"bloomStrength":0.8,
+            "focusDistance":40,"dof":true,"fStop":4,"watercolorBleed":2,"hue":90,"saturation":1.5,
+            "warmColor":"#ff0000","coolColor":"#00ff00","duoLight":"#0000ff","duoDark":"#fff",
+            "lineWidth":4,"autoExposure":true,"exposure":2,"toneMapping":"agx"}"##,
+        )
+        .unwrap();
+        let o = options.view();
+        let read = |mode, shadowed, ortho, inked| {
+            Effects::read(o, &preview(mode), NOON, shadowed, ortho, inked)
+        };
+        let clay = read(CLAY, true, false, false);
+        assert_eq!((clay.width, clay.height, clay.mode), (4, 3, CLAY));
+        assert_eq!((clay.shadow, clay.ao, clay.bloom), (0.6, 0.7, 0.8));
+        assert_eq!((clay.focus, clay.aperture, clay.bleed), (40.0, 6.0, 0.0));
+        assert_eq!((clay.radius, clay.edge, clay.sine), (3, 1.0, 1.0));
+        assert_eq!([pack(clay.light), pack(clay.dark)], [0xff0000, 0x00ff00]);
+        assert_eq!(pack(clay.depth_color), 0xffffff);
+        let shaded = read(SHADED, false, true, true);
+        assert_eq!((shaded.shadow, shaded.ao), (0.0, 0.0));
+        assert_eq!((shaded.aperture, shaded.edge), (0.0, 0.0));
+        assert!(shaded.ortho);
+        for mode in [LINE_MODE, R_TECH] {
+            assert_eq!(read(mode, false, false, false).bloom, 0.0);
+        }
+        assert_eq!(read(R_WATER, false, false, false).bleed, 4.8);
+        let duo = read(R_DUO, false, false, false);
+        assert_eq!([pack(duo.light), pack(duo.dark)], [0x0000ff, 0xffffff]);
+
+        for (mode, metered) in [(CLAY, true), (LINE_MODE, false), (R_HAND, false)] {
+            let film = Film::read(o, &preview(mode));
+            assert_eq!((film.exposure, film.metered, film.tone), (2.0, metered, 2));
+            assert_eq!((film.brightness, film.distance), (1.0, 300.0));
+        }
+        let mut walk = preview(CLAY);
+        walk.view = WALK_VIEW;
+        let plain = Film::read(PlanRef::empty(), &walk);
+        assert_eq!((plain.exposure, plain.distance), (1.05, 120.0));
+    }
+
+    const FILM: Film = Film {
+        exposure: 1.3,
+        metered: false,
+        tone: 1,
+        brightness: 0.9,
+        distance: 25.0,
+    };
+
+    /// A frame as OpenGL returns it, with sky in every fifth pixel.
+    fn captured(f: &Effects, in_place: bool) -> FrameBuffers {
+        let n = f.width as usize * f.height as usize;
+        let mut buffers = FrameBuffers::new(n, in_place).unwrap();
+        buffers.pixels = frame(n).0;
+        for (i, depth) in buffers.depth.iter_mut().enumerate() {
+            *depth = if i % 5 == 0 {
+                1.0
+            } else {
+                0.9 + (i % 7) as f32 * 0.01
+            };
+        }
+        buffers
+    }
+
+    #[test]
+    fn processing_matches_the_separate_passes() {
+        let sky = plain_sky();
+        for (bloom, metered, focus) in [
+            (0.0, false, 10.0),
+            (0.0, true, 0.0),
+            (0.4, false, 0.0),
+            (0.4, true, 10.0),
+        ] {
+            let mut f = effects(31, 9);
+            f.bloom = bloom;
+            f.aperture = bloom * 5.0;
+            f.focus = focus;
+            let in_place = tone_curve_only(&f);
+            assert_eq!(in_place, bloom == 0.0);
+            let film = Film { metered, ..FILM };
+            let mut buffers = captured(&f, in_place);
+            let shown = buffers.process(f, film, &sky, None, 3).unwrap().to_vec();
+
+            let FrameBuffers {
+                mut pixels,
+                mut depth,
+                ..
+            } = captured(&f, true);
+            world_pass(&f, &sky, None, 0, &mut pixels, &mut depth);
+            if focus == 0.0 {
+                // The middle of 31 by 9 is pixel 139, which is not sky.
+                f.focus = depth[139].into();
+                assert!(f.focus > 1.0 && f.focus < 100.0);
+            }
+            let gain = if metered {
+                metered_gain(&pixels, &depth)
+            } else {
+                1.0
+            };
+            let table = tone_table(f.mode, 1.3 * gain, 1, 0.9);
+            let mut dest = vec![0; pixels.len()];
+            filter_pass(FrameView::new(&f, &pixels, &depth), &table, 0, &mut dest);
+            assert!(shown == dest);
+        }
+    }
+
+    #[test]
+    fn focus_falls_back_when_the_center_is_sky() {
+        let mut f = effects(5, 3);
+        f.aperture = 6.0;
+        let run = |focus| {
+            let mut buffers = captured(&f, false);
+            buffers.depth[7] = 1.0;
+            let f = Effects { focus, ..f };
+            let shown = buffers.process(f, FILM, &plain_sky(), None, 0);
+            shown.unwrap().to_vec()
+        };
+        assert!(run(0.0) == run(FILM.distance));
+        assert!(run(0.0) != run(5.0));
+    }
+
+    #[test]
+    fn buffers_must_match_the_frame() {
+        let sky = plain_sky();
+        let good = effects(4, 3);
+        let mut filtered = good;
+        filtered.bloom = 0.4;
+        assert!(captured(&good, true)
+            .process(good, FILM, &sky, None, 0)
+            .is_some());
+        assert!(captured(&good, false)
+            .process(filtered, FILM, &sky, None, 0)
+            .is_some());
+        // Filters read their neighbors, so they cannot run in place.
+        assert!(captured(&good, true)
+            .process(filtered, FILM, &sky, None, 0)
+            .is_none());
+        for (width, height) in [
+            (0, 0),
+            (4, 0),
+            (-4, -3),
+            (3, 3),
+            (4, 4),
+            (i32::MAX, i32::MAX),
+        ] {
+            let f = Effects {
+                width,
+                height,
+                ..good
+            };
+            for in_place in [false, true] {
+                let mut buffers = captured(&good, in_place);
+                let pixels = buffers.pixels.clone();
+                assert!(buffers.process(f, FILM, &sky, None, 0).is_none());
+                assert!(buffers.pixels == pixels);
+            }
+        }
+        for short in 0..3 {
+            let mut buffers = captured(&good, false);
+            match short {
+                0 => buffers.pixels.truncate(11),
+                1 => buffers.depth.truncate(11),
+                _ => buffers.filtered.as_mut().unwrap().truncate(11),
+            }
+            assert!(buffers.process(good, FILM, &sky, None, 0).is_none());
+        }
+        assert!(FrameBuffers::new(usize::MAX, true).is_none());
+    }
+
+    #[test]
+    fn frames_that_cannot_be_read_release_their_shadow() {
+        // No OpenGL context exists on this thread, so every frame fails.
+        assert!(Preview::capture().is_none());
+        let cached = || SHADOW.with(|cache| cache.entry.borrow().is_some());
+        for (output, printing) in [(false, false), (true, false), (false, true), (true, true)] {
+            app().image_failed.set(false);
+            effects_reset();
+            let mut view = preview(CLAY);
+            view.output = output;
+            view.printing = printing;
+            let lit = Sky {
+                casts: true,
+                ..Default::default()
+            };
+            let shadow = view.shadow(&lit, false, ShadowMap::default);
+            view.draw(PlanRef::empty(), NOON, &plain_sky(), shadow, false);
+            assert_eq!(app().image_failed.get(), output);
+            assert_eq!(cached(), !printing);
+        }
     }
 }

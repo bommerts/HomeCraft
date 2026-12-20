@@ -269,6 +269,37 @@ static DWORD WINAPI second_editor_thread(void *unused) {
         preview_asset(&pv, model, LIB_OBJECT) || list_source(ESTIMATE))
         return 1;
     drop(model);
+    // It has no scene library either, so shadows fail without changing a plan.
+    static const char study[] = "{\"walls\":[],\"sunShadows\":{\"a\":[]},\"sunAngles\":["
+                                "{\"id\":\"a\",\"auto\":false,\"elevation\":45,\"alwaysUpdate\":true}]}";
+    Document d = {0};
+    d.plan = parse(study, sizeof study - 1);
+    if (!d.plan)
+        return 1;
+    Json *angle = at(get(d.plan, "sunAngles"), 0);
+    uint64_t before = json_stamp(0, d.plan), outdated = shadow_revision(d.plan) ^ 1;
+    d.shadow_stamp = outdated;
+    update_shadows(&d);
+    float height = 1;
+    SunMap map = {.cell = 1, .width = 1, .height = 1, .height_map = &height};
+    if (d.shadow_stamp != outdated || sun_map(d.plan, NULL, (V3){0, 1, 0}, true, &map) || map.height_map ||
+        map.width || map.height || shadow_loops(d.plan, angle) || shadow_set(d.plan, angle, true) != -1 ||
+        shadow_set(d.plan, angle, false) != -1 || json_stamp(0, d.plan) != before)
+        return 1;
+    // There is no frame here to read, filter or draw over.
+    Sky sky;
+    uint32_t pixel = 0;
+    sky_build(&sky, d.plan, NULL, NULL, (V3){0, 0, -1}, false);
+    sky.casts = true;
+    render_effects(NULL, NULL, &sky, true);
+    sky_free(&sky);
+    show_pixels(&pixel, 1, 1, 1, 1);
+    mirror_face((V3){0}, (V3){9, 0, 0}, (V3){0, 9, 0});
+    draw_reflections((V3){0});
+    mirrors_reset();
+    effects_reset();
+    drop(d.plan);
+    process_pointer(WM_MOUSEMOVE, 0, 0);
     return selected(NULL) || camera_placement(SELECT_TOOL) || opening_tool() || cad_drawing() ||
            note_sketch() || walker_view() || paint_preview() || trace_progress() || shortcut_context();
 }
