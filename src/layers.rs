@@ -1656,10 +1656,16 @@ pub unsafe extern "C" fn floor_room_layers() -> *mut Json {
 }
 
 /// # Safety
+/// Sample the current editor drawing and its owned face cache on the UI thread.
+pub(crate) unsafe fn drawing_layer_stats() -> json::Owned {
+    unsafe { layer_counts(PlanRef::empty(), false) }
+}
+
+/// # Safety
 /// Count layers in the live editor drawing. The caller owns the returned tree.
 #[no_mangle]
 pub unsafe extern "C" fn layer_inventory() -> *mut Json {
-    unsafe { layer_counts(PlanRef::empty(), false) }.into_raw()
+    unsafe { drawing_layer_stats() }.into_raw()
 }
 
 /// # Safety

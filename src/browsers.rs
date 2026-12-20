@@ -1938,16 +1938,223 @@ impl Browser {
 
     fn append_row(&mut self, kind: i32, key: &CStr, label: &CStr) -> Option<(usize, i64)> {
         let rows = self.rows.as_mut()?;
-        let index = usize::try_from(rows.view().count()).ok()?;
-        let tag = row_tag(self.tree_generation, index)?;
-        let mut table = rows.edit();
-        let mut row = table.append_object();
-        row.set_number(c"index", index as f64);
-        row.set_number(c"type", f64::from(kind));
-        row.set_text(c"id", key);
-        row.set_text(c"label", label);
-        Some((index, tag))
+        let index = append_panel_row(rows, kind, key, label)?;
+        Some((index, row_tag(self.tree_generation, index)?))
     }
+}
+
+fn append_panel_row(rows: &mut json::Owned, kind: i32, key: &CStr, label: &CStr) -> Option<usize> {
+    let index = usize::try_from(rows.view().count()).ok()?;
+    if index >= PANEL_ROWS {
+        return None;
+    }
+    let mut table = rows.edit();
+    let mut row = table.append_object();
+    row.set_number(c"index", index as f64);
+    row.set_number(c"type", f64::from(kind));
+    row.set_text(c"id", key);
+    row.set_text(c"label", label);
+    Some(index)
+}
+
+/// Build a complete table from borrowed source data. Every parent
+/// precedes its children. Only owned labels and checked positions reach
+/// the window code, so an insertion can safely replace the source.
+struct PanelRows {
+    query: [u16; 512],
+    rows: json::Owned,
+    parent: Vec<Option<usize>>,
+    sort: Vec<usize>,
+    selected: Option<[i8; 1024]>,
+}
+
+impl PanelRows {
+    fn new(query: [u16; 512]) -> Self {
+        Self {
+            query,
+            rows: json::Owned::empty_array(),
+            parent: Vec::new(),
+            sort: Vec::new(),
+            selected: None,
+        }
+    }
+    fn matches(&self, label: &CStr, hint: &CStr) -> bool {
+        label_matches(&self.query, label, hint)
+    }
+    fn push(
+        &mut self,
+        parent: Option<usize>,
+        kind: i32,
+        key: &CStr,
+        label: &CStr,
+    ) -> Option<usize> {
+        if parent.is_some_and(|parent| parent >= self.parent.len()) {
+            return None;
+        }
+        let i = append_panel_row(&mut self.rows, kind, key, label)?;
+        self.parent.push(parent);
+        Some(i)
+    }
+    fn row(&self, i: usize) -> PlanRef<'_> {
+        self.rows.view().at(i32::try_from(i).unwrap_or(-1))
+    }
+    fn edit(&mut self, i: usize) -> PlanEdit<'_> {
+        self.rows.edit().into_at(i32::try_from(i).unwrap_or(-1))
+    }
+    fn group(
+        &mut self,
+        parent: Option<usize>,
+        key: &CStr,
+        name: &CStr,
+        expanded: bool,
+    ) -> Option<usize> {
+        if let Some(i) = self.rows.view().id_index(key) {
+            return Some(i as usize);
+        }
+        let i = self.push(parent, NODE_FOLDER, key, name)?;
+        self.edit(i).set_flag(c"expanded", expanded);
+        Some(i)
+    }
+    fn mark_open(&mut self, i: Option<usize>, open: bool) {
+        if let Some(i) = i.filter(|_| open) {
+            self.edit(i).set_flag(c"open", true)
+        }
+    }
+    fn select(&mut self, i: usize) {
+        self.selected = Some(fixed_text(self.row(i).id()));
+    }
+    fn command(
+        &mut self,
+        parent: Option<usize>,
+        cmd: i32,
+        label: &CStr,
+        hint: Option<&CStr>,
+    ) -> Option<usize> {
+        if !self.matches(label, hint.unwrap_or(c"")) {
+            return None;
+        }
+        let key = CString::new(format!("cmd:{cmd}")).ok()?;
+        let i = self.push(parent, NODE_COMMAND, &key, label)?;
+        let mut row = self.edit(i);
+        row.set_number(c"command", cmd as f64);
+        if let Some(hint) = hint {
+            row.set_text(c"hint", hint)
+        }
+        Some(i)
+    }
+    fn project(
+        &mut self,
+        parent: Option<usize>,
+        source: PlanRef<'_>,
+        kind: i32,
+        name: &CStr,
+        hint: Option<&CStr>,
+    ) -> Option<usize> {
+        if !self.matches(name, hint.unwrap_or(c"")) {
+            return None;
+        }
+        let key = bounded_label(
+            &[parent.map_or(c"", |i| self.row(i).id()), c"/", source.id()],
+            1023,
+        );
+        let i = self.push(parent, kind, &key, name)?;
+        let mut row = self.edit(i);
+        row.set_text(c"ref", source.id());
+        if let Some(hint) = hint {
+            row.set_text(c"hint", hint)
+        }
+        Some(i)
+    }
+    /// # Safety
+    /// Called by the owner of a newly cleared, registered tree. The rows
+    /// become visible to the notification handler before the first insert.
+    unsafe fn publish(self, tree: &PanelTree) {
+        if !tree.current() {
+            return;
+        }
+        let b = tree.owner.state.as_ptr();
+        unsafe {
+            (*b).rows = Some(self.rows);
+            if let Some(key) = self.selected {
+                (*b).selected = key
+            }
+        }
+        for (index, parent) in self.parent.into_iter().enumerate() {
+            if !tree.current() {
+                return;
+            }
+            let Some(tag) = row_tag(tree.generation, index) else {
+                return;
+            };
+            let mut title = [0; 1024];
+            let (kind, open, parent) = unsafe {
+                let panel = &*b;
+                let row = panel.rows_view().at(index as i32);
+                write_wide(&mut title, row.text(c"label"));
+                (
+                    row.num(c"type") as i32,
+                    row.flag(c"open"),
+                    parent.map_or(-65536isize as *mut c_void, |p| panel.handle(p as i32)),
+                )
+            };
+            // SAFETY: the item data is a generation tag, and the tree
+            // copies the title from the stack before returning.
+            let Some(handle) =
+                (unsafe { tree.insert_handle(index, tag, parent, kind, &mut title) })
+            else {
+                return;
+            };
+            if open {
+                let mut item = tagTVITEMW {
+                    mask: 8,
+                    hItem: handle,
+                    stateMask: 16,
+                    state: 16,
+                    ..Default::default()
+                };
+                unsafe {
+                    SendMessageW((*b).tree, 4352 + 63, 0, &raw mut item as i64);
+                }
+            }
+        }
+        for index in self.sort {
+            if !tree.current() {
+                return;
+            }
+            unsafe {
+                SendMessageW((*b).tree, 4352 + 19, 0, (*b).handle(index as i32) as i64);
+            }
+        }
+    }
+}
+
+#[test]
+fn panel_rows_bound_parent_positions_and_keep_labels_after_source_changes() {
+    let mut table = PanelRows::new([0; 512]);
+    assert!(table.push(Some(0), NODE_LAYER, c"x", c"bad").is_none());
+    let parent = table.group(None, c"doc", c"Project", true);
+    assert_eq!(parent, table.group(None, c"doc", c"Duplicate", false));
+    let mut item = json::Owned::from_bytes(br#"{"id":"upper","name":"View"}"#).unwrap();
+    let i = table
+        .project(
+            parent,
+            item.view(),
+            NODE_CAMERA,
+            item.view().text(c"name"),
+            None,
+        )
+        .unwrap();
+    item.edit().set_text(c"name", c"replacement");
+    table.mark_open(Some(i), true);
+    assert!(table.row(i).is(c"id", c"doc/upper"));
+    assert!(table.row(i).is(c"label", c"View") && table.row(i).flag(c"open"));
+    assert_eq!(table.parent, [None, Some(0)]);
+    assert!(table.row(usize::MAX).is_null());
+    for _ in 2..PANEL_ROWS {
+        table.push(None, NODE_INFO, c"", c"").unwrap();
+    }
+    assert!(table.push(None, NODE_INFO, c"", c"").is_none());
+    assert_eq!(table.parent.len(), PANEL_ROWS);
 }
 
 unsafe fn row_of(b: *mut Browser, h: *mut c_void) -> *mut Json {
@@ -2010,31 +2217,55 @@ unsafe fn add_tree_row(
     };
     let mut title = [0; 1024];
     write_wide(&mut title, label);
-    // SAFETY: zero is valid for this Windows union. Only fields selected
-    // by the item mask are read, and the text is copied by the control.
-    let handle = unsafe {
-        let mut t = zeroed::<tagTVINSERTSTRUCTW>();
-        t.hParent = parent;
-        t.hInsertAfter = -65534isize as *mut c_void;
-        let item = &mut t.anon.item;
-        item.mask = 1 | 4;
-        if (*b).strip.is_some() || ((*b).catalog.is_none() && (*b).pictures.cache.is_some()) {
-            item.mask |= 2 | 32;
-            item.iImage = if kind == NODE_ASSET { -1 } else { -2 };
-            item.iSelectedImage = item.iImage;
-        }
-        item.pszText = title.as_mut_ptr();
-        item.lParam = tag;
-        SendMessageW((*b).tree, 4352 + 50, 0, &raw mut t as i64) as *mut c_void
+    let Some(tree) = PanelTree::capture(b) else {
+        return null_mut();
     };
-    // SAFETY: do not return a pointer to the old collection if the
-    // insertion caused a complete repopulation.
-    unsafe {
-        if (*b).tagged_index(tag) != Some(index) {
-            return null_mut();
+    if unsafe { tree.insert_handle(index, tag, parent, kind, &mut title) }.is_none() {
+        return null_mut();
+    }
+    unsafe { (*b).tagged_row(tag).as_ptr().cast_mut() }
+}
+
+impl PanelTree {
+    /// # Safety
+    /// The caller owns this generation of the UI tree. The parent item
+    /// belongs to this control or is the special root handle.
+    unsafe fn insert_handle(
+        &self,
+        index: usize,
+        tag: i64,
+        parent: *mut c_void,
+        kind: i32,
+        title: &mut [u16; 1024],
+    ) -> Option<*mut c_void> {
+        if !self.current() || !title.contains(&0) {
+            return None;
         }
-        (*b).store_handle(index, handle);
-        (*b).tagged_row(tag).as_ptr().cast_mut()
+        let b = self.owner.state.as_ptr();
+        // SAFETY: zero is valid for this Windows union. Only fields selected
+        // by the item mask are read, and the text is copied by the control.
+        let handle = unsafe {
+            let mut t = zeroed::<tagTVINSERTSTRUCTW>();
+            t.hParent = parent;
+            t.hInsertAfter = -65534isize as *mut c_void;
+            let item = &mut t.anon.item;
+            item.mask = 1 | 4;
+            if (*b).strip.is_some() || ((*b).catalog.is_none() && (*b).pictures.cache.is_some()) {
+                item.mask |= 2 | 32;
+                item.iImage = if kind == NODE_ASSET { -1 } else { -2 };
+                item.iSelectedImage = item.iImage;
+            }
+            item.pszText = title.as_mut_ptr();
+            item.lParam = tag;
+            SendMessageW((*b).tree, 4352 + 50, 0, &raw mut t as i64) as *mut c_void
+        };
+        if !self.current() || unsafe { (*b).tagged_index(tag) } != Some(index) {
+            return None;
+        }
+        unsafe {
+            (*b).store_handle(index, handle);
+        }
+        Some(handle)
     }
 }
 
@@ -3238,201 +3469,162 @@ unsafe fn project_rows(b: *mut Browser) {
     }
 }
 
-unsafe fn layer_rows(b: *mut Browser) {
-    let stats: *mut Json = layer_inventory();
-    let dim: bool = app().view.get() != PLAN_VIEW;
-    let sets: *mut Json = get(plan(), c"layerSets".as_ptr().cast_mut());
-    if count(sets) != 0 {
-        let group: *mut Json = group_row(
-            b,
-            null_mut::<Json>(),
-            c"sets".as_ptr().cast_mut(),
-            c"Saved Plan Views".as_ptr().cast_mut(),
-            false,
-        );
-        {
-            let mut i: i32 = 0;
-            while i < count(sets) {
-                {
-                    let s: *mut Json = at(sets, i);
-                    project_row(
-                        b,
-                        group,
-                        s,
-                        NODE_LAYER_SET,
-                        text(s, c"name".as_ptr().cast_mut()),
-                        c"Change the active layer set.".as_ptr().cast_mut(),
-                    );
-                }
-                i += 1;
+impl PanelRows {
+    fn layers(
+        &mut self,
+        library: PlanRef<'_>,
+        drawing: PlanRef<'_>,
+        prefs: PlanRef<'_>,
+        stats: PlanRef<'_>,
+        three: bool,
+        has_selection: bool,
+    ) {
+        let sets = drawing.field(c"layerSets");
+        if sets.count() > 0 {
+            let group = self.group(None, c"sets", c"Saved Plan Views", false);
+            for set in sets.children() {
+                self.project(
+                    group,
+                    set,
+                    NODE_LAYER_SET,
+                    set.text(c"name"),
+                    Some(c"Change the active layer set."),
+                );
             }
         }
-    }
-    let created: *mut Json = import_layers(plan());
-    {
-        let mut k: i32 = 0;
-        while k < 3 {
-            {
-                let items: *mut Json = if k == 2 {
-                    created
+        let imported = imported_layer_rows(drawing);
+        let used = prefs.flag(c"layersUsedOnly");
+        let follow = has_selection && prefs.flag(c"layersSelectedOnly");
+        for (items, user) in [
+            (library.field(c"layers"), false),
+            (drawing.field(c"userLayers"), true),
+            (imported.view(), false),
+        ] {
+            for entry in items.children() {
+                if self.parent.len() >= PANEL_ROWS {
+                    return;
+                }
+                let category = if user {
+                    c"User Defined"
                 } else {
-                    (if k != 0 {
-                        get(plan(), c"userLayers".as_ptr().cast_mut())
-                    } else {
-                        get(scene_library().data, c"layers".as_ptr().cast_mut())
-                    })
+                    entry.text(c"group")
                 };
-                {
-                    let mut i: i32 = 0;
-                    'cycle3: while i < count(items) {
-                        {
-                            let o: *mut Json = at(items, i);
-                            let category: *mut i8 = if k == 1 {
-                                c"User Defined".as_ptr().cast_mut()
-                            } else {
-                                text(o, c"group".as_ptr().cast_mut())
-                            };
-                            if !match_label(b, text(o, c"name".as_ptr().cast_mut()), category) {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let mut key: [i8; 512] = [0; 512];
-                            let mut label: [i8; 1024] = [0; 1024];
-                            let mut gid: [i8; 512] = [0; 512];
-                            snprintf(
-                                &raw mut key as *mut i8,
-                                size_of::<[i8; 512]>(),
-                                c"%s%s".as_ptr().cast_mut(),
-                                if k == 1 {
-                                    c"user:".as_ptr().cast_mut()
-                                } else {
-                                    c"".as_ptr().cast_mut()
-                                },
-                                id(o),
-                            );
-                            snprintf(
-                                &raw mut gid as *mut i8,
-                                size_of::<[i8; 512]>(),
-                                c"layers/%s".as_ptr().cast_mut(),
-                                category,
-                            );
-                            let stat: *mut Json = get(stats, &raw mut key as *mut i8);
-                            let selected0: bool =
-                                num(stat, c"selected".as_ptr().cast_mut()) > 0.0f64;
-                            if (flag(app().prefs.get(), c"layersUsedOnly".as_ptr().cast_mut())
-                                as i32)
-                                != 0
-                                && num(stat, c"total".as_ptr().cast_mut()) == 0.0
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            if (flag(app().prefs.get(), c"layersSelectedOnly".as_ptr().cast_mut())
-                                as i32)
-                                != 0
-                                && selection_count() != 0
-                                && !selected0
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let shown: bool = visible(plan(), &raw mut key as *mut i8, dim);
-                            let locked: bool = layer_locked(&raw mut key as *mut i8);
-                            let g: *mut Json = group_row(
-                                b,
-                                null_mut::<Json>(),
-                                &raw mut gid as *mut i8,
-                                if (*category as i32) != 0 {
-                                    category
-                                } else {
-                                    c"Other".as_ptr().cast_mut()
-                                },
-                                true,
-                            );
-                            snprintf(
-                                &raw mut label as *mut i8,
-                                size_of::<[i8; 1024]>(),
-                                c"[%c] %s%s%s".as_ptr().cast_mut(),
-                                if (shown as i32) != 0 { 120 } else { 32 },
-                                text(o, c"name".as_ptr().cast_mut()),
-                                if (locked as i32) != 0 {
-                                    c" (locked)".as_ptr().cast_mut()
-                                } else {
-                                    c"".as_ptr().cast_mut()
-                                },
-                                if (selected0 as i32) != 0 {
-                                    c" (selected)".as_ptr().cast_mut()
-                                } else {
-                                    c"".as_ptr().cast_mut()
-                                },
-                            );
-                            let row: *mut Json = new_row(
-                                b,
-                                g,
-                                NODE_LAYER,
-                                &raw mut key as *mut i8,
-                                &raw mut label as *mut i8,
-                            );
-                            if !row.is_null() {
-                                let mut hint: [i8; 280] = [0; 280];
-                                snprintf(
-                                    &raw mut hint as *mut i8,
-                                    size_of::<[i8; 280]>(),
-                                    c"%d objects, %d selected. Plan %s, 3D %s. %s"
-                                        .as_ptr()
-                                        .cast_mut(),
-                                    num(stat, c"total".as_ptr().cast_mut()) as i32,
-                                    num(stat, c"selected".as_ptr().cast_mut()) as i32,
-                                    if (visible(plan(), &raw mut key as *mut i8, false) as i32) != 0
-                                    {
-                                        c"on".as_ptr().cast_mut()
-                                    } else {
-                                        c"off".as_ptr().cast_mut()
-                                    },
-                                    if (visible(plan(), &raw mut key as *mut i8, true) as i32) != 0
-                                    {
-                                        c"on".as_ptr().cast_mut()
-                                    } else {
-                                        c"off".as_ptr().cast_mut()
-                                    },
-                                    if (locked as i32) != 0 {
-                                        c"Locked. Right-click to unlock.".as_ptr().cast_mut()
-                                    } else {
-                                        c"Right-click for layer options.".as_ptr().cast_mut()
-                                    },
-                                );
-                                setstr(row, c"hint".as_ptr().cast_mut(), &raw mut hint as *mut i8);
-                            }
-                        }
-                        i += 1;
-                    }
+                let name = entry.text(c"name");
+                if !self.matches(name, category) {
+                    continue;
                 }
+                let key = bounded_label(&[if user { c"user:" } else { c"" }, entry.id()], 511);
+                let stat = stats.field(&key);
+                let count = stat.num(c"total");
+                let selected = stat.num(c"selected");
+                if (used && count == 0.) || (follow && selected <= 0.) {
+                    continue;
+                }
+                let group = bounded_label(&[c"layers/", category], 511);
+                let parent = self.group(
+                    None,
+                    &group,
+                    if category.is_empty() {
+                        c"Other"
+                    } else {
+                        category
+                    },
+                    true,
+                );
+                let locked = !key.is_empty() && drawing.field(c"layerLocks").flag(&key);
+                let shown = layer_visible(drawing, &key, three);
+                let label = bounded_label(
+                    &[
+                        if shown { c"[x] " } else { c"[ ] " },
+                        name,
+                        if locked { c" (locked)" } else { c"" },
+                        if selected > 0. { c" (selected)" } else { c"" },
+                    ],
+                    1023,
+                );
+                let Some(i) = self.push(parent, NODE_LAYER, &key, &label) else {
+                    return;
+                };
+                let status = |dim| {
+                    if layer_visible(drawing, &key, dim) {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                };
+                let action = if locked {
+                    "Locked. Right-click to unlock."
+                } else {
+                    "Right-click for layer options."
+                };
+                let hint = CString::new(format!(
+                    "{} objects, {} selected. Plan {}, 3D {}. {action}",
+                    count as i32,
+                    selected as i32,
+                    status(false),
+                    status(true)
+                ))
+                .unwrap_or_default();
+                self.edit(i).set_text(c"hint", &hint);
             }
-            k += 1;
         }
+        self.command(None, MANAGE_LAYERS, c"Layer Display Options...", None);
+        self.command(None, NEW_LAYER, c"New Layer...", None);
     }
-    drop(created);
-    drop(stats);
-    command_row(
-        b,
-        null_mut::<Json>(),
-        MANAGE_LAYERS,
-        c"Layer Display Options...".as_ptr().cast_mut(),
-        null_mut::<i8>(),
+}
+
+/// # Safety
+/// The editor thread owns the floor graph and the live document. Copy
+/// all labels and hints before the first tree control notification.
+unsafe fn layer_rows(b: *mut Browser) {
+    let Some(tree) = PanelTree::capture(b) else {
+        return;
+    };
+    let mut table = PanelRows::new(unsafe { (*b).query });
+    let stats = unsafe { drawing_layer_stats() };
+    unsafe {
+        read_catalogs(|data| {
+            table.layers(
+                data.library,
+                data.plan,
+                PlanRef::from_raw(app().prefs.get()),
+                stats.view(),
+                app().view.get() != PLAN_VIEW,
+                selection_count() != 0,
+            )
+        })
+    };
+    unsafe { table.publish(&tree) }
+}
+
+#[test]
+fn layer_browser_filters_use_selected_user_layer_and_keep_the_full_hint() {
+    let drawing=json::Owned::from_bytes(br#"{"userLayers":[{"id":"wall","name":"Wall"},{"id":"light","name":"Lighting"}],"layerLocks":{"user:light":true},"layers3d":{"user:light":false}}"#).unwrap();
+    let stats = json::Owned::from_bytes(
+        br#"{"user:wall":{"total":3},"user:light":{"total":5,"selected":1}}"#,
+    )
+    .unwrap();
+    let prefs =
+        json::Owned::from_bytes(br#"{"layersUsedOnly":true,"layersSelectedOnly":true}"#).unwrap();
+    let mut table = PanelRows::new([0; 512]);
+    table.layers(
+        PlanRef::empty(),
+        drawing.view(),
+        prefs.view(),
+        stats.view(),
+        true,
+        true,
     );
-    command_row(
-        b,
-        null_mut::<Json>(),
-        NEW_LAYER,
-        c"New Layer...".as_ptr().cast_mut(),
-        null_mut::<i8>(),
-    );
+    assert_eq!(table.parent.len(), 4);
+    assert_eq!(table.parent[1], Some(0));
+    assert!(table.row(1).is(c"id", c"user:light"));
+    assert!(table
+        .row(1)
+        .is(c"label", c"[ ] Lighting (locked) (selected)"));
+    assert!(table.row(1).is(
+        c"hint",
+        c"5 objects, 1 selected. Plan on, 3D off. Locked. Right-click to unlock."
+    ));
 }
 
 /// # Safety
@@ -5968,20 +6160,12 @@ fn palette_chooses_current_then_visible_then_first_family() {
     assert_eq!(palette.fit_width(PaletteContext::Drawing), 230);
 }
 
-unsafe fn family_list() -> *mut Json {
-    unsafe { read_palette(|p| p.families().as_ptr().cast_mut()) }
-}
-
 const B_CHILD_LIST: i32 = 74;
 const FIT_TOOLS: i32 = 40;
 const GRID_TOOLS: i32 = 41;
 const LIST_TOOLS: i32 = 42;
 const KEEP_TOOLS: i32 = 43;
 const DEFAULT_TOOLS: i32 = 44;
-unsafe fn palette_current() -> *mut Json {
-    unsafe { read_palette(|p| p.current(PaletteContext::current()).as_ptr().cast_mut()) }
-}
-
 unsafe fn palette_grid() -> bool {
     unsafe { read_palette(|p| p.grid()) }
 }
@@ -6632,89 +6816,65 @@ pub unsafe extern "C" fn panel_toolbar(command: i32) {
     }
 }
 
-unsafe fn palette_rows(b: *mut Browser) {
-    let key: *mut i8 = text(palette_current(), c"family".as_ptr().cast_mut());
-    let families: *mut Json = family_list();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(families) {
-            {
-                let f: *mut Json = at(families, i);
-                if (*(&raw mut (*b).query as *mut u16)) == 0
-                    && !is(f, c"family".as_ptr().cast_mut(), key)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
+impl PanelRows {
+    fn palette(&mut self, palette: Palette<'_>, context: PaletteContext) {
+        let key = palette.current(context).text(c"family");
+        let actions = palette.library.field(c"actions");
+        let last = palette.prefs.field(c"lastChildTools");
+        for family in palette.families().children() {
+            if self.query[0] == 0 && !family.is(c"family", key) {
+                continue;
+            }
+            let mut parent = None;
+            let name = family.text(c"family");
+            for tool in family.field(c"children").children() {
+                if self.parent.len() >= PANEL_ROWS {
+                    return;
                 }
-                let mut g: *mut Json = null_mut::<Json>();
-                let kids: *mut Json = get(f, c"children".as_ptr().cast_mut());
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(kids) {
-                        {
-                            let name: *mut i8 = str(at(kids, j));
-                            let a: *mut Json = find_id(
-                                get(scene_library().data, c"actions".as_ptr().cast_mut()),
-                                name,
-                            );
-                            let label: *mut i8 =
-                                if (*text(a, c"toolbar".as_ptr().cast_mut()) as i32) != 0 {
-                                    text(a, c"toolbar".as_ptr().cast_mut())
-                                } else {
-                                    text(a, c"label".as_ptr().cast_mut())
-                                };
-                            if a.is_null()
-                                || !match_label(b, label, text(a, c"hint".as_ptr().cast_mut()))
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if g.is_null() {
-                                g = group_row(
-                                    b,
-                                    null_mut::<Json>(),
-                                    text(f, c"family".as_ptr().cast_mut()),
-                                    text(f, c"label".as_ptr().cast_mut()),
-                                    true,
-                                );
-                            }
-                            let r: *mut Json = command_row(
-                                b,
-                                g,
-                                command_id(name),
-                                label,
-                                text(a, c"hint".as_ptr().cast_mut()),
-                            );
-                            if !r.is_null() {
-                                setstr(r, c"childKey".as_ptr().cast_mut(), name);
-                            }
-                            if !r.is_null()
-                                && (is(
-                                    get(app().prefs.get(), c"lastChildTools".as_ptr().cast_mut()),
-                                    text(f, c"family".as_ptr().cast_mut()),
-                                    name,
-                                ) as i32)
-                                    != 0
-                            {
-                                snprintf(
-                                    &raw mut (*b).selected as *mut i8,
-                                    size_of::<[i8; 1024]>(),
-                                    c"%s".as_ptr().cast_mut(),
-                                    id(r),
-                                );
-                            }
-                        }
-                        j += 1;
+                let child = tool.as_text();
+                let a = actions.find_id(child);
+                if a.is_null() {
+                    continue;
+                }
+                let label = if a.text(c"toolbar").is_empty() {
+                    a.text(c"label")
+                } else {
+                    a.text(c"toolbar")
+                };
+                let hint = a.text(c"hint");
+                if !self.matches(label, hint) {
+                    continue;
+                }
+                if parent.is_none() {
+                    parent = self.group(None, name, family.text(c"label"), true)
+                }
+                let cmd = command_for(palette.library, child.to_bytes());
+                let label = if label.is_empty() {
+                    action_label(palette.library, cmd)
+                } else {
+                    label
+                };
+                if let Some(row) = self.command(parent, cmd, label, Some(hint)) {
+                    self.edit(row).set_text(c"childKey", child);
+                    if last.is(name, child) {
+                        self.select(row);
                     }
                 }
             }
-            i += 1;
         }
     }
+}
+
+/// # Safety
+/// The toolbar library and preferences belong to the editor thread.
+/// Publish only the finished rows after ending both reads.
+unsafe fn palette_rows(b: *mut Browser) {
+    let Some(tree) = PanelTree::capture(b) else {
+        return;
+    };
+    let mut rows = PanelRows::new(unsafe { (*b).query });
+    unsafe { read_palette(|p| rows.palette(p, PaletteContext::current())) };
+    unsafe { rows.publish(&tree) }
 }
 
 /// The host may be destroyed or repopulated by any control message.
@@ -10985,7 +11145,7 @@ unsafe fn size_browser(b: *mut Browser) {
         if tools {
             ShowWindow((*b).tree, 0);
             ShowWindow((*b).use_, 0);
-            let family: bool = (palette_current() != (null_mut::<c_void>() as *mut Json));
+            let family = read_palette(|p| !p.current(PaletteContext::current()).is_null());
             let title: i32 = if h > 115 { 24 } else { 0 };
             place_control((*b).status, 4, top, w, title, title != 0);
             top += title;
