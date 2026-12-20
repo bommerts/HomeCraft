@@ -1619,19 +1619,6 @@ pub(crate) fn temporary_at<'a>(refs: PlanRef<'a>, level: &CStr, label: V) -> Pla
         .unwrap_or_else(PlanRef::empty)
 }
 
-/// # Safety
-/// The active drawing and temporary selection store are readable.
-unsafe fn temporary_tag(label: V) -> *mut Json {
-    let (drawing, refs) = unsafe {
-        (
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(app().room_refs.get()),
-        )
-    };
-    let level = drawing.field(c"levels").at(app().level.get()).id();
-    temporary_at(refs, level, label).as_ptr().cast_mut()
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn room_at_point(pos: V) -> *mut Json {
     let index = room_at(app().faces.as_ptr(), pos);
@@ -1839,82 +1826,125 @@ fn room_paint<'a>(
     lookup.override_for(lookup.plan.field(c"walls").resolve_child(e.wall), &slot)
 }
 
-unsafe fn copy_side(clip: *mut Json, w: *mut Json, right: bool, material: &CStr) {
+fn copy_side(clip: &mut PlanEdit<'_>, id: &CStr, right: bool, material: &CStr) {
     let side = if right { c":right" } else { c":left" };
-    let key = joined(&[PlanRef::from_raw(w).id(), side], 768);
-    set_material(
-        &mut PlanEdit::from_raw(clip).field(c"materials"),
-        &key,
-        material,
-    );
+    let key = joined(&[id, side], 768);
+    set_material(&mut clip.field(c"materials"), &key, material);
 }
 
-unsafe fn room_picked(faces: FaceView<'_>, index: i32) -> bool {
-    faces.room(index).is_some_and(|r| {
-        selected(if r.tag.is_null() {
-            temporary_tag(r.label)
-        } else {
-            r.tag
+#[derive(Clone, Copy)]
+pub(crate) struct RoomSelection<'a> {
+    pub(crate) faces: FaceView<'a>,
+    pub(crate) temporary: PlanRef<'a>,
+    pub(crate) level: &'a CStr,
+}
+
+impl RoomSelection<'_> {
+    pub(crate) fn picked(self, index: i32) -> bool {
+        self.faces.room(index).is_some_and(|room| {
+            let key = if room.tag.is_null() {
+                temporary_at(self.temporary, self.level, room.label)
+                    .as_ptr()
+                    .cast_mut()
+            } else {
+                room.tag
+            };
+            selected(key)
         })
-    })
+    }
+
+    fn borders(self, edge: &Stretch) -> bool {
+        self.picked(edge.left) || self.picked(edge.right)
+    }
 }
 
-unsafe fn room_edge(faces: FaceView<'_>, e: &Stretch) -> bool {
-    room_picked(faces, e.left) || room_picked(faces, e.right)
-}
-
+/// # Safety
+/// The active editor owns the drawing, room graph and temporary tags.
 #[no_mangle]
 pub unsafe extern "C" fn room_selected(index: i32) -> bool {
-    room_picked(FaceView::from_raw(app().faces.as_ptr().cast_const()), index)
+    if !editor_available() {
+        return false;
+    }
+    let editor = app();
+    // SAFETY: no callbacks or drawing edits occur during this lookup.
+    let (drawing, temporary, faces) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(editor.room_refs.get()),
+            FaceView::from_raw(editor.faces.as_ptr().cast_const()),
+        )
+    };
+    RoomSelection {
+        faces,
+        temporary,
+        level: drawing.field(c"levels").at(editor.level.get()).id(),
+    }
+    .picked(index)
 }
 
-unsafe fn clip_stretch(clip: *mut Json, w: *mut Json, a: V, b: V, left: &CStr, right: &CStr) {
-    let wall = PlanRef::from_raw(w);
+fn clip_stretch(
+    drawing: PlanRef<'_>,
+    clip: &mut PlanEdit<'_>,
+    wall: PlanRef<'_>,
+    a: V,
+    b: V,
+    left: &CStr,
+    right: &CStr,
+) {
     let u = unit(wall.direction());
     let whole = length(wall.direction());
-    let start = clamp(dot(sub(a, wall.point(c"a")), u), 0.0, whole);
-    let end = clamp(dot(sub(b, wall.point(c"a")), u), 0.0, whole);
+    let start = clamp(dot(sub(a, wall.point(c"a")), u), 0., whole);
+    let end = clamp(dot(sub(b, wall.point(c"a")), u), 0., whole);
     if end - start < 0.5 {
         return;
     }
-    let piece = create(clip, native(c"walls"), native(wall.text(c"levelId")));
-    for i in 0..count(w) {
-        let prop = at(w, i);
-        if CStr::from_ptr((*prop).key) != c"id" {
-            put(piece, (*prop).key, copy(prop));
+    let mut part = clip.append_entity(c"walls", Some(wall.text(c"levelId")));
+    if part.view().is_null() {
+        return;
+    }
+    for prop in wall.children() {
+        if let Some(key) = prop.key().filter(|&name| name != c"id") {
+            part.copy_value(key, prop);
         }
     }
-    let mut part = PlanEdit::from_raw(piece);
     part.set_point(c"a", wall.along(start));
     part.set_point(c"b", wall.along(end));
-    if !wall.field(c"heightB").is_null() {
-        part.set_number(c"height", wall_top(w, start));
-        part.set_number(c"heightB", wall_top(w, end));
+    if wall.has(c"heightB") {
+        part.set_number(c"height", wall_height_at(wall, start));
+        part.set_number(c"heightB", wall_height_at(wall, end));
     }
     if start > 1e-5 || end < whole - 1e-5 {
         part.unset(c"curve");
     }
-    clip_appearance(clip, native(c"walls"), w, piece);
-    copy_side(clip, piece, false, left);
-    copy_side(clip, piece, true, right);
-    let ops = get(plan(), native(c"openings"));
-    let dest = get(clip, native(c"openings"));
-    for i in 0..count(ops) {
-        let o = at(ops, i);
-        let source = PlanRef::from_raw(o);
+    let id = part.view().id().to_owned();
+    copy_appearance(drawing, clip, c"walls", wall, &id);
+    copy_side(clip, &id, false, left);
+    copy_side(clip, &id, true, right);
+
+    for source in drawing.field(c"openings").children() {
         let offset = source.num(c"offset");
         if !source.is(c"wallId", wall.id()) || offset < start - 1e-6 || offset > end + 1e-6 {
             continue;
         }
-        let mut opening = find_id(dest, id(o));
-        if opening.is_null() {
-            opening = push(dest, copy(o));
-            clip_appearance(clip, native(c"openings"), o, opening);
-        } else if !PlanRef::from_raw(opening).is(c"wallId", wall.id()) {
-            continue;
-        }
-        let mut opening = PlanEdit::from_raw(opening);
-        opening.set_text(c"wallId", PlanRef::from_raw(piece).id());
+        let dest = clip.view().field(c"openings");
+        let row = if let Some(row) = dest.id_index(source.id()) {
+            if !dest.at(row).is(c"wallId", wall.id()) {
+                continue;
+            }
+            row
+        } else {
+            let row = dest.count();
+            let Some(copy) = source.duplicate() else {
+                continue;
+            };
+            if !clip.field(c"openings").append_owned(copy) {
+                continue;
+            }
+            copy_appearance(drawing, clip, c"openings", source, source.id());
+            row
+        };
+        let mut opening = clip.field(c"openings").into_at(row);
+        opening.set_text(c"wallId", &id);
         opening.set_number(c"offset", offset - start);
     }
 }
@@ -1926,77 +1956,125 @@ fn enclosed_by_selection(faces: FaceView<'_>, index: i32) -> bool {
         && faces.stretches(boundary).all(|e| selected(e.wall))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn follow_room_walls(t: Transform) {
-    for i in 0..app().faces.get().n {
-        let faces = FaceView::from_raw(app().faces.as_ptr().cast_const());
-        let tag = faces.room(i).map_or(null_mut(), |r| r.tag);
-        if !tag.is_null() && !selected(tag) && enclosed_by_selection(faces, i) {
-            transform_item(tag, t);
+pub(crate) fn move_enclosed_tags(
+    mut drawing: PlanEdit<'_>,
+    library: PlanRef<'_>,
+    faces: FaceView<'_>,
+    motion: Transform,
+) {
+    for (i, room) in faces.rooms().iter().enumerate() {
+        if room.tag.is_null() || selected(room.tag) || !enclosed_by_selection(faces, i as i32) {
+            continue;
         }
+        let tags = drawing.view().field(c"roomTags");
+        let Some(row) = tags.child_index(room.tag) else {
+            continue;
+        };
+        let input = ItemTransform::resolve(library, drawing.view(), tags.at(row));
+        input.apply(drawing.field(c"roomTags").at(row), motion);
     }
 }
 
-/* A shared wall may border several rooms. Copy only the runs bordering
-selected rooms and separate adjoining runs where a finish changes. */
-
+/// # Safety
+/// Lend the current drawing exclusively and keep the room graph live.
 #[no_mangle]
-pub unsafe extern "C" fn copy_room_walls(clip: *mut Json) {
-    let walls = get(clip, native(c"walls"));
-    let tags = get(clip, native(c"roomTags"));
-    for i in 0..selection_count() {
-        if automatic_room(selected_at(i)) {
-            push(tags, copy(selected_at(i)));
-        }
-    }
-    if count(walls) == 0 && count(tags) == 0 {
+pub unsafe extern "C" fn follow_room_walls(t: Transform) {
+    if !editor_available() {
         return;
     }
-    if count(tags) == selection_count() && count(tags) != 0 {
-        setbool(clip, native(c"roomOnly"), true);
+    // SAFETY: the graph has separate storage. Its tag identities are
+    // resolved through the drawing before any write.
+    unsafe {
+        move_enclosed_tags(
+            PlanEdit::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+            FaceView::from_raw(app().faces.as_ptr().cast_const()),
+            t,
+        )
     }
-    // Only the clipboard changes below, never the room graph.
-    let faces = FaceView::from_raw(app().faces.as_ptr().cast_const());
+}
+
+/// Copy only the runs bordering selected rooms. Separate adjoining runs
+/// at changes of finish and preserve each opening's original station.
+pub(crate) fn copy_room_runs(
+    lookup: SurfaceLookup<'_>,
+    clip: &mut PlanEdit<'_>,
+    selection: RoomSelection<'_>,
+) {
+    let faces = selection.faces;
+    let drawing = lookup.plan;
+    let mut tags = clip.field(c"roomTags");
+    let temporary = selection.temporary.field(c"roomTags");
+    for i in 0..selection_count() {
+        if let Some(tag) = temporary.resolve_child(selected_at(i)).duplicate() {
+            tags.append_owned(tag);
+        }
+    }
+    let n = tags.view().count();
+    let has_walls = clip.view().field(c"walls").count() != 0;
+    if !has_walls && n == 0 {
+        return;
+    }
+    if n == selection_count() && n != 0 {
+        clip.set_flag(c"roomOnly", true);
+    }
     for (i, r) in faces.rooms.iter().enumerate() {
-        if r.tag.is_null() {
+        let source = drawing.field(c"roomTags").resolve_child(r.tag);
+        if source.is_null() {
             continue;
         }
-        let mut tag = find_id(tags, id(r.tag));
-        if tag.is_null() && count(walls) != 0 && enclosed_by_selection(faces, i as i32) {
-            tag = push(tags, copy(r.tag));
-            clip_appearance(clip, native(c"roomTags"), r.tag, tag);
-        }
-        if !tag.is_null() {
-            PlanEdit::from_raw(tag).set_point(c"at", r.label);
-        }
+        let tags = clip.view().field(c"roomTags");
+        let row = if let Some(row) = tags.id_index(source.id()) {
+            row
+        } else if has_walls && enclosed_by_selection(faces, i as i32) {
+            let row = tags.count();
+            let Some(copy) = source.duplicate() else {
+                continue;
+            };
+            if !clip.field(c"roomTags").append_owned(copy) {
+                continue;
+            }
+            copy_appearance(drawing, clip, c"roomTags", source, source.id());
+            row
+        } else {
+            continue;
+        };
+        clip.field(c"roomTags").at(row).set_point(c"at", r.label);
     }
-    let lookup = SurfaceLookup::active(plan());
     for run in faces.edges.chunk_by(|a, b| a.wall == b.wall) {
-        let w = run[0].wall;
-        if selected(w) {
+        let wall = drawing.field(c"walls").resolve_child(run[0].wall);
+        if wall.is_null() {
+            continue;
+        }
+        if selected(run[0].wall) {
             let mut best = &run[0];
-            for e in &run[1..] {
-                if dist(e.a, e.b) > dist(best.a, best.b) {
-                    best = e;
+            for edge in &run[1..] {
+                if dist(edge.a, edge.b) > dist(best.a, best.b) {
+                    best = edge;
                 }
             }
             for right in [false, true] {
-                copy_side(clip, w, right, room_paint(lookup, faces, best, right));
+                copy_side(
+                    clip,
+                    wall.id(),
+                    right,
+                    room_paint(lookup, faces, best, right),
+                );
             }
             continue;
         }
         let mut rest = run;
-        while let [e, tail @ ..] = rest {
+        while let [edge, tail @ ..] = rest {
             rest = tail;
-            if !room_edge(faces, e) {
+            if !selection.borders(edge) {
                 continue;
             }
-            let left = room_paint(lookup, faces, e, false);
-            let right = room_paint(lookup, faces, e, true);
-            let mut end = e.b;
+            let left = room_paint(lookup, faces, edge, false);
+            let right = room_paint(lookup, faces, edge, true);
+            let mut end = edge.b;
             while let [next, tail @ ..] = rest {
                 if dist(end, next.a) > 0.001
-                    || !room_edge(faces, next)
+                    || !selection.borders(next)
                     || left != room_paint(lookup, faces, next, false)
                     || right != room_paint(lookup, faces, next, true)
                 {
@@ -2005,9 +2083,39 @@ pub unsafe extern "C" fn copy_room_walls(clip: *mut Json) {
                 end = next.b;
                 rest = tail;
             }
-            clip_stretch(clip, w, e.a, end, left, right);
+            clip_stretch(drawing, clip, wall, edge.a, end, left, right);
         }
     }
+}
+
+/// # Safety
+/// The clipboard must be writable and independent of all editor trees.
+/// The room graph and active drawing remain readable during the copy.
+#[no_mangle]
+pub unsafe extern "C" fn copy_room_walls(clip: *mut Json) {
+    if !editor_available() {
+        return;
+    }
+    let editor = app();
+    // SAFETY: all editor borrows stay within this synchronous copy.
+    let (lookup, faces, temporary, mut target) = unsafe {
+        (
+            SurfaceLookup::active(plan()),
+            FaceView::from_raw(editor.faces.as_ptr().cast_const()),
+            PlanRef::from_raw(editor.room_refs.get()),
+            PlanEdit::from_raw(clip),
+        )
+    };
+    let level = lookup.plan.field(c"levels").at(editor.level.get()).id();
+    copy_room_runs(
+        lookup,
+        &mut target,
+        RoomSelection {
+            faces,
+            temporary,
+            level,
+        },
+    );
 }
 
 unsafe fn auto_rooms() {

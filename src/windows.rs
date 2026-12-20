@@ -575,6 +575,7 @@ pub unsafe extern "C" fn update_ui() {
     let mut title = desktop_title();
     SetWindowTextW(app().main.get(), title.as_mut_ptr());
     let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
+    let copy_access = CopyAccess::capture();
     let mut commands: [i32; 9] = [
         UNDO,
         REDO,
@@ -589,8 +590,8 @@ pub unsafe extern "C" fn update_ui() {
     let mut enabled: [bool; 9] = [
         app().doc.get().current > 0,
         app().doc.get().current < app().doc.get().last,
-        can_copy_items(CUT),
-        can_copy_items(COPY_ITEM),
+        copy_access.cut,
+        copy_access.copy,
         (app().sel.get() != (null_mut::<c_void>() as *mut Json)
             || (section_selected() as i32) != 0),
         (app().clipboard.get() != (null_mut::<c_void>() as *mut Json)),
@@ -632,7 +633,7 @@ pub unsafe extern "C" fn update_ui() {
     EnableMenuItem(
         m,
         COPY_IN_PLACE as u32,
-        (0 | (if workspace_active().is_null() && (can_copy_items(COPY_IN_PLACE) as i32) != 0 {
+        (0 | (if workspace_active().is_null() && copy_access.in_place {
             0
         } else {
             1

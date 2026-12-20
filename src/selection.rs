@@ -388,7 +388,7 @@ pub(crate) unsafe fn selected_items<'a>(
 /// # Safety
 /// Keep the drawing and both temporary owners alive until all returned
 /// slots have been consumed, as for selected_items.
-unsafe fn selection_slots<'a>(
+pub(crate) unsafe fn selection_slots<'a>(
     drawing: PlanRef<'a>,
     editor: &'a App,
 ) -> Vec<Option<SelectedRow<'a>>> {
@@ -875,7 +875,12 @@ pub unsafe extern "C" fn transform_selection(
         return false;
     }
     if with_walls {
-        follow_room_walls(t);
+        move_enclosed_tags(
+            PlanEdit::from_raw(p),
+            PlanRef::from_raw(scene_library().data),
+            FaceView::from_raw(app().faces.as_ptr().cast_const()),
+            t,
+        );
     }
     {
         let mut i: i32 = 0;
@@ -1724,7 +1729,7 @@ unsafe fn transform_dialog() {
     let data: *mut Json = node(OBJECT);
     let mut allowed: TransformOptions = TransformOptions {
         rotate: can_rotate_items(),
-        copy: can_copy_items(COPY_ITEM),
+        copy: CopyAccess::capture().copy,
     };
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Transform and Replicate"),
@@ -1831,14 +1836,12 @@ pub unsafe extern "C" fn selection_command(cmd: i32) -> bool {
                 }
             }
             COPY_IN_PLACE => {
-                if (can_copy_items(COPY_IN_PLACE) as i32) != 0
-                    && (copy_selection(false) as i32) != 0
-                {
+                if CopyAccess::capture().in_place && (copy_selection(false) as i32) != 0 {
                     changed(paste_selection(v(0.0f64, 0.0f64)));
                 }
             }
             DUPLICATE_ITEM => {
-                if can_copy_items(COPY_ITEM) {
+                if CopyAccess::capture().copy {
                     changed(apply_transform(v(24.0f64, 24.0f64), 0.0f64, 1));
                 }
             }

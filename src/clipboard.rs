@@ -93,6 +93,57 @@ fn drawing_lookup_honors_clipboard_order_and_legacy_ids() {
     assert!(object_group_name(40).is_null());
 }
 
+/// Copy material slots in file order. A room-specific wall finish belongs
+/// to the adjoining room and is resolved for each copied stretch separately.
+pub(crate) fn copy_appearance(
+    drawing: PlanRef<'_>,
+    clip: &mut PlanEdit<'_>,
+    group: &CStr,
+    source: PlanRef<'_>,
+    target: &CStr,
+) {
+    let group_name = group
+        .to_bytes_with_nul()
+        .strip_prefix(b"terrain.")
+        .and_then(|suffix| CStr::from_bytes_with_nul(suffix).ok())
+        .unwrap_or(group);
+    if let Some(layer) = assigned_layer(drawing, group_name, source, None) {
+        clip.ensure_object(c"objectLayers")
+            .ensure_object(group)
+            .set_text(target, layer);
+    }
+    let owner = source.id().to_bytes();
+    if owner.is_empty() {
+        return;
+    }
+    let mut materials = clip.field(c"materials");
+    for entry in drawing.field(c"materials").children() {
+        let Some(key) = entry.key() else { continue };
+        let Some(slot) = key
+            .to_bytes()
+            .strip_prefix(owner)
+            .and_then(|s| s.strip_prefix(b":"))
+        else {
+            continue;
+        };
+        if group == c"walls" && (slot.starts_with(b"left@") || slot.starts_with(b"right@")) {
+            continue;
+        }
+        let Some(value) = entry.duplicate() else {
+            continue;
+        };
+        if target == source.id() {
+            materials.replace(key, value);
+        } else if let Ok(key) = CString::new([target.to_bytes(), b":", slot].concat()) {
+            materials.replace(&key, value);
+        }
+    }
+}
+
+/// # Safety
+/// The active drawing and source are readable and the clipboard is
+/// separately writable. The group is terminated. The target may be in
+/// the clipboard, so snapshot its identifier before writing.
 #[no_mangle]
 pub unsafe extern "C" fn clip_appearance(
     clip: *mut Json,
@@ -100,126 +151,96 @@ pub unsafe extern "C" fn clip_appearance(
     source: *mut Json,
     target: *mut Json,
 ) {
-    let p: *mut Json = plan();
-    let src: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    let materials: *mut Json = get(clip, c"materials".as_ptr().cast_mut());
-    let layer: *mut i8 = object_layer(p, source, null_mut::<i8>());
-    if !layer.is_null() {
-        setstr(
-            ensure(
-                ensure(clip, c"objectLayers".as_ptr().cast_mut(), OBJECT),
-                group,
-                OBJECT,
-            ),
-            id(target),
-            layer,
-        );
+    if !on_editor_thread() || group.is_null() || clip.is_null() || source.is_null() {
+        return;
     }
-    let n: usize = strlen(id(source));
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j < count(src) {
-            {
-                let m: *mut Json = at(src, j);
-                if n == 0
-                    || (*m).key.is_null()
-                    || strncmp((*m).key, id(source), n) != 0
-                    || (*(*m).key.offset(n as isize) as i32) != 58
-                {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let slot: *mut i8 = (*m).key.offset(n as isize).offset(1isize);
-                if strcmp(group, c"walls".as_ptr().cast_mut()) == 0
-                    && (strncmp(slot, c"left@".as_ptr().cast_mut(), 5usize) == 0
-                        || strncmp(slot, c"right@".as_ptr().cast_mut(), 6usize) == 0)
-                {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if strcmp(id(source), id(target)) == 0 {
-                    put(materials, (*m).key, copy(m));
-                } else {
-                    let size: usize = strlen(id(target)) + strlen(slot) + 2usize;
-                    let key: *mut i8 = (resize(null_mut::<c_void>(), size) as *mut i8);
-                    snprintf(key, size, c"%s:%s".as_ptr().cast_mut(), id(target), slot);
-                    put(materials, key, copy(m));
-                    free(key as *mut c_void);
-                }
-            }
-            j += 1;
+    let group = unsafe { CStr::from_ptr(group) }.to_owned();
+    let target = unsafe { PlanRef::from_raw(target) }.id().to_owned();
+    let mut clip = unsafe { PlanEdit::from_raw(clip) };
+    let (drawing, source) = unsafe { (PlanRef::from_raw(plan()), PlanRef::from_raw(source)) };
+    copy_appearance(drawing, &mut clip, &group, source, &target);
+}
+
+#[derive(Default)]
+pub struct CopyAccess {
+    pub copy: bool,
+    pub cut: bool,
+    pub in_place: bool,
+}
+
+impl CopyAccess {
+    pub(crate) fn allows(&self, command: i32) -> bool {
+        match command {
+            CUT => self.cut,
+            COPY_IN_PLACE => self.in_place,
+            _ => self.copy,
         }
     }
+
+    fn check(drawing: PlanRef<'_>, level: i32, slots: &[Option<SelectedRow<'_>>]) -> Self {
+        let floor = drawing.field(c"levels").at(level).id();
+        let label = drawing.field(c"livingAreaLabels").field(floor);
+        let walls = drawing.field(c"walls");
+        let mut any = false;
+        let mut all = true;
+        let mut in_place = true;
+        let chosen = |item: PlanRef<'_>| selected(item.as_ptr().cast_mut());
+        for slot in slots {
+            let Some(slot) = slot else {
+                all = false;
+                continue;
+            };
+            let row = slot.row;
+            if (row.has(c"thickness") && row.has(c"a") && walls.find_id(row.id()).same_node(row))
+                || (row.has(c"pts")
+                    && row.has(c"style")
+                    && drawing.field(c"fences").find_id(row.id()).same_node(row))
+            {
+                in_place = false;
+            }
+            let mut can = row.kind() == OBJECT
+                && !row.same_node(drawing.field(c"terrain"))
+                && !row.same_node(label)
+                && !row.same_node(drawing.field(c"foundation"))
+                && !row.has(c"dormerId");
+            if can && row.has(c"s0") && row.has(c"wallId") {
+                can = chosen(walls.find_id(row.text(c"wallId")));
+            }
+            if can && !row.text(c"from").is_empty() && !row.text(c"to").is_empty() {
+                let items = drawing.field(c"objects");
+                can = [c"from", c"to"]
+                    .into_iter()
+                    .all(|field| chosen(items.find_id(row.text(field))));
+            }
+            all &= can;
+            any |= can;
+        }
+        Self {
+            copy: any,
+            cut: all && any,
+            in_place: in_place && any,
+        }
+    }
+
+    /// # Safety
+    /// The active plan, temporary tags and framing preview must be readable.
+    /// No selection or drawing reference escapes the check.
+    pub unsafe fn capture() -> Self {
+        if !editor_available() {
+            return Self::default();
+        }
+        let editor = app();
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let slots = unsafe { selection_slots(drawing, &editor) };
+        Self::check(drawing, editor.level.get(), &slots)
+    }
 }
 
-unsafe fn endpoints_selected(p: *mut Json, wire: *mut Json) -> bool {
-    let items: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    return (selected(find_id(items, text(wire, c"from".as_ptr().cast_mut()))) as i32) != 0
-        && (selected(find_id(items, text(wire, c"to".as_ptr().cast_mut()))) as i32) != 0;
-}
-
-// A connection cannot be re-created without both ends. A finish belongs
-// to the wall it covers. Never cut an item that would be lost on paste.
-
+/// # Safety
+/// The editor's selection owners are live and readable during the check.
 #[no_mangle]
 pub unsafe extern "C" fn can_copy_items(command: i32) -> bool {
-    let p: *mut Json = plan();
-    let label: *mut Json = living_label();
-    let terrain: *mut Json = get(p, c"terrain".as_ptr().cast_mut());
-    let mut any: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < selection_count() {
-            {
-                let o: *mut Json = selected_at(i);
-                if command == COPY_IN_PLACE
-                    && ((!get(o, c"thickness".as_ptr().cast_mut()).is_null()
-                        && !get(o, c"a".as_ptr().cast_mut()).is_null()
-                        && find_id(get(p, c"walls".as_ptr().cast_mut()), id(o)) == o)
-                        || (!get(o, c"pts".as_ptr().cast_mut()).is_null()
-                            && !get(o, c"style".as_ptr().cast_mut()).is_null()
-                            && find_id(get(p, c"fences".as_ptr().cast_mut()), id(o)) == o))
-                {
-                    return false;
-                }
-                let mut can: bool = !o.is_null()
-                    && (*o).kind == OBJECT
-                    && o != terrain
-                    && o != label
-                    && o != get(p, c"foundation".as_ptr().cast_mut())
-                    && get(o, c"dormerId".as_ptr().cast_mut()).is_null();
-                if (can as i32) != 0
-                    && !get(o, c"s0".as_ptr().cast_mut()).is_null()
-                    && !get(o, c"wallId".as_ptr().cast_mut()).is_null()
-                {
-                    can = selected(host(p, o));
-                }
-                if (can as i32) != 0
-                    && (*text(o, c"from".as_ptr().cast_mut()) as i32) != 0
-                    && (*text(o, c"to".as_ptr().cast_mut()) as i32) != 0
-                {
-                    can = endpoints_selected(p, o);
-                }
-                if !can && command == CUT {
-                    return false;
-                }
-                {
-                    let place = &raw mut any;
-                    *place = ((*place as i32) | (can as i32)) != 0;
-                    *place
-                };
-                if (any as i32) != 0 && command == COPY_ITEM {
-                    return true;
-                }
-            }
-            i += 1;
-        }
-    }
-    return any;
+    unsafe { CopyAccess::capture() }.allows(command)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -771,6 +792,72 @@ mod asset_tests {
     }
 
     #[test]
+    fn clipboard_limits_count_attachments_in_all_collections() {
+        let mut clip = json::Owned::empty_object();
+        assert_eq!(validate_clip(clip.view()), Err(CopyError::Empty));
+        for _ in 0..4095 {
+            clip.edit().ensure_array(c"walls").append_object();
+        }
+        clip.edit().ensure_array(c"openings").append_object();
+        assert_eq!(validate_clip(clip.view()), Ok(()));
+        clip.edit().ensure_array(c"wires").append_object();
+        assert_eq!(validate_clip(clip.view()), Err(CopyError::TooMany));
+    }
+
+    #[test]
+    fn connection_copy_keeps_only_selected_lights_and_cut_external_ends() {
+        let drawing = tree(br#"{
+            "wires":[{"id":"one","from":"a","to":"b"},{"id":"two","from":"c","to":"a"}],
+            "materials":{"one:wire":"red","two:wire":"blue"},
+            "lightSets":[{"id":"set","on":{"a":true,"b":false,"c":true},"brightness":{"a":25,"c":60}}]
+        }"#);
+        let ids = tree(br#"{"a":"newA","c":"outside"}"#);
+        for cut in [false, true] {
+            let mut clip =
+                tree(br#"{"objects":[{"id":"a"},{"id":"b"}],"wires":[],"materials":{}}"#);
+            copy_connections(drawing.view(), &mut clip.edit(), cut);
+            let data = clip.view();
+            assert_eq!(data.field(c"wires").count(), if cut { 2 } else { 1 });
+            assert_eq!(data.field(c"externalDevices").flag(c"c"), cut);
+            assert_eq!(data.field(c"materials").has(c"two:wire"), cut);
+            assert!(data.field(c"materials").is(c"one:wire", c"red"));
+            assert!(!data.property(c"lightStates.set.on").has(c"c"));
+            assert!(data.property(c"lightStates.set.on").has(c"b"));
+            let mut dest = tree(br#"{"lightSets":[{"id":"set"}]}"#);
+            restore_light_states(dest.edit(), data, ids.view());
+            let set = dest.view().field(c"lightSets").at(0);
+            assert_eq!(set.field(c"on").count(), 1);
+            assert!(set.field(c"on").flag(c"newA"));
+            assert_eq!(set.field(c"brightness").num(c"newA"), 25.);
+        }
+    }
+
+    #[test]
+    fn copying_wall_appearance_preserves_colons_and_leaves_room_overrides_to_the_run() {
+        let drawing = tree(br#"{
+            "walls":[{"id":"wall:a"}],
+            "materials":{"wall:b:cap":"wrong","wall:a:left":"paint","wall:a:right@room":"inside","wall:a:edge:part":"detail"},
+            "objectLayers":{"wall:wall:a":"user:blue"}
+        }"#);
+        let mut clip = tree(br#"{"materials":{}}"#);
+        copy_appearance(
+            drawing.view(),
+            &mut clip.edit(),
+            c"walls",
+            drawing.view().field(c"walls").at(0),
+            c"new",
+        );
+        let paints = clip.view().field(c"materials");
+        assert_eq!(paints.count(), 2);
+        assert!(paints.is(c"new:left", c"paint"));
+        assert!(paints.is(c"new:edge:part", c"detail"));
+        assert!(clip
+            .view()
+            .property(c"objectLayers.walls")
+            .is(c"new", c"user:blue"));
+    }
+
+    #[test]
     fn asset_limits_refuse_new_layers_and_keep_existing_names() {
         let mut clip =
             tree(br#"{"walls":[{"layer":"user:new"}],"userLayers":[{"id":"new","name":"Next"}]}"#);
@@ -788,210 +875,188 @@ mod asset_tests {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
-    let clip: *mut Json = node(OBJECT);
-    let p: *mut Json = plan();
-    put(clip, c"materials".as_ptr().cast_mut(), node(OBJECT));
-    setnum(
-        clip,
-        c"instance".as_ptr().cast_mut(),
-        app().doc.get().instance as f64,
-    );
-    {
-        let mut g: i32 = 0;
-        'cycle1: while (g < (DRAWING_GROUPS.len() as i32)) {
+struct ClipSource<'a> {
+    lookup: SurfaceLookup<'a>,
+    rooms: RoomSelection<'a>,
+    catalog: PlanRef<'a>,
+    preview: PlanRef<'a>,
+    instance: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CopyError {
+    Empty,
+    Definitions,
+    TooMany,
+    TooLarge,
+}
+
+impl ClipSource<'_> {
+    fn includes(&self, group: &CStr, row: PlanRef<'_>, cutting: bool) -> bool {
+        let plan = self.lookup.plan;
+        let chosen = |item: PlanRef<'_>| selected(item.as_ptr().cast_mut());
+        let wall = |id| chosen(plan.field(c"walls").find_id(id));
+        if group == c"wallRegions" {
+            return wall(row.text(c"wallId"));
+        }
+        if chosen(row) && !row.has(c"dormerId") {
+            return true;
+        }
+        if row.has(c"wallId") && wall(row.text(c"wallId")) {
+            return true;
+        }
+        let host = row.field(c"host").id();
+        if !host.is_empty()
+            && counter_item(self.lookup.library, row)
+            && chosen(plan.field(c"objects").find_id(host))
+        {
+            return true;
+        }
+        if group == c"framingMembers" {
+            if let Some(id) = row
+                .text(c"owner")
+                .to_bytes_with_nul()
+                .strip_prefix(b"wall:")
+                .and_then(|bytes| CStr::from_bytes_with_nul(bytes).ok())
             {
-                let a: *mut Json = property(p, DRAWING_GROUPS[g as usize].as_ptr().cast_mut());
-                let out: *mut Json = put(
-                    clip,
-                    DRAWING_GROUPS[g as usize].as_ptr().cast_mut(),
-                    node(ARRAY),
-                );
-                if DRAWING_GROUPS[g as usize] == c"wires" {
-                    {
-                        g += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(a) {
-                        {
-                            let o: *mut Json = at(a, i);
-                            let mut take: bool = (selected(o) as i32) != 0
-                                && get(o, c"dormerId".as_ptr().cast_mut()).is_null();
-                            if counter_item(
-                                PlanRef::from_raw(scene_library().data),
-                                PlanRef::from_raw(o),
-                            ) && (*id(get(o, c"host".as_ptr().cast_mut())) as i32) != 0
-                            {
-                                {
-                                    let place = &raw mut take;
-                                    *place = ((*place as i32)
-                                        | (selected(find_id(
-                                            get(p, c"objects".as_ptr().cast_mut()),
-                                            id(get(o, c"host".as_ptr().cast_mut())),
-                                        )) as i32))
-                                        != 0;
-                                    *place
-                                };
-                            }
-                            if DRAWING_GROUPS[g as usize] == c"framingMembers"
-                                && strncmp(
-                                    text(o, c"owner".as_ptr().cast_mut()),
-                                    c"wall:".as_ptr().cast_mut(),
-                                    5usize,
-                                ) == 0
-                            {
-                                {
-                                    let place = &raw mut take;
-                                    *place = ((*place as i32)
-                                        | (selected(find_id(
-                                            get(p, c"walls".as_ptr().cast_mut()),
-                                            text(o, c"owner".as_ptr().cast_mut()).offset(5isize),
-                                        )) as i32))
-                                        != 0;
-                                    *place
-                                };
-                            }
-                            if DRAWING_GROUPS[g as usize] == c"wallRegions" {
-                                take = selected(host(p, o));
-                            } else if !get(o, c"wallId".as_ptr().cast_mut()).is_null() {
-                                {
-                                    let place = &raw mut take;
-                                    *place = ((*place as i32) | (selected(host(p, o)) as i32)) != 0;
-                                    *place
-                                };
-                            }
-                            if (cutting as i32) != 0
-                                && !get(o, c"elecWall".as_ptr().cast_mut()).is_null()
-                            {
-                                {
-                                    let place = &raw mut take;
-                                    *place = ((*place as i32)
-                                        | (selected(find_id(
-                                            get(p, c"walls".as_ptr().cast_mut()),
-                                            text(
-                                                get(o, c"elecWall".as_ptr().cast_mut()),
-                                                c"wall".as_ptr().cast_mut(),
-                                            ),
-                                        )) as i32))
-                                        != 0;
-                                    *place
-                                };
-                            }
-                            if (cutting as i32) != 0
-                                && (DRAWING_GROUPS[g as usize] == c"dormers"
-                                    || DRAWING_GROUPS[g as usize] == c"skylights")
-                                && (*text(o, c"planeId".as_ptr().cast_mut()) as i32) != 0
-                            {
-                                {
-                                    let place = &raw mut take;
-                                    *place = ((*place as i32)
-                                        | (selected(find_id(
-                                            get(p, c"roofPlanes".as_ptr().cast_mut()),
-                                            text(o, c"planeId".as_ptr().cast_mut()),
-                                        )) as i32))
-                                        != 0;
-                                    *place
-                                };
-                            }
-                            if !take {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            push(out, copy(o));
-                            if DRAWING_GROUPS[g as usize] == c"openings" && !host(p, o).is_null() {
-                                setpt(
-                                    ensure(clip, c"openingCenters".as_ptr().cast_mut(), OBJECT),
-                                    id(o),
-                                    along(host(p, o), num(o, c"offset".as_ptr().cast_mut())),
-                                );
-                            }
-                            if DRAWING_GROUPS[g as usize] == c"roofPlanes" {
-                                setnum(
-                                    ensure(clip, c"roofElevations".as_ptr().cast_mut(), OBJECT),
-                                    id(o),
-                                    num(
-                                        find_id(
-                                            get(p, c"levels".as_ptr().cast_mut()),
-                                            text(o, c"levelId".as_ptr().cast_mut()),
-                                        ),
-                                        c"elevation".as_ptr().cast_mut(),
-                                    ),
-                                );
-                            }
-                            clip_appearance(
-                                clip,
-                                DRAWING_GROUPS[g as usize].as_ptr().cast_mut(),
-                                o,
-                                o,
-                            );
-                        }
-                        i += 1;
-                    }
+                if wall(id) {
+                    return true;
                 }
             }
-            g += 1;
         }
+        if !cutting {
+            return false;
+        }
+        if row.has(c"elecWall") && wall(row.field(c"elecWall").text(c"wall")) {
+            return true;
+        }
+        let plane = row.text(c"planeId");
+        matches!(group.to_bytes(), b"dormers" | b"skylights")
+            && !plane.is_empty()
+            && chosen(plan.field(c"roofPlanes").find_id(plane))
     }
-    clip_devices(clip, p, cutting);
-    copy_room_walls(clip);
-    if cutting {
-        setbool(clip, c"cut".as_ptr().cast_mut(), true);
-    } else {
-        prepare_copied_ids(PlanEdit::from_raw(clip), PlanRef::empty());
+
+    fn collect(&self, mut clip: PlanEdit<'_>, cutting: bool) -> Result<(), CopyError> {
+        let drawing = self.lookup.plan;
+        clip.replace_object(c"materials");
+        clip.set_number(c"instance", self.instance as f64);
+        for group in DRAWING_GROUPS {
+            clip.default_array(group);
+            if group == c"wires" {
+                continue;
+            }
+            for row in drawing.property(group).children() {
+                if !self.includes(group, row, cutting) {
+                    continue;
+                }
+                let copy = row.duplicate().ok_or(CopyError::Definitions)?;
+                if !clip.field(group).append_owned(copy) {
+                    return Err(CopyError::TooLarge);
+                }
+                if group == c"openings" {
+                    let wall = drawing.field(c"walls").find_id(row.text(c"wallId"));
+                    if !wall.is_null() {
+                        clip.ensure_object(c"openingCenters")
+                            .set_point(row.id(), wall.along(row.num(c"offset")));
+                    }
+                } else if group == c"roofPlanes" {
+                    let level = drawing.field(c"levels").find_id(row.text(c"levelId"));
+                    clip.ensure_object(c"roofElevations")
+                        .set_number(row.id(), level.num(c"elevation"));
+                }
+                copy_appearance(drawing, &mut clip, group, row, row.id());
+            }
+        }
+        copy_connections(drawing, &mut clip, cutting);
+        copy_room_runs(self.lookup, &mut clip, self.rooms);
+        if cutting {
+            clip.set_flag(c"cut", true);
+        } else {
+            prepare_copied_ids(clip.reborrow(), PlanRef::empty());
+        }
+        if !pack_assets(clip.reborrow(), drawing, self.lookup.library, self.catalog) {
+            return Err(CopyError::Definitions);
+        }
+        if !self.preview.is_null() && selected(self.preview.as_ptr().cast_mut()) {
+            let copy = self.preview.duplicate().ok_or(CopyError::Definitions)?;
+            if !clip.field(c"framingMembers").append_owned(copy) {
+                return Err(CopyError::TooLarge);
+            }
+        }
+        validate_clip(clip.view())
     }
-    if !pack_assets(
-        PlanEdit::from_raw(clip),
-        PlanRef::from_raw(p),
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(app().catalog.get()),
-    ) {
-        drop(clip);
-        notice(wide_ptr!(
+}
+
+fn validate_clip(clip: PlanRef<'_>) -> Result<(), CopyError> {
+    let total: usize = DRAWING_GROUPS
+        .iter()
+        .map(|group| clip.field(group).count() as usize)
+        .sum();
+    if total == 0 {
+        return Err(CopyError::Empty);
+    }
+    if total > 4096 {
+        return Err(CopyError::TooMany);
+    }
+    if clip.encode_bounded(usize::MAX).is_none() {
+        return Err(CopyError::TooLarge);
+    }
+    Ok(())
+}
+
+/// # Safety
+/// The editor owns the current drawing, room graph and catalog until the
+/// snapshot is complete. Failure notices can dispatch arbitrary commands.
+pub(crate) unsafe fn copied_selection(cutting: bool) -> Option<json::Owned> {
+    if !editor_available() {
+        return None;
+    }
+    let mut clip = json::Owned::empty_object();
+    let result = {
+        let editor = app();
+        // SAFETY: all source views are read-only, end here and are separate
+        // from the new clipboard. Collection never dispatches messages.
+        let source = unsafe {
+            let lookup = SurfaceLookup::active(plan());
+            ClipSource {
+                lookup,
+                rooms: RoomSelection {
+                    faces: FaceView::from_raw(editor.faces.as_ptr().cast_const()),
+                    temporary: PlanRef::from_raw(editor.room_refs.get()),
+                    level: lookup.plan.field(c"levels").at(editor.level.get()).id(),
+                },
+                catalog: PlanRef::from_raw(editor.catalog.get()),
+                preview: PlanRef::from_raw(editor.preview_member.get()),
+                instance: editor.doc.get().instance,
+            }
+        };
+        source.collect(clip.edit(), cutting)
+    };
+    let message = match result {
+        Ok(()) => return Some(clip),
+        Err(CopyError::Empty) => return None,
+        Err(CopyError::Definitions) => wide_ptr!(
             "Some definitions are missing or the selection exceeds a plan resource limit."
-        ));
-        return null_mut::<Json>();
-    }
-    if !app().preview_member.get().is_null() && (selected(app().preview_member.get()) as i32) != 0 {
-        push(
-            ensure(clip, c"framingMembers".as_ptr().cast_mut(), ARRAY),
-            copy(app().preview_member.get()),
-        );
-    }
-    let mut total: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while (i < (DRAWING_GROUPS.len() as i32)) {
-            total += count(get(clip, DRAWING_GROUPS[i as usize].as_ptr().cast_mut()));
-            i += 1;
+        ),
+        Err(CopyError::TooLarge) => {
+            wide_ptr!("The selection and its definitions exceed the clipboard limit.")
         }
-    }
-    if (total > 0
-        && total <= ((size_of::<[*mut Json; 4095]>() / size_of::<*mut Json>()) as i32) + 1)
-    {
-        let payload: *mut i8 = encode(clip);
-        if !payload.is_null() {
-            free(payload as *mut c_void);
-            return clip;
+        Err(CopyError::TooMany) => {
+            wide_ptr!("The selection with its attached items exceeds 4,096 objects.")
         }
-        notice(wide_ptr!(
-            "The selection and its definitions exceed the clipboard limit."
-        ));
-        drop(clip);
-        return null_mut::<Json>();
-    }
-    if total > 0 {
-        notice(wide_ptr!(
-            "The selection with its attached items exceeds 4,096 objects."
-        ));
-    }
-    drop(clip);
-    return null_mut::<Json>();
+    };
+    std::mem::drop(clip);
+    // SAFETY: the notice text is static. No drawing or clipboard borrow survives.
+    unsafe { notice(message) };
+    None
+}
+
+/// # Safety
+/// Run on the editor thread with live selection owners. The caller takes
+/// ownership of the detached clipboard on success.
+#[no_mangle]
+pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
+    unsafe { copied_selection(cutting) }.map_or(null_mut(), json::Owned::into_raw)
 }
 
 #[no_mangle]
@@ -1002,12 +1067,11 @@ pub unsafe extern "C" fn clear_clipboard() {
 
 #[no_mangle]
 pub unsafe extern "C" fn copy_selection(cutting: bool) -> bool {
-    let clip: *mut Json = selection_clip(cutting);
-    if clip.is_null() {
+    let Some(clip) = (unsafe { copied_selection(cutting) }) else {
         return false;
-    }
+    };
     clear_clipboard();
-    app().clipboard.set(clip);
+    app().clipboard.set(clip.into_raw());
     trace_clipboard(app().paste.as_ptr());
     return true;
 }
@@ -1774,7 +1838,11 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
     if (ok as i32) != 0
         && num(clip, c"instance".as_ptr().cast_mut()) == (app().doc.get().instance as f64)
     {
-        paste_light_states(p, clip, items);
+        restore_light_states(
+            PlanEdit::from_raw(p),
+            PlanRef::from_raw(clip),
+            PlanRef::from_raw(items),
+        );
     }
     drop(working);
     drop(typed);

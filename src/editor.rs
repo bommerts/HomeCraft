@@ -1605,7 +1605,7 @@ pub unsafe extern "C" fn edit_command(command: i32) {
                 return;
             }
             CUT | COPY_ITEM => {
-                if !can_copy_items(command) {
+                if !CopyAccess::capture().allows(command) {
                     return;
                 }
                 if !copy_selection(command == CUT) {
@@ -4320,7 +4320,7 @@ unsafe fn context_click() {
     if !hit.is_null() && !app().sel.get().is_null() {
         editing_commands(&menu);
         menu.separator();
-        menu.command(COPY_ITEM, wide_str!("Copy"), can_copy_items(COPY_ITEM));
+        menu.command(COPY_ITEM, wide_str!("Copy"), CopyAccess::capture().copy);
         menu.command(ROTATE_ITEM, wide_str!("Rotate 90°"), can_rotate_items());
         if PlanRef::from_raw(app().sel.get()).is(c"kind", c"text") {
             menu.command(NOTE_ADD_LEADER, wide_str!("Add Leader"), true);

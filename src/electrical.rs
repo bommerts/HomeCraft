@@ -712,156 +712,98 @@ impl<'a> DeviceIndex<'a> {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn clip_devices(clip: *mut Json, p: *mut Json, cutting: bool) {
-    let items: *mut Json = get(clip, c"objects".as_ptr().cast_mut());
-    if count(items) == 0 {
+pub(crate) fn copy_connections(drawing: PlanRef<'_>, clip: &mut PlanEdit<'_>, cutting: bool) {
+    // Appending wires, layers and light states may grow the clipboard root.
+    // Keep only the device names when releasing the source borrow.
+    let names: Vec<_> = clip
+        .view()
+        .field(c"objects")
+        .children()
+        .map(|row| row.id().to_owned())
+        .collect();
+    if names.is_empty() {
         return;
     }
-    let index = DeviceIndex::new(PlanRef::from_raw(items).children().map(PlanRef::id), true);
-    let wires: *mut Json = get(p, c"wires".as_ptr().cast_mut());
-    let out: *mut Json = get(clip, c"wires".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(wires) {
-            {
-                let wire: *mut Json = at(wires, i);
-                let a: bool = index.find(PlanRef::from_raw(wire).text(c"from")).is_some();
-                let b: bool = index.find(PlanRef::from_raw(wire).text(c"to")).is_some();
-                if (if (cutting as i32) != 0 {
-                    (((a as i32) != 0 || (b as i32) != 0) as i32)
-                } else {
-                    (((a as i32) != 0 && (b as i32) != 0) as i32)
-                }) == 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                push(out, copy(wire));
-                clip_appearance(clip, c"wires".as_ptr().cast_mut(), wire, wire);
-                if !a || !b {
-                    setbool(
-                        ensure(clip, c"externalDevices".as_ptr().cast_mut(), OBJECT),
-                        text(
-                            wire,
-                            if (a as i32) != 0 {
-                                c"to".as_ptr().cast_mut()
-                            } else {
-                                c"from".as_ptr().cast_mut()
-                            },
-                        ),
-                        true,
-                    );
-                }
-            }
-            i += 1;
+    let index = DeviceIndex::new(names.iter().map(|name| name.as_c_str()), true);
+    for wire in drawing.field(c"wires").children() {
+        let a = index.find(wire.text(c"from")).is_some();
+        let b = index.find(wire.text(c"to")).is_some();
+        if !(if cutting { a || b } else { a && b }) {
+            continue;
+        }
+        let Some(copy) = wire.duplicate() else {
+            continue;
+        };
+        if !clip.field(c"wires").append_owned(copy) {
+            continue;
+        }
+        copy_appearance(drawing, clip, c"wires", wire, wire.id());
+        if !a || !b {
+            let outside = wire.text(if a { c"to" } else { c"from" });
+            clip.ensure_object(c"externalDevices")
+                .set_flag(outside, true);
         }
     }
-    let sets: *mut Json = get(p, c"lightSets".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(sets) {
-            {
-                let set: *mut Json = at(sets, i);
-                let mut saved: *mut Json = null_mut::<Json>();
-                {
-                    let mut field0: i32 = 0;
-                    while field0 < 2 {
-                        {
-                            let key: *mut i8 = if field0 != 0 {
-                                c"brightness".as_ptr().cast_mut()
-                            } else {
-                                c"on".as_ptr().cast_mut()
-                            };
-                            let list: *mut Json = get(set, key);
-                            {
-                                let mut j: i32 = 0;
-                                'cycle4: while j < count(list) {
-                                    {
-                                        let state: *mut Json = at(list, j);
-                                        if (*state).key.is_null()
-                                            || index.find(CStr::from_ptr((*state).key)).is_none()
-                                        {
-                                            {
-                                                j += 1;
-                                                continue 'cycle4;
-                                            }
-                                        }
-                                        if saved.is_null() {
-                                            saved = ensure(
-                                                ensure(
-                                                    clip,
-                                                    c"lightStates".as_ptr().cast_mut(),
-                                                    OBJECT,
-                                                ),
-                                                id(set),
-                                                OBJECT,
-                                            );
-                                        }
-                                        push(ensure(saved, key, OBJECT), copy(state));
-                                    }
-                                    j += 1;
-                                }
-                            }
-                        }
-                        field0 += 1;
-                    }
+    for set in drawing.field(c"lightSets").children() {
+        for key in [c"on", c"brightness"] {
+            for state in set.field(key).children() {
+                let Some(id) = state.key().filter(|id| index.find(id).is_some()) else {
+                    continue;
+                };
+                if let Some(copy) = state.duplicate() {
+                    clip.ensure_object(c"lightStates")
+                        .ensure_object(set.id())
+                        .ensure_object(key)
+                        .replace(id, copy);
                 }
             }
-            i += 1;
         }
     }
 }
 
+/// # Safety
+/// The clipboard is editable and separate from the readable source plan.
 #[no_mangle]
-pub unsafe extern "C" fn paste_light_states(p: *mut Json, clip: *mut Json, ids: *mut Json) {
-    let states: *mut Json = get(clip, c"lightStates".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(states) {
-            {
-                let state: *mut Json = at(states, i);
-                let set: *mut Json =
-                    find_id(get(p, c"lightSets".as_ptr().cast_mut()), (*state).key);
-                if set.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut field0: i32 = 0;
-                    while field0 < 2 {
-                        {
-                            let key: *mut i8 = if field0 != 0 {
-                                c"brightness".as_ptr().cast_mut()
-                            } else {
-                                c"on".as_ptr().cast_mut()
-                            };
-                            let list: *mut Json = get(state, key);
-                            {
-                                let mut j: i32 = 0;
-                                while j < count(list) {
-                                    {
-                                        let entry: *mut Json = at(list, j);
-                                        let to: *mut i8 = text(ids, (*entry).key);
-                                        if (*to) != 0 {
-                                            put(ensure(set, key, OBJECT), to, copy(entry));
-                                        }
-                                    }
-                                    j += 1;
-                                }
-                            }
-                        }
-                        field0 += 1;
+pub unsafe extern "C" fn clip_devices(clip: *mut Json, p: *mut Json, cutting: bool) {
+    if clip == p {
+        return;
+    }
+    let (drawing, mut dest) = unsafe { (PlanRef::from_raw(p), PlanEdit::from_raw(clip)) };
+    copy_connections(drawing, &mut dest, cutting);
+}
+
+pub(crate) fn restore_light_states(mut drawing: PlanEdit<'_>, clip: PlanRef<'_>, ids: PlanRef<'_>) {
+    let mut sets = drawing.field(c"lightSets");
+    for state in clip.field(c"lightStates").children() {
+        let Some(i) = state.key().and_then(|key| sets.view().id_index(key)) else {
+            continue;
+        };
+        let mut set = sets.at(i);
+        for key in [c"on", c"brightness"] {
+            for entry in state.field(key).children() {
+                let Some(old) = entry.key() else { continue };
+                let new = ids.text(old);
+                if !new.is_empty() {
+                    if let Some(copy) = entry.duplicate() {
+                        set.ensure_object(key).replace(new, copy);
                     }
                 }
             }
-            i += 1;
         }
     }
+}
+
+/// # Safety
+/// The clipboard and ID table are readable and separate from the editable drawing.
+#[no_mangle]
+pub unsafe extern "C" fn paste_light_states(p: *mut Json, clip: *mut Json, ids: *mut Json) {
+    unsafe {
+        restore_light_states(
+            PlanEdit::from_raw(p),
+            PlanRef::from_raw(clip),
+            PlanRef::from_raw(ids),
+        )
+    };
 }
 
 fn compact_connections(mut drawing: PlanEdit<'_>, keep: &[bool], removed: bool) {
