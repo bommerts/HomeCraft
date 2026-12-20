@@ -1,6 +1,6 @@
 use crate::*;
 use std::collections::HashSet;
-use std::ffi::{CStr, OsString};
+use std::ffi::{CStr, CString, OsString};
 use std::io::Read;
 use std::os::windows::ffi::OsStringExt;
 const MAX_ENTITIES: i32 = 500000;
@@ -7900,261 +7900,187 @@ fn read_design<'file>(
     false
 }
 
-unsafe fn read_layer<'file>(
-    s: &mut Step<'file>,
-    layer: Entity<'file>,
-    i: i32,
-    width: f64,
-) -> *mut Json {
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct IfcRecord3541 {
-        pub match_: *mut i8,
-        pub id: *mut i8,
-        pub role: *mut i8,
-    }
-    const RULES: [IfcRecord3541; 13] = [IfcRecord3541 { match_: c" air |cavity|air gap|airspace".as_ptr().cast_mut(), id: c"default".as_ptr().cast_mut(), role: c"air".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"brick".as_ptr().cast_mut(), id: c"brick-red".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"stone|veneer".as_ptr().cast_mut(), id: c"stone-ledgestone".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"stucco|render".as_ptr().cast_mut(), id: c"stucco-white".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"siding|cladding|clapboard|weatherboard|shingle".as_ptr().cast_mut(), id: c"siding-lap-white".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"gypsum|drywall|plasterboard|gyp|sheetrock|plaster".as_ptr().cast_mut(), id: c"drywall".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"insul|mineral wool|rockwool|rock wool|glass wool|glasswool|batt|eps|xps|polystyrene|foam".as_ptr().cast_mut(), id: c"insulation".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"osb|oriented strand".as_ptr().cast_mut(), id: c"osb".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"plywood|sheathing".as_ptr().cast_mut(), id: c"plywood".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"membrane|wrap|vapor|vapour|barrier|tyvek".as_ptr().cast_mut(), id: c"house-wrap".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"stud|timber|wood|lumber|framing|softwood".as_ptr().cast_mut(), id: c"lumber-spf".as_ptr().cast_mut(), role: c"framing".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"cmu|concrete block|masonry|block".as_ptr().cast_mut(), id: c"block-concrete".as_ptr().cast_mut(), role: c"framing".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"concrete|cement".as_ptr().cast_mut(), id: c"concrete".as_ptr().cast_mut(), role: c"framing".as_ptr().cast_mut() }];
-    let mut name: [i8; 1024] = [0; 1024];
-    let mut material: [i8; 1024] = [0; 1024];
-    let mut role: [i8; 1024] = [0; 1024];
-    let mut key: [i8; 2056] = [0; 2056];
-    label(arg(link_to(s, layer, 0), 0), &mut material);
-    label(arg(layer, 3), &mut name);
-    label(arg(layer, 5), &mut role);
-    if (*(&raw mut name as *mut i8)) == 0 {
-        if (*(&raw mut material as *mut i8)) != 0 {
-            strcpy(&raw mut name as *mut i8, &raw mut material as *mut i8);
-        } else {
-            snprintf(
-                &raw mut name as *mut i8,
-                size_of::<[i8; 1024]>(),
-                c"Layer %d".as_ptr().cast_mut(),
-                i + 1,
-            );
-        }
-    }
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 2056]>(),
-        c" %s %s ".as_ptr().cast_mut(),
-        &raw mut name as *mut i8,
-        &raw mut material as *mut i8,
-    );
-    let mut mat: *mut i8 = c"default".as_ptr().cast_mut();
-    let mut use_: *mut i8 = c"standard".as_ptr().cast_mut();
-    {
-        let mut j: i32 = 0;
-        'cycle1: while (j
-            < ((size_of::<[IfcRecord3541; 13]>() / size_of::<IfcRecord3541>()) as i32))
-        {
-            if has_term(&raw mut key as *mut i8, RULES[j as usize].match_) {
-                mat = RULES[j as usize].id;
-                use_ = RULES[j as usize].role;
-                break 'cycle1;
-            }
-            j += 1;
-        }
-    }
-    let lib: *mut Json = get(scene_library().data, c"materials".as_ptr().cast_mut());
-    if (*(&raw mut material as *mut i8)) != 0 {
-        {
-            let mut j: i32 = 0;
-            'cycle2: while j < count(lib) {
-                {
-                    let m: *mut Json = at(lib, j);
-                    if _stricmp(
-                        text(m, c"name".as_ptr().cast_mut()),
-                        &raw mut material as *mut i8,
-                    ) == 0
-                        && (*id(m) as i32) != 0
-                    {
-                        mat = id(m);
-                        break 'cycle2;
-                    }
-                }
-                j += 1;
-            }
-        }
-    }
-    if strcmp(&raw mut role as *mut i8, c"framing".as_ptr().cast_mut()) == 0
-        || strcmp(&raw mut role as *mut i8, c"cladding".as_ptr().cast_mut()) == 0
-        || strcmp(&raw mut role as *mut i8, c"air".as_ptr().cast_mut()) == 0
-        || strcmp(&raw mut role as *mut i8, c"standard".as_ptr().cast_mut()) == 0
-    {
-        use_ = &raw mut role as *mut i8;
-    }
-    if eq(arg(layer, 2), c".T.") {
-        use_ = c"air".as_ptr().cast_mut();
-    }
-    if i != 0 && strcmp(use_, c"cladding".as_ptr().cast_mut()) == 0 {
-        use_ = c"standard".as_ptr().cast_mut();
-    }
-    let l: *mut Json = node(OBJECT);
-    setstr(l, c"name".as_ptr().cast_mut(), &raw mut name as *mut i8);
-    setstr(l, c"material".as_ptr().cast_mut(), mat);
-    setstr(l, c"role".as_ptr().cast_mut(), use_);
-    setnum(l, c"thickness".as_ptr().cast_mut(), width);
-    if strcmp(mat, c"insulation".as_ptr().cast_mut()) == 0 {
-        setbool(l, c"insulation".as_ptr().cast_mut(), true);
-    }
-    if strcmp(use_, c"framing".as_ptr().cast_mut()) == 0
-        && strcmp(mat, c"lumber-spf".as_ptr().cast_mut()) == 0
-    {
-        setstr(
-            l,
-            c"stud".as_ptr().cast_mut(),
-            if width > 4.5f64 {
-                c"2x6".as_ptr().cast_mut()
-            } else {
-                c"2x4".as_ptr().cast_mut()
-            },
-        );
-        setnum(l, c"spacing".as_ptr().cast_mut(), 16.0f64);
-    }
-    return l;
+fn label_text(value: Value<'_>) -> CString {
+    let mut bytes = [0; 1024];
+    label(value, &mut bytes);
+    fixed_cstr(&bytes).to_owned()
 }
 
-unsafe fn read_assembly<'file>(
-    s: &mut Step<'file>,
-    p: *mut Json,
-    e: Entity<'file>,
-    usage: *mut Entity<'file>,
-    thickness: *mut f64,
-) -> *mut Json {
-    let mut set: Entity<'file> = e.link(Relation::Material);
-    if set.is_null() && !e.link(Relation::InstanceType).is_null() {
-        set = e.link(Relation::InstanceType).link(Relation::Material);
+fn read_layer<'file>(
+    s: &Step<'file>,
+    library: PlanRef<'_>,
+    layer: Entity<'file>,
+    index: usize,
+    width: f64,
+) -> json::Owned {
+    const RULES:[(&[u8],&CStr,&CStr);13]=[
+        (b" air |cavity|air gap|airspace",c"default",c"air"),
+        (b"brick",c"brick-red",c"cladding"),
+        (b"stone|veneer",c"stone-ledgestone",c"cladding"),
+        (b"stucco|render",c"stucco-white",c"cladding"),
+        (b"siding|cladding|clapboard|weatherboard|shingle",c"siding-lap-white",c"cladding"),
+        (b"gypsum|drywall|plasterboard|gyp|sheetrock|plaster",c"drywall",c"standard"),
+        (b"insul|mineral wool|rockwool|rock wool|glass wool|glasswool|batt|eps|xps|polystyrene|foam",c"insulation",c"standard"),
+        (b"osb|oriented strand",c"osb",c"standard"),
+        (b"plywood|sheathing",c"plywood",c"standard"),
+        (b"membrane|wrap|vapor|vapour|barrier|tyvek",c"house-wrap",c"standard"),
+        (b"stud|timber|wood|lumber|framing|softwood",c"lumber-spf",c"framing"),
+        (b"cmu|concrete block|masonry|block",c"block-concrete",c"framing"),
+        (b"concrete|cement",c"concrete",c"framing"),
+    ];
+    let material = label_text(arg(link_to(s, layer, 0), 0));
+    let mut name = label_text(arg(layer, 3));
+    let role = label_text(arg(layer, 5));
+    if name.is_empty() {
+        name = if material.is_empty() {
+            CString::new(format!("Layer {}", index + 1)).unwrap()
+        } else {
+            material.clone()
+        };
     }
-    if (isa(set, c"IFCMATERIALLAYERSETUSAGE") as i32) != 0
-        || (isa(set, c"IFCMATERIALLAYERSETUSAGETAPERING") as i32) != 0
-    {
-        (*usage) = set;
+    let key = [b" ", name.to_bytes(), b" ", material.to_bytes(), b" "].concat();
+    let (_, mut finish, mut usage) = RULES
+        .into_iter()
+        .find(|(terms, _, _)| contains_term(&key, terms))
+        .unwrap_or((b"", c"default", c"standard"));
+    if !material.is_empty() {
+        if let Some(found) = library.field(c"materials").children().find(|m| {
+            !m.id().is_empty()
+                && m.text(c"name")
+                    .to_bytes()
+                    .eq_ignore_ascii_case(material.to_bytes())
+        }) {
+            finish = found.id()
+        }
+    }
+    if matches!(
+        role.to_bytes(),
+        b"framing" | b"cladding" | b"air" | b"standard"
+    ) {
+        usage = &role
+    }
+    if eq(arg(layer, 2), c".T.") {
+        usage = c"air"
+    }
+    if index != 0 && usage == c"cladding" {
+        usage = c"standard"
+    }
+    let mut result = json::Owned::empty_object();
+    let mut row = result.edit();
+    row.set_text(c"name", &name);
+    row.set_text(c"material", finish);
+    row.set_text(c"role", usage);
+    row.set_number(c"thickness", width);
+    if finish == c"insulation" {
+        row.set_flag(c"insulation", true)
+    }
+    if usage == c"framing" && finish == c"lumber-spf" {
+        row.set_text(c"stud", if width > 4.5 { c"2x6" } else { c"2x4" });
+        row.set_number(c"spacing", 16.0);
+    }
+    result
+}
+
+/// A single layer can still supply a width and axis offset even when
+/// it doesn't produce a reusable multi-layer wall type.
+#[derive(Default)]
+struct ImportedAssembly<'file> {
+    usage: Entity<'file>,
+    width: f64,
+    kind: Option<i32>,
+}
+
+fn read_assembly<'file>(
+    s: &mut Step<'file>,
+    library: PlanRef<'_>,
+    mut plan: PlanEdit<'_>,
+    e: Entity<'file>,
+) -> ImportedAssembly<'file> {
+    let mut result = ImportedAssembly::default();
+    let mut set = e.link(Relation::Material);
+    if set.is_null() {
+        set = e.link(Relation::InstanceType).link(Relation::Material)
+    }
+    if isa(set, c"IFCMATERIALLAYERSETUSAGE") || isa(set, c"IFCMATERIALLAYERSETUSAGETAPERING") {
+        result.usage = set;
         set = link_to(s, set, 0);
     }
-    if set.is_null() || !isa(set, c"IFCMATERIALLAYERSET") {
-        return null_mut::<Json>();
+    if !isa(set, c"IFCMATERIALLAYERSET") {
+        return result;
     }
+    let mut types = plan.field(c"wallTypes");
     if let ImportTarget::Assembly(index) = set.target() {
-        let row = at(get(p, c"wallTypes".as_ptr().cast_mut()), index);
+        let row = types.view().at(index);
         if !row.is_null() {
-            *thickness = type_width(row)
+            result.width = wall_width(row);
+            result.kind = Some(index);
         }
-        return row;
+        return result;
     }
-    let list: Value<'file> = arg(set, 0);
-    let mut total: f64 = 0.0f64;
-    let mut layers: [Entity<'file>; 128] = [Entity::default(); 128];
-    let mut n: i32 = 0;
-    'cycle1: for t in child_tokens(list) {
-        if (s.budget.exhausted()
-            || n >= ((size_of::<[Entity<'file>; 128]>() / size_of::<Entity<'file>>()) as i32))
-        {
-            return null_mut::<Json>();
+    let mut layers = Vec::new();
+    let mut total = 0.;
+    for t in child_tokens(arg(set, 0)) {
+        if s.budget.exhausted() || layers.len() >= 128 {
+            return result;
         }
-        let layer: Entity<'file> = lookup(s, t);
+        let layer = lookup(s, t);
         if !isa(layer, c"IFCMATERIALLAYER") && !isa(layer, c"IFCMATERIALLAYERWITHOFFSETS") {
-            continue 'cycle1;
+            continue;
         }
-        let x: f64 = real(arg(layer, 1)) * s.scale;
-        if x < 0.0f64 || x > 2000.0f64 {
-            return null_mut::<Json>();
+        let width = real(arg(layer, 1)) * s.scale;
+        if !(0.0..=2000.0).contains(&width) {
+            return result;
         }
-        layers[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = layer;
-        total += x;
+        layers.push((layer, width));
+        total += width;
     }
-    if total < 0.01f64 || total > 2000.0f64 {
-        return null_mut::<Json>();
+    if !(0.01..=2000.0).contains(&total) {
+        return result;
     }
-    (*thickness) = total;
-    if n < 2 || count(get(p, c"wallTypes".as_ptr().cast_mut())) >= 1024 || s.vertices > 100000 - n {
-        return null_mut::<Json>();
+    result.width = total;
+    let count = layers.len() as i32;
+    if count < 2 || types.view().count() >= 1024 || s.vertices > 100000 - count {
+        return result;
     }
-    s.vertices += n;
-    let mut name: [i8; 1024] = [0; 1024];
-    let mut key: [i8; 64] = [0; 64];
-    label(arg(set, 1), &mut name);
-    if (*(&raw mut name as *mut i8)) == 0 {
-        snprintf(
-            &raw mut name as *mut i8,
-            size_of::<[i8; 1024]>(),
-            c"Imported Wall %.0f mm".as_ptr().cast_mut(),
-            total * 25.4f64,
-        );
+    s.vertices += count;
+    let mut name = label_text(arg(set, 1));
+    if name.is_empty() {
+        name = CString::new(format!("Imported Wall {:.0} mm", total * 25.4)).unwrap()
     }
-    let type_: *mut Json = node(OBJECT);
-    let stack: *mut Json = put(type_, c"layers".as_ptr().cast_mut(), node(ARRAY));
-    let mut main: i32 = -1i32;
-    let mut widest: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let layer: Entity<'file> = layers[i as usize];
-                let l: *mut Json = push(
-                    stack,
-                    read_layer(s, layer, i, real(arg(layer, 1)) * s.scale),
-                );
-                if (main < 0
-                    && (is(
-                        l,
-                        c"role".as_ptr().cast_mut(),
-                        c"framing".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0)
-                {
-                    main = i;
-                }
-                if num(l, c"thickness".as_ptr().cast_mut())
-                    > num(at(stack, widest), c"thickness".as_ptr().cast_mut())
-                {
-                    widest = i;
-                }
-            }
-            i += 1;
+    let mut draft = json::Owned::empty_object();
+    let mut row = draft.edit();
+    let mut stack = row.ensure_array(c"layers");
+    let mut main = None;
+    let mut widest = 0;
+    for (i, &(layer, width)) in layers.iter().enumerate() {
+        let item = read_layer(s, library, layer, i, width);
+        if main.is_none() && item.view().is(c"role", c"framing") {
+            main = Some(i as i32);
         }
-    }
-    if main < 0 {
-        main = widest;
-        if is(
-            at(stack, main),
-            c"role".as_ptr().cast_mut(),
-            c"standard".as_ptr().cast_mut(),
-        ) {
-            setstr(
-                at(stack, main),
-                c"role".as_ptr().cast_mut(),
-                c"framing".as_ptr().cast_mut(),
-            );
+        if width > layers[widest].1 {
+            widest = i
         }
+        stack.append_owned(item);
     }
-    setnum(type_, c"main".as_ptr().cast_mut(), main as f64);
-    setstr(type_, c"name".as_ptr().cast_mut(), &raw mut name as *mut i8);
-    let stamp: u64 = json_stamp(0u64, type_);
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 64]>(),
-        c"ifc-%016llx".as_ptr().cast_mut(),
-        stamp,
-    );
-    let types: *mut Json = get(p, c"wallTypes".as_ptr().cast_mut());
-    let old: *mut Json = find_id(types, &raw mut key as *mut i8);
-    if !old.is_null() {
-        drop(type_);
-        if let Some(index) = PlanRef::from_raw(types).child_index(old) {
-            set.bind(ImportTarget::Assembly(index))
+    let primary = main.unwrap_or(widest as i32);
+    if main.is_none() && stack.view().at(primary).is(c"role", c"standard") {
+        stack.at(primary).set_text(c"role", c"framing")
+    }
+    row.set_number(c"main", primary as f64);
+    row.set_text(c"name", &name);
+    let key = CString::new(format!("ifc-{:016x}", row.view().stamp(0))).unwrap();
+    let index = if let Some(existing) = types.view().id_index(&key) {
+        existing
+    } else {
+        row.set_text(c"id", &key);
+        let index = types.view().count();
+        if !types.append_owned(draft) {
+            return result;
         }
-        return old;
-    }
-    setstr(type_, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
-    let pos = count(types);
-    let result = push(types, type_);
-    if !result.is_null() {
-        set.bind(ImportTarget::Assembly(pos))
-    }
+        index
+    };
+    set.bind(ImportTarget::Assembly(index));
+    result.kind = Some(index);
     result
 }
 
@@ -8238,243 +8164,187 @@ fn wall_path<'file>(s: &mut Step<'file>, e: Entity<'file>, f: Frame) -> Vec<V> {
     return path.plan(1e-05f64);
 }
 
-unsafe fn import_wall<'file>(
+fn import_wall<'file>(
     s: &mut Step<'file>,
-    p: *mut Json,
+    library: PlanRef<'_>,
+    mut plan: PlanEdit<'_>,
     e: Entity<'file>,
     g: &Geometry<'file>,
-    floor0: &Floor<'file>,
+    floor: &Floor<'file>,
 ) -> bool {
-    let mut axis: Vec<V> = wall_path(s, e, g.f);
-    let mut n: i32 = axis.len() as i32;
-    if n < 2 && g.n() < 2 {
+    let mut axis = wall_path(s, e, g.f);
+    let has_axis = axis.len() >= 2;
+    let path = if has_axis { &axis } else { &g.points };
+    if path.len() < 2 {
         return false;
     }
-    let mut usage: Entity<'file> = Entity::default();
-    let mut total: f64 = 0.0f64;
-    let mut type_: *mut Json = read_assembly(s, p, e, &raw mut usage, &raw mut total);
-    let sign: f64 = (if (eq(arg(usage, 2), c".NEGATIVE.") as i32) != 0 {
-        (-1i32)
+    let mut a = path[0];
+    let mut b = path[path.len() - 1];
+    let ImportedAssembly {
+        usage,
+        width: total,
+        kind,
+    } = read_assembly(s, library, plan.reborrow(), e);
+    let sign = if eq(arg(usage, 2), c".NEGATIVE.") {
+        -1.
     } else {
-        1
-    }) as f64;
-    let mut a: V = if n >= 2 { axis[0] } else { g.points[0] };
-    let mut b: V = if n >= 2 {
-        (axis[(n - 1) as usize])
-    } else {
-        g.points[g.points.len() - 1]
+        1.
     };
-    let mut u: V = if n >= 2 {
+    let mut u = if has_axis {
         unit(sub(b, a))
     } else {
         long_direction(&g.points, g.f)
     };
-    let mut bend: bool = false;
-    {
-        let mut i: i32 = 1;
-        'cycle1: while i < n - 1 {
-            if fabs(cross(u, sub(axis[i as usize], a))) > 0.05f64 {
-                bend = true;
-                break 'cycle1;
+    let bend = axis.len() > 2
+        && axis[1..axis.len() - 1]
+            .iter()
+            .any(|&point| cross(u, sub(point, a)).abs() > 0.05);
+    let mut measured = 0.;
+    let arc = if bend {
+        u = unit(sub(axis[1], axis[0]));
+        arc_through(a, axis[axis.len() / 2], b).and_then(|(center, _)| {
+            let radius = dist(center, a);
+            if !axis
+                .iter()
+                .all(|&point| (dist(center, point) - radius).abs() <= 0.05)
+            {
+                return None;
             }
-            i += 1;
-        }
-    }
-    let mut measured: f64 = 0.0f64;
-    let mut move_: f64 = 0.0f64;
-    let mut center: V = V::default();
-    let mut sweep: f64 = 0.0f64;
-    let mut arc: bool = (bend as i32) != 0
-        && (arc_geometry(
-            a,
-            axis[(n / 2) as usize],
-            b,
-            &raw mut center,
-            &raw mut sweep,
-        ) as i32)
-            != 0;
-    if arc {
-        let radius: f64 = dist(center, a);
-        {
-            let mut i: i32 = 1;
-            'cycle2: while i < n {
-                if fabs(dist(center, axis[i as usize]) - radius) > 0.05f64 {
-                    arc = false;
-                    break 'cycle2;
+            if g.points.len() >= 3 {
+                let mut min = f64::INFINITY;
+                let mut max = 0.0_f64;
+                for &point in &g.points {
+                    let r = dist(center, point);
+                    min = min.min(r);
+                    max = max.max(r);
                 }
-                i += 1;
+                if max - min < radius {
+                    measured = max - min
+                }
             }
-        }
-        if (arc as i32) != 0 && g.n() >= 3 {
-            let mut min: f64 = f64::INFINITY;
-            let mut max: f64 = 0.0f64;
-            for &p in &g.points {
-                let r: f64 = dist(center, p);
-                min = fmin(min, r);
-                max = fmax(max, r);
-            }
-            if max - min < radius {
-                measured = max - min;
-            }
-        }
-    }
-    if !bend {
-        let box0: Extents = extents(&g.points, u);
-        if g.n() >= 3 && box0.depth > 0.001f64 {
-            measured = box0.depth;
-            move_ = cross(u, sub(box0.center, a));
-        } else if !usage.is_null() && total > 0.0f64 {
-            move_ =
-                (real(arg(usage, 3)) * s.scale + sign * total * 0.5f64) * dot(flat(g.f.y), perp(u));
-        }
-        if n >= 2 && (fabs(move_) < 0.75f64 || g.n() < 3) {
-            a = add(a, mul(perp(u), move_));
-            b = add(b, mul(perp(u), move_));
+            let id = CString::new(format!("ifc-curve-{}", e.number())).unwrap();
+            Some((id, center, radius))
+        })
+    } else {
+        let bounds = extents(&g.points, u);
+        let offset = if g.points.len() >= 3 && bounds.depth > 0.001 {
+            measured = bounds.depth;
+            cross(u, sub(bounds.center, a))
+        } else if !usage.is_null() && total > 0.0 {
+            (real(arg(usage, 3)) * s.scale + sign * total * 0.5) * dot(flat(g.f.y), perp(u))
         } else {
-            (a, b) = mid_span(&g.points, g.profile, u);
+            0.
+        };
+        if has_axis && (offset.abs() < 0.75 || g.points.len() < 3) {
+            a = add(a, mul(perp(u), offset));
+            b = add(b, mul(perp(u), offset));
+        } else {
+            (a, b) = mid_span(&g.points, g.profile, u)
         }
-        if dist(a, b) < 1.0f64 {
+        if dist(a, b) < 1. {
             return false;
         }
-        n = 2;
         axis = vec![a, b];
-    } else {
-        u = unit(sub(axis[1], axis[0]));
-    }
-    let use_: bool = total > 0.0f64
-        && (measured == 0.0 || (total > measured * 0.5f64 && total < measured * 2.0f64));
-    if !use_ {
-        type_ = null_mut::<Json>();
-    }
-    let thickness: f64 = if (use_ as i32) != 0 {
-        total
-    } else {
-        (if measured > 0.0f64 { measured } else { 6.0f64 })
+        None
     };
-    if thickness < 0.01f64
-        || thickness > 2000.0f64
-        || n > (MAX_PRODUCTS - count(get(p, c"walls".as_ptr().cast_mut()))) + 1
-    {
+    let use_layers =
+        total > 0. && (measured == 0. || (total > measured * 0.5 && total < measured * 2.));
+    let thickness = if use_layers {
+        total
+    } else if measured > 0. {
+        measured
+    } else {
+        6.
+    };
+    let mut next = plan.view().field(c"walls").count();
+    if !(0.01..=2000.).contains(&thickness) || axis.len() as i32 > MAX_PRODUCTS - next + 1 {
         return false;
     }
-    let ext: Value<'file> = unpack(specification(
+    let ext = unpack(specification(
         s,
         e,
         Some(c"'Pset_WallCommon'"),
         c"'IsExternal'",
     ));
-    if !type_.is_null()
-        && get(type_, c"use".as_ptr().cast_mut()).is_null()
-        && ((eq(ext, c".T.") as i32) != 0 || (eq(ext, c".F.") as i32) != 0)
-    {
-        setstr(
-            type_,
-            c"use".as_ptr().cast_mut(),
-            if (eq(ext, c".T.") as i32) != 0 {
-                c"exterior".as_ptr().cast_mut()
-            } else {
-                c"interior".as_ptr().cast_mut()
-            },
-        );
-    }
-    let reverse: bool = !usage.is_null() && dot(flat(g.f.y), perp(u)) * sign > 0.0f64;
-    {
-        let mut i: i32 = 1;
-        'cycle4: while i < n {
-            {
-                if (dist(axis[(i - 1) as usize], axis[i as usize]) < 1.0f64) {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let obj: *mut Json = create(
-                    p,
-                    c"walls".as_ptr().cast_mut(),
-                    floor0.id.as_ptr().cast_mut(),
-                );
-                if !matches!(e.target(), ImportTarget::Wall(_)) && !obj.is_null() {
-                    e.bind(ImportTarget::Wall(
-                        count(get(p, c"walls".as_ptr().cast_mut())) - 1,
-                    ));
-                    read_entity_id(&mut PlanEdit::from_raw(obj), e, c"ifcGuid");
-                }
-                setpt(obj, c"a".as_ptr().cast_mut(), axis[(i - 1) as usize]);
-                setpt(obj, c"b".as_ptr().cast_mut(), axis[i as usize]);
-                setnum(obj, c"thickness".as_ptr().cast_mut(), thickness);
-                setnum(
-                    obj,
-                    c"height".as_ptr().cast_mut(),
-                    if g.height > 0.0f64 {
-                        g.height
-                    } else {
-                        (if floor0.height > 0.0f64 {
-                            floor0.height
-                        } else {
-                            96.0f64
-                        })
-                    },
-                );
-                if !type_.is_null() {
-                    setstr(obj, c"typeId".as_ptr().cast_mut(), id(type_));
-                }
-                if (reverse as i32) != 0 && !type_.is_null() {
-                    setbool(obj, c"reverseLayers".as_ptr().cast_mut(), true);
-                }
-                if (eq(ext, c".T.") as i32) != 0 || (eq(ext, c".F.") as i32) != 0 {
-                    setbool(obj, c"_external".as_ptr().cast_mut(), eq(ext, c".T."));
-                }
-                if isa(e, c"IFCRAILING") {
-                    setstr(
-                        obj,
-                        c"kind".as_ptr().cast_mut(),
-                        c"railing".as_ptr().cast_mut(),
-                    );
-                }
-                read_design(s, e, PlanEdit::from_raw(obj), WALL_DESIGN);
-                if is(
-                    obj,
-                    c"kind".as_ptr().cast_mut(),
-                    c"deck-railing".as_ptr().cast_mut(),
-                ) {
-                    read_design(s, e, PlanEdit::from_raw(obj), DECK_EDGE_DESIGN);
-                }
-                if arc {
-                    let c: *mut Json = put(obj, c"curve".as_ptr().cast_mut(), node(OBJECT));
-                    let mut key: [i8; 64] = [0; 64];
-                    snprintf(
-                        &raw mut key as *mut i8,
-                        size_of::<[i8; 64]>(),
-                        c"ifc-curve-%d".as_ptr().cast_mut(),
-                        e.number(),
-                    );
-                    setstr(c, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
-                    setnum(c, c"cx".as_ptr().cast_mut(), center.x);
-                    setnum(c, c"cy".as_ptr().cast_mut(), center.y);
-                    setnum(c, c"r".as_ptr().cast_mut(), dist(a, center));
-                    setnum(
-                        c,
-                        c"facet".as_ptr().cast_mut(),
-                        dist(axis[(i - 1) as usize], axis[i as usize]),
-                    );
-                }
+    let exterior = if eq(ext, c".T.") {
+        Some(true)
+    } else if eq(ext, c".F.") {
+        Some(false)
+    } else {
+        None
+    };
+    let type_id = kind.filter(|_| use_layers).map(|index| {
+        let mut row = plan.field(c"wallTypes").into_at(index);
+        if let Some(outside) = exterior.filter(|_| !row.view().has(c"use")) {
+            row.set_text(c"use", if outside { c"exterior" } else { c"interior" })
+        }
+        row.view().id().to_owned()
+    });
+    let reverse = !usage.is_null() && dot(flat(g.f.y), perp(u)) * sign > 0.;
+    let height = if g.height > 0. {
+        g.height
+    } else if floor.height > 0. {
+        floor.height
+    } else {
+        96.
+    };
+    for segment in axis.windows(2) {
+        let (start, end) = (segment[0], segment[1]);
+        let length = dist(start, end);
+        if length < 1. {
+            continue;
+        }
+        let mut wall = plan.append_entity(c"walls", Some(&floor.id));
+        if wall.view().is_null() {
+            return false;
+        }
+        if !matches!(e.target(), ImportTarget::Wall(_)) {
+            e.bind(ImportTarget::Wall(next));
+            read_entity_id(&mut wall, e, c"ifcGuid");
+        }
+        next += 1;
+        wall.set_point(c"a", start);
+        wall.set_point(c"b", end);
+        wall.set_number(c"thickness", thickness);
+        wall.set_number(c"height", height);
+        if let Some(id) = &type_id {
+            wall.set_text(c"typeId", id);
+            if reverse {
+                wall.set_flag(c"reverseLayers", true)
             }
-            i += 1;
+        }
+        if let Some(outside) = exterior {
+            wall.set_flag(c"_external", outside)
+        }
+        if isa(e, c"IFCRAILING") {
+            wall.set_text(c"kind", c"railing")
+        }
+        read_design(s, e, wall.reborrow(), WALL_DESIGN);
+        if wall.view().is(c"kind", c"deck-railing") {
+            read_design(s, e, wall.reborrow(), DECK_EDGE_DESIGN);
+        }
+        if let Some((id, center, radius)) = &arc {
+            let mut curve = wall.ensure_object(c"curve");
+            curve.set_text(c"id", id);
+            curve.set_number(c"cx", center.x);
+            curve.set_number(c"cy", center.y);
+            curve.set_number(c"r", *radius);
+            curve.set_number(c"facet", length);
         }
     }
     matches!(e.target(), ImportTarget::Wall(_))
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Clone, Copy)]
 struct Joint {
-    pub wall: *mut Json,
-    pub a: V,
-    pub b: V,
-    pub u: V,
-    pub length: f64,
-    pub width: f64,
+    index: i32,
+    a: V,
+    b: V,
+    u: V,
+    length: f64,
+    width: f64,
 }
+
 /// Move one end of a wall to where it meets a wall nearby. An end that already
 /// touches a wall stays where it is.
 fn heal_end(all: &mut [Joint], index: usize, second: bool) {
@@ -8519,98 +8389,64 @@ fn heal_end(all: &mut [Joint], index: usize, second: bool) {
     j.u = unit(sub(j.b, j.a));
 }
 
-unsafe fn heal_walls<'file>(s: &mut Step<'file>, p: *mut Json) -> bool {
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    if count(walls) == 0 {
+fn heal_walls(s: &mut Step<'_>, mut plan: PlanEdit<'_>) -> bool {
+    let (mut walls, levels) = plan.field_with(c"walls", c"levels");
+    if walls.view().count() == 0 {
         return true;
     }
-    let mut box0: Bounds = Bounds::default();
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            {
-                grow(&mut box0, pt(at(walls, i), c"a".as_ptr().cast_mut()));
-                grow(&mut box0, pt(at(walls, i), c"b".as_ptr().cast_mut()));
-            }
-            i += 1;
-        }
+    let mut bounds = Bounds::default();
+    for wall in walls.view().children() {
+        grow(&mut bounds, wall.point(c"a"));
+        grow(&mut bounds, wall.point(c"b"));
     }
-    let c: V = mul(add(box0.lo, box0.hi), 0.5f64);
-    if fabs(c.x) > 12000.0f64 || fabs(c.y) > 12000.0f64 {
+    let center = mul(add(bounds.lo, bounds.hi), 0.5);
+    if center.x.abs() > 12000. || center.y.abs() > 12000. {
         s.shift = v(
-            round(box0.lo.x / 12.0f64) * 12.0f64,
-            round(box0.lo.y / 12.0f64) * 12.0f64,
+            (bounds.lo.x / 12.).round() * 12.,
+            (bounds.lo.y / 12.).round() * 12.,
         );
     }
-    let mut joints: Vec<Joint> = Vec::with_capacity(count(walls) as usize);
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            {
-                joints.clear();
-                {
-                    let mut k: i32 = 0;
-                    'cycle3: while k < count(walls) {
-                        {
-                            let w: *mut Json = at(walls, k);
-                            if !is(w, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) {
-                                {
-                                    k += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            if joints.len() >= 8192 {
-                                return false;
-                            }
-                            let a: V = sub(pt(w, c"a".as_ptr().cast_mut()), s.shift);
-                            let b: V = sub(pt(w, c"b".as_ptr().cast_mut()), s.shift);
-                            if fabs(a.x) >= 10000000.0f64
-                                || fabs(a.y) >= 10000000.0f64
-                                || fabs(b.x) >= 10000000.0f64
-                                || fabs(b.y) >= 10000000.0f64
-                            {
-                                return false;
-                            }
-                            let curve0: *mut Json = get(w, c"curve".as_ptr().cast_mut());
-                            if !curve0.is_null() {
-                                setnum(
-                                    curve0,
-                                    c"cx".as_ptr().cast_mut(),
-                                    num(curve0, c"cx".as_ptr().cast_mut()) - s.shift.x,
-                                );
-                                setnum(
-                                    curve0,
-                                    c"cy".as_ptr().cast_mut(),
-                                    num(curve0, c"cy".as_ptr().cast_mut()) - s.shift.y,
-                                );
-                            }
-                            joints.push(Joint {
-                                wall: w,
-                                a: a,
-                                b: b,
-                                u: unit(sub(b, a)),
-                                length: dist(a, b),
-                                width: num(w, c"thickness".as_ptr().cast_mut()),
-                            });
-                        }
-                        k += 1;
-                    }
-                }
-                for k in 0..joints.len() {
-                    let wall: *mut Json = joints[k].wall;
-                    if get(wall, c"curve".as_ptr().cast_mut()).is_null() {
-                        heal_end(&mut joints, k, false);
-                        heal_end(&mut joints, k, true);
-                    }
-                    setpt(wall, c"a".as_ptr().cast_mut(), joints[k].a);
-                    setpt(wall, c"b".as_ptr().cast_mut(), joints[k].b);
-                }
+    let mut joints = Vec::new();
+    for level in levels.children() {
+        joints.clear();
+        for index in 0..walls.view().count() {
+            let mut wall = walls.at(index);
+            if !wall.view().is(c"levelId", level.id()) {
+                continue;
             }
-            i += 1;
+            if joints.len() >= 8192 {
+                return false;
+            }
+            let a = sub(wall.view().point(c"a"), s.shift);
+            let b = sub(wall.view().point(c"b"), s.shift);
+            if ![a.x, a.y, b.x, b.y].iter().all(|x| x.abs() < 1e7) {
+                return false;
+            }
+            if wall.view().has(c"curve") {
+                let mut curve = wall.field(c"curve");
+                curve.set_number(c"cx", curve.view().num(c"cx") - s.shift.x);
+                curve.set_number(c"cy", curve.view().num(c"cy") - s.shift.y);
+            }
+            joints.push(Joint {
+                index,
+                a,
+                b,
+                u: unit(sub(b, a)),
+                length: dist(a, b),
+                width: wall.view().num(c"thickness"),
+            });
+        }
+        for k in 0..joints.len() {
+            let mut wall = walls.at(joints[k].index);
+            if !wall.view().has(c"curve") {
+                heal_end(&mut joints, k, false);
+                heal_end(&mut joints, k, true);
+            }
+            wall.set_point(c"a", joints[k].a);
+            wall.set_point(c"b", joints[k].b);
         }
     }
-    return true;
+    true
 }
 
 unsafe fn room_style(name: *mut i8) -> *mut i8 {
@@ -9707,7 +9543,16 @@ unsafe fn convert<'file>(s: &mut Step<'file>, p: *mut Json, skipped: &mut i32) -
                 }
                 let mut g: Geometry = Geometry::default();
                 let ok: bool = read_geometry(s, e, &mut g);
-                if !ok || !import_wall(s, p, e, &g, floors.floor(e, g.f.start.z)) {
+                if !ok
+                    || !import_wall(
+                        s,
+                        PlanRef::from_raw(scene_library().data),
+                        PlanEdit::from_raw(p),
+                        e,
+                        &g,
+                        floors.floor(e, g.f.start.z),
+                    )
+                {
                     omit_item(s, e);
                     *skipped += 1;
                 } else {
@@ -9725,7 +9570,7 @@ unsafe fn convert<'file>(s: &mut Step<'file>, p: *mut Json, skipped: &mut i32) -
             i += 1;
         }
     }
-    if !heal_walls(s, p) {
+    if !heal_walls(s, PlanEdit::from_raw(p)) {
         return false;
     }
     import_site(s, PlanEdit::from_raw(p));
@@ -10380,6 +10225,88 @@ mod tests {
         assert!(read_design_value(&s, c"pitch", DesignKind::Real, arg(e, 3)).is_none());
         let v = read_design_value(&s, c"baseB.x", DesignKind::Length, arg(e, 4)).unwrap();
         assert_eq!(v.view().as_number(0.), 11.5);
+    }
+
+    #[test]
+    fn wall_layers_preserve_catalog_overrides_order_and_shared_types() {
+        let bytes = file(
+            "",
+            concat!(
+                "#1=IFCMATERIAL('Brick');#2=IFCMATERIAL('Timber');",
+                "#3=IFCMATERIALLAYER(#1,1.,.F.,'Siding');",
+                "#4=IFCMATERIALLAYER(#2,5.5,.F.);",
+                "#5=IFCMATERIALLAYER($,1.,.T.);",
+                "#6=IFCMATERIALLAYERSET((#3,#4,#5),'Wall');",
+                "#7=IFCMATERIALLAYERSETUSAGE(#6,$,.NEGATIVE.,-4.);",
+                "#8=IFCWALL();#9=IFCWALL();#10=IFCMATERIALLAYERSET((#3),$);",
+                "#11=IFCMATERIALLAYERSET((#4,#3),$);"
+            ),
+        );
+        let index = part21::parse(&bytes).unwrap();
+        let mut step = Step::start(&index, 100);
+        step.scale = 1.;
+        let library =
+            json::Owned::from_bytes(br#"{"materials":[{"name":"BRICK","id":"custom"}]}"#).unwrap();
+        let mut plan = json::Owned::empty_object();
+        plan.edit().ensure_array(c"wallTypes");
+        let a = step.item(7);
+        let b = step.item(8);
+        a.connect(Relation::Material, step.item(6));
+        b.connect(Relation::Material, step.item(5));
+        let first = read_assembly(&mut step, library.view(), plan.edit(), a);
+        let second = read_assembly(&mut step, library.view(), plan.edit(), b);
+        assert_eq!(first.usage.number(), 7);
+        assert_eq!(first.kind, Some(0));
+        assert_eq!(second.kind, first.kind);
+        assert_eq!(second.width, 7.5);
+        assert_eq!(step.vertices, 3);
+        let types = plan.view().field(c"wallTypes");
+        assert_eq!(types.count(), 1);
+        let wall = types.at(0);
+        assert_eq!(wall.num(c"main"), 1.);
+        let layers = wall.field(c"layers");
+        assert!(layers.at(0).is(c"material", c"custom"));
+        assert!(layers.at(0).is(c"role", c"cladding"));
+        assert!(layers.at(1).is(c"stud", c"2x6"));
+        assert!(layers.at(2).is(c"role", c"air"));
+        assert!(layers.at(2).is(c"name", c"Layer 3"));
+        b.connect(Relation::Material, step.item(9));
+        let single = read_assembly(&mut step, library.view(), plan.edit(), b);
+        assert_eq!(single.width, 1.);
+        assert_eq!(single.kind, None);
+        b.connect(Relation::Material, step.item(10));
+        let reversed = read_assembly(&mut step, library.view(), plan.edit(), b);
+        assert_eq!(reversed.kind, Some(1));
+        assert!(plan
+            .view()
+            .field(c"wallTypes")
+            .at(1)
+            .field(c"layers")
+            .at(1)
+            .is(c"role", c"standard"));
+    }
+
+    #[test]
+    fn wall_layers_stop_at_the_assembly_and_total_vertex_limits() {
+        for (count, used, expected) in [(128, 99872, Some(0)), (129, 0, None), (2, 99999, None)] {
+            let refs = vec!["#1"; count].join(",");
+            let bytes=file("",&format!("#1=IFCMATERIALLAYER($,1.,.F.);#2=IFCMATERIALLAYERSET(({refs}),$);#3=IFCWALL();"));
+            let index = part21::parse(&bytes).unwrap();
+            let mut s = Step::start(&index, 500);
+            s.vertices = used;
+            s.scale = 1.;
+            let mut plan = json::Owned::empty_object();
+            plan.edit().ensure_array(c"wallTypes");
+            let wall = s.item(2);
+            wall.connect(Relation::Material, s.item(1));
+            let result = read_assembly(&mut s, PlanRef::empty(), plan.edit(), wall);
+            assert_eq!(result.kind, expected);
+            assert_eq!(
+                plan.view().field(c"wallTypes").count(),
+                i32::from(expected.is_some())
+            );
+            assert_eq!(s.vertices, if expected.is_some() { 100000 } else { used });
+        }
     }
 
     #[test]
