@@ -1694,6 +1694,27 @@ static void layer_commands(void) {
     command(NEW_PLAN);
     check_ui_idle();
 }
+static LRESULT CALLBACK reenter_delete_categories(HWND list, UINT msg, WPARAM wp, LPARAM lp,
+                                                  UINT_PTR token, DWORD_PTR data) {
+    if (msg == LVM_DELETEALLITEMS) {
+        CHECK(RemoveWindowSubclass(list, reenter_delete_categories, token));
+        *(bool *)data = true;
+        SendMessageW(GetParent(list), WM_COMMAND, 13, 0);
+        SendMessageW(GetParent(list), WM_COMMAND, 11, 0);
+    }
+    return DefSubclassProc(list, msg, wp, lp);
+}
+static int stale_delete_categories(HWND h) {
+    bool nested = false;
+    HWND list = GetDlgItem(h, 15);
+    CHECK(SetWindowSubclass(list, reenter_delete_categories, 379, (DWORD_PTR)&nested));
+    SendMessageW(h, WM_COMMAND, 12, 0);
+    CHECK(nested && !IsWindowEnabled(GetDlgItem(h, IDOK)) && ListView_GetItemCount(list) == 2);
+    SendMessageW(h, WM_COMMAND, 13, 0);
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    setnum(at(get(plan(), "walls"), 1), "changedDuringDelete", 1);
+    return IDOK;
+}
 static int delete_subset(HWND h) {
     CHECK(IsDlgButtonChecked(h, 11) == BST_CHECKED && !IsWindowEnabled(GetDlgItem(h, 10)));
     SendMessageW(h, WM_COMMAND, 12, 0);
@@ -1720,6 +1741,11 @@ static void delete_commands(void) {
     CHECK(wall_add(p, level_id(), v(0, 180), v(168, 180), 6, "wall"));
     set_layer_locked("windows", true);
     changed(true);
+    expect_step((DialogStep){212, L"Delete Objects", NULL, stale_delete_categories});
+    command(DELETE_OBJECTS);
+    CHECK(count(get(plan(), "walls")) == 2 && host(plan(), win) == w);
+    CHECK(num(at(get(plan(), "walls"), 1), "changedDuringDelete") == 1);
+    unset(at(get(plan(), "walls"), 1), "changedDuringDelete");
     expect_step((DialogStep){212, L"Delete Objects", NULL, delete_subset});
     command(DELETE_OBJECTS);
     CHECK(count(get(plan(), "walls")) == 1 && host(plan(), win) == w);

@@ -1789,19 +1789,6 @@ fn layer_locations_do_not_read_detached_or_missing_objects() {
     .is_none());
 }
 
-unsafe fn have_room() -> bool {
-    {
-        let mut i: i32 = 0;
-        while i < app().faces.get().n {
-            if room_selected(i) {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
-}
-
 /// Locked attachments protect their hosts too. Visit wires before
 /// devices so that a locked connection can protect its supporting wall.
 fn locked_hosts(library: PlanRef<'_>, drawing: PlanRef<'_>) -> json::Owned {
@@ -2199,15 +2186,6 @@ fn category_preview_and_deletion_agree_on_rooms_floors_and_protected_hosts() {
     assert_eq!(plan.view().field(c"roomTags").count(), 1);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct DeleteDialog {
-    pub scope: i32,
-    pub rows: *mut Json,
-    pub keys: *mut Json,
-    pub updating: bool,
-    pub layout: DialogFrame,
-}
 static delete_controls: [DialogAnchor; 7] = [
     DialogAnchor {
         id: 19,
@@ -2238,330 +2216,276 @@ static delete_controls: [DialogAnchor; 7] = [
         flags: MOVE_X | MOVE_Y,
     },
 ];
-unsafe fn delete_columns(h: *mut c_void, d: *mut DeleteDialog) {
-    let mut r: tagRECT = tagRECT::default();
-    let list: *mut c_void = GetDlgItem(h, 15);
-    GetClientRect(list, &raw mut r);
-    let col: i32 = fmax(60.0f64, ((*d).layout.size.cx / 5) as f64) as i32;
-    (SendMessageW(
-        list,
-        (4096 + 30) as u32,
-        0u64,
-        (((((((((fmax(100.0f64, (r.right - col - 3) as f64) as i32) as u64) & 65535u64) as u16)
-            as u32)
-            | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32) as i64),
-    ) as i32);
-    (SendMessageW(
-        list,
-        (4096 + 30) as u32,
-        1u64,
-        ((((((((col as u64) & 65535u64) as u16) as u32)
-            | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32) as i64),
-    ) as i32);
+
+struct DeleteCategory {
+    key: CString,
+    group: CString,
+    total: i32,
+    index: i32,
+    header: i32,
+    checked: bool,
 }
 
-unsafe fn delete_totals(h: *mut c_void, d: *mut DeleteDialog) {
-    (*d).updating = true;
-    let list: *mut c_void = GetDlgItem(h, 15);
-    let mut n: i32 = 0;
-    let mut checked: i32 = 0;
-    let mut all: i32 = 0;
-    let mut group: i32 = -1i32;
-    {
-        let mut i: i32 = count((*d).rows) - 1;
-        while i >= 0 {
-            {
-                let r: *mut Json = at((*d).rows, i);
-                let selected0: bool = flag((*d).keys, id(r));
-                if selected0 {
-                    n += num(r, c"total".as_ptr().cast_mut()) as i32;
-                    checked += 1;
-                }
-                all += 1;
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.stateMask = 61440u32;
-                    _macro_lvi.state =
-                        (((if (selected0 as i32) != 0 { 2 } else { 1 }) << 12) as u32);
-                    SendMessageW(
-                        list,
-                        (4096 + 43) as u32,
-                        (num(r, c"index".as_ptr().cast_mut()) as i32) as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                group = num(r, c"header".as_ptr().cast_mut()) as i32;
-                if i == 0
-                    || num(at((*d).rows, i - 1), c"header".as_ptr().cast_mut()) != (group as f64)
-                {
-                    let mut title: [u16; 256] = [0; 256];
-                    let mut label: [u16; 320] = [0; 320];
-                    write_wide(&mut title, PlanRef::from_raw(r).text(c"group"));
-                    swprintf(
-                        &raw mut label as *mut u16,
-                        (((size_of::<[u16; 320]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("%ls  (%d/%d)"),
-                        &raw mut title as *mut u16,
-                        checked,
-                        all,
-                    );
-                    {
-                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                        _macro_lvi.iSubItem = 0;
-                        _macro_lvi.pszText = &raw mut label as *mut u16;
-                        SendMessageW(
-                            list,
-                            (4096 + 116) as u32,
-                            group as u64,
-                            &raw mut _macro_lvi as i64,
-                        );
-                    }
-                    {
-                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                        _macro_lvi.stateMask = 61440u32;
-                        _macro_lvi.state = (((if checked == all { 2 } else { 1 }) << 12) as u32);
-                        SendMessageW(
-                            list,
-                            (4096 + 43) as u32,
-                            group as u64,
-                            &raw mut _macro_lvi as i64,
-                        );
-                    }
-                    all = {
-                        let value = 0;
-                        checked = value;
-                        value
-                    };
-                }
-            }
-            i -= 1;
-        }
-    }
-    let mut text0: [u16; 220] = [0; 220];
-    if n != 0 {
-        swprintf(
-            &raw mut text0 as *mut u16,
-            (((size_of::<[u16; 220]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%d object%ls will be deleted. Use Edit > Undo to restore them."),
-            n,
-            if n == 1 {
-                wide_ptr!("")
-            } else {
-                wide_ptr!("s")
-            },
-        );
-    } else {
-        wcscpy(
-            &raw mut text0 as *mut u16,
-            if count((*d).rows) != 0 {
-                wide_ptr!("Check the categories of objects to delete. Locked layers are excluded.")
-            } else {
-                wide_ptr!("There are no objects to delete in this scope.")
-            },
-        );
-    }
-    SetDlgItemTextW(h, 16, &raw mut text0 as *mut u16);
-    EnableWindow(GetDlgItem(h, 1), (n > 0) as i32);
-    (*d).updating = false;
+struct DeleteDialog {
+    mark: DrawingMark,
+    stamp: u64,
+    rooms: Vec<i32>,
+    scope: i32,
+    rows: Vec<DeleteCategory>,
+    layout: DialogFrame,
 }
 
-unsafe fn delete_fill(h: *mut c_void, d: *mut DeleteDialog) {
-    (*d).updating = true;
-    drop((*d).rows);
-    (*d).rows = delete_categories((*d).scope);
-    {
-        let mut i: i32 = count((*d).keys) - 1;
-        while i >= 0 {
-            if find_id((*d).rows, (*at((*d).keys, i)).key).is_null() {
-                remove_at((*d).keys, i);
-            }
-            i -= 1;
-        }
+impl DeleteDialog {
+    /// # Safety
+    /// Capture the selection while the drawing and graph are still live.
+    unsafe fn selected_rooms() -> Vec<i32> {
+        let editor = app();
+        let (drawing, temporary, faces) = unsafe {
+            (
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(editor.room_refs.get()),
+                FaceView::from_raw(editor.faces.as_ptr()),
+            )
+        };
+        let rooms = RoomSelection {
+            faces,
+            temporary,
+            level: drawing.field(c"levels").at(editor.level.get()).id(),
+        };
+        (0..faces.rooms().len() as i32)
+            .filter(|&i| rooms.picked(i))
+            .collect()
     }
-    let list: *mut c_void = GetDlgItem(h, 15);
-    SendMessageW(list, 11u32, 0u64, 0i64);
-    (SendMessageW(list, (4096 + 9) as u32, 0u64, 0i64) as i32);
-    let mut last: *mut i8 = null_mut::<i8>();
-    let mut group: i32 = -1i32;
-    {
-        let mut i: i32 = 0;
-        while i < count((*d).rows) {
-            {
-                let row: *mut Json = at((*d).rows, i);
-                let mut label: [u16; 350] = [0; 350];
-                let mut name: [u16; 325] = [0; 325];
-                let mut qty: [u16; 32] = [0; 32];
-                let mut item: tagLVITEMW = tagLVITEMW {
-                    mask: (1 | 4) as u32,
-                    pszText: &raw mut label as *mut u16,
-                    ..Default::default()
-                };
-                if last.is_null() || !(strcmp(last, text(row, c"group".as_ptr().cast_mut())) == 0) {
-                    last = text(row, c"group".as_ptr().cast_mut());
-                    wide_source(&mut label, last);
-                    item.iItem = SendMessageW(list, (4096 + 4) as u32, 0u64, 0i64) as i32;
-                    item.lParam = -1i32 as i64;
-                    group =
-                        SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut item as i64) as i32;
-                }
-                write_wide(&mut name, PlanRef::from_raw(row).text(c"name"));
-                swprintf(
-                    &raw mut label as *mut u16,
-                    (((size_of::<[u16; 350]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("      %ls"),
-                    &raw mut name as *mut u16,
-                );
-                item.iItem = SendMessageW(list, (4096 + 4) as u32, 0u64, 0i64) as i32;
-                item.lParam = i as i64;
-                let n: i32 =
-                    SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut item as i64) as i32;
-                swprintf(
-                    &raw mut qty as *mut u16,
-                    (((size_of::<[u16; 32]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%d"),
-                    num(row, c"total".as_ptr().cast_mut()) as i32,
-                );
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 1;
-                    _macro_lvi.pszText = &raw mut qty as *mut u16;
-                    SendMessageW(
-                        list,
-                        (4096 + 116) as u32,
-                        n as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                setnum(row, c"index".as_ptr().cast_mut(), n as f64);
-                setnum(row, c"header".as_ptr().cast_mut(), group as f64);
-            }
-            i += 1;
-        }
-    }
-    delete_totals(h, d);
-    delete_columns(h, d);
-    SendMessageW(list, 11u32, 1u64, 0i64);
-    RedrawWindow(
-        list,
-        null_mut::<tagRECT>(),
-        null_mut::<c_void>(),
-        ((1 | 128) | 4) as u32,
-    );
-}
 
-unsafe extern "C" fn delete_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut d: *mut DeleteDialog = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut DeleteDialog);
-    if msg == 272u32 {
-        d = lp as *mut DeleteDialog;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        (*d).scope = if (have_room() as i32) != 0 {
-            SCOPE_ROOMS
+    fn columns(&self, list: ReportList<'_>) {
+        if let Some(width) = list.client_width() {
+            let qty = (self.layout.size.cx / 5).max(60);
+            list.column_width(0, (width - qty - 3).max(100));
+            list.column_width(1, qty);
+        }
+    }
+
+    fn totals(&self, window: DialogWindow<'_>, list: ReportList<'_>) {
+        let (mut total, mut checked, mut all) = (0_i64, 0, 0);
+        for (i, row) in self.rows.iter().enumerate().rev() {
+            if row.checked {
+                total += i64::from(row.total);
+                checked += 1;
+            }
+            all += 1;
+            list.check_row(row.index, row.checked);
+            if i == 0 || self.rows[i - 1].header != row.header {
+                let mut title = [0; 320];
+                write_wide(&mut title[..256], &row.group);
+                append_wide(&mut title, &format!(" ({checked}/{all})"));
+                list.set_cell(row.header, 0, &title);
+                list.check_row(row.header, checked == all);
+                checked = 0;
+                all = 0;
+            }
+        }
+        if total > 0 {
+            let plural = if total == 1 { "" } else { "s" };
+            let text: Vec<_> =
+                format!("{total} object{plural} will be deleted. Use Edit > Undo to restore them.")
+                    .encode_utf16()
+                    .chain([0])
+                    .collect();
+            window.child_text(16, &text);
+        } else if self.rows.is_empty() {
+            window.child_text(
+                16,
+                wide_str!("There are no objects to delete in this scope."),
+            );
         } else {
-            SCOPE_FLOOR
-        };
-        EnableWindow(GetDlgItem(h, 10), ((*d).scope == SCOPE_ROOMS) as i32);
-        CheckRadioButton(h, 10, 12, 10 + (*d).scope);
-        let list: *mut c_void = GetDlgItem(h, 15);
-        (SendMessageW(
-            list,
-            (4096 + 54) as u32,
-            0u64,
-            (((32 | 4) | 65536) | 16384) as i64,
-        ) as u32);
-        let mut c: tagLVCOLUMNW = tagLVCOLUMNW {
-            mask: ((4 | 2) | 1) as u32,
-            cx: 200,
-            pszText: wide_ptr!("Category"),
-            ..Default::default()
-        };
-        (SendMessageW(list, (4096 + 97) as u32, 0u64, &raw mut c as i64) as i32);
-        c.pszText = wide_ptr!("Objects");
-        c.fmt = 1;
-        (SendMessageW(list, (4096 + 97) as u32, 1u64, &raw mut c as i64) as i32);
-        (*d).layout = dialog_layout(h, &delete_controls);
-        delete_fill(h, d);
-        return 1i64;
-    }
-    if d.is_null() {
-        return 0i64;
-    }
-    if resize_dialog(h, (*d).layout, msg, wp, lp) {
-        if msg == 5u32 {
-            delete_columns(h, d);
+            window.child_text(
+                16,
+                wide_str!("Check the categories of objects to delete. Locked layers are excluded."),
+            );
         }
-        return 1i64;
+        window.enable_child(1, total > 0);
     }
-    if (*d).updating {
-        return 0i64;
-    }
-    if msg == 78u32 {
-        let n: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*n).idFrom == 15u64 && (*n).code == (-101i32 as u32) {
-            let lv: *mut tagNMLISTVIEW = lp as *mut tagNMLISTVIEW;
-            if (*lv).iItem < 0 || (((*lv).uOldState ^ (*lv).uNewState) & 61440u32) == 0 {
-                return 0i64;
-            }
-            let on: bool = ((SendMessageW(
-                (*n).hwndFrom,
-                (4096 + 44) as u32,
-                (*lv).iItem as u64,
-                61440i64,
-            ) as u32)
-                >> 12)
-                - 1u32
-                != 0u32;
+
+    fn fill(
+        &mut self,
+        window: DialogWindow<'_>,
+        list: ReportList<'_>,
+        values: PlanRef<'_>,
+    ) -> Option<()> {
+        let checked: std::collections::HashSet<_> = self
+            .rows
+            .drain(..)
+            .filter(|r| r.checked)
+            .map(|r| r.key)
+            .collect();
+        let _redraw = list.refill()?;
+        let mut header = None;
+        for (i, row) in values.children().enumerate() {
+            let group = row.text(c"group");
+            if self
+                .rows
+                .last()
+                .is_none_or(|previous| previous.group.as_c_str() != group)
             {
-                let mut i: i32 = 0;
-                while i < count((*d).rows) {
-                    {
-                        let r: *mut Json = at((*d).rows, i);
-                        if num(r, c"index".as_ptr().cast_mut()) == ((*lv).iItem as f64)
-                            || num(r, c"header".as_ptr().cast_mut()) == ((*lv).iItem as f64)
-                        {
-                            setbool((*d).keys, id(r), on);
-                        }
-                    }
-                    i += 1;
+                let mut title = [0; 350];
+                write_wide(&mut title, group);
+                header = Some(list.insert([&title], -1)?);
+            }
+            let mut label = [0; 326];
+            label[0] = b' ' as u16;
+            write_wide(&mut label[1..], row.text(c"name"));
+            let total = row.num(c"total") as i32;
+            let qty: Vec<_> = total.to_string().encode_utf16().chain([0]).collect();
+            let index = list.insert([&label, &qty], i as i64)?;
+            self.rows.push(DeleteCategory {
+                key: row.id().to_owned(),
+                group: group.to_owned(),
+                total,
+                index,
+                header: header?,
+                checked: checked.contains(row.id()),
+            });
+        }
+        self.totals(window, list);
+        self.columns(list);
+        Some(())
+    }
+
+    fn set_checks(&mut self, changed: Option<i32>, on: bool) {
+        for row in &mut self.rows {
+            if changed.is_none_or(|index| index == row.header || index == row.index) {
+                row.checked = on;
+            }
+        }
+    }
+
+    fn keys(&self) -> json::Owned {
+        let mut keys = json::Owned::empty_object();
+        for row in self.rows.iter().filter(|r| r.checked) {
+            keys.edit().set_flag(&row.key, true);
+        }
+        keys
+    }
+
+    /// # Safety
+    /// The form owns a live editor dialog. The list is a native Unicode
+    /// report control, and the notification belongs to this message.
+    unsafe fn message(&mut self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        if !matches!(msg, 5 | 36 | 78 | 272 | 273) {
+            return 0;
+        }
+        let Some(list) = (unsafe { ReportList::attach(window, 15) }) else {
+            if msg == 272 {
+                window.end(false);
+            }
+            return 0;
+        };
+        if matches!(msg, 5 | 36) {
+            let resized = unsafe { resize_dialog(window.handle, self.layout, msg, wp, lp) };
+            if resized && msg == 5 {
+                self.columns(list);
+            }
+            return i64::from(resized);
+        }
+        if msg == 78 {
+            if let Some(ReportEvent::Changed) = unsafe { list.event(wp, lp) } {
+                // SAFETY: the sender and LVN_ITEMCHANGED code matched.
+                if let Some((row, _, Some(on))) = unsafe { list.state_change(lp) } {
+                    self.set_checks(Some(row), on);
+                    self.totals(window, list);
+                    return 1;
                 }
             }
-            delete_totals(h, d);
-            return 1i64;
+            return 0;
         }
-    }
-    if msg != 273u32 {
-        return 0i64;
-    }
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    if cmd == 1 || cmd == 2 {
-        if cmd != 1 || IsWindowEnabled(GetDlgItem(h, 1)) != 0 {
-            EndDialog(h, cmd as i64);
-        }
-        return 1i64;
-    }
-    if (cmd >= 10 && cmd <= 12 && ((((wp >> 16) & 65535u64) as u16) as i32) == 0) {
-        (*d).scope = cmd - 10;
-        delete_fill(h, d);
-        return 1i64;
-    }
-    if cmd == 13 || cmd == 14 {
-        {
-            let mut i: i32 = 0;
-            while i < count((*d).rows) {
-                setbool((*d).keys, id(at((*d).rows, i)), cmd == 13);
-                i += 1;
+        if msg == 272 {
+            window.enable_child(10, !self.rooms.is_empty());
+            for id in 10..=12 {
+                window.check(id, id == 10 + self.scope);
+            }
+            list.configure_checks(false);
+            if !list.fixed_columns(
+                [wide_str!("Category"), wide_str!("Objects")],
+                [200, 200],
+                &[1],
+            ) {
+                window.end(false);
+                return 1;
+            }
+            self.layout = unsafe { dialog_layout(window.handle, &delete_controls) };
+        } else {
+            let command = i32::from(wp as u16);
+            match command {
+                1 | 2 => {
+                    if command == 2 || window.child_enabled(1) {
+                        window.end_with(i64::from(command));
+                    }
+                    return 1;
+                }
+                10..=12 if (wp >> 16) as u16 == 0 => self.scope = command - 10,
+                13 | 14 => {
+                    self.set_checks(None, command == 13);
+                    self.totals(window, list);
+                    return 1;
+                }
+                _ => return 0,
             }
         }
-        delete_totals(h, d);
-        return 1i64;
+        if !self.mark.current() {
+            window.end(false);
+            return 1;
+        }
+        // Collect all data before sending any list view messages.
+        let values = unsafe { category_list(self.scope) };
+        if self.fill(window, list, values.view()).is_none() {
+            window.end(false);
+        }
+        1
     }
-    return 0i64;
+
+    /// # Safety
+    /// Start with the current editor and owner window. The form owns
+    /// its data while nested notifications may change the document.
+    unsafe fn show() {
+        let Some(mark) = DrawingMark::capture() else {
+            return;
+        };
+        let stamp = unsafe { PlanRef::from_raw(plan()) }.stamp(0);
+        let rooms = unsafe { Self::selected_rooms() };
+        let scope = if rooms.is_empty() {
+            SCOPE_FLOOR
+        } else {
+            SCOPE_ROOMS
+        };
+        let form = Self {
+            mark,
+            stamp,
+            rooms,
+            scope,
+            rows: Vec::new(),
+            layout: DialogFrame::default(),
+        };
+        let (result, form) = unsafe { run_form(app().main.get(), 212, form, Self::message) };
+        if result != 1 || !mark.current() {
+            return;
+        }
+        let keys = form.keys();
+        if keys.view().count() == 0 {
+            return;
+        }
+        unsafe { cancel_drag() };
+        // Recheck after cancellation too. Only apply the choice to the
+        // same drawing, floor, contents and (for room scope) room set.
+        if !mark.current()
+            || unsafe { PlanRef::from_raw(plan()) }.stamp(0) != form.stamp
+            || (form.scope == SCOPE_ROOMS && unsafe { Self::selected_rooms() } != form.rooms)
+        {
+            return;
+        }
+        if unsafe { apply_categories(form.scope, keys.view()) } > 0 {
+            unsafe { changed(true) };
+        }
+    }
 }
 
 #[no_mangle]
@@ -2581,25 +2505,7 @@ pub unsafe extern "C" fn layer_command(cmd: i32) -> bool {
                 if !workspace_active().is_null() {
                     break 'cases1;
                 }
-                let mut d: DeleteDialog = DeleteDialog {
-                    keys: node(OBJECT),
-                    ..Default::default()
-                };
-                if native_dialog(
-                    app().instance.get(),
-                    (212u16 as u64) as *mut u16,
-                    app().main.get(),
-                    delete_dialog,
-                    &raw mut d as i64,
-                ) == 1i64
-                {
-                    cancel_drag();
-                    if delete_categories_apply(d.scope, d.keys) > 0 {
-                        changed(true);
-                    }
-                }
-                drop(d.keys);
-                drop(d.rows);
+                unsafe { DeleteDialog::show() };
                 break 'cases1;
             }
             _ => {
