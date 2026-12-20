@@ -8449,220 +8449,129 @@ fn heal_walls(s: &mut Step<'_>, mut plan: PlanEdit<'_>) -> bool {
     true
 }
 
-unsafe fn room_style(name: *mut i8) -> *mut i8 {
-    let types: *mut Json = get(scene_library().data, c"rooms".as_ptr().cast_mut());
-    if (*name) == 0 {
-        return c"".as_ptr().cast_mut();
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(types) {
-            {
-                let t: *mut Json = at(types, i);
-                if _stricmp(name, id(t)) == 0
-                    || _stricmp(name, text(t, c"label".as_ptr().cast_mut())) == 0
-                {
-                    return id(t);
-                }
-            }
-            i += 1;
-        }
-    }
-    return c"".as_ptr().cast_mut();
-}
-
-unsafe fn guess_room(name: *mut i8) -> *mut i8 {
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct IfcRecord3941 {
-        pub terms: *mut i8,
-        pub id: *mut i8,
-    }
-    const ROOMS: [IfcRecord3941; 13] = [
-        IfcRecord3941 {
-            terms: c"bed|bdrm| br |sleep|nursery".as_ptr().cast_mut(),
-            id: c"bedroom".as_ptr().cast_mut(),
-        },
-        IfcRecord3941 {
-            terms: c"bathroom|bath| wc |toilet|lav|powder|ensuite|shower"
-                .as_ptr()
-                .cast_mut(),
-            id: c"bath".as_ptr().cast_mut(),
-        },
-        IfcRecord3941 {
-            terms: c"kitchen| kit ".as_ptr().cast_mut(),
-            id: c"kitchen".as_ptr().cast_mut(),
-        },
-        IfcRecord3941 {
-            terms: c"dining".as_ptr().cast_mut(),
-            id: c"dining".as_ptr().cast_mut(),
-        },
-        IfcRecord3941 {
-            terms: c"living|lounge|great room|sitting".as_ptr().cast_mut(),
-            id: c"living".as_ptr().cast_mut(),
-        },
-        IfcRecord3941 {
-            terms: c"family| den |recreation| rec |media".as_ptr().cast_mut(),
-            id: c"family".as_ptr().cast_mut(),
-        },
-        IfcRecord3941 {
-            terms: c"hall|corridor|entry|foyer|vestibule|lobby|landing|stair"
-                .as_ptr()
-                .cast_mut(),
-            id: c"hall".as_ptr().cast_mut(),
-        },
-        IfcRecord3941 {
-            terms: c"closet|wardrobe|storage|pantry| wic ".as_ptr().cast_mut(),
-            id: c"closet".as_ptr().cast_mut(),
-        },
-        IfcRecord3941 {
-            terms: c"laundry|mudroom|mud room".as_ptr().cast_mut(),
-            id: c"laundry".as_ptr().cast_mut(),
-        },
-        IfcRecord3941 {
-            terms: c"office|study|library".as_ptr().cast_mut(),
-            id: c"office".as_ptr().cast_mut(),
-        },
-        IfcRecord3941 {
-            terms: c"garage|carport".as_ptr().cast_mut(),
-            id: c"garage".as_ptr().cast_mut(),
-        },
-        IfcRecord3941 {
-            terms: c"porch|deck|patio|terrace|balcony|veranda"
-                .as_ptr()
-                .cast_mut(),
-            id: c"porch".as_ptr().cast_mut(),
-        },
-        IfcRecord3941 {
-            terms: c"utility|mech|plant room|boiler|furnace"
-                .as_ptr()
-                .cast_mut(),
-            id: c"utility".as_ptr().cast_mut(),
-        },
+fn room_style<'a>(library: PlanRef<'a>, candidates: [&CStr; 3]) -> Option<&'a CStr> {
+    const ROOMS: [(&[u8], &CStr); 13] = [
+        (b"bed|bdrm| br |sleep|nursery", c"bedroom"),
+        (
+            b"bathroom|bath| wc |toilet|lav|powder|ensuite|shower",
+            c"bath",
+        ),
+        (b"kitchen| kit ", c"kitchen"),
+        (b"dining", c"dining"),
+        (b"living|lounge|great room|sitting", c"living"),
+        (b"family| den |recreation| rec |media", c"family"),
+        (
+            b"hall|corridor|entry|foyer|vestibule|lobby|landing|stair",
+            c"hall",
+        ),
+        (b"closet|wardrobe|storage|pantry| wic ", c"closet"),
+        (b"laundry|mudroom|mud room", c"laundry"),
+        (b"office|study|library", c"office"),
+        (b"garage|carport", c"garage"),
+        (b"porch|deck|patio|terrace|balcony|veranda", c"porch"),
+        (b"utility|mech|plant room|boiler|furnace", c"utility"),
     ];
-    let mut key: [i8; 1030] = [0; 1030];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 1030]>(),
-        c" %s ".as_ptr().cast_mut(),
-        name,
-    );
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[IfcRecord3941; 13]>() / size_of::<IfcRecord3941>()) as i32)) {
-            if (has_term(&raw mut key as *mut i8, ROOMS[i as usize].terms) as i32) != 0
-                && !find_id(
-                    get(scene_library().data, c"rooms".as_ptr().cast_mut()),
-                    ROOMS[i as usize].id,
-                )
-                .is_null()
-            {
-                return ROOMS[i as usize].id;
+    let types = library.field(c"rooms");
+    // Exact matches in any of the three fields take priority over guesses.
+    for name in candidates {
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(row) = types.children().find(|row| {
+            let name = name.to_bytes();
+            name.eq_ignore_ascii_case(row.id().to_bytes())
+                || name.eq_ignore_ascii_case(row.text(c"label").to_bytes())
+        }) {
+            if !row.id().is_empty() {
+                return Some(row.id());
             }
-            i += 1;
         }
     }
-    return c"".as_ptr().cast_mut();
+    for name in candidates {
+        let key = [b" ", name.to_bytes(), b" "].concat();
+        for (terms, id) in ROOMS {
+            if contains_term(&key, terms) && !types.find_id(id).is_null() {
+                return Some(id);
+            }
+        }
+    }
+    None
 }
 
-unsafe fn import_space<'file>(
-    s: &mut Step<'file>,
-    p: *mut Json,
+fn import_space<'file>(
+    s: &Step<'file>,
+    library: PlanRef<'_>,
+    mut plan: PlanEdit<'_>,
     e: Entity<'file>,
     g: &Geometry<'file>,
-    l: &Floor<'file>,
-    rooms: *mut Faces,
+    level: &Floor<'file>,
+    rooms: &mut DetectedFaces,
 ) -> bool {
-    if (*rooms).n == 0 {
-        return false;
-    }
-    let mut pos: V = if g.n() >= 3 {
+    let outline = g.points.len() >= 3;
+    let mut pos = if outline {
         outline_label(&g.points)
     } else {
         flat(g.f.start)
     };
-    let mut i: i32 = room_at(rooms, pos);
-    let mut platform: *mut Json = (if i < 0 {
-        null_mut::<Json>()
-    } else {
-        (*(*rooms).room.offset(i as isize)).tag
-    });
-    if !platform.is_null()
-        && (get(platform, c"ifcPlatformGuid".as_ptr().cast_mut()).is_null()
-            || !get(platform, c"ifcGuid".as_ptr().cast_mut()).is_null())
-    {
-        platform = null_mut::<Json>();
-    }
-    if (i < 0 || (!(*(*rooms).room.offset(i as isize)).tag.is_null() && platform.is_null())) {
-        {
-            i = 0;
-            'cycle1: while i < (*rooms).n {
-                {
-                    let r: *mut Room = (*rooms).room.offset(i as isize);
-                    if (*r).tag.is_null() && g.n() >= 3 && contains(&g.points, (*r).label) {
-                        pos = (*r).label;
-                        break 'cycle1;
-                    }
-                }
-                i += 1;
-            }
+    let tags = plan.view().field(c"roomTags");
+    let target = rooms.room_at(pos).and_then(|i| {
+        let identity = rooms.rooms().get(i)?.tag;
+        if identity.is_null() {
+            return Some((i, None));
         }
-        if i == (*rooms).n {
+        // A deck may already have a tag. Resolve it in the current drawing
+        // and attach the space once, without replacing the platform type.
+        let index = tags.child_index(identity)?;
+        let tag = tags.at(index);
+        (tag.has(c"ifcPlatformGuid") && !tag.has(c"ifcGuid")).then_some((i, Some(index)))
+    });
+    let (i, platform) = if let Some(target) = target {
+        target
+    } else {
+        if !outline {
             return false;
         }
-    }
-    let mut name: [i8; 1024] = [0; 1024];
-    let mut type_: [i8; 1024] = [0; 1024];
-    let mut ref_: [i8; 1024] = [0; 1024];
-    label(arg(e, 7), &mut name);
-    if (*(&raw mut name as *mut i8)) == 0 {
-        label(arg(e, 2), &mut name);
-    }
-    label(arg(e, 4), &mut type_);
-    label(
-        unpack(specification(
-            s,
-            e,
-            Some(c"'Pset_SpaceCommon'"),
-            c"'Reference'",
-        )),
-        &mut ref_,
-    );
-    let mut candidates: [*mut i8; 3] = [
-        &raw mut type_ as *mut i8,
-        &raw mut ref_ as *mut i8,
-        &raw mut name as *mut i8,
-    ];
-    let mut kind: *mut i8 = c"".as_ptr().cast_mut();
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32) && (*kind) == 0) {
-            kind = room_style(candidates[k as usize]);
-            k += 1;
-        }
-    }
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32) && (*kind) == 0) {
-            kind = guess_room(candidates[k as usize]);
-            k += 1;
-        }
-    }
-    let tag: *mut Json = if !platform.is_null() {
-        platform
-    } else {
-        create(p, c"roomTags".as_ptr().cast_mut(), l.id.as_ptr().cast_mut())
+        let Some((i, room)) = rooms
+            .rooms()
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.tag.is_null() && contains(&g.points, r.label))
+        else {
+            return false;
+        };
+        pos = room.label;
+        (i, None)
     };
-    (*(*rooms).room.offset(i as isize)).tag = tag;
-    setpt(tag, c"at".as_ptr().cast_mut(), pos);
-    if (*(&raw mut name as *mut i8)) != 0 {
-        setstr(tag, c"name".as_ptr().cast_mut(), &raw mut name as *mut i8);
+    let mut name = label_text(arg(e, 7));
+    if name.is_empty() {
+        name = label_text(arg(e, 2))
     }
-    if (*kind as i32) != 0 && platform.is_null() {
-        setstr(tag, c"type".as_ptr().cast_mut(), kind);
+    let kind = label_text(arg(e, 4));
+    let reference = label_text(unpack(specification(
+        s,
+        e,
+        Some(c"'Pset_SpaceCommon'"),
+        c"'Reference'",
+    )));
+    let mut tag = match platform {
+        Some(index) => plan.field(c"roomTags").into_at(index),
+        None => plan.append_entity(c"roomTags", Some(&level.id)),
+    };
+    if tag.view().is_null() {
+        return false;
     }
-    read_entity_id(&mut PlanEdit::from_raw(tag), e, c"ifcGuid");
-    return true;
+    rooms.set_tag(i, &mut tag);
+    tag.set_point(c"at", pos);
+    if !name.is_empty() {
+        tag.set_text(c"name", &name)
+    }
+    if platform.is_none() {
+        if let Some(id) = room_style(library, [&kind, &reference, &name]) {
+            tag.set_text(c"type", id)
+        }
+    }
+    read_entity_id(&mut tag, e, c"ifcGuid");
+    true
 }
 
 fn import_stair<'file>(
@@ -9510,7 +9419,12 @@ fn is_opening<'file>(e: Entity<'file>) -> bool {
         || (isa(e, c"IFCOPENINGSTANDARDCASE") as i32) != 0;
 }
 
-unsafe fn convert<'file>(s: &mut Step<'file>, p: *mut Json, skipped: &mut i32) -> bool {
+unsafe fn convert<'file>(
+    s: &mut Step<'file>,
+    library: PlanRef<'_>,
+    p: *mut Json,
+    skipped: &mut i32,
+) -> bool {
     setnum(p, c"version".as_ptr().cast_mut(), 2.0f64);
     put(p, c"walls".as_ptr().cast_mut(), node(ARRAY));
     put(p, c"wallTypes".as_ptr().cast_mut(), node(ARRAY));
@@ -9546,7 +9460,7 @@ unsafe fn convert<'file>(s: &mut Step<'file>, p: *mut Json, skipped: &mut i32) -
                 if !ok
                     || !import_wall(
                         s,
-                        PlanRef::from_raw(scene_library().data),
+                        library,
                         PlanEdit::from_raw(p),
                         e,
                         &g,
@@ -9658,7 +9572,7 @@ unsafe fn convert<'file>(s: &mut Step<'file>, p: *mut Json, skipped: &mut i32) -
         }
     }
     heights(PlanEdit::from_raw(p), &mut floors.0);
-    let mut rooms: Vec<Option<Faces>> = vec![None; floors.0.len()];
+    let mut rooms: Vec<Option<DetectedFaces>> = (0..floors.0.len()).map(|_| None).collect();
     let mut ok: bool = true;
     {
         let mut i: i32 = 0;
@@ -9695,10 +9609,18 @@ unsafe fn convert<'file>(s: &mut Step<'file>, p: *mut Json, skipped: &mut i32) -
                     if read_geometry(s, e, &mut g) {
                         let j = floors.locate(e, g.f.start.z);
                         let l = &floors.0[j];
-                        let found =
-                            rooms[j].get_or_insert_with(|| detect(p, l.id.as_ptr().cast_mut()));
+                        let found = rooms[j]
+                            .get_or_insert_with(|| DetectedFaces::new(PlanRef::from_raw(p), &l.id));
                         s.vertices += g.n();
-                        e.set_consumed(import_space(s, p, e, &g, l, found));
+                        e.set_consumed(import_space(
+                            s,
+                            library,
+                            PlanEdit::from_raw(p),
+                            e,
+                            &g,
+                            l,
+                            found,
+                        ));
                     }
                 }
                 if !e.consumed() {
@@ -9708,9 +9630,7 @@ unsafe fn convert<'file>(s: &mut Step<'file>, p: *mut Json, skipped: &mut i32) -
             i += 1;
         }
     }
-    for found in rooms.iter_mut().flatten() {
-        free_faces(found);
-    }
+    std::mem::drop(rooms);
     if !ok || s.budget.exhausted() || s.vertices > 100000 {
         return false;
     }
@@ -9965,7 +9885,14 @@ pub(crate) unsafe fn import_ifc(
     let mut plan = json::Owned::empty_object();
     // SAFETY: the fresh plan is private throughout conversion. Failed
     // conversions drop it here, after all temporary rows are retired.
-    if !unsafe { convert(&mut s, plan.as_mut_ptr(), skipped) } {
+    if !unsafe {
+        convert(
+            &mut s,
+            PlanRef::from_raw(scene_library().data),
+            plan.as_mut_ptr(),
+            skipped,
+        )
+    } {
         return None;
     }
     if let Some(out) = summary {
@@ -10307,6 +10234,19 @@ mod tests {
             );
             assert_eq!(s.vertices, if expected.is_some() { 100000 } else { used });
         }
+    }
+
+    #[test]
+    fn exact_room_labels_take_priority_over_guesses_across_all_fields() {
+        let library = json::Owned::from_bytes(
+            br#"{"rooms":[{"id":"bedroom","label":"Bedroom"},{"id":"office","label":"Study"}]}"#,
+        )
+        .unwrap();
+        let style = |a: &CStr, b: &CStr, c: &CStr| room_style(library.view(), [a, b, c]);
+        assert_eq!(style(c"Guest bedroom", c"", c"STUDY"), Some(c"office"));
+        assert_eq!(style(c"Bedroom", c"Study", c""), Some(c"bedroom"));
+        assert_eq!(style(c"Garage", c"", c"Main BR"), Some(c"bedroom"));
+        assert_eq!(style(c"Garage", c"Pool", c""), None);
     }
 
     #[test]
