@@ -7668,6 +7668,15 @@ static int name_paint_layer(HWND h) {
     inspector_change(h, 0, L"  Rough-in  ");
     return IDOK;
 }
+static int replace_layer_during_properties(HWND h) {
+    check_combo_value(h, 3, L"Rough-in");
+    inspector_change(h, 3, L"Retired layer");
+    Json *layers = get(plan(), "userLayers");
+    Json *replacement = copy(layers);
+    CHECK(replacement && at(replacement, 0) != at(layers, 0));
+    put(plan(), "userLayers", replacement);
+    return IDOK;
+}
 static int delete_paint_layer(HWND h) {
     check_combo_value(h, 3, L"Rough-in");
     inspector_check(h, 4, true);
@@ -7723,6 +7732,11 @@ static void layer_paint_commands(void) {
     expect_choice(L"Layer Display Options", L"Use default layer");
     command(ENTITY_LAYER);
     CHECK(SAME(object_layer(p, w2, "walls"), "walls"));
+    expect_choice(L"Layer Display Options", L"User Defined  /  Rough-in");
+    step = app.doc.current;
+    expect_inspector(L"Layer Properties", replace_layer_during_properties);
+    command(MANAGE_LAYERS);
+    CHECK(app.doc.current == step && SAME(layer_display_name(key), "Rough-in"));
     expect_choice(L"Layer Display Options", L"User Defined  /  Rough-in");
     expect_inspector(L"Layer Properties", delete_paint_layer);
     expect_prompt(L"Delete Layer", NULL, IDYES);

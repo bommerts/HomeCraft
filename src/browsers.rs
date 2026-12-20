@@ -9593,7 +9593,7 @@ unsafe fn browser_choice(
                         unsafe { dispatch_browser(FLOOR_SPEC) }
                     }
                 }
-                NODE_LAYER => unsafe { layer_properties(row.id().as_ptr().cast_mut()) },
+                NODE_LAYER => unsafe { edit_layer(row.id()) },
                 _ => {}
             }
             return;

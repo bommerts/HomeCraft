@@ -349,24 +349,6 @@ pub(crate) fn layer_caption<'a>(
 }
 
 /// # Safety
-/// Keep the drawing, catalog and key alive for lookup and the selected
-/// tree alive for the caller. The result may point into either tree.
-unsafe fn layer_entry(key: *mut i8) -> *mut Json {
-    if key.is_null() {
-        return null_mut();
-    }
-    unsafe {
-        layer_definition(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(plan()),
-            CStr::from_ptr(key),
-        )
-    }
-    .as_ptr()
-    .cast_mut()
-}
-
-/// # Safety
 /// The key must be terminated. The result is read-only and may borrow
 /// text from the key, the current drawing or the catalog.
 #[no_mangle]
@@ -848,334 +830,369 @@ pub unsafe extern "C" fn layer_choices(items: *mut Json, grouped: bool) {
     }
 }
 
-unsafe fn valid_layer_name(entry: *mut Json) -> *mut i8 {
-    let name: *mut i8 = trim_field(entry, c"name".as_ptr().cast_mut());
-    return if (*name as i32) != 0 {
+fn valid_layer_name(entry: PlanRef<'_>) -> CString {
+    let name = trimmed_name(entry.text(c"name"));
+    if name.is_empty() {
+        c"New Layer".to_owned()
+    } else {
         name
-    } else {
-        c"New Layer".as_ptr().cast_mut()
-    };
-}
-
-unsafe fn new_layer(paint: bool) {
-    let values: *mut Json = node(OBJECT);
-    setstr(
-        values,
-        c"name".as_ptr().cast_mut(),
-        c"New Layer".as_ptr().cast_mut(),
-    );
-    let mut f: [Setting; 4] = [
-        Setting {
-            page: wide_ptr!("Layer"),
-            path: c"name".as_ptr().cast_mut(),
-            label: wide_ptr!("Name"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Layer"),
-            path: c"visible".as_ptr().cast_mut(),
-            label: wide_ptr!("Show in plan"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Layer"),
-            path: c"visible3d".as_ptr().cast_mut(),
-            label: wide_ptr!("Show in 3D"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Layer"),
-            path: c"assign".as_ptr().cast_mut(),
-            label: wide_ptr!("Move selection to layer"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("New Layer"),
-        target: values,
-        fields: &raw mut f as *mut Setting,
-        count: (if (paint as i32) != 0 || app().sel.get().is_null() {
-            3
-        } else {
-            ((size_of::<[Setting; 4]>() / size_of::<Setting>()) as i32)
-        }),
-        ..Default::default()
-    };
-    if inspect_settings(&raw mut ui) {
-        if count(get(plan(), c"userLayers".as_ptr().cast_mut())) >= 256 {
-            notice(wide_ptr!("Each plan supports 256 custom layers."));
-        } else {
-            let entry: *mut Json =
-                create(plan(), c"userLayers".as_ptr().cast_mut(), null_mut::<i8>());
-            setstr(entry, c"name".as_ptr().cast_mut(), valid_layer_name(values));
-            setbool(
-                entry,
-                c"visible".as_ptr().cast_mut(),
-                option(values, c"visible".as_ptr().cast_mut(), true),
-            );
-            setbool(
-                entry,
-                c"visible3d".as_ptr().cast_mut(),
-                option(values, c"visible3d".as_ptr().cast_mut(), true),
-            );
-            let mut key = fixed_text::<256>(&layer_name(PlanRef::from_raw(entry), true, 256));
-            if !paint && (option(values, c"assign".as_ptr().cast_mut(), true) as i32) != 0 {
-                {
-                    let mut j: i32 = 0;
-                    while j < selection_count() {
-                        assign_layer(selected_at(j), &raw mut key as *mut i8);
-                        j += 1;
-                    }
-                }
-            }
-            changed((entry != (null_mut::<c_void>() as *mut Json)));
-            if (paint as i32) != 0 && !layer_entry(&raw mut key as *mut i8).is_null() {
-                snprintf(
-                    app().picked_layer.as_ptr().cast::<i8>(),
-                    size_of::<[i8; 512]>(),
-                    c"%s".as_ptr().cast_mut(),
-                    &raw mut key as *mut i8,
-                );
-                edit_mode(LAYER_PAINT);
-            }
-        }
     }
-    drop(values);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn layer_properties(source: *mut i8) {
-    let mut key: [i8; 512] = [0; 512];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 512]>(),
-        c"%s".as_ptr().cast_mut(),
-        source,
-    );
-    let values: *mut Json = node(OBJECT);
-    let entry: *mut Json = (if strncmp(
-        &raw mut key as *mut i8,
-        c"user:".as_ptr().cast_mut(),
-        5usize,
-    ) == 0
-    {
-        layer_entry(&raw mut key as *mut i8)
-    } else {
-        null_mut::<Json>()
-    });
-    setbool(
-        values,
-        c"locked".as_ptr().cast_mut(),
-        layer_locked(&raw mut key as *mut i8),
-    );
-    setstr(
-        values,
-        c"name".as_ptr().cast_mut(),
-        layer_display_name(&raw mut key as *mut i8),
-    );
-    setbool(
-        values,
-        c"plan".as_ptr().cast_mut(),
-        visible(plan(), &raw mut key as *mut i8, false),
-    );
-    setbool(
-        values,
-        c"3d".as_ptr().cast_mut(),
-        visible(plan(), &raw mut key as *mut i8, true),
-    );
-    let mut f: [Setting; 5] = [
-        Setting {
-            page: wide_ptr!("Display"),
-            path: c"plan".as_ptr().cast_mut(),
-            label: wide_ptr!("Active plan view"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Display"),
-            path: c"3d".as_ptr().cast_mut(),
-            label: wide_ptr!("3D views"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Display"),
-            path: c"locked".as_ptr().cast_mut(),
-            label: wide_ptr!("Lock selection"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Display"),
-            path: c"name".as_ptr().cast_mut(),
-            label: wide_ptr!("Layer name"),
-            type_: if !entry.is_null() { LABEL } else { READ_FIELD },
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Display"),
-            path: c"delete".as_ptr().cast_mut(),
-            label: wide_ptr!("Delete user layer"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Layer Properties"),
-        target: values,
-        fields: &raw mut f as *mut Setting,
-        count: if !entry.is_null() { 5 } else { 4 },
-        ..Default::default()
+fn new_layer_fields(assign: bool) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    let page = wide_str!("Layer");
+    fields.add(page, c"name", wide_str!("Name"), LABEL);
+    fields
+        .add(page, c"visible", wide_str!("Show in plan"), CHECK_BOX)
+        .initial(1.);
+    fields
+        .add(page, c"visible3d", wide_str!("Show in 3D"), CHECK_BOX)
+        .initial(1.);
+    if assign {
+        fields
+            .add(
+                page,
+                c"assign",
+                wide_str!("Move selection to layer"),
+                CHECK_BOX,
+            )
+            .initial(1.);
+    }
+    fields
+}
+
+fn add_user_layer(mut drawing: PlanEdit<'_>, values: PlanRef<'_>) -> Option<CString> {
+    if drawing.view().field(c"userLayers").count() >= 256 {
+        return None;
+    }
+    let mut entry = drawing.append_entity(c"userLayers", None);
+    if entry.view().is_null() {
+        return None;
+    }
+    entry.set_text(c"name", &valid_layer_name(values));
+    for key in [c"visible", c"visible3d"] {
+        entry.set_flag(key, values.option(key, true));
+    }
+    Some(layer_name(entry.view(), true, 256))
+}
+
+/// # Safety
+/// Use the current editor. The inspector edits a private draft. Check
+/// both the selection and plan again after its nested message loop.
+unsafe fn new_layer(paint: bool) {
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
     };
-    if inspect_settings(&raw mut ui) {
-        if !entry.is_null() && (flag(values, c"delete".as_ptr().cast_mut()) as i32) != 0 {
-            if native_prompt(
+    let assign = !paint && selection_count() != 0;
+    let mut values = json::Owned::empty_object();
+    values.edit().set_text(c"name", c"New Layer");
+    if !unsafe { new_layer_fields(assign).edit(wide_str!("New Layer"), &mut values) }
+        || !unsafe { mark.current() }
+    {
+        return;
+    }
+    if unsafe { PlanRef::from_raw(plan()) }
+        .field(c"userLayers")
+        .count()
+        >= 256
+    {
+        unsafe { notice(wide_ptr!("Each plan supports 256 custom layers.")) };
+        return;
+    }
+    let Some(drawing) = DrawingMark::capture() else {
+        return;
+    };
+    let Some(key) = add_user_layer(unsafe { PlanEdit::from_raw(plan()) }, values.view()) else {
+        return;
+    };
+    let ok = !assign
+        || !values.view().option(c"assign", true)
+        || unsafe { assign_selection_layer(&key) };
+    unsafe { changed(ok) };
+    // A refresh can load a different document or undo an invalid edit.
+    if ok
+        && paint
+        && drawing.same_drawing()
+        && !layer_definition(PlanRef::empty(), unsafe { PlanRef::from_raw(plan()) }, &key).is_null()
+    {
+        app().picked_layer.set(fixed_text(&key));
+        unsafe { edit_mode(LAYER_PAINT) };
+    }
+}
+
+fn layer_fields(custom: bool) -> InspectorFields {
+    let page = wide_str!("Display");
+    let mut fields = InspectorFields::default();
+    fields.add(page, c"plan", wide_str!("Active plan view"), CHECK_BOX);
+    fields.add(page, c"3d", wide_str!("3D views"), CHECK_BOX);
+    fields.add(page, c"locked", wide_str!("Lock selection"), CHECK_BOX);
+    fields.add(
+        page,
+        c"name",
+        wide_str!("Layer name"),
+        if custom { LABEL } else { READ_FIELD },
+    );
+    if custom {
+        fields.add(page, c"delete", wide_str!("Delete user layer"), CHECK_BOX);
+    }
+    fields
+}
+
+fn custom_layer_index(drawing: PlanRef<'_>, key: &CStr) -> Option<i32> {
+    let id = CStr::from_bytes_with_nul(key.to_bytes_with_nul().strip_prefix(b"user:")?).ok()?;
+    drawing.field(c"userLayers").id_index(id)
+}
+
+fn layer_draft(library: PlanRef<'_>, drawing: PlanRef<'_>, key: &CStr) -> json::Owned {
+    let mut values = json::Owned::empty_object();
+    values
+        .edit()
+        .set_flag(c"locked", drawing.field(c"layerLocks").flag(key));
+    values
+        .edit()
+        .set_text(c"name", layer_caption(library, drawing, key));
+    values
+        .edit()
+        .set_flag(c"plan", layer_visible(drawing, key, false));
+    values
+        .edit()
+        .set_flag(c"3d", layer_visible(drawing, key, true));
+    values
+}
+
+fn save_layer(mut drawing: PlanEdit<'_>, key: &CStr, values: PlanRef<'_>, custom: bool) -> bool {
+    if custom {
+        let Some(index) = custom_layer_index(drawing.view(), key) else {
+            return false;
+        };
+        drawing
+            .field(c"userLayers")
+            .at(index)
+            .set_text(c"name", &valid_layer_name(values));
+    }
+    set_layer_visibility(drawing.reborrow(), key, false, values.flag(c"plan"));
+    set_layer_visibility(drawing, key, true, values.flag(c"3d"));
+    true
+}
+
+/// # Safety
+/// Use the current editor. The key is copied before opening any window.
+/// Retain no editable layer or drawing references across either prompt.
+pub(crate) unsafe fn edit_layer(source: &CStr) {
+    let key = bounded_label(&[source], 511);
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
+    };
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    let owner = if let Some(i) = custom_layer_index(drawing, &key) {
+        let item = drawing.field(c"userLayers").at(i);
+        let Some(row) = DrawingRow::capture(drawing, c"userLayers", item.as_ptr().cast_mut())
+        else {
+            return;
+        };
+        Some(row)
+    } else {
+        None
+    };
+    let custom = owner.is_some();
+    let current=|| unsafe{mark.current()} && owner.is_none_or(|row|row.locate(unsafe{PlanRef::from_raw(plan())}).is_some());
+    let mut values = layer_draft(library, drawing, &key);
+    if !unsafe { layer_fields(custom).edit(wide_str!("Layer Properties"), &mut values) }
+        || !current()
+    {
+        return;
+    }
+    if custom && values.view().flag(c"delete") {
+        let answer = unsafe {
+            native_prompt(
                 app().main.get(),
                 wide_ptr!("Delete this layer and move its items to their default layers?"),
                 wide_ptr!("Delete Layer"),
-                (4 | 32) as u32,
-            ) == 6
-            {
-                remove_layer(&raw mut key as *mut i8);
-                changed(true);
-            }
-        } else {
-            if !entry.is_null() {
-                setstr(entry, c"name".as_ptr().cast_mut(), valid_layer_name(values));
-            }
-            setbool(
-                visibility(plan(), false),
-                &raw mut key as *mut i8,
-                flag(values, c"plan".as_ptr().cast_mut()),
-            );
-            setbool(
-                visibility(plan(), true),
-                &raw mut key as *mut i8,
-                flag(values, c"3d".as_ptr().cast_mut()),
-            );
-            set_layer_locked(
-                &raw mut key as *mut i8,
-                flag(values, c"locked".as_ptr().cast_mut()),
-            );
+                4 | 32,
+            )
+        };
+        if answer == 6 && current() && unsafe { forget_layer(&key) } {
+            unsafe { changed(true) };
+        }
+        return;
+    }
+    if save_layer(
+        unsafe { PlanEdit::from_raw(plan()) },
+        &key,
+        values.view(),
+        custom,
+    ) {
+        unsafe {
+            change_layer_lock(&key, values.view().flag(c"locked"));
             changed(true);
         }
     }
-    drop(values);
 }
 
-unsafe fn layer_props(mode: i32) {
-    let rows: *mut Json = node(ARRAY);
-    list_row(
-        rows,
-        c"New Layer...".as_ptr().cast_mut(),
-        c"Create a layer for this plan.".as_ptr().cast_mut(),
-    );
-    if mode != MANAGE_LAYERS {
-        setstr(
-            list_row(
-                rows,
-                c"Use default layer".as_ptr().cast_mut(),
-                c"Restore items to their usual layers.".as_ptr().cast_mut(),
-            ),
-            c"id".as_ptr().cast_mut(),
-            c"".as_ptr().cast_mut(),
-        );
+/// # Safety
+/// The supplied key must be terminated until copied. The editor owns
+/// the drawing and the dialog's parent on this thread.
+#[no_mangle]
+pub unsafe extern "C" fn layer_properties(source: *mut i8) {
+    if source.is_null() || !on_editor_thread() {
+        return;
     }
-    append_layer_choices(
-        PlanEdit::from_raw(rows),
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(plan()),
-        true,
-    );
-    let mut current: i32 = 0;
-    let mut active: *mut i8 = if !app().sel.get().is_null() {
-        object_layer(plan(), app().sel.get(), default_layer(app().sel.get()))
+    let key = unsafe { CStr::from_ptr(source) }.to_owned();
+    unsafe { edit_layer(&key) };
+}
+
+fn layer_options(library: PlanRef<'_>, drawing: PlanRef<'_>, manage: bool) -> json::Owned {
+    let mut rows = json::Owned::empty_array();
+    let mut choices = rows.edit();
+    let mut first = choices.append_object();
+    first.set_text(c"label", c"New Layer...");
+    first.set_text(c"hint", c"Create a layer for this plan.");
+    if !manage {
+        let mut default = choices.append_object();
+        default.set_text(c"label", c"Use default layer");
+        default.set_text(c"hint", c"Restore items to their usual layers.");
+        default.set_text(c"id", c"");
+    }
+    append_layer_choices(rows.edit(), library, drawing, true);
+    rows
+}
+
+fn layer_option(
+    rows: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    picked: &CStr,
+    first: &CStr,
+    paint: bool,
+) -> i32 {
+    let custom;
+    let active = if !paint {
+        first
+    } else if !picked.is_empty() && rows.id_index(picked).is_some() {
+        picked
+    } else if drawing.field(c"userLayers").count() > 0 {
+        custom = layer_name(drawing.field(c"userLayers").at(0), true, 512);
+        &custom
     } else {
-        c"".as_ptr().cast_mut()
+        c"cad"
     };
-    let mut first: [i8; 512] = [0; 512];
-    if mode == LAYER_PAINT {
-        let custom: *mut Json = at(get(plan(), c"userLayers".as_ptr().cast_mut()), 0);
-        if !custom.is_null() {
-            first = fixed_text(&layer_name(PlanRef::from_raw(custom), true, 512));
-        }
-        active = if (*(app().picked_layer.as_ptr().cast::<i8>()) as i32) != 0
-            && !find_id(rows, app().picked_layer.as_ptr().cast::<i8>()).is_null()
-        {
-            (app().picked_layer.as_ptr().cast::<i8>())
-        } else {
-            (if !custom.is_null() {
-                (&raw mut first as *mut i8)
-            } else {
-                c"cad".as_ptr().cast_mut()
-            })
-        };
-    }
-    {
-        let mut k: i32 = 1;
-        'cycle1: while k < count(rows) {
-            if strcmp(id(at(rows, k)), active) == 0 {
-                current = k;
-                break 'cycle1;
-            }
-            k += 1;
-        }
-    }
-    let choice: i32 =
-        (if mode == LAYER_PAINT && (panel_visible(P_PROPERTIES) as i32) != 0 && current > 0 {
-            current
-        } else {
-            ChoicePrompt::read(
-                if mode == LAYER_PAINT {
-                    wide_str!("Paint Layer")
-                } else {
-                    wide_str!("Layer Display Options")
-                },
-                PlanRef::from_raw(rows),
-                current,
-                if mode == ENTITY_LAYER {
-                    wide_str!("Assign")
-                } else {
-                    wide_str!("Select")
-                },
+    (1..rows.count())
+        .find(|&i| rows.at(i).id() == active)
+        .unwrap_or(0)
+}
+
+/// # Safety
+/// Supply the current editor. Only the detached choice list remains
+/// in use while Windows displays the layer picker.
+unsafe fn layer_props(mode: i32) {
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
+    };
+    let (lib, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    let rows = layer_options(lib, drawing, mode == MANAGE_LAYERS);
+    let editor = app();
+    let current = {
+        let picked = editor.picked_layer.get();
+        let first = unsafe {
+            SelectedRow::resolve(
+                drawing,
+                PlanRef::from_raw(editor.room_refs.get()),
+                PlanRef::from_raw(editor.preview_member.get()),
+                editor.sel.get(),
             )
-            .show(null_mut::<c_void>())
-        });
-    if choice == 0 {
-        new_layer(mode == LAYER_PAINT);
-    } else if choice > 0 {
-        let key: *mut i8 = id(at(rows, choice));
-        if mode == LAYER_PAINT {
-            snprintf(
-                app().picked_layer.as_ptr().cast::<i8>(),
-                size_of::<[i8; 512]>(),
-                c"%s".as_ptr().cast_mut(),
-                key,
-            );
-            edit_mode(LAYER_PAINT);
-        } else if mode == ENTITY_LAYER {
-            if !app().sel.get().is_null() {
-                {
-                    let mut i: i32 = 0;
-                    while i < selection_count() {
-                        assign_layer(selected_at(i), key);
-                        i += 1;
-                    }
-                }
-                changed(true);
-            }
-        } else {
-            layer_properties(key);
         }
+        .map_or(c"", |row| selected_layer(lib, drawing, row).0);
+        layer_option(
+            rows.view(),
+            drawing,
+            fixed_cstr(&picked),
+            first,
+            mode == LAYER_PAINT,
+        )
+    };
+    let choice = if mode == LAYER_PAINT && unsafe { panel_visible(P_PROPERTIES) } && current > 0 {
+        current
+    } else {
+        let title: &[u16] = if mode == LAYER_PAINT {
+            wide_str!("Paint Layer")
+        } else {
+            wide_str!("Layer Display Options")
+        };
+        let button: &[u16] = if mode == ENTITY_LAYER {
+            wide_str!("Assign")
+        } else {
+            wide_str!("Select")
+        };
+        unsafe { ChoicePrompt::read(title, rows.view(), current, button).show(null_mut()) }
+    };
+    if choice < 0 || !unsafe { mark.current() } {
+        return;
     }
-    drop(rows);
+    if choice == 0 {
+        unsafe { new_layer(mode == LAYER_PAINT) };
+        return;
+    }
+    let option = rows.view().at(choice);
+    if option.is_null() {
+        return;
+    }
+    let key = option.id();
+    match mode {
+        LAYER_PAINT => {
+            editor.picked_layer.set(fixed_text(key));
+            unsafe { edit_mode(LAYER_PAINT) };
+        }
+        ENTITY_LAYER => {
+            if selection_count() != 0 {
+                let ok = unsafe { assign_selection_layer(key) };
+                unsafe { changed(ok) };
+            }
+        }
+        _ => unsafe { edit_layer(key) },
+    }
+}
+
+#[test]
+fn layer_editor_keeps_control_order_and_custom_display_defaults() {
+    let mut values = json::Owned::empty_object();
+    let mut plan = json::Owned::from_bytes(
+        br#"{"activeLayerSet":"a","layerSets":[{"id":"a","overrides":{}}],"layers3d":{}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        new_layer_fields(false).paths().collect::<Vec<_>>(),
+        [c"name", c"visible", c"visible3d"]
+    );
+    assert_eq!(new_layer_fields(true).paths().last(), Some(c"assign"));
+    assert_eq!(layer_fields(false).entry(3).unwrap().2, READ_FIELD);
+    assert_eq!(layer_fields(true).entry(3).unwrap().2, LABEL);
+    assert_eq!(layer_fields(true).paths().last(), Some(c"delete"));
+    values.edit().set_text(c"name", c"  \t");
+    let key = add_user_layer(plan.edit(), values.view()).unwrap();
+    let mut draft = layer_draft(PlanRef::empty(), plan.view(), &key);
+    assert_eq!(draft.view().text(c"name"), c"New Layer");
+    assert!(draft.view().flag(c"plan") && draft.view().flag(c"3d"));
+    draft.edit().set_flag(c"3d", false);
+    draft.edit().set_text(c"name", c"   Rough-in   ");
+    assert!(save_layer(plan.edit(), &key, draft.view(), true));
+    assert_eq!(
+        layer_caption(PlanRef::empty(), plan.view(), &key),
+        c"Rough-in"
+    );
+    assert!(layer_visible(plan.view(), &key, false));
+    assert!(!layer_visible(plan.view(), &key, true));
+    assert!(remove_user_layer(plan.edit(), &key));
+    assert!(!save_layer(plan.edit(), &key, draft.view(), true));
 }
 
 unsafe fn layer_presets() {
@@ -3653,7 +3670,7 @@ impl LayerTable {
             8 => {
                 if let Some(key) = single_key {
                     unsafe {
-                        layer_properties(key.as_ptr().cast_mut());
+                        edit_layer(&key);
                     }
                 }
             }
@@ -3754,7 +3771,7 @@ impl LayerTable {
             }
         } else if twice {
             unsafe {
-                layer_properties(row.id().as_ptr().cast_mut());
+                edit_layer(row.id());
             }
         }
     }
