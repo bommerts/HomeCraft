@@ -563,13 +563,28 @@ static int new_revision(HWND h) {
     inspector_change(h, 3, L"Architect");
     return IDOK;
 }
+static LRESULT CALLBACK reenter_page_change(HWND button, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR key, DWORD_PTR data) {
+    if (msg != WM_ENABLE || wp) return DefSubclassProc(button, msg, wp, lp);
+    CHECK(RemoveWindowSubclass(button, reenter_page_change, key));
+    *(bool *)data = true;
+    SendMessageW(GetParent(button), WM_COMMAND, 12, 0);
+    return DefSubclassProc(button, msg, wp, lp);
+}
+
 static int print_preview(HWND h) {
+    CHECK(!GetWindowLongPtrW(h, DWLP_USER));
+    DRAWITEMSTRUCT missing = {.CtlID = 10, .hwndItem = GetDlgItem(h, 10)};
+    SendMessageW(h, WM_DRAWITEM, 10, (LPARAM)&missing);
+    SendMessageW(h, WM_DRAWITEM, 10, 0);
+    bool nested = false;
+    CHECK(SetWindowSubclass(GetDlgItem(h, 13), reenter_page_change, 1, (DWORD_PTR)&nested));
     wchar_t label[1024];
     CHECK(!IsWindowEnabled(GetDlgItem(h, 12)) && IsWindowEnabled(GetDlgItem(h, 13)));
     paint_control(h, 10);
     CHECK(GetDlgItemTextW(h, 11, label, COUNT(label)) && wcsstr(label, L"1 / 2") &&
           !wcsstr(label, L"Unavailable"));
     SendMessageW(h, WM_COMMAND, 13, 0);
+    CHECK(nested);
     CHECK(IsWindowEnabled(GetDlgItem(h, 12)) && !IsWindowEnabled(GetDlgItem(h, 13)));
     combo_select(h, 18, 2);
     paint_control(h, 10);
@@ -12186,6 +12201,27 @@ static int restore_layout_layers(HWND h) {
     inspector_check(h, 5, true);
     return IDOK;
 }
+static int stale_sheet_setup(HWND h) {
+    inspector_page(h, L"Drawing sheet");
+    inspector_choose(h, 0, L"Letter");
+    setstr(plan(), "otherSheetEdit", "kept");
+    CHECK(commit(&app.doc));
+    return IDOK;
+}
+
+static int preview_one_drawing(HWND h) {
+    wchar_t label[1024];
+    CHECK(!GetWindowLongPtrW(h, DWLP_USER) && IsWindowEnabled(GetDlgItem(h, 14)));
+    CHECK(!IsWindowEnabled(GetDlgItem(h, 12)) && !IsWindowEnabled(GetDlgItem(h, 13)));
+    paint_control(h, 10);
+    CHECK(GetDlgItemTextW(h, 11, label, COUNT(label)) && wcsstr(label, L"1 / 1") && wcsstr(label, L"1:100"));
+    CheckDlgButton(h, 15, BST_CHECKED);
+    SendMessageW(h, WM_COMMAND, 15, 0);
+    paint_control(h, 10);
+    CHECK(GetDlgItemTextW(h, 11, label, COUNT(label)) && !wcsstr(label, L"Unavailable"));
+    return IDOK;
+}
+
 static void sheet_setup_commands(void) {
     command(NEW_PLAN);
     expect_inspector(L"Drawing Sheet Setup", plan_paper_options);
@@ -12194,6 +12230,14 @@ static void sheet_setup_commands(void) {
     CHECK(is(setup, "paper", "a3") && is(setup, "orientation", "portrait") && is(setup, "scale", "1:100"));
     CHECK(!flag(setup, "titleBlock") && flag(setup, "mono"));
     uint64_t stamp = json_stamp(0, setup);
+    expected_dialog = 211;
+    dialog_test = preview_one_drawing;
+    command(LY_PREVIEW);
+    CHECK(!dialog_test && json_stamp(0, get(plan(), "drawingSheet")) == stamp);
+    expected_dialog = 207;
+    expect_inspector(L"Drawing Sheet Setup", stale_sheet_setup);
+    command(LY_SETUP);
+    CHECK(is(plan(), "otherSheetEdit", "kept") && json_stamp(0, get(plan(), "drawingSheet")) == stamp);
     bool on = flag(app.prefs, "layoutDrawingSheet");
     command(LY_OUTLINE);
     CHECK(flag(app.prefs, "layoutDrawingSheet") == !on);

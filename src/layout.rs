@@ -1675,16 +1675,23 @@ fn fill_setup(a: &mut PlanEdit<'_>, metric: bool) {
     }
 }
 
+pub(crate) fn drawing_sheet_settings(drawing: PlanRef<'_>) -> json::Owned {
+    let stored = drawing.field(c"drawingSheet");
+    let mut setup = if stored.kind() == OBJECT {
+        stored.duplicate()
+    } else {
+        None
+    }
+    .unwrap_or_else(json::Owned::empty_object);
+    fill_setup(&mut setup.edit(), plan_units(drawing) >= MM);
+    setup
+}
+
+/// # Safety
+/// The plan is readable for the copy. The caller owns the returned settings.
 #[no_mangle]
 pub unsafe extern "C" fn drawing_setup(p: *mut Json) -> *mut Json {
-    let stored = get(p, key(c"drawingSheet"));
-    let mut setup = if PlanRef::from_raw(stored).kind() == OBJECT {
-        OwnedTree::copy(stored)
-    } else {
-        OwnedTree::new(OBJECT)
-    };
-    fill_setup(&mut setup.edit(), units(p) >= MM);
-    setup.into_raw()
+    drawing_sheet_settings(unsafe { PlanRef::from_raw(p) }).into_raw()
 }
 
 /// The middle of a floor's walls, or of every wall if it has none.
@@ -1710,21 +1717,19 @@ fn outline_center(p: PlanRef<'_>, level: &CStr) -> V {
 }
 
 /// A detached layout with the paper and title block for a quick print.
-///
-/// # Safety
-/// The plan must be live.
-unsafe fn print_defaults(p: *mut Json, setup: PlanRef<'_>) -> OwnedTree {
-    let base = get(p, key(c"layout"));
-    let mut tree = OwnedTree::new(OBJECT);
+fn print_defaults(drawing: PlanRef<'_>, setup: PlanRef<'_>) -> json::Owned {
+    let base = drawing.field(c"layout");
+    let mut tree = json::Owned::empty_object();
     let mut layout = tree.edit();
-    layout.default_object(c"defaults");
-    let mut defaults = layout.field(c"defaults");
-    merge_fields(defaults.as_mut_ptr(), get(base, key(c"defaults")));
+    let mut defaults = layout.ensure_object(c"defaults");
+    defaults.merge_from(base.field(c"defaults"));
     defaults.set_text(c"paper", setup.text(c"paper"));
     defaults.set_text(c"orientation", setup.text(c"orientation"));
     if setup.flag(c"titleBlock") {
         for name in [c"titleBlock", c"master"] {
-            put_tree(&mut layout, name, OwnedTree::copy(get(base, key(name))));
+            if let Some(value) = base.field(name).duplicate() {
+                layout.replace(name, value);
+            }
         }
     } else {
         defaults.set_text(c"strip", c"none");
@@ -1751,26 +1756,17 @@ fn paper_outline(frame: PaperFrame, center: V, scale: f64) -> (Bounds, Bounds) {
     (outside, printable)
 }
 
-/// # Safety
-/// `outside` and `printable` must be writable, and `label` 128 bytes long.
-#[no_mangle]
-pub unsafe extern "C" fn drawing_outline(
-    p: *mut Json,
-    level: *mut i8,
-    outside: *mut Bounds,
-    printable: *mut Bounds,
-    label: *mut i8,
-) -> bool {
-    if find_id(get(p, key(c"levels")), level).is_null() {
-        return false;
+pub(crate) fn sheet_guide(drawing: PlanRef<'_>, level: &CStr) -> Option<(Bounds, Bounds, CString)> {
+    if drawing.field(c"levels").find_id(level).is_null() {
+        return None;
     }
-    let setup = OwnedTree::from_raw(drawing_setup(p));
+    let setup = drawing_sheet_settings(drawing);
     let sheet = setup.view();
-    let layout = print_defaults(p, sheet);
-    let center = outline_center(PlanRef::from_raw(p), CStr::from_ptr(level));
+    let layout = print_defaults(drawing, sheet);
+    let center = outline_center(drawing, level);
     let scale = scale_of(sheet);
     let frame = frame_of(layout.view(), sheet);
-    (*outside, *printable) = paper_outline(frame, center, SCALES[scale].1);
+    let (outside, printable) = paper_outline(frame, center, SCALES[scale].1);
     let suffix: &[u8] = if scale < FIRST_METRIC {
         b"\" = 1'-0\""
     } else {
@@ -1785,53 +1781,54 @@ pub unsafe extern "C" fn drawing_outline(
         sheet.text(c"scale").to_bytes(),
         suffix,
     ];
-    write_text(label, 128, &c_string(text.concat()));
+    let mut label = text.concat();
+    label.truncate(127);
+    Some((outside, printable, c_string(label)))
+}
+
+/// # Safety
+/// The drawing and floor ID must be readable. The two bounds and the
+/// 128-byte label must be writable without overlapping any inputs.
+#[no_mangle]
+pub unsafe extern "C" fn drawing_outline(
+    p: *mut Json,
+    level: *mut i8,
+    outside: *mut Bounds,
+    printable: *mut Bounds,
+    label: *mut i8,
+) -> bool {
+    if level.is_null() || outside.is_null() || printable.is_null() || label.is_null() {
+        return false;
+    }
+    let Some((edge, area, caption)) = sheet_guide(unsafe { PlanRef::from_raw(p) }, unsafe {
+        CStr::from_ptr(level)
+    }) else {
+        return false;
+    };
+    // SAFETY: the native outputs have the documented capacities.
+    unsafe {
+        outside.write(edge);
+        printable.write(area);
+        write_text(label, 128, &caption);
+    }
     true
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn quick_page(p: *mut Json, setup: *mut Json, fit: bool) -> *mut Json {
-    let drawing = PlanRef::from_raw(p);
-    let setup = PlanRef::from_raw(setup);
-    let layout = print_defaults(p, setup);
-    let s = new_sheet(layout.raw(), false);
-    let mut level = drawing.field(c"levels").find_id(setup.text(c"levelId"));
-    if level.is_null() {
-        level = PlanRef::from_raw(floor_data());
-    }
-    let mut set = setup.text(c"layerSetId");
-    if set.is_empty() {
-        set = drawing.text(c"activeLayerSet");
-    }
-    let name = level.text(c"name");
-    let o = create(s, key(c"items"), key(level.id()));
-    PlanEdit::from_raw(s).set_text(c"name", name);
-    let mut item = PlanEdit::from_raw(o);
-    item.set_text(c"kind", c"plan");
-    item.set_text(c"title", name);
-    item.set_text(c"layerSetId", set);
-    item.set_flag(c"showTitle", false);
-    item.set_flag(c"mono", setup.flag(c"mono"));
-    fit_item(layout.raw(), s, o);
-    if !fit {
-        let frame = sheet_frame(layout.raw(), s);
-        let center = outline_center(drawing, level.id());
-        let (name, divisor) = SCALES[scale_of(setup)];
-        let mut item = PlanEdit::from_raw(o);
-        item.set_text(c"scale", name);
-        item.set_number(c"cx", center.x - frame.right * divisor * 0.5);
-        item.set_number(c"cy", center.y - frame.bottom * divisor * 0.5);
-    }
-    layout.into_raw()
+/// # Safety
+/// The editor owns the drawing for the measurement. Setup is a separate
+/// sheet object and must not overlap the drawing's temporary layer field.
+pub(crate) unsafe fn print_scale_fits(drawing: PlanRef<'_>, sheet: PlanRef<'_>) -> bool {
+    let space = floor_space(frame_of(print_defaults(drawing, sheet).view(), sheet), true);
+    let scale = divisor_of(sheet);
+    let size = floor_box(unsafe { measured_sheet_extent(sheet) });
+    size.x / scale <= space.x - 0.6 && size.y / scale <= space.y - 0.6
 }
 
+/// # Safety
+/// Both trees must be live on the editor thread for the measurement.
 #[no_mangle]
 pub unsafe extern "C" fn scale_fits(p: *mut Json, setup: *mut Json) -> bool {
-    let sheet = PlanRef::from_raw(setup);
-    let space = floor_space(frame_of(print_defaults(p, sheet).view(), sheet), true);
-    let size = floor_box(sheet_plan_extent(setup));
-    let scale = divisor_of(sheet);
-    size.x / scale <= space.x - 0.6 && size.y / scale <= space.y - 0.6
+    unsafe { print_scale_fits(PlanRef::from_raw(p), PlanRef::from_raw(setup)) }
 }
 
 /// Floors come before other levels. Those without walls are left out, unless
@@ -1851,33 +1848,228 @@ fn printed_levels(p: PlanRef<'_>) -> Vec<PlanRef<'_>> {
     levels
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PrintSelection {
+    Drawing { fit: bool },
+    Floors,
+}
+
+/// The draft owns its pages and has no borrowing relationship with the
+/// drawing. Measuring a floor temporarily swaps layers in the editor.
+struct PrintDraft {
+    layout: json::Owned,
+    scale: Option<usize>,
+    fixed: Option<(V, usize)>,
+    metric: bool,
+}
+
+impl PrintDraft {
+    fn prepare(
+        drawing: PlanRef<'_>,
+        setup: PlanRef<'_>,
+        editor: PlanRef<'_>,
+        floor: i32,
+        select: PrintSelection,
+    ) -> Option<Self> {
+        let chosen = setup.text(c"levelId");
+        let single = matches!(select, PrintSelection::Drawing { .. });
+        let levels = if !single && chosen == c"*" {
+            printed_levels(drawing)
+        } else {
+            let level = drawing.field(c"levels").find_id(chosen);
+            let level = if level.is_null() && (single || chosen.is_empty()) {
+                editor.field(c"levels").at(floor)
+            } else {
+                level
+            };
+            once(level).filter(|l| !l.is_null() || single).collect()
+        };
+        if levels.is_empty() || levels.len() > MAX_SHEETS as usize {
+            return None;
+        }
+        let set = setup.text(c"layerSetId");
+        let set = if single {
+            if set.is_empty() {
+                drawing.text(c"activeLayerSet")
+            } else {
+                set
+            }
+        } else if editor.field(c"layerSets").find_id(set).is_null() {
+            editor.text(c"activeLayerSet")
+        } else {
+            set
+        };
+        let mut layout = print_defaults(drawing, setup);
+        let mut fixed = None;
+        for level in levels {
+            let name = level.text(c"name");
+            let title = if single {
+                name.to_owned()
+            } else {
+                floor_title(name)
+            };
+            let index = append_page(&mut layout.edit(), &title)?;
+            let mut sheet = layout.edit().into_field(c"sheets").into_at(index);
+            let mut item = sheet.append_entity(c"items", Some(level.id()));
+            if item.view().is_null() {
+                return None;
+            }
+            item.set_text(c"kind", c"plan");
+            if single {
+                item.set_text(c"title", &title);
+            } else {
+                item.set_text(c"levelId", level.id());
+            }
+            item.set_text(c"layerSetId", set);
+            if !single {
+                item.set_text(c"title", &title);
+            }
+            item.set_flag(c"showTitle", !single);
+            if single {
+                item.set_flag(c"mono", setup.flag(c"mono"));
+            }
+            if let PrintSelection::Drawing { fit: false } = select {
+                fixed = Some((outline_center(drawing, level.id()), scale_of(setup)));
+            }
+        }
+        Some(Self {
+            layout,
+            scale: if single { None } else { chosen_scale(setup) },
+            fixed,
+            metric: plan_units(editor) >= MM,
+        })
+    }
+
+    fn finish(mut self, mut measure: impl FnMut(PlanRef<'_>) -> Bounds) -> json::Owned {
+        for index in 0..self.layout.view().field(c"sheets").count() {
+            let page = self.layout.view().field(c"sheets").at(index);
+            let frame = frame_of(self.layout.view(), page);
+            let drawn = measure(page.field(c"items").at(0));
+            let mut item = self
+                .layout
+                .edit()
+                .into_field(c"sheets")
+                .into_at(index)
+                .into_field(c"items")
+                .into_at(0);
+            position_plan(&mut item, frame, drawn, self.metric, self.scale);
+            if let Some((center, index)) = self.fixed {
+                let (name, divisor) = SCALES[index];
+                item.set_text(c"scale", name);
+                item.set_number(c"cx", center.x - frame.right * divisor * 0.5);
+                item.set_number(c"cy", center.y - frame.bottom * divisor * 0.5);
+            }
+        }
+        self.layout
+    }
+}
+
+/// # Safety
+/// Read the drawing and settings on the editor thread. Hold the current
+/// document through the measurement of each detached sheet.
+pub(crate) unsafe fn quick_layout(
+    drawing: PlanRef<'_>,
+    setup: PlanRef<'_>,
+    select: PrintSelection,
+) -> Option<json::Owned> {
+    let draft = PrintDraft::prepare(
+        drawing,
+        setup,
+        unsafe { PlanRef::from_raw(plan()) },
+        app().level.get(),
+        select,
+    )?;
+    // SAFETY: all inputs were copied before measuring the live views.
+    Some(draft.finish(|item| unsafe { measured_sheet_extent(item) }))
+}
+
+/// # Safety
+/// The native drawing and sheet settings are readable on the editor
+/// thread. The caller takes ownership of the result.
+#[no_mangle]
+pub unsafe extern "C" fn quick_page(p: *mut Json, setup: *mut Json, fit: bool) -> *mut Json {
+    unsafe {
+        quick_layout(
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(setup),
+            PrintSelection::Drawing { fit },
+        )
+    }
+    .map_or(null_mut(), json::Owned::into_raw)
+}
+
+/// # Safety
+/// The same requirements apply as for a single quick page.
 #[no_mangle]
 pub unsafe extern "C" fn quick_sheets(p: *mut Json, setup: *mut Json) -> *mut Json {
-    let drawing = PlanRef::from_raw(p);
-    let setup = PlanRef::from_raw(setup);
-    let chosen = setup.text(c"levelId");
-    let levels = if chosen == c"*" {
-        printed_levels(drawing)
-    } else {
-        let mut level = drawing.field(c"levels").find_id(chosen);
-        if level.is_null() && chosen.is_empty() {
-            level = PlanRef::from_raw(floor_data());
-        }
-        once(level).filter(|level| !level.is_null()).collect()
+    unsafe {
+        quick_layout(
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(setup),
+            PrintSelection::Floors,
+        )
+    }
+    .map_or(null_mut(), json::Owned::into_raw)
+}
+
+#[test]
+fn print_settings_are_detached_and_do_not_change_title_block_defaults() {
+    let original=json::Owned::from_bytes(br#"{"layout":{"defaults":{"margin":0.5625,"strip":"right","border":true},"master":[{"kind":"text"}],"titleBlock":{"notes":"Plan"}},"drawingSheet":{"paper":"letter","orientation":"portrait","titleBlock":false}}"#).unwrap();
+    let mut setup = drawing_sheet_settings(original.view());
+    let no_title = print_defaults(original.view(), setup.view());
+    assert!(no_title.view().field(c"master").is_null());
+    assert!(no_title.view().field(c"defaults").is(c"strip", c"none"));
+    setup.edit().set_flag(c"titleBlock", true);
+    let with_title = print_defaults(original.view(), setup.view());
+    std::mem::drop(original);
+    let defaults = with_title.view().field(c"defaults");
+    assert_eq!(defaults.num(c"margin"), 0.5625);
+    assert!(defaults.flag(c"border") && defaults.is(c"strip", c"right"));
+    assert!(with_title.view().field(c"titleBlock").is(c"notes", c"Plan"));
+    assert_eq!(with_title.view().field(c"master").count(), 1);
+}
+
+#[test]
+fn a_print_draft_keeps_floor_order_and_layers_after_the_source_is_released() {
+    let source=json::Owned::from_bytes(br#"{"levels":[{"id":"b","kind":"basement","name":"Basement"},{"id":"f","kind":"floor","name":"Floor 1"}],"walls":[{"levelId":"f"},{"levelId":"b"}],"activeLayerSet":"selected"}"#).unwrap();
+    let mut setup = drawing_sheet_settings(source.view());
+    setup.edit().set_text(c"levelId", c"*");
+    setup.edit().set_text(c"scale", c"1:100");
+    let prepare = || {
+        PrintDraft::prepare(
+            source.view(),
+            setup.view(),
+            source.view(),
+            1,
+            PrintSelection::Floors,
+        )
     };
-    if levels.is_empty() || levels.len() > MAX_SHEETS as usize {
-        return null_mut();
-    }
-    let layout = print_defaults(p, setup);
-    let set = setup.text(c"layerSetId");
-    for level in levels {
-        let s = new_sheet(layout.raw(), false);
-        let o = create(s, key(c"items"), key(level.id()));
-        floor_view(layout.raw(), s, o, level, set, chosen_scale(setup));
-        let title = PlanRef::from_raw(o).text(c"title").to_owned();
-        PlanEdit::from_raw(s).set_text(c"name", &title);
-    }
-    layout.into_raw()
+    let draft = prepare().unwrap();
+    setup.edit().set_text(c"levelId", c"absent");
+    assert!(PrintDraft::prepare(
+        source.view(),
+        setup.view(),
+        source.view(),
+        1,
+        PrintSelection::Floors
+    )
+    .is_none());
+    std::mem::drop(source);
+    std::mem::drop(setup);
+    let mut levels = Vec::new();
+    let layout = draft.finish(|row| {
+        levels.push(row.text(c"levelId").to_owned());
+        assert!(row.is(c"layerSetId", c"selected"));
+        Bounds {
+            valid: true,
+            lo: v(0., 0.),
+            hi: v(1., 2.),
+        }
+    });
+    assert_eq!(levels, [c"f".to_owned(), c"b".to_owned()]);
+    let pages = layout.view().field(c"sheets");
+    assert!(pages.at(0).is(c"name", c"First Floor Plan"));
+    assert!(pages.at(1).field(c"items").at(0).is(c"scale", c"1:100"));
 }
 
 /* Store each distinct image once, even if the same image has been copied

@@ -11981,18 +11981,11 @@ pub unsafe extern "C" fn sheet_outline(dc: *mut c_void) {
     {
         return;
     }
-    let mut outer: Bounds = Bounds::default();
-    let mut printable: Bounds = Bounds::default();
-    let mut name: [i8; 128] = [0; 128];
-    if !drawing_outline(
-        plan(),
-        level_id(),
-        &raw mut outer,
-        &raw mut printable,
-        &raw mut name as *mut i8,
-    ) {
+    let drawing = PlanRef::from_raw(plan());
+    let level = drawing.field(c"levels").at(app().level.get());
+    let Some((outer, printable, name)) = sheet_guide(drawing, level.id()) else {
         return;
-    }
+    };
     let mut d: Draw = Draw {
         dc: dc,
         ..Default::default()
@@ -12024,7 +12017,7 @@ pub unsafe extern "C" fn sheet_outline(dc: *mut c_void) {
             (outer.lo.x + outer.hi.x) * 0.5f64,
             outer.lo.y - 11.0f64 / tool_zoom(),
         ),
-        &raw mut name as *mut i8,
+        name.as_ptr().cast_mut(),
         11,
         color0,
     );

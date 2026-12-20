@@ -427,68 +427,312 @@ pub unsafe extern "C" fn sheet_output(
     drop(d);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn setup_drawing_sheet(owner: *mut c_void) -> bool {
-    let setup: *mut Json = drawing_setup(plan());
-    let mut f: [Setting; 5] = [Setting { page: wide_ptr!("Drawing sheet"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Paper size"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Drawing sheet"), path: c"orientation".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"landscape=Landscape|portrait=Portrait".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Drawing sheet"), path: c"scale".as_ptr().cast_mut(), label: wide_ptr!("Drawing scale"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Drawing sheet"), path: c"titleBlock".as_ptr().cast_mut(), label: wide_ptr!("Include title block"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Drawing sheet"), path: c"mono".as_ptr().cast_mut(), label: wide_ptr!("Black and white"), type_: CHECK_BOX, ..Default::default() }];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Drawing Sheet Setup"),
-        target: setup,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 5]>() / size_of::<Setting>()) as i32),
-        owner: owner,
-        ..Default::default()
-    };
-    let ok: bool = inspect_settings(&raw mut ui);
-    if ok {
-        put(plan(), c"drawingSheet".as_ptr().cast_mut(), setup);
-        changed(true);
-    } else {
-        drop(setup);
-    }
-    return ok;
+fn drawing_sheet_fields() -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    fields.add(wide_str!("Drawing sheet"),c"paper",wide_str!("Paper size"),CHOICE).options(c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1");
+    fields
+        .add(
+            wide_str!("Drawing sheet"),
+            c"orientation",
+            wide_str!("Orientation"),
+            CHOICE,
+        )
+        .options(c"landscape=Landscape|portrait=Portrait");
+    fields.add(wide_str!("Drawing sheet"),c"scale",wide_str!("Drawing scale"),CHOICE).initial(4.0).options(c"1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20");
+    fields
+        .add(
+            wide_str!("Drawing sheet"),
+            c"titleBlock",
+            wide_str!("Include title block"),
+            CHECK_BOX,
+        )
+        .initial(1.0);
+    fields.add(
+        wide_str!("Drawing sheet"),
+        c"mono",
+        wide_str!("Black and white"),
+        CHECK_BOX,
+    );
+
+    fields
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Preview {
-    pub layout: *mut Json,
-    pub page: i32,
-    pub quick: bool,
-    pub fit: bool,
-    pub controls: DialogLayout,
-}
-unsafe fn preview_update(h: *mut c_void, e: *mut Preview) {
-    if (*e).quick {
-        let setup: *mut Json = drawing_setup(plan());
-        drop((*e).layout);
-        (*e).layout = quick_page(plan(), setup, (*e).fit);
-        drop(setup);
+/// # Safety
+/// The native owner must be a live editor window or null.
+#[no_mangle]
+pub unsafe extern "C" fn setup_drawing_sheet(owner: *mut c_void) -> bool {
+    let Some(mark) = (unsafe { DocumentMark::capture() }) else {
+        return false;
+    };
+    let view = ViewMark::capture();
+    let mut setup = drawing_sheet_settings(unsafe { PlanRef::from_raw(plan()) });
+    let options = Inspector {
+        owner,
+        ..Default::default()
+    };
+    // SAFETY: the modal dialog edits only the detached settings. The
+    // original drawing and view are rechecked after nested callbacks.
+    if !unsafe {
+        drawing_sheet_fields().edit_using(wide_str!("Drawing Sheet Setup"), &mut setup, options)
+    } || !view.current()
+        || !unsafe { mark.current() }
+    {
+        return false;
     }
-    let a: *mut Json = get((*e).layout, c"sheets".as_ptr().cast_mut());
-    EnableWindow(GetDlgItem(h, 12), ((*e).page > 0) as i32);
-    EnableWindow(GetDlgItem(h, 13), (((*e).page + 1 < count(a)) as i32));
-    EnableWindow(GetDlgItem(h, 14), (*e).quick as i32);
-    ShowWindow(
-        GetDlgItem(h, 15),
-        if ((*e).quick as i32) != 0 { 5 } else { 0 },
-    );
-    ((SendMessageW(
-        GetDlgItem(h, 18),
-        334u32,
-        OUTPUT_STYLE.get().color as u64,
-        0i64,
-    ) as u32) as i32);
-    CheckDlgButton(
-        h,
-        19,
-        (if (OUTPUT_STYLE.get().fine as i32) != 0 {
-            0
+    unsafe { PlanEdit::from_raw(plan()) }.replace(c"drawingSheet", setup);
+    unsafe { changed(true) };
+    true
+}
+
+struct SheetPreview {
+    drawing: DrawingMark,
+    view: ViewMark,
+    layout: json::Owned,
+    page: i32,
+    quick: bool,
+    fit: bool,
+    controls: DialogLayout,
+}
+
+impl SheetPreview {
+    fn current(&self) -> bool {
+        self.drawing.current() && self.view.current()
+    }
+
+    /// # Safety
+    /// Called on the editor thread by the registered dialog. Measuring a
+    /// quick page reads the active drawing and restores its viewport.
+    unsafe fn update(&mut self, window: DialogWindow<'_>) {
+        if !window.is_live() {
+            return;
+        }
+        if !self.current() {
+            window.end_with(0);
+            return;
+        }
+        if self.quick {
+            let drawing = unsafe { PlanRef::from_raw(plan()) };
+            let setup = drawing_sheet_settings(drawing);
+            let Some(layout) = (unsafe {
+                quick_layout(
+                    drawing,
+                    setup.view(),
+                    PrintSelection::Drawing { fit: self.fit },
+                )
+            }) else {
+                window.end_with(0);
+                return;
+            };
+            self.layout = layout;
+        }
+        let count = self.layout.view().field(c"sheets").count();
+        window.enable_child(12, self.page > 0);
+        window.enable_child(13, self.page < count - 1);
+        window.enable_child(14, self.quick);
+        if self.quick {
+            window.show_child(15)
         } else {
-            1
-        }) as u32,
-    );
-    InvalidateRect(GetDlgItem(h, 10), null_mut::<tagRECT>(), 1);
+            window.hide_child(15)
+        }
+        window.select_combo(18, OUTPUT_STYLE.get().color);
+        window.check(19, !OUTPUT_STYLE.get().fine);
+        window.invalidate_child(10);
+    }
+
+    /// # Safety
+    /// Only the validated owner-draw notification lends its DC for this call.
+    unsafe fn paint(&self, window: DialogWindow<'_>, mut item: tagDRAWITEMSTRUCT) {
+        unsafe { FillRect(item.hDC, &mut item.rcItem, GetSysColorBrush(12)) };
+        if !self.current() {
+            return;
+        }
+        let layout = self.layout.view();
+        let pages = layout.field(c"sheets");
+        let page = pages.at(self.page);
+        if page.is_null() {
+            return;
+        }
+        let frame = frame_of(layout, page);
+        let area = fit_rect(item.rcItem, frame, 1., v(0., 0.));
+        // SAFETY: the registered form owns the immutable pages. The
+        // renderer borrows them and the drawing DC for this callback only.
+        let ok = unsafe {
+            draw_output(
+                item.hDC,
+                layout.as_ptr().cast_mut(),
+                page.as_ptr().cast_mut(),
+                area,
+                OUTPUT_STYLE.get(),
+            )
+        };
+        let state = if !ok {
+            c"Unavailable view or item"
+        } else if self.quick {
+            page.field(c"items").at(0).text(c"scale")
+        } else {
+            c""
+        };
+        let head = format!("{} / {}    ", self.page + 1, pages.count());
+        let size = format!("    {:.2} x {:.2} in    ", frame.w, frame.h);
+        let info = sheet_caption::<1024>(&[
+            head.as_bytes(),
+            page.text(c"number").to_bytes(),
+            b"    ",
+            page.text(c"name").to_bytes(),
+            size.as_bytes(),
+            state.to_bytes(),
+        ]);
+        window.child_text(11, &info);
+    }
+
+    /// # Safety
+    /// The registered preview dialog supplies native message parameters
+    /// and takes the form out of dispatch until this call returns.
+    unsafe fn message(&mut self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        let h = window.handle;
+        if msg == 272 {
+            static anchors: [DialogAnchor; 12] = [
+                DialogAnchor {
+                    id: 10,
+                    flags: GROW_X | GROW_Y,
+                },
+                DialogAnchor {
+                    id: 11,
+                    flags: GROW_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 12,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 13,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 14,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 15,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 16,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 17,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 18,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 19,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 20,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 1,
+                    flags: MOVE_X | MOVE_Y,
+                },
+            ];
+            self.controls = unsafe { dialog_layout(h, &anchors) };
+            window.combo(
+                18,
+                [
+                    wide_str!("Color") as &[u16],
+                    wide_str!("Grayscale"),
+                    wide_str!("Black and white"),
+                ],
+                OUTPUT_STYLE.get().color,
+            );
+            unsafe { self.update(window) };
+            return 1;
+        }
+        if unsafe { resize_dialog(h, self.controls, msg, wp, lp) } {
+            return 1;
+        }
+        if msg == 43 && wp == 10 {
+            let Some(item) = (unsafe { window.draw_item(wp, lp) }) else {
+                return 0;
+            };
+            unsafe { self.paint(window, item) };
+            return 1;
+        }
+        if msg != 273 {
+            return 0;
+        }
+        let id = wp as u16;
+        if id == 1 || id == 2 {
+            window.end_with(1);
+            return 1;
+        }
+        if !self.current() {
+            window.end_with(0);
+            return 1;
+        }
+        match id {
+            12 => self.page = (self.page - 1).max(0),
+            13 => {
+                if self.page < self.layout.view().field(c"sheets").count() - 1 {
+                    self.page += 1
+                }
+            }
+            14 if self.quick => {
+                if unsafe { setup_drawing_sheet(h) } && self.drawing.same_drawing() {
+                    if let Some(mark) = DrawingMark::capture() {
+                        self.drawing = mark;
+                    }
+                }
+            }
+            15 if self.quick => self.fit = window.checked(15),
+            16 | 17 => unsafe {
+                sheet_output(h, self.layout.as_mut_ptr(), self.page, id == 16, false)
+            },
+            18 if (wp >> 16) as u16 == 1 => {
+                if let Some(color @ 0..=2) = window.combo_index(18) {
+                    OUTPUT_STYLE.set(SheetStyle {
+                        color,
+                        ..OUTPUT_STYLE.get()
+                    });
+                }
+            }
+            19 => OUTPUT_STYLE.set(SheetStyle {
+                fine: !window.checked(19),
+                ..OUTPUT_STYLE.get()
+            }),
+            _ => return 0,
+        }
+        unsafe { self.update(window) };
+        1
+    }
+}
+
+/// # Safety
+/// Run on the editor thread with a live owner. The form and its detached
+/// pages are released when the last in-flight notification unwinds.
+unsafe fn open_preview(owner: *mut c_void, layout: Option<json::Owned>, page: i32) {
+    let Some(drawing) = DrawingMark::capture() else {
+        return;
+    };
+    let count = layout
+        .as_ref()
+        .map_or(0, |l| l.view().field(c"sheets").count());
+    let preview = SheetPreview {
+        drawing,
+        view: ViewMark::capture(),
+        quick: layout.is_none(),
+        layout: layout.unwrap_or_else(json::Owned::empty_object),
+        page: page.clamp(0, (count - 1).max(0)),
+        fit: false,
+        controls: DialogLayout::default(),
+    };
+    unsafe { run_form(owner, 211, preview, SheetPreview::message) };
 }
 
 fn fit_density(r: tagRECT, b: PaperFrame) -> f64 {
@@ -515,208 +759,12 @@ fn fit_rect(r: tagRECT, b: PaperFrame, zoom: f64, offset: V) -> tagRECT {
     };
 }
 
-unsafe extern "C" fn preview_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut e: *mut Preview = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut Preview);
-    if msg == 272u32 {
-        e = lp as *mut Preview;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        static anchors: [DialogAnchor; 12] = [
-            DialogAnchor {
-                id: 10,
-                flags: GROW_X | GROW_Y,
-            },
-            DialogAnchor {
-                id: 11,
-                flags: GROW_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 12,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 13,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 14,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 15,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 16,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 17,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 18,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 19,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 20,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 1,
-                flags: MOVE_X | MOVE_Y,
-            },
-        ];
-        (*e).controls = dialog_layout(h, &anchors);
-        let colors: *mut c_void = GetDlgItem(h, 18);
-        ((SendMessageW(colors, 323u32, 0u64, wide_ptr!("Color") as i64) as u32) as i32);
-        ((SendMessageW(colors, 323u32, 0u64, wide_ptr!("Grayscale") as i64) as u32) as i32);
-        ((SendMessageW(colors, 323u32, 0u64, wide_ptr!("Black and white") as i64) as u32) as i32);
-        preview_update(h, e);
-        return 1i64;
-    }
-    if e.is_null() {
-        return 0i64;
-    }
-    if resize_dialog(h, (*e).controls, msg, wp, lp) {
-        return 1i64;
-    }
-    let layout: *mut Json = (*e).layout;
-    let a: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-    let s: *mut Json = at(a, (*e).page);
-    if msg == 43u32 && wp == 10u64 {
-        let di: *mut tagDRAWITEMSTRUCT = lp as *mut tagDRAWITEMSTRUCT;
-        FillRect((*di).hDC, &raw mut (*di).rcItem, GetSysColorBrush(12));
-        if s.is_null() {
-            return 1i64;
-        }
-        let b: PaperFrame = sheet_frame(layout, s);
-        let ok: bool = draw_output(
-            (*di).hDC,
-            layout,
-            s,
-            fit_rect((*di).rcItem, b, 1.0f64, v(0.0f64, 0.0f64)),
-            OUTPUT_STYLE.get(),
-        );
-        let mut info: [i8; 1024] = [0; 1024];
-        let mut buf: [u16; 1024] = [0; 1024];
-        snprintf(
-            &raw mut info as *mut i8,
-            size_of::<[i8; 1024]>(),
-            c"%d / %d    %s    %s    %.2f x %.2f in    %s"
-                .as_ptr()
-                .cast_mut(),
-            (*e).page + 1,
-            count(a),
-            text(s, c"number".as_ptr().cast_mut()),
-            text(s, c"name".as_ptr().cast_mut()),
-            b.w,
-            b.h,
-            if (ok as i32) != 0 {
-                (if ((*e).quick as i32) != 0 {
-                    text(
-                        at(get(s, c"items".as_ptr().cast_mut()), 0),
-                        c"scale".as_ptr().cast_mut(),
-                    )
-                } else {
-                    c"".as_ptr().cast_mut()
-                })
-            } else {
-                c"Unavailable view or item".as_ptr().cast_mut()
-            },
-        );
-        write_wide(&mut buf, fixed_cstr(&info));
-        SetDlgItemTextW(h, 11, &raw mut buf as *mut u16);
-        return 1i64;
-    }
-    if msg != 273u32 {
-        return 0i64;
-    }
-    'cases1: {
-        match ((wp & 65535u64) as u16) as i32 {
-            1 | 2 => {
-                EndDialog(h, 1i64);
-                return 1i64;
-            }
-            12 => {
-                if (*e).page > 0 {
-                    (*e).page -= 1;
-                }
-            }
-            13 => {
-                if (*e).page + 1 < count(a) {
-                    (*e).page += 1;
-                }
-            }
-            14 => {
-                setup_drawing_sheet(h);
-            }
-            15 => {
-                (*e).fit = IsDlgButtonChecked(h, 15) == 1u32;
-            }
-            16 | 17 => {
-                sheet_output(
-                    h,
-                    layout,
-                    (*e).page,
-                    (((wp & 65535u64) as u16) as i32) == 16,
-                    false,
-                );
-            }
-            18 => {
-                if ((((wp >> 16) & 65535u64) as u16) as i32) != 1 {
-                    return 0i64;
-                }
-                let mode: i32 = (SendMessageW(GetDlgItem(h, 18), 327u32, 0u64, 0i64) as u32) as i32;
-                if (mode >= 0 && mode < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32))
-                {
-                    OUTPUT_STYLE.set(SheetStyle {
-                        color: mode,
-                        ..OUTPUT_STYLE.get()
-                    });
-                }
-                break 'cases1;
-            }
-            19 => {
-                OUTPUT_STYLE.set(SheetStyle {
-                    fine: IsDlgButtonChecked(h, 19) != 1,
-                    ..OUTPUT_STYLE.get()
-                });
-            }
-            _ => {
-                return 0i64;
-            }
-        }
-    }
-    preview_update(h, e);
-    return 1i64;
-}
-
+/// # Safety
+/// Run on the editor thread with a live owner window or null.
 #[no_mangle]
 pub unsafe extern "C" fn quick_output(owner: *mut c_void, cmd: i32) {
     if cmd == LY_PREVIEW {
-        let mut e: Preview = Preview {
-            quick: true,
-            ..Default::default()
-        };
-        native_dialog(
-            app().instance.get(),
-            (211u16 as u64) as *mut u16,
-            owner,
-            preview_dialog,
-            &raw mut e as i64,
-        );
-        drop(e.layout);
+        unsafe { open_preview(owner, None, 0) };
         return;
     }
     let setup: *mut Json = drawing_setup(plan());
@@ -4416,16 +4464,9 @@ LY_REVISION | LY_REVISIONS_EDIT => {
 edit_revision(e,  cmd == LY_REVISIONS_EDIT );
 },
 LY_PREVIEW => {
-{
-let mut preview: Preview = Preview { layout: layout, page:  if  index < 0  { 0 } else { index } , ..Default::default() };
-if  count(a) != 0  {
-native_dialog( app().instance.get(),  ( 211u16  as u64) as *mut u16 , h,  preview_dialog ,   &raw mut preview  as i64 );
-}
-else {
-quick_output(h, LY_PREVIEW);
-}
-return;
-}
+    let draft=if e.layout.view().field(c"sheets").count()!=0{e.layout.view().duplicate()}else{None};
+    open_preview(e.owner,draft,e.page);
+    return;
 },
 LY_PRINT | PRINT_PLAN | LY_PDF | LY_SHEET_PDF | PDF_FILE => {
 sheet_output(h, layout, index,   cmd != LY_PRINT  &&  cmd != PRINT_PLAN  ,  cmd == LY_SHEET_PDF );
