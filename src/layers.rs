@@ -1149,7 +1149,7 @@ unsafe fn layer_of(group: *mut i8, o: *mut Json) -> *mut i8 {
     return object_layer(plan(), o, group_layer(group, o));
 }
 
-fn owner_group(group: &CStr) -> &CStr {
+pub(crate) fn owner_group(group: &CStr) -> &CStr {
     group
         .to_bytes_with_nul()
         .strip_prefix(b"terrain.")

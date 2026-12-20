@@ -1083,96 +1083,158 @@ pub extern "C" fn object_group_name(index: i32) -> *mut i8 {
         .map_or(null_mut(), |group| group.as_ptr().cast_mut())
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn erase_group_item(group: *mut i8, o: *mut Json) {
-    if strcmp(group, c"roofPlanes".as_ptr().cast_mut()) == 0 {
-        if flag(o, c"auto".as_ptr().cast_mut()) {
-            setbool(settings(plan()), c"autoRoof".as_ptr().cast_mut(), false);
+/// Resolve the parent ID before deleting any child. Only this operation
+/// removes an entire roof assembly when its plane is deleted.
+pub(crate) fn erase_group_row(
+    library: PlanRef<'_>,
+    drawing: &mut PlanEdit<'_>,
+    group: &CStr,
+    index: i32,
+) -> bool {
+    if group == c"roofPlanes" {
+        let plane = drawing.view().field(group).at(index);
+        if plane.is_null() {
+            return false;
         }
-        let mut keys: [*mut i8; 2] = [
-            c"dormers".as_ptr().cast_mut(),
-            c"skylights".as_ptr().cast_mut(),
-        ];
-        {
-            let mut k: i32 = 0;
-            while (k < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    let items: *mut Json = get(plan(), keys[k as usize]);
-                    {
-                        let mut j: i32 = count(items) - 1;
-                        while j >= 0 {
-                            if is(at(items, j), c"planeId".as_ptr().cast_mut(), id(o)) {
-                                erase(plan(), at(items, j));
-                            }
-                            j -= 1;
-                        }
-                    }
+        let id = plane.id().to_owned();
+        if plane.flag(c"auto") {
+            drawing.field(c"settings").set_flag(c"autoRoof", false);
+        }
+        for children in [c"dormers", c"skylights"] {
+            for i in (0..drawing.view().field(children).count()).rev() {
+                if drawing.view().field(children).at(i).is(c"planeId", &id) {
+                    erase_row(library, drawing, children, i);
                 }
-                k += 1;
             }
         }
     }
-    erase(plan(), o);
+    erase_row(library, drawing, owner_group(group), index)
 }
 
+/// # Safety
+/// The editor owns the drawing and library. A supplied group is
+/// terminated. Treat the candidate only as an identity, even if another
+/// deletion has already removed its parent.
+#[no_mangle]
+pub unsafe extern "C" fn erase_group_item(group: *mut i8, o: *mut Json) {
+    if !on_editor_thread() || group.is_null() || o.is_null() {
+        return;
+    }
+    let (mut drawing, library) = unsafe {
+        (
+            PlanEdit::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+        )
+    };
+    let Some((list, index)) = stored_location(drawing.view(), o) else {
+        return;
+    };
+    if list == owner_group(unsafe { CStr::from_ptr(group) }) && index >= 0 {
+        erase_group_row(library, &mut drawing, list, index);
+    }
+}
+
+fn erase_chosen(
+    library: PlanRef<'_>,
+    mut drawing: PlanEdit<'_>,
+    level: i32,
+    chosen: impl Fn(PlanRef<'_>) -> bool,
+) {
+    let mut shadows = drawing.field(c"sunShadows");
+    for index in (0..shadows.view().count()).rev() {
+        if chosen(shadows.view().at(index)) {
+            shadows.remove(index);
+        }
+    }
+    let p = drawing.view();
+    let floor = p.field(c"levels").at(level).id();
+    let label = p.field(c"livingAreaLabels").field(floor);
+    if !label.is_null() && chosen(label) && !group_locked(library, p, c"livingAreaLabels", label) {
+        let key = floor.to_owned();
+        drawing
+            .field(c"livingAreaLabels")
+            .field(&key)
+            .set_flag(c"hidden", true);
+    }
+    for group in DRAWING_GROUPS.into_iter().rev() {
+        // A cabinet can own fixtures earlier in the same list. Recheck
+        // every slot after a deletion, even when scanning backwards.
+        for index in (0..drawing.view().property(group).count()).rev() {
+            let row = drawing.view().property(group).at(index);
+            if !row.is_null() && chosen(row) {
+                erase_group_row(library, &mut drawing, group, index);
+            }
+        }
+    }
+    let terrain = drawing.view().field(c"terrain");
+    if !terrain.is_null() && chosen(terrain) {
+        let mut materials = drawing.field(c"materials");
+        materials.unset(c"terrain:surface");
+        materials.unset(c"terrain:skirt");
+        drawing.unset(c"terrain");
+    }
+}
+
+/// # Safety
+/// The editor grants exclusive access to the drawing. No commands
+/// insert new rows or replace the catalog until removal finishes.
 #[no_mangle]
 pub unsafe extern "C" fn erase_selection() {
-    let shadows: *mut Json = get(plan(), c"sunShadows".as_ptr().cast_mut());
-    {
-        let mut i: i32 = count(shadows) - 1;
-        while i >= 0 {
-            {
-                let o: *mut Json = at(shadows, i);
-                if selected(o) {
-                    toggle_selection(o);
-                    remove_at(shadows, i);
-                }
-            }
-            i -= 1;
-        }
+    if !on_editor_thread() {
+        return;
     }
-    let label: *mut Json = living_label();
-    if (selected(label) as i32) != 0 && !item_locked(label) {
-        setbool(label, c"hidden".as_ptr().cast_mut(), true);
-    }
-    {
-        let mut g: i32 = ((DRAWING_GROUPS.len() as i32) - 1);
-        while g >= 0 {
-            {
-                let a: *mut Json = property(plan(), DRAWING_GROUPS[g as usize].as_ptr().cast_mut());
-                {
-                    let mut i: i32 = count(a) - 1;
-                    'cycle3: while i >= 0 {
-                        {
-                            let o: *mut Json = at(a, i);
-                            if o.is_null() || !selected(o) {
-                                {
-                                    i -= 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            toggle_selection(o);
-                            erase_group_item(DRAWING_GROUPS[g as usize].as_ptr().cast_mut(), o);
-                        }
-                        i -= 1;
-                    }
-                }
-            }
-            g -= 1;
-        }
-    }
-    if selected(get(plan(), c"terrain".as_ptr().cast_mut())) {
-        unset(
-            get(plan(), c"materials".as_ptr().cast_mut()),
-            c"terrain:surface".as_ptr().cast_mut(),
-        );
-        unset(
-            get(plan(), c"materials".as_ptr().cast_mut()),
-            c"terrain:skirt".as_ptr().cast_mut(),
-        );
-        unset(plan(), c"terrain".as_ptr().cast_mut());
-    }
-    select_one(null_mut::<Json>());
+    let editor = app();
+    // Compare identities only. No tree reference survives a deletion,
+    // and the shared selection cannot expose children as they are freed.
+    let wanted: std::collections::HashSet<_> = (0..editor.selection_len())
+        .map(|i| editor.selection_at(i as i32).cast_const())
+        .collect();
+    editor.clear_selection();
+    let (drawing, library) = unsafe {
+        (
+            PlanEdit::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+        )
+    };
+    erase_chosen(library, drawing, editor.level.get(), |row| {
+        wanted.contains(&row.as_ptr())
+    });
+}
+
+#[test]
+fn deleting_a_plane_clears_only_its_own_children_and_their_appearance() {
+    let mut plan = json::Owned::from_bytes(
+        br#"{
+        "roofPlanes":[{"id":"a","auto":true},{"id":"b"}],
+        "settings":{"autoRoof":true},
+        "skylights":[{"id":"s","planeId":"a"},{"id":"u","planeId":"b"}],
+        "dormers":[{"id":"d","planeId":"a"}],
+        "materials":{"s:glass":"red","u:glass":"blue","a:top":"gray"},
+        "objectLayers":{"dormer:d":"high"}
+    }"#,
+    )
+    .unwrap();
+    erase_chosen(PlanRef::empty(), plan.edit(), 0, |row| row.id() == c"a");
+    let drawing = plan.view();
+    assert_eq!(drawing.field(c"roofPlanes").at(0).id(), c"b");
+    assert_eq!(drawing.field(c"skylights").at(0).id(), c"u");
+    assert_eq!(drawing.field(c"dormers").count(), 0);
+    assert_eq!(drawing.field(c"materials").count(), 1);
+    assert_eq!(drawing.field(c"objectLayers").count(), 0);
+    assert!(!drawing.settings().flag(c"autoRoof"));
+}
+
+#[test]
+fn deleting_selected_terrain_keeps_unrelated_paint_and_locked_labels() {
+    let mut plan=json::Owned::from_bytes(br#"{
+        "terrain":{"points":[{"id":"a"}]},"materials":{"terrain:surface":"x","terrain:skirt":"y","floor:cap":"z"},
+        "levels":[{"id":"F"}],"livingAreaLabels":{"F":{}},"layerLocks":{"custom":true},
+        "objectLayers":{"living-area:F":"custom"}
+    }"#).unwrap();
+    erase_chosen(PlanRef::empty(), plan.edit(), 0, |_| true);
+    assert!(!plan.view().has(c"terrain"));
+    assert_eq!(plan.view().field(c"materials").count(), 1);
+    assert!(!plan.view().property(c"livingAreaLabels.F").flag(c"hidden"));
 }
 
 fn relink_pasted_item(mut row: PlanEdit<'_>, group: &CStr, flat: PlanRef<'_>, groups: PlanRef<'_>) {
