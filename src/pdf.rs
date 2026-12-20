@@ -832,9 +832,8 @@ pub extern "C" fn paper_advance(c: u16, bold: bool) -> i32 {
 }
 
 fn label_width(units: &mut [u16], bold: bool, upper: bool) -> f64 {
-    if upper && !units.is_empty() {
-        // SAFETY: Windows changes case in place, without expanding the text.
-        unsafe { CharUpperBuffW(units.as_mut_ptr(), units.len() as u32) };
+    if upper {
+        upper_wide(units);
     }
     let mut chars = units.iter().copied().peekable();
     let mut width = 0;

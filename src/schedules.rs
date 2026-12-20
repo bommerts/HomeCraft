@@ -1435,74 +1435,96 @@ fn grid_title(t: PlanRef<'_>, first: i32) -> CString {
     joined_text(2048, &[t.text(c"title"), continued, incomplete])
 }
 
-unsafe fn grid_label(dc: *mut c_void, mut r: tagRECT, s: &CStr, align: i32, pad: i32, upper: bool) {
+fn grid_label(run: &TextRun<'_>, mut r: tagRECT, s: &CStr, align: i32, pad: i32, upper: bool) {
     if s.is_empty() {
         return;
     }
     let mut w = [0u16; 4096];
     write_wide_label(&mut w, s);
-    let n = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+    let n = wide_content(&w).len();
     if upper {
-        CharUpperBuffW(w.as_mut_ptr(), n as u32);
+        upper_wide(&mut w[..n]);
     }
-    r.left += pad;
-    r.right -= pad;
-    fitted_paper_line(dc, r, &w[..n], align);
+    r.left = r.left.saturating_add(pad);
+    r.right = r.right.saturating_sub(pad);
+    run.fitted(r, &w[..n], align);
 }
 
-/// Regular, bold, title and heading text at one size.
-struct GridFonts([*mut c_void; 4]);
+struct GridFonts {
+    regular: UiFont,
+    bold: UiFont,
+    title: UiFont,
+    heading: UiFont,
+}
 
 impl GridFonts {
-    fn new(px: i32) -> Self {
+    fn new(px: i32) -> Option<Self> {
         let heading = (f64::from(px) * 0.92).round().max(1.0) as i32;
-        let sizes = [(px, 400), (px, 700), (px * 13 / 10, 700), (heading, 700)];
-        Self(sizes.map(|(height, weight)| {
-            let face = wide_ptr!("Segoe UI");
-            // SAFETY: the face name is static, terminated text.
-            unsafe { CreateFontW(-height, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, face) }
-        }))
+        let font = |height: i32, weight| UiFont::new(-height, 0, weight, false, false, 4);
+        Some(Self {
+            regular: font(px, 400)?,
+            bold: font(px, 700)?,
+            title: font(px * 13 / 10, 700)?,
+            heading: font(heading, 700)?,
+        })
     }
-}
 
-impl Drop for GridFonts {
-    fn drop(&mut self) {
-        for font in self.0 {
-            // SAFETY: we own each font, and the drawing state was restored.
-            unsafe { DeleteObject(font) };
+    fn row(&self, heading: bool, last: bool) -> &UiFont {
+        if heading {
+            &self.heading
+        } else if last {
+            &self.bold
+        } else {
+            &self.regular
         }
     }
 }
 
+/// # Safety
+/// The drawing thread lends a live DC and a separate, editable table.
+/// The placement must remain readable for the duration of layout.
 #[no_mangle]
 pub unsafe extern "C" fn schedule_draw(
     dc: *mut c_void,
-    mut r: tagRECT,
+    r: tagRECT,
     t: *mut Json,
     o: *mut Json,
     ink: u32,
     on_sheet: bool,
 ) {
-    if r.right <= r.left || r.bottom <= r.top || RectVisible(dc, &raw mut r) == 0 {
+    let Some(mut dc) = (unsafe { SavedDc::save(dc) }) else {
+        return;
+    };
+    let (table, item) = unsafe { (PlanEdit::from_raw(t), PlanRef::from_raw(o)) };
+    paint_schedule(&mut dc, r, table, item, ink, on_sheet);
+}
+
+pub(crate) fn paint_schedule(
+    dc: &mut SavedDc,
+    r: tagRECT,
+    mut table: PlanEdit<'_>,
+    item: PlanRef<'_>,
+    ink: u32,
+    on_sheet: bool,
+) {
+    if !dc.visible(r) {
         return;
     }
-    let g = table_grid(&mut PlanEdit::from_raw(t), PlanRef::from_raw(o), on_sheet);
-    let t = PlanRef::from_raw(t);
-    let scale = f64::from(r.right - r.left) / g.extent().x;
-    let sy = f64::from(r.bottom - r.top) / g.h;
+    let grid = table_grid(&mut table, item, on_sheet);
+    draw_table(dc, r, table.view(), &grid, ink);
+}
+
+fn draw_table(dc: &mut SavedDc, r: tagRECT, t: PlanRef<'_>, g: &Grid, ink: u32) {
+    let scale = (f64::from(r.right) - f64::from(r.left)) / g.extent().x;
+    let sy = (f64::from(r.bottom) - f64::from(r.top)) / g.h;
     let px = clamp((g.size * scale.min(sy)).round(), 1.0, 2048.0) as i32;
-    let save = SaveDC(dc);
-    if save == 0 {
+    let Some(fonts) = GridFonts::new(px) else {
+        return;
+    };
+    if !dc.clip(r) {
         return;
     }
-    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
-    SetTextColor(dc, ink);
-    SetTextAlign(dc, 0);
-    SetBkMode(dc, 1);
-    SelectObject(dc, GetStockObject(19));
-    SetDCPenColor(dc, ink);
-    SelectObject(dc, GetStockObject(18));
-    let fonts = GridFonts::new(px);
+    dc.transparent();
     let mut start = g.first;
     for k in 0..g.blocks {
         let left = f64::from(r.left) + (g.w + g.gap) * scale * f64::from(k);
@@ -1517,13 +1539,16 @@ pub unsafe extern "C" fn schedule_draw(
             bottom: grid_pos(f64::from(r.top) + g.title * sy),
         };
         if k == 0 && g.title > 0.0 && px >= 3 {
-            SelectObject(dc, fonts.0[2]);
-            grid_label(dc, title, &grid_title(t, start), 1, 0, true);
+            if let Some(mut run) = dc.font(&fonts.title) {
+                run.style(ink, 0, None);
+                grid_label(&run, title, &grid_title(t, start), 1, 0, true);
+            }
         }
         let block = GridBlock {
-            g: &g,
+            g,
             t,
             fonts: &fonts,
+            ink,
             start,
             count: end - start,
             totals: g.totals && k + 1 == g.blocks,
@@ -1536,7 +1561,6 @@ pub unsafe extern "C" fn schedule_draw(
         block.draw(dc);
         start = end;
     }
-    RestoreDC(dc, save);
 }
 
 /// One column of rows on screen or paper.
@@ -1544,6 +1568,7 @@ struct GridBlock<'a> {
     g: &'a Grid,
     t: PlanRef<'a>,
     fonts: &'a GridFonts,
+    ink: u32,
     start: i32,
     count: i32,
     totals: bool,
@@ -1555,29 +1580,35 @@ struct GridBlock<'a> {
 }
 
 impl GridBlock<'_> {
-    /// # Safety
-    /// `dc` is a live drawing context.
-    unsafe fn draw(&self, dc: *mut c_void) {
+    fn draw(&self, dc: &mut SavedDc) {
         let g = self.g;
         let lines = self.count.max(1) + i32::from(self.totals);
         for i in if g.header > 0.0 { -1 } else { 0 }..lines {
             let last = self.totals && i + 1 == lines;
             let y = f64::from(self.top) + (g.title + g.header + g.row * f64::from(i)) * self.sy;
-            let mut row = tagRECT {
+            let row = tagRECT {
                 left: grid_pos(self.left),
                 top: grid_pos(y),
                 right: grid_pos(self.left + g.w * self.scale),
                 bottom: grid_pos(y + g.row * self.sy),
             };
-            if RectVisible(dc, &raw mut row) == 0 {
+            if !dc.visible(row) {
                 continue;
             }
-            SetDCBrushColor(dc, row_color(i, last));
-            Rectangle(dc, row.left, row.top, row.right, row.bottom + 1);
-            let font = if i < 0 { 3 } else { usize::from(last) };
-            SelectObject(dc, self.fonts.0[font]);
+            dc.rectangle(
+                tagRECT {
+                    bottom: row.bottom + 1,
+                    ..row
+                },
+                self.ink,
+                row_color(i, last),
+            );
+            let Some(mut run) = dc.font(self.fonts.row(i < 0, last)) else {
+                continue;
+            };
+            run.style(self.ink, 0, None);
             if self.count == 0 && i == 0 && !last {
-                grid_label(dc, row, c"No items", 1, 0, false);
+                grid_label(&run, row, c"No items", 1, 0, false);
                 continue;
             }
             let cells = if last {
@@ -1585,15 +1616,12 @@ impl GridBlock<'_> {
             } else {
                 self.t.field(c"rows").at(self.start + i)
             };
-            self.draw_cells(dc, row, (i >= 0).then_some(cells));
+            self.draw_cells(&mut run, row, (i >= 0).then_some(cells));
         }
     }
 
     /// Draw the cells of one row, or the headings.
-    ///
-    /// # Safety
-    /// `dc` is a live drawing context.
-    unsafe fn draw_cells(&self, dc: *mut c_void, row: tagRECT, cells: Option<PlanRef<'_>>) {
+    fn draw_cells(&self, run: &mut TextRun<'_>, row: tagRECT, cells: Option<PlanRef<'_>>) {
         let cols = self.t.field(c"columns").children();
         for (j, (c, x)) in cols.zip(self.g.x.windows(2)).enumerate() {
             let cell = tagRECT {
@@ -1603,8 +1631,7 @@ impl GridBlock<'_> {
                 bottom: row.bottom,
             };
             if j != 0 {
-                MoveToEx(dc, cell.left, row.top, null_mut());
-                LineTo(dc, cell.left, row.bottom);
+                run.divider(cell.left, row.top, row.bottom, self.ink);
             }
             if self.px < 3 {
                 continue;
@@ -1615,7 +1642,7 @@ impl GridBlock<'_> {
                 _ => 0,
             };
             let text = cells.map_or(c.text(c"label"), |cells| cells.at(j as i32).as_text());
-            grid_label(dc, cell, text, align, self.px / 3, cells.is_none());
+            grid_label(run, cell, text, align, self.px / 3, cells.is_none());
         }
     }
 }

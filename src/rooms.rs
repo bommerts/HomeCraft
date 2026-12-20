@@ -507,11 +507,10 @@ impl CaptionText {
         if upper {
             let mut unicode: [u16; 1024] = wide_label(fixed_cstr(&self.name));
             let n = unicode.iter().position(|&c| c == 0).unwrap_or(0);
-            // SAFETY: Windows case mapping is part of label appearance.
-            // Both buffers have the declared sizes, and the terminator is
-            // outside the part passed to CharUpperBuffW.
+            upper_wide(&mut unicode[..n]);
+            // SAFETY: the source remains terminated and the output
+            // length is the capacity of this room's name buffer.
             unsafe {
-                CharUpperBuffW(unicode.as_mut_ptr(), n as u32);
                 WideCharToMultiByte(
                     65001,
                     0,

@@ -473,6 +473,11 @@ impl SavedDc {
 }
 
 impl TextRun<'_> {
+    pub(crate) fn divider(&mut self, x: i32, top: i32, bottom: i32, ink: u32) {
+        self.saved
+            .line(tagPOINT { x, y: top }, tagPOINT { x, y: bottom }, ink);
+    }
+
     pub(crate) fn align_left(&mut self) {
         // SAFETY: the current text selection restores alignment on drop.
         unsafe { SetTextAlign(self.saved.dc(), 0) };
@@ -1579,6 +1584,13 @@ impl SavedDc {
 
     fn dc(&self) -> *mut c_void {
         self.handle.as_ptr()
+    }
+
+    pub(crate) fn visible(&self, mut rect: tagRECT) -> bool {
+        // SAFETY: GDI reads a local rectangle on the borrowed DC.
+        rect.right > rect.left
+            && rect.bottom > rect.top
+            && unsafe { RectVisible(self.dc(), &mut rect) != 0 }
     }
 
     pub(crate) fn clip(&mut self, r: tagRECT) -> bool {

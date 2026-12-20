@@ -489,8 +489,7 @@ impl TitleCell {
         write_wide_label(&mut label, text);
         let len = wide_content(&label).len();
         if flags & TITLE_UPPER != 0 && len != 0 {
-            // SAFETY: uppercasing is in place on this initialized prefix.
-            unsafe { CharUpperBuffW(label.as_mut_ptr(), len as u32) };
+            upper_wide(&mut label[..len]);
         }
         let bold = flags & TITLE_BOLD != 0;
         let style = SheetText {
@@ -1440,18 +1439,12 @@ unsafe fn draw_item(
                 let dim = ScheduleMetrics::new(&mut table.edit()).size(item);
                 (table, box_(item.num(c"x"), item.num(c"y"), dim.x, dim.y))
             };
-            // SAFETY: the width cache belongs to this private table.
-            // The native grid only borrows the item for its display settings.
-            unsafe {
-                schedule_draw(
-                    dc,
-                    rect,
-                    table.as_mut_ptr(),
-                    item.as_ptr().cast_mut(),
-                    0x262a2b,
-                    true,
-                )
+            // SAFETY: the sheet keeps the DC live through the page pass.
+            // The nested guard also restores the schedule's clipping region.
+            let Some(mut saved) = (unsafe { SavedDc::save(dc) }) else {
+                return false;
             };
+            paint_schedule(&mut saved, rect, table.edit(), item, 0x262a2b, true);
             return true;
         }
         _ => (),

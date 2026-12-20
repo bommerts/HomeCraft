@@ -2041,6 +2041,17 @@ pub(crate) fn wide_content(s: &[u16]) -> &[u16] {
     &s[..s.iter().position(|&u| u == 0).unwrap_or(s.len())]
 }
 
+/// In-place case mapping used by printed and on-screen labels. Windows
+/// preserves the unit count. The caller chooses the exact writable range.
+pub(crate) fn upper_wide(units: &mut [u16]) {
+    if let Ok(count) = u32::try_from(units.len()) {
+        if count != 0 {
+            // SAFETY: this slice holds exactly count initialized UTF-16 units.
+            unsafe { CharUpperBuffW(units.as_mut_ptr(), count) };
+        }
+    }
+}
+
 /// Append complete Windows text, reserving one code unit for the terminator.
 /// An invalid or short destination is left unchanged.
 pub(crate) fn append_wide(out: &mut [u16], suffix: &str) -> bool {
