@@ -817,7 +817,7 @@ impl PropertySource<'_> {
         // No draft or table is borrowed while dispatching the command.
         unsafe {
             match self {
-                Self::Defaults(key) => default_editor(key.as_ptr().cast_mut()),
+                Self::Defaults(key) => edit_default_section(key),
                 Self::Placement(cmd) => match cmd {
                     NEW_WALL_OPTIONS => {
                         wall_command(cmd);

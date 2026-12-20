@@ -1,862 +1,592 @@
 use crate::*;
-const PLAN_DEFAULTS: i32 = 0;
-const CAMERA_PAGE: i32 = 1;
-const TRIM_PAGE: i32 = 2;
-const NOTE_PAGE: i32 = 3;
-const CABINET_PAGE: i32 = 4;
-const OPENING_PAGE: i32 = 5;
-const MEP_PAGE: i32 = 6;
-const OTHER_PAGE: i32 = 7;
-const MANAGER: i32 = 8;
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Section {
-    pub id: *mut i8,
-    pub page: *mut u16,
-    pub provider: i32,
+use std::ffi::{CStr, CString};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Provider {
+    Plan,
+    Camera,
+    Trim,
+    Note,
+    Cabinet,
+    Opening,
+    Mep,
+    Other,
+    Manager,
 }
-const sections: &[Section; 41] = &[
-    Section {
-        id: c"walls".as_ptr().cast_mut(),
-        page: wide_ptr!("Walls"),
-        provider: 0,
-    },
-    Section {
-        id: c"pony-walls".as_ptr().cast_mut(),
-        page: wide_ptr!("Pony walls"),
-        provider: 0,
-    },
-    Section {
-        id: c"floors".as_ptr().cast_mut(),
-        page: wide_ptr!("Plan"),
-        provider: 0,
-    },
-    Section {
-        id: c"room-labels".as_ptr().cast_mut(),
-        page: wide_ptr!("Room labels"),
-        provider: 0,
-    },
-    Section {
-        id: c"electrical".as_ptr().cast_mut(),
-        page: wide_ptr!("Electrical"),
-        provider: 0,
-    },
-    Section {
-        id: c"electrical-connection".as_ptr().cast_mut(),
-        page: wide_ptr!("Wiring"),
-        provider: 0,
-    },
-    Section {
-        id: c"site".as_ptr().cast_mut(),
-        page: wide_ptr!("Terrain"),
-        provider: 0,
-    },
-    Section {
-        id: c"site-driveways".as_ptr().cast_mut(),
-        page: wide_ptr!("Driveways"),
-        provider: 0,
-    },
-    Section {
-        id: c"site-sidewalks".as_ptr().cast_mut(),
-        page: wide_ptr!("Sidewalks"),
-        provider: 0,
-    },
-    Section {
-        id: c"site-fencing".as_ptr().cast_mut(),
-        page: wide_ptr!("Fencing"),
-        provider: 0,
-    },
-    Section {
-        id: c"site-plants".as_ptr().cast_mut(),
-        page: wide_ptr!("Plants"),
-        provider: 0,
-    },
-    Section {
-        id: c"location".as_ptr().cast_mut(),
-        page: wide_ptr!("Site"),
-        provider: 0,
-    },
-    Section {
-        id: c"cad-general".as_ptr().cast_mut(),
-        page: wide_ptr!("CAD"),
-        provider: 0,
-    },
-    Section {
-        id: c"cad-line-styles".as_ptr().cast_mut(),
-        page: wide_ptr!("CAD"),
-        provider: 0,
-    },
-    Section {
-        id: c"cad-arrows".as_ptr().cast_mut(),
-        page: wide_ptr!("CAD arrows"),
-        provider: 0,
-    },
-    Section {
-        id: c"schedules.door".as_ptr().cast_mut(),
-        page: wide_ptr!("Schedule labels"),
-        provider: 0,
-    },
-    Section {
-        id: c"schedules.window".as_ptr().cast_mut(),
-        page: wide_ptr!("Schedule labels"),
-        provider: 0,
-    },
-    Section {
-        id: c"templates.primaryFormat".as_ptr().cast_mut(),
-        page: wide_ptr!("Plan"),
-        provider: 0,
-    },
-    Section {
-        id: c"templates.resetSettings".as_ptr().cast_mut(),
-        page: wide_ptr!("Reset Settings"),
-        provider: 0,
-    },
-    Section {
-        id: c"roofs".as_ptr().cast_mut(),
-        page: wide_ptr!("Roof"),
-        provider: 0,
-    },
-    Section {
-        id: c"dormers".as_ptr().cast_mut(),
-        page: wide_ptr!("Dormer"),
-        provider: 0,
-    },
-    Section {
-        id: c"cameras".as_ptr().cast_mut(),
-        page: wide_ptr!("Camera"),
-        provider: CAMERA_PAGE,
-    },
-    Section {
-        id: c"cameras.fullCamera".as_ptr().cast_mut(),
-        page: wide_ptr!("Camera"),
-        provider: CAMERA_PAGE,
-    },
-    Section {
-        id: c"cameras.perspectiveFloorOverview".as_ptr().cast_mut(),
-        page: wide_ptr!("Overviews"),
-        provider: CAMERA_PAGE,
-    },
-    Section {
-        id: c"cameras.orthoFullOverview".as_ptr().cast_mut(),
-        page: wide_ptr!("Overviews"),
-        provider: CAMERA_PAGE,
-    },
-    Section {
-        id: c"cameras.orthoFloorOverview".as_ptr().cast_mut(),
-        page: wide_ptr!("Overviews"),
-        provider: CAMERA_PAGE,
-    },
-    Section {
-        id: c"cameras.section".as_ptr().cast_mut(),
-        page: wide_ptr!("Sections"),
-        provider: CAMERA_PAGE,
-    },
-    Section {
-        id: c"cameras.backClipped".as_ptr().cast_mut(),
-        page: wide_ptr!("Sections"),
-        provider: CAMERA_PAGE,
-    },
-    Section {
-        id: c"cameras.wallElevation".as_ptr().cast_mut(),
-        page: wide_ptr!("Wall elevations"),
-        provider: CAMERA_PAGE,
-    },
-    Section {
-        id: c"cameras.walkPath".as_ptr().cast_mut(),
-        page: wide_ptr!("Walkthrough"),
-        provider: CAMERA_PAGE,
-    },
-    Section {
-        id: c"corner-boards".as_ptr().cast_mut(),
-        page: wide_ptr!("Corner boards"),
-        provider: TRIM_PAGE,
-    },
-    Section {
-        id: c"quoins".as_ptr().cast_mut(),
-        page: wide_ptr!("Quoins"),
-        provider: TRIM_PAGE,
-    },
-    Section {
-        id: c"moldings".as_ptr().cast_mut(),
-        page: wide_ptr!("Moldings"),
-        provider: TRIM_PAGE,
-    },
-    Section {
-        id: c"text".as_ptr().cast_mut(),
-        page: wide_ptr!("Text"),
-        provider: NOTE_PAGE,
-    },
-    Section {
-        id: c"rich-text".as_ptr().cast_mut(),
-        page: wide_ptr!("Text"),
-        provider: NOTE_PAGE,
-    },
-    Section {
-        id: c"callouts".as_ptr().cast_mut(),
-        page: wide_ptr!("Symbols"),
-        provider: NOTE_PAGE,
-    },
-    Section {
-        id: c"markers".as_ptr().cast_mut(),
-        page: wide_ptr!("Symbols"),
-        provider: NOTE_PAGE,
-    },
-    Section {
-        id: c"layers".as_ptr().cast_mut(),
-        page: null_mut::<u16>(),
-        provider: MANAGER,
-    },
-    Section {
-        id: c"room-types".as_ptr().cast_mut(),
-        page: null_mut::<u16>(),
-        provider: MANAGER,
-    },
-    Section {
-        id: c"text-styles".as_ptr().cast_mut(),
-        page: null_mut::<u16>(),
-        provider: MANAGER,
-    },
-    Section {
-        id: c"notes".as_ptr().cast_mut(),
-        page: null_mut::<u16>(),
-        provider: MANAGER,
-    },
-];
-unsafe fn section_for(key: *mut i8) -> Section {
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[Section; 41]>() / size_of::<Section>()) as i32)) {
-            if strcmp(sections[i as usize].id, key) == 0 {
-                return sections[i as usize];
+
+impl Provider {
+    fn shared(self) -> bool {
+        matches!(self, Self::Plan | Self::Camera | Self::Trim | Self::Note)
+    }
+
+    fn prefix(self) -> bool {
+        matches!(self, Self::Cabinet | Self::Opening | Self::Mep)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Section<'a> {
+    id: &'a CStr,
+    page: &'static [u16],
+    provider: Provider,
+}
+
+impl<'a> Section<'a> {
+    fn for_key(id: &'a CStr) -> Self {
+        let (provider, page): (Provider, &'static [u16]) = match id.to_bytes() {
+            b"walls" => (Provider::Plan, wide_str!("Walls")),
+            b"pony-walls" => (Provider::Plan, wide_str!("Pony walls")),
+            b"floors" => (Provider::Plan, wide_str!("Plan")),
+            b"room-labels" => (Provider::Plan, wide_str!("Room labels")),
+            b"electrical" => (Provider::Plan, wide_str!("Electrical")),
+            b"electrical-connection" => (Provider::Plan, wide_str!("Wiring")),
+            b"site" => (Provider::Plan, wide_str!("Terrain")),
+            b"site-driveways" => (Provider::Plan, wide_str!("Driveways")),
+            b"site-sidewalks" => (Provider::Plan, wide_str!("Sidewalks")),
+            b"site-fencing" => (Provider::Plan, wide_str!("Fencing")),
+            b"site-plants" => (Provider::Plan, wide_str!("Plants")),
+            b"location" => (Provider::Plan, wide_str!("Site")),
+            b"cad-general" => (Provider::Plan, wide_str!("CAD")),
+            b"cad-line-styles" => (Provider::Plan, wide_str!("CAD")),
+            b"cad-arrows" => (Provider::Plan, wide_str!("CAD arrows")),
+            b"schedules.door" => (Provider::Plan, wide_str!("Schedule labels")),
+            b"schedules.window" => (Provider::Plan, wide_str!("Schedule labels")),
+            b"templates.primaryFormat" => (Provider::Plan, wide_str!("Plan")),
+            b"templates.resetSettings" => (Provider::Plan, wide_str!("Reset Settings")),
+            b"roofs" => (Provider::Plan, wide_str!("Roof")),
+            b"dormers" => (Provider::Plan, wide_str!("Dormer")),
+            b"cameras" => (Provider::Camera, wide_str!("Camera")),
+            b"cameras.fullCamera" => (Provider::Camera, wide_str!("Camera")),
+            b"cameras.perspectiveFloorOverview" => (Provider::Camera, wide_str!("Overviews")),
+            b"cameras.orthoFullOverview" => (Provider::Camera, wide_str!("Overviews")),
+            b"cameras.orthoFloorOverview" => (Provider::Camera, wide_str!("Overviews")),
+            b"cameras.section" => (Provider::Camera, wide_str!("Sections")),
+            b"cameras.backClipped" => (Provider::Camera, wide_str!("Sections")),
+            b"cameras.wallElevation" => (Provider::Camera, wide_str!("Wall elevations")),
+            b"cameras.walkPath" => (Provider::Camera, wide_str!("Walkthrough")),
+            b"corner-boards" => (Provider::Trim, wide_str!("Corner boards")),
+            b"quoins" => (Provider::Trim, wide_str!("Quoins")),
+            b"moldings" => (Provider::Trim, wide_str!("Moldings")),
+            b"text" => (Provider::Note, wide_str!("Text")),
+            b"rich-text" => (Provider::Note, wide_str!("Text")),
+            b"callouts" => (Provider::Note, wide_str!("Symbols")),
+            b"markers" => (Provider::Note, wide_str!("Symbols")),
+            b"layers" => (Provider::Manager, &[]),
+            b"room-types" => (Provider::Manager, &[]),
+            b"text-styles" => (Provider::Manager, &[]),
+            b"notes" => (Provider::Manager, &[]),
+            key if key.starts_with(b"cabinets-") => (Provider::Cabinet, &[]),
+            key if key.starts_with(b"doors") || key.starts_with(b"windows") => {
+                (Provider::Opening, &[])
             }
-            i += 1;
+            key if key.starts_with(b"mep-defaults-") => (Provider::Mep, &[]),
+            _ => (Provider::Other, &[]),
+        };
+        Self { id, page, provider }
+    }
+
+    fn includes(self, field: PlanRef<'_>) -> bool {
+        if field.num(c"type") as i32 == ACTION_FIELD {
+            return false;
+        }
+        if self.page.is_empty() {
+            return true;
+        }
+        let page = field.text(c"page");
+        let id = self.id.to_bytes();
+        if matches!(
+            (id, page.to_bytes()),
+            (b"electrical", b"Outlets and switches" | b"Light fixtures")
+                | (b"site", b"Terrain modifiers")
+                | (b"cad-general", b"CAD editing")
+                | (b"moldings", b"Finish")
+        ) {
+            return true;
+        }
+        let mut title = [0; 160];
+        write_wide(&mut title, page);
+        if wide_content(&title) != wide_content(self.page) {
+            return false;
+        }
+        let path = field.key().unwrap_or_default().to_bytes();
+        match id {
+            b"schedules.door" => path.starts_with(b"scheduleLabels.door."),
+            b"schedules.window" => path.starts_with(b"scheduleLabels.window."),
+            b"floors" | b"templates.primaryFormat" => {
+                matches!(path, b"ceilingHeight" | b"floorThickness") == (id == b"floors")
+            }
+            b"cameras" | b"cameras.fullCamera" => {
+                matches!(path, b"bumpWalls" | b"alwaysShowActive") == (id == b"cameras")
+            }
+            b"cameras.section" | b"cameras.backClipped" => {
+                (path == b"backClippedPoche") == (id == b"cameras.backClipped")
+            }
+            b"cameras.perspectiveFloorOverview" => path.starts_with(b"floor"),
+            b"cameras.orthoFullOverview" => path == b"orthoShadows",
+            b"cameras.orthoFloorOverview" => path.starts_with(b"orthoFloor"),
+            b"cad-line-styles" => path == b"cadDefaults.dash",
+            b"rich-text" | b"text" => (path == b"richWidth") == (id == b"rich-text"),
+            b"callouts" | b"markers" => (path == b"calloutShape") == (id == b"callouts"),
+            _ => true,
         }
     }
-    let provider: i32 = if strncmp(key, c"cabinets-".as_ptr().cast_mut(), 9usize) == 0 {
-        CABINET_PAGE
-    } else {
-        (if strncmp(key, c"doors".as_ptr().cast_mut(), 5usize) == 0
-            || strncmp(key, c"windows".as_ptr().cast_mut(), 7usize) == 0
-        {
-            OPENING_PAGE
-        } else {
-            (if strncmp(key, c"mep-defaults-".as_ptr().cast_mut(), 13usize) == 0 {
-                MEP_PAGE
-            } else {
-                OTHER_PAGE
-            })
-        })
-    };
-    return Section {
-        id: key,
-        page: null_mut::<u16>(),
-        provider: provider,
-    };
 }
 
-unsafe fn technique_defaults() {
-    let choices: *mut Json = property(scene_library().data, c"render.modes".as_ptr().cast_mut());
-    let values: *mut Json = copy(property(
-        scene_library().data,
-        c"render.techniques".as_ptr().cast_mut(),
-    ));
-    merge_fields(
-        values,
-        property(plan(), c"rendering.techniques".as_ptr().cast_mut()),
-    );
-    let mut f: [Setting; 7] = [
-        Setting {
-            page: wide_ptr!("Default Techniques"),
-            path: c"camera".as_ptr().cast_mut(),
-            label: wide_ptr!("Full cameras"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: choices,
-        },
-        Setting {
-            page: wide_ptr!("Default Techniques"),
-            path: c"cameraAlt".as_ptr().cast_mut(),
-            label: wide_ptr!("Alternate camera"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: choices,
-        },
-        Setting {
-            page: wide_ptr!("Default Techniques"),
-            path: c"overview".as_ptr().cast_mut(),
-            label: wide_ptr!("Overviews"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: choices,
-        },
-        Setting {
-            page: wide_ptr!("Default Techniques"),
-            path: c"overviewAlt".as_ptr().cast_mut(),
-            label: wide_ptr!("Alternate overview"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: choices,
-        },
-        Setting {
-            page: wide_ptr!("Default Techniques"),
-            path: c"elevation".as_ptr().cast_mut(),
-            label: wide_ptr!("Cross sections and elevations"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: choices,
-        },
-        Setting {
-            page: wide_ptr!("Default Techniques"),
-            path: c"elevationAlt".as_ptr().cast_mut(),
-            label: wide_ptr!("Alternate elevation"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: choices,
-        },
-        Setting {
-            page: wide_ptr!("Default Techniques"),
-            path: c"_alternate".as_ptr().cast_mut(),
-            label: wide_ptr!("Alternate"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Right-drag with a camera tool to use the alternate technique."
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
+fn technique_fields(render: PlanRef<'_>) -> Option<InspectorFields> {
+    let choices = InspectorChoices::new(render.field(c"modes").duplicate()?);
+    let page = wide_str!("Default Techniques");
+    let rows: [(&CStr, &[u16]); 6] = [
+        (c"camera", wide_str!("Full cameras")),
+        (c"cameraAlt", wide_str!("Alternate camera")),
+        (c"overview", wide_str!("Overviews")),
+        (c"overviewAlt", wide_str!("Alternate overview")),
+        (c"elevation", wide_str!("Cross sections and elevations")),
+        (c"elevationAlt", wide_str!("Alternate elevation")),
     ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Rendering Techniques"),
-        target: values,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 7]>() / size_of::<Setting>()) as i32),
-        ..Default::default()
+    let mut fields = InspectorFields::default();
+    for (key, label) in rows {
+        fields.add(page, key, label, CHOICE).shared_items(&choices);
+    }
+    fields
+        .add(page, c"_alternate", wide_str!("Alternate"), READ_FIELD)
+        .options(c"Right-drag with a camera tool to use the alternate technique.");
+    Some(fields)
+}
+
+/// # Safety
+/// Run on the editor thread with an active plan and scene library.
+unsafe fn technique_defaults() {
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
     };
-    if inspect_settings(&raw mut ui) {
-        put(
-            ensure(plan(), c"rendering".as_ptr().cast_mut(), OBJECT),
-            c"techniques".as_ptr().cast_mut(),
-            values,
-        );
-        changed(true);
-    } else {
-        drop(values);
+    let render = unsafe { PlanRef::from_raw(scene_library().data) }.field(c"render");
+    let Some(mut fields) = technique_fields(render) else {
+        return;
+    };
+    let Some(mut draft) = render.field(c"techniques").duplicate() else {
+        return;
+    };
+    draft
+        .edit()
+        .merge_from(unsafe { PlanRef::from_raw(plan()) }.property(c"rendering.techniques"));
+    // SAFETY: all fields and their sources are owned by this dialog.
+    if unsafe { fields.edit(wide_str!("Rendering Techniques"), &mut draft) }
+        && unsafe { mark.current() }
+    {
+        unsafe { PlanEdit::from_raw(plan()) }
+            .ensure_object(c"rendering")
+            .replace(c"techniques", draft);
+        unsafe { changed(true) };
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn default_editor(key: *mut i8) {
-    let s: Section = section_for(key);
-    'cases1: {
-        match s.provider {
-            PLAN_DEFAULTS => {
-                plan_defaults(s.page);
-            }
-            CAMERA_PAGE => {
-                camera_default_page(s.page);
-            }
-            TRIM_PAGE => {
-                molding_default_page(s.page);
-            }
-            NOTE_PAGE => {
-                annotation_default_page(s.page);
-            }
-            CABINET_PAGE => {
-                cabinet_defaults_for(
-                    if strcmp(key, c"cabinets-general".as_ptr().cast_mut()) == 0 {
-                        0
-                    } else {
-                        (if strcmp(key, c"cabinets-base".as_ptr().cast_mut()) == 0 {
-                            1
-                        } else {
-                            (if strcmp(key, c"cabinets-wall".as_ptr().cast_mut()) == 0 {
-                                2
-                            } else {
-                                3
-                            })
-                        })
-                    },
-                );
-            }
-            OPENING_PAGE => {
-                let key = std::ffi::CStr::from_ptr(key);
+/// # Safety
+/// The editor thread owns the drawing and UI. The key is independent of
+/// any plan, window or profile that the dispatched command may update.
+pub(crate) unsafe fn edit_default_section(key: &CStr) {
+    if !on_editor_thread() {
+        return;
+    }
+    let section = Section::for_key(key);
+    let page = section.page.as_ptr().cast_mut();
+    // SAFETY: page providers use only static, terminated captions. None
+    // of the commands retain the borrowed section key.
+    unsafe {
+        match section.provider {
+            Provider::Plan => plan_defaults(page),
+            Provider::Camera => camera_default_page(page),
+            Provider::Trim => molding_default_page(page),
+            Provider::Note => annotation_default_page(page),
+            Provider::Cabinet => cabinet_defaults_for(match key.to_bytes() {
+                b"cabinets-general" => 0,
+                b"cabinets-base" => 1,
+                b"cabinets-wall" => 2,
+                _ => 3,
+            }),
+            Provider::Opening => {
                 let name = key
                     .to_bytes_with_nul()
                     .splitn(2, |&ch| ch == b'.')
                     .nth(1)
-                    .and_then(|suffix| std::ffi::CStr::from_bytes_with_nul(suffix).ok())
+                    .and_then(|suffix| CStr::from_bytes_with_nul(suffix).ok())
                     .unwrap_or(if key == c"doors" {
                         c"door-interior"
                     } else {
                         c"window"
-                    })
-                    .to_owned();
-                edit_named_opening(&name);
-            }
-            MEP_PAGE => {
-                mep_defaults_for(key.offset(13isize));
-            }
-            MANAGER => {
-                if visiting_specs() {
-                    return;
-                }
-                if strcmp(key, c"layers".as_ptr().cast_mut()) == 0 {
-                    panel(P_LAYERS);
-                } else if strcmp(key, c"room-types".as_ptr().cast_mut()) == 0 {
-                    room_command(ROOM_DEFINITIONS);
-                } else {
-                    note_command(if strcmp(key, c"notes".as_ptr().cast_mut()) == 0 {
-                        NOTE_TYPES
-                    } else {
-                        NOTE_STYLES
                     });
+                edit_named_opening(name);
+            }
+            Provider::Mep => {
+                if let Some(name) = key
+                    .to_bytes_with_nul()
+                    .strip_prefix(b"mep-defaults-")
+                    .and_then(|suffix| CStr::from_bytes_with_nul(suffix).ok())
+                {
+                    mep_defaults_for(name.as_ptr().cast_mut());
                 }
             }
-            OTHER_PAGE => {
-                if strcmp(key, c"dimensions".as_ptr().cast_mut()) == 0 {
+            Provider::Manager if visiting_specs() => {}
+            Provider::Manager => match key.to_bytes() {
+                b"layers" => {
+                    panel(P_LAYERS);
+                }
+                b"room-types" => {
+                    room_command(ROOM_DEFINITIONS);
+                }
+                b"notes" => {
+                    note_command(NOTE_TYPES);
+                }
+                _ => {
+                    note_command(NOTE_STYLES);
+                }
+            },
+            Provider::Other => match key.to_bytes() {
+                b"dimensions" => {
                     dim_edit_command(DIM_DEFAULTS);
-                } else if strcmp(key, c"foundation".as_ptr().cast_mut()) == 0 {
+                }
+                b"foundation" => {
                     foundation_command(FOUNDATION_DEFAULTS);
-                } else if strcmp(key, c"framing".as_ptr().cast_mut()) == 0 {
+                }
+                b"framing" => {
                     frame_command(FRAMING_DEFAULTS);
-                } else if strcmp(key, c"stairs".as_ptr().cast_mut()) == 0 {
+                }
+                b"stairs" => {
                     stair_command(STAIR_DEFAULTS);
-                } else if strcmp(key, c"estimating".as_ptr().cast_mut()) == 0 {
+                }
+                b"estimating" => {
                     estimate_defaults();
-                } else if strcmp(key, c"rendering-techniques".as_ptr().cast_mut()) == 0 {
-                    technique_defaults();
-                } else if strcmp(key, c"sun".as_ptr().cast_mut()) == 0 {
+                }
+                b"rendering-techniques" => technique_defaults(),
+                b"sun" => {
                     solar_command(SUN_DATE);
                 }
-            }
-            _ => {}
+                _ => {}
+            },
         }
     }
 }
 
-unsafe fn page_member(s: Section, field0: *mut Json) -> bool {
-    let page: *mut i8 = text(field0, c"page".as_ptr().cast_mut());
-    let path: *mut i8 = (*field0).key;
-    if (num(field0, c"type".as_ptr().cast_mut()) as i32) == ACTION_FIELD {
-        return false;
+/// # Safety
+/// Supply a terminated key on the editor thread. The command can replace
+/// the original storage, so copy before dispatch.
+#[no_mangle]
+pub unsafe extern "C" fn default_editor(key: *mut i8) {
+    if !key.is_null() {
+        let owned = unsafe { CStr::from_ptr(key) }.to_owned();
+        unsafe { edit_default_section(&owned) };
     }
-    if s.page.is_null() {
-        return true;
-    }
-    if strcmp(s.id, c"electrical".as_ptr().cast_mut()) == 0
-        && (strcmp(page, c"Outlets and switches".as_ptr().cast_mut()) == 0
-            || strcmp(page, c"Light fixtures".as_ptr().cast_mut()) == 0)
-    {
-        return true;
-    }
-    if strcmp(s.id, c"site".as_ptr().cast_mut()) == 0
-        && strcmp(page, c"Terrain modifiers".as_ptr().cast_mut()) == 0
-    {
-        return true;
-    }
-    if strcmp(s.id, c"cad-general".as_ptr().cast_mut()) == 0
-        && strcmp(page, c"CAD editing".as_ptr().cast_mut()) == 0
-    {
-        return true;
-    }
-    if strcmp(s.id, c"moldings".as_ptr().cast_mut()) == 0
-        && strcmp(page, c"Finish".as_ptr().cast_mut()) == 0
-    {
-        return true;
-    }
-    let mut wide_page: [u16; 160] = [0; 160];
-    wide_source(&mut wide_page, page);
-    if wcscmp(&raw mut wide_page as *mut u16, s.page) != 0 {
-        return false;
-    }
-    if strcmp(s.id, c"schedules.door".as_ptr().cast_mut()) == 0 {
-        return strncmp(path, c"scheduleLabels.door.".as_ptr().cast_mut(), 20usize) == 0;
-    }
-    if strcmp(s.id, c"schedules.window".as_ptr().cast_mut()) == 0 {
-        return strncmp(path, c"scheduleLabels.window.".as_ptr().cast_mut(), 22usize) == 0;
-    }
-    if strcmp(s.id, c"floors".as_ptr().cast_mut()) == 0
-        || strcmp(s.id, c"templates.primaryFormat".as_ptr().cast_mut()) == 0
-    {
-        let floor0: bool = strcmp(path, c"ceilingHeight".as_ptr().cast_mut()) == 0
-            || strcmp(path, c"floorThickness".as_ptr().cast_mut()) == 0;
-        return (floor0 as i32) == ((strcmp(s.id, c"floors".as_ptr().cast_mut()) == 0) as i32);
-    }
-    if strcmp(s.id, c"cameras".as_ptr().cast_mut()) == 0
-        || strcmp(s.id, c"cameras.fullCamera".as_ptr().cast_mut()) == 0
-    {
-        let general: bool = strcmp(path, c"bumpWalls".as_ptr().cast_mut()) == 0
-            || strcmp(path, c"alwaysShowActive".as_ptr().cast_mut()) == 0;
-        return (general as i32) == ((strcmp(s.id, c"cameras".as_ptr().cast_mut()) == 0) as i32);
-    }
-    if strcmp(s.id, c"cameras.section".as_ptr().cast_mut()) == 0
-        || strcmp(s.id, c"cameras.backClipped".as_ptr().cast_mut()) == 0
-    {
-        return ((strcmp(path, c"backClippedPoche".as_ptr().cast_mut()) == 0) as i32)
-            == ((strcmp(s.id, c"cameras.backClipped".as_ptr().cast_mut()) == 0) as i32);
-    }
-    if strcmp(
-        s.id,
-        c"cameras.perspectiveFloorOverview".as_ptr().cast_mut(),
-    ) == 0
-    {
-        return strncmp(path, c"floor".as_ptr().cast_mut(), 5usize) == 0;
-    }
-    if strcmp(s.id, c"cameras.orthoFullOverview".as_ptr().cast_mut()) == 0 {
-        return strcmp(path, c"orthoShadows".as_ptr().cast_mut()) == 0;
-    }
-    if strcmp(s.id, c"cameras.orthoFloorOverview".as_ptr().cast_mut()) == 0 {
-        return strncmp(path, c"orthoFloor".as_ptr().cast_mut(), 10usize) == 0;
-    }
-    if strcmp(s.id, c"cad-line-styles".as_ptr().cast_mut()) == 0 {
-        return strcmp(path, c"cadDefaults.dash".as_ptr().cast_mut()) == 0;
-    }
-    if strcmp(s.id, c"rich-text".as_ptr().cast_mut()) == 0 {
-        return strcmp(path, c"richWidth".as_ptr().cast_mut()) == 0;
-    }
-    if strcmp(s.id, c"text".as_ptr().cast_mut()) == 0 {
-        return !(strcmp(path, c"richWidth".as_ptr().cast_mut()) == 0);
-    }
-    if strcmp(s.id, c"callouts".as_ptr().cast_mut()) == 0 {
-        return strcmp(path, c"calloutShape".as_ptr().cast_mut()) == 0;
-    }
-    if strcmp(s.id, c"markers".as_ptr().cast_mut()) == 0 {
-        return !(strcmp(path, c"calloutShape".as_ptr().cast_mut()) == 0);
-    }
-    return true;
 }
 
+/// # Safety
+/// Run with the editor's UI and plan on their owning thread.
+pub(crate) unsafe fn default_field_list(key: &CStr) -> Option<json::Owned> {
+    let section = Section::for_key(key);
+    let mut fields = unsafe { PropertySource::Defaults(key).collect() }?;
+    for i in (0..fields.view().count()).rev() {
+        if !section.includes(fields.view().at(i)) {
+            fields.edit().remove(i);
+        }
+    }
+    Some(fields)
+}
+
+/// # Safety
+/// Supply a terminated key on the editor thread. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn default_fields_for(key: *mut i8) -> *mut Json {
-    let s: Section = section_for(key);
-    let fields: *mut Json = node(OBJECT);
-    if !visit_defaults(key, fields, null_mut::<Json>()) {
-        drop(fields);
-        return null_mut::<Json>();
+    if key.is_null() {
+        return null_mut();
     }
-    {
-        let mut i: i32 = count(fields) - 1;
-        while i >= 0 {
-            if !page_member(s, at(fields, i)) {
-                remove_at(fields, i);
-            }
-            i -= 1;
-        }
-    }
-    return fields;
+    let owned = unsafe { CStr::from_ptr(key) }.to_owned();
+    unsafe { default_field_list(&owned) }.map_or(null_mut(), json::Owned::into_raw)
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Batch {
-    pub entry: *mut Json,
-    pub section: Section,
-    pub fields: *mut Json,
-    pub changes: *mut Json,
+#[derive(Clone)]
+struct DefaultChoice {
+    id: CString,
+    label: CString,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Entry {
-    pub page: [u16; 256],
-    pub label: [u16; 256],
-    pub name: [i8; 32],
-    pub original: *mut Json,
-    pub provider: *mut Batch,
-}
-unsafe fn batch_defaults(h: *mut c_void, wanted: *mut *mut Json, count0: i32) {
-    let mut groups: [Batch; 128] = [Batch::default(); 128];
-    let mut n: i32 = 0;
-    let mut total: i32 = 0;
-    'to_done: {
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count0 {
-                {
-                    let s: Section = section_for(id(*wanted.offset(i as isize)));
-                    if s.provider == MANAGER {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let mut k: i32 = 0;
-                    while (k < n
-                        && (s.provider >= CABINET_PAGE
-                            || groups[k as usize].section.provider != s.provider))
-                    {
-                        k += 1;
-                    }
-                    if k == n {
-                        let g: *mut Batch = (&raw mut groups as *mut Batch).offset({
-                            let old = n;
-                            n += 1;
-                            old
-                        }
-                            as isize);
-                        (*g) = Batch {
-                            entry: *wanted.offset(i as isize),
-                            section: s,
-                            fields: node(OBJECT),
-                            changes: node(OBJECT),
-                        };
-                        if !visit_defaults(s.id, (*g).fields, null_mut::<Json>()) {
-                            native_prompt(
-                                h,
-                                wide_ptr!("Open this section by itself to edit its defaults."),
-                                wide_ptr!("Default Settings"),
-                                (0 | 64) as u32,
-                            );
-                            break 'to_done;
-                        }
-                    }
-                    let fields: *mut Json = groups[k as usize].fields;
-                    {
-                        let mut j: i32 = 0;
-                        while j < count(fields) {
-                            {
-                                let m: *mut Json = at(fields, j);
-                                if !flag(m, c"include".as_ptr().cast_mut())
-                                    && (page_member(s, m) as i32) != 0
-                                {
-                                    setbool(m, c"include".as_ptr().cast_mut(), true);
-                                    total += 1;
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                i += 1;
-            }
+
+impl DefaultChoice {
+    fn from_entry(item: PlanRef<'_>) -> Self {
+        Self {
+            id: item.id().to_owned(),
+            label: item.text(c"label").to_owned(),
         }
-        if total > 0 {
-            let info: *mut Entry = (resize(
-                null_mut::<c_void>(),
-                (size_of::<Entry>() * (total as usize)),
-            ) as *mut Entry);
-            let fields: *mut Setting = (resize(
-                null_mut::<c_void>(),
-                (size_of::<Setting>() * (total as usize)),
-            ) as *mut Setting);
-            let defaults: *mut Json = node(OBJECT);
-            let changes: *mut Json = node(OBJECT);
-            let mut used: i32 = 0;
-            {
-                let mut i: i32 = 0;
-                while i < n {
-                    {
-                        let g: *mut Batch = (&raw mut groups as *mut Batch).offset(i as isize);
-                        {
-                            let mut j: i32 = 0;
-                            'cycle5: while j < count((*g).fields) {
-                                {
-                                    let m: *mut Json = at((*g).fields, j);
-                                    if !flag(m, c"include".as_ptr().cast_mut()) {
-                                        {
-                                            j += 1;
-                                            continue 'cycle5;
-                                        }
-                                    }
-                                    let e: *mut Entry = info.offset(used as isize);
-                                    (*e).provider = g;
-                                    (*e).original = m;
-                                    let mut page: [u16; 160] = [0; 160];
-                                    let mut name: [u16; 80] = [0; 80];
-                                    write_wide(
-                                        &mut name,
-                                        PlanRef::from_raw((*g).entry).text(c"label"),
-                                    );
-                                    write_wide(&mut page, PlanRef::from_raw(m).text(c"page"));
-                                    if (*g).section.provider >= CABINET_PAGE
-                                        && (*g).section.provider <= MEP_PAGE
-                                    {
-                                        swprintf(
-                                            &raw mut (*e).page as *mut u16,
-                                            (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32)
-                                                as usize),
-                                            wide_ptr!("%ls - %ls"),
-                                            &raw mut name as *mut u16,
-                                            &raw mut page as *mut u16,
-                                        );
-                                    } else {
-                                        wcscpy(
-                                            &raw mut (*e).page as *mut u16,
-                                            &raw mut page as *mut u16,
-                                        );
-                                    }
-                                    wide(
-                                        &raw mut (*e).label as *mut u16,
-                                        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                                        text(m, c"label".as_ptr().cast_mut()),
-                                    );
-                                    snprintf(
-                                        &raw mut (*e).name as *mut i8,
-                                        size_of::<[i8; 32]>(),
-                                        c"setting%d".as_ptr().cast_mut(),
-                                        used,
-                                    );
-                                    (*fields.offset({
-                                        let old = used;
-                                        used += 1;
-                                        old
-                                    }
-                                        as isize)) = Setting {
-                                        page: &raw mut (*e).page as *mut u16,
-                                        path: &raw mut (*e).name as *mut i8,
-                                        label: &raw mut (*e).label as *mut u16,
-                                        type_: num(m, c"type".as_ptr().cast_mut()) as i32,
-                                        initial: num(m, c"initial".as_ptr().cast_mut()),
-                                        min: num(m, c"min".as_ptr().cast_mut()),
-                                        max: num(m, c"max".as_ptr().cast_mut()),
-                                        options: null_mut::<i8>(),
-                                        items: get(m, c"items".as_ptr().cast_mut()),
-                                    };
-                                    put(
-                                        defaults,
-                                        &raw mut (*e).name as *mut i8,
-                                        copy(get(m, c"value".as_ptr().cast_mut())),
-                                    );
-                                }
-                                j += 1;
-                            }
-                        }
-                    }
-                    i += 1;
-                }
+    }
+}
+
+struct DefaultGroup {
+    entry: DefaultChoice,
+    provider: Provider,
+    fields: json::Owned,
+    include: Vec<bool>,
+    changes: json::Owned,
+}
+
+struct BatchKey {
+    group: usize,
+    path: CString,
+    name: CString,
+}
+
+#[derive(Default)]
+struct DefaultBatch {
+    groups: Vec<DefaultGroup>,
+    keys: Vec<BatchKey>,
+    fields: InspectorFields,
+}
+
+impl DefaultBatch {
+    fn collect(
+        wanted: &[DefaultChoice],
+        mut load: impl FnMut(&CStr) -> Option<json::Owned>,
+    ) -> Option<Self> {
+        let mut batch = Self::default();
+        for choice in wanted {
+            let section = Section::for_key(&choice.id);
+            let provider = section.provider;
+            if provider == Provider::Manager {
+                continue;
             }
-            let mut ui: Inspector = Inspector {
-                title: wide_ptr!("Edit Default Settings"),
-                target: changes,
-                fields: fields,
-                count: used,
-                owner: h,
-                initial_page: null_mut::<u16>(),
-                defaults: defaults,
-                ..Default::default()
+            let index = batch
+                .groups
+                .iter()
+                .position(|g| provider.shared() && g.provider == provider);
+            let group = if let Some(index) = index {
+                batch.groups.get_mut(index)?
+            } else {
+                let fields = load(&choice.id)?;
+                let include = vec![false; fields.view().count() as usize];
+                batch.groups.push(DefaultGroup {
+                    entry: choice.clone(),
+                    provider,
+                    fields,
+                    include,
+                    changes: json::Owned::empty_object(),
+                });
+                batch.groups.last_mut()?
             };
-            if (inspect_settings(&raw mut ui) as i32) != 0 && count(changes) != 0 {
-                let mut ok: bool = true;
-                {
-                    let mut i: i32 = 0;
-                    while i < used {
-                        {
-                            let e: *mut Entry = info.offset(i as isize);
-                            let value: *mut Json = get(changes, &raw mut (*e).name as *mut i8);
-                            if !value.is_null() {
-                                put((*(*e).provider).changes, (*(*e).original).key, copy(value));
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                {
-                    let mut i: i32 = 0;
-                    while (i < n && (ok as i32) != 0) {
-                        {
-                            let g: *mut Batch = (&raw mut groups as *mut Batch).offset(i as isize);
-                            if count((*g).changes) != 0 {
-                                ok = visit_defaults((*g).section.id, (*g).fields, (*g).changes);
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                changed(ok);
-            }
-            drop(defaults);
-            drop(changes);
-            free(info as *mut c_void);
-            free(fields as *mut c_void);
-        } else {
-            {
-                let mut i: i32 = 0;
-                while i < count0 {
-                    default_editor(id(*wanted.offset(i as isize)));
-                    i += 1;
-                }
+            for (include, field) in group.include.iter_mut().zip(group.fields.view().children()) {
+                *include |= section.includes(field);
             }
         }
+        Some(batch)
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                drop(groups[i as usize].fields);
-                drop(groups[i as usize].changes);
+
+    fn build(&mut self) -> json::Owned {
+        let mut defaults = json::Owned::empty_object();
+        for (index, group) in self.groups.iter().enumerate() {
+            let mut name = [0; 80];
+            write_wide(&mut name, &group.entry.label);
+            for (&include, field) in group.include.iter().zip(group.fields.view().children()) {
+                if !include {
+                    continue;
+                }
+                let Some(path) = field.key() else {
+                    continue;
+                };
+                let mut page = [0; 160];
+                let mut label = [0; 256];
+                write_wide(&mut page, field.text(c"page"));
+                write_wide(&mut label, field.text(c"label"));
+                let heading = if group.provider.prefix() {
+                    [
+                        wide_content(&name),
+                        wide_content(wide_str!(" - ")),
+                        wide_content(&page),
+                    ]
+                    .concat()
+                } else {
+                    wide_content(&page).to_vec()
+                };
+                let key = CString::new(format!("setting{}", self.keys.len())).unwrap();
+                let descriptor = self
+                    .fields
+                    .add(&heading, &key, &label, field.num(c"type") as i32)
+                    .range(field.num(c"initial"), field.num(c"min"), field.num(c"max"));
+                if let Some(items) = field.field(c"items").duplicate() {
+                    descriptor.items(items);
+                }
+                defaults.edit().copy_value(&key, field.field(c"value"));
+                self.keys.push(BatchKey {
+                    group: index,
+                    path: path.to_owned(),
+                    name: key,
+                });
             }
-            i += 1;
+        }
+        defaults
+    }
+
+    fn distribute(&mut self, changes: PlanRef<'_>) {
+        for key in &self.keys {
+            if let Some(group) = self.groups.get_mut(key.group) {
+                group
+                    .changes
+                    .edit()
+                    .copy_value(&key.path, changes.field(&key.name));
+            }
         }
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn category_defaults(first: *mut i8) {
-    let list: *mut Json = get(scene_library().data, c"defaultSections".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(list) {
-            {
-                let children: *mut Json = get(at(list, i), c"children".as_ptr().cast_mut());
-                let initial: *mut Json = find_id(children, first);
-                if initial.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut wanted: [*mut Json; 128] = {
-                    let mut values = [null_mut::<Json>(); 128];
-                    values[0] = initial;
-                    values
-                };
-                let mut n: i32 = 1;
-                {
-                    let mut k: i32 = 0;
-                    while k < count(children) {
-                        {
-                            let entry: *mut Json = at(children, k);
-                            if (entry != initial
-                                && (*id(entry) as i32) != 0
-                                && n < ((size_of::<[*mut Json; 128]>() / size_of::<*mut Json>())
-                                    as i32))
-                            {
-                                wanted[{
-                                    let old = n;
-                                    n += 1;
-                                    old
-                                } as usize] = entry;
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                batch_defaults(app().main.get(), &raw mut wanted as *mut *mut Json, n);
+#[test]
+fn batch_keeps_same_named_fields_separate_beyond_the_old_row_limit() {
+    let choices: Vec<_> = (0..160)
+        .map(|i| DefaultChoice {
+            id: CString::new(format!("doors.{i}")).unwrap(),
+            label: CString::new(format!("Door {i}")).unwrap(),
+        })
+        .collect();
+    let mut batch = DefaultBatch::collect(&choices, |_| {
+        json::Owned::from_bytes(br#"{"width":{"page":"Size","label":"Width","type":1,"value":36}}"#)
+    })
+    .unwrap();
+    let defaults = batch.build();
+    assert_eq!(defaults.view().count(), 160);
+    assert_eq!(defaults.view().num(c"setting159"), 36.);
+    let changes = json::Owned::from_bytes(br#"{"setting0":28,"setting159":42}"#).unwrap();
+    batch.distribute(changes.view());
+    std::mem::drop(changes);
+    assert_eq!(batch.groups[0].changes.view().num(c"width"), 28.);
+    assert_eq!(batch.groups[1].changes.view().count(), 0);
+    assert_eq!(batch.groups[159].changes.view().num(c"width"), 42.);
+}
+
+#[test]
+fn batch_loads_shared_sections_once_and_excludes_actions() {
+    let choices =
+        [c"floors", c"templates.primaryFormat", c"floors", c"layers"].map(|id| DefaultChoice {
+            id: id.to_owned(),
+            label: id.to_owned(),
+        });
+    let mut reads = 0;
+    let mut batch=DefaultBatch::collect(&choices,|_|{
+        reads+=1;
+        let mut fields=json::Owned::from_bytes(br#"{"ceilingHeight":{"page":"Plan","value":96},"template":{"page":"Plan","value":"A"},"action":{"page":"Plan"},"unrelated":{"page":"Walls","value":1}}"#)?;
+        fields.edit().field(c"action").set_number(c"type",ACTION_FIELD as f64);
+        Some(fields)
+    }).unwrap();
+    let defaults = batch.build();
+    assert_eq!(reads, 1);
+    assert_eq!(defaults.view().count(), 2);
+    assert_eq!(defaults.view().num(c"setting0"), 96.);
+    assert!(defaults.view().is(c"setting1", c"A"));
+}
+
+/// # Safety
+/// The supplied owner is the current editor or its defaults dialog.
+/// Each provider runs synchronously on the editor thread.
+unsafe fn batch_defaults(owner: *mut c_void, wanted: &[DefaultChoice]) {
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
+    };
+    let Some(drawing) = DrawingMark::capture() else {
+        return;
+    };
+    let view = ViewMark::capture();
+    let Some(mut batch) = DefaultBatch::collect(wanted, |key| unsafe {
+        PropertySource::Defaults(key).collect()
+    }) else {
+        if unsafe { mark.current() } {
+            unsafe {
+                native_prompt(
+                    owner,
+                    wide_ptr!("Open this section by itself to edit its defaults."),
+                    wide_ptr!("Default Settings"),
+                    64,
+                )
+            };
+        }
+        return;
+    };
+    if !unsafe { mark.current() } {
+        return;
+    }
+    let mut defaults = batch.build();
+    if batch.keys.is_empty() {
+        for choice in wanted {
+            if !view.current() || !drawing.same_drawing() {
                 return;
             }
-            i += 1;
+            unsafe { edit_default_section(&choice.id) };
+        }
+        return;
+    }
+    let mut changes = json::Owned::empty_object();
+    let options = Inspector {
+        owner,
+        defaults: defaults.as_mut_ptr(),
+        ..Default::default()
+    };
+    // SAFETY: the settings, keys and defaults are private and live for
+    // the entire inspector. Changes are copied back by group and name.
+    if !unsafe {
+        batch
+            .fields
+            .edit_using(wide_str!("Edit Default Settings"), &mut changes, options)
+    } || changes.view().count() == 0
+        || !unsafe { mark.current() }
+    {
+        return;
+    }
+    batch.distribute(changes.view());
+    let mut ok = true;
+    for group in &batch.groups {
+        if group.changes.view().count() == 0 {
+            continue;
+        }
+        ok = unsafe {
+            PropertySource::Defaults(&group.entry.id)
+                .apply(group.fields.view(), group.changes.view())
+        };
+        // Providers can prompt while applying a change. Never commit or
+        // roll back a newer undo step or a different drawing.
+        if !drawing.current() || !view.current() {
+            return;
+        }
+        if !ok {
+            break;
         }
     }
-    default_editor(first);
+    unsafe { changed(ok) };
+}
+
+fn category_entries(items: PlanRef<'_>, first: &CStr) -> Option<Vec<DefaultChoice>> {
+    for item in items.children() {
+        let children = item.field(c"children");
+        let initial = children.find_id(first);
+        if initial.is_null() {
+            continue;
+        }
+        let others = children
+            .children()
+            .filter(|row| !row.same_node(initial) && !row.id().is_empty());
+        return Some(
+            std::iter::once(initial)
+                .chain(others)
+                .map(DefaultChoice::from_entry)
+                .collect(),
+        );
+    }
+    None
+}
+
+/// # Safety
+/// Run on the editor thread with a live scene library and terminated key.
+#[no_mangle]
+pub unsafe extern "C" fn category_defaults(first: *mut i8) {
+    if first.is_null() || !on_editor_thread() {
+        return;
+    }
+    let key = unsafe { CStr::from_ptr(first) }.to_owned();
+    let items = unsafe { PlanRef::from_raw(scene_library().data) }.field(c"defaultSections");
+    if let Some(wanted) = category_entries(items, &key) {
+        unsafe { batch_defaults(app().main.get(), &wanted) };
+    } else {
+        unsafe { edit_default_section(&key) };
+    }
 }
 
 #[repr(C)]
@@ -1215,10 +945,15 @@ unsafe fn edit_selected(h: *mut c_void, d: *mut DefaultTree) {
             i += 1;
         }
     }
-    if n == 1 {
-        default_editor(id(wanted[0]));
+    let choices: Vec<_> = wanted
+        .iter()
+        .take(n as usize)
+        .map(|&item| DefaultChoice::from_entry(PlanRef::from_raw(item)))
+        .collect();
+    if let [choice] = choices.as_slice() {
+        edit_default_section(&choice.id);
     } else {
-        batch_defaults(h, &raw mut wanted as *mut *mut Json, n);
+        batch_defaults(h, &choices);
     }
     SetFocus((*d).tree);
 }

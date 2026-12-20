@@ -4987,9 +4987,7 @@ unsafe fn tool_page() -> PropertyPage {
     if let (Some(section), Some(fields)) = (&page.defaults, &mut page.fields) {
         // SAFETY: the section is an owned string. The command transfers
         // its complete field table to this page.
-        if let Some(mut defaults) =
-            unsafe { json::Owned::take_root(default_fields_for(section.as_ptr().cast_mut())) }
-        {
+        if let Some(mut defaults) = unsafe { default_field_list(section) } {
             defaults
                 .edit()
                 .retain_fields(|key| tool_field(active, variant, key));
@@ -8228,14 +8226,8 @@ unsafe fn activate(b: *mut Browser, r: *mut Json) {
                     break 'cases1;
                 }
                 if (*text(r, c"section".as_ptr().cast_mut())) != 0 {
-                    let mut section: [i8; 64] = [0; 64];
-                    snprintf(
-                        &raw mut section as *mut i8,
-                        size_of::<[i8; 64]>(),
-                        c"%s".as_ptr().cast_mut(),
-                        text(r, c"section".as_ptr().cast_mut()),
-                    );
-                    default_editor(&raw mut section as *mut i8);
+                    let section = PlanRef::from_raw(r).text(c"section").to_owned();
+                    edit_default_section(&section);
                     break 'cases1;
                 }
                 dispatch_browser(
@@ -8343,14 +8335,8 @@ unsafe fn activate(b: *mut Browser, r: *mut Json) {
                     cost_action(PlanRef::from_raw(r));
                 } else if (*b).index == P_PROPERTIES {
                     if (*(&raw mut (*b).defaults_key as *mut i8)) != 0 {
-                        let mut section: [i8; 64] = [0; 64];
-                        snprintf(
-                            &raw mut section as *mut i8,
-                            size_of::<[i8; 64]>(),
-                            c"%s".as_ptr().cast_mut(),
-                            &raw mut (*b).defaults_key as *mut i8,
-                        );
-                        default_editor(&raw mut section as *mut i8);
+                        let section = fixed_cstr(&(*b).defaults_key).to_owned();
+                        edit_default_section(&section);
                     } else {
                         dispatch_browser(if !app().sel.get().is_null() {
                             SPEC

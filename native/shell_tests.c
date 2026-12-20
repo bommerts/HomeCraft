@@ -2785,6 +2785,11 @@ static int multiple_cabinet_defaults(HWND h) {
     inspector_change(h, 0, L"27 in");
     return IDOK;
 }
+static int changed_cabinet_defaults(HWND h) {
+    int result = multiple_cabinet_defaults(h);
+    setnum(plan(), "otherEdit", 99);
+    return result;
+}
 static int multiple_opening_defaults(HWND h) {
     inspector_page(h, L"Interior Door - General");
     inspector_change(h, 1, L"33 in");
@@ -2841,6 +2846,12 @@ static int browse_defaults(HWND h) {
     default_query(h, L"cabinets", L"Base Cabinet Defaults");
     HTREEITEM base = TreeView_GetSelection(tree);
     tree_click_row(tree, TreeView_GetNextSibling(tree, base), MK_CONTROL);
+    uint64_t before_defaults = json_stamp(0, plan());
+    expect_inspector(L"Edit Default Settings", changed_cabinet_defaults);
+    SendMessageW(h, WM_COMMAND, IDOK, 0);
+    CHECK(!step_count && app.doc.current == before && num(plan(), "otherEdit") == 99);
+    unset(plan(), "otherEdit");
+    CHECK(json_stamp(0, plan()) == before_defaults);
     expect_inspector(L"Edit Default Settings", multiple_cabinet_defaults);
     SendMessageW(h, WM_COMMAND, IDOK, 0);
     CHECK(!step_count && app.doc.current == before + 1);
