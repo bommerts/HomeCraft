@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::{CStr, CString};
 pub(crate) const DRAWING_GROUPS: [&std::ffi::CStr; 40] = [
     c"walls",
     c"objects",
@@ -221,412 +222,570 @@ pub unsafe extern "C" fn can_copy_items(command: i32) -> bool {
     return any;
 }
 
-const PICTURE: i32 = 0;
-const FINISH: i32 = 1;
-const ASSEMBLY: i32 = 2;
-const LAYER: i32 = 3;
-const BLOCK: i32 = 4;
-const DRAWING: i32 = 5;
-const STYLE: i32 = 6;
-const NOTE_TYPE: i32 = 7;
-const ASSET_COUNT: i32 = 8;
-const ASSET_KEYS: [*mut i8; 8] = [
-    c"textures".as_ptr().cast_mut(),
-    c"customMaterials".as_ptr().cast_mut(),
-    c"wallTypes".as_ptr().cast_mut(),
-    c"userLayers".as_ptr().cast_mut(),
-    c"cadBlockDefs".as_ptr().cast_mut(),
-    c"cadData".as_ptr().cast_mut(),
-    c"textStyles".as_ptr().cast_mut(),
-    c"noteTypes".as_ptr().cast_mut(),
-];
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct ClipAssets {
-    pub source: *mut Json,
-    pub dest: *mut Json,
-    pub mapped: [*mut Json; 8],
-    pub paste: bool,
-    pub external: bool,
-    pub depth: i32,
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Asset {
+    Picture,
+    Finish,
+    Assembly,
+    Layer,
+    Block,
+    Drawing,
+    Style,
+    NoteType,
 }
-unsafe fn asset_list(p: *mut Json, kind: i32) -> *mut Json {
-    return get(
-        if kind == STYLE || kind == NOTE_TYPE {
-            settings(p)
+
+impl Asset {
+    fn collection(self) -> &'static CStr {
+        match self {
+            Self::Picture => c"textures",
+            Self::Finish => c"customMaterials",
+            Self::Assembly => c"wallTypes",
+            Self::Layer => c"userLayers",
+            Self::Block => c"cadBlockDefs",
+            Self::Drawing => c"cadData",
+            Self::Style => c"textStyles",
+            Self::NoteType => c"noteTypes",
+        }
+    }
+
+    fn list(self, plan: PlanRef<'_>) -> PlanRef<'_> {
+        let parent = if matches!(self, Self::Style | Self::NoteType) {
+            plan.settings()
         } else {
-            p
-        },
-        ASSET_KEYS[kind as usize],
-    );
+            plan
+        };
+        parent.field(self.collection())
+    }
+
+    fn lookup<'a>(self, list: PlanRef<'a>, key: &CStr) -> PlanRef<'a> {
+        if self == Self::Drawing {
+            list.field(key)
+        } else {
+            list.find_id(key)
+        }
+    }
+
+    fn source<'a>(self, plan: PlanRef<'a>, library: PlanRef<'a>) -> PlanRef<'a> {
+        match self {
+            Self::Style => text_styles(library, plan),
+            Self::NoteType => note_choices_for(library, plan),
+            _ => self.list(plan),
+        }
+    }
+
+    fn limit(self) -> i32 {
+        match self {
+            Self::Layer => 256,
+            Self::Block => 4096,
+            _ => 1024,
+        }
+    }
 }
 
-unsafe fn asset_lookup(list: *mut Json, kind: i32, key: *mut i8) -> *mut Json {
-    return if kind == DRAWING {
-        get(list, key)
+#[derive(Clone, Copy)]
+enum Transfer {
+    Copy,
+    LocalPaste,
+    ExternalPaste,
+}
+
+fn same_definition(left: PlanRef<'_>, right: PlanRef<'_>) -> bool {
+    left.kind() == OBJECT
+        && right.kind() == OBJECT
+        && left.count() == right.count()
+        && left.children().all(|a| {
+            let Some(key) = a.key() else { return false };
+            let b = right.field(key);
+            key == c"id" || (!b.is_null() && a.stamp(0) == b.stamp(0))
+        })
+}
+
+fn save_definition(
+    mut dest: PlanEdit<'_>,
+    library: PlanRef<'_>,
+    transfer: Transfer,
+    kind: Asset,
+    mut draft: json::Owned,
+) -> Option<CString> {
+    let external = matches!(transfer, Transfer::ExternalPaste);
+    if kind == Asset::Finish {
+        return import_finish_data(dest, draft.view(), external).map(|item| item.id().to_owned());
+    }
+    let key = kind.collection();
+    if matches!(kind, Asset::Style | Asset::NoteType) {
+        dest.ensure_object(c"settings");
+        if !matches!(transfer, Transfer::Copy) && kind.list(dest.view()).count() == 0 {
+            let defaults = kind.source(dest.view(), library);
+            let fallback = defaults.find_id(draft.view().id());
+            if !fallback.is_null() && (!external || same_definition(fallback, draft.view())) {
+                return Some(fallback.id().to_owned());
+            }
+            if defaults.count() != 0 {
+                let copy = defaults.duplicate()?;
+                dest.field(c"settings").replace(key, copy);
+            }
+        }
+        dest = dest.into_field(c"settings");
+    }
+    let mut list = if kind == Asset::Drawing {
+        dest.ensure_object(key)
     } else {
-        find_id(list, key)
+        dest.ensure_array(key)
     };
-}
-
-unsafe fn same_definition(left: *mut Json, right: *mut Json) -> bool {
-    if left.is_null()
-        || right.is_null()
-        || (*left).kind != OBJECT
-        || (*right).kind != OBJECT
-        || count(left) != count(right)
-    {
-        return false;
+    let rows = list.view();
+    if rows.is_null() {
+        return None;
     }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(left) {
-            {
-                let a: *mut Json = at(left, i);
-                if (*a).key.is_null() {
-                    return false;
-                }
-                if strcmp((*a).key, c"id".as_ptr().cast_mut()) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let b: *mut Json = get(right, (*a).key);
-                if b.is_null() || json_stamp(0u64, a) != json_stamp(0u64, b) {
-                    return false;
-                }
-            }
-            i += 1;
-        }
-    }
-    return true;
-}
-
-unsafe fn save_definition(assets: *mut ClipAssets, kind: i32, draft: *mut Json) -> *mut Json {
-    let dest: *mut Json = (*assets).dest;
-    if kind == FINISH {
-        return transfer_finish(dest, draft, (*assets).external);
-    }
-    let key: *mut i8 = ASSET_KEYS[kind as usize];
-    let mut parent: *mut Json = dest;
-    if kind == STYLE || kind == NOTE_TYPE {
-        parent = ensure(dest, c"settings".as_ptr().cast_mut(), OBJECT);
-        if ((*assets).paste as i32) != 0 && count(get(parent, key)) == 0 {
-            let defaults: *mut Json = if kind == STYLE {
-                note_styles(dest)
-            } else {
-                note_types(dest)
-            };
-            let fallback: *mut Json = find_id(defaults, id(draft));
-            if !fallback.is_null()
-                && (!(*assets).external || (same_definition(fallback, draft) as i32) != 0)
-            {
-                return fallback;
-            }
-            if count(defaults) != 0 {
-                put(parent, key, copy(defaults));
-            }
-        }
-    }
-    let list: *mut Json = ensure(parent, key, if kind == DRAWING { OBJECT } else { ARRAY });
-    if list.is_null() {
-        return null_mut::<Json>();
-    }
-    let old: *mut Json = asset_lookup(list, kind, id(draft));
+    let old = kind.lookup(rows, draft.view().id());
     if !old.is_null() {
-        if !(*assets).external || (same_definition(old, draft) as i32) != 0 {
-            return old;
+        if !external || same_definition(old, draft.view()) {
+            return Some(old.id().to_owned());
         }
+        if let Some(other) = rows
+            .children()
+            .find(|entry| !entry.id().is_empty() && same_definition(*entry, draft.view()))
         {
-            let mut i: i32 = 0;
-            while i < count(list) {
-                {
-                    let entry: *mut Json = at(list, i);
-                    if (*id(entry) as i32) != 0 && (same_definition(entry, draft) as i32) != 0 {
-                        return entry;
-                    }
-                }
-                i += 1;
-            }
+            return Some(other.id().to_owned());
         }
-        loop {
-            {
-                assign_entity_id(draft, key);
-            }
-            if asset_lookup(list, kind, id(draft)).is_null() {
-                break;
-            }
-        }
+        // There cannot be more distinct collisions than stored definitions.
+        let id = (0..=rows.count())
+            .map(|_| entity_name(key.to_bytes()[0]))
+            .find(|name| kind.lookup(rows, name).is_null())?;
+        draft.edit().set_text(c"id", &id);
     }
-    let limit: i32 = if kind == LAYER {
-        256
-    } else {
-        (if kind == BLOCK { 4096 } else { 1024 })
-    };
-    if count(list) >= limit {
-        return null_mut::<Json>();
+    if rows.count() >= kind.limit() {
+        return None;
     }
-    return if kind == DRAWING {
-        put(list, id(draft), copy(draft))
-    } else {
-        push(list, copy(draft))
-    };
+    let id = draft.view().id().to_owned();
+    if kind == Asset::Drawing {
+        list.replace(&id, draft);
+    } else if !list.append_owned(draft) {
+        return None;
+    }
+    Some(id)
 }
 
-unsafe fn link_asset(
-    assets: *mut ClipAssets,
-    parent: *mut Json,
-    field: *mut i8,
-    kind: i32,
-    prefix: *mut i8,
-) -> bool {
-    let original: *mut i8 = text(parent, field);
-    let n: usize = strlen(prefix);
-    if strncmp(original, prefix, n) != 0 || (*original.offset(n as isize)) == 0 {
-        return true;
+/// Only scalar links can change. Their row paths remain stable while
+/// definitions are appended to separate collections in the destination.
+struct AssetLink {
+    path: Vec<i32>,
+    kind: Asset,
+    prefix: &'static CStr,
+    key: CString,
+}
+
+fn asset_field(
+    parent: PlanRef<'_>,
+    field: PlanRef<'_>,
+    group: Option<Asset>,
+) -> Option<(Asset, &'static CStr)> {
+    let key = field.key()?.to_bytes();
+    let value = field.as_text();
+    if key.is_empty() || value.is_empty() {
+        return None;
     }
-    let key: *mut i8 = original.offset(n as isize);
-    let map: *mut Json = (*assets).mapped[kind as usize];
-    if get(map, key).is_null() {
-        if ((*assets).paste as i32) != 0
-            && !(*assets).external
-            && !asset_lookup(asset_list((*assets).dest, kind), kind, key).is_null()
+    let kind = if let Some(kind) = group {
+        kind
+    } else {
+        match key {
+            b"material" | b"finish" | b"ceiling" | b"floor" => Asset::Finish,
+            _ if key.windows(8).any(|bytes| bytes == b"Material") => Asset::Finish,
+            b"imageId" => Asset::Picture,
+            b"texture" => return Some((Asset::Picture, c"asset:")),
+            b"typeId" | b"lowerTypeId" => Asset::Assembly,
+            b"layer" => Asset::Layer,
+            b"style" if parent.is(c"kind", c"text") => Asset::Style,
+            b"type" if parent.is(c"kind", c"note") || parent.is(c"kind", c"note-schedule") => {
+                Asset::NoteType
+            }
+            _ => return None,
+        }
+    };
+    Some(match kind {
+        Asset::Layer => (kind, c"user:"),
+        Asset::Finish if value.to_bytes().starts_with(b"asset:") => (Asset::Picture, c"asset:"),
+        _ => (kind, c""),
+    })
+}
+
+impl AssetLink {
+    fn read(path: &[i32], field: PlanRef<'_>, kind: Asset, prefix: &'static CStr) -> Option<Self> {
+        let key = field
+            .as_text()
+            .to_bytes_with_nul()
+            .strip_prefix(prefix.to_bytes())?;
+        let key = CStr::from_bytes_with_nul(key).ok()?;
+        (!key.is_empty()).then(|| Self {
+            path: path.to_vec(),
+            kind,
+            prefix,
+            key: key.to_owned(),
+        })
+    }
+
+    fn named(root: PlanRef<'_>, path: &mut Vec<i32>, field: &CStr, kind: Asset) -> Option<Self> {
+        let index = root.children().position(|row| row.key() == Some(field))? as i32;
+        path.push(index);
+        let link = Self::read(path, root.at(index), kind, c"");
+        path.pop();
+        link
+    }
+
+    /// Walk the JSON iteratively. A deeply nested block or a long chain
+    /// of material definitions must not multiply the native stack depth.
+    fn collect(root: PlanRef<'_>, group: Option<Asset>) -> Vec<Self> {
+        let mut links = Vec::new();
+        let mut stack = vec![(root, 0, group)];
+        let mut path = Vec::new();
+        while let Some((parent, i, group)) = stack.pop() {
+            if i >= parent.count() {
+                path.pop();
+                continue;
+            }
+            stack.push((parent, i + 1, group));
+            let field = parent.at(i);
+            path.push(i);
+            if matches!(field.kind(), ARRAY | OBJECT) {
+                let next = match field.key().map(CStr::to_bytes) {
+                    Some(b"mat" | b"materials") => Some(Asset::Finish),
+                    Some(b"layerMap") => Some(Asset::Layer),
+                    _ => group,
+                };
+                stack.push((field, 0, next));
+            } else {
+                if let Some((kind, prefix)) = asset_field(parent, field, group) {
+                    links.extend(Self::read(&path, field, kind, prefix));
+                }
+                path.pop();
+            }
+        }
+        links
+    }
+
+    fn group(root: PlanRef<'_>, group: &CStr) -> Vec<Self> {
+        let kind = match group.to_bytes() {
+            b"materials" => Some(Asset::Finish),
+            b"objectLayers" => Some(Asset::Layer),
+            _ => None,
+        };
+        let mut links = Self::collect(root, kind);
+        let (key, kind) = match group.to_bytes() {
+            b"cadBlocks" => (c"def", Asset::Block),
+            b"cadImports" => (c"src", Asset::Drawing),
+            _ => return links,
+        };
+        for i in 0..root.count() {
+            links.extend(Self::named(root.at(i), &mut vec![i], key, kind));
+        }
+        links
+    }
+
+    fn rename(self, mut root: PlanEdit<'_>, replacement: &CStr) -> bool {
+        for row in self.path {
+            root = root.into_at(row);
+        }
+        let Ok(name) = CString::new([self.prefix.to_bytes(), replacement.to_bytes()].concat())
+        else {
+            return false;
+        };
+        root.replace_contents(json::Owned::text(&name))
+    }
+}
+
+struct ClipAssets<'a> {
+    library: PlanRef<'a>,
+    catalog: PlanRef<'a>,
+    transfer: Transfer,
+    mapped: std::collections::HashMap<Asset, std::collections::HashMap<CString, CString>>,
+}
+
+impl ClipAssets<'_> {
+    fn resolve(
+        &mut self,
+        source: PlanRef<'_>,
+        dest: &mut PlanEdit<'_>,
+        link: &AssetLink,
+        depth: usize,
+    ) -> Option<()> {
+        let kind = link.kind;
+        let key = link.key.as_c_str();
+        if self
+            .mapped
+            .get(&kind)
+            .is_some_and(|map| map.contains_key(key))
         {
-            setstr(map, key, key);
-            return true;
+            return Some(());
         }
-        let mut source: *mut Json = asset_list((*assets).source, kind);
-        if !(*assets).paste && kind == STYLE {
-            source = note_styles((*assets).source);
+        if matches!(self.transfer, Transfer::LocalPaste)
+            && !kind.lookup(kind.list(dest.view()), key).is_null()
+        {
+            self.mapped
+                .entry(kind)
+                .or_default()
+                .insert(key.to_owned(), key.to_owned());
+            return Some(());
         }
-        if !(*assets).paste && kind == NOTE_TYPE {
-            source = note_types((*assets).source);
-        }
-        let mut entry: *mut Json = asset_lookup(source, kind, key);
-        if entry.is_null() && !(*assets).paste && (kind == FINISH || kind == PICTURE) {
-            entry = asset_lookup(asset_list(app().catalog.get(), kind), kind, key);
+        let copy = matches!(self.transfer, Transfer::Copy);
+        let list = if copy {
+            kind.source(source, self.library)
+        } else {
+            kind.list(source)
+        };
+        let mut entry = kind.lookup(list, key);
+        if entry.is_null() && copy && matches!(kind, Asset::Finish | Asset::Picture) {
+            entry = kind.lookup(kind.list(self.catalog), key);
         }
         if entry.is_null() {
-            return kind != BLOCK && kind != DRAWING;
+            return (!matches!(kind, Asset::Block | Asset::Drawing)).then_some(());
         }
-        if (*assets).depth >= 32 {
+        if depth >= 32 {
+            return None;
+        }
+        // Reserve the original ID before following basedOn and other cycles.
+        self.mapped
+            .entry(kind)
+            .or_default()
+            .insert(key.to_owned(), key.to_owned());
+        let saved = if kind == Asset::Picture {
+            import_picture_data(
+                dest.reborrow(),
+                entry,
+                matches!(self.transfer, Transfer::ExternalPaste),
+            )?
+            .id()
+            .to_owned()
+        } else {
+            let mut draft = entry.duplicate()?;
+            if kind == Asset::Drawing {
+                if !draft.view().is(c"id", key) {
+                    draft.edit().set_text(c"id", key);
+                }
+            } else {
+                let mut links = AssetLink::collect(draft.view(), None);
+                if kind == Asset::Finish {
+                    links.extend(AssetLink::named(
+                        draft.view(),
+                        &mut Vec::new(),
+                        c"basedOn",
+                        Asset::Finish,
+                    ));
+                }
+                let edits = self.follow(links, source, dest, depth + 1)?;
+                Self::apply(edits, draft.edit())?;
+            }
+            save_definition(dest.reborrow(), self.library, self.transfer, kind, draft)?
+        };
+        self.mapped
+            .entry(kind)
+            .or_default()
+            .insert(key.to_owned(), saved);
+        Some(())
+    }
+
+    fn follow(
+        &mut self,
+        links: Vec<AssetLink>,
+        source: PlanRef<'_>,
+        dest: &mut PlanEdit<'_>,
+        depth: usize,
+    ) -> Option<Vec<(AssetLink, CString)>> {
+        let mut edits = Vec::new();
+        for link in links {
+            self.resolve(source, dest, &link, depth)?;
+            if matches!(self.transfer, Transfer::ExternalPaste) {
+                if let Some(new) = self
+                    .mapped
+                    .get(&link.kind)
+                    .and_then(|map| map.get(&link.key))
+                {
+                    if *new != link.key {
+                        edits.push((link, new.clone()));
+                    }
+                }
+            }
+        }
+        Some(edits)
+    }
+
+    fn apply(edits: Vec<(AssetLink, CString)>, mut parent: PlanEdit<'_>) -> Option<()> {
+        for (link, name) in edits {
+            if !link.rename(parent.reborrow(), &name) {
+                return None;
+            }
+        }
+        Some(())
+    }
+}
+
+fn asset_groups() -> impl Iterator<Item = &'static CStr> {
+    [c"materials", c"objectLayers"]
+        .into_iter()
+        .chain(DRAWING_GROUPS)
+}
+
+fn pack_assets(
+    mut clip: PlanEdit<'_>,
+    source: PlanRef<'_>,
+    library: PlanRef<'_>,
+    catalog: PlanRef<'_>,
+) -> bool {
+    let mut assets = ClipAssets {
+        library,
+        catalog,
+        transfer: Transfer::Copy,
+        mapped: Default::default(),
+    };
+    for group in asset_groups() {
+        let links = AssetLink::group(clip.view().field(group), group);
+        if assets.follow(links, source, &mut clip, 0).is_none() {
             return false;
         }
-        setstr(map, key, key);
-        let mut saved: *mut Json = null_mut::<Json>();
-        if kind == PICTURE {
-            saved = transfer_texture((*assets).dest, entry, (*assets).external);
-        } else {
-            let draft: *mut Json = copy(entry);
-            if kind == DRAWING && !is(draft, c"id".as_ptr().cast_mut(), key) {
-                setstr(draft, c"id".as_ptr().cast_mut(), key);
-            }
-            (*assets).depth += 1;
-            let mut ok: bool =
-                kind == DRAWING || (transfer_fields(assets, draft, ASSET_COUNT) as i32) != 0;
-            if (ok as i32) != 0 && kind == FINISH {
-                ok = link_asset(
-                    assets,
-                    draft,
-                    c"basedOn".as_ptr().cast_mut(),
-                    FINISH,
-                    c"".as_ptr().cast_mut(),
+    }
+    true
+}
+
+fn paste_assets(
+    mut dest: PlanEdit<'_>,
+    mut clip: PlanEdit<'_>,
+    library: PlanRef<'_>,
+    instance: u32,
+) -> bool {
+    let transfer = if clip.view().num(c"instance") == instance as f64 {
+        Transfer::LocalPaste
+    } else {
+        Transfer::ExternalPaste
+    };
+    let mut assets = ClipAssets {
+        library,
+        catalog: PlanRef::empty(),
+        transfer,
+        mapped: Default::default(),
+    };
+    for group in asset_groups() {
+        let links = AssetLink::group(clip.view().field(group), group);
+        let Some(edits) = assets.follow(links, clip.view(), &mut dest, 0) else {
+            return false;
+        };
+        if ClipAssets::apply(edits, clip.field(group)).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod asset_tests {
+    use super::*;
+
+    fn tree(source: &[u8]) -> json::Owned {
+        json::Owned::from_bytes(source).unwrap()
+    }
+
+    fn copy_chain(length: usize, cycle: bool) -> (bool, json::Owned) {
+        let mut src = json::Owned::empty_object();
+        for i in 0..length {
+            let mut row = json::Owned::empty_object();
+            row.edit()
+                .set_text(c"id", &CString::new(format!("f{i}")).unwrap());
+            if i + 1 < length || cycle {
+                row.edit().set_text(
+                    c"basedOn",
+                    &CString::new(format!("f{}", (i + 1) % length)).unwrap(),
                 );
             }
-            (*assets).depth -= 1;
-            if ok {
-                saved = save_definition(assets, kind, draft);
-            }
-            drop(draft);
+            assert!(src
+                .edit()
+                .ensure_array(c"customMaterials")
+                .append_owned(row));
         }
-        if saved.is_null() {
-            return false;
-        }
-        setstr(map, key, id(saved));
+        let mut clip = tree(br#"{"walls":[{"material":"f0"},{"finish":"f0"}]}"#);
+        let ok = pack_assets(clip.edit(), src.view(), PlanRef::empty(), PlanRef::empty());
+        (ok, clip)
     }
-    let replacement: *mut i8 = text(map, key);
-    if ((*assets).external as i32) != 0 && !(strcmp(key, replacement) == 0) {
-        let len: usize = n + strlen(replacement) + (1u64 as usize);
-        let value: *mut i8 = (resize(null_mut::<c_void>(), len) as *mut i8);
-        snprintf(value, len, c"%s%s".as_ptr().cast_mut(), prefix, replacement);
-        setstr(parent, field, value);
-        free(value as *mut c_void);
-    }
-    return true;
-}
 
-unsafe fn transfer_fields(assets: *mut ClipAssets, parent: *mut Json, group: i32) -> bool {
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(parent) {
-            {
-                let field: *mut Json = at(parent, i);
-                let key: *mut i8 = if !(*field).key.is_null() {
-                    (*field).key
-                } else {
-                    c"".as_ptr().cast_mut()
-                };
-                if (*field).kind == ARRAY || (*field).kind == OBJECT {
-                    let mut next: i32 = group;
-                    if strcmp(key, c"mat".as_ptr().cast_mut()) == 0
-                        || strcmp(key, c"materials".as_ptr().cast_mut()) == 0
-                    {
-                        next = FINISH;
-                    } else if strcmp(key, c"layerMap".as_ptr().cast_mut()) == 0 {
-                        next = LAYER;
-                    }
-                    if !transfer_fields(assets, field, next) {
-                        return false;
-                    }
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (*str(field)) == 0 || (*key) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut kind: i32 = group;
-                let mut prefix: *mut i8 = c"".as_ptr().cast_mut();
-                if group == ASSET_COUNT {
-                    if strcmp(key, c"material".as_ptr().cast_mut()) == 0
-                        || strcmp(key, c"finish".as_ptr().cast_mut()) == 0
-                        || strcmp(key, c"ceiling".as_ptr().cast_mut()) == 0
-                        || strcmp(key, c"floor".as_ptr().cast_mut()) == 0
-                        || !strstr(key, c"Material".as_ptr().cast_mut()).is_null()
-                    {
-                        kind = FINISH;
-                    } else if strcmp(key, c"imageId".as_ptr().cast_mut()) == 0 {
-                        kind = PICTURE;
-                    } else if strcmp(key, c"texture".as_ptr().cast_mut()) == 0 {
-                        kind = PICTURE;
-                        prefix = c"asset:".as_ptr().cast_mut();
-                    } else if strcmp(key, c"typeId".as_ptr().cast_mut()) == 0
-                        || strcmp(key, c"lowerTypeId".as_ptr().cast_mut()) == 0
-                    {
-                        kind = ASSEMBLY;
-                    } else if strcmp(key, c"layer".as_ptr().cast_mut()) == 0 {
-                        kind = LAYER;
-                    } else if strcmp(key, c"style".as_ptr().cast_mut()) == 0
-                        && (is(
-                            parent,
-                            c"kind".as_ptr().cast_mut(),
-                            c"text".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                    {
-                        kind = STYLE;
-                    } else if strcmp(key, c"type".as_ptr().cast_mut()) == 0
-                        && ((is(
-                            parent,
-                            c"kind".as_ptr().cast_mut(),
-                            c"note".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                            || (is(
-                                parent,
-                                c"kind".as_ptr().cast_mut(),
-                                c"note-schedule".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0)
-                    {
-                        kind = NOTE_TYPE;
-                    } else {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                }
-                if kind == LAYER {
-                    prefix = c"user:".as_ptr().cast_mut();
-                } else if kind == FINISH
-                    && strncmp(str(field), c"asset:".as_ptr().cast_mut(), 6usize) == 0
-                {
-                    kind = PICTURE;
-                    prefix = c"asset:".as_ptr().cast_mut();
-                }
-                if !link_asset(assets, parent, key, kind, prefix) {
-                    return false;
-                }
-            }
-            i += 1;
+    #[test]
+    fn material_dependencies_stop_at_the_limit_and_reuse_cycles() {
+        for cycle in [false, true] {
+            let (ok, clip) = copy_chain(32, cycle);
+            assert!(ok);
+            let list = clip.view().field(c"customMaterials");
+            assert_eq!(list.count(), 32);
+            assert_eq!(list.at(0).id(), c"f31");
+            assert_eq!(list.at(31).id(), c"f0");
+            assert_eq!(list.at(0).has(c"basedOn"), cycle);
+            let (ok, clip) = copy_chain(33, cycle);
+            assert!(!ok);
+            assert!(!clip.view().has(c"customMaterials"));
         }
     }
-    return true;
-}
 
-unsafe fn transfer_assets(dest: *mut Json, source: *mut Json, paste: bool) -> bool {
-    let clip: *mut Json = if (paste as i32) != 0 { source } else { dest };
-    let mut assets: ClipAssets = ClipAssets {
-        source: source,
-        dest: dest,
-        paste: paste,
-        external: (paste as i32) != 0
-            && num(clip, c"instance".as_ptr().cast_mut()) != (app().doc.get().instance as f64),
-        ..Default::default()
-    };
-    {
-        let mut k: i32 = 0;
-        while k < ASSET_COUNT {
-            assets.mapped[k as usize] = node(OBJECT);
-            k += 1;
-        }
+    #[test]
+    fn external_layer_collisions_reuse_equivalent_entries_in_nested_fields() {
+        let mut clip = tree(
+            br#"{"instance":2,"userLayers":[{"id":"in","name":"Interior"}],
+            "walls":[{"layer":"user:in","nested":[{"layer":"user:in"}],"other":"user:in"}],
+            "cadImports":[{"layerMap":{"wall":"user:in","x":"fixed"}}],
+            "objectLayers":{"walls":{"w":"user:in"}}}"#,
+        );
+        let mut dest = tree(
+            br#"{"userLayers":[{"id":"in","name":"Exterior"},{"name":"Interior","id":"saved"}]}"#,
+        );
+        let stamp = dest.view().stamp(0);
+        assert!(paste_assets(dest.edit(), clip.edit(), PlanRef::empty(), 1));
+        assert_eq!(stamp, dest.view().stamp(0));
+        let wall = clip.view().field(c"walls").at(0);
+        assert!(wall.is(c"layer", c"user:saved"));
+        assert!(wall.field(c"nested").at(0).is(c"layer", c"user:saved"));
+        assert!(wall.is(c"other", c"user:in"));
+        let map = clip.view().field(c"cadImports").at(0).field(c"layerMap");
+        assert!(map.is(c"wall", c"user:saved") && map.is(c"x", c"fixed"));
+        assert!(clip
+            .view()
+            .property(c"objectLayers.walls")
+            .is(c"w", c"user:saved"));
     }
-    let mut ok: bool = (transfer_fields(
-        &raw mut assets,
-        get(clip, c"materials".as_ptr().cast_mut()),
-        FINISH,
-    ) as i32)
-        != 0
-        && (transfer_fields(
-            &raw mut assets,
-            get(clip, c"objectLayers".as_ptr().cast_mut()),
-            LAYER,
-        ) as i32)
-            != 0;
-    {
-        let mut g: i32 = 0;
-        while ((ok as i32) != 0 && g < (DRAWING_GROUPS.len() as i32)) {
-            {
-                let items: *mut Json = get(clip, DRAWING_GROUPS[g as usize].as_ptr().cast_mut());
-                ok = transfer_fields(&raw mut assets, items, ASSET_COUNT);
-                let block: bool = DRAWING_GROUPS[g as usize] == c"cadBlocks";
-                if (block as i32) != 0 || DRAWING_GROUPS[g as usize] == c"cadImports" {
-                    {
-                        let mut i: i32 = 0;
-                        while ((ok as i32) != 0 && i < count(items)) {
-                            ok = link_asset(
-                                &raw mut assets,
-                                at(items, i),
-                                if (block as i32) != 0 {
-                                    c"def".as_ptr().cast_mut()
-                                } else {
-                                    c"src".as_ptr().cast_mut()
-                                },
-                                if (block as i32) != 0 { BLOCK } else { DRAWING },
-                                c"".as_ptr().cast_mut(),
-                            );
-                            i += 1;
-                        }
-                    }
-                }
-            }
-            g += 1;
-        }
+
+    #[test]
+    fn local_paste_keeps_ids_and_requires_live_cad_definitions() {
+        let mut clip =
+            tree(br#"{"instance":42,"cadBlocks":[{"def":"block"}],"cadImports":[{"src":"file"}]}"#);
+        let stamp = clip.view().stamp(0);
+        let mut dest =
+            tree(br#"{"cadBlockDefs":[{"id":"block"}],"cadData":{"file":{"id":"file"}}}"#);
+        assert!(paste_assets(dest.edit(), clip.edit(), PlanRef::empty(), 42));
+        assert_eq!(clip.view().stamp(0), stamp);
+        assert!(!paste_assets(
+            dest.edit(),
+            clip.edit(),
+            PlanRef::empty(),
+            41
+        ));
+        dest.edit().unset(c"cadData");
+        assert!(!paste_assets(
+            dest.edit(),
+            clip.edit(),
+            PlanRef::empty(),
+            42
+        ));
+        assert_eq!(clip.view().stamp(0), stamp);
     }
-    {
-        let mut k: i32 = 0;
-        while k < ASSET_COUNT {
-            drop(assets.mapped[k as usize]);
-            k += 1;
+
+    #[test]
+    fn asset_limits_refuse_new_layers_and_keep_existing_names() {
+        let mut clip =
+            tree(br#"{"walls":[{"layer":"user:new"}],"userLayers":[{"id":"new","name":"Next"}]}"#);
+        let mut dest = json::Owned::empty_object();
+        for i in 0..256 {
+            dest.edit()
+                .ensure_array(c"userLayers")
+                .append_object()
+                .set_number(c"n", i as f64);
         }
+        let stamp = dest.view().stamp(0);
+        assert!(!paste_assets(dest.edit(), clip.edit(), PlanRef::empty(), 1));
+        assert_eq!(dest.view().stamp(0), stamp);
+        assert!(clip.view().field(c"walls").at(0).is(c"layer", c"user:new"));
     }
-    return ok;
 }
 
 #[no_mangle]
@@ -786,7 +945,12 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
     } else {
         prepare_copied_ids(PlanEdit::from_raw(clip), PlanRef::empty());
     }
-    if !transfer_assets(clip, p, false) {
+    if !pack_assets(
+        PlanEdit::from_raw(clip),
+        PlanRef::from_raw(p),
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(app().catalog.get()),
+    ) {
         drop(clip);
         notice(wide_ptr!(
             "Some definitions are missing or the selection exceeds a plan resource limit."
@@ -1059,7 +1223,12 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
             prepare_copied_ids(PlanEdit::from_raw(clip), destination);
         }
     }
-    let mut ok: bool = transfer_assets(p, clip, true);
+    let mut ok = paste_assets(
+        PlanEdit::from_raw(p),
+        PlanEdit::from_raw(clip),
+        PlanRef::from_raw(scene_library().data),
+        app().doc.get().instance,
+    );
     {
         let mut g: i32 = 0;
         while (g < (DRAWING_GROUPS.len() as i32) && (ok as i32) != 0) {

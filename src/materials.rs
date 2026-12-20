@@ -2110,6 +2110,17 @@ impl FinishTransfer {
     }
 }
 
+/// The caller owns a separate draft and only needs the stored definition.
+/// Any replacement ID is read from the destination after insertion.
+pub(crate) fn import_finish_data<'a>(
+    dest: PlanEdit<'a>,
+    draft: PlanRef<'_>,
+    external: bool,
+) -> Option<PlanRef<'a>> {
+    let saved = FinishTransfer::prepare(dest.view(), draft, external)?.apply(dest);
+    (!saved.is_null()).then_some(saved)
+}
+
 /// # Safety
 /// Lend a writable destination and a live draft. A conflicting external
 /// draft must be separately editable so its new identifier can be returned.
