@@ -609,8 +609,7 @@ impl PreviewDrawing {
             .edit()
             .retain_fields(|id| !parts.ids.view().flag(id));
         keep_entities(model.edit(), parts.ids.view());
-        // SAFETY: roof rebuilding is exclusive to this detached drawing.
-        let ready = !parts.roof || unsafe { refresh_children(model.as_mut_ptr()) };
+        let ready = !parts.roof || refresh_roof_openings(model.edit());
         if ready {
             parts.display(model.edit());
         }

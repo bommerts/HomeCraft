@@ -646,7 +646,7 @@ unsafe fn migrate(p: *mut Json) -> bool {
     {
         PlanEdit::from_raw(s).set_flag(c"autoRoof", false);
     }
-    if !refresh_children(p) {
+    if !refresh_roof_openings(PlanEdit::from_raw(p)) {
         return false;
     }
     repair_structure(

@@ -4328,8 +4328,11 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                 let mut q: [V; 4] = [V::default(); 4];
                 let r: *mut Json =
                     roof_at(p, level_id(), c, text(o, c"planeId".as_ptr().cast_mut()));
-                let data: *mut Json = dormer_model(p, o, r);
-                if data.is_null() {
+                let Some(data) = build_dormer(
+                    PlanRef::from_raw(p),
+                    PlanRef::from_raw(o),
+                    PlanRef::from_raw(r),
+                ) else {
                     footprint(
                         c,
                         3.141592653589793f64 / 4.0f64,
@@ -4342,12 +4345,12 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                         i += 1;
                         continue 'cycle6;
                     }
-                }
+                };
                 let u: V = pt(r, c"up".as_ptr().cast_mut());
                 let x: V = perp(u);
                 let width: f64 = fmax(12.0f64, number(o, c"width".as_ptr().cast_mut(), 66.0f64));
                 let angle: f64 = atan2(x.y, x.x);
-                let span: f64 = num(data, c"cheek".as_ptr().cast_mut());
+                let span: f64 = data.view().num(c"cheek");
                 let front: V = add(c, mul(u, 2.25f64));
                 footprint(front, angle, width, 4.5f64, &raw mut q as *mut V);
                 path(d, &q, true, wall, wall, 1);
@@ -4370,7 +4373,7 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                         k += 2;
                     }
                 }
-                let ww: f64 = num(data, c"windowWidth".as_ptr().cast_mut());
+                let ww: f64 = data.view().num(c"windowWidth");
                 if ww > 0.0f64 {
                     footprint(front, angle, ww, 4.5f64, &raw mut q as *mut V);
                     path(
@@ -4390,7 +4393,6 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                         1,
                     );
                 }
-                drop(data);
             }
             i += 1;
         }
@@ -12463,27 +12465,22 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         let mut r: *mut Json = null_mut::<Json>();
         let o: *mut Json = roof_draft(a, b, &raw mut r);
         if !o.is_null() && !get(o, c"at".as_ptr().cast_mut()).is_null() {
-            let data: *mut Json = dormer_model(plan(), o, r);
-            let planes: *mut Json = get(data, c"planes".as_ptr().cast_mut());
-            {
-                let mut i: i32 = 0;
-                while i < count(planes) {
-                    {
-                        let outline: *mut Json = get(at(planes, i), c"outline".as_ptr().cast_mut());
-                        {
-                            let mut j: i32 = 0;
-                            while j < count(outline) {
-                                dashed(
-                                    &raw mut d,
-                                    xy(at(outline, j)),
-                                    xy(at(outline, (j + 1) % count(outline))),
-                                    PALETTE.get().line,
-                                );
-                                j += 1;
-                            }
-                        }
+            if let Some(model) = build_dormer(
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(o),
+                PlanRef::from_raw(r),
+            ) {
+                for plane in model.view().field(c"planes").children() {
+                    let outline = plane.field(c"outline");
+                    let n = outline.count();
+                    for j in 0..n {
+                        dashed(
+                            &raw mut d,
+                            outline.at(j).xy(),
+                            outline.at((j + 1) % n).xy(),
+                            PALETTE.get().line,
+                        );
                     }
-                    i += 1;
                 }
             }
             let half: V = mul(
@@ -12497,7 +12494,6 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 PALETTE.get().line,
                 2,
             );
-            drop(data);
         } else if !o.is_null() {
             let outline = SkyOutline::read(PlanRef::from_raw(o), PlanRef::from_raw(r));
             path(

@@ -6256,23 +6256,23 @@ unsafe fn local_box(f: Vertical, x: f64, x1: f64, y: f64, y1: f64, z: f64, z1: f
     );
 }
 
-unsafe fn dormer_body(s: *mut Scene, r: *mut Json, o: *mut Json, data: *mut Json) {
-    let front: *mut Json = get(data, c"front".as_ptr().cast_mut());
-    let n: i32 = count(front);
+unsafe fn dormer_body(s: *mut Scene, r: *mut Json, o: *mut Json, data: PlanRef<'_>) {
+    let front = data.field(c"front");
+    let n: i32 = front.count();
     if n < 3 || n > 32 {
         return;
     }
     let c: V = pt(o, c"at".as_ptr().cast_mut());
     let u: V = unit(pt(r, c"up".as_ptr().cast_mut()));
     let a: V = perp(u);
-    let h: f64 = num(data, c"base".as_ptr().cast_mut());
-    let plate: f64 = num(data, c"plate".as_ptr().cast_mut());
-    let span: f64 = num(data, c"cheek".as_ptr().cast_mut());
+    let h: f64 = data.num(c"base");
+    let plate: f64 = data.num(c"plate");
+    let span: f64 = data.num(c"cheek");
     let edge: f64 = roof_z(r, add(c, mul(u, span)));
     let half: f64 = fmax(12.0f64, number(o, c"width".as_ptr().cast_mut(), 66.0f64)) * 0.5f64;
-    let ww: f64 = num(data, c"windowWidth".as_ptr().cast_mut()) * 0.5f64;
-    let wh: f64 = num(data, c"windowHeight".as_ptr().cast_mut());
-    let f = ring_vec(PlanRef::from_raw(front));
+    let ww: f64 = data.num(c"windowWidth") * 0.5f64;
+    let wh: f64 = data.num(c"windowHeight");
+    let f = ring_vec(front);
     let side: [V; 4] = [
         V {
             x: 0.0f64,
@@ -6295,7 +6295,7 @@ unsafe fn dormer_body(s: *mut Scene, r: *mut Json, o: *mut Json, data: *mut Json
         exterior_finish((*s).lib, (*s).plan, (*s).faces),
         15657180u32,
     );
-    let sill: f64 = num(data, c"sill".as_ptr().cast_mut());
+    let sill: f64 = data.num(c"sill");
     let top: f64 = sill + wh;
     let mut holes: *mut Json = null_mut::<Json>();
     if ww > 0.0f64 {
@@ -6493,12 +6493,15 @@ unsafe fn roof_windows(
                         pt(dm, c"at".as_ptr().cast_mut()),
                         text(dm, c"planeId".as_ptr().cast_mut()),
                     );
-                    let data: *mut Json = dormer_model(p, dm, r);
+                    let model = build_dormer(
+                        PlanRef::from_raw(p),
+                        PlanRef::from_raw(dm),
+                        PlanRef::from_raw(r),
+                    );
                     scene_part(s, dm, c"roof".as_ptr().cast_mut());
-                    if !data.is_null() {
-                        dormer_body(s, r, dm, data);
+                    if let Some(model) = model {
+                        dormer_body(s, r, dm, model.view());
                     }
-                    drop(data);
                 }
                 i += 1;
             }

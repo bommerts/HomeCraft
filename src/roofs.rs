@@ -1995,7 +1995,7 @@ pub unsafe extern "C" fn roof_update(p: *mut Json) -> bool {
     {
         return false;
     }
-    return refresh_children(p);
+    refresh_roof_openings(PlanEdit::from_raw(p))
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -2309,735 +2309,467 @@ pub unsafe extern "C" fn sky_outline(o: *mut Json, r: *mut Json, q: *mut V) -> i
     points.len() as i32
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct DormerFrame {
-    pub origin: V,
-    pub axis: V,
-    pub up: V,
-    pub hw: f64,
-    pub settings: *mut Json,
-    pub dm: *mut Json,
-    pub host: *mut Json,
-    pub planes: *mut Json,
-}
-unsafe fn dormer_point(f: *mut DormerFrame, x: f64, y: f64) -> V {
-    return rounded_point(add((*f).origin, add(mul((*f).axis, x), mul((*f).up, y))));
+struct DormerFrame<'a> {
+    origin: V,
+    axis: V,
+    up: V,
+    hw: f64,
+    settings: PlanRef<'a>,
+    dormer: PlanRef<'a>,
+    host: PlanRef<'a>,
+    planes: json::Owned,
 }
 
-unsafe fn dormer_plane(
-    f: *mut DormerFrame,
-    local: *mut V,
-    n: i32,
-    baseline: f64,
-    h: f64,
-    pitch: f64,
-    front: bool,
-) {
-    {
-        let mut sign: i32 = 1;
-        'cycle1: while sign >= (if (front as i32) != 0 { 1 } else { (-1i32) }) {
-            {
-                let poly: *mut Json = node(ARRAY);
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        push(
-                            poly,
-                            point(dormer_point(
-                                f,
-                                (*local.offset(i as isize)).x * (sign as f64),
-                                (*local.offset(i as isize)).y,
-                            )),
-                        );
-                        i += 1;
-                    }
-                }
-                if !normalize_outline(poly) {
-                    drop(poly);
-                    {
-                        sign -= 2;
-                        continue 'cycle1;
-                    }
-                }
-                let a: V = if (front as i32) != 0 {
-                    dormer_point(f, -(*f).hw, baseline)
-                } else {
-                    dormer_point(f, baseline * (sign as f64), 0.0f64)
-                };
-                let b: V = if (front as i32) != 0 {
-                    dormer_point(f, (*f).hw, baseline)
-                } else {
-                    dormer_point(f, baseline * (sign as f64), 12.0f64)
-                };
-                let u: V = if (front as i32) != 0 {
-                    (*f).up
-                } else {
-                    mul((*f).axis, sign as f64)
-                };
+impl DormerFrame<'_> {
+    fn point(&self, x: f64, y: f64) -> V {
+        rounded_point(add(self.origin, add(mul(self.axis, x), mul(self.up, y))))
+    }
 
-                // This local polygon was just normalized and is not attached to any tree.
-                let Some(outline) = json::Owned::take_root(poly) else {
-                    return;
-                };
-                let r = RoofSurface {
-                    a,
-                    b,
-                    normal: u,
-                    base: h,
-                    pitch,
-                }
-                .plane(
-                    PlanRef::from_raw((*f).settings),
-                    PlanRef::from_raw((*f).dm).text(c"levelId"),
-                    outline,
-                )
-                .into_raw();
-                setstr(
-                    r,
-                    c"material".as_ptr().cast_mut(),
-                    text((*f).host, c"material".as_ptr().cast_mut()),
-                );
-                setstr(r, c"dormerId".as_ptr().cast_mut(), id((*f).dm));
-                let mut key: [i8; 512] = [0; 512];
-                format_utf8!(
-                    ((&raw mut key) as *mut i8),
-                    size_of::<[i8; 512]>(),
-                    c"%.450s_r%d".as_ptr().cast_mut(),
-                    id((*f).dm),
-                    (count((*f).planes) + 1)
-                );
-                setstr(r, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
-                push((*f).planes, r);
+    fn plane(&mut self, local: &[V], baseline: f64, base: f64, pitch: f64, front: bool) {
+        for sign in [1., -1.] {
+            if front && sign < 0. {
+                break;
             }
-            sign -= 2;
+            let mut outline = owned_ring(local.iter().map(|p| self.point(p.x * sign, p.y)));
+            if !normalize_ring(outline.edit()) {
+                continue;
+            }
+            let (a, b, normal) = if front {
+                (
+                    self.point(-self.hw, baseline),
+                    self.point(self.hw, baseline),
+                    self.up,
+                )
+            } else {
+                (
+                    self.point(baseline * sign, 0.),
+                    self.point(baseline * sign, 12.),
+                    mul(self.axis, sign),
+                )
+            };
+            let surface = RoofSurface {
+                a,
+                b,
+                normal,
+                base,
+                pitch,
+            };
+            let mut plane = surface.plane(self.settings, self.dormer.text(c"levelId"), outline);
+            let mut value = plane.edit();
+            value.set_text(c"material", self.host.text(c"material"));
+            value.set_text(c"dormerId", self.dormer.id());
+            let key = format!(
+                "{}_r{}",
+                utf8_prefix(self.dormer.id(), 450),
+                self.planes.view().count() + 1
+            );
+            value.set_text(c"id", &std::ffi::CString::new(key).unwrap_or_default());
+            self.planes.edit().append_owned(plane);
         }
     }
 }
 
-unsafe fn dormer_profile(
-    q: *mut V,
-    kind: *mut i8,
+struct DormerProfile<'a> {
+    kind: &'a CStr,
     hw: f64,
     eave: f64,
+    inset: f64,
     pitch: f64,
     upper: f64,
-    inset: f64,
-) -> i32 {
-    let k: f64 = pitch / 12.0f64;
-    let mut n: i32 = 0;
-    if eave > 0.0001f64 {
-        (*q.offset({
-            let old = n;
-            n += 1;
-            old
-        } as isize)) = v((-hw) - eave, (-k) * eave);
-    }
-    if strcmp(kind, c"barrel".as_ptr().cast_mut()) == 0 {
-        let angle: f64 = atan(k);
-        let r: f64 = hw / sin(angle);
-        (*q.offset({
-            let old = n;
-            n += 1;
-            old
-        } as isize)) = v(-hw, 0.0f64);
-        {
-            let mut i: i32 = 1;
-            while i <= 6 {
-                {
-                    let phi: f64 = angle * (1.0f64 - (i as f64) / 6.0f64);
-                    (*q.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = v((-r) * sin(phi), r * (cos(phi) - cos(angle)));
-                }
-                i += 1;
+}
+
+impl DormerProfile<'_> {
+    fn points(&self) -> Vec<V> {
+        let Self {
+            kind,
+            hw,
+            eave,
+            inset,
+            pitch,
+            upper,
+        } = *self;
+        let k = pitch / 12.;
+        let mut points = Vec::with_capacity(8);
+        if eave > 0.0001 {
+            points.push(v(-hw - eave, -k * eave));
+        }
+        if kind == c"barrel" {
+            let angle = atan(k);
+            let radius = hw / sin(angle);
+            points.push(v(-hw, 0.));
+            for i in 1..=6 {
+                let phi = angle * (1. - i as f64 / 6.);
+                points.push(v(-radius * sin(phi), radius * (cos(phi) - cos(angle))));
             }
-        }
-    } else {
-        if n == 0 {
-            (*q.offset({
-                let old = n;
-                n += 1;
-                old
-            } as isize)) = v(-hw, 0.0f64);
-        }
-        let two: bool = strcmp(kind, c"mansard".as_ptr().cast_mut()) == 0
-            || strcmp(kind, c"gambrel".as_ptr().cast_mut()) == 0;
-        if two {
-            (*q.offset({
-                let old = n;
-                n += 1;
-                old
-            } as isize)) = v((-hw) + inset, k * inset);
-        }
-        (*q.offset({
-            let old = n;
-            n += 1;
-            old
-        } as isize)) = v(
-            0.0f64,
-            if (two as i32) != 0 {
-                (k * inset + (upper / 12.0f64) * (hw - inset))
+        } else {
+            if points.is_empty() {
+                points.push(v(-hw, 0.));
+            }
+            if kind == c"mansard" || kind == c"gambrel" {
+                points.push(v(-hw + inset, k * inset));
+                points.push(v(0., k * inset + upper / 12. * (hw - inset)));
             } else {
-                (k * hw)
-            },
-        );
+                points.push(v(0., k * hw));
+            }
+        }
+        points
     }
-    return n;
+
+    // Keep the original fit sequence: shorten the wall first, then lower
+    // the pitches together until the dormer clears the host ridge.
+    fn fit(
+        &mut self,
+        settings: PlanRef<'_>,
+        main_pitch: f64,
+        span: f64,
+        height: &mut f64,
+    ) -> Option<Vec<V>> {
+        let k = main_pitch / 12.;
+        if self.kind == c"shed" {
+            let fit =
+                12. * (k - (*height + square_depth(settings, self.pitch)) / fmax(1., 0.9 * span));
+            self.pitch = fmax(0.5, fmin(fmin(self.pitch, fit), main_pitch - 1.));
+            return (k - self.pitch / 12. >= 0.02).then(|| self.points());
+        }
+        let two = self.kind == c"mansard" || self.kind == c"gambrel";
+        self.pitch = fmax(2., self.pitch);
+        let mut points = self.points();
+        let limit = k * span - 4. - square_depth(settings, self.pitch);
+        let rise = points.last()?.y;
+        if *height + rise > limit {
+            *height = fmax(fmin(24., *height), limit - rise);
+        }
+        for _ in 0..60 {
+            if points.last()?.y <= limit - *height || self.pitch <= 2. {
+                break;
+            }
+            self.pitch = fmax(2., self.pitch * 0.95 - 0.05);
+            self.upper = if two {
+                fmax(0.5, self.upper * 0.95 - 0.05)
+            } else {
+                self.pitch
+            };
+            points = self.points();
+        }
+        Some(points)
+    }
 }
 
-unsafe fn ridge_distance(host: *mut Json, origin: V, up: V) -> f64 {
-    let ring: *mut Json = get(host, c"outline".as_ptr().cast_mut());
-    let mut span: f64 = 1e+30f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(ring) {
-            {
-                let a: V = xy(at(ring, i));
-                let b: V = xy(at(ring, (i + 1) % count(ring)));
-                let Some(q) = line_cross(origin, up, a, sub(b, a))
-                    .filter(|q| !(dist(closest(*q, a, b), *q) > 0.01f64))
-                else {
-                    i += 1;
-                    continue 'cycle1;
-                };
-                let t: f64 = dot(sub(q, origin), up);
-                if t > 0.0f64 {
-                    span = fmin(span, t);
-                }
-            }
-            i += 1;
+fn ridge_distance(host: PlanRef<'_>, origin: V, up: V) -> f64 {
+    let ring = host.field(c"outline");
+    let n = ring.count();
+    let mut span = 1e30;
+    for i in 0..n {
+        let a = ring.at(i).xy();
+        let b = ring.at((i + 1) % n).xy();
+        let Some(q) = line_cross(origin, up, a, sub(b, a)) else {
+            continue;
+        };
+        if dist(closest(q, a, b), q) > 0.01 {
+            continue;
+        }
+        let t = dot(sub(q, origin), up);
+        if t > 0. {
+            span = fmin(span, t);
         }
     }
-    return span;
+    span
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dormer_model(p: *mut Json, dm: *mut Json, host: *mut Json) -> *mut Json {
-    let main_pitch: f64 = num(host, c"pitch".as_ptr().cast_mut());
-    let k: f64 = main_pitch / 12.0f64;
-    if host.is_null() || main_pitch < 2.0f64 {
-        return null_mut::<Json>();
+pub(crate) fn build_dormer(
+    drawing: PlanRef<'_>,
+    dm: PlanRef<'_>,
+    host: PlanRef<'_>,
+) -> Option<json::Owned> {
+    let main_pitch = host.num(c"pitch");
+    if dm.is_null() || host.is_null() || main_pitch < 2. {
+        return None;
     }
-    let u: V = pt(host, c"up".as_ptr().cast_mut());
-    let origin: V = pt(dm, c"at".as_ptr().cast_mut());
-    let mut q: [V; 8] = [V::default(); 8];
-    let h: f64 = roof_z(host, origin);
-    let mut height: f64 = clamp(
-        number(dm, c"wallHeight".as_ptr().cast_mut(), 48.0f64),
-        12.0f64,
-        1200.0f64,
-    );
-    let hw: f64 = clamp(
-        number(dm, c"width".as_ptr().cast_mut(), 66.0f64),
-        12.0f64,
-        2400.0f64,
-    ) * 0.5f64;
-    let eave: f64 = clamp(
-        number(dm, c"overhang".as_ptr().cast_mut(), 6.0f64),
-        0.0f64,
-        240.0f64,
-    );
-    let mut kind: *mut i8 = if (*text(dm, c"type".as_ptr().cast_mut()) as i32) != 0 {
-        text(dm, c"type".as_ptr().cast_mut())
-    } else {
-        c"gable".as_ptr().cast_mut()
-    };
-    let shed: bool = strcmp(kind, c"shed".as_ptr().cast_mut()) == 0;
-    let mansard: bool = strcmp(kind, c"mansard".as_ptr().cast_mut()) == 0;
-    let two: bool = (mansard as i32) != 0 || strcmp(kind, c"gambrel".as_ptr().cast_mut()) == 0;
-    let mut pitch: f64 = clamp(
-        number(dm, c"pitch".as_ptr().cast_mut(), 8.0f64),
-        0.5f64,
-        120.0f64,
-    );
-    let mut upper: f64 = if (two as i32) != 0 {
+    let k = main_pitch / 12.;
+    let up = host.point(c"up");
+    let origin = dm.point(c"at");
+    let h = roof_elevation(host, origin);
+    let mut height = clamp(dm.number(c"wallHeight", 48.), 12., 1200.);
+    let hw = clamp(dm.number(c"width", 66.), 12., 2400.) * 0.5;
+    let eave = clamp(dm.number(c"overhang", 6.), 0., 240.);
+    let mut kind = dm.text(c"type");
+    if kind.is_empty() {
+        kind = c"gable";
+    }
+    let shed = kind == c"shed";
+    let mansard = kind == c"mansard";
+    let pitch = clamp(dm.number(c"pitch", 8.), 0.5, 120.);
+    let upper = if mansard || kind == c"gambrel" {
         clamp(
-            number(
-                dm,
-                c"upperPitch".as_ptr().cast_mut(),
-                (if (mansard as i32) != 0 { 4 } else { 5 }) as f64,
-            ),
-            0.5f64,
-            120.0f64,
+            dm.number(c"upperPitch", if mansard { 4. } else { 5. }),
+            0.5,
+            120.,
         )
     } else {
         pitch
     };
-    let inset: f64 = clamp(
-        number(
-            dm,
-            c"inFromEave".as_ptr().cast_mut(),
-            (if (mansard as i32) != 0 { 14 } else { 18 }) as f64,
-        ) - eave,
-        1.0f64,
-        hw - 2.0f64,
+    let inset = clamp(
+        dm.number(c"inFromEave", if mansard { 14. } else { 18. }) - eave,
+        1.,
+        hw - 2.,
     );
-    let s: *mut Json = settings(p);
-    let span: f64 = ridge_distance(host, origin, u);
-    if shed {
-        let fit: f64 = 12.0f64
-            * (k - (height + square_depth(PlanRef::from_raw(s), pitch))
-                / fmax(1.0f64, 0.9f64 * span));
-        pitch = fmax(0.5f64, fmin(fmin(pitch, fit), main_pitch - 1.0f64));
-        if k - pitch / 12.0f64 < 0.02f64 {
-            return null_mut::<Json>();
-        }
-    } else {
-        pitch = fmax(2.0f64, pitch);
-        let mut n: i32 = dormer_profile(&raw mut q as *mut V, kind, hw, eave, pitch, upper, inset);
-        let limit: f64 = k * span - 4.0f64 - square_depth(PlanRef::from_raw(s), pitch);
-        if height + q[(n - 1) as usize].y > limit {
-            height = fmax(fmin(24.0f64, height), limit - q[(n - 1) as usize].y);
-        }
-        {
-            let mut i: i32 = 0;
-            while (i < 60 && q[(n - 1) as usize].y > limit - height && pitch > 2.0f64) {
-                {
-                    pitch = fmax(2.0f64, pitch * 0.95f64 - 0.05f64);
-                    upper = if (two as i32) != 0 {
-                        fmax(0.5f64, upper * 0.95f64 - 0.05f64)
-                    } else {
-                        pitch
-                    };
-                    n = dormer_profile(&raw mut q as *mut V, kind, hw, eave, pitch, upper, inset);
-                }
-                i += 1;
-            }
-        }
-    }
-    let n: i32 = dormer_profile(&raw mut q as *mut V, kind, hw, eave, pitch, upper, inset);
-    let plate: f64 = h + height;
-    let base: f64 = plate + square_depth(PlanRef::from_raw(s), pitch);
-    let slope: f64 = pitch / 12.0f64;
-    let end: f64 = ((base + q[(n - 1) as usize].y) - h) / k;
-    let edge: f64 = (base - slope * eave - h) / k;
-    if end <= hw + 1.0f64 {
-        if strcmp(kind, c"hip".as_ptr().cast_mut()) == 0 {
-            kind = c"gable".as_ptr().cast_mut();
+    let settings = drawing.settings();
+    let span = ridge_distance(host, origin, up);
+    let mut profile = DormerProfile {
+        kind,
+        hw,
+        eave,
+        inset,
+        pitch,
+        upper,
+    };
+    let q = profile.fit(settings, main_pitch, span, &mut height)?;
+    let (peak, side) = q.split_last()?;
+    let pitch = profile.pitch;
+    let upper = profile.upper;
+    let plate = h + height;
+    let base = plate + square_depth(settings, pitch);
+    let slope = pitch / 12.;
+    let end = (base + peak.y - h) / k;
+    let edge = (base - slope * eave - h) / k;
+    if end <= hw + 1. {
+        if kind == c"hip" {
+            kind = c"gable";
         }
         if mansard {
-            kind = c"gambrel".as_ptr().cast_mut();
+            kind = c"gambrel";
         }
     }
-    let result: *mut Json = node(OBJECT);
-    let planes: *mut Json = put(result, c"planes".as_ptr().cast_mut(), node(ARRAY));
-    let hole: *mut Json = put(result, c"hole".as_ptr().cast_mut(), node(ARRAY));
-    let mut frame: DormerFrame = DormerFrame {
-        origin: origin,
-        axis: perp(u),
-        up: u,
-        hw: hw,
-        settings: s,
-        dm: dm,
-        host: host,
-        planes: planes,
+    let mut frame = DormerFrame {
+        origin,
+        axis: perp(up),
+        up,
+        hw,
+        settings,
+        dormer: dm,
+        host,
+        planes: json::Owned::empty_array(),
     };
-    setnum(result, c"wallHeight".as_ptr().cast_mut(), height);
-    setnum(result, c"pitch".as_ptr().cast_mut(), pitch);
-    setnum(result, c"upperPitch".as_ptr().cast_mut(), upper);
-    setnum(result, c"base".as_ptr().cast_mut(), h);
-    setnum(result, c"plate".as_ptr().cast_mut(), plate);
-    setstr(result, c"type".as_ptr().cast_mut(), kind);
-    let cheek: f64 = height / (k - (if (shed as i32) != 0 { slope } else { 0.0f64 }));
-    setnum(result, c"cheek".as_ptr().cast_mut(), cheek);
-    push(hole, point(dormer_point(&raw mut frame, -hw, 0.0f64)));
-    push(hole, point(dormer_point(&raw mut frame, hw, 0.0f64)));
-    let hipped: bool = strcmp(kind, c"hip".as_ptr().cast_mut()) == 0
-        || strcmp(kind, c"mansard".as_ptr().cast_mut()) == 0;
+    let mut hole = vec![frame.point(-hw, 0.), frame.point(hw, 0.)];
+    let hipped = kind == c"hip" || kind == c"mansard";
+    let left = v(-hw - eave, -eave);
+    let right = v(hw + eave, -eave);
+    let gradient = |a: V, b: V| (b.y - a.y) / fmax(1e-6, b.x - a.x);
     if shed {
-        let y: f64 = (base - h) / (k - slope);
-        let mut poly: [V; 4] = [
-            V {
-                x: (-hw) - eave,
-                y: -eave,
-            },
-            V {
-                x: hw + eave,
-                y: -eave,
-            },
-            V { x: hw + eave, y: y },
-            V {
-                x: (-hw) - eave,
-                y: y,
-            },
-        ];
-        dormer_plane(
-            &raw mut frame,
-            &raw mut poly as *mut V,
-            4,
-            0.0f64,
+        let y = (base - h) / (k - slope);
+        frame.plane(
+            &[left, right, v(hw + eave, y), v(-hw - eave, y)],
+            0.,
             base,
             pitch,
             true,
         );
-        push(hole, point(dormer_point(&raw mut frame, hw, y)));
-        push(hole, point(dormer_point(&raw mut frame, -hw, y)));
+        hole.push(frame.point(hw, y));
+        hole.push(frame.point(-hw, y));
     } else {
         if hipped {
-            let x: f64 = if (mansard as i32) != 0 {
-                ((-hw) + inset)
-            } else {
-                0.0f64
-            };
-            let y: f64 = if (mansard as i32) != 0 { inset } else { hw };
-            let mid: f64 = if (mansard as i32) != 0 {
-                (((base + slope * inset) - h) / k)
+            let x = if mansard { -hw + inset } else { 0. };
+            let y = if mansard { inset } else { hw };
+            let mid = if mansard {
+                (base + slope * inset - h) / k
             } else {
                 end
             };
-            let mut sides: [V; 4] = [
-                V {
-                    x: (-hw) - eave,
-                    y: -eave,
-                },
-                V { x: x, y: y },
-                V { x: x, y: mid },
-                V {
-                    x: (-hw) - eave,
-                    y: edge,
-                },
-            ];
-            let mut front: [V; 4] = [
-                V {
-                    x: (-hw) - eave,
-                    y: -eave,
-                },
-                V {
-                    x: hw + eave,
-                    y: -eave,
-                },
-                V { x: -x, y: y },
-                V { x: x, y: y },
-            ];
-            dormer_plane(
-                &raw mut frame,
-                &raw mut sides as *mut V,
-                4,
-                -hw,
-                base,
-                pitch,
-                false,
-            );
-            dormer_plane(
-                &raw mut frame,
-                &raw mut front as *mut V,
-                if (mansard as i32) != 0 { 4 } else { 3 },
-                0.0f64,
-                base,
-                pitch,
-                true,
-            );
+            let sides = [left, v(x, y), v(x, mid), v(-hw - eave, edge)];
+            let front = [left, right, v(-x, y), v(x, y)];
+            frame.plane(&sides, -hw, base, pitch, false);
+            frame.plane(&front[..if mansard { 4 } else { 3 }], 0., base, pitch, true);
             if mansard {
-                let mut sides2: [V; 4] = [
-                    V { x: x, y: y },
-                    V { x: 0.0f64, y: hw },
-                    V { x: 0.0f64, y: end },
-                    V { x: x, y: mid },
-                ];
-                let mut front2: [V; 3] =
-                    [V { x: x, y: y }, V { x: -x, y: y }, V { x: 0.0f64, y: hw }];
-                dormer_plane(
-                    &raw mut frame,
-                    &raw mut sides2 as *mut V,
-                    4,
-                    x,
-                    base + slope * inset,
-                    upper,
-                    false,
-                );
-                dormer_plane(
-                    &raw mut frame,
-                    &raw mut front2 as *mut V,
-                    3,
-                    y,
-                    base + slope * inset,
-                    upper,
-                    true,
-                );
+                let sides = [v(x, y), v(0., hw), v(0., end), v(x, mid)];
+                let front = [v(x, y), v(-x, y), v(0., hw)];
+                frame.plane(&sides, x, base + slope * inset, upper, false);
+                frame.plane(&front, y, base + slope * inset, upper, true);
             }
         } else {
-            {
-                let mut i: i32 = 1;
-                while i < n {
-                    {
-                        let prev: V = q[(i - 1) as usize];
-                        let cur: V = q[i as usize];
-                        let m: f64 = (cur.y - prev.y) / fmax(1e-06f64, cur.x - prev.x);
-                        let bx: f64 = if i == 1 { fmin(-hw, cur.x) } else { prev.x };
-                        let mut rect: [V; 4] = [
-                            V {
-                                x: prev.x,
-                                y: -eave,
-                            },
-                            V { x: cur.x, y: -eave },
-                            V {
-                                x: cur.x,
-                                y: ((base + cur.y) - h) / k,
-                            },
-                            V {
-                                x: prev.x,
-                                y: ((base + prev.y) - h) / k,
-                            },
-                        ];
-                        dormer_plane(
-                            &raw mut frame,
-                            &raw mut rect as *mut V,
-                            4,
-                            bx,
-                            base + prev.y + m * (bx - prev.x),
-                            12.0f64 * m,
-                            false,
-                        );
-                    }
-                    i += 1;
-                }
+            for (i, pair) in q.windows(2).enumerate() {
+                let (prev, cur) = (pair[0], pair[1]);
+                let m = gradient(prev, cur);
+                let bx = if i == 0 { fmin(-hw, cur.x) } else { prev.x };
+                let rect = [
+                    v(prev.x, -eave),
+                    v(cur.x, -eave),
+                    v(cur.x, (base + cur.y - h) / k),
+                    v(prev.x, (base + prev.y - h) / k),
+                ];
+                frame.plane(&rect, bx, base + prev.y + m * (bx - prev.x), 12. * m, false);
             }
         }
-        push(
-            hole,
-            point(dormer_point(&raw mut frame, hw, (base - h) / k)),
-        );
-        {
-            let mut i: i32 = 0;
-            while i < n - 1 {
-                if q[i as usize].x > (-hw) + 1e-05f64 {
-                    push(
-                        hole,
-                        point(dormer_point(
-                            &raw mut frame,
-                            -q[i as usize].x,
-                            ((base + q[i as usize].y) - h) / k,
-                        )),
-                    );
-                }
-                i += 1;
-            }
+        hole.push(frame.point(hw, (base - h) / k));
+        for p in side.iter().filter(|p| p.x > -hw + 1e-5) {
+            hole.push(frame.point(-p.x, (base + p.y - h) / k));
         }
-        push(hole, point(dormer_point(&raw mut frame, 0.0f64, end)));
-        {
-            let mut i: i32 = n - 2;
-            while i >= 0 {
-                if q[i as usize].x > (-hw) + 1e-05f64 {
-                    push(
-                        hole,
-                        point(dormer_point(
-                            &raw mut frame,
-                            q[i as usize].x,
-                            ((base + q[i as usize].y) - h) / k,
-                        )),
-                    );
-                }
-                i -= 1;
-            }
+        hole.push(frame.point(0., end));
+        for p in side.iter().rev().filter(|p| p.x > -hw + 1e-5) {
+            hole.push(frame.point(p.x, (base + p.y - h) / k));
         }
-        push(
-            hole,
-            point(dormer_point(&raw mut frame, -hw, (base - h) / k)),
-        );
+        hole.push(frame.point(-hw, (base - h) / k));
     }
-    if count(planes) == 0 || !normalize_outline(hole) {
-        drop(result);
-        return null_mut::<Json>();
+    let mut hole = owned_ring(hole);
+    if frame.planes.view().count() == 0 || !normalize_ring(hole.edit()) {
+        return None;
     }
-    let front: *mut Json = put(result, c"front".as_ptr().cast_mut(), node(ARRAY));
-    push(front, point(v(-hw, h - 1.5f64)));
-    push(front, point(v(hw, h - 1.5f64)));
-    push(front, point(v(hw, plate)));
+    let mut front = vec![v(-hw, h - 1.5), v(hw, h - 1.5), v(hw, plate)];
     if !shed && !hipped {
-        {
-            let mut i: i32 = 1;
-            while i < n {
-                if q[i as usize].x > (-hw) + 1e-05f64 {
-                    let m: f64 = (q[i as usize].y - q[(i - 1) as usize].y)
-                        / fmax(1e-06f64, q[i as usize].x - q[(i - 1) as usize].x);
-                    push(
-                        front,
-                        point(v(
-                            -q[i as usize].x,
-                            (base + q[i as usize].y)
-                                - square_depth(PlanRef::from_raw(s), 12.0f64 * m),
-                        )),
-                    );
-                }
-                i += 1;
+        for pair in q.windows(2) {
+            let p = pair[1];
+            if p.x > -hw + 1e-5 {
+                let m = gradient(pair[0], p);
+                front.push(v(-p.x, base + p.y - square_depth(settings, 12. * m)));
             }
         }
-        {
-            let mut i: i32 = count(front) - 2;
-            while i >= 3 {
-                {
-                    let pt0: V = xy(at(front, i));
-                    push(front, point(v(-pt0.x, pt0.y)));
-                }
-                i -= 1;
-            }
+        for i in (3..front.len() - 1).rev() {
+            let p = front[i];
+            front.push(v(-p.x, p.y));
         }
     }
-    push(front, point(v(-hw, plate)));
-    let ww: f64 = fmin(
-        number(dm, c"windowWidth".as_ptr().cast_mut(), 36.0f64),
-        hw * 2.0f64 - 11.0f64,
-    );
-    let wh: f64 = fmin(
-        number(dm, c"windowHeight".as_ptr().cast_mut(), 30.0f64),
-        height - 8.0f64,
-    );
-    if ww >= 8.0f64 && wh >= 8.0f64 {
-        setnum(result, c"windowWidth".as_ptr().cast_mut(), ww);
-        setnum(result, c"windowHeight".as_ptr().cast_mut(), wh);
-        setnum(
-            result,
-            c"sill".as_ptr().cast_mut(),
-            h + fmax(4.0f64, (height - wh) / 2.0f64),
-        );
+    front.push(v(-hw, plate));
+    let mut result = json::Owned::empty_object();
+    let mut row = result.edit();
+    row.replace(c"planes", frame.planes);
+    row.replace(c"hole", hole);
+    row.set_number(c"wallHeight", height);
+    row.set_number(c"pitch", pitch);
+    row.set_number(c"upperPitch", upper);
+    row.set_number(c"base", h);
+    row.set_number(c"plate", plate);
+    row.set_text(c"type", kind);
+    row.set_number(c"cheek", height / (k - if shed { slope } else { 0. }));
+    row.replace(c"front", owned_ring(front));
+    let ww = fmin(dm.number(c"windowWidth", 36.), hw * 2. - 11.);
+    let wh = fmin(dm.number(c"windowHeight", 30.), height - 8.);
+    if ww >= 8. && wh >= 8. {
+        row.set_number(c"windowWidth", ww);
+        row.set_number(c"windowHeight", wh);
+        row.set_number(c"sill", h + fmax(4., (height - wh) / 2.));
     }
-    return result;
+    Some(result)
 }
 
-unsafe fn update_cuts(r: *mut Json, hole: *mut Json) {
-    if get(r, c"childCuts".as_ptr().cast_mut()).is_null()
-        && count(get(r, c"holes".as_ptr().cast_mut())) != 0
-        && get(r, c"cutouts".as_ptr().cast_mut()).is_null()
-    {
-        put(
-            r,
-            c"cutouts".as_ptr().cast_mut(),
-            copy(get(r, c"holes".as_ptr().cast_mut())),
-        );
-    }
-    setbool(r, c"childCuts".as_ptr().cast_mut(), true);
-    push(ensure(r, c"holes".as_ptr().cast_mut(), ARRAY), hole);
-}
-
+/// # Safety
+/// The drawing, dormer and host must be readable for this call. A returned
+/// model is a detached tree owned by the caller.
 #[no_mangle]
-pub unsafe extern "C" fn refresh_children(p: *mut Json) -> bool {
-    let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
-    let dm: *mut Json = get(p, c"dormers".as_ptr().cast_mut());
-    let sky: *mut Json = get(p, c"skylights".as_ptr().cast_mut());
-    if count(dm) > 256 || count(sky) > 1024 {
+pub unsafe extern "C" fn dormer_model(p: *mut Json, dm: *mut Json, host: *mut Json) -> *mut Json {
+    unsafe {
+        build_dormer(
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(dm),
+            PlanRef::from_raw(host),
+        )
+    }
+    .map_or(null_mut(), json::Owned::into_raw)
+}
+
+fn add_opening(mut plane: PlanEdit<'_>, hole: json::Owned) {
+    let row = plane.view();
+    if !row.has(c"childCuts") && !row.has(c"cutouts") && row.field(c"holes").count() != 0 {
+        if let Some(original) = row.field(c"holes").duplicate() {
+            plane.replace(c"cutouts", original);
+        }
+    }
+    plane.set_flag(c"childCuts", true);
+    plane.ensure_array(c"holes").append_owned(hole);
+}
+
+fn clear_openings(mut drawing: PlanEdit<'_>) {
+    for i in (0..drawing.view().field(c"roofPlanes").count()).rev() {
+        let plan = drawing.view();
+        let plane = plan.field(c"roofPlanes").at(i);
+        if plane.has(c"dormerId") {
+            drawing.field(c"roofPlanes").remove(i);
+            continue;
+        }
+        let linked = |key| {
+            plan.field(key)
+                .children()
+                .any(|child| child.is(c"planeId", plane.id()))
+        };
+        if plane.flag(c"childCuts")
+            || plane.has(c"cutouts")
+            || linked(c"dormers")
+            || linked(c"skylights")
+        {
+            let cuts = plane.field(c"cutouts");
+            let saved = if cuts.count() == 0 {
+                None
+            } else {
+                cuts.duplicate()
+            };
+            let mut target = drawing.reborrow().into_field(c"roofPlanes").into_at(i);
+            if let Some(rows) = saved {
+                target.replace(c"holes", rows);
+            } else {
+                target.unset(c"holes");
+            }
+            target.unset(c"childCuts");
+        }
+    }
+}
+
+// Resolve the current host and finish reading its geometry before adding
+// rows. Moving the roof array never invalidates an index into its prefix.
+pub(crate) fn refresh_roof_openings(mut drawing: PlanEdit<'_>) -> bool {
+    let dormers = drawing.view().field(c"dormers").count();
+    let skylights = drawing.view().field(c"skylights").count();
+    if dormers > 256 || skylights > 1024 {
         return false;
     }
-    {
-        let mut i: i32 = count(planes) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let r: *mut Json = at(planes, i);
-                if !get(r, c"dormerId".as_ptr().cast_mut()).is_null() {
-                    remove_at(planes, i);
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
+    clear_openings(drawing.reborrow());
+    for (group, key, count) in [
+        (c"dormers", c"at", dormers),
+        (c"skylights", c"center", skylights),
+    ] {
+        for i in 0..count {
+            let plan = drawing.view();
+            let item = plan.field(group).at(i);
+            let host = roof_above(
+                plan,
+                item.text(c"levelId"),
+                item.point(key),
+                Some(item.text(c"planeId")),
+            );
+            let Some(index) = plan
+                .field(c"roofPlanes")
+                .child_index(host.as_ptr().cast_mut())
+            else {
+                continue;
+            };
+            let name = host.id().to_owned();
+            let hole = if group == c"dormers" {
+                let data = build_dormer(plan, item, host);
+                drawing.field(group).at(i).set_text(c"planeId", &name);
+                let Some(mut model) = data else {
+                    continue;
+                };
+                let mut planes = drawing.field(c"roofPlanes");
+                for row in model.edit().field(c"planes").take_rows() {
+                    planes.append_owned(row);
                 }
-                let mut known: bool = flag(r, c"childCuts".as_ptr().cast_mut());
-                if !known {
-                    {
-                        let mut j: i32 = 0;
-                        'cycle2: while j < count(dm) {
-                            if is(at(dm, j), c"planeId".as_ptr().cast_mut(), id(r)) {
-                                known = true;
-                                break 'cycle2;
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                if !known {
-                    {
-                        let mut j: i32 = 0;
-                        'cycle3: while j < count(sky) {
-                            if is(at(sky, j), c"planeId".as_ptr().cast_mut(), id(r)) {
-                                known = true;
-                                break 'cycle3;
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                if (known as i32) != 0 || !get(r, c"cutouts".as_ptr().cast_mut()).is_null() {
-                    if count(get(r, c"cutouts".as_ptr().cast_mut())) != 0 {
-                        put(
-                            r,
-                            c"holes".as_ptr().cast_mut(),
-                            copy(get(r, c"cutouts".as_ptr().cast_mut())),
-                        );
-                    } else {
-                        unset(r, c"holes".as_ptr().cast_mut());
-                    }
-                    unset(r, c"childCuts".as_ptr().cast_mut());
-                }
-            }
-            i -= 1;
+                let Some(hole) = model.into_field(c"hole") else {
+                    continue;
+                };
+                hole
+            } else {
+                let outline = SkyOutline::read(item, host);
+                drawing.field(group).at(i).set_text(c"planeId", &name);
+                owned_ring(outline.points().iter().copied().map(rounded_point))
+            };
+            add_opening(drawing.field(c"roofPlanes").at(index), hole);
         }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < count(dm) {
-            {
-                let d: *mut Json = at(dm, i);
-                let r: *mut Json = roof_at(
-                    p,
-                    text(d, c"levelId".as_ptr().cast_mut()),
-                    pt(d, c"at".as_ptr().cast_mut()),
-                    text(d, c"planeId".as_ptr().cast_mut()),
-                );
-                if r.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                setstr(d, c"planeId".as_ptr().cast_mut(), id(r));
-                let data: *mut Json = dormer_model(p, d, r);
-                if data.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let roof: *mut Json = get(data, c"planes".as_ptr().cast_mut());
-                {
-                    let mut j: i32 = 0;
-                    while j < count(roof) {
-                        push(planes, copy(at(roof, j)));
-                        j += 1;
-                    }
-                }
-                update_cuts(r, copy(get(data, c"hole".as_ptr().cast_mut())));
-                drop(data);
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle6: while i < count(sky) {
-            {
-                let o: *mut Json = at(sky, i);
-                let r: *mut Json = roof_at(
-                    p,
-                    text(o, c"levelId".as_ptr().cast_mut()),
-                    pt(o, c"center".as_ptr().cast_mut()),
-                    text(o, c"planeId".as_ptr().cast_mut()),
-                );
-                if r.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle6;
-                    }
-                }
-                setstr(o, c"planeId".as_ptr().cast_mut(), id(r));
-                let outline = SkyOutline::read(PlanRef::from_raw(o), PlanRef::from_raw(r));
-                let ring = owned_ring(outline.points().iter().copied().map(rounded_point));
-                update_cuts(r, ring.into_raw());
-            }
-            i += 1;
-        }
-    }
-    return true;
+    true
+}
+
+/// # Safety
+/// Supply an exclusively editable drawing for this call.
+#[no_mangle]
+pub unsafe extern "C" fn refresh_children(p: *mut Json) -> bool {
+    !p.is_null() && refresh_roof_openings(unsafe { PlanEdit::from_raw(p) })
 }
 
 unsafe fn generate_now(style: &CStr) {
@@ -3223,7 +2955,7 @@ unsafe extern "C" fn roof_example(
             style,
         );
         (*e).fallback = result.fallback;
-        (*e).valid = result.built && refresh_children(work);
+        (*e).valid = result.built && refresh_roof_openings(PlanEdit::from_raw(work));
     }
     let save: i32 = SaveDC(dc);
     theme_fill(dc, &raw mut r, ui_colors().field);
@@ -4595,41 +4327,35 @@ unsafe fn dormer_dimensions(
                 .cast_mut(),
         );
     } else {
-        let d: *mut Json = dormer_model(plan(), draft, (*e).roof);
+        let model = build_dormer(
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(draft),
+            PlanRef::from_raw((*e).roof),
+        );
+        let d = model
+            .as_ref()
+            .map_or_else(PlanRef::empty, json::Owned::view);
         if d.is_null() {
             strcpy(
                 &raw mut (*e).fit as *mut i8,
                 c"The dormer does not fit here.".as_ptr().cast_mut(),
             );
-        } else if !is(
-            d,
-            c"type".as_ptr().cast_mut(),
-            text(draft, c"type".as_ptr().cast_mut()),
-        ) {
+        } else if !d.is(c"type", PlanRef::from_raw(draft).text(c"type")) {
             snprintf(
                 &raw mut (*e).fit as *mut i8,
                 size_of::<[i8; 256]>(),
                 c"Built as a %s dormer. Too short for hips."
                     .as_ptr()
                     .cast_mut(),
-                text(d, c"type".as_ptr().cast_mut()),
+                d.text(c"type").as_ptr(),
             );
-        } else if num(d, c"wallHeight".as_ptr().cast_mut())
-            < num(draft, c"wallHeight".as_ptr().cast_mut()) - 0.05f64
-            || num(d, c"pitch".as_ptr().cast_mut())
-                < num(draft, c"pitch".as_ptr().cast_mut()) - 0.05f64
+        } else if d.num(c"wallHeight") < num(draft, c"wallHeight".as_ptr().cast_mut()) - 0.05f64
+            || d.num(c"pitch") < num(draft, c"pitch".as_ptr().cast_mut()) - 0.05f64
         {
             let mut high: [i8; 64] = [0; 64];
             let mut slope: [i8; 48] = [0; 48];
-            plan_length(
-                &raw mut high as *mut i8,
-                num(d, c"wallHeight".as_ptr().cast_mut()),
-                plan(),
-            );
-            pitch_summary(
-                &raw mut slope as *mut i8,
-                num(d, c"pitch".as_ptr().cast_mut()),
-            );
+            plan_length(&raw mut high as *mut i8, d.num(c"wallHeight"), plan());
+            pitch_summary(&raw mut slope as *mut i8, d.num(c"pitch"));
             snprintf(
                 &raw mut (*e).fit as *mut i8,
                 size_of::<[i8; 256]>(),
@@ -4647,7 +4373,6 @@ unsafe fn dormer_dimensions(
                     .cast_mut(),
             );
         }
-        drop(d);
     }
     refresh_inspector_field(h, c"_fit".as_ptr().cast_mut());
 }
@@ -7067,6 +6792,59 @@ pub unsafe extern "C" fn roof_covered(p: *mut Json, index: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn barrel_profiles_close_their_openings_without_duplicating_original_cuts() {
+        let mut drawing = json::Owned::from_bytes(
+            br#"{
+           "roofPlanes":[{"id":"main","levelId":"L","up":{"y":1},"pitch":6,
+             "outline":[{},{"x":320},{"x":320,"y":288},{"y":288}],
+             "holes":[[{"x":16,"y":20},{"x":30,"y":20},{"x":26,"y":35}]]}],
+           "dormers":[{"id":"d","type":"barrel","levelId":"L","at":{"x":145,"y":30},"overhang":6}],
+           "skylights":[{"levelId":"L","center":{"x":240,"y":65},"width":18,"height":32}]}"#,
+        )
+        .unwrap();
+        for _ in 0..3 {
+            assert!(refresh_roof_openings(drawing.edit()));
+            let rows = drawing.view().field(c"roofPlanes");
+            assert_eq!(rows.count(), 15);
+            assert_eq!(rows.at(0).field(c"holes").count(), 3);
+            assert_eq!(rows.at(0).field(c"cutouts").count(), 1);
+            assert_eq!(rows.at(14).id(), c"d_r14");
+            assert_eq!(
+                drawing.view().field(c"dormers").at(0).text(c"planeId"),
+                c"main"
+            );
+        }
+        drawing.edit().unset(c"dormers");
+        drawing.edit().unset(c"skylights");
+        assert!(refresh_roof_openings(drawing.edit()));
+        let rows = drawing.view().field(c"roofPlanes");
+        assert_eq!(rows.count(), 1);
+        assert!(!rows.at(0).has(c"childCuts"));
+        let holes = rows.at(0).field(c"holes");
+        assert_eq!(holes.count(), 1);
+        assert_eq!(holes.at(0).at(0).num(c"x"), 16.);
+    }
+
+    #[test]
+    fn oversized_opening_sets_leave_existing_roof_geometry_untouched() {
+        for (name, count) in [(c"dormers", 257), (c"skylights", 1025)] {
+            let mut drawing =
+                json::Owned::from_bytes(br#"{"roofPlanes":[{"dormerId":"keep"}]}"#).unwrap();
+            let mut rows = json::Owned::empty_array();
+            for _ in 0..count {
+                rows.edit().append_object();
+            }
+            drawing.edit().replace(name, rows);
+            assert!(!refresh_roof_openings(drawing.edit()));
+            assert_eq!(
+                drawing.view().field(c"roofPlanes").at(0).text(c"dormerId"),
+                c"keep"
+            );
+        }
+        assert!(build_dormer(PlanRef::empty(), PlanRef::empty(), PlanRef::empty()).is_none());
+    }
 
     #[test]
     fn regenerated_geometry_keeps_appearance_identity_and_clears_old_generated_fields() {
