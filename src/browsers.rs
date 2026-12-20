@@ -1144,7 +1144,7 @@ struct Browser {
     pub filter_path: [i8; 1024],
     pub active_item: [i8; 512],
     pub query: [u16; 512],
-    rows: Option<json::Owned>,
+    rows: PanelTable,
     tree_generation: u32,
     history: Option<HistoryPosition>,
     pub handles: Vec<*mut c_void>,
@@ -1160,7 +1160,7 @@ struct Browser {
     pub placement: i32,
     pub defaults_key: [i8; 64],
     pub tool_stamp: u64,
-    fields: Option<json::Owned>,
+    fields: PanelTable,
     pub key_list: *mut c_void,
     pub preview_shown: bool,
     pub preview_mode: i32,
@@ -1253,14 +1253,6 @@ impl Browser {
             self.handles.resize(index + 1, null_mut());
         }
         self.handles[index] = handle;
-    }
-}
-
-impl Browser {
-    fn property_table(&self) -> PlanRef<'_> {
-        self.fields
-            .as_ref()
-            .map_or_else(PlanRef::empty, |table| table.view())
     }
 }
 
@@ -1977,20 +1969,63 @@ impl RowSnapshot {
     }
 }
 
+/// Readers pin a complete immutable table without holding a dynamic
+/// borrow. Insertion normally has a single owner. If a callback kept
+/// an earlier snapshot, the edit first makes an independent copy.
+#[derive(Default)]
+struct PanelTable(RefCell<Option<Rc<json::Owned>>>);
+
+impl PanelTable {
+    fn replace(&self, rows: Option<json::Owned>) {
+        self.0.replace(rows.map(Rc::new));
+    }
+
+    fn snapshot(&self) -> RowSnapshot {
+        RowSnapshot(self.0.borrow().clone())
+    }
+
+    fn is_some(&self) -> bool {
+        self.0.borrow().is_some()
+    }
+
+    fn edit<T>(&self, change: impl FnOnce(&mut json::Owned) -> Option<T>) -> Option<T> {
+        let mut storage = self.0.try_borrow_mut().ok()?;
+        let table = storage.as_mut()?;
+        if Rc::get_mut(table).is_none() {
+            *table = Rc::new(table.view().duplicate()?);
+        }
+        change(Rc::get_mut(table)?)
+    }
+}
+
+struct TreeSnapshot {
+    records: RowSnapshot,
+    generation: u32,
+}
+
+impl TreeSnapshot {
+    fn view(&self) -> PlanRef<'_> {
+        self.records.view()
+    }
+    fn tagged_index(&self, tag: i64) -> Option<usize> {
+        row_index(tag, self.generation, self.view().count() as usize)
+    }
+    fn tagged_row(&self, tag: i64) -> PlanRef<'_> {
+        self.tagged_index(tag)
+            .map_or(PlanRef::empty(), |i| self.view().at(i as i32))
+    }
+}
+
 impl Browser {
-    fn rows_view(&self) -> PlanRef<'_> {
-        self.rows
-            .as_ref()
-            .map_or(PlanRef::empty(), json::Owned::view)
+    fn snapshot(&self) -> TreeSnapshot {
+        TreeSnapshot {
+            records: self.rows.snapshot(),
+            generation: self.tree_generation,
+        }
     }
 
     fn tagged_index(&self, tag: i64) -> Option<usize> {
-        row_index(tag, self.tree_generation, self.rows_view().count() as usize)
-    }
-
-    fn tagged_row(&self, tag: i64) -> PlanRef<'_> {
-        self.tagged_index(tag)
-            .map_or(PlanRef::empty(), |i| self.rows_view().at(i as i32))
+        self.snapshot().tagged_index(tag)
     }
 
     fn catalog_list(&self) -> *mut c_void {
@@ -2000,13 +2035,14 @@ impl Browser {
     fn start_rows(&mut self) {
         self.tree_generation = self.tree_generation.wrapping_add(1);
         self.history = None;
-        self.rows = Some(json::Owned::empty_array());
+        self.rows.replace(Some(json::Owned::empty_array()));
         self.handles.clear();
     }
 
     fn append_row(&mut self, kind: i32, key: &CStr, label: &CStr) -> Option<(usize, i64)> {
-        let rows = self.rows.as_mut()?;
-        let index = append_panel_row(rows, kind, key, label)?;
+        let index = self
+            .rows
+            .edit(|rows| append_panel_row(rows, kind, key, label))?;
         Some((index, row_tag(self.tree_generation, index)?))
     }
 }
@@ -2142,7 +2178,7 @@ impl PanelRows {
         }
         let b = tree.owner.state.as_ptr();
         unsafe {
-            (*b).rows = Some(self.rows);
+            (*b).rows.replace(Some(self.rows));
             if let Some(key) = self.selected {
                 (*b).selected = key
             }
@@ -2157,7 +2193,8 @@ impl PanelRows {
             let mut title = [0; 1024];
             let (kind, open, parent) = unsafe {
                 let panel = &*b;
-                let row = panel.rows_view().at(index as i32);
+                let table = panel.snapshot();
+                let row = table.view().at(index as i32);
                 write_wide(&mut title, row.text(c"label"));
                 (
                     row.num(c"type") as i32,
@@ -2251,7 +2288,7 @@ unsafe fn row_of(b: *mut Browser, handle: *mut c_void) -> RowSnapshot {
     if panel.handle(index as i32) != handle {
         return RowSnapshot::default();
     }
-    RowSnapshot::copy(panel.rows_view().at(index as i32))
+    RowSnapshot::copy(panel.snapshot().view().at(index as i32))
 }
 
 /// # Safety
@@ -2291,7 +2328,8 @@ unsafe fn current_row(b: *mut Browser) -> RowSnapshot {
 impl Browser {
     fn row_handle(&self, row: PlanRef<'_>) -> *mut c_void {
         let index = row.number(c"index", -1.) as i32;
-        let current = self.rows_view().at(index);
+        let table = self.snapshot();
+        let current = table.view().at(index);
         if row.is_null()
             || current.is_null()
             || current.id() != row.id()
@@ -2327,15 +2365,18 @@ impl PanelTree {
         if !self.current() {
             return None;
         }
-        let panel = unsafe { &mut *b };
+        let panel = unsafe { &*b };
         if panel.tagged_index(tag) != Some(index) || panel.handle(index as i32) != handle {
             return None;
         }
-        let row = panel.rows.as_mut()?.edit().into_at(index as i32);
-        if row.view().id() != key {
-            return None;
-        }
-        edit(row);
+        panel.rows.edit(|rows| {
+            let row = rows.edit().into_at(index as i32);
+            if row.view().id() != key {
+                return None;
+            }
+            edit(row);
+            Some(())
+        })?;
         Some(handle)
     }
 }
@@ -2619,7 +2660,8 @@ unsafe extern "C" fn compare_assets(left: i64, right: i64, data: i64) -> i32 {
     // not send messages or mutate the editor while reading the two rows.
     unsafe {
         let panel = &*owner.state.as_ptr();
-        let (a, b) = (panel.tagged_row(left), panel.tagged_row(right));
+        let table = panel.snapshot();
+        let (a, b) = (table.tagged_row(left), table.tagged_row(right));
         if a.is_null() || b.is_null() {
             return 0;
         }
@@ -2782,7 +2824,8 @@ unsafe fn catalog_rows(b: *mut Browser) {
         // SAFETY: only the selected folder is accessed after publication.
         unsafe {
             if (*b)
-                .rows_view()
+                .snapshot()
+                .view()
                 .find_id(fixed_cstr(&(*b).filter_path))
                 .is_null()
             {
@@ -3468,9 +3511,12 @@ impl PanelTree {
         }
         let b = self.owner.state.as_ptr();
         // SAFETY: no control messages while the old row is inspected.
-        let existing = unsafe { (*b).rows_view().find_id(key) };
-        if !existing.is_null() {
-            return Some(unsafe { (*b).handle(existing.number(c"index", -1.) as i32) });
+        {
+            let table = unsafe { (*b).snapshot() };
+            let existing = table.view().find_id(key);
+            if !existing.is_null() {
+                return Some(unsafe { (*b).handle(existing.number(c"index", -1.) as i32) });
+            }
         }
         let root = -65536isize as *mut c_void;
         unsafe {
@@ -3504,7 +3550,7 @@ impl PanelTree {
         // SAFETY: publish all field descriptors in one step, then release
         // the panel borrow before any nested notification can use it.
         let query = unsafe {
-            (*b).fields = page.fields;
+            (*b).fields.replace(page.fields);
             (*b).placement = page.placement;
             (*b).defaults_key = fixed_text(page.defaults.as_deref().unwrap_or(c""));
             (*b).query
@@ -3575,7 +3621,9 @@ unsafe fn property_field_rows(b: *mut Browser) {
         let format = PropertyFormat::read(PlanRef::from_raw(plan()));
         let state = &*b;
         state
-            .property_table()
+            .fields
+            .snapshot()
+            .view()
             .children()
             .filter_map(|row| format.line(row, &state.query))
             .collect()
@@ -3846,16 +3894,23 @@ impl PropertyPage {
 }
 
 impl Browser {
-    fn property(&self, row: PlanRef<'_>) -> PlanRef<'_> {
-        if row.num(c"type") as i32 == NODE_FIELD {
-            self.property_table().field(row.text(c"field"))
-        } else {
-            PlanRef::empty()
+    fn property(&self, row: PlanRef<'_>) -> Option<json::Owned> {
+        if row.num(c"type") as i32 != NODE_FIELD {
+            return None;
         }
+        self.fields
+            .snapshot()
+            .view()
+            .field(row.text(c"field"))
+            .duplicate()
     }
 
     fn input_for(&self, row: PlanRef<'_>) -> *mut c_void {
-        let field = self.property(row);
+        let fields = self.fields.snapshot();
+        let field = fields.view().field(row.text(c"field"));
+        if row.num(c"type") as i32 != NODE_FIELD {
+            return null_mut();
+        }
         if field.is_null() {
             null_mut()
         } else if matches!(field.num(c"type") as i32, CHECK_BOX | CHOICE) {
@@ -3918,7 +3973,7 @@ impl PropertyControls {
         }
         // SAFETY: the caller holds this panel on the editor thread. No
         // borrow of its table survives the copy.
-        unsafe { (*self.tree.owner.state.as_ptr()).property(row) }.duplicate()
+        unsafe { (*self.tree.owner.state.as_ptr()).property(row) }
     }
 
     /// # Safety
@@ -5445,7 +5500,8 @@ unsafe fn draw_cost(b: *mut Browser, draw: *mut tagNMTVCUSTOMDRAW) -> i64 {
     if (*d).dwDrawStage == 1u32 {
         return 32i64;
     }
-    let row = (*b).tagged_row((*d).lItemlParam);
+    let rows = (*b).snapshot();
+    let row = rows.tagged_row((*d).lItemlParam);
     if row.field(c"share").is_null() {
         return 0;
     }
@@ -7076,7 +7132,8 @@ unsafe fn catalog_save_expansion(b: *mut Browser) {
     let (tree, generation, folders) = unsafe {
         let panel = &*b;
         let folders: Vec<_> = panel
-            .rows_view()
+            .snapshot()
+            .view()
             .children()
             .enumerate()
             .map(|(i, row)| (panel.handle(i as i32), row.id().to_owned()))
@@ -7330,7 +7387,14 @@ unsafe fn catalog_buttons(b: *mut Browser, count: i32) {
             .terms
             .last()
             .cloned()
-            .unwrap_or_else(|| panel.rows_view().find_id(path).text(c"label").to_owned());
+            .unwrap_or_else(|| {
+                panel
+                    .snapshot()
+                    .view()
+                    .find_id(path)
+                    .text(c"label")
+                    .to_owned()
+            });
         let mut parameter: Vec<_> = windows_units(&chip).take(128).collect();
         parameter.extend(terminated("  \u{00d7}"));
         let n = c.term_count() + i32::from(!path.is_empty()) + i32::from(panel.favorites);
@@ -7500,7 +7564,8 @@ unsafe fn catalog_results(b: *mut Browser) {
         (*b).pictures.pending.clear();
         GetWindowTextW((*b).search, query.as_mut_ptr(), query.len() as i32);
         (*b).query = query;
-        let folder = (*b).rows_view().find_id(fixed_cstr(&(*b).filter_path));
+        let table = (*b).snapshot();
+        let folder = table.view().find_id(fixed_cstr(&(*b).filter_path));
         let handle = if folder.is_null() {
             (*b).filter_path[0] = 0;
             null_mut()
@@ -7740,7 +7805,7 @@ unsafe fn catalog_image(b: *mut Browser, index: i32, render: bool) -> i32 {
         let snapshot = if let Some(pane) = (*b).catalog.clone() {
             catalog_row(&pane, index)
         } else {
-            RowSnapshot::copy((*b).rows_view().at(index))
+            RowSnapshot::copy((*b).snapshot().view().at(index))
         };
         (generation, cache, snapshot)
     };
@@ -7962,7 +8027,8 @@ struct TreeRestore {
 
 impl Browser {
     fn tree_restore(&self, saved: &TreePosition) -> TreeRestore {
-        let rows = self.rows_view();
+        let snapshot = self.snapshot();
+        let rows = snapshot.view();
         let filter = self.query[0] != 0;
         let open_all = self.catalog.is_none() && (filter || self.favorites);
         let mut results = 0;
@@ -8117,7 +8183,8 @@ impl TreeFill {
             let panel = &*b;
             let first = panel.handles.iter().rposition(|&h| h == top).unwrap_or(0);
             let folders: Vec<_> = panel
-                .rows_view()
+                .snapshot()
+                .view()
                 .children()
                 .enumerate()
                 .filter(|(_, r)| r.num(c"type") == NODE_FOLDER as f64)
@@ -9927,7 +9994,8 @@ impl Browser {
     }
 
     fn folder_handles(&self) -> Vec<*mut c_void> {
-        self.rows_view()
+        self.snapshot()
+            .view()
             .children()
             .enumerate()
             .filter(|(_, row)| row.num(c"type") == NODE_FOLDER as f64)
@@ -11614,7 +11682,7 @@ unsafe extern "C" fn browser_proc(
                     if ui.as_ref().is_some_and(|ui| !ui.current()) {
                         return 0;
                     }
-                    if ui.is_some() && !(*b).property(row.view()).is_null() {
+                    if ui.is_some() && (*b).property(row.view()).is_some() {
                         property_apply(b);
                     } else {
                         activate(b, &row);
@@ -11704,7 +11772,8 @@ unsafe extern "C" fn browser_proc(
                                 drawing: data.plan,
                                 catalog: data.user,
                             };
-                            let row = (*b).rows_view().at(index as i32);
+                            let table = (*b).snapshot();
+                            let row = table.view().at(index as i32);
                             FinishPreview::prepare(&images, sources, data.resolve(row), size)
                         })?;
                         preview.insert(&images)
@@ -12286,7 +12355,8 @@ pub unsafe extern "C" fn browser_reveal(index: i32, key: *mut i8) {
     (*b).filling = false;
     populate(b);
     if (*(&raw mut path as *mut i8)) != 0 {
-        let row = (*b).rows_view().find_id(fixed_cstr(&path));
+        let table = (*b).snapshot();
+        let row = table.view().find_id(fixed_cstr(&path));
         let h = (*b).row_handle(row);
         if !h.is_null() {
             (SendMessageW((*b).tree, (4352 + 2) as u32, 2u64, h as i64) as i32);
@@ -12840,11 +12910,17 @@ mod catalog_tests {
         let mut panel = Browser::default();
         panel.start_rows();
         let (_, old) = panel.append_row(NODE_FOLDER, c"old", c"Old").unwrap();
-        let original = RowSnapshot::copy(panel.tagged_row(old));
+        let table = panel.snapshot();
+        let original = RowSnapshot::copy(table.tagged_row(old));
+        let (_, more) = panel.append_row(NODE_FOLDER, c"more", c"More").unwrap();
+        assert!(table.tagged_row(more).is_null());
+        assert_eq!(table.view().count(), 1);
+        assert_eq!(panel.snapshot().view().count(), 2);
         panel.start_rows();
         let (_, new) = panel.append_row(NODE_FOLDER, c"new", c"New").unwrap();
-        assert!(panel.tagged_row(old).is_null());
-        assert_eq!(panel.tagged_row(new).id(), c"new");
+        assert!(panel.snapshot().tagged_row(old).is_null());
+        assert_eq!(table.tagged_row(old).id(), c"old");
+        assert_eq!(panel.snapshot().tagged_row(new).id(), c"new");
         assert_eq!(original.0.unwrap().view().id(), c"old");
     }
 
