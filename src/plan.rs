@@ -3116,6 +3116,28 @@ mod canvas {
         }
     }
 
+    /// The editor keeps one selected generated member separately from
+    /// the drawing. This is the only transient member allowed to own hits.
+    #[derive(Clone, Copy)]
+    pub(super) struct FrameProxy<'a>(PlanRef<'a>);
+
+    impl<'a> FrameProxy<'a> {
+        /// # Safety
+        /// The editor holds the selected proxy through hit consumption.
+        pub(super) unsafe fn selected() -> Option<Self> {
+            let item = app().preview_member.get();
+            if item.is_null() || !selected(item) {
+                return None;
+            }
+            // SAFETY: membership and lifetime are guaranteed by the pass.
+            Some(Self(unsafe { PlanRef::from_raw(item) }))
+        }
+
+        pub(super) fn view(self) -> PlanRef<'a> {
+            self.0
+        }
+    }
+
     pub(super) struct PlanCanvas<'a>(&'a mut Draw);
     impl<'a> PlanCanvas<'a> {
         /// # Safety
@@ -3165,6 +3187,39 @@ mod canvas {
             draw(self);
             self.0.spans[start + 1] = self.0.obstacles.len() as i32;
             self.0.openings = previous;
+        }
+
+        pub(super) fn generated_frame(
+            &mut self,
+            source: FloorPlan<'a>,
+            proxy: Option<FrameProxy<'a>>,
+        ) {
+            if let Some(selected) = proxy {
+                // SAFETY: the editor holds this selected proxy through hit consumption.
+                unsafe {
+                    owner_layer(
+                        self.0,
+                        selected.view().as_ptr().cast_mut(),
+                        Some(c"framing"),
+                    )
+                }
+            } else {
+                self.clear_owner(Some(c"framing"));
+            }
+            if let Some(writer) = self.writer() {
+                writer.plan_layer(source.library, source.stored.view(), c"framing");
+            }
+        }
+
+        pub(super) fn note_clear(&mut self, bounds: FrameLabelBox) -> bool {
+            note_clear(self.0, bounds)
+        }
+
+        pub(super) fn frame_note(&mut self, note: &FrameNote, ring: &[V]) -> V {
+            let (obstacles, budget) = self.0.obstacle_budget();
+            let (pos, boxes) = frame_position(note, ring, obstacles, tool_zoom(), budget);
+            self.obstacle(boxes[0]);
+            pos
         }
 
         pub(super) fn begin_roof_edges(&mut self) {
@@ -3872,7 +3927,7 @@ mod canvas {
         }
     }
 }
-use canvas::{PlanCanvas, StoredPlan, StoredRow};
+use canvas::{FrameProxy, PlanCanvas, StoredPlan, StoredRow};
 
 fn plan_rails(canvas: &mut PlanCanvas<'_>, drawing: PlanRef<'_>, rails: &Rails<'_>, ghost: bool) {
     let ink = rgb(if ghost { 0x71747a } else { 0x2b2a26 });
@@ -7599,11 +7654,10 @@ fn foundation_plan<'a>(canvas: &mut PlanCanvas<'a>, source: FloorPlan<'a>) {
     canvas.clear_owner(None);
 }
 
-unsafe fn arrow_head(d: *mut Draw, tip: V, dir: V, size: f64, ink: u32) {
-    let back: V = sub(tip, mul(dir, size));
-    let off: V = mul(perp(dir), size * 0.36f64);
-    let q: [V; 3] = [tip, add(back, off), sub(back, off)];
-    path(d, &q, true, ink, ink, 1);
+fn arrow_head(canvas: &mut PlanCanvas<'_>, tip: V, dir: V, size: f64, ink: u32) {
+    let back = sub(tip, mul(dir, size));
+    let off = mul(perp(dir), size * 0.36);
+    canvas.closed(&[tip, add(back, off), sub(back, off)], ink, ink, 1);
 }
 
 fn upright_angle(dir: V) -> f64 {
@@ -7739,38 +7793,25 @@ pub unsafe extern "C" fn frame_note_position(
     }
 }
 
-unsafe fn framing_arrow(d: *mut Draw, a: V, b: V, text0: &std::ffi::CStr, group: i32, ink: u32) {
-    let u: V = unit(sub(b, a));
-    let angle: f64 = upright_angle(u);
+fn framing_arrow(canvas: &mut PlanCanvas<'_>, a: V, b: V, label: &CStr, group: i32, ink: u32) {
+    let u = unit(sub(b, a));
+    let angle = upright_angle(u);
     if group == FRAME_CEILING {
-        dashed(d, a, b, ink);
+        canvas.dash(a, b, ink);
     } else {
-        segment(d, a, b, ink, 1);
+        canvas.line(a, b, ink, 1);
     }
-    let size: f64 = fmin(
-        dist(a, b) * 0.25f64,
-        clamp(9.0f64 / tool_zoom(), 3.0f64, 9.0f64),
-    );
-    arrow_head(d, b, u, size, ink);
+    let size = fmin(dist(a, b) * 0.25, clamp(9. / tool_zoom(), 3., 9.));
+    arrow_head(canvas, b, u, size, ink);
     if group != FRAME_ROOF {
-        arrow_head(d, a, mul(u, -1i32 as f64), size, ink);
+        arrow_head(canvas, a, mul(u, -1.), size, ink);
     }
-    let font: i32 = px(clamp(5.5f64 * tool_zoom(), 10.0f64, 32.0f64));
-    let pos: V = add(
-        mul(add(a, b), 0.5f64),
-        rotate(v(0.0f64, -note_offset(tool_zoom())), angle),
+    let font = px(clamp(5.5 * tool_zoom(), 10., 32.));
+    let pos = add(
+        mul(add(a, b), 0.5),
+        rotate(v(0., -note_offset(tool_zoom())), angle),
     );
-    styled_caption(
-        d,
-        pos,
-        text0.as_ptr().cast_mut(),
-        font,
-        ink,
-        angle,
-        false,
-        false,
-        true,
-    );
+    canvas.caption(pos, label, font, ink, angle, false, false, true, 6);
 }
 
 enum FrameSymbol {
@@ -7793,77 +7834,51 @@ impl FrameSymbol {
     }
 }
 
-/// # Safety
-/// The plan canvas and palette are live for the synchronous drawing calls.
-unsafe fn frame_line_plan(d: *mut Draw, symbol: FrameSymbol, a: V, b: V, labels: bool) {
+fn frame_line_plan(canvas: &mut PlanCanvas<'_>, symbol: FrameSymbol, a: V, b: V, labels: bool) {
     let mut ink = rgb(3108767);
-    if matches!(symbol, FrameSymbol::Reference) {
-        let radius = fmax(5., 4. / tool_zoom());
-        let q: [V; 18] = std::array::from_fn(|i| {
-            add(
-                a,
-                rotate(v(radius, 0.), (i * 2) as f64 * std::f64::consts::PI / 18.),
-            )
-        });
-        path(d, &q, true, ink, rgb(15068660u32), 1);
-        segment(
-            d,
-            sub(a, v(1.6f64 * radius, 0.0f64)),
-            add(a, v(1.6f64 * radius, 0.0f64)),
-            ink,
-            1,
-        );
-        segment(
-            d,
-            sub(a, v(0.0f64, 1.6f64 * radius)),
-            add(a, v(0.0f64, 1.6f64 * radius)),
-            ink,
-            1,
-        );
-        caption(
-            d,
-            add(
-                a,
-                v(
-                    radius + 9.0f64 / tool_zoom(),
-                    (-radius) - 5.0f64 / tool_zoom(),
-                ),
-            ),
-            c"FR".as_ptr().cast_mut(),
-            px(clamp(5.0f64 * tool_zoom(), 10.0f64, 32.0f64)),
-            ink,
-        );
-        return;
-    }
-    if dist(a, b) < 0.5f64 {
-        return;
-    }
     let title = match symbol {
-        FrameSymbol::Direction(label) => {
-            framing_arrow(d, a, b, if labels { &label } else { c"" }, FRAME_FLOOR, ink);
+        FrameSymbol::Reference => {
+            let radius = fmax(5., 4. / tool_zoom());
+            let q: [V; 18] = std::array::from_fn(|i| {
+                add(
+                    a,
+                    rotate(v(radius, 0.), (i * 2) as f64 * std::f64::consts::PI / 18.),
+                )
+            });
+            canvas.closed(&q, ink, rgb(15068660), 1);
+            for axis in [v(1.6 * radius, 0.), v(0., 1.6 * radius)] {
+                canvas.line(sub(a, axis), add(a, axis), ink, 1);
+            }
+            let pos = add(a, v(radius + 9. / tool_zoom(), -radius - 5. / tool_zoom()));
+            canvas.label(pos, c"FR", px(clamp(5. * tool_zoom(), 10., 32.)), ink);
             return;
         }
-        FrameSymbol::Reference => return,
+        _ if dist(a, b) < 0.5 => return,
+        FrameSymbol::Direction(label) => {
+            framing_arrow(
+                canvas,
+                a,
+                b,
+                if labels { &label } else { c"" },
+                FRAME_FLOOR,
+                ink,
+            );
+            return;
+        }
         FrameSymbol::Line(title) => title,
     };
     if title != c"BEARING LINE" {
-        ink = rgb(7226144)
+        ink = rgb(7226144);
     }
-    dashed(d, a, b, ink);
+    canvas.dash(a, b, ink);
     if labels {
-        let angle: f64 = upright_angle(sub(b, a));
-        let size: i32 = px(clamp(5.0f64 * tool_zoom(), 10.0f64, 32.0f64));
-        rotated_caption(
-            d,
-            add(
-                mul(add(a, b), 0.5f64),
-                rotate(v(0.0f64, (-size as f64) / tool_zoom()), angle),
-            ),
-            title.as_ptr().cast_mut(),
-            size,
-            ink,
-            angle,
+        let angle = upright_angle(sub(b, a));
+        let size = px(clamp(5. * tool_zoom(), 10., 32.));
+        let pos = add(
+            mul(add(a, b), 0.5),
+            rotate(v(0., -f64::from(size) / tool_zoom()), angle),
         );
+        canvas.caption(pos, title, size, ink, angle, false, false, false, 6);
     }
 }
 
@@ -7882,12 +7897,12 @@ fn label_clear(obstacles: &[FrameLabelBox], budget: &mut i32, box_: FrameLabelBo
     true
 }
 
-unsafe fn note_clear(d: *mut Draw, box_: FrameLabelBox) -> bool {
-    let (obstacles, budget) = (*d).obstacle_budget();
+fn note_clear(d: &mut Draw, box_: FrameLabelBox) -> bool {
+    let (obstacles, budget) = d.obstacle_budget();
     label_clear(obstacles, budget, box_)
 }
 
-unsafe fn member_label(d: *mut Draw, member: BuiltMember<'_>) {
+fn member_label(canvas: &mut PlanCanvas<'_>, member: BuiltMember<'_>) {
     let m = member.timber;
     let label = fixed_cstr(&m.label);
     let a: V = v(m.a.x, m.a.z);
@@ -7915,167 +7930,162 @@ unsafe fn member_label(d: *mut Draw, member: BuiltMember<'_>) {
         wall: false,
     };
     let mut center: V = box_.center;
-    if !note_clear(d, box_) {
+    if !canvas.note_clear(box_) {
         box_.center = add(at0, delta);
-        if note_clear(d, box_) {
+        if canvas.note_clear(box_) {
             center = box_.center;
         }
     }
-    styled_caption(
-        d,
+    canvas.caption(
         center,
-        label.as_ptr().cast_mut(),
+        label,
         size,
-        rgb(6044188u32),
+        rgb(6044188),
         angle,
         false,
         false,
         true,
+        6,
     );
 }
 
-unsafe fn framing_plan(d: *mut Draw) {
-    let p: *mut Json = plan();
-    let labels: bool = visible(p, c"framing-labels".as_ptr().cast_mut(), false);
-    if (visible(p, c"framing".as_ptr().cast_mut(), false) as i32) != 0
-        || (labels as i32) != 0
-        || count(get(p, c"framingMembers".as_ptr().cast_mut())) != 0
-    {
-        let plan = PlanRef::from_raw(p);
-        let library = PlanRef::from_raw(scene_library().data);
-        let f = FrameParts::for_level(plan, level_id());
-        let preview = app().preview_member.get();
-        let current = if !preview.is_null() && selected(preview) {
-            FrameMember::read(plan, PlanRef::from_raw(preview))
-        } else {
-            None
-        };
-        for member in f.members() {
-            let m = member.timber;
-            let live = member.source.is_null()
-                && current.as_ref().is_some_and(|item| member.matches(item));
-            if (*d).dc.is_null() && member.source.is_null() && !live {
-                continue;
-            }
-            if !member.on_plan() || !member.visible(plan, true) {
-                continue;
-            }
-            if !member.source.field(c"a").is_null() && (*d).dc.is_null() {
-                continue;
-            }
-            owner_layer(
-                d,
-                if (live as i32) != 0 {
-                    app().preview_member.get()
-                } else {
-                    m.source
-                },
-                m.source.is_null().then_some(c"framing"),
-            );
-            if m.source.is_null() {
-                if let Some(writer) = (*d).writer.as_mut() {
-                    writer.plan_layer(library, plan, c"framing");
-                }
-            }
-            let outline = TimberOutline::project(m);
-            let q = outline.points();
-            let n = q.len();
-            if n < 3 {
-                {
-                    continue;
-                }
-            }
-            let header: bool = member.role == c"header";
-            let stud: bool = m.group == FRAME_WALL && fabs(m.b.y - m.a.y) > 1.0f64 && !m.plumb;
-            let ink: u32 = rgb((if (header as i32) != 0 || (stud as i32) != 0 {
-                7226144
-            } else {
-                (if m.group == FRAME_ROOF {
-                    9065776
-                } else {
-                    10118452
-                })
-            }) as u32);
-            if !(*d).dc.is_null()
-                && !(*d).selected
-                && ((header as i32) != 0 || member.role == c"ceiling-joist")
-            {
-                for (&a, &b) in q.iter().zip(q.iter().cycle().skip(1)) {
-                    dashed(d, a, b, ink)
-                }
-            } else {
-                path(
-                    d,
-                    q,
-                    true,
-                    ink,
-                    if ((*d).selected as i32) != 0 {
-                        rgb(11784191u32)
-                    } else {
-                        (if (stud as i32) != 0 {
-                            rgb(16052976u32)
-                        } else {
-                            (if !(*d).dc.is_null() {
-                                4294967295u32
-                            } else {
-                                ink
-                            })
-                        })
-                    },
-                    1,
-                );
-            }
-            if (stud as i32) != 0 && n == 4 && tool_zoom() * m.width > 2.5f64 {
-                segment(d, q[0], q[2], ink, 1);
-                segment(d, q[1], q[3], ink, 1);
-            }
+fn framing_member(canvas: &mut PlanCanvas<'_>, member: BuiltMember<'_>) {
+    let m = member.timber;
+    let outline = TimberOutline::project(m);
+    let q = outline.points();
+    if q.len() < 3 {
+        return;
+    }
+    let header = member.role == c"header";
+    let stud = m.group == FRAME_WALL && fabs(m.b.y - m.a.y) > 1. && !m.plumb;
+    let ink = rgb(if header || stud {
+        7226144
+    } else if m.group == FRAME_ROOF {
+        9065776
+    } else {
+        10118452
+    });
+    if canvas.on_dc() && !canvas.selected() && (header || member.role == c"ceiling-joist") {
+        for (a, b) in ring_sides(q) {
+            canvas.dash(a, b, ink);
         }
-        owner(d, null_mut::<Json>());
-        if !(*d).dc.is_null() && (labels as i32) != 0 {
-            owner_layer(d, null_mut(), Some(c"framing-labels"));
-            for member in f.members() {
-                let m = member.timber;
-                if m.label[0] != 0 && m.span <= 0. && member.on_plan() {
-                    member_label(d, member)
-                }
-            }
-            for roof in [true, false] {
-                for (note, ring) in f.notes() {
-                    if (note.group == FRAME_ROOF) != roof {
-                        continue;
-                    }
-                    let arm = mul(note.u, note.length * 0.5);
-                    let (obstacles, budget) = (*d).obstacle_budget();
-                    let (pos, boxes) = frame_position(note, ring, obstacles, tool_zoom(), budget);
-                    (*d).add_obstacle(boxes[0]);
-                    framing_arrow(
-                        d,
-                        sub(pos, arm),
-                        add(pos, arm),
-                        fixed_cstr(&note.label),
-                        note.group,
-                        rgb(6044188),
-                    );
-                }
-            }
+    } else {
+        let fill = if canvas.selected() {
+            rgb(11784191)
+        } else if stud {
+            rgb(16052976)
+        } else if canvas.on_dc() {
+            u32::MAX
+        } else {
+            ink
+        };
+        canvas.closed(q, ink, fill, 1);
+    }
+    if stud && tool_zoom() * m.width > 2.5 {
+        if let [a, b, c, d] = q {
+            canvas.line(*a, *c, ink, 1);
+            canvas.line(*b, *d, ink, 1);
         }
     }
-    let plan = PlanRef::from_raw(p);
-    let floor = app().level.get();
-    let level = plan.field(c"levels").at(floor);
-    let defaults = JoistDefaults::read(plan, floor);
-    let show = labels || !layer_visible(plan, c"framing", false);
-    for line in plan.field(c"framingLines").children() {
-        if !line.is(c"levelId", level.id())
-            || !item_visible(plan, c"framingLines", line, framing_layer_for(line), false)
-        {
+}
+
+fn drawn_members<'a>(
+    canvas: &mut PlanCanvas<'a>,
+    source: FloorPlan<'a>,
+    frame: &FrameParts<'_>,
+    selected: Option<FrameProxy<'a>>,
+    labels: bool,
+) {
+    let stored = source.stored;
+    let plan = stored.view();
+    // Member records identify either a retained board or its drawing line.
+    // Keep only the identities from these two active lists. Reuse this
+    // lookup across all boards generated from the same line.
+    let targets: std::collections::HashMap<_, _> = [c"framingMembers", c"framingLines"]
+        .into_iter()
+        .flat_map(|group| stored.rows(group))
+        .filter(|row| !row.view().is_null())
+        .map(|row| (row.view().as_ptr(), row))
+        .collect();
+    let current = selected.and_then(|p| FrameMember::read(plan, p.view()));
+    for member in frame.members() {
+        let generated = member.source.is_null();
+        let live = generated && current.as_ref().is_some_and(|item| member.matches(item));
+        if !canvas.on_dc() && ((generated && !live) || member.source.has(c"a")) {
+            continue;
+        }
+        if !member.on_plan() || !member.visible(plan, true) {
+            continue;
+        }
+        if generated {
+            canvas.generated_frame(source, selected.filter(|_| live));
+        } else if let Some(&row) = targets.get(&member.source.as_ptr()) {
+            canvas.own(row, None);
+        } else {
+            continue;
+        }
+        framing_member(canvas, member);
+    }
+    canvas.clear_owner(None);
+    if !canvas.on_dc() || !labels {
+        return;
+    }
+    canvas.clear_owner(Some(c"framing-labels"));
+    for member in frame.members() {
+        let timber = member.timber;
+        if timber.label[0] != 0 && timber.span <= 0. && member.on_plan() {
+            member_label(canvas, member);
+        }
+    }
+    for roof in [true, false] {
+        for (note, ring) in frame.notes() {
+            if (note.group == FRAME_ROOF) != roof {
+                continue;
+            }
+            let arm = mul(note.u, note.length * 0.5);
+            let pos = canvas.frame_note(note, ring);
+            framing_arrow(
+                canvas,
+                sub(pos, arm),
+                add(pos, arm),
+                fixed_cstr(&note.label),
+                note.group,
+                rgb(6044188),
+            );
+        }
+    }
+}
+
+fn framing_plan<'a>(
+    canvas: &mut PlanCanvas<'a>,
+    source: FloorPlan<'a>,
+    assemble: impl FnOnce() -> (FrameParts<'a>, Option<FrameProxy<'a>>),
+) {
+    let plan = source.stored.view();
+    let labels = layer_visible(plan, c"framing-labels", false);
+    let framing = layer_visible(plan, c"framing", false);
+    if framing || labels || plan.field(c"framingMembers").count() != 0 {
+        let (frame, selected) = assemble();
+        drawn_members(canvas, source, &frame, selected, labels);
+    }
+    let defaults = JoistDefaults::read(plan, source.level_index);
+    let level = source.level().id();
+    for row in source.stored.rows(c"framingLines") {
+        let line = row.view();
+        if !line.is(c"levelId", level) || !row.visible(framing_layer_for(line)) {
             continue;
         }
         let symbol = FrameSymbol::read(line.text(c"kind"), line, defaults);
-        owner(d, line.as_ptr().cast_mut());
-        frame_line_plan(d, symbol, line.point(c"a"), line.point(c"b"), show);
+        canvas.own(row, None);
+        frame_line_plan(
+            canvas,
+            symbol,
+            line.point(c"a"),
+            line.point(c"b"),
+            labels || !framing,
+        );
     }
-    owner(d, null_mut::<Json>());
+    canvas.clear_owner(None);
 }
 
 unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
@@ -9799,9 +9809,15 @@ unsafe fn draw_all(draw: &mut Draw) {
         if canvas.on_dc() && canvas.has_roof() {
             roof_labels(&mut canvas, stored, level);
         }
+        // SAFETY: assembly borrows the pinned scene and plan. The editor
+        // retains its selected framing proxy through hit consumption.
+        framing_plan(&mut canvas, source, || unsafe {
+            (
+                FrameParts::for_level(drawing, level),
+                FrameProxy::selected(),
+            )
+        });
     }
-    // SAFETY: the frame cache and all active row identities outlive the pass.
-    unsafe { framing_plan(draw) };
     draw.collect = false;
     draw.obstacles = Vec::new();
     draw.has_roof = false;
@@ -12294,7 +12310,13 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
     {
         let point = snap_position(app().mouse.get(), false, keydown(17), keydown(83), false);
         d.selected = true;
-        frame_line_plan(&raw mut d, FrameSymbol::Reference, point, point, true);
+        frame_line_plan(
+            &mut PlanCanvas::bind(&mut d),
+            FrameSymbol::Reference,
+            point,
+            point,
+            true,
+        );
         d.selected = false;
     } else if app().variant.get() == WALL_REGION
         && app().edit_mode.get() == 0
@@ -12938,7 +12960,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 let defaults = JoistDefaults::read(PlanRef::from_raw(plan()), app().level.get());
                 let symbol = FrameSymbol::read(kind, PlanRef::empty(), defaults);
                 d.selected = true;
-                frame_line_plan(&raw mut d, symbol, a, b, true);
+                frame_line_plan(&mut PlanCanvas::bind(&mut d), symbol, a, b, true);
                 d.selected = false;
             } else if dist(a, b) > 0.01f64 {
                 let width = if app().variant.get() == FRAME_BEAM {
@@ -13696,7 +13718,7 @@ mod path_tests {
         assert!(d.obstacle_span(50, 10).is_empty());
         // The wall box at x = 0 never blocks a label.
         d.note_budget = 10;
-        assert!(unsafe { note_clear(&raw mut d, label(0.5, false)) });
+        assert!(note_clear(&mut d, label(0.5, false)));
         assert_eq!(d.note_budget, 0);
         let (boxes, budget) = d.obstacle_budget();
         let mut more = 5;

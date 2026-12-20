@@ -1205,10 +1205,11 @@ fn live_in_plan(plan: PlanRef<'_>, group: i32, parent: PlanRef<'_>) -> bool {
 
 impl<'a> FrameParts<'a> {
     /// # Safety
-    /// The build requirements apply. The optional level ID must be terminated.
-    pub(crate) unsafe fn for_level(plan: PlanRef<'a>, level: *mut i8) -> Self {
-        let name = (!level.is_null()).then(|| unsafe { CStr::from_ptr(level) });
-        unsafe { Self::build(plan, FRAME_EVERY as u32, false, name) }
+    /// The drawing and current scene must stay available for frame assembly.
+    pub(crate) unsafe fn for_level(plan: PlanRef<'a>, level: &CStr) -> Self {
+        // SAFETY: assembly reads the level ID synchronously. Members only
+        // retain links into the plan or static stock tables.
+        unsafe { Self::build(plan, FRAME_EVERY as u32, false, Some(level)) }
     }
 
     pub(crate) fn timbers(&self) -> &[Timber] {
@@ -4370,7 +4371,8 @@ pub unsafe extern "C" fn pick_frame_member(pos: V, fallback: *mut Json) -> *mut 
         return fallback;
     }
     let record = {
-        let f = unsafe { FrameParts::for_level(drawing, level_id()) };
+        let level = drawing.field(c"levels").at(app().level.get());
+        let f = unsafe { FrameParts::for_level(drawing, level.id()) };
         nearest_member(&f, drawing, pos, tool_zoom())
     };
     record.map_or(fallback, |r| unsafe { install_preview(r) })
