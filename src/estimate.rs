@@ -47,79 +47,107 @@ unsafe fn prefix(s: *mut i8, key: *mut i8) -> bool {
     !s.is_null() && !key.is_null() && code_prefix(CStr::from_ptr(s), CStr::from_ptr(key))
 }
 
-unsafe fn word(mut s: *mut i8, key: *mut i8) -> bool {
-    let n: usize = strlen(key);
-    while (*s) != 0 {
-        while (*s as i32) != 0 && isalnum((*s as u8) as i32) == 0 {
-            s = s.add(1);
-        }
-        if _strnicmp(s, key, n) == 0 {
-            let mut end: *mut i8 = s.offset(n as isize);
-            if (*end as i32) == 115 {
-                end = end.add(1);
-            }
-            if isalnum((*end as u8) as i32) == 0 {
+/// Match at ASCII word starts, including multi-word keywords and the
+/// optional lower-case plural suffix used by the built-in price list.
+fn price_word(text: &CStr, key: &CStr) -> bool {
+    let mut rest = text.to_bytes();
+    let key = key.to_bytes();
+    while !rest.is_empty() {
+        let start = rest
+            .iter()
+            .position(u8::is_ascii_alphanumeric)
+            .unwrap_or(rest.len());
+        rest = &rest[start..];
+        let Some((word, end)) = rest.split_at_checked(key.len()) else {
+            return false;
+        };
+        if word.eq_ignore_ascii_case(key) {
+            let end = end.strip_prefix(b"s").unwrap_or(end);
+            if !end.first().is_some_and(u8::is_ascii_alphanumeric) {
                 return true;
             }
         }
-        while isalnum((*s as u8) as i32) != 0 {
-            s = s.add(1);
-        }
+        let next = rest
+            .iter()
+            .position(|b| !b.is_ascii_alphanumeric())
+            .unwrap_or(rest.len());
+        rest = &rest[next..];
     }
-    return false;
+    false
 }
 
-unsafe fn lookup(list: *mut Json, code: *mut i8, unit: *mut i8, item: *mut i8) -> *mut Json {
-    let mut best: *mut Json = null_mut::<Json>();
-    let mut score: usize = 0usize;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(list) {
-            {
-                let a: *mut Json = at(list, i);
-                let k: *mut i8 = if !unit.is_null() {
-                    text(a, c"code".as_ptr().cast_mut())
-                } else {
-                    (*a).key
-                };
-                if k.is_null() || (!unit.is_null() && !is(a, c"unit".as_ptr().cast_mut(), unit)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if _stricmp(k, code) == 0 {
-                    return a;
-                }
-                let mut rank: usize = 0usize;
-                if prefix(code, k) {
-                    rank = 100000usize + strlen(k);
-                } else if !unit.is_null() && score < 100000usize {
-                    let words: *mut Json = get(a, c"keywords".as_ptr().cast_mut());
-                    {
-                        let mut j: i32 = 0;
-                        'cycle2: while j < count(words) {
-                            {
-                                let kw: *mut i8 = str(at(words, j));
-                                if !word(code, kw) && !word(item, kw) {
-                                    rank = 0usize;
-                                    break 'cycle2;
-                                }
-                                rank += 1000usize + strlen(kw);
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                if rank > score {
-                    best = a;
-                    score = rank;
-                }
+/// Exact codes win immediately. Prefer a specific prefix, then all
+/// matching keywords in catalog order. Local price books have no unit
+/// filter or keywords and use the property name as the code.
+fn lookup_price<'a>(
+    list: PlanRef<'a>,
+    code: &CStr,
+    description: Option<(&CStr, &CStr)>,
+) -> PlanRef<'a> {
+    let mut best = PlanRef::empty();
+    let mut score = 0usize;
+    for entry in list.children() {
+        let key = if let Some((unit, _)) = description {
+            if !entry.is(c"unit", unit) {
+                continue;
             }
-            i += 1;
+            entry.text(c"code")
+        } else {
+            let Some(key) = entry.key() else {
+                continue;
+            };
+            key
+        };
+        if key.to_bytes().eq_ignore_ascii_case(code.to_bytes()) {
+            return entry;
+        }
+        let mut rank = 0;
+        if code_prefix(code, key) {
+            rank = 100_000 + key.to_bytes().len();
+        } else if let Some((_, item)) = description.filter(|_| score < 100_000) {
+            for word in entry.field(c"keywords").children() {
+                let text = word.as_text();
+                if !price_word(code, text) && !price_word(item, text) {
+                    rank = 0;
+                    break;
+                }
+                rank += 1000 + text.to_bytes().len();
+            }
+        }
+        if rank > score {
+            best = entry;
+            score = rank;
         }
     }
-    return best;
+    best
+}
+
+struct PriceMatch<'a> {
+    rate: PlanRef<'a>,
+    exact: PlanRef<'a>,
+}
+
+impl<'a> PriceMatch<'a> {
+    fn find(book: PlanRef<'a>, row: PlanRef<'_>) -> Self {
+        let code = row.text(c"code");
+        let exact = book.field(code);
+        if exact.is_null() && row.has(c"legacyCode") {
+            let mut old = book.field(row.text(c"legacyCode"));
+            if old.is_null() && row.has(c"olderCode") {
+                old = book.field(row.text(c"olderCode"));
+            }
+            if !old.is_null() {
+                return Self {
+                    rate: old,
+                    exact: old,
+                };
+            }
+        }
+        Self {
+            rate: lookup_price(book, code, None),
+            exact,
+        }
+    }
 }
 
 /// # Safety
@@ -4340,387 +4368,197 @@ fn category_index(name: &CStr) -> usize {
         .unwrap_or(CATEGORIES.len() - 1)
 }
 
-unsafe fn classify_line(r: *mut Json) {
-    let s: *mut i8 = text(r, c"category".as_ptr().cast_mut());
-    let code: *mut i8 = text(r, c"code".as_ptr().cast_mut());
-    // SAFETY: `text` returns a terminated string, never null.
-    let mut mapped: *mut i8 = CATEGORIES[category_index(CStr::from_ptr(s))]
-        .as_ptr()
-        .cast_mut();
-    let mut aliases: [[*mut i8; 2]; 20] = [
-        [
-            c"Appliances".as_ptr().cast_mut(),
-            c"Appliance".as_ptr().cast_mut(),
-        ],
-        [
-            c"Lighting".as_ptr().cast_mut(),
-            c"Electrical".as_ptr().cast_mut(),
-        ],
-        [
-            c"Plumbing".as_ptr().cast_mut(),
-            c"Fixtures".as_ptr().cast_mut(),
-        ],
-        [c"HVAC".as_ptr().cast_mut(), c"Fixtures".as_ptr().cast_mut()],
-        [
-            c"Mechanical".as_ptr().cast_mut(),
-            c"Fixtures".as_ptr().cast_mut(),
-        ],
-        [
-            c"Fireplaces".as_ptr().cast_mut(),
-            c"Fixtures".as_ptr().cast_mut(),
-        ],
-        [
-            c"Drywall".as_ptr().cast_mut(),
-            c"Wallboard".as_ptr().cast_mut(),
-        ],
-        [
-            c"Structure".as_ptr().cast_mut(),
-            c"Framing".as_ptr().cast_mut(),
-        ],
-        [
-            c"Stairs".as_ptr().cast_mut(),
-            c"Framing".as_ptr().cast_mut(),
-        ],
-        [
-            c"Railings".as_ptr().cast_mut(),
-            c"Framing".as_ptr().cast_mut(),
-        ],
-        [
-            c"Sheathing".as_ptr().cast_mut(),
-            c"Siding".as_ptr().cast_mut(),
-        ],
-        [
-            c"Countertops".as_ptr().cast_mut(),
-            c"Cabinets".as_ptr().cast_mut(),
-        ],
-        [
-            c"Decor".as_ptr().cast_mut(),
-            c"Furniture".as_ptr().cast_mut(),
-        ],
-        [
-            c"Outdoor".as_ptr().cast_mut(),
-            c"Furniture".as_ptr().cast_mut(),
-        ],
-        [
-            c"Decks".as_ptr().cast_mut(),
-            c"Decks-Walks".as_ptr().cast_mut(),
-        ],
-        [
-            c"Decking".as_ptr().cast_mut(),
-            c"Decks-Walks".as_ptr().cast_mut(),
-        ],
-        [
-            c"Site".as_ptr().cast_mut(),
-            c"Landscaping".as_ptr().cast_mut(),
-        ],
-        [
-            c"Plants".as_ptr().cast_mut(),
-            c"Landscaping".as_ptr().cast_mut(),
-        ],
-        [
-            c"Moldings".as_ptr().cast_mut(),
-            c"Interior Trim".as_ptr().cast_mut(),
-        ],
-        [
-            c"Trim".as_ptr().cast_mut(),
-            c"Interior Trim".as_ptr().cast_mut(),
-        ],
+fn mapped_category(category: &CStr, code: &CStr) -> &'static CStr {
+    const ALIASES: [(&CStr, &CStr); 20] = [
+        (c"Appliances", c"Appliance"),
+        (c"Lighting", c"Electrical"),
+        (c"Plumbing", c"Fixtures"),
+        (c"HVAC", c"Fixtures"),
+        (c"Mechanical", c"Fixtures"),
+        (c"Fireplaces", c"Fixtures"),
+        (c"Drywall", c"Wallboard"),
+        (c"Structure", c"Framing"),
+        (c"Stairs", c"Framing"),
+        (c"Railings", c"Framing"),
+        (c"Sheathing", c"Siding"),
+        (c"Countertops", c"Cabinets"),
+        (c"Decor", c"Furniture"),
+        (c"Outdoor", c"Furniture"),
+        (c"Decks", c"Decks-Walks"),
+        (c"Decking", c"Decks-Walks"),
+        (c"Site", c"Landscaping"),
+        (c"Plants", c"Landscaping"),
+        (c"Moldings", c"Interior Trim"),
+        (c"Trim", c"Interior Trim"),
     ];
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[[*mut i8; 2]; 20]>() / size_of::<[*mut i8; 2]>()) as i32)) {
-            if _stricmp(
-                s,
-                *((&raw mut aliases as *mut [*mut i8; 2]).offset(k as isize) as *mut *mut i8)
-                    .offset(0isize),
-            ) == 0
-            {
-                mapped = *((&raw mut aliases as *mut [*mut i8; 2]).offset(k as isize)
-                    as *mut *mut i8)
-                    .offset(1isize);
-            }
-            k += 1;
-        }
-    }
-    if strcmp(s, c"Framing".as_ptr().cast_mut()) == 0
-        && !prefix(code, c"joist-pt".as_ptr().cast_mut())
-    {
-        let mut floor_codes: [*mut i8; 5] = [
-            c"joist".as_ptr().cast_mut(),
-            c"cj".as_ptr().cast_mut(),
-            c"fhdr".as_ptr().cast_mut(),
-            c"rim".as_ptr().cast_mut(),
-            c"block".as_ptr().cast_mut(),
-        ];
-        let mut roof_codes: [*mut i8; 7] = [
-            c"truss".as_ptr().cast_mut(),
-            c"rafter".as_ptr().cast_mut(),
-            c"ridge".as_ptr().cast_mut(),
-            c"hip".as_ptr().cast_mut(),
-            c"valley".as_ptr().cast_mut(),
-            c"ctie".as_ptr().cast_mut(),
-            c"subfascia".as_ptr().cast_mut(),
-        ];
+    if category == c"Framing" && !code_prefix(code, c"joist-pt") {
+        if [c"joist", c"cj", c"fhdr", c"rim", c"block"]
+            .iter()
+            .any(|key| code_prefix(code, key))
         {
-            let mut k: i32 = 0;
-            while (k < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-                if prefix(code, floor_codes[k as usize]) {
-                    mapped = c"Subfloor".as_ptr().cast_mut();
-                }
-                k += 1;
-            }
+            return c"Subfloor";
         }
+        if [
+            c"truss",
+            c"rafter",
+            c"ridge",
+            c"hip",
+            c"valley",
+            c"ctie",
+            c"subfascia",
+        ]
+        .iter()
+        .any(|key| code_prefix(code, key))
         {
-            let mut k: i32 = 0;
-            while (k < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-                if prefix(code, roof_codes[k as usize]) {
-                    mapped = c"Roofing".as_ptr().cast_mut();
-                }
-                k += 1;
-            }
+            return c"Roofing";
         }
     }
-    if !(strcmp(s, mapped) == 0) {
-        setstr(r, c"subcategory".as_ptr().cast_mut(), s);
-        setstr(r, c"category".as_ptr().cast_mut(), mapped);
+    for (name, mapped) in ALIASES {
+        if name.to_bytes().eq_ignore_ascii_case(category.to_bytes()) {
+            return mapped;
+        }
     }
+    CATEGORIES[category_index(category)]
 }
 
-unsafe fn price_line(p: *mut Json, r: *mut Json, catalog: bool) {
-    let s: *mut Json = (if (catalog as i32) != 0 {
-        null_mut::<Json>()
-    } else {
-        get(p, c"estimateSettings".as_ptr().cast_mut())
-    });
-    let costs: *mut Json = (if (catalog as i32) != 0 {
-        null_mut::<Json>()
-    } else {
-        get(p, c"costs".as_ptr().cast_mut())
-    });
-    let master: *mut Json = (if (catalog as i32) != 0 {
-        null_mut::<Json>()
-    } else {
-        get(
-            app().prefs.get(),
-            c"estimatingMasterList".as_ptr().cast_mut(),
-        )
-    });
-    let code: *mut i8 = text(r, c"code".as_ptr().cast_mut());
-    let unit: *mut i8 = text(r, c"unit".as_ptr().cast_mut());
-    let manual: bool =
-        (get(r, c"manualIndex".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
-    let mut entry: *mut Json = (if (manual as i32) != 0 {
-        null_mut::<Json>()
-    } else {
-        lookup(costs, code, null_mut::<i8>(), null_mut::<i8>())
-    });
-    let mut exact: *mut Json = (if (manual as i32) != 0 {
-        null_mut::<Json>()
-    } else {
-        get(costs, code)
-    });
-    if exact.is_null() && !manual && !get(r, c"legacyCode".as_ptr().cast_mut()).is_null() {
-        let mut legacy: *mut Json = get(costs, text(r, c"legacyCode".as_ptr().cast_mut()));
-        if legacy.is_null() && !get(r, c"olderCode".as_ptr().cast_mut()).is_null() {
-            legacy = get(costs, text(r, c"olderCode".as_ptr().cast_mut()));
-        }
-        if !legacy.is_null() {
-            entry = {
-                let value = legacy;
-                exact = value;
-                value
-            };
-        }
-    }
-    let mut shared: *mut Json = (if (manual as i32) != 0 {
-        null_mut::<Json>()
-    } else {
-        lookup(master, code, null_mut::<i8>(), null_mut::<i8>())
-    });
-    let mut shared_exact: *mut Json = (if (manual as i32) != 0 {
-        null_mut::<Json>()
-    } else {
-        get(master, code)
-    });
-    if shared_exact.is_null() && !manual && !get(r, c"legacyCode".as_ptr().cast_mut()).is_null() {
-        let mut old: *mut Json = get(master, text(r, c"legacyCode".as_ptr().cast_mut()));
-        if old.is_null() && !get(r, c"olderCode".as_ptr().cast_mut()).is_null() {
-            old = get(master, text(r, c"olderCode".as_ptr().cast_mut()));
-        }
-        if !old.is_null() {
-            shared = {
-                let value = old;
-                shared_exact = value;
-                value
-            };
-        }
-    }
-    let base: *mut Json = (if (manual as i32) != 0 {
-        null_mut::<Json>()
-    } else {
-        lookup(
-            get(scene_library().data, c"prices".as_ptr().cast_mut()),
-            code,
-            unit,
-            text(r, c"description".as_ptr().cast_mut()),
-        )
-    });
-    let mut fields: [*mut i8; 5] = [
-        c"unitCost".as_ptr().cast_mut(),
-        c"labor".as_ptr().cast_mut(),
-        c"equipment".as_ptr().cast_mut(),
-        c"markup".as_ptr().cast_mut(),
-        c"waste".as_ptr().cast_mut(),
-    ];
-    let source: *mut i8 = (if (manual as i32) != 0 {
-        c"Manual".as_ptr().cast_mut()
-    } else {
-        (if (fpclassify(
-            2,
-            1,
-            -1i32,
-            -2i32,
-            0,
-            number(entry, c"unitCost".as_ptr().cast_mut(), f32::NAN as f64) as f64,
-        ) <= 0)
-        {
-            c"Plan".as_ptr().cast_mut()
-        } else {
-            (if (fpclassify(
-                2,
-                1,
-                -1i32,
-                -2i32,
-                0,
-                number(shared, c"unitCost".as_ptr().cast_mut(), f32::NAN as f64) as f64,
-            ) <= 0)
-            {
-                c"Master".as_ptr().cast_mut()
+struct PriceBooks<'a> {
+    settings: PlanRef<'a>,
+    local: PlanRef<'a>,
+    master: PlanRef<'a>,
+    built_in: PlanRef<'a>,
+    manual: PlanRef<'a>,
+}
+
+impl<'a> PriceBooks<'a> {
+    fn new(
+        drawing: PlanRef<'a>,
+        library: PlanRef<'a>,
+        preferences: PlanRef<'a>,
+        catalog: bool,
+    ) -> Self {
+        let drawing = if catalog { PlanRef::empty() } else { drawing };
+        Self {
+            settings: drawing.field(c"estimateSettings"),
+            local: drawing.field(c"costs"),
+            master: if catalog {
+                PlanRef::empty()
             } else {
-                (if (fpclassify(
-                    2,
-                    1,
-                    -1i32,
-                    -2i32,
-                    0,
-                    number(r, c"unitCost".as_ptr().cast_mut(), f32::NAN as f64) as f64,
-                ) <= 0)
-                {
-                    c"Item".as_ptr().cast_mut()
-                } else {
-                    (if !base.is_null() {
-                        c"Built-in".as_ptr().cast_mut()
-                    } else {
-                        c"Missing".as_ptr().cast_mut()
-                    })
-                })
-            })
-        })
-    });
-    setstr(r, c"source".as_ptr().cast_mut(), source);
-    if !entry.is_null() {
-        setstr(r, c"overrideKey".as_ptr().cast_mut(), (*entry).key);
+                preferences.field(c"estimatingMasterList")
+            },
+            built_in: library.field(c"prices"),
+            manual: drawing.field(c"materialsListRows"),
+        }
     }
-    if !shared.is_null() {
-        setstr(r, c"masterKey".as_ptr().cast_mut(), (*shared).key);
-    }
-    if !manual {
-        classify_line(r);
-    }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let k: *mut i8 = fields[i as usize];
-                let initial: f64 = if i == 3 {
-                    estimate_setting(
-                        PlanRef::from_raw(s),
-                        c"markup",
-                        0.0f64,
-                        -100i32 as f64,
-                        1000.0f64,
-                    )
-                } else {
-                    num(base, k)
-                };
-                let n: f64 = number(entry, k, number(shared, k, number(r, k, initial)));
-                setnum(r, k, n);
+
+    fn price(&self, mut row: PlanEdit<'_>) {
+        let item = row.view();
+        let manual = item.has(c"manualIndex");
+        let code = item.text(c"code");
+        let unit = item.text(c"unit");
+        let pieces = unit == c"ea";
+        let local = PriceMatch::find(if manual { PlanRef::empty() } else { self.local }, item);
+        let shared = PriceMatch::find(
+            if manual {
+                PlanRef::empty()
+            } else {
+                self.master
+            },
+            item,
+        );
+        let base = if manual {
+            PlanRef::empty()
+        } else {
+            lookup_price(self.built_in, code, Some((unit, item.text(c"description"))))
+        };
+        let priced = |entry: PlanRef<'_>| entry.number(c"unitCost", f64::NAN).is_finite();
+        let source = if manual {
+            c"Manual"
+        } else if priced(local.rate) {
+            c"Plan"
+        } else if priced(shared.rate) {
+            c"Master"
+        } else if priced(item) {
+            c"Item"
+        } else if !base.is_null() {
+            c"Built-in"
+        } else {
+            c"Missing"
+        };
+        row.set_text(c"source", source);
+        if let Some(key) = local.rate.key() {
+            row.set_text(c"overrideKey", key);
+        }
+        if let Some(key) = shared.rate.key() {
+            row.set_text(c"masterKey", key);
+        }
+        if !manual {
+            let category = row.view().text(c"category");
+            let mapped = mapped_category(category, row.view().text(c"code"));
+            if category != mapped {
+                let original = category.to_owned();
+                row.set_text(c"subcategory", &original);
+                row.set_text(c"category", mapped);
             }
-            i += 1;
         }
-    }
-    if strcmp(source, c"Missing".as_ptr().cast_mut()) == 0
-        || ((manual as i32) != 0
-            && get(
-                at(
-                    get(p, c"materialsListRows".as_ptr().cast_mut()),
-                    num(r, c"manualIndex".as_ptr().cast_mut()) as i32,
-                ),
-                c"unitCost".as_ptr().cast_mut(),
-            )
-            .is_null())
-    {
-        setbool(r, c"missing".as_ptr().cast_mut(), true);
-    }
-    let mut qty: f64 = num(r, c"qty".as_ptr().cast_mut());
-    let mut extra: f64 = if (manual as i32) != 0 {
-        num(r, c"extra".as_ptr().cast_mut())
-    } else {
-        ((qty * num(r, c"waste".as_ptr().cast_mut())) / 100.0f64)
-    };
-    if !manual && strcmp(unit, c"ea".as_ptr().cast_mut()) == 0 {
-        qty = ceil(qty - 1e-06f64);
-        extra = ceil(extra - 1e-06f64);
-    }
-    if !get(exact, c"extra".as_ptr().cast_mut()).is_null() {
-        extra = fmax(0.0f64, number(exact, c"extra".as_ptr().cast_mut(), extra));
-        if strcmp(unit, c"ea".as_ptr().cast_mut()) == 0 {
-            extra = round(extra);
+        for key in [c"unitCost", c"labor", c"equipment", c"markup", c"waste"] {
+            let initial = if key == c"markup" {
+                estimate_setting(self.settings, key, 0., -100., 1000.)
+            } else {
+                base.num(key)
+            };
+            let fallback = row.view().number(key, initial);
+            let value = local.rate.number(key, shared.rate.number(key, fallback));
+            row.set_number(key, value);
         }
-    }
-    setnum(r, c"qty".as_ptr().cast_mut(), qty);
-    setnum(r, c"extra".as_ptr().cast_mut(), extra);
-    let mut keys: [*mut i8; 9] = [
-        c"descriptionEdit".as_ptr().cast_mut(),
-        c"category".as_ptr().cast_mut(),
-        c"subcategory".as_ptr().cast_mut(),
-        c"label".as_ptr().cast_mut(),
-        c"supplier".as_ptr().cast_mut(),
-        c"manufacturer".as_ptr().cast_mut(),
-        c"sku".as_ptr().cast_mut(),
-        c"size".as_ptr().cast_mut(),
-        c"notes".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let k: *mut i8 = keys[i as usize];
-                let v: *mut i8 = value(
-                    exact,
-                    k,
-                    if i >= 4 {
-                        text(shared_exact, k)
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                );
-                if (*v) != 0 {
-                    setstr(
-                        r,
-                        if i != 0 {
-                            k
-                        } else {
-                            c"description".as_ptr().cast_mut()
-                        },
-                        v,
-                    );
-                }
+        if source == c"Missing"
+            || (manual
+                && !self
+                    .manual
+                    .at(row.view().num(c"manualIndex") as i32)
+                    .has(c"unitCost"))
+        {
+            row.set_flag(c"missing", true);
+        }
+        let mut qty = row.view().num(c"qty");
+        let mut extra = if manual {
+            row.view().num(c"extra")
+        } else {
+            qty * row.view().num(c"waste") / 100.
+        };
+        if !manual && pieces {
+            qty = (qty - 1e-6).ceil();
+            extra = (extra - 1e-6).ceil();
+        }
+        if local.exact.has(c"extra") {
+            extra = local.exact.number(c"extra", extra).max(0.);
+            if pieces {
+                extra = extra.round();
             }
-            i += 1;
         }
+        row.set_number(c"qty", qty);
+        row.set_number(c"extra", extra);
+        for (i, key) in [
+            c"descriptionEdit",
+            c"category",
+            c"subcategory",
+            c"label",
+            c"supplier",
+            c"manufacturer",
+            c"sku",
+            c"size",
+            c"notes",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fallback = if i >= 4 { shared.exact.text(key) } else { c"" };
+            let value = cost_text(local.exact, key, fallback);
+            if !value.is_empty() {
+                row.set_text(if i == 0 { c"description" } else { key }, value);
+            }
+        }
+        price_row(&mut row);
     }
-    line_amounts(r);
 }
 
 pub(crate) fn summarize(report: &mut PlanEdit<'_>, tax: f64) {
@@ -6110,14 +5948,18 @@ unsafe fn calculate(
     if rows.view().count() >= REPORT_LIMIT {
         report.set_flag(c"limited", true);
     }
+    // SAFETY: the editor holds preferences stable through pricing.
+    let prefs = if catalog {
+        PlanRef::empty()
+    } else {
+        unsafe { PlanRef::from_raw(app().prefs.get()) }
+    };
+    let prices = PriceBooks::new(drawing, library, prefs, catalog);
     let mut rows = report.field(c"rows");
     for index in 0..rows.view().count() {
         let mut row = rows.at(index);
         label_floor(row.reborrow(), levels, floor);
-        // SAFETY: only this report row is changed while reading prices.
-        unsafe {
-            price_line(drawing.as_ptr().cast_mut(), row.as_mut_ptr(), catalog);
-        }
+        prices.price(row);
     }
     rows.sort_rows(category_order);
     summarize(&mut report, tax_rate(drawing));
@@ -7027,6 +6869,44 @@ mod order_tests {
 
     fn tree(input: &str) -> json::Owned {
         json::Owned::from_bytes(input.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn price_words_observe_boundaries_plural_suffixes_and_unit_filters() {
+        assert!(price_word(c"2x4 stud nails", c"Stud nail"));
+        assert!(!price_word(c"nailS", c"nail"));
+        assert!(!price_word(c"handrail", c"rail"));
+        assert!(!price_word(c"railings", c"rail"));
+        assert!(!price_word(c"123...", c"12"));
+        assert!(!price_word(c"r", c"rail"));
+        let book = tree(
+            r#"[{"code":"roof","unit":"ea"},{"code":"other","unit":"lf","keywords":["metal"]},
+            {"code":"best","unit":"lf","keywords":["metal","nail"]},{"code":"roof","unit":"lf"}]"#,
+        );
+        let lookup =
+            |key| lookup_price(book.view(), key, Some((c"lf", c"Metal nails"))).text(c"code");
+        assert_eq!(lookup(c"roof-1"), c"roof");
+        assert_eq!(lookup(c"roofing"), c"best");
+    }
+
+    #[test]
+    fn older_price_keys_override_prefix_rates_and_keep_exact_extra() {
+        let drawing = tree(
+            r#"{"costs":{"joist":{"unitCost":2},"old":{"unitCost":4,"extra":2.5,"descriptionEdit":"Beam"}}}"#,
+        );
+        let prefs =
+            tree(r#"{"estimatingMasterList":{"old":{"unitCost":12,"supplier":"Mill","labor":1}}}"#);
+        let mut row = tree(
+            r#"{"category":"Framing","code":"joist/24","legacyCode":"missing","olderCode":"old","unit":"ea","qty":3.7}"#,
+        );
+        PriceBooks::new(drawing.view(), PlanRef::empty(), prefs.view(), false).price(row.edit());
+        let price = row.view();
+        assert!(price.is(c"source", c"Plan") && price.is(c"category", c"Subfloor"));
+        assert!(price.is(c"description", c"Beam") && price.is(c"supplier", c"Mill"));
+        assert_eq!(price.num(c"qty"), 4.);
+        assert_eq!(price.num(c"extra"), 3.);
+        assert_eq!(price.num(c"subtotal"), 35.);
+        assert_eq!(mapped_category(c"Framing", c"joist-pt/24"), c"Framing");
     }
 
     #[test]
