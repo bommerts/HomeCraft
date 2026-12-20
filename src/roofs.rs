@@ -1,4 +1,5 @@
 use crate::*;
+use std::collections::HashMap;
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
 struct Border {
@@ -11,6 +12,8 @@ struct Border {
     pub used: bool,
     pub line_depth: f64,
     pub bearing: f64,
+    thickness: f64,
+    forward: bool,
 }
 /* Most edges one boundary holds. */
 const BOUNDARY_LIMIT: usize = 1024;
@@ -105,114 +108,121 @@ fn next_loop(set: &mut Boundary, start: i32, out: &mut [Border]) -> i32 {
     }
 }
 
-unsafe fn covered_room(p: *mut Json, f: *mut Faces, i: i32, upper: bool) -> bool {
-    if i < 0 {
-        return false;
-    }
-    let tag: *mut Json = (*(*f).room.offset(i as isize)).tag;
-    return (upper as i32) != 0
-        || (option(
-            tag,
-            c"roofOver".as_ptr().cast_mut(),
-            !(strcmp(
-                room_kind(scene_library(), p, tag),
-                c"exterior".as_ptr().cast_mut(),
-            ) == 0),
-        ) as i32)
-            != 0;
+// Resolve graph identities against this drawing before reading a tag or wall.
+// A face can survive a wall replacement between editor events.
+fn plan_borders(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    graph: FaceView<'_>,
+    upper: bool,
+) -> Vec<Border> {
+    let profiles = RoomProfiles::new(library, library, drawing);
+    let tags: HashMap<_, _> = drawing
+        .field(c"roomTags")
+        .children()
+        .map(|tag| (tag.as_ptr().cast_mut(), tag))
+        .collect();
+    let covered: Vec<bool> = graph
+        .rooms()
+        .iter()
+        .map(|room| {
+            let tag = tags.get(&room.tag).copied().unwrap_or_else(PlanRef::empty);
+            upper || tag.option(c"roofOver", profiles.kind(tag) != c"exterior")
+        })
+        .collect();
+    let inside = |index: i32| covered.get(index as usize).copied().unwrap_or(false);
+    let walls: HashMap<_, _> = drawing
+        .field(c"walls")
+        .children()
+        .map(|wall| (wall.as_ptr().cast_mut(), wall))
+        .collect();
+    graph
+        .edges()
+        .iter()
+        .filter_map(|edge| {
+            let left = inside(edge.left);
+            if left == inside(edge.right) {
+                return None;
+            }
+            let wall = *walls.get(&edge.wall)?;
+            let (a, b) = if left {
+                (edge.a, edge.b)
+            } else {
+                (edge.b, edge.a)
+            };
+            // Bearing is sampled at the original wall cut, before reversing the edge.
+            let h = wall_height_at(wall, dist(wall.point(c"a"), edge.a));
+            Some(Border {
+                a,
+                b,
+                wall: edge.wall,
+                upper,
+                bearing: round(h * 1000.) / 1000.,
+                forward: dot(unit(sub(b, a)), wall.direction()) > 0.,
+                thickness: wall.num(c"thickness"),
+                ..Border::default()
+            })
+        })
+        .collect()
 }
 
-unsafe fn border_corner(prev: Border, cur: Border) -> V {
-    let d: V = edge_dir(prev);
-    let e: V = edge_dir(cur);
-    let a: V = sub(
-        prev.b,
-        mul(
-            perp(d),
-            num(prev.wall, c"thickness".as_ptr().cast_mut()) * 0.5f64,
-        ),
-    );
-    let b: V = sub(
-        cur.a,
-        mul(
-            perp(e),
-            num(cur.wall, c"thickness".as_ptr().cast_mut()) * 0.5f64,
-        ),
-    );
+fn border_corner(prev: Border, cur: Border) -> V {
+    let d = edge_dir(prev);
+    let e = edge_dir(cur);
+    let a = sub(prev.b, mul(perp(d), prev.thickness * 0.5));
+    let b = sub(cur.a, mul(perp(e), cur.thickness * 0.5));
     match line_cross(a, d, b, e) {
-        Some(out) if dist(out, b) < 1200.0f64 => out,
+        Some(out) if dist(out, b) < 1200. => out,
         _ => b,
     }
 }
 
-unsafe fn footprint_borders(
-    p: *mut Json,
-    level: *mut Json,
+fn footprint_borders(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    level: PlanRef<'_>,
     upper: bool,
     all: &mut Boundary,
 ) -> bool {
     if level.is_null() {
         return true;
     }
-    let mut f: Faces = detect(p, id(level));
-    if f.limited {
-        free_faces(&raw mut f);
+    let faces = DetectedFaces::new(drawing, level.id());
+    if faces.limited() {
         return false;
     }
     let mut raw = Boundary::new();
-    {
-        let mut i: i32 = 0;
-        while i < f.edges {
-            {
-                let e: Stretch = *f.edge.offset(i as isize);
-                let l: bool = covered_room(p, &raw mut f, e.left, upper);
-                let r: bool = covered_room(p, &raw mut f, e.right, upper);
-                if (l as i32) != (r as i32) {
-                    let h: f64 = wall_top(e.wall, dist(pt(e.wall, c"a".as_ptr().cast_mut()), e.a));
-                    add_edge(
-                        &mut raw,
-                        Border {
-                            a: if (l as i32) != 0 { e.a } else { e.b },
-                            b: if (l as i32) != 0 { e.b } else { e.a },
-                            wall: e.wall,
-                            upper: upper,
-                            bearing: round(h * 1000.0f64) / 1000.0f64,
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
-            i += 1;
+    for edge in plan_borders(library, drawing, FaceView::detected(&faces), upper) {
+        add_edge(&mut raw, edge);
+        if raw.overflow {
+            return false;
         }
     }
-    free_faces(&raw mut f);
-    let mut loop_: Vec<Border> = vec![Border::default(); ROOF_EDGES as usize];
-    let mut i: i32 = 0;
-    while i < raw.n {
+    let mut ring = vec![Border::default(); ROOF_EDGES as usize];
+    for i in 0..raw.n {
         if raw.edge[i as usize].used {
-            i += 1;
             continue;
         }
-        let n: i32 = next_loop(&mut raw, i, &mut loop_);
-        if n < 3 {
-            raw.overflow = true;
-            break;
+        let count = next_loop(&mut raw, i, &mut ring);
+        if count < 3 {
+            return false;
         }
-        let first: i32 = if dot(edge_dir(loop_[0]), vec(loop_[0].wall)) > 0.0f64 {
-            1
-        } else {
-            0
-        };
+        let n = count as usize;
+        let first = usize::from(ring[0].forward);
         for k in 0..n {
-            let j: i32 = (k + first) % n;
-            let mut e: Border = loop_[j as usize];
-            e.a = border_corner(loop_[((j + n - 1) % n) as usize], loop_[j as usize]);
-            e.b = border_corner(loop_[j as usize], loop_[((j + 1) % n) as usize]);
-            add_edge(all, e);
+            let j = (k + first) % n;
+            let e = ring[j];
+            add_edge(
+                all,
+                Border {
+                    a: border_corner(ring[(j + n - 1) % n], e),
+                    b: border_corner(e, ring[(j + 1) % n]),
+                    ..e
+                },
+            );
         }
-        i += 1;
     }
-    !raw.overflow && !all.overflow
+    !all.overflow
 }
 
 unsafe fn gable_bumps(p: *mut Json, level: *mut Json, all: &mut Boundary) {
@@ -2072,12 +2082,21 @@ unsafe fn build_level_roofs(
 ) -> bool {
     let mut all = Boundary::new();
     let mut result = Boundary::new();
-    let mut ok: bool = footprint_borders(p, l, false, &mut all);
-    if ok {
+
+    let mut ok = true;
+    {
+        // The graph is local and retired before any wall settings change.
+        let library = PlanRef::from_raw(scene_library().data);
+        let drawing = PlanRef::from_raw(p);
+        if !footprint_borders(library, drawing, PlanRef::from_raw(l), false, &mut all) {
+            return false;
+        }
         gable_bumps(p, l, &mut all);
-    }
-    if !ok || !footprint_borders(p, above, true, &mut all) || !difference(&all, &mut result) {
-        return false;
+        if !footprint_borders(library, drawing, PlanRef::from_raw(above), true, &mut all)
+            || !difference(&all, &mut result)
+        {
+            return false;
+        }
     }
     let s: *mut Json = settings(p);
     let mut rings: Vec<RegionRing> = Vec::new();
@@ -5607,183 +5626,148 @@ pub unsafe extern "C" fn roof_specification(mut o: *mut Json) -> bool {
 /* Use the same mitered footprint as the roof generator. Ceiling planes
 instead start on a room's inside face. */
 
-unsafe fn plan_border(i: i32, e: *mut Border) -> bool {
-    let s: Stretch = *app().faces.get().edge.offset(i as isize);
-    let left: bool = covered_room(plan(), app().faces.as_ptr(), s.left, false);
-    let right: bool = covered_room(plan(), app().faces.as_ptr(), s.right, false);
-    if (left as i32) == (right as i32) {
-        return false;
-    }
-    (*e) = Border {
-        a: if (left as i32) != 0 { s.a } else { s.b },
-        b: if (left as i32) != 0 { s.b } else { s.a },
-        wall: s.wall,
-        ..Default::default()
-    };
-    return true;
+struct PlanePick {
+    query: V,
+    corner: f64,
+    edge: f64,
+    point: Option<V>,
 }
 
-unsafe fn plane_pick(q: V, a: V, b: V, corner: *mut f64, edge: *mut f64, out: *mut V) {
-    let d: f64 = dist(q, a);
-    if d < (*corner) {
-        (*corner) = d;
-        (*out) = a;
-        (*edge) = 0.0f64;
-        return;
+impl PlanePick {
+    fn new(query: V, radius: f64) -> Self {
+        Self {
+            query,
+            corner: radius,
+            edge: radius * 0.8,
+            point: None,
+        }
     }
-    if (*edge) == 0.0 {
-        return;
+
+    fn consider(&mut self, a: V, b: V) {
+        let d = dist(self.query, a);
+        if d < self.corner {
+            self.corner = d;
+            self.edge = 0.;
+            self.point = Some(a);
+        } else if self.edge != 0. {
+            let t = dist(self.query, closest(self.query, a, b));
+            if t < self.edge {
+                let dir = unit(sub(b, a));
+                let step = clamp(round(dot(sub(self.query, a), dir)), 0., dist(a, b));
+                self.point = Some(add(a, mul(dir, step)));
+                self.edge = t;
+            }
+        }
     }
-    let t: f64 = dist(q, closest(q, a, b));
-    if t < (*edge) {
-        let dir: V = unit(sub(b, a));
-        (*out) = add(
-            a,
-            mul(dir, clamp(round(dot(sub(q, a), dir)), 0.0f64, dist(a, b))),
-        );
-        (*edge) = t;
+
+    fn ceiling(mut self, graph: FaceView<'_>) -> Option<V> {
+        for i in 0..graph.rooms().len() {
+            let corners = graph.corners(i as i32);
+            for (&a, &b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+                self.consider(a, b);
+            }
+        }
+        self.point
+    }
+    fn roof(mut self, borders: &[Border]) -> Option<V> {
+        let radius = self.corner;
+        for (i, &edge) in borders.iter().enumerate() {
+            let offset = mul(perp(edge_dir(edge)), edge.thickness * -0.5);
+            let mut x = add(edge.a, offset);
+            let mut y = add(edge.b, offset);
+            if dist(self.query, closest(self.query, x, y)) > radius + edge.thickness * 3. {
+                continue;
+            }
+            for (j, &other) in borders.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                if dist(other.b, edge.a) < 0.01 {
+                    x = border_corner(other, edge);
+                }
+                if dist(other.a, edge.b) < 0.01 {
+                    y = border_corner(edge, other);
+                }
+            }
+            self.consider(x, y);
+        }
+        self.point
     }
 }
 
+// SAFETY: callers supply a live editor graph. Its room arrays, drawing
+// and library are read in place without pumping messages or running callbacks.
+unsafe fn current_borders(graph: FaceView<'_>) -> Vec<Border> {
+    unsafe {
+        plan_borders(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            graph,
+            false,
+        )
+    }
+}
+
+/// # Safety
+/// The active editor must own a live drawing and detected graph.
+pub(crate) unsafe fn plane_snap_target(q: V, ceiling: bool) -> Option<V> {
+    if !editor_available() {
+        return None;
+    }
+    let pick = PlanePick::new(q, 10. / fmax(0.01, tool_zoom()));
+    let graph = unsafe { FaceView::from_raw(app().faces.as_ptr()) };
+    if ceiling {
+        pick.ceiling(graph)
+    } else {
+        pick.roof(&unsafe { current_borders(graph) })
+    }
+}
+
+/// # Safety
+/// The editor graph and plan must be live. A non-null output must
+/// accept one point and must not overlap editor data.
 #[no_mangle]
 pub unsafe extern "C" fn plane_snap(q: V, ceiling: bool, out: *mut V) -> bool {
-    let radius: f64 = 10.0f64 / fmax(0.01f64, tool_zoom());
-    let mut corner: f64 = radius;
-    let mut edge: f64 = radius * 0.8f64;
-    if ceiling {
-        {
-            let mut i: i32 = 0;
-            while i < app().faces.get().n {
-                {
-                    let r: *mut Room = app().faces.get().room.offset(i as isize);
-                    {
-                        let mut j: i32 = 0;
-                        while j < (*r).n {
-                            plane_pick(
-                                q,
-                                *(*r).p.offset(j as isize),
-                                *(*r).p.offset(((j + 1) % (*r).n) as isize),
-                                &raw mut corner,
-                                &raw mut edge,
-                                out,
-                            );
-                            j += 1;
-                        }
-                    }
-                }
-                i += 1;
-            }
-        }
-    } else {
-        {
-            let mut i: i32 = 0;
-            'cycle3: while i < app().faces.get().edges {
-                {
-                    let mut e: Border = Border::default();
-                    if !plan_border(i, &raw mut e) {
-                        {
-                            i += 1;
-                            continue 'cycle3;
-                        }
-                    }
-                    let offset: V = mul(
-                        perp(edge_dir(e)),
-                        num(e.wall, c"thickness".as_ptr().cast_mut()) * (-0.5f64),
-                    );
-                    let mut x: V = add(e.a, offset);
-                    let mut y: V = add(e.b, offset);
-                    if dist(q, closest(q, x, y))
-                        > radius + num(e.wall, c"thickness".as_ptr().cast_mut()) * 3.0f64
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle3;
-                        }
-                    }
-                    {
-                        let mut j: i32 = 0;
-                        'cycle4: while j < app().faces.get().edges {
-                            {
-                                if j == i {
-                                    {
-                                        j += 1;
-                                        continue 'cycle4;
-                                    }
-                                }
-                                let t: Stretch = *app().faces.get().edge.offset(j as isize);
-                                if dist(t.a, e.a) > 0.01f64
-                                    && dist(t.b, e.a) > 0.01f64
-                                    && dist(t.a, e.b) > 0.01f64
-                                    && dist(t.b, e.b) > 0.01f64
-                                {
-                                    {
-                                        j += 1;
-                                        continue 'cycle4;
-                                    }
-                                }
-                                let mut other: Border = Border::default();
-                                if !plan_border(j, &raw mut other) {
-                                    {
-                                        j += 1;
-                                        continue 'cycle4;
-                                    }
-                                }
-                                if dist(other.b, e.a) < 0.01f64 {
-                                    x = border_corner(other, e);
-                                }
-                                if dist(other.a, e.b) < 0.01f64 {
-                                    y = border_corner(e, other);
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                    plane_pick(q, x, y, &raw mut corner, &raw mut edge, out);
-                }
-                i += 1;
-            }
-        }
+    if out.is_null() {
+        return false;
     }
-    return corner < radius || edge < radius * 0.8f64;
+    let Some(target) = (unsafe { plane_snap_target(q, ceiling) }) else {
+        return false;
+    };
+    unsafe {
+        out.write(target);
+    }
+    true
 }
 
+fn gable_alignment(a: V, b: V, borders: &[Border]) -> V {
+    let mut best = 160.;
+    let mut target = b;
+    for &edge in borders {
+        if dist(edge.a, edge.b) < 1. {
+            continue;
+        }
+        let dir = edge_dir(edge);
+        let offset = mul(perp(dir), -edge.thickness * 0.5);
+        let d = dist(a, closest(a, add(edge.a, offset), add(edge.b, offset)));
+        if d >= best {
+            continue;
+        }
+        best = d;
+        target = add(a, mul(dir, dot(sub(b, a), dir)));
+    }
+    rounded_point(target)
+}
+
+/// # Safety
+/// The active editor must own a live drawing and detected graph.
 #[no_mangle]
 pub unsafe extern "C" fn gable_target(a: V, b: V, freehand: bool) -> V {
-    if freehand {
+    if freehand || !editor_available() {
         return b;
     }
-    let mut best: f64 = 160.0f64;
-    let mut p: V = b;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < app().faces.get().edges {
-            {
-                let mut e: Border = Border::default();
-                if !plan_border(i, &raw mut e) || dist(e.a, e.b) < 1.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let dir: V = edge_dir(e);
-                let offset: V = mul(
-                    perp(dir),
-                    (-num(e.wall, c"thickness".as_ptr().cast_mut())) * 0.5f64,
-                );
-                let d: f64 = dist(a, closest(a, add(e.a, offset), add(e.b, offset)));
-                if d >= best {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                best = d;
-                p = add(a, mul(dir, dot(sub(b, a), dir)));
-            }
-            i += 1;
-        }
-    }
-    return rounded_point(p);
+    let borders = unsafe { current_borders(FaceView::from_raw(app().faces.as_ptr())) };
+    gable_alignment(a, b, &borders)
 }
 
 unsafe fn manual_plane(a: V, b: V, q: V) -> *mut Json {
@@ -7482,33 +7466,102 @@ pub unsafe extern "C" fn roof_lines(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn roof_covered(p: *mut Json, index: i32) -> f64 {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let l: *mut Json = at(levels, index);
-    let mut above: *mut Json = at(levels, index + 1);
-    if (flag(settings(p), c"roofIgnoreTopFloor".as_ptr().cast_mut()) as i32) != 0
-        && index + 2 == count(levels)
-    {
-        above = null_mut::<Json>();
+pub(crate) fn roof_coverage(library: PlanRef<'_>, drawing: PlanRef<'_>, index: i32) -> f64 {
+    let levels = drawing.field(c"levels");
+    let level = levels.at(index);
+    if level.is_null() {
+        return 0.;
     }
+    let above = if drawing.settings().flag(c"roofIgnoreTopFloor") && index == levels.count() - 2 {
+        PlanRef::empty()
+    } else {
+        levels.at(index + 1)
+    };
     let mut all = Boundary::new();
     let mut out = Boundary::new();
-    let mut sum: f64 = 0.0f64;
-    if footprint_borders(p, l, false, &mut all)
-        && footprint_borders(p, above, true, &mut all)
-        && difference(&all, &mut out)
+    if !footprint_borders(library, drawing, level, false, &mut all)
+        || !footprint_borders(library, drawing, above, true, &mut all)
+        || !difference(&all, &mut out)
     {
-        for e in &out.edge[..out.n as usize] {
-            sum += cross(e.a, e.b);
-        }
+        return 0.;
     }
-    return fabs(sum) * 0.5f64;
+    let sum = out.edge[..out.n as usize]
+        .iter()
+        .fold(0., |value, e| value + cross(e.a, e.b));
+    fabs(sum) * 0.5
+}
+
+/// # Safety
+/// The drawing and active scene library must remain readable during this call.
+#[no_mangle]
+pub unsafe extern "C" fn roof_covered(p: *mut Json, index: i32) -> f64 {
+    if p.is_null() || (!editor_available() && !rendering_copy()) {
+        return 0.;
+    }
+    unsafe {
+        roof_coverage(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            index,
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roof_picking_prefers_closer_corners_and_never_overwrites_on_a_miss() {
+        let mut pick = PlanePick::new(v(21.2, 3.), 10.);
+        pick.consider(v(0., 0.), v(50., 0.));
+        assert_eq!(dist(pick.point.unwrap(), v(21., 0.)), 0.);
+        pick.consider(v(25., 8.), v(50., 0.));
+        pick.consider(v(0., 3.), v(50., 3.));
+        assert_eq!(dist(pick.point.unwrap(), v(25., 8.)), 0.);
+        pick.consider(v(21., 3.), v(50., 0.));
+        assert_eq!(dist(pick.point.unwrap(), v(21., 3.)), 0.);
+        let mut out = v(82., 53.);
+        // The test editor has an empty graph. A miss leaves the output intact.
+        unsafe {
+            assert!(!plane_snap(v(0., 0.), true, &mut out));
+            assert!(!plane_snap(v(0., 0.), false, std::ptr::null_mut()));
+        }
+        assert_eq!(dist(out, v(82., 53.)), 0.);
+    }
+
+    #[test]
+    fn roof_snap_and_coverage_use_only_walls_still_in_the_drawing() {
+        let drawing = json::Owned::from_bytes(
+            br#"{
+            "levels":[{"id":"L"}],"walls":[
+            {"levelId":"L","a":{"x":0,"y":0},"b":{"x":100,"y":0},"thickness":6},
+            {"levelId":"L","a":{"x":100,"y":0},"b":{"x":100,"y":60},"thickness":6},
+            {"levelId":"L","a":{"x":100,"y":60},"b":{"x":0,"y":60},"thickness":6},
+            {"levelId":"L","a":{"x":0,"y":60},"b":{"x":0,"y":0},"thickness":6}
+            ]}"#,
+        )
+        .unwrap();
+        let lib = PlanRef::empty();
+        let faces = DetectedFaces::new(drawing.view(), c"L");
+        let graph = FaceView::detected(&faces);
+        let edges = plan_borders(lib, drawing.view(), graph, false);
+        assert_eq!(edges.len(), 4);
+        assert!(plan_borders(lib, lib, graph, false).is_empty());
+        let q = v(-2., -2.);
+        assert_eq!(
+            dist(PlanePick::new(q, 8.).roof(&edges).unwrap(), v(-3., -3.)),
+            0.
+        );
+        assert_eq!(
+            dist(PlanePick::new(q, 8.).ceiling(graph).unwrap(), v(3., 3.)),
+            0.
+        );
+        assert_eq!(roof_coverage(lib, drawing.view(), 0), 106. * 66.);
+        for i in [i32::MIN, -1, 1, i32::MAX] {
+            assert_eq!(roof_coverage(lib, drawing.view(), i), 0.);
+        }
+    }
 
     #[test]
     fn roof_edges_keep_owned_coordinates_and_only_borrow_their_floor() {

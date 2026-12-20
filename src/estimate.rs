@@ -1511,7 +1511,10 @@ unsafe fn roof_supplies(p: *mut Json, rows: *mut Json, level: *mut i8) {
             }
         }
         if area > 0. {
-            soffit += fmax(0., area - roof_covered(p, i as i32)) / 144.;
+            soffit += fmax(
+                0.,
+                area - roof_coverage(PlanRef::from_raw(scene_library().data), drawing, i as i32),
+            ) / 144.;
         }
     }
     let drip: f64 = (if (option(sup, c"dripEdgeEave".as_ptr().cast_mut(), true) as i32) != 0 {

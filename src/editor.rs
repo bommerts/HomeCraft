@@ -2676,8 +2676,7 @@ pub unsafe extern "C" fn snap_position(
                 && !get(app().sel.get(), c"outline".as_ptr().cast_mut()).is_null()
                 && !get(app().sel.get(), c"baseA".as_ptr().cast_mut()).is_null()))
     {
-        let mut edge: V = V::default();
-        if plane_snap(p, app().variant.get() == CEILING_PLANE, &raw mut edge) {
+        if let Some(edge) = plane_snap_target(p, app().variant.get() == CEILING_PLANE) {
             app().snapped.set(edge);
             app().snap_active.set(option(
                 app().prefs.get(),
