@@ -1229,6 +1229,18 @@ static int settings_markup(HWND h) {
     inspector_change(h, 1, L"4.5");
     return IDOK;
 }
+static void replace_master_price_in_prompt(void) {
+    Json *prices = ensure(app.prefs, "estimatingMasterList", OBJECT);
+    setnum(ensure(prices, "DURING", OBJECT), "unitCost", 19.25);
+}
+
+static void close_master_list_in_prompt(void) {
+    HWND owner = workspace_find(COST_MASTER);
+    CHECK(owner);
+    workspace_close(owner);
+    CHECK(!workspace_find(COST_MASTER));
+}
+
 static void saved_list_commands(const wchar_t *dir) {
     command(NEW_PLAN);
     V corners[] = {{0, 0}, {168, 0}, {168, 132}, {0, 132}};
@@ -1337,6 +1349,20 @@ static void saved_list_commands(const wchar_t *dir) {
     swprintf(path, COUNT(path), L"%ls\\shared.csv", dir);
     CHECK(save_bytes(
         path, "code,description,unit,unitCost,labor,supplier\r\nEDGE,Custom edging,lf,1.25,3.5,Trim shop\r\n"));
+    before_prompt_answer = replace_master_price_in_prompt;
+    expect_file(false, L"csv", path);
+    expect_prompt(L"Master List", L"Merge 1 prices", IDYES);
+    SendMessageW(m, WM_COMMAND, 24, 0);
+    CHECK(!before_prompt_answer && !property(app.prefs, "estimatingMasterList.EDGE"));
+    CHECK(num(property(app.prefs, "estimatingMasterList.DURING"), "unitCost") == 19.25);
+    before_prompt_answer = close_master_list_in_prompt;
+    expect_file(false, L"csv", path);
+    expect_prompt(L"Master List", L"Merge 1 prices", IDYES);
+    SendMessageW(m, WM_COMMAND, 24, 0);
+    CHECK(!before_prompt_answer && !property(app.prefs, "estimatingMasterList.EDGE"));
+    command(COST_MASTER);
+    m = workspace_find(COST_MASTER);
+    CHECK(m && !GetWindowLongPtrW(m, DWLP_USER));
     expect_file(false, L"csv", path);
     expect_prompt(L"Master List", L"Merge 1 prices", IDYES);
     SendMessageW(m, WM_COMMAND, 24, 0);
@@ -1346,6 +1372,11 @@ static void saved_list_commands(const wchar_t *dir) {
     expect_prompt(L"Materials", L"Remove the selected master", IDYES);
     SendMessageW(m, WM_COMMAND, 15, 0);
     CHECK(!property(app.prefs, "estimatingMasterList.EDGE"));
+    setnum(property(app.prefs, "estimatingMasterList.DURING"), "unitCost", 8);
+    before_prompt_answer = replace_master_price_in_prompt;
+    expect_prompt(L"Master List", L"Remove all saved", IDYES);
+    SendMessageW(m, WM_COMMAND, 25, 0);
+    CHECK(!before_prompt_answer && num(property(app.prefs, "estimatingMasterList.DURING"), "unitCost") == 19.25);
     expect_prompt(L"Master List", L"Remove all saved", IDYES);
     SendMessageW(m, WM_COMMAND, 25, 0);
     CHECK(!count(get(app.prefs, "estimatingMasterList")));

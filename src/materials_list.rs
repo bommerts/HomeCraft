@@ -2307,57 +2307,110 @@ unsafe fn active_spec(e: &mut ListEditor) -> *mut Json {
     };
 }
 
-unsafe fn save_prices(h: *mut c_void, prices: *mut Json) -> bool {
-    let prefs: *mut Json = app().prefs.get();
-    let old: *mut Json = get(prefs, c"estimatingMasterList".as_ptr().cast_mut());
-    let bytes: *mut i8 = encode(prices);
-    let fits: bool = (!bytes.is_null()
-        && strlen(bytes) <= ((768 * 1024) as usize)
-        && count(prices) <= MAX_COST_ROWS);
-    free(bytes as *mut c_void);
-    if (fits as i32) != 0 && !prefs.is_null() {
-        let before: *mut Json = copy(old);
-        put(prefs, c"estimatingMasterList".as_ptr().cast_mut(), prices);
-        if preferences_save() {
-            drop(before);
-            browser_refresh(P_ESTIMATE, true);
-            let mut kinds: [i32; 2] = [ESTIMATE, COST_MASTER];
-            {
-                let mut i: i32 = 0;
-                while (i < ((size_of::<[i32; 2]>() / size_of::<i32>()) as i32)) {
-                    {
-                        let other: *mut c_void = workspace_find(kinds[i as usize]);
-                        if !other.is_null() && other != h {
-                            PostMessageW(other, (32768 + 50) as u32, 0u64, 0i64);
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            return true;
-        }
-        if !before.is_null() {
-            put(prefs, c"estimatingMasterList".as_ptr().cast_mut(), before);
-        } else {
-            unset(prefs, c"estimatingMasterList".as_ptr().cast_mut());
-        }
-    } else {
-        drop(prices);
-    }
-    native_prompt(h, wide_ptr!("The master list could not be saved. Check the settings folder and the limits of 4,096 prices and 768 KB."), wide_ptr!("Master List"),  48u32 );
-    return false;
+const PRICE_BOOK: &CStr = c"estimatingMasterList";
+
+/// A price answer belongs to one open tab and one version of the shared
+/// prices. Edits to unrelated preferences need not cancel the operation.
+struct PricePrompt {
+    owner: *mut c_void,
+    host: std::rc::Rc<ListHost>,
+    keys: json::Owned,
+    profile: ProfileRevision,
+    drawing: DocumentMark,
 }
 
-unsafe fn draft_prices() -> *mut Json {
-    let prices: *mut Json = get(
-        app().prefs.get(),
-        c"estimatingMasterList".as_ptr().cast_mut(),
-    );
-    return if !prices.is_null() && (*prices).kind == OBJECT {
-        copy(prices)
-    } else {
-        node(OBJECT)
+impl PricePrompt {
+    /// # Safety
+    /// The current drawing and profile must be readable on the UI thread.
+    unsafe fn capture(owner: *mut c_void) -> Option<Self> {
+        let host = workspace_state::<ListHost>(owner)?;
+        let mut keys = json::Owned::empty_object();
+        keys.edit().set_flag(PRICE_BOOK, true);
+        let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) };
+        let profile = ProfileRevision::capture_fields(ProfileFile::Settings, prefs, keys.view());
+        Some(Self {
+            owner,
+            host,
+            keys,
+            profile,
+            drawing: unsafe { DocumentMark::capture() }?,
+        })
+    }
+
+    /// # Safety
+    /// Read only the current profile and drawing after dispatch returns.
+    unsafe fn current(&self) -> bool {
+        !self.host.closed.get()
+            && workspace_state::<ListHost>(self.owner)
+                .is_some_and(|host| std::rc::Rc::ptr_eq(&host, &self.host))
+            && unsafe { self.profile.current_fields(self.keys.view()) && self.drawing.current() }
+    }
+}
+
+fn store_prices(
+    mut prefs: PlanEdit<'_>,
+    prices: json::Owned,
+    persist: impl FnOnce(PlanRef<'_>) -> bool,
+) -> bool {
+    if prices.view().kind() != OBJECT
+        || prices.view().count() > MAX_COST_ROWS
+        || prices.view().encode_bounded(768 * 1024).is_none()
+        || prefs.view().kind() != OBJECT
+    {
+        return false;
+    }
+    // Write a detached candidate. Even the identity and order of the
+    // old fields stay intact if the settings file cannot be replaced.
+    let Some(mut proposed) = prefs.view().duplicate() else {
+        return false;
     };
+    let Some(copy) = prices.view().duplicate() else {
+        return false;
+    };
+    proposed.edit().replace(PRICE_BOOK, copy);
+    if !persist(proposed.view()) {
+        return false;
+    }
+    prefs.replace(PRICE_BOOK, prices);
+    true
+}
+
+/// # Safety
+/// The editor owns its current preferences. Notify other controls only
+/// after the file and the in-memory price book agree.
+unsafe fn save_prices(h: *mut c_void, prices: json::Owned) -> bool {
+    if store_prices(
+        unsafe { PlanEdit::from_raw(app().prefs.get()) },
+        prices,
+        persist_preferences,
+    ) {
+        unsafe { browser_refresh(P_ESTIMATE, true) };
+        for kind in [ESTIMATE, COST_MASTER] {
+            let other = workspace_find(kind);
+            if !other.is_null() && other != h {
+                unsafe {
+                    PostMessageW(other, 32768 + 50, 0, 0);
+                }
+            }
+        }
+        return true;
+    }
+    unsafe {
+        native_prompt(h,wide_ptr!("The master list could not be saved. Check the settings folder and the limits of 4,096 prices and 768 KB."),wide_ptr!("Master List"),48)
+    };
+    false
+}
+
+/// # Safety
+/// The editor lends its current preferences while making a private copy.
+unsafe fn draft_prices() -> json::Owned {
+    let prices = unsafe { PlanRef::from_raw(app().prefs.get()) }.field(PRICE_BOOK);
+    if prices.kind() == OBJECT {
+        if let Some(copy) = prices.duplicate() {
+            return copy;
+        }
+    }
+    json::Owned::empty_object()
 }
 
 /// Prices used by the plan come first, then by cost code.
@@ -2657,6 +2710,9 @@ unsafe fn raw_row(h: *mut c_void, e: &ListEditor, i: i32) -> *mut Json {
 }
 
 unsafe fn edit_cost(h: *mut c_void, e: &mut ListEditor, add: bool) {
+    let Some(before) = PricePrompt::capture(h) else {
+        return;
+    };
     let r: *mut Json = (if (add as i32) != 0 {
         null_mut::<Json>()
     } else {
@@ -3138,7 +3194,7 @@ unsafe fn edit_cost(h: *mut c_void, e: &mut ListEditor, add: bool) {
         defaults: defaults,
         ..Default::default()
     };
-    'cycle2: while inspect_settings(&raw mut ui) {
+    'cycle2: while before.current() && inspect_settings(&raw mut ui) && before.current() {
         if (((manual as i32) != 0 || (report as i32) != 0)
             && ((*text(draft, name)) == 0 || num(draft, c"qty".as_ptr().cast_mut()) < 0.0f64))
         {
@@ -3158,36 +3214,36 @@ unsafe fn edit_cost(h: *mut c_void, e: &mut ListEditor, add: bool) {
             } else {
                 text(r, c"code".as_ptr().cast_mut())
             };
-            if !safe_code(code) || ((add as i32) != 0 && !get(pricebook, code).is_null()) {
-                native_prompt(h, wide_ptr!("Enter a unique item code."), ui.title, 48u32);
-                {
-                    continue 'cycle2;
+            let code = CStr::from_ptr(code);
+            let mut prices = draft_prices();
+            if !price_code(code) || (add && prices.view().has(code)) {
+                native_prompt(h, wide_ptr!("Enter a unique item code."), ui.title, 48);
+                continue 'cycle2;
+            }
+            let Some(mut entry) = PlanRef::from_raw(draft).duplicate() else {
+                break;
+            };
+            entry.edit().unset(c"code");
+            for field in [c"description", c"unit"] {
+                if entry.view().text(field).is_empty() {
+                    entry
+                        .edit()
+                        .set_text(field, PlanRef::from_raw(defaults).text(field));
                 }
             }
-            let prices: *mut Json = draft_prices();
-            let dest: *mut Json = put(prices, code, copy(draft));
-            unset(dest, c"code".as_ptr().cast_mut());
-            if (*text(dest, c"description".as_ptr().cast_mut())) == 0 {
-                setstr(
-                    dest,
-                    c"description".as_ptr().cast_mut(),
-                    text(defaults, c"description".as_ptr().cast_mut()),
-                );
-            }
-            if (*text(dest, c"unit".as_ptr().cast_mut())) == 0 {
-                setstr(
-                    dest,
-                    c"unit".as_ptr().cast_mut(),
-                    text(defaults, c"unit".as_ptr().cast_mut()),
-                );
-            }
+            prices.edit().replace(code, entry);
             save_prices(h, prices);
         } else if (manual as i32) != 0 || (report as i32) != 0 {
-            let dest: *mut Json = (if (add as i32) != 0 {
-                create(owner, collection, null_mut::<i8>())
+            // The prompt may have rebuilt an identical row with a new address.
+            let current = if report { saved_list(e) } else { plan() };
+            let dest = if add {
+                create(current, collection, null_mut())
             } else {
-                old
-            });
+                at(get(current, collection), index)
+            };
+            if dest.is_null() {
+                break;
+            }
             merge_fields(dest, draft);
             if (manual as i32) != 0 && (*text(dest, c"levelId".as_ptr().cast_mut())) == 0 {
                 unset(dest, c"levelId".as_ptr().cast_mut());
@@ -3961,296 +4017,374 @@ unsafe fn choose_scope(h: *mut c_void) -> Option<json::Owned> {
     source
 }
 
-unsafe fn update_prices(h: *mut c_void, e: &mut ListEditor, out: bool) {
-    if !out
-        && (is(
-            e.src.as_mut_ptr(),
-            c"kind".as_ptr().cast_mut(),
-            c"report".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        return;
-    }
-    let list: *mut c_void = GetDlgItem(h, 10);
-    let n: i32 = (SendMessageW(list, (4096 + 50) as u32, 0u64, 0i64) as u32) as i32;
-    let mut msg: [u16; 384] = [0; 384];
-    swprintf(
-        &raw mut msg as *mut u16,
-        (((size_of::<[u16; 384]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("Update %ls %ls? %ls"),
-        if n != 0 {
-            wide_ptr!("selected prices")
-        } else {
-            wide_ptr!("all visible prices")
-        },
-        if (out as i32) != 0 {
-            wide_ptr!("in the master list")
-        } else {
-            wide_ptr!("from the master list")
-        },
-        if (out as i32) != 0 {
-            wide_ptr!("The shared prices apply to other plans.")
-        } else {
-            wide_ptr!("Matching prices in this plan will be replaced.")
-        },
-    );
-    if native_prompt(
-        h,
-        &raw mut msg as *mut u16,
-        wide_ptr!("Materials List"),
-        (4 | 256) as u32,
-    ) != 6
-    {
-        return;
-    }
-    let rows: *mut Json = node(ARRAY);
-    let selected0: *mut Json = get(e.shown.as_mut_ptr(), c"rows".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(selected0) {
-            if n == 0 || (SendMessageW(list, (4096 + 44) as u32, i as u64, 2i64) as u32) != 0 {
-                push(rows, copy(raw_row(h, e, i)));
-            }
-            i += 1;
-        }
-    }
-    let master: *mut Json = draft_prices();
-    let applied: i32 = transfer_costs(plan(), master, rows, out);
-    drop(rows);
-    if (out as i32) != 0 && applied > 0 {
-        save_prices(h, master);
-    } else {
-        drop(master);
-        if applied > 0 {
-            commit_list(e);
-        } else {
-            native_prompt(
-                h,
-                if applied < 0 {
-                    wide_ptr!("The master list has a limit of 4,096 prices.")
-                } else {
-                    wide_ptr!("No matching prices were found.")
-                },
-                wide_ptr!("Materials List"),
-                64u32,
-            );
-        }
-    }
+/// A command uses the original selection, even if a nested message moves
+/// the focus while the user reads the confirmation.
+struct PriceSelection {
+    prompt: PricePrompt,
+    indices: Vec<i32>,
+    selected: bool,
 }
 
-unsafe fn reset_prices(h: *mut c_void, e: &mut ListEditor) {
-    if (e.master as i32) != 0
-        || (is(
-            e.src.as_mut_ptr(),
-            c"kind".as_ptr().cast_mut(),
-            c"report".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        return;
-    }
-    let list: *mut c_void = GetDlgItem(h, 10);
-    let selected0: bool = (SendMessageW(list, (4096 + 50) as u32, 0u64, 0i64) as u32) > 0u32;
-    let costs: *mut Json = get(plan(), c"costs".as_ptr().cast_mut());
-    let keys: *mut Json = node(OBJECT);
-    let prefixes: *mut Json = node(OBJECT);
-    let rows: *mut Json = get(e.shown.as_mut_ptr(), c"rows".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(rows) {
-            {
-                let r: *mut Json = at(rows, i);
-                if !get(r, c"manualIndex".as_ptr().cast_mut()).is_null()
-                    || ((selected0 as i32) != 0
-                        && (SendMessageW(list, (4096 + 44) as u32, i as u64, 2i64) as u32) == 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let key: *mut i8 = text(r, c"code".as_ptr().cast_mut());
-                let fallback: *mut i8 = text(r, c"overrideKey".as_ptr().cast_mut());
-                if !get(costs, key).is_null() {
-                    setbool(keys, key, true);
-                }
-                if (*fallback as i32) != 0
-                    && !(strcmp(key, fallback) == 0)
-                    && !get(costs, fallback).is_null()
-                {
-                    setbool(prefixes, fallback, true);
-                }
-            }
-            i += 1;
+impl PriceSelection {
+    /// # Safety
+    /// The registered tab owns a Unicode list view at control 10.
+    unsafe fn read(window: DialogWindow<'_>, editor: &ListEditor) -> Option<Self> {
+        let prompt = unsafe { PricePrompt::capture(window.handle) }?;
+        let list = unsafe { ReportList::attach(window, 10) }?;
+        let n = editor.shown.view().field(c"rows").count();
+        let mut indices: Vec<_> = list.selections().take(n as usize + 1).collect();
+        if indices.iter().any(|i| !(0..n).contains(i))
+            || !list.live()
+            || !unsafe { prompt.current() }
+        {
+            return None;
         }
-    }
-    if count(keys) == 0 && count(prefixes) == 0 {
-        SetDlgItemTextW(h, 30, wide_ptr!("No project prices to reset."));
-    } else {
-        let question: *mut u16 = if (selected0 as i32) != 0 {
-            wide_ptr!("Clear this plan's overrides for the selected calculated items?")
-        } else {
-            wide_ptr!("Clear this plan's overrides for all visible calculated items?")
-        };
-        if native_prompt(h, question, wide_ptr!("Materials"), (4 | 256) as u32) == 6 {
-            if   count(prefixes) != 0  &&  native_prompt(h, wide_ptr!("Also remove matching price rules? This can affect other rows in this plan."), wide_ptr!("Materials"),  (4 | 256) as u32 ) == 6   {
-merge_fields(keys, prefixes);
-}
-            {
-                let mut i: i32 = 0;
-                while i < count(keys) {
-                    unset(costs, (*at(keys, i)).key);
-                    i += 1;
-                }
-            }
-            if count(keys) != 0 {
-                commit_list(e);
-            }
+        let selected = !indices.is_empty();
+        if !selected {
+            indices.extend(0..n);
         }
-    }
-    drop(keys);
-    drop(prefixes);
-}
-
-unsafe fn remove_rows(h: *mut c_void, e: &mut ListEditor) {
-    let list: *mut c_void = GetDlgItem(h, 10);
-    if (SendMessageW(list, (4096 + 50) as u32, 0u64, 0i64) as u32) == 0 {
-        return;
-    }
-    let report: bool = is(
-        e.src.as_mut_ptr(),
-        c"kind".as_ptr().cast_mut(),
-        c"report".as_ptr().cast_mut(),
-    );
-    let msg: *mut u16 = if (e.master as i32) != 0 {
-        wide_ptr!("Remove the selected master prices?")
-    } else {
-        (if (report as i32) != 0 {
-            wide_ptr!("Remove the selected items from this report?")
-        } else {
-            wide_ptr!("Remove the selected manual items? Calculated items will be kept.")
+        Some(Self {
+            prompt,
+            indices,
+            selected,
         })
-    };
-    let mut master: *mut Json = (if (e.master as i32) != 0 {
-        draft_prices()
-    } else {
-        null_mut::<Json>()
-    });
-    let collection: *mut Json = if (report as i32) != 0 {
-        get(saved_list(e), c"rows".as_ptr().cast_mut())
-    } else {
-        get(plan(), c"materialsListRows".as_ptr().cast_mut())
-    };
-    let rows: *mut Json = get(e.shown.as_mut_ptr(), c"rows".as_ptr().cast_mut());
-    let remove: *mut bool =
-        (calloc((count(collection) as usize) + 1usize, size_of::<bool>()) as *mut bool);
-    if remove.is_null() {
-        drop(master);
+    }
+    fn rows(&self, e: &ListEditor) -> Option<json::Owned> {
+        let mut result = json::Owned::empty_array();
+        for &i in &self.indices {
+            if !result.edit().append_owned(e.row_view(i).duplicate()?) {
+                return None;
+            }
+        }
+        Some(result)
+    }
+    fn overrides(
+        &self,
+        e: &ListEditor,
+        costs: PlanRef<'_>,
+    ) -> (Vec<std::ffi::CString>, Vec<std::ffi::CString>) {
+        let mut exact = Vec::new();
+        let mut prefixes = Vec::new();
+        let rows = e.shown.view().field(c"rows");
+        for &i in &self.indices {
+            let row = rows.at(i);
+            if row.has(c"manualIndex") {
+                continue;
+            }
+            let key = row.text(c"code");
+            let fallback = row.text(c"overrideKey");
+            if costs.has(key) {
+                exact.push(key.to_owned());
+            }
+            if !fallback.is_empty() && key != fallback && costs.has(fallback) {
+                prefixes.push(fallback.to_owned());
+            }
+        }
+        (exact, prefixes)
+    }
+}
+
+/// # Safety
+/// The editor owns this tab, its drawing and the current price profile.
+unsafe fn update_prices(window: DialogWindow<'_>, e: &mut ListEditor, out: bool) {
+    if !out && e.src.view().is(c"kind", c"report") {
         return;
     }
-    let mut any: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            if (SendMessageW(list, (4096 + 44) as u32, i as u64, 2i64) as u32) != 0 {
-                let r: *mut Json = at(rows, i);
-                if e.master {
-                    if !get(master, text(r, c"code".as_ptr().cast_mut())).is_null() {
-                        unset(master, text(r, c"code".as_ptr().cast_mut()));
-                        any = true;
-                    }
-                } else if !get(r, c"manualIndex".as_ptr().cast_mut()).is_null()
-                    || !get(r, c"reportIndex".as_ptr().cast_mut()).is_null()
-                {
-                    let index: i32 = clamp(
-                        number(
-                            r,
-                            c"manualIndex".as_ptr().cast_mut(),
-                            num(r, c"reportIndex".as_ptr().cast_mut()),
-                        ),
-                        0.0f64,
-                        count(collection) as f64,
-                    ) as i32;
-                    (*remove.offset(index as isize)) = true;
-                    any = true;
-                }
-            }
-            i += 1;
-        }
+    let Some(selection) = (unsafe { PriceSelection::read(window, e) }) else {
+        return;
+    };
+    let Some(mut rows) = selection.rows(e) else {
+        return;
+    };
+    let h = window.handle;
+    let what = if selection.selected {
+        "selected prices"
+    } else {
+        "all visible prices"
+    };
+    let where_to = if out {
+        "in the master list"
+    } else {
+        "from the master list"
+    };
+    let effect = if out {
+        "The shared prices apply to other plans."
+    } else {
+        "Matching prices in this plan will be replaced."
+    };
+    let mut message = [0u16; 384];
+    if !append_wide(&mut message, &format!("Update {what} {where_to}? {effect}")) {
+        return;
     }
-    if !any {
+    if unsafe {
         native_prompt(
             h,
-            if (e.master as i32) != 0 {
-                wide_ptr!("These items have no saved shared price.")
-            } else {
-                wide_ptr!(
-                    "Calculated lines follow the plan. Use Reset prices to clear their overrides."
-                )
-            },
-            wide_ptr!("Materials"),
-            64u32,
-        );
-    } else if native_prompt(h, msg, wide_ptr!("Materials"), (4 | 256) as u32) == 6 {
-        if e.master {
-            save_prices(h, master);
-            master = null_mut::<Json>();
-        } else {
-            {
-                let mut i: i32 = count(collection) - 1;
-                while i >= 0 {
-                    if *remove.offset(i as isize) {
-                        remove_at(collection, i);
-                    }
-                    i -= 1;
-                }
-            }
-            commit_list(e);
-        }
-    }
-    drop(master);
-    free(remove as *mut c_void);
-}
-
-unsafe fn import_prices(h: *mut c_void) {
-    let path: *mut u16 = select_path(
-        false,
-        wide_ptr!("csv"),
-        wide_ptr!("Price lists (*.csv, *.txt)\0*.csv;*.txt\0"),
-    );
-    if path.is_null() {
+            message.as_mut_ptr(),
+            wide_ptr!("Materials List"),
+            4 | 256,
+        )
+    } != 6
+        || !unsafe { selection.prompt.current() }
+    {
         return;
     }
-    let f: *mut c_void = _wfopen(path, wide_ptr!("rb"));
-    free(path as *mut c_void);
-    let mut skipped: i32 = 0;
-    let entries: *mut Json = if !f.is_null() {
-        read_price_list(f, &raw mut skipped)
+    let mut master = unsafe { draft_prices() };
+    let applied = unsafe { transfer_costs(plan(), master.as_mut_ptr(), rows.as_mut_ptr(), out) };
+    if out && applied > 0 {
+        unsafe {
+            save_prices(h, master);
+        }
+    } else if applied > 0 {
+        unsafe { commit_list(e) }
     } else {
-        null_mut::<Json>()
-    };
-    if !f.is_null() {
-        fclose(f);
+        let note = if applied < 0 {
+            wide_ptr!("The master list has a limit of 4,096 prices.")
+        } else {
+            wide_ptr!("No matching prices were found.")
+        };
+        unsafe {
+            native_prompt(h, note, wide_ptr!("Materials List"), 64);
+        }
     }
-    if count(entries) == 0 {
-        native_prompt(h, wide_ptr!("Could not read any prices. Use a UTF-8 CSV file up to 4 MB with a code and price column."), wide_ptr!("Master List"),  48u32 );
+}
+
+/// # Safety
+/// As for update_prices. No borrowed price key survives either prompt.
+unsafe fn reset_prices(window: DialogWindow<'_>, e: &mut ListEditor) {
+    if e.master || e.src.view().is(c"kind", c"report") {
+        return;
+    }
+    let Some(selection) = (unsafe { PriceSelection::read(window, e) }) else {
+        return;
+    };
+    let (mut keys, prefixes) =
+        selection.overrides(e, unsafe { PlanRef::from_raw(plan()) }.field(c"costs"));
+    if keys.is_empty() && prefixes.is_empty() {
+        window.child_text(30, wide_str!("No project prices to reset."));
+        return;
+    }
+    let question = if selection.selected {
+        wide_ptr!("Clear this plan's overrides for the selected calculated items?")
     } else {
-        let mut msg: [u16; 256] = [0; 256];
-        swprintf(  &raw mut msg  as *mut u16 , (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("Merge %d prices into the master list? Matching fields will be replaced. %d rows skipped."), count(entries), skipped);
-        if native_prompt(
-            h,
-            &raw mut msg as *mut u16,
-            wide_ptr!("Master List"),
-            (4 | 256) as u32,
-        ) == 6
-        {
-            let book: *mut Json = draft_prices();
-            merge_fields(book, entries);
+        wide_ptr!("Clear this plan's overrides for all visible calculated items?")
+    };
+    if unsafe { native_prompt(window.handle, question, wide_ptr!("Materials"), 4 | 256) } != 6
+        || !unsafe { selection.prompt.current() }
+    {
+        return;
+    }
+    if !prefixes.is_empty() {
+        let answer = unsafe {
+            native_prompt(
+                window.handle,
+                wide_ptr!(
+                    "Also remove matching price rules? This can affect other rows in this plan."
+                ),
+                wide_ptr!("Materials"),
+                4 | 256,
+            )
+        };
+        if !unsafe { selection.prompt.current() } {
+            return;
+        }
+        if answer == 6 {
+            keys.extend(prefixes)
+        }
+    }
+    if !keys.is_empty() {
+        let mut costs = unsafe { PlanEdit::from_raw(plan()) }.into_field(c"costs");
+        for key in keys {
+            costs.unset(&key)
+        }
+        unsafe { commit_list(e) }
+    }
+}
+
+enum PriceRemoval {
+    Master(json::Owned),
+    Manual(Vec<bool>),
+    Report(std::ffi::CString, Vec<bool>),
+}
+
+impl PriceRemoval {
+    fn read(
+        e: &ListEditor,
+        indices: &[i32],
+        drawing: PlanRef<'_>,
+        prefs: PlanRef<'_>,
+    ) -> Option<Self> {
+        let rows = e.shown.view().field(c"rows");
+        if e.master {
+            let mut prices = prefs.field(PRICE_BOOK).duplicate()?;
+            let original = prices.view().count();
+            for &i in indices {
+                prices.edit().unset(rows.at(i).text(c"code"));
+            }
+            return (prices.view().count() != original).then_some(Self::Master(prices));
+        }
+        let source = e.src.view();
+        let report = source.is(c"kind", c"report");
+        let collection = if report {
+            drawing
+                .field(c"materialsLists")
+                .find_id(source.id())
+                .field(c"rows")
+        } else {
+            drawing.field(c"materialsListRows")
+        };
+        if collection.kind() != ARRAY {
+            return None;
+        }
+        let mut keep = vec![true; collection.count() as usize];
+        let key = if report {
+            c"reportIndex"
+        } else {
+            c"manualIndex"
+        };
+        for &i in indices {
+            let index = rows.at(i).number(key, -1.);
+            if index >= 0. && index.fract() == 0. {
+                *keep.get_mut(index as usize)? = false;
+            }
+        }
+        if !keep.contains(&false) {
+            return None;
+        }
+        Some(if report {
+            Self::Report(source.id().to_owned(), keep)
+        } else {
+            Self::Manual(keep)
+        })
+    }
+    fn question(&self) -> *mut u16 {
+        match self {
+            Self::Master(_) => wide_ptr!("Remove the selected master prices?"),
+            Self::Report(..) => wide_ptr!("Remove the selected items from this report?"),
+            Self::Manual(_) => {
+                wide_ptr!("Remove the selected manual items? Calculated items will be kept.")
+            }
+        }
+    }
+}
+
+/// # Safety
+/// The tab and model are current on entry. Collect checked row positions
+/// before prompting. Reacquire the collection only for the confirmed edit.
+unsafe fn remove_rows(window: DialogWindow<'_>, e: &mut ListEditor) {
+    let Some(selection) = (unsafe { PriceSelection::read(window, e) }) else {
+        return;
+    };
+    if !selection.selected {
+        return;
+    }
+    let h = window.handle;
+    let Some(edit) = PriceRemoval::read(
+        e,
+        &selection.indices,
+        unsafe { PlanRef::from_raw(plan()) },
+        unsafe { PlanRef::from_raw(app().prefs.get()) },
+    ) else {
+        let message = if e.master {
+            wide_ptr!("These items have no saved shared price.")
+        } else {
+            wide_ptr!(
+                "Calculated lines follow the plan. Use Reset prices to clear their overrides."
+            )
+        };
+        unsafe {
+            native_prompt(h, message, wide_ptr!("Materials"), 64);
+        }
+        return;
+    };
+    if unsafe { native_prompt(h, edit.question(), wide_ptr!("Materials"), 4 | 256) } != 6
+        || !unsafe { selection.prompt.current() }
+    {
+        return;
+    }
+    match edit {
+        PriceRemoval::Master(prices) => {
+            unsafe {
+                save_prices(h, prices);
+            }
+            return;
+        }
+        PriceRemoval::Manual(keep) => unsafe { PlanEdit::from_raw(plan()) }
+            .field(c"materialsListRows")
+            .retain_slots(&keep),
+        PriceRemoval::Report(id, keep) => {
+            let mut lists = unsafe { PlanEdit::from_raw(plan()) }.into_field(c"materialsLists");
+            let Some(index) = lists.view().id_index(&id) else {
+                return;
+            };
+            lists.at(index).field(c"rows").retain_slots(&keep);
+        }
+    }
+    unsafe { commit_list(e) }
+}
+
+/// # Safety
+/// The registered master list owns the input dialog and confirmation.
+unsafe fn import_prices(h: *mut c_void) {
+    let Some(before) = (unsafe { PricePrompt::capture(h) }) else {
+        return;
+    };
+    let Some(path) = (unsafe {
+        choose_file(
+            &[],
+            false,
+            "csv",
+            "Price lists (*.csv, *.txt)\0*.csv;*.txt\0",
+        )
+    }) else {
+        return;
+    };
+    if !unsafe { before.current() } {
+        return;
+    }
+    let mut skipped = 0;
+    let entries = read_bounded_file(path.units(), PRICE_FILE_LIMIT)
+        .and_then(|data| parse_prices(&data, &mut skipped))
+        .filter(|items| items.view().count() > 0);
+    let Some(entries) = entries else {
+        unsafe {
+            native_prompt(h,wide_ptr!("Could not read any prices. Use a UTF-8 CSV file up to 4 MB with a code and price column."),wide_ptr!("Master List"),48)
+        };
+        return;
+    };
+    let mut note = [0u16; 256];
+    if !append_wide(&mut note,&format!("Merge {} prices into the master list? Matching fields will be replaced. {skipped} rows skipped.",entries.view().count())) {return}
+    if unsafe { native_prompt(h, note.as_mut_ptr(), wide_ptr!("Master List"), 4 | 256) } == 6
+        && unsafe { before.current() }
+    {
+        let mut book = unsafe { draft_prices() };
+        book.edit().merge(entries);
+        unsafe {
             save_prices(h, book);
         }
     }
-    drop(entries);
+}
+
+/// # Safety
+/// The current editor owns this tab. Reject a reply to a retired tab or
+/// to a prompt for a list that changed while the question was open.
+unsafe fn clear_master_prices(h: *mut c_void) {
+    let Some(before) = (unsafe { PricePrompt::capture(h) }) else {
+        return;
+    };
+    if unsafe {
+        native_prompt(
+            h,
+            wide_ptr!("Remove all saved master prices? This applies to every plan."),
+            wide_ptr!("Master List"),
+            4 | 256 | 48,
+        )
+    } == 6
+        && unsafe { before.current() }
+    {
+        unsafe {
+            save_prices(h, json::Owned::empty_object());
+        }
+    }
 }
 
 unsafe fn export_materials(h: *mut c_void, e: &mut ListEditor) {
@@ -5081,13 +5215,13 @@ unsafe fn apply_cost_edit(
         (get(r, c"reportIndex".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
     let code: *mut i8 = text(r, c"code".as_ptr().cast_mut());
     let mut key: *mut i8 = c.key;
-    let mut prices: *mut Json = null_mut::<Json>();
+    let mut book = None;
     let mut dest: *mut Json = null_mut::<Json>();
     if e.master {
         if !safe_code(code) {
             return false;
         }
-        prices = draft_prices();
+        let prices = book.insert(draft_prices()).as_mut_ptr();
         dest = get(prices, code);
         if dest.is_null() {
             dest = ensure(prices, code, OBJECT);
@@ -5164,7 +5298,6 @@ unsafe fn apply_cost_edit(
         || (*dest).kind != OBJECT
         || !(fpclassify(2, 1, -1i32, -2i32, 0, amount as f64) <= 0))
     {
-        drop(prices);
         return false;
     }
     if (c.numeric as i32) != 0
@@ -5201,8 +5334,9 @@ unsafe fn apply_cost_edit(
                 k += 1;
             }
         }
+        let Some(mut prices) = book else { return false };
         if !used && (*value) == 0 {
-            unset(prices, code);
+            prices.edit().unset(CStr::from_ptr(code))
         }
         return save_prices(h, prices);
     }
@@ -6205,7 +6339,7 @@ unsafe fn list_dialog(
                 edit_cost(h, e, cmd == 14);
             }
             15 => {
-                remove_rows(h, e);
+                remove_rows(window, e);
             }
             16 => {
                 edit_defaults(h, Some(e));
@@ -6253,20 +6387,14 @@ unsafe fn list_dialog(
                 if e.master {
                     import_prices(h);
                 } else {
-                    update_prices(h, e, false);
+                    update_prices(window, e, false);
                 }
             }
             25 => {
                 if !e.master {
-                    update_prices(h, e, true);
-                } else if native_prompt(
-                    h,
-                    wide_ptr!("Remove all saved master prices? This applies to every plan."),
-                    wide_ptr!("Master List"),
-                    ((4 | 256) | 48) as u32,
-                ) == 6
-                {
-                    save_prices(h, node(OBJECT));
+                    update_prices(window, e, true);
+                } else {
+                    clear_master_prices(h)
                 }
             }
             26 => {
@@ -6365,7 +6493,7 @@ unsafe fn list_dialog(
                 return 1i64;
             }
             34 => {
-                reset_prices(h, e);
+                reset_prices(window, e);
             }
             31 => {
                 reorder_columns(h, e);
@@ -6609,6 +6737,34 @@ pub unsafe extern "C" fn show_materials_list(list_id: *mut i8) -> bool {
 #[cfg(test)]
 mod order_tests {
     use super::*;
+    #[test]
+    fn saving_prices_does_not_replace_rows_on_failure_or_exceed_the_profile_limit() {
+        let mut prefs =
+            json::Owned::from_bytes(br#"{"estimatingMasterList":{"x":{"unitCost":3}},"other":5}"#)
+                .unwrap();
+        let old = prefs.view().field(PRICE_BOOK).as_ptr();
+        let stamp = prefs.view().stamp(0);
+        let next = || json::Owned::from_bytes(br#"{"y":{"unitCost":7}}"#).unwrap();
+        assert!(!store_prices(prefs.edit(), next(), |candidate| {
+            assert!(candidate.field(PRICE_BOOK).has(c"y"));
+            false
+        }));
+        assert_eq!(prefs.view().field(PRICE_BOOK).as_ptr(), old);
+        assert_eq!(prefs.view().stamp(0), stamp);
+        let mut large = next();
+        let note = std::ffi::CString::new(vec![b'a'; 768 * 1024]).unwrap();
+        large.edit().set_text(c"notes", &note);
+        assert!(!store_prices(prefs.edit(), large, |_| panic!(
+            "over budget"
+        )));
+        assert!(store_prices(prefs.edit(), next(), |_| true));
+        assert_eq!(prefs.view().num(c"other"), 5.);
+        assert_eq!(
+            prefs.view().field(PRICE_BOOK).field(c"y").num(c"unitCost"),
+            7.
+        );
+    }
+
     #[test]
     fn tab_holds_one_edit_and_filters_only_live_rows() {
         let host = ListHost::new(ListEditor::new(all_floors(), PlanRef::empty(), ESTIMATE));
