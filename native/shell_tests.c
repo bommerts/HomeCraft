@@ -5504,6 +5504,13 @@ static int gate_cancel(HWND h) {
     check_dimension(h, 1, 120);
     return IDCANCEL;
 }
+static int gate_concurrent_change(HWND h) {
+    inspector_page(h, L"Gates");
+    inspector_change(h, 1, L"132 in");
+    Json *fence = at(get(plan(), "fences"), 0);
+    setnum(fence, "height", 66);
+    return IDOK;
+}
 static int gate_overlap(HWND h) {
     inspector_page(h, L"Gates");
     inspector_change(h, 1, L"300 in");
@@ -5550,6 +5557,12 @@ static void fence_commands(void) {
     expect_inspector(L"Fence Specification", gate_cancel);
     command(SPEC);
     CHECK(app.doc.current == step && stamp == json_stamp(0, fence));
+    expect_inspector(L"Fence Specification", gate_concurrent_change);
+    command(SPEC);
+    CHECK(app.doc.current == step && num(fence, "height") == 66);
+    CHECK(num(at(get(fence, "gates"), 0), "s") == 120);
+    setnum(fence, "height", 57);
+    CHECK(stamp == json_stamp(0, fence));
     expect_inspector(L"Fence Specification", gate_overlap);
     expect_prompt(L"Open Architect", L"Keep each gate", IDOK);
     expect_inspector(L"Fence Specification", gate_retry);

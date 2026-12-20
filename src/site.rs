@@ -2840,6 +2840,7 @@ struct GateSpan {
     pub lo: f64,
     pub hi: f64,
 }
+/// Find the longest open part of a straight run without crossing a corner.
 fn longest_gate_run(pts: PlanRef<'_>, closed: bool, gates: PlanRef<'_>) -> GateSpan {
     let mut best = GateSpan::default();
     if gates.count() >= FENCE_GATE_LIMIT {
@@ -2880,30 +2881,21 @@ fn longest_gate_run(pts: PlanRef<'_>, closed: bool, gates: PlanRef<'_>) -> GateS
     best
 }
 
-// Search the open parts of each straight run. A gate cannot occupy a corner.
-
-unsafe fn free_run(pts: *mut Json, closed: bool, gates: *mut Json) -> GateSpan {
-    longest_gate_run(PlanRef::from_raw(pts), closed, PlanRef::from_raw(gates))
-}
-
-unsafe fn next_gate(span: GateSpan) -> *mut Json {
-    let available: f64 = span.hi - span.lo;
-    if available < 12.0f64 {
-        return null_mut::<Json>();
+fn next_gate(span: GateSpan) -> Option<json::Owned> {
+    let available = span.hi - span.lo;
+    if available < 12. {
+        return None;
     }
-    let gate: *mut Json = node(OBJECT);
-    let width: f64 = clamp(available - 12.0f64, 12.0f64, 42.0f64);
-    setnum(
-        gate,
-        c"s".as_ptr().cast_mut(),
-        clamp(
-            round((span.hi + span.lo) * 0.5f64),
-            span.lo + 0.5f64 * width,
-            span.hi - 0.5f64 * width,
-        ),
+    let width = clamp(available - 12., 12., 42.);
+    let center = clamp(
+        round((span.hi + span.lo) * 0.5),
+        span.lo + width * 0.5,
+        span.hi - width * 0.5,
     );
-    setnum(gate, c"width".as_ptr().cast_mut(), width);
-    return gate;
+    let mut gate = json::Owned::empty_object();
+    gate.edit().set_number(c"s", center);
+    gate.edit().set_number(c"width", width);
+    Some(gate)
 }
 
 fn valid_gates(fence: PlanRef<'_>) -> bool {
@@ -2926,744 +2918,463 @@ fn valid_gates(fence: PlanRef<'_>) -> bool {
     true
 }
 
-unsafe fn fence_style(o: *mut Json) -> *mut Json {
-    return get(
-        property(scene_library().data, c"site.styles".as_ptr().cast_mut()),
-        text(o, c"style".as_ptr().cast_mut()),
-    );
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct FenceEdit {
-    pub draft: *mut Json,
-    pub style: *mut Json,
-    pub names: *mut Json,
-    pub current: i32,
-    pub length0: [i8; 64],
-    pub posts: [i8; 64],
-    pub gates: [i8; 64],
-}
-impl Default for FenceEdit {
-    fn default() -> Self {
-        Self {
-            draft: null_mut(),
-            style: null_mut(),
-            names: null_mut(),
-            current: 0,
-            length0: [0; 64],
-            posts: [0; 64],
-            gates: [0; 64],
-        }
-    }
-}
-
-unsafe fn gate_selection(
-    e: *mut FenceEdit,
-    h: *mut c_void,
-    changes: *mut Json,
-    gates: *mut Json,
-    index: i32,
-) {
-    (*e).current = if (if index > 0 { index } else { 0 }) < count(gates) - 1 {
-        (if index > 0 { index } else { 0 })
-    } else {
-        (count(gates) - 1)
-    };
-    let gate: *mut Json = at(gates, (*e).current);
-    let mut key: [i8; 32] = [0; 32];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 32]>(),
-        c"%d".as_ptr().cast_mut(),
-        (*e).current + 1,
-    );
-    setstr(
-        changes,
-        c"_gate".as_ptr().cast_mut(),
-        &raw mut key as *mut i8,
-    );
-    setnum(
-        changes,
-        c"_center".as_ptr().cast_mut(),
-        num(gate, c"s".as_ptr().cast_mut()),
-    );
-    setnum(
-        changes,
-        c"_width".as_ptr().cast_mut(),
-        number(gate, c"width".as_ptr().cast_mut(), 42.0f64),
-    );
-    if (*(*e).names).n != count(gates)
-        || gate.is_null()
-        || (is(
-            at((*e).names, 0),
-            c"id".as_ptr().cast_mut(),
-            c"0".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        while count((*e).names) != 0 {
-            remove_at((*e).names, count((*e).names) - 1);
-        }
-        if gate.is_null() {
-            setstr(
-                list_row(
-                    (*e).names,
-                    c"No gates".as_ptr().cast_mut(),
-                    null_mut::<i8>(),
-                ),
-                c"id".as_ptr().cast_mut(),
-                c"0".as_ptr().cast_mut(),
-            );
-        }
-        {
-            let mut i: i32 = 0;
-            while i < count(gates) {
-                {
-                    let mut label: [i8; 40] = [0; 40];
-                    snprintf(
-                        &raw mut key as *mut i8,
-                        size_of::<[i8; 32]>(),
-                        c"%d".as_ptr().cast_mut(),
-                        i + 1,
-                    );
-                    snprintf(
-                        &raw mut label as *mut i8,
-                        size_of::<[i8; 40]>(),
-                        c"Gate %d".as_ptr().cast_mut(),
-                        i + 1,
-                    );
-                    setstr(
-                        list_row((*e).names, &raw mut label as *mut i8, null_mut::<i8>()),
-                        c"id".as_ptr().cast_mut(),
-                        &raw mut key as *mut i8,
-                    );
-                }
-                i += 1;
-            }
-        }
-    }
-    if !h.is_null() {
-        refresh_inspector_field(h, c"_gate".as_ptr().cast_mut());
-        refresh_inspector_field(h, c"_center".as_ptr().cast_mut());
-        refresh_inspector_field(h, c"_width".as_ptr().cast_mut());
-    }
-}
-
-unsafe extern "C" fn fence_edited(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    let e: *mut FenceEdit = context as *mut FenceEdit;
-    let draft: *mut Json = (*e).draft;
-    let style: *mut Json = fence_style(changes);
-    if !style.is_null() && style != (*e).style {
-        if number(
-            changes,
-            c"height".as_ptr().cast_mut(),
-            num(draft, c"height".as_ptr().cast_mut()),
-        ) == num((*e).style, c"height".as_ptr().cast_mut())
-        {
-            setnum(
-                changes,
-                c"height".as_ptr().cast_mut(),
-                num(style, c"height".as_ptr().cast_mut()),
-            );
-            refresh_inspector_field(h, c"height".as_ptr().cast_mut());
-        }
-        (*e).style = style;
-    }
-    let closed: bool = option(
-        changes,
-        c"closed".as_ptr().cast_mut(),
-        flag(draft, c"closed".as_ptr().cast_mut()),
-    );
-    let mut gates: *mut Json = get(changes, c"gates".as_ptr().cast_mut());
-    if gates.is_null() {
-        gates = put(
-            changes,
-            c"gates".as_ptr().cast_mut(),
-            copy(get(draft, c"gates".as_ptr().cast_mut())),
-        );
-    }
-    if gates.is_null() {
-        gates = put(changes, c"gates".as_ptr().cast_mut(), node(ARRAY));
-    }
-    let gate: *mut Json = at(gates, (*e).current);
-    if !gate.is_null() {
-        if !get(changes, c"_center".as_ptr().cast_mut()).is_null() {
-            setnum(
-                gate,
-                c"s".as_ptr().cast_mut(),
-                num(changes, c"_center".as_ptr().cast_mut()),
-            );
-        }
-        if !get(changes, c"_width".as_ptr().cast_mut()).is_null() {
-            setnum(
-                gate,
-                c"width".as_ptr().cast_mut(),
-                num(changes, c"_width".as_ptr().cast_mut()),
-            );
-        }
-    }
-    let mut selected: i32 = if !get(changes, c"_gate".as_ptr().cast_mut()).is_null() {
-        (atoi(text(changes, c"_gate".as_ptr().cast_mut())) - 1)
-    } else {
-        (*e).current
-    };
-    if (flag(changes, c"_addGate".as_ptr().cast_mut()) as i32) != 0
-        || (flag(changes, c"_newGate".as_ptr().cast_mut()) as i32) != 0
-    {
-        let item: *mut Json = next_gate(free_run(
-            get(draft, c"pts".as_ptr().cast_mut()),
-            closed,
-            gates,
-        ));
-        if !item.is_null() {
-            push(gates, item);
-            selected = count(gates) - 1;
-        }
-    }
-    let removed: bool =
-        !gate.is_null() && (flag(changes, c"_removeGate".as_ptr().cast_mut()) as i32) != 0;
-    if removed {
-        remove_at(gates, (*e).current);
-    }
-    if (removed as i32) != 0 || selected != (*e).current {
-        gate_selection(e, h, changes, gates, selected);
-    }
-    let preview: *mut Json = copy(draft);
-    put(preview, c"gates".as_ptr().cast_mut(), copy(gates));
-    setnum(
-        preview,
-        c"postSpacing".as_ptr().cast_mut(),
-        number(
-            changes,
-            c"postSpacing".as_ptr().cast_mut(),
-            number(draft, c"postSpacing".as_ptr().cast_mut(), 96.0f64),
-        ),
-    );
-    setbool(preview, c"closed".as_ptr().cast_mut(), closed);
-    let mut layout: FenceLayout = fence_layout(preview);
-    plan_length(&raw mut (*e).length0 as *mut i8, layout.length, plan());
-    if layout.limited {
-        strcpy(
-            &raw mut (*e).posts as *mut i8,
-            c"Too many posts".as_ptr().cast_mut(),
-        );
-    } else {
-        snprintf(
-            &raw mut (*e).posts as *mut i8,
-            size_of::<[i8; 64]>(),
-            c"%d".as_ptr().cast_mut(),
-            layout.n,
-        );
-    }
-    if !valid_gates(PlanRef::from_raw(preview)) {
-        strcpy(
-            &raw mut (*e).gates as *mut i8,
-            c"Check gate positions".as_ptr().cast_mut(),
-        );
-    } else {
-        snprintf(
-            &raw mut (*e).gates as *mut i8,
-            size_of::<[i8; 64]>(),
-            c"%d".as_ptr().cast_mut(),
-            count(gates),
-        );
-    }
-    free_fence(&raw mut layout);
-    drop(preview);
-    refresh_inspector_field(h, c"_length".as_ptr().cast_mut());
-    refresh_inspector_field(h, c"_posts".as_ptr().cast_mut());
-    refresh_inspector_field(h, c"_count".as_ptr().cast_mut());
-    let span: GateSpan = free_run(get(draft, c"pts".as_ptr().cast_mut()), closed, gates);
-    enable_inspector_field(
-        h,
-        c"_newGate".as_ptr().cast_mut(),
-        span.hi - span.lo >= 12.0f64,
-    );
-    enable_inspector_field(
-        h,
-        c"_addGate".as_ptr().cast_mut(),
-        span.hi - span.lo >= 12.0f64,
-    );
-    let mut keys: [*mut i8; 4] = [
-        c"_gate".as_ptr().cast_mut(),
-        c"_center".as_ptr().cast_mut(),
-        c"_width".as_ptr().cast_mut(),
-        c"_removeGate".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            enable_inspector_field(h, keys[i as usize], count(gates) > 0);
-            i += 1;
-        }
-    }
-}
-
-unsafe fn fence_properties(draft: *mut Json, common: *mut Setting, mut n: i32) -> bool {
-    let gates: *mut Json = ensure(draft, c"gates".as_ptr().cast_mut(), ARRAY);
-    let style: *mut Json = fence_style(draft);
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct GateEntry {
-        pub key: [[i8; 32]; 3],
-        pub label: [[u16; 48]; 3],
-    }
-    let existing: i32 = count(gates);
-    let added: *mut Json = next_gate(free_run(
-        get(draft, c"pts".as_ptr().cast_mut()),
-        flag(draft, c"closed".as_ptr().cast_mut()),
-        gates,
-    ));
-    let ng: i32 = (existing + ((added != (null_mut::<c_void>() as *mut Json)) as i32));
-    let entry: *mut GateEntry = ((if ng != 0 {
-        resize(
-            null_mut::<c_void>(),
-            ((ng as usize) * size_of::<GateEntry>()),
+fn fence_spec_fields(fence: PlanRef<'_>) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    let page = wide_str!("Fence");
+    fields
+        .add(page, c"style", wide_str!("Style"), CHOICE)
+        .options(fixed_cstr(&fence_styles));
+    fields
+        .add(page, c"height", wide_str!("Height"), POSITIVE)
+        .range(72., 1., 600.);
+    fields
+        .add(
+            page,
+            c"postSpacing",
+            wide_str!("Maximum post spacing"),
+            POSITIVE,
         )
-    } else {
-        null_mut::<c_void>()
-    }) as *mut GateEntry);
-    let f: *mut Setting = (resize(
-        null_mut::<c_void>(),
-        (((n as usize) + ((3 * ng) as usize)) * size_of::<Setting>()),
-    ) as *mut Setting);
-    memcpy(
-        f as *mut c_void,
-        common as *mut c_void,
-        ((n as usize) * size_of::<Setting>()),
-    );
-    let mut names: [*mut u16; 3] = [
-        wide_ptr!("Include gate"),
-        wide_ptr!("Center from start"),
-        wide_ptr!("Gate width"),
-    ];
-    {
-        let mut i: i32 = 0;
-        while i < ng {
-            {
-                let g: *mut GateEntry = entry.offset(i as isize);
-                let gate: *mut Json = if i == existing { added } else { at(gates, i) };
-                {
-                    let mut k: i32 = 0;
-                    while k < 3 {
-                        {
-                            snprintf(
-                                (&raw mut (*g).key as *mut [i8; 32]).offset(k as isize) as *mut i8,
-                                size_of::<[i8; 32]>(),
-                                c"gate%d_%d".as_ptr().cast_mut(),
-                                i,
-                                k,
-                            );
-                            swprintf(
-                                (&raw mut (*g).label as *mut [u16; 48]).offset(k as isize)
-                                    as *mut u16,
-                                (((size_of::<[u16; 48]>() / size_of::<u16>()) as i32) as usize),
-                                wide_ptr!("%d. %ls"),
-                                i + 1,
-                                names[k as usize],
-                            );
-                            if k == 0 {
-                                setbool(
-                                    draft,
-                                    (&raw mut (*g).key as *mut [i8; 32]).offset(k as isize)
-                                        as *mut i8,
-                                    i < existing,
-                                );
-                            } else {
-                                setnum(
-                                    draft,
-                                    (&raw mut (*g).key as *mut [i8; 32]).offset(k as isize)
-                                        as *mut i8,
-                                    num(
-                                        gate,
-                                        if k == 1 {
-                                            c"s".as_ptr().cast_mut()
-                                        } else {
-                                            c"width".as_ptr().cast_mut()
-                                        },
-                                    ),
-                                );
-                            }
-                            (*f.offset({
-                                let old = n;
-                                n += 1;
-                                old
-                            } as isize)) = Setting {
-                                page: wide_ptr!("Gates"),
-                                path: (&raw mut (*g).key as *mut [i8; 32]).offset(k as isize)
-                                    as *mut i8,
-                                label: (&raw mut (*g).label as *mut [u16; 48]).offset(k as isize)
-                                    as *mut u16,
-                                type_: if k == 0 {
-                                    CHECK_BOX
-                                } else {
-                                    (if k == 1 { DISTANCE } else { POSITIVE })
-                                },
-                                initial: 0.0f64,
-                                min: (if k == 2 { 12 } else { 0 }) as f64,
-                                max: if k == 2 { 240.0f64 } else { 10000000.0f64 },
-                                ..Default::default()
-                            };
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
+        .range(96., 12., 1200.);
+    if fence.field(c"pts").count() >= 3 {
+        fields.add(page, c"closed", wide_str!("Closed fence"), CHECK_BOX);
     }
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Fence Specification"),
-        target: draft,
-        fields: f,
-        count: n,
-        ..Default::default()
-    };
-    let ok: bool = inspect_settings(&raw mut ui);
-    if ok {
-        if style != fence_style(draft)
-            && num(draft, c"height".as_ptr().cast_mut())
-                == num(style, c"height".as_ptr().cast_mut())
-        {
-            setnum(
-                draft,
-                c"height".as_ptr().cast_mut(),
-                num(fence_style(draft), c"height".as_ptr().cast_mut()),
-            );
-        }
-        {
-            let mut i: i32 = ng - 1;
-            'cycle3: while i >= 0 {
-                {
-                    let g: *mut GateEntry = entry.offset(i as isize);
-                    if !flag(
-                        draft,
-                        (&raw mut (*g).key as *mut [i8; 32]).offset(0isize) as *mut i8,
-                    ) {
-                        if i < existing {
-                            remove_at(gates, i);
-                        }
-                        {
-                            i -= 1;
-                            continue 'cycle3;
-                        }
-                    }
-                    let gate: *mut Json = if i == existing {
-                        push(gates, node(OBJECT))
-                    } else {
-                        at(gates, i)
-                    };
-                    setnum(
-                        gate,
-                        c"s".as_ptr().cast_mut(),
-                        num(
-                            draft,
-                            (&raw mut (*g).key as *mut [i8; 32]).offset(1isize) as *mut i8,
-                        ),
-                    );
-                    setnum(
-                        gate,
-                        c"width".as_ptr().cast_mut(),
-                        num(
-                            draft,
-                            (&raw mut (*g).key as *mut [i8; 32]).offset(2isize) as *mut i8,
-                        ),
-                    );
-                }
-                i -= 1;
-            }
-        }
-    }
-    drop(added);
-    free(entry as *mut c_void);
-    free(f as *mut c_void);
-    return ok;
+    fields
 }
 
+struct FenceEditor {
+    initial: json::Owned,
+    styles: std::rc::Rc<json::Owned>,
+    style: CString,
+    format: LengthFormat,
+    names: InspectorChoices,
+    current: i32,
+}
+
+struct FenceReadout {
+    height_changed: bool,
+    selection_changed: bool,
+    length: CString,
+    posts: CString,
+    count: CString,
+    can_add: bool,
+    has_gate: bool,
+}
+
+impl FenceReadout {
+    // All the strings here are owned. A refresh can send window messages.
+    fn show(&self, ui: &InspectorUpdate) {
+        if self.height_changed {
+            ui.refresh(c"height");
+        }
+        if self.selection_changed {
+            for key in [c"_gate", c"_center", c"_width"] {
+                ui.refresh(key);
+            }
+        }
+        ui.readout(c"_length", &self.length);
+        ui.readout(c"_posts", &self.posts);
+        ui.readout(c"_count", &self.count);
+        for key in [c"_newGate", c"_addGate"] {
+            ui.enable(key, self.can_add);
+        }
+        for key in [c"_gate", c"_center", c"_width", c"_removeGate"] {
+            ui.enable(key, self.has_gate);
+        }
+    }
+}
+
+impl FenceEditor {
+    fn select(&mut self, mut values: PlanEdit<'_>, index: i32) {
+        let gates = values.view().field(c"gates");
+        let count = gates.count();
+        self.current = index.max(0).min(count - 1);
+        let gate = gates.at(self.current);
+        let center = gate.num(c"s");
+        let width = gate.number(c"width", 42.);
+        let mut names = json::Owned::empty_array();
+        if count == 0 {
+            names.edit().append_owned(named_choice(c"0", c"No gates"));
+        }
+        for i in 1..=count {
+            let id = CString::new(i.to_string()).unwrap();
+            let label = CString::new(format!("Gate {i}")).unwrap();
+            names.edit().append_owned(named_choice(&id, &label));
+        }
+        self.names.replace_entries(names);
+        values.set_text(
+            c"_gate",
+            &CString::new((self.current + 1).to_string()).unwrap(),
+        );
+        values.set_number(c"_center", center);
+        values.set_number(c"_width", width);
+    }
+
+    fn add_controls(&self, fields: &mut InspectorFields) {
+        let page = wide_str!("Fence");
+        fields
+            .add(page, c"_length", wide_str!("Length"), READ_FIELD)
+            .options(c"");
+        fields
+            .add(page, c"_posts", wide_str!("Posts"), READ_FIELD)
+            .options(c"");
+        fields
+            .add(page, c"_count", wide_str!("Gates"), READ_FIELD)
+            .options(c"");
+        fields
+            .add(
+                page,
+                c"_addGate",
+                wide_str!("Longest open run"),
+                ACTION_FIELD,
+            )
+            .options(c"Add Gate");
+        let page = wide_str!("Gates");
+        fields
+            .add(page, c"_gate", wide_str!("Gate"), CHOICE)
+            .shared_items(&self.names);
+        fields
+            .add(page, c"_center", wide_str!("Center from start"), DISTANCE)
+            .range(0., 0., 10000000.);
+        fields
+            .add(page, c"_width", wide_str!("Gate width"), POSITIVE)
+            .range(42., 12., 240.);
+        fields
+            .add(
+                page,
+                c"_newGate",
+                wide_str!("Longest open run"),
+                ACTION_FIELD,
+            )
+            .options(c"Add Gate");
+        fields
+            .add(
+                page,
+                c"_removeGate",
+                wide_str!("Selected gate"),
+                ACTION_FIELD,
+            )
+            .options(c"Remove Gate");
+        fields
+            .add(page, c"_count", wide_str!("Gates"), READ_FIELD)
+            .options(c"");
+    }
+
+    fn update_style(&mut self, edits: &mut PlanEdit<'_>) -> bool {
+        let style = edits.view().text(c"style");
+        let styles = self.styles.view();
+        let new = styles.field(style);
+        if new.is_null() || style == self.style.as_c_str() {
+            return false;
+        }
+        let old = styles.field(&self.style);
+        self.style = style.to_owned();
+        if edits
+            .view()
+            .number(c"height", self.initial.view().num(c"height"))
+            != old.num(c"height")
+        {
+            return false;
+        }
+        edits.set_number(c"height", new.num(c"height"));
+        true
+    }
+
+    fn update_gates(&mut self, edits: &mut PlanEdit<'_>, closed: bool) -> bool {
+        let initial = self.initial.view();
+        if !edits.view().has(c"gates") {
+            if let Some(gates) = initial.field(c"gates").duplicate() {
+                edits.replace(c"gates", gates);
+            }
+        }
+        let values = edits.view();
+        let mut selected = if values.has(c"_gate") {
+            values
+                .text(c"_gate")
+                .to_str()
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0)
+                .saturating_sub(1)
+        } else {
+            self.current
+        };
+        let add = values.flag(c"_addGate") || values.flag(c"_newGate");
+        let remove = values.flag(c"_removeGate");
+        let center = values.has(c"_center").then(|| values.num(c"_center"));
+        let width = values.has(c"_width").then(|| values.num(c"_width"));
+        let mut gates = edits.require_array(c"gates");
+        let present = !gates.view().at(self.current).is_null();
+        // Commit the old row's edits before changing the selected row.
+        if present {
+            let mut gate = gates.at(self.current);
+            if let Some(x) = center {
+                gate.set_number(c"s", x);
+            }
+            if let Some(x) = width {
+                gate.set_number(c"width", x);
+            }
+        }
+        if add {
+            if let Some(gate) = next_gate(longest_gate_run(
+                initial.field(c"pts"),
+                closed,
+                gates.view(),
+            )) {
+                gates.append_owned(gate);
+                selected = gates.view().count() - 1;
+            }
+        }
+        if present && remove {
+            gates.take_slot(self.current);
+        }
+        let changed = (present && remove) || selected != self.current;
+        if changed {
+            self.select(edits.reborrow(), selected);
+        }
+        changed
+    }
+
+    fn update(&mut self, mut edits: PlanEdit<'_>) -> Option<FenceReadout> {
+        let height_changed = self.update_style(&mut edits);
+        let closed = edits
+            .view()
+            .option(c"closed", self.initial.view().flag(c"closed"));
+        let selection_changed = self.update_gates(&mut edits, closed);
+        let initial = self.initial.view();
+        let mut preview = initial.duplicate()?;
+        let gates = edits.view().field(c"gates");
+        let count = gates.count();
+        preview.edit().replace(c"gates", gates.duplicate()?);
+        let spacing = edits
+            .view()
+            .number(c"postSpacing", initial.number(c"postSpacing", 96.));
+        preview.edit().set_number(c"postSpacing", spacing);
+        preview.edit().set_flag(c"closed", closed);
+        let layout = FencePath::new(preview.view());
+        let free = longest_gate_run(initial.field(c"pts"), closed, gates);
+        Some(FenceReadout {
+            height_changed,
+            selection_changed,
+            length: CString::new(self.format.text(layout.length).as_bytes()).ok()?,
+            posts: if layout.limited {
+                c"Too many posts".to_owned()
+            } else {
+                CString::new(layout.posts.len().to_string()).unwrap()
+            },
+            count: if valid_gates(preview.view()) {
+                CString::new(count.to_string()).unwrap()
+            } else {
+                c"Check gate positions".to_owned()
+            },
+            can_add: free.hi - free.lo >= 12.,
+            has_gate: count > 0,
+        })
+    }
+}
+
+unsafe extern "C" fn fence_edited(h: *mut c_void, changes: *mut Json, token: *mut c_void) {
+    let Some(state) = InspectorContext::<std::cell::RefCell<FenceEditor>>::lookup(token) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, changes, token) else {
+        return;
+    };
+    if let Some(Some(next)) = ui.edit(|edits| state.try_borrow_mut().ok()?.update(edits)) {
+        next.show(&ui);
+    }
+}
+
+/// The properties panel shows one set of fields per gate and, when
+/// there is room, an unchecked extra row for a new gate.
+struct GateFields {
+    keys: Vec<[CString; 3]>,
+    existing: i32,
+    style: CString,
+}
+
+impl GateFields {
+    fn add(fields: &mut InspectorFields, mut draft: PlanEdit<'_>) -> Self {
+        let existing = draft.require_array(c"gates").view().count();
+        let initial = draft.view();
+        let style = initial.text(c"style").to_owned();
+        let added = next_gate(longest_gate_run(
+            initial.field(c"pts"),
+            initial.flag(c"closed"),
+            initial.field(c"gates"),
+        ));
+        let mut keys = Vec::new();
+        for i in 0..existing + i32::from(added.is_some()) {
+            let row = std::array::from_fn(|k| CString::new(format!("gate{i}_{k}")).unwrap());
+            let gate = if i < existing {
+                draft.view().field(c"gates").at(i)
+            } else {
+                added.as_ref().unwrap().view()
+            };
+            let (center, width) = (gate.num(c"s"), gate.num(c"width"));
+            draft.set_flag(&row[0], i < existing);
+            draft.set_number(&row[1], center);
+            draft.set_number(&row[2], width);
+            let specs = [
+                ("Include gate", CHECK_BOX),
+                ("Center from start", DISTANCE),
+                ("Gate width", POSITIVE),
+            ];
+            for (key, (label, kind)) in row.iter().zip(specs) {
+                let label: Vec<_> = format!("{}. {label}", i + 1).encode_utf16().collect();
+                let field = fields.add(wide_str!("Gates"), key, &label, kind);
+                if kind == POSITIVE {
+                    field.range(0., 12., 240.);
+                } else {
+                    field.range(0., 0., 10000000.);
+                }
+            }
+            keys.push(row);
+        }
+        Self {
+            keys,
+            existing,
+            style,
+        }
+    }
+
+    fn apply(self, mut draft: PlanEdit<'_>, styles: PlanRef<'_>) {
+        let old = styles.field(&self.style);
+        let new = styles.field(draft.view().text(c"style"));
+        if !old.same_node(new) && draft.view().num(c"height") == old.num(c"height") {
+            draft.set_number(c"height", new.num(c"height"));
+        }
+        // Removing later rows first preserves the index of every earlier gate.
+        for (i, [include, station, width]) in self.keys.iter().enumerate().rev() {
+            let i = i as i32;
+            let data = draft.view();
+            if !data.flag(include) {
+                if i < self.existing {
+                    draft.field(c"gates").take_slot(i);
+                }
+                continue;
+            }
+            let (s, w) = (data.num(station), data.num(width));
+            let mut gates = draft.field(c"gates");
+            if i == self.existing {
+                gates.append_owned(json::Owned::empty_object());
+            }
+            let mut gate = gates.at(i);
+            gate.set_number(c"s", s);
+            gate.set_number(c"width", w);
+        }
+    }
+}
+
+fn apply_fence(mut fence: PlanEdit<'_>, draft: PlanRef<'_>) {
+    let gates = draft.field(c"gates");
+    if let Some(copy) = gates.duplicate().filter(|_| gates.count() > 0) {
+        fence.replace(c"gates", copy);
+    } else {
+        fence.unset(c"gates");
+    }
+    fence.set_text(c"style", draft.text(c"style"));
+    fence.set_number(c"height", draft.num(c"height"));
+    fence.set_number(c"postSpacing", draft.num(c"postSpacing"));
+    fence.set_flag(c"closed", draft.flag(c"closed"));
+}
+
+/// # Safety
+/// Called on the editor thread with a live drawing and site library.
+/// Treat the caller's pointer as an identity only.
 unsafe fn edit_fence(o: *mut Json) {
-    if count(get(o, c"gates".as_ptr().cast_mut())) > FENCE_GATE_LIMIT {
-        notice(wide_ptr!("This fence has too many gates for the editor."));
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
+    };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(target) = DrawingRow::capture(drawing, c"fences", o) else {
+        return;
+    };
+    let item = drawing.field(c"fences").resolve_child(o);
+    if item.field(c"gates").count() > FENCE_GATE_LIMIT {
+        unsafe { notice(wide_ptr!("This fence has too many gates for the editor.")) };
         return;
     }
-    let draft: *mut Json = copy(o);
-    let mut e: FenceEdit = FenceEdit {
-        draft: draft,
-        names: node(ARRAY),
-        ..Default::default()
+    let Some(mut draft) = item.duplicate() else {
+        return;
     };
-    let mut f: [Setting; 16] = {
-        let mut values = [Setting::default(); 16];
-        values[0] = Setting {
-            page: wide_ptr!("Fence"),
-            path: c"style".as_ptr().cast_mut(),
-            label: wide_ptr!("Style"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: fence_styles.as_ptr().cast_mut(),
-            ..Default::default()
-        };
-        values[1] = Setting {
-            page: wide_ptr!("Fence"),
-            path: c"height".as_ptr().cast_mut(),
-            label: wide_ptr!("Height"),
-            type_: POSITIVE,
-            initial: 72.0f64,
-            min: 1.0f64,
-            max: 600.0f64,
-            ..Default::default()
-        };
-        values[2] = Setting {
-            page: wide_ptr!("Fence"),
-            path: c"postSpacing".as_ptr().cast_mut(),
-            label: wide_ptr!("Maximum post spacing"),
-            type_: POSITIVE,
-            initial: 96.0f64,
-            min: 12.0f64,
-            max: 1200.0f64,
-            ..Default::default()
-        };
-        values
-    };
-    let mut n: i32 = 3;
-    if count(get(draft, c"pts".as_ptr().cast_mut())) >= 3 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Fence"),
-            path: c"closed".as_ptr().cast_mut(),
-            label: wide_ptr!("Closed fence"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-    }
-    let common: i32 = n;
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Fence"),
-        path: c"_length".as_ptr().cast_mut(),
-        label: wide_ptr!("Length"),
-        type_: READ_FIELD,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: &raw mut e.length0 as *mut i8,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Fence"),
-        path: c"_posts".as_ptr().cast_mut(),
-        label: wide_ptr!("Posts"),
-        type_: READ_FIELD,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: &raw mut e.posts as *mut i8,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Fence"),
-        path: c"_count".as_ptr().cast_mut(),
-        label: wide_ptr!("Gates"),
-        type_: READ_FIELD,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: &raw mut e.gates as *mut i8,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Fence"),
-        path: c"_addGate".as_ptr().cast_mut(),
-        label: wide_ptr!("Longest open run"),
-        type_: ACTION_FIELD,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"Add Gate".as_ptr().cast_mut(),
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Gates"),
-        path: c"_gate".as_ptr().cast_mut(),
-        label: wide_ptr!("Gate"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: null_mut::<i8>(),
-        items: e.names,
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Gates"),
-        path: c"_center".as_ptr().cast_mut(),
-        label: wide_ptr!("Center from start"),
-        type_: DISTANCE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 10000000.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Gates"),
-        path: c"_width".as_ptr().cast_mut(),
-        label: wide_ptr!("Gate width"),
-        type_: POSITIVE,
-        initial: 42.0f64,
-        min: 12.0f64,
-        max: 240.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Gates"),
-        path: c"_newGate".as_ptr().cast_mut(),
-        label: wide_ptr!("Longest open run"),
-        type_: ACTION_FIELD,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"Add Gate".as_ptr().cast_mut(),
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Gates"),
-        path: c"_removeGate".as_ptr().cast_mut(),
-        label: wide_ptr!("Selected gate"),
-        type_: ACTION_FIELD,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"Remove Gate".as_ptr().cast_mut(),
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("Gates"),
-        path: c"_count".as_ptr().cast_mut(),
-        label: wide_ptr!("Gates"),
-        type_: READ_FIELD,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: &raw mut e.gates as *mut i8,
-        ..Default::default()
-    };
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Fence Specification"),
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: n,
-        context: &raw mut e as *mut c_void,
-        on_edit: Some(fence_edited),
-        ..Default::default()
-    };
-    'cycle1: loop {
-        e.style = fence_style(draft);
-        if !visiting_specs() {
-            gate_selection(
-                &raw mut e,
-                null_mut::<c_void>(),
-                draft,
-                get(draft, c"gates".as_ptr().cast_mut()),
-                e.current,
-            );
-        }
-        if (if (visiting_specs() as i32) != 0 {
-            (fence_properties(draft, &raw mut f as *mut Setting, common) as i32)
+    let format = LengthFormat::of(drawing);
+    let styles = std::rc::Rc::new(
+        unsafe { PlanRef::from_raw(scene_library().data) }
+            .field(c"site")
+            .field(c"styles")
+            .duplicate()
+            .unwrap_or_else(json::Owned::empty_object),
+    );
+    let visiting = visiting_specs();
+    let title = wide_str!("Fence Specification");
+    let mut current = 0;
+    let mut retry = false;
+    loop {
+        let mut fields = fence_spec_fields(draft.view());
+        if visiting {
+            let rows = GateFields::add(&mut fields, draft.edit());
+            if !unsafe { fields.edit(title, &mut draft) } {
+                return;
+            }
+            rows.apply(draft.edit(), styles.view());
         } else {
-            (inspect_settings(&raw mut ui) as i32)
-        }) == 0
-        {
-            break 'cycle1;
+            let Some(initial) = draft.view().duplicate() else {
+                return;
+            };
+            let mut form = FenceEditor {
+                initial,
+                styles: styles.clone(),
+                style: draft.view().text(c"style").to_owned(),
+                format,
+                names: InspectorChoices::new(json::Owned::empty_array()),
+                current,
+            };
+            form.select(draft.edit(), current);
+            form.add_controls(&mut fields);
+            let state = std::rc::Rc::new(std::cell::RefCell::new(form));
+            let Some(callback) = InspectorContext::register(state.clone()) else {
+                return;
+            };
+            let options = Inspector {
+                context: callback.token(),
+                on_edit: Some(fence_edited),
+                initial_page: if retry {
+                    wide_ptr!("Gates")
+                } else {
+                    null_mut()
+                },
+                ..Default::default()
+            };
+            // SAFETY: the callback registration and fields live for the
+            // modal call. Callbacks can only edit inspector-owned changes.
+            if !unsafe { fields.edit_using(title, &mut draft, options) } {
+                return;
+            }
+            current = state.borrow().current;
         }
-        if !valid_gates(PlanRef::from_raw(draft)) {
+        if !unsafe { mark.current() } {
+            return;
+        }
+        if valid_gates(draft.view()) {
+            break;
+        }
+        unsafe {
             notice(wide_ptr!(
                 "Keep each gate on the fence and leave space between gates."
-            ));
-            if visiting_specs() {
-                break 'cycle1;
-            }
-            ui.initial_page = wide_ptr!("Gates");
-            {
-                continue 'cycle1;
-            }
+            ))
+        };
+        if visiting || !unsafe { mark.current() } {
+            return;
         }
-        if count(get(draft, c"gates".as_ptr().cast_mut())) != 0 {
-            put(
-                o,
-                c"gates".as_ptr().cast_mut(),
-                copy(get(draft, c"gates".as_ptr().cast_mut())),
-            );
-        } else {
-            unset(o, c"gates".as_ptr().cast_mut());
-        }
-        setstr(
-            o,
-            c"style".as_ptr().cast_mut(),
-            text(draft, c"style".as_ptr().cast_mut()),
-        );
-        setnum(
-            o,
-            c"height".as_ptr().cast_mut(),
-            num(draft, c"height".as_ptr().cast_mut()),
-        );
-        setnum(
-            o,
-            c"postSpacing".as_ptr().cast_mut(),
-            num(draft, c"postSpacing".as_ptr().cast_mut()),
-        );
-        setbool(
-            o,
-            c"closed".as_ptr().cast_mut(),
-            flag(draft, c"closed".as_ptr().cast_mut()),
-        );
-        changed(true);
-        break 'cycle1;
+        retry = true;
     }
-    drop(e.names);
-    drop(draft);
+    // Reacquire the row only after the modal call and validation.
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let Some(index) = target.locate(drawing.view()) else {
+        return;
+    };
+    apply_fence(drawing.field(c"fences").at(index), draft.view());
+    unsafe { changed(true) };
 }
 
 #[repr(C)]
