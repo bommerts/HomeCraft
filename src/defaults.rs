@@ -399,16 +399,19 @@ pub unsafe extern "C" fn default_editor(key: *mut i8) {
                 );
             }
             OPENING_PAGE => {
-                let part: *mut i8 = strchr(key, 46);
-                opening_defaults_named(if !part.is_null() {
-                    part.offset(1isize)
-                } else {
-                    (if strcmp(key, c"doors".as_ptr().cast_mut()) == 0 {
-                        c"door-interior".as_ptr().cast_mut()
+                let key = std::ffi::CStr::from_ptr(key);
+                let name = key
+                    .to_bytes_with_nul()
+                    .splitn(2, |&ch| ch == b'.')
+                    .nth(1)
+                    .and_then(|suffix| std::ffi::CStr::from_bytes_with_nul(suffix).ok())
+                    .unwrap_or(if key == c"doors" {
+                        c"door-interior"
                     } else {
-                        c"window".as_ptr().cast_mut()
+                        c"window"
                     })
-                });
+                    .to_owned();
+                edit_named_opening(&name);
             }
             MEP_PAGE => {
                 mep_defaults_for(key.offset(13isize));

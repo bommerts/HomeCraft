@@ -13030,6 +13030,64 @@ static void test_stale_opening_placement(void) {
     set_tool(SELECT_TOOL);
     release_doc(&app.doc);
 }
+static int set_opening_width(HWND h) {
+    inspector_page(h, L"General");
+    inspector_change(h, 1, L"49 in");
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    return IDOK;
+}
+static int change_opening_defaults(HWND h) {
+    Json *defaults = ensure(settings(plan()), "openingDefaults", OBJECT);
+    setnum(ensure(defaults, "window", OBJECT), "width", 55);
+    return set_opening_width(h);
+}
+static int replace_opening_host(HWND h) {
+    Json *walls = get(plan(), "walls"), *prior = at(walls, 0);
+    CHECK(prior && count(walls) == 1);
+    walls->child[0] = copy(prior);
+    drop(prior);
+    return set_opening_width(h);
+}
+static int replace_opening_cut(HWND h) {
+    Json *cuts = get(plan(), "openings"), *prior = at(cuts, 0);
+    CHECK(prior && count(cuts) == 1);
+    cuts->child[0] = copy(prior);
+    drop(prior);
+    return set_opening_width(h);
+}
+static void test_modal_opening_changes(void) {
+    CHECK(load_doc(&app.doc, empty_plan()));
+    app.view = PLAN_VIEW;
+    app.level = 0;
+    select_one(NULL);
+    Json *p = plan(), *host = wall(p, 0, 0, 360, 0, 6);
+    Json *cut = add_opening(host, 126, WINDOW_TOOL, 0, NULL);
+    CHECK(cut && commit(&app.doc));
+    uint64_t before = json_stamp(0, p);
+    int history = app.doc.current;
+    expected_dialog = 207;
+    dialog_test = replace_opening_host;
+    CHECK(opening_specification(cut) && !dialog_test);
+    CHECK(app.doc.current == history && json_stamp(0, p) == before);
+    dialog_test = replace_opening_cut;
+    CHECK(opening_specification(cut) && !dialog_test);
+    CHECK(app.doc.current == history && json_stamp(0, p) == before);
+    cut = at(get(p, "openings"), 0);
+    dialog_test = change_opening_defaults;
+    opening_defaults_named("window");
+    CHECK(!dialog_test && app.doc.current == history);
+    CLOSE_TO(num(get(get(settings(p), "openingDefaults"), "window"), "width"), 55);
+    dialog_test = set_opening_width;
+    CHECK(opening_specification(cut) && !dialog_test);
+    CHECK(app.doc.current > history && cut == at(get(p, "openings"), 0));
+    CLOSE_TO(num(cut, "width"), 49);
+    dialog_test = set_opening_width;
+    opening_defaults_named("window");
+    CHECK(!dialog_test);
+    CLOSE_TO(num(get(get(settings(p), "openingDefaults"), "window"), "width"), 49);
+    free_faces(&app.faces);
+    release_doc(&app.doc);
+}
 static void test_opening_outlines(void) {
 
     V q[64], inner[64];
@@ -27130,6 +27188,7 @@ static void desktop_tests(Json *lib) {
     test_opening_placement();
     test_opening_panels();
     test_stale_opening_placement();
+    test_modal_opening_changes();
     test_opening_outlines();
     test_opening_meshes();
     test_opening_moves();

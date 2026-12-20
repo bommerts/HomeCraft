@@ -4533,6 +4533,10 @@ impl InspectorField {
 }
 
 impl InspectorFields {
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&CStr) -> bool) {
+        self.0.retain(|field| keep(&field.key));
+    }
+
     pub(crate) fn paths(&self) -> impl Iterator<Item = &CStr> {
         self.0.iter().map(|field| field.key.as_c_str())
     }

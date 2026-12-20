@@ -1780,56 +1780,45 @@ pub unsafe extern "C" fn item_mesh(s: *mut Scene, o: *mut Json, base: f64) -> bo
     return hearth_mesh(s, o, base);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn accepts_treatment(o: *mut Json) -> bool {
-    let def: *mut Json = definition(scene_library(), o);
-    if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"window".as_ptr().cast_mut(),
-    ) {
-        return !is(
-            def,
-            c"family".as_ptr().cast_mut(),
-            c"niche".as_ptr().cast_mut(),
-        );
+pub(crate) fn treatment_supported(item: PlanRef<'_>, style: PlanRef<'_>) -> bool {
+    if item.is(c"kind", c"window") {
+        return !style.is(c"family", c"niche");
     }
-    if !is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut()) {
+    if !item.is(c"kind", c"door") {
         return false;
     }
-    if is(
-        def,
-        c"family".as_ptr().cast_mut(),
-        c"sliding".as_ptr().cast_mut(),
-    ) {
-        return true;
+    match style.text(c"family").to_bytes() {
+        b"sliding" => true,
+        b"double" | b"hinged" => {
+            let design = if item.text(c"design").is_empty() {
+                style
+            } else {
+                item
+            };
+            let bytes = design.text(c"design").to_bytes();
+            bytes.windows(4).any(|s| s == b"lite") || bytes.windows(5).any(|s| s == b"glass")
+        }
+        _ => false,
     }
-    if !is(
-        def,
-        c"family".as_ptr().cast_mut(),
-        c"double".as_ptr().cast_mut(),
-    ) && !is(
-        def,
-        c"family".as_ptr().cast_mut(),
-        c"hinged".as_ptr().cast_mut(),
-    ) {
-        return false;
-    }
-    let design: *mut i8 = if (*text(o, c"design".as_ptr().cast_mut()) as i32) != 0 {
-        text(o, c"design".as_ptr().cast_mut())
-    } else {
-        text(def, c"design".as_ptr().cast_mut())
-    };
-    return !strstr(design, c"lite".as_ptr().cast_mut()).is_null()
-        || !strstr(design, c"glass".as_ptr().cast_mut()).is_null();
 }
 
+/// # Safety
+/// The opening and current scene catalog must be readable for the call.
+#[no_mangle]
+pub unsafe extern "C" fn accepts_treatment(o: *mut Json) -> bool {
+    let item = unsafe { PlanRef::from_raw(o) };
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    treatment_supported(item, catalog_definition(library, item))
+}
+
+/// # Safety
+/// The supplied opening must be null or readable for the call.
 #[no_mangle]
 pub unsafe extern "C" fn blind_default(o: *mut Json) -> f64 {
     blind_default_for(PlanRef::from_raw(o))
 }
 
-fn blind_default_for(o: PlanRef<'_>) -> f64 {
+pub(crate) fn blind_default_for(o: PlanRef<'_>) -> f64 {
     match o.field(c"treatments").text(c"blinds").to_bytes() {
         b"roller" => 45.0,
         b"roman" => 55.0,

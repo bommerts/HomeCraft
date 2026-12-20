@@ -1073,51 +1073,56 @@ unsafe fn index_walls(e: &mut WallEdit) {
     e.build();
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn clamp_opening(w: *mut Json, o: *mut Json, first: f64, last: f64) -> bool {
-    let margin: f64 = fmin(
-        num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 1.0f64,
-        (last - first) * 0.25f64,
-    );
-    let width: f64 = fmin(
-        num(o, c"width".as_ptr().cast_mut()),
-        last - first - 2.0f64 * margin,
-    );
-    if width <= 0.01f64 {
+pub(crate) fn fit_wall_opening(
+    wall: PlanRef<'_>,
+    mut opening: PlanEdit<'_>,
+    first: f64,
+    last: f64,
+) -> bool {
+    let item = opening.view();
+    let margin = (wall.num(c"thickness") * 0.5 + 1.).min((last - first) * 0.25);
+    let width = item.num(c"width").min(last - first - 2. * margin);
+    if width <= 0.01 {
         return false;
     }
-    let center: f64 = clamp(
-        num(o, c"offset".as_ptr().cast_mut()),
-        first + margin + width * 0.5f64,
-        last - margin - width * 0.5f64,
+    let center = clamp(
+        item.num(c"offset"),
+        first + margin + width * 0.5,
+        last - margin - width * 0.5,
     );
-    let mut top: f64 = round(wall_top(w, first) * 1000.0f64) / 1000.0f64;
-    top = fmin(top, wall_top(w, center + width * 0.5f64));
-    if top < 1.0f64 {
+    let top = (round(wall_height_at(wall, first) * 1000.) / 1000.)
+        .min(wall_height_at(wall, center + width * 0.5));
+    if top < 1. {
         return false;
     }
-    let sill: f64 = clamp(num(o, c"sill".as_ptr().cast_mut()), 0.0f64, top - 1.0f64);
-    let height: f64 = clamp(num(o, c"height".as_ptr().cast_mut()), 1.0f64, top - sill);
-    if !get(o, c"mulled".as_ptr().cast_mut()).is_null()
-        && (width < num(o, c"width".as_ptr().cast_mut()) - 0.001f64
-            || height < num(o, c"height".as_ptr().cast_mut()) - 0.001f64
-            || sill < num(o, c"sill".as_ptr().cast_mut()) - 0.001f64)
+    let sill = clamp(item.num(c"sill"), 0., top - 1.);
+    let height = clamp(item.num(c"height"), 1., top - sill);
+    if item.has(c"mulled")
+        && (width < item.num(c"width") - 0.001
+            || height < item.num(c"height") - 0.001
+            || sill < item.num(c"sill") - 0.001)
     {
         return false;
     }
-    if fabs(num(o, c"offset".as_ptr().cast_mut()) - center) > 1e-07f64 {
-        setnum(o, c"offset".as_ptr().cast_mut(), center);
+    for (key, value) in [
+        (c"offset", center),
+        (c"width", width),
+        (c"sill", sill),
+        (c"height", height),
+    ] {
+        if (opening.view().num(key) - value).abs() > 1e-7 {
+            opening.set_number(key, value);
+        }
     }
-    if fabs(num(o, c"width".as_ptr().cast_mut()) - width) > 1e-07f64 {
-        setnum(o, c"width".as_ptr().cast_mut(), width);
-    }
-    if fabs(num(o, c"sill".as_ptr().cast_mut()) - sill) > 1e-07f64 {
-        setnum(o, c"sill".as_ptr().cast_mut(), sill);
-    }
-    if fabs(num(o, c"height".as_ptr().cast_mut()) - height) > 1e-07f64 {
-        setnum(o, c"height".as_ptr().cast_mut(), height);
-    }
-    return true;
+    true
+}
+
+/// # Safety
+/// The wall must be readable and the separate opening exclusively
+/// writable. No drawing callbacks run during the adjustment.
+#[no_mangle]
+pub unsafe extern "C" fn clamp_opening(w: *mut Json, o: *mut Json, first: f64, last: f64) -> bool {
+    unsafe { fit_wall_opening(PlanRef::from_raw(w), PlanEdit::from_raw(o), first, last) }
 }
 
 /* If one end moved into the group, pass the displacement through the

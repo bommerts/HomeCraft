@@ -1971,19 +1971,7 @@ impl<'a> OpeningTool<'a> {
                 .range(32., 0., 10000.);
         }
         if !self.style.is_null() {
-            let mut choices = json::Owned::empty_array();
-            for item in self
-                .library
-                .field(c"styles")
-                .children()
-                .filter(|s| s.is(c"kind", draft.text(c"kind")))
-            {
-                let mut row = json::Owned::empty_object();
-                row.edit().set_text(c"label", item.text(c"label"));
-                row.edit().set_text(c"hint", c"");
-                row.edit().set_text(c"id", item.id());
-                choices.edit().append_owned(row);
-            }
+            let choices = opening_styles(self.library, draft, None);
             fields
                 .add(wide_str!("Size"), c"style", wide_str!("Style"), CHOICE)
                 .items(choices);
@@ -3408,521 +3396,994 @@ pub unsafe extern "C" fn opening_command(cmd: i32) -> bool {
     return false;
 }
 
-unsafe fn opening_default() -> i32 {
-    let rows: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while (i < OPENING_TYPES.len() as i32) {
-            list_row(
-                rows,
-                OPENING_TYPES[i as usize].label.as_ptr().cast_mut(),
-                c"Choose a style, size and shared options for this type."
-                    .as_ptr()
-                    .cast_mut(),
-            );
-            i += 1;
-        }
-    }
-    let n: i32 = ChoicePrompt::read(
-        wide_str!("Door and Window Defaults"),
-        PlanRef::from_raw(rows),
-        0,
-        wide_str!("Edit"),
-    )
-    .show(null_mut::<c_void>());
-    drop(rows);
-    return n;
-}
-
-unsafe fn configure_opening(o: *mut Json, w: *mut Json, type_: i32) -> bool {
-    let defaults: bool = type_ >= 0;
-    let styles: *mut Json = get(scene_library().data, c"styles".as_ptr().cast_mut());
-    let def: *mut Json = definition(scene_library(), o);
-    let door: bool = is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut());
-    let window: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"window".as_ptr().cast_mut(),
-    );
-    let floor_opening: bool =
-        ((door as i32) != 0 || (!window && num(o, c"sill".as_ptr().cast_mut()) < 1.0f64));
-    let items: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < count(styles) {
-            {
-                let item: *mut Json = at(styles, i);
-                if (is(
-                    item,
-                    c"kind".as_ptr().cast_mut(),
-                    text(o, c"kind".as_ptr().cast_mut()),
-                ) as i32)
-                    != 0
-                    && (!defaults
-                        || (choice_listed(
-                            OPENING_TYPES[type_ as usize].families,
-                            PlanRef::from_raw(item).text(c"family"),
-                        ) as i32)
-                            != 0)
-                {
-                    setstr(
-                        list_row(
-                            items,
-                            text(item, c"label".as_ptr().cast_mut()),
-                            c"".as_ptr().cast_mut(),
-                        ),
-                        c"id".as_ptr().cast_mut(),
-                        id(item),
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    let mut f: [Setting; 72] = [Setting { page: wide_ptr!("General"), path: c"style".as_ptr().cast_mut(), label: wide_ptr!("Style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: items }, Setting { page: wide_ptr!("General"), path: c"width".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 36.0f64, min: 0.1f64, max: 10000.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: 80.0f64, min: 0.1f64, max: 10000.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"sill".as_ptr().cast_mut(), label: wide_ptr!("Height above floor"), type_: DISTANCE, initial: 0.0f64, min: 0.0f64, max: 10000.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"hingeAtB".as_ptr().cast_mut(), label: wide_ptr!("Hinge on opposite jamb"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"swingRight".as_ptr().cast_mut(), label: wide_ptr!("Reverse swing"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"reverseSides".as_ptr().cast_mut(), label: wide_ptr!("Reverse inside and outside"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"labelText".as_ptr().cast_mut(), label: wide_ptr!("Plan label"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Operation"), path: c"showOpen2d".as_ptr().cast_mut(), label: wide_ptr!("Open in plan"), type_: CHECK_BOX, initial:  (( (door as i32) != 0  ||  (is(def, c"family".as_ptr().cast_mut(), c"casement".as_ptr().cast_mut()) as i32) != 0 ) as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Operation"), path: c"showOpen3d".as_ptr().cast_mut(), label: wide_ptr!("Open in 3D"), type_: CHECK_BOX, initial:  door as i32 as f64 , ..Default::default() }, Setting { page: wide_ptr!("Operation"), path: c"openAngle".as_ptr().cast_mut(), label: wide_ptr!("Swing angle (degrees)"), type_: REAL_VALUE, initial: number(def, c"openAngle".as_ptr().cast_mut(), 90.0f64), min: 0.0f64, max: 180.0f64, ..Default::default() }, Setting { page: wide_ptr!("Operation"), path: c"openPct".as_ptr().cast_mut(), label: wide_ptr!("Slide open (%)"), type_: REAL_VALUE, initial: number(def, c"openPct".as_ptr().cast_mut(), 50.0f64), min: 0.0f64, max: 100.0f64, ..Default::default() }, Setting { page: wide_ptr!("Operation"), path: c"doorPanels".as_ptr().cast_mut(), label: wide_ptr!("Door panels"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|single=Single|double=Double".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Operation"), path: c"pairSwing".as_ptr().cast_mut(), label: wide_ptr!("Swing leaves"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"both=Both|left=Left|right=Right".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Operation"), path: c"swingFromCenter".as_ptr().cast_mut(), label: wide_ptr!("Hinge at center"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Operation"), path: c"thickness".as_ptr().cast_mut(), label: wide_ptr!("Panel thickness"), type_: POSITIVE, initial: 1.75f64, min: 0.25f64, max: 4.0f64, ..Default::default() }, Setting { page: wide_ptr!("Operation"), path: c"undercut".as_ptr().cast_mut(), label: wide_ptr!("Bottom gap"), type_: DISTANCE, initial: 0.5f64, min: 0.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Operation"), path: c"swingBoth".as_ptr().cast_mut(), label: wide_ptr!("Swing both ways"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Operation"), path: c"topEdge".as_ptr().cast_mut(), label: wide_ptr!("Top edge in plan"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|show=Show|hide=Hide".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Operation"), path: c"bottomSash".as_ptr().cast_mut(), label: wide_ptr!("Bottom sash (%)"), type_: REAL_VALUE, initial: 50.0f64, min: 20.0f64, max: 80.0f64, ..Default::default() }, Setting { page: wide_ptr!("Frame and trim"), path: c"frameWidth".as_ptr().cast_mut(), label: wide_ptr!("Frame width"), type_: POSITIVE, initial: 1.5f64, min: 0.5f64, max: 6.0f64, ..Default::default() }, Setting { page: wide_ptr!("Frame and trim"), path: c"sashWidth".as_ptr().cast_mut(), label: wide_ptr!("Sash width"), type_: POSITIVE, initial: 1.75f64, min: 0.5f64, max: 6.0f64, ..Default::default() }, Setting { page: wide_ptr!("Frame and trim"), path: c"casing.style".as_ptr().cast_mut(), label: wide_ptr!("Casing"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"flat=Flat|none=None|colonial=Colonial|craftsman=Craftsman|brickmould=Brickmould".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Frame and trim"), path: c"casing.width".as_ptr().cast_mut(), label: wide_ptr!("Casing width"), type_: POSITIVE, initial: 3.5f64, min: 0.5f64, max: 16.0f64, ..Default::default() }, Setting { page: wide_ptr!("Frame and trim"), path: c"casing.interior".as_ptr().cast_mut(), label: wide_ptr!("Interior casing"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Frame and trim"), path: c"casing.exterior".as_ptr().cast_mut(), label: wide_ptr!("Exterior casing"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Frame and trim"), path: c"casing.extStyle".as_ptr().cast_mut(), label: wide_ptr!("Exterior profile"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"flat=Flat|none=None|colonial=Colonial|craftsman=Craftsman|brickmould=Brickmould".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Frame and trim"), path: c"casing.extWidth".as_ptr().cast_mut(), label: wide_ptr!("Exterior casing width"), type_: POSITIVE, initial: 2.0f64, min: 0.5f64, max: 16.0f64, ..Default::default() }, Setting { page: wide_ptr!("Frame and trim"), path: c"sillTrim".as_ptr().cast_mut(), label: wide_ptr!("Sill trim"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|none=None|stool-apron=Stool and apron|exterior=Exterior|both=Both".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Frame and trim"), path: c"arch.type".as_ptr().cast_mut(), label: wide_ptr!("Arch"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"none=None|round=Round|elliptical=Elliptical|gothic=Gothic|tudor=Tudor|segment=Segmental".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Frame and trim"), path: c"arch.rise".as_ptr().cast_mut(), label: wide_ptr!("Arch rise"), type_: POSITIVE, initial: 12.0f64, min: 0.1f64, max: 1000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Glass and hardware"), path: c"glass".as_ptr().cast_mut(), label: wide_ptr!("Glass"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"clear=Clear|frosted=Frosted|tinted=Tinted".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Glass and hardware"), path: c"opaqueGlass".as_ptr().cast_mut(), label: wide_ptr!("Opaque glass"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|opaque=Always|transparent=Never".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Glass and hardware"), path: c"lites".as_ptr().cast_mut(), label: wide_ptr!("Grid pattern"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"none=None|colonial=Colonial|prairie=Prairie|craftsman=Craftsman|diamond=Diamond".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Glass and hardware"), path: c"liteCols".as_ptr().cast_mut(), label: wide_ptr!("Columns"), type_: INTEGER, initial: 3.0f64, min: 1.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Glass and hardware"), path: c"liteRows".as_ptr().cast_mut(), label: wide_ptr!("Rows"), type_: INTEGER, initial: 2.0f64, min: 1.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Glass and hardware"), path: c"muntinWidth".as_ptr().cast_mut(), label: wide_ptr!("Divider width"), type_: POSITIVE, initial: 0.75f64, min: 0.25f64, max: 3.0f64, ..Default::default() }, Setting { page: wide_ptr!("Glass and hardware"), path: c"topSashOnly".as_ptr().cast_mut(), label: wide_ptr!("Top sash only"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Glass and hardware"), path: c"hardware".as_ptr().cast_mut(), label: wide_ptr!("Hardware finish"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"nickel=Nickel|chrome=Chrome|black=Black|bronze=Bronze|brass=Brass|stainless=Stainless|galvanized=Galvanized".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Treatments"), path: c"shutters.style".as_ptr().cast_mut(), label: wide_ptr!("Shutters"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"none=None|louvered=Louvered|panel=Panel|board=Board".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Treatments"), path: c"shutters.width".as_ptr().cast_mut(), label: wide_ptr!("Shutter width (0 = auto)"), type_: DISTANCE, initial: 0.0f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Treatments"), path: c"treatment.kind".as_ptr().cast_mut(), label: wide_ptr!("Window treatment"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"none=None|curtains=Curtains|curtains-valance=Curtains with valance|blinds=Blinds|shade=Shade|valance=Valance".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Treatments"), path: c"treatment.color".as_ptr().cast_mut(), label: wide_ptr!("Color (#RRGGBB)"), type_: HEX_COLOR, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"#DDD9CD".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Treatments"), path: c"lintel.interior".as_ptr().cast_mut(), label: wide_ptr!("Interior lintel"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Treatments"), path: c"lintel.exterior".as_ptr().cast_mut(), label: wide_ptr!("Exterior lintel"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Treatments"), path: c"lintel.width".as_ptr().cast_mut(), label: wide_ptr!("Lintel height"), type_: POSITIVE, initial: 4.0f64, min: 0.01f64, max: 100.0f64, ..Default::default() }, Setting { page: wide_ptr!("Treatments"), path: c"lintel.extend".as_ptr().cast_mut(), label: wide_ptr!("Lintel extension"), type_: DISTANCE, initial: 0.0f64, min: 0.0f64, max: 100.0f64, ..Default::default() }, Setting { page: wide_ptr!("Curtains and blinds"), path: c"treatments.curtains".as_ptr().cast_mut(), label: wide_ptr!("Curtains"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"none=None|panels=Drapery panels (open)|panels-closed=Drapery panels (closed)|valance=Drapes with valance|sheers=Sheers with drapes|cafe=Cafe curtains".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Curtains and blinds"), path: c"treatments.floor".as_ptr().cast_mut(), label: wide_ptr!("Height off floor"), type_: DISTANCE, initial: 0.5f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Curtains and blinds"), path: c"treatments.above".as_ptr().cast_mut(), label: wide_ptr!("Height above casing"), type_: DISTANCE, initial: 4.0f64, min: 0.0f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Curtains and blinds"), path: c"treatments.blinds".as_ptr().cast_mut(), label: wide_ptr!("Blinds"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"none=None|mini-blinds=Mini blinds|blinds=Faux wood blinds|vertical=Vertical blinds|roller=Roller shade|roman=Roman shade|cellular=Cellular shade".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Curtains and blinds"), path: c"treatments.lowered".as_ptr().cast_mut(), label: wide_ptr!("Lowered or closed (%)"), type_: REAL_VALUE, initial: blind_default(o), min: 0.0f64, max: 100.0f64, ..Default::default() }, Setting { page: wide_ptr!("Rough opening"), path: c"roSide".as_ptr().cast_mut(), label: wide_ptr!("Clearance per jamb"), type_: DISTANCE, initial:  if  (floor_opening as i32) != 0  { 1.0f64 } else { 0.5f64 } , min: 0.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Rough opening"), path: c"roTop".as_ptr().cast_mut(), label: wide_ptr!("Clearance above"), type_: DISTANCE, initial: number(o, c"roSide".as_ptr().cast_mut(),  if  (floor_opening as i32) != 0  { 1.0f64 } else { 0.5f64 } ), min: 0.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Rough opening"), path: c"roBottom".as_ptr().cast_mut(), label: wide_ptr!("Clearance below"), type_: DISTANCE, initial:  if  (floor_opening as i32) != 0  { 0.0f64 } else { 0.5f64 } , min: 0.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Rough opening"), path: c"headerSize".as_ptr().cast_mut(), label: wide_ptr!("Header lumber"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"=Automatic|2x4|2x6|2x8|2x10|2x12".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Rough opening"), path: c"trimmers".as_ptr().cast_mut(), label: wide_ptr!("Trimmers per side"), type_: INTEGER, initial:  (if  num(o, c"width".as_ptr().cast_mut()) > 72.0f64  { 2 } else { 1 }) as f64 , min: 0.0f64, max: 4.0f64, ..Default::default() }, Setting { page: wide_ptr!("Rough opening"), path: c"kings".as_ptr().cast_mut(), label: wide_ptr!("King studs per side"), type_: INTEGER, initial: 1.0f64, min: 0.0f64, max: 4.0f64, ..Default::default() }, Setting { page: wide_ptr!("Schedule"), path: c"tempered".as_ptr().cast_mut(), label: wide_ptr!("Tempered glass"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Schedule"), path: c"fireDoor".as_ptr().cast_mut(), label: wide_ptr!("Fire door"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Schedule"), path: c"egress".as_ptr().cast_mut(), label: wide_ptr!("Egress window"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Schedule"), path: c"uFactor".as_ptr().cast_mut(), label: wide_ptr!("U-factor"), type_: REAL_VALUE, initial: 0.3f64, min: 0.0f64, max: 2.0f64, ..Default::default() }, Setting { page: wide_ptr!("Schedule"), path: c"shgc".as_ptr().cast_mut(), label: wide_ptr!("Solar heat gain coefficient"), type_: REAL_VALUE, initial: 0.4f64, min: 0.0f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Specialty"), path: c"bayDepth".as_ptr().cast_mut(), label: wide_ptr!("Bay depth"), type_: POSITIVE, initial: 18.0f64, min: 4.0f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Specialty"), path: c"bayAngle".as_ptr().cast_mut(), label: wide_ptr!("Bay angle (degrees)"), type_: REAL_VALUE, initial: 45.0f64, min: 15.0f64, max: 90.0f64, ..Default::default() }, Setting { page: wide_ptr!("Specialty"), path: c"bowSections".as_ptr().cast_mut(), label: wide_ptr!("Bow sections"), type_: INTEGER, initial: 5.0f64, min: 2.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Specialty"), path: c"bayLabel".as_ptr().cast_mut(), label: wide_ptr!("Bay and bow labels"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"single=Whole unit|components=Each window|none=No labels".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Specialty"), path: c"bayCenter".as_ptr().cast_mut(), label: wide_ptr!("Center windows"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"fixed=Fixed|double-hung=Double hung|single-hung=Single hung|casement=Casement|awning=Awning".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Specialty"), path: c"baySides".as_ptr().cast_mut(), label: wide_ptr!("Side windows"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"double-hung=Double hung|fixed=Fixed|single-hung=Single hung|casement=Casement|awning=Awning".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Specialty"), path: c"nicheDepth".as_ptr().cast_mut(), label: wide_ptr!("Niche depth"), type_: POSITIVE, initial: 3.0f64, min: 1.0f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Specialty"), path: c"garageWindows".as_ptr().cast_mut(), label: wide_ptr!("Garage windows"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Placement"), path: c"offset".as_ptr().cast_mut(), label: wide_ptr!("Center from wall start"), type_: DISTANCE, initial: 0.0f64, min: 0.0f64, max: length(vec(w)), ..Default::default() }];
-    let mut resolved_owner = OpeningRules::new(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(plan()),
-    )
-    .details(PlanRef::from_raw(o));
-    let resolved = resolved_owner.as_mut_ptr();
-    let kind: *mut i8 = text(resolved, c"arch".as_ptr().cast_mut());
-    let arch: *mut Json = node(OBJECT);
-    setstr(arch, c"type".as_ptr().cast_mut(), kind);
-    setnum(
-        arch,
-        c"rise".as_ptr().cast_mut(),
-        if num(resolved, c"rise".as_ptr().cast_mut()) > 0.0f64 {
-            num(resolved, c"rise".as_ptr().cast_mut())
-        } else {
-            12.0f64
-        },
-    );
-    put(resolved, c"arch".as_ptr().cast_mut(), arch);
-    setstr(resolved, c"style".as_ptr().cast_mut(), id(def));
-    setstr(
-        resolved,
-        c"topEdge".as_ptr().cast_mut(),
-        c"auto".as_ptr().cast_mut(),
-    );
-    if num(resolved, c"liteRows".as_ptr().cast_mut()) == 0.0 {
-        unset(resolved, c"liteRows".as_ptr().cast_mut());
-    }
-    if num(resolved, c"liteCols".as_ptr().cast_mut()) == 0.0 {
-        unset(resolved, c"liteCols".as_ptr().cast_mut());
-    }
-    let mut fields: i32 = 0;
-    {
-        let mut j: i32 = 0;
-        'cycle2: while (j < ((size_of::<[Setting; 72]>() / size_of::<Setting>()) as i32)) {
-            {
-                let key: *mut i8 = f[j as usize].path;
-                if type_ != (-1i32) && strcmp(key, c"offset".as_ptr().cast_mut()) == 0 {
-                    {
-                        j += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if (floor_opening as i32) != 0 && strcmp(key, c"roBottom".as_ptr().cast_mut()) == 0
-                {
-                    {
-                        j += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if defaults {
-                    let allowed = allowed_default(CStr::from_ptr(key));
-                    if !allowed
-                        || ((door as i32) != 0 && strcmp(key, c"sill".as_ptr().cast_mut()) == 0)
-                    {
-                        {
-                            j += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                }
-                if strncmp(
-                    f[j as usize].path,
-                    c"treatments.".as_ptr().cast_mut(),
-                    11usize,
-                ) == 0
-                    && !accepts_treatment(o)
-                {
-                    {
-                        j += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if strncmp(
-                    f[j as usize].path,
-                    c"treatment.".as_ptr().cast_mut(),
-                    10usize,
-                ) == 0
-                    && !defaults
-                    && (accepts_treatment(o) as i32) != 0
-                    && get(o, c"treatment".as_ptr().cast_mut()).is_null()
-                    && (is(
-                        get(resolved, c"treatment".as_ptr().cast_mut()),
-                        c"kind".as_ptr().cast_mut(),
-                        c"none".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    {
-                        j += 1;
-                        continue 'cycle2;
-                    }
-                }
-                f[{
-                    let old = fields;
-                    fields += 1;
-                    old
-                } as usize] = f[j as usize];
-            }
-            j += 1;
-        }
-    }
-    let mut caption: [u16; 128] = [0; 128];
-    if defaults {
-        let mut title: [i8; 128] = [0; 128];
-        snprintf(
-            &raw mut title as *mut i8,
-            size_of::<[i8; 128]>(),
-            c"%s Defaults".as_ptr().cast_mut(),
-            OPENING_TYPES[type_ as usize].label.as_ptr().cast_mut(),
-        );
-        write_wide(&mut caption, fixed_cstr(&title));
-    }
-    let mut ui: Inspector = Inspector {
-        title: if (defaults as i32) != 0 {
-            (&raw mut caption as *mut u16)
-        } else {
-            (if (door as i32) != 0 {
-                wide_ptr!("Door Specification")
-            } else {
-                (if (window as i32) != 0 {
-                    wide_ptr!("Window Specification")
-                } else {
-                    wide_ptr!("Opening Specification")
-                })
-            })
-        },
-        target: o,
-        fields: &raw mut f as *mut Setting,
-        count: fields,
-        owner: null_mut::<c_void>(),
-        initial_page: null_mut::<u16>(),
-        defaults: resolved,
-        ..Default::default()
-    };
-    let accepted: bool = inspect_settings(&raw mut ui);
-    drop(items);
-    if accepted {
-        let mut groups: [*mut i8; 5] = [
-            c"casing".as_ptr().cast_mut(),
-            c"shutters".as_ptr().cast_mut(),
-            c"lintel".as_ptr().cast_mut(),
-            c"treatment".as_ptr().cast_mut(),
-            c"arch".as_ptr().cast_mut(),
-        ];
+fn opening_styles(library: PlanRef<'_>, item: PlanRef<'_>, families: Option<&CStr>) -> json::Owned {
+    let mut choices = json::Owned::empty_array();
+    for style in library.field(c"styles").children() {
+        if style.is(c"kind", item.text(c"kind"))
+            && families.is_none_or(|allowed| choice_listed(allowed, style.text(c"family")))
         {
-            let mut j: i32 = 0;
-            while (j < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    let key: *mut i8 = groups[j as usize];
-                    let edited: *mut Json = get(o, key);
-                    let initial: *mut Json = get(resolved, key);
-                    if !edited.is_null()
-                        && !initial.is_null()
-                        && (*edited).kind == OBJECT
-                        && (*initial).kind == OBJECT
-                    {
-                        {
-                            let mut i: i32 = 0;
-                            while i < count(initial) {
-                                {
-                                    let field0: *mut Json = at(initial, i);
-                                    if get(edited, (*field0).key).is_null() {
-                                        put(edited, (*field0).key, copy(field0));
-                                    }
-                                }
-                                i += 1;
-                            }
-                        }
-                    }
-                }
-                j += 1;
-            }
+            let mut row = json::Owned::empty_object();
+            row.edit().set_text(c"label", style.text(c"label"));
+            row.edit().set_text(c"hint", c"");
+            row.edit().set_text(c"id", style.id());
+            choices.edit().append_owned(row);
         }
     }
-    return accepted;
+    choices
 }
 
+#[derive(Clone, Copy)]
+enum OpeningForm {
+    Defaults(&'static OpeningType),
+    Wall(f64),
+    Component,
+}
+
+impl OpeningForm {
+    fn families(self) -> Option<&'static CStr> {
+        match self {
+            Self::Defaults(ty) => Some(ty.families),
+            _ => None,
+        }
+    }
+
+    fn wall_length(self) -> f64 {
+        if let Self::Wall(length) = self {
+            length
+        } else {
+            0.
+        }
+    }
+
+    fn title(self, item: PlanRef<'_>) -> Vec<u16> {
+        if let Self::Defaults(ty) = self {
+            return format!("{} Defaults", ty.label.to_string_lossy())
+                .encode_utf16()
+                .collect();
+        }
+        match item.text(c"kind").to_bytes() {
+            b"door" => wide_str!("Door Specification").to_vec(),
+            b"window" => wide_str!("Window Specification").to_vec(),
+            _ => wide_str!("Opening Specification").to_vec(),
+        }
+    }
+}
+
+struct OpeningEditor {
+    title: Vec<u16>,
+    fields: InspectorFields,
+    resolved: json::Owned,
+}
+
+impl OpeningEditor {
+    fn new(rules: OpeningRules<'_>, item: PlanRef<'_>, mode: OpeningForm) -> Self {
+        let def = rules.style(item);
+        let door = item.is(c"kind", c"door");
+        let floor_opening = door || (!item.is(c"kind", c"window") && item.num(c"sill") < 1.);
+        let clearance = if floor_opening { 1. } else { 0.5 };
+        let mut fields = InspectorFields::default();
+        fields
+            .add(wide_str!("General"), c"style", wide_str!("Style"), CHOICE)
+            .items(opening_styles(rules.library, item, mode.families()));
+        fields
+            .add(wide_str!("General"), c"width", wide_str!("Width"), POSITIVE)
+            .range(36.0, 0.1, 10000.0);
+        fields
+            .add(
+                wide_str!("General"),
+                c"height",
+                wide_str!("Height"),
+                POSITIVE,
+            )
+            .range(80.0, 0.1, 10000.0);
+        fields
+            .add(
+                wide_str!("General"),
+                c"sill",
+                wide_str!("Height above floor"),
+                DISTANCE,
+            )
+            .range(0.0, 0.0, 10000.0);
+        fields.add(
+            wide_str!("General"),
+            c"hingeAtB",
+            wide_str!("Hinge on opposite jamb"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("General"),
+            c"swingRight",
+            wide_str!("Reverse swing"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("General"),
+            c"reverseSides",
+            wide_str!("Reverse inside and outside"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("General"),
+            c"labelText",
+            wide_str!("Plan label"),
+            LABEL,
+        );
+        fields
+            .add(
+                wide_str!("Operation"),
+                c"showOpen2d",
+                wide_str!("Open in plan"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(door || def.is(c"family", c"casement")));
+        fields
+            .add(
+                wide_str!("Operation"),
+                c"showOpen3d",
+                wide_str!("Open in 3D"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(door));
+        fields
+            .add(
+                wide_str!("Operation"),
+                c"openAngle",
+                wide_str!("Swing angle (degrees)"),
+                REAL_VALUE,
+            )
+            .range(def.number(c"openAngle", 90.), 0., 180.);
+        fields
+            .add(
+                wide_str!("Operation"),
+                c"openPct",
+                wide_str!("Slide open (%)"),
+                REAL_VALUE,
+            )
+            .range(def.number(c"openPct", 50.), 0., 100.);
+        fields
+            .add(
+                wide_str!("Operation"),
+                c"doorPanels",
+                wide_str!("Door panels"),
+                CHOICE,
+            )
+            .options(c"auto=Automatic|single=Single|double=Double");
+        fields
+            .add(
+                wide_str!("Operation"),
+                c"pairSwing",
+                wide_str!("Swing leaves"),
+                CHOICE,
+            )
+            .options(c"both=Both|left=Left|right=Right");
+        fields.add(
+            wide_str!("Operation"),
+            c"swingFromCenter",
+            wide_str!("Hinge at center"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Operation"),
+                c"thickness",
+                wide_str!("Panel thickness"),
+                POSITIVE,
+            )
+            .range(1.75, 0.25, 4.0);
+        fields
+            .add(
+                wide_str!("Operation"),
+                c"undercut",
+                wide_str!("Bottom gap"),
+                DISTANCE,
+            )
+            .range(0.5, 0.0, 12.0);
+        fields.add(
+            wide_str!("Operation"),
+            c"swingBoth",
+            wide_str!("Swing both ways"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Operation"),
+                c"topEdge",
+                wide_str!("Top edge in plan"),
+                CHOICE,
+            )
+            .options(c"auto=Automatic|show=Show|hide=Hide");
+        fields
+            .add(
+                wide_str!("Operation"),
+                c"bottomSash",
+                wide_str!("Bottom sash (%)"),
+                REAL_VALUE,
+            )
+            .range(50.0, 20.0, 80.0);
+        fields
+            .add(
+                wide_str!("Frame and trim"),
+                c"frameWidth",
+                wide_str!("Frame width"),
+                POSITIVE,
+            )
+            .range(1.5, 0.5, 6.0);
+        fields
+            .add(
+                wide_str!("Frame and trim"),
+                c"sashWidth",
+                wide_str!("Sash width"),
+                POSITIVE,
+            )
+            .range(1.75, 0.5, 6.0);
+        fields
+            .add(
+                wide_str!("Frame and trim"),
+                c"casing.style",
+                wide_str!("Casing"),
+                CHOICE,
+            )
+            .options(
+                c"flat=Flat|none=None|colonial=Colonial|craftsman=Craftsman|brickmould=Brickmould",
+            );
+        fields
+            .add(
+                wide_str!("Frame and trim"),
+                c"casing.width",
+                wide_str!("Casing width"),
+                POSITIVE,
+            )
+            .range(3.5, 0.5, 16.0);
+        fields
+            .add(
+                wide_str!("Frame and trim"),
+                c"casing.interior",
+                wide_str!("Interior casing"),
+                CHECK_BOX,
+            )
+            .initial(1.0);
+        fields
+            .add(
+                wide_str!("Frame and trim"),
+                c"casing.exterior",
+                wide_str!("Exterior casing"),
+                CHECK_BOX,
+            )
+            .initial(1.0);
+        fields
+            .add(
+                wide_str!("Frame and trim"),
+                c"casing.extStyle",
+                wide_str!("Exterior profile"),
+                CHOICE,
+            )
+            .options(
+                c"flat=Flat|none=None|colonial=Colonial|craftsman=Craftsman|brickmould=Brickmould",
+            );
+        fields
+            .add(
+                wide_str!("Frame and trim"),
+                c"casing.extWidth",
+                wide_str!("Exterior casing width"),
+                POSITIVE,
+            )
+            .range(2.0, 0.5, 16.0);
+        fields
+            .add(
+                wide_str!("Frame and trim"),
+                c"sillTrim",
+                wide_str!("Sill trim"),
+                CHOICE,
+            )
+            .options(
+                c"auto=Automatic|none=None|stool-apron=Stool and apron|exterior=Exterior|both=Both",
+            );
+        fields.add(wide_str!("Frame and trim"),c"arch.type",wide_str!("Arch"),CHOICE).options(c"none=None|round=Round|elliptical=Elliptical|gothic=Gothic|tudor=Tudor|segment=Segmental");
+        fields
+            .add(
+                wide_str!("Frame and trim"),
+                c"arch.rise",
+                wide_str!("Arch rise"),
+                POSITIVE,
+            )
+            .range(12.0, 0.1, 1000.0);
+        fields
+            .add(
+                wide_str!("Glass and hardware"),
+                c"glass",
+                wide_str!("Glass"),
+                CHOICE,
+            )
+            .options(c"clear=Clear|frosted=Frosted|tinted=Tinted");
+        fields
+            .add(
+                wide_str!("Glass and hardware"),
+                c"opaqueGlass",
+                wide_str!("Opaque glass"),
+                CHOICE,
+            )
+            .options(c"auto=Automatic|opaque=Always|transparent=Never");
+        fields
+            .add(
+                wide_str!("Glass and hardware"),
+                c"lites",
+                wide_str!("Grid pattern"),
+                CHOICE,
+            )
+            .options(
+                c"none=None|colonial=Colonial|prairie=Prairie|craftsman=Craftsman|diamond=Diamond",
+            );
+        fields
+            .add(
+                wide_str!("Glass and hardware"),
+                c"liteCols",
+                wide_str!("Columns"),
+                INTEGER,
+            )
+            .range(3.0, 1.0, 12.0);
+        fields
+            .add(
+                wide_str!("Glass and hardware"),
+                c"liteRows",
+                wide_str!("Rows"),
+                INTEGER,
+            )
+            .range(2.0, 1.0, 12.0);
+        fields
+            .add(
+                wide_str!("Glass and hardware"),
+                c"muntinWidth",
+                wide_str!("Divider width"),
+                POSITIVE,
+            )
+            .range(0.75, 0.25, 3.0);
+        fields.add(
+            wide_str!("Glass and hardware"),
+            c"topSashOnly",
+            wide_str!("Top sash only"),
+            CHECK_BOX,
+        );
+        fields.add(wide_str!("Glass and hardware"),c"hardware",wide_str!("Hardware finish"),CHOICE).options(c"nickel=Nickel|chrome=Chrome|black=Black|bronze=Bronze|brass=Brass|stainless=Stainless|galvanized=Galvanized");
+        fields
+            .add(
+                wide_str!("Treatments"),
+                c"shutters.style",
+                wide_str!("Shutters"),
+                CHOICE,
+            )
+            .options(c"none=None|louvered=Louvered|panel=Panel|board=Board");
+        fields
+            .add(
+                wide_str!("Treatments"),
+                c"shutters.width",
+                wide_str!("Shutter width (0 = auto)"),
+                DISTANCE,
+            )
+            .range(0.0, 0.0, 120.0);
+        fields.add(wide_str!("Treatments"),c"treatment.kind",wide_str!("Window treatment"),CHOICE).options(c"none=None|curtains=Curtains|curtains-valance=Curtains with valance|blinds=Blinds|shade=Shade|valance=Valance");
+        fields
+            .add(
+                wide_str!("Treatments"),
+                c"treatment.color",
+                wide_str!("Color (#RRGGBB)"),
+                HEX_COLOR,
+            )
+            .options(c"#DDD9CD");
+        fields.add(
+            wide_str!("Treatments"),
+            c"lintel.interior",
+            wide_str!("Interior lintel"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("Treatments"),
+            c"lintel.exterior",
+            wide_str!("Exterior lintel"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Treatments"),
+                c"lintel.width",
+                wide_str!("Lintel height"),
+                POSITIVE,
+            )
+            .range(4.0, 0.01, 100.0);
+        fields
+            .add(
+                wide_str!("Treatments"),
+                c"lintel.extend",
+                wide_str!("Lintel extension"),
+                DISTANCE,
+            )
+            .range(0.0, 0.0, 100.0);
+        fields.add(wide_str!("Curtains and blinds"),c"treatments.curtains",wide_str!("Curtains"),CHOICE).options(c"none=None|panels=Drapery panels (open)|panels-closed=Drapery panels (closed)|valance=Drapes with valance|sheers=Sheers with drapes|cafe=Cafe curtains");
+        fields
+            .add(
+                wide_str!("Curtains and blinds"),
+                c"treatments.floor",
+                wide_str!("Height off floor"),
+                DISTANCE,
+            )
+            .range(0.5, 0.0, 120.0);
+        fields
+            .add(
+                wide_str!("Curtains and blinds"),
+                c"treatments.above",
+                wide_str!("Height above casing"),
+                DISTANCE,
+            )
+            .range(4.0, 0.0, 48.0);
+        fields.add(wide_str!("Curtains and blinds"),c"treatments.blinds",wide_str!("Blinds"),CHOICE).options(c"none=None|mini-blinds=Mini blinds|blinds=Faux wood blinds|vertical=Vertical blinds|roller=Roller shade|roman=Roman shade|cellular=Cellular shade");
+        fields
+            .add(
+                wide_str!("Curtains and blinds"),
+                c"treatments.lowered",
+                wide_str!("Lowered or closed (%)"),
+                REAL_VALUE,
+            )
+            .range(blind_default_for(item), 0., 100.);
+        fields
+            .add(
+                wide_str!("Rough opening"),
+                c"roSide",
+                wide_str!("Clearance per jamb"),
+                DISTANCE,
+            )
+            .range(clearance, 0., 12.);
+        fields
+            .add(
+                wide_str!("Rough opening"),
+                c"roTop",
+                wide_str!("Clearance above"),
+                DISTANCE,
+            )
+            .range(item.number(c"roSide", clearance), 0., 12.);
+        fields
+            .add(
+                wide_str!("Rough opening"),
+                c"roBottom",
+                wide_str!("Clearance below"),
+                DISTANCE,
+            )
+            .range(if floor_opening { 0. } else { 0.5 }, 0., 12.);
+        fields
+            .add(
+                wide_str!("Rough opening"),
+                c"headerSize",
+                wide_str!("Header lumber"),
+                CHOICE,
+            )
+            .options(c"=Automatic|2x4|2x6|2x8|2x10|2x12");
+        fields
+            .add(
+                wide_str!("Rough opening"),
+                c"trimmers",
+                wide_str!("Trimmers per side"),
+                INTEGER,
+            )
+            .range(if item.num(c"width") > 72. { 2. } else { 1. }, 0., 4.);
+        fields
+            .add(
+                wide_str!("Rough opening"),
+                c"kings",
+                wide_str!("King studs per side"),
+                INTEGER,
+            )
+            .range(1.0, 0.0, 4.0);
+        fields.add(
+            wide_str!("Schedule"),
+            c"tempered",
+            wide_str!("Tempered glass"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("Schedule"),
+            c"fireDoor",
+            wide_str!("Fire door"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("Schedule"),
+            c"egress",
+            wide_str!("Egress window"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Schedule"),
+                c"uFactor",
+                wide_str!("U-factor"),
+                REAL_VALUE,
+            )
+            .range(0.3, 0.0, 2.0);
+        fields
+            .add(
+                wide_str!("Schedule"),
+                c"shgc",
+                wide_str!("Solar heat gain coefficient"),
+                REAL_VALUE,
+            )
+            .range(0.4, 0.0, 1.0);
+        fields
+            .add(
+                wide_str!("Specialty"),
+                c"bayDepth",
+                wide_str!("Bay depth"),
+                POSITIVE,
+            )
+            .range(18.0, 4.0, 48.0);
+        fields
+            .add(
+                wide_str!("Specialty"),
+                c"bayAngle",
+                wide_str!("Bay angle (degrees)"),
+                REAL_VALUE,
+            )
+            .range(45.0, 15.0, 90.0);
+        fields
+            .add(
+                wide_str!("Specialty"),
+                c"bowSections",
+                wide_str!("Bow sections"),
+                INTEGER,
+            )
+            .range(5.0, 2.0, 12.0);
+        fields
+            .add(
+                wide_str!("Specialty"),
+                c"bayLabel",
+                wide_str!("Bay and bow labels"),
+                CHOICE,
+            )
+            .options(c"single=Whole unit|components=Each window|none=No labels");
+        fields.add(wide_str!("Specialty"),c"bayCenter",wide_str!("Center windows"),CHOICE).options(c"fixed=Fixed|double-hung=Double hung|single-hung=Single hung|casement=Casement|awning=Awning");
+        fields.add(wide_str!("Specialty"),c"baySides",wide_str!("Side windows"),CHOICE).options(c"double-hung=Double hung|fixed=Fixed|single-hung=Single hung|casement=Casement|awning=Awning");
+        fields
+            .add(
+                wide_str!("Specialty"),
+                c"nicheDepth",
+                wide_str!("Niche depth"),
+                POSITIVE,
+            )
+            .range(3.0, 1.0, 24.0);
+        fields.add(
+            wide_str!("Specialty"),
+            c"garageWindows",
+            wide_str!("Garage windows"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Placement"),
+                c"offset",
+                wide_str!("Center from wall start"),
+                DISTANCE,
+            )
+            .range(0., 0., mode.wall_length());
+
+        let mut resolved = rules.details(item);
+        let mut arch = json::Owned::empty_object();
+        arch.edit().set_text(c"type", resolved.view().text(c"arch"));
+        let rise = resolved.view().num(c"rise");
+        arch.edit()
+            .set_number(c"rise", if rise > 0. { rise } else { 12. });
+        resolved.edit().replace(c"arch", arch);
+        resolved.edit().set_text(c"style", def.id());
+        resolved.edit().set_text(c"topEdge", c"auto");
+        for key in [c"liteRows", c"liteCols"] {
+            if resolved.view().num(key) == 0. {
+                resolved.edit().unset(key);
+            }
+        }
+
+        let defaults = matches!(mode, OpeningForm::Defaults(_));
+        let modern = treatment_supported(item, def);
+        let hide_legacy = !defaults
+            && modern
+            && !item.has(c"treatment")
+            && resolved.view().field(c"treatment").is(c"kind", c"none");
+        fields.retain(|key| {
+            if defaults && (!allowed_default(key) || (door && key == c"sill")) {
+                return false;
+            }
+            match key.to_bytes() {
+                b"offset" => matches!(mode, OpeningForm::Wall(_)),
+                b"roBottom" => !floor_opening,
+                path if path.starts_with(b"treatments.") => modern,
+                path if path.starts_with(b"treatment.") => !hide_legacy,
+                _ => true,
+            }
+        });
+        Self {
+            title: mode.title(item),
+            fields,
+            resolved,
+        }
+    }
+
+    /// # Safety
+    /// Use on the editor thread. No current plan or catalog borrows may
+    /// cross dispatch. The inspector sees only private trees and fields.
+    unsafe fn edit(mut self, draft: &mut json::Owned) -> bool {
+        let options = Inspector {
+            defaults: self.resolved.as_mut_ptr(),
+            ..Default::default()
+        };
+        if !unsafe { self.fields.edit_using(&self.title, draft, options) } {
+            return false;
+        }
+        for key in [c"casing", c"shutters", c"lintel", c"treatment", c"arch"] {
+            let initial = self.resolved.view().field(key);
+            let mut target = draft.edit().into_field(key);
+            if initial.kind() == OBJECT && target.view().kind() == OBJECT {
+                for field in initial.children() {
+                    let Some(name) = field.key() else { continue };
+                    if !target.view().has(name) {
+                        target.copy_value(name, field);
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+enum TypeChoice {
+    Direct(i32),
+    Choose(ChoicePrompt),
+}
+
+fn type_prompt(library: PlanRef<'_>, cmd: i32) -> TypeChoice {
+    let edit = wide_str!("Edit");
+    if cmd == 0 {
+        let rows = OPENING_TYPES
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| {
+                ListChoice::new(
+                    ty.label,
+                    c"Choose a style, size and shared options for this type.",
+                    index as i32,
+                    true,
+                )
+            })
+            .collect();
+        return TypeChoice::Choose(ChoicePrompt::new(
+            wide_str!("Door and Window Defaults"),
+            rows,
+            0,
+            edit,
+        ));
+    }
+    let style = if (STYLES..UNITS_MENU).contains(&cmd) {
+        library.field(c"styles").at(cmd - STYLES)
+    } else {
+        PlanRef::empty()
+    };
+    let interior = placement_type(cmd, cmd, style, false);
+    let exterior = placement_type(cmd, cmd, style, true);
+    if interior == exterior {
+        return TypeChoice::Direct(interior);
+    }
+    let rows = [
+        (interior, c"For doors in interior walls."),
+        (exterior, c"For doors in exterior walls."),
+    ]
+    .into_iter()
+    .filter_map(|(index, hint)| {
+        let ty = OPENING_TYPES.get(usize::try_from(index).ok()?)?;
+        Some(ListChoice::new(ty.label, hint, index, true))
+    })
+    .collect();
+    TypeChoice::Choose(ChoicePrompt::new(wide_str!("Door Defaults"), rows, 0, edit))
+}
+
+/// # Safety
+/// The editor thread has a live drawing and catalog. Message dispatch
+/// may replace either one while the user chooses the type to edit.
 #[no_mangle]
 pub unsafe extern "C" fn opening_defaults_for(cmd: i32) {
-    let mut i: i32 = 0;
-    if cmd == 0 {
-        i = opening_default();
-    } else {
-        let style: *mut Json = if cmd >= STYLES && cmd < UNITS_MENU {
-            at(
-                get(scene_library().data, c"styles".as_ptr().cast_mut()),
-                cmd - STYLES,
-            )
-        } else {
-            null_mut::<Json>()
-        };
-        i = placement_type(cmd, cmd, PlanRef::from_raw(style), false);
-        let other: i32 = placement_type(cmd, cmd, PlanRef::from_raw(style), true);
-        if other != i {
-            let rows: *mut Json = node(ARRAY);
-            list_row(
-                rows,
-                OPENING_TYPES[i as usize].label.as_ptr().cast_mut(),
-                c"For doors in interior walls.".as_ptr().cast_mut(),
-            );
-            list_row(
-                rows,
-                OPENING_TYPES[other as usize].label.as_ptr().cast_mut(),
-                c"For doors in exterior walls.".as_ptr().cast_mut(),
-            );
-            let which: i32 = ChoicePrompt::read(
-                wide_str!("Door Defaults"),
-                PlanRef::from_raw(rows),
-                0,
-                wide_str!("Edit"),
-            )
-            .show(null_mut::<c_void>());
-            drop(rows);
-            if which < 0 {
-                return;
-            }
-            i = if which != 0 { other } else { i };
-        }
+    let Some(source) = (unsafe { PropertyMark::capture() }) else {
+        return;
+    };
+    let choice = type_prompt(unsafe { PlanRef::from_raw(scene_library().data) }, cmd);
+    let index = match choice {
+        TypeChoice::Direct(index) => index,
+        TypeChoice::Choose(prompt) => unsafe { prompt.show(null_mut()) },
+    };
+    if index >= 0 && unsafe { source.current() } {
+        unsafe { edit_opening_type(index, source) };
     }
-    edit_opening_type(i);
 }
 
+/// # Safety
+/// A non-null key is terminated and readable until lookup. The editor
+/// owns the drawing, which may be replaced during the modal inspector.
 #[no_mangle]
 pub unsafe extern "C" fn opening_defaults_named(key: *mut i8) {
-    {
-        let mut i: i32 = 0;
-        while (i < OPENING_TYPES.len() as i32) {
-            if strcmp(key, OPENING_TYPES[i as usize].key.as_ptr().cast_mut()) == 0 {
-                edit_opening_type(i);
-                return;
-            }
-            i += 1;
-        }
-    }
-}
-
-unsafe fn edit_opening_type(i: i32) {
-    if (i < 0 || i >= OPENING_TYPES.len() as i32) {
+    if key.is_null() {
         return;
     }
-    let s: *mut Json = settings(plan());
-    let def: *mut Json = find_id(
-        get(scene_library().data, c"styles".as_ptr().cast_mut()),
-        OPENING_TYPES[i as usize].style.as_ptr().cast_mut(),
-    );
-    let temp: *mut Json = node(OBJECT);
-    setnum(
-        temp,
-        c"width".as_ptr().cast_mut(),
-        OPENING_TYPES[i as usize].width,
-    );
-    setnum(
-        temp,
-        c"height".as_ptr().cast_mut(),
-        OPENING_TYPES[i as usize].height,
-    );
-    setnum(
-        temp,
-        c"sill".as_ptr().cast_mut(),
-        OPENING_TYPES[i as usize].sill,
-    );
-    setstr(temp, c"style".as_ptr().cast_mut(), id(def));
-    merge_fields(
-        temp,
-        stored_type(PlanRef::from_raw(plan()), i)
-            .as_ptr()
-            .cast_mut(),
-    );
-    setstr(
-        temp,
-        c"kind".as_ptr().cast_mut(),
-        text(def, c"kind".as_ptr().cast_mut()),
-    );
-    if i == EXT_DOOR || i == EXT_SLIDER {
-        setstr(
-            temp,
-            c"location".as_ptr().cast_mut(),
-            c"exterior".as_ptr().cast_mut(),
-        );
-    }
-    if configure_opening(temp, null_mut::<Json>(), i) {
-        unset(temp, c"kind".as_ptr().cast_mut());
-        unset(temp, c"location".as_ptr().cast_mut());
-        put(
-            ensure(s, c"openingDefaults".as_ptr().cast_mut(), OBJECT),
-            OPENING_TYPES[i as usize].key.as_ptr().cast_mut(),
-            temp,
-        );
-        changed(true);
-    } else {
-        drop(temp);
+    let name = unsafe { CStr::from_ptr(key) }.to_owned();
+    unsafe { edit_named_opening(&name) };
+}
+
+/// # Safety
+/// A key borrowed from the editor must stay live until this call returns.
+pub(crate) unsafe fn edit_named_opening(key: &CStr) {
+    let Some(index) = OPENING_TYPES.iter().position(|ty| ty.key == key) else {
+        return;
+    };
+    if let Some(source) = unsafe { PropertyMark::capture() } {
+        unsafe { edit_opening_type(index as i32, source) };
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn opening_specification(o: *mut Json) -> bool {
-    if !o.is_null() && find_id(get(plan(), c"openings".as_ptr().cast_mut()), id(o)) != o {
+fn default_opening(
+    rules: OpeningRules<'_>,
+    index: i32,
+) -> Option<(json::Owned, OpeningEditor, &'static CStr)> {
+    let ty = OPENING_TYPES.get(usize::try_from(index).ok()?)?;
+    let def = rules.library.field(c"styles").find_id(ty.style);
+    let mut draft = json::Owned::empty_object();
+    {
+        let mut row = draft.edit();
+        row.set_number(c"width", ty.width);
+        row.set_number(c"height", ty.height);
+        row.set_number(c"sill", ty.sill);
+        row.set_text(c"style", def.id());
+        row.merge_from(rules.settings.field(c"openingDefaults").field(ty.key));
+        row.set_text(c"kind", def.text(c"kind"));
+        if matches!(index, EXT_DOOR | EXT_SLIDER) {
+            row.set_text(c"location", c"exterior");
+        }
+    }
+    let editor = OpeningEditor::new(rules, draft.view(), OpeningForm::Defaults(ty));
+    Some((draft, editor, ty.key))
+}
+
+/// # Safety
+/// Run with exclusive access to the current drawing between callbacks.
+/// Source identifies the document, selection and contents at command time.
+unsafe fn edit_opening_type(index: i32, source: PropertyMark) {
+    let prepared = {
+        let rules = unsafe {
+            OpeningRules::new(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+            )
+        };
+        default_opening(rules, index)
+    };
+    let Some((mut draft, dialog, key)) = prepared else {
+        return;
+    };
+    if !unsafe { dialog.edit(&mut draft) } || !unsafe { source.current() } {
+        return;
+    }
+    draft.edit().unset(c"kind");
+    draft.edit().unset(c"location");
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    drawing
+        .field(c"settings")
+        .ensure_object(c"openingDefaults")
+        .replace(key, draft);
+    unsafe { changed(true) };
+}
+
+fn component_prompt(library: PlanRef<'_>, parts: PlanRef<'_>) -> ChoicePrompt {
+    let mut rows = vec![ListChoice::new(
+        c"Unit position",
+        c"Move the entire unit along its wall.",
+        0,
+        true,
+    )];
+    let styles = library.field(c"styles");
+    for (index, part) in parts.children().enumerate() {
+        let style = styles.find_id(part.text(c"style"));
+        rows.push(ListChoice::new(
+            style.text(c"label"),
+            c"Edit this component and refit the surrounding unit.",
+            (index + 1) as i32,
+            true,
+        ));
+    }
+    ChoicePrompt::new(wide_str!("Mulled Unit"), rows, 0, wide_str!("Edit"))
+}
+
+fn prepare_opening_edit(
+    drawing: PlanRef<'_>,
+    index: i32,
+    host: i32,
+    draft: &mut json::Owned,
+    exact: bool,
+) -> bool {
+    let wall = drawing.field(c"walls").at(host);
+    let original = drawing.field(c"openings").at(index);
+    let (lo, hi) = wall_stretch_at(drawing, wall, original.num(c"offset"));
+    let dimensions = [c"width", c"height", c"sill"];
+    let before = dimensions.map(|key| draft.view().num(key));
+    if !fit_wall_opening(wall, draft.edit(), lo, hi)
+        || (exact
+            && dimensions
+                .into_iter()
+                .zip(before)
+                .any(|(key, value)| (value - draft.view().num(key)).abs() > 0.001))
+    {
         return false;
     }
-    if o.is_null() {
-        opening_defaults_for(0);
-        return true;
+    let center = draft.view().num(c"offset");
+    if !position_opening_draft(drawing, wall, draft.edit(), center) {
+        return false;
     }
-    let w: *mut Json = host(plan(), o);
-    let draft: *mut Json = copy(o);
-    if w.is_null() {
-        drop(draft);
-        return true;
-    }
-    let mut apply: bool = false;
-    let parts: *mut Json = property(draft, c"mulled.components".as_ptr().cast_mut());
-    if count(parts) > 1 {
-        let rows: *mut Json = node(ARRAY);
-        let styles: *mut Json = get(scene_library().data, c"styles".as_ptr().cast_mut());
-        list_row(
-            rows,
-            c"Unit position".as_ptr().cast_mut(),
-            c"Move the entire unit along its wall.".as_ptr().cast_mut(),
-        );
+    let old = original.field(c"treatments");
+    let mut next = draft.edit().into_field(c"treatments");
+    if !next.view().is_null() {
+        if !old.is_null()
+            && old.text(c"blinds") != next.view().text(c"blinds")
+            && (old.number(c"lowered", -1.) - next.view().number(c"lowered", -1.)).abs() < 1e-6
         {
-            let mut i: i32 = 0;
-            while i < count(parts) {
-                {
-                    let part: *mut Json = at(parts, i);
-                    list_row(
-                        rows,
-                        text(
-                            find_id(styles, text(part, c"style".as_ptr().cast_mut())),
-                            c"label".as_ptr().cast_mut(),
-                        ),
-                        c"Edit this component and refit the surrounding unit."
-                            .as_ptr()
-                            .cast_mut(),
-                    );
-                }
-                i += 1;
-            }
+            next.unset(c"lowered");
         }
-        let n: i32 = (if (visiting_specs() as i32) != 0 {
-            0
-        } else {
-            ChoicePrompt::read(
-                wide_str!("Mulled Unit"),
-                PlanRef::from_raw(rows),
-                0,
-                wide_str!("Edit"),
-            )
-            .show(null_mut::<c_void>())
-        });
-        drop(rows);
-        if n == 0 {
-            let mut f: [Setting; 1] = [Setting {
-                page: wide_ptr!("Placement"),
-                path: c"offset".as_ptr().cast_mut(),
-                label: wide_ptr!("Center from wall start"),
-                type_: DISTANCE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: length(vec(w)),
-                ..Default::default()
-            }];
-            let mut ui: Inspector = Inspector {
-                title: wide_ptr!("Mulled Unit"),
-                target: draft,
-                fields: &raw mut f as *mut Setting,
-                count: 1,
-                ..Default::default()
+        if [c"blinds", c"curtains"]
+            .iter()
+            .all(|key| matches!(next.view().text(key).to_bytes(), b"" | b"none"))
+        {
+            draft.edit().unset(c"treatments");
+        }
+    }
+    true
+}
+
+struct PlacedOpening {
+    source: PropertyMark,
+    cut: DrawingRow,
+    wall: DrawingRow,
+    length: f64,
+    draft: json::Owned,
+}
+
+impl PlacedOpening {
+    /// # Safety
+    /// The editor roots are readable. The supplied identity is looked up
+    /// by address, never used as a source pointer.
+    unsafe fn capture(drawing: PlanRef<'_>, item: PlanRef<'_>) -> Option<Self> {
+        let wall = drawing.field(c"walls").find_id(item.text(c"wallId"));
+        Some(Self {
+            source: unsafe { PropertyMark::capture() }?,
+            cut: DrawingRow::capture(drawing, c"openings", item.as_ptr().cast_mut())?,
+            wall: DrawingRow::capture(drawing, c"walls", wall.as_ptr().cast_mut())?,
+            length: length(wall.direction()),
+            draft: item.duplicate()?,
+        })
+    }
+
+    /// # Safety
+    /// The current editor drawing and selection stores are live.
+    unsafe fn locate(&self) -> Option<(i32, i32)> {
+        if !unsafe { self.source.current() } {
+            return None;
+        }
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        Some((self.cut.locate(drawing)?, self.wall.locate(drawing)?))
+    }
+
+    /// # Safety
+    /// Run on the editor thread with no model borrows across either
+    /// modal loop. Component drafts are detached from the full unit.
+    unsafe fn edit(&mut self) -> bool {
+        let parts = self.draft.view().property(c"mulled.components");
+        let component = if parts.count() > 1 {
+            let choice = if visiting_specs() {
+                0
+            } else {
+                let prompt =
+                    component_prompt(unsafe { PlanRef::from_raw(scene_library().data) }, parts);
+                unsafe { prompt.show(null_mut()) }
             };
-            apply = inspect_settings(&raw mut ui);
-        } else if n > 0 {
-            apply = configure_opening(at(parts, n - 1), w, -2i32);
-            if apply {
-                layout_unit(PlanEdit::from_raw(draft));
+            if choice < 0 || unsafe { self.locate() }.is_none() {
+                return false;
             }
-        }
-    } else {
-        apply = configure_opening(draft, w, -1i32);
-    }
-    if apply {
-        let (lo, hi) = wall_stretch_at(
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(w),
-            num(o, c"offset".as_ptr().cast_mut()),
-        );
-        let width: f64 = num(draft, c"width".as_ptr().cast_mut());
-        let height: f64 = num(draft, c"height".as_ptr().cast_mut());
-        let sill: f64 = num(draft, c"sill".as_ptr().cast_mut());
-        let mut fit: bool = clamp_opening(w, draft, lo, hi);
-        if (visiting_specs() as i32) != 0
-            && (fabs(width - num(draft, c"width".as_ptr().cast_mut())) > 0.001f64
-                || fabs(height - num(draft, c"height".as_ptr().cast_mut())) > 0.001f64
-                || fabs(sill - num(draft, c"sill".as_ptr().cast_mut())) > 0.001f64)
-        {
-            fit = false;
-        }
-        let center = PlanRef::from_raw(draft).num(c"offset");
-        fit = fit
-            && position_opening_draft(
+            if choice == 0 {
+                let mut fields = InspectorFields::default();
+                fields
+                    .add(
+                        wide_str!("Placement"),
+                        c"offset",
+                        wide_str!("Center from wall start"),
+                        DISTANCE,
+                    )
+                    .range(0., 0., self.length);
+                return unsafe { fields.edit(wide_str!("Mulled Unit"), &mut self.draft) };
+            }
+            Some(choice - 1)
+        } else {
+            None
+        };
+        let rules = unsafe {
+            OpeningRules::new(
+                PlanRef::from_raw(scene_library().data),
                 PlanRef::from_raw(plan()),
-                PlanRef::from_raw(w),
-                PlanEdit::from_raw(draft),
-                center,
-            );
-        if fit {
-            let old: *mut Json = get(o, c"treatments".as_ptr().cast_mut());
-            let next: *mut Json = get(draft, c"treatments".as_ptr().cast_mut());
-            if (!next.is_null()
-                && !old.is_null()
-                && !(strcmp(
-                    text(old, c"blinds".as_ptr().cast_mut()),
-                    text(next, c"blinds".as_ptr().cast_mut()),
-                ) == 0)
-                && fabs(
-                    number(old, c"lowered".as_ptr().cast_mut(), -1i32 as f64)
-                        - number(next, c"lowered".as_ptr().cast_mut(), -1i32 as f64),
-                ) < 1e-06f64)
-            {
-                unset(next, c"lowered".as_ptr().cast_mut());
+            )
+        };
+        if let Some(index) = component {
+            let Some(mut part) = parts.at(index).duplicate() else {
+                return false;
+            };
+            let dialog = OpeningEditor::new(rules, part.view(), OpeningForm::Component);
+            if !unsafe { dialog.edit(&mut part) } {
+                return false;
             }
-            if !next.is_null()
-                && ((*text(next, c"blinds".as_ptr().cast_mut())) == 0
-                    || (is(
-                        next,
-                        c"blinds".as_ptr().cast_mut(),
-                        c"none".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0)
-                && ((*text(next, c"curtains".as_ptr().cast_mut())) == 0
-                    || (is(
-                        next,
-                        c"curtains".as_ptr().cast_mut(),
-                        c"none".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0)
+            if !self
+                .draft
+                .edit()
+                .field(c"mulled")
+                .field(c"components")
+                .at(index)
+                .replace_contents(part)
             {
-                unset(draft, c"treatments".as_ptr().cast_mut());
+                return false;
             }
-            unset(o, c"treatments".as_ptr().cast_mut());
-            merge_fields(o, draft);
+            layout_unit(self.draft.edit());
+            true
+        } else {
+            let dialog =
+                OpeningEditor::new(rules, self.draft.view(), OpeningForm::Wall(self.length));
+            unsafe { dialog.edit(&mut self.draft) }
         }
-        changed(fit);
     }
-    drop(draft);
-    return true;
+
+    /// # Safety
+    /// Require exclusive access to the active drawing until the final
+    /// notification. A stale edit must not notify the replacement document.
+    unsafe fn publish(mut self) {
+        let Some((index, host)) = (unsafe { self.locate() }) else {
+            return;
+        };
+        let fit = prepare_opening_edit(
+            unsafe { PlanRef::from_raw(plan()) },
+            index,
+            host,
+            &mut self.draft,
+            visiting_specs(),
+        );
+        if fit {
+            let mut row = unsafe { PlanEdit::from_raw(plan()) }
+                .into_field(c"openings")
+                .into_at(index);
+            row.unset(c"treatments");
+            row.merge(self.draft);
+        }
+        unsafe { changed(fit) };
+    }
+}
+
+/// # Safety
+/// Run on the editor thread with live document roots between callbacks.
+/// The optional address selects a current opening. Null opens defaults.
+#[no_mangle]
+pub unsafe extern "C" fn opening_specification(o: *mut Json) -> bool {
+    if o.is_null() {
+        unsafe { opening_defaults_for(0) };
+        return true;
+    }
+    if !on_editor_thread() {
+        return false;
+    }
+    let edit = {
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let cuts = drawing.field(c"openings");
+        let item = cuts.resolve_child(o);
+        if item.is_null() || !cuts.find_id(item.id()).same_node(item) {
+            return false;
+        }
+        unsafe { PlacedOpening::capture(drawing, item) }
+    };
+    if let Some(mut edit) = edit {
+        if unsafe { edit.edit() } {
+            unsafe { edit.publish() };
+        }
+    }
+    true
 }
