@@ -991,7 +991,7 @@ impl FileAction {
         // can ask about the selection or cached room graph synchronously.
         unsafe {
             select_one(null_mut());
-            free_faces(app().faces.as_ptr());
+            release_editor_faces();
             drop(app().cad_points.take());
         }
         app().picked_owner.set(null_mut());

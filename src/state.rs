@@ -480,7 +480,7 @@ impl Drop for TrialDrawing<'_> {
         // SAFETY: the binding started empty and owns only trial resources.
         // The saved editor is restored immediately after this cleanup.
         unsafe {
-            free_faces(editor.faces.as_ptr());
+            replace_editor_faces(&editor, None);
             drop(editor.room_refs.take());
             drop(editor.preview_member.take());
             terrain_forget(editor.doc.as_ptr());

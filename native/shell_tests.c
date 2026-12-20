@@ -9144,6 +9144,12 @@ static int stale_floor_form(HWND h) {
     return IDOK;
 }
 
+static int stale_reference_form(HWND h) {
+    inspector_choose(h, 0, L"Floor 2");
+    setstr(plan(), "referenceDraft", "new");
+    return IDOK;
+}
+
 static void floor_prompt_commands(void) {
     command(NEW_PLAN);
     room_box(0, 0, 216, 168);
@@ -9195,6 +9201,9 @@ static void floor_prompt_commands(void) {
     expect_inspector(L"Floor 1 Defaults", stale_floor_form);
     command(FLOOR_SPEC);
     CHECK(app.doc.current == first + 3 && is(plan(), "nestedEdit", "keep"));
+    expect_inspector(L"Change Floor", stale_reference_form);
+    command(GO_TO_LEVEL);
+    CHECK(!app.level && app.doc.current == first + 3 && is(plan(), "referenceDraft", "new"));
     CHECK(num(floor_data(), "height") == original + 24);
     expect_prompt(L"Open Architect", L"Save changes", IDNO);
     command(NEW_PLAN);

@@ -79,6 +79,102 @@ pub unsafe fn publish_edit(ok: bool) {
     }
 }
 
+/// A control can request another refresh while its list or preview is
+/// being filled. Finish the current notifications before replacing any
+/// storage they might still read. Merge repeated requests in the same pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefreshPhase {
+    Idle,
+    Sending,
+    Requested,
+    FollowUp,
+}
+
+thread_local! {
+    static REFRESH_PHASE: std::cell::Cell<RefreshPhase> = const { std::cell::Cell::new(RefreshPhase::Idle) };
+}
+
+fn refresh_passes(mut update: impl FnMut()) {
+    use RefreshPhase::*;
+    match REFRESH_PHASE.get() {
+        Idle => scoped_value(&REFRESH_PHASE, Sending, || {
+            update();
+            if REFRESH_PHASE.get() == Requested {
+                // One more pass catches nested requests. A control that
+                // always requests refresh on fill must not recurse forever.
+                REFRESH_PHASE.set(FollowUp);
+                update();
+            }
+        }),
+        Sending => REFRESH_PHASE.set(Requested),
+        Requested | FollowUp => {}
+    }
+}
+
+fn refresh_levels(editor: &App, drawing: PlanRef<'_>) -> DetectedFaces {
+    if !editor.contains_item(editor.picked_owner.get()) {
+        editor.picked_owner.set(null_mut());
+    }
+    let levels = drawing.field(c"levels");
+    let index = editor.level.get().clamp(0, (levels.count() - 1).max(0));
+    editor.level.set(index);
+    let reference = editor.reference_level.get();
+    let id = fixed_cstr(&reference);
+    if reference[0] != 0 && (id.is_empty() || levels.find_id(id).is_null()) {
+        editor.reference_level.set([0; 512]);
+    }
+    DetectedFaces::new(drawing, levels.at(index).id())
+}
+
+/// # Safety
+/// Called by the native UI owner with a live drawing, editable preferences
+/// and an owned room graph. The host may send nested Windows messages.
+pub unsafe fn refresh_editor() {
+    if !on_editor_thread() {
+        return;
+    }
+    refresh_passes(|| {
+        let _busy = EditorGuard::enter();
+        clear_walk_world();
+        invalidate_walk_map();
+        // SAFETY: no native controls are filled until the editor has
+        // finished replacing the current model's transient state.
+        unsafe {
+            sync_plan_display();
+            clear_paint_hover();
+            clear_room_references();
+        }
+        let editor = app();
+        let graph = refresh_levels(&editor, unsafe { PlanRef::from_raw(plan()) });
+        unsafe { replace_editor_faces(&editor, Some(graph)) };
+        editor.rebuild.set(true);
+        reset_wiring();
+        // SAFETY: each callback sees the complete new graph. The busy
+        // guard keeps commands and closing out until the pass finishes.
+        unsafe {
+            sync_device_placement();
+            view_refresh();
+            dock_refresh(true);
+            update_ui();
+            redraw();
+        }
+    })
+}
+
+#[test]
+fn nested_refresh_never_retires_a_graph_while_controls_read_it() {
+    let mut visits = Vec::new();
+    refresh_passes(|| {
+        visits.push(1);
+        for _ in 0..3 {
+            refresh_passes(|| panic!("nested refresh must be deferred"));
+        }
+        visits.push(2);
+    });
+    refresh_passes(|| visits.push(3));
+    assert_eq!(visits, [1, 2, 1, 2, 3]);
+}
+
 pub(crate) fn grip_ends(item: PlanRef<'_>) -> Option<(V, V)> {
     if item.field(c"a").is_null() {
         member_ends(item)

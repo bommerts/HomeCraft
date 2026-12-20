@@ -10353,8 +10353,12 @@ unsafe fn region_linework(d: *mut Draw, w: *mut Json, r: *mut Json, ink: u32) {
     }
 }
 
-unsafe fn reference_walls(d: *mut Draw, index: &mut WallSearch<'_>, level: *mut Json, ink: u32) {
-    let level = PlanRef::from_raw(level);
+fn reference_walls(
+    d: &mut PlanCanvas<'_>,
+    index: &mut WallSearch<'_>,
+    level: PlanRef<'_>,
+    ink: u32,
+) {
     if level.is_null() {
         return;
     }
@@ -10364,17 +10368,14 @@ unsafe fn reference_walls(d: *mut Draw, index: &mut WallSearch<'_>, level: *mut 
         .filter(|w| w.is(c"levelId", level.id()))
     {
         if w.is(c"kind", c"divider") {
-            let dash = (*d).dash;
-            (*d).dash = 1;
-            segment(d, w.point(c"a"), w.point(c"b"), ink, 1);
-            (*d).dash = dash;
+            d.with_dash(1, |d| d.line(w.point(c"a"), w.point(c"b"), ink, 1));
         } else {
             let q = index.nearby(w).outline(w);
             if matches!(w.text(c"kind").to_bytes(), b"railing" | b"deck-railing") {
-                segment(d, q[0], q[1], ink, 1);
-                segment(d, q[3], q[2], ink, 1);
+                d.line(q[0], q[1], ink, 1);
+                d.line(q[3], q[2], ink, 1);
             } else {
-                path(d, &q, true, ink, u32::MAX, 1);
+                d.path(&q, true, ink, u32::MAX, 1);
             }
         }
     }
@@ -10470,21 +10471,18 @@ unsafe fn draw_all(d: *mut Draw) {
         && ((app().ghost.get() as i32) != 0 || (app().above.get() as i32) != 0)
         && (visible(p, c"walls-ghost".as_ptr().cast_mut(), false) as i32) != 0
     {
-        let ref_: *mut Json = reference_floor();
-        let higher: *mut Json = (if (app().above.get() as i32) != 0 {
-            at(get(p, c"levels".as_ptr().cast_mut()), app().level.get() + 1)
-        } else {
-            null_mut::<Json>()
-        });
+        let (reference, higher) = reference_levels(PlanRef::from_raw(p), &app());
         let mut faded: Draw = Draw {
             dc: (*d).dc,
             overlay: true,
             ..Default::default()
         };
-        reference_walls(&raw mut faded, &mut index, ref_, PALETTE.get().reference);
-        if higher != ref_ {
+        // The overlay uses the live pass's DC and keeps no selection hits.
+        let mut canvas = PlanCanvas::bind(&mut faded);
+        reference_walls(&mut canvas, &mut index, reference, PALETTE.get().reference);
+        if !higher.same_node(reference) {
             reference_walls(
-                &raw mut faded,
+                &mut canvas,
                 &mut index,
                 higher,
                 blend_color(PALETTE.get().background, PALETTE.get().extension, 0.55f64),

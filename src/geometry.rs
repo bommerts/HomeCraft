@@ -2316,6 +2316,28 @@ impl DetectedFaces {
 }
 
 /// # Safety
+/// The editor must own the old native arrays with no reader still using
+/// them. Any wall and tag identities in the new graph must belong to its
+/// current drawing. Publish complete native storage before retiring the old.
+pub(crate) unsafe fn replace_editor_faces(editor: &App, graph: Option<DetectedFaces>) {
+    let next = graph
+        .as_ref()
+        .map(DetectedFaces::export)
+        .unwrap_or_default();
+    let mut previous = editor.faces.replace(next);
+    // SAFETY: the swap transfers exclusive ownership of any prior arrays.
+    unsafe { free_faces(&mut previous) }
+}
+
+/// # Safety
+/// Release the current editor's owned room graph after all readers stop.
+pub unsafe fn release_editor_faces() {
+    if on_editor_thread() {
+        unsafe { replace_editor_faces(&app(), None) }
+    }
+}
+
+/// # Safety
 /// A non-null graph must retain all of its room and edge arrays for the call.
 #[no_mangle]
 pub unsafe extern "C" fn room_at(f: *mut Faces, p: V) -> i32 {

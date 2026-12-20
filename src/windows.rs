@@ -1972,39 +1972,11 @@ pub unsafe extern "C" fn update_ui() {
     status();
 }
 
+/// # Safety
+/// The host supplies the active editor and owns its current room graph.
 #[no_mangle]
 pub unsafe extern "C" fn refresh() {
-    clear_walk_world();
-    invalidate_walk_map();
-    sync_plan_display();
-    clear_paint_hover();
-    clear_room_references();
-    if !selected(app().picked_owner.get()) {
-        app().picked_owner.set(null_mut::<Json>());
-    }
-    app().level.set(clamp(
-        app().level.get() as f64,
-        0.0f64,
-        (count(get(plan(), c"levels".as_ptr().cast_mut())) - 1) as f64,
-    ) as i32);
-    if (*(app().reference_level.as_ptr().cast::<i8>()) as i32) != 0
-        && find_id(
-            get(plan(), c"levels".as_ptr().cast_mut()),
-            app().reference_level.as_ptr().cast::<i8>(),
-        )
-        .is_null()
-    {
-        app().reference_level.as_array_of_cells()[0].set(0 as i8);
-    }
-    free_faces(app().faces.as_ptr());
-    app().faces.set(detect(plan(), level_id()));
-    app().rebuild.set(true);
-    reset_wiring();
-    sync_device_placement();
-    view_refresh();
-    dock_refresh(true);
-    update_ui();
-    redraw();
+    unsafe { refresh_editor() }
 }
 
 /// # Safety
@@ -3577,7 +3549,7 @@ unsafe fn dispose_desktop() {
     release_gl();
     clear_walk_world();
     clear_drawing_requests();
-    free_faces(app().faces.as_ptr());
+    release_editor_faces();
     render_reset();
     dispose_plots();
     clear_plant_models();

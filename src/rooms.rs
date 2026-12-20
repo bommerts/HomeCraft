@@ -1563,25 +1563,37 @@ pub unsafe extern "C" fn automatic_room(o: *mut Json) -> bool {
         .is_some()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn clear_room_references() {
-    if app().room_refs.get().is_null() {
-        return;
-    }
-    {
-        let mut i: i32 = selection_count() - 1;
-        while i >= 0 {
-            if automatic_room(selected_at(i)) {
-                toggle_selection(selected_at(i));
-            }
-            i -= 1;
+fn detach_room_tags(editor: &App, tags: PlanRef<'_>) {
+    let temporary = |id| tags.child_index(id).is_some();
+    for i in (0..editor.selection_len()).rev() {
+        let item = editor.selection_at(i as i32);
+        if temporary(item) {
+            editor.context_selection.set(false);
+            editor.dim_extensions.set(false);
+            editor.toggle_item(item);
         }
     }
-    if automatic_room(app().picked_owner.get()) {
-        app().picked_owner.set(null_mut::<Json>());
+    if temporary(editor.picked_owner.get()) {
+        editor.picked_owner.set(null_mut());
     }
-    drop(app().room_refs.get());
-    app().room_refs.set(null_mut::<Json>());
+}
+
+/// # Safety
+/// The active editor owns the temporary room tree. No borrowed tag
+/// may remain in use when the editor retires that tree.
+#[no_mangle]
+pub unsafe extern "C" fn clear_room_references() {
+    if !editor_available() {
+        return;
+    }
+    let editor = app();
+    // SAFETY: detach the only owning slot before inspecting its children.
+    let Some(rooms) = (unsafe { json::Owned::take_root(editor.room_refs.take()) }) else {
+        return;
+    };
+    if !rendering_copy() {
+        detach_room_tags(&editor, rooms.view().field(c"roomTags"));
+    }
 }
 
 /// # Safety

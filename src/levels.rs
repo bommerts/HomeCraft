@@ -1190,189 +1190,184 @@ unsafe fn build_floor(insert: bool) {
     unsafe { changed(added) }
 }
 
+/// Resolve both reference floors in the current drawing. A stale name
+/// or a reference to the active floor falls back to the adjacent level.
+pub(crate) fn reference_levels<'a>(
+    drawing: PlanRef<'a>,
+    editor: &App,
+) -> (PlanRef<'a>, PlanRef<'a>) {
+    let levels = drawing.field(c"levels");
+    let index = editor.level.get();
+    let higher = if editor.above.get() {
+        levels.at(index.saturating_add(1))
+    } else {
+        PlanRef::empty()
+    };
+    if !editor.ghost.get() {
+        return (PlanRef::empty(), higher);
+    }
+    let buffer = editor.reference_level.get();
+    let key = fixed_cstr(&buffer);
+    let chosen = if key.is_empty() {
+        PlanRef::empty()
+    } else {
+        levels.find_id(key)
+    };
+    if !chosen.is_null() && !chosen.same_node(levels.at(index)) {
+        (chosen, higher)
+    } else {
+        let next = if index == 0 {
+            1
+        } else {
+            index.saturating_sub(1)
+        };
+        (levels.at(next), higher)
+    }
+}
+
+/// # Safety
+/// The current drawing must be readable. The returned row belongs to
+/// that drawing, and is only valid until the next change.
 #[no_mangle]
 pub unsafe extern "C" fn reference_floor() -> *mut Json {
-    if !app().ghost.get() {
-        return null_mut::<Json>();
+    if !editor_available() {
+        return null_mut();
     }
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    let chosen: *mut Json = (if (*(app().reference_level.as_ptr().cast::<i8>()) as i32) != 0 {
-        find_id(levels, app().reference_level.as_ptr().cast::<i8>())
-    } else {
-        null_mut::<Json>()
-    });
-    if !chosen.is_null() && chosen != floor_data() {
-        return chosen;
-    }
-    return at(
-        levels,
-        if app().level.get() != 0 {
-            (app().level.get() - 1)
-        } else {
-            1
-        },
-    );
+    reference_levels(unsafe { PlanRef::from_raw(plan()) }, &app())
+        .0
+        .as_ptr()
+        .cast_mut()
 }
 
-unsafe extern "C" fn reference_edit(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    enable_inspector_field(
-        h,
-        c"reference".as_ptr().cast_mut(),
-        option(
-            changes,
-            c"below".as_ptr().cast_mut(),
-            flag(context as *mut Json, c"below".as_ptr().cast_mut()),
-        ),
-    );
+#[derive(PartialEq, Eq)]
+struct ReferenceOptions {
+    below: bool,
+    above: bool,
+    reference: [i8; 512],
 }
 
-unsafe fn change_reference() {
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    let opts: *mut Json = node(OBJECT);
-    let choices: *mut Json = node(ARRAY);
-    list_row(
-        choices,
-        c"Automatic (below, or above on the lowest floor)"
-            .as_ptr()
-            .cast_mut(),
-        c"".as_ptr().cast_mut(),
-    );
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            {
-                let l: *mut Json = at(levels, i);
-                setstr(
-                    list_row(
-                        choices,
-                        text(l, c"name".as_ptr().cast_mut()),
-                        c"".as_ptr().cast_mut(),
-                    ),
-                    c"id".as_ptr().cast_mut(),
-                    id(l),
-                );
-            }
-            i += 1;
+impl ReferenceOptions {
+    fn from_editor(editor: &App) -> Self {
+        Self {
+            below: editor.ghost.get(),
+            above: editor.above.get(),
+            reference: editor.reference_level.get(),
         }
     }
-    setstr(opts, c"current".as_ptr().cast_mut(), level_id());
-    setbool(opts, c"below".as_ptr().cast_mut(), app().ghost.get());
-    setbool(opts, c"above".as_ptr().cast_mut(), app().above.get());
-    setstr(
-        opts,
-        c"reference".as_ptr().cast_mut(),
-        app().reference_level.as_ptr().cast::<i8>(),
-    );
-    let mut f: [Setting; 4] = [
-        Setting {
-            page: wide_ptr!("Floor"),
-            path: c"current".as_ptr().cast_mut(),
-            label: wide_ptr!("Current floor"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: levels,
-        },
-        Setting {
-            page: wide_ptr!("Floor"),
-            path: c"below".as_ptr().cast_mut(),
-            label: wide_ptr!("Show reference floor"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floor"),
-            path: c"above".as_ptr().cast_mut(),
-            label: wide_ptr!("Also show floor above"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Floor"),
-            path: c"reference".as_ptr().cast_mut(),
-            label: wide_ptr!("Reference floor"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: choices,
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Change Floor and Reference"),
-        target: opts,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 4]>() / size_of::<Setting>()) as i32),
-        context: opts as *mut c_void,
+
+    fn form(&self, levels: PlanRef<'_>, index: i32) -> Option<(json::Owned, InspectorFields)> {
+        let active = levels.at(index);
+        if active.is_null() {
+            return None;
+        }
+        let mut draft = json::Owned::empty_object();
+        draft.edit().set_text(c"current", active.id());
+        draft.edit().set_flag(c"below", self.below);
+        draft.edit().set_flag(c"above", self.above);
+        draft
+            .edit()
+            .set_text(c"reference", fixed_cstr(&self.reference));
+        let page = wide_str!("Floor");
+        let mut fields = InspectorFields::default();
+        fields
+            .add(page, c"current", wide_str!("Current floor"), CHOICE)
+            .items(levels.duplicate()?);
+        fields.add(page, c"below", wide_str!("Show reference floor"), CHECK_BOX);
+        fields.add(
+            page,
+            c"above",
+            wide_str!("Also show floor above"),
+            CHECK_BOX,
+        );
+        fields
+            .add(page, c"reference", wide_str!("Reference floor"), CHOICE)
+            .items(level_choices(levels, false));
+        Some((draft, fields))
+    }
+}
+
+extern "C" fn reference_edit(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
+    let Some(initial) = InspectorContext::<ReferenceOptions>::lookup(context) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, context) else {
+        return;
+    };
+    if let Some(enabled) = ui.edit(|changes| changes.view().option(c"below", initial.below)) {
+        ui.enable(c"reference", enabled);
+    }
+}
+
+/// # Safety
+/// The editor owns its preferences and current drawing. The dialog gets
+/// copies of the choices, including the list of available levels.
+unsafe fn change_reference() {
+    let Some(before) = (unsafe { DocumentMark::capture() }) else {
+        return;
+    };
+    let initial = std::rc::Rc::new(ReferenceOptions::from_editor(&app()));
+    let levels = unsafe { PlanRef::from_raw(plan()) }.field(c"levels");
+    let Some((mut draft, mut fields)) = initial.form(levels, app().level.get()) else {
+        return;
+    };
+    let Some(context) = InspectorContext::register(initial.clone()) else {
+        return;
+    };
+    let ui = Inspector {
+        context: context.token(),
         on_edit: Some(reference_edit),
         ..Default::default()
     };
-    if inspect_settings(&raw mut ui) {
-        snprintf(
-            app().reference_level.as_ptr().cast::<i8>(),
-            size_of::<[i8; 512]>(),
-            c"%s".as_ptr().cast_mut(),
-            text(opts, c"reference".as_ptr().cast_mut()),
-        );
-        if (flag(opts, c"below".as_ptr().cast_mut()) as i32) != (app().ghost.get() as i32)
-            || (flag(opts, c"above".as_ptr().cast_mut()) as i32) != (app().above.get() as i32)
-        {
-            setbool(
-                app().prefs.get(),
-                c"showBelow".as_ptr().cast_mut(),
-                flag(opts, c"below".as_ptr().cast_mut()),
-            );
-            setbool(
-                app().prefs.get(),
-                c"showAbove".as_ptr().cast_mut(),
-                flag(opts, c"above".as_ptr().cast_mut()),
-            );
+    if !unsafe { fields.edit_using(wide_str!("Change Floor and Reference"), &mut draft, ui) }
+        || !unsafe { before.current() }
+        || *initial != ReferenceOptions::from_editor(&app())
+    {
+        return;
+    }
+    let options = draft.view();
+    let Some(index) = unsafe { PlanRef::from_raw(plan()) }
+        .field(c"levels")
+        .id_index(options.text(c"current"))
+    else {
+        return;
+    };
+    app()
+        .reference_level
+        .set(fixed_text(options.text(c"reference")));
+    let below = options.flag(c"below");
+    let above = options.flag(c"above");
+    if below != initial.below || above != initial.above {
+        let mut prefs = unsafe { PlanEdit::from_raw(app().prefs.get()) };
+        prefs.set_flag(c"showBelow", below);
+        prefs.set_flag(c"showAbove", above);
+        unsafe {
             preferences_apply();
             preferences_save();
         }
-        {
-            let mut i: i32 = 0;
-            'cycle2: while i < count(levels) {
-                if is(opts, c"current".as_ptr().cast_mut(), id(at(levels, i))) {
-                    if app().level.get() != i {
-                        change_floor(i);
-                    }
-                    break 'cycle2;
-                }
-                i += 1;
-            }
-        }
+    }
+    if app().level.get() != index {
+        unsafe { change_floor(index) }
+    }
+    unsafe {
         update_ui();
         redraw();
     }
-    drop(choices);
-    drop(opts);
 }
 
+/// # Safety
+/// The active editor must own the drawing and modal dialog host.
 #[no_mangle]
 pub unsafe extern "C" fn level_command(cmd: i32) -> bool {
-    'cases1: {
-        match cmd {
-            FLOOR_SPEC => {
-                edit_floor();
-                return true;
-            }
-            NEW_FLOOR | INSERT_LEVEL => {
-                build_floor(cmd == INSERT_LEVEL);
-                return true;
-            }
-            GO_TO_LEVEL => {
-                change_reference();
-                return true;
-            }
-            _ => {
-                return false;
-            }
-        }
+    if !on_editor_thread() {
+        return false;
     }
+    match cmd {
+        FLOOR_SPEC => unsafe { edit_floor() },
+        NEW_FLOOR | INSERT_LEVEL => unsafe { build_floor(cmd == INSERT_LEVEL) },
+        GO_TO_LEVEL => unsafe { change_reference() },
+        _ => return false,
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1428,6 +1423,35 @@ mod floor_tests {
         );
         assert!(!edits.view().has(c"_ceiling"));
         assert!(FloorPanel::read(d.view(), i32::MIN).is_none());
+    }
+
+    #[test]
+    fn reference_levels_resolve_against_live_rows_and_drop_unknown_ids() {
+        let d = drawing();
+        let editor = app();
+        editor.ghost.set(true);
+        editor.above.set(true);
+        editor.level.set(0);
+        for id in [c"", c"L", c"U", c"removed"] {
+            editor.reference_level.set(fixed_text(id));
+            let (ghost, above) = reference_levels(d.view(), &editor);
+            assert_eq!(ghost.id(), c"U");
+            assert!(above.same_node(ghost));
+        }
+        editor.level.set(1);
+        editor.reference_level.set([88; 512]);
+        let (ghost, above) = reference_levels(d.view(), &editor);
+        assert_eq!(ghost.id(), c"L");
+        assert!(above.is_null());
+        for invalid in [i32::MIN, i32::MAX] {
+            editor.level.set(invalid);
+            let (ghost, above) = reference_levels(d.view(), &editor);
+            assert!(ghost.is_null() && above.is_null());
+        }
+        editor.reference_level.set([0; 512]);
+        editor.level.set(0);
+        editor.ghost.set(false);
+        editor.above.set(false);
     }
 
     #[test]
