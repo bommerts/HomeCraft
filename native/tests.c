@@ -26830,6 +26830,53 @@ static void test_json_limits(void) {
     CHECK(!json("{\"\\u0061\":1,\"a\":2}"));
     CHECK(!json("{\"nested\":{\"n\":null,\"n\":false}}"));
 }
+typedef struct {
+    uint64_t stamp;
+    int faces, nested;
+    bool reenter;
+} StockPass;
+
+static void stock_pass(void *user, V3 a, V3 b, V3 c, uint32_t rgb) {
+    StockPass *state = user;
+    double xyz[] = {a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z};
+    state->stamp = (state->stamp ^ rgb) * UINT64_C(1099511628211);
+    for (size_t i = 0; i < sizeof xyz; ++i)
+        state->stamp = (state->stamp ^ ((unsigned char *)xyz)[i]) * UINT64_C(1099511628211);
+    if (++state->faces != 1 || !state->reenter)
+        return;
+
+    // Render more than one cache's worth of other meshes before returning
+    // to the second triangle. The outer pass still owns its decoded frame.
+    Json *items = get(app.lib.data, "items");
+    EACH (items, i) {
+        Json *entry = at(items, i);
+        if (!get(get(entry, "mesh"), "stockOffset") || SAME(id(entry), "stock-bs0-001"))
+            continue;
+        Json *item = node(OBJECT);
+        setstr(item, "catalogId", id(entry));
+        setnum(item, "width", num(entry, "width"));
+        setnum(item, "depth", num(entry, "depth"));
+        setnum(item, "height", num(entry, "height"));
+        int faces = 0;
+        Scene nested = {.lib = app.lib, .plan = plan(), .triangle = inspect, .user = &faces};
+        catalog_mesh(&nested, item, NULL, 0);
+        drop(item);
+        CHECK(faces > 0);
+        if (++state->nested == 70)
+            break;
+    }
+}
+
+static void stock_callback_reentry(Json *item) {
+    StockPass normal = {0}, nested = {.reenter = true};
+    Scene scene = {.lib = app.lib, .plan = plan(), .triangle = stock_pass, .user = &normal};
+    catalog_mesh(&scene, item, NULL, 0);
+    scene.user = &nested;
+    catalog_mesh(&scene, item, NULL, 0);
+    CHECK(nested.nested == 70 && normal.faces > 1);
+    CHECK(nested.faces == normal.faces && nested.stamp == normal.stamp);
+}
+
 static void test_stock_objects(void) {
     Json *items = get(app.lib.data, "items"), *collections = get(app.lib.data, "collections");
     size_t end = 0;
@@ -26869,6 +26916,8 @@ static void test_stock_objects(void) {
         CHECK(library_path(def, LIB_OBJECT, path) && library_match(def, LIB_OBJECT, path, terms[i]));
         Json *o = new_item(plan(), floor_data(), def, v(100 * i, 0), PI / 4);
         CHECK(definition(app.lib, o) == def);
+        if (i == 0)
+            stock_callback_reentry(o);
         if (i == 2) {
             setnum(settings(plan()), "grade", -12);
             setnum(o, "elevation", 3);
