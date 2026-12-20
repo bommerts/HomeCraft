@@ -2482,6 +2482,14 @@ pub(crate) fn build_dormer(
     dm: PlanRef<'_>,
     host: PlanRef<'_>,
 ) -> Option<json::Owned> {
+    dormer_with_settings(drawing.settings(), dm, host)
+}
+
+fn dormer_with_settings(
+    settings: PlanRef<'_>,
+    dm: PlanRef<'_>,
+    host: PlanRef<'_>,
+) -> Option<json::Owned> {
     let main_pitch = host.num(c"pitch");
     if dm.is_null() || host.is_null() || main_pitch < 2. {
         return None;
@@ -2514,7 +2522,6 @@ pub(crate) fn build_dormer(
         1.,
         hw - 2.,
     );
-    let settings = drawing.settings();
     let span = ridge_distance(host, origin, up);
     let mut profile = DormerProfile {
         kind,
@@ -4300,20 +4307,10 @@ impl RoofEdit {
 /// Run in the active editor. The index belongs to its roof plane list.
 unsafe fn plane_property(index: i32, all: bool) -> bool {
     let shared = visiting_specs();
-    // Shared property collection and application do not dispatch messages.
-    // A modal dialog needs both a document check and the original row.
-    let mark = if shared {
-        None
-    } else {
-        let Some(mark) = (unsafe { PropertyMark::capture() }) else {
-            return false;
-        };
-        Some(mark)
-    };
     let lookup = unsafe { SurfaceLookup::active(plan()) };
     let drawing = lookup.plan;
     let plane = drawing.field(c"roofPlanes").at(index);
-    let Some(row) = DrawingRow::capture(drawing, c"roofPlanes", plane.as_ptr().cast_mut()) else {
+    let Some(row) = (unsafe { RoofTarget::capture(drawing, c"roofPlanes", plane) }) else {
         return false;
     };
     let preset = app().roof_preset.get();
@@ -4345,15 +4342,13 @@ unsafe fn plane_property(index: i32, all: bool) -> bool {
     if !unsafe { fields.edit_using(title, &mut draft, options) } {
         return false;
     }
-    if mark.is_some_and(|mark| !unsafe { mark.current() })
-        || preset.lock != app().roof_preset.get().lock
-    {
+    if preset.lock != app().roof_preset.get().lock {
         return false;
     }
-    let drawing = unsafe { PlanEdit::from_raw(plan()) };
-    let Some(index) = row.locate(drawing.view()) else {
+    let Some(index) = (unsafe { row.locate() }) else {
         return false;
     };
+    let drawing = unsafe { PlanEdit::from_raw(plan()) };
     let library = unsafe { PlanRef::from_raw(scene_library().data) };
     // SAFETY: the editor's plan and resource bank have been reacquired.
     // No controller or drawing borrow extends into the history notification.
@@ -4371,656 +4366,638 @@ unsafe fn plane_property(index: i32, all: bool) -> bool {
     true
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct RoofOpening {
-    pub item: *mut Json,
-    pub roof: *mut Json,
-    pub defaults: *mut Json,
-    pub dormer: bool,
-    pub last_pitch: f64,
-    pub roof_text: [i8; 160],
-    pub fit: [i8; 256],
+// Adjacent roof planes, dormers and gable lines can all be selected
+// while a dialog is open. Only retain the row identity across the window.
+struct RoofTarget {
+    row: DrawingRow,
+    mark: Option<PropertyMark>,
 }
-impl Default for RoofOpening {
-    fn default() -> Self {
-        Self {
-            item: null_mut(),
-            roof: null_mut(),
-            defaults: null_mut(),
-            dormer: false,
-            last_pitch: 0.0,
-            roof_text: [0; 160],
-            fit: [0; 256],
+
+impl RoofTarget {
+    /// # Safety
+    /// Capture the current editor selection while all its roots are live.
+    unsafe fn capture(
+        drawing: PlanRef<'_>,
+        group: &'static CStr,
+        item: PlanRef<'_>,
+    ) -> Option<Self> {
+        let row = DrawingRow::capture(drawing, group, item.as_ptr().cast_mut())?;
+        // Shared property visits have no modal interaction.
+        let mark = if visiting_specs() {
+            None
+        } else {
+            Some(unsafe { PropertyMark::capture() }?)
+        };
+        Some(Self { row, mark })
+    }
+
+    /// # Safety
+    /// Reacquire the active editor after the dialog, before editing.
+    unsafe fn locate(self) -> Option<i32> {
+        if self.mark.is_some_and(|mark| !unsafe { mark.current() }) {
+            return None;
+        }
+        self.row.locate(unsafe { PlanRef::from_raw(plan()) })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpeningKind {
+    Dormer,
+    Skylight,
+}
+
+const OPENING_SURFACES: [(&CStr, &CStr); 3] = [
+    (c"_walls", c"walls"),
+    (c"_frame", c"frame"),
+    (c"_glass", c"glass"),
+];
+
+impl OpeningKind {
+    fn group(self) -> &'static CStr {
+        match self {
+            Self::Dormer => c"dormers",
+            Self::Skylight => c"skylights",
         }
     }
-}
 
-unsafe fn pitch_summary(out: *mut i8, pitch: f64) {
-    if flag(settings(plan()), c"roofPitchDegrees".as_ptr().cast_mut()) {
-        snprintf(
-            out,
-            48usize,
-            c"%.2f degrees".as_ptr().cast_mut(),
-            (atan(pitch / 12.0f64) * 180.0f64) / 3.141592653589793f64,
-        );
-    } else {
-        snprintf(out, 48usize, c"%.5g in 12".as_ptr().cast_mut(), pitch);
-    }
-}
-
-unsafe fn dormer_dimensions(
-    h: *mut c_void,
-    e: *mut RoofOpening,
-    draft: *mut Json,
-    edits: *mut Json,
-) {
-    let def: f64 = dormer_pitch(draft);
-    let pitch: f64 = number(draft, c"pitch".as_ptr().cast_mut(), (*e).last_pitch);
-    if (*e).last_pitch != def && fabs(pitch - (*e).last_pitch) < 1e-07f64 {
-        setnum(edits, c"pitch".as_ptr().cast_mut(), def);
-        setnum(draft, c"pitch".as_ptr().cast_mut(), def);
-        refresh_inspector_field(h, c"pitch".as_ptr().cast_mut());
-    }
-    if (*e).last_pitch != def {
-        let keys: [*mut i8; 2] = [
-            c"upperPitch".as_ptr().cast_mut(),
-            c"inFromEave".as_ptr().cast_mut(),
-        ];
-        let mansard: bool = is(
-            draft,
-            c"type".as_ptr().cast_mut(),
-            c"mansard".as_ptr().cast_mut(),
-        );
-        {
-            let mut i: i32 = 0;
-            while i < 2 {
-                if get(draft, keys[i as usize]).is_null() {
-                    setnum(
-                        (*e).defaults,
-                        keys[i as usize],
-                        (if i != 0 {
-                            (if (mansard as i32) != 0 { 14 } else { 18 })
-                        } else {
-                            (if (mansard as i32) != 0 { 4 } else { 5 })
-                        }) as f64,
-                    );
-                    refresh_inspector_field(h, keys[i as usize]);
-                }
-                i += 1;
+    fn apply(
+        self,
+        mut drawing: PlanEdit<'_>,
+        library: PlanRef<'_>,
+        index: i32,
+        mut changes: json::Owned,
+        shared: bool,
+    ) -> bool {
+        let mut ok = true;
+        for (field, slot) in OPENING_SURFACES {
+            if !changes.view().has(field) {
+                continue;
             }
+            let item = drawing.view().field(self.group()).at(index);
+            let name = changes.view().text(field);
+            let lookup = SurfaceLookup {
+                library,
+                loaded: library,
+                plan: drawing.view(),
+            };
+            let clear = self == Self::Skylight && name == lookup.default_for(item, slot);
+            let key = paint_key(item.id(), slot);
+            ok &= key.is_some_and(|key| {
+                set_surface(
+                    drawing.reborrow(),
+                    &key,
+                    if clear { None } else { Some(name) },
+                )
+            });
+            changes.edit().unset(field);
         }
+        let mut item = drawing.field(self.group()).into_at(index);
+        let initial = default_dormer_pitch(item.view());
+        let pitch = item.view().number(c"pitch", initial);
+        item.merge(changes);
+        if self == Self::Dormer && shared {
+            adjust_dormer_pitch(item.reborrow(), initial, pitch);
+        }
+        if self == Self::Skylight && item.view().is(c"shape", c"circle") {
+            let width = item.view().num(c"width");
+            item.set_number(c"length", width);
+        }
+        ok
     }
-    (*e).last_pitch = def;
-    let two: bool = (is(
-        draft,
-        c"type".as_ptr().cast_mut(),
-        c"mansard".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            draft,
-            c"type".as_ptr().cast_mut(),
-            c"gambrel".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    enable_inspector_field(h, c"upperPitch".as_ptr().cast_mut(), two);
-    enable_inspector_field(h, c"inFromEave".as_ptr().cast_mut(), two);
-    if (*e).roof.is_null() {
-        strcpy(
-            &raw mut (*e).fit as *mut i8,
-            c"Move the dormer onto a roof plane.".as_ptr().cast_mut(),
-        );
-    } else if num((*e).roof, c"pitch".as_ptr().cast_mut()) < 2.0f64 {
-        strcpy(
-            &raw mut (*e).fit as *mut i8,
-            c"This roof is too flat for a dormer.".as_ptr().cast_mut(),
-        );
-    } else if (is(
-        draft,
-        c"type".as_ptr().cast_mut(),
-        c"shed".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && num(draft, c"pitch".as_ptr().cast_mut())
-            >= num((*e).roof, c"pitch".as_ptr().cast_mut()) - 1.0f64
-    {
-        strcpy(
-            &raw mut (*e).fit as *mut i8,
-            c"A shed dormer needs a lower pitch than its roof."
-                .as_ptr()
-                .cast_mut(),
-        );
+}
+
+fn pitch_summary(degrees: bool, pitch: f64) -> String {
+    if degrees {
+        let angle = atan(pitch / 12.) * 180. / std::f64::consts::PI;
+        format!("{angle:.2} degrees")
     } else {
-        let model = build_dormer(
-            PlanRef::from_raw(plan()),
-            PlanRef::from_raw(draft),
-            PlanRef::from_raw((*e).roof),
-        );
-        let d = model
+        format!("{} in 12", significant_text(pitch, 5))
+    }
+}
+
+struct RoofOpening {
+    kind: OpeningKind,
+    item: json::Owned,
+    defaults: json::Owned,
+    host: Option<json::Owned>,
+    settings: Option<json::Owned>,
+    units: LengthFormat,
+    degrees: bool,
+    last_pitch: f64,
+}
+
+impl RoofOpening {
+    fn new(
+        lookup: SurfaceLookup<'_>,
+        kind: OpeningKind,
+        item: PlanRef<'_>,
+        shared: bool,
+    ) -> Option<Self> {
+        let drawing = lookup.plan;
+        let dormer = kind == OpeningKind::Dormer;
+        let mut defaults = item.duplicate()?;
+        for (field, slot) in OPENING_SURFACES {
+            if (slot == c"walls") != dormer {
+                continue;
+            }
+            let paint = lookup.override_for(item, slot);
+            let value = if paint.is_empty() && !dormer {
+                lookup.default_for(item, slot)
+            } else {
+                paint
+            };
+            defaults.edit().set_text(field, value);
+        }
+        let host = if shared {
+            None
+        } else {
+            let pos = item.point(if dormer { c"at" } else { c"center" });
+            roof_above(
+                drawing,
+                item.text(c"levelId"),
+                pos,
+                Some(item.text(c"planeId")),
+            )
+            .duplicate()
+        };
+        let settings = if dormer && !shared {
+            drawing.settings().duplicate()
+        } else {
+            None
+        };
+        Some(Self {
+            kind,
+            item: item.duplicate()?,
+            defaults,
+            host,
+            settings,
+            units: LengthFormat::of(drawing),
+            degrees: drawing.settings().flag(c"roofPitchDegrees"),
+            last_pitch: default_dormer_pitch(item),
+        })
+    }
+
+    fn fields(&self, mut list: json::Owned, shared: bool) -> InspectorFields {
+        let dormer = self.kind == OpeningKind::Dormer;
+        if dormer {
+            list.edit()
+                .append_owned(named_choice(c"", c"Match exterior walls"));
+        }
+        let materials = InspectorChoices::new(list);
+        let roof_text = if shared {
+            CString::default()
+        } else if let Some(host) = &self.host {
+            CString::new(pitch_summary(self.degrees, host.view().num(c"pitch"))).unwrap_or_default()
+        } else {
+            c"Move onto a roof plane.".to_owned()
+        };
+        let mut fields = InspectorFields::default();
+        if dormer {
+            let mansard = self.item.view().is(c"type", c"mansard");
+            fields
+                .add(
+                    wide_str!("Dormer"),
+                    c"type",
+                    wide_str!("Roof style"),
+                    CHOICE,
+                )
+                .options(
+                    c"gable=Gable|hip=Hip|shed=Shed|gambrel=Gambrel|mansard=Mansard|barrel=Barrel",
+                );
+            fields
+                .add(wide_str!("Dormer"), c"width", wide_str!("Width"), POSITIVE)
+                .range(66.0, 12.0, 2400.0);
+            fields
+                .add(
+                    wide_str!("Dormer"),
+                    c"wallHeight",
+                    wide_str!("Wall height"),
+                    POSITIVE,
+                )
+                .range(48.0, 12.0, 1200.0);
+            fields
+                .add(
+                    wide_str!("Dormer"),
+                    c"pitch",
+                    wide_str!("Pitch"),
+                    ROOF_PITCH,
+                )
+                .range(self.last_pitch, 0.5, 120.0);
+            fields
+                .add(
+                    wide_str!("Dormer"),
+                    c"overhang",
+                    wide_str!("Overhang"),
+                    DISTANCE,
+                )
+                .range(6.0, 0.0, 240.0);
+            fields.add(
+                wide_str!("Dormer"),
+                c"floating",
+                wide_str!("Floating dormer"),
+                CHECK_BOX,
+            );
+            fields
+                .add(
+                    wide_str!("Dormer"),
+                    c"_roof",
+                    wide_str!("Roof pitch"),
+                    READ_FIELD,
+                )
+                .options(&roof_text);
+            fields
+                .add(wide_str!("Dormer"), c"_fit", wide_str!("Fit"), READ_FIELD)
+                .options(c"");
+            fields
+                .add(
+                    wide_str!("Dormer"),
+                    c"_walls",
+                    wide_str!("Wall material"),
+                    CHOICE,
+                )
+                .shared_items(&materials);
+            fields
+                .add(
+                    wide_str!("Upper pitch"),
+                    c"upperPitch",
+                    wide_str!("Pitch"),
+                    ROOF_PITCH,
+                )
+                .range(if mansard { 4. } else { 5. }, 0.5, 120.0);
+            fields
+                .add(
+                    wide_str!("Upper pitch"),
+                    c"inFromEave",
+                    wide_str!("In from eave"),
+                    POSITIVE,
+                )
+                .range(if mansard { 14. } else { 18. }, 1.0, 1200.0);
+            fields
+                .add(
+                    wide_str!("Window"),
+                    c"windowWidth",
+                    wide_str!("Width"),
+                    DISTANCE,
+                )
+                .range(36.0, 0.0, 1200.0);
+            fields
+                .add(
+                    wide_str!("Window"),
+                    c"windowHeight",
+                    wide_str!("Height"),
+                    DISTANCE,
+                )
+                .range(30.0, 0.0, 1200.0);
+        } else {
+            fields
+                .add(wide_str!("Skylight"), c"shape", wide_str!("Shape"), CHOICE)
+                .options(c"rect=Rectangular|circle=Circular|oval=Oval");
+            fields
+                .add(
+                    wide_str!("Skylight"),
+                    c"width",
+                    wide_str!("Width or diameter"),
+                    POSITIVE,
+                )
+                .range(24.0, 1.0, 2400.0);
+            fields
+                .add(
+                    wide_str!("Skylight"),
+                    c"length",
+                    wide_str!("Length up slope"),
+                    POSITIVE,
+                )
+                .range(24.0, 1.0, 2400.0);
+            fields
+                .add(
+                    wide_str!("Skylight"),
+                    c"curb",
+                    wide_str!("Curb height"),
+                    DISTANCE,
+                )
+                .range(5.0, 0.0, 1200.0);
+            fields.add(
+                wide_str!("Skylight"),
+                c"shaft",
+                wide_str!("Create shaft to room below"),
+                CHECK_BOX,
+            );
+            fields.add(
+                wide_str!("Skylight"),
+                c"hole",
+                wide_str!("Roof hole only"),
+                CHECK_BOX,
+            );
+            fields
+                .add(
+                    wide_str!("Skylight"),
+                    c"_roof",
+                    wide_str!("Roof pitch"),
+                    READ_FIELD,
+                )
+                .options(&roof_text);
+            fields
+                .add(
+                    wide_str!("Materials"),
+                    c"_frame",
+                    wide_str!("Frame"),
+                    CHOICE,
+                )
+                .shared_items(&materials);
+            fields
+                .add(
+                    wide_str!("Materials"),
+                    c"_glass",
+                    wide_str!("Glass"),
+                    CHOICE,
+                )
+                .shared_items(&materials);
+        }
+        fields
+    }
+
+    fn fit(&self, draft: PlanRef<'_>) -> CString {
+        let Some(roof) = &self.host else {
+            return c"Move the dormer onto a roof plane.".to_owned();
+        };
+        let pitch = roof.view().num(c"pitch");
+        if pitch < 2. {
+            return c"This roof is too flat for a dormer.".to_owned();
+        }
+        if draft.is(c"type", c"shed") && draft.num(c"pitch") >= pitch - 1. {
+            return c"A shed dormer needs a lower pitch than its roof.".to_owned();
+        }
+        let settings = self
+            .settings
             .as_ref()
             .map_or_else(PlanRef::empty, json::Owned::view);
-        if d.is_null() {
-            strcpy(
-                &raw mut (*e).fit as *mut i8,
-                c"The dormer does not fit here.".as_ptr().cast_mut(),
-            );
-        } else if !d.is(c"type", PlanRef::from_raw(draft).text(c"type")) {
-            snprintf(
-                &raw mut (*e).fit as *mut i8,
-                size_of::<[i8; 256]>(),
-                c"Built as a %s dormer. Too short for hips."
-                    .as_ptr()
-                    .cast_mut(),
-                d.text(c"type").as_ptr(),
-            );
-        } else if d.num(c"wallHeight") < num(draft, c"wallHeight".as_ptr().cast_mut()) - 0.05f64
-            || d.num(c"pitch") < num(draft, c"pitch".as_ptr().cast_mut()) - 0.05f64
+        let Some(model) = dormer_with_settings(settings, draft, roof.view()) else {
+            return c"The dormer does not fit here.".to_owned();
+        };
+        let built = model.view();
+        let message = if !built.is(c"type", draft.text(c"type")) {
+            format!(
+                "Built as a {} dormer. Too short for hips.",
+                built.text(c"type").to_string_lossy()
+            )
+        } else if built.num(c"wallHeight") < draft.num(c"wallHeight") - 0.05
+            || built.num(c"pitch") < draft.num(c"pitch") - 0.05
         {
-            let mut high: [i8; 64] = [0; 64];
-            let mut slope: [i8; 48] = [0; 48];
-            plan_length(&raw mut high as *mut i8, d.num(c"wallHeight"), plan());
-            pitch_summary(&raw mut slope as *mut i8, d.num(c"pitch"));
-            snprintf(
-                &raw mut (*e).fit as *mut i8,
-                size_of::<[i8; 256]>(),
-                c"Built %s high at %s to stay under the ridge."
-                    .as_ptr()
-                    .cast_mut(),
-                &raw mut high as *mut i8,
-                &raw mut slope as *mut i8,
-            );
+            let high = self.units.text(built.num(c"wallHeight"));
+            let slope = pitch_summary(self.degrees, built.num(c"pitch"));
+            format!("Built {high} high at {slope} to stay under the ridge.")
         } else {
-            strcpy(
-                &raw mut (*e).fit as *mut i8,
-                c"Fits at the specified height and pitch."
-                    .as_ptr()
-                    .cast_mut(),
-            );
-        }
+            return c"Fits at the specified height and pitch.".to_owned();
+        };
+        CString::new(message).unwrap_or_default()
     }
-    refresh_inspector_field(h, c"_fit".as_ptr().cast_mut());
-}
 
-unsafe extern "C" fn roof_opening_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
-    let e: *mut RoofOpening = context as *mut RoofOpening;
-    let draft: *mut Json = copy((*e).item);
-    merge_fields(draft, edits);
-    if (*e).dormer {
-        dormer_dimensions(h, e, draft, edits);
-    } else {
-        let circle: bool = is(
-            draft,
-            c"shape".as_ptr().cast_mut(),
-            c"circle".as_ptr().cast_mut(),
-        );
-        let hole: bool = flag(draft, c"hole".as_ptr().cast_mut());
-        enable_inspector_field(h, c"length".as_ptr().cast_mut(), !circle);
-        enable_inspector_field(h, c"curb".as_ptr().cast_mut(), !hole);
-        enable_inspector_field(h, c"_frame".as_ptr().cast_mut(), !hole);
-        enable_inspector_field(h, c"_glass".as_ptr().cast_mut(), !hole);
-        if (circle as i32) != 0
-            && num(draft, c"length".as_ptr().cast_mut()) != num(draft, c"width".as_ptr().cast_mut())
-        {
-            setnum(
-                edits,
-                c"length".as_ptr().cast_mut(),
-                num(draft, c"width".as_ptr().cast_mut()),
-            );
-            refresh_inspector_field(h, c"length".as_ptr().cast_mut());
-        }
-    }
-    drop(draft);
-}
-
-unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
-    let p: *mut Json = plan();
-    let values: *mut Json = copy(o);
-    let changes: *mut Json = node(OBJECT);
-    let m: *mut Json = finish_choices(
-        (if (dormer as i32) != 0 {
-            c"Match exterior walls".as_ptr().cast_mut()
-        } else {
-            null_mut::<i8>()
-        }),
-        c"".as_ptr().cast_mut(),
-    );
-    let dp: f64 = dormer_pitch(o);
-    let mut e: RoofOpening = RoofOpening {
-        item: o,
-        defaults: values,
-        dormer: dormer,
-        last_pitch: dp,
-        ..Default::default()
-    };
-    if !visiting_specs() {
-        e.roof = roof_at(
-            p,
-            text(o, c"levelId".as_ptr().cast_mut()),
-            pt(
-                o,
-                if (dormer as i32) != 0 {
-                    c"at".as_ptr().cast_mut()
-                } else {
-                    c"center".as_ptr().cast_mut()
-                },
-            ),
-            text(o, c"planeId".as_ptr().cast_mut()),
-        );
-        if !e.roof.is_null() {
-            pitch_summary(
-                &raw mut e.roof_text as *mut i8,
-                num(e.roof, c"pitch".as_ptr().cast_mut()),
-            );
-        } else {
-            strcpy(
-                &raw mut e.roof_text as *mut i8,
-                c"Move onto a roof plane.".as_ptr().cast_mut(),
-            );
-        }
-    }
-    let fields: [*mut i8; 3] = [
-        c"_walls".as_ptr().cast_mut(),
-        c"_frame".as_ptr().cast_mut(),
-        c"_glass".as_ptr().cast_mut(),
-    ];
-    {
-        let mut j: i32 = if (dormer as i32) != 0 { 0 } else { 1 };
-        while (j < (if (dormer as i32) != 0 { 1 } else { 3 })) {
-            {
-                let slot: *mut i8 = fields[j as usize].offset(1isize);
-                let mut name: *mut i8 = surface_override(p, o, slot);
-                if (*name) == 0 && !dormer {
-                    name = surface_default(scene_library(), p, o, slot);
-                }
-                setstr(values, fields[j as usize], name);
+    fn update(&mut self, mut edits: PlanEdit<'_>) -> Option<OpeningUpdate> {
+        let mut draft = edited_draft(self.item.view(), edits.view())?;
+        let mut refresh = Vec::new();
+        if self.kind == OpeningKind::Skylight {
+            let sky = draft.view();
+            let circle = sky.is(c"shape", c"circle");
+            if circle && sky.num(c"length") != sky.num(c"width") {
+                edits.set_number(c"length", sky.num(c"width"));
+                refresh.push(c"length");
             }
-            j += 1;
+            return Some(OpeningUpdate::Skylight {
+                circle,
+                hole: sky.flag(c"hole"),
+                refresh,
+            });
+        }
+        let default = default_dormer_pitch(draft.view());
+        let mansard = draft.view().is(c"type", c"mansard");
+        if self.last_pitch != default {
+            let pitch = draft.view().number(c"pitch", self.last_pitch);
+            if fabs(pitch - self.last_pitch) < 1e-7 {
+                edits.set_number(c"pitch", default);
+                draft.edit().set_number(c"pitch", default);
+                refresh.push(c"pitch");
+            }
+            for (key, amount) in [
+                (c"upperPitch", if mansard { 4. } else { 5. }),
+                (c"inFromEave", if mansard { 14. } else { 18. }),
+            ] {
+                if !draft.view().has(key) {
+                    self.defaults.edit().set_number(key, amount);
+                    refresh.push(key);
+                }
+            }
+        }
+        self.last_pitch = default;
+        Some(OpeningUpdate::Dormer {
+            two: mansard || draft.view().is(c"type", c"gambrel"),
+            fit: self.fit(draft.view()),
+            refresh,
+        })
+    }
+}
+
+enum OpeningUpdate {
+    Skylight {
+        circle: bool,
+        hole: bool,
+        refresh: Vec<&'static CStr>,
+    },
+    Dormer {
+        two: bool,
+        fit: CString,
+        refresh: Vec<&'static CStr>,
+    },
+}
+
+impl OpeningUpdate {
+    fn publish(self, ui: InspectorUpdate) {
+        match self {
+            Self::Skylight {
+                circle,
+                hole,
+                refresh,
+            } => {
+                ui.enable(c"length", !circle);
+                for key in [c"curb", c"_frame", c"_glass"] {
+                    ui.enable(key, !hole);
+                }
+                for key in refresh {
+                    ui.refresh(key);
+                }
+            }
+            Self::Dormer { two, fit, refresh } => {
+                for key in refresh {
+                    ui.refresh(key);
+                }
+                ui.enable(c"upperPitch", two);
+                ui.enable(c"inFromEave", two);
+                ui.readout(c"_fit", &fit);
+            }
         }
     }
-    let mut f: [Setting; 13] = [
-        Setting {
-            page: wide_ptr!("Dormer"),
-            path: c"type".as_ptr().cast_mut(),
-            label: wide_ptr!("Roof style"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"gable=Gable|hip=Hip|shed=Shed|gambrel=Gambrel|mansard=Mansard|barrel=Barrel"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Dormer"),
-            path: c"width".as_ptr().cast_mut(),
-            label: wide_ptr!("Width"),
-            type_: POSITIVE,
-            initial: 66.0f64,
-            min: 12.0f64,
-            max: 2400.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Dormer"),
-            path: c"wallHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Wall height"),
-            type_: POSITIVE,
-            initial: 48.0f64,
-            min: 12.0f64,
-            max: 1200.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Dormer"),
-            path: c"pitch".as_ptr().cast_mut(),
-            label: wide_ptr!("Pitch"),
-            type_: ROOF_PITCH,
-            initial: dp,
-            min: 0.5f64,
-            max: 120.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Dormer"),
-            path: c"overhang".as_ptr().cast_mut(),
-            label: wide_ptr!("Overhang"),
-            type_: DISTANCE,
-            initial: 6.0f64,
-            min: 0.0f64,
-            max: 240.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Dormer"),
-            path: c"floating".as_ptr().cast_mut(),
-            label: wide_ptr!("Floating dormer"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Dormer"),
-            path: c"_roof".as_ptr().cast_mut(),
-            label: wide_ptr!("Roof pitch"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut e.roof_text as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Dormer"),
-            path: c"_fit".as_ptr().cast_mut(),
-            label: wide_ptr!("Fit"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut e.fit as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Dormer"),
-            path: c"_walls".as_ptr().cast_mut(),
-            label: wide_ptr!("Wall material"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: m,
-        },
-        Setting {
-            page: wide_ptr!("Upper pitch"),
-            path: c"upperPitch".as_ptr().cast_mut(),
-            label: wide_ptr!("Pitch"),
-            type_: ROOF_PITCH,
-            initial: (if (is(
-                o,
-                c"type".as_ptr().cast_mut(),
-                c"mansard".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                4
-            } else {
-                5
-            }) as f64,
-            min: 0.5f64,
-            max: 120.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Upper pitch"),
-            path: c"inFromEave".as_ptr().cast_mut(),
-            label: wide_ptr!("In from eave"),
-            type_: POSITIVE,
-            initial: (if (is(
-                o,
-                c"type".as_ptr().cast_mut(),
-                c"mansard".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                14
-            } else {
-                18
-            }) as f64,
-            min: 1.0f64,
-            max: 1200.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Window"),
-            path: c"windowWidth".as_ptr().cast_mut(),
-            label: wide_ptr!("Width"),
-            type_: DISTANCE,
-            initial: 36.0f64,
-            min: 0.0f64,
-            max: 1200.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Window"),
-            path: c"windowHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Height"),
-            type_: DISTANCE,
-            initial: 30.0f64,
-            min: 0.0f64,
-            max: 1200.0f64,
-            ..Default::default()
-        },
-    ];
-    let mut g: [Setting; 9] = [
-        Setting {
-            page: wide_ptr!("Skylight"),
-            path: c"shape".as_ptr().cast_mut(),
-            label: wide_ptr!("Shape"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"rect=Rectangular|circle=Circular|oval=Oval"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Skylight"),
-            path: c"width".as_ptr().cast_mut(),
-            label: wide_ptr!("Width or diameter"),
-            type_: POSITIVE,
-            initial: 24.0f64,
-            min: 1.0f64,
-            max: 2400.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Skylight"),
-            path: c"length".as_ptr().cast_mut(),
-            label: wide_ptr!("Length up slope"),
-            type_: POSITIVE,
-            initial: 24.0f64,
-            min: 1.0f64,
-            max: 2400.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Skylight"),
-            path: c"curb".as_ptr().cast_mut(),
-            label: wide_ptr!("Curb height"),
-            type_: DISTANCE,
-            initial: 5.0f64,
-            min: 0.0f64,
-            max: 1200.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Skylight"),
-            path: c"shaft".as_ptr().cast_mut(),
-            label: wide_ptr!("Create shaft to room below"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Skylight"),
-            path: c"hole".as_ptr().cast_mut(),
-            label: wide_ptr!("Roof hole only"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Skylight"),
-            path: c"_roof".as_ptr().cast_mut(),
-            label: wide_ptr!("Roof pitch"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut e.roof_text as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Materials"),
-            path: c"_frame".as_ptr().cast_mut(),
-            label: wide_ptr!("Frame"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: m,
-        },
-        Setting {
-            page: wide_ptr!("Materials"),
-            path: c"_glass".as_ptr().cast_mut(),
-            label: wide_ptr!("Glass"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: m,
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: if (dormer as i32) != 0 {
-            wide_ptr!("Dormer Specification")
-        } else {
-            wide_ptr!("Skylight Specification")
-        },
-        target: changes,
-        fields: if (dormer as i32) != 0 {
-            (&raw mut f as *mut Setting)
-        } else {
-            (&raw mut g as *mut Setting)
-        },
-        count: (if (dormer as i32) != 0 {
-            ((size_of::<[Setting; 13]>() / size_of::<Setting>()) as i32)
-        } else {
-            ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32)
-        }),
-        defaults: values,
-        context: &raw mut e as *mut c_void,
+}
+
+unsafe extern "C" fn roof_opening_changed(h: *mut c_void, edits: *mut Json, token: *mut c_void) {
+    let Some(session) = InspectorContext::<RefCell<RoofOpening>>::lookup(token) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, edits, token) else {
+        return;
+    };
+    // Finish every borrow before notifying any of the child windows.
+    let update = ui
+        .edit(|changes| session.borrow_mut().update(changes))
+        .flatten();
+    if let Some(update) = update {
+        update.publish(ui);
+    }
+}
+
+/// # Safety
+/// The active editor supplies the selected opening and its resources.
+unsafe fn edit_roof_opening(index: i32, kind: OpeningKind) {
+    let shared = visiting_specs();
+    let lookup = unsafe { SurfaceLookup::active(plan()) };
+    let item = lookup.plan.field(kind.group()).at(index);
+    let Some(target) = (unsafe { RoofTarget::capture(lookup.plan, kind.group(), item) }) else {
+        return;
+    };
+    let Some(mut edit) = RoofOpening::new(lookup, kind, item, shared) else {
+        return;
+    };
+    let catalog = unsafe { PlanRef::from_raw(app().catalog.get()) };
+    let list = material_choices(lookup.library, catalog, lookup.plan);
+    let mut fields = edit.fields(list, shared);
+    let defaults = edit.defaults.as_mut_ptr();
+    let Some(callback) = InspectorContext::register(Rc::new(RefCell::new(edit))) else {
+        return;
+    };
+    let title: &[u16] = match kind {
+        OpeningKind::Dormer => wide_str!("Dormer Specification"),
+        OpeningKind::Skylight => wide_str!("Skylight Specification"),
+    };
+    let options = Inspector {
+        defaults,
+        context: callback.token(),
         on_edit: Some(roof_opening_changed),
         ..Default::default()
     };
-    if inspect_settings(&raw mut ui) {
-        let mut ok: bool = true;
-        {
-            let mut i: i32 = 0;
-            'cycle2: while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    if get(changes, fields[i as usize]).is_null() {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    let slot: *mut i8 = fields[i as usize].offset(1isize);
-                    let mut val: *mut i8 = text(changes, fields[i as usize]);
-                    if !dormer && strcmp(val, surface_default(scene_library(), p, o, slot)) == 0 {
-                        val = c"".as_ptr().cast_mut();
-                    }
-                    ok = (assign_surface(p, o, slot, val) as i32) != 0 && (ok as i32) != 0;
-                    unset(changes, fields[i as usize]);
-                }
-                i += 1;
-            }
-        }
-        let old: f64 = number(o, c"pitch".as_ptr().cast_mut(), dp);
-        merge_fields(o, changes);
-        if (dormer as i32) != 0 && (visiting_specs() as i32) != 0 {
-            update_dormer_pitch(o, dp, old);
-        }
-        if !dormer
-            && (is(
-                o,
-                c"shape".as_ptr().cast_mut(),
-                c"circle".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            setnum(
-                o,
-                c"length".as_ptr().cast_mut(),
-                num(o, c"width".as_ptr().cast_mut()),
-            );
-        }
-        changed(ok);
+    let mut changes = json::Owned::empty_object();
+    // SAFETY: registration pins the defaults and source geometry until
+    // the inspector has returned, even if the active drawing changes.
+    if !unsafe { fields.edit_using(title, &mut changes, options) } {
+        return;
     }
-    drop(values);
-    drop(changes);
-    release_finish_choices(m);
+    let Some(index) = (unsafe { target.locate() }) else {
+        return;
+    };
+    let (drawing, library) = unsafe {
+        (
+            PlanEdit::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+        )
+    };
+    let ok = kind.apply(drawing, library, index, changes, shared);
+    unsafe { publish_edit(ok) };
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn roof_specification(mut o: *mut Json) -> bool {
-    if o.is_null() {
-        return false;
+/// # Safety
+/// The editor owns this gable row and its drawing on the current thread.
+unsafe fn edit_gable(index: i32) {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let line = drawing.field(c"gableLines").at(index);
+    let Some(target) = (unsafe { RoofTarget::capture(drawing, c"gableLines", line) }) else {
+        return;
+    };
+    let Some(mut draft) = line.duplicate() else {
+        return;
+    };
+    let mut fields = InspectorFields::default();
+    let settings = drawing.settings();
+    fields
+        .add(wide_str!("Gable"), c"pitch", wide_str!("Pitch"), ROOF_PITCH)
+        .range(settings.number(c"roofPitch", 6.), 0.5, 120.);
+    fields
+        .add(
+            wide_str!("Gable"),
+            c"overhang",
+            wide_str!("Overhang"),
+            DISTANCE,
+        )
+        .range(settings.number(c"gableOverhang", 12.), 0., 1200.);
+    if !unsafe { fields.edit(wide_str!("Gable Line"), &mut draft) } {
+        return;
     }
-    let p: *mut Json = plan();
-    if find_id(get(p, c"roofPlanes".as_ptr().cast_mut()), id(o)) == o {
-        if !get(o, c"dormerId".as_ptr().cast_mut()).is_null() {
-            o = find_id(
-                get(p, c"dormers".as_ptr().cast_mut()),
-                text(o, c"dormerId".as_ptr().cast_mut()),
-            );
-        } else {
-            let Some(index) = PlanRef::from_raw(p).field(c"roofPlanes").child_index(o) else {
-                return false;
-            };
-            plane_property(index, false);
-            return true;
+    let Some(index) = (unsafe { target.locate() }) else {
+        return;
+    };
+    let mut line = unsafe { PlanEdit::from_raw(plan()) }
+        .into_field(c"gableLines")
+        .into_at(index);
+    for key in [c"pitch", c"overhang"] {
+        if let Some(value) = draft.view().field(key).duplicate() {
+            line.replace(key, value);
         }
     }
-    if o.is_null() {
-        return false;
-    }
-    let dormer: bool = find_id(get(p, c"dormers".as_ptr().cast_mut()), id(o)) == o;
-    let sky: bool = find_id(get(p, c"skylights".as_ptr().cast_mut()), id(o)) == o;
-    if !sky && !dormer && find_id(get(p, c"gableLines".as_ptr().cast_mut()), id(o)) != o {
-        return false;
-    }
-    if (dormer as i32) != 0 || (sky as i32) != 0 {
-        edit_roof_opening(o, dormer);
-    } else {
-        let mut h: [Setting; 2] = [
-            Setting {
-                page: wide_ptr!("Gable"),
-                path: c"pitch".as_ptr().cast_mut(),
-                label: wide_ptr!("Pitch"),
-                type_: ROOF_PITCH,
-                initial: number(settings(p), c"roofPitch".as_ptr().cast_mut(), 6.0f64),
-                min: 0.5f64,
-                max: 120.0f64,
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("Gable"),
-                path: c"overhang".as_ptr().cast_mut(),
-                label: wide_ptr!("Overhang"),
-                type_: DISTANCE,
-                initial: number(settings(p), c"gableOverhang".as_ptr().cast_mut(), 12.0f64),
-                min: 0.0f64,
-                max: 1200.0f64,
-                ..Default::default()
-            },
-        ];
-        let mut ui: Inspector = Inspector {
-            title: wide_ptr!("Gable Line"),
-            target: o,
-            fields: &raw mut h as *mut Setting,
-            count: ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32),
-            ..Default::default()
+    unsafe { publish_edit(true) };
+}
+
+enum RoofSelection {
+    Plane(i32),
+    Opening(i32, OpeningKind),
+    Gable(i32),
+}
+
+impl RoofSelection {
+    fn resolve(drawing: PlanRef<'_>, identity: *mut Json) -> Option<Self> {
+        // Never read a native selection address. Match it against a live
+        // row first, preserving first-match behavior for duplicate IDs.
+        let index = |group: &CStr| {
+            let rows = drawing.field(group);
+            let slot = rows.child_index(identity)?;
+            (rows.id_index(rows.at(slot).id()) == Some(slot)).then_some(slot)
         };
-        if inspect_settings(&raw mut ui) {
-            changed(true);
+        if let Some(slot) = index(c"roofPlanes") {
+            let plane = drawing.field(c"roofPlanes").at(slot);
+            if !plane.has(c"dormerId") {
+                return Some(Self::Plane(slot));
+            }
+            let dormer = drawing
+                .field(c"dormers")
+                .id_index(plane.text(c"dormerId"))?;
+            return Some(Self::Opening(dormer, OpeningKind::Dormer));
         }
+        for kind in [OpeningKind::Dormer, OpeningKind::Skylight] {
+            if let Some(slot) = index(kind.group()) {
+                return Some(Self::Opening(slot, kind));
+            }
+        }
+        index(c"gableLines").map(Self::Gable)
     }
-    return true;
+}
+
+/// # Safety
+/// Invoke on the editor's thread while its document and UI are live.
+/// The argument is used as an identity only and may already be stale.
+#[no_mangle]
+pub unsafe extern "C" fn roof_specification(o: *mut Json) -> bool {
+    if o.is_null() || !on_editor_thread() {
+        return false;
+    }
+    let Some(selection) = RoofSelection::resolve(unsafe { PlanRef::from_raw(plan()) }, o) else {
+        return false;
+    };
+    // SAFETY: no window messages were dispatched during selection lookup.
+    // Each editor rechecks the row after its own modal interaction.
+    match selection {
+        RoofSelection::Plane(slot) => {
+            unsafe { plane_property(slot, false) };
+        }
+        RoofSelection::Opening(slot, kind) => unsafe { edit_roof_opening(slot, kind) },
+        RoofSelection::Gable(slot) => unsafe { edit_gable(slot) },
+    }
+    true
 }
 
 /* Use the same mitered footprint as the roof generator. Ceiling planes
@@ -6841,6 +6818,51 @@ pub unsafe extern "C" fn roof_covered(p: *mut Json, index: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_preview_owns_its_host_and_preserves_an_explicit_pitch() {
+        let mut edit = {
+            let plan=json::Owned::from_bytes(br#"{"settings":{"roofPitchDegrees":true},"dormers":[{"id":"D","planeId":"R","levelId":"L","at":{"x":50,"y":24},"type":"gable","pitch":8}],"roofPlanes":[{"id":"R","levelId":"L","pitch":6,"baseA":{},"up":{"y":1},"outline":[{},{"x":120},{"x":120,"y":240},{"y":240}]},{"id":"part","dormerId":"D"}]}"#).unwrap();
+            let row = plan.view().field(c"roofPlanes").at(1).as_ptr().cast_mut();
+            assert!(matches!(
+                RoofSelection::resolve(plan.view(), row),
+                Some(RoofSelection::Opening(0, OpeningKind::Dormer))
+            ));
+            assert!(RoofSelection::resolve(plan.view(), std::ptr::dangling_mut()).is_none());
+            let lookup = SurfaceLookup {
+                plan: plan.view(),
+                library: PlanRef::empty(),
+                loaded: PlanRef::empty(),
+            };
+            RoofOpening::new(
+                lookup,
+                OpeningKind::Dormer,
+                plan.view().field(c"dormers").at(0),
+                false,
+            )
+            .unwrap()
+        };
+        let mut changes = json::Owned::empty_object();
+        changes.edit().set_text(c"type", c"shed");
+        changes.edit().set_number(c"pitch", 5.5);
+        let Some(OpeningUpdate::Dormer { fit, two, .. }) = edit.update(changes.edit()) else {
+            panic!()
+        };
+        assert!(!two);
+        assert_eq!(
+            fit.as_c_str(),
+            c"A shed dormer needs a lower pitch than its roof."
+        );
+        assert_eq!(changes.view().num(c"pitch"), 5.5);
+        assert_eq!(pitch_summary(edit.degrees, 6.), "26.57 degrees");
+        changes.edit().set_text(c"type", c"mansard");
+        assert!(matches!(
+            edit.update(changes.edit()),
+            Some(OpeningUpdate::Dormer { two: true, .. })
+        ));
+        assert_eq!(edit.defaults.view().num(c"upperPitch"), 4.);
+        assert_eq!(edit.defaults.view().num(c"inFromEave"), 14.);
+    }
 
     #[test]
     fn roof_edits_commit_dimensions_together_and_leave_invalid_batches_out_of_replay() {

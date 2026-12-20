@@ -7208,6 +7208,21 @@ static void roof_slope_commands(void) {
     command(NEW_PLAN);
     check_ui_idle();
 }
+static int supersede_skylight(HWND h) {
+    inspector_page(h, L"Skylight");
+    inspector_choose(h, 0, L"Circular");
+    inspector_change(h, 1, L"45 in");
+    select_one(at(get(plan(), "roofPlanes"), 0));
+    return IDOK;
+}
+static int supersede_dormer_host(HWND h) {
+    inspector_page(h, L"Dormer");
+    check_combo_value(h, 6, L"6 in 12");
+    setnum(at(get(plan(), "roofPlanes"), 0), "pitch", 11);
+    inspector_choose(h, 0, L"Shed");
+    check_combo_value(h, 6, L"6 in 12");
+    return IDOK;
+}
 static int edit_round_window(HWND h) {
     inspector_page(h, L"Skylight");
     check_combo_value(h, 6, L"6 in 12");
@@ -7297,6 +7312,11 @@ static void roof_opening_commands(void) {
     drop(fields);
     drop(edits);
     CHECK(json_stamp(0, p) == stamp);
+    int before = app.doc.current;
+    expect_inspector(L"Skylight Specification", supersede_skylight);
+    command(SPEC);
+    CHECK(app.sel == r && app.doc.current == before && json_stamp(0, p) == stamp);
+    select_one(sky);
     expect_inspector(L"Skylight Specification", edit_round_window);
     command(SPEC);
     CHECK(num(sky, "length") == 36 && num(sky, "width") == 36 && num(sky, "curb") == 8 && flag(sky, "shaft"));
@@ -7324,6 +7344,11 @@ static void roof_opening_commands(void) {
     preview_dispose(&pv);
     drop(fields);
     drop(edits);
+    before = app.doc.current;
+    expect_inspector(L"Dormer Specification", supersede_dormer_host);
+    command(SPEC);
+    CHECK(num(r, "pitch") == 11 && is(d, "type", "gable") && app.doc.current == before);
+    setnum(r, "pitch", 6);
     expect_inspector(L"Dormer Specification", edit_dormer_type);
     command(SPEC);
     CHECK(is(d, "type", "mansard") && num(d, "pitch") == 20 && num(d, "upperPitch") == 5 &&
