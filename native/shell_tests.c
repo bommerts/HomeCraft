@@ -10960,6 +10960,17 @@ static int room_paint_options(HWND h) {
     inspector_choose(h, 4, L"Component");
     return IDOK;
 }
+static int change_during_finish_copy(HWND h) {
+    inspector_change(h, 3, L"Do not apply");
+    setstr(plan(), "duringCopy", "keep");
+    return IDOK;
+}
+static int change_during_finish_definition(HWND h) {
+    inspector_page(h, L"General");
+    inspector_change(h, 0, L"Do not apply");
+    setstr(plan(), "duringDefinition", "keep");
+    return IDOK;
+}
 static int specify_finish_copy(HWND h) {
     check_control_text(h, 300, L"Red");
     check_control_text(h, 303, L"Red 3");
@@ -11053,6 +11064,15 @@ static void painter_commands(void) {
     uint64_t before = json_stamp(0, plan());
     expect_inspector(L"Create Copy of Material", NULL);
     CHECK(paint_click(points[0]) && before == json_stamp(0, plan()));
+    expect_inspector(L"Create Copy of Material", change_during_finish_copy);
+    CHECK(paint_click(points[0]) && is(plan(), "duringCopy", "keep"));
+    unset(plan(), "duringCopy");
+    CHECK(json_stamp(0, plan()) == before && wall_finish(points[0]) == red);
+    expect_inspector(L"Create Copy of Material", specify_finish_copy);
+    expect_inspector(L"Define Material", change_during_finish_definition);
+    CHECK(paint_click(points[0]) && is(plan(), "duringDefinition", "keep"));
+    unset(plan(), "duringDefinition");
+    CHECK(json_stamp(0, plan()) == before && wall_finish(points[0]) == red);
     expect_inspector(L"Create Copy of Material", specify_finish_copy);
     expect_inspector(L"Define Material", make_sunset_finish);
     CHECK(paint_click(points[0]));

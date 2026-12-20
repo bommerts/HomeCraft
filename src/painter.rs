@@ -1013,6 +1013,20 @@ pub unsafe extern "C" fn paint_apply(
         return 0;
     }
     let scope = PaintScope::parse(unsafe { CStr::from_ptr(scope) });
+    unsafe { apply_scope(p, hit, scope, matching, material, blend) }
+}
+
+unsafe fn apply_scope(
+    p: *mut Json,
+    hit: PaintHit,
+    scope: PaintScope,
+    matching: bool,
+    material: *mut Json,
+    blend: bool,
+) -> i32 {
+    if hit.level.is_null() || fixed_cstr(&hit.slot).is_empty() {
+        return 0;
+    }
     let prior = unsafe { shown_id(p, &hit) }.to_owned();
     let set = unsafe { collect_paint(p, hit, scope, matching, &prior, None) };
     let replace = scope == PaintScope::Plan && fixed_cstr(&hit.slot) != c"ground";
@@ -1130,13 +1144,19 @@ pub unsafe extern "C" fn paint_outside(p: *mut Json, hit: PaintHit, scope: *mut 
         return 0;
     }
     let scope = unsafe { CStr::from_ptr(scope) };
-    if scope.is_empty() || scope == c"plan" {
+    if scope.is_empty() {
+        return 0;
+    }
+    unsafe { outside_scope(p, hit, PaintScope::parse(scope)) }
+}
+
+unsafe fn outside_scope(p: *mut Json, hit: PaintHit, scope: PaintScope) -> i32 {
+    if scope == PaintScope::Plan || fixed_cstr(&hit.slot).is_empty() {
         return 0;
     }
     let before = unsafe { shown_id(p, &hit) }.to_owned();
     let book = unsafe { indexed_surfaces(p, null_mut()) };
-    let local =
-        unsafe { collect_paint(p, hit, PaintScope::parse(scope), true, &before, Some(&book)) };
+    let local = unsafe { collect_paint(p, hit, scope, true, &before, Some(&book)) };
     let all = unsafe {
         collect_paint(
             p,
@@ -1178,274 +1198,295 @@ pub unsafe extern "C" fn paint_outside(p: *mut Json, hit: PaintHit, scope: *mut 
     outside + matches.saturating_sub(shown) as i32
 }
 
-unsafe fn next_copy_name(out: *mut i8, p: *mut Json, material: *mut Json) {
-    let mut base: [u16; 1024] = [0; 1024];
-    write_wide_label(&mut base, PlanRef::from_raw(material).text(c"name"));
-    let mut n: i32 = wcslen(&raw mut base as *mut u16) as i32;
-    base[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = 32u16;
-    base[n as usize] = 0u16;
-    let mut sources: [*mut Json; 3] = [
-        get(p, c"customMaterials".as_ptr().cast_mut()),
-        get(app().catalog.get(), c"customMaterials".as_ptr().cast_mut()),
-        get(scene_library().data, c"materials".as_ptr().cast_mut()),
+fn next_copy_name(sources: FinishSources<'_>, name: &CStr) -> CString {
+    let mut label = [0; 1024];
+    write_wide_label(&mut label, name);
+    let mut base = wide_content(&label).to_vec();
+    base.push(u16::from(b' '));
+    let lists = [
+        sources.drawing.field(c"customMaterials"),
+        sources.catalog.field(c"customMaterials"),
+        sources.library.field(c"materials"),
     ];
-    let mut limit: i32 = 3;
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut Json; 3]>() / size_of::<*mut Json>()) as i32)) {
-            limit += count(sources[i as usize]);
-            i += 1;
+    // At most one number per row is occupied. The first hole is below
+    // the number of rows plus three, even with duplicate names.
+    let limit = lists
+        .iter()
+        .map(|list| list.count() as usize)
+        .sum::<usize>()
+        + 3;
+    let mut taken = vec![false; limit];
+    for item in lists.into_iter().flat_map(PlanRef::children) {
+        let mut buf = [0; 1040];
+        write_wide(&mut buf, item.text(c"name"));
+        let Some((prefix, suffix)) = wide_content(&buf).split_at_checked(base.len()) else {
+            continue;
+        };
+        if !matches!(suffix.first(), Some(49..=57)) || !same_windows_text(prefix, &base) {
+            continue;
         }
-    }
-    // Copy numbers already used by a finish with the same base name.
-    let mut taken: Vec<bool> = vec![false; limit as usize];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut Json; 3]>() / size_of::<*mut Json>()) as i32)) {
-            {
-                let mut j: i32 = 0;
-                'cycle3: while (j < count(sources[i as usize])) {
-                    {
-                        let mut value: [u16; 1024] = [0; 1024];
-                        write_wide(
-                            &mut value,
-                            PlanRef::from_raw(at(sources[i as usize], j)).text(c"name"),
-                        );
-                        if ((wcslen(&raw mut value as *mut u16) as i32) <= n
-                            || CompareStringOrdinal(
-                                &raw mut base as *mut u16,
-                                n,
-                                &raw mut value as *mut u16,
-                                n,
-                                1,
-                            ) != 2
-                            || (value[n as usize] as i32) < (49u16 as i32)
-                            || (value[n as usize] as i32) > (57u16 as i32))
-                        {
-                            {
-                                j += 1;
-                                continue 'cycle3;
-                            }
-                        }
-                        let mut end: *mut u16 = null_mut::<u16>();
-                        let k: i32 = wcstol(
-                            (&raw mut value as *mut u16).offset(n as isize),
-                            &raw mut end,
-                            10,
-                        );
-                        if (*end) == 0 && k >= 2 && k < limit {
-                            taken[k as usize] = true;
-                        }
-                    }
-                    j += 1;
-                }
+        let number = suffix.iter().try_fold(0usize, |value, &ch| {
+            let digit = ch.checked_sub(u16::from(b'0'))?;
+            if digit > 9 {
+                return None;
             }
-            i += 1;
+            value.checked_mul(10)?.checked_add(usize::from(digit))
+        });
+        if let Some(slot) = number.and_then(|n| taken.get_mut(n)) {
+            *slot = true;
         }
     }
-    let next: i32 = (2..limit).find(|&k| !taken[k as usize]).unwrap_or(limit);
-    swprintf(
-        (&raw mut base as *mut u16).offset(n as isize),
-        ((((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) - n) as usize),
-        wide_ptr!("%d"),
-        next,
-    );
-    if (WideCharToMultiByte(
-        65001u32,
-        0u32,
-        &raw mut base as *mut u16,
-        -1i32,
-        out,
-        4096,
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    ) == 0)
-    {
-        strcpy(out, c"Custom Material".as_ptr().cast_mut());
-    }
+    let next = (2..limit).find(|&n| !taken[n]).unwrap_or(limit);
+    base.extend(next.to_string().encode_utf16());
+    CString::new(String::from_utf16_lossy(&base)).unwrap_or_else(|_| c"Custom Material".to_owned())
 }
 
-unsafe extern "C" fn copy_fields(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    context;
-    enable_inspector_field(
-        h,
-        c"name".as_ptr().cast_mut(),
-        !is(
-            changes,
-            c"action".as_ptr().cast_mut(),
-            c"source".as_ptr().cast_mut(),
-        ),
-    );
-}
-
-unsafe fn adjusted_copy(
-    p: *mut Json,
-    hit: PaintHit,
-    material: *mut Json,
-    scope: *mut i8,
-) -> *mut Json {
-    let n: i32 = paint_outside(p, hit, scope);
-    if n < 0 {
-        notice(wide_ptr!(
-            "This plan has too many surfaces to check where this material is used."
-        ));
-        return null_mut::<Json>();
-    }
-    if n == 0 {
-        return material_draft(material, true);
-    }
-    let opts: *mut Json = node(OBJECT);
-    let mut count0: [i8; 120] = [0; 120];
-    let mut name: [i8; 4096] = [0; 4096];
-    snprintf(
-        &raw mut count0 as *mut i8,
-        size_of::<[i8; 120]>(),
-        c"%d other surface%s".as_ptr().cast_mut(),
-        n,
-        if n == 1 {
-            c"".as_ptr().cast_mut()
-        } else {
-            c"s".as_ptr().cast_mut()
-        },
-    );
-    next_copy_name(&raw mut name as *mut i8, p, material);
-    setstr(opts, c"name".as_ptr().cast_mut(), &raw mut name as *mut i8);
-    let mut fields: [Setting; 4] = [
-        Setting {
-            page: wide_ptr!("Material"),
-            path: c"_name".as_ptr().cast_mut(),
-            label: wide_ptr!("Material in use"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: text(material, c"name".as_ptr().cast_mut()),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Material"),
-            path: c"_uses".as_ptr().cast_mut(),
-            label: wide_ptr!("Outside this selection"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut count0 as *mut i8,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Material"),
-            path: c"action".as_ptr().cast_mut(),
-            label: wide_ptr!("Apply changes to"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"copy=Copy for these surfaces|source=Original throughout plan"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Material"),
-            path: c"name".as_ptr().cast_mut(),
-            label: wide_ptr!("Copy name"),
-            type_: LABEL,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Create Copy of Material"),
-        target: opts,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 4]>() / size_of::<Setting>()) as i32),
-        ..Default::default()
+extern "C" fn copy_fields(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
+    let Some(ui) = InspectorUpdate::for_edit(h, changes, context) else {
+        return;
     };
-    ui.on_edit = Some(copy_fields);
-    let mut draft: *mut Json = null_mut::<Json>();
-    if inspect_settings(&raw mut ui) {
-        let all: bool = is(
-            opts,
-            c"action".as_ptr().cast_mut(),
-            c"source".as_ptr().cast_mut(),
-        );
-        draft = material_draft(material, all);
-        if !all {
-            setstr(
-                draft,
-                c"name".as_ptr().cast_mut(),
-                if (*trim_field(opts, c"name".as_ptr().cast_mut()) as i32) != 0 {
-                    text(opts, c"name".as_ptr().cast_mut())
-                } else {
-                    (&raw mut name as *mut i8)
-                },
-            );
-        }
+    if let Some(copy) = ui.edit(|edits| !edits.view().is(c"action", c"source")) {
+        ui.enable(c"name", copy);
     }
-    drop(opts);
-    return draft;
 }
 
+enum FinishAction {
+    Original,
+    Copy(CString),
+}
+
+/// Own all the text used in the copy inspector. The material, catalog
+/// and drawing are free to change during its modal message loop.
+struct CopyPrompt {
+    fields: InspectorFields,
+    name: CString,
+}
+
+impl CopyPrompt {
+    fn new(sources: FinishSources<'_>, material: PlanRef<'_>, outside: i32) -> Self {
+        let label = material.text(c"name");
+        let plural = if outside == 1 { "" } else { "s" };
+        let info = CString::new(format!("{outside} other surface{plural}")).unwrap_or_default();
+        let mut fields = InspectorFields::default();
+        let page = wide_str!("Material");
+        fields
+            .add(page, c"_name", wide_str!("Material in use"), READ_FIELD)
+            .options(label);
+        fields
+            .add(
+                page,
+                c"_uses",
+                wide_str!("Outside this selection"),
+                READ_FIELD,
+            )
+            .options(&info);
+        fields
+            .add(page, c"action", wide_str!("Apply changes to"), CHOICE)
+            .options(c"copy=Copy for these surfaces|source=Original throughout plan");
+        fields.add(page, c"name", wide_str!("Copy name"), LABEL);
+        Self {
+            fields,
+            name: next_copy_name(sources, label),
+        }
+    }
+
+    unsafe fn show(mut self) -> Option<FinishAction> {
+        let mut opts = json::Owned::empty_object();
+        opts.edit().set_text(c"name", &self.name);
+        // SAFETY: the editor thread lends private options and the
+        // descriptor owns all field text until the callback returns.
+        if !unsafe {
+            self.fields.edit_using(
+                wide_str!("Create Copy of Material"),
+                &mut opts,
+                Inspector {
+                    on_edit: Some(copy_fields),
+                    ..Default::default()
+                },
+            )
+        } {
+            return None;
+        }
+        if opts.view().is(c"action", c"source") {
+            return Some(FinishAction::Original);
+        }
+        let name = trimmed_name(opts.view().text(c"name"));
+        Some(FinishAction::Copy(if name.is_empty() {
+            self.name
+        } else {
+            name
+        }))
+    }
+}
+
+/// A pick can outlive the scene that produced it. Only compare its
+/// owner and level addresses. The source comes from a fresh lookup.
+struct PaintAdjustment {
+    initial: PaintHit,
+    dispatch: PointerDispatch,
+    id: CString,
+    stamp: u64,
+    scope: PaintScope,
+}
+
+impl PaintAdjustment {
+    fn new(mut hit: PaintHit, scope: PaintScope, material: PlanRef<'_>) -> Self {
+        hit.source = null_mut();
+        Self {
+            initial: hit,
+            dispatch: PointerDispatch::current(),
+            id: material.id().to_owned(),
+            stamp: material.stamp(0),
+            scope,
+        }
+    }
+
+    fn resolve(&self, sources: FinishSources<'_>) -> Option<PaintHit> {
+        if self.dispatch != PointerDispatch::current() {
+            return None;
+        }
+        let material = sources.material(&self.id);
+        if material.is_null() || material.stamp(0) != self.stamp {
+            return None;
+        }
+        let mut hit = self.initial;
+        let level = sources.drawing.field(c"levels").resolve_child(hit.level);
+        if level.is_null() {
+            return None;
+        }
+        hit.level = level.as_ptr().cast_mut();
+        if !hit.owner.is_null() {
+            let owner = paint_owner(sources.drawing, hit.owner)?;
+            hit.owner = owner.as_ptr().cast_mut();
+        }
+        hit.source = material.as_ptr().cast_mut();
+        Some(hit)
+    }
+
+    fn draft(&self, sources: FinishSources<'_>, action: FinishAction) -> Option<json::Owned> {
+        self.resolve(sources)?;
+        let mut draft = draft_finish(
+            sources.library,
+            sources.material(&self.id),
+            matches!(action, FinishAction::Original),
+        );
+        if let FinishAction::Copy(name) = action {
+            draft.edit().set_text(c"name", &name);
+        }
+        Some(draft)
+    }
+
+    unsafe fn edit(self, outside: i32) -> Option<()> {
+        let action = if outside == 0 {
+            FinishAction::Original
+        } else {
+            // SAFETY: no scene borrow reaches the inspector. Recheck
+            // the drawing and catalog before creating the editable copy.
+            let revision = unsafe { FinishRevision::capture() }?;
+            let prompt = unsafe {
+                with_finish_sources(|sources| {
+                    CopyPrompt::new(sources, sources.material(&self.id), outside)
+                })
+            };
+            let action = unsafe { prompt.show() }?;
+            if !unsafe { revision.current() } {
+                return None;
+            }
+            action
+        };
+        let draft = unsafe { with_finish_sources(|sources| self.draft(sources, action)) }?;
+        let all = draft.view().id() == self.id.as_c_str();
+        let pending = unsafe { review_finish(draft) }?;
+        // SAFETY: resolve all identities in the current drawing before
+        // publishing even the pending image. No dispatch on success
+        // between this lookup and the actual assignment.
+        let hit = unsafe { with_finish_sources(|sources| self.resolve(sources)) }?;
+        let draft = unsafe { pending.accept_in_plan() }?;
+        let p = plan();
+        let saved = store_finish(unsafe { PlanEdit::from_raw(p) }, draft)
+            .as_ptr()
+            .cast_mut();
+        if saved.is_null() {
+            unsafe { notice(wide_ptr!("The plan material limit has been reached.")) };
+        } else {
+            let applied = all || unsafe { apply_scope(p, hit, self.scope, true, saved, false) } > 0;
+            unsafe { changed(applied) };
+        }
+        Some(())
+    }
+}
+
+fn paint_owner(plan: PlanRef<'_>, identity: *mut Json) -> Option<PlanRef<'_>> {
+    if let Some((_, _, row)) = stored_entity(plan, identity) {
+        return Some(row);
+    }
+    // Components nested inside a block are not top-level entities.
+    // Search only the active tree, never the saved address.
+    let mut pending = vec![plan];
+    while let Some(row) = pending.pop() {
+        if row.as_ptr() == identity {
+            return Some(row);
+        }
+        pending.extend(
+            row.children()
+                .filter(|entry| matches!(entry.kind(), OBJECT | ARRAY)),
+        );
+    }
+    None
+}
+
+/// # Safety
+/// The supplied pick must belong to this editor's active scene. Its
+/// nodes must stay readable up to the first UI call only.
 #[no_mangle]
 pub unsafe extern "C" fn paint_hit(hit: PaintHit) -> bool {
     if !on_editor_thread() {
         return false;
     }
-    let p: *mut Json = plan();
+    let p = plan();
+    let variant = app().variant.get();
+    let edit = variant == PAINT_EDIT;
     let (scope, matching, blend) = unsafe {
         with_painter(|state| {
             let state = state.view();
             (
-                material_scope(state, app().variant.get() == PAINT_EDIT).to_owned(),
+                PaintScope::parse(material_scope(state, edit)),
                 state.option(c"match", true),
                 state.flag(c"blend"),
             )
         })
     };
-    let scope = scope.as_ptr().cast_mut();
-    let current: *mut Json = shown_material(p, hit);
-    if app().variant.get() == PAINT_PICK
-        || (app().variant.get() != PAINT_EDIT && (keydown(18) as i32) != 0)
-    {
-        if !current.is_null() {
-            paint_activate(current);
-        } else {
-            notice(wide_ptr!("Select a surface with a material to sample."));
-        }
-        return true;
-    }
-    if app().variant.get() == PAINT_EDIT {
+    if variant == PAINT_PICK || (!edit && unsafe { keydown(18) }) {
+        let current = unsafe { shown_material(p, hit) };
         if current.is_null() {
-            notice(wide_ptr!("That surface has no editable material."));
+            unsafe { notice(wide_ptr!("Select a surface with a material to sample.")) };
+        } else {
+            unsafe { paint_activate(current) };
+        }
+    } else if edit {
+        let current = unsafe { PlanRef::from_raw(shown_material(p, hit)) };
+        if current.is_null() {
+            unsafe { notice(wide_ptr!("That surface has no editable material.")) };
             return true;
         }
-        let draft: *mut Json = adjusted_copy(p, hit, current, scope);
-        if draft.is_null() {
-            return true;
+        let adjustment = PaintAdjustment::new(hit, scope, current);
+        let outside = unsafe { outside_scope(p, hit, scope) };
+        if outside < 0 {
+            unsafe {
+                notice(wide_ptr!(
+                    "This plan has too many surfaces to check where this material is used."
+                ))
+            };
+        } else {
+            let _ = unsafe { adjustment.edit(outside) };
         }
-        let all: bool = strcmp(id(draft), id(current)) == 0;
-        if define_material(draft) {
-            let saved: *mut Json = save_material(p, draft);
-            if saved.is_null() {
-                notice(wide_ptr!("The plan material limit has been reached."));
-            } else if all {
-                changed(true);
-            } else {
-                changed(paint_apply(p, hit, scope, true, saved, false) > 0);
-            }
+    } else {
+        let count = unsafe { apply_scope(p, hit, scope, matching, paint_current(), blend) };
+        if count != 0 {
+            unsafe { changed(count > 0) };
         }
-        drop(draft);
-        return true;
     }
-    let n: i32 = paint_apply(p, hit, scope, matching, paint_current(), blend);
-    if n != 0 {
-        changed(n > 0);
-    }
-    return true;
+    true
 }
 
 #[no_mangle]
@@ -1960,6 +2001,53 @@ pub unsafe extern "C" fn painter_command(cmd: i32) -> bool {
 #[cfg(test)]
 mod paint_tests {
     use super::*;
+
+    #[test]
+    fn copy_names_check_all_sources_and_only_count_whole_suffixes() {
+        let library = json::Owned::from_bytes(
+            br#"{"materials":{"first":{"name":"RED 2"},"second":{"name":"red 05"}}}"#,
+        )
+        .unwrap();
+        let drawing = json::Owned::from_bytes(
+            br#"{"customMaterials":[{"name":"Red 4"},{"name":"RED 5a"},{"name":"red 5 "}]}"#,
+        )
+        .unwrap();
+        let catalog=json::Owned::from_bytes(br#"{"customMaterials":[{"name":"red 3"},{"name":"Red 500000000000000000000000000000"}]}"#).unwrap();
+        let sources = FinishSources {
+            library: library.view(),
+            drawing: drawing.view(),
+            catalog: catalog.view(),
+        };
+        assert_eq!(next_copy_name(sources, c"Red").as_c_str(), c"Red 5");
+        let name = CString::new("a".repeat(1023)).unwrap();
+        let copy = next_copy_name(sources, &name);
+        assert!(copy.as_bytes().starts_with(name.as_bytes()));
+        assert!(copy.as_bytes().ends_with(b" 2"));
+        let emoji = CString::new("🌲".repeat(508)).unwrap();
+        assert_eq!(
+            next_copy_name(sources, &emoji).to_str().unwrap(),
+            format!("{} 2", emoji.to_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn painting_does_not_reuse_removed_objects_with_identical_content() {
+        let mut p = json::Owned::from_bytes(
+            br#"{"walls":[{"id":"a"}],"items":[{"details":[{"id":"b"}]}]}"#,
+        )
+        .unwrap();
+        let wall = p.view().field(c"walls").at(0);
+        let nested = p.view().field(c"items").at(0).field(c"details").at(0);
+        let obsolete = wall.as_ptr().cast_mut();
+        let component = nested.as_ptr().cast_mut();
+        assert_eq!(paint_owner(p.view(), obsolete).unwrap().id(), c"a");
+        assert_eq!(paint_owner(p.view(), component).unwrap().id(), c"b");
+        let replacement = wall.duplicate().unwrap();
+        p.edit().field(c"walls").exchange(0, replacement);
+        p.edit().unset(c"items");
+        assert!(paint_owner(p.view(), obsolete).is_none());
+        assert!(paint_owner(p.view(), component).is_none());
+    }
 
     #[test]
     fn painter_restore_uses_the_first_available_finish_from_the_current_sources() {

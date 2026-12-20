@@ -1416,7 +1416,11 @@ fn fresh_id(mut item: PlanEdit<'_>, prefix: &CStr) {
     item.set_text(c"id", &key);
 }
 
-fn draft_finish(library: PlanRef<'_>, source: PlanRef<'_>, keep_id: bool) -> json::Owned {
+pub(crate) fn draft_finish(
+    library: PlanRef<'_>,
+    source: PlanRef<'_>,
+    keep_id: bool,
+) -> json::Owned {
     let mut draft = source.duplicate().unwrap_or_else(json::Owned::empty_object);
     let mut item = draft.edit();
     if source.is_null() {
@@ -3115,13 +3119,15 @@ fn finish_fields(textures: &InspectorChoices, user: bool) -> InspectorFields {
     fields
 }
 
-struct FinishRevision {
+pub(crate) struct FinishRevision {
     drawing: PropertyMark,
     catalog: ProfileRevision,
 }
 
 impl FinishRevision {
-    unsafe fn capture() -> Option<Self> {
+    /// # Safety
+    /// Capture on the editor thread with live document and profile roots.
+    pub(crate) unsafe fn capture() -> Option<Self> {
         // SAFETY: snapshot both live roots on the editor thread. Neither
         // the drawing nor a catalog entry is borrowed by the result.
         Some(Self {
@@ -3132,7 +3138,9 @@ impl FinishRevision {
         })
     }
 
-    unsafe fn current(&self) -> bool {
+    /// # Safety
+    /// Recheck on the same live editor thread after dispatch.
+    pub(crate) unsafe fn current(&self) -> bool {
         unsafe { self.drawing.current() && self.catalog.current() }
     }
 }
@@ -3266,12 +3274,12 @@ unsafe extern "C" fn finish_action(h: *mut c_void, changes: *mut Json, token: *m
 /// The initialized editor owns the native parent and live document. Pass
 /// only a private draft. A manager, when present, excludes recursive edits
 /// through its own modal dispatch guard.
-unsafe fn edit_finish(
+unsafe fn inspect_finish(
     owner: *mut c_void,
     mut draft: json::Owned,
     mut manager: Option<&mut FinishManager>,
     importing: bool,
-) -> Option<json::Owned> {
+) -> Option<PendingFinish> {
     let revision = unsafe { FinishRevision::capture() }?;
     let user = manager.as_ref().is_some_and(|e| e.user);
     let textures = InspectorChoices::new(unsafe {
@@ -3347,19 +3355,47 @@ unsafe fn edit_finish(
     if !ok || !unsafe { state.current() } {
         return None;
     }
-    let mut work = Rc::try_unwrap(state).ok()?.work.into_inner();
-    let dest = match manager {
-        Some(e) => e.data.edit(),
-        None => unsafe { PlanEdit::from_raw(plan()) },
-    };
-    if !save_pending_picture(dest, work.edit()) {
-        unsafe {
-            notice(wide_ptr!("Could not add this image. Check the 2,048 materials, 256 textures and 16 MiB image limits."))
-        };
-        return None;
+    Some(PendingFinish(Rc::try_unwrap(state).ok()?.work.into_inner()))
+}
+
+/// Keep a selected image in the draft until the caller has reselected
+/// the painted surface, including its owning object and floor.
+pub(crate) struct PendingFinish(json::Owned);
+
+impl PendingFinish {
+    fn install(mut self, dest: PlanEdit<'_>) -> Option<json::Owned> {
+        if !save_pending_picture(dest, self.0.edit()) {
+            return None;
+        }
+        clean_finish_draft(self.0.edit());
+        Some(self.0)
     }
-    clean_finish_draft(work.edit());
-    Some(work)
+
+    /// # Safety
+    /// Supply the same live destination checked after modal dispatch.
+    /// A failed transfer can show a notice after releasing the edit.
+    unsafe fn accept(self, dest: PlanEdit<'_>) -> Option<json::Owned> {
+        let result = self.install(dest);
+        if result.is_none() {
+            unsafe {
+                notice(wide_ptr!("Could not add this image. Check the 2,048 materials, 256 textures and 16 MiB image limits."))
+            };
+        }
+        result
+    }
+
+    /// # Safety
+    /// The original drawing must still be active on the editor thread.
+    pub(crate) unsafe fn accept_in_plan(self) -> Option<json::Owned> {
+        unsafe { self.accept(PlanEdit::from_raw(plan())) }
+    }
+}
+
+/// # Safety
+/// The active desktop must own the document and the material editor.
+/// Check any caller-specific target again before publishing the result.
+pub(crate) unsafe fn review_finish(draft: json::Owned) -> Option<PendingFinish> {
+    unsafe { inspect_finish(null_mut(), draft, None, false) }
 }
 
 /// # Safety
@@ -3373,7 +3409,8 @@ pub unsafe extern "C" fn define_material(draft: *mut Json) -> bool {
     let Some(copy) = (unsafe { PlanRef::from_raw(draft) }).duplicate() else {
         return false;
     };
-    let Some(result) = (unsafe { edit_finish(null_mut(), copy, None, false) }) else {
+    let Some(result) = (unsafe { review_finish(copy).and_then(|edit| edit.accept_in_plan()) })
+    else {
         return false;
     };
     unsafe { PlanEdit::from_raw(draft) }.replace_contents(result)
@@ -3821,7 +3858,9 @@ unsafe fn import_definition() {
         false,
     );
     draft.edit().set_text(c"category", c"Imported");
-    let Some(draft) = (unsafe { edit_finish(null_mut(), draft, None, true) }) else {
+    let Some(draft) = (unsafe {
+        inspect_finish(null_mut(), draft, None, true).and_then(|edit| edit.accept_in_plan())
+    }) else {
         return;
     };
     let result = store_finish(unsafe { PlanEdit::from_raw(plan()) }, draft)
@@ -4296,7 +4335,8 @@ unsafe fn manager_edit(
     if e.user && cmd != 14 {
         fresh_id(draft.edit(), c"user");
     }
-    let draft = unsafe { edit_finish(h, draft, Some(e), false) }?;
+    let edit = unsafe { inspect_finish(h, draft, Some(e), false) }?;
+    let draft = unsafe { edit.accept(e.data.edit()) }?;
     let mut ok = true;
     if picture_id(draft.view()).is_some() && linked_picture(e.data.view(), draft.view()).is_null() {
         let source = PlanRef::from_raw(if e.user { plan() } else { app().catalog.get() });
