@@ -17,30 +17,49 @@ use std::{
     ffi::{CStr, CString},
     rc::Rc,
 };
-unsafe fn painter() -> *mut Json {
-    let mut state: *mut Json = ensure(app().prefs.get(), c"materials".as_ptr().cast_mut(), OBJECT);
-    if state.is_null() && !app().prefs.get().is_null() {
-        state = put(
-            app().prefs.get(),
-            c"materials".as_ptr().cast_mut(),
-            node(OBJECT),
-        );
+fn painter_settings(mut prefs: PlanEdit<'_>) -> PlanEdit<'_> {
+    if prefs.view().field(c"materials").kind() != OBJECT {
+        prefs.replace_object(c"materials");
     }
-    return state;
+    prefs.into_field(c"materials")
 }
 
+/// # Safety
+/// The editor owns its preferences. Do not dispatch messages or borrow
+/// the same preference root again in the callback.
+unsafe fn with_painter<R>(edit: impl for<'a> FnOnce(PlanEdit<'a>) -> R) -> R {
+    edit(painter_settings(unsafe {
+        PlanEdit::from_raw(app().prefs.get())
+    }))
+}
+
+fn current_paint<'a>(sources: FinishSources<'a>, state: PlanRef<'_>) -> PlanRef<'a> {
+    let value = state.field(c"material");
+    if !value.is_null() && value.kind() == NIL {
+        return PlanRef::empty();
+    }
+    let selected = sources.material(value.as_text());
+    if selected.is_null() {
+        sources.material(c"paint-white")
+    } else {
+        selected
+    }
+}
+
+/// # Safety
+/// The returned entry belongs to a live drawing, library or catalog.
+/// Use it only on the editor thread before the next edit or message.
 #[no_mangle]
 pub unsafe extern "C" fn paint_current() -> *mut Json {
-    let value: *mut Json = get(painter(), c"material".as_ptr().cast_mut());
-    if !value.is_null() && (*value).kind == NIL {
-        return null_mut::<Json>();
+    if !on_editor_thread() {
+        return null_mut();
     }
-    let m: *mut Json = catalog_material(plan(), str(value));
-    return if !m.is_null() {
-        m
-    } else {
-        catalog_material(plan(), c"paint-white".as_ptr().cast_mut())
-    };
+    // SAFETY: these distinct trees are held for a synchronous lookup.
+    unsafe {
+        with_painter(|state| {
+            with_finish_sources(|sources| current_paint(sources, state.view()).as_ptr().cast_mut())
+        })
+    }
 }
 
 fn activate_material(mut state: PlanEdit<'_>, material: Option<&CStr>) {
@@ -62,29 +81,50 @@ fn activate_material(mut state: PlanEdit<'_>, material: Option<&CStr>) {
 }
 
 /// # Safety
+/// Only the editor thread can change tools or save preferences. Use a
+/// detached key because both operations may enter other commands.
+pub(crate) unsafe fn select_paint(key: Option<CString>) {
+    unsafe {
+        with_painter(|state| activate_material(state, key.as_deref()));
+        preferences_save();
+        set_tool(PAINT_TOOL);
+    }
+}
+
+/// # Safety
 /// The material must be null or a live catalog entry on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn paint_activate(mat: *mut Json) {
-    // Read the key before changing preferences. Neither tree is borrowed
-    // when saving preferences or changing tools can dispatch messages.
-    let key = (!mat.is_null()).then(|| PlanRef::from_raw(mat).id().to_owned());
-    activate_material(PlanEdit::from_raw(painter()), key.as_deref());
-    preferences_save();
-    set_tool(PAINT_TOOL);
+    if !on_editor_thread() {
+        return;
+    }
+    let key = (!mat.is_null()).then(|| unsafe { PlanRef::from_raw(mat) }.id().to_owned());
+    unsafe { select_paint(key) };
 }
 
+unsafe fn change_scope(scope: &CStr) {
+    let key = if app().variant.get() == PAINT_EDIT {
+        c"adjustScope"
+    } else {
+        c"scope"
+    };
+    unsafe { with_painter(|mut state| state.set_text(key, scope)) };
+    if app().tool.get() != PAINT_TOOL || app().variant.get() == PAINT_PICK {
+        unsafe { set_tool(PAINT_TOOL) };
+    }
+    unsafe { refresh_painter() };
+}
+
+/// # Safety
+/// Supply a terminated scope on the desktop thread. The text can be a
+/// field of the preferences that this operation updates.
 #[no_mangle]
 pub unsafe extern "C" fn material_set_scope(scope: *mut i8) {
-    let key: *mut i8 = if app().variant.get() == PAINT_EDIT {
-        c"adjustScope".as_ptr().cast_mut()
-    } else {
-        c"scope".as_ptr().cast_mut()
-    };
-    setstr(painter(), key, scope);
-    if app().tool.get() != PAINT_TOOL || app().variant.get() == PAINT_PICK {
-        set_tool(PAINT_TOOL);
+    if !on_editor_thread() || scope.is_null() {
+        return;
     }
-    refresh_painter();
+    let key = unsafe { CStr::from_ptr(scope) }.to_owned();
+    unsafe { change_scope(&key) };
 }
 
 /// The text of a slot buffer. A buffer without a terminator ends at its size.
@@ -300,7 +340,8 @@ unsafe fn target_slot(p: *mut Json, faces: FaceView<'_>, hit: &mut PaintHit) -> 
                     return false;
                 };
                 hit.owner = room.tag;
-                let ceiling = unsafe { PlanRef::from_raw(painter()) }.is(c"roomSlot", c"ceiling");
+                let ceiling =
+                    unsafe { with_painter(|state| state.view().is(c"roomSlot", c"ceiling")) };
                 hit.slot = fixed_text(if ceiling { c"ceiling" } else { c"floor" });
             }
         }
@@ -1351,8 +1392,21 @@ unsafe fn adjusted_copy(
 
 #[no_mangle]
 pub unsafe extern "C" fn paint_hit(hit: PaintHit) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
     let p: *mut Json = plan();
-    let state: *mut Json = painter();
+    let (scope, matching, blend) = unsafe {
+        with_painter(|state| {
+            let state = state.view();
+            (
+                material_scope(state, app().variant.get() == PAINT_EDIT).to_owned(),
+                state.option(c"match", true),
+                state.flag(c"blend"),
+            )
+        })
+    };
+    let scope = scope.as_ptr().cast_mut();
     let current: *mut Json = shown_material(p, hit);
     if app().variant.get() == PAINT_PICK
         || (app().variant.get() != PAINT_EDIT && (keydown(18) as i32) != 0)
@@ -1369,7 +1423,6 @@ pub unsafe extern "C" fn paint_hit(hit: PaintHit) -> bool {
             notice(wide_ptr!("That surface has no editable material."));
             return true;
         }
-        let scope: *mut i8 = text(state, c"adjustScope".as_ptr().cast_mut());
         let draft: *mut Json = adjusted_copy(p, hit, current, scope);
         if draft.is_null() {
             return true;
@@ -1388,14 +1441,7 @@ pub unsafe extern "C" fn paint_hit(hit: PaintHit) -> bool {
         drop(draft);
         return true;
     }
-    let n: i32 = paint_apply(
-        p,
-        hit,
-        text(state, c"scope".as_ptr().cast_mut()),
-        option(state, c"match".as_ptr().cast_mut(), true),
-        paint_current(),
-        flag(state, c"blend".as_ptr().cast_mut()),
-    );
+    let n: i32 = paint_apply(p, hit, scope, matching, paint_current(), blend);
     if n != 0 {
         changed(n > 0);
     }
@@ -1718,11 +1764,17 @@ pub unsafe extern "C" fn paint_motion(pos: V, pixel: V) {
         return;
     }
     let edit = app().variant.get() == PAINT_EDIT;
-    let state = unsafe { PlanRef::from_raw(painter()) };
-    let scope = material_scope(state, edit);
-    let matching = edit || state.option(c"match", true);
-    let scope_key = fixed_text(scope);
-    let scope = PaintScope::parse(scope);
+    let (scope, scope_key, matching) = unsafe {
+        with_painter(|state| {
+            let state = state.view();
+            let key = material_scope(state, edit);
+            (
+                PaintScope::parse(key),
+                fixed_text(key),
+                edit || state.option(c"match", true),
+            )
+        })
+    };
     let pick = app().variant.get() == PAINT_PICK || (unsafe { keydown(18) } && !edit);
     let previous = hover.hit.get();
     let changed = !hover.ready.get()
@@ -1794,131 +1846,157 @@ pub unsafe extern "C" fn paint_click(pos: V) -> bool {
     return true;
 }
 
+fn painter_fields() -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    let page = wide_str!("Painter");
+    fields
+        .add(page, c"scope", wide_str!("Paint scope"), CHOICE)
+        .options(c"component=Component|object=Object|room=Room|floor=Floor|plan=Plan");
+    fields
+        .add(
+            page,
+            c"match",
+            wide_str!("Match the clicked material"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(page, c"roomSlot", wide_str!("Inside a room"), CHOICE)
+        .options(c"floor=Floor|ceiling=Ceiling");
+    fields.add(
+        page,
+        c"blend",
+        wide_str!("Blend colors with textures"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            page,
+            c"adjustScope",
+            wide_str!("Adjust definition in"),
+            CHOICE,
+        )
+        .options(c"plan=Plan|floor=Floor|room=Room|object=Object|component=Component");
+    fields
+}
+
+unsafe fn edit_paint_options() {
+    let Some(mut draft) = (unsafe { with_painter(|state| state.view().duplicate()) }) else {
+        return;
+    };
+    let mut keys = json::Owned::empty_object();
+    keys.edit().set_null(c"materials");
+    let before = ProfileRevision::capture_fields(
+        ProfileFile::Settings,
+        unsafe { PlanRef::from_raw(app().prefs.get()) },
+        keys.view(),
+    );
+    let view = ViewMark::capture();
+    // SAFETY: the synchronous inspector has no reference into live
+    // preferences. A profile switch or another painter edit wins.
+    if unsafe { painter_fields().edit(wide_str!("Material Painter"), &mut draft) }
+        && view.current()
+        && unsafe { before.current_fields(keys.view()) }
+        && unsafe { with_painter(|mut state| state.replace_contents(draft)) }
+    {
+        unsafe { refresh_painter() };
+    }
+}
+
+fn restored_paint(sources: FinishSources<'_>, state: PlanRef<'_>) -> Option<CString> {
+    if !current_paint(sources, state).is_null() {
+        return None;
+    }
+    let recent = state.field(c"recent").children().map(|item| item.as_text());
+    recent.chain([c"paint-white"]).find_map(|key| {
+        let item = sources.material(key);
+        (!item.is_null()).then(|| item.id().to_owned())
+    })
+}
+
+/// # Safety
+/// The initialized UI owns the active document and preferences. Tool
+/// changes, the options inspector and refresh may run nested commands.
 #[no_mangle]
 pub unsafe extern "C" fn painter_command(cmd: i32) -> bool {
-    if cmd == PAINT_PICK || cmd == PAINT_EDIT {
-        begin_variant(PAINT_TOOL, cmd, None);
-        return true;
+    if !on_editor_thread() {
+        return false;
     }
-    if cmd == MAT_RESTORE {
-        let mut material: *mut Json = null_mut::<Json>();
-        if paint_current().is_null() {
-            let recent: *mut Json = get(painter(), c"recent".as_ptr().cast_mut());
-            {
-                let mut i: i32 = 0;
-                'cycle1: while i < count(recent) {
-                    {
-                        material = catalog_material(plan(), str(at(recent, i)));
-                        if !material.is_null() {
-                            break 'cycle1;
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            if material.is_null() {
-                material = catalog_material(plan(), c"paint-white".as_ptr().cast_mut());
+    match cmd {
+        PAINT_PICK | PAINT_EDIT => {
+            unsafe { begin_variant(PAINT_TOOL, cmd, None) };
+        }
+        MAT_RESTORE => {
+            let key = unsafe {
+                with_painter(|state| {
+                    with_finish_sources(|sources| restored_paint(sources, state.view()))
+                })
+            };
+            unsafe { select_paint(key) };
+        }
+        MAT_COMPONENT..=MAT_WHOLE => {
+            const SCOPE: [&CStr; 5] = [c"component", c"object", c"room", c"floor", c"plan"];
+            let Some(scope) = SCOPE.get((cmd - MAT_COMPONENT) as usize) else {
+                return false;
+            };
+            unsafe { change_scope(scope) };
+        }
+        MAT_MATCH | MAT_BLEND => {
+            let key = if cmd == MAT_MATCH { c"match" } else { c"blend" };
+            unsafe {
+                with_painter(|mut state| {
+                    let value = state.view().option(key, cmd == MAT_MATCH);
+                    state.set_flag(key, !value);
+                });
+                refresh_painter();
             }
         }
-        paint_activate(material);
-        return true;
+        MAT_OPTIONS => unsafe { edit_paint_options() },
+        _ => return false,
     }
-    if cmd >= MAT_COMPONENT && cmd <= MAT_WHOLE {
-        const SCOPE: [*mut i8; 5] = [
-            c"component".as_ptr().cast_mut(),
-            c"object".as_ptr().cast_mut(),
-            c"room".as_ptr().cast_mut(),
-            c"floor".as_ptr().cast_mut(),
-            c"plan".as_ptr().cast_mut(),
-        ];
-        material_set_scope(SCOPE[(cmd - MAT_COMPONENT) as usize]);
-        return true;
-    }
-    if cmd == MAT_MATCH || cmd == MAT_BLEND {
-        let key: *mut i8 = if cmd == MAT_MATCH {
-            c"match".as_ptr().cast_mut()
-        } else {
-            c"blend".as_ptr().cast_mut()
-        };
-        let state: *mut Json = painter();
-        setbool(state, key, !option(state, key, cmd == MAT_MATCH));
-        refresh_painter();
-        return true;
-    }
-    if cmd == MAT_OPTIONS {
-        let state: *mut Json = painter();
-        let mut fields: [Setting; 5] = [
-            Setting {
-                page: wide_ptr!("Painter"),
-                path: c"scope".as_ptr().cast_mut(),
-                label: wide_ptr!("Paint scope"),
-                type_: CHOICE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: c"component=Component|object=Object|room=Room|floor=Floor|plan=Plan"
-                    .as_ptr()
-                    .cast_mut(),
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("Painter"),
-                path: c"match".as_ptr().cast_mut(),
-                label: wide_ptr!("Match the clicked material"),
-                type_: CHECK_BOX,
-                initial: 1.0f64,
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("Painter"),
-                path: c"roomSlot".as_ptr().cast_mut(),
-                label: wide_ptr!("Inside a room"),
-                type_: CHOICE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: c"floor=Floor|ceiling=Ceiling".as_ptr().cast_mut(),
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("Painter"),
-                path: c"blend".as_ptr().cast_mut(),
-                label: wide_ptr!("Blend colors with textures"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            },
-            Setting {
-                page: wide_ptr!("Painter"),
-                path: c"adjustScope".as_ptr().cast_mut(),
-                label: wide_ptr!("Adjust definition in"),
-                type_: CHOICE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: c"plan=Plan|floor=Floor|room=Room|object=Object|component=Component"
-                    .as_ptr()
-                    .cast_mut(),
-                ..Default::default()
-            },
-        ];
-        let mut ui: Inspector = Inspector {
-            title: wide_ptr!("Material Painter"),
-            target: state,
-            fields: &raw mut fields as *mut Setting,
-            count: ((size_of::<[Setting; 5]>() / size_of::<Setting>()) as i32),
-            ..Default::default()
-        };
-        if inspect_settings(&raw mut ui) {
-            refresh_painter();
-        }
-        return true;
-    }
-    return false;
+    true
 }
 
 #[cfg(test)]
 mod paint_tests {
     use super::*;
+
+    #[test]
+    fn painter_restore_uses_the_first_available_finish_from_the_current_sources() {
+        let library = json::Owned::from_bytes(
+            br#"{"materials":{"paint-white":{"id":"paint-white"},"red":{"id":"red"}}}"#,
+        )
+        .unwrap();
+        let drawing =
+            json::Owned::from_bytes(br#"{"customMaterials":[{"id":"red","name":"plan"}]}"#)
+                .unwrap();
+        let catalog = json::Owned::from_bytes(br#"{"customMaterials":[{"id":"user:1"}]}"#).unwrap();
+        let sources = FinishSources {
+            library: library.view(),
+            drawing: drawing.view(),
+            catalog: catalog.view(),
+        };
+        let mut prefs = json::Owned::from_bytes(br#"{"materials":false,"keep":42}"#).unwrap();
+        let mut state = painter_settings(prefs.edit());
+        assert!(current_paint(sources, state.view()).is(c"id", c"paint-white"));
+        activate_material(state.reborrow(), Some(c"red"));
+        assert!(current_paint(sources, state.view()).is(c"name", c"plan"));
+        assert_eq!(restored_paint(sources, state.view()), None);
+        for id in [Some(c"user:1"), Some(c"removed"), None] {
+            activate_material(state.reborrow(), id);
+        }
+        assert!(current_paint(sources, state.view()).is_null());
+        assert_eq!(
+            restored_paint(sources, state.view()).as_deref(),
+            Some(c"user:1")
+        );
+        state.unset(c"recent");
+        assert_eq!(
+            restored_paint(sources, state.view()).as_deref(),
+            Some(c"paint-white")
+        );
+        assert_eq!(prefs.view().num(c"keep"), 42.);
+    }
 
     #[test]
     fn paint_history_keeps_the_newest_twelve_and_restores_after_clear() {

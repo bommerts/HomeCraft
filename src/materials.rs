@@ -2177,13 +2177,22 @@ pub unsafe extern "C" fn catalog_take(p: *mut Json, m: *mut Json, folder: *mut i
 }
 
 #[derive(Clone, Copy)]
-struct FinishSources<'a> {
-    library: PlanRef<'a>,
-    drawing: PlanRef<'a>,
-    catalog: PlanRef<'a>,
+pub(crate) struct FinishSources<'a> {
+    pub(crate) library: PlanRef<'a>,
+    pub(crate) drawing: PlanRef<'a>,
+    pub(crate) catalog: PlanRef<'a>,
 }
 
-impl FinishSources<'_> {
+impl<'a> FinishSources<'a> {
+    pub(crate) fn material(self, name: &CStr) -> PlanRef<'a> {
+        let found = material_named(self.library, self.drawing, name);
+        if !found.is_null() {
+            found
+        } else {
+            self.catalog.field(c"customMaterials").find_id(name)
+        }
+    }
+
     fn texture_options(self, draft: PlanRef<'_>) -> json::Owned {
         let mut rows = json::Owned::empty_array();
         let mut list = rows.edit();
@@ -2267,7 +2276,9 @@ impl FinishSources<'_> {
 /// # Safety
 /// The drawing, catalog and scene library must remain readable throughout
 /// this operation. The operation cannot dispatch editor commands.
-unsafe fn with_finish_sources<R>(read: impl for<'a> FnOnce(FinishSources<'a>) -> R) -> R {
+pub(crate) unsafe fn with_finish_sources<R>(
+    read: impl for<'a> FnOnce(FinishSources<'a>) -> R,
+) -> R {
     let sources = unsafe {
         FinishSources {
             library: PlanRef::from_raw(scene_library().data),

@@ -10944,6 +10944,14 @@ static void drawing_exchange_commands(const wchar_t *dir) {
     check_ui_idle();
 }
 
+static int replace_painter_preferences(HWND h) {
+    inspector_choose(h, 0, L"Object");
+    Json *replacement = copy(get(app.prefs, "materials"));
+    setstr(replacement, "scope", "floor");
+    put(app.prefs, "materials", replacement);
+    return IDOK;
+}
+
 static int room_paint_options(HWND h) {
     inspector_choose(h, 0, L"Room");
     inspector_check(h, 1, false);
@@ -11030,6 +11038,9 @@ static void painter_commands(void) {
     changed(true);
     V points[] = {{40, 2}, {238, 56}, {80, 178}, {2, 40}};
     paint_activate(red);
+    expect_inspector(L"Material Painter", replace_painter_preferences);
+    command(MAT_OPTIONS);
+    CHECK(is(get(app.prefs, "materials"), "scope", "floor") && paint_current() == red);
     expect_inspector(L"Material Painter", room_paint_options);
     command(MAT_OPTIONS);
     paint_motion(points[0], v(0, 0));
