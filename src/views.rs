@@ -237,6 +237,7 @@ struct View {
     pub child: *mut c_void,
     pub editor: *mut c_void,
     pub head: *mut c_void,
+    binding: Option<Rc<WorkspaceBinding>>,
     pub data: *mut c_void,
     pub dispose: Option<unsafe extern "C" fn(*mut c_void)>,
     pub minimum: tagSIZE,
@@ -258,6 +259,7 @@ impl Default for View {
             child: Default::default(),
             editor: Default::default(),
             head: Default::default(),
+            binding: None,
             data: Default::default(),
             dispose: Default::default(),
             minimum: Default::default(),
@@ -3213,6 +3215,69 @@ pub unsafe extern "C" fn workspace_show(kind: i32) -> bool {
     return true;
 }
 
+/// The native tab owns the registration. The registration pins the Rust
+/// callback, including while a nested close detaches its tab from the book.
+struct WorkspaceBinding {
+    dialog: ModelessDialog,
+    state: Rc<dyn std::any::Any>,
+}
+
+struct WorkspaceChild {
+    editor: *mut c_void,
+    binding: Option<Rc<WorkspaceBinding>>,
+    data: *mut c_void,
+    dispose: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+/// Resolve the handle anew. Neither a destroyed window nor a different
+/// window assigned the same handle can inherit the old editor's state.
+pub(crate) fn workspace_state<T: 'static>(handle: *mut c_void) -> Option<Rc<T>> {
+    if !on_editor_thread() || handle.is_null() {
+        return None;
+    }
+    let book = BOOK.with(Rc::clone);
+    let view = book.slot(find_workspace(0, handle))?.get();
+    let binding = view.binding?;
+    if binding.dialog.window()?.handle != handle {
+        return None;
+    }
+    binding.state.clone().downcast().ok()
+}
+
+/// # Safety
+/// Use a resource belonging to this UI and a matching Windows message
+/// handler. The handler must support synchronous callbacks on its thread.
+pub(crate) unsafe fn open_workspace<T: 'static>(
+    kind: i32,
+    resource: u16,
+    state: Rc<T>,
+    message: unsafe fn(&T, DialogWindow<'_>, u32, u64, i64) -> i64,
+) -> bool {
+    // SAFETY: ownership survives registration, creation and every nested
+    // dispatch. Windows receives a single-use ticket, never the Rust address.
+    unsafe {
+        mount_workspace(kind, move |parent| {
+            let pinned = state.clone();
+            let dialog = ModelessDialog::new(resource, move |window, msg, wp, lp| {
+                message(&pinned, window, msg, wp, lp)
+            })?;
+            if !dialog.open(parent) {
+                return None;
+            }
+            Some(WorkspaceChild {
+                editor: dialog.window()?.handle,
+                binding: Some(Rc::new(WorkspaceBinding { dialog, state })),
+                data: null_mut(),
+                dispose: None,
+            })
+        })
+    }
+}
+
+/// # Safety
+/// Native callers lend a dialog procedure matching the resource and
+/// transfer data to the disposer only on success. Both must remain callable
+/// until release. Rust tabs use open_workspace to keep callbacks pinned.
 #[no_mangle]
 pub unsafe extern "C" fn workspace_open(
     kind: i32,
@@ -3221,6 +3286,38 @@ pub unsafe extern "C" fn workspace_open(
     data: *mut c_void,
     dispose: Option<unsafe extern "C" fn(*mut c_void)>,
 ) -> bool {
+    let (Some(dlg), Ok(resource)) = (dlg, u16::try_from(resource)) else {
+        return false;
+    };
+    unsafe {
+        mount_workspace(kind, |parent| {
+            let editor = CreateDialogParamW(
+                app().instance.get(),
+                resource as usize as *mut u16,
+                parent,
+                dlg,
+                data as i64,
+            );
+            (!editor.is_null()).then_some(WorkspaceChild {
+                editor,
+                data,
+                dispose,
+                binding: None,
+            })
+        })
+    }
+}
+
+/// # Safety
+/// The UI thread owns the workspace. The new window must be a modeless
+/// child of the supplied parent, with ownership held until registration.
+unsafe fn mount_workspace(
+    kind: i32,
+    open: impl FnOnce(*mut c_void) -> Option<WorkspaceChild>,
+) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
     let book = BOOK.with(Rc::clone);
     let mut slot: i32 = 1;
     while (slot < VIEW_LIMIT - VIEW_FIRST && book.entries[slot as usize].get().kind != 0) {
@@ -3235,9 +3332,6 @@ pub unsafe extern "C" fn workspace_open(
     {
         return false;
     }
-    let Some(dlg) = dlg else {
-        return false;
-    };
     let entry = &book.entries[slot as usize];
     let _busy = EditorGuard::enter();
     let updating = TemporaryCell::new(&book.updating, true);
@@ -3262,23 +3356,24 @@ pub unsafe extern "C" fn workspace_open(
         child,
         ..Default::default()
     });
-    let editor = if SetWindowSubclass(child, workspace_proc, 1, slot as u64) != 0 {
-        CreateDialogParamW(
-            app().instance.get(),
-            resource as u16 as usize as *mut u16,
-            child,
-            dlg,
-            data as i64,
-        )
+    let mounting = entry.get();
+    let opened = if SetWindowSubclass(child, workspace_proc, 1, slot as u64) != 0 {
+        open(child)
     } else {
-        null_mut()
+        None
     };
-    if editor.is_null() || entry.get().child != child {
-        if entry.get().child == child {
-            release_view(slot);
+    let Some(WorkspaceChild {
+        editor,
+        data,
+        dispose,
+        binding,
+    }) = opened.filter(|_| entry.current(&mounting))
+    else {
+        if entry.current(&mounting) {
+            release_view(slot)
         }
         return false;
-    }
+    };
     let mut r = tagRECT::default();
     GetClientRect(editor, &mut r);
     let minimum = tagSIZE {
@@ -3289,14 +3384,23 @@ pub unsafe extern "C" fn workspace_open(
         kind,
         child,
         editor,
+        binding,
         data,
         dispose,
         minimum,
         minimum_dpi: ui_dpi(),
         ..entry.get()
     });
+    // The slot now owns the registration and any native disposer. Theme
+    // and show can both call into Windows, including detaching the slot.
     theme_apply(editor);
+    if !entry.current(&mounting) {
+        return true;
+    }
     ShowWindow(editor, 8);
+    if !entry.current(&mounting) {
+        return true;
+    }
     std::mem::drop(updating);
     book.placement.as_array_of_cells()[book.tabs.get().n as usize].set(slot);
     change_view(slot);

@@ -1110,6 +1110,7 @@ static void materials_commands(const wchar_t *dir) {
     command(COST_MASTER);
     HWND m = workspace_find(COST_MASTER);
     CHECK(m && workspace_active() == m && GetDlgItem(m, 33));
+    CHECK(!GetWindowLongPtrW(m, DWLP_USER) && !GetWindowLongPtrW(h, DWLP_USER));
     CHECK(ListView_GetItemCount(GetDlgItem(m, 10)) == count(rows));
     int k = grid_row(m, L"Code", key);
     edit_cell(m, k, L"Code", false);
@@ -1176,6 +1177,7 @@ static void materials_commands(const wchar_t *dir) {
     CHECK(ListView_GetItemCount(list) == 1);
     dialog_test = name_report;
     command(COST_REPORT);
+    CHECK(!GetWindowTextLengthW(GetDlgItem(h, 22)) && ListView_GetItemCount(list) > 1);
     Json *report = at(get(plan(), "materialsLists"), 0);
     CHECK(report && is(report, "name", "Bid") && is(report, "kind", "report") &&
           count(get(report, "rows")) == count(rows) + 1);

@@ -706,7 +706,7 @@ pub unsafe extern "C" fn export_filename(
 
 /// Read from the same handle used for the size check. Smaller callers
 /// can enforce their own budget before allocating the file buffer.
-pub(crate) fn read_bounded_json(path: &[u16], limit: usize) -> Option<json::Owned> {
+pub(crate) fn read_bounded_file(path: &[u16], limit: usize) -> Option<Vec<u8>> {
     use std::{ffi::OsString, io::Read, os::windows::ffi::OsStringExt};
     let mut file = std::fs::File::open(OsString::from_wide(path)).ok()?;
     let size = usize::try_from(file.metadata().ok()?.len()).ok()?;
@@ -715,7 +715,11 @@ pub(crate) fn read_bounded_json(path: &[u16], limit: usize) -> Option<json::Owne
     }
     let mut buf = vec![0u8; size];
     file.read_exact(&mut buf).ok()?;
-    json::Owned::from_bytes(&buf)
+    Some(buf)
+}
+
+pub(crate) fn read_bounded_json(path: &[u16], limit: usize) -> Option<json::Owned> {
+    json::Owned::from_bytes(&read_bounded_file(path, limit)?)
 }
 
 pub(crate) fn read_json_file(path: &[u16]) -> Option<json::Owned> {

@@ -179,13 +179,15 @@ pub(crate) fn preferences_active() -> bool {
     IN_PREFERENCES.get() || template_preferences_active()
 }
 
+pub(crate) fn persist_preferences(prefs: PlanRef<'_>) -> bool {
+    editor_available() && (IN_PREFERENCES.get() || ProfileFile::Settings.save(prefs))
+}
+
 /// # Safety
 /// The editor must own a live, readable preferences tree on its UI thread.
 #[no_mangle]
 pub unsafe extern "C" fn preferences_save() -> bool {
-    editor_available()
-        && (IN_PREFERENCES.get()
-            || ProfileFile::Settings.save(unsafe { PlanRef::from_raw(app().prefs.get()) }))
+    editor_available() && persist_preferences(unsafe { PlanRef::from_raw(app().prefs.get()) })
 }
 
 /// # Safety
