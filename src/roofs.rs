@@ -468,22 +468,18 @@ fn square_depth(s: PlanRef<'_>, pitch: f64) -> f64 {
         * hypot(1.0f64, pitch / 12.0f64);
 }
 
-unsafe fn roof_cover(s: *mut Json, pitch: f64) -> *mut i8 {
-    let key: *mut i8 = if pitch < 2.0f64 {
-        c"roofLowSlopeMaterial".as_ptr().cast_mut()
+fn roof_cover(settings: PlanRef<'_>, pitch: f64) -> &CStr {
+    let (key, default) = if pitch < 2. {
+        (c"roofLowSlopeMaterial", c"roof-membrane-white")
     } else {
-        c"roofMaterial".as_ptr().cast_mut()
+        (c"roofMaterial", c"roof-shingle-charcoal")
     };
-    let cover: *mut i8 = text(s, key);
-    return (if (*cover as i32) != 0 {
-        cover
+    let material = settings.text(key);
+    if material.is_empty() {
+        default
     } else {
-        (if pitch < 2.0f64 {
-            c"roof-membrane-white".as_ptr().cast_mut()
-        } else {
-            c"roof-shingle-charcoal".as_ptr().cast_mut()
-        })
-    });
+        material
+    }
 }
 
 struct RoofStyle<'a> {
@@ -666,7 +662,6 @@ fn build_edge(edge: Border, drawing: PlanRef<'_>, level: PlanRef<'_>, plain: boo
     let mut result = RoofEdge {
         a: edge.a,
         b: edge.b,
-        wall: if wall.is_null() { line } else { wall }.as_ptr().cast_mut(),
         base: elevation + height + square_depth(s, pitch) + rise_allowance(s),
         pitch: clamp(options.number(c"pitch", pitch), 0., 120.),
         fixed: edge.upper || gable || options.flag(c"shedHigh"),
@@ -714,119 +709,82 @@ fn build_edge(edge: Border, drawing: PlanRef<'_>, level: PlanRef<'_>, plain: boo
     result
 }
 
-/* One region being built. `edges` never holds more than ROOF_EDGES items. */
+// Sources borrow the drawing. Only geometric values enter the solver.
+// All output goes to a separate list that can be discarded on failure.
 struct Draft<'a> {
     drawing: PlanRef<'a>,
-    pub level: *mut Json,
-    pub s: *mut Json,
-    pub out: *mut Json,
-    pub edges: Vec<RoofEdge>,
-}
-unsafe fn plane_id(out: *mut Json, plane: *mut Json, level: *mut Json, e: RoofEdge, stage: i32) {
-    let mut key: [i8; 512] = [0; 512];
-    let mut name: [i8; 560] = [0; 560];
-    if !e.wall.is_null() && (*id(e.wall) as i32) != 0 {
-        format_utf8!(
-            ((&raw mut key) as *mut i8),
-            size_of::<[i8; 512]>(),
-            c"rf_%.460s%s".as_ptr().cast_mut(),
-            id((e).wall),
-            (if (stage != 0) {
-                c"_u1".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            })
-        );
-    } else {
-        format_utf8!(
-            ((&raw mut key) as *mut i8),
-            size_of::<[i8; 512]>(),
-            c"rf_%.400s_%.0f_%.0f%s".as_ptr().cast_mut(),
-            id(level),
-            ((((e).a).x + ((e).b).x) * 0.5f64),
-            ((((e).a).y + ((e).b).y) * 0.5f64),
-            (if (stage != 0) {
-                c"_u1".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            })
-        );
-    }
-    snprintf(
-        &raw mut name as *mut i8,
-        size_of::<[i8; 560]>(),
-        c"%s".as_ptr().cast_mut(),
-        &raw mut key as *mut i8,
-    );
-    {
-        let mut k: i32 = 2;
-        while !find_id(out, &raw mut name as *mut i8).is_null() {
-            snprintf(
-                &raw mut name as *mut i8,
-                size_of::<[i8; 560]>(),
-                c"%s_%d".as_ptr().cast_mut(),
-                &raw mut key as *mut i8,
-                k,
-            );
-            k += 1;
-        }
-    }
-    setstr(plane, c"id".as_ptr().cast_mut(), &raw mut name as *mut i8);
+    level: PlanRef<'a>,
+    edges: Vec<RoofEdge>,
+    sources: Vec<PlanRef<'a>>,
 }
 
-unsafe fn roof_data(
-    s: *mut Json,
-    level: *mut i8,
+fn plane_id(
+    planes: PlanRef<'_>,
+    level: &CStr,
+    wall: &CStr,
+    edge: RoofEdge,
+    stage: i32,
+) -> std::ffi::CString {
+    let suffix = if stage != 0 { "_u1" } else { "" };
+    let mut key = if wall.is_empty() {
+        let center = center_of(edge.a, edge.b);
+        format!(
+            "rf_{}_{:.0}_{:.0}{suffix}",
+            utf8_prefix(level, 400),
+            center.x,
+            center.y
+        )
+    } else {
+        format!("rf_{}{suffix}", utf8_prefix(wall, 460))
+    };
+    // The original 512-byte buffer included the terminator.
+    if key.len() > 511 {
+        key.truncate(511);
+    }
+    let mut name = std::ffi::CString::new(key.as_str()).unwrap_or_default();
+    let mut k = 2usize;
+    while !planes.find_id(&name).is_null() {
+        name = std::ffi::CString::new(format!("{key}_{k}")).unwrap_or_default();
+        k += 1;
+    }
+    name
+}
+
+struct RoofSurface {
     a: V,
     b: V,
     normal: V,
     base: f64,
     pitch: f64,
-    outline: *mut Json,
-) -> *mut Json {
-    let o: *mut Json = node(OBJECT);
-    setstr(o, c"levelId".as_ptr().cast_mut(), level);
-    setpt(o, c"baseA".as_ptr().cast_mut(), rounded_point(a));
-    setpt(o, c"baseB".as_ptr().cast_mut(), rounded_point(b));
-    setpt(o, c"up".as_ptr().cast_mut(), normal);
-    setnum(
-        o,
-        c"baseHeight".as_ptr().cast_mut(),
-        round(base * 10000.0f64) / 10000.0f64,
-    );
-    setnum(
-        o,
-        c"pitch".as_ptr().cast_mut(),
-        round(pitch * 1000000.0f64) / 1000000.0f64,
-    );
-    setnum(
-        o,
-        c"thickness".as_ptr().cast_mut(),
-        round(square_depth(PlanRef::from_raw(s), pitch) * 10000.0f64) / 10000.0f64,
-    );
-    setnum(
-        o,
-        c"rafterDepth".as_ptr().cast_mut(),
-        number(s, c"rafterDepth".as_ptr().cast_mut(), 7.25f64),
-    );
-    setstr(
-        o,
-        c"framing".as_ptr().cast_mut(),
-        if (is(
-            s,
-            c"roofFraming".as_ptr().cast_mut(),
-            c"trusses".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"trusses".as_ptr().cast_mut()
-        } else {
-            c"rafters".as_ptr().cast_mut()
-        },
-    );
-    setstr(o, c"material".as_ptr().cast_mut(), roof_cover(s, pitch));
-    put(o, c"outline".as_ptr().cast_mut(), outline);
-    return o;
+}
+
+impl RoofSurface {
+    fn plane(self, settings: PlanRef<'_>, level: &CStr, outline: json::Owned) -> json::Owned {
+        let mut row = json::Owned::empty_object();
+        let mut value = row.edit();
+        value.set_text(c"levelId", level);
+        value.set_point(c"baseA", rounded_point(self.a));
+        value.set_point(c"baseB", rounded_point(self.b));
+        value.set_point(c"up", self.normal);
+        value.set_number(c"baseHeight", round(self.base * 10000.) / 10000.);
+        value.set_number(c"pitch", round(self.pitch * 1000000.) / 1000000.);
+        value.set_number(
+            c"thickness",
+            round(square_depth(settings, self.pitch) * 10000.) / 10000.,
+        );
+        value.set_number(c"rafterDepth", settings.number(c"rafterDepth", 7.25));
+        value.set_text(
+            c"framing",
+            if settings.is(c"roofFraming", c"trusses") {
+                c"trusses"
+            } else {
+                c"rafters"
+            },
+        );
+        value.set_text(c"material", roof_cover(settings, self.pitch));
+        value.replace(c"outline", outline);
+        row
+    }
 }
 
 fn on_line(a: V, b: V, normal: V, c: f64) -> bool {
@@ -882,12 +840,12 @@ fn offset_ring(q: &[V], shift: &[f64]) -> Vec<V> {
     poly
 }
 
-unsafe fn edge_offset(q: &[V], shift: &[f64]) -> *mut Json {
-    let poly: *mut Json = node(ARRAY);
-    for p in offset_ring(q, shift) {
-        push(poly, point(p));
+fn edge_offset(q: &[V], shift: &[f64]) -> Option<json::Owned> {
+    if shift.len() != q.len() {
+        return None;
     }
-    return poly;
+    let mut ring = owned_ring(offset_ring(q, shift));
+    normalize_ring(ring.edit()).then_some(ring)
 }
 
 /* How far each side of face ring `q` moves out to form the overhang. A side
@@ -924,66 +882,56 @@ fn face_shifts(face: &RoofFace, e: &RoofEdge, q: &[V], edges: &[RoofEdge]) -> Ve
     shift
 }
 
-unsafe extern "C" fn make_face(
-    context: *mut c_void,
-    face: RoofFace,
-    q: *mut V,
-    mut n: i32,
-) -> bool {
-    // SAFETY: generate_region passes its live Draft as the context, and
-    // nothing changes it while roof_skeleton runs.
-    let draft: &Draft = &*(context as *const Draft);
-    if n > 2048 || count(draft.out) >= 4096 {
-        return false;
+impl Draft<'_> {
+    fn append(
+        &self,
+        planes: &mut PlanEdit<'_>,
+        mut plane: json::Owned,
+        index: usize,
+        stage: i32,
+    ) -> bool {
+        let (Some(&edge), Some(source)) = (self.edges.get(index), self.sources.get(index)) else {
+            return false;
+        };
+        let id = plane_id(planes.view(), self.level.id(), source.id(), edge, stage);
+        plane.edit().set_text(c"id", &id);
+        plane.edit().set_flag(c"auto", true);
+        planes.append_owned(plane)
     }
-    // SAFETY: roof_skeleton passes `q` with `n` live points for this call.
-    let q: &mut [V] = if n > 0 && !q.is_null() {
-        std::slice::from_raw_parts_mut(q, n as usize)
-    } else {
-        &mut []
-    };
-    n = simplify(q, q.len() as i32);
-    if n < 3 {
-        return true;
+
+    fn make_face(&self, planes: &mut PlanEdit<'_>, face: RoofFace, q: &mut [V]) -> bool {
+        if q.len() > 2048 || planes.view().count() >= 4096 {
+            return false;
+        }
+        let n = simplify(q, q.len() as i32);
+        let q = &q[..n as usize];
+        if n < 3 || fabs(outline_area(q)) < 1. {
+            return true;
+        }
+        let index = face.edge as usize;
+        let Some(&edge) = self.edges.get(index) else {
+            return false;
+        };
+        let shift = face_shifts(&face, &edge, q, &self.edges);
+        let Some(outline) = edge_offset(q, &shift) else {
+            return false;
+        };
+        let mut surface = RoofSurface {
+            a: edge.a,
+            b: edge.b,
+            base: edge.base,
+            normal: face.normal,
+            pitch: face.pitch,
+        };
+        if face.stage != 0 {
+            let project = |p| add(p, mul(face.normal, face.offset - dot(p, face.normal)));
+            surface.a = project(edge.a);
+            surface.b = project(edge.b);
+            surface.base = face.start;
+        }
+        let plane = surface.plane(self.drawing.settings(), self.level.id(), outline);
+        self.append(planes, plane, index, face.stage)
     }
-    let q: &[V] = &q[..n as usize];
-    if fabs(outline_area(q)) < 1.0f64 {
-        return true;
-    }
-    let Some(&e) = usize::try_from(face.edge)
-        .ok()
-        .and_then(|i| draft.edges.get(i))
-    else {
-        return false;
-    };
-    let shift = face_shifts(&face, &e, q, &draft.edges);
-    let ring: *mut Json = edge_offset(q, &shift);
-    if !normalize_outline(ring) {
-        drop(ring);
-        return false;
-    }
-    let mut a: V = e.a;
-    let mut b: V = e.b;
-    let mut base: f64 = e.base;
-    if face.stage != 0 {
-        a = add(a, mul(face.normal, face.offset - dot(a, face.normal)));
-        b = add(b, mul(face.normal, face.offset - dot(b, face.normal)));
-        base = face.start;
-    }
-    let o: *mut Json = roof_data(
-        draft.s,
-        id(draft.level),
-        a,
-        b,
-        face.normal,
-        base,
-        face.pitch,
-        ring,
-    );
-    plane_id(draft.out, o, draft.level, e, face.stage);
-    setbool(o, c"auto".as_ptr().cast_mut(), true);
-    push(draft.out, o);
-    return true;
 }
 
 #[repr(C)]
@@ -1018,266 +966,143 @@ fn flat_rings(edges: &[RoofEdge]) -> Vec<(usize, Vec<V>, Vec<f64>)> {
     rings
 }
 
-unsafe fn flat_region(draft: &Draft) -> bool {
-    let Some(&e) = draft.edges.first() else {
-        return false;
-    };
-    let holes: *mut Json = node(ARRAY);
-    let mut outline: *mut Json = null_mut::<Json>();
-    for (start, q, shift) in flat_rings(&draft.edges) {
-        let ring: *mut Json = edge_offset(&q, &shift);
-        if !normalize_outline(ring) {
-            drop(ring);
-            drop(holes);
-            drop(outline);
+impl Draft<'_> {
+    fn flat_region(&self, planes: &mut PlanEdit<'_>) -> bool {
+        let Some(&edge) = self.edges.first() else {
             return false;
+        };
+        let mut holes = json::Owned::empty_array();
+        let mut outline = None;
+        for (start, q, shift) in flat_rings(&self.edges) {
+            let Some(ring) = edge_offset(&q, &shift) else {
+                return false;
+            };
+            if start == 0 {
+                outline = Some(ring);
+            } else {
+                holes.edit().append_owned(ring);
+            }
         }
-        if start == 0 {
-            outline = ring;
-        } else {
-            push(holes, ring);
+        let Some(outline) = outline else {
+            return false;
+        };
+        let s = self.drawing.settings();
+        let surface = RoofSurface {
+            a: edge.a,
+            b: edge.b,
+            normal: perp(unit(sub(edge.b, edge.a))),
+            base: edge.base - square_depth(s, s.number(c"roofPitch", 6.))
+                + s.number(c"roofThickness", 8.75),
+            pitch: 0.,
+        };
+        let mut plane = surface.plane(s, self.level.id(), outline);
+        if holes.view().count() != 0 {
+            plane.edit().replace(c"cutouts", holes);
         }
+        self.append(planes, plane, 0, 0)
     }
-    let normal: V = perp(unit(sub(e.b, e.a)));
-    let o: *mut Json = roof_data(
-        draft.s,
-        id(draft.level),
-        e.a,
-        e.b,
-        normal,
-        (e.base
-            - square_depth(
-                PlanRef::from_raw(draft.s),
-                number(draft.s, c"roofPitch".as_ptr().cast_mut(), 6.0f64),
-            ))
-            + number(draft.s, c"roofThickness".as_ptr().cast_mut(), 8.75f64),
-        0.0f64,
-        outline,
-    );
-    if count(holes) != 0 {
-        put(o, c"cutouts".as_ptr().cast_mut(), holes);
-    } else {
-        drop(holes);
-    }
-    plane_id(draft.out, o, draft.level, e, 0);
-    setbool(o, c"auto".as_ptr().cast_mut(), true);
-    push(draft.out, o);
-    return true;
-}
 
-unsafe fn make_returns(d: *mut Draft, n: i32) {
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                let edges: &[RoofEdge] = &(*d).edges;
-                let g: RoofEdge = edges[i as usize];
-                let ret: *mut Json = get(
-                    get(g.wall, c"roof".as_ptr().cast_mut()),
-                    c"roofReturn".as_ptr().cast_mut(),
-                );
-                if !g.fixed
-                    || ret.is_null()
-                    || (is(
-                        ret,
-                        c"style".as_ptr().cast_mut(),
-                        c"none".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || !flag(
-                        get(g.wall, c"roof".as_ptr().cast_mut()),
-                        c"gable".as_ptr().cast_mut(),
-                    )
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
+    fn make_returns(&self, planes: &mut PlanEdit<'_>, n: usize) {
+        let (Some(edges), Some(sources)) = (self.edges.get(..n), self.sources.get(..n)) else {
+            return;
+        };
+        for (i, &g) in edges.iter().enumerate() {
+            let wall = sources[i];
+            let roof = wall.field(c"roof");
+            let ret = roof.field(c"roofReturn");
+            if !g.fixed || ret.is_null() || ret.is(c"style", c"none") || !roof.flag(c"gable") {
+                continue;
+            }
+            let tangent = unit(sub(g.b, g.a));
+            let out = mul(perp(tangent), -1.);
+            let length = dist(g.a, g.b);
+            let depth = fmax(1., g.overhang + fmax(0., ret.num(c"extend")));
+            let full = ret.is(c"style", c"full");
+            let next = edges[(i + 1) % n];
+            for end in [false, true] {
+                if end && full {
+                    break;
                 }
-                let tangent: V = unit(sub(g.b, g.a));
-                let out: V = mul(perp(tangent), -1i32 as f64);
-                let length0: f64 = dist(g.a, g.b);
-                let depth: f64 = fmax(
-                    1.0f64,
-                    g.overhang + fmax(0.0f64, num(ret, c"extend".as_ptr().cast_mut())),
-                );
-                let full: bool = is(
-                    ret,
-                    c"style".as_ptr().cast_mut(),
-                    c"full".as_ptr().cast_mut(),
-                );
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while (j < (if (full as i32) != 0 { 1 } else { 2 })) {
-                        {
-                            let close: RoofEdge =
-                                edges[((i + (if j != 0 { 1 } else { n - 1 })) % n) as usize];
-                            let next: RoofEdge = edges[((i + 1) % n) as usize];
-                            if ((close.fixed as i32) != 0
-                                || close.pitch < 0.5f64
-                                || ((full as i32) != 0 && (next.fixed as i32) != 0))
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let corner: V = if j != 0 { g.b } else { g.a };
-                            let dir: V = if j != 0 {
-                                mul(tangent, -1i32 as f64)
-                            } else {
-                                tangent
-                            };
-                            let extent: f64 = if (full as i32) != 0 {
-                                (length0 + next.overhang)
-                            } else {
-                                clamp(
-                                    number(ret, c"length".as_ptr().cast_mut(), 24.0f64),
-                                    6.0f64,
-                                    length0 * 0.5f64,
-                                )
-                            };
-                            let h: f64 = close.base - (close.pitch / 12.0f64) * close.overhang;
-                            let pitch: f64 = if (option(ret, c"sloping".as_ptr().cast_mut(), true)
-                                as i32)
-                                != 0
-                            {
-                                close.pitch
-                            } else {
-                                0.0f64
-                            };
-                            let hip: bool = (get(ret, c"style".as_ptr().cast_mut()).is_null()
-                                || (is(
-                                    ret,
-                                    c"style".as_ptr().cast_mut(),
-                                    c"hip".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0)
-                                && pitch > 0.0f64
-                                && extent - depth > (-close.overhang);
-                            let a: V = sub(corner, mul(dir, close.overhang));
-                            let b: V = add(corner, mul(dir, extent));
-                            let c: V = add(a, mul(out, depth));
-                            let e: V = add(b, mul(out, depth));
-                            let x: V =
-                                sub(b, mul(dir, if (hip as i32) != 0 { depth } else { 0.0f64 }));
-                            {
-                                let mut k: i32 = 0;
-                                'cycle3: while (k < (if (hip as i32) != 0 { 2 } else { 1 })) {
-                                    {
-                                        let corners: [V; 4] = [
-                                            if k != 0 { e } else { a },
-                                            if k != 0 { b } else { c },
-                                            if k != 0 { x } else { e },
-                                            x,
-                                        ];
-                                        let ring: *mut Json = node(ARRAY);
-                                        {
-                                            let mut t: i32 = 0;
-                                            while t < (if k != 0 { 3 } else { 4 }) {
-                                                push(
-                                                    ring,
-                                                    point(rounded_point(corners[t as usize])),
-                                                );
-                                                t += 1;
-                                            }
-                                        }
-                                        if !normalize_outline(ring) || count((*d).out) >= 4096 {
-                                            drop(ring);
-                                            {
-                                                k += 1;
-                                                continue 'cycle3;
-                                            }
-                                        }
-                                        let o: *mut Json = roof_data(
-                                            (*d).s,
-                                            id((*d).level),
-                                            if k != 0 { e } else { c },
-                                            if k != 0 { b } else { e },
-                                            mul(if k != 0 { dir } else { out }, -1i32 as f64),
-                                            h,
-                                            pitch,
-                                            ring,
-                                        );
-                                        if pitch == 0.0 {
-                                            setnum(
-                                                o,
-                                                c"thickness".as_ptr().cast_mut(),
-                                                number(
-                                                    (*d).s,
-                                                    c"fasciaHeight".as_ptr().cast_mut(),
-                                                    7.25f64,
-                                                ) + 1.5f64,
-                                            );
-                                        }
-                                        setstr(o, c"returnOf".as_ptr().cast_mut(), id(g.wall));
-                                        setbool(o, c"auto".as_ptr().cast_mut(), true);
-                                        let mut uid: [i8; 512] = [0; 512];
-                                        format_utf8!(
-                                            ((&raw mut uid) as *mut i8),
-                                            size_of::<[i8; 512]>(),
-                                            c"rf_%.450s_ret%s%s".as_ptr().cast_mut(),
-                                            id((g).wall),
-                                            (if ((full as i32) != 0) {
-                                                c"".as_ptr().cast_mut()
-                                            } else {
-                                                (if (j != 0) {
-                                                    c"b".as_ptr().cast_mut()
-                                                } else {
-                                                    c"a".as_ptr().cast_mut()
-                                                })
-                                            }),
-                                            (if (k != 0) {
-                                                c"_h".as_ptr().cast_mut()
-                                            } else {
-                                                c"".as_ptr().cast_mut()
-                                            })
-                                        );
-                                        if !find_id((*d).out, &raw mut uid as *mut i8).is_null() {
-                                            drop(o);
-                                            {
-                                                k += 1;
-                                                continue 'cycle3;
-                                            }
-                                        }
-                                        setstr(
-                                            o,
-                                            c"id".as_ptr().cast_mut(),
-                                            &raw mut uid as *mut i8,
-                                        );
-                                        let options: *mut Json =
-                                            put(o, c"options".as_ptr().cast_mut(), node(OBJECT));
-                                        setbool(
-                                            options,
-                                            c"gutters".as_ptr().cast_mut(),
-                                            flag(ret, c"gutters".as_ptr().cast_mut()),
-                                        );
-                                        if !get(ret, c"shadowBoards".as_ptr().cast_mut()).is_null()
-                                        {
-                                            setbool(
-                                                options,
-                                                c"shadowBoards".as_ptr().cast_mut(),
-                                                flag(ret, c"shadowBoards".as_ptr().cast_mut()),
-                                            );
-                                        }
-                                        if !get(ret, c"ridgeCaps".as_ptr().cast_mut()).is_null() {
-                                            setbool(
-                                                options,
-                                                c"ridgeCaps".as_ptr().cast_mut(),
-                                                flag(ret, c"ridgeCaps".as_ptr().cast_mut()),
-                                            );
-                                        }
-                                        push((*d).out, o);
-                                    }
-                                    k += 1;
-                                }
-                            }
-                        }
-                        j += 1;
+                let close = if end { next } else { edges[(i + n - 1) % n] };
+                if close.fixed || close.pitch < 0.5 || (full && next.fixed) {
+                    continue;
+                }
+                let corner = if end { g.b } else { g.a };
+                let dir = if end { mul(tangent, -1.) } else { tangent };
+                let extent = if full {
+                    length + next.overhang
+                } else {
+                    clamp(ret.number(c"length", 24.), 6., length * 0.5)
+                };
+                let base = close.base - (close.pitch / 12.) * close.overhang;
+                let pitch = if ret.option(c"sloping", true) {
+                    close.pitch
+                } else {
+                    0.
+                };
+                let hip = (!ret.has(c"style") || ret.is(c"style", c"hip"))
+                    && pitch > 0.
+                    && extent - depth > -close.overhang;
+                let a = sub(corner, mul(dir, close.overhang));
+                let b = add(corner, mul(dir, extent));
+                let c = add(a, mul(out, depth));
+                let e = add(b, mul(out, depth));
+                let x = sub(b, mul(dir, if hip { depth } else { 0. }));
+                for cap in [false, true] {
+                    if cap && !hip {
+                        break;
                     }
+                    if planes.view().count() >= 4096 {
+                        return;
+                    }
+                    let (corners, start, finish, normal): (&[V], _, _, _) = if cap {
+                        (&[e, b, x], e, b, dir)
+                    } else {
+                        (&[a, c, e, x], c, e, out)
+                    };
+                    let mut ring = owned_ring(corners.iter().copied().map(rounded_point));
+                    if !normalize_ring(ring.edit()) {
+                        continue;
+                    }
+                    let side = if full {
+                        ""
+                    } else if end {
+                        "b"
+                    } else {
+                        "a"
+                    };
+                    let suffix = if cap { "_h" } else { "" };
+                    let name = format!("rf_{}_ret{side}{suffix}", utf8_prefix(wall.id(), 450));
+                    let id = std::ffi::CString::new(name).unwrap_or_default();
+                    if !planes.view().find_id(&id).is_null() {
+                        continue;
+                    }
+                    let s = self.drawing.settings();
+                    let mut row = RoofSurface {
+                        a: start,
+                        b: finish,
+                        normal: mul(normal, -1.),
+                        base,
+                        pitch,
+                    }
+                    .plane(s, self.level.id(), ring);
+                    let mut value = row.edit();
+                    if pitch == 0. {
+                        value.set_number(c"thickness", s.number(c"fasciaHeight", 7.25) + 1.5);
+                    }
+                    value.set_text(c"returnOf", wall.id());
+                    value.set_flag(c"auto", true);
+                    value.set_text(c"id", &id);
+                    let mut options = value.ensure_object(c"options");
+                    options.set_flag(c"gutters", ret.flag(c"gutters"));
+                    for key in [c"shadowBoards", c"ridgeCaps"] {
+                        if ret.has(key) {
+                            options.set_flag(key, ret.flag(key));
+                        }
+                    }
+                    planes.append_owned(row);
                 }
             }
-            i += 1;
         }
     }
 }
@@ -1516,24 +1341,15 @@ fn primary_plane(groups: &mut [i32], mut i: i32) -> i32 {
     return i;
 }
 
-unsafe fn same_surface(a: *mut Json, b: *mut Json) -> bool {
-    if fabs(num(a, c"pitch".as_ptr().cast_mut()) - num(b, c"pitch".as_ptr().cast_mut())) > 1e-06f64
-    {
+fn same_surface(a: PlanRef<'_>, b: PlanRef<'_>) -> bool {
+    if fabs(a.num(c"pitch") - b.num(c"pitch")) > 1e-6 {
         return false;
     }
-    if num(a, c"pitch".as_ptr().cast_mut()) < 1e-06f64 {
-        return fabs(
-            num(a, c"baseHeight".as_ptr().cast_mut()) - num(b, c"baseHeight".as_ptr().cast_mut()),
-        ) < 0.001f64;
+    if a.num(c"pitch") < 1e-6 {
+        return fabs(a.num(c"baseHeight") - b.num(c"baseHeight")) < 0.001;
     }
-    return dot(
-        pt(a, c"up".as_ptr().cast_mut()),
-        pt(b, c"up".as_ptr().cast_mut()),
-    ) > 1.0f64 - 1e-09f64
-        && fabs(
-            roof_z(a, pt(b, c"baseA".as_ptr().cast_mut()))
-                - num(b, c"baseHeight".as_ptr().cast_mut()),
-        ) < 0.001f64;
+    dot(a.point(c"up"), b.point(c"up")) > 1. - 1e-9
+        && fabs(roof_elevation(a, b.point(c"baseA")) - b.num(c"baseHeight")) < 0.001
 }
 
 fn seam_point(p: V) -> V {
@@ -1611,165 +1427,158 @@ fn merged_outline(seams: &[Seam], loops: &mut Boundary, points: &mut [V]) -> Opt
     }
 }
 
-unsafe fn merge_slopes(out: *mut Json, start: i32) {
-    let end: i32 = count(out);
-    let n: i32 = end - start;
-    let mut total: i32 = 0;
+fn merge_slopes(mut out: PlanEdit<'_>, start: i32) {
+    let planes = out.view();
+    if start < 0 || start > planes.count() {
+        return;
+    }
+    let n = planes.count() - start;
     if n < 2 {
         return;
     }
-    {
-        let mut i: i32 = start;
-        while i < end {
-            total += count(get(at(out, i), c"outline".as_ptr().cast_mut()));
-            i += 1;
+    let plane = |i| planes.at(start + i);
+    let mut total = 0;
+    for i in 0..n {
+        let corners = plane(i).field(c"outline").count();
+        if corners > 65536 - total {
+            return;
         }
+        total += corners;
     }
-    if total <= 0 || total > 65536 {
+    if total == 0 {
         return;
     }
     let mut groups: Vec<i32> = (0..n).collect();
-    let mut edges: Vec<Seam> = Vec::with_capacity(total as usize);
+    let mut edges = Vec::with_capacity(total as usize);
     for i in 0..n {
-        let ring: *mut Json = get(at(out, start + i), c"outline".as_ptr().cast_mut());
-        let size: i32 = count(ring);
+        let ring = plane(i).field(c"outline");
+        let size = ring.count();
         for j in 0..size {
-            edges.push(seam_of(xy(at(ring, j)), xy(at(ring, (j + 1) % size)), i));
+            edges.push(seam_of(ring.at(j).xy(), ring.at((j + 1) % size).xy(), i));
         }
     }
-    let total: usize = edges.len();
     sort_seams(&mut edges);
-    let mut joins: i32 = 0;
-    {
-        let mut i: usize = 0;
-        while i < total {
-            let j: usize = seam_run_end(&edges, i);
-            if j - i == 2 && edges[i].reverse != edges[i + 1].reverse {
-                let a: i32 = edges[i].owner;
-                let b: i32 = edges[i + 1].owner;
-                if a != b && same_surface(at(out, start + a), at(out, start + b)) {
-                    let x: i32 = primary_plane(&mut groups, a);
-                    let y: i32 = primary_plane(&mut groups, b);
-                    if x != y {
-                        if strcmp(id(at(out, start + x)), id(at(out, start + y))) < 0 {
-                            groups[y as usize] = x;
-                        } else {
-                            groups[x as usize] = y;
-                        }
-                        joins += 1;
+    let mut joined = false;
+    let mut i = 0;
+    while i < edges.len() {
+        let j = seam_run_end(&edges, i);
+        if j - i == 2 && edges[i].reverse != edges[i + 1].reverse {
+            let a = edges[i].owner;
+            let b = edges[i + 1].owner;
+            if a != b && same_surface(plane(a), plane(b)) {
+                let x = primary_plane(&mut groups, a);
+                let y = primary_plane(&mut groups, b);
+                if x != y {
+                    if plane(x).id() < plane(y).id() {
+                        groups[y as usize] = x;
+                    } else {
+                        groups[x as usize] = y;
                     }
-                    edges[i].internal = true;
-                    edges[i + 1].internal = true;
+                    joined = true;
                 }
+                edges[i].internal = true;
+                edges[i + 1].internal = true;
             }
-            i = j;
         }
+        i = j;
     }
-    if joins == 0 {
+    if !joined {
         return;
     }
-    for edge in edges.iter_mut() {
+    for edge in &mut edges {
         edge.group = primary_plane(&mut groups, edge.owner);
     }
     crt_sort(&mut edges, |a, b| a.group.cmp(&b.group));
     let mut loops = Boundary::new();
-    let mut points: Vec<V> = vec![V::default(); ROOF_EDGES as usize];
-    {
-        let mut i: usize = 0;
-        while i < total {
-            let group: i32 = edges[i].group;
-            let mut j: usize = i;
-            while j < total && edges[j].group == group {
-                j += 1;
-            }
-            if let Some(size) = merged_outline(&edges[i..j], &mut loops, &mut points) {
-                let ring: *mut Json = node(ARRAY);
-                for &p in &points[..size] {
-                    push(ring, point(p));
-                }
-                if normalize_outline(ring) {
-                    put(at(out, start + group), c"outline".as_ptr().cast_mut(), ring);
-                    for edge in &edges[i..j] {
-                        if edge.owner != group {
-                            groups[edge.owner as usize] = -1i32;
-                        }
-                    }
-                } else {
-                    drop(ring);
+    let mut points = vec![V::default(); ROOF_EDGES as usize];
+    for batch in edges.chunk_by(|a, b| a.group == b.group) {
+        let group = batch[0].group;
+        let Some(size) = merged_outline(batch, &mut loops, &mut points) else {
+            continue;
+        };
+        let mut ring = owned_ring(points[..size].iter().copied());
+        if normalize_ring(ring.edit()) {
+            out.at(start + group).replace(c"outline", ring);
+            for edge in batch {
+                if edge.owner != group {
+                    groups[edge.owner as usize] = -1;
                 }
             }
-            i = j;
         }
     }
-    {
-        let mut i: i32 = n - 1;
-        while i >= 0 {
-            if groups[i as usize] < 0 {
-                remove_at(out, start + i);
-            }
-            i -= 1;
+    for i in (0..n).rev() {
+        if groups[i as usize] < 0 {
+            out.remove(start + i);
         }
     }
 }
 
-unsafe fn generate_region(
-    d: &mut Draft,
+fn generate_region(
+    d: &mut Draft<'_>,
+    mut planes: PlanEdit<'_>,
     ordered: &[Border],
     rings: &[RegionRing],
-    k: i32,
+    k: usize,
     plain: bool,
 ) -> bool {
+    let Some(outer) = rings.get(k) else {
+        return false;
+    };
     d.edges.clear();
-    let mut moving: i32 = 0;
-    let mut flat: bool = true;
+    d.sources.clear();
+    let mut moving = false;
+    let mut flat = true;
     for (j, ring) in rings.iter().enumerate() {
-        if j as i32 != k && ring.parent != k {
+        if j != k && ring.parent != k as i32 {
             continue;
         }
-        let start: i32 = d.edges.len() as i32;
-        if start + ring.n > ROOF_EDGES {
+        let start = d.edges.len();
+        if ring.n < 3 || start + ring.n as usize > ROOF_EDGES as usize {
             return false;
         }
-        for t in 0..ring.n {
-            let mut edge: RoofEdge = build_edge(
-                ordered[(ring.start + t) as usize],
-                d.drawing,
-                PlanRef::from_raw(d.level),
-                plain,
-            );
-            edge.next = if t + 1 == ring.n {
-                start
+        let Some(borders) = ordered
+            .get(ring.start as usize..)
+            .and_then(|rows| rows.get(..ring.n as usize))
+        else {
+            return false;
+        };
+        for (i, &border) in borders.iter().enumerate() {
+            let mut edge = build_edge(border, d.drawing, d.level, plain);
+            edge.next = if i + 1 == borders.len() {
+                start as i32
             } else {
                 d.edges.len() as i32 + 1
             };
             d.edges.push(edge);
+            let wall = border.wall(d.drawing);
+            d.sources.push(if wall.is_null() {
+                border.line(d.drawing)
+            } else {
+                wall
+            });
             if !edge.fixed {
-                moving += 1;
-                if edge.pitch > 0.01f64 || edge.change > 0.0f64 {
+                moving = true;
+                if edge.pitch > 0.01 || edge.change > 0. {
                     flat = false;
                 }
             }
         }
     }
-    if moving == 0 {
+    if !moving {
         return true;
     }
-    let first: i32 = count(d.out);
-    let ok: bool = if flat {
-        flat_region(d)
-    } else {
-        // roof_skeleton and make_face only read the draft while this runs.
-        let edges: *mut RoofEdge = d.edges.as_ptr().cast_mut();
-        let n: i32 = d.edges.len() as i32;
-        roof_skeleton(edges, n, Some(make_face), &raw mut *d as *mut c_void)
-    };
-    if ok && !flat {
-        merge_slopes(d.out, first);
+    if flat {
+        return d.flat_region(&mut planes);
     }
-    if ok && !flat && !plain {
-        make_returns(d, rings[k as usize].n);
+    let first = planes.view().count();
+    if !skeleton_faces(&d.edges, &mut |face, q| d.make_face(&mut planes, face, q)) {
+        return false;
     }
-    return ok;
+    merge_slopes(planes.reborrow(), first);
+    if !plain {
+        d.make_returns(&mut planes, outer.n as usize);
+    }
+    true
 }
 
 /* For each hole (negative area), find the smallest outer ring that holds its
@@ -1823,7 +1632,6 @@ unsafe fn build_level_roofs(
             return false;
         }
     }
-    let s: *mut Json = settings(p);
     let mut rings: Vec<RegionRing> = Vec::new();
     /* Every boundary edge lands in at most one ring, so this never grows past
     BOUNDARY_LIMIT. */
@@ -1866,10 +1674,9 @@ unsafe fn build_level_roofs(
     nest_rings(&mut rings, &ordered, &mut q);
     let mut d = Draft {
         drawing: PlanRef::from_raw(p),
-        level: l,
-        s: s,
-        out: out,
+        level: PlanRef::from_raw(l),
         edges: Vec::with_capacity(ROOF_EDGES as usize),
+        sources: Vec::with_capacity(ROOF_EDGES as usize),
     };
 
     for i in 0..rings.len() {
@@ -1887,7 +1694,7 @@ unsafe fn build_level_roofs(
         let extensions = collapse_bays(d.drawing, &mut collapsed);
         ordered[start..start + collapsed.len()].copy_from_slice(&collapsed);
         rings[i].n = collapsed.len() as i32;
-        ok = generate_region(&mut d, &ordered, &rings, i as i32, false);
+        ok = generate_region(&mut d, PlanEdit::from_raw(out), &ordered, &rings, i, false);
         if ok {
             ok = extensions.iter().all(|x| {
                 x.extend_plane(
@@ -1908,7 +1715,7 @@ unsafe fn build_level_roofs(
             if !fallback.is_null() {
                 *fallback = true;
             }
-            ok = generate_region(&mut d, &ordered, &rings, i as i32, true);
+            ok = generate_region(&mut d, PlanEdit::from_raw(out), &ordered, &rings, i, true);
         }
     }
     return ok;
@@ -2594,16 +2401,24 @@ unsafe fn dormer_plane(
                 } else {
                     mul((*f).axis, sign as f64)
                 };
-                let r: *mut Json = roof_data(
-                    (*f).settings,
-                    text((*f).dm, c"levelId".as_ptr().cast_mut()),
+
+                // This local polygon was just normalized and is not attached to any tree.
+                let Some(outline) = json::Owned::take_root(poly) else {
+                    return;
+                };
+                let r = RoofSurface {
                     a,
                     b,
-                    u,
-                    h,
+                    normal: u,
+                    base: h,
                     pitch,
-                    poly,
-                );
+                }
+                .plane(
+                    PlanRef::from_raw((*f).settings),
+                    PlanRef::from_raw((*f).dm).text(c"levelId"),
+                    outline,
+                )
+                .into_raw();
                 setstr(
                     r,
                     c"material".as_ptr().cast_mut(),
@@ -4164,7 +3979,9 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             if (*paint as i32) != 0 {
                 paint
             } else {
-                roof_cover(s, num(o, c"pitch".as_ptr().cast_mut()))
+                roof_cover(PlanRef::from_raw(s), PlanRef::from_raw(o).num(c"pitch"))
+                    .as_ptr()
+                    .cast_mut()
             },
         );
     }
@@ -5493,16 +5310,16 @@ unsafe fn manual_plane(a: V, b: V, q: V) -> *mut Json {
     }
     let p: *mut Json = plan();
     let s: *mut Json = settings(p);
-    let ring: *mut Json = node(ARRAY);
-    let over: f64 = plane_overhang();
-    let pitch: f64 = plane_pitch();
-    push(ring, point(sub(a, mul(u, over))));
-    push(ring, point(sub(b, mul(u, over))));
-    push(ring, point(add(b, mul(u, h))));
-    push(ring, point(add(a, mul(u, h))));
-    if !normalize_outline(ring) {
-        drop(ring);
-        return null_mut::<Json>();
+    let over = plane_overhang();
+    let pitch = plane_pitch();
+    let mut ring = owned_ring([
+        sub(a, mul(u, over)),
+        sub(b, mul(u, over)),
+        add(b, mul(u, h)),
+        add(a, mul(u, h)),
+    ]);
+    if !normalize_ring(ring.edit()) {
+        return null_mut();
     }
     let l: *mut Json = floor_data();
     let mut z: f64 = num(l, c"elevation".as_ptr().cast_mut())
@@ -5530,10 +5347,17 @@ unsafe fn manual_plane(a: V, b: V, q: V) -> *mut Json {
     if !under.is_null() {
         z = roof_z(under, a);
     }
-    let o: *mut Json = roof_data(s, level_id(), a, b, u, z, pitch, ring);
-    let r: *mut Json = create(p, c"roofPlanes".as_ptr().cast_mut(), level_id());
-    merge_fields(r, o);
-    drop(o);
+
+    let plane = RoofSurface {
+        a,
+        b,
+        normal: u,
+        base: z,
+        pitch,
+    }
+    .plane(PlanRef::from_raw(s), PlanRef::from_raw(l).id(), ring);
+    let r = create(p, c"roofPlanes".as_ptr().cast_mut(), level_id());
+    PlanEdit::from_raw(r).merge(plane);
     setbool(r, c"auto".as_ptr().cast_mut(), false);
     return r;
 }
@@ -7215,6 +7039,58 @@ pub unsafe extern "C" fn roof_covered(p: *mut Json, index: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_plane_keys_keep_byte_limits_stage_and_collision_suffixes() {
+        let mut planes = json::Owned::empty_array();
+        let name = std::ffi::CString::new(format!("{}éfinish", "a".repeat(459))).unwrap();
+        let edge = RoofEdge {
+            a: v(0., -3.),
+            b: v(7., -5.),
+            ..RoofEdge::default()
+        };
+        let key = plane_id(planes.view(), c"L", &name, edge, 1);
+        assert_eq!(key.to_str().unwrap(), format!("rf_{}_u1", "a".repeat(459)));
+        planes.edit().append_object().set_text(c"id", &key);
+        for suffix in [2, 3] {
+            let id = plane_id(planes.view(), c"L", &name, edge, 1);
+            assert_eq!(
+                id.to_str().unwrap(),
+                format!("{}_{suffix}", key.to_str().unwrap())
+            );
+            planes.edit().append_object().set_text(c"id", &id);
+        }
+        assert_eq!(
+            plane_id(planes.view(), c"L", c"", edge, 0).as_c_str(),
+            c"rf_L_4_-4"
+        );
+        assert_eq!(roof_cover(PlanRef::empty(), 1.99), c"roof-membrane-white");
+        assert_eq!(roof_cover(PlanRef::empty(), 2.), c"roof-shingle-charcoal");
+    }
+
+    #[test]
+    fn incomplete_solver_input_leaves_the_output_unmodified() {
+        let draft = Draft {
+            drawing: PlanRef::empty(),
+            level: PlanRef::empty(),
+            edges: vec![],
+            sources: vec![],
+        };
+        let mut planes = json::Owned::empty_array();
+        let mut q = [v(0., 0.), v(10., 0.), v(0., 10.)];
+        let invalid = RoofFace {
+            edge: -1,
+            normal: v(0., 1.),
+            pitch: 6.,
+            offset: 0.,
+            start: 0.,
+            stage: 0,
+        };
+        assert!(!draft.make_face(&mut planes.edit(), invalid, &mut q));
+        assert!(!draft.flat_region(&mut planes.edit()));
+        assert_eq!(planes.view().count(), 0);
+        assert!(edge_offset(&q, &[0., 0.]).is_none());
+    }
 
     #[test]
     fn roof_picking_prefers_closer_corners_and_never_overwrites_on_a_miss() {

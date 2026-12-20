@@ -2207,6 +2207,16 @@ pub(crate) fn bounded_label(parts: &[&std::ffi::CStr], max_bytes: usize) -> std:
     std::ffi::CString::new(bytes).unwrap_or_default()
 }
 
+// Keep the byte limits used by older drawings and drop a partial UTF-8
+// character at the cut, preserving the separator and suffix that follow it.
+pub(crate) fn utf8_prefix(value: &std::ffi::CStr, bytes: usize) -> String {
+    let data = value.to_bytes();
+    data[..bytes.min(data.len())]
+        .utf8_chunks()
+        .map(|c| c.valid())
+        .collect()
+}
+
 /// Decode using Windows' replacement behavior, including for incomplete tails.
 pub(crate) fn windows_units(text: &std::ffi::CStr) -> impl Iterator<Item = u16> + '_ {
     text.to_bytes().utf8_chunks().flat_map(|chunk| {

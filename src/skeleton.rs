@@ -591,11 +591,14 @@ fn inward_speed(pitch: f64) -> f64 {
 }
 
 /* Safe core of `roof_skeleton`: `emit` gets each face and its ring. */
-fn skeleton_faces(edges: &[RoofEdge], emit: &mut dyn FnMut(RoofFace, &mut [V]) -> bool) -> bool {
-    let count0 = edges.len() as i32;
-    if count0 < 3 || count0 > ROOF_EDGES {
+pub(crate) fn skeleton_faces(
+    edges: &[RoofEdge],
+    emit: &mut dyn FnMut(RoofFace, &mut [V]) -> bool,
+) -> bool {
+    if !(3..=ROOF_EDGES as usize).contains(&edges.len()) {
         return false;
     }
+    let count0 = edges.len() as i32;
     let mut w = Wave {
         fronts: Vec::new(),
         trace: Vec::with_capacity(TRACE_SLOTS),
@@ -634,8 +637,8 @@ fn skeleton_faces(edges: &[RoofEdge], emit: &mut dyn FnMut(RoofFace, &mut [V]) -
             ..Default::default()
         });
     }
-    let mut order: [i32; 512] = [0; 512];
-    let mut used: [bool; 512] = [false; 512];
+    let mut order = [0; ROOF_EDGES as usize];
+    let mut used = [false; ROOF_EDGES as usize];
     let mut wanted: f64 = 0.0f64;
     let mut area: f64 = 0.0f64;
     let mut i: i32 = 0;
@@ -728,6 +731,10 @@ fn skeleton_faces(edges: &[RoofEdge], emit: &mut dyn FnMut(RoofFace, &mut [V]) -
     ok && wanted > 0.0f64 && fabs(area - wanted) <= fmax(1.0f64, wanted * 0.005f64)
 }
 
+/// # Safety
+/// Supply a readable array of edges until the first callback. The callback
+/// must accept the given context and borrow the ring only for that call.
+/// It may start another solve or release the original edge array.
 #[no_mangle]
 pub unsafe extern "C" fn roof_skeleton(
     edges: *mut RoofEdge,
@@ -738,13 +745,14 @@ pub unsafe extern "C" fn roof_skeleton(
     if edges.is_null() || count0 < 3 || count0 > ROOF_EDGES {
         return false;
     }
-    // SAFETY: the caller passes `count0` readable edges at `edges`, and the
-    // slice is only read while this call runs.
-    let edges = std::slice::from_raw_parts(edges, count0 as usize);
+
     let Some(emit_fn) = emit else {
         return false;
     };
-    skeleton_faces(edges, &mut |face, ring: &mut [V]| {
+    // Finish borrowing caller memory before a callback can replace or
+    // free that array. Only the geometric fields of each edge are used.
+    let input = unsafe { std::slice::from_raw_parts(edges, count0 as usize) }.to_vec();
+    skeleton_faces(&input, &mut |face, ring| {
         // SAFETY: `ring` is a live buffer of `ring.len()` points for the
         // duration of the call, and `ctx` is forwarded unchanged.
         unsafe { emit_fn(ctx, face, ring.as_mut_ptr(), ring.len() as i32) }
@@ -841,6 +849,53 @@ mod tests {
         assert!(!q.is_null() && n >= 3);
         *(ctx as *mut i32) += 1;
         true
+    }
+
+    #[test]
+    fn native_callback_may_retire_input_and_solve_again() {
+        struct State {
+            edges: Vec<RoofEdge>,
+            outer: usize,
+            inner: i32,
+        }
+        unsafe extern "C" fn replace_edges(
+            ctx: *mut c_void,
+            _: RoofFace,
+            _: *mut V,
+            _: i32,
+        ) -> bool {
+            // SAFETY: the outer solve owns this state for the test. The
+            // nested solve uses only the separate integer as its context.
+            let state = unsafe { &mut *ctx.cast::<State>() };
+            state.outer += 1;
+            if state.outer == 1 {
+                state.edges = ring(&[(0., 0.), (30., 0.), (15., 16.)], 8.);
+                return unsafe {
+                    roof_skeleton(
+                        state.edges.as_mut_ptr(),
+                        3,
+                        Some(count_face),
+                        (&raw mut state.inner).cast(),
+                    )
+                };
+            }
+            true
+        }
+        let mut state = State {
+            edges: ring(&[(0., 0.), (10., 0.), (10., 10.), (0., 10.)], 6.),
+            outer: 0,
+            inner: 0,
+        };
+        let ok = unsafe {
+            roof_skeleton(
+                state.edges.as_mut_ptr(),
+                4,
+                Some(replace_edges),
+                (&raw mut state).cast(),
+            )
+        };
+        assert!(ok);
+        assert_eq!((state.outer, state.inner), (4, 3));
     }
 
     #[test]

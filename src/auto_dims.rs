@@ -483,20 +483,10 @@ pub unsafe extern "C" fn room_span_dim(
     .map_or(null_mut(), json::Owned::into_raw)
 }
 
-// Keep the byte limits used by older drawings and drop a partial UTF-8
-// character at the cut, preserving the separator and suffix that follow it.
-fn prefix(value: &CStr, bytes: usize) -> String {
-    let data = value.to_bytes();
-    data[..bytes.min(data.len())]
-        .utf8_chunks()
-        .map(|c| c.valid())
-        .collect()
-}
-
 fn room_key(level: &CStr, label: V) -> CString {
     let key = format!(
         "auto:{}:{:.0},{:.0}",
-        prefix(level, 200),
+        utf8_prefix(level, 200),
         floor(label.x + 0.5),
         floor(label.y + 0.5)
     );
@@ -724,7 +714,7 @@ fn locate_style(rooms: bool) -> &'static CStr {
 fn signature(p: PlanRef<'_>, level: &CStr, rooms: bool) -> (CString, CString) {
     let key = format!(
         "{}:{}",
-        prefix(level, 240),
+        utf8_prefix(level, 240),
         if rooms { "room" } else { "ext" }
     );
     let mut h = 0;
@@ -990,7 +980,7 @@ pub(crate) fn refresh_automatic(lib: PlanRef<'_>, plan: &mut PlanEdit<'_>) {
         .collect();
     let prefixes: Vec<_> = levels
         .iter()
-        .map(|s| format!("{}:", prefix(s, 240)))
+        .map(|s| format!("{}:", utf8_prefix(s, 240)))
         .collect();
     let mut stamps = plan.field(c"settings").into_field(c"autoDimSig");
     for i in (0..stamps.view().count()).rev() {
