@@ -1,6 +1,8 @@
 use crate::*;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::ffi::{CStr, CString};
+use std::rc::Rc;
 /// Whether `key` names an entry of a `key=Label|key|...` option list.
 fn option_listed(options: &[u8], key: &[u8]) -> bool {
     if key.is_empty() {
@@ -2652,14 +2654,6 @@ pub(crate) fn texture_settings(work: PlanRef<'_>) -> Vec<Setting> {
     fields
 }
 
-#[derive(Default)]
-struct FinishEdit<'a> {
-    pub work: *mut Json,
-    pub textures: *mut Json,
-    pub data: *mut Json,
-    pub catalog: Option<&'a mut Option<json::Owned>>,
-    pub saved: bool,
-}
 fn pending_picture(work: PlanEdit<'_>) -> PlanRef<'_> {
     let photo = work.view().property(c"_edit.photo");
     if photo.is_null() || picture_id(work.view()) != Some(photo.id()) {
@@ -2691,755 +2685,687 @@ fn save_pending_picture(mut data: PlanEdit<'_>, mut work: PlanEdit<'_>) -> bool 
     }
 }
 
-unsafe fn texture_name(image0: *mut Json) {
-    let mut buf: [u16; 1024] = [0; 1024];
-    write_wide(&mut buf, PlanRef::from_raw(image0).text(c"name"));
-    let ext: *mut u16 = wcsrchr(&raw mut buf as *mut u16, 46u16);
-    if !ext.is_null() {
-        (*ext) = 0u16;
-    }
-    let mut out: *mut u16 = &raw mut buf as *mut u16;
-    {
-        let mut s: *mut u16 = &raw mut buf as *mut u16;
-        'cycle1: while (*s) != 0 {
-            {
-                let separator: bool =
-                    (*s as i32) == (95u16 as i32) || (*s as i32) == (45u16 as i32);
-                if (separator as i32) != 0
-                    && (out == (&raw mut buf as *mut u16)
-                        || (*out.offset(-1i32 as isize) as i32) == (32u16 as i32))
-                {
-                    {
-                        s = s.add(1);
-                        continue 'cycle1;
-                    }
-                }
-                (*{
-                    let place = &raw mut out;
-                    let old = *place;
-                    *place = (*place).add(1);
-                    old
-                }) = (if (separator as i32) != 0 {
-                    (32u16 as i32)
-                } else {
-                    (*s as i32)
-                }) as u16;
+fn texture_name(file: &CStr) -> CString {
+    let mut buf = [0; 1024];
+    write_wide(&mut buf, file);
+    let units = wide_content(&buf);
+    let end = units
+        .iter()
+        .rposition(|&ch| ch == 46)
+        .unwrap_or(units.len());
+    let mut name = Vec::with_capacity(end);
+    for &ch in &units[..end] {
+        if ch == 95 || ch == 45 {
+            if !name.is_empty() && name.last() != Some(&32) {
+                name.push(32);
             }
-            s = s.add(1);
-        }
-    }
-    (*out) = 0u16;
-    let mut start: *mut u16 = &raw mut buf as *mut u16;
-    while (*start as i32) != 0 && iswctype(*start, 8u16) != 0 {
-        start = start.add(1);
-    }
-    while out > start && iswctype(*out.offset(-1i32 as isize), 8u16) != 0 {
-        (*{
-            let place = &raw mut out;
-            *place = (*place).sub(1);
-            *place
-        }) = 0u16;
-    }
-    if (*start) != 0 {
-        CharUpperBuffW(start, 1u32);
-    }
-    let mut name: [i8; 4096] = [0; 4096];
-    if ((*start) == 0
-        || WideCharToMultiByte(
-            65001u32,
-            0u32,
-            start,
-            -1i32,
-            &raw mut name as *mut i8,
-            (size_of::<[i8; 4096]>() as i32),
-            null_mut::<i8>(),
-            null_mut::<i32>(),
-        ) == 0)
-    {
-        strcpy(
-            &raw mut name as *mut i8,
-            c"Imported Texture".as_ptr().cast_mut(),
-        );
-    }
-    setstr(
-        image0,
-        c"name".as_ptr().cast_mut(),
-        &raw mut name as *mut i8,
-    );
-}
-
-unsafe fn browse_finish(ctx: &mut FinishEdit<'_>) -> bool {
-    let path: *mut u16 = select_path(false, wide_ptr!("png"), picture_filter());
-    if path.is_null() {
-        return false;
-    }
-    let asset: *mut Json = node(OBJECT);
-    let mut rgb: u32 = 0;
-    let imported: bool = import_picture(path, asset, 1024, &raw mut rgb);
-    free(path as *mut c_void);
-    if !imported {
-        drop(asset);
-        notice(wide_ptr!(
-            "Could not read this image. Choose a supported image under 64 MiB and 100 megapixels."
-        ));
-        return false;
-    }
-    texture_name(asset);
-    fresh_id(PlanEdit::from_raw(asset), c"tx");
-    let work: *mut Json = (*ctx).work;
-    let edit: *mut Json = get(work, c"_edit".as_ptr().cast_mut());
-    let old: *mut Json = get(edit, c"photo".as_ptr().cast_mut());
-    let rows: *mut Json = (*ctx).textures;
-    let mut key: [i8; 256] = [0; 256];
-    let mut hex: [i8; 16] = [0; 16];
-    if !old.is_null() {
-        snprintf(
-            &raw mut key as *mut i8,
-            size_of::<[i8; 256]>(),
-            c"asset:%s".as_ptr().cast_mut(),
-            id(old),
-        );
-        {
-            let mut i: i32 = count(rows) - 1;
-            while i >= 0 {
-                if is(
-                    at(rows, i),
-                    c"id".as_ptr().cast_mut(),
-                    &raw mut key as *mut i8,
-                ) {
-                    remove_at(rows, i);
-                }
-                i -= 1;
-            }
-        }
-    }
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 256]>(),
-        c"asset:%s".as_ptr().cast_mut(),
-        id(asset),
-    );
-    snprintf(
-        &raw mut hex as *mut i8,
-        size_of::<[i8; 16]>(),
-        c"#%06x".as_ptr().cast_mut(),
-        rgb,
-    );
-    let name: *mut i8 = text(asset, c"name".as_ptr().cast_mut());
-    setstr(
-        list_row(rows, name, null_mut::<i8>()),
-        c"id".as_ptr().cast_mut(),
-        &raw mut key as *mut i8,
-    );
-    if (is(
-        work,
-        c"name".as_ptr().cast_mut(),
-        c"Custom Material".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            work,
-            c"name".as_ptr().cast_mut(),
-            c"New Material".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (!old.is_null()
-            && (is(
-                work,
-                c"name".as_ptr().cast_mut(),
-                text(old, c"name".as_ptr().cast_mut()),
-            ) as i32)
-                != 0)
-    {
-        setstr(work, c"name".as_ptr().cast_mut(), name);
-    }
-    put(edit, c"photo".as_ptr().cast_mut(), asset);
-    setstr(
-        work,
-        c"texture".as_ptr().cast_mut(),
-        &raw mut key as *mut i8,
-    );
-    unset(work, c"textureParams".as_ptr().cast_mut());
-    setstr(work, c"color".as_ptr().cast_mut(), &raw mut hex as *mut i8);
-    setstr(
-        work,
-        c"imageColor".as_ptr().cast_mut(),
-        &raw mut hex as *mut i8,
-    );
-    if !flag(edit, c"blend".as_ptr().cast_mut()) || get(work, c"tint".as_ptr().cast_mut()).is_null()
-    {
-        setstr(
-            work,
-            c"tint".as_ptr().cast_mut(),
-            c"#ffffff".as_ptr().cast_mut(),
-        );
-    }
-    if get(work, c"bump".as_ptr().cast_mut()).is_null() {
-        setnum(work, c"bump".as_ptr().cast_mut(), 0.3f64);
-    }
-    let tile: V = v(
-        48.0f64,
-        clamp(
-            round(
-                (4800.0f64 * num(asset, c"height".as_ptr().cast_mut()))
-                    / fmax(1.0f64, num(asset, c"width".as_ptr().cast_mut())),
-            ) / 100.0f64,
-            0.1f64,
-            100000.0f64,
-        ),
-    );
-    pair_value(tile, PlanEdit::from_raw(work), c"tile");
-    setnum(asset, c"width".as_ptr().cast_mut(), tile.x);
-    setnum(asset, c"height".as_ptr().cast_mut(), tile.y);
-    setbool(edit, c"touched".as_ptr().cast_mut(), true);
-    unsafe {
-        update_finish_fields(
-            PlanRef::from_raw(scene_library().data),
-            PlanEdit::from_raw(work),
-        )
-    };
-    return true;
-}
-
-unsafe fn clean_finish_draft(work: *mut Json) {
-    unset(work, c"_edit".as_ptr().cast_mut());
-    if strncmp(
-        text(work, c"texture".as_ptr().cast_mut()),
-        c"asset:".as_ptr().cast_mut(),
-        6usize,
-    ) != 0
-    {
-        unset(work, c"imageColor".as_ptr().cast_mut());
-    }
-    trim_field(work, c"name".as_ptr().cast_mut());
-    trim_field(work, c"category".as_ptr().cast_mut());
-    sanitize_material(PlanEdit::from_raw(work));
-}
-
-unsafe extern "C" fn finish_action(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    // SAFETY: the synchronous inspector prevents recursive edit
-    // callbacks, and this context is private to edit_finish.
-    let e = unsafe { &mut *context.cast::<FinishEdit<'_>>() };
-    if flag(changes, c"_browse".as_ptr().cast_mut()) {
-        if browse_finish(e) {
-            SetDlgItemTextW(
-                h,
-                13,
-                wide_ptr!("Choose OK to keep this image with the material."),
-            );
-        }
-    } else if flag(changes, c"_library".as_ptr().cast_mut()) {
-        let photo = pending_picture(PlanEdit::from_raw(e.work));
-        let Some(mut draft) = PlanRef::from_raw(e.work).duplicate() else {
-            return;
-        };
-        clean_finish_draft(draft.as_mut_ptr());
-        let Some(mut next) = catalog_copy(e.catalog.as_deref().and_then(Option::as_ref)) else {
-            return;
-        };
-        let before = next.view().field(c"customMaterials").count();
-        let category = draft.view().text(c"category");
-        let folder = if category.is_empty() {
-            c"My materials"
         } else {
-            category
-        };
-        let mut ok = FinishChange::to_catalog(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(app().catalog.get()),
-            next.view(),
-            PlanRef::from_raw(e.data),
-            draft.view(),
-            folder,
-            photo,
-        )
-        .is_some_and(|job| job.apply(next.edit()));
-        let added = next.view().field(c"customMaterials").count() != before;
-        if ok && added {
-            if let Some(staged) = e.catalog.as_deref_mut() {
-                *staged = Some(next);
-            } else {
-                ok = commit_catalog(next);
-                e.saved |= ok;
-            }
+            name.push(ch);
         }
-        SetDlgItemTextW(
-            h,
-            13,
-            if !ok {
-                wide_ptr!("Could not save this material. Check the catalog folder and size limit.")
-            } else {
-                (if !added {
-                    wide_ptr!("This material is already in your User Catalog.")
-                } else {
-                    (if e.catalog.is_some() {
-                        wide_ptr!("Click OK in Plan Materials to keep this catalog entry.")
-                    } else {
-                        wide_ptr!("Added to the User Catalog.")
-                    })
-                })
-            },
-        );
+    }
+    let Some(start) = name.iter().position(|&ch| !wide_space(ch)) else {
+        return c"Imported Texture".to_owned();
+    };
+    let end = name
+        .iter()
+        .rposition(|&ch| !wide_space(ch))
+        .unwrap_or(start);
+    // Match the editor's first-character case conversion, including when
+    // the rest of the name contains a surrogate pair or a second dot.
+    upper_wide(&mut name[start..=start]);
+    CString::new(String::from_utf16_lossy(&name[start..=end])).unwrap_or_default()
+}
+
+struct FinishImage {
+    asset: json::Owned,
+    rgb: u32,
+}
+
+impl FinishImage {
+    /// # Safety
+    /// Open the native file picker only on the live editor thread. Keep
+    /// all material and choice list borrows outside this nested dialog.
+    unsafe fn choose() -> Option<Self> {
+        let _busy = EditorGuard::enter();
+        let path = unsafe { choose_file(&[], false, "png", PICTURE_FILTER) }?;
+        let Some((mut asset, rgb)) = picture_from_file(&path, 1024, true) else {
+            unsafe {
+                notice(wide_ptr!("Could not read this image. Choose a supported image under 64 MiB and 100 megapixels."))
+            };
+            return None;
+        };
+        let name = texture_name(asset.view().text(c"name"));
+        asset.edit().set_text(c"name", &name);
+        fresh_id(asset.edit(), c"tx");
+        Some(Self { asset, rgb })
+    }
+
+    fn apply(
+        mut self,
+        library: PlanRef<'_>,
+        mut work: PlanEdit<'_>,
+        choices: &InspectorChoices,
+    ) -> bool {
+        let previous = work.view().property(c"_edit.photo");
+        let remove = (!previous.is_null()).then(|| bounded_label(&[c"asset:", previous.id()], 255));
+        let asset = self.asset.view();
+        let key = bounded_label(&[c"asset:", asset.id()], 255);
+        let name = asset.text(c"name");
+        if !choices.replace_choice(remove.as_deref(), &key, name) {
+            return false;
+        }
+        let current = work.view().text(c"name");
+        if current == c"Custom Material"
+            || current == c"New Material"
+            || (!previous.is_null() && current == previous.text(c"name"))
+        {
+            work.set_text(c"name", name);
+        }
+        let height = (4800. * asset.num(c"height") / asset.num(c"width").max(1.)).round() / 100.;
+        let tile = v(48., height.clamp(0.1, 100000.));
+        self.asset.edit().set_number(c"width", tile.x);
+        self.asset.edit().set_number(c"height", tile.y);
+        work.field(c"_edit").replace(c"photo", self.asset);
+        work.set_text(c"texture", &key);
+        work.unset(c"textureParams");
+        let color = CString::new(format!("#{:06x}", self.rgb)).unwrap_or_default();
+        work.set_text(c"color", &color);
+        work.set_text(c"imageColor", &color);
+        if !work.view().field(c"_edit").flag(c"blend") || !work.view().has(c"tint") {
+            work.set_text(c"tint", c"#ffffff");
+        }
+        if !work.view().has(c"bump") {
+            work.set_number(c"bump", 0.3);
+        }
+        pair_value(tile, work.reborrow(), c"tile");
+        work.field(c"_edit").set_flag(c"touched", true);
+        update_finish_fields(library, work);
+        true
     }
 }
 
+fn start_finish(library: PlanRef<'_>, mut work: PlanEdit<'_>) {
+    let input = work.view();
+    let touched = !input.is(c"name", c"Custom Material")
+        || !input.text(c"basedOn").is_empty()
+        || !input.is(c"color", c"#c8c4bc");
+    let tint = input.text(c"tint").to_bytes();
+    let blend = !tint.is_empty() && !tint.eq_ignore_ascii_case(b"#ffffff");
+    work.replace_object(c"_edit");
+    let mut edit = work.field(c"_edit");
+    edit.set_flag(c"touched", touched);
+    edit.set_flag(c"blend", blend);
+    edit.set_flag(c"retain", true);
+    edit.set_flag(c"retainPattern", true);
+    update_finish_fields(library, work);
+}
+
+fn clean_finish_draft(mut work: PlanEdit<'_>) {
+    work.unset(c"_edit");
+    if picture_id(work.view()).is_none() {
+        work.unset(c"imageColor");
+    }
+    for field in [c"name", c"category"] {
+        let current = work.view().field(field);
+        if current.kind() == STRING {
+            let trimmed = trimmed_name(current.as_text());
+            work.set_text(field, &trimmed);
+        }
+    }
+    sanitize_material(work);
+}
+
+fn finish_fields(textures: &InspectorChoices, user: bool) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    fields.add(wide_str!("General"), c"name", wide_str!("Name"), LABEL);
+    fields.add(
+        wide_str!("General"),
+        c"category",
+        wide_str!("Category"),
+        LABEL,
+    );
+    fields.add(
+        wide_str!("General"),
+        c"color",
+        wide_str!("Main color"),
+        HEX_COLOR,
+    );
+    fields.add(
+        wide_str!("General"),
+        c"accent",
+        wide_str!("Accent or joint color"),
+        HEX_COLOR,
+    );
+    fields.add(
+        wide_str!("General"),
+        c"_edit.blend",
+        wide_str!("Blend with texture"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("General"),
+            c"tint",
+            wide_str!("Texture tint"),
+            HEX_COLOR,
+        )
+        .options(c"#ffffff");
+    fields
+        .add(
+            wide_str!("General"),
+            c"materialClass",
+            wide_str!("Material class"),
+            CHOICE,
+        )
+        .options(MATERIAL_CLASSES);
+    fields.add(
+        wide_str!("General"),
+        c"doubleSided",
+        wide_str!("Show both sides"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Texture"),
+            c"texture",
+            wide_str!("Texture"),
+            CHOICE,
+        )
+        .shared_items(textures);
+    fields
+        .add(
+            wide_str!("Texture"),
+            c"_edit.width",
+            wide_str!("Repeat width"),
+            POSITIVE,
+        )
+        .range(48.0, 0.1, 100000.0);
+    fields
+        .add(
+            wide_str!("Texture"),
+            c"_edit.height",
+            wide_str!("Repeat height"),
+            POSITIVE,
+        )
+        .range(48.0, 0.1, 100000.0);
+    fields
+        .add(
+            wide_str!("Texture"),
+            c"_edit.retain",
+            wide_str!("Retain aspect ratio"),
+            CHECK_BOX,
+        )
+        .initial(1.0);
+    fields.add(
+        wide_str!("Texture"),
+        c"patternSync",
+        wide_str!("Sync pattern and texture"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Texture"),
+            c"_edit.x",
+            wide_str!("Horizontal offset"),
+            DISTANCE,
+        )
+        .range(0.0, -100000.0, 100000.0);
+    fields
+        .add(
+            wide_str!("Texture"),
+            c"_edit.y",
+            wide_str!("Vertical offset"),
+            DISTANCE,
+        )
+        .range(0.0, -100000.0, 100000.0);
+    fields
+        .add(
+            wide_str!("Texture"),
+            c"angle",
+            wide_str!("Angle (degrees)"),
+            REAL_VALUE,
+        )
+        .range(0.0, -360., 360.0);
+    fields
+        .add(
+            wide_str!("Texture"),
+            c"bump",
+            wide_str!("Relief"),
+            REAL_VALUE,
+        )
+        .range(0.0, 0.0, 10.0);
+    fields
+        .add(
+            wide_str!("Finish"),
+            c"roughness",
+            wide_str!("Roughness"),
+            REAL_VALUE,
+        )
+        .range(0.8, 0.0, 1.0);
+    fields
+        .add(
+            wide_str!("Finish"),
+            c"metalness",
+            wide_str!("Metallic"),
+            REAL_VALUE,
+        )
+        .range(0.0, 0.0, 1.0);
+    fields
+        .add(
+            wide_str!("Finish"),
+            c"opacity",
+            wide_str!("Opacity"),
+            REAL_VALUE,
+        )
+        .range(1.0, 0.02, 1.0);
+    fields
+        .add(
+            wide_str!("Finish"),
+            c"transmission",
+            wide_str!("Light transmission"),
+            REAL_VALUE,
+        )
+        .range(0.0, 0.0, 1.0);
+    fields.add(
+        wide_str!("Finish"),
+        c"emissive",
+        wide_str!("Emitted light color"),
+        HEX_COLOR,
+    );
+    fields
+        .add(wide_str!("Finish"), c"glow", wide_str!("Glow"), REAL_VALUE)
+        .range(0.0, 0.0, 100.0);
+    fields
+        .add(
+            wide_str!("Pattern"),
+            c"_edit.automatic",
+            wide_str!("Follow texture layout"),
+            CHECK_BOX,
+        )
+        .initial(1.0);
+    fields
+        .add(
+            wide_str!("Pattern"),
+            c"_edit.pattern.type",
+            wide_str!("Line pattern"),
+            CHOICE,
+        )
+        .options(MATERIAL_PATTERNS);
+    fields
+        .add(
+            wide_str!("Pattern"),
+            c"_edit.pattern.width",
+            wide_str!("Width"),
+            POSITIVE,
+        )
+        .range(12.0, 0.05, 10000.0);
+    fields
+        .add(
+            wide_str!("Pattern"),
+            c"_edit.pattern.height",
+            wide_str!("Height"),
+            POSITIVE,
+        )
+        .range(12.0, 0.05, 10000.0);
+    fields
+        .add(
+            wide_str!("Pattern"),
+            c"_edit.retainPattern",
+            wide_str!("Retain aspect ratio"),
+            CHECK_BOX,
+        )
+        .initial(1.0);
+    fields
+        .add(
+            wide_str!("Pattern"),
+            c"_edit.pattern.rowOffset",
+            wide_str!("Row offset (fraction)"),
+            REAL_VALUE,
+        )
+        .range(0.5, 0.0, 1.0);
+    fields
+        .add(
+            wide_str!("Pattern"),
+            c"_edit.pattern.angle",
+            wide_str!("Angle (degrees)"),
+            REAL_VALUE,
+        )
+        .range(0.0, -360., 360.0);
+    fields
+        .add(
+            wide_str!("Pattern"),
+            c"_edit.patternX",
+            wide_str!("Horizontal offset"),
+            DISTANCE,
+        )
+        .range(0.0, -100000.0, 100000.0);
+    fields
+        .add(
+            wide_str!("Pattern"),
+            c"_edit.patternY",
+            wide_str!("Vertical offset"),
+            DISTANCE,
+        )
+        .range(0.0, -100000.0, 100000.0);
+    fields
+        .add(
+            wide_str!("Pattern lines"),
+            c"_edit.pattern.lineColor",
+            wide_str!("Line color"),
+            HEX_COLOR,
+        )
+        .options(c"#000000");
+    fields
+        .add(
+            wide_str!("Pattern lines"),
+            c"_edit.pattern.lineWeight",
+            wide_str!("Line weight"),
+            REAL_VALUE,
+        )
+        .range(1.0, 0.25, 20.0);
+    fields
+        .add(
+            wide_str!("Pattern lines"),
+            c"_edit.pattern.shading",
+            wide_str!("Shading (%)"),
+            REAL_VALUE,
+        )
+        .range(50.0, 0.0, 100.0);
+    fields.add(
+        wide_str!("Pattern lines"),
+        c"patternSync",
+        wide_str!("Sync pattern and texture"),
+        CHECK_BOX,
+    );
+    fields
+        .add(
+            wide_str!("Image"),
+            c"_browse",
+            wide_str!("Texture image"),
+            ACTION_FIELD,
+        )
+        .options(c"Browse...");
+    fields.add(
+        wide_str!("Image"),
+        c"_edit.useImage",
+        wide_str!("Restore image color"),
+        CHECK_BOX,
+    );
+    if !user {
+        fields
+            .add(
+                wide_str!("Image"),
+                c"_library",
+                wide_str!("User Catalog"),
+                ACTION_FIELD,
+            )
+            .options(c"Add to Library");
+    }
+    fields
+}
+
+struct FinishRevision {
+    drawing: PropertyMark,
+    catalog: ProfileRevision,
+}
+
+impl FinishRevision {
+    unsafe fn capture() -> Option<Self> {
+        // SAFETY: snapshot both live roots on the editor thread. Neither
+        // the drawing nor a catalog entry is borrowed by the result.
+        Some(Self {
+            drawing: unsafe { PropertyMark::capture() }?,
+            catalog: ProfileRevision::capture(ProfileFile::Materials, unsafe {
+                PlanRef::from_raw(app().catalog.get())
+            }),
+        })
+    }
+
+    unsafe fn current(&self) -> bool {
+        unsafe { self.drawing.current() && self.catalog.current() }
+    }
+}
+
+/// The inspector's target and texture list keep the same roots while
+/// Windows dispatches messages. No draft or list borrow crosses a dialog.
+struct FinishDialog {
+    work: RefCell<json::Owned>,
+    textures: InspectorChoices,
+    revision: RefCell<FinishRevision>,
+    // Plan Materials has a private working copy. Share neither its
+    // pointers nor its mutable reference with a nested inspector.
+    source: Option<json::Owned>,
+    staged: RefCell<Option<json::Owned>>,
+    saved: Cell<bool>,
+    user: bool,
+}
+
+impl FinishDialog {
+    unsafe fn current(&self) -> bool {
+        self.revision
+            .try_borrow()
+            .is_ok_and(|revision| unsafe { revision.current() })
+    }
+
+    unsafe fn add(&self) -> Option<&'static [u16]> {
+        if self.user || !unsafe { self.current() } {
+            return None;
+        }
+        let mut next = unsafe { catalog_copy(self.staged.try_borrow().ok()?.as_ref()) }?;
+        let before = next.view().field(c"customMaterials").count();
+        let change = {
+            let mut work = self.work.try_borrow_mut().ok()?;
+            // Keep the photograph separate from the saved definition.
+            let mut draft = work.view().duplicate()?;
+            clean_finish_draft(draft.edit());
+            let photo = pending_picture(work.edit());
+            let category = draft.view().text(c"category");
+            let folder = if category.is_empty() {
+                c"My materials"
+            } else {
+                category
+            };
+            // SAFETY: source trees are read only while preparing an owned
+            // transfer. No borrow into them survives a catalog replacement.
+            unsafe {
+                with_finish_sources(|sources| {
+                    let source = self
+                        .source
+                        .as_ref()
+                        .map_or(sources.drawing, json::Owned::view);
+                    FinishChange::to_catalog(
+                        sources.library,
+                        sources.catalog,
+                        next.view(),
+                        source,
+                        draft.view(),
+                        folder,
+                        photo,
+                    )
+                })
+            }?
+        };
+        if !change.apply(next.edit()) {
+            return None;
+        }
+        if next.view().field(c"customMaterials").count() == before {
+            return Some(wide_str!("This material is already in your User Catalog."));
+        }
+        if self.source.is_some() {
+            self.staged.replace(Some(next));
+            return Some(wide_str!(
+                "Click OK in Plan Materials to keep this catalog entry."
+            ));
+        }
+        if !unsafe { commit_catalog(next) } {
+            return None;
+        }
+        self.saved.set(true);
+        self.revision.borrow_mut().catalog =
+            ProfileRevision::capture(ProfileFile::Materials, unsafe {
+                PlanRef::from_raw(app().catalog.get())
+            });
+        Some(wide_str!("Added to the User Catalog."))
+    }
+}
+
+unsafe extern "C" fn finish_action(h: *mut c_void, changes: *mut Json, token: *mut c_void) {
+    let Some(state) = InspectorContext::<FinishDialog>::lookup(token) else {
+        return;
+    };
+    let Some(ui) = InspectorUpdate::for_edit(h, changes, token) else {
+        return;
+    };
+    let Some((browse, add)) = ui.edit(|changes| {
+        let edits = changes.view();
+        (edits.flag(c"_browse"), edits.flag(c"_library"))
+    }) else {
+        return;
+    };
+    if browse {
+        // SAFETY: this registered callback is running on the editor
+        // thread. A file dialog can close or replace the inspector.
+        let Some(image) = (unsafe { FinishImage::choose() }) else {
+            return;
+        };
+        if !ui.active() || !unsafe { state.current() } {
+            return;
+        }
+        let used = {
+            let Ok(mut work) = state.work.try_borrow_mut() else {
+                return;
+            };
+            image.apply(
+                unsafe { PlanRef::from_raw(scene_library().data) },
+                work.edit(),
+                &state.textures,
+            )
+        };
+        if used {
+            ui.hint(wide_str!("Choose OK to keep this image with the material."));
+        }
+    } else if add {
+        ui.hint(unsafe { state.add() }.unwrap_or(wide_str!(
+            "Could not save this material. Check the catalog folder and size limit."
+        )));
+    }
+}
+
+/// # Safety
+/// The initialized editor owns the native parent and live document. Pass
+/// only a private draft. A manager, when present, excludes recursive edits
+/// through its own modal dispatch guard.
 unsafe fn edit_finish(
     owner: *mut c_void,
-    draft: *mut Json,
-    data: *mut Json,
-    user: bool,
+    mut draft: json::Owned,
+    mut manager: Option<&mut FinishManager>,
     importing: bool,
-    catalog: Option<&mut Option<json::Owned>>,
-) -> bool {
-    let mut options =
-        unsafe { with_finish_sources(|sources| sources.texture_options(PlanRef::from_raw(draft))) };
-    let Some(mut working) = PlanRef::from_raw(draft).duplicate() else {
-        return false;
+) -> Option<json::Owned> {
+    let revision = unsafe { FinishRevision::capture() }?;
+    let user = manager.as_ref().is_some_and(|e| e.user);
+    let textures = InspectorChoices::new(unsafe {
+        with_finish_sources(|sources| sources.texture_options(draft.view()))
+    });
+    let data = manager
+        .as_ref()
+        .map_or_else(|| unsafe { PlanRef::from_raw(plan()) }, |e| e.data.view());
+    let mut image = linked_picture(data, draft.view()).duplicate();
+    let source = if manager.is_some() && !user {
+        let mut snapshot = json::Owned::empty_object();
+        snapshot.edit().copy_field(data, c"textures");
+        Some(snapshot)
+    } else {
+        None
     };
-    let textures = options.as_mut_ptr();
-    let work = working.as_mut_ptr();
-    let edit: *mut Json = put(work, c"_edit".as_ptr().cast_mut(), node(OBJECT));
-    setbool(
-        edit,
-        c"touched".as_ptr().cast_mut(),
-        !is(
-            draft,
-            c"name".as_ptr().cast_mut(),
-            c"Custom Material".as_ptr().cast_mut(),
-        ) || (*text(draft, c"basedOn".as_ptr().cast_mut()) as i32) != 0
-            || !is(
-                draft,
-                c"color".as_ptr().cast_mut(),
-                c"#c8c4bc".as_ptr().cast_mut(),
-            ),
+    start_finish(
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        draft.edit(),
     );
-    setbool(
-        edit,
-        c"blend".as_ptr().cast_mut(),
-        (*text(draft, c"tint".as_ptr().cast_mut()) as i32) != 0
-            && _stricmp(
-                text(draft, c"tint".as_ptr().cast_mut()),
-                c"#ffffff".as_ptr().cast_mut(),
-            ) != 0,
-    );
-    setbool(edit, c"retain".as_ptr().cast_mut(), true);
-    setbool(edit, c"retainPattern".as_ptr().cast_mut(), true);
-    unsafe {
-        update_finish_fields(
-            PlanRef::from_raw(scene_library().data),
-            PlanEdit::from_raw(work),
-        )
-    };
-    let mut context: FinishEdit = FinishEdit {
-        work: work,
-        textures: textures,
-        data: data,
-        catalog: catalog,
-        ..Default::default()
-    };
-    if importing && !browse_finish(&mut context) {
-        return false;
-    }
-    let mut f: [Setting; 39] = [
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"name".as_ptr().cast_mut(),
-            label: wide_ptr!("Name"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"category".as_ptr().cast_mut(),
-            label: wide_ptr!("Category"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"color".as_ptr().cast_mut(),
-            label: wide_ptr!("Main color"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"accent".as_ptr().cast_mut(),
-            label: wide_ptr!("Accent or joint color"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"_edit.blend".as_ptr().cast_mut(),
-            label: wide_ptr!("Blend with texture"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"tint".as_ptr().cast_mut(),
-            label: wide_ptr!("Texture tint"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#ffffff".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"materialClass".as_ptr().cast_mut(),
-            label: wide_ptr!("Material class"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: MATERIAL_CLASSES.as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"doubleSided".as_ptr().cast_mut(),
-            label: wide_ptr!("Show both sides"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Texture"),
-            path: c"texture".as_ptr().cast_mut(),
-            label: wide_ptr!("Texture"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: textures,
-        },
-        Setting {
-            page: wide_ptr!("Texture"),
-            path: c"_edit.width".as_ptr().cast_mut(),
-            label: wide_ptr!("Repeat width"),
-            type_: POSITIVE,
-            initial: 48.0f64,
-            min: 0.1f64,
-            max: 100000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Texture"),
-            path: c"_edit.height".as_ptr().cast_mut(),
-            label: wide_ptr!("Repeat height"),
-            type_: POSITIVE,
-            initial: 48.0f64,
-            min: 0.1f64,
-            max: 100000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Texture"),
-            path: c"_edit.retain".as_ptr().cast_mut(),
-            label: wide_ptr!("Retain aspect ratio"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Texture"),
-            path: c"patternSync".as_ptr().cast_mut(),
-            label: wide_ptr!("Sync pattern and texture"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Texture"),
-            path: c"_edit.x".as_ptr().cast_mut(),
-            label: wide_ptr!("Horizontal offset"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -100000.0f64,
-            max: 100000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Texture"),
-            path: c"_edit.y".as_ptr().cast_mut(),
-            label: wide_ptr!("Vertical offset"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -100000.0f64,
-            max: 100000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Texture"),
-            path: c"angle".as_ptr().cast_mut(),
-            label: wide_ptr!("Angle (degrees)"),
-            type_: REAL_VALUE,
-            initial: 0.0f64,
-            min: -360i32 as f64,
-            max: 360.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Texture"),
-            path: c"bump".as_ptr().cast_mut(),
-            label: wide_ptr!("Relief"),
-            type_: REAL_VALUE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 10.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Finish"),
-            path: c"roughness".as_ptr().cast_mut(),
-            label: wide_ptr!("Roughness"),
-            type_: REAL_VALUE,
-            initial: 0.8f64,
-            min: 0.0f64,
-            max: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Finish"),
-            path: c"metalness".as_ptr().cast_mut(),
-            label: wide_ptr!("Metallic"),
-            type_: REAL_VALUE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Finish"),
-            path: c"opacity".as_ptr().cast_mut(),
-            label: wide_ptr!("Opacity"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.02f64,
-            max: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Finish"),
-            path: c"transmission".as_ptr().cast_mut(),
-            label: wide_ptr!("Light transmission"),
-            type_: REAL_VALUE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Finish"),
-            path: c"emissive".as_ptr().cast_mut(),
-            label: wide_ptr!("Emitted light color"),
-            type_: HEX_COLOR,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Finish"),
-            path: c"glow".as_ptr().cast_mut(),
-            label: wide_ptr!("Glow"),
-            type_: REAL_VALUE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 100.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Pattern"),
-            path: c"_edit.automatic".as_ptr().cast_mut(),
-            label: wide_ptr!("Follow texture layout"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Pattern"),
-            path: c"_edit.pattern.type".as_ptr().cast_mut(),
-            label: wide_ptr!("Line pattern"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: MATERIAL_PATTERNS.as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Pattern"),
-            path: c"_edit.pattern.width".as_ptr().cast_mut(),
-            label: wide_ptr!("Width"),
-            type_: POSITIVE,
-            initial: 12.0f64,
-            min: 0.05f64,
-            max: 10000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Pattern"),
-            path: c"_edit.pattern.height".as_ptr().cast_mut(),
-            label: wide_ptr!("Height"),
-            type_: POSITIVE,
-            initial: 12.0f64,
-            min: 0.05f64,
-            max: 10000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Pattern"),
-            path: c"_edit.retainPattern".as_ptr().cast_mut(),
-            label: wide_ptr!("Retain aspect ratio"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Pattern"),
-            path: c"_edit.pattern.rowOffset".as_ptr().cast_mut(),
-            label: wide_ptr!("Row offset (fraction)"),
-            type_: REAL_VALUE,
-            initial: 0.5f64,
-            min: 0.0f64,
-            max: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Pattern"),
-            path: c"_edit.pattern.angle".as_ptr().cast_mut(),
-            label: wide_ptr!("Angle (degrees)"),
-            type_: REAL_VALUE,
-            initial: 0.0f64,
-            min: -360i32 as f64,
-            max: 360.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Pattern"),
-            path: c"_edit.patternX".as_ptr().cast_mut(),
-            label: wide_ptr!("Horizontal offset"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -100000.0f64,
-            max: 100000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Pattern"),
-            path: c"_edit.patternY".as_ptr().cast_mut(),
-            label: wide_ptr!("Vertical offset"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: -100000.0f64,
-            max: 100000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Pattern lines"),
-            path: c"_edit.pattern.lineColor".as_ptr().cast_mut(),
-            label: wide_ptr!("Line color"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#000000".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Pattern lines"),
-            path: c"_edit.pattern.lineWeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Line weight"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.25f64,
-            max: 20.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Pattern lines"),
-            path: c"_edit.pattern.shading".as_ptr().cast_mut(),
-            label: wide_ptr!("Shading (%)"),
-            type_: REAL_VALUE,
-            initial: 50.0f64,
-            min: 0.0f64,
-            max: 100.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Pattern lines"),
-            path: c"patternSync".as_ptr().cast_mut(),
-            label: wide_ptr!("Sync pattern and texture"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Image"),
-            path: c"_browse".as_ptr().cast_mut(),
-            label: wide_ptr!("Texture image"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Browse...".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Image"),
-            path: c"_edit.useImage".as_ptr().cast_mut(),
-            label: wide_ptr!("Restore image color"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Image"),
-            path: c"_library".as_ptr().cast_mut(),
-            label: wide_ptr!("User Catalog"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Add to Library".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Define Material"),
-        target: work,
-        fields: &raw mut f as *mut Setting,
-        count: (((size_of::<[Setting; 39]>() / size_of::<Setting>()) as i32)
-            - (if (user as i32) != 0 { 1 } else { 0 })),
-        owner: owner,
-        material: true,
-        image: linked_picture(PlanRef::from_raw(data), PlanRef::from_raw(draft))
-            .as_ptr()
-            .cast_mut(),
-        context: &raw mut context as *mut c_void,
-        on_edit: Some(finish_action),
-        ..Default::default()
-    };
-    let mut ok: bool = inspect_settings(&raw mut ui);
-    if context.saved {
-        refresh();
-    }
-    if ok && !save_pending_picture(PlanEdit::from_raw(data), working.edit()) {
-        notice(wide_ptr!("Could not add this image. Check the 2,048 materials, 256 textures and 16 MiB image limits."));
-        ok = false;
-    }
-    if ok {
-        clean_finish_draft(work);
-        // SAFETY: two live, independently owned roots. The local owner
-        // releases the previous contents when this function returns.
-        unsafe {
-            std::ptr::swap(draft, work);
+    if importing {
+        let photo = unsafe { FinishImage::choose() }?;
+        if !unsafe { revision.current() }
+            || !photo.apply(
+                unsafe { PlanRef::from_raw(scene_library().data) },
+                draft.edit(),
+                &textures,
+            )
+        {
+            return None;
         }
     }
-    return ok;
+    let state = Rc::new(FinishDialog {
+        work: RefCell::new(draft),
+        textures,
+        revision: RefCell::new(revision),
+        source,
+        staged: RefCell::new(None),
+        saved: Cell::new(false),
+        user,
+    });
+    let callback = InspectorContext::register(state.clone())?;
+    if let Some(e) = manager.as_mut().filter(|e| !e.user) {
+        state.staged.replace(e.catalog.take());
+    }
+    let mut fields = finish_fields(&state.textures, user);
+    let target = state.work.borrow_mut().as_mut_ptr();
+    // SAFETY: the registered state owns the target until this synchronous
+    // call ends. Inspector edits and the callback take turns, with no
+    // active draft borrow across dispatch. The optional image is private.
+    let ok = unsafe {
+        fields.inspect_live(
+            wide_str!("Define Material"),
+            target,
+            Inspector {
+                owner,
+                material: true,
+                image: image.as_mut().map_or(null_mut(), json::Owned::as_mut_ptr),
+                context: callback.token(),
+                on_edit: Some(finish_action),
+                ..Default::default()
+            },
+        )
+    };
+    std::mem::drop(callback);
+    if let Some(e) = manager.as_mut().filter(|e| !e.user) {
+        // Add to Library is a separate action, even if Define is canceled.
+        e.catalog = state.staged.take();
+    }
+    if state.saved.get() {
+        unsafe { refresh() };
+    }
+    if !ok || !unsafe { state.current() } {
+        return None;
+    }
+    let mut work = Rc::try_unwrap(state).ok()?.work.into_inner();
+    let dest = match manager {
+        Some(e) => e.data.edit(),
+        None => unsafe { PlanEdit::from_raw(plan()) },
+    };
+    if !save_pending_picture(dest, work.edit()) {
+        unsafe {
+            notice(wide_ptr!("Could not add this image. Check the 2,048 materials, 256 textures and 16 MiB image limits."))
+        };
+        return None;
+    }
+    clean_finish_draft(work.edit());
+    Some(work)
 }
 
+/// # Safety
+/// Supply a private editable root which remains allocated throughout
+/// the synchronous dialog and is separate from the plan and catalog.
 #[no_mangle]
 pub unsafe extern "C" fn define_material(draft: *mut Json) -> bool {
-    return edit_finish(null_mut::<c_void>(), draft, plan(), false, false, None);
+    if !on_editor_thread() {
+        return false;
+    }
+    let Some(copy) = (unsafe { PlanRef::from_raw(draft) }).duplicate() else {
+        return false;
+    };
+    let Some(result) = (unsafe { edit_finish(null_mut(), copy, None, false) }) else {
+        return false;
+    };
+    unsafe { PlanEdit::from_raw(draft) }.replace_contents(result)
 }
 
 /// The text of a fixed buffer. One without a terminator ends at its size.
@@ -3878,20 +3804,22 @@ pub unsafe extern "C" fn edit_paint_material() {
 }
 
 unsafe fn import_definition() {
-    let m: *mut Json = material_draft(null_mut::<Json>(), false);
-    setstr(
-        m,
-        c"category".as_ptr().cast_mut(),
-        c"Imported".as_ptr().cast_mut(),
+    let mut draft = draft_finish(
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        PlanRef::empty(),
+        false,
     );
-    if edit_finish(null_mut::<c_void>(), m, plan(), false, true, None) {
-        let result: *mut Json = save_material(plan(), m);
-        if !result.is_null() {
-            paint_activate(result);
-        }
-        changed((result != (null_mut::<c_void>() as *mut Json)));
+    draft.edit().set_text(c"category", c"Imported");
+    let Some(draft) = (unsafe { edit_finish(null_mut(), draft, None, true) }) else {
+        return;
+    };
+    let result = store_finish(unsafe { PlanEdit::from_raw(plan()) }, draft)
+        .as_ptr()
+        .cast_mut();
+    if !result.is_null() {
+        unsafe { paint_activate(result) };
     }
-    drop(m);
+    unsafe { changed(!result.is_null()) };
 }
 
 #[no_mangle]
@@ -4357,17 +4285,7 @@ unsafe fn manager_edit(
     if e.user && cmd != 14 {
         fresh_id(draft.edit(), c"user");
     }
-    let data = e.data.as_mut_ptr();
-    if !edit_finish(
-        h,
-        draft.as_mut_ptr(),
-        data,
-        e.user,
-        false,
-        if e.user { None } else { Some(&mut e.catalog) },
-    ) {
-        return None;
-    }
+    let draft = unsafe { edit_finish(h, draft, Some(e), false) }?;
     let mut ok = true;
     if picture_id(draft.view()).is_some() && linked_picture(e.data.view(), draft.view()).is_null() {
         let source = PlanRef::from_raw(if e.user { plan() } else { app().catalog.get() });
@@ -4810,12 +4728,13 @@ fn apply_materials(mut plan: PlanEdit<'_>, draft: PlanRef<'_>) {
 
 #[no_mangle]
 pub unsafe extern "C" fn show_materials(user: bool) {
-    use std::cell::RefCell;
-    use std::rc::Rc;
     if !on_editor_thread() {
         return;
     }
     let _guard = EditorGuard::enter();
+    let Some(revision) = (unsafe { FinishRevision::capture() }) else {
+        return;
+    };
     let original = if user { app().catalog.get() } else { plan() };
     let Some(editor) = FinishManager::new(PlanRef::from_raw(original), user) else {
         return;
@@ -4837,7 +4756,7 @@ pub unsafe extern "C" fn show_materials(user: bool) {
             manager_proc(window.handle, &mut e, msg, wp, lp)
         })
     } == 1;
-    if !ok || original != if user { app().catalog.get() } else { plan() } {
+    if !ok || !unsafe { revision.current() } {
         return;
     }
     let Ok(state) = Rc::try_unwrap(state) else {
@@ -4873,6 +4792,72 @@ pub unsafe extern "C" fn show_materials(user: bool) {
 #[cfg(test)]
 mod material_tests {
     use super::*;
+
+    #[test]
+    fn texture_names_keep_spaces_and_use_only_the_final_extension() {
+        for (file, expected) in [
+            (c"__birch--floor__tile.jpg", c"Birch floor tile"),
+            (c"  --   copper.v2  finish  .png", c"Copper.v2  finish"),
+            (c" _- .svg", c"Imported Texture"),
+            (c"élan_bois", c"Élan bois"),
+            (c"  cedar___--\t", c"Cedar"),
+            (c".hidden", c"Imported Texture"),
+        ] {
+            assert_eq!(texture_name(file).as_c_str(), expected);
+        }
+        let long = CString::new("x".repeat(4097)).unwrap();
+        assert!(texture_name(&long).as_bytes().len() <= 4095);
+    }
+
+    #[test]
+    fn reselecting_images_only_replaces_the_pending_choice_and_keeps_a_custom_name() {
+        let mut work=json::Owned::from_bytes(br##"{"name":"Custom Material","tint":"#FFffff","color":"#c8c4bc","textureParams":{"old":1}}"##).unwrap();
+        let library = PlanRef::empty();
+        start_finish(library, work.edit());
+        assert!(!work.view().field(c"_edit").flag(c"blend"));
+        let choices = InspectorChoices::new(json::Owned::empty_array());
+        assert!(choices.include(c"asset:saved", c"Saved"));
+        let root = choices.root();
+        for (id, name) in [(c"a", c"Red"), (c"b", c"Green"), (c"c", c"Blue")] {
+            let mut asset = json::Owned::empty_object();
+            asset.edit().set_text(c"id", id);
+            asset.edit().set_text(c"name", name);
+            asset.edit().set_number(c"width", 320.);
+            asset.edit().set_number(c"height", 640.);
+            let pic = FinishImage { asset, rgb: 0x1060 };
+            assert!(pic.apply(library, work.edit(), &choices));
+            assert_eq!(choices.root(), root);
+            assert_eq!(
+                work.view().text(c"name"),
+                if id == c"c" { c"My tile" } else { name }
+            );
+            assert_eq!(picture_id(work.view()), Some(id));
+            assert!(work.view().is(c"imageColor", c"#001060"));
+            assert!(!work.view().has(c"textureParams"));
+            assert_eq!(pending_picture(work.edit()).num(c"height"), 96.);
+            if id == c"b" {
+                work.edit().set_text(c"name", c"My tile");
+            }
+        }
+        for (key, exists) in [
+            (c"asset:saved", true),
+            (c"asset:a", false),
+            (c"asset:b", false),
+            (c"asset:c", true),
+        ] {
+            assert_eq!(choices.find(key, |row| !row.is_null()), Some(exists));
+        }
+        let mut data = json::Owned::empty_object();
+        assert!(save_pending_picture(data.edit(), work.edit()));
+        clean_finish_draft(work.edit());
+        assert!(!work.view().has(c"_edit"));
+        assert!(linked_picture(data.view(), work.view()).is(c"name", c"Blue"));
+        assert_eq!(
+            finish_fields(&choices, false).entry(38).unwrap().0,
+            c"_library"
+        );
+        assert!(finish_fields(&choices, true).entry(38).is_none());
+    }
 
     #[test]
     fn external_pictures_keep_local_bytes_and_reuse_identical_content() {

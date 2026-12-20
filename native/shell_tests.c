@@ -8914,6 +8914,16 @@ static int inspect_new_photo(HWND h) {
     CHECK(IsWindowEnabled(GetDlgItem(h, 301)));
     return IDOK;
 }
+static void change_during_texture_pick(void) {
+    setstr(plan(), "duringTexturePick", "keep");
+}
+static int browse_stale_test(HWND h) {
+    inspector_page(h, L"Image");
+    before_file_answer = change_during_texture_pick;
+    dialog_press(h, 300);
+    CHECK(!before_file_answer && !IsWindowEnabled(GetDlgItem(h, 301)));
+    return IDOK;
+}
 static int browse_cancel_test(HWND h) {
     inspector_page(h, L"Texture");
     inspector_choose(h, 0, L"Brick (running bond)");
@@ -8963,6 +8973,12 @@ static void texture_commands(const wchar_t *dir) {
     expect_file(false, L"png", NULL);
     command(MAT_IMPORT);
     CHECK(json_stamp(0, plan()) == stamp);
+    expect_file(false, L"png", path);
+    expect_inspector(L"Define Material", browse_stale_test);
+    command(MAT_NEW);
+    CHECK(is(plan(), "duringTexturePick", "keep"));
+    unset(plan(), "duringTexturePick");
+    CHECK(!dirty(&app.doc) && json_stamp(0, plan()) == stamp);
     expect_file(false, L"png", path);
     expect_inspector(L"Define Material", browse_cancel_test);
     command(MAT_NEW);

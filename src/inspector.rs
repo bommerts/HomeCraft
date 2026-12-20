@@ -4477,6 +4477,21 @@ impl InspectorChoices {
         items.edit().append_owned(named_choice(id, label))
     }
 
+    /// Replace the temporary image choice without invalidating the
+    /// inspector's list root or disturbing the order of existing items.
+    pub(crate) fn replace_choice(&self, remove: Option<&CStr>, id: &CStr, label: &CStr) -> bool {
+        let Ok(mut items) = self.0.try_borrow_mut() else {
+            return false;
+        };
+        if items.view().kind() != ARRAY {
+            return false;
+        }
+        if let Some(old) = remove {
+            items.edit().retain_rows(|item| !item.is(c"id", old));
+        }
+        items.edit().append_owned(named_choice(id, label))
+    }
+
     pub(crate) fn find<R>(&self, id: &CStr, read: impl FnOnce(PlanRef<'_>) -> R) -> Option<R> {
         let items = self.0.try_borrow().ok()?;
         Some(read(items.view().find_id(id)))

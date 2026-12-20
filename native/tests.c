@@ -17529,6 +17529,13 @@ static int read_fabric(HWND h) {
     return IDOK;
 }
 
+static int change_plan_during_material_edit(HWND h) {
+    inspector_page(h, L"General");
+    inspector_change(h, 0, L"Stale material");
+    setstr(plan(), "duringMaterialEdit", "independent edit");
+    return IDOK;
+}
+
 static void test_material_edits(void) {
 
     CHECK(load_doc(&app.doc, empty_plan()));
@@ -17540,6 +17547,10 @@ static void test_material_edits(void) {
     expected_dialog = 207;
     dialog_test = cancel_finish_edit;
     CHECK(!define_material(m) && !dialog_test && json_stamp(0, m) == hash && json_stamp(0, plan()) == before);
+    dialog_test = change_plan_during_material_edit;
+    CHECK(!define_material(m) && !dialog_test && json_stamp(0, m) == hash);
+    CHECK(is(plan(), "duringMaterialEdit", "independent edit"));
+    unset(plan(), "duringMaterialEdit");
     dialog_test = accept_finish_edit;
     CHECK(define_material(m) && !dialog_test && json_stamp(0, plan()) == before);
     CHECK(!get(m, "_edit") && flag(m, "patternSync") && is(m, "materialClass", "transparent"));
