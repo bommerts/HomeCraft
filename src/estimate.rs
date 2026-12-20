@@ -4472,7 +4472,7 @@ const AMOUNT_KEYS: [&std::ffi::CStr; 5] = [
     c"subtotal",
 ];
 
-fn price_row(row: &mut PlanEdit<'_>) {
+pub(crate) fn price_row(row: &mut PlanEdit<'_>) {
     let r = row.view();
     let qty = r.num(c"qty") + r.num(c"extra");
     let material = qty * r.num(c"unitCost");
@@ -4929,7 +4929,7 @@ unsafe fn price_line(p: *mut Json, r: *mut Json, catalog: bool) {
     line_amounts(r);
 }
 
-fn summarize(report: &mut PlanEdit<'_>, tax: f64) {
+pub(crate) fn summarize(report: &mut PlanEdit<'_>, tax: f64) {
     let mut totals = [0.0; AMOUNT_KEYS.len()];
     let mut missing = 0;
     for row in report.view().field(c"rows").children() {

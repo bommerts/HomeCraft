@@ -1720,6 +1720,36 @@ impl<'a> ReportList<'a> {
     pub(crate) fn focused(self) -> Option<i32> {
         self.next(-1, 1)
     }
+    pub(crate) fn column_order(self, count: usize) -> Option<Vec<i32>> {
+        if !(1..=i32::MAX as usize).contains(&count) || !self.live() {
+            return None;
+        }
+        // SAFETY: LVM_GETHEADER returns the report's header. The count
+        // query takes no pointers and runs on the same UI thread.
+        let header = unsafe { SendMessageW(self.grid, 4096 + 31, 0, 0) } as *mut c_void;
+        if header.is_null()
+            || !self.live()
+            || unsafe { SendMessageW(header, 4608, 0, 0) } != count as i64
+        {
+            return None;
+        }
+        let mut order = vec![-1i32; count];
+        if !self.live() {
+            return None;
+        }
+        // SAFETY: LVM_GETCOLUMNORDERARRAY writes count integers into the
+        // supplied storage before returning. Check the live dialog again.
+        let copied = unsafe {
+            SendMessageW(
+                self.grid,
+                4096 + 59,
+                count as u64,
+                order.as_mut_ptr() as i64,
+            )
+        };
+        (copied != 0 && self.live()).then_some(order)
+    }
+
     pub(crate) fn selections(self) -> impl Iterator<Item = i32> + 'a {
         std::iter::successors(self.selected(), move |&i| self.next(i, 2))
     }

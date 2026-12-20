@@ -145,248 +145,212 @@ pub unsafe extern "C" fn list_source(cmd: i32) -> *mut Json {
     unsafe { current_list(cmd) }.map_or(null_mut(), json::Owned::into_raw)
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct CostColumn {
-    pub id: *mut i8,
-    pub key: *mut i8,
-    pub label: *mut i8,
-    pub width: i32,
-    pub numeric: bool,
-    pub hidden: bool,
+    id: &'static CStr,
+    key: &'static CStr,
+    label: &'static CStr,
+    width: i32,
+    numeric: bool,
+    hidden: bool,
 }
-const columns: &[CostColumn; 19] = &[
+const COLUMNS: &[CostColumn; 19] = &[
     CostColumn {
-        id: c"category".as_ptr().cast_mut(),
-        key: c"category".as_ptr().cast_mut(),
-        label: c"Category".as_ptr().cast_mut(),
+        id: c"category",
+        key: c"category",
+        label: c"Category",
         width: 120,
         numeric: false,
         hidden: false,
     },
     CostColumn {
-        id: c"subcategory".as_ptr().cast_mut(),
-        key: c"subcategory".as_ptr().cast_mut(),
-        label: c"Subcategory".as_ptr().cast_mut(),
+        id: c"subcategory",
+        key: c"subcategory",
+        label: c"Subcategory",
         width: 120,
         numeric: false,
         hidden: true,
     },
     CostColumn {
-        id: c"floor".as_ptr().cast_mut(),
-        key: c"floor".as_ptr().cast_mut(),
-        label: c"Floor".as_ptr().cast_mut(),
+        id: c"floor",
+        key: c"floor",
+        label: c"Floor",
         width: 92,
         numeric: false,
         hidden: false,
     },
     CostColumn {
-        id: c"label".as_ptr().cast_mut(),
-        key: c"label".as_ptr().cast_mut(),
-        label: c"Label".as_ptr().cast_mut(),
+        id: c"label",
+        key: c"label",
+        label: c"Label",
         width: 104,
         numeric: false,
         hidden: true,
     },
     CostColumn {
-        id: c"supplier".as_ptr().cast_mut(),
-        key: c"supplier".as_ptr().cast_mut(),
-        label: c"Supplier".as_ptr().cast_mut(),
+        id: c"supplier",
+        key: c"supplier",
+        label: c"Supplier",
         width: 120,
         numeric: false,
         hidden: true,
     },
     CostColumn {
-        id: c"manufacturer".as_ptr().cast_mut(),
-        key: c"manufacturer".as_ptr().cast_mut(),
-        label: c"Manufacturer".as_ptr().cast_mut(),
+        id: c"manufacturer",
+        key: c"manufacturer",
+        label: c"Manufacturer",
         width: 125,
         numeric: false,
         hidden: true,
     },
     CostColumn {
-        id: c"code".as_ptr().cast_mut(),
-        key: c"code".as_ptr().cast_mut(),
-        label: c"Code".as_ptr().cast_mut(),
+        id: c"code",
+        key: c"code",
+        label: c"Code",
         width: 154,
         numeric: false,
         hidden: false,
     },
     CostColumn {
-        id: c"size".as_ptr().cast_mut(),
-        key: c"size".as_ptr().cast_mut(),
-        label: c"Size".as_ptr().cast_mut(),
+        id: c"size",
+        key: c"size",
+        label: c"Size",
         width: 100,
         numeric: false,
         hidden: true,
     },
     CostColumn {
-        id: c"item".as_ptr().cast_mut(),
-        key: c"description".as_ptr().cast_mut(),
-        label: c"Description".as_ptr().cast_mut(),
+        id: c"item",
+        key: c"description",
+        label: c"Description",
         width: 222,
         numeric: false,
         hidden: false,
     },
     CostColumn {
-        id: c"qty".as_ptr().cast_mut(),
-        key: c"qty".as_ptr().cast_mut(),
-        label: c"Count".as_ptr().cast_mut(),
+        id: c"qty",
+        key: c"qty",
+        label: c"Count",
         width: 78,
         numeric: true,
         hidden: false,
     },
     CostColumn {
-        id: c"extra".as_ptr().cast_mut(),
-        key: c"extra".as_ptr().cast_mut(),
-        label: c"Extra".as_ptr().cast_mut(),
+        id: c"extra",
+        key: c"extra",
+        label: c"Extra",
         width: 74,
         numeric: true,
         hidden: false,
     },
     CostColumn {
-        id: c"unit".as_ptr().cast_mut(),
-        key: c"unit".as_ptr().cast_mut(),
-        label: c"Units".as_ptr().cast_mut(),
+        id: c"unit",
+        key: c"unit",
+        label: c"Units",
         width: 48,
         numeric: false,
         hidden: false,
     },
     CostColumn {
-        id: c"unitCost".as_ptr().cast_mut(),
-        key: c"unitCost".as_ptr().cast_mut(),
-        label: c"Price".as_ptr().cast_mut(),
+        id: c"unitCost",
+        key: c"unitCost",
+        label: c"Price",
         width: 88,
         numeric: true,
         hidden: false,
     },
     CostColumn {
-        id: c"markup".as_ptr().cast_mut(),
-        key: c"markup".as_ptr().cast_mut(),
-        label: c"Markup %".as_ptr().cast_mut(),
+        id: c"markup",
+        key: c"markup",
+        label: c"Markup %",
         width: 78,
         numeric: true,
         hidden: false,
     },
     CostColumn {
-        id: c"labor".as_ptr().cast_mut(),
-        key: c"labor".as_ptr().cast_mut(),
-        label: c"Labor".as_ptr().cast_mut(),
+        id: c"labor",
+        key: c"labor",
+        label: c"Labor",
         width: 82,
         numeric: true,
         hidden: false,
     },
     CostColumn {
-        id: c"equipment".as_ptr().cast_mut(),
-        key: c"equipment".as_ptr().cast_mut(),
-        label: c"Equipment".as_ptr().cast_mut(),
+        id: c"equipment",
+        key: c"equipment",
+        label: c"Equipment",
         width: 86,
         numeric: true,
         hidden: true,
     },
     CostColumn {
-        id: c"total".as_ptr().cast_mut(),
-        key: c"subtotal".as_ptr().cast_mut(),
-        label: c"Total".as_ptr().cast_mut(),
+        id: c"total",
+        key: c"subtotal",
+        label: c"Total",
         width: 98,
         numeric: true,
         hidden: false,
     },
     CostColumn {
-        id: c"notes".as_ptr().cast_mut(),
-        key: c"notes".as_ptr().cast_mut(),
-        label: c"Comment".as_ptr().cast_mut(),
+        id: c"notes",
+        key: c"notes",
+        label: c"Comment",
         width: 204,
         numeric: false,
         hidden: false,
     },
     CostColumn {
-        id: c"waste".as_ptr().cast_mut(),
-        key: c"waste".as_ptr().cast_mut(),
-        label: c"Waste %".as_ptr().cast_mut(),
+        id: c"waste",
+        key: c"waste",
+        label: c"Waste %",
         width: 78,
         numeric: true,
         hidden: true,
     },
 ];
-unsafe fn column_index(key: *mut i8) -> i32 {
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[CostColumn; 19]>() / size_of::<CostColumn>()) as i32)) {
-            if strcmp(columns[i as usize].id, key) == 0 {
-                return i;
-            }
-            i += 1;
-        }
-    }
-    return -1i32;
+fn column_index(id: &CStr) -> Option<usize> {
+    COLUMNS.iter().position(|col| col.id == id)
 }
 
-unsafe fn show_column(spec: *mut Json, k: i32) -> bool {
-    let cols: *mut Json = get(spec, c"columns".as_ptr().cast_mut());
-    let field: *mut Json = find_id(cols, columns[k as usize].id);
-    return (if !field.is_null() {
-        (option(field, c"visible".as_ptr().cast_mut(), true) as i32)
+fn column_for(id: &CStr) -> Option<CostColumn> {
+    COLUMNS.iter().copied().find(|col| col.id == id)
+}
+
+fn show_column(spec: PlanRef<'_>, column: CostColumn) -> bool {
+    let configured = spec.field(c"columns");
+    let field = configured.find_id(column.id);
+    if !field.is_null() {
+        field.option(c"visible", true)
     } else {
-        ((count(cols) == 0 && !columns[k as usize].hidden) as i32)
-    }) != 0;
+        configured.count() == 0 && !column.hidden
+    }
 }
 
-unsafe fn shown_columns(spec: *mut Json, order: *mut i32, exporting: bool) -> i32 {
-    let cols: *mut Json = get(spec, c"columns".as_ptr().cast_mut());
-    let mut seen: [bool; 19] = [false; 19];
-    let mut n: i32 = 0;
+fn shown_columns(spec: PlanRef<'_>, exporting: bool) -> Vec<CostColumn> {
+    let configured = spec.field(c"columns");
+    let mut shown = Vec::with_capacity(COLUMNS.len());
     if exporting {
-        (*order.offset({
-            let old = n;
-            n += 1;
-            old
-        } as isize)) = 0;
-        seen[0] = true;
+        shown.push(COLUMNS[0])
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(cols) {
-            {
-                let k: i32 = column_index(id(at(cols, i)));
-                if k >= 0
-                    && !seen[k as usize]
-                    && (option(at(cols, i), c"visible".as_ptr().cast_mut(), true) as i32) != 0
-                {
-                    (*order.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = k;
-                    seen[k as usize] = true;
-                }
+    if configured.count() == 0 {
+        for &col in COLUMNS {
+            if !col.hidden && !shown.contains(&col) {
+                shown.push(col)
             }
-            i += 1;
         }
-    }
-    if count(cols) == 0 {
-        {
-            let mut k: i32 = 0;
-            while (k < ((size_of::<[CostColumn; 19]>() / size_of::<CostColumn>()) as i32)) {
-                if !seen[k as usize] && !columns[k as usize].hidden {
-                    (*order.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = k;
+    } else {
+        for entry in configured.children() {
+            if let Some(col) = column_for(entry.id()) {
+                if entry.option(c"visible", true) && !shown.contains(&col) {
+                    shown.push(col)
                 }
-                k += 1;
             }
         }
     }
-    if n == 0 {
-        (*order.offset({
-            let old = n;
-            n += 1;
-            old
-        } as isize)) = column_index(c"item".as_ptr().cast_mut());
+    if shown.is_empty() {
+        shown.push(column_for(c"item").expect("description column"))
     }
-    return n;
+    shown
 }
 
 /// The text shown in a column. A calculated line shows its SKU as the code.
@@ -395,61 +359,6 @@ fn shown_text<'a>(r: PlanRef<'a>, key: &CStr) -> &'a CStr {
         return r.text(c"sku");
     }
     r.text(key)
-}
-
-unsafe fn item_text(r: *mut Json, key: *mut i8) -> *mut i8 {
-    // SAFETY: the caller passes a live row and a terminated key. The text
-    // stays valid for as long as the row is unchanged, as before.
-    shown_text(PlanRef::from_raw(r), CStr::from_ptr(key))
-        .as_ptr()
-        .cast_mut()
-}
-
-unsafe fn has_word(mut s: *mut i8, word: *mut i8, n: usize) -> bool {
-    while (*s) != 0 {
-        if _strnicmp(s, word, n) == 0 {
-            return true;
-        }
-        s = s.add(1);
-    }
-    return false;
-}
-
-unsafe fn matches(r: *mut Json, mut query: *mut i8) -> bool {
-    'cycle1: while !query.is_null() && (*query as i32) != 0 {
-        {
-            let place = &raw mut query;
-            *place = (*place).offset(strspn(query, c" \t\r\n".as_ptr().cast_mut()) as isize);
-            *place
-        };
-        let n: usize = strcspn(query, c" \t\r\n".as_ptr().cast_mut());
-        if n == 0 {
-            break 'cycle1;
-        }
-        let mut hit: bool = false;
-        {
-            let mut k: i32 = 0;
-            'cycle2: while k < count(r) {
-                {
-                    let v: *mut Json = at(r, k);
-                    if (*v).kind == STRING && (has_word(str(v), query, n) as i32) != 0 {
-                        hit = true;
-                        break 'cycle2;
-                    }
-                }
-                k += 1;
-            }
-        }
-        if !hit {
-            return false;
-        }
-        {
-            let place = &raw mut query;
-            *place = (*place).offset(n as isize);
-            *place
-        };
-    }
-    return true;
 }
 
 /// The chosen list order. Without a column the rows keep the report order.
@@ -534,128 +443,108 @@ fn compare_cost(sort: &SortCost<'_>, a: PlanRef<'_>, b: PlanRef<'_>) -> Ordering
     (a.num(c"rowIndex") as i32).cmp(&(b.num(c"rowIndex") as i32))
 }
 
-unsafe fn hidden_category(spec: *mut Json, category: *mut i8) -> bool {
-    let hidden: *mut Json = get(spec, c"hiddenCategories".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(hidden) {
-            if strcmp(str(at(hidden, i)), category) == 0 {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+fn hidden_category(spec: PlanRef<'_>, category: &CStr) -> bool {
+    spec.field(c"hiddenCategories")
+        .children()
+        .any(|item| item.as_text() == category)
 }
 
-unsafe fn filtered_materials(
-    raw: *mut Json,
-    spec: *mut Json,
-    query: *mut i8,
-    sort: *mut i8,
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ListOutput {
+    Screen,
+    Export,
+    Snapshot,
+}
+
+struct ListFilter<'a> {
+    spec: PlanRef<'a>,
+    query: &'a CStr,
+    sort: Option<CostColumn>,
     reverse: bool,
-    exporting: bool,
-    snapshot: bool,
-) -> *mut Json {
-    let out: *mut Json = node(OBJECT);
-    let shown: *mut Json = put(out, c"rows".as_ptr().cast_mut(), node(ARRAY));
-    let rows: *mut Json = get(raw, c"rows".as_ptr().cast_mut());
-    if flag(raw, c"limited".as_ptr().cast_mut()) {
-        setbool(out, c"limited".as_ptr().cast_mut(), true);
-    }
-    let filter: *mut i8 = text(spec, c"supplier".as_ptr().cast_mut());
-    let mut keys: [*mut i8; 4] = [
-        c"extra".as_ptr().cast_mut(),
-        c"markup".as_ptr().cast_mut(),
-        c"labor".as_ptr().cast_mut(),
-        c"equipment".as_ptr().cast_mut(),
-    ];
-    let mut disabled: [bool; 4] = [false; 4];
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            disabled[k as usize] = !snapshot && !show_column(spec, column_index(keys[k as usize]));
-            k += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(rows) {
-            {
-                let r: *mut Json = at(rows, i);
-                if (!exporting
-                    && (hidden_category(spec, text(r, c"category".as_ptr().cast_mut())) as i32)
-                        != 0)
-                    || !matches(r, query)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if (*filter as i32) != 0
-                    && (if strcmp(filter, c"#none".as_ptr().cast_mut()) == 0 {
-                        (((*text(r, c"supplier".as_ptr().cast_mut()) as i32) != 0) as i32)
-                    } else {
-                        ((_stricmp(text(r, c"supplier".as_ptr().cast_mut()), filter) != 0) as i32)
-                    }) != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let item: *mut Json = push(shown, copy(r));
-                setnum(item, c"rowIndex".as_ptr().cast_mut(), i as f64);
-                if flag(r, c"_master".as_ptr().cast_mut()) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                {
-                    let mut k: i32 = 0;
-                    while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-                        if disabled[k as usize] {
-                            setnum(item, keys[k as usize], 0.0f64);
-                        }
-                        k += 1;
-                    }
-                }
-                line_amounts(item);
-            }
-            i += 1;
-        }
-    }
-    let k: i32 = column_index(if !sort.is_null() {
-        sort
-    } else {
-        c"".as_ptr().cast_mut()
-    });
-    if count(shown) > 1 && (k >= 0 || !flag(at(shown, 0), c"_master".as_ptr().cast_mut())) {
-        // SAFETY: column keys are string literals. The new list is ours alone,
-        // and the plan's levels are only read while it is sorted.
-        let order = SortCost {
-            column: if k >= 0 {
-                let c: CostColumn = columns[k as usize];
-                Some((CStr::from_ptr(c.key), c.numeric))
-            } else {
-                None
-            },
-            reverse,
-            levels: PlanRef::from_raw(get(plan(), c"levels".as_ptr().cast_mut())),
-        };
-        PlanEdit::from_raw(shown).sort_rows(|a, b| compare_cost(&order, a, b));
-    }
-    setnum(
-        out,
-        c"hidden".as_ptr().cast_mut(),
-        (count(rows) - count(shown)) as f64,
-    );
-    list_summary(out, num(raw, c"taxRate".as_ptr().cast_mut()));
-    return out;
+    output: ListOutput,
 }
 
+impl ListFilter<'_> {
+    fn matches(&self, row: PlanRef<'_>) -> bool {
+        if self.output == ListOutput::Screen && hidden_category(self.spec, row.text(c"category")) {
+            return false;
+        }
+        let supplier = row.text(c"supplier");
+        let filter = self.spec.text(c"supplier");
+        let allowed = match filter.to_bytes() {
+            b"" => true,
+            b"#none" => supplier.is_empty(),
+            _ => caseless_order(filter, supplier).is_eq(),
+        };
+        allowed
+            && self
+                .query
+                .to_bytes()
+                .split(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                .filter(|word| !word.is_empty())
+                .all(|word| {
+                    row.children().any(|value| {
+                        value.kind() == STRING
+                            && value
+                                .as_text()
+                                .to_bytes()
+                                .windows(word.len())
+                                .any(|part| part.eq_ignore_ascii_case(word))
+                    })
+                })
+    }
+
+    fn report(&self, raw: PlanRef<'_>, levels: PlanRef<'_>) -> json::Owned {
+        let mut out = json::Owned::empty_object();
+        let mut report = out.edit();
+        report.replace(c"rows", json::Owned::empty_array());
+        if raw.flag(c"limited") {
+            report.set_flag(c"limited", true)
+        }
+        let disabled: Vec<_> = [c"extra", c"markup", c"labor", c"equipment"]
+            .into_iter()
+            .filter(|key| {
+                self.output != ListOutput::Snapshot
+                    && column_for(key).is_some_and(|col| !show_column(self.spec, col))
+            })
+            .collect();
+        let rows = raw.field(c"rows");
+        let mut shown = report.field(c"rows");
+        for (i, row) in rows.children().enumerate() {
+            if !self.matches(row) {
+                continue;
+            }
+            let Some(mut item) = row.duplicate() else {
+                continue;
+            };
+            let mut target = item.edit();
+            target.set_number(c"rowIndex", i as f64);
+            if !row.flag(c"_master") {
+                for &key in &disabled {
+                    target.set_number(key, 0.0)
+                }
+                crate::estimate::price_row(&mut target)
+            }
+            shown.append_owned(item);
+        }
+        let count = shown.view().count();
+        if count > 1 && (self.sort.is_some() || !shown.view().at(0).flag(c"_master")) {
+            let order = SortCost {
+                column: self.sort.map(|c| (c.key, c.numeric)),
+                reverse: self.reverse,
+                levels,
+            };
+            shown.sort_rows(|a, b| compare_cost(&order, a, b))
+        }
+        report.set_number(c"hidden", f64::from(rows.count() - count));
+        crate::estimate::summarize(&mut report, raw.num(c"taxRate"));
+        out
+    }
+}
+
+/// # Safety
+/// Call on the editor thread with stable input trees and optional terminated
+/// strings. The returned report is independent and belongs to the caller.
 #[no_mangle]
 pub unsafe extern "C" fn materials_view(
     raw: *mut Json,
@@ -664,7 +553,27 @@ pub unsafe extern "C" fn materials_view(
     sort: *mut i8,
     reverse: bool,
 ) -> *mut Json {
-    return filtered_materials(raw, spec, query, sort, reverse, false, false);
+    let query = if query.is_null() {
+        c""
+    } else {
+        unsafe { CStr::from_ptr(query) }
+    };
+    let sort = if sort.is_null() {
+        None
+    } else {
+        column_for(unsafe { CStr::from_ptr(sort) })
+    };
+    let filter = ListFilter {
+        spec: unsafe { PlanRef::from_raw(spec) },
+        query,
+        sort,
+        reverse,
+        output: ListOutput::Screen,
+    };
+    let levels = unsafe { PlanRef::from_raw(plan()) }.field(c"levels");
+    filter
+        .report(unsafe { PlanRef::from_raw(raw) }, levels)
+        .into_raw()
 }
 
 const LISTS: &CStr = c"materialsLists";
@@ -1399,273 +1308,120 @@ fn price_input_rejects_bad_rows_and_honors_exact_limits() {
     assert!(parse_prices(data.as_bytes(), &mut skipped).is_none());
 }
 
-unsafe fn display_unit(row: *mut Json, metric: bool, factor: *mut f64) -> *mut i8 {
-    let s: *mut i8 = text(row, c"unit".as_ptr().cast_mut());
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct MaterialsListRecord589 {
-        pub unit: *mut i8,
-        pub metric: *mut i8,
-        pub scale: f64,
-    }
-    const map: &[MaterialsListRecord589; 6] = &[
-        MaterialsListRecord589 {
-            unit: c"lf".as_ptr().cast_mut(),
-            metric: c"m".as_ptr().cast_mut(),
-            scale: 0.3048f64,
-        },
-        MaterialsListRecord589 {
-            unit: c"sf".as_ptr().cast_mut(),
-            metric: c"m\xc2\xb2".as_ptr().cast_mut(),
-            scale: 0.09290304f64,
-        },
-        MaterialsListRecord589 {
-            unit: c"sy".as_ptr().cast_mut(),
-            metric: c"m\xc2\xb2".as_ptr().cast_mut(),
-            scale: 0.83612736f64,
-        },
-        MaterialsListRecord589 {
-            unit: c"cy".as_ptr().cast_mut(),
-            metric: c"m\xc2\xb3".as_ptr().cast_mut(),
-            scale: 0.764554858f64,
-        },
-        MaterialsListRecord589 {
-            unit: c"gal".as_ptr().cast_mut(),
-            metric: c"L".as_ptr().cast_mut(),
-            scale: 3.785411784f64,
-        },
-        MaterialsListRecord589 {
-            unit: c"lb".as_ptr().cast_mut(),
-            metric: c"kg".as_ptr().cast_mut(),
-            scale: 0.45359237f64,
-        },
-    ];
+fn display_unit(row: PlanRef<'_>, metric: bool) -> (&CStr, f64) {
+    let unit = row.text(c"unit");
     if metric {
-        {
-            let mut k: i32 = 0;
-            while (k
-                < ((size_of::<[MaterialsListRecord589; 6]>() / size_of::<MaterialsListRecord589>())
-                    as i32))
-            {
-                if strcmp(s, map[k as usize].unit) == 0 {
-                    (*factor) = map[k as usize].scale;
-                    return map[k as usize].metric;
-                }
-                k += 1;
-            }
+        match unit.to_bytes() {
+            b"lf" => return (c"m", 0.3048),
+            b"sf" => return (c"m²", 0.09290304),
+            b"sy" => return (c"m²", 0.83612736),
+            b"cy" => return (c"m³", 0.764554858),
+            b"gal" => return (c"L", 3.785411784),
+            b"lb" => return (c"kg", 0.45359237),
+            _ => (),
         }
     }
-    (*factor) = 1.0f64;
-    return s;
+    (unit, 1.0)
 }
 
-unsafe fn money_field(key: *mut i8) -> bool {
-    return strcmp(key, c"subtotal".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"unitCost".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"equipment".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"labor".as_ptr().cast_mut()) == 0;
+fn money_field(key: &CStr) -> bool {
+    matches!(
+        key.to_bytes(),
+        b"subtotal" | b"unitCost" | b"equipment" | b"labor"
+    )
 }
 
-unsafe fn field_number(r: *mut Json, key: *mut i8, factor: f64) -> f64 {
-    let n: f64 = num(r, key);
-    if strcmp(key, c"extra".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"qty".as_ptr().cast_mut()) == 0
-    {
-        return n * factor;
+fn field_number(row: PlanRef<'_>, key: &CStr, factor: f64) -> f64 {
+    let value = row.num(key);
+    match key.to_bytes() {
+        b"extra" | b"qty" => value * factor,
+        b"unitCost" | b"equipment" | b"labor" => value / factor,
+        _ => value,
     }
-    return if (money_field(key) as i32) != 0 && !(strcmp(key, c"subtotal".as_ptr().cast_mut()) == 0)
-    {
-        (n / factor)
-    } else {
-        n
-    };
 }
 
-unsafe fn cell_string(r: *mut Json, col: CostColumn, metric: bool, buf: *mut i8) -> *mut i8 {
-    let mut factor: f64 = 0.0;
-    let unit: *mut i8 = display_unit(r, metric, &raw mut factor);
-    if strcmp(col.key, c"unit".as_ptr().cast_mut()) == 0 {
-        return unit;
+fn cell_text(row: PlanRef<'_>, col: CostColumn, metric: bool) -> std::borrow::Cow<'_, CStr> {
+    use std::borrow::Cow;
+    let (unit, factor) = display_unit(row, metric);
+    if col.key == c"unit" {
+        return Cow::Borrowed(unit);
     }
     if !col.numeric {
-        return item_text(r, col.key);
+        return Cow::Borrowed(shown_text(row, col.key));
     }
-    if (flag(r, c"_master".as_ptr().cast_mut()) as i32) != 0 && get(r, col.key).is_null() {
-        return c"".as_ptr().cast_mut();
+    if row.flag(c"_master") && !row.has(col.key) {
+        return Cow::Borrowed(c"");
     }
-    if strcmp(col.key, c"unitCost".as_ptr().cast_mut()) == 0
-        && (flag(r, c"missing".as_ptr().cast_mut()) as i32) != 0
-    {
-        return c"Missing".as_ptr().cast_mut();
+    if col.key == c"unitCost" && row.flag(c"missing") {
+        return Cow::Borrowed(c"Missing");
     }
-    let x: f64 = field_number(r, col.key, factor);
-    snprintf(
-        buf,
-        96usize,
-        if (money_field(col.key) as i32) != 0 {
-            c"$%.2f".as_ptr().cast_mut()
-        } else {
-            c"%.8g".as_ptr().cast_mut()
-        },
-        x,
-    );
-    return buf;
+    let x = field_number(row, col.key, factor);
+    let mut text = if money_field(col.key) {
+        format!("{}{x:.2}", '$')
+    } else {
+        significant_text(x, 8)
+    };
+    text.truncate(95);
+    Cow::Owned(CString::new(text).expect("formatted amount"))
 }
 
-unsafe fn index_of(order: *mut i32, n: i32, key: *mut i8) -> i32 {
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            if strcmp(columns[*order.offset(i as isize) as usize].id, key) == 0 {
-                return i + 1;
-            }
-            i += 1;
-        }
-    }
-    return 0;
+fn index_of(order: &[CostColumn], key: &CStr) -> i32 {
+    order
+        .iter()
+        .position(|c| c.id == key)
+        .map_or(0, |i| i as i32 + 1)
 }
 
-unsafe fn row_formula(order: *mut i32, n: i32, out: *mut i8) {
-    let qty: i32 = index_of(order, n, c"qty".as_ptr().cast_mut());
-    let price: i32 = index_of(order, n, c"unitCost".as_ptr().cast_mut());
+fn row_formula(order: &[CostColumn]) -> CString {
+    let qty = index_of(order, c"qty");
+    let price = index_of(order, c"unitCost");
     if qty == 0 || price == 0 {
-        return;
+        return CString::default();
     }
-    let mut keys: [*mut i8; 4] = [
-        c"extra".as_ptr().cast_mut(),
-        c"markup".as_ptr().cast_mut(),
-        c"labor".as_ptr().cast_mut(),
-        c"equipment".as_ptr().cast_mut(),
-    ];
-    let mut ref_: [[i8; 32]; 4] = [[0; 32]; 4];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let k: i32 = index_of(order, n, keys[i as usize]);
-                if k != 0 {
-                    snprintf(
-                        (&raw mut ref_ as *mut [i8; 32]).offset(i as isize) as *mut i8,
-                        32usize,
-                        c"RC%d".as_ptr().cast_mut(),
-                        k,
-                    );
-                } else {
-                    strcpy(
-                        (&raw mut ref_ as *mut [i8; 32]).offset(i as isize) as *mut i8,
-                        c"0".as_ptr().cast_mut(),
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    snprintf(
-        out,
-        256usize,
-        c"=(RC%d+%s)*(RC%d*(1+%s/100)+%s+%s)".as_ptr().cast_mut(),
-        qty,
-        (&raw mut ref_ as *mut [i8; 32]).offset(0isize) as *mut i8,
-        price,
-        (&raw mut ref_ as *mut [i8; 32]).offset(1isize) as *mut i8,
-        (&raw mut ref_ as *mut [i8; 32]).offset(2isize) as *mut i8,
-        (&raw mut ref_ as *mut [i8; 32]).offset(3isize) as *mut i8,
-    );
+    let [extra, markup, labor, equipment] =
+        [c"extra", c"markup", c"labor", c"equipment"].map(|key| match index_of(order, key) {
+            0 => "0".to_owned(),
+            i => format!("RC{i}"),
+        });
+    CString::new(format!(
+        "=(RC{qty}+{extra})*(RC{price}*(1+{markup}/100)+{labor}+{equipment})"
+    ))
+    .expect("row formula")
 }
 
-unsafe fn summary_formula(
-    order: *mut i32,
-    n: i32,
-    last: i32,
-    k: i32,
-    lines: i32,
-    tax: f64,
-    out: *mut i8,
-) {
-    if k == 5 {
-        snprintf(
-            out,
-            512usize,
-            c"=SUM(R[-%d]C:R[-1]C)".as_ptr().cast_mut(),
-            lines,
-        );
-        return;
-    }
-    if k == 4 {
-        snprintf(
-            out,
-            512usize,
-            c"=R[-%d]C*%.10g/100".as_ptr().cast_mut(),
-            lines,
-            tax,
-        );
-        return;
-    }
-    let mut rates: [*mut i8; 4] = [
-        c"unitCost".as_ptr().cast_mut(),
-        c"markup".as_ptr().cast_mut(),
-        c"labor".as_ptr().cast_mut(),
-        c"equipment".as_ptr().cast_mut(),
-    ];
-    let qty: i32 = index_of(order, n, c"qty".as_ptr().cast_mut());
-    let extra: i32 = index_of(order, n, c"extra".as_ptr().cast_mut());
-    let rate: i32 = index_of(order, n, rates[k as usize]);
-    let price: i32 = index_of(order, n, c"unitCost".as_ptr().cast_mut());
-    if qty == 0 || (price == 0 && k < 2) {
-        return;
-    }
-    if rate == 0 || last < 2 {
-        strcpy(out, c"=0".as_ptr().cast_mut());
-        return;
-    }
-    let mut product: [i8; 96] = [0; 96];
-    let mut rest: [i8; 192] = [0; 192];
-    if k == 1 {
-        snprintf(
-            &raw mut product as *mut i8,
-            size_of::<[i8; 96]>(),
-            c"R2C%d:R%dC%d,".as_ptr().cast_mut(),
-            price,
-            last,
-            price,
-        );
-    }
-    if extra != 0 {
-        snprintf(
-            &raw mut rest as *mut i8,
-            size_of::<[i8; 192]>(),
-            c"+SUMPRODUCT(R2C%d:R%dC%d,%sR2C%d:R%dC%d)"
-                .as_ptr()
-                .cast_mut(),
-            extra,
-            last,
-            extra,
-            &raw mut product as *mut i8,
-            rate,
-            last,
-            rate,
-        );
-    }
-    snprintf(
-        out,
-        512usize,
-        c"=(SUMPRODUCT(R2C%d:R%dC%d,%sR2C%d:R%dC%d)%s)%s"
-            .as_ptr()
-            .cast_mut(),
-        qty,
-        last,
-        qty,
-        &raw mut product as *mut i8,
-        rate,
-        last,
-        rate,
-        &raw mut rest as *mut i8,
-        if k == 1 {
-            c"/100".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-    );
+fn summary_formula(order: &[CostColumn], last: i32, k: i32, lines: i32, tax: f64) -> CString {
+    let formula = match k {
+        5 => format!("=SUM(R[-{lines}]C:R[-1]C)"),
+        4 => format!("=R[-{lines}]C*{}/100", significant_text(tax, 10)),
+        0..=3 => {
+            let key = [c"unitCost", c"markup", c"labor", c"equipment"][k as usize];
+            let qty = index_of(order, c"qty");
+            let extra = index_of(order, c"extra");
+            let rate = index_of(order, key);
+            let price = index_of(order, c"unitCost");
+            if qty == 0 || (price == 0 && k < 2) {
+                return CString::default();
+            }
+            if rate == 0 || last < 2 {
+                return c"=0".to_owned();
+            }
+            let range = |x| format!("R2C{x}:R{last}C{x}");
+            let (product, scale) = if k == 1 {
+                (format!("{},", range(price)), "/100")
+            } else {
+                (String::new(), "")
+            };
+            let term = |column| format!("SUMPRODUCT({},{product}{})", range(column), range(rate));
+            let rest = if extra != 0 {
+                format!("+{}", term(extra))
+            } else {
+                String::new()
+            };
+            format!("=({}{rest}){scale}", term(qty))
+        }
+        _ => return CString::default(),
+    };
+    CString::new(formula).expect("summary formula")
 }
 
 const SUMMARY_KEYS: [*mut i8; 6] = [
@@ -1752,14 +1508,12 @@ unsafe fn cost_total(
     table_end_row(t);
 }
 
-unsafe fn include_summary(k: i32, order: *mut i32, n: i32, report: *mut Json) -> bool {
-    if k == 3 {
-        return index_of(order, n, c"equipment".as_ptr().cast_mut()) > 0;
+fn include_summary(k: i32, order: &[CostColumn], report: PlanRef<'_>) -> bool {
+    match k {
+        3 => index_of(order, c"equipment") > 0,
+        4 => report.num(c"taxRate") > 0.,
+        _ => true,
     }
-    if k == 4 {
-        return num(report, c"taxRate".as_ptr().cast_mut()) > 0.0f64;
-    }
-    return true;
 }
 
 unsafe fn cost_summary_label(report: *mut Json, k: i32, rate: *mut i8) -> *mut i8 {
@@ -1787,16 +1541,16 @@ pub unsafe extern "C" fn write_materials(
     {
         return false;
     }
-    let mut order: [i32; 19] = [0; 19];
+    let order = shown_columns(PlanRef::from_raw(spec), true);
     let mut widths: [i32; 19] = [0; 19];
-    let n: i32 = shown_columns(spec, &raw mut order as *mut i32, true);
+    let n = order.len() as i32;
     let mut labels: [*mut i8; 19] = [null_mut::<i8>(); 19];
     {
         let mut i: i32 = 0;
         while i < n {
             {
-                labels[i as usize] = columns[order[i as usize] as usize].label;
-                widths[i as usize] = columns[order[i as usize] as usize].width;
+                labels[i as usize] = order[i as usize].label.as_ptr().cast_mut();
+                widths[i as usize] = order[i as usize].width;
             }
             i += 1;
         }
@@ -1816,8 +1570,8 @@ pub unsafe extern "C" fn write_materials(
     let styled: bool = (t.excel as i32) != 0 || (t.html as i32) != 0;
     let groups: bool =
         (styled as i32) != 0 && (option(report, c"group".as_ptr().cast_mut(), true) as i32) != 0;
-    let mut amount: i32 = index_of(&raw mut order as *mut i32, n, c"total".as_ptr().cast_mut()) - 1;
-    let mut label: i32 = index_of(&raw mut order as *mut i32, n, c"item".as_ptr().cast_mut()) - 1;
+    let mut amount: i32 = index_of(&order, c"total") - 1;
+    let mut label: i32 = index_of(&order, c"item") - 1;
     if amount < 0 {
         amount = n - 1;
     }
@@ -1826,8 +1580,7 @@ pub unsafe extern "C" fn write_materials(
     }
     // SAFETY: the rows are live and unchanged while their order is read.
     let items: Vec<ExportItem> = export_items(PlanRef::from_raw(rows), groups);
-    let mut line: [i8; 256] = [0; 256];
-    row_formula(&raw mut order as *mut i32, n, &raw mut line as *mut i8);
+    let line = row_formula(&order);
     let mut first: i32 = 0;
     let mut subtotal: f64 = 0.0f64;
     {
@@ -1835,8 +1588,8 @@ pub unsafe extern "C" fn write_materials(
         while i < count(rows) {
             {
                 let r: *mut Json = at(rows, items[i as usize].index);
-                let mut factor: f64 = 0.0;
-                let unit: *mut i8 = display_unit(r, metric, &raw mut factor);
+                let row = PlanRef::from_raw(r);
+                let (unit, factor) = display_unit(row, metric);
                 let cat: *mut i8 = if (groups as i32) != 0 {
                     text(r, c"category".as_ptr().cast_mut())
                 } else {
@@ -1845,44 +1598,33 @@ pub unsafe extern "C" fn write_materials(
                 if (styled as i32) != 0 && i == first {
                     table_heading(&raw mut t, cat);
                 }
-                {
-                    let mut j: i32 = 0;
-                    while j < n {
-                        {
-                            let c: CostColumn = columns[order[j as usize] as usize];
-                            if c.numeric {
-                                table_number(
-                                    &raw mut t,
-                                    field_number(r, c.key, factor),
-                                    money_field(c.key),
-                                    (if strcmp(c.id, c"total".as_ptr().cast_mut()) == 0 {
-                                        (&raw mut line as *mut i8)
-                                    } else {
-                                        null_mut::<i8>()
-                                    }),
-                                );
-                            } else {
-                                table_text(
-                                    &raw mut t,
-                                    if strcmp(c.id, c"unit".as_ptr().cast_mut()) == 0 {
-                                        unit
-                                    } else {
-                                        item_text(r, c.key)
-                                    },
-                                );
-                            }
-                        }
-                        j += 1;
+                for c in &order {
+                    if c.numeric {
+                        let formula = if c.id == c"total" {
+                            line.as_ptr().cast_mut()
+                        } else {
+                            null_mut()
+                        };
+                        table_number(
+                            &raw mut t,
+                            field_number(row, c.key, factor),
+                            money_field(c.key),
+                            formula,
+                        )
+                    } else {
+                        let value = if c.id == c"unit" {
+                            unit
+                        } else {
+                            shown_text(row, c.key)
+                        };
+                        table_text(&raw mut t, value.as_ptr().cast_mut())
                     }
                 }
                 table_end_row(&raw mut t);
                 subtotal += num(r, c"subtotal".as_ptr().cast_mut());
                 if i + 1 == count(rows) || items[i as usize].group != items[(i + 1) as usize].group
                 {
-                    if (styled as i32) != 0
-                        && index_of(&raw mut order as *mut i32, n, c"total".as_ptr().cast_mut())
-                            != 0
-                    {
+                    if (styled as i32) != 0 && index_of(&order, c"total") != 0 {
                         let mut formula: [i8; 80] = [0; 80];
                         let mut caption: [i8; 512] = [0; 512];
                         snprintf(
@@ -1920,34 +1662,28 @@ pub unsafe extern "C" fn write_materials(
             let mut i: i32 = 0;
             'cycle4: while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    if !include_summary(i, &raw mut order as *mut i32, n, report) {
+                    if !include_summary(i, &order, PlanRef::from_raw(report)) {
                         {
                             i += 1;
                             continue 'cycle4;
                         }
                     }
-                    let mut formula: [i8; 512] = [0; 512];
-                    let mut rate: [i8; 80] = [0; 80];
-                    summary_formula(
-                        &raw mut order as *mut i32,
-                        n,
+                    let formula = summary_formula(
+                        &order,
                         last,
                         i,
-                        {
-                            let old = lines;
-                            lines += 1;
-                            old
-                        },
-                        num(report, c"taxRate".as_ptr().cast_mut()),
-                        &raw mut formula as *mut i8,
+                        lines,
+                        PlanRef::from_raw(report).num(c"taxRate"),
                     );
+                    lines += 1;
+                    let mut rate = [0i8; 80];
                     cost_total(
                         &raw mut t,
                         label,
                         amount,
                         cost_summary_label(report, i, &raw mut rate as *mut i8),
                         num(report, SUMMARY_KEYS[i as usize]),
-                        &raw mut formula as *mut i8,
+                        formula.as_ptr().cast_mut(),
                     );
                 }
                 i += 1;
@@ -1990,14 +1726,14 @@ unsafe fn print_materials(
     let headers: *mut Json = node(ARRAY);
     let lines: *mut Json = node(ARRAY);
     let rows: *mut Json = get(report, c"rows".as_ptr().cast_mut());
-    let mut order: [i32; 19] = [0; 19];
-    let n: i32 = shown_columns(spec, &raw mut order as *mut i32, true);
+    let order = shown_columns(PlanRef::from_raw(spec), true);
+    let n = order.len() as i32;
     {
         let mut i: i32 = 0;
         while i < n {
             push(
                 headers,
-                string_value(columns[order[i as usize] as usize].label),
+                string_value(order[i as usize].label.as_ptr().cast_mut()),
             );
             i += 1;
         }
@@ -2006,7 +1742,7 @@ unsafe fn print_materials(
     let groups: bool = option(report, c"group".as_ptr().cast_mut(), true);
     // SAFETY: the rows are live and unchanged while their order is read.
     let items: Vec<ExportItem> = export_items(PlanRef::from_raw(rows), groups);
-    let column: i32 = index_of(&raw mut order as *mut i32, n, c"total".as_ptr().cast_mut()) - 1;
+    let column: i32 = index_of(&order, c"total") - 1;
     let mut subtotal: f64 = 0.0f64;
     {
         let mut i: i32 = 0;
@@ -2014,23 +1750,9 @@ unsafe fn print_materials(
             {
                 let line: *mut Json = push(lines, node(ARRAY));
                 let row: *mut Json = at(rows, items[i as usize].index);
-                {
-                    let mut j: i32 = 0;
-                    while j < n {
-                        {
-                            let mut buf: [i8; 96] = [0; 96];
-                            push(
-                                line,
-                                string_value(cell_string(
-                                    row,
-                                    columns[order[j as usize] as usize],
-                                    metric,
-                                    &raw mut buf as *mut i8,
-                                )),
-                            );
-                        }
-                        j += 1;
-                    }
+                for &col in &order {
+                    let value = cell_text(PlanRef::from_raw(row), col, metric);
+                    push(line, string_value(value.as_ptr().cast_mut()));
                 }
                 subtotal += num(row, c"subtotal".as_ptr().cast_mut());
                 if column > 0
@@ -2060,7 +1782,7 @@ unsafe fn print_materials(
             let mut i: i32 = 0;
             'cycle4: while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    if !include_summary(i, &raw mut order as *mut i32, n, report) {
+                    if !include_summary(i, &order, PlanRef::from_raw(report)) {
                         {
                             i += 1;
                             continue 'cycle4;
@@ -2106,15 +1828,14 @@ struct ListEditor {
     raw: json::Owned,
     shown: json::Owned,
     master_spec: json::Owned,
-    order: [i32; 19],
-    n: i32,
+    order: Vec<CostColumn>,
     initial: i32,
     master: bool,
     reverse: bool,
     sum: bool,
     group: bool,
     updating: bool,
-    sort: *mut i8,
+    sort: Option<CostColumn>,
     query: [i8; 1024],
     font: Option<crate::gdi::DrawingObject>,
     frame: DialogLayout,
@@ -2164,11 +1885,10 @@ impl ListEditor {
             master: cmd == COST_MASTER,
             sum: prefs.option(c"sumSimilar", true),
             group: prefs.option(c"group", true),
-            order: [0; 19],
-            n: 0,
+            order: Vec::new(),
             reverse: false,
             updating: false,
-            sort: null_mut(),
+            sort: None,
             query: [0; 1024],
             font: None,
             frame: DialogLayout::default(),
@@ -2814,7 +2534,9 @@ unsafe fn edit_cost(h: *mut c_void, e: &mut ListEditor, add: bool) {
         setstr(
             defaults,
             c"sku".as_ptr().cast_mut(),
-            item_text(r, c"code".as_ptr().cast_mut()),
+            shown_text(PlanRef::from_raw(r), c"code")
+                .as_ptr()
+                .cast_mut(),
         );
     }
     let name: *mut i8 = if (report as i32) != 0 {
@@ -3388,13 +3110,12 @@ unsafe fn update_spec(h: *mut c_void, e: &mut ListEditor) {
                 let column: bool =
                     (i < ((size_of::<[CostColumn; 19]>() / size_of::<CostColumn>()) as i32));
                 if (column as i32) != 0
-                    && ((!e.master
-                        && strcmp(columns[i as usize].id, c"waste".as_ptr().cast_mut()) == 0)
+                    && ((!e.master && COLUMNS[i as usize].id == c"waste")
                         || ((e.master as i32) != 0
-                            && !show_column(e.master_spec.as_mut_ptr(), i)
+                            && !show_column(e.master_spec.view(), COLUMNS[i as usize])
                             && find_id(
                                 get(e.master_spec.as_mut_ptr(), c"columns".as_ptr().cast_mut()),
-                                columns[i as usize].id,
+                                COLUMNS[i as usize].id.as_ptr().cast_mut(),
                             )
                             .is_null()))
                 {
@@ -3404,7 +3125,7 @@ unsafe fn update_spec(h: *mut c_void, e: &mut ListEditor) {
                     }
                 }
                 let label: *mut i8 = (if (column as i32) != 0 {
-                    columns[i as usize].label
+                    COLUMNS[i as usize].label.as_ptr().cast_mut()
                 } else {
                     id(at(
                         cats,
@@ -3424,9 +3145,9 @@ unsafe fn update_spec(h: *mut c_void, e: &mut ListEditor) {
                 );
                 let value: *mut Json = node(J_BOOL);
                 (*value).number = (if (column as i32) != 0 {
-                    (show_column(spec, i) as i32)
+                    (show_column(PlanRef::from_raw(spec), COLUMNS[i as usize]) as i32)
                 } else {
-                    (!hidden_category(spec, label) as i32)
+                    (!hidden_category(PlanRef::from_raw(spec), CStr::from_ptr(label)) as i32)
                 }) as f64;
                 assign_property(
                     draft,
@@ -3471,13 +3192,13 @@ unsafe fn update_spec(h: *mut c_void, e: &mut ListEditor) {
             {
                 {
                     let k: i32 = if i < count(old) {
-                        column_index(id(at(old, i)))
+                        column_index(PlanRef::from_raw(old).at(i).id()).map_or(-1, |v| v as i32)
                     } else {
                         (i - count(old))
                     };
                     if (k < 0
                         || (*((&raw mut keys as *mut [i8; 40]).offset(k as isize) as *mut i8)) == 0
-                        || !find_id(ordered, columns[k as usize].id).is_null())
+                        || !find_id(ordered, COLUMNS[k as usize].id.as_ptr().cast_mut()).is_null())
                     {
                         {
                             i += 1;
@@ -3490,7 +3211,11 @@ unsafe fn update_spec(h: *mut c_void, e: &mut ListEditor) {
                     );
                     let shown: bool = !value.is_null() && (*value).number != 0.0f64;
                     let a: *mut Json = push(ordered, node(OBJECT));
-                    setstr(a, c"id".as_ptr().cast_mut(), columns[k as usize].id);
+                    setstr(
+                        a,
+                        c"id".as_ptr().cast_mut(),
+                        COLUMNS[k as usize].id.as_ptr().cast_mut(),
+                    );
                     setbool(a, c"visible".as_ptr().cast_mut(), shown);
                     {
                         let place = &raw mut visible0;
@@ -3634,22 +3359,107 @@ unsafe fn name_list(
     None
 }
 
-unsafe fn export_costs(e: &mut ListEditor, report: bool) -> *mut Json {
-    let data: *mut Json = filtered_materials(
-        e.raw.as_mut_ptr(),
-        active_spec(e),
-        if (report as i32) != 0 {
-            c"".as_ptr().cast_mut()
+impl ListEditor {
+    fn spec(&self) -> PlanRef<'_> {
+        let spec = if self.master {
+            self.master_spec.view()
         } else {
-            (&raw mut e.query as *mut i8)
-        },
-        e.sort,
-        e.reverse,
-        true,
-        report,
-    );
-    setbool(data, c"group".as_ptr().cast_mut(), e.group);
-    return data;
+            self.src.view().field(c"spec")
+        };
+        if spec.kind() == OBJECT {
+            spec
+        } else {
+            PlanRef::empty()
+        }
+    }
+    fn filtered(&self, levels: PlanRef<'_>, output: ListOutput) -> json::Owned {
+        let filter = ListFilter {
+            spec: self.spec(),
+            query: if output == ListOutput::Snapshot {
+                c""
+            } else {
+                fixed_cstr(&self.query)
+            },
+            sort: self.sort,
+            reverse: self.reverse,
+            output,
+        };
+        let mut data = filter.report(self.raw.view(), levels);
+        data.edit().set_flag(
+            c"group",
+            self.group && (output != ListOutput::Screen || !self.master),
+        );
+        data
+    }
+
+    fn change_sort(&mut self, column: CostColumn) {
+        let same = self.sort == Some(column);
+        self.sort = (!(same && self.reverse)).then_some(column);
+        self.reverse = same && !self.reverse;
+    }
+
+    fn write_sort(&self, mut prefs: PlanEdit<'_>) {
+        let mut settings = prefs.ensure_object(c"estimatingList");
+        if let Some(col) = self.sort {
+            settings.replace_object(c"sort");
+            let mut sort = settings.field(c"sort");
+            sort.set_text(c"key", col.id);
+            sort.set_number(c"dir", if self.reverse { -1.0 } else { 1.0 });
+        } else {
+            settings.unset(c"sort")
+        }
+    }
+
+    /// Accept a complete permutation of the columns last sent to Windows.
+    /// Leave the spec intact if a redraw or malformed reply changed the order.
+    fn reordered(&self, order: &[i32]) -> Option<json::Owned> {
+        if order.len() != self.order.len() || order.is_empty() {
+            return None;
+        }
+        let mut chosen = Vec::with_capacity(COLUMNS.len());
+        let mut cols = json::Owned::empty_array();
+        for &index in order {
+            let col = *self.order.get(usize::try_from(index).ok()?)?;
+            if chosen.contains(&col) {
+                return None;
+            }
+            chosen.push(col);
+            append_column(&mut cols, col, true);
+        }
+        let prior = self.spec().field(c"columns");
+        for &col in COLUMNS {
+            if chosen.contains(&col) {
+                continue;
+            }
+            if if self.master {
+                !prior.find_id(col.id).is_null()
+            } else {
+                col.id != c"waste"
+            } {
+                append_column(&mut cols, col, false);
+            }
+        }
+        Some(cols)
+    }
+}
+
+fn append_column(fields: &mut json::Owned, col: CostColumn, shown: bool) {
+    let mut value = json::Owned::empty_object();
+    value.edit().set_text(c"id", col.id);
+    value.edit().set_flag(c"visible", shown);
+    fields.edit().append_owned(value);
+}
+
+/// # Safety
+/// Read levels on the UI thread while building an independent report.
+unsafe fn export_costs(e: &ListEditor, report: bool) -> json::Owned {
+    let levels = unsafe { PlanRef::from_raw(plan()) }.field(c"levels");
+    let output = if report {
+        ListOutput::Snapshot
+    } else {
+        ListOutput::Export
+    };
+    e.filtered(levels, output)
 }
 
 fn suggested_name(source: PlanRef<'_>, report: bool) -> json::Owned {
@@ -3690,7 +3500,7 @@ unsafe fn save_as(h: *mut c_void, e: &mut ListEditor, report: bool) {
         return;
     }
     let data = if report {
-        unsafe { json::Owned::take_root(export_costs(e, true)) }
+        Some(unsafe { export_costs(e, true) })
     } else {
         None
     };
@@ -4458,24 +4268,19 @@ unsafe fn export_materials(h: *mut c_void, e: &mut ListEditor) {
     }
     let mut output: FileOutput = FileOutput::default();
     let f: *mut c_void = begin_output(&raw mut output, path);
-    let data: *mut Json = (if (e.master as i32) != 0 {
-        null_mut::<Json>()
-    } else {
-        export_costs(e, false)
-    });
+    let mut data = (!e.master).then(|| export_costs(e, false));
     let mut ok: bool = !f.is_null()
         && (if (e.master as i32) != 0 {
             (write_price_list(f, get(e.shown.as_mut_ptr(), c"rows".as_ptr().cast_mut())) as i32)
         } else {
             (write_materials(
                 f,
-                data,
+                data.as_mut().map_or(null_mut(), json::Owned::as_mut_ptr),
                 active_spec(e),
                 text(e.src.as_mut_ptr(), c"name".as_ptr().cast_mut()),
                 FORMATS[format as usize],
             ) as i32)
         }) != 0;
-    drop(data);
     ok = end_output(&raw mut output, ok);
     free(path as *mut c_void);
     if !ok {
@@ -4527,12 +4332,9 @@ unsafe fn list_status(h: *mut c_void, e: &mut ListEditor) {
     let mut value: [u16; 256] = [0; 256];
     write_wide(&mut value, PlanRef::from_raw(r).text(c"source"));
     if (e.master as i32) != 0 && !get(r, c"_planPrice".as_ptr().cast_mut()).is_null() {
-        let mut factor: f64 = 0.0;
-        let mut unit: [u16; 32] = [0; 32];
-        wide_source(
-            &mut unit,
-            display_unit(r, units(plan()) >= MM, &raw mut factor),
-        );
+        let (label, factor) = display_unit(PlanRef::from_raw(r), units(plan()) >= MM);
+        let mut unit = [0u16; 32];
+        write_wide(&mut unit, label);
         swprintf(
             &raw mut value as *mut u16,
             (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
@@ -4607,7 +4409,6 @@ unsafe fn fill_list(h: *mut c_void, e: &mut ListEditor, recalculate: bool) {
     SendMessageW(list, (4096 + 160) as u32, 0u64, 0i64);
     let groups: bool = (e.group as i32) != 0 && !e.master;
     SendMessageW(list, (4096 + 157) as u32, groups as u64, 0i64);
-    let spec: *mut Json = active_spec(e);
     let metric: bool = units(plan()) >= MM;
     if recalculate {
         e.raw = if e.master {
@@ -4626,15 +4427,8 @@ unsafe fn fill_list(h: *mut c_void, e: &mut ListEditor, recalculate: bool) {
             ),
         );
         style_list(h, e);
-        let mut next: [i32; 19] = [0; 19];
-        let n: i32 = shown_columns(spec, &raw mut next as *mut i32, false);
-        if (n != e.n
-            || memcmp(
-                (&raw mut next as *mut i32) as *mut c_void,
-                (&raw mut e.order as *mut i32) as *mut c_void,
-                ((n as usize) * size_of::<i32>()),
-            ) != 0)
-        {
+        let next = shown_columns(e.spec(), false);
+        if next != e.order {
             'cycle1: while (SendMessageW(
                 SendMessageW(list, (4096 + 31) as u32, 0u64, 0i64) as *mut c_void,
                 (4608 + 0) as u32,
@@ -4647,19 +4441,17 @@ unsafe fn fill_list(h: *mut c_void, e: &mut ListEditor, recalculate: bool) {
                     break 'cycle1;
                 }
             }
-            e.n = shown_columns(spec, &raw mut e.order as *mut i32, false);
+            e.order = next;
             {
                 let mut i: i32 = 0;
-                while i < e.n {
+                while i < (e.order.len() as i32) {
                     {
-                        let c: CostColumn = columns[e.order[i as usize] as usize];
+                        let c: CostColumn = e.order[i as usize];
                         let mut name: [u16; 120] = [0; 120];
-                        wide_source(
+                        write_wide(
                             &mut name,
-                            if (e.master as i32) != 0
-                                && strcmp(c.id, c"category".as_ptr().cast_mut()) == 0
-                            {
-                                c"Source".as_ptr().cast_mut()
+                            if e.master && c.id == c"category" {
+                                c"Source"
                             } else {
                                 c.label
                             },
@@ -4682,7 +4474,7 @@ unsafe fn fill_list(h: *mut c_void, e: &mut ListEditor, recalculate: bool) {
     let header: *mut c_void = SendMessageW(list, (4096 + 31) as u32, 0u64, 0i64) as *mut c_void;
     {
         let mut k: i32 = 0;
-        while k < e.n {
+        while k < (e.order.len() as i32) {
             {
                 let mut item: _HD_ITEMW = _HD_ITEMW {
                     mask: 4u32,
@@ -4692,9 +4484,7 @@ unsafe fn fill_list(h: *mut c_void, e: &mut ListEditor, recalculate: bool) {
                     != 0
                 {
                     item.fmt &= !(1024 | 512);
-                    if !e.sort.is_null()
-                        && strcmp(columns[e.order[k as usize] as usize].id, e.sort) == 0
-                    {
+                    if e.sort == Some(e.order[k as usize]) {
                         item.fmt |= if (e.reverse as i32) != 0 { 512 } else { 1024 };
                     }
                     (SendMessageW(header, (4608 + 12) as u32, k as u64, &raw mut item as i64)
@@ -4704,15 +4494,10 @@ unsafe fn fill_list(h: *mut c_void, e: &mut ListEditor, recalculate: bool) {
             k += 1;
         }
     }
-    e.shown = json::Owned::take_root(materials_view(
-        e.raw.as_mut_ptr(),
-        spec,
-        e.query.as_mut_ptr(),
-        e.sort,
-        e.reverse,
-    ))
-    .unwrap_or_else(json::Owned::empty_object);
-    setbool(e.shown.as_mut_ptr(), c"group".as_ptr().cast_mut(), groups);
+    e.shown = e.filtered(
+        PlanRef::from_raw(plan()).field(c"levels"),
+        ListOutput::Screen,
+    );
     let rows: *mut Json = get(e.shown.as_mut_ptr(), c"rows".as_ptr().cast_mut());
     let by_cat: *mut Json = node(ARRAY);
     if groups {
@@ -4740,9 +4525,7 @@ unsafe fn fill_list(h: *mut c_void, e: &mut ListEditor, recalculate: bool) {
         }
         // SAFETY: the group list was made above and nothing else holds it.
         PlanEdit::from_raw(by_cat).sort_rows(|a, b| cost_category_order(a.id(), b.id()));
-        let reverse: bool = (e.reverse as i32) != 0
-            && !e.sort.is_null()
-            && strcmp(e.sort, c"category".as_ptr().cast_mut()) == 0;
+        let reverse = e.reverse && e.sort.is_some_and(|c| c.id == c"category");
         {
             let mut i: i32 = 0;
             while i < count(by_cat) {
@@ -4789,19 +4572,12 @@ unsafe fn fill_list(h: *mut c_void, e: &mut ListEditor, recalculate: bool) {
                 let mut pos: i32 = -1i32;
                 {
                     let mut j: i32 = 0;
-                    while j < e.n {
+                    while j < (e.order.len() as i32) {
                         {
-                            let mut buf: [i8; 96] = [0; 96];
-                            let mut value: [u16; 4096] = [0; 4096];
-                            label_source(
-                                &mut value,
-                                cell_string(
-                                    r,
-                                    columns[e.order[j as usize] as usize],
-                                    metric,
-                                    &raw mut buf as *mut i8,
-                                ),
-                            );
+                            let mut value = [0u16; 4096];
+                            let value_text =
+                                cell_text(PlanRef::from_raw(r), e.order[j as usize], metric);
+                            write_wide_label(&mut value, &value_text);
                             if j == 0 {
                                 let mut li: tagLVITEMW = tagLVITEMW {
                                     mask: 1u32,
@@ -5098,63 +4874,57 @@ unsafe fn cost_choices(edit: *mut c_void, r: *mut Json, field: *mut i8, initial:
 }
 
 unsafe fn start_cost_edit(h: *mut c_void, e: &mut ListEditor, row: i32, col: i32) -> bool {
-    if !EDITING_LIST.get().is_null() || col < 0 || col >= e.n || row < 0 || !cost_current(e) {
+    if !EDITING_LIST.get().is_null()
+        || col < 0
+        || col >= (e.order.len() as i32)
+        || row < 0
+        || !cost_current(e)
+    {
         return false;
     }
     let list: *mut c_void = GetDlgItem(h, 10);
     let r: *mut Json = raw_row(h, e, row);
-    let c: CostColumn = columns[e.order[col as usize] as usize];
-    if !cost_editable(e.master, e.row_view(row), CStr::from_ptr(c.id)) {
+    let c: CostColumn = e.order[col as usize];
+    if !cost_editable(e.master, e.row_view(row), c.id) {
         return false;
     }
-    let combo: bool = strcmp(c.id, c"category".as_ptr().cast_mut()) == 0
-        || strcmp(c.id, c"unit".as_ptr().cast_mut()) == 0
-        || (strcmp(c.id, c"floor".as_ptr().cast_mut()) == 0
-            && !get(r, c"manualIndex".as_ptr().cast_mut()).is_null());
+    let combo: bool = c.id == c"category"
+        || c.id == c"unit"
+        || (c.id == c"floor" && !get(r, c"manualIndex".as_ptr().cast_mut()).is_null());
     select_cost(list, row);
     let edit: *mut c_void = report_editor(list, row, col, combo);
     if edit.is_null() {
         return false;
     }
     if combo {
-        if !cost_choices(edit, r, c.id, &raw mut e.original_choice) {
+        if !cost_choices(
+            edit,
+            r,
+            c.id.as_ptr().cast_mut(),
+            &raw mut e.original_choice,
+        ) {
             DestroyWindow(edit);
             return false;
         }
     } else {
-        let mut buf: [i8; 96] = [0; 96];
-        let mut initial: *mut i8 = cell_string(r, c, units(plan()) >= MM, &raw mut buf as *mut i8);
-        if c.numeric {
-            let mut factor: f64 = 0.0;
-            display_unit(r, units(plan()) >= MM, &raw mut factor);
-            snprintf(
-                &raw mut buf as *mut i8,
-                size_of::<[i8; 96]>(),
-                c"%.12g".as_ptr().cast_mut(),
-                field_number(r, c.key, factor),
-            );
-            initial = if !get(r, c.key).is_null()
-                && !(strcmp(c.key, c"unitCost".as_ptr().cast_mut()) == 0
-                    && (flag(r, c"missing".as_ptr().cast_mut()) as i32) != 0)
-            {
-                (&raw mut buf as *mut i8)
+        let row = PlanRef::from_raw(r);
+        let metric = units(plan()) >= MM;
+        let initial = if c.numeric {
+            if row.has(c.key) && !(c.key == c"unitCost" && row.flag(c"missing")) {
+                let factor = display_unit(row, metric).1;
+                CString::new(significant_text(field_number(row, c.key, factor), 12))
+                    .expect("formatted price")
             } else {
-                c"".as_ptr().cast_mut()
-            };
-        }
-        if (strlen(initial) >= (MAX_PRICE_FIELD as usize)
-            || MultiByteToWideChar(
-                65001u32,
-                8u32,
-                initial,
-                -1i32,
-                &raw mut e.original as *mut u16,
-                ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
-            ) == 0)
-        {
+                CString::default()
+            }
+        } else {
+            cell_text(row, c, metric).into_owned()
+        };
+        if initial.count_bytes() >= MAX_PRICE_FIELD as usize || initial.to_str().is_err() {
             DestroyWindow(edit);
             return false;
         }
+        write_wide(&mut e.original, &initial);
         SendMessageW(edit, 197u32, (MAX_PRICE_FIELD - 1) as u64, 0i64);
         SetWindowTextW(edit, &raw mut e.original as *mut u16);
         SendMessageW(edit, 177u32, 0u64, -1i32 as i64);
@@ -5214,7 +4984,7 @@ unsafe fn apply_cost_edit(
     let report: bool =
         (get(r, c"reportIndex".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
     let code: *mut i8 = text(r, c"code".as_ptr().cast_mut());
-    let mut key: *mut i8 = c.key;
+    let mut key: *mut i8 = c.key.as_ptr().cast_mut();
     let mut book = None;
     let mut dest: *mut Json = null_mut::<Json>();
     if e.master {
@@ -5241,7 +5011,7 @@ unsafe fn apply_cost_edit(
             get(plan(), c"materialsListRows".as_ptr().cast_mut()),
             num(r, c"manualIndex".as_ptr().cast_mut()) as i32,
         );
-        if strcmp(c.id, c"floor".as_ptr().cast_mut()) == 0 {
+        if c.id == c"floor" {
             key = c"levelId".as_ptr().cast_mut();
         }
     } else if report {
@@ -5249,7 +5019,7 @@ unsafe fn apply_cost_edit(
             get(saved_list(e), c"rows".as_ptr().cast_mut()),
             num(r, c"reportIndex".as_ptr().cast_mut()) as i32,
         );
-        if strcmp(c.id, c"item".as_ptr().cast_mut()) == 0 {
+        if c.id == c"item" {
             key = c"item".as_ptr().cast_mut();
         }
     } else {
@@ -5261,14 +5031,14 @@ unsafe fn apply_cost_edit(
             code,
             OBJECT,
         );
-        if strcmp(c.id, c"code".as_ptr().cast_mut()) == 0 {
+        if c.id == c"code" {
             key = c"sku".as_ptr().cast_mut();
             if strcmp(value, code) == 0 {
                 value = c"".as_ptr().cast_mut();
             }
-        } else if strcmp(c.id, c"item".as_ptr().cast_mut()) == 0 {
+        } else if c.id == c"item" {
             key = c"descriptionEdit".as_ptr().cast_mut();
-        } else if strcmp(c.id, c"extra".as_ptr().cast_mut()) == 0
+        } else if c.id == c"extra"
             && (*value as i32) != 0
             && !e.sum
             && num(r, c"qty".as_ptr().cast_mut()) > 0.0f64
@@ -5307,8 +5077,7 @@ unsafe fn apply_cost_edit(
     {
         setnum(dest, key, amount);
     } else if (*value as i32) != 0
-        || (((manual as i32) != 0 || (report as i32) != 0)
-            && strcmp(c.id, c"item".as_ptr().cast_mut()) == 0)
+        || (((manual as i32) != 0 || (report as i32) != 0) && c.id == c"item")
         || ((report as i32) != 0
             && (strcmp(key, c"code".as_ptr().cast_mut()) == 0
                 || strcmp(key, c"floor".as_ptr().cast_mut()) == 0))
@@ -5347,7 +5116,7 @@ unsafe fn apply_cost_edit(
         app().action.as_ptr().cast::<i8>(),
         size_of::<[i8; 128]>(),
         c"Edit materials list %s".as_ptr().cast_mut(),
-        c.label,
+        c.label.as_ptr().cast_mut(),
     );
     commit_list(e);
     return true;
@@ -5392,7 +5161,7 @@ unsafe fn end_cost_edit(h: *mut c_void, e: &mut ListEditor, move_: i32, back: bo
     let mut row: i32 = e.row;
     let mut col: i32 = e.column;
     let r: *mut Json = raw_row(h, e, row);
-    let c: CostColumn = columns[e.order[col as usize] as usize];
+    let c: CostColumn = e.order[col as usize];
     let mut valid: bool = true;
     let mut edited: bool = false;
     let current: bool = cost_current(e);
@@ -5542,11 +5311,11 @@ unsafe fn end_cost_edit(h: *mut c_void, e: &mut ListEditor, move_: i32, back: bo
             let pos: i32 = SendMessageW(edit, 327u32, 0u64, 0i64) as i32;
             edited = pos >= 0 && pos != e.original_choice;
             if edited {
-                if strcmp(c.id, c"unit".as_ptr().cast_mut()) == 0 {
+                if c.id == c"unit" {
                     value = COST_UNITS
                         .get(pos as usize)
                         .map_or(null_mut(), |unit| unit.as_ptr().cast_mut());
-                } else if strcmp(c.id, c"floor".as_ptr().cast_mut()) == 0 {
+                } else if c.id == c"floor" {
                     value = if pos != 0 {
                         id(at(get(plan(), c"levels".as_ptr().cast_mut()), pos - 1))
                     } else {
@@ -5591,14 +5360,11 @@ unsafe fn end_cost_edit(h: *mut c_void, e: &mut ListEditor, move_: i32, back: bo
                 }
                 value = trimmed;
                 if (c.numeric as i32) != 0 && (*value as i32) != 0 {
-                    let mut factor: f64 = 0.0;
-                    display_unit(r, units(plan()) >= MM, &raw mut factor);
+                    let factor = display_unit(PlanRef::from_raw(r), units(plan()) >= MM).1;
                     valid = (valid as i32) != 0
                         && (parse_cost_number(trimmed, &raw mut amount) as i32) != 0
-                        && (strcmp(c.id, c"markup".as_ptr().cast_mut()) == 0 || amount >= 0.0f64);
-                    if strcmp(c.id, c"qty".as_ptr().cast_mut()) == 0
-                        || strcmp(c.id, c"extra".as_ptr().cast_mut()) == 0
-                    {
+                        && (c.id == c"markup" || amount >= 0.0f64);
+                    if c.id == c"qty" || c.id == c"extra" {
                         amount /= factor;
                     } else if money_field(c.key) {
                         amount *= factor;
@@ -5655,19 +5421,19 @@ unsafe fn end_cost_edit(h: *mut c_void, e: &mut ListEditor, move_: i32, back: bo
                 row += step;
             } else {
                 col += step;
-                if col < 0 || col >= e.n {
-                    col = if (back as i32) != 0 { (e.n - 1) } else { 0 };
+                if col < 0 || col >= (e.order.len() as i32) {
+                    col = if (back as i32) != 0 {
+                        ((e.order.len() as i32) - 1)
+                    } else {
+                        0
+                    };
                     row += step;
                 }
             }
             if row < 0 || row >= n {
                 break 'cycle3;
             }
-            if cost_editable(
-                e.master,
-                e.row_view(row),
-                CStr::from_ptr(columns[e.order[col as usize] as usize].id),
-            ) {
+            if cost_editable(e.master, e.row_view(row), e.order[col as usize].id) {
                 if start_cost_edit(h, e, row, col) {
                     return;
                 }
@@ -5810,7 +5576,7 @@ unsafe fn draw_grid(h: *mut c_void, e: &mut ListEditor, draw: *mut tagNMLVCUSTOM
                     as *mut c_void;
             {
                 let mut i: i32 = 0;
-                'cycle1: while i < e.n {
+                'cycle1: while i < (e.order.len() as i32) {
                     {
                         let mut cell: tagRECT = tagRECT::default();
                         if (SendMessageW(header, (4608 + 7) as u32, i as u64, &raw mut cell as i64)
@@ -5842,74 +5608,46 @@ unsafe fn draw_grid(h: *mut c_void, e: &mut ListEditor, draw: *mut tagNMLVCUSTOM
     return 1i64;
 }
 
-unsafe fn reorder_columns(h: *mut c_void, e: &mut ListEditor) {
-    let mut order: [i32; 19] = [0; 19];
-    let list: *mut c_void = GetDlgItem(h, 10);
-    if (SendMessageW(
-        list,
-        (4096 + 59) as u32,
-        e.n as u64,
-        (&raw mut order as *mut i32) as i64,
-    ) as i32)
-        == 0
-    {
+/// # Safety
+/// The registered list tab owns a Unicode report control at ID 10 and
+/// exclusive access to the editor until this message returns.
+unsafe fn reorder_columns(window: DialogWindow<'_>, e: &mut ListEditor) {
+    let Some(list) = (unsafe { ReportList::attach(window, 10) }) else {
+        return;
+    };
+    let Some(action) = (unsafe { ListAction::capture(window.handle) }) else {
+        return;
+    };
+    let Some(order) = list.column_order(e.order.len()) else {
+        return;
+    };
+    let Some(columns) = e.reordered(&order) else {
+        return;
+    };
+    if !unsafe { action.current() } {
         return;
     }
-    let mut spec: *mut Json = active_spec(e);
-    let cols: *mut Json = node(ARRAY);
-    if spec.is_null() {
-        spec = put(
-            e.src.as_mut_ptr(),
-            c"spec".as_ptr().cast_mut(),
-            node(OBJECT),
-        );
+    let mut spec = e
+        .spec()
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_object);
+    spec.edit().replace(c"columns", columns);
+    if e.master {
+        e.master_spec = spec;
+        return;
     }
-    {
-        let mut i: i32 = 0;
-        while i < e.n {
-            {
-                let c: *mut Json = push(cols, node(OBJECT));
-                setstr(
-                    c,
-                    c"id".as_ptr().cast_mut(),
-                    columns[e.order[order[i as usize] as usize] as usize].id,
-                );
-                setbool(c, c"visible".as_ptr().cast_mut(), true);
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[CostColumn; 19]>() / size_of::<CostColumn>()) as i32)) {
-            if (find_id(cols, columns[i as usize].id).is_null()
-                && (if (e.master as i32) != 0 {
-                    ((find_id(
-                        get(spec, c"columns".as_ptr().cast_mut()),
-                        columns[i as usize].id,
-                    ) != (null_mut::<c_void>() as *mut Json)) as i32)
-                } else {
-                    (!(strcmp(columns[i as usize].id, c"waste".as_ptr().cast_mut()) == 0) as i32)
-                }) != 0)
-            {
-                let c: *mut Json = push(cols, node(OBJECT));
-                setstr(c, c"id".as_ptr().cast_mut(), columns[i as usize].id);
-                setbool(c, c"visible".as_ptr().cast_mut(), false);
-            }
-            i += 1;
-        }
-    }
-    put(spec, c"columns".as_ptr().cast_mut(), cols);
-    if !e.master && !saved_list(e).is_null() {
-        put(saved_list(e), c"spec".as_ptr().cast_mut(), copy(spec));
-        commit_list(e);
-    } else if !e.master {
-        put(
-            app().prefs.get(),
-            c"estimatingListSpec".as_ptr().cast_mut(),
-            copy(spec),
-        );
-        preferences_save();
+    e.src.edit().copy_value(c"spec", spec.view());
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let key = e.src.view().id();
+    let index = (!key.is_empty())
+        .then(|| drawing.view().field(LISTS).id_index(key))
+        .flatten();
+    if let Some(index) = index {
+        drawing.field(LISTS).at(index).replace(c"spec", spec);
+        unsafe { commit_list(e) }
+    } else {
+        unsafe { PlanEdit::from_raw(app().prefs.get()) }.replace(c"estimatingListSpec", spec);
+        unsafe { preferences_save() };
     }
 }
 
@@ -6204,35 +5942,16 @@ unsafe fn list_dialog(
         }
         if (*n).code == (-108i32 as u32) {
             let k: i32 = (*(lp as *mut tagNMLISTVIEW)).iSubItem;
-            if k >= 0 && k < e.n {
+            if k >= 0 && k < (e.order.len() as i32) {
                 if !e.edit.is_null() {
                     end_cost_edit(h, e, 0, false, true);
                 }
-                let key: *mut i8 = columns[e.order[k as usize] as usize].id;
-                let same: bool = !e.sort.is_null() && strcmp(key, e.sort) == 0;
-                e.sort = (if (same as i32) != 0 && (e.reverse as i32) != 0 {
-                    null_mut::<i8>()
-                } else {
-                    key
-                });
-                e.reverse = (same as i32) != 0 && !e.reverse;
+                let Some(&column) = e.order.get(k as usize) else {
+                    return 1;
+                };
+                e.change_sort(column);
                 if !e.master {
-                    let prefs: *mut Json = ensure(
-                        app().prefs.get(),
-                        c"estimatingList".as_ptr().cast_mut(),
-                        OBJECT,
-                    );
-                    if !e.sort.is_null() {
-                        let sort: *mut Json = put(prefs, c"sort".as_ptr().cast_mut(), node(OBJECT));
-                        setstr(sort, c"key".as_ptr().cast_mut(), e.sort);
-                        setnum(
-                            sort,
-                            c"dir".as_ptr().cast_mut(),
-                            (if (e.reverse as i32) != 0 { (-1i32) } else { 1 }) as f64,
-                        );
-                    } else {
-                        unset(prefs, c"sort".as_ptr().cast_mut());
-                    }
+                    e.write_sort(PlanEdit::from_raw(app().prefs.get()));
                     preferences_save();
                 }
                 fill_list(h, e, false);
@@ -6406,8 +6125,13 @@ unsafe fn list_dialog(
                     &raw mut name as *mut u16,
                     ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
                 );
-                let report: *mut Json = export_costs(e, false);
-                if !print_materials(h, report, active_spec(e), &raw mut name as *mut u16) {
+                let mut report = export_costs(e, false);
+                if !print_materials(
+                    h,
+                    report.as_mut_ptr(),
+                    active_spec(e),
+                    &raw mut name as *mut u16,
+                ) {
                     native_prompt(
                         h,
                         wide_ptr!("Could not print this materials list."),
@@ -6415,7 +6139,6 @@ unsafe fn list_dialog(
                         48u32,
                     );
                 }
-                drop(report);
                 return 1i64;
             }
             27 | 28 => {
@@ -6493,7 +6216,7 @@ unsafe fn list_dialog(
                 reset_prices(window, e);
             }
             31 => {
-                reorder_columns(h, e);
+                reorder_columns(window, e);
             }
             33 => {
                 if !e.master || ((((wp >> 16) & 65535u64) as u16) as i32) != 1 {
@@ -6669,9 +6392,8 @@ pub unsafe extern "C" fn costs_command(cmd: i32) -> bool {
     let prefs = preferences.field(c"estimatingList");
     let mut editor = ListEditor::new(source, prefs, cmd);
     let sort = prefs.field(c"sort");
-    let sorted = unsafe { column_index(sort.text(c"key").as_ptr().cast_mut()) };
-    if let Some(column) = columns.get(sorted as usize).filter(|_| !editor.master) {
-        editor.sort = column.id;
+    if let Some(column) = column_for(sort.text(c"key")).filter(|_| !editor.master) {
+        editor.sort = Some(column);
         editor.reverse = sort.num(c"dir") < 0.;
     }
     if cmd == ESTIMATE_FILE {
@@ -6680,15 +6402,17 @@ pub unsafe extern "C" fn costs_command(cmd: i32) -> bool {
             editor.raw =
                 json::Owned::take_root(materials_list(plan(), editor.src.as_mut_ptr(), editor.sum))
                     .unwrap_or_else(json::Owned::empty_object);
-            let spec = active_spec(&mut editor);
-            editor.shown = json::Owned::take_root(materials_view(
-                editor.raw.as_mut_ptr(),
-                spec,
-                c"".as_ptr().cast_mut(),
-                null_mut(),
-                false,
-            ))
-            .unwrap_or_else(json::Owned::empty_object);
+            editor.shown = ListFilter {
+                spec: editor.spec(),
+                query: c"",
+                sort: None,
+                reverse: false,
+                output: ListOutput::Screen,
+            }
+            .report(
+                editor.raw.view(),
+                PlanRef::from_raw(plan()).field(c"levels"),
+            );
             export_materials(app().main.get(), &mut editor);
         }
         return true;
@@ -6734,6 +6458,88 @@ pub unsafe extern "C" fn show_materials_list(list_id: *mut i8) -> bool {
 #[cfg(test)]
 mod order_tests {
     use super::*;
+    #[test]
+    fn column_order_checks_permutations_and_cycles_sort_direction() {
+        let mut editor = ListEditor::new(all_floors(), PlanRef::empty(), ESTIMATE);
+        let spec = json::Owned::from_bytes(
+            br#"{"columns":[{"id":"unknown"},{"id":"qty"},{"id":"item"},{"id":"qty"}]}"#,
+        )
+        .unwrap();
+        editor.order = shown_columns(spec.view(), false);
+        let item = column_for(c"item").unwrap();
+        assert_eq!(editor.order, [column_for(c"qty").unwrap(), item]);
+        for order in [
+            &[][..],
+            &[1],
+            &[2, 1],
+            &[-1, 0],
+            &[0, 0],
+            &[1, 0, 1],
+            &[i32::MAX, i32::MIN],
+        ] {
+            assert!(editor.reordered(order).is_none())
+        }
+        let next = editor.reordered(&[1, 0]).unwrap();
+        assert_eq!(next.view().at(0).id(), c"item");
+        assert_eq!(next.view().at(1).id(), c"qty");
+        assert!(next
+            .view()
+            .children()
+            .skip(2)
+            .all(|row| !row.flag(c"visible")));
+        assert!(next.view().find_id(c"waste").is_null());
+        let mut prefs = json::Owned::empty_object();
+        for (sorted, reverse) in [(true, false), (true, true), (false, false)] {
+            editor.change_sort(item);
+            editor.write_sort(prefs.edit());
+            let sort = prefs.view().property(c"estimatingList.sort");
+            assert_eq!(sort.is(c"key", c"item"), sorted);
+            assert_eq!(sort.num(c"dir") < 0., reverse)
+        }
+    }
+
+    #[test]
+    fn snapshots_and_exports_keep_their_own_filters_and_totals() {
+        let mut editor = ListEditor::new(all_floors(), PlanRef::empty(), ESTIMATE);
+        let spec = json::Owned::from_bytes(
+            br#"{"columns":[{"id":"item"}],"hiddenCategories":["Decks"],"supplier":"SHOP"}"#,
+        )
+        .unwrap();
+        editor.src.edit().replace(c"spec", spec);
+        editor.query = fixed_text(c" SOFa \n Wood\t");
+        editor.raw=json::Owned::from_bytes(br#"{"rows":[{"category":"Decks","description":"Sofa","notes":"Wood","qty":2,"unitCost":3,"extra":1,"equipment":4,"supplier":"shop"},{"category":"Beds","qty":1,"unitCost":5,"labor":2,"supplier":"Shop"},{"category":"Beds","supplier":"other","qty":7}]}"#).unwrap();
+        let stamp = editor.raw.view().stamp(0);
+        for (mode, total, n) in [
+            (ListOutput::Screen, 0., 0),
+            (ListOutput::Export, 6., 1),
+            (ListOutput::Snapshot, 28., 2),
+        ] {
+            let report = editor.filtered(PlanRef::empty(), mode);
+            assert_eq!(report.view().num(c"total"), total);
+            assert_eq!(report.view().field(c"rows").count(), n);
+        }
+        assert_eq!(editor.raw.view().stamp(0), stamp)
+    }
+
+    #[test]
+    fn cost_formulas_follow_the_columns_and_units() {
+        let cols = [c"qty", c"markup", c"extra", c"unitCost", c"total"]
+            .map(|name| column_for(name).unwrap());
+        assert_eq!(
+            row_formula(&cols).as_c_str(),
+            c"=(RC1+RC3)*(RC4*(1+RC2/100)+0+0)"
+        );
+        assert_eq!(summary_formula(&cols,7,1,1,0.).as_c_str(),c"=(SUMPRODUCT(R2C1:R7C1,R2C4:R7C4,R2C2:R7C2)+SUMPRODUCT(R2C3:R7C3,R2C4:R7C4,R2C2:R7C2))/100");
+        assert_eq!(
+            summary_formula(&cols, 7, 4, 3, 6.25).as_c_str(),
+            c"=R[-3]C*6.25/100"
+        );
+        assert!(row_formula(&cols[1..]).is_empty());
+        let row = json::Owned::from_bytes(br#"{"unit":"lf","qty":10,"unitCost":3}"#).unwrap();
+        assert_eq!(cell_text(row.view(), cols[0], true).as_ref(), c"3.048");
+        assert_eq!(cell_text(row.view(), cols[3], true).as_ref(), c"$9.84")
+    }
+
     #[test]
     fn saved_actions_reject_changed_rows_and_allow_case_only_renames() {
         let mut drawing = json::Owned::from_bytes(
