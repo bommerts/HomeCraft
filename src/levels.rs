@@ -1,4 +1,8 @@
 use crate::*;
+use std::{
+    collections::HashMap,
+    ffi::{CStr, CString},
+};
 pub(crate) fn building_kind(kind: &std::ffi::CStr) -> bool {
     !matches!(kind.to_bytes(), b"exterior" | b"porch")
 }
@@ -15,130 +19,139 @@ pub unsafe extern "C" fn building_room(p: *mut Json, r: *mut Room) -> bool {
     building_kind(profiles.kind(PlanRef::from_raw((*r).tag)))
 }
 
-unsafe fn outside(p: *mut Json, f: *mut Faces, e: Stretch) -> i32 {
-    let faces = FaceView::from_raw(f);
-    let library = PlanRef::from_raw(scene_library().data);
-    let profiles = RoomProfiles::new(library, library, PlanRef::from_raw(p));
-    let [left, right] = [e.left, e.right].map(|index| {
-        faces.room(index).is_some_and(|room| {
-            // SAFETY: room tags belong to the live face graph supplied here.
-            building_kind(profiles.kind(unsafe { PlanRef::from_raw(room.tag) }))
-        })
-    });
-    i32::from(left) - i32::from(right)
+struct AdjacentRoom {
+    inside: bool,
+    id: CString,
 }
 
-unsafe fn copy_face(
-    p: *mut Json,
-    w: *mut Json,
-    target: *mut Json,
-    f: *mut Faces,
-    start: i32,
-    end: i32,
-    right: bool,
-) {
-    let m: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    if count(m) == 0 {
-        return;
-    }
-    let mut best: f64 = 0.0f64;
-    let mut room: i32 = -1i32;
-    {
-        let mut i: i32 = start;
-        while i <= end {
-            {
-                let e: Stretch = *(*f).edge.offset(i as isize);
-                let length0: f64 = dist(e.a, e.b);
-                if length0 > best {
-                    best = length0;
-                    room = if (right as i32) != 0 { e.right } else { e.left };
+struct FloorOutline {
+    faces: DetectedFaces,
+    rooms: Vec<AdjacentRoom>,
+    walls: HashMap<*mut Json, i32>,
+}
+
+impl FloorOutline {
+    fn detect(library: PlanRef<'_>, drawing: PlanRef<'_>, level: &CStr) -> Self {
+        let faces = DetectedFaces::new(drawing, level);
+        // Match opaque tag and wall identities while the entire drawing
+        // is readable. New rows will be appended after the original walls.
+        let profiles = RoomProfiles::new(library, library, drawing);
+        let tags: HashMap<_, _> = drawing
+            .field(c"roomTags")
+            .children()
+            .map(|tag| (tag.as_ptr().cast_mut(), tag))
+            .collect();
+        let rooms = faces
+            .rooms()
+            .iter()
+            .map(|room| {
+                let tag = tags.get(&room.tag).copied().unwrap_or_else(PlanRef::empty);
+                AdjacentRoom {
+                    inside: building_kind(profiles.kind(tag)),
+                    id: tag.id().to_owned(),
                 }
-            }
-            i += 1;
+            })
+            .collect();
+        let walls = drawing
+            .field(c"walls")
+            .children()
+            .enumerate()
+            .map(|(i, wall)| (wall.as_ptr().cast_mut(), i as i32))
+            .collect();
+        Self {
+            faces,
+            rooms,
+            walls,
         }
     }
-    let mut key: [i8; 768] = [0; 768];
-    let side: *mut i8 = if (right as i32) != 0 {
-        c"right".as_ptr().cast_mut()
-    } else {
-        c"left".as_ptr().cast_mut()
-    };
-    let ref_: *mut i8 = if room >= 0 {
-        id((*(*f).room.offset(room as isize)).tag)
-    } else {
-        c"outside".as_ptr().cast_mut()
-    };
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 768]>(),
-        c"%s:%s@%s".as_ptr().cast_mut(),
-        id(w),
-        side,
-        ref_,
-    );
-    let mut paint: *mut i8 = text(m, &raw mut key as *mut i8);
-    if (*paint) == 0 {
-        snprintf(
-            &raw mut key as *mut i8,
-            size_of::<[i8; 768]>(),
-            c"%s:%s".as_ptr().cast_mut(),
-            id(w),
-            side,
-        );
-        paint = text(m, &raw mut key as *mut i8);
+
+    fn room(&self, index: i32) -> Option<&AdjacentRoom> {
+        self.rooms.get(usize::try_from(index).ok()?)
     }
-    if (*paint) != 0 {
-        snprintf(
-            &raw mut key as *mut i8,
-            size_of::<[i8; 768]>(),
-            c"%s:%s".as_ptr().cast_mut(),
-            id(target),
-            side,
-        );
-        setstr(m, &raw mut key as *mut i8, paint);
+
+    fn side(&self, edge: &Stretch) -> i32 {
+        let inside = |index| i32::from(self.room(index).is_some_and(|room| room.inside));
+        inside(edge.left) - inside(edge.right)
+    }
+
+    fn adjacent_ids(&self, run: &[Stretch]) -> [&CStr; 2] {
+        let mut best = 0.;
+        let mut adjacent = [-1, -1];
+        for edge in run {
+            let length = dist(edge.a, edge.b);
+            if length > best {
+                best = length;
+                adjacent = [edge.left, edge.right];
+            }
+        }
+        adjacent.map(|index| {
+            self.room(index)
+                .map_or(c"outside", |room| room.id.as_c_str())
+        })
     }
 }
 
-unsafe fn derived_finishes(p: *mut Json, w: *mut Json, target: *mut Json) {
-    let m: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    let length0: usize = strlen(id(w));
-    {
-        let mut i: i32 = count(m) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let entry: *mut Json = at(m, i);
-                if strncmp((*entry).key, id(w), length0) != 0
-                    || (*(*entry).key.offset(length0 as isize) as i32) != 58
-                {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                let slot: *mut i8 = (*entry).key.offset(length0 as isize).offset(1isize);
-                if strncmp(slot, c"left@".as_ptr().cast_mut(), 5usize) == 0
-                    || strncmp(slot, c"right@".as_ptr().cast_mut(), 6usize) == 0
-                    || strcmp(slot, c"left".as_ptr().cast_mut()) == 0
-                    || strcmp(slot, c"right".as_ptr().cast_mut()) == 0
-                {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut key: [i8; 768] = [0; 768];
-                let n: i32 = snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 768]>(),
-                    c"%s:%s".as_ptr().cast_mut(),
-                    id(target),
-                    slot,
-                );
-                if (n > 0 && n < ((size_of::<[i8; 768]>() / size_of::<i8>()) as i32)) {
-                    put(m, &raw mut key as *mut i8, copy(entry));
-                }
+fn side_finish<'a>(
+    paints: PlanRef<'a>,
+    source: &CStr,
+    side: &CStr,
+    room: &CStr,
+) -> Option<&'a CStr> {
+    // Match a room override first. Never search with a truncated key.
+    if room.count_bytes() < 768 {
+        let mut slot = side.to_bytes().to_vec();
+        slot.push(b'@');
+        slot.extend_from_slice(room.to_bytes());
+        let slot = CString::new(slot).ok()?;
+        if let Some(key) = paint_key(source, &slot) {
+            let paint = paints.text(&key);
+            if !paint.is_empty() {
+                return Some(paint);
             }
-            i -= 1;
+        }
+    }
+    let paint = paints.text(&paint_key(source, side)?);
+    (!paint.is_empty()).then_some(paint)
+}
+
+fn copy_floor_finishes(mut paints: PlanEdit<'_>, source: &CStr, target: &CStr, rooms: [&CStr; 2]) {
+    if source.is_empty() || paints.view().count() == 0 {
+        return;
+    }
+    // Legacy drawings store non-face slots in reverse order on derived
+    // walls. Collect first so writes cannot invalidate a key or an entry.
+    let mut extra = Vec::new();
+    for entry in paints.view().children() {
+        let Some(slot) = entry
+            .key()
+            .and_then(|name| name.to_bytes_with_nul().strip_prefix(source.to_bytes()))
+            .and_then(|name| name.strip_prefix(b":"))
+            .and_then(|s| CStr::from_bytes_with_nul(s).ok())
+        else {
+            continue;
+        };
+        let name = slot.to_bytes();
+        if matches!(name, b"left" | b"right")
+            || name.starts_with(b"left@")
+            || name.starts_with(b"right@")
+        {
+            continue;
+        }
+        if let Some(key) = paint_key(target, slot) {
+            if let Some(value) = entry.duplicate() {
+                extra.push((key, value));
+            }
+        }
+    }
+    for (key, value) in extra.into_iter().rev() {
+        paints.replace(&key, value);
+    }
+    for (side, room) in [c"left", c"right"].into_iter().zip(rooms) {
+        let Some(key) = paint_key(target, side) else {
+            continue;
+        };
+        if let Some(value) = side_finish(paints.view(), source, side, room).map(CStr::to_owned) {
+            paints.set_text(&key, &value);
         }
     }
 }
@@ -164,6 +177,128 @@ fn merge_derived_at(mut plan: PlanEdit, first: i32, point: V) {
     }
 }
 
+fn wall_properties(
+    mut wall: PlanEdit<'_>,
+    mut copy: json::Owned,
+    curves: &mut HashMap<CString, CString>,
+) {
+    let mut props = copy.edit();
+    for name in [
+        c"id",
+        c"levelId",
+        c"pony",
+        c"heightB",
+        c"foundationAuto",
+        c"footingWidth",
+        c"footingDepth",
+    ] {
+        props.unset(name);
+    }
+    if props.view().is(c"kind", c"foundation") {
+        props.unset(c"kind");
+        props.unset(c"typeId");
+        props.set_text(c"typeAuto", c"position");
+    }
+    let mut curve = props.field(c"curve");
+    let id = curve.view().id();
+    if !id.is_empty() {
+        let mapped = curves
+            .entry(id.to_owned())
+            .or_insert_with(|| wall.view().id().to_owned());
+        curve.set_text(c"id", mapped);
+    }
+    wall.merge(copy);
+    wall.unset(c"ifcGuid");
+    wall.unset(c"ifcPlatformGuid");
+}
+
+pub(crate) fn derive_level_walls(
+    library: PlanRef<'_>,
+    mut drawing: PlanEdit<'_>,
+    from: &CStr,
+    target: &CStr,
+    height: f64,
+    basement: bool,
+) {
+    let outline = FloorOutline::detect(library, drawing.view(), from);
+    let edges = outline.faces.edges();
+    let first = drawing.view().field(c"walls").count();
+    let merge = !basement
+        && drawing
+            .view()
+            .settings()
+            .option(c"autoMergeCollinearWalls", true);
+    let mut curves = HashMap::new();
+    let mut copied = HashMap::<CString, V>::new();
+    let mut next = 0;
+    while let Some(edge) = edges.get(next) {
+        let start = next;
+        next += 1;
+        let side = outline.side(edge);
+        let Some(&index) = outline.walls.get(&edge.wall) else {
+            continue;
+        };
+        let source = drawing.view().field(c"walls").at(index);
+        if side == 0
+            || matches!(
+                source.text(c"kind").to_bytes(),
+                b"divider" | b"railing" | b"deck-railing" | b"slab-footing"
+            )
+        {
+            continue;
+        }
+        let mut end = edge.b;
+        while let Some(part) = edges.get(next) {
+            if part.wall != edge.wall || outline.side(part) != side || dist(end, part.a) > 0.01 {
+                break;
+            }
+            end = part.b;
+            next += 1;
+        }
+        let original = source.id().to_owned();
+        let props = if basement { None } else { source.duplicate() };
+        let mut wall = drawing.append_entity(c"walls", Some(target));
+        if wall.view().is_null() {
+            return;
+        }
+        if let Some(props) = props {
+            wall_properties(wall.reborrow(), props, &mut curves);
+        } else {
+            wall.set_text(c"kind", c"foundation");
+            wall.set_number(c"thickness", 8.);
+        }
+        wall.set_point(c"a", edge.a);
+        wall.set_point(c"b", end);
+        wall.set_number(c"height", height);
+        if !basement {
+            let id = wall.view().id().to_owned();
+            let rooms = outline.adjacent_ids(&edges[start..next]);
+            copy_floor_finishes(drawing.field(c"materials"), &original, &id, rooms);
+        }
+        if merge {
+            if copied
+                .insert(original, end)
+                .is_some_and(|b| dist(b, edge.a) < 0.01)
+            {
+                merge_derived_at(drawing.reborrow(), first, edge.a);
+            }
+        }
+    }
+    if merge {
+        for index in 0..first {
+            let wall = drawing.view().field(c"walls").at(index);
+            if wall.is(c"levelId", from) && !copied.contains_key(wall.id()) {
+                for point in [wall.point(c"a"), wall.point(c"b")] {
+                    merge_derived_at(drawing.reborrow(), first, point);
+                }
+            }
+        }
+    }
+}
+
+/// # Safety
+/// Supply an editable drawing and readable source and target levels.
+/// They can be members of the drawing. The scene library must be live.
 #[no_mangle]
 pub unsafe extern "C" fn derive_walls(
     p: *mut Json,
@@ -171,169 +306,38 @@ pub unsafe extern "C" fn derive_walls(
     target: *mut Json,
     basement: bool,
 ) {
-    if from.is_null() || target.is_null() || from == target {
+    if p.is_null() || from.is_null() || target.is_null() || from == target {
         return;
     }
-    let mut faces: Faces = detect(p, id(from));
-    let curves: *mut Json = node(OBJECT);
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let copied: *mut Json = node(OBJECT);
-    let first: i32 = count(walls);
-    let merge: bool = !basement
-        && (option(
-            settings(p),
-            c"autoMergeCollinearWalls".as_ptr().cast_mut(),
-            true,
-        ) as i32)
-            != 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < faces.edges {
-            {
-                let mut e: Stretch = *faces.edge.offset(i as isize);
-                let w: *mut Json = e.wall;
-                let side: i32 = outside(p, &raw mut faces, e);
-                if side == 0
-                    || (is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"divider".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || (is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"railing".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || (is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"deck-railing".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || (is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"slab-footing".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let start: i32 = i;
-                'cycle2: while i + 1 < faces.edges {
-                    let next: Stretch = *faces.edge.offset((i + 1) as isize);
-                    if next.wall != w
-                        || outside(p, &raw mut faces, next) != side
-                        || dist(e.b, next.a) > 0.01f64
-                    {
-                        break 'cycle2;
-                    }
-                    e.b = next.b;
-                    i += 1;
-                }
-                let o: *mut Json = create(p, c"walls".as_ptr().cast_mut(), id(target));
-                if basement {
-                    setstr(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"foundation".as_ptr().cast_mut(),
-                    );
-                    setnum(o, c"thickness".as_ptr().cast_mut(), 8.0f64);
-                } else {
-                    let props: *mut Json = copy(w);
-                    let mut strip: [*mut i8; 7] = [
-                        c"id".as_ptr().cast_mut(),
-                        c"levelId".as_ptr().cast_mut(),
-                        c"pony".as_ptr().cast_mut(),
-                        c"heightB".as_ptr().cast_mut(),
-                        c"foundationAuto".as_ptr().cast_mut(),
-                        c"footingWidth".as_ptr().cast_mut(),
-                        c"footingDepth".as_ptr().cast_mut(),
-                    ];
-                    {
-                        let mut j: i32 = 0;
-                        while (j < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-                            unset(props, strip[j as usize]);
-                            j += 1;
-                        }
-                    }
-                    if is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"foundation".as_ptr().cast_mut(),
-                    ) {
-                        unset(props, c"kind".as_ptr().cast_mut());
-                        unset(props, c"typeId".as_ptr().cast_mut());
-                        setstr(
-                            props,
-                            c"typeAuto".as_ptr().cast_mut(),
-                            c"position".as_ptr().cast_mut(),
-                        );
-                    }
-                    let curve: *mut Json = get(props, c"curve".as_ptr().cast_mut());
-                    if !curve.is_null() && (*id(curve) as i32) != 0 {
-                        let old: *mut i8 = id(curve);
-                        if get(curves, old).is_null() {
-                            setstr(curves, old, id(o));
-                        }
-                        setstr(curve, c"id".as_ptr().cast_mut(), text(curves, old));
-                    }
-                    merge_fields(o, props);
-                    drop(props);
-                    unset(o, c"ifcGuid".as_ptr().cast_mut());
-                    unset(o, c"ifcPlatformGuid".as_ptr().cast_mut());
-                    derived_finishes(p, w, o);
-                    copy_face(p, w, o, &raw mut faces, start, i, false);
-                    copy_face(p, w, o, &raw mut faces, start, i, true);
-                }
-                setpt(o, c"a".as_ptr().cast_mut(), e.a);
-                setpt(o, c"b".as_ptr().cast_mut(), e.b);
-                setnum(
-                    o,
-                    c"height".as_ptr().cast_mut(),
-                    num(target, c"height".as_ptr().cast_mut()),
-                );
-                if merge {
-                    if !get(copied, id(w)).is_null() && dist(pt(copied, id(w)), e.a) < 0.01f64 {
-                        merge_derived_at(PlanEdit::from_raw(p), first, e.a);
-                    }
-                    setpt(copied, id(w), e.b);
-                }
-            }
-            i += 1;
-        }
-    }
-    if merge {
-        {
-            let mut i: i32 = 0;
-            'cycle4: while i < first {
-                {
-                    let w: *mut Json = at(walls, i);
-                    if !is(w, c"levelId".as_ptr().cast_mut(), id(from))
-                        || !get(copied, id(w)).is_null()
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle4;
-                        }
-                    }
-                    let row = PlanRef::from_raw(w);
-                    for joint in [row.point(c"a"), row.point(c"b")] {
-                        merge_derived_at(PlanEdit::from_raw(p), first, joint);
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    drop(copied);
-    free_faces(&raw mut faces);
-    drop(curves);
+    // SAFETY: copy all level data before taking exclusive access to p.
+    let source = unsafe { PlanRef::from_raw(from) }.id().to_owned();
+    let level = unsafe { PlanRef::from_raw(target) };
+    let (id, height) = (level.id().to_owned(), level.num(c"height"));
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    derive_level_walls(
+        library,
+        unsafe { PlanEdit::from_raw(p) },
+        &source,
+        &id,
+        height,
+        basement,
+    );
+}
+
+#[test]
+fn wall_derivation_never_truncates_a_room_key_and_preserves_slot_order() {
+    let mut paints=json::Owned::from_bytes(br#"{"w:a:left":"paint","w:a:left@room":"blue","w:a:right@outside":"snow","w:a:edge:top":"red","w:a:cap":"tan","w:other":"other"}"#).unwrap();
+    copy_floor_finishes(paints.edit(), c"w:a", c"next", [c"room", c"outside"]);
+    assert!(paints.view().is(c"next:left", c"blue"));
+    assert!(paints.view().is(c"next:right", c"snow"));
+    assert!(paints.view().is(c"next:edge:top", c"red"));
+    assert_eq!(paints.view().at(6).key(), Some(c"next:cap"));
+    assert!(!paints.view().has(c"next:other"));
+    let long = CString::new("r".repeat(800)).unwrap();
+    let short = CString::new(format!("w:a:left@{}", "r".repeat(758))).unwrap();
+    paints.edit().set_text(&short, c"wrong");
+    copy_floor_finishes(paints.edit(), c"w:a", c"long", [&long, c"outside"]);
+    assert!(paints.view().is(c"long:left", c"paint"));
 }
 
 fn wall_peak(w: PlanRef<'_>) -> f64 {
@@ -1167,21 +1171,15 @@ unsafe fn build_floor(insert: bool) {
     let name = trimmed_name(options.view().text(c"name"));
     options.edit().set_text(c"name", &name);
     let source = options.view().text(c"from");
-    let from = if source == c"blank" {
-        null_mut()
-    } else {
-        unsafe { PlanRef::from_raw(plan()) }
-            .field(c"levels")
-            .find_id(source)
-            .as_ptr()
-            .cast_mut()
-    };
-    // The source was just resolved in this plan and the options are owned.
-    let added = !unsafe { new_floor(plan(), index, from, options.as_mut_ptr()) }.is_null();
+    let drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let from = (source != c"blank" && !drawing.view().field(c"levels").find_id(source).is_null())
+        .then_some(source);
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let added = NewFloor::read(options.view()).insert(library, drawing, index, from);
     if added {
         unsafe { PlanEdit::from_raw(app().prefs.get()) }.set_text(
             FLOOR_METHOD,
-            if from.is_null() { c"blank" } else { c"derive" },
+            if from.is_none() { c"blank" } else { c"derive" },
         );
         unsafe { preferences_save() };
         app().level.set(index);

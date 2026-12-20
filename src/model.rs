@@ -4389,79 +4389,70 @@ pub unsafe extern "C" fn place_opening(
     true
 }
 
+fn append_level(drawing: &mut PlanEdit<'_>, basement: bool) -> Option<i32> {
+    let levels = drawing.view().field(c"levels");
+    let index = levels.count();
+    if index >= 256 {
+        return None;
+    }
+    let offset = i32::from(levels.at(0).is(c"kind", c"basement"));
+    let settings = drawing.view().settings();
+    let height = settings.num(c"ceilingHeight");
+    let thickness = settings.num(c"floorThickness");
+    let mut level = drawing.append_entity(c"levels", None);
+    if level.view().is_null() {
+        return None;
+    }
+    let name = c_text(format!("Floor {}", index + 1 - offset));
+    level.set_text(c"name", if basement { c"Basement" } else { &name });
+    level.set_text(c"kind", if basement { c"basement" } else { c"floor" });
+    level.set_number(c"height", height);
+    level.set_number(c"floorThickness", thickness);
+    if basement {
+        let id = level.view().id().to_owned();
+        drawing.field(c"levels").move_slot(index, 0);
+        let mut foundation = drawing.field(c"foundation");
+        foundation.set_text(c"type", c"basement");
+        foundation.set_text(c"levelId", &id);
+        foundation.set_flag(c"built", true);
+        foundation.set_flag(c"auto", false);
+        foundation.set_number(c"basementHeight", height);
+    }
+    stack_levels(&mut drawing.field(c"levels"));
+    Some(if basement { 0 } else { index })
+}
+
+fn copy_level_outline(
+    library: PlanRef<'_>,
+    drawing: PlanEdit<'_>,
+    index: i32,
+    from: &CStr,
+    basement: bool,
+) {
+    let level = drawing.view().field(c"levels").at(index);
+    let height = level.num(c"height");
+    let id = level.id().to_owned();
+    derive_level_walls(library, drawing, from, &id, height, basement);
+}
+
+/// # Safety
+/// Supply an editable drawing and a live scene library. The optional
+/// source level may belong to the drawing. The result belongs to it.
 #[no_mangle]
 pub unsafe extern "C" fn add_level(p: *mut Json, from: *mut Json, basement: bool) -> *mut Json {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    if count(levels) >= 256 {
-        return null_mut::<Json>();
+    if p.is_null() {
+        return null_mut();
     }
-    let l: *mut Json = create(p, c"levels".as_ptr().cast_mut(), null_mut::<i8>());
-    let name = c_text(format!(
-        "Floor {}",
-        count(levels)
-            - (if (is(
-                at(levels, 0),
-                c"kind".as_ptr().cast_mut(),
-                c"basement".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                1
-            } else {
-                0
-            })
-    ));
-    setstr(
-        l,
-        c"name".as_ptr().cast_mut(),
-        if (basement as i32) != 0 {
-            c"Basement".as_ptr().cast_mut()
-        } else {
-            name.as_ptr().cast_mut()
-        },
-    );
-    setstr(
-        l,
-        c"kind".as_ptr().cast_mut(),
-        if (basement as i32) != 0 {
-            c"basement".as_ptr().cast_mut()
-        } else {
-            c"floor".as_ptr().cast_mut()
-        },
-    );
-    setnum(
-        l,
-        c"height".as_ptr().cast_mut(),
-        num(settings(p), c"ceilingHeight".as_ptr().cast_mut()),
-    );
-    setnum(
-        l,
-        c"floorThickness".as_ptr().cast_mut(),
-        num(settings(p), c"floorThickness".as_ptr().cast_mut()),
-    );
-    if basement {
-        // The new level was added last. Basements go first.
-        PlanEdit::from_raw(levels).move_slot(count(levels) - 1, 0);
-        let foundation: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-        setstr(
-            foundation,
-            c"type".as_ptr().cast_mut(),
-            c"basement".as_ptr().cast_mut(),
-        );
-        setstr(foundation, c"levelId".as_ptr().cast_mut(), id(l));
-        setbool(foundation, c"built".as_ptr().cast_mut(), true);
-        setbool(foundation, c"auto".as_ptr().cast_mut(), false);
-        setnum(
-            foundation,
-            c"basementHeight".as_ptr().cast_mut(),
-            num(l, c"height".as_ptr().cast_mut()),
-        );
+    let source = (!from.is_null()).then(|| unsafe { PlanRef::from_raw(from) }.id().to_owned());
+    let mut drawing = unsafe { PlanEdit::from_raw(p) };
+    let Some(index) = append_level(&mut drawing, basement) else {
+        return null_mut();
+    };
+    if let Some(source) = source {
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        copy_level_outline(library, drawing.reborrow(), index, &source, basement);
     }
-    restack(p);
-    if !from.is_null() {
-        derive_walls(p, from, l, basement);
-    }
-    return l;
+    drawing.field(c"levels").at(index).as_mut_ptr()
 }
 
 pub(crate) fn outline_area(q: &[V]) -> f64 {
@@ -4617,6 +4608,65 @@ pub unsafe extern "C" fn exchange_levels(p: *mut Json, first: i32, second: i32) 
     true
 }
 
+/// Detached floor input also covers callers that use an existing floor
+/// as both the source of the walls and the source of the dimensions.
+#[derive(Default)]
+pub(crate) struct NewFloor {
+    name: CString,
+    height: f64,
+    thickness: f64,
+}
+
+impl NewFloor {
+    pub(crate) fn read(options: PlanRef<'_>) -> Self {
+        Self {
+            name: options.text(c"name").to_owned(),
+            height: options.num(c"height"),
+            thickness: options.num(c"floorThickness"),
+        }
+    }
+
+    pub(crate) fn insert(
+        &self,
+        library: PlanRef<'_>,
+        mut drawing: PlanEdit<'_>,
+        index: i32,
+        from: Option<&CStr>,
+    ) -> bool {
+        let levels = drawing.view().field(c"levels");
+        if !(0..=levels.count()).contains(&index)
+            || (index < levels.count() && !levels.at(index).is(c"kind", c"floor"))
+        {
+            return false;
+        }
+        let Some(last) = append_level(&mut drawing, false) else {
+            return false;
+        };
+        let mut levels = drawing.field(c"levels");
+        if index != last {
+            levels.move_slot(last, index);
+        }
+        let mut level = levels.at(index);
+        if !self.name.is_empty() {
+            level.set_text(c"name", &self.name);
+        }
+        if self.height > 0. {
+            level.set_number(c"height", self.height);
+        }
+        if self.thickness > 0. {
+            level.set_number(c"floorThickness", self.thickness);
+        }
+        renumber(drawing.reborrow());
+        if let Some(source) = from {
+            copy_level_outline(library, drawing, index, source, false);
+        }
+        true
+    }
+}
+
+/// # Safety
+/// Supply an editable drawing, a live scene library, and readable optional
+/// source and settings rows. The returned row belongs to the drawing.
 #[no_mangle]
 pub unsafe extern "C" fn new_floor(
     p: *mut Json,
@@ -4624,59 +4674,59 @@ pub unsafe extern "C" fn new_floor(
     from: *mut Json,
     options: *mut Json,
 ) -> *mut Json {
-    let a: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let current: *mut Json = at(a, index);
-    if index < 0
-        || index > count(a)
-        || (!current.is_null()
-            && !is(
-                current,
-                c"kind".as_ptr().cast_mut(),
-                c"floor".as_ptr().cast_mut(),
-            ))
-    {
-        return null_mut::<Json>();
+    if p.is_null() {
+        return null_mut();
     }
-    let l: *mut Json = add_level(p, null_mut::<Json>(), false);
-    if l.is_null() {
-        return null_mut::<Json>();
+    // SAFETY: neither input borrow survives mutation of the levels array.
+    let source = (!from.is_null()).then(|| unsafe { PlanRef::from_raw(from) }.id().to_owned());
+    let values = NewFloor::read(unsafe { PlanRef::from_raw(options) });
+    let library = if source.is_some() {
+        unsafe { PlanRef::from_raw(scene_library().data) }
+    } else {
+        PlanRef::empty()
+    };
+    let mut drawing = unsafe { PlanEdit::from_raw(p) };
+    if !values.insert(library, drawing.reborrow(), index, source.as_deref()) {
+        return null_mut();
     }
-    if !current.is_null() {
-        // The new level was added last. Move it into place.
-        PlanEdit::from_raw(a).move_slot(count(a) - 1, index);
-    }
-    if (*text(options, c"name".as_ptr().cast_mut())) != 0 {
-        setstr(
-            l,
-            c"name".as_ptr().cast_mut(),
-            text(options, c"name".as_ptr().cast_mut()),
-        );
-    }
-    if num(options, c"height".as_ptr().cast_mut()) > 0.0f64 {
-        setnum(
-            l,
-            c"height".as_ptr().cast_mut(),
-            num(options, c"height".as_ptr().cast_mut()),
-        );
-    }
-    if num(options, c"floorThickness".as_ptr().cast_mut()) > 0.0f64 {
-        setnum(
-            l,
-            c"floorThickness".as_ptr().cast_mut(),
-            num(options, c"floorThickness".as_ptr().cast_mut()),
-        );
-    }
-    renumber(PlanEdit::from_raw(p));
-    if !from.is_null() {
-        derive_walls(p, from, l, false);
-    }
-    return l;
+    drawing.field(c"levels").at(index).as_mut_ptr()
 }
 
+/// # Safety
+/// Supply an editable drawing and live scene library.
 #[no_mangle]
 pub unsafe extern "C" fn insert_level(p: *mut Json, index: i32) -> bool {
-    let l: *mut Json = at(get(p, c"levels".as_ptr().cast_mut()), index);
-    return !l.is_null() && !new_floor(p, index, l, null_mut::<Json>()).is_null();
+    if p.is_null() {
+        return false;
+    }
+    let drawing = unsafe { PlanEdit::from_raw(p) };
+    let source = drawing.view().field(c"levels").at(index);
+    if source.is_null() {
+        return false;
+    }
+    let id = source.id().to_owned();
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    NewFloor::default().insert(library, drawing, index, Some(&id))
+}
+
+#[test]
+fn invalid_or_full_floor_insertions_do_not_change_the_drawing() {
+    let mut plan = json::Owned::from_bytes(
+        br#"{"levels":[{"id":"base","kind":"basement"},{"id":"ground","kind":"floor"}]}"#,
+    )
+    .unwrap();
+    let values = NewFloor::default();
+    for index in [-1, 0, 3, i32::MAX] {
+        let stamp = plan.view().stamp(0);
+        assert!(!values.insert(PlanRef::empty(), plan.edit(), index, None));
+        assert_eq!(plan.view().stamp(0), stamp);
+    }
+    for _ in 2..256 {
+        plan.edit().field(c"levels").append_object();
+    }
+    let stamp = plan.view().stamp(0);
+    assert!(!values.insert(PlanRef::empty(), plan.edit(), 1, None));
+    assert_eq!(plan.view().stamp(0), stamp);
 }
 
 pub(crate) fn removable_level(levels: PlanRef<'_>, index: i32) -> bool {
