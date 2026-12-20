@@ -962,15 +962,6 @@ fn hit_testing_honors_both_the_primary_and_the_label_layer() {
     assert!(resolve(drawing.view(), c"details"));
 }
 
-/// Copy the outline before invoking any drawing callbacks.
-unsafe fn points(a: *mut Json) -> Vec<V> {
-    // SAFETY: the caller keeps the list live and unchanged during the copy.
-    let list = unsafe { PlanRef::from_raw(a) };
-    let mut out = Vec::with_capacity(list.count().max(0) as usize);
-    out.extend(list.children().map(|point| point.xy()));
-    out
-}
-
 fn preview_ring(q: &mut Vec<V>, handle: i32, a: V, b: V) {
     if handle < 100 {
         for point in q {
@@ -5317,7 +5308,7 @@ impl Linework<'_> {
 /// The editor keeps the drawing, its face cache, and catalogs alive through
 /// this pass and consumption of its hit and selection identities. The
 /// exclusive draw targets and samples are independent of those inputs.
-unsafe fn linework(d: &mut Draw) {
+unsafe fn plan_details(d: &mut Draw) {
     let editor = app();
     // SAFETY: all borrowed inputs belong to this synchronous read-only pass.
     let (drawing, lib, desktop, faces, options) = unsafe {
@@ -5331,6 +5322,8 @@ unsafe fn linework(d: &mut Draw) {
     };
     // SAFETY: only the active drawing may supply identities for this pass.
     let (mut canvas, stored) = unsafe { (PlanCanvas::bind(d), StoredPlan::active(drawing)) };
+    let level = drawing.field(c"levels").at(editor.level.get());
+    ceiling_guides(&mut canvas, stored, lib, faces, level);
     draw_linework(
         &mut canvas,
         stored,
@@ -5340,6 +5333,7 @@ unsafe fn linework(d: &mut Draw) {
         options,
         editor.level.get(),
     );
+    ceiling_lines(&mut canvas, stored, level.id());
 }
 
 fn draw_linework<'a>(
@@ -6290,7 +6284,7 @@ unsafe fn locate_living(f: *mut Faces) {
         }
     }
     if !largest.is_null() && fabs(area) > 1e-06f64 {
-        let mut q = points(largest);
+        let mut q = outline_points(PlanRef::from_raw(largest));
         let n: i32 = count(largest);
         let c: V = polygon_label(q.as_mut_ptr(), n, area);
         let mut d: Draw = caption_obstacles();
@@ -6486,494 +6480,309 @@ unsafe fn header_lines(draw: &mut Draw, source: PlanOpenings<'_>) {
     }
 }
 
-/* Use the same direction, inset and beam spacing as the 3D ceiling. */
-
-unsafe fn ceiling_span(d: *mut Draw, points: &[V], normal: V, offset: f64, half_width: f64) {
+// Use the same axes, insets and spacing as the 3D ceiling.
+fn ceiling_span(
+    canvas: &mut PlanCanvas<'_>,
+    points: &[V],
+    normal: V,
+    offset: f64,
+    half_width: f64,
+) {
     if !(3..=8192).contains(&points.len()) {
         return;
     }
     let dir = perp(normal);
     let origin = mul(normal, offset);
-    let spans = crate::geometry::line_spans(
+    let spans = geometry::line_spans(
         points.iter().copied(),
         origin,
         unit(dir),
         Range1 { lo: -1e9, hi: 1e9 },
         points.len(),
     );
-    (*d).dash = if half_width > 0.0 { 1 } else { 3 };
-    for span in spans {
-        let a = add(origin, mul(dir, span.lo));
-        let b = add(origin, mul(dir, span.hi));
-        let off = mul(normal, half_width);
-        segment(d, add(a, off), add(b, off), rgb(7104347), 1);
-        if half_width > 0.0 {
-            segment(d, sub(a, off), sub(b, off), rgb(7104347), 1);
+    let off = mul(normal, half_width);
+    canvas.with_dash(if half_width > 0. { 1 } else { 3 }, |canvas| {
+        for span in spans {
+            let a = add(origin, mul(dir, span.lo));
+            let b = add(origin, mul(dir, span.hi));
+            canvas.line(add(a, off), add(b, off), rgb(7104347), 1);
+            if half_width > 0. {
+                canvas.line(sub(a, off), sub(b, off), rgb(7104347), 1);
+            }
         }
-    }
-    (*d).dash = 0;
+    });
 }
 
-unsafe fn ceiling_grid(d: *mut Draw, r: *mut Room, spec: *mut Json, tray: bool) {
-    let n: i32 = (*r).n;
-    let width: f64 = clamp(
-        number(
-            spec,
-            if (tray as i32) != 0 {
-                c"trayInset".as_ptr().cast_mut()
-            } else {
-                c"beamWidth".as_ptr().cast_mut()
-            },
-            (if (tray as i32) != 0 { 18 } else { 6 }) as f64,
-        ),
-        0.1f64,
-        1200.0f64,
-    );
-    if n < 3 {
+fn ceiling_grid(canvas: &mut PlanCanvas<'_>, outline: &[V], spec: PlanRef<'_>, tray: bool) {
+    if outline.len() < 3 {
         return;
     }
-    let mut outlines = vec![V::default(); n as usize * 2];
-    let (q, top) = outlines.split_at_mut(n as usize);
-    let ink: u32 = rgb(7104347u32);
-    let outline = raw_slice((*r).p, n);
-    if offset_outline(outline, width, q) {
-        (*d).dash = 1;
-        path(d, vertex_prefix(&q, n), true, ink, 4294967295u32, 1);
-        (*d).dash = 0;
-        if (tray as i32) != 0
-            && (is(
-                spec,
-                c"traySides".as_ptr().cast_mut(),
-                c"sloped".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            && offset_outline(
-                outline,
-                width
-                    + clamp(
-                        number(spec, c"trayRise".as_ptr().cast_mut(), 12.0f64),
-                        0.1f64,
-                        1200.0f64,
-                    ),
-                top,
-            )
-        {
-            (*d).dash = 1;
-            path(d, vertex_prefix(&top, n), true, ink, 4294967295u32, 1);
-            (*d).dash = 0;
-            {
-                let mut j: i32 = 0;
-                while j < n {
-                    segment(d, q[j as usize], top[j as usize], ink, 1);
-                    j += 1;
+    let width = if tray {
+        spec.number(c"trayInset", 18.)
+    } else {
+        spec.number(c"beamWidth", 6.)
+    };
+    let width = clamp(width, 0.1, 1200.);
+    let mut inset = vec![V::default(); outline.len()];
+    if !offset_outline(outline, width, &mut inset) {
+        return;
+    }
+    let ink = rgb(7104347);
+    canvas.with_dash(1, |c| c.path(&inset, true, ink, u32::MAX, 1));
+    if tray {
+        if spec.is(c"traySides", c"sloped") {
+            let mut top = vec![V::default(); outline.len()];
+            let rise = clamp(spec.number(c"trayRise", 12.), 0.1, 1200.);
+            if offset_outline(outline, width + rise, &mut top) {
+                canvas.with_dash(1, |c| c.path(&top, true, ink, u32::MAX, 1));
+                for (a, b) in inset.into_iter().zip(top) {
+                    canvas.line(a, b, ink, 1);
                 }
             }
-        } else if !tray {
-            let mut axis: V = ceiling_axis(room_corners(&*r), PlanRef::from_raw(spec));
-            let spacing: f64 = clamp(
-                number(spec, c"cofferSpacing".as_ptr().cast_mut(), 48.0f64),
-                4.0f64,
-                1200.0f64,
-            );
-            {
-                let mut k: i32 = 0;
-                while k < 2 {
-                    {
-                        let mut lo: f64 = 0.0;
-                        let mut hi: f64 = 0.0;
-                        span_axis(r, axis, &raw mut lo, &raw mut hi);
-                        let divisions: i32 =
-                            clamp(round((hi - lo) / spacing), 1.0f64, 40.0f64) as i32;
-                        {
-                            let mut j: i32 = 1;
-                            while j < divisions {
-                                ceiling_span(
-                                    d,
-                                    q,
-                                    axis,
-                                    lo + ((hi - lo) * (j as f64)) / (divisions as f64),
-                                    width * 0.5f64,
-                                );
-                                j += 1;
-                            }
-                        }
-                        axis = perp(axis);
-                    }
-                    k += 1;
-                }
-            }
+        }
+        return;
+    }
+    let axis = ceiling_axis(outline, spec);
+    let spacing = clamp(spec.number(c"cofferSpacing", 48.), 4., 1200.);
+    for dir in [axis, perp(axis)] {
+        let (lo, hi) = axis_span(outline, dir);
+        let divisions = clamp(round((hi - lo) / spacing), 1., 40.) as i32;
+        for j in 1..divisions {
+            let offset = lo + (hi - lo) * f64::from(j) / f64::from(divisions);
+            ceiling_span(canvas, &inset, dir, offset, width * 0.5);
         }
     }
 }
 
-unsafe fn ceiling_arrow(d: *mut Draw, r: *mut Room, a: V, b: V, head: f64) {
-    if dist(a, b) < head * 2.0f64 || !inside(a, (*r).p, (*r).n) || !inside(b, (*r).p, (*r).n) {
+fn ceiling_arrow(canvas: &mut PlanCanvas<'_>, outline: &[V], a: V, b: V, head: f64) {
+    if dist(a, b) < head * 2. || !contains(outline, a) || !contains(outline, b) {
         return;
     }
-    let u: V = unit(sub(b, a));
-    let base: V = sub(b, mul(u, head));
-    let side: V = mul(perp(u), head * 0.35f64);
-    let tri: [V; 3] = [b, add(base, side), sub(base, side)];
-    segment(d, a, base, rgb(7104347u32), 1);
-    path(d, &tri, true, rgb(7104347u32), rgb(7104347u32), 1);
+    let u = unit(sub(b, a));
+    let base = sub(b, mul(u, head));
+    let side = mul(perp(u), head * 0.35);
+    let tri = [b, add(base, side), sub(base, side)];
+    let ink = rgb(7104347);
+    canvas.line(a, base, ink, 1);
+    canvas.path(&tri, true, ink, ink, 1);
 }
 
-unsafe fn vault_guides(d: *mut Draw, r: *mut Room, spec: *mut Json, vaulted: bool, pitch: *mut i8) {
-    let axis: V = rise_axis(r, spec, app().faces.as_ptr(), vaulted);
-    let mut u: V = perp(axis);
-    if u.x + u.y < 0.0f64 {
-        u = mul(u, -1i32 as f64);
+fn ceiling_angle(axis: V) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let angle = atan2(axis.y, axis.x);
+    if angle > FRAC_PI_2 + 1e-6 {
+        angle - PI
+    } else if angle <= -FRAC_PI_2 + 1e-6 {
+        angle + PI
+    } else {
+        angle
     }
-    let mut a: f64 = 0.0;
-    let mut b: f64 = 0.0;
-    let mut lo: f64 = 0.0;
-    let mut hi: f64 = 0.0;
-    span_axis(r, u, &raw mut a, &raw mut b);
-    span_axis(r, axis, &raw mut lo, &raw mut hi);
-    let t: f64 = hi - lo;
-    let head: f64 = fmin(9.0f64, t * 0.08f64);
-    if b - a < 24.0f64 || t < 24.0f64 {
+}
+
+fn vault_guides(canvas: &mut PlanCanvas<'_>, outline: &[V], axis: V, vaulted: bool, pitch: &CStr) {
+    let mut u = perp(axis);
+    if u.x + u.y < 0. {
+        u = mul(u, -1.);
+    }
+    let (a, b) = axis_span(outline, u);
+    let (lo, hi) = axis_span(outline, axis);
+    let t = hi - lo;
+    let head = fmin(9., t * 0.08);
+    if b - a < 24. || t < 24. {
         return;
     }
-    let mid: V = add(mul(u, a + (b - a) * 0.22f64), mul(axis, lo + t * 0.5f64));
+    let mid = add(mul(u, a + (b - a) * 0.22), mul(axis, lo + t * 0.5));
     if vaulted {
-        let p: V = sub(mid, mul(axis, t * 0.3f64));
-        let q: V = add(mid, mul(axis, t * 0.3f64));
-        if !inside(p, (*r).p, (*r).n) || !inside(q, (*r).p, (*r).n) {
+        let p = sub(mid, mul(axis, t * 0.3));
+        let q = add(mid, mul(axis, t * 0.3));
+        if !contains(outline, p) || !contains(outline, q) {
             return;
         }
-        ceiling_arrow(d, r, p, q, head);
-        let mut angle: f64 = atan2(axis.y, axis.x);
-        if angle > 3.141592653589793f64 * 0.5f64 + 1e-06f64 {
-            angle -= 3.141592653589793f64;
-        }
-        if angle <= (-3.141592653589793f64) * 0.5f64 + 1e-06f64 {
-            angle += 3.141592653589793f64;
-        }
-        styled_caption(
-            d,
-            add(mid, mul(u, 6.0f64)),
+        ceiling_arrow(canvas, outline, p, q, head);
+        canvas.caption(
+            add(mid, mul(u, 6.)),
             pitch,
-            px(clamp(5.0f64 * tool_zoom(), 3.0f64, 512.0f64)),
-            rgb(6051659u32),
-            angle,
+            px(clamp(5. * tool_zoom(), 3., 512.)),
+            rgb(6051659),
+            ceiling_angle(axis),
             false,
             true,
             false,
+            6,
         );
     } else {
-        ceiling_span(d, raw_slice((*r).p, (*r).n), axis, lo + t * 0.5f64, 0.0f64);
+        ceiling_span(canvas, outline, axis, lo + t * 0.5, 0.);
+        for sign in [-1., 1.] {
+            ceiling_arrow(
+                canvas,
+                outline,
+                add(mid, mul(axis, sign * t * 0.38)),
+                add(mid, mul(axis, sign * t * 0.08)),
+                head,
+            );
+        }
+    }
+}
+
+fn ceiling_source(
+    drawing: PlanRef<'_>,
+    level: &CStr,
+    label: V,
+    corners: &[V],
+) -> Option<&'static str> {
+    for plane in drawing
+        .field(c"ceilingPlanes")
+        .children()
+        .filter(|o| o.is(c"levelId", level))
+    {
+        if rings_overlap(label, corners, &plane_outline(plane)) {
+            return Some("VAULTED CLG (CLG PLANES)");
+        }
+    }
+    for roof in drawing
+        .field(c"roofPlanes")
+        .children()
+        .filter(|o| o.is(c"levelId", level))
+    {
+        let ring = roof.field(c"outline");
+        if (3..=2048).contains(&ring.count())
+            && roof.has(c"baseA")
+            && roof.has(c"up")
+            && rings_overlap(label, corners, &outline_points(ring))
         {
-            let mut j: i32 = -1i32;
-            while j <= 1 {
-                ceiling_arrow(
-                    d,
-                    r,
-                    add(mid, mul(axis, (j as f64) * t * 0.38f64)),
-                    add(mid, mul(axis, (j as f64) * t * 0.08f64)),
-                    head,
-                );
-                j += 2;
-            }
+            return Some("CATHEDRAL CLG (ROOF)");
         }
     }
+    None
 }
 
-unsafe fn ceiling_source(r: *mut Room) -> *mut i8 {
-    let mut planes: *mut Json = get(plan(), c"ceilingPlanes".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(planes) {
-            {
-                let o: *mut Json = at(planes, i);
-                if !here(o) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut q = plane_outline(PlanRef::from_raw(o));
-                if overlaps_room(r, &raw mut q as *mut V, 4) {
-                    return c"VAULTED CLG (CLG PLANES)".as_ptr().cast_mut();
-                }
-            }
-            i += 1;
-        }
-    }
-    planes = get(plan(), c"roofPlanes".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(planes) {
-            {
-                let o: *mut Json = at(planes, i);
-                let ring: *mut Json = get(o, c"outline".as_ptr().cast_mut());
-                if !here(o)
-                    || count(ring) < 3
-                    || count(ring) > 2048
-                    || get(o, c"baseA".as_ptr().cast_mut()).is_null()
-                    || get(o, c"up".as_ptr().cast_mut()).is_null()
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut q = points(ring);
-                let hit: bool = overlaps_room(r, q.as_mut_ptr(), count(ring));
-
-                if hit {
-                    return c"CATHEDRAL CLG (ROOF)".as_ptr().cast_mut();
-                }
-            }
-            i += 1;
-        }
-    }
-    return null_mut::<i8>();
+fn ceiling_pitch(pitch: f64) -> String {
+    format!("{}/12", significant_text(round(pitch * 100.) / 100., 6))
 }
 
-unsafe fn ceiling_guides(d: *mut Draw) {
-    if (*d).dc.is_null() || !visible(plan(), c"ceiling-lines".as_ptr().cast_mut(), false) {
+fn ceiling_guides<'a>(
+    canvas: &mut PlanCanvas<'a>,
+    stored: StoredPlan<'a>,
+    library: PlanRef<'_>,
+    faces: FaceView<'_>,
+    level: PlanRef<'_>,
+) {
+    let drawing = stored.view();
+    if !canvas.on_dc() || !layer_visible(drawing, c"ceiling-lines", false) {
         return;
     }
-    owner_layer(d, null_mut::<Json>(), Some(c"ceiling-lines"));
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < app().faces.get().n {
-            {
-                let r: *mut Room = app().faces.get().room.offset(i as isize);
-                let spec: *mut Json = get((*r).tag, c"ceiling".as_ptr().cast_mut());
-                if spec.is_null() || (*r).n < 3 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let kind: *mut i8 = room_kind(scene_library(), plan(), (*r).tag);
-                if strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
-                    || strcmp(kind, c"attic".as_ptr().cast_mut()) == 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut note: [i8; 128] = [0; 128];
-                let mut height: [i8; 64] = [0; 64];
-                let base: f64 = ceiling_base(
-                    app().faces.as_ptr(),
-                    i,
-                    num(floor_data(), c"height".as_ptr().cast_mut()),
-                );
-                if fabs(base - num(floor_data(), c"height".as_ptr().cast_mut())) > 0.01f64 {
-                    plan_length(&raw mut height as *mut i8, base, plan());
-                }
-                let tray: bool = is(
-                    spec,
-                    c"type".as_ptr().cast_mut(),
-                    c"tray".as_ptr().cast_mut(),
-                );
-                let vaulted: bool = is(
-                    spec,
-                    c"type".as_ptr().cast_mut(),
-                    c"vaulted".as_ptr().cast_mut(),
-                );
-                if (tray as i32) != 0
-                    || (is(
-                        spec,
-                        c"type".as_ptr().cast_mut(),
-                        c"coffered".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    ceiling_grid(d, r, spec, tray);
-                    snprintf(
-                        &raw mut note as *mut i8,
-                        size_of::<[i8; 128]>(),
-                        c"%s CLG%s%s".as_ptr().cast_mut(),
-                        if (tray as i32) != 0 {
-                            c"TRAY".as_ptr().cast_mut()
-                        } else {
-                            c"COFFERED".as_ptr().cast_mut()
-                        },
-                        if (*(&raw mut height as *mut i8) as i32) != 0 {
-                            c" ".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        },
-                        &raw mut height as *mut i8,
-                    );
-                } else if (vaulted as i32) != 0
-                    || (is(
-                        spec,
-                        c"type".as_ptr().cast_mut(),
-                        c"cathedral".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    let follow: *mut i8 = (if !vaulted
-                        && (option(spec, c"followRoof".as_ptr().cast_mut(), true) as i32) != 0
-                    {
-                        ceiling_source(r)
-                    } else {
-                        null_mut::<i8>()
-                    });
-                    if !follow.is_null() {
-                        snprintf(
-                            &raw mut note as *mut i8,
-                            size_of::<[i8; 128]>(),
-                            c"%s".as_ptr().cast_mut(),
-                            follow,
-                        );
-                    } else {
-                        let mut pitch: [i8; 32] = [0; 32];
-                        snprintf(
-                            &raw mut pitch as *mut i8,
-                            size_of::<[i8; 32]>(),
-                            c"%g/12".as_ptr().cast_mut(),
-                            round(
-                                clamp(
-                                    number(spec, c"pitch".as_ptr().cast_mut(), 6.0f64),
-                                    0.0f64,
-                                    120.0f64,
-                                ) * 100.0f64,
-                            ) / 100.0f64,
-                        );
-                        vault_guides(d, r, spec, vaulted, &raw mut pitch as *mut i8);
-                        snprintf(
-                            &raw mut note as *mut i8,
-                            size_of::<[i8; 128]>(),
-                            c"%s CLG %s".as_ptr().cast_mut(),
-                            if (vaulted as i32) != 0 {
-                                c"VAULTED".as_ptr().cast_mut()
-                            } else {
-                                c"CATHEDRAL".as_ptr().cast_mut()
-                            },
-                            &raw mut pitch as *mut i8,
-                        );
-                    }
-                } else if is(
-                    spec,
-                    c"type".as_ptr().cast_mut(),
-                    c"none".as_ptr().cast_mut(),
-                ) {
-                    snprintf(
-                        &raw mut note as *mut i8,
-                        size_of::<[i8; 128]>(),
-                        c"NO CEILING".as_ptr().cast_mut(),
-                    );
-                } else if (*(&raw mut height as *mut i8)) != 0 {
-                    snprintf(
-                        &raw mut note as *mut i8,
-                        size_of::<[i8; 128]>(),
-                        c"CLG %s".as_ptr().cast_mut(),
-                        &raw mut height as *mut i8,
-                    );
-                }
-                if (*r).area >= 576.0f64 && (*(&raw mut note as *mut i8) as i32) != 0 {
-                    styled_caption(
-                        d,
-                        add((*r).label, v(0.0f64, 16.0f64)),
-                        &raw mut note as *mut i8,
-                        px(clamp(5.5f64 * tool_zoom(), 3.0f64, 512.0f64)),
-                        rgb(6051659u32),
-                        0.0f64,
-                        false,
-                        true,
-                        false,
-                    );
+    canvas.clear_owner(Some(c"ceiling-lines"));
+    let profiles = RoomProfiles::new(library, library, drawing);
+    let height = level.num(c"height");
+    for (i, room) in faces.rooms().iter().enumerate() {
+        let i = i as i32;
+        let tag = stored.resolve(c"roomTags", room.tag).view();
+        let spec = tag.field(c"ceiling");
+        let outline = faces.corners(i);
+        if spec.is_null()
+            || outline.len() < 3
+            || matches!(profiles.kind(tag).to_bytes(), b"exterior" | b"attic")
+        {
+            continue;
+        }
+
+        let base = ceiling_for_room(drawing, faces, i, height);
+        let elevation = if fabs(base - height) > 0.01 {
+            format!(" {}", plan_length_text(drawing, base))
+        } else {
+            String::new()
+        };
+        let note = match spec.text(c"type").to_bytes() {
+            b"tray" | b"coffered" => {
+                let tray = spec.is(c"type", c"tray");
+                ceiling_grid(canvas, outline, spec, tray);
+                let kind = if tray { "TRAY" } else { "COFFERED" };
+                format!("{kind} CLG{elevation}")
+            }
+            b"vaulted" | b"cathedral" => {
+                let vaulted = spec.is(c"type", c"vaulted");
+                let follow = if !vaulted && spec.option(c"followRoof", true) {
+                    ceiling_source(drawing, level.id(), room.label, outline)
+                } else {
+                    None
+                };
+                if let Some(source) = follow {
+                    source.to_owned()
+                } else {
+                    let pitch = ceiling_pitch(clamp(spec.number(c"pitch", 6.), 0., 120.));
+                    let axis = room_slope_axis(drawing, faces, i, spec, vaulted);
+                    let text = CString::new(pitch.as_bytes()).unwrap_or_default();
+                    vault_guides(canvas, outline, axis, vaulted, &text);
+                    let kind = if vaulted { "VAULTED" } else { "CATHEDRAL" };
+                    format!("{kind} CLG {pitch}")
                 }
             }
-            i += 1;
+            b"none" => "NO CEILING".to_owned(),
+            _ if !elevation.is_empty() => format!("CLG{elevation}"),
+            _ => continue,
+        };
+        if room.area >= 576. {
+            canvas.caption(
+                add(room.label, v(0., 16.)),
+                &CString::new(note).unwrap_or_default(),
+                px(clamp(5.5 * tool_zoom(), 3., 512.)),
+                rgb(6051659),
+                0.,
+                false,
+                true,
+                false,
+                6,
+            );
         }
     }
 }
 
-unsafe fn draw_ceiling_slope(d: *mut Draw, q: *mut V, pitch: f64, c: u32) {
-    // SAFETY: the caller supplies the four corners of the sloped area.
-    let quad = raw_slice(q, 4);
-    segment(d, quad[0], quad[1], c, 2);
+fn draw_ceiling_slope(canvas: &mut PlanCanvas<'_>, quad: &[V; 4], pitch: f64, ink: u32) {
+    canvas.line(quad[0], quad[1], ink, 2);
     for (a, b) in ring_sides(quad).skip(1) {
-        dashed(d, a, b, c);
+        canvas.dash(a, b, ink);
     }
-    let span: f64 = dist(quad[0], quad[1]);
-    let depth: f64 = dist(quad[0], quad[3]);
-    if span < 12.0f64 || depth < 12.0f64 {
+    let span = dist(quad[0], quad[1]);
+    let depth = dist(quad[0], quad[3]);
+    if span < 12. || depth < 12. {
         return;
     }
-    let up: V = unit(sub(*q.offset(3isize), *q.offset(0isize)));
-    let n: V = perp(up);
-    let a: V = add(
-        add(
-            *q.offset(0isize),
-            mul(
-                unit(sub(*q.offset(1isize), *q.offset(0isize))),
-                fmin(48.0f64, span * 0.5f64),
-            ),
-        ),
-        mul(up, depth * 0.18f64),
+    let up = unit(sub(quad[3], quad[0]));
+    let n = perp(up);
+    let start = add(
+        quad[0],
+        mul(unit(sub(quad[1], quad[0])), fmin(48., span * 0.5)),
     );
-    let tip: V = add(a, mul(up, depth * 0.6f64));
-    let head: f64 = fmin(9.0f64, depth * 0.08f64);
-    let base: V = sub(tip, mul(up, head));
-    let wing: V = mul(n, head * 0.35f64);
-    let arrow: [V; 3] = [tip, add(base, wing), sub(base, wing)];
-    segment(d, a, base, c, 1);
-    path(d, &arrow, true, c, c, 1);
-    let mut label: [i8; 64] = [0; 64];
-    snprintf(
-        &raw mut label as *mut i8,
-        size_of::<[i8; 64]>(),
-        c"CLG %g/12".as_ptr().cast_mut(),
-        round(pitch * 100.0f64) / 100.0f64,
-    );
-    let mut angle: f64 = atan2(up.y, up.x);
-    if angle > 3.141592653589793f64 / 2.0f64 + 1e-06f64 {
-        angle -= 3.141592653589793f64;
-    }
-    if angle <= (-3.141592653589793f64) / 2.0f64 + 1e-06f64 {
-        angle += 3.141592653589793f64;
-    }
-    styled_caption(
-        d,
-        add(mul(add(a, tip), 0.5f64), mul(n, 7.0f64)),
-        &raw mut label as *mut i8,
-        px(clamp(5.0f64 * tool_zoom(), 3.0f64, 512.0f64)),
-        c,
-        angle,
+    let a = add(start, mul(up, depth * 0.18));
+    let tip = add(a, mul(up, depth * 0.6));
+    let head = fmin(9., depth * 0.08);
+    let base = sub(tip, mul(up, head));
+    let wing = mul(n, head * 0.35);
+    let arrow = [tip, add(base, wing), sub(base, wing)];
+    canvas.line(a, base, ink, 1);
+    canvas.path(&arrow, true, ink, ink, 1);
+    let label = CString::new(format!("CLG {}", ceiling_pitch(pitch))).unwrap_or_default();
+    canvas.caption(
+        add(mul(add(a, tip), 0.5), mul(n, 7.)),
+        &label,
+        px(clamp(5. * tool_zoom(), 3., 512.)),
+        ink,
+        ceiling_angle(up),
         false,
         true,
         false,
+        6,
     );
 }
 
-unsafe fn ceiling_lines(d: *mut Draw) {
-    let planes: *mut Json = get(plan(), c"ceilingPlanes".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(planes) {
-            {
-                let o: *mut Json = at(planes, i);
-                if !here(o)
-                    || !object_visible(plan(), o, c"ceiling-planes".as_ptr().cast_mut(), false)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                owner(d, o);
-                let mut q = plane_outline(PlanRef::from_raw(o));
-                let c: u32 = ((((103u8 as i32) | (((98u8 as u16) as i32) << 8)) as u32)
-                    | ((143u8 as u32) << 16));
-                draw_ceiling_slope(
-                    d,
-                    &raw mut q as *mut V,
-                    num(o, c"pitch".as_ptr().cast_mut()),
-                    c,
-                );
-            }
-            i += 1;
+fn ceiling_lines<'a>(canvas: &mut PlanCanvas<'a>, stored: StoredPlan<'a>, level: &CStr) {
+    for row in stored.rows(c"ceilingPlanes") {
+        let plane = row.view();
+        if !plane.is(c"levelId", level) || !row.visible(c"ceiling-planes") {
+            continue;
         }
+        canvas.own(row, None);
+        draw_ceiling_slope(canvas, &plane_outline(plane), plane.num(c"pitch"), 0x8f6267);
     }
 }
 
@@ -8114,7 +7923,7 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
     let bowls = layout.as_slice();
     for &b in bowls {
         let pts: *mut Json = basin_outline(c, b, 0.0f64);
-        let q = points(pts);
+        let q = outline_points(PlanRef::from_raw(pts));
         path(
             d,
             vertex_prefix(&q, count(pts)),
@@ -8366,7 +8175,7 @@ unsafe fn kitchen_plan(d: *mut Draw) {
                         o
                     }),
                 );
-                let q = points((*t).outline);
+                let q = outline_points(PlanRef::from_raw((*t).outline));
                 let n: i32 = count((*t).outline);
                 path(
                     d,
@@ -8428,7 +8237,7 @@ unsafe fn kitchen_plan(d: *mut Draw) {
                 }
                 owner(d, o);
                 let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                let q = points(pts);
+                let q = outline_points(PlanRef::from_raw(pts));
                 path(
                     d,
                     vertex_prefix(&q, count(pts)),
@@ -8851,7 +8660,7 @@ unsafe fn solar_plan(d: *mut Draw, shadows: bool) {
                                         continue 'cycle2;
                                     }
                                 }
-                                let q = points(loop_);
+                                let q = outline_points(PlanRef::from_raw(loop_));
                                 path(d, vertex_prefix(&q, n), true, shade, fill, 1);
                                 if let Some(writer) = (*d).writer.as_mut() {
                                     writer.pattern(
@@ -9607,9 +9416,7 @@ unsafe fn draw_all(d: *mut Draw) {
         }
     }
     foundation_plan(d);
-    ceiling_guides(d);
-    linework(&mut *d);
-    ceiling_lines(d);
+    plan_details(&mut *d);
     {
         let mut i: i32 = 0;
         'cycle2: while i < count(walls) {
@@ -12164,7 +11971,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         } else {
             plane_overhang_for(PlanRef::from_raw(plan()), app().roof_preset.get())
         };
-        let mut q: [V; 4] = [
+        let q = [
             sub(a, mul(u, over)),
             sub(b, mul(u, over)),
             add(b, mul(u, h)),
@@ -12172,8 +11979,8 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         ];
         if app().variant.get() == CEILING_PLANE && h >= 6.0f64 {
             draw_ceiling_slope(
-                &raw mut d,
-                &raw mut q as *mut V,
+                &mut PlanCanvas::bind(&mut d),
+                &q,
                 plane_pitch_for(PlanRef::from_raw(plan()), app().roof_preset.get(), true),
                 PALETTE.get().line,
             );

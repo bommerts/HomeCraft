@@ -4682,7 +4682,7 @@ unsafe fn extras(s: *mut Scene, l: *mut Json, f: *mut Faces) {
 }
 
 /// Least and greatest extent of a ring along `axis`, or zeros when empty.
-fn axis_span(ring: &[V], axis: V) -> (f64, f64) {
+pub(crate) fn axis_span(ring: &[V], axis: V) -> (f64, f64) {
     let Some((&first, rest)) = ring.split_first() else {
         return (0.0, 0.0);
     };
@@ -4761,6 +4761,24 @@ fn slope_axis<'a>(
     } else {
         axis
     }
+}
+
+/// Share the plan's ceiling direction and edge thickness rules with 3D.
+pub(crate) fn room_slope_axis(
+    plan: PlanRef<'_>,
+    faces: FaceView<'_>,
+    index: i32,
+    spec: PlanRef<'_>,
+    vaulted: bool,
+) -> V {
+    let walls = plan.field(c"walls");
+    slope_axis(
+        faces.corners(index),
+        spec,
+        vaulted,
+        faces.boundary(index),
+        |id| walls.resolve_child(id).num(c"thickness"),
+    )
 }
 
 /// # Safety
@@ -4942,10 +4960,7 @@ pub(crate) fn room_heights(
             z = roof;
         } else {
             let corners = faces.corners(i);
-            let walls = plan.field(c"walls");
-            let axis = slope_axis(corners, spec, vault, faces.boundary(i), |id| {
-                walls.resolve_child(id).num(c"thickness")
-            });
+            let axis = room_slope_axis(plan, faces, i, spec, vault);
             let (lo, hi) = axis_span(corners, axis);
             let x = dot(pos, axis);
             let run = if cathedral {
