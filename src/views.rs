@@ -1779,14 +1779,13 @@ unsafe fn refresh_camera_tab(slot: i32, entry: &ViewSlot) {
     if !camera_kind(current.kind) || pose.id().is_empty() || app().printing.get() {
         return;
     }
-    let saved = find_id(
-        get(plan(), c"cameras".as_ptr().cast_mut()),
-        pose.id().as_ptr().cast_mut(),
-    );
-    if !usable_camera(PlanRef::from_raw(saved)) {
+    let saved = unsafe { PlanRef::from_raw(plan()) }
+        .field(c"cameras")
+        .find_id(pose.id());
+    if !usable_camera(saved) {
         return;
     }
-    let stamp: u64 = json_stamp(0u64, saved);
+    let stamp = saved.stamp(0);
     if stamp == current.saved_stamp
         || if live {
             app().camera_moved.get()
@@ -1796,12 +1795,19 @@ unsafe fn refresh_camera_tab(slot: i32, entry: &ViewSlot) {
     {
         return;
     }
-    let next = CameraPose::snapshot(PlanRef::from_raw(saved));
+    let next = CameraPose::snapshot(saved);
     let mut kind = current.kind;
     if live {
         let view = app().view.get();
         let level = app().level.get();
-        if apply_camera(next.as_ptr()) {
+        if next
+            .view()
+            .duplicate()
+            .is_some_and(|lens| unsafe { use_lens(lens) })
+        {
+            if !entry.current(&current) || slot != book.live.get() {
+                return;
+            }
             kind = app().view.get();
             app().tiled_view.set(kind);
         }
@@ -1957,253 +1963,406 @@ unsafe fn finish_interaction() {
     nav_reset();
 }
 
-unsafe fn change_view(slot: i32) {
-    let book = BOOK.with(Rc::clone);
-    if (slot < 0
-        || slot >= VIEW_LIMIT - VIEW_FIRST
-        || book.entries[slot as usize].get().kind == 0
-        || (book.updating.get() as i32) != 0)
-    {
-        return;
+/// # Safety
+/// Called on the desktop thread with the current drawing and scene.
+/// A control notification may retire or replace any of the windows.
+unsafe fn activate_tab(slot: i32) -> bool {
+    if !on_editor_thread() {
+        return false;
     }
-    let Some(entry) = book.slot(slot) else { return };
-    let v0 = entry.get();
+    let book = BOOK.with(Rc::clone);
+    let Some(entry) = book.slot(slot) else {
+        return false;
+    };
+    let previous = entry.get();
+    if previous.kind == 0 || book.updating.get() {
+        return false;
+    }
     let updating = TemporaryCell::new(&book.updating, true);
     if slot != view_active() {
-        finish_cost_edit();
+        unsafe { finish_cost_edit() };
     }
-    if !entry.current(&v0) {
-        return;
+    let reserved = || entry.current(&previous);
+    if !reserved() {
+        return false;
     }
-    let old_level: i32 = app().level.get();
-    finish_interaction();
-    if !entry.current(&v0) {
-        return;
+    let old_level = app().level.get();
+    unsafe { finish_interaction() };
+    if !reserved() {
+        return false;
     }
     if book.live.get() > 0 && slot != book.live.get() {
-        remember_camera();
-        if !entry.current(&v0) {
-            return;
+        unsafe { remember_camera() };
+        if !reserved() {
+            return false;
         }
     }
-    book.tabs.update(|mut tabs| {
-        tabs.touch(slot);
-        tabs
-    });
-    if camera_kind(v0.kind) {
-        let needs_restore: bool = book.live.get() != slot || app().lens.get().is_null();
+    if !book.activate(slot) {
+        return false;
+    }
+    let view = entry.get();
+    let active = || reserved() && view_active() == slot;
+    if camera_kind(view.kind) {
+        let needs_restore = book.live.get() != slot || app().lens.get().is_null();
         book.live.set(slot);
-        app().tiled_view.set({
-            let value = v0.kind;
-            app().view.set(value);
-            value
-        });
+        app().view.set(view.kind);
+        app().tiled_view.set(view.kind);
         if needs_restore {
-            if v0.pose.as_ptr().is_null() || !apply_camera(v0.pose.as_ptr()) {
-                frame_view();
+            if !view
+                .pose
+                .view()
+                .duplicate()
+                .is_some_and(|camera| unsafe { use_lens(camera) })
+            {
+                unsafe { frame_view() };
             }
-            app().camera_moved.set(v0.moved);
-            app().view.set({
-                let value = v0.kind;
-                app().tiled_view.set(value);
-                value
-            });
+            if !active() {
+                return false;
+            }
+            app().camera_moved.set(view.moved);
+            app().view.set(view.kind);
+            app().tiled_view.set(view.kind);
         }
-        nav_reset();
+        unsafe { nav_reset() };
     } else {
         app().view.set(PLAN_VIEW);
         if !app().tiled.get() {
-            recording_finish();
-            book.live.set(-1i32);
-            clear_camera();
+            unsafe { recording_finish() };
+            if !active() {
+                return false;
+            }
+            book.live.set(-1);
+            unsafe { clear_camera() };
         }
+    }
+    if !active() {
+        return false;
     }
     app().rebuild.set(true);
     std::mem::drop(updating);
-    if old_level != app().level.get() {
-        select_one(null_mut::<Json>());
-    }
-    if old_level != app().level.get() || (panel_visible(P_LAYERS) as i32) != 0 {
-        refresh();
-    }
-    arrange_windows();
-    view_sync();
-    update_ui();
-    if !app().main.get().is_null() && entry.current(&v0) {
-        SetFocus(if !v0.editor.is_null() {
-            GetDlgItem(v0.editor, if v0.kind == SHEETS { 25 } else { 10 })
-        } else {
-            (if slot != 0 {
-                app().gl.get()
-            } else {
-                app().canvas.get()
-            })
-        });
-    }
-    redraw();
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn view_select(index: i32) {
-    let book = BOOK.with(Rc::clone);
-    if !book.updating.get() {
-        if let Some(slot) = book.tabs.get().at(index as usize) {
-            unsafe {
-                change_view(slot);
-            }
+    // Layout, status refresh and focus all send synchronous messages.
+    // The tab number can be reused before any one of them returns.
+    let mark = ViewMark::capture();
+    let current = || active() && mark.current();
+    if old_level != app().level.get() {
+        unsafe { select_one(null_mut()) };
+        if !current() {
+            return false;
         }
     }
+    if old_level != app().level.get() || panel_visible(P_LAYERS) {
+        unsafe { refresh() };
+        if !current() {
+            return false;
+        }
+    }
+    unsafe { arrange_windows() };
+    if !current() {
+        return false;
+    }
+    unsafe { view_sync() };
+    if !current() {
+        return false;
+    }
+    unsafe { update_ui() };
+    if !current() {
+        return false;
+    }
+    if !app().main.get().is_null() {
+        let view = entry.get();
+        let focus = if !view.editor.is_null() {
+            unsafe { GetDlgItem(view.editor, if view.kind == SHEETS { 25 } else { 10 }) }
+        } else if slot == 0 {
+            app().canvas.get()
+        } else {
+            app().gl.get()
+        };
+        if !current() {
+            return false;
+        }
+        unsafe { SetFocus(focus) };
+    }
+    if current() {
+        unsafe { redraw() };
+    }
+    current()
 }
 
+unsafe fn change_view(slot: i32) {
+    unsafe { activate_tab(slot) };
+}
+
+/// # Safety
+/// The editor owns the active drawing and view controls.
 #[no_mangle]
-pub unsafe extern "C" fn view_canvas(h: *mut c_void) {
+pub unsafe extern "C" fn view_select(index: i32) {
+    if !on_editor_thread() {
+        return;
+    }
     let book = BOOK.with(Rc::clone);
-    if h == app().canvas.get() && view_active() != 0 {
-        change_view(0);
-    } else if h == app().gl.get() && book.live.get() > 0 && view_active() != book.live.get() {
-        change_view(book.live.get());
+    if let Some(slot) = book.tabs.get().at(index as usize) {
+        unsafe { change_view(slot) };
     }
 }
 
+/// # Safety
+/// The editor owns the active drawing and view controls.
 #[no_mangle]
-pub unsafe extern "C" fn view_open(kind: i32, cam: *mut Json, separate: bool) -> bool {
+pub unsafe extern "C" fn view_canvas(window: *mut c_void) {
+    if !on_editor_thread() || window.is_null() {
+        return;
+    }
     let book = BOOK.with(Rc::clone);
-    if ((book.updating.get() as i32) != 0
-        || book.tabs.get().n <= 0
-        || book.tabs.get().n > VIEW_LIMIT - VIEW_FIRST)
-    {
+    let live = book.live.get();
+    if window == app().canvas.get() && view_active() != 0 {
+        unsafe { change_view(0) };
+    } else if window == app().gl.get() && live > 0 && view_active() != live {
+        unsafe { change_view(live) };
+    }
+}
+
+impl Windows {
+    fn vacant_tab(&self) -> Option<(i32, &ViewSlot)> {
+        let tabs = self.tabs.get();
+        if self.updating.get() || !(1..tabs.order.len()).contains(&tabs.len()?) {
+            return None;
+        }
+        self.entries
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(index, slot)| {
+                slot.0.borrow().kind == 0 && tabs.position(*index as i32).is_none()
+            })
+            .map(|(index, slot)| (index as i32, slot))
+    }
+
+    // Commit placement only when activation is ready. A callback can
+    // discard the entire tab list between reservation and this point.
+    fn activate(&self, slot: i32) -> bool {
+        let mut tabs = self.tabs.get();
+        let Some(n) = tabs.len() else { return false };
+        let opening = tabs.position(slot).is_none();
+        if self.slot(slot).is_none() || !tabs.touch(slot) {
+            return false;
+        }
+        if opening {
+            let Some(place) = self.placement.as_array_of_cells().get(n) else {
+                return false;
+            };
+            if tabs.len() != Some(n + 1) {
+                return false;
+            }
+            place.set(slot);
+        } else if tabs.len() != Some(n) {
+            return false;
+        }
+        self.tabs.set(tabs);
+        true
+    }
+
+    fn recent_match(
+        &self,
+        live: PlanRef<'_>,
+        mut matches: impl FnMut(&View, PlanRef<'_>) -> bool,
+    ) -> Option<i32> {
+        let tabs = self.tabs.get();
+        tabs.recent[..tabs.len()?].iter().copied().find(|&slot| {
+            let Some(view) = self.snapshot(slot) else {
+                return false;
+            };
+            if !camera_kind(view.kind) || tabs.position(slot).is_none() {
+                return false;
+            }
+            let lens = if slot == self.live.get() {
+                live
+            } else {
+                view.pose.view()
+            };
+            matches(&view, lens)
+        })
+    }
+
+    fn matching_camera(
+        &self,
+        live: PlanRef<'_>,
+        kind: i32,
+        source: Option<PlanRef<'_>>,
+        separate: bool,
+    ) -> Option<i32> {
+        self.recent_match(live, |view, lens| match source {
+            Some(camera) => !camera.id().is_empty() && lens.id() == camera.id(),
+            None => {
+                !separate
+                    && view.kind == kind
+                    && if kind == WALK_VIEW {
+                        view.walker
+                    } else {
+                        lens.id().is_empty()
+                    }
+            }
+        })
+    }
+}
+
+/// # Safety
+/// The drawing and its view controls belong to the active editor.
+/// An incoming camera is owned across every native notification.
+pub(crate) unsafe fn open_view(kind: i32, camera: Option<json::Owned>, separate: bool) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
+    let book = BOOK.with(Rc::clone);
+    if book.updating.get() || !book.tabs.get().len().is_some_and(|n| n > 0) {
         return false;
     }
     if kind == PLAN_VIEW {
-        change_view(0);
-        return true;
+        return unsafe { activate_tab(0) };
     }
-    if !camera_kind(kind) {
-        return false;
-    }
-    if !cam.is_null() && !usable_camera(PlanRef::from_raw(cam)) {
-        return false;
-    }
+    if !camera_kind(kind)
+        || camera
+            .as_ref()
+            .is_some_and(|cam| !usable_camera(cam.view()))
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < book.tabs.get().n {
-            {
-                let slot: i32 = book.tabs.get().recent[i as usize];
-                let v0 = book.entries[slot as usize].get();
-                if !camera_kind(v0.kind) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let current: *mut Json = if slot == book.live.get() {
-                    app().lens.get()
-                } else {
-                    v0.pose.as_ptr()
-                };
-                if (!cam.is_null()
-                    && (*id(cam) as i32) != 0
-                    && (is(current, c"id".as_ptr().cast_mut(), id(cam)) as i32) != 0)
-                    || (cam.is_null()
-                        && !separate
-                        && kind == v0.kind
-                        && (if kind == WALK_VIEW {
-                            (v0.walker as i32)
-                        } else {
-                            (((*id(current)) == 0) as i32)
-                        }) != 0)
-                {
-                    change_view(slot);
-                    return true;
-                }
-            }
-            i += 1;
-        }
-    }
-    let mut slot: i32 = 1;
-    while (slot < VIEW_LIMIT - VIEW_FIRST && book.entries[slot as usize].get().kind != 0) {
-        slot += 1;
-    }
-    if (slot >= VIEW_LIMIT - VIEW_FIRST
-        || book.tabs.get().n >= ((size_of::<[i32; 32]>() / size_of::<i32>()) as i32))
-    {
-        if !app().main.get().is_null() {
-            notice(wide_ptr!(
-                "Close a view before opening another. Up to 32 can be open at once."
-            ));
-        }
         return false;
     }
-    let source = PlanRef::from_raw(cam);
-    let pose = CameraPose::snapshot(source);
-    let saved_stamp = if !source.id().is_empty() {
-        json_stamp(0, cam)
-    } else {
-        0
-    };
-    book.entries[slot as usize].set(View {
+    let existing = book.matching_camera(
+        unsafe { PlanRef::from_raw(app().lens.get()) },
         kind,
-        walker: kind == WALK_VIEW && cam.is_null(),
-        pose,
+        camera.as_ref().map(|cam| cam.view()),
+        separate,
+    );
+    if let Some(slot) = existing {
+        return unsafe { activate_tab(slot) };
+    }
+    let Some((slot, entry)) = book.vacant_tab() else {
+        if !app().main.get().is_null() {
+            unsafe {
+                notice(wide_ptr!(
+                    "Close a view before opening another. Up to 32 can be open at once."
+                ))
+            };
+        }
+        return false;
+    };
+    let saved_stamp = camera.as_ref().map_or(0, |cam| {
+        let view = cam.view();
+        if view.id().is_empty() {
+            0
+        } else {
+            view.stamp(0)
+        }
+    });
+    let reserved = View {
+        kind,
+        walker: kind == WALK_VIEW && camera.is_none(),
+        pose: CameraPose(camera.map(Rc::new)),
         saved_stamp,
         ..Default::default()
-    });
-    book.placement.as_array_of_cells()[book.tabs.get().n as usize].set(slot);
-    change_view(slot);
-    return true;
+    };
+    entry.set(reserved.clone());
+    let ok = unsafe { activate_tab(slot) };
+    if !ok && entry.current(&reserved) && book.tabs.get().position(slot).is_none() {
+        // No windows have been mounted on this camera yet.
+        entry.take();
+    }
+    ok
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn view_isometric(step: i32) {
-    let book = BOOK.with(Rc::clone);
-    let rotating: bool = app().view.get() == ISO_VIEW
-        && (is(
-            app().lens.get(),
-            c"view".as_ptr().cast_mut(),
-            c"isometric".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    let corner: i32 = if (rotating as i32) != 0 {
-        ((isometric_corner(app().lens.get()) + step + 4) % 4)
-    } else {
-        0
-    };
-    {
-        let mut i: i32 = 0;
-        while i < book.tabs.get().n {
-            {
-                let slot: i32 = book.tabs.get().recent[i as usize];
-                let v0 = book.entries[slot as usize].get();
-                let pose: *mut Json = if slot == book.live.get() {
-                    app().lens.get()
-                } else {
-                    v0.pose.as_ptr()
-                };
-                if v0.kind == ISO_VIEW
-                    && (is(
-                        pose,
-                        c"view".as_ptr().cast_mut(),
-                        c"isometric".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    && (*id(pose)) == 0
-                    && isometric_corner(pose) == corner
-                {
-                    change_view(slot);
-                    return;
-                }
-            }
-            i += 1;
-        }
-    }
-    if !open_overview(ISO_VIEW, false) || corner == 0 {
+/// # Safety
+/// Run on the desktop thread with its active drawing and tab controls.
+pub unsafe fn show_desktop_view(view: i32) {
+    unsafe { open_view(view, None, view != PLAN_VIEW && view != ORBIT_VIEW) };
+}
+
+/// # Safety
+/// The desktop owns the active drawing. Copy the last saved camera
+/// before selecting a tool or sending a message to the host.
+pub unsafe fn restore_last_camera() {
+    if !on_editor_thread() {
         return;
     }
-    setnum(app().lens.get(), c"iso".as_ptr().cast_mut(), corner as f64);
-    fit_overview();
-    nav_reset();
-    update_ui();
-    redraw();
+    let cams = unsafe { PlanRef::from_raw(plan()) }.field(c"cameras");
+    if let Some(camera) = cams.at(cams.count() - 1).duplicate() {
+        if !unsafe { open_lens(camera) } {
+            unsafe {
+                notice(wide_ptr!(
+                    "Cannot open this camera. Check its position and direction."
+                ))
+            };
+        }
+    }
+}
+
+/// # Safety
+/// A camera pointer must remain readable until copied. The native
+/// editor supplies the live drawing, scene and tab controls.
+#[no_mangle]
+pub unsafe extern "C" fn view_open(kind: i32, cam: *mut Json, separate: bool) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
+    let camera = if kind == PLAN_VIEW || cam.is_null() {
+        None
+    } else {
+        if !camera_kind(kind) {
+            return false;
+        }
+        let Some(snapshot) = unsafe { PlanRef::from_raw(cam) }.duplicate() else {
+            return false;
+        };
+        Some(snapshot)
+    };
+    unsafe { open_view(kind, camera, separate) }
+}
+
+fn next_corner(view: i32, lens: PlanRef<'_>, step: i32) -> usize {
+    if view == ISO_VIEW && lens.is(c"view", c"isometric") {
+        (corner_index(lens) as i64 + i64::from(step)).rem_euclid(4) as usize
+    } else {
+        0
+    }
+}
+
+/// # Safety
+/// The live camera is exclusively editable on the editor thread.
+/// Overview activation can dispatch a nested view change.
+#[no_mangle]
+pub unsafe extern "C" fn view_isometric(step: i32) {
+    if !on_editor_thread() {
+        return;
+    }
+    let book = BOOK.with(Rc::clone);
+    let lens = unsafe { PlanRef::from_raw(app().lens.get()) };
+    let corner = next_corner(app().view.get(), lens, step);
+    let existing = book.recent_match(lens, |view, pose| {
+        view.kind == ISO_VIEW
+            && pose.is(c"view", c"isometric")
+            && pose.id().is_empty()
+            && corner_index(pose) == corner
+    });
+    if let Some(slot) = existing {
+        unsafe { change_view(slot) };
+        return;
+    }
+    if !unsafe { open_overview(ISO_VIEW, false) } || corner == 0 || app().view.get() != ISO_VIEW {
+        return;
+    }
+    unsafe { PlanEdit::from_raw(app().lens.get()) }.set_number(c"iso", corner as f64);
+    let current = ViewMark::capture();
+    unsafe {
+        fit_overview();
+        if current.current() {
+            nav_reset();
+        }
+        if current.current() {
+            update_ui();
+        }
+        if current.current() {
+            redraw();
+        }
+    }
 }
 
 fn save_camera_fields(mut target: PlanEdit<'_>, pose: PlanRef<'_>) {
@@ -2407,7 +2566,7 @@ unsafe fn tile_views(mode: i32) {
     let book = BOOK.with(Rc::clone);
     let active: i32 = view_active();
     if mode != VIEW_TABS && book.tabs.get().n < 2 {
-        view_open(ORBIT_VIEW, null_mut::<Json>(), true);
+        open_view(ORBIT_VIEW, None, true);
     }
     book.tile.set(if book.tabs.get().n < 2 {
         VIEW_TABS
@@ -2525,14 +2684,14 @@ pub unsafe extern "C" fn view_command(cmd: i32) -> bool {
     'cases1: {
         match cmd {
             ORBIT_VIEW => {
-                view_open(ORBIT_VIEW, null_mut::<Json>(), true);
+                open_view(ORBIT_VIEW, None, true);
             }
             WALK_VIEW => {
                 if walker_view() {
                     close_view(view_active());
                 } else {
                     set_tool(SELECT_TOOL);
-                    view_open(WALK_VIEW, null_mut::<Json>(), false);
+                    open_view(WALK_VIEW, None, false);
                 }
             }
             VIEW_SWAP => {
@@ -2548,7 +2707,7 @@ pub unsafe extern "C" fn view_command(cmd: i32) -> bool {
             SPLIT_VIEW => {
                 if !app().tiled.get() && recent_3d() < 1 {
                     let old: i32 = view_active();
-                    view_open(ORBIT_VIEW, null_mut::<Json>(), true);
+                    open_view(ORBIT_VIEW, None, true);
                     change_view(old);
                 }
                 tile_views(if (app().tiled.get() as i32) != 0 {
@@ -3668,20 +3827,12 @@ unsafe fn mount_workspace(
         return false;
     }
     let book = BOOK.with(Rc::clone);
-    let mut slot: i32 = 1;
-    while (slot < VIEW_LIMIT - VIEW_FIRST && book.entries[slot as usize].get().kind != 0) {
-        slot += 1;
-    }
-    if ((book.updating.get() as i32) != 0
-        || book.tabs.get().n <= 0
-        || book.tabs.get().n >= ((size_of::<[i32; 32]>() / size_of::<i32>()) as i32)
-        || app().main.get().is_null()
-        || slot >= VIEW_LIMIT - VIEW_FIRST
-        || !workspace_find(kind).is_null())
-    {
+    let Some((slot, entry)) = book.vacant_tab() else {
+        return false;
+    };
+    if app().main.get().is_null() || !workspace_find(kind).is_null() {
         return false;
     }
-    let entry = &book.entries[slot as usize];
     let _busy = EditorGuard::enter();
     let updating = TemporaryCell::new(&book.updating, true);
     let child = CreateWindowExW(
@@ -3751,8 +3902,9 @@ unsafe fn mount_workspace(
         return true;
     }
     std::mem::drop(updating);
-    book.placement.as_array_of_cells()[book.tabs.get().n as usize].set(slot);
-    change_view(slot);
+    if !activate_tab(slot) && entry.current(&mounting) && book.tabs.get().position(slot).is_none() {
+        release_view(slot);
+    }
     return true;
 }
 
@@ -4090,4 +4242,61 @@ fn camera_save_copies_only_pose_fields_and_leaves_the_tab_name_alone() {
         String::from_utf16(&caption(&view, saved, PlanRef::empty())).unwrap(),
         "Perspective Full Overview: Custom"
     );
+}
+
+#[test]
+fn recent_views_match_active_lenses_and_skip_stale_slots() {
+    let book = Windows::default();
+    let old = json::Owned::from_bytes(br#"{"id":"old"}"#).unwrap();
+    let live = json::Owned::from_bytes(br#"{"id":"eye"}"#).unwrap();
+    assert!(book.vacant_tab().is_none());
+    assert!(book.activate(0));
+    for slot in 1..=3 {
+        let (index, entry) = book.vacant_tab().unwrap();
+        assert_eq!(slot, index);
+        entry.set(View {
+            kind: if slot == 3 { WALK_VIEW } else { ISO_VIEW },
+            walker: slot == 3,
+            pose: if slot == 1 {
+                CameraPose::snapshot(old.view())
+            } else {
+                CameraPose::default()
+            },
+            ..Default::default()
+        });
+        assert!(book.activate(slot));
+    }
+    book.live.set(1);
+    let lookup = |kind, source, separate| book.matching_camera(live.view(), kind, source, separate);
+    assert_eq!(lookup(ISO_VIEW, Some(old.view()), false), None);
+    assert_eq!(lookup(ISO_VIEW, Some(live.view()), true), Some(1));
+    assert_eq!(lookup(ISO_VIEW, None, true), None);
+    assert_eq!(lookup(ISO_VIEW, None, false), Some(2));
+    assert_eq!(lookup(WALK_VIEW, None, false), Some(3));
+    let placed = book.placement.get();
+    assert!(book.activate(1));
+    assert_eq!(book.placement.get(), placed);
+    let mut tabs = book.tabs.get();
+    tabs.recent[0] = i32::MAX;
+    book.tabs.set(tabs);
+    assert_eq!(lookup(ISO_VIEW, Some(live.view()), true), None);
+    assert_eq!(lookup(ISO_VIEW, None, false), Some(2));
+    assert!(!book.activate(1));
+    assert_eq!(book.placement.get(), placed);
+    tabs.n = -1;
+    book.tabs.set(tabs);
+    assert!(book.vacant_tab().is_none());
+    assert_eq!(lookup(ISO_VIEW, None, false), None);
+}
+
+#[test]
+fn isometric_rotation_wraps_across_the_full_step_range() {
+    let camera = json::Owned::from_bytes(br#"{"view":"isometric","iso":3}"#).unwrap();
+    let pose = camera.view();
+    assert_eq!(next_corner(ISO_VIEW, pose, i32::MAX), 2);
+    assert_eq!(next_corner(ISO_VIEW, pose, i32::MIN), 3);
+    assert_eq!(next_corner(ISO_VIEW, pose, -8), 3);
+    assert_eq!(next_corner(ISO_VIEW, pose, 1), 0);
+    assert_eq!(next_corner(ORBIT_VIEW, pose, 1), 0);
+    assert_eq!(next_corner(ISO_VIEW, PlanRef::empty(), 2), 0);
 }

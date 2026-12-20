@@ -1007,7 +1007,10 @@ pub unsafe extern "C" fn save_walk_camera(frame: *mut Json) -> bool {
     let row = unsafe { PlanRef::from_raw(plan()) }
         .field(c"cameras")
         .at(index);
-    row.id() == id.as_c_str() && unsafe { open_camera(row.as_ptr().cast_mut()) }
+    row.id() == id.as_c_str()
+        && row
+            .duplicate()
+            .is_some_and(|camera| unsafe { open_lens(camera) })
 }
 
 /// # Safety

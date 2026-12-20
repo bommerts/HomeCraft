@@ -1203,7 +1203,7 @@ unsafe fn refit_overview() {
 #[no_mangle]
 pub unsafe extern "C" fn open_overview(kind: i32, ortho: bool) -> bool {
     if view_count() != 0 {
-        if !view_open(kind, null_mut::<Json>(), true) {
+        if !open_view(kind, None, true) {
             return false;
         }
     } else {
@@ -2994,6 +2994,9 @@ pub(crate) unsafe fn use_lens(lens: json::Owned) -> bool {
 /// be the old lens itself. The current drawing and scene must be live.
 #[no_mangle]
 pub unsafe extern "C" fn apply_camera(camera: *mut Json) -> bool {
+    if !editor_available() {
+        return false;
+    }
     let Some(lens) = unsafe { PlanRef::from_raw(camera) }.duplicate() else {
         return false;
     };
@@ -3005,6 +3008,9 @@ pub unsafe extern "C" fn apply_camera(camera: *mut Json) -> bool {
 /// readable through the initial copy. Tool and view changes may reenter.
 #[no_mangle]
 pub unsafe extern "C" fn open_camera(cam: *mut Json) -> bool {
+    if !editor_available() {
+        return false;
+    }
     let Some(camera) = unsafe { PlanRef::from_raw(cam) }.duplicate() else {
         return false;
     };
@@ -3014,7 +3020,10 @@ pub unsafe extern "C" fn open_camera(cam: *mut Json) -> bool {
 /// # Safety
 /// The editor owns the destination view, drawing and GL resources.
 /// The lens belongs to this call even when a nested window closes a tab.
-pub(crate) unsafe fn open_lens(mut snapshot: json::Owned) -> bool {
+pub(crate) unsafe fn open_lens(snapshot: json::Owned) -> bool {
+    if !editor_available() {
+        return false;
+    }
     let Some(mark) = DrawingMark::capture() else {
         return false;
     };
@@ -3023,12 +3032,11 @@ pub(crate) unsafe fn open_lens(mut snapshot: json::Owned) -> bool {
     }
     let kind = view_for_camera(snapshot.view());
     let old_level = app().level.get();
-    unsafe { set_tool(SELECT_TOOL) };
-    if !mark.same_drawing() {
+    if !unsafe { switch_tool(SELECT_TOOL) } || !mark.same_drawing() {
         return false;
     }
     if view_count() != 0 {
-        return unsafe { view_open(kind, snapshot.as_mut_ptr(), true) };
+        return unsafe { open_view(kind, Some(snapshot), true) };
     }
     unsafe { show_view(kind) };
     if !mark.same_drawing() {

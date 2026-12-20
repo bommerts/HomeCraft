@@ -478,11 +478,7 @@ pub unsafe extern "C" fn changed(ok: bool) {
 
 #[no_mangle]
 pub unsafe extern "C" fn show_view(view: i32) {
-    view_open(
-        view,
-        null_mut::<Json>(),
-        view != PLAN_VIEW && view != ORBIT_VIEW,
-    );
+    unsafe { show_desktop_view(view) };
 }
 
 #[no_mangle]
@@ -493,14 +489,6 @@ pub unsafe extern "C" fn set_tool(command: i32) {
 #[no_mangle]
 pub unsafe extern "C" fn change_floor(index: i32) {
     unsafe { switch_editor_floor(index) };
-}
-
-unsafe fn restore_cam(o: *mut Json) {
-    if !o.is_null() && !open_camera(o) {
-        notice(wide_ptr!(
-            "Cannot open this camera. Check its position and direction."
-        ));
-    }
 }
 
 /// # Safety
@@ -800,8 +788,7 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
                 });
             }
             LOAD_CAMERA => {
-                let cams: *mut Json = get(plan(), c"cameras".as_ptr().cast_mut());
-                restore_cam(at(cams, count(cams) - 1));
+                restore_last_camera();
                 break 'cases2;
             }
             TRACE_FILE | PANORAMA_FILE | WALK_FILE | WALK_SELECTED_FILE | WALK_PLAY
