@@ -3398,22 +3398,23 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                     mount.apply(PlanEdit::from_raw(row));
                     changed(true);
                 }
-            } else if selection_count() == 1 && (kitchen_item(app().sel.get()) as i32) != 0 {
-                let moved: *mut Json = copy(app().sel.get());
-                if drag_kitchen_item(
-                    moved,
-                    sub(b, a),
-                    app().drag_ctrl.get(),
-                    app().drag_shift.get(),
-                ) {
-                    setxy(app().sel.get(), xy(moved));
+            } else if let Some((index, moved)) = selected_kitchen_move(
+                SurfaceLookup::active(p),
+                PlanRef::from_raw(app().prefs.get()),
+                sub(b, a),
+            ) {
+                if moved.fits {
+                    // The lookup matched this active slot with no intervening callbacks.
+                    PlanEdit::from_raw(p)
+                        .field(c"objects")
+                        .at(index)
+                        .set_xy(moved.position);
                     changed(true);
                 } else {
                     notice(wide_ptr!(
                         "There is not enough room here. Hold Ctrl to move freely."
                     ));
                 }
-                drop(moved);
             } else if selection_count() == 1
                 && app().handle.get() >= DIM_GRIP
                 && app().handle.get() <= DIM_ADD_GRIP

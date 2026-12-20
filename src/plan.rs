@@ -13094,37 +13094,34 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     u32::MAX,
                     2,
                 );
-            } else if !app().drag_copy.get() && (kitchen_item(app().sel.get()) as i32) != 0 {
-                let draft: *mut Json = copy(app().sel.get());
-                let fits: bool = drag_kitchen_item(
-                    draft,
+            } else if !app().drag_copy.get() && kitchen_object(library, selected_item) {
+                let lookup = SurfaceLookup {
+                    plan: drawing,
+                    loaded: library,
+                    library,
+                };
+                let mut unit = CabinetUnit::read(lookup, selected_item);
+                let moved = unit.dragged(
+                    prefs,
                     sub(b, a),
                     app().drag_ctrl.get(),
                     app().drag_shift.get(),
+                    tool_zoom(),
                 );
-                let fp: Footprint = cabinet_outline(cabinet(plan(), draft), false);
-                path(
-                    &raw mut d,
-                    vertex_prefix(&fp.pt, fp.n),
-                    true,
-                    (if (fits as i32) != 0 {
-                        PALETTE.get().line
-                    } else {
-                        ((((188u8 as i32) | (((45u8 as u16) as i32) << 8)) as u32)
-                            | ((31u8 as u32) << 16))
-                    }),
-                    4294967295u32,
-                    2,
-                );
-                if fits {
-                    preview_supported_items(
-                        &mut PlanCanvas::bind(&mut d),
-                        library,
-                        drawing,
-                        PlanRef::from_raw(draft),
-                    );
+                unit.body.center = moved.position;
+                let ink = if moved.fits {
+                    PALETTE.get().line
+                } else {
+                    rgb(0xbc2d1f)
+                };
+                let mut canvas = PlanCanvas::bind(&mut d);
+                canvas.closed(unit.outline(false).corners(), ink, u32::MAX, 2);
+                if moved.fits {
+                    if let Some(mut draft) = selected_item.duplicate() {
+                        draft.edit().set_xy(moved.position);
+                        preview_supported_items(&mut canvas, library, drawing, draft.view());
+                    }
                 }
-                drop(draft);
             } else if selected_item.has(c"width") && selected_item.has(c"x") {
                 let at = add(selected_item.xy(), sub(b, a));
                 let q = footprint_points(

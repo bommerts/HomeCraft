@@ -947,60 +947,166 @@ fn overlaps(c: Cabinet, blocks: &[Contact<'_>], dx: f64) -> bool {
         .any(|b| b.in_band(c) && fmin(half + dx, b.right) - fmax(-half + dx, b.left) > 0.25)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn is_appliance(item: *mut Json) -> bool {
-    return _strnicmp(
-        text(item, c"category".as_ptr().cast_mut()),
-        c"Appliances".as_ptr().cast_mut(),
-        10usize,
-    ) == 0;
+pub(crate) fn appliance(item: PlanRef<'_>) -> bool {
+    item.text(c"category")
+        .to_bytes()
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"Appliances"))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn kitchen_item(o: *mut Json) -> bool {
-    if !cabinet_type(o).is_null() {
+pub(crate) fn kitchen_object(library: PlanRef<'_>, row: PlanRef<'_>) -> bool {
+    if !cabinet_spec(library, row).is_null() {
         return true;
     }
-    let item: *mut Json = item_by_id(text(o, c"catalogId".as_ptr().cast_mut()));
-    return (is_appliance(item) as i32) != 0
-        && get(item, c"special".as_ptr().cast_mut()).is_null()
-        && get(item, c"mount".as_ptr().cast_mut()).is_null();
+    let item = library.field(c"items").field(row.text(c"catalogId"));
+    appliance(item) && !item.has(c"special") && !item.has(c"mount")
 }
 
+/// # Safety
+/// The optional item is readable during the category lookup.
+#[no_mangle]
+pub unsafe extern "C" fn is_appliance(item: *mut Json) -> bool {
+    appliance(unsafe { PlanRef::from_raw(item) })
+}
+
+/// # Safety
+/// The active library and optional item are live.
+#[no_mangle]
+pub unsafe extern "C" fn kitchen_item(o: *mut Json) -> bool {
+    unsafe {
+        kitchen_object(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
+        )
+    }
+}
+
+pub(crate) struct KitchenMove {
+    pub(crate) position: V,
+    pub(crate) fits: bool,
+}
+
+impl CabinetUnit<'_> {
+    pub(crate) fn dragged(
+        mut self,
+        prefs: PlanRef<'_>,
+        mut delta: V,
+        ctrl: bool,
+        shift: bool,
+        zoom: f64,
+    ) -> KitchenMove {
+        if !ctrl && prefs.option(c"gridSnaps", true) {
+            let step = if plan_units(self.lookup.plan) >= MM {
+                10. / 25.4
+            } else {
+                1.
+            };
+            let grid = clamp(prefs.number(c"grid", step), 0.001, 12000.);
+            delta = v(round(delta.x / grid) * grid, round(delta.y / grid) * grid);
+        }
+        let target = add(self.item.xy(), delta);
+        self.body.center = target;
+        if ctrl || shift {
+            return KitchenMove {
+                position: target,
+                fits: true,
+            };
+        }
+        // A blocked preview still follows the requested point, but only a
+        // successful adjustment may be applied to the saved item.
+        let tolerance = clamp(10. / fmax(zoom, 0.05), 2., 8.);
+        let fit = self.fit(target, tolerance, false);
+        KitchenMove {
+            position: fit.map_or(target, |value| value.center),
+            fits: fit.is_some(),
+        }
+    }
+}
+
+pub(crate) fn selected_kitchen_move(
+    lookup: SurfaceLookup<'_>,
+    prefs: PlanRef<'_>,
+    delta: V,
+) -> Option<(i32, KitchenMove)> {
+    let editor = app();
+    if editor.selection_len() != 1 {
+        return None;
+    }
+    let objects = lookup.plan.field(c"objects");
+    let index = objects.child_index(editor.sel.get())?;
+    let item = objects.at(index);
+    if !kitchen_object(lookup.loaded, item) {
+        return None;
+    }
+    let moved = CabinetUnit::read(lookup, item).dragged(
+        prefs,
+        delta,
+        editor.drag_ctrl.get(),
+        editor.drag_shift.get(),
+        tool_zoom(),
+    );
+    Some((index, moved))
+}
+
+/// # Safety
+/// The active plan and preferences are readable on this thread. The draft
+/// must be writable after the read-only contact query finishes.
 #[no_mangle]
 pub unsafe extern "C" fn drag_kitchen_item(
     draft: *mut Json,
-    mut delta: V,
+    delta: V,
     ctrl: bool,
     shift: bool,
 ) -> bool {
-    if !ctrl && (option(app().prefs.get(), c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0 {
-        let grid: f64 = clamp(
-            number(
-                app().prefs.get(),
-                c"grid".as_ptr().cast_mut(),
-                if units(plan()) >= MM {
-                    (10.0f64 / 25.4f64)
-                } else {
-                    1.0f64
-                },
-            ),
-            0.001f64,
-            12000.0f64,
-        );
-        delta = v(round(delta.x / grid) * grid, round(delta.y / grid) * grid);
+    if draft.is_null() || !editor_available() {
+        return false;
     }
-    setxy(draft, add(xy(draft), delta));
-    return (ctrl as i32) != 0
-        || (shift as i32) != 0
-        || (cabinet_fit(
-            plan(),
-            draft,
-            xy(draft),
-            clamp(10.0f64 / fmax(tool_zoom(), 0.05f64), 2.0f64, 8.0f64),
-            false,
-        ) as i32)
-            != 0;
+    let (lookup, row, prefs) = unsafe {
+        (
+            SurfaceLookup::active(plan()),
+            PlanRef::from_raw(draft),
+            PlanRef::from_raw(app().prefs.get()),
+        )
+    };
+    let moved = CabinetUnit::read(lookup, row).dragged(prefs, delta, ctrl, shift, tool_zoom());
+    // SAFETY: the move contains only position and fit, no owner borrow.
+    unsafe { PlanEdit::from_raw(draft) }.set_xy(moved.position);
+    moved.fits
+}
+
+#[test]
+fn appliance_prefix_and_drag_modifiers_preserve_preview_behavior() {
+    let lib=json::Owned::from_bytes(br#"{"items":{"ice":{"category":"APPLIANCES - cooling"},"tap":{"category":"appliances","mount":"wall"},"stove":{"category":"Appliances","special":true}}}"#).unwrap();
+    let prefs = json::Owned::from_bytes(br#"{"grid":2.5}"#).unwrap();
+    let mut draft = json::Owned::from_bytes(
+        br#"{"catalogId":"ice","x":2,"y":4,"width":18,"depth":24,"height":36}"#,
+    )
+    .unwrap();
+    assert!(kitchen_object(lib.view(), draft.view()));
+    let plan = json::Owned::from_bytes(
+        br#"{"objects":[{"id":"block","width":300,"height":35,"depth":60}]}"#,
+    )
+    .unwrap();
+    let lookup = SurfaceLookup {
+        plan: plan.view(),
+        library: lib.view(),
+        loaded: lib.view(),
+    };
+    let unit = CabinetUnit::read(lookup, draft.view());
+    let drag = |ctrl, shift| unit.dragged(prefs.view(), v(4., -1.), ctrl, shift, 2.);
+    let blocked = drag(false, false);
+    assert!(!blocked.fits);
+    assert_eq!((blocked.position.x, blocked.position.y), (7., 4.));
+    assert!(drag(false, true).fits);
+    assert_eq!(drag(false, true).position.x, 7.);
+    let free = drag(true, false);
+    assert!(free.fits);
+    assert_eq!((free.position.x, free.position.y), (6., 3.));
+    assert_eq!(draft.view().xy().x, 2.);
+    for id in [c"tap", c"stove", c"unknown"] {
+        draft.edit().set_text(c"catalogId", id);
+        assert!(!kitchen_object(lib.view(), draft.view()));
+    }
 }
 
 #[derive(Clone, Copy)]
