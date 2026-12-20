@@ -1424,21 +1424,21 @@ fn summary_formula(order: &[CostColumn], last: i32, k: i32, lines: i32, tax: f64
     CString::new(formula).expect("summary formula")
 }
 
-const SUMMARY_KEYS: [*mut i8; 6] = [
-    c"material".as_ptr().cast_mut(),
-    c"markupAmount".as_ptr().cast_mut(),
-    c"laborAmount".as_ptr().cast_mut(),
-    c"equipmentAmount".as_ptr().cast_mut(),
-    c"tax".as_ptr().cast_mut(),
-    c"total".as_ptr().cast_mut(),
+const SUMMARY_KEYS: [&CStr; 6] = [
+    c"material",
+    c"markupAmount",
+    c"laborAmount",
+    c"equipmentAmount",
+    c"tax",
+    c"total",
 ];
-const SUMMARY_LABELS: [*mut i8; 6] = [
-    c"Materials".as_ptr().cast_mut(),
-    c"Markup".as_ptr().cast_mut(),
-    c"Labor".as_ptr().cast_mut(),
-    c"Equipment".as_ptr().cast_mut(),
-    c"Tax on materials".as_ptr().cast_mut(),
-    c"Grand total (USD)".as_ptr().cast_mut(),
+const SUMMARY_LABELS: [&CStr; 6] = [
+    c"Materials",
+    c"Markup",
+    c"Labor",
+    c"Equipment",
+    c"Tax on materials",
+    c"Grand total (USD)",
 ];
 /// One exported line: its place in the list and its category group.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -1477,37 +1477,6 @@ fn export_items(rows: PlanRef<'_>, groups: bool) -> Vec<ExportItem> {
     out
 }
 
-unsafe fn cost_total(
-    t: *mut TableWriter,
-    label: i32,
-    amount: i32,
-    name: *mut i8,
-    value: f64,
-    formula: *mut i8,
-) {
-    {
-        let mut i: i32 = 0;
-        while i < (*t).count {
-            {
-                if i == amount {
-                    table_number(t, value, true, formula);
-                } else {
-                    table_text(
-                        t,
-                        if i == label {
-                            name
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        },
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    table_end_row(t);
-}
-
 fn include_summary(k: i32, order: &[CostColumn], report: PlanRef<'_>) -> bool {
     match k {
         3 => index_of(order, c"equipment") > 0,
@@ -1516,19 +1485,226 @@ fn include_summary(k: i32, order: &[CostColumn], report: PlanRef<'_>) -> bool {
     }
 }
 
-unsafe fn cost_summary_label(report: *mut Json, k: i32, rate: *mut i8) -> *mut i8 {
-    if k != 4 {
-        return SUMMARY_LABELS[k as usize];
-    }
-    snprintf(
-        rate,
-        80usize,
-        c"Sales tax (%g%% of materials)".as_ptr().cast_mut(),
-        num(report, c"taxRate".as_ptr().cast_mut()),
-    );
-    return rate;
+struct MaterialsReport<'a> {
+    data: PlanRef<'a>,
+    order: Vec<CostColumn>,
+    metric: bool,
+    label: i32,
+    amount: i32,
+    has_total: bool,
 }
 
+enum ReportLine<'a> {
+    Heading(&'a CStr),
+    Item(PlanRef<'a>),
+    Subtotal {
+        label: CString,
+        value: f64,
+        count: usize,
+    },
+}
+
+impl<'a> MaterialsReport<'a> {
+    fn read(data: PlanRef<'a>, spec: PlanRef<'_>, metric: bool) -> Option<Self> {
+        if data.is_null() || data.flag(c"limited") {
+            return None;
+        }
+        let order = shown_columns(spec, true);
+        let total = index_of(&order, c"total");
+        let amount = if total == 0 {
+            order.len() as i32 - 1
+        } else {
+            total - 1
+        };
+        let mut label = index_of(&order, c"item") - 1;
+        if label < 0 || label == amount {
+            label = 0
+        }
+        Some(Self {
+            data,
+            order,
+            metric,
+            label,
+            amount,
+            has_total: total > 0,
+        })
+    }
+
+    fn lines(&self, styled: bool) -> Vec<ReportLine<'a>> {
+        let rows = self.data.field(c"rows");
+        let groups = styled && self.data.option(c"group", true);
+        let items = export_items(rows, groups);
+        let mut lines = Vec::with_capacity(items.len());
+        let mut first = 0;
+        let mut subtotal = 0.;
+        for (i, item) in items.iter().enumerate() {
+            let row = rows.at(item.index);
+            let cat = if groups {
+                row.text(c"category")
+            } else {
+                c"All items"
+            };
+            if styled && i == first {
+                lines.push(ReportLine::Heading(cat))
+            }
+            lines.push(ReportLine::Item(row));
+            subtotal += row.num(c"subtotal");
+            if items.get(i + 1).is_none_or(|next| next.group != item.group) {
+                if styled && self.has_total {
+                    lines.push(ReportLine::Subtotal {
+                        label: bounded_label(&[cat, c" subtotal"], 511),
+                        value: subtotal,
+                        count: i + 1 - first,
+                    })
+                }
+                first = i + 1;
+                subtotal = 0.;
+            }
+        }
+        lines
+    }
+
+    fn summary(&self) -> impl Iterator<Item = (i32, CString, f64)> + '_ {
+        SUMMARY_KEYS
+            .iter()
+            .zip(SUMMARY_LABELS)
+            .enumerate()
+            .filter_map(|(i, (&key, label))| {
+                if self.order.len() < 2 || !include_summary(i as i32, &self.order, self.data) {
+                    return None;
+                }
+                let label = if key == c"tax" {
+                    let rate = significant_text(self.data.num(c"taxRate"), 6);
+                    CString::new(format!("Sales tax ({rate}% of materials)")).expect("tax label")
+                } else {
+                    label.to_owned()
+                };
+                Some((i as i32, label, self.data.num(key)))
+            })
+    }
+
+    fn total(
+        &self,
+        table: &mut Table<impl std::io::Write>,
+        label: &CStr,
+        value: f64,
+        formula: &CStr,
+    ) -> std::io::Result<()> {
+        for i in 0..table.count() {
+            if i == self.amount {
+                table.number(value, true, formula)?
+            } else {
+                table.text(if i == self.label { label } else { c"" })?
+            }
+        }
+        table.end_row()
+    }
+
+    fn write(
+        &self,
+        out: &mut impl std::io::Write,
+        title: &CStr,
+        format: &CStr,
+    ) -> std::io::Result<()> {
+        let headers: Vec<_> = self
+            .order
+            .iter()
+            .map(|col| TableColumn {
+                label: col.label,
+                width: Some(col.width),
+            })
+            .collect();
+        let mut table = Table::start(out, format, title, &headers)?;
+        let cost = row_formula(&self.order);
+        for line in self.lines(table.styled()) {
+            match line {
+                ReportLine::Heading(title) => table.heading(title)?,
+                ReportLine::Item(row) => {
+                    let (unit, factor) = display_unit(row, self.metric);
+                    for col in &self.order {
+                        if col.numeric {
+                            let formula = if col.id == c"total" {
+                                cost.as_c_str()
+                            } else {
+                                c""
+                            };
+                            table.number(
+                                field_number(row, col.key, factor),
+                                money_field(col.key),
+                                formula,
+                            )?
+                        } else {
+                            table.text(if col.id == c"unit" {
+                                unit
+                            } else {
+                                shown_text(row, col.key)
+                            })?
+                        }
+                    }
+                    table.end_row()?;
+                }
+                ReportLine::Subtotal {
+                    label,
+                    value,
+                    count,
+                } => {
+                    let formula = CString::new(format!("=SUM(R[-{count}]C:R[-1]C)"))
+                        .expect("subtotal formula");
+                    self.total(&mut table, &label, value, &formula)?
+                }
+            }
+        }
+        let last = table.row();
+        for (i, (kind, label, value)) in self.summary().enumerate() {
+            let formula =
+                summary_formula(&self.order, last, kind, i as i32, self.data.num(c"taxRate"));
+            self.total(&mut table, &label, value, &formula)?
+        }
+        table.finish(c"Quantities and prices are estimates. Review them before ordering.")
+    }
+
+    fn print_data(&self) -> (Vec<&'static CStr>, json::Owned) {
+        let names = self.order.iter().map(|col| col.label).collect();
+        let mut rows = json::Owned::empty_array();
+        for line in self.lines(true) {
+            match line {
+                ReportLine::Heading(_) => (),
+                ReportLine::Item(row) => {
+                    let mut fields = json::Owned::empty_array();
+                    for &col in &self.order {
+                        let text = cell_text(row, col, self.metric);
+                        fields.edit().append_owned(json::Owned::text(&text));
+                    }
+                    rows.edit().append_owned(fields);
+                }
+                ReportLine::Subtotal { label, value, .. } => {
+                    self.printed_amount(&mut rows, &label, value)
+                }
+            }
+        }
+        for (_, label, value) in self.summary() {
+            self.printed_amount(&mut rows, &label, value)
+        }
+        (names, rows)
+    }
+
+    fn printed_amount(&self, rows: &mut json::Owned, label: &CStr, value: f64) {
+        let mut line = json::Owned::empty_array();
+        line.edit().append_owned(json::Owned::text(label));
+        for _ in 1..self.amount {
+            line.edit().append_owned(json::Owned::text(c""));
+        }
+        let mut amount = format!("{}{value:.2}", '$');
+        amount.truncate(79);
+        let text = CString::new(amount).expect("formatted amount");
+        line.edit().append_owned(json::Owned::text(&text));
+        rows.edit().append_owned(line);
+    }
+}
+
+/// # Safety
+/// Lend immutable report data and terminated title and format strings,
+/// plus exclusive use of an open stream for this synchronous export.
 #[no_mangle]
 pub unsafe extern "C" fn write_materials(
     f: *mut c_void,
@@ -1537,284 +1713,25 @@ pub unsafe extern "C" fn write_materials(
     title: *mut i8,
     format: *mut i8,
 ) -> bool {
-    if f.is_null() || report.is_null() || (flag(report, c"limited".as_ptr().cast_mut()) as i32) != 0
-    {
+    if title.is_null() || format.is_null() {
         return false;
     }
-    let order = shown_columns(PlanRef::from_raw(spec), true);
-    let mut widths: [i32; 19] = [0; 19];
-    let n = order.len() as i32;
-    let mut labels: [*mut i8; 19] = [null_mut::<i8>(); 19];
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                labels[i as usize] = order[i as usize].label.as_ptr().cast_mut();
-                widths[i as usize] = order[i as usize].width;
-            }
-            i += 1;
-        }
-    }
-    let mut t: TableWriter = TableWriter::default();
-    start_table(
-        &raw mut t,
-        f,
-        format,
-        title,
-        n,
-        &raw mut labels as *mut *mut i8,
-        &raw mut widths as *mut i32,
-    );
-    let rows: *mut Json = get(report, c"rows".as_ptr().cast_mut());
-    let metric: bool = units(plan()) >= MM;
-    let styled: bool = (t.excel as i32) != 0 || (t.html as i32) != 0;
-    let groups: bool =
-        (styled as i32) != 0 && (option(report, c"group".as_ptr().cast_mut(), true) as i32) != 0;
-    let mut amount: i32 = index_of(&order, c"total") - 1;
-    let mut label: i32 = index_of(&order, c"item") - 1;
-    if amount < 0 {
-        amount = n - 1;
-    }
-    if label < 0 || label == amount {
-        label = 0;
-    }
-    // SAFETY: the rows are live and unchanged while their order is read.
-    let items: Vec<ExportItem> = export_items(PlanRef::from_raw(rows), groups);
-    let line = row_formula(&order);
-    let mut first: i32 = 0;
-    let mut subtotal: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            {
-                let r: *mut Json = at(rows, items[i as usize].index);
-                let row = PlanRef::from_raw(r);
-                let (unit, factor) = display_unit(row, metric);
-                let cat: *mut i8 = if (groups as i32) != 0 {
-                    text(r, c"category".as_ptr().cast_mut())
-                } else {
-                    c"All items".as_ptr().cast_mut()
-                };
-                if (styled as i32) != 0 && i == first {
-                    table_heading(&raw mut t, cat);
-                }
-                for c in &order {
-                    if c.numeric {
-                        let formula = if c.id == c"total" {
-                            line.as_ptr().cast_mut()
-                        } else {
-                            null_mut()
-                        };
-                        table_number(
-                            &raw mut t,
-                            field_number(row, c.key, factor),
-                            money_field(c.key),
-                            formula,
-                        )
-                    } else {
-                        let value = if c.id == c"unit" {
-                            unit
-                        } else {
-                            shown_text(row, c.key)
-                        };
-                        table_text(&raw mut t, value.as_ptr().cast_mut())
-                    }
-                }
-                table_end_row(&raw mut t);
-                subtotal += num(r, c"subtotal".as_ptr().cast_mut());
-                if i + 1 == count(rows) || items[i as usize].group != items[(i + 1) as usize].group
-                {
-                    if (styled as i32) != 0 && index_of(&order, c"total") != 0 {
-                        let mut formula: [i8; 80] = [0; 80];
-                        let mut caption: [i8; 512] = [0; 512];
-                        snprintf(
-                            &raw mut formula as *mut i8,
-                            size_of::<[i8; 80]>(),
-                            c"=SUM(R[-%d]C:R[-1]C)".as_ptr().cast_mut(),
-                            (i + 1) - first,
-                        );
-                        snprintf(
-                            &raw mut caption as *mut i8,
-                            size_of::<[i8; 512]>(),
-                            c"%s subtotal".as_ptr().cast_mut(),
-                            cat,
-                        );
-                        cost_total(
-                            &raw mut t,
-                            label,
-                            amount,
-                            &raw mut caption as *mut i8,
-                            subtotal,
-                            &raw mut formula as *mut i8,
-                        );
-                    }
-                    first = i + 1;
-                    subtotal = 0.0f64;
-                }
-            }
-            i += 1;
-        }
-    }
-    let last: i32 = t.row;
-    let mut lines: i32 = 0;
-    if n > 1 {
-        {
-            let mut i: i32 = 0;
-            'cycle4: while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    if !include_summary(i, &order, PlanRef::from_raw(report)) {
-                        {
-                            i += 1;
-                            continue 'cycle4;
-                        }
-                    }
-                    let formula = summary_formula(
-                        &order,
-                        last,
-                        i,
-                        lines,
-                        PlanRef::from_raw(report).num(c"taxRate"),
-                    );
-                    lines += 1;
-                    let mut rate = [0i8; 80];
-                    cost_total(
-                        &raw mut t,
-                        label,
-                        amount,
-                        cost_summary_label(report, i, &raw mut rate as *mut i8),
-                        num(report, SUMMARY_KEYS[i as usize]),
-                        formula.as_ptr().cast_mut(),
-                    );
-                }
-                i += 1;
-            }
-        }
-    }
-    return end_table(
-        &raw mut t,
-        c"Quantities and prices are estimates. Review them before ordering."
-            .as_ptr()
-            .cast_mut(),
-    );
-}
-
-unsafe fn printed_amount(lines: *mut Json, column: i32, label: *mut i8, total: f64) {
-    let line: *mut Json = push(lines, node(ARRAY));
-    let mut buf: [i8; 80] = [0; 80];
-    snprintf(
-        &raw mut buf as *mut i8,
-        size_of::<[i8; 80]>(),
-        c"$%.2f".as_ptr().cast_mut(),
-        total,
-    );
-    push(line, string_value(label));
-    while count(line) < column {
-        push(line, string_value(c"".as_ptr().cast_mut()));
-    }
-    push(line, string_value(&raw mut buf as *mut i8));
-}
-
-unsafe fn print_materials(
-    h: *mut c_void,
-    report: *mut Json,
-    spec: *mut Json,
-    title: *mut u16,
-) -> bool {
-    if report.is_null() || (flag(report, c"limited".as_ptr().cast_mut()) as i32) != 0 {
+    let (title, format) = unsafe { (CStr::from_ptr(title), CStr::from_ptr(format)) };
+    let (data, spec, drawing) = unsafe {
+        (
+            PlanRef::from_raw(report),
+            PlanRef::from_raw(spec),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    let Some(table) = MaterialsReport::read(data, spec, plan_units(drawing) >= MM) else {
         return false;
-    }
-    let headers: *mut Json = node(ARRAY);
-    let lines: *mut Json = node(ARRAY);
-    let rows: *mut Json = get(report, c"rows".as_ptr().cast_mut());
-    let order = shown_columns(PlanRef::from_raw(spec), true);
-    let n = order.len() as i32;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            push(
-                headers,
-                string_value(order[i as usize].label.as_ptr().cast_mut()),
-            );
-            i += 1;
-        }
-    }
-    let metric: bool = units(plan()) >= MM;
-    let groups: bool = option(report, c"group".as_ptr().cast_mut(), true);
-    // SAFETY: the rows are live and unchanged while their order is read.
-    let items: Vec<ExportItem> = export_items(PlanRef::from_raw(rows), groups);
-    let column: i32 = index_of(&order, c"total") - 1;
-    let mut subtotal: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            {
-                let line: *mut Json = push(lines, node(ARRAY));
-                let row: *mut Json = at(rows, items[i as usize].index);
-                for &col in &order {
-                    let value = cell_text(PlanRef::from_raw(row), col, metric);
-                    push(line, string_value(value.as_ptr().cast_mut()));
-                }
-                subtotal += num(row, c"subtotal".as_ptr().cast_mut());
-                if column > 0
-                    && (i + 1 == count(rows)
-                        || items[i as usize].group != items[(i + 1) as usize].group)
-                {
-                    let mut label: [i8; 512] = [0; 512];
-                    snprintf(
-                        &raw mut label as *mut i8,
-                        size_of::<[i8; 512]>(),
-                        c"%s subtotal".as_ptr().cast_mut(),
-                        if (groups as i32) != 0 {
-                            text(row, c"category".as_ptr().cast_mut())
-                        } else {
-                            c"All items".as_ptr().cast_mut()
-                        },
-                    );
-                    printed_amount(lines, column, &raw mut label as *mut i8, subtotal);
-                    subtotal = 0.0f64;
-                }
-            }
-            i += 1;
-        }
-    }
-    if n > 1 {
-        {
-            let mut i: i32 = 0;
-            'cycle4: while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    if !include_summary(i, &order, PlanRef::from_raw(report)) {
-                        {
-                            i += 1;
-                            continue 'cycle4;
-                        }
-                    }
-                    let mut rate: [i8; 80] = [0; 80];
-                    printed_amount(
-                        lines,
-                        if column < 1 { (n - 1) } else { column },
-                        cost_summary_label(report, i, &raw mut rate as *mut i8),
-                        num(report, SUMMARY_KEYS[i as usize]),
-                    );
-                }
-                i += 1;
-            }
-        }
-    }
-    let names: Vec<_> = PlanRef::from_raw(headers)
-        .children()
-        .map(PlanRef::as_text)
-        .collect();
-    let ok = !title.is_null()
-        && print_rows(
-            h,
-            wide_units(title),
-            &names,
-            PlanRef::from_raw(lines),
-            PlanRef::empty(),
-        );
-    drop(headers);
-    drop(lines);
-    return ok;
+    };
+    (unsafe {
+        NativeOutput::with(f, |mut out| {
+            table.write(&mut out, title, format).is_ok() && out.ok()
+        })
+    }) == Some(true)
 }
 
 /// The tab owns its source and its two derived reports. The native
@@ -4197,99 +4114,150 @@ unsafe fn clear_master_prices(h: *mut c_void) {
     }
 }
 
-unsafe fn export_materials(h: *mut c_void, e: &mut ListEditor) {
-    if !e.master && (flag(e.shown.as_mut_ptr(), c"limited".as_ptr().cast_mut()) as i32) != 0 {
-        native_prompt(
-            h,
-            wide_ptr!("An incomplete list cannot be exported. Reduce the scope first."),
-            wide_ptr!("Materials"),
-            48u32,
-        );
+struct ListFormat {
+    name: &'static CStr,
+    hint: &'static CStr,
+    extension: &'static str,
+    filter: &'static str,
+}
+const LIST_FORMATS: [ListFormat; 4] = [
+    ListFormat {
+        name: c"Excel spreadsheet (.xls)",
+        hint: c"Spreadsheet XML with formulas for counts and costs",
+        extension: "xls",
+        filter: "Excel XML spreadsheet (*.xls)\0*.xls\0",
+    },
+    ListFormat {
+        name: c"CSV (.csv)",
+        hint: c"Comma-separated values",
+        extension: "csv",
+        filter: "CSV files (*.csv)\0*.csv\0",
+    },
+    ListFormat {
+        name: c"Web page (.html)",
+        hint: c"Printable table",
+        extension: "html",
+        filter: "Web page (*.html)\0*.html\0",
+    },
+    ListFormat {
+        name: c"Text (.txt)",
+        hint: c"Tab-delimited values",
+        extension: "txt",
+        filter: "Tab-delimited text (*.txt)\0*.txt\0",
+    },
+];
+
+/// # Safety
+/// The editor owns a live materials tab or a one-time export draft.
+/// Check both dialogs before using any live document settings.
+unsafe fn export_materials(h: *mut c_void, e: &ListEditor) {
+    if !e.master && e.shown.view().flag(c"limited") {
+        unsafe {
+            native_prompt(
+                h,
+                wide_ptr!("An incomplete list cannot be exported. Reduce the scope first."),
+                wide_ptr!("Materials"),
+                48,
+            )
+        };
         return;
     }
-    const EXT: [*mut u16; 4] = [
-        wide_ptr!("xls"),
-        wide_ptr!("csv"),
-        wide_ptr!("html"),
-        wide_ptr!("txt"),
-    ];
-    const FILTERS: [*mut u16; 4] = [
-        wide_ptr!("Excel XML spreadsheet (*.xls)\0*.xls\0"),
-        wide_ptr!("CSV files (*.csv)\0*.csv\0"),
-        wide_ptr!("Web page (*.html)\0*.html\0"),
-        wide_ptr!("Tab-delimited text (*.txt)\0*.txt\0"),
-    ];
-    const FORMATS: [*mut i8; 4] = [
-        c"xls".as_ptr().cast_mut(),
-        c"csv".as_ptr().cast_mut(),
-        c"html".as_ptr().cast_mut(),
-        c"txt".as_ptr().cast_mut(),
-    ];
-    let mut format: i32 = 1;
-    if !e.master {
-        let rows: *mut Json = node(ARRAY);
-        list_row(
-            rows,
-            c"Excel spreadsheet (.xls)".as_ptr().cast_mut(),
-            c"Spreadsheet XML with formulas for counts and costs"
-                .as_ptr()
-                .cast_mut(),
-        );
-        list_row(
-            rows,
-            c"CSV (.csv)".as_ptr().cast_mut(),
-            c"Comma-separated values".as_ptr().cast_mut(),
-        );
-        list_row(
-            rows,
-            c"Web page (.html)".as_ptr().cast_mut(),
-            c"Printable table".as_ptr().cast_mut(),
-        );
-        list_row(
-            rows,
-            c"Text (.txt)".as_ptr().cast_mut(),
-            c"Tab-delimited values".as_ptr().cast_mut(),
-        );
-        format = ChoicePrompt::read(
+    let Some(before) = (unsafe { PricePrompt::capture(h) }) else {
+        return;
+    };
+    let format = if e.master {
+        &LIST_FORMATS[1]
+    } else {
+        let rows = LIST_FORMATS
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| ListChoice::new(entry.name, entry.hint, i as i32, true))
+            .collect();
+        let choice = ChoicePrompt::new(
             wide_str!("Export Materials List"),
-            PlanRef::from_raw(rows),
+            rows,
             0,
             wide_str!("Export"),
-        )
-        .show(h);
-        drop(rows);
-        if format < 0 {
+        );
+        let index = unsafe { choice.show(h) };
+        let Some(format) = LIST_FORMATS.get(index as usize) else {
+            return;
+        };
+        if !unsafe { before.current() } {
             return;
         }
-    }
-    let path: *mut u16 = select_path(true, EXT[format as usize], FILTERS[format as usize]);
-    if path.is_null() {
+        format
+    };
+    let Some(path) = (unsafe { choose_file(&[], true, format.extension, format.filter) }) else {
+        return;
+    };
+    if !unsafe { before.current() } {
         return;
     }
-    let mut output: FileOutput = FileOutput::default();
-    let f: *mut c_void = begin_output(&raw mut output, path);
-    let mut data = (!e.master).then(|| export_costs(e, false));
-    let mut ok: bool = !f.is_null()
-        && (if (e.master as i32) != 0 {
-            (write_price_list(f, get(e.shown.as_mut_ptr(), c"rows".as_ptr().cast_mut())) as i32)
-        } else {
-            (write_materials(
-                f,
-                data.as_mut().map_or(null_mut(), json::Owned::as_mut_ptr),
-                active_spec(e),
-                text(e.src.as_mut_ptr(), c"name".as_ptr().cast_mut()),
-                FORMATS[format as usize],
-            ) as i32)
-        }) != 0;
-    ok = end_output(&raw mut output, ok);
-    free(path as *mut c_void);
-    if !ok {
-        native_prompt(
-            h,
-            wide_ptr!("Could not write the complete list."),
-            wide_ptr!("Materials"),
-            48u32,
-        );
+    let data = (!e.master).then(|| unsafe { export_costs(e, false) });
+    let metric = plan_units(unsafe { PlanRef::from_raw(plan()) }) >= MM;
+    let saved = StagedFile::create(&path).is_some_and(|file| {
+        file.write_with(|mut out| {
+            if let Some(data) = data {
+                let Some(report) = MaterialsReport::read(data.view(), e.spec(), metric) else {
+                    return false;
+                };
+                let kind = CString::new(format.extension).expect("extension");
+                report
+                    .write(&mut out, e.src.view().text(c"name"), &kind)
+                    .is_ok()
+            } else {
+                price_rows(&mut out, e.shown.view().field(c"rows")).is_ok()
+            }
+        })
+    });
+    if !saved && before.action.open() {
+        unsafe {
+            native_prompt(
+                h,
+                wide_ptr!("Could not write the complete list."),
+                wide_ptr!("Materials"),
+                48,
+            )
+        };
+    }
+}
+
+/// # Safety
+/// Call only for a live materials tab on the editor thread. All text and
+/// rows needed by the print callbacks are independent of the editor.
+unsafe fn print_materials(window: DialogWindow<'_>, e: &ListEditor) {
+    if e.master || e.shown.view().flag(c"limited") {
+        return;
+    }
+    let mut title = [0u16; 512];
+    unsafe { GetWindowTextW(window.handle, title.as_mut_ptr(), title.len() as i32) };
+    if !window.is_live() {
+        return;
+    }
+    let data = unsafe { export_costs(e, false) };
+    let metric = plan_units(unsafe { PlanRef::from_raw(plan()) }) >= MM;
+    let printed = MaterialsReport::read(data.view(), e.spec(), metric).is_some_and(|report| {
+        let (headers, lines) = report.print_data();
+        unsafe {
+            print_rows(
+                window.handle,
+                wide_content(&title),
+                &headers,
+                lines.view(),
+                PlanRef::empty(),
+            )
+        }
+    });
+    if !printed && window.is_live() {
+        unsafe {
+            native_prompt(
+                window.handle,
+                wide_ptr!("Could not print this materials list."),
+                wide_ptr!("Print"),
+                48,
+            )
+        };
     }
 }
 
@@ -6114,32 +6082,8 @@ unsafe fn list_dialog(
                 }
             }
             26 => {
-                if (e.master as i32) != 0
-                    || (flag(e.shown.as_mut_ptr(), c"limited".as_ptr().cast_mut()) as i32) != 0
-                {
-                    return 1i64;
-                }
-                let mut name: [u16; 512] = [0; 512];
-                GetWindowTextW(
-                    h,
-                    &raw mut name as *mut u16,
-                    ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                );
-                let mut report = export_costs(e, false);
-                if !print_materials(
-                    h,
-                    report.as_mut_ptr(),
-                    active_spec(e),
-                    &raw mut name as *mut u16,
-                ) {
-                    native_prompt(
-                        h,
-                        wide_ptr!("Could not print this materials list."),
-                        wide_ptr!("Print"),
-                        48u32,
-                    );
-                }
-                return 1i64;
+                print_materials(window, e);
+                return 1;
             }
             27 | 28 => {
                 e.sum = IsDlgButtonChecked(h, 27) == 1u32;
@@ -6413,7 +6357,7 @@ pub unsafe extern "C" fn costs_command(cmd: i32) -> bool {
                 editor.raw.view(),
                 PlanRef::from_raw(plan()).field(c"levels"),
             );
-            export_materials(app().main.get(), &mut editor);
+            export_materials(app().main.get(), &editor);
         }
         return true;
     }
@@ -6519,6 +6463,34 @@ mod order_tests {
             assert_eq!(report.view().field(c"rows").count(), n);
         }
         assert_eq!(editor.raw.view().stamp(0), stamp)
+    }
+
+    #[test]
+    fn print_and_export_use_the_same_groups_and_amounts() {
+        let data=json::Owned::from_bytes(br#"{"rows":[{"category":"B","description":"one","subtotal":2},{"category":"A","description":"two","subtotal":4},{"category":"B","description":"three","subtotal":7}],"taxRate":5.125,"tax":1,"total":14}"#).unwrap();
+        let spec =
+            json::Owned::from_bytes(br#"{"columns":[{"id":"item"},{"id":"total"}]}"#).unwrap();
+        let report = MaterialsReport::read(data.view(), spec.view(), false).unwrap();
+        let (headers, lines) = report.print_data();
+        assert_eq!(headers, [c"Category", c"Description", c"Total"]);
+        let rows = lines.view();
+        assert_eq!(rows.at(0).at(1).as_text(), c"one");
+        assert_eq!(rows.at(1).at(1).as_text(), c"three");
+        assert_eq!(rows.at(2).at(0).as_text(), c"B subtotal");
+        assert_eq!(rows.at(2).at(2).as_text(), c"$9.00");
+        assert_eq!(rows.at(4).at(2).as_text(), c"$4.00");
+        assert_eq!(
+            rows.at(8).at(0).as_text(),
+            c"Sales tax (5.125% of materials)"
+        );
+        assert_eq!(rows.at(9).at(2).as_text(), c"$14.00");
+        let mut output = Vec::new();
+        report.write(&mut output, c"Title", c"html").unwrap();
+        let html = std::str::from_utf8(&output).unwrap();
+        assert!(html.contains("B subtotal") && html.contains("$9.00") && html.contains("$14.00"));
+        let mut limited = json::Owned::empty_object();
+        limited.edit().set_flag(c"limited", true);
+        assert!(MaterialsReport::read(limited.view(), spec.view(), true).is_none())
     }
 
     #[test]
