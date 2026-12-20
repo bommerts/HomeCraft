@@ -12165,6 +12165,12 @@ static void retired_finish(Json *points) {
     (void)points;
     CHECK(false);
 }
+static void start_next_sketch(Json *points) {
+    CHECK(!app.sketch && count(points) == 2);
+    start_sketch(LINE_TOOL, GABLE_LINE, false, retired_finish, NULL);
+    sketch_point(v(90, 42));
+    CHECK(count(points) == 2 && xy(at(points, 1)).x == 50 && app.sketch != points);
+}
 static void test_tool_steps(void) {
     CHECK(load_doc(&app.doc, empty_plan()));
     app.level = 0;
@@ -12176,6 +12182,11 @@ static void test_tool_steps(void) {
     start_sketch(LINE_TOOL, CAD_POLY, true, retired_finish, node(OBJECT));
     CHECK(!replace_tool_during_activation && app.tool == LINE_TOOL && app.variant == GABLE_LINE);
     CHECK(!app.sketch_done && !app.sketch_closed && is(app.tool_options, "owner", "nested tool"));
+    start_sketch(LINE_TOOL, CAD_POLY, false, start_next_sketch, NULL);
+    sketch_point(v(30, 20));
+    sketch_point(v(50, 20));
+    CHECK(sketch_key(VK_RETURN));
+    CHECK(app.sketch_done == retired_finish && count(app.sketch) == 1 && xy(at(app.sketch, 0)).x == 90);
     set_tool(SELECT_TOOL);
     reset_tool_history();
     int modes[] = {ADD_BREAK,     POINT_MOVE,    CENTER_ITEM, PARALLEL_ITEM,

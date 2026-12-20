@@ -3095,111 +3095,180 @@ pub unsafe extern "C" fn start_sketch(
     unsafe { begin_sketch(base, cmd, closed, done, options) };
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn sketch_key(key: i32) -> bool {
-    let Some(finish) = app().sketch_done.get() else {
-        return false;
-    };
-    if app().sketch.get().is_null() {
-        return false;
-    }
-    if (run_key(key) as i32) != 0 || (site_key(key) as i32) != 0 {
-        return true;
-    }
-    if key == 8 {
-        remove_at(app().sketch.get(), count(app().sketch.get()) - 1);
-        if count(app().sketch.get()) != 0 {
-            app()
-                .start
-                .set(xy(at(app().sketch.get(), count(app().sketch.get()) - 1)));
-        } else {
-            cancel_drag();
-        }
-        redraw();
-        return true;
-    }
-    if key == 27 {
-        cancel_drag();
-        return true;
-    }
-    if key != 13 {
-        return false;
-    }
-    if (count(app().sketch.get())
-        < (if (app().sketch_closed.get() as i32) != 0 {
-            3
-        } else {
-            2
-        }))
-    {
-        return true;
-    }
-    let pts: *mut Json = app().sketch.get();
-    if (app().sketch_closed.get() as i32) != 0 && !normalize_outline(pts) {
-        notice(wide_ptr!(
-            "Use a closed shape with no crossing edges. Press Backspace to remove a corner."
-        ));
-        return true;
-    }
-    app().sketch.set(null_mut::<Json>());
-    app().clear_typed();
-    finish(pts);
-    drop(pts);
-    redraw();
-    return true;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SketchStep {
+    Add,
+    Finish,
+    Ignore,
 }
 
+fn next_corner(pts: PlanRef<'_>, p: V, closed: bool, zoom: f64) -> SketchStep {
+    let n = pts.count();
+    if n >= 3 && closed && dist(pts.at(0).xy(), p) * zoom <= 8. {
+        SketchStep::Finish
+    } else if n >= 1024 || (n != 0 && dist(pts.at(n - 1).xy(), p) < 0.01) {
+        SketchStep::Ignore
+    } else {
+        SketchStep::Add
+    }
+}
+
+pub(crate) fn sketch_minimum(closed: bool) -> i32 {
+    if closed {
+        3
+    } else {
+        2
+    }
+}
+
+pub(crate) fn previous_corner(mut points: PlanEdit<'_>) -> Option<V> {
+    let n = points.view().count();
+    if n <= 0 {
+        return None;
+    }
+    points.remove(n - 1);
+    (n > 1).then(|| points.view().at(n - 2).xy())
+}
+
+/// # Safety
+/// Run on the editor thread with a live sketch callback. The callback
+/// borrows the detached list only for the duration of this invocation.
+#[no_mangle]
+pub unsafe extern "C" fn sketch_key(key: i32) -> bool {
+    if !editor_available() {
+        return false;
+    }
+    let editor = app();
+    let Some(finish) = editor.sketch_done.get() else {
+        return false;
+    };
+    if editor.sketch.get().is_null() {
+        return false;
+    }
+    if unsafe { run_key(key) || site_key(key) } {
+        return true;
+    }
+    match key {
+        8 => {
+            let points = unsafe { PlanEdit::from_raw(editor.sketch.get()) };
+            if let Some(p) = previous_corner(points) {
+                editor.start.set(p);
+            } else {
+                unsafe { cancel_drag() };
+            }
+            unsafe { redraw() };
+        }
+        27 => unsafe { cancel_drag() },
+        13 => {
+            let closed = editor.sketch_closed.get();
+            let pts = unsafe { PlanEdit::from_raw(editor.sketch.get()) };
+            if pts.view().count() < sketch_minimum(closed) {
+                return true;
+            }
+            if closed && !normalize_ring(pts) {
+                unsafe {
+                    notice(wide_ptr!("Use a closed shape with no crossing edges. Press Backspace to remove a corner."))
+                };
+                return true;
+            }
+            // A nested command may immediately start another sketch. The
+            // active slot is empty before lending the old points to finish.
+            let Some(mut completed) = (unsafe { json::Owned::take_root(editor.sketch.take()) })
+            else {
+                return true;
+            };
+            editor.clear_typed();
+            unsafe { finish(completed.as_mut_ptr()) };
+            std::mem::drop(completed);
+            unsafe { redraw() };
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// # Safety
+/// The editor owns the active sketch and its optional finish callback.
 #[no_mangle]
 pub unsafe extern "C" fn sketch_point(p: V) {
-    if app().sketch_done.get().is_none() {
+    if !editor_available() || app().sketch_done.get().is_none() {
         return;
     }
-    if app().tool.get() >= COLD && app().tool.get() <= DUCT {
-        run_point(p, keydown(16), keydown(17));
+    let editor = app();
+    if (COLD..=DUCT).contains(&editor.tool.get()) {
+        unsafe { run_point(p, keydown(16), keydown(17)) };
         return;
     }
-    if app().sketch.get().is_null() {
-        app().sketch.set(node(ARRAY));
+    let points = unsafe { PlanRef::from_raw(editor.sketch.get()) };
+    match next_corner(points, p, editor.sketch_closed.get(), tool_zoom()) {
+        SketchStep::Finish => {
+            unsafe { sketch_key(13) };
+        }
+        SketchStep::Ignore => {}
+        SketchStep::Add => {
+            if points.is_null() {
+                editor.sketch.set(owned_ring([p]).into_raw());
+            } else if !unsafe { PlanEdit::from_raw(editor.sketch.get()) }
+                .append_owned(owned_point(p))
+            {
+                return;
+            }
+            editor.start.set(p);
+            unsafe { redraw() };
+        }
     }
-    let n: i32 = count(app().sketch.get());
-    if (n >= 3
-        && (app().sketch_closed.get() as i32) != 0
-        && dist(xy(at(app().sketch.get(), 0)), p) * tool_zoom() <= 8.0f64)
-    {
-        sketch_key(13);
-        return;
+}
+
+unsafe fn finish_sketch_line(a: V, b: V) {
+    let editor = app();
+    let closed = editor.sketch_closed.get();
+    let dragged = dist(a, b) * tool_zoom() >= 4.;
+    if !editor.sketch.get().is_null() {
+        unsafe { sketch_point(b) };
+    } else if closed && (b.x - a.x).abs() > 0.01 && (b.y - a.y).abs() > 0.01 && dragged {
+        let points = owned_ring([a, v(b.x, a.y), b, v(a.x, b.y)]);
+        editor.sketch.set(points.into_raw());
+        unsafe { sketch_key(13) };
+    } else {
+        let mut press = PointerDispatch::current();
+        unsafe { sketch_point(a) };
+        press.sketch = editor.sketch.get();
+        if !closed && dragged && press == PointerDispatch::current() {
+            unsafe { sketch_point(b) };
+            if press == PointerDispatch::current() {
+                unsafe { sketch_key(13) };
+            }
+        }
     }
-    if n >= 1024 || (n != 0 && dist(xy(at(app().sketch.get(), n - 1)), p) < 0.01f64) {
-        return;
-    }
-    app().start.set(p);
-    push(app().sketch.get(), point(p));
-    redraw();
+}
+
+#[test]
+fn sketch_cap_allows_closure_and_removing_a_corner_recovers_the_endpoint() {
+    let mut pts = owned_ring((0..1024).map(|i| v(30. * i as f64, 2.)));
+    assert_eq!(
+        next_corner(pts.view(), v(8., 2.), true, 1.),
+        SketchStep::Finish
+    );
+    assert_eq!(
+        next_corner(pts.view(), v(9., 2.), true, 1.),
+        SketchStep::Ignore
+    );
+    let last = previous_corner(pts.edit()).unwrap();
+    assert_eq!(last.x, 1022. * 30.);
+    assert_eq!(next_corner(pts.view(), last, false, 1.), SketchStep::Ignore);
+    assert_eq!(
+        next_corner(pts.view(), v(9., 2.), true, 1.),
+        SketchStep::Add
+    );
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn finish_line(a: V, b: V) {
+    if !editor_available() {
+        return;
+    }
     if app().sketch_done.get().is_some() {
-        if !app().sketch.get().is_null() {
-            sketch_point(b);
-        } else if (app().sketch_closed.get() as i32) != 0
-            && fabs(b.x - a.x) > 0.01f64
-            && fabs(b.y - a.y) > 0.01f64
-            && dist(a, b) * tool_zoom() >= 4.0f64
-        {
-            app().sketch.set(node(ARRAY));
-            push(app().sketch.get(), point(a));
-            push(app().sketch.get(), point(v(b.x, a.y)));
-            push(app().sketch.get(), point(b));
-            push(app().sketch.get(), point(v(a.x, b.y)));
-            sketch_key(13);
-        } else {
-            sketch_point(a);
-            if !app().sketch_closed.get() && dist(a, b) * tool_zoom() >= 4.0f64 {
-                sketch_point(b);
-                sketch_key(13);
-            }
-        }
+        unsafe { finish_sketch_line(a, b) };
         return;
     }
     let t: i32 = app().tool.get();
