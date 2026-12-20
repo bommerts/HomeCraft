@@ -2983,14 +2983,12 @@ unsafe fn arrange_items(e: &mut SheetEditor, cmd: i32) {
     if n > e.selected.len() || selected_count0(e) < 2 {
         return;
     }
-    let layout = e.layout.as_mut_ptr();
-    let page = page_of(e);
-    let rows = items_of(e);
     let mut selected = Vec::new();
     for (index, &on) in e.selected.iter().take(n).enumerate() {
         if on {
             let i = index as i32;
-            let bounds = unsafe { sheet_bounds(layout, page, at(rows, i)) };
+            let bounds =
+                unsafe { page_item_bounds(e.layout.view(), e.page_view(), e.items().at(i)) };
             if ![bounds.lo.x, bounds.lo.y, bounds.hi.x, bounds.hi.y]
                 .into_iter()
                 .all(f64::is_finite)
@@ -3940,253 +3938,391 @@ unsafe fn picture_action(e: &mut SheetEditor, replace: bool) {
     unsafe { warning(e.owner, message) }
 }
 
-unsafe fn zoom_at(e: &mut SheetEditor, factor: f64, pos: V) {
-    let mut r: tagRECT = tagRECT::default();
-    GetClientRect(e.canvas, &raw mut r);
-    let fit: f64 = fit_density(r, sheet_frame(e.layout.as_mut_ptr(), page_of(e)));
-    let z: f64 = clamp(e.zoom * fit * factor, 4.0f64, 600.0f64) / fit;
-    let center: V = v((r.right as f64) * 0.5f64, (r.bottom as f64) * 0.5f64);
-    let shift: V = sub(pos, center);
-    e.offset = sub(shift, mul(sub(shift, e.offset), z / e.zoom));
-    e.zoom = z;
-    InvalidateRect(e.canvas, null_mut::<tagRECT>(), 0);
+impl SheetEditor {
+    fn window(&self) -> Option<DialogWindow<'_>> {
+        self.link.as_ref()?.window()
+    }
+
+    fn zoom_to(&mut self, factor: f64, position: Option<V>) {
+        let Some(rect) = self.window().and_then(|window| window.child_client(25)) else {
+            return;
+        };
+        let fit = fit_density(rect, frame_of(self.layout.view(), self.page_view()));
+        let zoom = clamp(self.zoom * fit * factor, 4., 600.) / fit;
+        let center = v(f64::from(rect.right) * 0.5, f64::from(rect.bottom) * 0.5);
+        let shift = sub(position.unwrap_or(center), center);
+        self.offset = sub(shift, mul(sub(shift, self.offset), zoom / self.zoom));
+        self.zoom = zoom;
+        if let Some(window) = self.window() {
+            window.invalidate_child(25);
+        }
+    }
+
+    fn select_visible(&mut self, all: bool) {
+        if all {
+            choose_one(self, -1);
+        }
+        let layout = self.layout.view();
+        let items = page_items(layout, self.page_view());
+        let mut marks = self.selected;
+        for (mark, row) in marks.iter_mut().zip(items.children()) {
+            *mark = (*mark || all) && !row.is_null() && !is_hidden(layout, row);
+        }
+        self.selected = marks;
+        refresh_primary(self);
+    }
+
+    fn remove_selected(&mut self) {
+        let count = self.items().count() as usize;
+        let Some(marks) = self.selected.get(..count) else {
+            return;
+        };
+        let keep: Vec<_> = marks.iter().map(|&on| !on).collect();
+        self.items_edit().retain_slots(&keep);
+        choose_one(self, -1);
+    }
+
+    fn insert_relative(&mut self, cmd: i32) -> bool {
+        let sheets = self.layout.view().field(c"sheets");
+        let dest = if self.page < 0 {
+            if cmd == LY_BEFORE {
+                0
+            } else {
+                sheets.count()
+            }
+        } else {
+            self.page + i32::from(cmd != LY_BEFORE)
+        };
+        let source = sheets.at(if cmd == LY_BEFORE { dest } else { self.page });
+        let Some(seed) = PageSeed::capture(self.layout.view(), source, cmd == LY_COPY) else {
+            return false;
+        };
+        if !seed.insert(&mut self.layout.edit(), dest) {
+            return false;
+        }
+        switch_sheet(self, dest);
+        true
+    }
 }
 
-unsafe fn zoom_center(e: &mut SheetEditor, factor: f64) {
-    let mut r: tagRECT = tagRECT::default();
-    GetClientRect(e.canvas, &raw mut r);
-    zoom_at(
-        e,
-        factor,
-        v((r.right as f64) * 0.5f64, (r.bottom as f64) * 0.5f64),
-    );
+/// # Safety
+/// The sheet session holds its edit guard. Windows can run another
+/// command or destroy the tab before returning an answer.
+unsafe fn page_question(e: &SheetEditor, text: &[u16], title: &[u16], buttons: u32) -> Option<i32> {
+    let mark = unsafe { DocumentMark::capture() }?;
+    let window = e.window()?;
+    if !text.contains(&0) || !title.contains(&0) {
+        return None;
+    }
+    let answer = unsafe {
+        native_prompt(
+            e.owner,
+            text.as_ptr().cast_mut(),
+            title.as_ptr().cast_mut(),
+            buttons,
+        )
+    };
+    (window.is_live() && e.current() && unsafe { mark.current() }).then_some(answer)
 }
 
+/// # Safety
+/// Only the current editor can populate the layout from its scene.
+/// All user choices are checked before modifying the private draft.
+unsafe fn page_action(e: &mut SheetEditor, cmd: i32) {
+    let index = e.page;
+    match cmd {
+        LY_NEW => {
+            let layout = e.layout.view();
+            if layout.field(c"sheets").count() != 0 || layout.field(c"master").count() != 0 {
+                let answer = unsafe {
+                    page_question(e,wide_str!("Replace this layout with a blank page? Choose No to keep the current pages."),wide_str!("New Layout"),3|32|256)
+                };
+                if answer != Some(6) {
+                    return;
+                }
+                for key in [c"sheets", c"revisions", c"master"] {
+                    e.layout.edit().replace(key, json::Owned::empty_array());
+                }
+            }
+            append_page(&mut e.layout.edit(), c"Sheet");
+            switch_sheet(e, 0);
+        }
+        LY_AFTER | LY_BEFORE | LY_COPY => {
+            if !e.insert_relative(cmd) {
+                unsafe { warning(e.owner, wide_ptr!("This layout already has 128 pages.")) };
+            }
+        }
+        LY_DELETE => {
+            if index >= 0
+                && unsafe {
+                    page_question(
+                        e,
+                        wide_str!("Remove this page, its items and its page-specific revisions?"),
+                        wide_str!("Remove Page"),
+                        4 | 256 | 32,
+                    )
+                } == Some(6)
+                && remove_sheet(&mut e.layout.edit(), index)
+            {
+                switch_sheet(e, index);
+            }
+        }
+        LY_UP | LY_DOWN => {
+            let to = index + if cmd == LY_UP { -1 } else { 1 };
+            if move_sheet(e.layout.edit(), index, to) {
+                switch_sheet(e, to);
+            }
+        }
+        LY_CHANGE => {
+            let Some(mark) = (unsafe { DocumentMark::capture() }) else {
+                return;
+            };
+            let next = unsafe { page_prompt(e.layout.view(), e.page, true).show(e.owner) };
+            if next >= 0 && e.current() && unsafe { mark.current() } {
+                switch_sheet(e, next - 1);
+            }
+        }
+        LY_MASTER => switch_sheet(e, if index >= 0 { -1 } else { 0 }),
+        LY_PREV | LY_NEXT => switch_sheet(e, index + if cmd == LY_PREV { -1 } else { 1 }),
+        LY_RENUMBER => {
+            if unsafe {
+                page_question(e,wide_str!("Renumber all pages in order using the first page prefix? This also resets custom page numbers."),wide_str!("Renumber Pages"),4|32|256)
+            } == Some(6)
+            {
+                number_pages(e.layout.edit().field(c"sheets"));
+            }
+        }
+        LY_DEFAULTS => {
+            let count = e.layout.view().field(c"sheets").count();
+            let answer = if count != 0 {
+                unsafe {
+                    page_question(e,wide_str!("Replace existing pages and revisions with the default set? Choose No to append the set."),wide_str!("Create Default Pages"),3|256|32)
+                }
+            } else {
+                Some(6)
+            };
+            let replace = match answer {
+                Some(6) => true,
+                Some(7) => false,
+                _ => return,
+            };
+            let Some(mark) = (unsafe { DocumentMark::capture() }) else {
+                return;
+            };
+            let ok = {
+                let _busy = EditorGuard::enter();
+                let _cursor = WaitCursor::enter();
+                if !e.current() || !unsafe { mark.current() } {
+                    return;
+                }
+                unsafe { populate_sheets(e.layout.edit(), replace) }
+            };
+            if !e.current() || !unsafe { mark.current() } {
+                unsafe { sync_sheet(e, true) };
+                return;
+            }
+            if ok {
+                switch_sheet(e, if replace { 0 } else { count });
+            } else {
+                unsafe {
+                    warning(e.owner,wide_ptr!("Could not create all pages. Check that the plan has drawable objects and room for the new pages."))
+                };
+            }
+        }
+        _ => {}
+    }
+}
+
+/// # Safety
+/// The active workspace has the only sheet edit. Drawing and cache
+/// operations require the editor thread. Never hold an item reference
+/// while Windows may run a nested command.
 unsafe fn action(e: &mut SheetEditor, cmd: i32) {
-    if cmd == 0 || e.gesture != IDLE {
+    if cmd == 0 || e.gesture != IDLE || e.closed.get() {
         return;
     }
-    let layout: *mut Json = e.layout.as_mut_ptr();
-    let a: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-    let items: *mut Json = items_of(e);
-    let o: *mut Json = primary(e);
-    let index: i32 = e.page;
-    let h: *mut c_void = e.owner;
-    if cmd != LY_ZOOM_IN && cmd != LY_ZOOM_OUT && cmd != LY_FIT {
+    if !e.current() {
+        unsafe { sync_sheet(e, false) };
+        if !e.current() {
+            return;
+        }
+    }
+    if !matches!(cmd, LY_ZOOM_IN | LY_ZOOM_OUT | LY_FIT) {
         e.arming = false;
         e.placing = false;
     }
-    if (cmd >= LY_TEXT && cmd <= LY_REVISIONS) || cmd == LY_SELECT {
-        e.tool = cmd;
-        choose_one(e, -1i32);
-        reload_sheet(e);
-        if !e.closed.get() {
-            SetFocus(e.canvas);
+    match cmd {
+        LY_SELECT | LY_TEXT..=LY_REVISIONS => {
+            e.tool = cmd;
+            choose_one(e, -1);
+            unsafe { reload_sheet(e) };
+            if let Some(window) = e.window() {
+                window.focus_child(25);
+            }
+            return;
         }
-        return;
+        LY_ZOOM_IN | LY_ZOOM_OUT => {
+            e.zoom_to(if cmd == LY_ZOOM_IN { 1.25 } else { 0.8 }, None);
+            return;
+        }
+        LY_FIT => {
+            home_sheet(e);
+            if let Some(window) = e.window() {
+                window.invalidate_child(25);
+            }
+            return;
+        }
+        LY_UNDO | LY_REDO => {
+            let delta = if cmd == LY_UNDO { -1 } else { 1 };
+            if unsafe { travel(app().doc.as_ptr(), delta) } {
+                app().clear_selection();
+                unsafe {
+                    sync_sheet(e, true);
+                    refresh();
+                }
+            }
+            unsafe { reload_sheet(e) };
+            return;
+        }
+        LY_NEW | LY_BEFORE | LY_AFTER | LY_COPY | LY_DELETE | LY_UP | LY_DOWN | LY_CHANGE
+        | LY_MASTER | LY_PREV | LY_NEXT | LY_RENUMBER | LY_DEFAULTS => unsafe {
+            page_action(e, cmd)
+        },
+        LY_TITLE | LY_PAGE_INFO | LY_SETUP | LY_PAGE_SETUP | LY_SHEET_SETUP => unsafe {
+            page_properties(e, cmd);
+        },
+        LY_DISPLAY => {
+            unsafe { layer_display(e) };
+            e.select_visible(false);
+        }
+        LY_SEND | LY_PLAN | LY_3D | LY_ELEVATION => {
+            unsafe { send_layout_view(e.owner, cmd, Some(e)) };
+            return;
+        }
+        LY_RELINK => unsafe { relink_view(e) },
+        LY_IMAGE | LY_REPLACE => unsafe { picture_action(e, cmd == LY_REPLACE) },
+        LY_TABLE_CONTENT | LY_TABLE_FIT => {
+            if !unsafe { change_table(e, cmd == LY_TABLE_FIT) } {
+                return;
+            }
+        }
+        LY_SCHEDULE => unsafe { add_table(e) },
+        LY_UPDATE | LY_LIVE | LY_PLOTS | LY_REFRESH_ONE => {
+            let updated = {
+                let _cursor = WaitCursor::enter();
+                if !e.current() {
+                    return;
+                }
+                if cmd == LY_REFRESH_ONE {
+                    unsafe { refresh_sheet_plot(e.item_view()) }
+                } else {
+                    unsafe { update_sheet_plots(e.layout.view(), cmd) }
+                }
+            };
+            if !updated && e.current() {
+                unsafe {
+                    warning(
+                        e.owner,
+                        wide_ptr!(
+                            "One or more views could not be updated. Check their camera links."
+                        ),
+                    )
+                };
+            }
+        }
+        LY_REVISION | LY_REVISIONS_EDIT => unsafe { edit_revision(e, cmd == LY_REVISIONS_EDIT) },
+        LY_PREVIEW => {
+            let layout = e.layout.view();
+            let draft = if layout.field(c"sheets").count() != 0 {
+                layout.duplicate()
+            } else {
+                None
+            };
+            unsafe { open_preview(e.owner, draft, e.page) };
+            return;
+        }
+        LY_PRINT | PRINT_PLAN | LY_PDF | LY_SHEET_PDF | PDF_FILE => {
+            if let Some(draft) = e.layout.view().duplicate() {
+                unsafe {
+                    output_layout(
+                        e.owner,
+                        draft,
+                        e.page,
+                        !matches!(cmd, LY_PRINT | PRINT_PLAN),
+                        cmd == LY_SHEET_PDF,
+                    )
+                };
+            }
+            return;
+        }
+        LY_EDIT | LY_PROPERTIES | LY_FRAME => unsafe { edit_item(e, cmd) },
+        LY_REFIT => {
+            let index = e.item;
+            if e.item_index(index).is_some() {
+                unsafe { refit_sheet_item(e.items_edit().into_at(index)) };
+            }
+        }
+        LY_CENTER_VIEW => {
+            let index = e.item;
+            if e.item_index(index).is_none() {
+                return;
+            }
+            let item = e.item_view();
+            let bounds = if item.is(c"kind", c"plan") {
+                unsafe { measured_sheet_extent(item) }
+            } else {
+                unsafe { sheet_view_extent(item) }
+            };
+            if bounds.valid && e.current() {
+                let center = mul(add(bounds.lo, bounds.hi), 0.5);
+                let mut row = e.items_edit().into_at(index);
+                row.set_number(c"cx", center.x);
+                row.set_number(c"cy", center.y);
+            }
+        }
+        LY_COPY_ITEMS => {
+            unsafe { copy_items(e) };
+            return;
+        }
+        LY_DUP_ITEMS | PASTE_HOLD | LY_PASTE => {
+            if cmd == LY_DUP_ITEMS && !unsafe { copy_items(e) } {
+                return;
+            }
+            unsafe { paste_items(e, cmd == PASTE_HOLD) };
+        }
+        LY_CUT | LY_REMOVE => {
+            if cmd == LY_CUT && !unsafe { copy_items(e) } {
+                return;
+            }
+            e.remove_selected();
+        }
+        LY_ALL => e.select_visible(true),
+        LY_FRONT | LY_BACK | LY_LEFT_ALIGN..=LY_SPREAD_V => unsafe { arrange_items(e, cmd) },
+        _ => return,
     }
-    if cmd >= LY_LEFT_ALIGN && cmd <= LY_SPREAD_V {
-        arrange_items(e, cmd);
-    } else {
-        'cases1: {
-            match cmd {
-LY_ZOOM_IN | LY_ZOOM_OUT => {
-zoom_center(e,  if  cmd == LY_ZOOM_IN  { 1.25f64 } else { 0.8f64 } );
-return;
-},
-LY_FIT => {
-home_sheet(e);
-InvalidateRect(e.canvas, null_mut::<tagRECT>(), 0);
-return;
-},
-LY_UNDO | LY_REDO => {
-if travel( app().doc.as_ptr() ,  if  cmd == LY_UNDO  { (-1i32) } else { 1 } ) {
-select_one(null_mut::<Json>());
-sync_sheet(e, true);
-refresh();
-}
-reload_sheet(e);
-return;
-},
-LY_NEW=>{
-    let mut draft=e.layout.edit();
-    if draft.view().field(c"sheets").count()!=0 || draft.view().field(c"master").count()!=0{
-        if native_prompt(h,wide_ptr!("Replace this layout with a blank page? Choose No to keep the current pages."),wide_ptr!("New Layout"),3|32|256)!=6 || e.closed.get(){return}
-        for key in [c"sheets",c"revisions",c"master"]{draft.replace(key,json::Owned::empty_array())}
-    }
-    append_page(&mut draft,c"Sheet");
-    switch_sheet(e,0);
-}
-LY_AFTER | LY_BEFORE | LY_COPY=>{
-    let sheets=e.layout.view().field(c"sheets");
-    let dest=if index<0{if cmd==LY_BEFORE{0}else{sheets.count()}}else{index+i32::from(cmd!=LY_BEFORE)};
-    let source=sheets.at(if cmd==LY_BEFORE{dest}else{index});
-    let Some(seed)=PageSeed::capture(e.layout.view(),source,cmd==LY_COPY)else{return};
-    if !seed.insert(&mut e.layout.edit(),dest){
-        warning(h,wide_ptr!("This layout already has 128 pages."));
-        return
-    }
-    switch_sheet(e,dest);
-}
-LY_DELETE=>{
-    if index>=0 && native_prompt(h,wide_ptr!("Remove this page, its items and its page-specific revisions?"),wide_ptr!("Remove Page"),4|256|32)==6 && !e.closed.get() && remove_sheet(&mut e.layout.edit(),index){switch_sheet(e,index)}
-}
-LY_UP | LY_DOWN=>{
-    let to=index+if cmd==LY_UP{-1}else{1};
-    if move_sheet(e.layout.edit(),index,to){switch_sheet(e,to)}
-}
-LY_CHANGE=>{
-    let next=page_prompt(e.layout.view(),e.page,true).show(h);
-    if next>=0{switch_sheet(e,next-1)}
-}
-LY_MASTER=>switch_sheet(e,if index>=0{-1}else{0}),
-LY_PREV|LY_NEXT=>switch_sheet(e,index+if cmd==LY_PREV{-1}else{1}),
-LY_RENUMBER=>{
-    if native_prompt(h,wide_ptr!("Renumber all pages in order using the first page prefix? This also resets custom page numbers."),wide_ptr!("Renumber Pages"),4|32|256)==6{
-        number_pages(e.layout.edit().field(c"sheets"));
+    if !e.closed.get() {
+        unsafe {
+            remember_sheet(e);
+            reload_sheet(e);
+        }
     }
 }
-LY_DEFAULTS => {
-{
-let choice: i32 =  if  count(a) != 0  { native_prompt(h, wide_ptr!("Replace existing pages and revisions with the default set? Choose No to append the set."), wide_ptr!("Create Default Pages"),  ((3 | 256) | 32) as u32 ) } else { 6 } ;
-if  choice == 2  {
-return;
-}
-let first: i32 =  if  choice == 6  { 0 } else { count(a) } ;
-let cursor_guard=WaitCursor::enter();
-let ok: bool = default_pages(layout,  choice == 6 );
-std::mem::drop(cursor_guard);
-if !ok {
-warning(h, wide_ptr!("Could not create all pages. Check that the plan has drawable objects and room for the new pages."));
-return;
-}
-switch_sheet(e, first);
-break 'cases1;
-}
-},
-LY_TITLE | LY_PAGE_INFO | LY_SETUP | LY_PAGE_SETUP | LY_SHEET_SETUP => {
-page_properties(e, cmd);
-},
-LY_DISPLAY => {
-layer_display(e);
-{
-let mut i: i32 = 0;
-while  i < count(items)  {
-if ( i < 2048  &&  (sheet_hidden(layout, at(items, i)) as i32) != 0 ) {
-e.selected[i as usize] = false;
-}
-i += 1;
-}
-}
-refresh_primary(e);
-},
-LY_SEND | LY_PLAN | LY_3D | LY_ELEVATION => {
-send_layout_view(e.owner,cmd,Some(e));
-return;
-},
-LY_RELINK => {
-relink_view(e);
-},
-LY_IMAGE|LY_REPLACE=>picture_action(e,cmd==LY_REPLACE),
-LY_TABLE_CONTENT|LY_TABLE_FIT=>{
-    if !change_table(e,cmd==LY_TABLE_FIT){return}
-}
-LY_SCHEDULE => {
-add_table(e);
-},
-LY_UPDATE | LY_LIVE | LY_PLOTS | LY_REFRESH_ONE => {
-{
-let cursor_guard=WaitCursor::enter();
-let updated=if cmd==LY_REFRESH_ONE{
-    refresh_sheet_plot(PlanRef::from_raw(o))
-}else{
-    update_sheet_plots(PlanRef::from_raw(layout),cmd)
-};
-if !updated {
-warning(h, wide_ptr!("One or more views could not be updated. Check their camera links."));
-}
-std::mem::drop(cursor_guard);
-break 'cases1;
-}
-},
-LY_REVISION | LY_REVISIONS_EDIT => {
-edit_revision(e,  cmd == LY_REVISIONS_EDIT );
-},
-LY_PREVIEW => {
-    let draft=if e.layout.view().field(c"sheets").count()!=0{e.layout.view().duplicate()}else{None};
-    open_preview(e.owner,draft,e.page);
-    return;
-},
-LY_PRINT | PRINT_PLAN | LY_PDF | LY_SHEET_PDF | PDF_FILE => {
-if let Some(draft)=e.layout.view().duplicate(){output_layout(h,draft,index,!matches!(cmd,LY_PRINT|PRINT_PLAN),cmd==LY_SHEET_PDF)}
-return;
-},
-LY_EDIT | LY_PROPERTIES | LY_FRAME => {
-edit_item(e, cmd);
-},
-LY_REFIT => {
-refit_box(o);
-},
-LY_CENTER_VIEW => {
-{
-let b: Bounds =  if  (is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut()) as i32) != 0  { sheet_plan_extent(o) } else { plot_extent(o) } ;
-if  b .valid {
-setnum(o, c"cx".as_ptr().cast_mut(),  (  b .lo .x +   b .hi .x) * 0.5f64 );
-setnum(o, c"cy".as_ptr().cast_mut(),  (  b .lo .y +   b .hi .y) * 0.5f64 );
-}
-break 'cases1;
-}
-},
-LY_COPY_ITEMS => {
-copy_items(e);
-return;
-},
-LY_DUP_ITEMS | PASTE_HOLD | LY_PASTE => {
-if   cmd == LY_DUP_ITEMS  && !copy_items(e)  {
-return;
-}
-paste_items(e,  cmd == PASTE_HOLD );
-},
-LY_CUT | LY_REMOVE => {
-if   cmd == LY_CUT  && !copy_items(e)  {
-return;
-}
-{
-let mut i: i32 =  count(items) - 1 ;
-while  i >= 0  {
-if ( i < 2048  &&  ( e.selected[i as usize]  as i32) != 0 ) {
-remove_at(items, i);
-}
-i -= 1;
-}
-}
-choose_one(e,  -1i32 );
-},
-LY_ALL => {
-choose_one(e,  -1i32 );
-{
-let mut i: i32 = 0;
-while  i < count(items)  {
-if   i < 2048  && !sheet_hidden(layout, at(items, i))  {
-e.selected[i as usize] = true;
-}
-i += 1;
-}
-}
-refresh_primary(e);
-},
-LY_FRONT | LY_BACK => {
-arrange_items(e, cmd);
-},
-_ => {
-return;
-},
 
-}
-        }
-    }
-    remember_sheet(e);
-    reload_sheet(e);
+#[test]
+fn selecting_visible_sheet_items_and_cutting_keeps_hidden_rows_in_place() {
+    let saved = ACTIVE_SHEET.get();
+    let layout=json::Owned::from_bytes(br#"{"hidden":["text"],"master":[{"id":"l","kind":"line"},{"id":"t","kind":"text"},{"id":"b","kind":"rect"}]}"#).unwrap();
+    let mut e = SheetEditor::new(layout, SHEETS, -1);
+    choose_one(&mut e, 1);
+    e.select_visible(false);
+    assert_eq!(e.item, -1);
+    e.select_visible(true);
+    assert_eq!(&e.selected[..3], &[true, false, true]);
+    e.remove_selected();
+    assert_eq!(e.items().count(), 1);
+    assert_eq!(e.items().at(0).id(), c"t");
+    assert_eq!(selected_count0(&e), 0);
+    ACTIVE_SHEET.set(saved);
 }
 
 unsafe fn pop_command(m: *mut c_void, cmd: i32, caption: *mut u16, enabled: bool) {
@@ -5324,14 +5460,8 @@ unsafe fn sheet_input(e: &mut SheetEditor, h: *mut c_void, msg: u32, wp: u64, lp
                 };
                 ScreenToClient(h, &raw mut pt);
                 if e.gesture == IDLE {
-                    zoom_at(
-                        e,
-                        pow(
-                            1.2f64,
-                            ((((((wp >> 16) & 65535u64) as u16) as i16) as i32) as f64) / 120.0f64,
-                        ),
-                        v(pt.x as f64, pt.y as f64),
-                    );
+                    let steps = f64::from((wp >> 16) as i16) / 120.;
+                    e.zoom_to(pow(1.2, steps), Some(v(f64::from(pt.x), f64::from(pt.y))));
                 }
                 return 0i64;
             }

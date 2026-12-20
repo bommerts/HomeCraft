@@ -2242,6 +2242,24 @@ impl DialogWindow<'_> {
         (self.is_live() && child == info.hwndItem).then_some(info)
     }
 
+    pub(crate) fn child_client(self, id: i32) -> Option<tagRECT> {
+        if !self.is_live() {
+            return None;
+        }
+        // SAFETY: the live dialog identifies its child. Windows writes
+        // only this local rectangle and does not keep its address.
+        let child = unsafe { GetDlgItem(self.handle, id) };
+        let mut rect = tagRECT::default();
+        if child.is_null() || unsafe { GetClientRect(child, &mut rect) } == 0 || !self.is_live() {
+            return None;
+        }
+        Some(rect)
+    }
+
+    pub(crate) fn focus_child(self, id: i32) {
+        self.focus_edit(id, false);
+    }
+
     pub(crate) fn invalidate_child(self, id: i32) {
         if !self.is_live() {
             return;
