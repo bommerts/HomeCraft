@@ -1050,11 +1050,18 @@ pub unsafe extern "C" fn replace_material(p: *mut Json, from: *mut i8, to: *mut 
         return 0;
     }
     let old = unsafe { CStr::from_ptr(from) }.to_owned();
-    if old.is_empty() || unsafe { PlanRef::from_raw(to) }.id() == old.as_c_str() {
+    unsafe { replace_paint(p, &old, to) }
+}
+
+/// # Safety
+/// The drawing is editable. The old key has independent storage and
+/// the replacement is null or a live material in the active scene.
+pub(crate) unsafe fn replace_paint(p: *mut Json, old: &CStr, to: *mut Json) -> i32 {
+    if old.is_empty() || unsafe { PlanRef::from_raw(to) }.id() == old {
         return 0;
     }
-    let set = unsafe { collect_paint(p, PaintHit::default(), PaintScope::Plan, true, &old, None) };
-    unsafe { apply_paint(p, &set, to, false, Some(&old)) }
+    let set = unsafe { collect_paint(p, PaintHit::default(), PaintScope::Plan, true, old, None) };
+    unsafe { apply_paint(p, &set, to, false, Some(old)) }
 }
 
 /// # Safety

@@ -8956,6 +8956,12 @@ static int import_solid_test(HWND h) {
     CHECK(!IsWindowEnabled(GetDlgItem(h, 301)));
     return IDOK;
 }
+static int change_during_catalog_folder(HWND h) {
+    inspector_page(h, L"Materials");
+    inspector_change(h, 0, L"Old folder");
+    setstr(app.catalog, "duringFolder", "independent catalog change");
+    return IDOK;
+}
 static int choose_catalog_folder(HWND h) {
     inspector_page(h, L"Materials");
     inspector_change(h, 0, L"Garage");
@@ -9007,6 +9013,11 @@ static void texture_commands(const wchar_t *dir) {
     m = at(get(plan(), "customMaterials"), 0);
     paint_activate(m);
     uint64_t painted = json_stamp(0, plan());
+    expect_inspector(L"Add to User Catalog", change_during_catalog_folder);
+    command(MAT_KEEP);
+    CHECK(is(app.catalog, "duringFolder", "independent catalog change"));
+    CHECK(count(get(app.catalog, "customMaterials")) == 1 && json_stamp(0, plan()) == painted);
+    unset(app.catalog, "duringFolder");
     expect_inspector(L"Add to User Catalog", choose_catalog_folder);
     command(MAT_KEEP);
     check_ui_idle();
@@ -10960,6 +10971,14 @@ static int room_paint_options(HWND h) {
     inspector_choose(h, 4, L"Component");
     return IDOK;
 }
+static int change_during_finish_replacement(HWND h) {
+    int row = (int)SendDlgItemMessageW(h, 11, LB_FINDSTRINGEXACT, (WPARAM)-1, (LPARAM)L"Blue");
+    if (row < 0)
+        row = (int)SendDlgItemMessageW(h, 11, LB_FINDSTRING, (WPARAM)-1, (LPARAM)L"Blue");
+    CHECK(row >= 0);
+    setstr(plan(), "duringReplace", "independent edit");
+    return 1 + (int)SendDlgItemMessageW(h, 11, LB_GETITEMDATA, row, 0);
+}
 static int change_during_finish_copy(HWND h) {
     inspector_change(h, 3, L"Do not apply");
     setstr(plan(), "duringCopy", "keep");
@@ -11105,6 +11124,12 @@ static void painter_commands(void) {
     }
     for (int i = 0; i < 4; i++)
         CHECK(is(wall_finish(points[i]), "name", "Afternoon mural"));
+    before = json_stamp(0, plan());
+    expect_step((DialogStep){206, L"Replace Material Throughout Plan", NULL, change_during_finish_replacement});
+    command(MAT_REPLACE);
+    CHECK(is(plan(), "duringReplace", "independent edit"));
+    unset(plan(), "duringReplace");
+    CHECK(json_stamp(0, plan()) == before);
     expect_choice(L"Replace Material Throughout Plan", L"Blue");
     command(MAT_REPLACE);
     for (int i = 0; i < 4; i++)

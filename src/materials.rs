@@ -3619,120 +3619,105 @@ pub unsafe extern "C" fn used_materials(p: *mut Json) -> *mut Json {
     unsafe { material_inventory(p) }.into_raw()
 }
 
-unsafe fn plan_folder(buf: *mut i8) -> *mut i8 {
-    let mut name: *mut u16 = app().path.as_ptr().cast::<u16>();
-    {
-        let mut q: *mut u16 = name;
-        while (*q) != 0 {
-            if (*q as i32) == (92u16 as i32) || (*q as i32) == (47u16 as i32) {
-                name = q.offset(1isize);
-            }
-            q = q.add(1);
-        }
-    }
-    if (*name) == 0
-        || WideCharToMultiByte(
-            65001u32,
-            0u32,
-            name,
-            -1i32,
-            buf,
-            1024,
-            null_mut::<i8>(),
-            null_mut::<i32>(),
-        ) == 0
-    {
-        return c"Untitled".as_ptr().cast_mut();
-    }
-    let ext: *mut i8 = strrchr(buf, 46);
-    if !ext.is_null() {
-        (*ext) = 0 as i8;
-    }
-    return if (*buf as i32) != 0 {
-        buf
+fn plan_folder(path: &[u16]) -> CString {
+    let leaf = String::from_utf16_lossy(crate::files::path_leaf(wide_content(path)));
+    let name = leaf
+        .rsplit_once('.')
+        .map_or(leaf.as_ref(), |(stem, _)| stem);
+    if leaf.len() >= 1024 || name.is_empty() {
+        c"Untitled".to_owned()
     } else {
-        c"Untitled".as_ptr().cast_mut()
-    };
+        CString::new(name).unwrap_or_else(|_| c"Untitled".to_owned())
+    }
 }
 
-unsafe fn save_to_catalog(m: *mut Json, all: bool) {
-    let values: *mut Json = node(OBJECT);
-    let mut folder: [i8; 1024] = [0; 1024];
-    setstr(
-        values,
-        c"folder".as_ptr().cast_mut(),
-        if (all as i32) != 0 {
-            plan_folder(&raw mut folder as *mut i8)
-        } else {
-            c"My materials".as_ptr().cast_mut()
-        },
-    );
-    let mut f: [Setting; 1] = [Setting {
-        page: wide_ptr!("Materials"),
-        path: c"folder".as_ptr().cast_mut(),
-        label: wide_ptr!("Catalog folder"),
-        type_: LABEL,
-        ..Default::default()
-    }];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Add to User Catalog"),
-        target: values,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 1]>() / size_of::<Setting>()) as i32),
-        ..Default::default()
+enum CatalogSelection<'a> {
+    Material(&'a CStr),
+    Used(PlanRef<'a>),
+}
+
+/// Stage every addition in a detached catalog. A failed transfer or
+/// file write must leave the current catalog and all its rows intact.
+fn prepare_catalog(
+    sources: FinishSources<'_>,
+    selection: CatalogSelection<'_>,
+    folder: &CStr,
+) -> Option<json::Owned> {
+    let mut next = sources.catalog.duplicate()?;
+    let mut add = |item: PlanRef<'_>| {
+        let transfer = FinishChange::to_catalog(
+            sources.library,
+            next.view(),
+            next.view(),
+            sources.drawing,
+            item,
+            folder,
+            PlanRef::empty(),
+        )?;
+        transfer.apply(next.edit()).then_some(())
     };
-    if inspect_settings(&raw mut ui) {
-        let backup: *mut Json = copy(app().catalog.get());
-        let rows: *mut Json = (if (all as i32) != 0 {
-            used_materials(plan())
-        } else {
-            null_mut::<Json>()
-        });
-        let mut ok: bool = true;
-        if all {
-            {
-                let mut i: i32 = 0;
-                'cycle1: while i < count(rows) {
-                    {
-                        let row: *mut Json = at(rows, i);
-                        let source: *mut Json = material_def(scene_library(), plan(), id(row));
-                        if source.is_null()
-                            || (num(row, c"uses".as_ptr().cast_mut()) == 0.0
-                                && !flag(row, c"assigned".as_ptr().cast_mut()))
-                        {
-                            {
-                                i += 1;
-                                continue 'cycle1;
-                            }
-                        }
-                        if !catalog_take(
-                            plan(),
-                            source,
-                            text(values, c"folder".as_ptr().cast_mut()),
-                        ) {
-                            ok = false;
-                            break 'cycle1;
-                        }
-                    }
-                    i += 1;
+    match selection {
+        CatalogSelection::Material(name) => add(sources.material(name))?,
+        CatalogSelection::Used(rows) => {
+            for row in rows.children() {
+                if row.num(c"uses") == 0. && !row.flag(c"assigned") {
+                    continue;
+                }
+                let material = material_named(sources.library, sources.drawing, row.id());
+                if !material.is_null() {
+                    add(material)?;
                 }
             }
-        } else {
-            ok = catalog_take(plan(), m, text(values, c"folder".as_ptr().cast_mut()));
         }
-        if !ok || !catalog_save() {
-            drop(app().catalog.get());
-            app().catalog.set(backup);
+    }
+    Some(next)
+}
+
+unsafe fn save_to_catalog(selected: Option<CString>) {
+    let Some(revision) = (unsafe { FinishRevision::capture() }) else {
+        return;
+    };
+    let folder = if selected.is_none() {
+        plan_folder(&app().path.get())
+    } else {
+        c"My materials".to_owned()
+    };
+    let mut values = json::Owned::empty_object();
+    values.edit().set_text(c"folder", &folder);
+    let mut fields = InspectorFields::default();
+    fields.add(
+        wide_str!("Materials"),
+        c"folder",
+        wide_str!("Catalog folder"),
+        LABEL,
+    );
+    // SAFETY: the values and labels are private to the inspector. The
+    // selected key survives a nested plan edit or profile replacement.
+    if !unsafe { fields.edit(wide_str!("Add to User Catalog"), &mut values) }
+        || !unsafe { revision.current() }
+    {
+        return;
+    }
+    let rows;
+    let selection = if let Some(name) = selected.as_deref() {
+        CatalogSelection::Material(name)
+    } else {
+        rows = unsafe { material_inventory(plan()) };
+        CatalogSelection::Used(rows.view())
+    };
+    let next = unsafe {
+        with_finish_sources(|sources| {
+            prepare_catalog(sources, selection, values.view().text(c"folder"))
+        })
+    };
+    if !next.is_some_and(|next| unsafe { commit_catalog(next) }) {
+        unsafe {
             notice(wide_ptr!(
                 "Could not save these materials. Check the catalog location and 16 MiB limit."
-            ));
-        } else {
-            drop(backup);
-        }
-        drop(rows);
-        refresh();
+            ))
+        };
     }
-    drop(values);
+    unsafe { refresh() };
 }
 
 pub(crate) fn material_choices(
@@ -3784,179 +3769,222 @@ pub unsafe extern "C" fn material_list() -> *mut Json {
     .into_raw()
 }
 
-unsafe fn choose_replacement(h: *mut c_void, p: *mut Json, m: *mut Json) -> i32 {
-    let mut choices = material_choices(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(app().catalog.get()),
-        PlanRef::from_raw(p),
-    );
-    let rows = choices.as_mut_ptr();
-    setstr(
-        list_row(
-            rows,
-            c"Default finish".as_ptr().cast_mut(),
-            c"Remove matching overrides".as_ptr().cast_mut(),
-        ),
-        c"id".as_ptr().cast_mut(),
-        c"".as_ptr().cast_mut(),
-    );
-    let i: i32 = ChoicePrompt::read(
+unsafe fn choose_replacement(
+    h: *mut c_void,
+    mut manager: Option<&mut json::Owned>,
+    source: &CStr,
+) -> i32 {
+    let Some(revision) = (unsafe { FinishRevision::capture() }) else {
+        return 0;
+    };
+    let mut rows = unsafe {
+        with_finish_sources(|sources| {
+            let drawing = manager
+                .as_deref()
+                .map_or(sources.drawing, json::Owned::view);
+            material_choices(sources.library, sources.catalog, drawing)
+        })
+    };
+    let mut list = rows.edit();
+    let mut default = list.append_object();
+    default.set_text(c"label", c"Default finish");
+    default.set_text(c"hint", c"Remove matching overrides");
+    default.set_text(c"id", c"");
+    let choices = ChoicePrompt::read(
         wide_str!("Replace Material Throughout Plan"),
-        PlanRef::from_raw(rows),
+        rows.view(),
         0,
         wide_str!("Replace"),
-    )
-    .show(h);
-    let mut n: i32 = 0;
-    if i >= 0 {
-        let key: *mut i8 = id(at(rows, i));
-        let to: *mut Json = catalog_material(p, key);
-        n = if (*key as i32) != 0 && to.is_null() {
-            (-1i32)
-        } else {
-            replace_material(p, id(m), to)
-        };
+    );
+    // SAFETY: the dialog has owned labels and keys. Neither source nor
+    // destination needs a live reference into the plan during the prompt.
+    let index = unsafe { choices.show(h) };
+    let row = rows.view().at(index);
+    if row.is_null() || !unsafe { revision.current() } {
+        return 0;
     }
-    return n;
+    let key = row.id();
+    let p = manager
+        .as_deref_mut()
+        .map_or_else(|| plan(), json::Owned::as_mut_ptr);
+    let target = unsafe { catalog_material(p, key.as_ptr().cast_mut()) };
+    if !key.is_empty() && target.is_null() {
+        return -1;
+    }
+    unsafe { replace_paint(p, source, target) }
 }
 
-unsafe fn edit_definition(m: *mut Json, duplicate: bool) {
-    let draft: *mut Json = material_draft(m, !duplicate);
-    let source: *mut Json =
-        if !m.is_null() && strncmp(id(m), c"user:".as_ptr().cast_mut(), 5usize) == 0 {
-            copy(m)
-        } else {
-            null_mut::<Json>()
+enum Definition {
+    Blank,
+    Import,
+    Source { key: CString, duplicate: bool },
+}
+
+impl Definition {
+    fn prepare(self, sources: FinishSources<'_>) -> Option<(json::Owned, Option<json::Owned>)> {
+        let (item, keep) = match &self {
+            Self::Blank | Self::Import => (PlanRef::empty(), true),
+            Self::Source { key, duplicate } => {
+                let material = sources.material(key);
+                if material.is_null() {
+                    return None;
+                }
+                (material, !duplicate)
+            }
         };
-    if define_material(draft) {
-        let mut result: *mut Json = null_mut::<Json>();
-        if ((source.is_null() || (catalog_install(plan(), source) as i32) != 0) && {
-            let value = save_material(plan(), draft);
-            result = value;
-            value
-        } != (null_mut::<
-            c_void,
-        >()
-            as *mut Json))
-        {
-            paint_activate(result);
-            changed(true);
+        let mut draft = draft_finish(sources.library, item, keep);
+        if matches!(self, Self::Import) {
+            draft.edit().set_text(c"category", c"Imported");
+        }
+        let source = if item.id().to_bytes().starts_with(b"user:") {
+            item.duplicate()
         } else {
-            changed(false);
+            None
+        };
+        Some((draft, source))
+    }
+}
+
+fn store_definition(
+    mut drawing: PlanEdit<'_>,
+    catalog: PlanRef<'_>,
+    source: Option<json::Owned>,
+    draft: json::Owned,
+) -> Option<CString> {
+    if let Some(source) = source {
+        if !install_finish(drawing.reborrow(), catalog, source.view()) {
+            return None;
         }
     }
-    drop(source);
-    drop(draft);
+    let saved = store_finish(drawing, draft);
+    (!saved.is_null()).then(|| saved.id().to_owned())
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn edit_paint_material() {
-    let m: *mut Json = paint_current();
-    if !m.is_null() {
-        edit_definition(
-            m,
-            find_id(get(plan(), c"customMaterials".as_ptr().cast_mut()), id(m)).is_null(),
-        );
-    }
-}
-
-unsafe fn import_definition() {
-    let mut draft = draft_finish(
-        unsafe { PlanRef::from_raw(scene_library().data) },
-        PlanRef::empty(),
-        false,
-    );
-    draft.edit().set_text(c"category", c"Imported");
-    let Some(draft) = (unsafe {
-        inspect_finish(null_mut(), draft, None, true).and_then(|edit| edit.accept_in_plan())
-    }) else {
+unsafe fn edit_definition(definition: Definition) {
+    let importing = matches!(definition, Definition::Import);
+    // SAFETY: the live material is read only until both draft and
+    // optional catalog source have independent owners.
+    let Some((draft, source)) =
+        (unsafe { with_finish_sources(|sources| definition.prepare(sources)) })
+    else {
         return;
     };
-    let result = store_finish(unsafe { PlanEdit::from_raw(plan()) }, draft)
-        .as_ptr()
-        .cast_mut();
-    if !result.is_null() {
-        unsafe { paint_activate(result) };
+    let Some(edit) = (unsafe { inspect_finish(null_mut(), draft, None, importing) }) else {
+        return;
+    };
+    let Some(draft) = (unsafe { edit.accept_in_plan() }) else {
+        return;
+    };
+    let before = DrawingMark::capture();
+    let key = unsafe {
+        store_definition(
+            PlanEdit::from_raw(plan()),
+            PlanRef::from_raw(app().catalog.get()),
+            source,
+            draft,
+        )
+    };
+    let ok = key.is_some();
+    if ok {
+        unsafe { select_paint(key) };
     }
-    unsafe { changed(!result.is_null()) };
+    if before.is_some_and(DrawingMark::current) {
+        unsafe { publish_edit(ok) };
+    }
 }
 
+/// # Safety
+/// The live desktop owns the drawing and the current material.
+#[no_mangle]
+pub unsafe extern "C" fn edit_paint_material() {
+    if !on_editor_thread() {
+        return;
+    }
+    let selected = unsafe { PlanRef::from_raw(paint_current()) };
+    if !selected.is_null() {
+        let key = selected.id().to_owned();
+        let duplicate = unsafe { PlanRef::from_raw(plan()) }
+            .field(c"customMaterials")
+            .find_id(&key)
+            .is_null();
+        unsafe { edit_definition(Definition::Source { key, duplicate }) };
+    }
+}
+
+/// # Safety
+/// Called with a live drawing on the editor thread. Every modal
+/// command validates its own destination after Windows returns.
 #[no_mangle]
 pub unsafe extern "C" fn material_command(cmd: i32) -> bool {
     if !editor_available() || !(MAT_PLAN..=MAT_KEEP).contains(&cmd) {
         return false;
     }
-    let m: *mut Json = paint_current();
-    'cases1: {
-        match cmd {
-            MAT_NEW => {
-                edit_definition(null_mut::<Json>(), false);
-            }
-            MAT_IMPORT => {
-                import_definition();
-            }
-            MAT_PLAN | MAT_CATALOG => {
-                show_materials(cmd == MAT_CATALOG);
-            }
-            MAT_LIBRARY => {
-                save_to_catalog(null_mut::<Json>(), true);
-            }
-            MAT_EDIT => {
-                begin_variant(PAINT_TOOL, PAINT_EDIT, None);
-            }
-            MAT_KEEP | MAT_REPLACE | MAT_DUPLICATE => {
-                if m.is_null() {
-                    notice(wide_ptr!("Select a material first."));
-                } else if cmd == MAT_KEEP {
-                    save_to_catalog(m, false);
+    let current = unsafe { PlanRef::from_raw(paint_current()) };
+    let selected = (!current.is_null()).then(|| current.id().to_owned());
+    match cmd {
+        MAT_NEW => unsafe { edit_definition(Definition::Blank) },
+        MAT_IMPORT => unsafe { edit_definition(Definition::Import) },
+        MAT_PLAN | MAT_CATALOG => unsafe { show_materials(cmd == MAT_CATALOG) },
+        MAT_LIBRARY => unsafe { save_to_catalog(None) },
+        MAT_EDIT => {
+            unsafe { begin_variant(PAINT_TOOL, PAINT_EDIT, None) };
+        }
+        MAT_KEEP | MAT_REPLACE | MAT_DUPLICATE => {
+            if let Some(key) = selected {
+                if cmd == MAT_KEEP {
+                    unsafe { save_to_catalog(Some(key)) };
                 } else if cmd == MAT_REPLACE {
-                    let n: i32 = choose_replacement(null_mut::<c_void>(), plan(), m);
-                    if n != 0 {
-                        changed(n > 0);
+                    let count = unsafe { choose_replacement(null_mut(), None, &key) };
+                    if count != 0 {
+                        unsafe { publish_edit(count > 0) };
                     }
                 } else {
-                    edit_definition(m, true);
+                    unsafe {
+                        edit_definition(Definition::Source {
+                            key,
+                            duplicate: true,
+                        })
+                    };
                 }
-            }
-            MAT_PURGE => {
-                let before = DrawingMark::capture();
-                let p = PlanRef::from_raw(plan());
-                let keep = texture_usage(p);
-                let count = keep.iter().filter(|&&used| !used).count();
-                if count == 0 {
-                    notice(wide_ptr!("No unused textures were found."));
-                } else {
-                    let stamp = p.field(c"textures").stamp(0);
-                    let plural = if count == 1 { "" } else { "s" };
-                    let mut message =
-                        format!("Remove {count} unused texture image{plural} from this plan?")
-                            .encode_utf16()
-                            .chain([0])
-                            .collect::<Vec<_>>();
-                    if native_prompt(
-                        app().main.get(),
-                        message.as_mut_ptr(),
-                        wide_ptr!("Plan Materials"),
-                        1 | 32,
-                    ) == 1
-                        && before.is_some_and(DrawingMark::current)
-                        && PlanRef::from_raw(plan()).field(c"textures").stamp(0) == stamp
-                        && texture_usage(PlanRef::from_raw(plan())) == keep
-                    {
-                        PlanEdit::from_raw(plan())
-                            .field(c"textures")
-                            .retain_slots(&keep);
-                        changed(true);
-                    }
-                }
-                break 'cases1;
-            }
-            _ => {
-                return false;
+            } else {
+                unsafe { notice(wide_ptr!("Select a material first.")) };
             }
         }
+        MAT_PURGE => {
+            let before = DrawingMark::capture();
+            let p = PlanRef::from_raw(plan());
+            let keep = texture_usage(p);
+            let count = keep.iter().filter(|&&used| !used).count();
+            if count == 0 {
+                notice(wide_ptr!("No unused textures were found."));
+            } else {
+                let stamp = p.field(c"textures").stamp(0);
+                let plural = if count == 1 { "" } else { "s" };
+                let mut message =
+                    format!("Remove {count} unused texture image{plural} from this plan?")
+                        .encode_utf16()
+                        .chain([0])
+                        .collect::<Vec<_>>();
+                if native_prompt(
+                    app().main.get(),
+                    message.as_mut_ptr(),
+                    wide_ptr!("Plan Materials"),
+                    1 | 32,
+                ) == 1
+                    && before.is_some_and(DrawingMark::current)
+                    && PlanRef::from_raw(plan()).field(c"textures").stamp(0) == stamp
+                    && texture_usage(PlanRef::from_raw(plan())) == keep
+                {
+                    PlanEdit::from_raw(plan())
+                        .field(c"textures")
+                        .retain_slots(&keep);
+                    changed(true);
+                }
+            }
+        }
+        _ => return false,
     }
-    return true;
+    true
 }
 
 struct FinishManager {
@@ -4404,7 +4432,7 @@ unsafe fn manager_action(h: *mut c_void, e: &mut FinishManager, cmd: i32) {
             }
         }
         20 if !m.is_null() => {
-            let n = choose_replacement(h, e.data.as_mut_ptr(), m);
+            let n = choose_replacement(h, Some(&mut e.data), &selection);
             dirty = n > 0;
             if n < 0 {
                 SetDlgItemTextW(h,24,wide_ptr!("The plan exceeds the material, image or surface limit. Replacement canceled."));
@@ -4847,6 +4875,50 @@ pub unsafe extern "C" fn show_materials(user: bool) {
 #[cfg(test)]
 mod material_tests {
     use super::*;
+
+    #[test]
+    fn material_folders_keep_the_original_file_stem_and_byte_limit() {
+        for (path, name) in [
+            (r"C:\Job\Living room.a.plan", c"Living room.a"),
+            (r"C:\Job/.plan", c"Untitled"),
+            ("work/été.plan", c"été"),
+            ("folder/", c"Untitled"),
+            ("a.plan\0ignored", c"a"),
+            ("", c"Untitled"),
+        ] {
+            assert_eq!(
+                plan_folder(&path.encode_utf16().collect::<Vec<_>>()).as_c_str(),
+                name
+            );
+        }
+        assert_eq!(plan_folder(&vec![0x00E9; 512]).as_c_str(), c"Untitled");
+        assert_eq!(plan_folder(&vec![b'A' as u16; 1023]).as_bytes().len(), 1023);
+    }
+
+    #[test]
+    fn catalog_batch_discards_prior_additions_when_an_image_is_missing() {
+        let drawing=json::Owned::from_bytes(br#"{"customMaterials":[{"id":"first","name":"Ceramic"},{"id":"second","name":"Pine","texture":"asset:gone"}]}"#).unwrap();
+        let catalog = json::Owned::from_bytes(br#"{"customMaterials":[]}"#).unwrap();
+        let list = json::Owned::from_bytes(
+            br#"[{"id":"first","uses":3},{"id":"second","assigned":true}]"#,
+        )
+        .unwrap();
+        let sources = FinishSources {
+            library: PlanRef::empty(),
+            drawing: drawing.view(),
+            catalog: catalog.view(),
+        };
+        let before = catalog.view().stamp(0);
+        let single =
+            prepare_catalog(sources, CatalogSelection::Material(c"first"), c"Folder").unwrap();
+        assert!(single
+            .view()
+            .field(c"customMaterials")
+            .at(0)
+            .is(c"category", c"Folder"));
+        assert!(prepare_catalog(sources, CatalogSelection::Used(list.view()), c"Folder").is_none());
+        assert_eq!(before, catalog.view().stamp(0));
+    }
 
     #[test]
     fn texture_names_keep_spaces_and_use_only_the_final_extension() {
