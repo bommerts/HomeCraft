@@ -1086,7 +1086,11 @@ pub(crate) fn set_row_layer(
     value: Option<&CStr>,
 ) {
     let drawing = plan.view();
-    let item = drawing.field(group).at(index);
+    let item = if terrain_group(group) {
+        drawing.field(c"terrain").field(group).at(index)
+    } else {
+        drawing.field(group).at(index)
+    };
     let Some(key) = layer_key(group, item) else {
         return;
     };

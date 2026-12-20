@@ -786,7 +786,7 @@ pub unsafe extern "C" fn translate_body(o: *mut Json, delta: V) {
     };
 }
 
-fn move_roof_children(
+pub(crate) fn move_roof_children(
     mut drawing: PlanEdit<'_>,
     plane_id: &CStr,
     t: Transform,
@@ -1112,29 +1112,14 @@ pub unsafe extern "C" fn apply_transform(delta: V, angle: f64, copies: i32) -> b
     for i in 1..=copies {
         let shift = mul(delta, f64::from(i));
         // SAFETY: the private source is separate from the current drawing.
-        if !unsafe { paste_entities(clip.edit(), shift, false) } {
+        let Some(rows) = (unsafe { paste_entities(clip.edit(), shift, false) }) else {
+            return false;
+        };
+        let start = created.len();
+        if rows.len() > 4096 - start {
             return false;
         }
-        let start = created.len();
-        {
-            let editor = app();
-            let drawing = unsafe { PlanRef::from_raw(plan()) };
-            let Some(rows) = (unsafe { selected_items(drawing, &editor) }) else {
-                return false;
-            };
-            if rows.len() > 4096 - start {
-                return false;
-            }
-            for row in rows {
-                if row.source != SelectionOrigin::Stored || row.index < 0 {
-                    return false;
-                }
-                created.push(PlacedRow {
-                    group: row.group,
-                    index: row.index,
-                });
-            }
-        }
+        created.extend(rows);
         if angle != 0. {
             let t = Transform {
                 center: add(center, shift),
