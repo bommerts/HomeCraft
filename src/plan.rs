@@ -2956,6 +2956,89 @@ unsafe fn dashed(d: *mut Draw, a: V, b: V, ink: u32) {
 /// a DC, a DXF stream, a selection test, a measurement or a sample.
 mod canvas {
     use super::*;
+
+    /// All rows used as hit targets must come from the displayed plan.
+    /// A private roof draft or a temporary preview can supply coordinates,
+    /// but cannot be turned into a stored row by a drawing helper.
+    #[derive(Clone, Copy)]
+    pub(super) struct StoredPlan<'a>(PlanRef<'a>);
+
+    #[derive(Clone, Copy)]
+    pub(super) struct StoredRow<'a> {
+        drawing: StoredPlan<'a>,
+        group: &'static CStr,
+        row: PlanRef<'a>,
+    }
+
+    impl<'a> StoredPlan<'a> {
+        /// # Safety
+        /// The active editor keeps this plan unchanged and all its hit
+        /// targets alive through drawing, selection and hit consumption.
+        pub(super) unsafe fn active(drawing: PlanRef<'a>) -> Self {
+            Self(drawing)
+        }
+
+        pub(super) fn view(self) -> PlanRef<'a> {
+            self.0
+        }
+
+        pub(super) fn rows(self, group: &'static CStr) -> impl Iterator<Item = StoredRow<'a>> + 'a {
+            self.0.field(group).children().map(move |row| StoredRow {
+                drawing: self,
+                group,
+                row,
+            })
+        }
+
+        pub(super) fn roof_edges(
+            self,
+            level: PlanRef<'_>,
+        ) -> impl Iterator<Item = (RoofSegment<'a>, StoredRow<'a>, StoredRow<'a>)> + 'a {
+            let owner = move |row| {
+                StoredRow {
+                    drawing: self,
+                    group: c"roofPlanes",
+                    row,
+                }
+                .roof_owner()
+            };
+            roof_segments(self.0, level)
+                .into_iter()
+                .map(move |edge| (edge, owner(edge.plane), owner(edge.other)))
+        }
+    }
+
+    impl<'a> StoredRow<'a> {
+        pub(super) fn view(self) -> PlanRef<'a> {
+            self.row
+        }
+        pub(super) fn visible(self, fallback: &CStr) -> bool {
+            item_visible(self.drawing.0, self.group, self.row, fallback, false)
+        }
+
+        pub(super) fn selected(self) -> bool {
+            app().contains_item(self.row.as_ptr().cast_mut())
+        }
+
+        pub(super) fn roof_owner(self) -> Self {
+            if self.row.has(c"dormerId") {
+                let row = self
+                    .drawing
+                    .0
+                    .field(c"dormers")
+                    .find_id(self.row.text(c"dormerId"));
+                if !row.is_null() {
+                    return Self {
+                        drawing: self.drawing,
+                        group: c"dormers",
+                        row,
+                    };
+                }
+            }
+            self
+        }
+    }
+
     pub(super) struct PlanCanvas<'a>(&'a mut Draw);
     impl<'a> PlanCanvas<'a> {
         /// # Safety
@@ -2978,6 +3061,28 @@ mod canvas {
             // SAFETY: the caller tied the owner and draw outputs to this pass.
             unsafe { owner_layer(draw, row.as_ptr().cast_mut(), layer) };
             Self(draw)
+        }
+
+        pub(super) fn own(&mut self, row: StoredRow<'a>, layer: Option<&CStr>) {
+            // SAFETY: only StoredPlan can yield this identity. Its active
+            // drawing outlives the output pass and the resulting selection.
+            unsafe { owner_layer(self.0, row.row.as_ptr().cast_mut(), layer) }
+        }
+
+        pub(super) fn begin_roof_edges(&mut self) {
+            self.0.roof_start = self.0.obstacles.len() as i32;
+        }
+
+        pub(super) fn end_roof_edges(&mut self) {
+            self.0.roof_end = self.0.obstacles.len() as i32;
+        }
+
+        pub(super) fn mark_roof(&mut self) {
+            self.0.has_roof = true;
+        }
+
+        pub(super) fn pitch_position(&mut self, c: V, u: V, ring: &[V], size: f64, span: f64) -> V {
+            super::pitch_position(self.0, c, u, ring, size, span)
         }
 
         pub(super) fn exporting(&self) -> bool {
@@ -3534,7 +3639,7 @@ mod canvas {
         }
     }
 }
-use canvas::PlanCanvas;
+use canvas::{PlanCanvas, StoredPlan};
 
 fn plan_rails(canvas: &mut PlanCanvas<'_>, drawing: PlanRef<'_>, rails: &Rails<'_>, ghost: bool) {
     let ink = rgb(if ghost { 0x71747a } else { 0x2b2a26 });
@@ -3823,19 +3928,15 @@ fn example_walls(plan: PlanRef<'_>, level: &std::ffi::CStr) -> Vec<(V, V, f64)> 
         .collect()
 }
 
-unsafe fn draw_example_walls(draw: &mut Draw, walls: &[(V, V, f64)]) {
+fn draw_example_walls(canvas: &mut PlanCanvas<'_>, walls: &[(V, V, f64)]) {
     let zoom = tool_zoom();
     for &(a, b, thickness) in walls {
-        // SAFETY: the drawing belongs to the active example viewport.
-        unsafe {
-            segment(
-                draw,
-                a,
-                b,
-                0xc2c2c2,
-                clamp(round(thickness * zoom), 1., 12.) as i32,
-            )
-        };
+        canvas.line(
+            a,
+            b,
+            0xc2c2c2,
+            clamp(round(thickness * zoom), 1., 12.) as i32,
+        );
     }
 }
 
@@ -3894,16 +3995,6 @@ fn lower_stairs(
     let mut guards = Rails::default();
     guards.guards(lib, drawing, index, Some(graph));
     plan_rails(canvas, drawing, &guards, true);
-}
-
-fn roof_plan_owner<'a>(drawing: PlanRef<'a>, plane: PlanRef<'a>) -> PlanRef<'a> {
-    if plane.has(c"dormerId") {
-        let dormer = drawing.field(c"dormers").find_id(plane.text(c"dormerId"));
-        if !dormer.is_null() {
-            return dormer;
-        }
-    }
-    plane
 }
 
 fn pitch_position(d: &mut Draw, c: V, u: V, ring: &[V], size: f64, span: f64) -> V {
@@ -4001,19 +4092,18 @@ fn roof_arrow(r: PlanRef<'_>, ring: &[V], degrees: bool) -> Option<PitchArrow> {
     })
 }
 
-unsafe fn pitch_arrow(d: *mut Draw, arrow: &PitchArrow, ring: &[V], ink: u32) {
+fn pitch_arrow(canvas: &mut PlanCanvas<'_>, arrow: &PitchArrow, ring: &[V], ink: u32) {
     let mut c = arrow.center;
     let u = arrow.up;
     let px_height: i32 = px(clamp(7.0f64 * tool_zoom(), 8.0f64, 48.0f64));
-    c = pitch_position(
-        &mut *d,
+    c = canvas.pitch_position(
         c,
         u,
         ring,
         (px_height as f64) / fmax(0.001f64, tool_zoom()),
         ((if arrow.flat { 0 } else { 33 }) as f64),
     );
-    caption(d, c, arrow.label.as_ptr().cast_mut(), px_height, ink);
+    canvas.label(c, &arrow.label, px_height, ink);
     if arrow.flat {
         return;
     }
@@ -4032,8 +4122,8 @@ unsafe fn pitch_arrow(d: *mut Draw, arrow: &PitchArrow, ring: &[V], ink: u32) {
     let base: V = sub(end, mul(u, 6.0f64));
     let side: V = mul(perp(u), 2.8f64);
     let a: [V; 3] = [end, add(base, side), sub(base, side)];
-    segment(d, add(c, mul(u, gap)), end, ink, 1);
-    path(d, &a, true, ink, ink, 1);
+    canvas.line(add(c, mul(u, gap)), end, ink, 1);
+    canvas.path(&a, true, ink, ink, 1);
 }
 
 struct RoofExample {
@@ -4111,17 +4201,17 @@ pub(crate) fn paint_roof_sample(state: &mut SavedDc, r: tagRECT, plan: PlanRef<'
         ..Default::default()
     };
     let ink = 0x785b4d;
-    // SAFETY: the viewport owns this DC for the duration of the draw.
-    unsafe {
-        draw_example_walls(&mut draw, &walls);
-        for plane in planes {
-            path(&mut draw, &plane.ring, true, ink, u32::MAX, 1);
-            if let Some(arrow) = plane.arrow {
-                pitch_arrow(&mut draw, &arrow, &plane.ring, ink);
-            }
-            for hole in plane.holes {
-                path(&mut draw, &hole, true, ink, u32::MAX, 1);
-            }
+
+    // SAFETY: the viewport keeps its DC live for this entire example.
+    let mut canvas = unsafe { PlanCanvas::bind(&mut draw) };
+    draw_example_walls(&mut canvas, &walls);
+    for plane in planes {
+        canvas.path(&plane.ring, true, ink, u32::MAX, 1);
+        if let Some(arrow) = plane.arrow {
+            pitch_arrow(&mut canvas, &arrow, &plane.ring, ink);
+        }
+        for hole in plane.holes {
+            canvas.path(&hole, true, ink, u32::MAX, 1);
         }
     }
 }
@@ -4155,288 +4245,198 @@ fn roof_opening_preview(
     }
 }
 
-unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
-    let p: *mut Json = plan();
-    let ink: u32 =
-        ((((77u8 as i32) | (((91u8 as u16) as i32) << 8)) as u32) | ((120u8 as u32) << 16));
-    let trim: u32 =
-        ((((61u8 as i32) | (((74u8 as u16) as i32) << 8)) as u32) | ((99u8 as u32) << 16));
-    let wall: u32 =
-        ((((109u8 as i32) | (((112u8 as u16) as i32) << 8)) as u32) | ((128u8 as u32) << 16));
-    let err: u32 =
-        ((((192u8 as i32) | (((57u8 as u16) as i32) << 8)) as u32) | ((43u8 as u32) << 16));
-    if !(*d).dc.is_null() {
-        let drawing = PlanRef::from_raw(p);
-        let level = PlanRef::from_raw(floor_data());
-        (*d).roof_start = (*d).obstacles.len() as i32;
-        for edge in roof_segments(drawing, level) {
-            let a = roof_plan_owner(drawing, edge.plane).as_ptr().cast_mut();
-            let b = roof_plan_owner(drawing, edge.other).as_ptr().cast_mut();
-            if !object_visible(p, a, c"roof".as_ptr().cast_mut(), false)
-                && (b.is_null() || !object_visible(p, b, c"roof".as_ptr().cast_mut(), false))
-            {
+const ROOF_INK: u32 = 0x785b4d;
+const ROOF_TRIM: u32 = 0x634a3d;
+const DORMER_WALL: u32 = 0x80706d;
+const ROOF_WARNING: u32 = 0x2b39c0;
+
+fn roof_plane_plan(canvas: &mut PlanCanvas<'_>, plane: PlanRef<'_>) {
+    if !canvas.on_dc() {
+        let ring: Vec<_> = plane
+            .field(c"outline")
+            .children()
+            .map(PlanRef::xy)
+            .collect();
+        canvas.path(&ring, true, ROOF_INK, u32::MAX, 1);
+    } else {
+        canvas.mark_roof();
+        if canvas.selected() {
+            let a = plane.point(c"baseA");
+            let b = plane.point(c"baseB");
+            let center = mul(add(a, b), 0.5);
+            let tip = add(center, mul(plane.point(c"up"), 14. / tool_zoom()));
+            let color = PALETTE.get().line;
+            canvas.line(a, b, color, 2);
+            canvas.line(center, tip, color, 2);
+        }
+    }
+    let holes = if plane.has(c"childCuts") {
+        plane.field(c"cutouts")
+    } else {
+        plane_openings(plane)
+    };
+    for hole in holes.children() {
+        let ring: Vec<_> = hole.children().map(PlanRef::xy).collect();
+        canvas.path(&ring, true, ROOF_INK, u32::MAX, 1);
+    }
+}
+
+fn skylight_plan(canvas: &mut PlanCanvas<'_>, opening: PlanRef<'_>, host: PlanRef<'_>) {
+    let outline = SkyOutline::read(opening, host);
+    let hole = opening.flag(c"hole");
+    let ink = if host.is_null() {
+        ROOF_WARNING
+    } else {
+        ROOF_TRIM
+    };
+    let fill = if hole { 0xf5f5f5 } else { 0xf8ebda };
+    canvas.path(outline.points(), true, ink, fill, 1);
+    if !hole {
+        for (a, b) in outline.crossbars() {
+            canvas.line(a, b, ink, 1);
+        }
+    }
+}
+
+fn dormer_plan(
+    canvas: &mut PlanCanvas<'_>,
+    drawing: PlanRef<'_>,
+    item: PlanRef<'_>,
+    host: PlanRef<'_>,
+) {
+    let at = item.point(c"at");
+    let Some(model) = build_dormer(drawing, item, host) else {
+        let warning = footprint_points(at, std::f64::consts::FRAC_PI_4, 12., 12.);
+        canvas.path(&warning, true, ROOF_WARNING, u32::MAX, 2);
+        return;
+    };
+    let up = host.point(c"up");
+    let across = perp(up);
+    let width = fmax(12., item.number(c"width", 66.));
+    let angle = atan2(across.y, across.x);
+    let span = model.view().num(c"cheek");
+    let front = add(at, mul(up, 2.25));
+    canvas.path(
+        &footprint_points(front, angle, width, 4.5),
+        true,
+        DORMER_WALL,
+        DORMER_WALL,
+        1,
+    );
+    for sign in [-1., 1.] {
+        let offset = mul(across, (width - 4.5) * 0.5 * sign);
+        let center = add(add(at, offset), mul(up, span * 0.5));
+        canvas.path(
+            &footprint_points(center, angle, 4.5, span),
+            true,
+            DORMER_WALL,
+            DORMER_WALL,
+            1,
+        );
+    }
+    let window = model.view().num(c"windowWidth");
+    if window > 0. {
+        canvas.path(
+            &footprint_points(front, angle, window, 4.5),
+            true,
+            ROOF_TRIM,
+            0xffffff,
+            1,
+        );
+        let offset = mul(across, window * 0.5);
+        canvas.line(add(front, offset), sub(front, offset), ROOF_TRIM, 1);
+    }
+}
+
+fn roof_plan<'p>(canvas: &mut PlanCanvas<'p>, plan: StoredPlan<'p>, level: PlanRef<'_>) {
+    let drawing = plan.view();
+    if canvas.on_dc() {
+        canvas.begin_roof_edges();
+        for (edge, a, b) in plan.roof_edges(level) {
+            if !a.visible(c"roof") && (b.view().is_null() || !b.visible(c"roof")) {
                 continue;
             }
-            owner_layer(
-                d,
-                if !b.is_null() && selected(b) { b } else { a },
-                Some(c"roof"),
-            );
-            (*d).has_roof = true;
-            note_obstacle(
-                d,
-                FrameLabelBox {
-                    center: mul(add(edge.a, edge.b), 0.5),
-                    axis: unit(sub(edge.b, edge.a)),
-                    half_width: dist(edge.a, edge.b) * 0.5,
-                    half_height: 0.5,
-                    wall: false,
-                },
-            );
-            if edge.kind.perimeter() || edge.kind == RoofBoundary::Wall {
-                dashed(d, edge.a, edge.b, ink);
+            let chosen = if !b.view().is_null() && b.selected() {
+                b
             } else {
-                segment(d, edge.a, edge.b, ink, 1);
+                a
+            };
+            canvas.own(chosen, Some(c"roof"));
+            canvas.mark_roof();
+            canvas.obstacle(FrameLabelBox {
+                center: mul(add(edge.a, edge.b), 0.5),
+                axis: unit(sub(edge.b, edge.a)),
+                half_width: dist(edge.a, edge.b) * 0.5,
+                half_height: 0.5,
+                wall: false,
+            });
+            if edge.kind.perimeter() || edge.kind == RoofBoundary::Wall {
+                canvas.dash(edge.a, edge.b, ROOF_INK);
+            } else {
+                canvas.line(edge.a, edge.b, ROOF_INK, 1);
             }
         }
-        (*d).roof_end = (*d).obstacles.len() as i32;
+        canvas.end_roof_edges();
     }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(planes) {
-            {
-                let r: *mut Json = at(planes, i);
-                let o: *mut Json = roof_plan_owner(PlanRef::from_raw(plan()), PlanRef::from_raw(r))
-                    .as_ptr()
-                    .cast_mut();
-                if !here(r) || !object_visible(p, o, c"roof".as_ptr().cast_mut(), false) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                owner(d, o);
-                let pts: *mut Json = get(r, c"outline".as_ptr().cast_mut());
-                let q = points(pts);
-                if (*d).dc.is_null() {
-                    path(
-                        d,
-                        vertex_prefix(&q, count(pts)),
-                        true,
-                        ink,
-                        4294967295u32,
-                        1,
-                    );
-                } else {
-                    (*d).has_roof = true;
-                    if (*d).selected {
-                        segment(
-                            d,
-                            pt(r, c"baseA".as_ptr().cast_mut()),
-                            pt(r, c"baseB".as_ptr().cast_mut()),
-                            PALETTE.get().line,
-                            2,
-                        );
-                        let center: V = mul(
-                            add(
-                                pt(r, c"baseA".as_ptr().cast_mut()),
-                                pt(r, c"baseB".as_ptr().cast_mut()),
-                            ),
-                            0.5f64,
-                        );
-                        segment(
-                            d,
-                            center,
-                            add(
-                                center,
-                                mul(pt(r, c"up".as_ptr().cast_mut()), 14.0f64 / tool_zoom()),
-                            ),
-                            PALETTE.get().line,
-                            2,
-                        );
-                    }
-                }
+    let here = |item: &canvas::StoredRow<'_>| item.view().is(c"levelId", level.id());
+    for plane in plan.rows(c"roofPlanes").filter(here) {
+        let owner = plane.roof_owner();
+        if !owner.visible(c"roof") {
+            continue;
+        }
+        canvas.own(owner, None);
+        roof_plane_plan(canvas, plane.view());
+    }
+    for line in plan.rows(c"gableLines").filter(here) {
+        if !line.visible(c"roof-gable-lines") {
+            continue;
+        }
+        canvas.own(line, None);
+        let a = line.view().point(c"a");
+        let b = line.view().point(c"b");
+        let side = mul(perp(unit(line.view().direction())), 5.);
+        canvas.dash(a, b, ROOF_INK);
+        for pos in [a, b] {
+            canvas.line(sub(pos, side), add(pos, side), ROOF_INK, 1);
+        }
+    }
+    for (group, point) in [(c"skylights", c"center"), (c"dormers", c"at")] {
+        for opening in plan.rows(group).filter(here) {
+            if !opening.visible(c"roof") {
+                continue;
+            }
+            let item = opening.view();
+            let host = roof_above(
+                drawing,
+                level.id(),
+                item.point(point),
+                Some(item.text(c"planeId")),
+            );
+            canvas.own(opening, None);
+            if group == c"skylights" {
+                skylight_plan(canvas, item, host);
+            } else {
+                dormer_plan(canvas, drawing, item, host);
+            }
+        }
+    }
+}
 
-                let holes: *mut Json = if !get(r, c"childCuts".as_ptr().cast_mut()).is_null() {
-                    get(r, c"cutouts".as_ptr().cast_mut())
-                } else {
-                    roof_openings(r)
-                };
-                {
-                    let mut j: i32 = 0;
-                    while j < count(holes) {
-                        {
-                            let loop_: *mut Json = at(holes, j);
-                            let cut = points(loop_);
-                            path(
-                                d,
-                                vertex_prefix(&cut, count(loop_)),
-                                true,
-                                ink,
-                                4294967295u32,
-                                1,
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+fn roof_labels<'p>(canvas: &mut PlanCanvas<'p>, plan: StoredPlan<'p>, level: &CStr) {
+    let degrees = plan.view().settings().flag(c"roofPitchDegrees");
+    for plane in plan.rows(c"roofPlanes") {
+        let item = plane.view();
+        if !item.is(c"levelId", level) {
+            continue;
         }
-    }
-    let lines: *mut Json = get(p, c"gableLines".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < count(lines) {
-            {
-                let g: *mut Json = at(lines, i);
-                if !here(g) || !object_visible(p, g, c"roof-gable-lines".as_ptr().cast_mut(), false)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                owner(d, g);
-                let a: V = pt(g, c"a".as_ptr().cast_mut());
-                let b: V = pt(g, c"b".as_ptr().cast_mut());
-                let side: V = mul(perp(unit(vec(g))), 5.0f64);
-                dashed(d, a, b, ink);
-                segment(d, sub(a, side), add(a, side), ink, 1);
-                segment(d, sub(b, side), add(b, side), ink, 1);
-            }
-            i += 1;
+        let owner = plane.roof_owner();
+        if !owner.visible(c"roof") {
+            continue;
         }
-    }
-    let skies: *mut Json = get(p, c"skylights".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle5: while i < count(skies) {
-            {
-                let o: *mut Json = at(skies, i);
-                if !here(o) || !object_visible(p, o, c"roof".as_ptr().cast_mut(), false) {
-                    {
-                        i += 1;
-                        continue 'cycle5;
-                    }
-                }
-                let r: *mut Json = roof_at(
-                    p,
-                    level_id(),
-                    pt(o, c"center".as_ptr().cast_mut()),
-                    text(o, c"planeId".as_ptr().cast_mut()),
-                );
-                owner(d, o);
-                let outline = SkyOutline::read(PlanRef::from_raw(o), PlanRef::from_raw(r));
-                let hole: bool = flag(o, c"hole".as_ptr().cast_mut());
-                let col: u32 = if !r.is_null() { trim } else { err };
-                path(
-                    d,
-                    outline.points(),
-                    true,
-                    col,
-                    (if (hole as i32) != 0 {
-                        ((((245u8 as i32) | (((245u8 as u16) as i32) << 8)) as u32)
-                            | ((245u8 as u32) << 16))
-                    } else {
-                        ((((218u8 as i32) | (((235u8 as u16) as i32) << 8)) as u32)
-                            | ((248u8 as u32) << 16))
-                    }),
-                    1,
-                );
-                if !hole {
-                    for (a, b) in outline.crossbars() {
-                        segment(d, a, b, col, 1);
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    let dormers: *mut Json = get(p, c"dormers".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle6: while i < count(dormers) {
-            {
-                let o: *mut Json = at(dormers, i);
-                if !here(o) || !object_visible(p, o, c"roof".as_ptr().cast_mut(), false) {
-                    {
-                        i += 1;
-                        continue 'cycle6;
-                    }
-                }
-                owner(d, o);
-                let c: V = pt(o, c"at".as_ptr().cast_mut());
-                let mut q: [V; 4] = [V::default(); 4];
-                let r: *mut Json =
-                    roof_at(p, level_id(), c, text(o, c"planeId".as_ptr().cast_mut()));
-                let Some(data) = build_dormer(
-                    PlanRef::from_raw(p),
-                    PlanRef::from_raw(o),
-                    PlanRef::from_raw(r),
-                ) else {
-                    footprint(
-                        c,
-                        3.141592653589793f64 / 4.0f64,
-                        12.0f64,
-                        12.0f64,
-                        &raw mut q as *mut V,
-                    );
-                    path(d, &q, true, err, 4294967295u32, 2);
-                    {
-                        i += 1;
-                        continue 'cycle6;
-                    }
-                };
-                let u: V = pt(r, c"up".as_ptr().cast_mut());
-                let x: V = perp(u);
-                let width: f64 = fmax(12.0f64, number(o, c"width".as_ptr().cast_mut(), 66.0f64));
-                let angle: f64 = atan2(x.y, x.x);
-                let span: f64 = data.view().num(c"cheek");
-                let front: V = add(c, mul(u, 2.25f64));
-                footprint(front, angle, width, 4.5f64, &raw mut q as *mut V);
-                path(d, &q, true, wall, wall, 1);
-                {
-                    let mut k: i32 = -1i32;
-                    while k <= 1 {
-                        {
-                            footprint(
-                                add(
-                                    add(c, mul(x, (width - 4.5f64) * 0.5f64 * (k as f64))),
-                                    mul(u, span * 0.5f64),
-                                ),
-                                angle,
-                                4.5f64,
-                                span,
-                                &raw mut q as *mut V,
-                            );
-                            path(d, &q, true, wall, wall, 1);
-                        }
-                        k += 2;
-                    }
-                }
-                let ww: f64 = data.view().num(c"windowWidth");
-                if ww > 0.0f64 {
-                    footprint(front, angle, ww, 4.5f64, &raw mut q as *mut V);
-                    path(
-                        d,
-                        &q,
-                        true,
-                        trim,
-                        ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                            | ((255u8 as u32) << 16)),
-                        1,
-                    );
-                    segment(
-                        d,
-                        add(front, mul(x, ww * 0.5f64)),
-                        sub(front, mul(x, ww * 0.5f64)),
-                        trim,
-                        1,
-                    );
-                }
-            }
-            i += 1;
+        canvas.own(owner, Some(c"roof"));
+        let ring: Vec<_> = item.field(c"outline").children().map(PlanRef::xy).collect();
+        if let Some(arrow) = roof_arrow(item, &ring, degrees) {
+            pitch_arrow(canvas, &arrow, &ring, ROOF_INK);
         }
     }
 }
@@ -4887,13 +4887,9 @@ pub unsafe extern "C" fn draw_run_example(dc: *mut c_void, r: tagRECT, runs: *mu
         dc,
         ..Default::default()
     };
-    // SAFETY: use the original DC with the installed example viewport,
-    // then restore it after the last independent drawing command.
-    unsafe {
-        draw_example_walls(&mut draw, &walls);
-    }
     // SAFETY: this example owns the DC until the viewport guard drops.
     let mut canvas = unsafe { PlanCanvas::bind(&mut draw) };
+    draw_example_walls(&mut canvas, &walls);
     for run in &items {
         draw_run(&mut canvas, run, 0);
     }
@@ -5380,8 +5376,15 @@ unsafe fn linework(d: &mut Draw) {
                 lower_stairs(&mut canvas, lib, drawing, level_index, faces);
             }
             b"roofPlanes" => {
-                // SAFETY: roof outlines belong to this floor and pass.
-                unsafe { roof_plan(d, rows.as_ptr().cast_mut()) };
+                // SAFETY: this pass owns its output. Every roof and
+                // linked dormer remains live through hit consumption.
+                let (mut canvas, stored) =
+                    unsafe { (PlanCanvas::bind(d), StoredPlan::active(drawing)) };
+                roof_plan(
+                    &mut canvas,
+                    stored,
+                    drawing.field(c"levels").at(level_index),
+                );
                 continue;
             }
             b"mepRuns" => {
@@ -9942,36 +9945,12 @@ unsafe fn draw_all(d: *mut Draw) {
         }
     }
     living_caption(d);
-    if ((*d).has_roof as i32) != 0 && !(*d).dc.is_null() {
-        let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            'cycle9: while i < count(planes) {
-                {
-                    let r: *mut Json = at(planes, i);
-                    let o: *mut Json =
-                        roof_plan_owner(PlanRef::from_raw(plan()), PlanRef::from_raw(r))
-                            .as_ptr()
-                            .cast_mut();
-                    if !here(r) || !object_visible(p, o, c"roof".as_ptr().cast_mut(), false) {
-                        {
-                            i += 1;
-                            continue 'cycle9;
-                        }
-                    }
-                    owner_layer(d, o, Some(c"roof"));
-                    let item = PlanRef::from_raw(r);
-                    let ring: Vec<_> = item.field(c"outline").children().map(PlanRef::xy).collect();
-                    let degrees = PlanRef::from_raw(plan())
-                        .settings()
-                        .flag(c"roofPitchDegrees");
-                    if let Some(arrow) = roof_arrow(item, &ring, degrees) {
-                        pitch_arrow(d, &arrow, &ring, 0x785b4d);
-                    }
-                }
-                i += 1;
-            }
-        }
+
+    if (*d).has_roof && !(*d).dc.is_null() {
+        // SAFETY: use only persistent rows while this draw holds the DC.
+        let stored = unsafe { StoredPlan::active(PlanRef::from_raw(p)) };
+        let level = stored.view().field(c"levels").at(app().level.get()).id();
+        roof_labels(&mut unsafe { PlanCanvas::bind(&mut *d) }, stored, level);
     }
     framing_plan(d);
     (*d).collect = false;
