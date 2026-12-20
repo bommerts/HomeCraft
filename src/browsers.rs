@@ -5003,7 +5003,11 @@ unsafe fn property_apply(b: *mut Browser) {
         unsafe { changed(ok) };
         ok
     } else {
-        let ok = unsafe { floor_settings(plan(), app().level.get(), changes.as_mut_ptr()) };
+        let ok = apply_floor_settings(
+            unsafe { PlanEdit::from_raw(plan()) },
+            app().level.get(),
+            changes.view(),
+        );
         if ok {
             unsafe { changed(true) };
         }

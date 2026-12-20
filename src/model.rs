@@ -1679,12 +1679,12 @@ pub unsafe extern "C" fn layer_style_revision(d: *mut Document) -> u64 {
     drawing_fields(d, false)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn saved_walls(d: *mut Document) -> *mut Json {
-    let Some(step) = d.as_ref().and_then(Document::current_step) else {
-        return null_mut();
-    };
-    field_list(&step.data)
+/// # Safety
+/// Read the current document while its history still owns its field list.
+pub(crate) unsafe fn previous_walls(doc: &Document) -> Option<json::Owned> {
+    let step = doc.current_step()?;
+    // SAFETY: the only data escaping the borrow is a newly decoded array.
+    unsafe { field_list(&step.data) }
         .iter()
         .find_map(|f| {
             f.text()
@@ -1692,6 +1692,15 @@ pub unsafe extern "C" fn saved_walls(d: *mut Document) -> *mut Json {
                 .filter(|value| !value.is_empty())
         })
         .and_then(json::Owned::from_bytes)
+}
+
+/// # Safety
+/// The document must be null or readable with a live undo history.
+/// The caller owns the returned array.
+#[no_mangle]
+pub unsafe extern "C" fn saved_walls(d: *mut Document) -> *mut Json {
+    unsafe { d.as_ref() }
+        .and_then(|doc| unsafe { previous_walls(doc) })
         .map_or(null_mut(), json::Owned::into_raw)
 }
 

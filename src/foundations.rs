@@ -623,10 +623,18 @@ pub(crate) fn building_footprints(library: PlanRef<'_>, plan: PlanRef<'_>) -> Ve
         return Vec::new();
     }
     let faces = DetectedFaces::new(plan, level.id());
+    level_boundaries(library, plan, &faces)
+}
+
+pub(crate) fn level_boundaries(
+    library: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    faces: &DetectedFaces,
+) -> Vec<Vec<V>> {
     if faces.limited() {
         return Vec::new();
     }
-    building_loops(&boundary_edges(library, plan, FaceView::detected(&faces)))
+    building_loops(&boundary_edges(library, plan, FaceView::detected(faces)))
 }
 
 /// # Safety

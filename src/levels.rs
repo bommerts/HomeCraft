@@ -337,319 +337,259 @@ pub unsafe extern "C" fn derive_walls(
 }
 
 fn wall_peak(w: PlanRef<'_>) -> f64 {
-    return fmax(w.num(c"height"), w.num(c"heightB"));
+    w.num(c"height").max(w.num(c"heightB"))
 }
 
-// Compare only raised walls, using the last saved undo step as the baseline.
-// A tall wall outside the upper footprint is allowed to continue past it.
+#[derive(Debug, PartialEq)]
+struct FloorRaise {
+    index: i32,
+    top: f64,
+    hits: i32,
+}
 
+fn full_wall(wall: PlanRef<'_>) -> bool {
+    !matches!(
+        wall.text(c"kind").to_bytes(),
+        b"divider" | b"deck-railing" | b"railing" | b"slab-footing"
+    )
+}
+
+/// Only raised walls below an upper footprint count. Delay decoding the
+/// undo snapshot and finding rooms until a candidate actually needs them.
+fn find_floor_raise(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    saved: impl Fn() -> Option<json::Owned>,
+) -> Option<FloorRaise> {
+    let levels = drawing.field(c"levels");
+    let walls = drawing.field(c"walls");
+    let mut original = None;
+    for index in 0..levels.count() - 1 {
+        let level = levels.at(index);
+        let above = levels.at(index + 1);
+        if !level.is(c"kind", c"floor") || !above.is(c"kind", c"floor") {
+            continue;
+        }
+        let mut footprint = None;
+        let mut result = FloorRaise {
+            index,
+            top: 0.,
+            hits: 0,
+        };
+        for (j, wall) in walls.children().enumerate() {
+            let peak = wall_peak(wall);
+            if !wall.is(c"levelId", level.id())
+                || peak <= level.num(c"height") + 0.5
+                || !full_wall(wall)
+            {
+                continue;
+            }
+            if original.is_none() {
+                original = Some(saved()?)
+            }
+            let old = original.as_ref()?.view();
+            let mut before = old.at(j as i32);
+            if !before.is(c"id", wall.id()) {
+                before = old.find_id(wall.id())
+            }
+            if before.is_null() || peak <= wall_peak(before) + 0.01 {
+                continue;
+            }
+            let (rooms, rings) = footprint.get_or_insert_with(|| {
+                let rooms = DetectedFaces::new(drawing, above.id());
+                let rings = level_boundaries(library, drawing, &rooms);
+                (rooms, rings)
+            });
+            let mid = mul(add(wall.point(c"a"), wall.point(c"b")), 0.5);
+            if rooms.room_at(mid).is_some()
+                || rings
+                    .iter()
+                    .any(|ring| touches_ring(ring.iter().copied(), mid))
+            {
+                result.top = result.top.max(peak);
+                result.hits += 1;
+            }
+        }
+        if result.hits > 0 {
+            return Some(result);
+        }
+    }
+    None
+}
+
+/// # Safety
+/// The current plan, undo history and scene library must be readable.
+unsafe fn floor_raise(doc: &Document) -> Option<FloorRaise> {
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(doc.plan),
+        )
+    };
+    find_floor_raise(library, drawing, || unsafe { previous_walls(doc) })
+}
+
+/// # Safety
+/// The input document must be null or live with an initialized history.
+/// Each non-null output must be writable after the document has been read.
 #[no_mangle]
 pub unsafe extern "C" fn raised_floor(d: *mut Document, top: *mut f64, hits: *mut i32) -> i32 {
-    let p: *mut Json = (*d).plan;
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let mut original: *mut Json = null_mut::<Json>();
-    (*top) = 0.0f64;
-    (*hits) = 0;
-    let mut result: i32 = -1i32;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i + 1 < count(levels) {
-            {
-                let floor0: *mut Json = at(levels, i);
-                let above: *mut Json = at(levels, i + 1);
-                if !is(
-                    floor0,
-                    c"kind".as_ptr().cast_mut(),
-                    c"floor".as_ptr().cast_mut(),
-                ) || !is(
-                    above,
-                    c"kind".as_ptr().cast_mut(),
-                    c"floor".as_ptr().cast_mut(),
-                ) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut rooms: Faces = Faces::default();
-                let mut outlines: *mut Json = null_mut::<Json>();
-                let mut ready: bool = false;
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(walls) {
-                        {
-                            let w: *mut Json = at(walls, j);
-                            if (!is(w, c"levelId".as_ptr().cast_mut(), id(floor0))
-                                || wall_peak(PlanRef::from_raw(w))
-                                    <= num(floor0, c"height".as_ptr().cast_mut()) + 0.5f64
-                                || (is(
-                                    w,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"divider".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                || (is(
-                                    w,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"deck-railing".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                || (is(
-                                    w,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"railing".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                || (is(
-                                    w,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"slab-footing".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0)
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if original.is_null() {
-                                original = saved_walls(d);
-                                if original.is_null() {
-                                    return -1i32;
-                                }
-                            }
-                            let mut before: *mut Json = at(original, j);
-                            if !is(before, c"id".as_ptr().cast_mut(), id(w)) {
-                                before = find_id(original, id(w));
-                            }
-                            if before.is_null()
-                                || wall_peak(PlanRef::from_raw(w))
-                                    <= wall_peak(PlanRef::from_raw(before)) + 0.01f64
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if !ready {
-                                rooms = detect(p, id(above));
-                                outlines = level_footprints(p, &raw mut rooms);
-                                ready = true;
-                            }
-                            let mid: V = mul(
-                                add(
-                                    pt(w, c"a".as_ptr().cast_mut()),
-                                    pt(w, c"b".as_ptr().cast_mut()),
-                                ),
-                                0.5f64,
-                            );
-                            let mut over: bool = room_at(&raw mut rooms, mid) >= 0;
-                            {
-                                let mut k: i32 = 0;
-                                'cycle3: while k < count(outlines) {
-                                    if in_outline(at(outlines, k), mid) {
-                                        over = true;
-                                        break 'cycle3;
-                                    }
-                                    k += 1;
-                                }
-                            }
-                            if over {
-                                (*top) = fmax(*top, wall_peak(PlanRef::from_raw(w)));
-                                *hits += 1;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                free_faces(&raw mut rooms);
-                drop(outlines);
-                if (*hits) != 0 {
-                    result = i;
-                    break 'cycle1;
-                }
-            }
-            i += 1;
-        }
+    let change = unsafe { d.as_ref() }.and_then(|doc| unsafe { floor_raise(doc) });
+    if !top.is_null() {
+        unsafe { top.write(change.as_ref().map_or(0., |c| c.top)) }
     }
-    drop(original);
-    return result;
+    if !hits.is_null() {
+        unsafe { hits.write(change.as_ref().map_or(0, |c| c.hits)) }
+    }
+    change.map_or(-1, |c| c.index)
 }
 
-fn follows_height(w: PlanRef<'_>, l: PlanRef<'_>) -> bool {
-    let old: f64 = l.num(c"height");
-    return (w.is(c"levelId", l.id())
-        && fabs(w.num(c"height") - old) < 1e-06f64
-        && fabs(w.number(c"heightB", old) - old) < 1e-06f64
-        && !w.is(c"kind", c"railing")
-        && !w.is(c"kind", c"slab-footing")
-        && !w.is(c"kind", c"divider")
-        && !w.is(c"kind", c"deck-railing"));
+fn follows_height(w: PlanRef<'_>, floor: PlanRef<'_>) -> bool {
+    let old = floor.num(c"height");
+    w.is(c"levelId", floor.id())
+        && (w.num(c"height") - old).abs() < 1e-6
+        && (w.number(c"heightB", old) - old).abs() < 1e-6
+        && full_wall(w)
 }
 
-unsafe fn height_fits(p: *mut Json, l: *mut Json, h: f64) -> bool {
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, h as f64) <= 0) || h < 1.0f64 || h > 12000.0f64) {
+fn height_fits(plan: PlanRef<'_>, level: PlanRef<'_>, height: f64) -> bool {
+    if !(1.0..=12000.).contains(&height) {
         return false;
     }
-    if h >= num(l, c"height".as_ptr().cast_mut()) {
+    if height >= level.num(c"height") {
         return true;
     }
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(ops) {
-            {
-                let o: *mut Json = at(ops, i);
-                if num(o, c"sill".as_ptr().cast_mut()) + num(o, c"height".as_ptr().cast_mut())
-                    > h + 0.001f64
-                    && (follows_height(PlanRef::from_raw(host(p, o)), PlanRef::from_raw(l)) as i32)
-                        != 0
-                {
-                    return false;
-                }
-            }
-            i += 1;
-        }
-    }
-    return true;
+    let walls = plan.field(c"walls");
+    !plan.field(c"openings").children().any(|o| {
+        o.num(c"sill") + o.num(c"height") > height + 0.001
+            && follows_height(walls.find_id(o.text(c"wallId")), level)
+    })
 }
 
-unsafe fn change_height(p: *mut Json, l: *mut Json, mut h: f64) {
-    if fabs(h - num(l, c"height".as_ptr().cast_mut())) < 1e-07f64 {
+fn change_height(mut plan: PlanEdit<'_>, index: i32, h: f64) {
+    let (mut walls, levels) = plan.field_with(c"walls", c"levels");
+    let level = levels.at(index);
+    if (h - level.num(c"height")).abs() < 1e-7 {
         return;
     }
-    h = round(h * 1000.0f64) / 1000.0f64;
-    if h == num(l, c"height".as_ptr().cast_mut()) {
+    let h = (h * 1000.).round() / 1000.;
+    if h == level.num(c"height") {
         return;
     }
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !follows_height(PlanRef::from_raw(w), PlanRef::from_raw(l)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                setnum(w, c"height".as_ptr().cast_mut(), h);
-                if !get(w, c"heightB".as_ptr().cast_mut()).is_null() {
-                    setnum(w, c"heightB".as_ptr().cast_mut(), h);
-                }
-            }
-            i += 1;
+    for i in 0..walls.view().count() {
+        let mut wall = walls.at(i);
+        if !follows_height(wall.view(), level) {
+            continue;
+        }
+        wall.set_number(c"height", h);
+        if wall.view().has(c"heightB") {
+            wall.set_number(c"heightB", h)
         }
     }
-    setnum(l, c"height".as_ptr().cast_mut(), h);
+    plan.field(c"levels").at(index).set_number(c"height", h);
 }
 
+/// Resolve both heights and check every affected opening before changing
+/// either floor. This also permits native options borrowed from the plan.
+struct FloorSettings {
+    index: i32,
+    name: Option<std::ffi::CString>,
+    thickness: f64,
+    height: f64,
+    below: Option<f64>,
+}
+
+impl FloorSettings {
+    fn read(drawing: PlanRef<'_>, index: i32, options: PlanRef<'_>) -> Option<Self> {
+        let levels = drawing.field(c"levels");
+        let floor = levels.at(index);
+        if floor.is_null() {
+            return None;
+        }
+        let below = levels.at(index.checked_sub(1)?);
+        let thickness = options.number(c"floorThickness", floor.num(c"floorThickness"));
+        let mut height = options.number(c"height", floor.num(c"height"));
+        let mut elevation = options.number(c"elevation", floor.num(c"elevation"));
+        if !(thickness + elevation).is_finite() || !(0.0..=1200.).contains(&thickness) {
+            return None;
+        }
+        let changed = options.has(c"_below") || (elevation - floor.num(c"elevation")).abs() > 1e-5;
+        let living = floor.is(c"kind", c"floor");
+        let adjacent = living && below.is(c"kind", c"floor");
+        let under = if changed {
+            if !adjacent {
+                return None;
+            }
+            let h = options.number(c"_below", elevation - below.num(c"elevation") - thickness);
+            if h < 24. || !height_fits(drawing, below, h) {
+                return None;
+            }
+            h
+        } else {
+            below.num(c"height")
+        };
+        if adjacent {
+            elevation = below.num(c"elevation") + under + thickness
+        }
+        if options.has(c"_ceiling") {
+            height = options.num(c"_ceiling") - elevation
+        }
+        if !height_fits(drawing, floor, height)
+            || (height < 24. && living && height != floor.num(c"height"))
+        {
+            return None;
+        }
+        let bytes = options.text(c"name").to_bytes();
+        let visible = |b: &u8| !matches!(b, b' ' | b'\n' | b'\r' | b'\t');
+        let name = bytes.iter().position(visible).and_then(|first| {
+            let last = bytes.iter().rposition(visible)?;
+            std::ffi::CString::new(&bytes[first..=last]).ok()
+        });
+        Some(Self {
+            index,
+            name,
+            thickness,
+            height,
+            below: changed.then_some(under),
+        })
+    }
+
+    fn apply(self, mut plan: PlanEdit<'_>) {
+        if let Some(under) = self.below {
+            change_height(plan.reborrow(), self.index - 1, under)
+        }
+        change_height(plan.reborrow(), self.index, self.height);
+        let mut levels = plan.field(c"levels");
+        let mut level = levels.at(self.index);
+        level.set_number(c"floorThickness", self.thickness);
+        if let Some(name) = self.name {
+            level.set_text(c"name", &name)
+        }
+        stack_levels(&mut levels);
+    }
+}
+
+pub(crate) fn apply_floor_settings(plan: PlanEdit<'_>, index: i32, options: PlanRef<'_>) -> bool {
+    let Some(edit) = FloorSettings::read(plan.view(), index, options) else {
+        return false;
+    };
+    edit.apply(plan);
+    true
+}
+
+/// # Safety
+/// The plan must be exclusively editable. Options must be readable during
+/// validation and may be part of the plan. Null inputs are accepted.
 #[no_mangle]
 pub unsafe extern "C" fn floor_settings(p: *mut Json, index: i32, options: *mut Json) -> bool {
-    let a: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let l: *mut Json = at(a, index);
-    let below: *mut Json = at(a, index - 1);
-    if l.is_null() {
+    // SAFETY: read any aliased inputs first, then edit using owned values.
+    let Some(edit) =
+        (unsafe { FloorSettings::read(PlanRef::from_raw(p), index, PlanRef::from_raw(options)) })
+    else {
         return false;
-    }
-    let thickness: f64 = number(
-        options,
-        c"floorThickness".as_ptr().cast_mut(),
-        num(l, c"floorThickness".as_ptr().cast_mut()),
-    );
-    let mut h: f64 = number(
-        options,
-        c"height".as_ptr().cast_mut(),
-        num(l, c"height".as_ptr().cast_mut()),
-    );
-    let mut elev: f64 = number(
-        options,
-        c"elevation".as_ptr().cast_mut(),
-        num(l, c"elevation".as_ptr().cast_mut()),
-    );
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, (thickness + elev) as f64) <= 0)
-        || thickness < 0.0f64
-        || thickness > 1200.0f64)
-    {
-        return false;
-    }
-    let explicit_floor: bool = fabs(elev - num(l, c"elevation".as_ptr().cast_mut())) > 1e-05f64;
-    let below_changed: bool =
-        !get(options, c"_below".as_ptr().cast_mut()).is_null() || (explicit_floor as i32) != 0;
-    let mut under: f64 = num(below, c"height".as_ptr().cast_mut());
-    if below_changed {
-        if !is(l, c"kind".as_ptr().cast_mut(), c"floor".as_ptr().cast_mut())
-            || !is(
-                below,
-                c"kind".as_ptr().cast_mut(),
-                c"floor".as_ptr().cast_mut(),
-            )
-        {
-            return false;
-        }
-        under = number(
-            options,
-            c"_below".as_ptr().cast_mut(),
-            elev - num(below, c"elevation".as_ptr().cast_mut()) - thickness,
-        );
-        if under < 24.0f64 || !height_fits(p, below, under) {
-            return false;
-        }
-    }
-    if (is(l, c"kind".as_ptr().cast_mut(), c"floor".as_ptr().cast_mut()) as i32) != 0
-        && (is(
-            below,
-            c"kind".as_ptr().cast_mut(),
-            c"floor".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        elev = num(below, c"elevation".as_ptr().cast_mut()) + under + thickness;
-    }
-    if !get(options, c"_ceiling".as_ptr().cast_mut()).is_null() {
-        h = num(options, c"_ceiling".as_ptr().cast_mut()) - elev;
-    }
-    if (!height_fits(p, l, h)
-        || (h < 24.0f64
-            && (is(l, c"kind".as_ptr().cast_mut(), c"floor".as_ptr().cast_mut()) as i32) != 0
-            && h != num(l, c"height".as_ptr().cast_mut())))
-    {
-        return false;
-    }
-    if below_changed {
-        change_height(p, below, under);
-    }
-    change_height(p, l, h);
-    setnum(l, c"floorThickness".as_ptr().cast_mut(), thickness);
-    let mut name: *mut i8 = text(options, c"name".as_ptr().cast_mut());
-    {
-        let place = &raw mut name;
-        *place = (*place).offset(strspn(name, c" \n\r\t".as_ptr().cast_mut()) as isize);
-        *place
     };
-    if (*name) != 0 {
-        let mut n: usize = strlen(name);
-        let clean: *mut i8 = (resize(null_mut::<c_void>(), n + 1usize) as *mut i8);
-        memcpy(clean as *mut c_void, name as *mut c_void, n + 1usize);
-        while n != 0
-            && !strchr(
-                c" \n\r\t".as_ptr().cast_mut(),
-                *clean.offset((n - 1usize) as isize) as i32,
-            )
-            .is_null()
-        {
-            (*clean.offset({
-                n -= 1;
-                n
-            } as isize)) = 0 as i8;
-        }
-        setstr(l, c"name".as_ptr().cast_mut(), clean);
-        free(clean as *mut c_void);
-    }
-    restack(p);
-    return true;
+    edit.apply(unsafe { PlanEdit::from_raw(p) });
+    true
 }
 
 #[repr(C)]
@@ -761,7 +701,7 @@ unsafe extern "C" fn floor_edits(h: *mut c_void, edits: *mut Json, context: *mut
             (*(*e).ui).validation_error = wide_ptr!(
                 "Check the elevation and floor structure against the ceiling height below."
             );
-        } else if !height_fits(plan(), below, under) {
+        } else if !height_fits(PlanRef::from_raw(plan()), PlanRef::from_raw(below), under) {
             (*(*e).ui).validation_error =
                 wide_ptr!("The ceiling below would cut through a door or window.");
         }
@@ -784,7 +724,7 @@ unsafe extern "C" fn floor_edits(h: *mut c_void, edits: *mut Json, context: *mut
     {
         (*(*e).ui).validation_error =
             wide_ptr!("Choose a ceiling elevation within the allowed height above this floor.");
-    } else if !height_fits(plan(), l, height) {
+    } else if !height_fits(PlanRef::from_raw(plan()), PlanRef::from_raw(l), height) {
         (*(*e).ui).validation_error = wide_ptr!("The ceiling would cut through a door or window.");
     }
     if !(*(*e).ui).validation_error.is_null() {
@@ -1391,5 +1331,58 @@ pub unsafe extern "C" fn level_command(cmd: i32) -> bool {
                 return false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::*;
+    fn drawing() -> json::Owned {
+        json::Owned::from_bytes(br#"{"levels":[{"id":"L","name":"Lower","kind":"floor","height":96,"elevation":0},{"id":"U","name":"Upper","kind":"floor","height":108,"floorThickness":12,"elevation":108}],"walls":[{"id":"a","levelId":"L","height":96,"heightB":96},{"id":"b","levelId":"U","height":108},{"id":"c","levelId":"L","height":96,"heightB":125},{"id":"d","levelId":"L","height":96,"kind":"railing"}],"openings":[{"wallId":"a","sill":30,"height":54},{"wallId":"b","sill":0,"height":80}]}"#).unwrap()
+    }
+
+    #[test]
+    fn validate_both_floors_before_applying_any_changes() {
+        let mut d = drawing();
+        let before = d.view().stamp(0);
+        for (i, opts) in [
+            (i32::MIN, r#"{}"#),
+            (i32::MAX, "{}"),
+            (-1, "{}"),
+            (2, "{}"),
+            (0, r#"{"_below":88}"#),
+            (1, r#"{"_below":83,"height":112}"#),
+            (1, r#"{"_below":105,"height":79,"name":"new"}"#),
+            (1, r#"{"floorThickness":1201}"#),
+        ] {
+            let options = json::Owned::from_bytes(opts.as_bytes()).unwrap();
+            assert!(!apply_floor_settings(d.edit(), i, options.view()));
+            assert_eq!(d.view().stamp(0), before);
+        }
+        let opts = json::Owned::from_bytes(
+            br#"{"name":"  Room 2\t","_below":91.2356,"_ceiling":204,"floorThickness":12}"#,
+        )
+        .unwrap();
+        assert!(apply_floor_settings(d.edit(), 1, opts.view()));
+        let levels = d.view().field(c"levels");
+        assert_eq!(levels.at(0).num(c"height"), 91.236);
+        assert!((levels.at(1).num(c"elevation") - 103.236).abs() < 1e-6);
+        assert_eq!(levels.at(1).num(c"height"), 100.764);
+        assert_eq!(levels.at(1).text(c"name"), c"Room 2");
+        let walls = d.view().field(c"walls");
+        assert_eq!(walls.at(0).num(c"heightB"), 91.236);
+        assert_eq!(walls.at(1).num(c"height"), 100.764);
+        assert_eq!(walls.at(2).num(c"heightB"), 125.);
+        assert_eq!(walls.at(3).num(c"height"), 96.);
+    }
+
+    #[test]
+    fn no_raised_wall_needs_no_history_or_room_graph() {
+        let mut d = drawing();
+        d.edit().field(c"walls").at(2).set_number(c"heightB", 96.5);
+        assert!(
+            find_floor_raise(PlanRef::empty(), d.view(), || panic!("unexpected snapshot"))
+                .is_none()
+        );
     }
 }
