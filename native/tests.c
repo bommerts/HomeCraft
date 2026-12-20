@@ -8578,6 +8578,42 @@ static void test_rendering(void) {
     release_doc(&app.doc);
     app.view = PLAN_VIEW;
 }
+static void test_table_writer(void) {
+    FILE *f = tmpfile();
+    CHECK(f);
+    TableWriter t;
+    const char *headers[] = {"Item", "Amount"};
+    int widths[] = {100, 96};
+    start_table(&t, f, "xls", "Room: /* West */", COUNT(headers), headers, widths);
+    CHECK(!t.failed && t.row == 1 && !t.column && t.count == 2 && t.file == f && t.excel);
+    table_heading(&t, "A & B");
+    CHECK(t.row == 2);
+    table_text(&t, "=1<2");
+    table_number(&t, 42.5, true, "=40+2.5");
+    table_end_row(&t);
+    table_text(&t, NULL);
+    CHECK(t.row == 3 && t.column == 1 && end_table(&t, "A < B") && t.row == 4);
+    rewind(f);
+    char bytes[4096] = {0};
+    CHECK(fread(bytes, 1, sizeof bytes - 1, f) > 200);
+    CHECK(strstr(bytes, "ss:Name=\"Room West\"") && strstr(bytes, "ss:Width=\"75\""));
+    CHECK(strstr(bytes, "A &amp; B") && strstr(bytes, "=1&lt;2") && strstr(bytes, "A &lt; B"));
+    CHECK(strstr(bytes, "ss:Formula=\"=40+2.5\"") && strstr(bytes, "</Workbook>"));
+    CHECK(fseek(f, 0, SEEK_END) == 0);
+    start_table(&t, f, "csv", NULL, 1, headers, NULL);
+    table_text(&t, "first");
+    table_text(&t, "extra");
+    CHECK(t.failed && !end_table(&t, NULL));
+    start_table(&t, f, "txt", NULL, 1, headers, NULL);
+    table_number(&t, HUGE_VAL, false, NULL);
+    CHECK(t.failed && !end_table(&t, NULL));
+    start_table(&t, f, "csv", "Empty", 0, NULL, NULL);
+    CHECK(t.failed && !end_table(&t, NULL));
+    start_table(&t, NULL, "csv", "Missing", 1, headers, NULL);
+    CHECK(t.failed && !end_table(&t, NULL));
+    CHECK(fclose(f) == 0);
+}
+
 static void test_materials_lists(void) {
     Json *saved = app.prefs;
     app.prefs = node(OBJECT);
@@ -26886,6 +26922,7 @@ static void desktop_tests(Json *lib) {
     test_stereo();
     test_sunlight();
     test_rendering();
+    test_table_writer();
     test_materials_lists();
     test_schedule_tables();
     test_plan_schedules();

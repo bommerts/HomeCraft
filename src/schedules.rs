@@ -842,35 +842,39 @@ pub unsafe extern "C" fn report_tsv(t: *mut Json) -> *mut i8 {
     })
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn schedule_csv(f: *mut c_void, table: *mut Json) -> bool {
-    let table = PlanRef::from_raw(table);
+fn write_schedule(out: &mut impl std::io::Write, table: PlanRef<'_>) -> std::io::Result<()> {
     let cols = table.field(c"columns");
     let n = cols.count();
-    if f.is_null() || table.flag(c"limited") || n == 0 || n > MAX_COLUMNS {
-        return false;
+    if table.flag(c"limited") || !(1..=MAX_COLUMNS).contains(&n) {
+        return Err(std::io::ErrorKind::InvalidData.into());
     }
-    let mut names: Vec<*mut i8> = cols
+    let headers: Vec<_> = cols
         .children()
-        .map(|c| c.text(c"label").as_ptr().cast_mut())
+        .map(|c| TableColumn {
+            label: c.text(c"label"),
+            width: None,
+        })
         .collect();
-    let mut t = TableWriter::default();
-    start_table(
-        &raw mut t,
-        f,
-        c"csv".as_ptr().cast_mut(),
-        table.text(c"title").as_ptr().cast_mut(),
-        n,
-        names.as_mut_ptr(),
-        null_mut(),
-    );
+    let mut writer = Table::start(out, c"csv", table.text(c"title"), &headers)?;
     for row in table_lines(table) {
         for j in 0..n {
-            table_text(&raw mut t, row.at(j).as_text().as_ptr().cast_mut());
+            writer.text(row.at(j).as_text())?
         }
-        table_end_row(&raw mut t);
+        writer.end_row()?;
     }
-    end_table(&raw mut t, null_mut())
+    writer.finish(c"")
+}
+
+/// # Safety
+/// Lend an immutable schedule and a writable stream for this call.
+#[no_mangle]
+pub unsafe extern "C" fn schedule_csv(f: *mut c_void, table: *mut Json) -> bool {
+    let table = unsafe { PlanRef::from_raw(table) };
+    (unsafe {
+        NativeOutput::with(f, |mut out| {
+            write_schedule(&mut out, table).is_ok() && out.ok()
+        })
+    }) == Some(true)
 }
 
 fn cell_count(t: PlanRef<'_>) -> i32 {
@@ -2287,9 +2291,7 @@ unsafe fn export_schedule(h: *mut c_void, table: *mut Json) {
         return;
     };
     let ok = StagedFile::create(&path).is_some_and(|file| {
-        // SAFETY: the file and snapshot both outlive this synchronous write.
-        let written = unsafe { schedule_csv(file.stream(), snapshot.as_ptr().cast_mut()) };
-        file.finish(written)
+        file.write_with(|mut out| write_schedule(&mut out, snapshot.view()).is_ok())
     });
     if !ok {
         unsafe {

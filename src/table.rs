@@ -1,277 +1,408 @@
 use crate::*;
-/* Shared by schedules and material lists. Stream to the staged save file.
-Only formulas assembled by the program are ever written as formulas. */
+use std::ffi::CStr;
+use std::io::{self, Write};
 
-unsafe fn escaped(file: *mut c_void, mut s: *mut i8) {
-    while (*s) != 0 {
-        {
-            if (*s as i32) == 38 {
-                fputs(c"&amp;".as_ptr().cast_mut(), file);
-            } else if (*s as i32) == 60 {
-                fputs(c"&lt;".as_ptr().cast_mut(), file);
-            } else if (*s as i32) == 62 {
-                fputs(c"&gt;".as_ptr().cast_mut(), file);
-            } else if (*s as i32) == 34 {
-                fputs(c"&quot;".as_ptr().cast_mut(), file);
-            } else if (*s as i32) == 39 {
-                fputs(c"&#39;".as_ptr().cast_mut(), file);
-            } else if ((*s as u8) as i32) > 31
-                || (*s as i32) == 10
-                || (*s as i32) == 13
-                || (*s as i32) == 9
-            {
-                fputc(*s as i32, file);
-            }
-        }
-        s = s.add(1);
-    }
-}
-
-unsafe fn sheet_title(file: *mut c_void, title: *mut i8) {
-    let mut name: [i8; 128] = [0; 128];
-    let mut n: i32 = 0;
-    let mut chars: i32 = 0;
-    let mut space: bool = false;
-    let mut s: *mut u8 = title as *mut u8;
-    'cycle1: while ((*s as i32) != 0 && chars < 31) {
-        if ((*s as i32) <= 32 || !strchr(c"[]:*?/\\'".as_ptr().cast_mut(), *s as i32).is_null()) {
-            space = n > 0;
-            s = s.add(1);
-            {
-                continue 'cycle1;
-            }
-        }
-        let bytes: i32 = (if ((*s as i32) < 128) {
-            1
-        } else {
-            (if ((*s as i32) < 224) {
-                2
-            } else {
-                (if ((*s as i32) < 240) { 3 } else { 4 })
-            })
-        });
-        let used: i32 = if bytes == 4 { 2 } else { 1 };
-        if chars + (space as i32) + used > 31 {
-            break 'cycle1;
-        }
-        let mut k: i32 = 1;
-        while (k < bytes && ((*s.offset(k as isize) as i32) & 192) == 128) {
-            k += 1;
-        }
-        if k < bytes {
-            s = s.add(1);
-            {
-                continue 'cycle1;
-            }
-        }
-        if space {
-            name[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = 32 as i8;
-            chars += 1;
-            space = false;
-        }
-        memcpy(
-            (&raw mut name as *mut i8).offset(n as isize) as *mut c_void,
-            s as *mut c_void,
-            bytes as usize,
-        );
-        n += bytes;
-        {
-            let place = &raw mut s;
-            *place = (*place).offset(bytes as isize);
-            *place
+/// Write runs between markup or control bytes directly to the destination.
+/// A truncated or invalid UTF-8 label keeps its original bytes.
+fn escaped(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    let mut start = 0;
+    for (i, &byte) in bytes.iter().enumerate() {
+        let escape: &[u8] = match byte {
+            b'&' => b"&amp;",
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
+            b'"' => b"&quot;",
+            b'\'' => b"&#39;",
+            b'\n' | b'\r' | b'\t' | 32..=255 => continue,
+            _ => b"",
         };
-        chars += used;
+        out.write_all(&bytes[start..i])?;
+        out.write_all(escape)?;
+        start = i + 1;
     }
-    name[n as usize] = 0 as i8;
-    escaped(
-        file,
-        if n != 0 {
-            (&raw mut name as *mut i8)
-        } else {
-            c"Sheet1".as_ptr().cast_mut()
-        },
-    );
+    out.write_all(&bytes[start..])
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn table_heading(t: *mut TableWriter, title: *mut i8) {
-    if (*t).column != 0 || (!(*t).html && !(*t).excel) {
-        return;
-    }
-    if (*t).excel {
-        fprintf(
-            (*t).file,
-            c"<Row><Cell ss:StyleID=\"Group\" ss:MergeAcross=\"%d\"><Data ss:Type=\"String\">"
-                .as_ptr()
-                .cast_mut(),
-            (*t).count - 1,
-        );
-    } else {
-        fprintf(
-            (*t).file,
-            c"<tr><th colspan=\"%d\">".as_ptr().cast_mut(),
-            (*t).count,
-        );
-    }
-    escaped((*t).file, title);
-    fputs(
-        (if ((*t).excel as i32) != 0 {
-            c"</Data></Cell></Row>\r\n".as_ptr().cast_mut()
-        } else {
-            c"</th></tr>\r\n".as_ptr().cast_mut()
-        }),
-        (*t).file,
-    );
-    (*t).row += 1;
-}
-
-unsafe fn cell(t: *mut TableWriter, s: *mut i8, number0: bool, money: bool, formula: *mut i8) {
-    let f: *mut c_void = (*t).file;
-    if (*t).column >= (*t).count {
-        (*t).failed = true;
-        return;
-    }
-    if (*t).excel {
-        if (*t).column == 0 {
-            fputs(c"<Row>".as_ptr().cast_mut(), f);
+/// Excel counts non-BMP characters as two of the 31 UTF-16 units.
+/// The legacy format collapses groups of invalid separators to one space.
+fn sheet_title(title: &CStr) -> Vec<u8> {
+    let mut name = Vec::with_capacity(93);
+    let mut units = 0;
+    let mut space = false;
+    let mut bytes = title.to_bytes();
+    while let Some((&first, rest)) = bytes.split_first() {
+        if units >= 31 {
+            break;
         }
-        fputs(c"<Cell".as_ptr().cast_mut(), f);
-        if (*t).row == 0 {
-            fputs(c" ss:StyleID=\"Head\"".as_ptr().cast_mut(), f);
+        if first <= 32 || b"[]:*?/\\'".contains(&first) {
+            space = !name.is_empty();
+            bytes = rest;
+            continue;
+        }
+        let width = match first {
+            0..=127 => 1,
+            128..=223 => 2,
+            224..=239 => 3,
+            _ => 4,
+        };
+        let next = units + usize::from(space) + if width == 4 { 2 } else { 1 };
+        if next > 31 {
+            break;
+        }
+        let Some(unit) = bytes
+            .get(..width)
+            .filter(|unit| unit[1..].iter().all(|b| b & 0xc0 == 0x80))
+        else {
+            bytes = rest;
+            continue;
+        };
+        if space {
+            name.push(b' ');
+            space = false
+        }
+        name.extend_from_slice(unit);
+        units = next;
+        bytes = &bytes[width..];
+    }
+    if name.is_empty() {
+        name.extend_from_slice(b"Sheet1")
+    }
+    name
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Excel,
+    Html,
+    Tab,
+    Csv,
+}
+
+impl Format {
+    fn read(name: &CStr) -> Self {
+        match name.to_bytes() {
+            b"xls" => Self::Excel,
+            b"html" => Self::Html,
+            b"txt" => Self::Tab,
+            _ => Self::Csv,
+        }
+    }
+}
+
+pub(crate) struct TableColumn<'a> {
+    pub(crate) label: &'a CStr,
+    pub(crate) width: Option<i32>,
+}
+
+/// The output borrow lasts for one report. Text cells never accept a
+/// formula. Numeric formulas are generated from the selected columns.
+pub(crate) struct Table<W> {
+    out: W,
+    format: Format,
+    count: i32,
+    column: i32,
+    row: i32,
+}
+
+fn invalid_table() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Invalid table dimensions or value",
+    )
+}
+
+impl<W: Write> Table<W> {
+    pub(crate) fn start(
+        out: W,
+        format: &CStr,
+        title: &CStr,
+        columns: &[TableColumn<'_>],
+    ) -> io::Result<Self> {
+        let count = i32::try_from(columns.len()).map_err(|_| invalid_table())?;
+        if count == 0 {
+            return Err(invalid_table());
+        }
+        let mut table = Self {
+            out,
+            format: Format::read(format),
+            count,
+            column: 0,
+            row: 0,
+        };
+        table.header(title, columns)?;
+        Ok(table)
+    }
+
+    fn header(&mut self, title: &CStr, columns: &[TableColumn<'_>]) -> io::Result<()> {
+        let out = &mut self.out;
+        match self.format {
+            Format::Excel => {
+                out.write_all(XML_OPEN)?;
+                escaped(out, title.to_bytes())?;
+                let created = crate::templates::timestamp();
+                out.write_all(b"</Title><Created>")?;
+                let (seconds, _) = created
+                    .to_bytes()
+                    .split_at_checked(19)
+                    .ok_or_else(invalid_table)?;
+                out.write_all(seconds)?;
+                out.write_all(b"Z</Created></DocumentProperties><Styles>")?;
+                out.write_all(XML_STYLES)?;
+                escaped(out, &sheet_title(title))?;
+                out.write_all(b"\"><Table>")?;
+                for col in columns {
+                    let width = col.width.map_or(108, |w| i64::from(w) * 3 / 4);
+                    write!(out, "<Column ss:Width=\"{width}\"/>")?
+                }
+            }
+            Format::Html => {
+                out.write_all(b"<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>")?;
+                escaped(out, title.to_bytes())?;
+                out.write_all(HTML_STYLES)?;
+                escaped(out, title.to_bytes())?;
+                out.write_all(b"</h1><table><thead>")?;
+            }
+            Format::Csv | Format::Tab => out.write_all(b"\xef\xbb\xbf")?,
+        }
+        for col in columns {
+            self.text(col.label)?
+        }
+        self.end_row()
+    }
+
+    pub(crate) fn styled(&self) -> bool {
+        matches!(self.format, Format::Excel | Format::Html)
+    }
+    pub(crate) fn row(&self) -> i32 {
+        self.row
+    }
+    pub(crate) fn count(&self) -> i32 {
+        self.count
+    }
+
+    pub(crate) fn heading(&mut self, title: &CStr) -> io::Result<()> {
+        if self.column != 0 || !self.styled() {
+            return Ok(());
+        }
+        let out = &mut self.out;
+        if self.format == Format::Excel {
+            write!(
+                out,
+                "<Row><Cell ss:StyleID=\"Group\" ss:MergeAcross=\"{}\"><Data ss:Type=\"String\">",
+                self.count - 1
+            )?;
+            escaped(out, title.to_bytes())?;
+            out.write_all(b"</Data></Cell></Row>\r\n")?
+        } else {
+            write!(out, "<tr><th colspan=\"{}\">", self.count)?;
+            escaped(out, title.to_bytes())?;
+            out.write_all(b"</th></tr>\r\n")?
+        }
+        self.next_row()
+    }
+
+    pub(crate) fn text(&mut self, text: &CStr) -> io::Result<()> {
+        self.cell(text, false, false, c"")
+    }
+
+    pub(crate) fn number(&mut self, value: f64, money: bool, formula: &CStr) -> io::Result<()> {
+        if !value.is_finite() {
+            return Err(invalid_table());
+        }
+        let mut number = if self.format == Format::Excel {
+            significant_text(value, 15)
         } else if money {
-            fputs(c" ss:StyleID=\"Money\"".as_ptr().cast_mut(), f);
-        } else if number0 {
-            fputs(c" ss:StyleID=\"Qty\"".as_ptr().cast_mut(), f);
+            format!("{value:.2}")
+        } else {
+            significant_text(value, 10)
+        };
+        number.truncate(95);
+        let text = std::ffi::CString::new(number).map_err(|_| invalid_table())?;
+        self.cell(&text, true, money, formula)
+    }
+
+    fn cell(&mut self, text: &CStr, numeric: bool, money: bool, formula: &CStr) -> io::Result<()> {
+        if !(0..self.count).contains(&self.column) {
+            return Err(invalid_table());
         }
-        if !formula.is_null() && (*formula as i32) != 0 {
-            fputs(c" ss:Formula=\"".as_ptr().cast_mut(), f);
-            escaped(f, formula);
-            fputc(34, f);
-        }
-        fprintf(
-            f,
-            c"><Data ss:Type=\"%s\">".as_ptr().cast_mut(),
-            if (number0 as i32) != 0 {
-                c"Number".as_ptr().cast_mut()
-            } else {
-                c"String".as_ptr().cast_mut()
-            },
-        );
-        escaped(f, s);
-        fputs(c"</Data></Cell>".as_ptr().cast_mut(), f);
-    } else if (*t).html {
-        if (*t).column == 0 {
-            fputs(c"<tr>".as_ptr().cast_mut(), f);
-        }
-        fputs(
-            (if (*t).row == 0 {
-                c"<th>".as_ptr().cast_mut()
-            } else {
-                (if (number0 as i32) != 0 {
-                    c"<td class=\"number\">".as_ptr().cast_mut()
+        let out = &mut self.out;
+        match self.format {
+            Format::Excel => {
+                if self.column == 0 {
+                    out.write_all(b"<Row>")?
+                }
+                out.write_all(b"<Cell")?;
+                if self.row == 0 {
+                    out.write_all(b" ss:StyleID=\"Head\"")?
+                } else if money {
+                    out.write_all(b" ss:StyleID=\"Money\"")?
+                } else if numeric {
+                    out.write_all(b" ss:StyleID=\"Qty\"")?
+                }
+                if !formula.is_empty() {
+                    out.write_all(b" ss:Formula=\"")?;
+                    escaped(out, formula.to_bytes())?;
+                    out.write_all(b"\"")?;
+                }
+                out.write_all(if numeric {
+                    b"><Data ss:Type=\"Number\">"
                 } else {
-                    c"<td>".as_ptr().cast_mut()
-                })
-            }),
-            f,
-        );
-        if money {
-            fputc(36, f);
+                    b"><Data ss:Type=\"String\">"
+                })?;
+                escaped(out, text.to_bytes())?;
+                out.write_all(b"</Data></Cell>")?
+            }
+            Format::Html => {
+                if self.column == 0 {
+                    out.write_all(b"<tr>")?
+                }
+                out.write_all(if self.row == 0 {
+                    b"<th>"
+                } else if numeric {
+                    b"<td class=\"number\">"
+                } else {
+                    b"<td>"
+                })?;
+                if money {
+                    out.write_all(b"$")?
+                }
+                escaped(out, text.to_bytes())?;
+                out.write_all(if self.row == 0 { b"</th>" } else { b"</td>" })?
+            }
+            Format::Csv | Format::Tab => {
+                if self.column != 0 {
+                    out.write_all(if self.format == Format::Tab {
+                        b"\t"
+                    } else {
+                        b","
+                    })?
+                }
+                if numeric {
+                    out.write_all(text.to_bytes())?
+                } else {
+                    csv_text(out, text)?
+                }
+            }
         }
-        escaped(f, s);
-        fputs(
-            if (*t).row != 0 {
-                c"</td>".as_ptr().cast_mut()
-            } else {
-                c"</th>".as_ptr().cast_mut()
-            },
-            f,
-        );
+        self.column += 1;
+        Ok(())
+    }
+
+    fn next_row(&mut self) -> io::Result<()> {
+        self.column = 0;
+        self.row = self.row.checked_add(1).ok_or_else(invalid_table)?;
+        Ok(())
+    }
+
+    pub(crate) fn end_row(&mut self) -> io::Result<()> {
+        while self.column < self.count {
+            self.text(c"")?
+        }
+        self.out.write_all(match self.format {
+            Format::Excel => b"</Row>\r\n",
+            Format::Html if self.row == 0 => b"</tr>\r\n</thead><tbody>\r\n",
+            Format::Html => b"</tr>\r\n",
+            _ => b"\r\n",
+        })?;
+        self.next_row()
+    }
+
+    pub(crate) fn finish(&mut self, note: &CStr) -> io::Result<()> {
+        if self.column != 0 {
+            self.end_row()?
+        }
+        let out = &mut self.out;
+        match self.format {
+            Format::Excel => {
+                if !note.is_empty() {
+                    write!(
+                        out,
+                        "<Row><Cell ss:MergeAcross=\"{}\"><Data ss:Type=\"String\">",
+                        self.count - 1
+                    )?;
+                    escaped(out, note.to_bytes())?;
+                    out.write_all(b"</Data></Cell></Row>")?;
+                }
+                out.write_all(b"</Table></Worksheet></Workbook>\r\n")?
+            }
+            Format::Html => {
+                out.write_all(b"</tbody></table><p>")?;
+                escaped(out, note.to_bytes())?;
+                out.write_all(b"</p></html>\r\n")?
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+}
+const XML_OPEN:&[u8]=b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<?mso-application progid=\"Excel.Sheet\"?><Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\"><DocumentProperties xmlns=\"urn:schemas-microsoft-com:office:office\"><Title>";
+const XML_STYLES:&[u8]=b"<Style ss:ID=\"Default\" ss:Name=\"Normal\"><Font ss:FontName=\"Calibri\" ss:Size=\"11\"/></Style><Style ss:ID=\"Group\"><Font ss:Bold=\"1\"/><Interior ss:Pattern=\"Solid\" ss:Color=\"#EFEDE6\"/></Style><Style ss:ID=\"Head\"><Font ss:Bold=\"1\" ss:Color=\"#FFFFFF\"/><Interior ss:Pattern=\"Solid\" ss:Color=\"#3B3A36\"/></Style><Style ss:ID=\"Qty\"><NumberFormat ss:Format=\"#,##0.###\"/></Style><Style ss:ID=\"Money\"><NumberFormat ss:Format=\"$#,##0.00\"/></Style></Styles><Worksheet ss:Name=\"";
+const HTML_STYLES:&[u8]=b"</title><style>body{font:14px 'Segoe UI',sans-serif;color:#302f2b;margin:24px}table{border-collapse:collapse;width:100%}th,td{padding:5px 8px;border:1px solid #ccc;text-align:left}th{background:#efede6}td.number{text-align:right;white-space:nowrap}tr{break-inside:avoid}@media print{body{margin:0;font-size:9pt}}</style><h1>";
+
+/// # Safety
+/// Supply a null pointer or text that stays terminated and readable
+/// for this call. Nothing retains the input after the call.
+unsafe fn native_text<'a>(value: *mut i8) -> &'a CStr {
+    if value.is_null() {
+        c""
     } else {
-        if (*t).column != 0 {
-            fputc(if ((*t).tab as i32) != 0 { 9 } else { 44 }, f);
-        }
-        if number0 {
-            fputs(s, f);
-        } else {
-            csv_cell(f, s);
-        }
+        unsafe { CStr::from_ptr(value) }
     }
-    (*t).column += 1;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn table_number(
+/// # Safety
+/// A non-null writer must still own the output stream it borrowed in
+/// start_table. The caller excludes concurrent access to both objects.
+unsafe fn legacy_table(
     t: *mut TableWriter,
-    mut value: f64,
-    money: bool,
-    formula: *mut i8,
-) {
-    let mut buf: [i8; 96] = [0; 96];
-    if !(fpclassify(2, 1, -1i32, -2i32, 0, value as f64) <= 0) {
-        (*t).failed = true;
-        value = 0.0f64;
+    edit: impl FnOnce(&mut Table<&NativeOutput>) -> io::Result<()>,
+) -> bool {
+    let Some(state) = (unsafe { t.as_mut() }) else {
+        return false;
+    };
+    if state.failed
+        || state.count <= 0
+        || !(0..=state.count).contains(&state.column)
+        || state.row < 0
+    {
+        state.failed = true;
+        return false;
     }
-    snprintf(
-        &raw mut buf as *mut i8,
-        size_of::<[i8; 96]>(),
-        if ((*t).excel as i32) != 0 {
-            c"%.15g".as_ptr().cast_mut()
-        } else {
-            (if (money as i32) != 0 {
-                c"%.2f".as_ptr().cast_mut()
-            } else {
-                c"%.10g".as_ptr().cast_mut()
-            })
-        },
-        value,
-    );
-    cell(t, &raw mut buf as *mut i8, true, money, formula);
+    let format = if state.excel {
+        Format::Excel
+    } else if state.html {
+        Format::Html
+    } else if state.tab {
+        Format::Tab
+    } else {
+        Format::Csv
+    };
+    // SAFETY: the closure borrows the file for this one ABI operation.
+    let ok = unsafe {
+        NativeOutput::with(state.file, |out| {
+            let mut table = Table {
+                out,
+                format,
+                count: state.count,
+                column: state.column,
+                row: state.row,
+            };
+            let result = edit(&mut table);
+            state.row = table.row;
+            state.column = table.column;
+            result.is_ok() && out.ok()
+        })
+    }
+    .unwrap_or(false);
+    state.failed = !ok;
+    ok
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn table_text(t: *mut TableWriter, s: *mut i8) {
-    cell(
-        t,
-        if !s.is_null() {
-            s
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        false,
-        false,
-        null_mut::<i8>(),
-    );
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn table_end_row(t: *mut TableWriter) {
-    while (*t).column < (*t).count {
-        table_text(t, c"".as_ptr().cast_mut());
-    }
-    fputs(
-        (if ((*t).excel as i32) != 0 {
-            c"</Row>\r\n".as_ptr().cast_mut()
-        } else {
-            (if ((*t).html as i32) != 0 {
-                c"</tr>\r\n".as_ptr().cast_mut()
-            } else {
-                c"\r\n".as_ptr().cast_mut()
-            })
-        }),
-        (*t).file,
-    );
-    if (*t).row == 0 && ((*t).html as i32) != 0 {
-        fputs(c"</thead><tbody>\r\n".as_ptr().cast_mut(), (*t).file);
-    }
-    (*t).column = 0;
-    (*t).row += 1;
-}
-
+/// # Safety
+/// Lend space for the writer, a writable stream and optional terminated
+/// strings. For a positive count, labels and any supplied widths each
+/// contain that many readable elements. The stream stays open through
+/// end_table. Column data is only borrowed during this call.
 #[no_mangle]
 pub unsafe extern "C" fn start_table(
     t: *mut TableWriter,
@@ -282,96 +413,134 @@ pub unsafe extern "C" fn start_table(
     labels: *mut *mut i8,
     widths: *mut i32,
 ) {
-    (*t) = TableWriter {
+    if t.is_null() {
+        return;
+    }
+    let kind = Format::read(unsafe { native_text(format) });
+    let mut state = TableWriter {
         file: f,
         count: n,
-        excel: strcmp(format, c"xls".as_ptr().cast_mut()) == 0,
-        html: strcmp(format, c"html".as_ptr().cast_mut()) == 0,
-        tab: strcmp(format, c"txt".as_ptr().cast_mut()) == 0,
+        excel: kind == Format::Excel,
+        html: kind == Format::Html,
+        tab: kind == Format::Tab,
         ..Default::default()
     };
-    if (*t).excel {
-        fputs(c"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<?mso-application progid=\"Excel.Sheet\"?><Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\"><DocumentProperties xmlns=\"urn:schemas-microsoft-com:office:office\"><Title>".as_ptr().cast_mut(), f);
-        escaped(f, title);
-        let mut now: _SYSTEMTIME = _SYSTEMTIME::default();
-        GetSystemTime(&raw mut now);
-        fprintf(f, c"</Title><Created>%04u-%02u-%02uT%02u:%02u:%02uZ</Created></DocumentProperties><Styles>".as_ptr().cast_mut(),   now .wYear as i32 ,   now .wMonth as i32 ,   now .wDay as i32 ,   now .wHour as i32 ,   now .wMinute as i32 ,   now .wSecond as i32 );
-        fputs(c"<Style ss:ID=\"Default\" ss:Name=\"Normal\"><Font ss:FontName=\"Calibri\" ss:Size=\"11\"/></Style><Style ss:ID=\"Group\"><Font ss:Bold=\"1\"/><Interior ss:Pattern=\"Solid\" ss:Color=\"#EFEDE6\"/></Style><Style ss:ID=\"Head\"><Font ss:Bold=\"1\" ss:Color=\"#FFFFFF\"/><Interior ss:Pattern=\"Solid\" ss:Color=\"#3B3A36\"/></Style><Style ss:ID=\"Qty\"><NumberFormat ss:Format=\"#,##0.###\"/></Style><Style ss:ID=\"Money\"><NumberFormat ss:Format=\"$#,##0.00\"/></Style></Styles><Worksheet ss:Name=\"".as_ptr().cast_mut(), f);
-        sheet_title(f, title);
-        fputs(c"\"><Table>".as_ptr().cast_mut(), f);
-        {
-            let mut k: i32 = 0;
-            while k < n {
-                fprintf(
-                    f,
-                    c"<Column ss:Width=\"%d\"/>".as_ptr().cast_mut(),
-                    if !widths.is_null() {
-                        (((*widths.offset(k as isize)) * 3) / 4)
-                    } else {
-                        108
-                    },
-                );
-                k += 1;
-            }
-        }
-    } else if (*t).html {
-        fputs(
-            c"<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>"
-                .as_ptr()
-                .cast_mut(),
-            f,
-        );
-        escaped(f, title);
-        fputs(c"</title><style>body{font:14px 'Segoe UI',sans-serif;color:#302f2b;margin:24px}table{border-collapse:collapse;width:100%}th,td{padding:5px 8px;border:1px solid #ccc;text-align:left}th{background:#efede6}td.number{text-align:right;white-space:nowrap}tr{break-inside:avoid}@media print{body{margin:0;font-size:9pt}}</style><h1>".as_ptr().cast_mut(), f);
-        escaped(f, title);
-        fputs(c"</h1><table><thead>".as_ptr().cast_mut(), f);
-    } else {
-        fputs(c"\xef\xbb\xbf".as_ptr().cast_mut(), f);
-    }
+    let len = usize::try_from(n).unwrap_or(0);
+    if f.is_null()
+        || labels.is_null()
+        || len == 0
+        || len > isize::MAX as usize / size_of::<*mut i8>()
     {
-        let mut i: i32 = 0;
-        while i < n {
-            table_text(t, *labels.offset(i as isize));
-            i += 1;
-        }
+        state.failed = true;
+        unsafe { t.write(state) };
+        return;
     }
-    table_end_row(t);
+    // SAFETY: the ABI arrays have the same positive count. Their borrows
+    // end before the caller's output record is initialized.
+    let names = unsafe { std::slice::from_raw_parts(labels, len) };
+    let sizes = (!widths.is_null()).then(|| unsafe { std::slice::from_raw_parts(widths, len) });
+    let columns: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, &name)| TableColumn {
+            label: unsafe { native_text(name) },
+            width: sizes.map(|values| values[i]),
+        })
+        .collect();
+    let title = unsafe { native_text(title) };
+    unsafe {
+        legacy_table(&mut state, |table| table.header(title, &columns));
+        t.write(state);
+    }
 }
 
+/// # Safety
+/// Lend a live native writer and a null or terminated heading.
+#[no_mangle]
+pub unsafe extern "C" fn table_heading(t: *mut TableWriter, title: *mut i8) {
+    let heading = unsafe { native_text(title) };
+    unsafe { legacy_table(t, |table| table.heading(heading)) };
+}
+
+/// # Safety
+/// Lend a live native writer and a null or terminated formula.
+#[no_mangle]
+pub unsafe extern "C" fn table_number(
+    t: *mut TableWriter,
+    value: f64,
+    money: bool,
+    formula: *mut i8,
+) {
+    let formula = unsafe { native_text(formula) };
+    unsafe { legacy_table(t, |table| table.number(value, money, formula)) };
+}
+
+/// # Safety
+/// Lend a live native writer and a null or terminated value.
+#[no_mangle]
+pub unsafe extern "C" fn table_text(t: *mut TableWriter, s: *mut i8) {
+    let text = unsafe { native_text(s) };
+    unsafe { legacy_table(t, |table| table.text(text)) };
+}
+
+/// # Safety
+/// Lend a live native writer with exclusive access to its stream.
+#[no_mangle]
+pub unsafe extern "C" fn table_end_row(t: *mut TableWriter) {
+    unsafe { legacy_table(t, |table| table.end_row()) };
+}
+
+/// # Safety
+/// Lend a live native writer and a null or terminated footer. The caller
+/// retains ownership of the stream, including responsibility for closing it.
 #[no_mangle]
 pub unsafe extern "C" fn end_table(t: *mut TableWriter, note: *mut i8) -> bool {
-    if (*t).column != 0 {
-        table_end_row(t);
+    let note = unsafe { native_text(note) };
+    unsafe { legacy_table(t, |table| table.finish(note)) }
+}
+
+#[test]
+fn sheet_names_bound_utf16_length_and_skip_incomplete_text() {
+    assert_eq!(sheet_title(c"   /*[]:'?"), b"Sheet1");
+    assert_eq!(sheet_title(c" /a//:b  ?"), b"a b");
+    assert_eq!(sheet_title(c"ab\xe2\x82"), b"ab");
+    for (before, suffix) in [(28, " 🚪"), (29, ""), (30, ""), (31, ""), (32, "")] {
+        let text = std::ffi::CString::new(format!("{} / 🚪", "r".repeat(before))).unwrap();
+        assert_eq!(
+            sheet_title(&text),
+            format!("{}{suffix}", "r".repeat(before.min(31))).as_bytes()
+        )
     }
-    if (*t).excel {
-        if !note.is_null() && (*note as i32) != 0 && (*t).count > 0 {
-            fprintf(
-                (*t).file,
-                c"<Row><Cell ss:MergeAcross=\"%d\"><Data ss:Type=\"String\">"
-                    .as_ptr()
-                    .cast_mut(),
-                (*t).count - 1,
-            );
-            escaped((*t).file, note);
-            fputs(c"</Data></Cell></Row>".as_ptr().cast_mut(), (*t).file);
-        }
-        fputs(
-            c"</Table></Worksheet></Workbook>\r\n".as_ptr().cast_mut(),
-            (*t).file,
-        );
-    } else if (*t).html {
-        fputs(c"</tbody></table><p>".as_ptr().cast_mut(), (*t).file);
-        escaped(
-            (*t).file,
-            if !note.is_null() {
-                note
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-        );
-        fputs(c"</p></html>\r\n".as_ptr().cast_mut(), (*t).file);
-    }
-    return (*t).count > 0 && !(*t).failed && ferror((*t).file) == 0;
+}
+
+#[test]
+fn table_errors_propagate_and_rows_have_the_declared_width() {
+    let headers = [
+        TableColumn {
+            label: c"First",
+            width: None,
+        },
+        TableColumn {
+            label: c"Next",
+            width: None,
+        },
+    ];
+    let mut out = Vec::new();
+    assert!(Table::start(&mut out, c"csv", c"", &[]).is_err());
+    let mut short = [0u8; 6];
+    assert!(Table::start(&mut short.as_mut_slice(), c"csv", c"", &headers).is_err());
+    let mut table = Table::start(&mut out, c"csv", c"", &headers).unwrap();
+    assert!(table.number(f64::NAN, false, c"").is_err());
+    table.text(c"=1").unwrap();
+    table.number(5., true, c"=5").unwrap();
+    assert!(table.text(c"extra").is_err());
+    table.end_row().unwrap();
+    table.text(c"last").unwrap();
+    table.finish(c"").unwrap();
+    assert_eq!(
+        out,
+        b"\xef\xbb\xbf\"First\",\"Next\"\r\n\"'=1\",5.00\r\n\"last\",\"\"\r\n"
+    );
 }
 
 struct ReportLayout {
