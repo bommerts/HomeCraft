@@ -1683,7 +1683,7 @@ impl<'a> PlanOpening<'a> {
             index != 0
         };
         let (sign, start) = if right { (1, self.b) } else { (-1, self.a) };
-        let gap = opening_space(self.source.drawing, self.wall, self.item, sign);
+        let gap = opening_space(self.source.stored.view(), self.wall, self.item, sign);
         let free = (self.width / count as f64).min((gap - 1.).max(0.));
         let end = add(start, mul(self.axis, f64::from(sign) * free));
         canvas.with_dash(4, |canvas| {
@@ -1694,7 +1694,7 @@ impl<'a> PlanOpening<'a> {
     fn panels(&self, canvas: &mut PlanCanvas<'_>) {
         const GLASS: u32 = 0xebe1c9;
         let panels = OpeningPanels::read(
-            self.source.drawing,
+            self.source.stored.view(),
             self.style,
             self.wall,
             self.item,
@@ -1792,7 +1792,7 @@ fn opening_plan(
     wall: PlanRef<'_>,
     style: PlanRef<'_>,
 ) {
-    let rules = OpeningRules::new(source.library, source.drawing);
+    let rules = OpeningRules::new(source.library, source.stored.view());
     let draw = |canvas: &mut PlanCanvas<'_>, opening: PlanRef<'_>, style: PlanRef<'_>| {
         let details = rules.details(opening);
         PlanOpening::read(source, opening, wall, style, details.view()).sketch(canvas);
@@ -3095,6 +3095,22 @@ mod canvas {
             unsafe { owner_layer(self.0, null_mut(), layer) }
         }
 
+        pub(super) fn opening_obstacles(
+            &mut self,
+            pass: OpeningPass,
+            draw: impl FnOnce(&mut Self),
+        ) {
+            let start = match pass {
+                OpeningPass::Symbols => 0,
+                OpeningPass::Labels => 2,
+            };
+            let previous = std::mem::replace(&mut self.0.openings, true);
+            self.0.spans[start] = self.0.obstacles.len() as i32;
+            draw(self);
+            self.0.spans[start + 1] = self.0.obstacles.len() as i32;
+            self.0.openings = previous;
+        }
+
         pub(super) fn begin_roof_edges(&mut self) {
             self.0.roof_start = self.0.obstacles.len() as i32;
         }
@@ -3665,7 +3681,7 @@ mod canvas {
         }
     }
 }
-use canvas::{PlanCanvas, StoredPlan};
+use canvas::{PlanCanvas, StoredPlan, StoredRow};
 
 fn plan_rails(canvas: &mut PlanCanvas<'_>, drawing: PlanRef<'_>, rails: &Rails<'_>, ghost: bool) {
     let ink = rgb(if ghost { 0x71747a } else { 0x2b2a26 });
@@ -6451,16 +6467,13 @@ fn living_caption<'a>(
     }
 }
 
-/// # Safety
-/// The current editor pass owns the drawing context and samples.
-unsafe fn header_lines(draw: &mut Draw, source: PlanOpenings<'_>) {
-    if draw.dc.is_null() || !layer_visible(source.drawing, c"opening-headers", false) {
+fn header_lines(canvas: &mut PlanCanvas<'_>, source: PlanOpenings<'_>) {
+    if !canvas.on_dc() || !layer_visible(source.stored.view(), c"opening-headers", false) {
         return;
     }
-    // SAFETY: this layer contributes no selectable owner.
-    let mut canvas =
-        unsafe { PlanCanvas::for_owner(draw, PlanRef::empty(), Some(c"opening-headers")) };
-    for (item, wall) in source.items() {
+    canvas.clear_owner(Some(c"opening-headers"));
+    for (row, wall) in source.items() {
+        let item = row.view();
         let axis = unit(wall.direction());
         let offset = mul(perp(axis), wall.num(c"thickness") * 0.5);
         let center = wall.along(item.num(c"offset"));
@@ -6833,25 +6846,26 @@ unsafe fn object_symbols(draw: &mut Draw, library: PlanRef<'_>, drawing: PlanRef
     }
 }
 
-/// # Safety
-/// The pass owns its editable outputs. Each hit identity is borrowed
-/// from the active plan, independently of all temporary panel details.
-unsafe fn opening_symbols(draw: &mut Draw, source: PlanOpenings<'_>) {
-    draw.openings = true;
-    draw.spans[0] = draw.obstacles.len() as i32;
-    for (item, wall) in source.items() {
-        let layer = if item.is(c"kind", c"window") {
-            c"windows"
-        } else {
-            c"doors"
-        };
-        if item_visible(source.drawing, c"openings", item, layer, false) {
-            let mut canvas = unsafe { PlanCanvas::for_owner(draw, item, Some(layer)) };
-            opening_symbol(&mut canvas, source, wall, item);
+enum OpeningPass {
+    Symbols,
+    Labels,
+}
+
+fn opening_symbols<'a>(canvas: &mut PlanCanvas<'a>, source: PlanOpenings<'a>) {
+    canvas.opening_obstacles(OpeningPass::Symbols, |canvas| {
+        for (row, wall) in source.items() {
+            let item = row.view();
+            let layer = if item.is(c"kind", c"window") {
+                c"windows"
+            } else {
+                c"doors"
+            };
+            if row.visible(layer) {
+                canvas.own(row, Some(layer));
+                opening_symbol(canvas, source, wall, item);
+            }
         }
-    }
-    draw.spans[1] = draw.obstacles.len() as i32;
-    draw.openings = false;
+    });
 }
 
 fn note_inside(box_: FrameLabelBox, ring: &[V]) -> bool {
@@ -7145,22 +7159,24 @@ unsafe fn room_caption(d: *mut Draw, room: *mut Room) {
     }
 }
 
+/// # Safety
+/// The current editor pass pins its plan, graph, catalog and settings.
+/// No other caller may have a native borrow of the schedule cache.
 unsafe fn caption_obstacles() -> Draw {
     let mut d: Draw = Draw {
         selecting: true,
         measuring: true,
         ..Default::default()
     };
-    let p: *mut Json = plan();
-    let drawing = PlanRef::from_raw(p);
-    opening_symbols(&mut d, PlanOpenings::current(drawing));
-    opening_labels(&mut d, drawing);
-    d.selecting = {
-        let value = false;
-        d.measuring = value;
-        value
-    };
-    return d;
+    // SAFETY: this pass measures the active floor without publishing
+    // any of its hit records or keeping borrows of the schedule cache.
+    let source = unsafe { PlanOpenings::current(PlanRef::from_raw(plan())) };
+    let mut canvas = unsafe { PlanCanvas::bind(&mut d) };
+    opening_symbols(&mut canvas, source);
+    unsafe { opening_labels(&mut canvas, source) };
+    d.selecting = false;
+    d.measuring = false;
+    d
 }
 
 #[no_mangle]
@@ -8897,7 +8913,7 @@ fn opening_callout(canvas: &mut PlanCanvas<'_>, item: PlanRef<'_>, pos: V, marks
 
 #[derive(Clone, Copy)]
 struct PlanOpenings<'a> {
-    drawing: PlanRef<'a>,
+    stored: StoredPlan<'a>,
     library: PlanRef<'a>,
     faces: FaceView<'a>,
     floor: &'a CStr,
@@ -8916,30 +8932,29 @@ impl<'a> PlanOpenings<'a> {
         };
         let floor = drawing.field(c"levels").at(app().level.get()).id();
         Self {
-            drawing,
+            // SAFETY: even while previewing a draft, this is the active
+            // drawing. Only its persistent rows can be used as targets.
+            stored: unsafe { StoredPlan::active(drawing) },
             library,
             faces,
             floor,
         }
     }
 
-    fn items(self) -> impl Iterator<Item = (PlanRef<'a>, PlanRef<'a>)> {
-        let walls = self.drawing.field(c"walls");
-        self.drawing
-            .field(c"openings")
-            .children()
-            .filter_map(move |item| {
-                let wall = walls.find_id(item.text(c"wallId"));
-                (!wall.is_null() && wall.is(c"levelId", self.floor)).then_some((item, wall))
-            })
+    fn items(self) -> impl Iterator<Item = (StoredRow<'a>, PlanRef<'a>)> {
+        let walls = self.stored.view().field(c"walls");
+        self.stored.rows(c"openings").filter_map(move |row| {
+            let wall = walls.find_id(row.view().text(c"wallId"));
+            (!wall.is_null() && wall.is(c"levelId", self.floor)).then_some((row, wall))
+        })
     }
 
     fn facing(self, wall: PlanRef<'_>, item: PlanRef<'_>) -> OpeningSides {
-        plan_opening_sides(self.library, self.drawing, self.faces, wall, item)
+        plan_opening_sides(self.library, self.stored.view(), self.faces, wall, item)
     }
 
     fn code(self, canvas: &mut PlanCanvas<'_>, item: PlanRef<'_>, pos: V, axis: V, size: f64) {
-        let code = opening_title(self.library, item, plan_units(self.drawing));
+        let code = opening_title(self.library, item, plan_units(self.stored.view()));
         canvas.obstacle(FrameLabelBox {
             center: pos,
             axis,
@@ -8964,29 +8979,31 @@ impl<'a> PlanOpenings<'a> {
         if cache.view().field(c"marks").is_null() || cache.view().flag(c"sum") != sum {
             cache.replace(
                 c"marks",
-                opening_mark_table(self.library, self.drawing, sum),
+                opening_mark_table(self.library, self.stored.view(), sum),
             );
             cache.set_flag(c"sum", sum);
         }
         cache.into_view().field(c"marks")
     }
 
-    fn label(self, item: PlanRef<'a>, wall: PlanRef<'a>) -> Option<OpeningLabel<'a>> {
+    fn label(self, row: StoredRow<'a>, wall: PlanRef<'a>) -> Option<OpeningLabel<'a>> {
+        let item = row.view();
         let layer = opening_label_key(self.library, item);
-        if !item_visible(self.drawing, c"openings", item, layer, false) {
+        if !row.visible(layer) {
             return None;
         }
         let spec = catalog_definition(self.library, item);
         let window = item.is(c"kind", c"window");
         let group = if window { c"window" } else { c"door" };
         let style = self
-            .drawing
+            .stored
+            .view()
             .settings()
             .field(c"scheduleLabels")
             .field(group);
         let projects = matches!(spec.text(c"family").to_bytes(), b"bay" | b"bow" | b"box");
         let details = (projects || spec.is(c"family", c"garden"))
-            .then(|| resolved_opening(self.drawing.settings(), spec, item));
+            .then(|| resolved_opening(self.stored.view().settings(), spec, item));
         if projects
             && details
                 .as_ref()
@@ -8996,7 +9013,7 @@ impl<'a> PlanOpenings<'a> {
         }
         Some(OpeningLabel {
             source: self,
-            item,
+            row,
             wall,
             layer,
             spec,
@@ -9010,7 +9027,7 @@ impl<'a> PlanOpenings<'a> {
 
 struct OpeningLabel<'a> {
     source: PlanOpenings<'a>,
-    item: PlanRef<'a>,
+    row: StoredRow<'a>,
     wall: PlanRef<'a>,
     layer: &'static CStr,
     spec: PlanRef<'a>,
@@ -9020,9 +9037,10 @@ struct OpeningLabel<'a> {
     callout: bool,
 }
 
-impl OpeningLabel<'_> {
-    fn draw(&self, canvas: &mut PlanCanvas<'_>, marks: PlanRef<'_>) {
-        let item = self.item;
+impl<'a> OpeningLabel<'a> {
+    fn draw(&self, canvas: &mut PlanCanvas<'a>, marks: PlanRef<'_>) {
+        canvas.own(self.row, Some(self.layer));
+        let item = self.row.view();
         let center = self.wall.along(item.num(c"offset"));
         let axis = unit(self.wall.direction());
         let normal = perp(axis);
@@ -9089,55 +9107,47 @@ impl OpeningLabel<'_> {
 }
 
 /// # Safety
-/// The editor owns this draw pass and its hit destinations. The active
-/// drawing, catalog and graph stay live until all captions are consumed.
-unsafe fn opening_labels(draw: &mut Draw, drawing: PlanRef<'_>) {
-    draw.spans[2] = draw.obstacles.len() as i32;
-    draw.openings = true;
-    let source = unsafe { PlanOpenings::current(drawing) };
+/// The editor owns the schedule cache and preferences during this pass.
+/// No native code may retain a borrow of its table or marks.
+unsafe fn opening_labels<'a>(canvas: &mut PlanCanvas<'a>, source: PlanOpenings<'a>) {
     let sum = sum_openings(unsafe { PlanRef::from_raw(app().prefs.get()) });
-    // SAFETY: only real plan items own hits. Each code and callout is
-    // drawn before the private marks or temporary bay parts are freed.
-    let mut labels = source
-        .items()
-        .filter_map(|(item, wall)| source.label(item, wall))
-        .peekable();
-    if labels.peek().is_some() {
-        unsafe {
-            with_drawing_cache(|cache| {
-                let mut available = Some(cache);
-                let mut marks = PlanRef::empty();
-                for label in labels {
-                    if label.callout {
-                        if let Some(cache) = available.take() {
-                            marks = source.marks(cache, sum);
-                        }
-                    }
-                    let mut canvas = PlanCanvas::for_owner(draw, label.item, Some(label.layer));
-                    label.draw(&mut canvas, marks);
-                }
-            });
+    canvas.opening_obstacles(OpeningPass::Labels, |canvas| {
+        let mut labels = source
+            .items()
+            .filter_map(|(row, wall)| source.label(row, wall))
+            .peekable();
+        if labels.peek().is_none() {
+            return;
         }
-    }
-    draw.openings = false;
-    draw.spans[3] = draw.obstacles.len() as i32;
+        let paint = |cache: PlanEdit<'_>| {
+            let mut available = Some(cache);
+            let mut marks = PlanRef::empty();
+            for label in labels {
+                if label.callout {
+                    if let Some(cache) = available.take() {
+                        marks = source.marks(cache, sum);
+                    }
+                }
+                label.draw(canvas, marks);
+            }
+        };
+        // SAFETY: the private cache is returned after the last label. The
+        // pass keeps only stored opening identities, never a mark or a draft.
+        unsafe { with_drawing_cache(paint) };
+    });
 }
 
 /// # Safety
-/// The editor owns this pass, including any hit records, DC or DXF
-/// writer. The active plan stays readable until the pass finishes.
-unsafe fn plan_tables(draw: &mut Draw, drawing: PlanRef<'_>) {
-    let floor = drawing.field(c"levels").at(app().level.get()).id();
-    for item in drawing.field(c"planSchedules").children() {
-        if !item.is(c"levelId", floor)
-            || !item_visible(drawing, c"planSchedules", item, c"schedules", false)
-        {
+/// This editor pass has exclusive access to the schedule cache while rendering.
+unsafe fn plan_tables<'a>(canvas: &mut PlanCanvas<'a>, stored: StoredPlan<'a>, floor: &CStr) {
+    for row in stored.rows(c"planSchedules") {
+        let item = row.view();
+        if !item.is(c"levelId", floor) || !row.visible(c"schedules") {
             continue;
         }
-        // SAFETY: only a real schedule in the active plan can own a hit.
-        // The table cache is held privately during painting and export.
-        let mut canvas = unsafe { PlanCanvas::for_owner(draw, item, None) };
-        unsafe { render_plan_schedule(drawing, item, |table| canvas.schedule(table)) };
+        canvas.own(row, None);
+        // SAFETY: the table is privately held until the draw callback returns.
+        unsafe { render_plan_schedule(stored.view(), item, |table| canvas.schedule(table)) };
     }
 }
 
@@ -9733,9 +9743,12 @@ unsafe fn draw_all(d: *mut Draw) {
         }
     }
     let source = PlanOpenings::current(PlanRef::from_raw(p));
-    opening_symbols(&mut *d, source);
-    header_lines(&mut *d, source);
-    object_symbols(&mut *d, source.library, source.drawing);
+    {
+        let mut canvas = PlanCanvas::bind(&mut *d);
+        opening_symbols(&mut canvas, source);
+        header_lines(&mut canvas, source);
+    }
+    object_symbols(&mut *d, source.library, source.stored.view());
     kitchen_plan(d);
     molding_plan(d);
     // Copy the visible outlines before invoking any drawing callbacks.
@@ -9778,7 +9791,7 @@ unsafe fn draw_all(d: *mut Draw) {
             segment(d, *b, *d0, edge, 1);
         }
     }
-    opening_labels(&mut *d, PlanRef::from_raw(p));
+    opening_labels(&mut PlanCanvas::bind(&mut *d), source);
     {
         let mut i: i32 = 0;
         'cycle8: while i < app().faces.get().n {
@@ -9825,7 +9838,7 @@ unsafe fn draw_all(d: *mut Draw) {
     (*d).obstacles = Vec::new();
     (*d).has_roof = false;
     (*d).spans.fill(0);
-    plan_tables(&mut *d, PlanRef::from_raw(p));
+    plan_tables(&mut PlanCanvas::bind(&mut *d), stored, level);
     camera_plan(&mut *d);
     solar_plan(d, false);
     (*d).switches = None;
@@ -10915,7 +10928,7 @@ fn preview_opening_move(
     let Some(mut draft) = item.duplicate() else {
         return;
     };
-    let walls = source.drawing.field(c"walls");
+    let walls = source.stored.view().field(c"walls");
     let target = if copy {
         let wall = walls.find_id(item.text(c"wallId"));
         draft.edit().unset(c"id");
@@ -10923,9 +10936,13 @@ fn preview_opening_move(
     } else {
         end
     };
-    if let Some(position) =
-        dragged_opening(source.drawing, draft.view(), source.floor, target, copy)
-    {
+    if let Some(position) = dragged_opening(
+        source.stored.view(),
+        draft.view(),
+        source.floor,
+        target,
+        copy,
+    ) {
         position.apply(draft.edit());
         let wall = walls.find_id(draft.view().text(c"wallId"));
         canvas.with_selection(true, |canvas| {
