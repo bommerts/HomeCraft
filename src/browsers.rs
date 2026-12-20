@@ -9600,11 +9600,9 @@ unsafe fn browser_choice(
         }
         6 => {
             if selection_count() > 0 {
-                for i in 0..selection_count() {
-                    unsafe { assign_layer(selected_at(i), row.id().as_ptr().cast_mut()) }
-                }
+                let applied = unsafe { assign_selection_layer(row.id()) };
                 app().action.set(fixed_text(c"Assign layer"));
-                unsafe { changed(true) }
+                unsafe { changed(applied) }
             }
             return;
         }

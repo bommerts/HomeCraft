@@ -1498,32 +1498,8 @@ pub unsafe extern "C" fn edit_click(p: V) -> bool {
     }
     let mut o: *mut Json = pick(p);
     let mut ok: bool = true;
-    if mode == LAYER_PICK {
-        if !o.is_null() {
-            snprintf(
-                app().picked_layer.as_ptr().cast::<i8>(),
-                size_of::<[i8; 512]>(),
-                c"%s".as_ptr().cast_mut(),
-                object_layer(plan(), o, default_layer(o)),
-            );
-            edit_mode(LAYER_PAINT);
-        }
-        return true;
-    }
-    if mode == LAYER_PAINT {
-        if !o.is_null() && !item_locked(o) {
-            let dest: *mut i8 = if (*(app().picked_layer.as_ptr().cast::<i8>()) as i32) != 0 {
-                (app().picked_layer.as_ptr().cast::<i8>())
-            } else {
-                default_layer(o)
-            };
-            if strcmp(object_layer(plan(), o, default_layer(o)), dest) == 0 {
-                return true;
-            }
-            assign_layer(o, app().picked_layer.as_ptr().cast::<i8>());
-            clear_locked_selection();
-            changed(true);
-        }
+    if matches!(mode, LAYER_PICK | LAYER_PAINT) {
+        unsafe { pick_or_paint_layer(o, mode == LAYER_PICK) };
         return true;
     }
     if mode == CENTER_ITEM {

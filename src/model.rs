@@ -1077,6 +1077,23 @@ fn write_layer(plan: &mut PlanEdit<'_>, rows: Vec<i32>, key: &CStr, value: Optio
     }
 }
 
+pub(crate) fn layer_row<'a>(drawing: PlanRef<'a>, group: &CStr, index: i32) -> PlanRef<'a> {
+    if index == -1 && matches!(group.to_bytes(), b"foundation" | b"terrain") {
+        drawing.field(group)
+    } else if terrain_group(group) {
+        drawing.field(c"terrain").field(group).at(index)
+    } else {
+        drawing.field(group).at(index)
+    }
+}
+
+pub(crate) fn clear_room_layer(drawing: &mut PlanEdit<'_>, temporary: PlanRef<'_>) {
+    if layer_key(c"roomTags", temporary).is_some() {
+        let rows = bound_layers(drawing.view(), temporary, c"roomTags");
+        remove_bindings(drawing, rows, Vec::new());
+    }
+}
+
 /// Set the override for a checked row without retaining the item while the
 /// drawing's layer map grows or releases the previous binding.
 pub(crate) fn set_row_layer(
@@ -1086,11 +1103,7 @@ pub(crate) fn set_row_layer(
     value: Option<&CStr>,
 ) {
     let drawing = plan.view();
-    let item = if terrain_group(group) {
-        drawing.field(c"terrain").field(group).at(index)
-    } else {
-        drawing.field(group).at(index)
-    };
+    let item = layer_row(drawing, group, index);
     let Some(key) = layer_key(group, item) else {
         return;
     };

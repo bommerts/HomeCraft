@@ -1160,8 +1160,8 @@ unsafe fn visit_selection(mode: VisitMode) -> Option<SelectionTrial> {
                     if !target.curve.is_empty() {
                         select_curve(item);
                     }
-                    for index in 0..selection_count() {
-                        assign_layer(selected_at(index), layer.as_ptr().cast_mut());
+                    if !assign_selection_layer(layer) {
+                        return None;
                     }
                     select_one(item);
                 }

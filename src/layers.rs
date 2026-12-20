@@ -403,24 +403,247 @@ fn layer_captions_resolve_custom_names_and_keep_empty_suffixes() {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn assign_layer(mut o: *mut Json, layer: *mut i8) {
-    if (automatic_room(o) as i32) != 0
-        && !layer.is_null()
-        && (*layer as i32) != 0
-        && !(strcmp(layer, default_layer(o)) == 0)
-    {
-        o = stored_room(room_index(o));
+/// The temporary room store and the preview are separate from the
+/// drawing. Only an actual override needs to materialize a room tag.
+enum LayerTarget {
+    Stored(&'static CStr, i32),
+    Automatic { tag: i32, room: i32 },
+    Preview,
+}
+
+impl LayerTarget {
+    fn locate(item: SelectedRow<'_>, temporary: PlanRef<'_>, faces: FaceView<'_>) -> Option<Self> {
+        match item.source {
+            SelectionOrigin::Stored => Some(Self::Stored(item.group, item.index)),
+            SelectionOrigin::TemporaryRoom => Some(Self::Automatic {
+                tag: temporary
+                    .field(c"roomTags")
+                    .child_index(item.row.as_ptr().cast_mut())?,
+                room: faces.room_at(item.row.point(c"at")),
+            }),
+            SelectionOrigin::FramingPreview => Some(Self::Preview),
+        }
     }
-    set_object_layer(
-        plan(),
-        o,
-        if !layer.is_null() && !(strcmp(layer, default_layer(o)) == 0) {
-            layer
+
+    fn assign(
+        self,
+        library: PlanRef<'_>,
+        drawing: &mut PlanEdit<'_>,
+        temporary: PlanRef<'_>,
+        layer: &CStr,
+        bind: impl FnOnce(&mut PlanEdit<'_>, i32) -> Option<i32>,
+    ) -> bool {
+        let (group, index) = match self {
+            Self::Stored(group, index) => (group, index),
+            Self::Preview => return true,
+            Self::Automatic { tag, room } => {
+                let item = temporary.field(c"roomTags").at(tag);
+                if item.is_null() {
+                    return false;
+                }
+                if layer.is_empty()
+                    || layer == group_layer_name(library, drawing.view(), c"roomTags", item)
+                {
+                    clear_room_layer(drawing, item);
+                    return true;
+                }
+                let Some(i) = bind(drawing, room) else {
+                    return false;
+                };
+                (c"roomTags", i)
+            }
+        };
+        let item = layer_row(drawing.view(), group, index);
+        if item.is_null() {
+            return false;
+        }
+        let fallback = group_layer_name(library, drawing.view(), group, item);
+        let name = (!layer.is_empty() && layer != fallback).then_some(layer);
+        set_row_layer(drawing, group, index, name);
+        true
+    }
+}
+
+fn selected_layer<'a>(
+    lib: PlanRef<'a>,
+    drawing: PlanRef<'a>,
+    item: SelectedRow<'a>,
+) -> (&'a CStr, &'a CStr) {
+    if item.source == SelectionOrigin::FramingPreview {
+        return (c"framing", c"framing");
+    }
+    let fallback = group_layer_name(lib, drawing, item.group, item.row);
+    (
+        display_layer(drawing, item.group, item.row, fallback),
+        fallback,
+    )
+}
+
+/// # Safety
+/// The active editor owns the drawing, preview and temporary tags. Lend
+/// an independent layer name. Binding an automatic room may append a tag
+/// and update selection identities, so resolve the whole batch first.
+unsafe fn assign_targets(single: Option<*mut Json>, layer: &CStr) -> bool {
+    if !editor_available() {
+        return false;
+    }
+    let editor = app();
+    let (library, temporary) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(editor.room_refs.get()),
+        )
+    };
+    let Some(targets) = ({
+        let (drawing, faces) = unsafe {
+            (
+                PlanRef::from_raw(plan()),
+                FaceView::from_raw(editor.faces.as_ptr()),
+            )
+        };
+        if let Some(identity) = single {
+            let preview = unsafe { PlanRef::from_raw(editor.preview_member.get()) };
+            SelectedRow::resolve(drawing, temporary, preview, identity)
+                .and_then(|item| LayerTarget::locate(item, temporary, faces))
+                .map(|t| vec![t])
         } else {
-            null_mut::<i8>()
-        },
-    );
+            unsafe { selection_slots(drawing, &editor) }
+                .into_iter()
+                .map(|item| LayerTarget::locate(item?, temporary, faces))
+                .collect::<Option<Vec<_>>>()
+        }
+    }) else {
+        return false;
+    };
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let level = drawing
+        .view()
+        .field(c"levels")
+        .at(editor.level.get())
+        .id()
+        .to_owned();
+    for target in targets {
+        if !target.assign(library, &mut drawing, temporary, layer, |drawing, index| {
+            // SAFETY: the read-only graph view ended above. Only this
+            // checked room slot can be changed during the append.
+            unsafe { bind_room(editor.faces.as_ptr(), index, &level, drawing) }
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
+/// # Safety
+/// The editor keeps its current selection and plan exclusively available.
+/// Use a layer name independent of the drawing.
+pub(crate) unsafe fn assign_selection_layer(layer: &CStr) -> bool {
+    unsafe { assign_targets(None, layer) }
+}
+
+/// # Safety
+/// The editor owns the plan and selection stores. A non-null layer
+/// name must be terminated and readable until copied.
+#[no_mangle]
+pub unsafe extern "C" fn assign_layer(o: *mut Json, layer: *mut i8) {
+    if o.is_null() || !editor_available() {
+        return;
+    }
+    let name = if layer.is_null() {
+        CString::default()
+    } else {
+        unsafe { CStr::from_ptr(layer) }.to_owned()
+    };
+    unsafe { assign_targets(Some(o), &name) };
+}
+
+/// # Safety
+/// Use an active editor and its current picked identity. Finish the
+/// lookup before dispatching a tool change or updating the selection.
+pub(crate) unsafe fn pick_or_paint_layer(key: *mut Json, picking: bool) {
+    if key.is_null() || !on_editor_thread() {
+        return;
+    }
+    let editor = app();
+    let (lib, drawing, temporary, preview) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(editor.room_refs.get()),
+            PlanRef::from_raw(editor.preview_member.get()),
+        )
+    };
+    let Some(item) = SelectedRow::resolve(drawing, temporary, preview, key) else {
+        return;
+    };
+    let (current, default) = selected_layer(lib, drawing, item);
+    if picking {
+        editor.picked_layer.set(fixed_text(current));
+        unsafe { edit_mode(LAYER_PAINT) };
+        return;
+    }
+    let stored = editor.picked_layer.get();
+    let layer = fixed_cstr(&stored);
+    if locked_row(lib, drawing, item) || current == if layer.is_empty() { default } else { layer } {
+        return;
+    }
+    if unsafe { assign_targets(Some(key), layer) } {
+        unsafe {
+            clear_locked_selection();
+            changed(true);
+        }
+    }
+}
+
+#[test]
+fn layer_assignments_materialize_rooms_only_for_real_overrides() {
+    let mut plan = json::Owned::from_bytes(br#"{"roomTags":[{"id":"saved"}]}"#).unwrap();
+    let refs = json::Owned::from_bytes(br#"{"roomTags":[{"id":"temporary"}]}"#).unwrap();
+    let target = || LayerTarget::Automatic { room: 3, tag: 0 };
+    assert!(target().assign(
+        PlanRef::empty(),
+        &mut plan.edit(),
+        refs.view(),
+        c"",
+        |_, _| panic!("unexpected room edit")
+    ));
+    assert!(target().assign(
+        PlanRef::empty(),
+        &mut plan.edit(),
+        refs.view(),
+        c"user:one",
+        |_, i| {
+            assert_eq!(i, 3);
+            Some(0)
+        }
+    ));
+    assert!(plan
+        .view()
+        .field(c"objectLayers")
+        .is(c"room:saved", c"user:one"));
+    assert!(!plan.view().field(c"objectLayers").has(c"room:temporary"));
+}
+
+#[test]
+fn layer_edits_handle_single_owners_and_reject_missing_slots() {
+    let mut plan = json::Owned::from_bytes(br#"{"terrain":{"points":[{"id":"x"}]}}"#).unwrap();
+    let mut set = |group, index| {
+        LayerTarget::Stored(group, index).assign(
+            PlanRef::empty(),
+            &mut plan.edit(),
+            PlanRef::empty(),
+            c"user:one",
+            |_, _| None,
+        )
+    };
+    assert!(set(c"terrain", -1));
+    assert!(set(c"points", 0));
+    assert!(!set(c"points", 1));
+    assert!(!set(c"points", -1));
+    let layers = plan.view().field(c"objectLayers");
+    assert_eq!(layers.count(), 2);
+    assert!(layers.is(c"terrain:terrain", c"user:one"));
+    assert!(layers.is(c"elev-point:x", c"user:one"));
 }
 
 fn remove_layer_values(mut table: PlanEdit<'_>, key: &CStr) {
@@ -3436,14 +3659,8 @@ impl LayerTable {
             }
             9 => {
                 if let Some(key) = single_key.filter(|_| selection_count() != 0) {
-                    for index in 0..selection_count() {
-                        unsafe {
-                            assign_layer(selected_at(index), key.as_ptr().cast_mut());
-                        }
-                    }
-                    unsafe {
-                        changed(true);
-                    }
+                    let applied = unsafe { assign_selection_layer(&key) };
+                    unsafe { changed(applied) };
                 }
             }
             10 => unsafe {
