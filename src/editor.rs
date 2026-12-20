@@ -3905,111 +3905,105 @@ pub unsafe extern "C" fn place_at(pos: V) {
     }
 }
 
+fn cancel_tool_input(mut options: PlanEdit<'_>, variant: i32, note: bool) {
+    if dim_tool(variant) {
+        for key in [c"a", c"b", c"c", c"cursor", c"press", c"start"] {
+            options.unset(key);
+        }
+    }
+    if note || note_body(variant) {
+        for key in [
+            c"attach", c"press", c"from", c"room", c"group", c"target", c"a", c"second",
+        ] {
+            options.unset(key);
+        }
+    }
+    if variant == CAD_STRETCH {
+        options.unset(c"a");
+        options.unset(c"b");
+    }
+    if variant == ARC_TOOL {
+        options.unset(c"clicks");
+    }
+}
+
+fn clear_drag_state(editor: &App) {
+    editor.press_button.set(0);
+    editor.chorded.set(false);
+    editor.chain_press.set(false);
+    editor.chain_next.set(false);
+    editor.chain_placed.set(false);
+    editor.suppress_double.set(false);
+    editor.deselected.set(false);
+    editor.double_wall.set(false);
+    editor.model_hover.set(false);
+    editor.alternate_camera.set(false);
+    editor.bending.set(false);
+    editor.resume_tool.set(false);
+    editor.paste.update(|mut state| {
+        state.placed = false;
+        state
+    });
+    editor.marquee.set(0);
+    editor.copy_mode.set(0);
+    editor.edit_step.set(0);
+    editor.edit_mode.set(0);
+    editor.drag_copy.set(false);
+    editor.drag_shift.set(false);
+    editor.drag_ctrl.set(false);
+    editor.snap_active.set(false);
+    editor.drag.set(0);
+    editor.chain.set(false);
+    editor.clear_typed();
+    editor.handle.set(0);
+}
+
+/// # Safety
+/// The editor thread owns the gesture and its detached scratch trees.
+/// Release capture last, as a window procedure may start another gesture.
 #[no_mangle]
 pub unsafe extern "C" fn cancel_drag() {
+    if !editor_available() {
+        return;
+    }
+    let editor = app();
     retire_press();
-    clear_paint_hover();
-    app().press_button.set(0u32);
-    app().chorded.set(false);
-    app().chain_press.set({
-        let value = {
-            let value = false;
-            app().chain_placed.set(value);
-            value
-        };
-        app().chain_next.set(value);
-        value
-    });
-    app().suppress_double.set({
-        let value = {
-            let value = false;
-            app().double_wall.set(value);
-            value
-        };
-        app().deselected.set(value);
-        value
-    });
-    app().model_hover.set(false);
+    unsafe { clear_paint_hover() };
     clear_face_drag();
-    app().alternate_camera.set(false);
-    if solar_drag(app().drag_nav.get()) {
-        cancel_render_preview();
-        app().drag_nav.set(0);
+    if solar_drag(editor.drag_nav.get()) {
+        unsafe { cancel_render_preview() };
+        editor.drag_nav.set(0);
     }
-    if dim_tool(app().variant.get()) {
-        unset(app().tool_options.get(), c"a".as_ptr().cast_mut());
-        unset(app().tool_options.get(), c"b".as_ptr().cast_mut());
-        unset(app().tool_options.get(), c"c".as_ptr().cast_mut());
-        unset(app().tool_options.get(), c"cursor".as_ptr().cast_mut());
-        unset(app().tool_options.get(), c"press".as_ptr().cast_mut());
-        unset(app().tool_options.get(), c"start".as_ptr().cast_mut());
-    }
-    if (note_sketch() as i32) != 0 || (note_body(app().variant.get()) as i32) != 0 {
-        unset(app().tool_options.get(), c"attach".as_ptr().cast_mut());
-        unset(app().tool_options.get(), c"press".as_ptr().cast_mut());
-        unset(app().tool_options.get(), c"from".as_ptr().cast_mut());
-        unset(app().tool_options.get(), c"room".as_ptr().cast_mut());
-        unset(app().tool_options.get(), c"group".as_ptr().cast_mut());
-        unset(app().tool_options.get(), c"target".as_ptr().cast_mut());
-        unset(app().tool_options.get(), c"a".as_ptr().cast_mut());
-        unset(app().tool_options.get(), c"second".as_ptr().cast_mut());
-    }
-    drop(app().arc_track.get());
-    app().arc_track.set(null_mut::<Json>());
-    if app().variant.get() == CAD_STRETCH {
-        unset(app().tool_options.get(), c"a".as_ptr().cast_mut());
-        unset(app().tool_options.get(), c"b".as_ptr().cast_mut());
-    }
-    if app().variant.get() == ARC_TOOL {
-        unset(app().tool_options.get(), c"clicks".as_ptr().cast_mut());
-    }
-    app().bending.set(false);
-    {
-        let value = {
-            let value = false;
-            app().resume_tool.set(value);
-            value
-        };
-        app().paste.update(|mut state| {
-            state.placed = value;
-            state
-        });
-    };
-    app().marquee.set({
-        let value = {
-            let value = {
-                let value = 0;
-                app().copy_mode.set(value);
-                value
-            };
-            app().edit_step.set(value);
-            value
-        };
-        app().edit_mode.set(value);
-        value
-    });
-    app().drag_copy.set({
-        let value = {
-            let value = false;
-            app().drag_shift.set(value);
-            value
-        };
-        app().drag_ctrl.set(value);
-        value
-    });
-    app().snap_active.set(false);
-    drop(app().sketch.get());
-    app().sketch.set(null_mut::<Json>());
+    cancel_tool_input(
+        unsafe { PlanEdit::from_raw(editor.tool_options.get()) },
+        editor.variant.get(),
+        note_sketch(),
+    );
+    clear_drag_state(&editor);
+    // Detach each owned root before reclaiming it. No tool or gesture
+    // pointer is retained across the release notification.
     unsafe {
+        std::mem::drop(json::Owned::take_root(editor.arc_track.take()));
+        std::mem::drop(json::Owned::take_root(editor.sketch.take()));
         discard_walk_draft();
     }
-    app().drag.set(0);
-    app().chain.set(false);
     reset_wiring();
-    app().clear_typed();
-    app().handle.set(0);
     release_editor_capture();
-    redraw();
+    unsafe { redraw() };
+}
+
+#[test]
+fn cancelling_tool_input_keeps_persistent_options() {
+    let mut options =
+        json::Owned::from_bytes(br#"{"a":1,"b":2,"press":3,"clicks":4,"width":5}"#).unwrap();
+    cancel_tool_input(options.edit(), CAD_STRETCH, false);
+    assert!(!options.view().has(c"a") && !options.view().has(c"b"));
+    assert!(options.view().has(c"press") && options.view().has(c"clicks"));
+    cancel_tool_input(options.edit(), NOTE_CLOUD, true);
+    assert!(!options.view().has(c"press"));
+    cancel_tool_input(options.edit(), ARC_TOOL, false);
+    assert_eq!(options.view().count(), 1);
+    assert_eq!(options.view().num(c"width"), 5.);
 }
 
 #[no_mangle]
@@ -5158,6 +5152,85 @@ impl PropertyMark {
             && self.view.current()
             && unsafe { HeldSelection::read() }.as_ref() == Some(&self.selection)
             && unsafe { PlanRef::from_raw(plan()) }.stamp(0) == self.stamp
+    }
+}
+
+/// # Safety
+/// Run with a live desktop on the editing thread. Resolve the destination
+/// again after a workspace switch or mouse capture notification.
+pub unsafe fn switch_editor_floor(index: i32) {
+    if !on_editor_thread() {
+        return;
+    }
+    let editor = app();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let identity = drawing.field(c"levels").at(index).as_ptr().cast_mut();
+    let Some(mut destination) = DrawingRow::capture(drawing, c"levels", identity) else {
+        return;
+    };
+    if !workspace_active().is_null() {
+        unsafe { show_view(PLAN_VIEW) };
+        destination = destination.on_floor(editor.level.get());
+        if !workspace_active().is_null()
+            || destination.locate(unsafe { PlanRef::from_raw(plan()) }) != Some(index)
+        {
+            return;
+        }
+    }
+    let view = ViewMark::capture();
+    unsafe { cancel_drag() };
+    if !view.current() {
+        return;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if destination.locate(drawing) != Some(index) {
+        return;
+    }
+    let levels = drawing.field(c"levels");
+    let old = levels.at(editor.level.get()).num(c"elevation");
+    let floor = levels.at(index);
+    editor.level.set(index);
+    if editor.view.get() == WALK_VIEW && !walk_playing() {
+        let delta = if walker_view() {
+            (unsafe { walking_height(drawing, floor, editor.target.get()) })
+                - editor.walk_base.get()
+        } else {
+            floor.num(c"elevation") - old
+        };
+        editor.eye.update(|z| z + delta);
+        editor.walk_base.update(|z| z + delta);
+        unsafe { PlanEdit::from_raw(editor.lens.get()) }.set_text(c"levelId", floor.id());
+        editor.camera_moved.set(true);
+    }
+    editor.clear_selection();
+    let current = destination.on_floor(index);
+    unsafe { refresh_editor() };
+    if !view.current() {
+        return;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if current.locate(drawing) != Some(index) {
+        return;
+    }
+    if editor.view.get() == FLOOR_VIEW
+        && saved_lens(drawing, unsafe { PlanRef::from_raw(editor.lens.get()) }).is_null()
+    {
+        let id = drawing.field(c"levels").at(index).id();
+        unsafe { PlanEdit::from_raw(editor.lens.get()) }.set_text(c"levelId", id);
+        unsafe {
+            fit_overview();
+            nav_reset();
+        }
+    }
+    if view.current() && current.locate(unsafe { PlanRef::from_raw(plan()) }) == Some(index) {
+        let focus = if editor.view.get() == PLAN_VIEW {
+            editor.canvas.get()
+        } else {
+            editor.gl.get()
+        };
+        if !focus.is_null() {
+            unsafe { SetFocus(focus) };
+        }
     }
 }
 

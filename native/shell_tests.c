@@ -14521,6 +14521,14 @@ static void context_commands(void) {
     command(NEW_PLAN);
     check_ui_idle();
 }
+static LRESULT CALLBACK change_floor_during_release(HWND h, UINT msg, WPARAM wp, LPARAM lp,
+                                                    UINT_PTR id, DWORD_PTR data) {
+    (void)id;
+    (void)data;
+    if (msg == WM_CAPTURECHANGED)
+        setbool(at(get(plan(), "levels"), app.level + 1), "changedDuringCapture", true);
+    return DefSubclassProc(h, msg, wp, lp);
+}
 static void plan_menu_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -14540,6 +14548,13 @@ static void plan_menu_commands(void) {
     CHECK(upper);
     changed(true);
     CHECK(menu_enabled(REMOVE_LEVEL) && menu_enabled(SWAP_UP) && !menu_enabled(SWAP_DOWN));
+    CHECK(SetWindowSubclass(app.canvas, change_floor_during_release, 1402, 0));
+    SetCapture(app.canvas);
+    CHECK(GetCapture() == app.canvas);
+    change_floor(app.level + 1);
+    CHECK(RemoveWindowSubclass(app.canvas, change_floor_during_release, 1402));
+    CHECK(!GetCapture() && flag(upper, "changedDuringCapture") && floor_data() == l);
+    unset(upper, "changedDuringCapture");
     command(UP_FLOOR);
     CHECK(floor_data() == upper && menu_enabled(SWAP_DOWN) && !menu_enabled(SWAP_UP));
     command(DOWN_FLOOR);

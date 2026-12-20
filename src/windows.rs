@@ -511,38 +511,7 @@ pub unsafe extern "C" fn set_tool(command: i32) {
 
 #[no_mangle]
 pub unsafe extern "C" fn change_floor(index: i32) {
-    if !workspace_active().is_null() {
-        show_view(PLAN_VIEW);
-    }
-    if at(get(plan(), c"levels".as_ptr().cast_mut()), index).is_null() {
-        return;
-    }
-    cancel_drag();
-    let old: f64 = num(floor_data(), c"elevation".as_ptr().cast_mut());
-    app().level.set(index);
-    if app().view.get() == WALK_VIEW && !walk_playing() {
-        let delta: f64 = if (walker_view() as i32) != 0 {
-            (walk_base_at(plan(), floor_data(), app().target.get()) - app().walk_base.get())
-        } else {
-            (num(floor_data(), c"elevation".as_ptr().cast_mut()) - old)
-        };
-        app().eye.update(|old| old + (delta));
-        app().walk_base.update(|old| old + (delta));
-        setstr(app().lens.get(), c"levelId".as_ptr().cast_mut(), level_id());
-        app().camera_moved.set(true);
-    }
-    select_one(null_mut::<Json>());
-    refresh();
-    if app().view.get() == FLOOR_VIEW && current_camera().is_null() {
-        setstr(app().lens.get(), c"levelId".as_ptr().cast_mut(), level_id());
-        fit_overview();
-        nav_reset();
-    }
-    SetFocus(if app().view.get() == PLAN_VIEW {
-        app().canvas.get()
-    } else {
-        app().gl.get()
-    });
+    unsafe { switch_editor_floor(index) };
 }
 
 unsafe fn restore_cam(o: *mut Json) {
