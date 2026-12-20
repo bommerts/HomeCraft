@@ -3762,6 +3762,22 @@ mod canvas {
             paint(&mut PlanCanvas(&mut faded));
         }
 
+        pub(super) fn device_rings(&mut self, targets: &[(V, f64)]) {
+            let Some(pen) = Pen::dashed(false, display_color(self.0, 0x0677d9)) else {
+                return;
+            };
+            // SAFETY: the canvas borrows the DC until the stroke restores
+            // both the previous background mode and the previous pen.
+            let Some(mut stroke) = (unsafe { pen.select(self.0.dc) }) else {
+                return;
+            };
+            stroke.transparent();
+            for &(pos, radius) in targets {
+                let diagonal = v(radius, radius);
+                stroke.ellipse(pixel(sub(pos, diagonal)), pixel(add(pos, diagonal)), None);
+            }
+        }
+
         // The transparent band leaves doors, grid lines and intersections
         // visible through the preview. Fall back to a solid tint without a DC.
         pub(super) fn wall_band(&mut self, band: &[V]) {
@@ -5384,56 +5400,42 @@ fn connection_plan(
     }
 }
 
-unsafe fn circuit_overlay(d: *mut Draw) {
-    // SAFETY: resolve the selected identity in the current document.
-    // No device pointers or light-set borrows survive the lookup.
-    let (lib, plan) = unsafe {
-        (
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(plan()),
-        )
-    };
-    let selected = app().sel.get();
-    let mut item = plan.field(c"objects").resolve_child(selected);
+fn circuit_overlay(
+    canvas: &mut PlanCanvas<'_, '_>,
+    lib: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    selected: PlanRef<'_>,
+) {
+    let mut item = plan
+        .field(c"objects")
+        .resolve_child(selected.as_ptr().cast_mut());
     if item.is_null() {
-        item = plan.field(c"wires").resolve_child(selected);
+        item = plan
+            .field(c"wires")
+            .resolve_child(selected.as_ptr().cast_mut());
     }
-    let wire = !item.field(c"from").is_null() && !item.field(c"to").is_null();
+    if item.is_null() {
+        return;
+    }
+    let wire = item.has(c"from") && item.has(c"to");
     let targets: Vec<_> = related_devices(lib, plan, item)
         .into_iter()
-        .filter_map(|item| {
-            let p = item.as_ptr().cast_mut();
-            // SAFETY: visibility is a read-only query on this plan child.
-            unsafe { object_visible(plan.as_ptr().cast_mut(), p, default_layer(p), false) }.then(
-                || {
-                    (
-                        connection_anchor(lib, item),
-                        symbol_radius(lib, item) + 2.5 / fmax(tool_zoom(), 0.05),
-                    )
-                },
-            )
+        .filter_map(|device| {
+            let layer = group_layer_name(lib, plan, c"objects", device);
+            item_visible(plan, c"objects", device, layer, false).then(|| {
+                (
+                    connection_anchor(lib, device),
+                    symbol_radius(lib, device) + 2.5 / fmax(tool_zoom(), 0.05),
+                )
+            })
         })
         .collect();
     if wire {
         for (pos, radius) in targets {
-            disk_plan(d, pos, radius, PALETTE.get().line, u32::MAX, 2);
+            canvas.disk(pos, radius, PALETTE.get().line, u32::MAX, 2);
         }
-        return;
-    }
-    if targets.is_empty() {
-        return;
-    }
-    let Some(pen) = Pen::dashed(false, display_color(&*d, 0x0677d9)) else {
-        return;
-    };
-    // SAFETY: restore the transparent background and previous pen when done.
-    let Some(mut stroke) = (unsafe { pen.select((*d).dc) }) else {
-        return;
-    };
-    stroke.transparent();
-    for (pos, radius) in targets {
-        let diagonal = v(radius, radius);
-        stroke.ellipse(pixel(sub(pos, diagonal)), pixel(add(pos, diagonal)), None);
+    } else if !targets.is_empty() {
+        canvas.device_rings(&targets);
     }
 }
 
@@ -11052,6 +11054,10 @@ fn draw_sheet_outline(canvas: &mut PlanCanvas<'_, '_>, drawing: PlanRef<'_>, pre
 /// The editor thread lends a live drawing DC, preferences and current plan.
 #[no_mangle]
 pub unsafe extern "C" fn sheet_outline(dc: *mut c_void) {
+    if dc.is_null() || !editor_available() {
+        return;
+    }
+    let _guard = EditorGuard::enter();
     let mut draw = Draw {
         dc,
         ..Default::default()
@@ -11184,103 +11190,134 @@ fn preview_opening_move(
     }
 }
 
-unsafe fn group_preview(d: *mut Draw, c: V, start: V, end: V) {
-    let turn: bool = app().handle.get() == GRIP_ROTATE;
-    let angle: f64 = if (turn as i32) != 0 {
-        grip_angle(c, start, end, app().drag_ctrl.get(), app().drag_shift.get())
-    } else {
-        0.0f64
-    };
-    let shift: V = if (turn as i32) != 0 {
-        v(0.0f64, 0.0f64)
-    } else {
-        sub(end, start)
-    };
-    let mut walls: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < selection_count() {
-            {
-                let o: *mut Json = selected_at(i);
-                if !app().drag_copy.get()
-                    && !get(o, c"thickness".as_ptr().cast_mut()).is_null()
-                    && !get(o, c"a".as_ptr().cast_mut()).is_null()
-                    && find_id(get(plan(), c"walls".as_ptr().cast_mut()), id(o)) == o
-                {
-                    if !walls {
-                        let motion = WallMotion::Transform(Transform {
-                            delta: shift,
-                            center: c,
-                            angle,
-                            reflect: false,
-                        });
-                        let mut canvas = PlanCanvas::bind(&mut *d);
-                        for ghost in motion.preview(PlanRef::from_raw(plan()), WallGroup::Selected)
-                        {
-                            ghost_wall(&mut canvas, ghost);
-                        }
-                    }
-                    walls = true;
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut q: [V; 4] = [V::default(); 4];
-                let mut n: i32 = 4;
-                if !get(o, c"catalogId".as_ptr().cast_mut()).is_null() {
-                    footprint(
-                        xy(o),
-                        num(o, c"rotation".as_ptr().cast_mut()),
-                        num(o, c"width".as_ptr().cast_mut()),
-                        num(o, c"depth".as_ptr().cast_mut()),
-                        &raw mut q as *mut V,
-                    );
-                } else if !get(o, c"a".as_ptr().cast_mut()).is_null()
-                    && !get(o, c"b".as_ptr().cast_mut()).is_null()
-                {
-                    q[0] = pt(o, c"a".as_ptr().cast_mut());
-                    q[1] = pt(o, c"b".as_ptr().cast_mut());
-                    n = 2;
-                } else {
-                    let box_: Bounds = item_bounds(o);
-                    if !box_.valid {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let size: V = sub(box_.hi, box_.lo);
-                    footprint(
-                        mul(add(box_.lo, box_.hi), 0.5f64),
-                        0.0f64,
-                        size.x,
-                        size.y,
-                        &raw mut q as *mut V,
-                    );
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < n {
-                        q[j as usize] = add(add(c, shift), rotate(sub(q[j as usize], c), angle));
-                        j += 1;
-                    }
-                }
-                path(
-                    d,
-                    vertex_prefix(&q, n),
-                    n == 4,
-                    PALETTE.get().line,
-                    4294967295u32,
-                    2,
-                );
+enum GroupShape {
+    Wall(WallGhost),
+    Line([V; 2]),
+    Area([V; 4]),
+}
+
+fn group_shapes<'a>(
+    drawing: PlanRef<'a>,
+    rows: impl Iterator<Item = SelectedRow<'a>>,
+    motion: Transform,
+    copy: bool,
+    mut extent: impl FnMut(PlanRef<'a>) -> Bounds,
+) -> Vec<GroupShape> {
+    let mut shapes = Vec::new();
+    let mut walls = false;
+    let transform = |point| mapped(point, motion);
+    for selected in rows {
+        let row = selected.row;
+        if !copy
+            && selected.group == c"walls"
+            && row.has(c"thickness")
+            && row.has(c"a")
+            && drawing.field(c"walls").find_id(row.id()).same_node(row)
+        {
+            if !walls {
+                let ghosts = WallMotion::Transform(motion).preview(drawing, WallGroup::Selected);
+                shapes.extend(ghosts.into_iter().map(GroupShape::Wall));
+                walls = true;
             }
-            i += 1;
+            continue;
+        }
+        let corners = if row.has(c"catalogId") {
+            footprint_points(
+                row.xy(),
+                row.num(c"rotation"),
+                row.num(c"width"),
+                row.num(c"depth"),
+            )
+        } else if row.has(c"a") && row.has(c"b") {
+            shapes.push(GroupShape::Line(
+                [row.point(c"a"), row.point(c"b")].map(transform),
+            ));
+            continue;
+        } else {
+            let bounds = extent(row);
+            if !bounds.valid {
+                continue;
+            }
+            let size = sub(bounds.hi, bounds.lo);
+            footprint_points(mul(add(bounds.lo, bounds.hi), 0.5), 0., size.x, size.y)
+        };
+        shapes.push(GroupShape::Area(corners.map(transform)));
+    }
+    shapes
+}
+
+fn group_preview(
+    canvas: &mut PlanCanvas<'_, '_>,
+    center: V,
+    start: V,
+    end: V,
+    prefs: PlanRef<'_>,
+    assemble: impl FnOnce(Transform, bool) -> Vec<GroupShape>,
+) {
+    let editor = app();
+    let turn = editor.handle.get() == GRIP_ROTATE;
+    let angle = if turn {
+        RotationSnap::new(prefs, editor.drag_ctrl.get(), editor.drag_shift.get())
+            .delta(center, start, end)
+    } else {
+        0.
+    };
+    let delta = if turn { V::default() } else { sub(end, start) };
+    let motion = Transform {
+        delta,
+        center,
+        angle,
+        reflect: false,
+    };
+    let ink = PALETTE.get().line;
+    for shape in assemble(motion, editor.drag_copy.get()) {
+        match shape {
+            GroupShape::Wall(ghost) => ghost_wall(canvas, ghost),
+            GroupShape::Line(line) => canvas.polyline(&line, ink, 2),
+            GroupShape::Area(ring) => canvas.closed(&ring, ink, u32::MAX, 2),
         }
     }
     if turn {
-        dashed(d, c, end, PALETTE.get().line);
+        canvas.dash(center, end, ink);
     }
+}
+
+#[test]
+fn a_mixed_group_ignores_missing_targets_and_transforms_each_outline_once() {
+    let plan=json::Owned::from_bytes(br#"{"annotations":[{"id":"label"}],"objects":[{"id":"chair","catalogId":"seat","width":24,"depth":12}],"walls":[{"id":"wall","a":{"x":3},"b":{"y":6},"thickness":4}]}"#).unwrap();
+    let drawing = plan.view();
+    let rows = [c"walls", c"objects", c"annotations"]
+        .map(|group| drawing.field(group).at(0).as_ptr().cast_mut());
+    let ids = [rows[0], null_mut(), rows[1], rows[2]];
+    let slots = resolve_selection(drawing, PlanRef::empty(), PlanRef::empty(), &ids);
+    let mut measured = 0;
+    let shapes = group_shapes(
+        drawing,
+        slots.into_iter().flatten(),
+        Transform {
+            delta: v(2., 3.),
+            ..Default::default()
+        },
+        true,
+        |item| {
+            assert_eq!(item.id(), c"label");
+            measured += 1;
+            Bounds {
+                lo: v(8., 8.),
+                hi: v(12., 13.),
+                valid: true,
+            }
+        },
+    );
+    assert_eq!(measured, 1);
+    let [GroupShape::Line([a, b]), GroupShape::Area(chair), GroupShape::Area(label)] =
+        shapes.as_slice()
+    else {
+        panic!("unexpected group outlines")
+    };
+    assert_eq!((a.x, a.y, b.x, b.y), (5., 3., 2., 9.));
+    assert!(chair.iter().all(|point| (point.x - 2.).abs() == 12.));
+    assert!(label.iter().all(|point| (point.x - 12.).abs() == 2.));
 }
 
 fn arc_label(format: LengthFormat, radius: f64, sweep: f64) -> CString {
@@ -11673,8 +11710,15 @@ fn draw_paste(canvas: &mut PlanCanvas<'_, '_>, bounds: Bounds, delta: V, segment
     }
 }
 
+/// # Safety
+/// The editor thread supplies a live DC and owns its current plan, library
+/// and drawing caches. Hold off nested editor commands through the last stroke.
 #[no_mangle]
 pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
+    if dc.is_null() || !editor_available() {
+        return;
+    }
+    let _guard = EditorGuard::enter();
     let mut rect: tagRECT = tagRECT {
         left: 0,
         top: 0,
@@ -12349,7 +12393,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         && selection_count() == 1
         && (selected_item.has(c"from") || selected_item.has(c"catalogId"))
     {
-        circuit_overlay(&mut d);
+        circuit_overlay(
+            &mut PlanCanvas::bind(&mut d),
+            library,
+            drawing,
+            selected_item,
+        );
     }
     let mut canvas = PlanCanvas::bind(&mut d);
     let group_center = with_grips(|view, _| {
@@ -12569,7 +12618,26 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         } else if app().tool.get() == SELECT_TOOL && !selected_item.is_null() {
             let drag = ShapeDrag::active(b);
             if let Some(center) = group_center {
-                group_preview(&mut d, center, a, b);
+                group_preview(
+                    &mut PlanCanvas::bind(&mut d),
+                    center,
+                    a,
+                    b,
+                    prefs,
+                    |motion, copy| {
+                        // SAFETY: this guarded pass owns the temporary selection
+                        // and layout caches. Only copied vertices reach Windows.
+                        let editor = app();
+                        let slots = unsafe { selection_slots(drawing, &editor) };
+                        group_shapes(
+                            drawing,
+                            slots.into_iter().flatten(),
+                            motion,
+                            copy,
+                            |row| unsafe { active_extent(library, drawing, row) },
+                        )
+                    },
+                );
             } else if selection_count() == 1
                 && !get(app().sel.get(), c"thickness".as_ptr().cast_mut()).is_null()
                 && !get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null()
