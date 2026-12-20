@@ -3180,6 +3180,27 @@ static LRESULT CALLBACK change_config_during_drag(HWND h, UINT msg, WPARAM wp, L
     return DefSubclassProc(h, msg, wp, lp);
 }
 
+static LRESULT CALLBACK rejected_band_destroyed(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR tag,
+                                                 DWORD_PTR data) {
+    if (msg == WM_NCDESTROY) {
+        *(bool *)data = true;
+        RemoveWindowSubclass(h, rejected_band_destroyed, tag);
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+static LRESULT CALLBACK reject_toolbar_band(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR tag,
+                                             DWORD_PTR data) {
+    if (msg == RB_INSERTBANDW) {
+        const REBARBANDINFOW *band = (const REBARBANDINFOW *)lp;
+        CHECK(RemoveWindowSubclass(h, reject_toolbar_band, tag));
+        CHECK(band && IsWindow(band->hwndChild));
+        HIMAGELIST images = (HIMAGELIST)SendMessageW(band->hwndChild, TB_GETIMAGELIST, 0, 0);
+        CHECK(images && ImageList_GetImageCount(images) > 0);
+        CHECK(SetWindowSubclass(band->hwndChild, rejected_band_destroyed, tag, data));
+        return FALSE;
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
 static void toolbar_commands(void) {
     command(NEW_PLAN);
     command(BAR_CONFIG);
@@ -3187,6 +3208,13 @@ static void toolbar_commands(void) {
     command(BAR_DROPDOWN);
     HWND host = bars_host();
     CHECK(SendMessageW(host, RB_GETBANDCOUNT, 0, 0) == 14);
+    bool released = false;
+    CHECK(SetWindowSubclass(host, reject_toolbar_band, 941, (DWORD_PTR)&released));
+    setstr(app.prefs, "toolbarMode", "palette");
+    SendMessageW(app.main, BAR_REARRANGE, 0, 0);
+    CHECK(released && SendMessageW(host, RB_GETBANDCOUNT, 0, 0) == 13);
+    setstr(app.prefs, "toolbarMode", "dropdown");
+    CHECK(bars_host() == host && SendMessageW(host, RB_GETBANDCOUNT, 0, 0) == 14);
     HWND arch = band_control(host, 10);
     TBBUTTON btn = {0};
     CHECK(SendMessageW(arch, TB_GETBUTTON, 1, (LPARAM)&btn) && (btn.fsStyle & BTNS_DROPDOWN));

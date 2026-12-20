@@ -3082,6 +3082,12 @@ unsafe extern "C" {
         a5: i32,
         a6: u32,
     ) -> i32;
+    pub fn GetWindowSubclass(
+        h: *mut c_void,
+        callback: SubclassProc,
+        id: u64,
+        data: *mut u64,
+    ) -> i32;
     pub fn SetWindowSubclass(a0: *mut c_void, a1: SubclassProc, a2: u64, a3: u64) -> i32;
     pub fn SetWindowTextW(a0: *mut c_void, a1: *mut u16) -> i32;
     pub fn SetWindowTheme(a0: *mut c_void, a1: *mut u16, a2: *mut u16) -> i32;

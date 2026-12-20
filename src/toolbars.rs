@@ -456,7 +456,7 @@ struct Toolbars {
     pressed: Cell<bool>,
     dark: Cell<bool>,
     dropdown: Cell<bool>,
-    icons: Cell<*mut c_void>,
+    icons: RefCell<Option<Rc<ControlImages>>>,
     query: Cell<[u16; 256]>,
 }
 impl Default for Toolbars {
@@ -485,7 +485,7 @@ impl Default for Toolbars {
             pressed: Cell::new(Default::default()),
             dark: Cell::new(Default::default()),
             dropdown: Cell::new(Default::default()),
-            icons: Cell::new(Default::default()),
+            icons: RefCell::default(),
             query: Cell::new([Default::default(); 256]),
         }
     }
@@ -521,7 +521,7 @@ impl Toolbars {
         self.pressed.set(Default::default());
         self.dark.set(Default::default());
         self.dropdown.set(Default::default());
-        self.icons.set(Default::default());
+        self.icons.take();
         self.query.set([Default::default(); 256]);
     }
 }
@@ -750,32 +750,44 @@ pub unsafe extern "C" fn draw_action_icon(dc: *mut c_void, x: i32, y: i32, key: 
     }
 }
 
-unsafe fn make_icons(px: i32, dark: bool) -> *mut c_void {
-    let Some(set) = icon_data(px, dark) else {
-        return null_mut();
-    };
-    let Some(surface) = MemorySurface::dib(px, -px) else {
-        return null_mut();
-    };
-    let mut image = surface.finish();
-    let list = ImageList_Create(px, px, 32, set.count, 8);
-    if list.is_null() {
-        return null_mut();
-    }
-    for (index, tile) in set.tiles().enumerate() {
-        // ImageList_Add copies synchronously. Flush before editing the bitmap
-        // again and end the slice borrow before handing it to the control.
-        let Some(pixels) = image.pixels_mut() else {
-            ImageList_Destroy(list);
-            return null_mut();
-        };
-        pixels.copy_from_slice(tile);
-        if ImageList_Add(list, image.handle(), null_mut()) != index as i32 {
-            ImageList_Destroy(list);
-            return null_mut();
+impl IconSet {
+    fn control_images(&self) -> Option<Rc<ControlImages>> {
+        let side = self.px;
+        if icon_pixel_count(self.count, side)? != self.pixels.len()
+            || self.pixels.len() > ICON_CACHE_PIXELS
+        {
+            return None;
         }
+        let mut bitmap = MemorySurface::dib(side, -side)?.finish();
+        let list = ControlImages::new(side, self.count, 8)?;
+        for (index, tile) in self.tiles().enumerate() {
+            // SAFETY: the private bitmap is deselected, has never been
+            // shared with GL and is borrowed by GDI only for each copy.
+            unsafe { bitmap.pixels_mut()? }.copy_from_slice(tile);
+            if list.add(&bitmap)? != index {
+                return None;
+            }
+        }
+        Some(Rc::new(list))
     }
-    list
+}
+
+#[test]
+fn toolbar_images_validate_the_entire_sheet_before_copying() {
+    let mut sheet = IconSet {
+        pixels: vec![0xFF00FF00; 16 * 16 * 2],
+        px: 16,
+        count: 2,
+        dark: false,
+    };
+    let icons = sheet.control_images().unwrap();
+    sheet.pixels.pop();
+    assert!(sheet.control_images().is_none());
+    sheet.pixels.push(0);
+    sheet.pixels.push(0);
+    assert!(sheet.control_images().is_none());
+    std::mem::drop(sheet);
+    assert_eq!(icons.len(), Some(2));
 }
 
 #[test]
@@ -1562,27 +1574,33 @@ unsafe fn activate_button(button: Option<&ToolButton>, key: &CStr) {
     run_toolbar(cmd);
 }
 
-unsafe fn setup_bar(h: *mut c_void, px: i32, icons: *mut c_void) {
-    SendMessageW(h, (1024 + 30) as u32, (size_of::<_TBBUTTON>() as u64), 0i64);
-    SendMessageW(h, (1024 + 48) as u32, 0u64, icons as i64);
-    SendMessageW(h, (1024 + 84) as u32, 0u64, ((1 | 8) | 128) as i64);
-    SendMessageW(
-        h,
-        (1024 + 32) as u32,
-        0u64,
-        ((((((((px as u64) & 65535u64) as u16) as u32)
-            | (((((px as u64) & 65535u64) as u16) as u32) << 16)) as i32) as u32) as i64),
-    );
-    let size: i32 = px + ui_px(8);
-    SendMessageW(
-        h,
-        (1024 + 31) as u32,
-        0u64,
-        ((((((((size as u64) & 65535u64) as u16) as u32)
-            | (((((size as u64) & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-            as i64),
-    );
-    SendMessageW(h, (1024 + 60) as u32, 0u64, 0i64);
+/// The control borrows a list owned by the toolbar generation. It
+/// remains pinned locally in case one of these sends removes the bar.
+unsafe fn setup_bar(
+    h: *mut c_void,
+    px: i32,
+    icons: Option<&ControlImages>,
+    current: impl Fn() -> bool,
+) -> bool {
+    let square = |side| tagPOINT { x: side, y: side }.message_bits();
+    let list = icons.map_or(0, |list| list.handle() as i64);
+    let settings = [
+        (1024 + 30, size_of::<_TBBUTTON>() as u64, 0),
+        (1024 + 48, 0, list),
+        (1024 + 84, 0, 1 | 8 | 128),
+        (1024 + 32, 0, square(px)),
+        (1024 + 31, 0, square(px + ui_px(8))),
+        (1024 + 60, 0, 0),
+    ];
+    for (message, wp, lp) in settings {
+        if !current() {
+            return false;
+        }
+        // SAFETY: the toolbar is current. The sizes and flags are values
+        // and the caller keeps the list alive until it is detached.
+        unsafe { SendMessageW(h, message, wp, lp) };
+    }
+    current()
 }
 
 // A rebuild can change the commands that occupy an edit button number.
@@ -1886,7 +1904,8 @@ unsafe fn init_edit_bar() {
         null_mut::<c_void>(),
     ));
     if !editing.bar.get().is_null() {
-        setup_bar(editing.bar.get(), ui_px(24), null_mut::<c_void>());
+        let bar = editing.bar.get();
+        setup_bar(bar, ui_px(24), None, || editing.bar.get() == bar);
     }
 }
 
@@ -1970,7 +1989,11 @@ pub unsafe extern "C" fn edit_arrange(width: i32, bottom: i32) -> i32 {
     height
 }
 
-unsafe fn edit_refresh(icons: *mut c_void, px: i32) {
+unsafe fn edit_refresh(bars: &Toolbars) {
+    let generation = bars.generation.get();
+    let icons = bars.icons.borrow().clone();
+    let list = icons.as_ref().map_or(null_mut(), |v| v.handle());
+    let px = bars.px.get();
     let editing = EDITING.with(Rc::clone);
     let bar = editing.bar.get();
     if bar.is_null() || editing.updating.get() {
@@ -1981,17 +2004,17 @@ unsafe fn edit_refresh(icons: *mut c_void, px: i32) {
     let next = current_edit_buttons();
     let rebuild = px != editing.px.get()
         || next.len() != prior.len()
-        || icons != SendMessageW(bar, 1024 + 49, 0, 0) as *mut c_void
+        || list != SendMessageW(bar, 1024 + 49, 0, 0) as *mut c_void
         || prior
             .iter()
             .zip(next.iter())
             .any(|(a, b)| a.id != b.id || a.icon != b.icon || a.band != b.band);
-    if !editing.current(bar, &prior) {
+    if generation != bars.generation.get() || !editing.current(bar, &prior) {
         return;
     }
     editing.entries.replace(Rc::clone(&next));
     editing.px.set(px);
-    let current = || editing.current(bar, &next);
+    let current = || generation == bars.generation.get() && editing.current(bar, &next);
     if rebuild {
         let total = SendMessageW(bar, 1024 + 24, 0, 0);
         for i in (0..total).rev() {
@@ -2003,7 +2026,9 @@ unsafe fn edit_refresh(icons: *mut c_void, px: i32) {
         if !current() {
             return;
         }
-        setup_bar(bar, px, icons);
+        if !setup_bar(bar, px, icons.as_deref(), current) {
+            return;
+        }
     }
     for (i, a) in next.iter().enumerate() {
         let code = EDIT_BASE + i as i32;
@@ -2349,101 +2374,97 @@ pub unsafe extern "C" fn toolbar_control(name: *mut i8) -> *mut c_void {
     })
 }
 
-unsafe fn search_draw(item: *mut tagDRAWITEMSTRUCT) -> bool {
+/// Windows lends a DRAWITEMSTRUCT with a live DC for this callback.
+/// Copy its coordinates before command lookup and pin all row data.
+unsafe fn search_draw(item: tagDRAWITEMSTRUCT) -> bool {
     let bars = BARS.with(Rc::clone);
-    if item.is_null()
-        || (*item).CtlType != 3u32
-        || (*item).hwndItem != bars.search.get()
-        || ((*item).itemState & 4096u32) != 0
-    {
-        return false;
-    }
-    let dc: *mut c_void = (*item).hDC;
-    let Some(_saved) = SavedDc::save(dc) else {
+    let Some(search) = SearchControl::get(&bars) else {
         return false;
     };
-    let results = bars.results.borrow().clone();
-    let mut r: tagRECT = (*item).rcItem;
-    let active: bool = ((*item).itemState & 1u32) != 0u32 && !results.is_empty();
-    SetDCBrushColor(
-        dc,
-        if (active as i32) != 0 {
+    if item.CtlType != 3 || item.hwndItem != search.handle || item.itemState & 4096 != 0 {
+        return false;
+    }
+    let results = search.results();
+    let icons = bars.icons.borrow().clone();
+    let px = bars.px.get();
+    let action = results.get(item.itemID as usize);
+    let details = action.map(|a| {
+        // SAFETY: only read the current catalog while looking up numbers.
+        let (command, index) = unsafe {
+            let lib = PlanRef::from_raw(scene_library().data);
+            (toolbar_command(lib, &a.id), icon_number(lib, &a.id))
+        };
+        (a, enabled(command), index)
+    });
+    if !search.matches(&results) {
+        return true;
+    }
+    let Some(mut canvas) = (unsafe { SavedDc::save(item.hDC) }) else {
+        return false;
+    };
+    let active = item.itemState & 1 != 0 && !results.is_empty();
+    canvas.fill(
+        item.rcItem,
+        if active {
             ui_colors().pressed
         } else {
             ui_colors().field
         },
     );
-    FillRect(dc, &raw mut r, GetStockObject(18));
-    SetBkMode(dc, 1);
-    SelectObject(dc, app().font.get());
-    SetTextColor(dc, ui_colors().muted);
-    let flags: u32 = (((2048 | 32768) | 4) | 32) as u32;
+    // SAFETY: the editor retains its UI font through this synchronous
+    // paint. Restoring the saved DC deselects the font on all exits.
+    unsafe { canvas.transparent_font(app().font.get()) };
+    let mut r = item.rcItem;
     r.left += ui_px(6);
     r.right -= ui_px(6);
-    if let Some(a) = results.get((*item).itemID as usize) {
-        let available = enabled(toolbar_command(
-            PlanRef::from_raw(scene_library().data),
-            &a.id,
-        ));
-        let icon = icon_number(PlanRef::from_raw(scene_library().data), &a.id);
-        if !bars.icons.get().is_null() && icon >= 0 {
-            ImageList_Draw(
-                bars.icons.get(),
-                icon,
-                dc,
-                r.left,
-                ((r.top + r.bottom) - bars.px.get()) / 2,
-                (if (available as i32) != 0 { 1 } else { 4 }) as u32,
+    let muted = ui_colors().muted;
+    if let Some((action, available, index)) = details {
+        if let Some(list) = icons.as_ref() {
+            list.draw(
+                &mut canvas,
+                index,
+                tagPOINT {
+                    x: r.left,
+                    y: (r.top + r.bottom - px) / 2,
+                },
+                if available {
+                    ImageStyle::Transparent
+                } else {
+                    ImageStyle::Dimmed
+                },
             );
         }
-        r.left += bars.px.get() + ui_px(8);
-        let mut name: [u16; 512] = [0; 512];
-        let mut path: [u16; 512] = [0; 512];
-        let mut key: [u16; 96] = [0; 96];
-        write_wide(&mut name, &a.name);
-        write_wide(&mut path, &a.path);
-        write_wide(&mut key, &a.key);
-        if (*(&raw mut key as *mut u16)) != 0 {
-            DrawTextW(
-                dc,
-                &raw mut key as *mut u16,
-                -1i32,
-                &raw mut r,
-                flags | 2u32,
-            );
-            let mut size: tagSIZE = tagSIZE::default();
-            if GetTextExtentPoint32W(
-                dc,
-                &raw mut key as *mut u16,
-                query_text(&key).len() as i32,
-                &raw mut size,
-            ) != 0
-            {
+        r.left += px + ui_px(8);
+        let mut name = [0; 512];
+        let mut path = [0; 512];
+        let mut key = [0; 96];
+        write_wide(&mut name, &action.name);
+        write_wide(&mut path, &action.path);
+        write_wide(&mut key, &action.key);
+        if key[0] != 0 {
+            canvas.label(r, muted, &key, LabelAlignment::Right, true);
+            if let Some(size) = canvas.measure_label(query_text(&key)) {
                 r.right -= size.cx + ui_px(10);
             }
         }
-        if (*(&raw mut path as *mut u16)) != 0 {
-            let mut p: tagRECT = r;
-            p.top = {
-                let value = (r.top + r.bottom) / 2;
-                r.bottom = value;
-                value
-            };
-            DrawTextW(dc, &raw mut path as *mut u16, -1i32, &raw mut p, flags);
+        if path[0] != 0 {
+            let mut p = r;
+            p.top = (r.top + r.bottom) / 2;
+            r.bottom = p.top;
+            canvas.label(p, muted, &path, LabelAlignment::Left, true);
         }
-        SetTextColor(
-            dc,
-            if (available as i32) != 0 {
-                ui_colors().text
-            } else {
-                ui_colors().muted
-            },
+        let ink = if available { ui_colors().text } else { muted };
+        canvas.label(r, ink, &name, LabelAlignment::Left, true);
+    } else if results.is_empty() && item.itemID == 0 {
+        canvas.label(
+            r,
+            muted,
+            wide_str!("No tools found"),
+            LabelAlignment::Left,
+            true,
         );
-        DrawTextW(dc, &raw mut name as *mut u16, -1i32, &raw mut r, flags);
-    } else if results.is_empty() && (*item).itemID == 0u32 {
-        DrawTextW(dc, wide_ptr!("No tools found"), -1i32, &raw mut r, flags);
     }
-    return true;
+    true
 }
 
 /// Search results outlive the query callback that collected them. Keep
@@ -2876,8 +2897,12 @@ unsafe extern "C" fn toolbar_proc(
     {
         return DefSubclassProc(h, msg, wp, lp);
     }
-    if msg == 43u32 && (search_draw(lp as *mut tagDRAWITEMSTRUCT) as i32) != 0 {
-        return 1i64;
+    if msg == 43 && lp != 0 {
+        // SAFETY: copy the WM_DRAWITEM data before looking up commands.
+        let item = unsafe { (lp as *const tagDRAWITEMSTRUCT).read_unaligned() };
+        if unsafe { search_draw(item) } {
+            return 1;
+        }
     }
     if msg == 123u32 {
         bar_context(
@@ -3193,6 +3218,59 @@ unsafe fn align_fields(bars: &Toolbars, group: &ToolGroup) {
     }
 }
 
+/// A toolbar child belongs to the rebar only after RB_INSERTBAND
+/// succeeds. Until then, release it on any interrupted setup and only
+/// roll back buttons belonging to the same generation.
+struct PendingBand<'a> {
+    bars: &'a Toolbars,
+    generation: u64,
+    number: i32,
+    start: i32,
+    window: *mut c_void,
+    installed: bool,
+    icons: Option<Rc<ControlImages>>,
+}
+
+impl PendingBand<'_> {
+    fn same_slot(&self) -> bool {
+        self.generation == self.bars.generation.get() && self.number == self.bars.ng.get()
+    }
+    fn owns_window(&self) -> bool {
+        let mut data = 0;
+        // SAFETY: look up our own subclass and receive one integer in a
+        // local. A destroyed child or reused handle has no matching tag.
+        unsafe {
+            GetWindowSubclass(self.window, toolbar_proc, 2, &mut data) != 0
+                && data == self.generation
+        }
+    }
+    fn current(&self) -> bool {
+        self.same_slot() && self.owns_window()
+    }
+}
+impl Drop for PendingBand<'_> {
+    fn drop(&mut self) {
+        if self.installed {
+            return;
+        }
+        if self.owns_window() {
+            // SAFETY: this editor thread still owns the provisional child.
+            unsafe { DestroyWindow(self.window) };
+        }
+        if self.same_slot() {
+            let end = self.bars.n.replace(self.start);
+            for index in self.start..end {
+                if let Some(slot) = self.bars.buttons.get(index as usize) {
+                    let button = slot.take();
+                    if !button.field.is_null() && self.bars.search.get() == button.field {
+                        self.bars.search.set(null_mut());
+                    }
+                }
+            }
+        }
+    }
+}
+
 unsafe fn add_section(spec: PlanRef<'_>, first: bool) {
     let bars = BARS.with(Rc::clone);
     let generation = bars.generation.get();
@@ -3200,7 +3278,6 @@ unsafe fn add_section(spec: PlanRef<'_>, first: bool) {
     let Some(slot) = bars.groups.get(number as usize) else {
         return;
     };
-    let current = || generation == bars.generation.get() && bars.ng.get() == number;
     let h = CreateWindowExW(
         0,
         wide_ptr!("ToolbarWindow32"),
@@ -3215,12 +3292,31 @@ unsafe fn add_section(spec: PlanRef<'_>, first: bool) {
         app().instance.get(),
         null_mut(),
     );
-    if h.is_null() || !current() {
+    if h.is_null() {
+        return;
+    }
+    if generation != bars.generation.get()
+        || bars.ng.get() != number
+        || SetWindowSubclass(h, toolbar_proc, 2, generation) == 0
+    {
+        // This new window has not yet been handed to the rebar.
+        DestroyWindow(h);
         return;
     }
     let start = bars.n.get();
-    SetWindowSubclass(h, toolbar_proc, 2, generation);
-    setup_bar(h, bars.px.get(), bars.icons.get());
+    let mut pending = PendingBand {
+        bars: &bars,
+        generation,
+        number,
+        start,
+        window: h,
+        installed: false,
+        icons: bars.icons.borrow().clone(),
+    };
+    let current = || pending.current();
+    if !setup_bar(h, bars.px.get(), pending.icons.as_deref(), current) {
+        return;
+    }
     for item in spec.field(c"items").children() {
         if !current() {
             return;
@@ -3274,20 +3370,9 @@ unsafe fn add_section(spec: PlanRef<'_>, first: bool) {
         return;
     }
     if added == 0 {
-        for slot in bars.members(&group) {
-            if slot.borrow().field == bars.search.get() {
-                bars.search.set(null_mut())
-            }
-        }
-        bars.n.set(start);
-        DestroyWindow(h);
-        if current() {
-            for slot in &bars.buttons[start as usize..(start + group.count) as usize] {
-                slot.take();
-            }
-        }
         return;
     }
+    pending.installed = true;
     slot.replace(group.clone());
     bars.ng.set(number + 1);
     align_fields(&bars, &group);
@@ -3539,10 +3624,7 @@ unsafe fn clear_bands() {
     for slot in &bars.groups {
         slot.take();
     }
-    let icons = bars.icons.take();
-    if !icons.is_null() {
-        ImageList_Destroy(icons);
-    }
+    bars.icons.take();
     bars.ng.set(0);
     bars.n.set(0);
     bars.holding.set(0);
@@ -3578,7 +3660,13 @@ unsafe fn build_bands() {
     bars.dark.set(ui_colors().dark);
     bars.dropdown.set(prefs.is(c"toolbarMode", c"dropdown"));
     let stamp = toolbar_stamp();
-    bars.icons.set(make_icons(bars.px.get(), bars.dark.get()));
+    // Rendering the icon sheet may process messages and replace the bar.
+    let icons = unsafe { icon_data(bars.px.get(), bars.dark.get()) }
+        .and_then(|sheet| sheet.control_images());
+    if generation != bars.generation.get() {
+        return;
+    }
+    bars.icons.replace(icons);
     SendMessageW(bars.rebar.get(), 1024 + 19, 0, ui_colors().chrome as i64);
     if generation != bars.generation.get() {
         return;
@@ -3689,8 +3777,11 @@ unsafe fn dispose_controls(bars: &Toolbars) {
 
 #[no_mangle]
 pub unsafe extern "C" fn tools_refresh() {
+    if !on_editor_thread() {
+        return;
+    }
     let bars = BARS.with(Rc::clone);
-    if bars.rebar.get().is_null() || (bars.busy.get() as i32) != 0 {
+    if bars.rebar.get().is_null() || bars.busy.get() {
         return;
     }
     if toolbar_stamp() != bars.stamp.get() {
@@ -3715,7 +3806,7 @@ pub unsafe extern "C" fn tools_refresh() {
             return;
         }
     }
-    edit_refresh(bars.icons.get(), bars.px.get());
+    edit_refresh(&bars);
     if generation != bars.generation.get() {
         return;
     }
@@ -3724,6 +3815,9 @@ pub unsafe extern "C" fn tools_refresh() {
 
 #[no_mangle]
 pub unsafe extern "C" fn tools_arrange(width: i32) -> i32 {
+    if !on_editor_thread() {
+        return 0;
+    }
     let bars = BARS.with(Rc::clone);
     let parent = bars.parent.get();
     let rebar = bars.rebar.get();

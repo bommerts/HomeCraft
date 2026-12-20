@@ -540,19 +540,7 @@ impl TextRun<'_> {
     }
 
     pub(crate) fn measure(&self, text: &[u16]) -> Option<tagSIZE> {
-        let n = i32::try_from(text.len()).ok()?;
-        let mut result = tagSIZE::default();
-        // SAFETY: GDI reads exactly n UTF-16 units and initializes the
-        // local result on success. It retains neither address.
-        let ok = unsafe {
-            GetTextExtentPoint32W(
-                self.saved.handle.as_ptr(),
-                text.as_ptr().cast_mut(),
-                n,
-                &mut result,
-            )
-        };
-        (ok != 0).then_some(result)
+        self.saved.measure_label(text)
     }
 
     pub(crate) fn line_label(&mut self, mut bounds: tagRECT, ink: u32, text: &[u16]) -> bool {
@@ -1003,6 +991,79 @@ impl Drop for MemoryDc {
         unsafe {
             DeleteDC(self.raw());
         }
+    }
+}
+
+/// A 32-bit image list borrowed by controls that do not destroy it.
+/// The non-null handle keeps the owner on its creating thread. Active
+/// callbacks keep their own owner while another message replaces a list.
+pub(crate) struct ControlImages(NonNull<c_void>);
+
+#[derive(Copy, Clone)]
+pub(crate) enum ImageStyle {
+    Normal = 0,
+    Transparent = 1,
+    Dimmed = 4,
+}
+
+impl ControlImages {
+    pub(crate) fn new(side: i32, capacity: i32, grow: i32) -> Option<Self> {
+        if !(1..=112).contains(&side)
+            || !(0..=4096).contains(&capacity)
+            || !(1..=4096).contains(&grow)
+        {
+            return None;
+        }
+        // SAFETY: supported dimensions, independent 32-bit image storage.
+        NonNull::new(unsafe { ImageList_Create(side, side, 32, capacity, grow) }).map(Self)
+    }
+    pub(crate) fn slots(side: i32, count: i32) -> Option<Self> {
+        let list = Self::new(side, count, 1)?;
+        // SAFETY: the new list has no consumers yet.
+        (unsafe { ImageList_SetImageCount(list.handle(), count as u32) } != 0).then_some(list)
+    }
+    pub(crate) fn handle(&self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+    pub(crate) fn len(&self) -> Option<usize> {
+        // SAFETY: this owner outlives the query.
+        usize::try_from(unsafe { ImageList_GetImageCount(self.handle()) }).ok()
+    }
+    pub(crate) fn clear(&self) {
+        // SAFETY: -1 clears the contents and retains the list.
+        unsafe { ImageList_Remove(self.handle(), -1) };
+    }
+    pub(crate) fn add(&self, bitmap: &OwnedBitmap) -> Option<usize> {
+        // SAFETY: the list copies the deselected bitmap before returning.
+        usize::try_from(unsafe { ImageList_Add(self.handle(), bitmap.handle(), null_mut()) }).ok()
+    }
+    pub(crate) fn replace(&self, slot: usize, bitmap: &OwnedBitmap) -> bool {
+        if self.len().is_none_or(|n| slot >= n) {
+            return false;
+        }
+        // SAFETY: the native count fits an i32. The bitmap is live and
+        // the index was checked against this exact list.
+        unsafe { ImageList_Replace(self.handle(), slot as i32, bitmap.handle(), null_mut()) != 0 }
+    }
+    pub(crate) fn draw(
+        &self,
+        canvas: &mut SavedDc,
+        index: i32,
+        at: tagPOINT,
+        style: ImageStyle,
+    ) -> bool {
+        if index < 0 || self.len().is_none_or(|n| index as usize >= n) {
+            return false;
+        }
+        // SAFETY: both owners remain live through this draw. The native
+        // styles select normal, transparent or dimmed rendering.
+        unsafe { ImageList_Draw(self.handle(), index, canvas.dc(), at.x, at.y, style as u32) != 0 }
+    }
+}
+impl Drop for ControlImages {
+    fn drop(&mut self) {
+        // SAFETY: the last owner releases the independent native list.
+        unsafe { ImageList_Destroy(self.handle()) };
     }
 }
 
@@ -1535,6 +1596,28 @@ impl SavedDc {
     pub(crate) fn offset_viewport(&mut self, x: i32, y: i32) -> bool {
         // SAFETY: only scalar offsets are consumed on the saved DC.
         unsafe { OffsetViewportOrgEx(self.dc(), x, y, null_mut()) != 0 }
+    }
+
+    pub(crate) fn measure_label(&self, text: &[u16]) -> Option<tagSIZE> {
+        let n = i32::try_from(text.len()).ok()?;
+        let mut result = tagSIZE::default();
+        // SAFETY: GDI reads exactly n UTF-16 units and initializes the
+        // local result on success. It retains neither address.
+        let ok =
+            unsafe { GetTextExtentPoint32W(self.dc(), text.as_ptr().cast_mut(), n, &mut result) };
+        (ok != 0).then_some(result)
+    }
+
+    /// # Safety
+    /// The supplied UI font may be null, otherwise its owner must keep
+    /// it alive until the saved state is restored.
+    pub(crate) unsafe fn transparent_font(&mut self, font: *mut c_void) {
+        unsafe {
+            SetBkMode(self.dc(), 1);
+        }
+        if !font.is_null() {
+            unsafe { SelectObject(self.dc(), font) };
+        }
     }
 
     pub(crate) fn label(
@@ -2249,4 +2332,22 @@ fn printing_rejects_out_of_order_nested_and_off_thread_callbacks() {
         });
     }
     assert_eq!(job.1, 1);
+}
+
+#[test]
+fn shared_images_check_indices_and_keep_the_source_bitmap_available() {
+    assert!(ControlImages::slots(0, 1).is_none());
+    assert!(ControlImages::new(16, 1, 0).is_none());
+    assert!(ControlImages::slots(16, 4097).is_none());
+    let icons = ControlImages::slots(16, 2).unwrap();
+    let source = MemorySurface::dib(16, -16).unwrap().finish();
+    assert_eq!(icons.len(), Some(2));
+    assert!(icons.replace(1, &source));
+    assert!(!icons.replace(2, &source));
+    assert!(!icons.replace(usize::MAX, &source));
+    icons.clear();
+    assert_eq!(icons.len(), Some(0));
+    assert_eq!(icons.add(&source), Some(0));
+    std::mem::drop(icons);
+    assert!(source.source().is_some());
 }

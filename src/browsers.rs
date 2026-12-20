@@ -928,54 +928,6 @@ impl CatalogPane {
     }
 }
 
-/// The list views use LVS_SHAREIMAGELISTS. The panel retains one owner
-/// until the list is detached, and active drawing callbacks keep a clone.
-struct BrowserImages(std::ptr::NonNull<c_void>);
-
-impl BrowserImages {
-    fn new(side: i32, capacity: i32, grow: i32) -> Option<Self> {
-        if !(1..=112).contains(&side) || !(0..=PANEL_ROWS as i32).contains(&capacity) {
-            return None;
-        }
-        // SAFETY: supported sizes with independent 32-bit image storage.
-        std::ptr::NonNull::new(unsafe { ImageList_Create(side, side, 32, capacity, grow) })
-            .map(Self)
-    }
-
-    fn fixed(side: i32) -> Option<Self> {
-        let list = Self::new(side, CATALOG_ICONS, 1)?;
-        // SAFETY: this new list has not yet been shared with a control.
-        (unsafe { ImageList_SetImageCount(list.handle(), CATALOG_ICONS as u32) } != 0)
-            .then_some(list)
-    }
-
-    fn handle(&self) -> *mut c_void {
-        self.0.as_ptr()
-    }
-
-    fn add(&self, bitmap: &OwnedBitmap) -> Option<usize> {
-        // SAFETY: the list copies the unselected bitmap before returning.
-        usize::try_from(unsafe { ImageList_Add(self.handle(), bitmap.handle(), null_mut()) }).ok()
-    }
-
-    fn replace(&self, slot: usize, bitmap: &OwnedBitmap) -> bool {
-        if slot >= CATALOG_ICONS as usize {
-            return false;
-        }
-        // SAFETY: both the list and the bitmap are live on this thread.
-        unsafe { ImageList_Replace(self.handle(), slot as i32, bitmap.handle(), null_mut()) != 0 }
-    }
-}
-
-impl Drop for BrowserImages {
-    fn drop(&mut self) {
-        // SAFETY: the last owner releases the independent native list.
-        unsafe {
-            ImageList_Destroy(self.handle());
-        }
-    }
-}
-
 struct ThumbnailSlots {
     hashes: [Option<u64>; CATALOG_ICONS as usize],
     next: usize,
@@ -1004,17 +956,22 @@ impl ThumbnailSlots {
 }
 
 struct Thumbnails {
-    large: BrowserImages,
-    small: Option<BrowserImages>,
+    large: ControlImages,
+    small: Option<ControlImages>,
     slots: RefCell<ThumbnailSlots>,
 }
 
 impl Thumbnails {
     fn new(list: bool) -> Option<Rc<Self>> {
-        let large =
-            BrowserImages::fixed(thumbnail_px(if list { CATALOG_TILE } else { CATALOG_TREE }))?;
+        let large = ControlImages::slots(
+            thumbnail_px(if list { CATALOG_TILE } else { CATALOG_TREE }),
+            CATALOG_ICONS,
+        )?;
         let small = if list {
-            Some(BrowserImages::fixed(thumbnail_px(CATALOG_SMALL))?)
+            Some(ControlImages::slots(
+                thumbnail_px(CATALOG_SMALL),
+                CATALOG_ICONS,
+            )?)
         } else {
             None
         };
@@ -1082,33 +1039,29 @@ impl CatalogImages {
 }
 
 struct FinishImages {
-    list: BrowserImages,
+    list: ControlImages,
     slots: RefCell<ThumbnailSlots>,
 }
 
 impl FinishImages {
     fn new(side: i32) -> Option<Rc<Self>> {
         Some(Rc::new(Self {
-            list: BrowserImages::new(side, 16, 16)?,
+            list: ControlImages::new(side, 16, 16)?,
             slots: RefCell::default(),
         }))
     }
 
     fn clear(&self) {
-        // SAFETY: the strip owns this list. The special slot -1 clears it.
-        unsafe {
-            ImageList_Remove(self.list.handle(), -1);
-        }
+        self.list.clear();
         self.slots.replace(ThumbnailSlots::default());
     }
 
     fn insert(&self, stamp: u64, bitmap: &OwnedBitmap) -> Option<i32> {
-        // SAFETY: the active paint callback retains this image list.
-        let count = unsafe { ImageList_GetImageCount(self.list.handle()) };
-        if count < 0 || count > CATALOG_ICONS {
+        let count = self.list.len()?;
+        if count > CATALOG_ICONS as usize {
             return None;
         }
-        let slot = if count < CATALOG_ICONS {
+        let slot = if count < CATALOG_ICONS as usize {
             self.list.add(bitmap)?
         } else {
             let i = self.slots.borrow_mut().reserve();
@@ -5847,7 +5800,7 @@ unsafe fn palette_init(b: &Browser) {
 #[derive(Default)]
 struct PalettePane {
     rows: RefCell<Option<Rc<PaletteRows>>>,
-    images: RefCell<Option<BrowserImages>>,
+    images: RefCell<Option<ControlImages>>,
     updating: Cell<bool>,
     pending: Cell<bool>,
 }
@@ -6156,7 +6109,7 @@ impl PaletteList {
         }
         if rows.style.family.is_some() {
             let px = MulDiv(if tiles { 24 } else { 18 }, rows.style.dpi, 96).min(96);
-            let icons = BrowserImages::new(px, rows.tools.len() as i32, 1);
+            let icons = ControlImages::new(px, rows.tools.len() as i32, 1);
             let mut images = Vec::with_capacity(rows.tools.len());
             for tool in &rows.tools {
                 let img = icons
@@ -10369,37 +10322,45 @@ unsafe fn strip_command(b: &Browser, wp: u64) -> bool {
     return true;
 }
 
-unsafe fn draw_swatch(b: &Browser, di: *mut tagDRAWITEMSTRUCT, i: i32) {
-    let mut rect: tagRECT = (*di).rcItem;
+unsafe fn draw_swatch(b: &Browser, item: tagDRAWITEMSTRUCT, i: i32) {
     let images = b.strip.get().and_then(|f| f.icons.borrow().clone());
-    if let Some(images) = images {
+    let icon = images.as_ref().and_then(|images| {
         let size = thumbnail_px(SWATCH_PIXELS);
-        let preview = read_recent(i, |sources, item| {
-            FinishPreview::prepare(&images, sources, item, size)
-        })
-        .flatten();
-        if let Some(index) = preview.and_then(|image| image.insert(&images)) {
-            ImageList_Draw(
-                images.list.handle(),
-                index,
-                (*di).hDC,
-                rect.left + ui_px(1),
-                rect.top + ui_px(1),
-                0,
-            );
+        // SAFETY: read the recent palette while attached to this editor.
+        unsafe {
+            read_recent(i, |sources, material| {
+                FinishPreview::prepare(images, sources, material, size)
+            })
         }
+        .flatten()?
+        .insert(images)
+    });
+    // SAFETY: WM_DRAWITEM lends its device context through this call.
+    let Some(mut canvas) = (unsafe { SavedDc::save(item.hDC) }) else {
+        return;
+    };
+    let rect = item.rcItem;
+    if let Some((images, index)) = images.zip(icon) {
+        images.list.draw(
+            &mut canvas,
+            index,
+            tagPOINT {
+                x: rect.left + ui_px(1),
+                y: rect.top + ui_px(1),
+            },
+            ImageStyle::Normal,
+        );
     }
-    SetDCBrushColor(
-        (*di).hDC,
-        if ((*di).itemState & 1u32) != 0 {
+    canvas.frame(
+        rect,
+        if item.itemState & 1 != 0 {
             ui_colors().accent
         } else {
             ui_colors().border
         },
     );
-    FrameRect((*di).hDC, &raw mut rect, GetStockObject(18));
-    if ((*di).itemState & 16u32) != 0 {
-        DrawFocusRect((*di).hDC, &raw mut rect);
+    if item.itemState & 16 != 0 {
+        canvas.focus_rectangle(rect);
     }
 }
 
@@ -11551,18 +11512,20 @@ unsafe extern "C" fn browser_proc(
         size_browser(b);
         return 0i64;
     }
-    if (msg == 43u32
-        && b.strip.get().is_some()
-        && wp >= (B_RECENT as u64)
-        && wp < ((B_RECENT + RECENT_SWATCHES) as u64))
-    {
-        draw_swatch(b, lp as *mut tagDRAWITEMSTRUCT, (wp as i32) - B_RECENT);
-        return 1i64;
-    }
-    if msg == 43u32 && wp == (B_PREVIEW as u64) {
-        let di: *mut tagDRAWITEMSTRUCT = lp as *mut tagDRAWITEMSTRUCT;
-        draw_browser_preview(b, (*di).hDC, (*di).rcItem);
-        return 1i64;
+    if msg == 43 && lp != 0 {
+        // SAFETY: copy the borrowed WM_DRAWITEM record once before
+        // rendering thumbnails or entering a preview callback.
+        let item = unsafe { (lp as *const tagDRAWITEMSTRUCT).read_unaligned() };
+        if b.strip.get().is_some()
+            && (B_RECENT as u64..(B_RECENT + RECENT_SWATCHES) as u64).contains(&wp)
+        {
+            unsafe { draw_swatch(b, item, wp as i32 - B_RECENT) };
+            return 1;
+        }
+        if wp == B_PREVIEW as u64 {
+            unsafe { draw_browser_preview(b, item.hDC, item.rcItem) };
+            return 1;
+        }
     }
     if msg == 275u32 && wp == 3u64 {
         catalog_load_visible(b);
@@ -13024,8 +12987,8 @@ mod catalog_tests {
             .iter()
             .all(|&pixel| pixel == 0xff204080));
         let list = Rc::new(Thumbnails {
-            large: BrowserImages::fixed(12).unwrap(),
-            small: Some(BrowserImages::fixed(6).unwrap()),
+            large: ControlImages::slots(12, CATALOG_ICONS).unwrap(),
+            small: Some(ControlImages::slots(6, CATALOG_ICONS).unwrap()),
             slots: RefCell::default(),
         });
         let weak = Rc::downgrade(&list);
@@ -13043,7 +13006,7 @@ mod catalog_tests {
         assert!(weak.upgrade().is_none());
         assert!(reduced_thumbnail(&big, -1).is_none());
         assert!(reduced_thumbnail(&big, 113).is_none());
-        assert!(BrowserImages::fixed(0).is_none());
+        assert!(ControlImages::slots(0, CATALOG_ICONS).is_none());
     }
 
     #[test]
