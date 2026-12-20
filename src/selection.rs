@@ -222,15 +222,10 @@ pub(crate) unsafe fn active_extent(
         app().level.get(),
         row,
         |kind| match kind {
-            CachedLayout::LivingArea => {
-                let mut pos = V::default();
-                let mut area = 0.;
-                if unsafe { living_area(&mut pos, &mut area) } {
-                    centered_extent(pos, v(31., 11.))
-                } else {
-                    Bounds::default()
-                }
-            }
+            CachedLayout::LivingArea => unsafe { active_living_area() }
+                .position
+                .map(|pos| centered_extent(pos, v(31., 11.)))
+                .unwrap_or_default(),
             CachedLayout::Schedule => unsafe { placed_bounds(drawing, row) },
             CachedLayout::RoomLabel => {
                 let graph = unsafe { FaceView::from_raw(app().faces.as_ptr()) };
@@ -855,10 +850,9 @@ pub unsafe extern "C" fn transform_selection(
         reflect: reflect,
     };
     let mut with_walls: bool = false;
-    let mut living: V = V::default();
-    let mut area: f64 = 0.0;
-    let move_label: bool = (selected(living_label()) as i32) != 0
-        && (living_area(&raw mut living, &raw mut area) as i32) != 0;
+    let living = selected(living_label())
+        .then(|| active_living_area().position)
+        .flatten();
     {
         let mut i: i32 = 0;
         'cycle1: while i < selection_count() {
@@ -917,7 +911,7 @@ pub unsafe extern "C" fn transform_selection(
                     }
                 }
                 if o == living_label() {
-                    if !with_walls && (move_label as i32) != 0 {
+                    if let Some(living) = living.filter(|_| !with_walls) {
                         translate(o, sub(mapped(living, t), living), 0, v(0.0f64, 0.0f64));
                     }
                     {

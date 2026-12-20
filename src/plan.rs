@@ -334,10 +334,6 @@ impl Draw {
     }
 }
 
-unsafe fn note_obstacle(d: *mut Draw, box_: FrameLabelBox) {
-    (*d).add_obstacle(box_);
-}
-
 fn rgb(c: u32) -> u32 {
     return ((((((c >> 16) as u8) as i32) | (((((c >> 8) as u8) as u16) as i32) << 8)) as u32)
         | (((c as u8) as u32) << 16));
@@ -2986,6 +2982,14 @@ mod canvas {
                 drawing: self,
                 group,
                 row: self.0.field(group),
+            }
+        }
+
+        pub(super) fn member(self, group: &'static CStr, key: &CStr) -> StoredRow<'a> {
+            StoredRow {
+                drawing: self,
+                group,
+                row: self.0.field(group).field(key),
             }
         }
 
@@ -6265,199 +6269,186 @@ fn draw_site<'a>(
     canvas.clear_owner(None);
 }
 
-unsafe fn locate_living(f: *mut Faces) {
-    (*f).living_ready = true;
-    let rings: *mut Json = level_footprints(plan(), f);
-    let mut largest: *mut Json = null_mut::<Json>();
-    let mut area: f64 = 0.0f64;
-    {
-        let mut k: i32 = 0;
-        while k < count(rings) {
-            {
-                let a: f64 = polygon_signed_area(at(rings, k));
-                if fabs(a) > fabs(area) {
-                    largest = at(rings, k);
-                    area = a;
-                }
-            }
-            k += 1;
+fn living_spot(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    faces: FaceView<'_>,
+    openings: impl FnOnce() -> Draw,
+) -> Option<V> {
+    // Keep the first ring when areas tie, as in the saved footprint list.
+    let mut largest = Vec::new();
+    let mut area = 0.;
+    for ring in floor_outlines(library, drawing, faces) {
+        let signed = outline_area(&ring);
+        if fabs(signed) > fabs(area) {
+            largest = ring;
+            area = signed;
         }
     }
-    if !largest.is_null() && fabs(area) > 1e-06f64 {
-        let mut q = outline_points(PlanRef::from_raw(largest));
-        let n: i32 = count(largest);
-        let c: V = polygon_label(q.as_mut_ptr(), n, area);
-        let mut d: Draw = caption_obstacles();
-        d.collect = true;
-        {
-            let mut i: i32 = 0;
-            while i < (*f).edges {
-                {
-                    let e: Stretch = *(*f).edge.offset(i as isize);
-                    note_obstacle(
-                        &raw mut d,
-                        FrameLabelBox {
-                            center: mul(add(e.a, e.b), 0.5f64),
-                            axis: unit(sub(e.b, e.a)),
-                            half_width: dist(e.a, e.b) * 0.5f64,
-                            half_height: num(e.wall, c"thickness".as_ptr().cast_mut()) * 0.5f64
-                                + 1.0f64,
-                            wall: true,
-                        },
-                    );
-                }
-                i += 1;
-            }
-        }
-        let dx: [f64; 5] = [0.0f64, 48.0f64, -48i32 as f64, 96.0f64, -96i32 as f64];
-        let dy: [f64; 7] = [
-            0.0f64,
-            30.0f64,
-            -30i32 as f64,
-            60.0f64,
-            -60i32 as f64,
-            90.0f64,
-            -90i32 as f64,
-        ];
-        let mut best: f64 = -(1e+300f64 as f32) as f64;
-        (*f).living_spot = c;
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[f64; 7]>() / size_of::<f64>()) as i32)) {
-                {
-                    let mut j: i32 = 0;
-                    'cycle4: while (j < ((size_of::<[f64; 5]>() / size_of::<f64>()) as i32)) {
-                        {
-                            let p: V = add(c, v(dx[j as usize], dy[i as usize]));
-                            if !inside(p, q.as_mut_ptr(), n) {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            let mut clear: f64 = 40.0f64;
-                            {
-                                let mut k: i32 = 0;
-                                while k < (*f).n {
-                                    {
-                                        let r: *mut Room = (*f).room.offset(k as isize);
-                                        let spec: *mut Json =
-                                            get((*r).tag, c"labelSpec".as_ptr().cast_mut());
-                                        let other: V =
-                                            if (flag(spec, c"absolute".as_ptr().cast_mut()) as i32)
-                                                != 0
-                                            {
-                                                xy(spec)
-                                            } else {
-                                                add((*r).label, xy(spec))
-                                            };
-                                        clear = fmin(
-                                            clear,
-                                            hypot((p.x - other.x) / 2.0f64, p.y - other.y),
-                                        );
-                                    }
-                                    k += 1;
-                                }
-                            }
-                            let box_: FrameLabelBox = FrameLabelBox {
-                                center: p,
-                                axis: v(1.0f64, 0.0f64),
-                                half_width: 30.0f64,
-                                half_height: 12.0f64,
-                                wall: false,
-                            };
-                            let overlap = d.obstacles().iter().any(|&o| note_overlap(box_, o));
-                            let score: f64 = clear
-                                - 0.05f64 * dist(p, c)
-                                - ((if (overlap as i32) != 0 { 80 } else { 0 }) as f64);
-                            if score > best {
-                                best = score;
-                                (*f).living_spot = p;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                i += 1;
-            }
-        }
-        (*f).living_valid = true;
+    if !(fabs(area) > 1e-6) {
+        return None;
     }
-    drop(rings);
+    let center = label_point(&largest, area);
+    let mut obstacles = openings();
+    obstacles.collect = true;
+    let walls = drawing.field(c"walls");
+    for edge in faces.edges() {
+        let wall = walls.resolve_child(edge.wall);
+        obstacles.add_obstacle(FrameLabelBox {
+            center: mul(add(edge.a, edge.b), 0.5),
+            axis: unit(sub(edge.b, edge.a)),
+            half_width: dist(edge.a, edge.b) * 0.5,
+            half_height: wall.num(c"thickness") * 0.5 + 1.,
+            wall: true,
+        });
+    }
+    let tags = drawing.field(c"roomTags");
+    let labels: Vec<_> = faces
+        .rooms()
+        .iter()
+        .map(|room| {
+            let spec = tags.resolve_child(room.tag).field(c"labelSpec");
+            if spec.flag(c"absolute") {
+                spec.xy()
+            } else {
+                add(room.label, spec.xy())
+            }
+        })
+        .collect();
+    let mut best = f64::NEG_INFINITY;
+    let mut spot = center;
+    for dy in [0., 30., -30., 60., -60., 90., -90.] {
+        for dx in [0., 48., -48., 96., -96.] {
+            let p = add(center, v(dx, dy));
+            if !contains(&largest, p) {
+                continue;
+            }
+            let clear = labels.iter().fold(40., |available, other| {
+                fmin(available, hypot((p.x - other.x) / 2., p.y - other.y))
+            });
+            let candidate = FrameLabelBox {
+                center: p,
+                axis: v(1., 0.),
+                half_width: 30.,
+                half_height: 12.,
+                wall: false,
+            };
+            let overlap = obstacles
+                .obstacles()
+                .iter()
+                .any(|&o| note_overlap(candidate, o));
+            let score = clear - 0.05 * dist(p, center) - if overlap { 80. } else { 0. };
+            if score > best {
+                best = score;
+                spot = p;
+            }
+        }
+    }
+    Some(spot)
 }
 
+pub(crate) struct LivingArea {
+    pub(crate) position: Option<V>,
+    area: f64,
+}
+
+/// # Safety
+/// Called on the editor thread with a live floor, library and face graph.
+/// No edits or changes of view may occur while measuring opening captions.
+pub(crate) unsafe fn active_living_area() -> LivingArea {
+    let editor = app();
+    let mut cache = editor.faces.get();
+    // SAFETY: the graph arrays and input trees remain pinned by the editor.
+    let (drawing, library, faces) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+            FaceView::from_raw(&cache),
+        )
+    };
+    let level = drawing.field(c"levels").at(editor.level.get());
+    let profiles = RoomProfiles::new(library, library, drawing);
+    let mut result = LivingArea {
+        position: None,
+        area: 0.,
+    };
+    for (index, room) in faces.rooms().iter().enumerate() {
+        if profiles.living(drawing, faces, index as i32, level) {
+            result.area += room.standard_area;
+        }
+    }
+    if !(result.area > 0.) {
+        return result;
+    }
+    if !cache.living_ready {
+        // A nested measurement must not try to build the same cache again.
+        cache.living_ready = true;
+        cache.living_valid = false;
+        editor.faces.set(cache);
+        if !cache.limited {
+            // SAFETY: this measurement uses the same pinned inputs and a private pass.
+            if let Some(spot) =
+                living_spot(library, drawing, faces, || unsafe { caption_obstacles() })
+            {
+                cache.living_valid = true;
+                cache.living_spot = spot;
+                editor.faces.set(cache);
+            }
+        }
+    }
+    if cache.living_valid {
+        let label = drawing.field(c"livingAreaLabels").field(level.id());
+        result.position = Some(add(
+            cache.living_spot,
+            v(label.num(c"dx"), label.num(c"dy")),
+        ));
+    }
+    result
+}
+
+/// # Safety
+/// The active floor must be ready for measurement. Non-null outputs
+/// must be writable for one position and one area respectively.
 #[no_mangle]
 pub unsafe extern "C" fn living_area(pos: *mut V, area: *mut f64) -> bool {
-    let f: *mut Faces = app().faces.as_ptr();
-    (*area) = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < (*f).n {
-            {
-                let r: Room = *(*f).room.offset(i as isize);
-                if living_room_area(f, i, floor_data()) {
-                    *area += r.standard_area;
-                }
-            }
-            i += 1;
-        }
-    }
-    if !((*area) > 0.0f64) {
+    if area.is_null() {
         return false;
     }
-    if !(*f).living_ready {
-        locate_living(f);
-    }
-    if !(*f).living_valid {
+    // SAFETY: the caller pins the editor's floor and provides writable outputs.
+    let measured = unsafe { active_living_area() };
+    unsafe { area.write(measured.area) };
+    let Some(position) = measured.position else {
+        return false;
+    };
+    if pos.is_null() {
         return false;
     }
-    let label: *mut Json = living_label();
-    (*pos) = add(
-        (*f).living_spot,
-        v(
-            num(label, c"dx".as_ptr().cast_mut()),
-            num(label, c"dy".as_ptr().cast_mut()),
-        ),
-    );
-    return true;
+    unsafe { pos.write(position) };
+    true
 }
 
-unsafe fn living_caption(d: *mut Draw) {
-    let o: *mut Json = living_label();
-    let mut pos: V = V::default();
-    let mut area: f64 = 0.0;
-    if !object_visible(plan(), o, c"living-area".as_ptr().cast_mut(), false)
-        || (flag(o, c"hidden".as_ptr().cast_mut()) as i32) != 0
-        || !living_area(&raw mut pos, &raw mut area)
-    {
+fn living_caption<'a>(
+    canvas: &mut PlanCanvas<'a>,
+    stored: StoredPlan<'a>,
+    level: &CStr,
+    measure: impl FnOnce() -> LivingArea,
+) {
+    let row = stored.member(c"livingAreaLabels", level);
+    if !row.visible(c"living-area") || row.view().flag(c"hidden") {
         return;
     }
-    owner(d, o);
-    let mut line: [i8; 64] = [0; 64];
-    format_area(&raw mut line as *mut i8, area, units(plan()));
-    let size: i32 = px(clamp(9.0f64 * tool_zoom(), 3.0f64, 512.0f64));
-    styled_caption(
-        d,
-        sub(pos, v(0.0f64, 5.25f64)),
-        c"Living Area".as_ptr().cast_mut(),
-        size,
-        rgb(4143664u32),
-        0.0f64,
-        true,
-        false,
-        true,
-    );
-    styled_caption(
-        d,
-        add(pos, v(0.0f64, 5.25f64)),
-        &raw mut line as *mut i8,
-        size,
-        rgb(4143664u32),
-        0.0f64,
-        true,
-        false,
-        true,
-    );
+    let measured = measure();
+    let Some(pos) = measured.position else { return };
+    canvas.own(row, None);
+    let area = area_text(measured.area, plan_units(stored.view()) >= MM);
+    let line = CString::new(area.as_bytes()).unwrap_or_default();
+    let size = px(clamp(9. * tool_zoom(), 3., 512.));
+    for (at, text) in [
+        (sub(pos, v(0., 5.25)), c"Living Area"),
+        (add(pos, v(0., 5.25)), line.as_c_str()),
+    ] {
+        canvas.caption(at, text, size, rgb(4143664), 0., true, false, true, 6);
+    }
 }
 
 /// # Safety
@@ -9423,22 +9414,19 @@ unsafe fn draw_all(d: *mut Draw) {
             {
                 let w: *mut Json = at(walls, i);
                 if ((*d).collect as i32) != 0 && (here(w) as i32) != 0 && length(vec(w)) > 0.01f64 {
-                    note_obstacle(
-                        d,
-                        FrameLabelBox {
-                            center: mul(
-                                add(
-                                    pt(w, c"a".as_ptr().cast_mut()),
-                                    pt(w, c"b".as_ptr().cast_mut()),
-                                ),
-                                0.5f64,
+                    (*d).add_obstacle(FrameLabelBox {
+                        center: mul(
+                            add(
+                                pt(w, c"a".as_ptr().cast_mut()),
+                                pt(w, c"b".as_ptr().cast_mut()),
                             ),
-                            axis: unit(vec(w)),
-                            half_width: length(vec(w)) * 0.5f64,
-                            half_height: num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64,
-                            wall: true,
-                        },
-                    );
+                            0.5f64,
+                        ),
+                        axis: unit(vec(w)),
+                        half_width: length(vec(w)) * 0.5f64,
+                        half_height: num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64,
+                        wall: true,
+                    });
                 }
                 if is(
                     w,
@@ -9819,12 +9807,17 @@ unsafe fn draw_all(d: *mut Draw) {
             i += 1;
         }
     }
-    living_caption(d);
-
+    // SAFETY: the drawing and room graph stay live through this pass
+    // and any selection that consumes the labels.
+    let stored = unsafe { StoredPlan::active(PlanRef::from_raw(p)) };
+    let level = stored.view().field(c"levels").at(app().level.get()).id();
+    living_caption(
+        &mut unsafe { PlanCanvas::bind(&mut *d) },
+        stored,
+        level,
+        || unsafe { active_living_area() },
+    );
     if (*d).has_roof && !(*d).dc.is_null() {
-        // SAFETY: use only persistent rows while this draw holds the DC.
-        let stored = unsafe { StoredPlan::active(PlanRef::from_raw(p)) };
-        let level = stored.view().field(c"levels").at(app().level.get()).id();
         roof_labels(&mut unsafe { PlanCanvas::bind(&mut *d) }, stored, level);
     }
     framing_plan(d);
@@ -13689,11 +13682,11 @@ mod path_tests {
     #[test]
     fn obstacles_grow_clamp_and_spend_budget() {
         let mut d = Draw::default();
-        unsafe { note_obstacle(&raw mut d, label(0.0, false)) };
+        d.add_obstacle(label(0.0, false));
         assert!(d.obstacles().is_empty(), "ignored unless collecting");
         d.collect = true;
         for i in 0..100 {
-            unsafe { note_obstacle(&raw mut d, label(f64::from(i) * 10.0, i == 0)) };
+            d.add_obstacle(label(f64::from(i) * 10.0, i == 0));
         }
         assert_eq!(d.obstacles().len(), 100);
         assert!(d.obstacles.capacity() >= 100);

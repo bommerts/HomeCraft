@@ -614,7 +614,15 @@ pub unsafe extern "C" fn level_footprints(p: *mut Json, faces: *mut Faces) -> *m
             FaceView::from_raw(faces),
         )
     };
-    saved_loops(&building_loops(&boundary_edges(library, plan, graph))).into_raw()
+    saved_loops(&floor_outlines(library, plan, graph)).into_raw()
+}
+
+pub(crate) fn floor_outlines(
+    library: PlanRef<'_>,
+    plan: PlanRef<'_>,
+    faces: FaceView<'_>,
+) -> Vec<Vec<V>> {
+    building_loops(&boundary_edges(library, plan, faces))
 }
 
 pub(crate) fn building_footprints(library: PlanRef<'_>, plan: PlanRef<'_>) -> Vec<Vec<V>> {
@@ -634,7 +642,7 @@ pub(crate) fn level_boundaries(
     if faces.limited() {
         return Vec::new();
     }
-    building_loops(&boundary_edges(library, plan, FaceView::detected(faces)))
+    floor_outlines(library, plan, FaceView::detected(faces))
 }
 
 /// # Safety
