@@ -956,8 +956,8 @@ impl ThumbnailSlots {
 }
 
 struct Thumbnails {
-    large: ControlImages,
-    small: Option<ControlImages>,
+    large: Rc<ControlImages>,
+    small: Option<Rc<ControlImages>>,
     slots: RefCell<ThumbnailSlots>,
 }
 
@@ -976,8 +976,8 @@ impl Thumbnails {
             None
         };
         Some(Rc::new(Self {
-            large,
-            small,
+            large: Rc::new(large),
+            small: small.map(Rc::new),
             slots: RefCell::default(),
         }))
     }
@@ -1039,14 +1039,14 @@ impl CatalogImages {
 }
 
 struct FinishImages {
-    list: ControlImages,
+    list: Rc<ControlImages>,
     slots: RefCell<ThumbnailSlots>,
 }
 
 impl FinishImages {
     fn new(side: i32) -> Option<Rc<Self>> {
         Some(Rc::new(Self {
-            list: ControlImages::new(side, 16, 16)?,
+            list: Rc::new(ControlImages::new(side, 16, 16)?),
             slots: RefCell::default(),
         }))
     }
@@ -1125,6 +1125,7 @@ struct Browser {
     strip: std::cell::OnceCell<Rc<FinishStrip>>,
     catalog: std::cell::OnceCell<Rc<CatalogPane>>,
     pictures: CatalogImages,
+    attached_images: [RefCell<Option<Rc<ControlImages>>>; 2],
     child_list: Cell<*mut c_void>,
     value: Cell<*mut c_void>,
     option: Cell<*mut c_void>,
@@ -1188,6 +1189,7 @@ impl Default for Browser {
             strip: Default::default(),
             catalog: Default::default(),
             pictures: Default::default(),
+            attached_images: Default::default(),
             child_list: Default::default(),
             value: Default::default(),
             option: Default::default(),
@@ -1239,6 +1241,9 @@ struct Panel {
     ticket: u64,
     state: Browser,
     reveal: RevealState,
+    opening: Cell<bool>,
+    positioning: Cell<bool>,
+    pending_position: Cell<Option<PanelPlacement>>,
     route: RefCell<Option<Rc<PanelWalk>>>,
     resume: RefCell<Option<(std::ffi::CString, f64)>>,
     preview_epoch: Cell<u64>,
@@ -1291,6 +1296,9 @@ fn register_panel(index: i32) -> Option<Rc<Panel>> {
             ticket,
             state: browser,
             reveal: RevealState::default(),
+            opening: Cell::new(true),
+            positioning: Cell::new(false),
+            pending_position: Cell::new(None),
             route: RefCell::default(),
             resume: RefCell::default(),
             preview_epoch: Cell::new(0),
@@ -5800,7 +5808,6 @@ unsafe fn palette_init(b: &Browser) {
 #[derive(Default)]
 struct PalettePane {
     rows: RefCell<Option<Rc<PaletteRows>>>,
-    images: RefCell<Option<ControlImages>>,
     updating: Cell<bool>,
     pending: Cell<bool>,
 }
@@ -6090,18 +6097,17 @@ impl PaletteList {
         unsafe {
             SendMessageW(list, 4096 + 9, 0, 0);
         }
-        for size in [0, 1] {
+        let b = &self.owner.state;
+        for size in [PanelImageSlot::Large, PanelImageSlot::Small] {
             if !self.live() {
                 return;
             }
-            unsafe {
-                SendMessageW(list, 4096 + 3, size, 0);
-            }
+            // The old list is retained if the control declines to detach.
+            unsafe { b.bind_images(size, None) };
         }
         if !self.live() {
             return;
         }
-        std::mem::drop(self.owner.palette.images.take());
         let tiles = rows.style.tiles;
         let old = unsafe { GetWindowLongPtrW(list, -16) };
         unsafe {
@@ -6127,10 +6133,13 @@ impl PaletteList {
             if !self.live() {
                 return;
             }
-            let handle = icons.as_ref().map_or(0, |images| images.handle() as i64);
-            self.owner.palette.images.replace(icons);
-            unsafe {
-                SendMessageW(list, 4096 + 3, u64::from(!tiles), handle);
+            let kind = if tiles {
+                PanelImageSlot::Large
+            } else {
+                PanelImageSlot::Small
+            };
+            if !unsafe { b.bind_images(kind, icons.map(Rc::new)) } {
+                images.fill(-1);
             }
             if tiles && self.live() {
                 let dimension = |n| i64::from(MulDiv(n, rows.style.dpi, 96));
@@ -10577,61 +10586,115 @@ unsafe extern "C" fn catalog_sash(
     }
 }
 
+/// A tree borrows one list. A catalog or tool palette borrows two
+/// independently. Windows can keep one slot when the other changes.
+#[derive(Clone, Copy)]
+enum PanelImageSlot {
+    Tree,
+    Large,
+    Small,
+}
+
+impl Browser {
+    fn attached(&self) -> bool {
+        !self.host.get().is_null() && browser_owner(self).is_some()
+    }
+
+    /// # Safety
+    /// Use a live tree or shared-image list view created for this panel.
+    /// The host and the two image owners must be on the editor thread.
+    unsafe fn bind_images(&self, slot: PanelImageSlot, next: Option<Rc<ControlImages>>) -> bool {
+        if !self.attached() {
+            return false;
+        }
+        let (window, id, set, get, index) = match slot {
+            PanelImageSlot::Tree => (self.tree.get(), B_TREE, 4352 + 9, 4352 + 8, 0),
+            PanelImageSlot::Large | PanelImageSlot::Small => {
+                let (control, id) = if self.index == P_PALETTE {
+                    (self.child_list.get(), B_CHILD_LIST)
+                } else {
+                    (self.catalog_list(), B_RESULTS)
+                };
+                (
+                    control,
+                    id,
+                    4096 + 3,
+                    4096 + 2,
+                    usize::from(matches!(slot, PanelImageSlot::Small)),
+                )
+            }
+        };
+        let current = || {
+            self.attached()
+                && !window.is_null()
+                && unsafe { GetDlgItem(self.host.get(), id) } == window
+        };
+        if !current() {
+            return false;
+        }
+        let handle = next.as_ref().map_or(0, |icons| icons.handle() as i64);
+        // Both generations stay alive across SET and GET. A failed set
+        // keeps the prior owner. Other slots are never unpinned here.
+        unsafe { SendMessageW(window, set, index as u64, handle) };
+        if !current() {
+            return false;
+        }
+        let installed = unsafe { SendMessageW(window, get, index as u64, 0) };
+        if !current() || installed != handle {
+            return false;
+        }
+        self.attached_images[index].replace(next);
+        true
+    }
+}
+
 unsafe fn browser_scale(b: &Browser) {
-    // SAFETY: the browser is pinned by the caller. During replacement,
-    // retain the previous lists until the controls have detached them.
-    unsafe {
-        let dpi = ui_dpi();
-        let tree = b.tree.get();
-        if tree.is_null() || b.dpi.get() == dpi {
+    let tree = b.tree.get();
+    let dpi = ui_dpi();
+    if tree.is_null() || b.dpi.get() == dpi || !b.attached() {
+        return;
+    }
+    let current = || b.attached() && b.tree.get() == tree && ui_dpi() == dpi;
+    let mut height = if b.index == P_ESTIMATE { 26 } else { 22 };
+    if let Some(f) = b.strip.get() {
+        let icons = FinishImages::new(thumbnail_px(SWATCH_PIXELS));
+        let next = icons.as_ref().map(|f| f.list.clone());
+        if !unsafe { b.bind_images(PanelImageSlot::Tree, next) } {
             return;
         }
-        b.dpi.set(dpi);
-        let mut height = if b.index == P_ESTIMATE { 26 } else { 22 };
-        if let Some(f) = b.strip.get().cloned() {
-            let icons = FinishImages::new(thumbnail_px(SWATCH_PIXELS));
-            let previous = f.icons.replace(icons.clone());
-            SendMessageW(
-                tree,
-                4352 + 9,
-                0,
-                icons.as_ref().map_or(0, |icons| icons.list.handle() as i64),
-            );
-            std::mem::drop(previous);
-            height = SWATCH_PIXELS + 4;
-        }
-        let pane = b.catalog.get().cloned();
-        if pane.is_some() || matches!(b.index, P_LIBRARY | P_OPENINGS) {
-            let cache = Thumbnails::new(pane.is_some());
-            b.pictures.clear();
-            let previous = b.pictures.cache.replace(cache.clone());
-            let big = cache.as_ref().map_or(0, |c| c.large.handle() as i64);
-            if let Some(c) = pane {
-                let small = cache
-                    .as_ref()
-                    .and_then(|c| c.small.as_ref())
-                    .map_or(0, |list| list.handle() as i64);
-                SendMessageW(c.list, 4096 + 3, 0, big);
-                let current = match (&b.pictures.images(), &cache) {
-                    (Some(active), Some(local)) => Rc::ptr_eq(active, local),
-                    (None, None) => true,
-                    _ => false,
-                };
-                if !current || b.dpi.get() != dpi {
-                    return;
-                }
-                SendMessageW(c.list, 4096 + 3, 1, small);
-                let spacing = u32::from(ui_px(90) as u16) | (u32::from(ui_px(97) as u16) << 16);
-                SendMessageW(c.list, 4096 + 53, 0, i64::from(spacing));
-            } else {
-                SendMessageW(tree, 4352 + 9, 0, big);
-                height = CATALOG_TREE + 4;
-                SendMessageW(tree, 4352 + 7, ui_px(12) as u64, 0);
+        f.icons.replace(icons);
+        height = SWATCH_PIXELS + 4;
+    }
+    if b.catalog.get().is_some() || matches!(b.index, P_LIBRARY | P_OPENINGS) {
+        let cache = Thumbnails::new(b.catalog.get().is_some());
+        let big = cache.as_ref().map(|c| c.large.clone());
+        b.pictures.clear();
+        if let Some(c) = b.catalog.get() {
+            let small = cache.as_ref().and_then(|c| c.small.clone());
+            if !unsafe { b.bind_images(PanelImageSlot::Large, big) }
+                || !unsafe { b.bind_images(PanelImageSlot::Small, small) }
+            {
+                return;
             }
-            std::mem::drop(previous);
+            let spacing = tagPOINT {
+                x: ui_px(90),
+                y: ui_px(97),
+            }
+            .message_bits();
+            unsafe { SendMessageW(c.list, 4096 + 53, 0, spacing) };
+        } else {
+            if !unsafe { b.bind_images(PanelImageSlot::Tree, big) } {
+                return;
+            }
+            height = CATALOG_TREE + 4;
+            unsafe { SendMessageW(tree, 4352 + 7, ui_px(12) as u64, 0) };
         }
-        if b.dpi.get() == dpi {
-            SendMessageW(tree, 4352 + 27, ui_px(height) as u64, 0);
+        b.pictures.cache.replace(cache);
+    }
+    if current() {
+        unsafe { SendMessageW(tree, 4352 + 27, ui_px(height) as u64, 0) };
+        if current() {
+            b.dpi.set(dpi);
         }
     }
 }
@@ -11486,11 +11549,25 @@ unsafe extern "C" fn browser_proc(
     sid: u64,
     data: u64,
 ) -> i64 {
-    sid;
     let Some(owner) = registered_panel(data) else {
         return DefSubclassProc(h, msg, wp, lp);
     };
     let b = &owner.state;
+    if b.host.get() != h || sid != 1 {
+        return DefSubclassProc(h, msg, wp, lp);
+    }
+    if msg == 130 {
+        // WM_NCDESTROY retires the registration before another message
+        // can reuse the slot. The callback still owns all attached images.
+        b.host.set(null_mut());
+        b.visible.set(false);
+        b.filling.set(true);
+        if let Some(route) = owner.route.take() {
+            route.timer.take();
+        }
+        unregister_panel(b.index, owner.ticket);
+        return DefSubclassProc(h, msg, wp, lp);
+    }
     if msg == ((32768 + 55) as u32) && !b.layer_grid.get().is_null() {
         setbool(
             app().prefs.get(),
@@ -11821,6 +11898,9 @@ unsafe fn part(
 
 #[no_mangle]
 pub unsafe extern "C" fn browser_init(index: i32, parent: *mut c_void) {
+    if parent.is_null() || !on_editor_thread() {
+        return;
+    }
     let Some(owner) = register_panel(index) else {
         return;
     };
@@ -12091,15 +12171,23 @@ pub unsafe extern "C" fn browser_init(index: i32, parent: *mut c_void) {
     if index == P_LAYERS {
         b.layer_grid.set(create_layer_panel(b.host.get()));
     }
+    if !b.attached() {
+        return;
+    }
     browser_scale(b);
+    if !b.attached() {
+        return;
+    }
     theme_apply(b.host.get());
     b.filling.set(false);
+    owner.opening.set(false);
+    owner.place();
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn browser_control(index: i32, id0: i32) -> *mut c_void {
-    if index < 0 || index >= PANEL_COUNT {
-        return null_mut::<c_void>();
+    if !on_editor_thread() {
+        return null_mut();
     }
     let Some(owner) = panel(index) else {
         return null_mut();
@@ -12112,39 +12200,84 @@ pub unsafe extern "C" fn browser_control(index: i32, id0: i32) -> *mut c_void {
     };
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct PanelPlacement {
+    bounds: [i32; 4],
+    visible: bool,
+    dpi: i32,
+}
+
+impl Panel {
+    /// Queue nested size changes until the two image lists have finished
+    /// switching. A callback may also close this panel or reopen its slot.
+    unsafe fn place(&self) {
+        if self.positioning.get() || self.opening.get() {
+            return;
+        }
+        let _busy = TemporaryCell::new(&self.positioning, true);
+        let b = &self.state;
+        let mut previous = None;
+        while let Some(position) = self.pending_position.take() {
+            if !b.attached() {
+                return;
+            }
+            if previous == Some(position) {
+                break;
+            }
+            previous = Some(position);
+            let host = b.host.get();
+            b.visible.set(position.visible);
+            let rescale = position.visible && b.dpi.get() != ui_dpi();
+            if rescale {
+                unsafe { browser_scale(b) };
+            }
+            if !b.attached() {
+                return;
+            }
+            if position.visible {
+                let [x, y, right, bottom] = position.bounds;
+                let w = right.saturating_sub(x).max(1);
+                let h = bottom.saturating_sub(y).max(1);
+                unsafe { MoveWindow(host, x, y, w, h, 1) };
+                if !b.attached() {
+                    return;
+                }
+            }
+            unsafe { ShowWindow(host, if position.visible { 8 } else { 0 }) };
+            if !b.attached() {
+                return;
+            }
+            if rescale {
+                unsafe { size_browser(b) };
+            }
+            if !position.visible {
+                unsafe { free_preview(b) };
+            }
+        }
+    }
+}
+
+/// # Safety
+/// Layout operations run synchronously on the owning editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn browser_position(index: i32, r: tagRECT, show: bool) {
-    if index < 0 || index >= PANEL_COUNT {
+    if !on_editor_thread() {
         return;
     }
     let Some(owner) = panel(index) else {
         return;
     };
-    let b = &owner.state;
-    b.visible.set(show);
-    let rescale: bool = (show as i32) != 0 && b.dpi.get() != ui_dpi();
-    if rescale {
-        browser_scale(b);
-    }
-    place_pixels(
-        b.host.get(),
-        r.left,
-        r.top,
-        r.right - r.left,
-        r.bottom - r.top,
-        show,
-    );
-    if rescale {
-        size_browser(b);
-    }
-    if !show {
-        free_preview(b);
-    }
+    owner.pending_position.set(Some(PanelPlacement {
+        bounds: [r.left, r.top, r.right, r.bottom],
+        visible: show,
+        dpi: ui_dpi(),
+    }));
+    unsafe { owner.place() };
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
-    if index < 0 || index >= PANEL_COUNT {
+    if !on_editor_thread() {
         return;
     }
     let Some(owner) = panel(index) else {
@@ -12818,7 +12951,7 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn browser_dispose() {
-    if CLOSING_PANELS.get() {
+    if !on_editor_thread() || CLOSING_PANELS.get() {
         return;
     }
     scoped_value(&CLOSING_PANELS, true, || {
@@ -12987,8 +13120,8 @@ mod catalog_tests {
             .iter()
             .all(|&pixel| pixel == 0xff204080));
         let list = Rc::new(Thumbnails {
-            large: ControlImages::slots(12, CATALOG_ICONS).unwrap(),
-            small: Some(ControlImages::slots(6, CATALOG_ICONS).unwrap()),
+            large: Rc::new(ControlImages::slots(12, CATALOG_ICONS).unwrap()),
+            small: Some(Rc::new(ControlImages::slots(6, CATALOG_ICONS).unwrap())),
             slots: RefCell::default(),
         });
         let weak = Rc::downgrade(&list);

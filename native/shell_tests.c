@@ -17085,6 +17085,45 @@ static void plan_output_commands(const wchar_t *dir) {
     command(NEW_PLAN);
     check_ui_idle();
 }
+// A native list may keep its old small icons even after replacing the
+// large ones. Repositioning the same panel may also reenter this send.
+static LRESULT CALLBACK resize_catalog_images(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR tag,
+                                              DWORD_PTR data) {
+    if (msg == LVM_SETIMAGELIST && wp == LVSIL_SMALL) {
+        CHECK(RemoveWindowSubclass(h, resize_catalog_images, tag));
+        if (tag == 801)
+            return 0;
+        browser_position(P_BROWSER, *(RECT *)data, true);
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+static void interrupted_catalog_scale(HWND browser) {
+    HWND list = GetDlgItem(browser, 60);
+    HIMAGELIST previous = ListView_GetImageList(list, LVSIL_SMALL);
+    RECT original;
+    CHECK(list && previous && GetWindowRect(browser, &original));
+    MapWindowPoints(NULL, GetParent(browser), (POINT *)&original, 2);
+    int saved = app.dpi, width, height;
+    CHECK(SetWindowSubclass(list, resize_catalog_images, 801, 0));
+    app.dpi = ui_dpi() == 144 ? 120 : 144;
+    browser_position(P_BROWSER, original, true);
+    CHECK(ListView_GetImageList(list, LVSIL_SMALL) == previous);
+    CHECK(ImageList_GetIconSize(previous, &width, &height) && width == height);
+    RECT shifted = original;
+    OffsetRect(&shifted, 3, 2);
+    CHECK(SetWindowSubclass(list, resize_catalog_images, 802, (DWORD_PTR)&shifted));
+    browser_position(P_BROWSER, original, true);
+    HIMAGELIST current = ListView_GetImageList(list, LVSIL_SMALL);
+    CHECK(current && current != previous && ImageList_GetIconSize(current, &width, &height));
+    CHECK(width == ui_px(18) && width == height);
+    RECT placed;
+    CHECK(GetWindowRect(browser, &placed));
+    MapWindowPoints(NULL, GetParent(browser), (POINT *)&placed, 2);
+    CHECK(EqualRect(&placed, &shifted));
+    app.dpi = saved;
+    browser_position(P_BROWSER, original, true);
+}
+
 static void dpi_commands(void) {
     command(NEW_PLAN);
     command(BAR_CONFIG);
@@ -17107,6 +17146,7 @@ static void dpi_commands(void) {
     command(ZOOM_IN);
     CHECK(app.zoom_count == 1 && fabs(app.zoom - 1.8) < 1e-9);
     HWND browser = browser_control(P_BROWSER, 0);
+    interrupted_catalog_scale(browser);
     HMENU menu = GetSubMenu(GetMenu(app.main), 0);
     int densities[] = {144, 192, 120, 96, start};
     for (int i = 0; i < COUNT(densities); i++) {
