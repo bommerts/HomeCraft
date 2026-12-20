@@ -63,7 +63,7 @@ struct Spaced {
 
 #[derive(Copy, Clone)]
 struct OpeningRange {
-    o: *mut Json,
+    row: i32,
     owner: usize,
     offset: f64,
     first: f64,
@@ -1055,21 +1055,18 @@ unsafe fn apply_wall_changes(edit: &mut WallEdit) {
 }
 
 /// Copy what the edit needs from every wall, then build the search index.
-unsafe fn index_walls(e: &mut WallEdit) {
-    let walls: *mut Json = get(e.p, key(c"walls"));
-    let n = count(walls);
-    e.segments = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        let w: *mut Json = at(walls, i);
-        e.segments.push(SegmentEdit {
-            wall: w,
-            id: name(id(w)).to_vec(),
-            level: name(text(w, key(c"levelId"))).to_vec(),
-            curved: !get(w, key(c"curve")).is_null(),
-            was: [pt(w, key(c"a")), pt(w, key(c"b"))],
+fn index_walls(e: &mut WallEdit, walls: PlanRef<'_>) {
+    e.segments = walls
+        .children()
+        .map(|wall| SegmentEdit {
+            wall: wall.as_ptr().cast_mut(),
+            id: wall.id().to_bytes().to_vec(),
+            level: wall.text(c"levelId").to_bytes().to_vec(),
+            curved: wall.has(c"curve"),
+            was: [wall.point(c"a"), wall.point(c"b")],
             ..Default::default()
-        });
-    }
+        })
+        .collect();
     e.build();
 }
 
@@ -1125,78 +1122,80 @@ pub unsafe extern "C" fn clamp_opening(w: *mut Json, o: *mut Json, first: f64, l
     unsafe { fit_wall_opening(PlanRef::from_raw(w), PlanEdit::from_raw(o), first, last) }
 }
 
-/* If one end moved into the group, pass the displacement through the
-neighboring openings without changing their order or nominal widths. */
-
-unsafe fn space_openings(e: &WallEdit, cuts: &[OpeningRange]) {
-    if cuts.len() < 2 {
-        return;
-    }
-    let (first, last) = (cuts[0].first, cuts[0].last);
-    let w: *mut Json = e.segments[cuts[0].owner].wall;
-    let mut run: Vec<Spaced> = Vec::with_capacity(cuts.len());
-    for c in cuts {
-        run.push(Spaced {
-            width: num(c.o, key(c"width")),
-            saved: num(c.o, key(c"offset")),
-            wanted: c.offset,
-        });
-    }
-    let moved = spaced_centers(first, last, num(w, key(c"thickness")), &run);
-    for (c, center) in cuts.iter().zip(moved).rev() {
+/// Pass displacement through neighboring openings without changing their
+/// order or nominal widths. All cuts in this run use the same wall and limits.
+fn space_openings(wall: PlanRef<'_>, openings: &mut PlanEdit<'_>, cuts: &[OpeningRange]) {
+    let [head, _, ..] = cuts else { return };
+    let (first, last) = (head.first, head.last);
+    let run: Vec<_> = cuts
+        .iter()
+        .map(|cut| {
+            let opening = openings.view().at(cut.row);
+            Spaced {
+                width: opening.num(c"width"),
+                saved: opening.num(c"offset"),
+                wanted: cut.offset,
+            }
+        })
+        .collect();
+    let moved = spaced_centers(first, last, wall.num(c"thickness"), &run);
+    for (cut, center) in cuts.iter().zip(moved).rev() {
         if let Some(center) = center {
-            setnum(c.o, key(c"offset"), center);
-            clamp_opening(w, c.o, first, last);
+            let mut opening = openings.at(cut.row);
+            opening.set_number(c"offset", center);
+            fit_wall_opening(wall, opening, first, last);
         }
     }
 }
 
+pub(crate) fn refit_wall_openings(mut drawing: PlanEdit<'_>) {
+    let (mut openings, walls) = drawing.field_with(c"openings", c"walls");
+    if openings.view().count() == 0 {
+        return;
+    }
+    if walls.count() == 0 {
+        openings.retain_indices([]);
+        return;
+    }
+    let mut edit = WallEdit::default();
+    index_walls(&mut edit, walls);
+    let mut cuts = Vec::with_capacity(openings.view().count() as usize);
+    openings.retain_rows(|opening| {
+        let Some(owner) = edit.host(opening.text(c"wallId").to_bytes()) else {
+            return false;
+        };
+        let [a, b] = edit.segments[owner].was;
+        cuts.push(OpeningRange {
+            row: cuts.len() as i32,
+            owner,
+            offset: opening.num(c"offset"),
+            first: 0.,
+            last: dist(a, b),
+        });
+        true
+    });
+    // Preserve the original reverse traversal for equal offsets. Row numbers
+    // refer to the compacted list, which stays in document order.
+    cuts.reverse();
+    edit.limit_openings(&mut cuts);
+    for cut in &cuts {
+        fit_wall_opening(
+            walls.at(cut.owner as i32),
+            openings.at(cut.row),
+            cut.first,
+            cut.last,
+        );
+    }
+    for run in cuts.chunk_by(|a, b| a.owner == b.owner && a.first == b.first) {
+        space_openings(walls.at(run[0].owner as i32), &mut openings, run);
+    }
+}
+
+/// # Safety
+/// The caller must provide exclusive access to the drawing during the refit.
 #[no_mangle]
 pub unsafe extern "C" fn refit_openings(p: *mut Json) {
-    let ops: *mut Json = get(p, key(c"openings"));
-    if count(ops) == 0 {
-        return;
-    }
-    if count(get(p, key(c"walls"))) == 0 {
-        while count(ops) != 0 {
-            remove_at(ops, count(ops) - 1);
-        }
-        return;
-    }
-    let mut e: WallEdit = WallEdit {
-        p: p,
-        ..Default::default()
-    };
-    index_walls(&mut e);
-    let mut cuts: Vec<OpeningRange> = Vec::with_capacity(count(ops) as usize);
-    for i in (0..count(ops)).rev() {
-        let o: *mut Json = at(ops, i);
-        let Some(owner) = e.host(name(text(o, key(c"wallId")))) else {
-            remove_at(ops, i);
-            continue;
-        };
-        let s = &e.segments[owner];
-        cuts.push(OpeningRange {
-            o: o,
-            owner: owner,
-            offset: num(o, key(c"offset")),
-            first: 0.0f64,
-            last: dist(s.was[0], s.was[1]),
-        });
-    }
-    e.limit_openings(&mut cuts);
-    for r in &cuts {
-        clamp_opening(e.segments[r.owner].wall, r.o, r.first, r.last);
-    }
-    let mut i = 0;
-    while i < cuts.len() {
-        let mut j = i + 1;
-        while j < cuts.len() && cuts[j].owner == cuts[i].owner && cuts[j].first == cuts[i].first {
-            j += 1;
-        }
-        space_openings(&e, &cuts[i..j]);
-        i = j;
-    }
+    refit_wall_openings(unsafe { PlanEdit::from_raw(p) });
 }
 
 unsafe fn wall_operation(
@@ -1211,7 +1210,7 @@ unsafe fn wall_operation(
     if count(walls) == 0 || items.is_empty() {
         return false;
     }
-    index_walls(e);
+    index_walls(e, PlanRef::from_raw(walls));
     let (mut ok, moved) = e.request(items, ends);
     if ok && moved != 0 {
         if paste {
@@ -1858,7 +1857,7 @@ mod tests {
         let mut cuts: Vec<OpeningRange> = [150.0, 30.0, 60.0]
             .iter()
             .map(|&offset| OpeningRange {
-                o: null_mut(),
+                row: 0,
                 owner: 0,
                 offset,
                 first: 0.0,

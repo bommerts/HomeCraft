@@ -1034,7 +1034,7 @@ unsafe fn restore_openings(p: *mut Json, level: *mut Json, open: &[SupportedOpen
         }
     }
     if !open.is_empty() {
-        refit_openings(p);
+        refit_wall_openings(PlanEdit::from_raw(p));
     }
 }
 

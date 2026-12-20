@@ -759,7 +759,7 @@ pub unsafe extern "C" fn normalize_openings(p: *mut Json, loading: bool) {
             i += 1;
         }
     }
-    refit_openings(p);
+    refit_wall_openings(PlanEdit::from_raw(p));
 }
 
 const DYNAMIC_OPTIONS: [&CStr; 40] = [
