@@ -2268,6 +2268,20 @@ impl DialogWindow<'_> {
         }
     }
 
+    pub(crate) fn child_point(self, id: i32, mut screen: tagPOINT) -> Option<tagPOINT> {
+        if !self.is_live() {
+            return None;
+        }
+        // SAFETY: the live dialog supplies the child. Windows writes the
+        // converted coordinates into this one local point.
+        let child = unsafe { GetDlgItem(self.handle, id) };
+        if child.is_null() || unsafe { ScreenToClient(child, &mut screen) } == 0 || !self.is_live()
+        {
+            return None;
+        }
+        Some(screen)
+    }
+
     pub(crate) fn child_screen_rect(self, id: i32) -> Option<tagRECT> {
         if !self.is_live() {
             return None;

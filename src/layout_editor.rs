@@ -1244,40 +1244,27 @@ fn current_sheet(sheets: PlanRef<'_>) -> i32 {
 }
 
 fn page_available(cmd: i32, page: i32, n: i32) -> bool {
-    'cases1: {
-        match cmd {
-            LY_BEFORE | LY_AFTER => {
-                return n < 128;
-            }
-            LY_COPY => {
-                return page >= 0 && n < 128;
-            }
-            LY_DELETE | LY_SHEET_SETUP => {
-                return page >= 0;
-            }
-            LY_UP => {
-                return page > 0;
-            }
-            LY_DOWN => {
-                return page >= 0 && page + 1 < n;
-            }
-            LY_RENUMBER | LY_UPDATE | LY_LIVE | LY_PLOTS | LY_REVISION | LY_PREV | LY_NEXT
-            | PDF_FILE | LY_SHEET_PDF => {
-                return n > 0;
-            }
-            _ => {
-                return true;
-            }
-        }
+    match cmd {
+        LY_BEFORE | LY_AFTER => n < 128,
+        LY_COPY => page >= 0 && n < 128,
+        LY_DELETE | LY_SHEET_SETUP => page >= 0,
+        LY_UP => page > 0,
+        LY_DOWN => page >= 0 && page.saturating_add(1) < n,
+        LY_RENUMBER | LY_UPDATE | LY_LIVE | LY_PLOTS | LY_REVISION | LY_PREV | LY_NEXT
+        | PDF_FILE | LY_SHEET_PDF => n > 0,
+        _ => true,
     }
 }
 
+/// # Safety
+/// Run on the editor thread with a live menu. All information from the
+/// drawing is copied before updating the native menu.
 #[no_mangle]
 pub unsafe extern "C" fn layout_checks(menu: *mut c_void) {
-    let sheets = PlanRef::from_raw(plan()).property(c"layout.sheets");
+    let sheets = unsafe { PlanRef::from_raw(plan()) }.property(c"layout.sheets");
     let page = current_sheet(sheets);
-    let n = sheets.count();
-    let mut commands: [i32; 15] = [
+    let count = sheets.count();
+    for cmd in [
         LY_BEFORE,
         LY_AFTER,
         LY_COPY,
@@ -1293,43 +1280,15 @@ pub unsafe extern "C" fn layout_checks(menu: *mut c_void) {
         LY_NEXT,
         PDF_FILE,
         LY_SHEET_PDF,
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[i32; 15]>() / size_of::<i32>()) as i32)) {
-            {
-                let cmd: i32 = commands[i as usize];
-                EnableMenuItem(
-                    menu,
-                    cmd as u32,
-                    (0 | (if (page_available(cmd, page, n) as i32) != 0 {
-                        0
-                    } else {
-                        1
-                    })) as u32,
-                );
-            }
-            i += 1;
-        }
+    ] {
+        unsafe {
+            EnableMenuItem(
+                menu,
+                cmd as u32,
+                u32::from(!page_available(cmd, page, count)),
+            )
+        };
     }
-}
-
-// These pointers are only for legacy sheet operations. Each borrows
-// storage in the private draft, never in the active drawing.
-fn page_of(e: &mut SheetEditor) -> *mut Json {
-    if e.page < 0 {
-        e.master.as_mut_ptr()
-    } else {
-        e.layout.edit().field(c"sheets").at(e.page).as_mut_ptr()
-    }
-}
-
-fn items_of(e: &mut SheetEditor) -> *mut Json {
-    e.items_edit().as_mut_ptr()
-}
-fn primary(e: &mut SheetEditor) -> *mut Json {
-    let item = e.item;
-    e.items_edit().at(item).as_mut_ptr()
 }
 
 fn selected_count0(e: &SheetEditor) -> i32 {
@@ -3823,8 +3782,17 @@ unsafe fn add_table(e: &mut SheetEditor) {
             }
             return;
         }
-        let item = e.items_edit().at(count).as_mut_ptr();
-        unsafe { free_position(e.layout.as_mut_ptr(), page_of(e), item) };
+        if e.items().count() >= 2 {
+            let item = e.items().at(count);
+            let layout = e.layout.view();
+            let page = e.page_view();
+            let space = unsafe { PageSpace::measure(layout, page, item.as_ptr()) };
+            if let Some((pos, size)) = free_placement(&space, area_of(layout, page), item) {
+                let mut edit = e.items_edit().into_at(count);
+                edit.set_xy(pos);
+                set_span(&mut edit, size);
+            }
+        }
     } else if !unsafe { add_sheet_schedule(e.layout.edit(), e.page, &choice.key, choice.sum) } {
         unsafe {
             warning(e.owner,wide_ptr!("The schedule does not fit on these pages. Check the paper size and page count."))
@@ -5228,94 +5196,75 @@ fn sheet_pan_restarts_from_the_saved_camera_and_reverses_elevation_height() {
     }
 }
 
+fn sheet_shortcut(key: i32) -> Option<i32> {
+    match key {
+        8 => Some(LY_REMOVE),
+        13 => Some(LY_EDIT),
+        34 => Some(LY_NEXT),
+        33 => Some(LY_PREV),
+        187 | 107 => Some(LY_ZOOM_IN),
+        189 | 109 => Some(LY_ZOOM_OUT),
+        36 => Some(LY_FIT),
+        _ => None,
+    }
+}
+
+/// # Safety
+/// Run on the live editor thread with the sheet host's edit guard.
 unsafe fn sheet_key(e: &mut SheetEditor, key: i32, repeat: bool) -> bool {
-    let ctrl: bool = held(17);
-    let shift: bool = held(16);
-    let alt: bool = held(18);
+    let ctrl = held(17);
+    let alt = held(18);
     if key == 27 {
-        if e.gesture != IDLE || (e.arming as i32) != 0 {
+        if e.gesture != IDLE || e.arming {
             clear_drag(e, true);
         } else if e.placing {
             e.placing = false;
-            InvalidateRect(e.canvas, null_mut::<tagRECT>(), 0);
+            e.redraw_canvas();
         } else if e.tool != LY_SELECT || selected_count0(e) != 0 {
-            action(e, LY_SELECT);
+            unsafe { action(e, LY_SELECT) };
         }
         return true;
     }
     if e.gesture != IDLE {
-        return ((gesture_key(key, ctrl, alt) as i32) != 0 || (key >= 37 && key <= 40));
+        return gesture_key(key, ctrl, alt) || (37..=40).contains(&key);
     }
-    if key == 32 && !ctrl && !alt {
+    if ctrl || alt {
+        return false;
+    }
+    if key == 32 {
         if e.tool != LY_SELECT {
-            action(e, LY_SELECT);
+            unsafe { action(e, LY_SELECT) };
         }
         e.space = true;
         return true;
     }
-    if !ctrl && !alt && key >= 37 && key <= 40 {
-        let step: f64 = if (shift as i32) != 0 {
-            0.5f64
-        } else {
-            0.0625f64
+    if (37..=40).contains(&key) {
+        let step = if held(16) { 0.5 } else { 0.0625 };
+        let delta = match key {
+            37 => v(-step, 0.),
+            38 => v(0., -step),
+            39 => v(step, 0.),
+            _ => v(0., step),
         };
-        move_items(
-            e,
-            v(
-                if key == 37 {
-                    (-step)
-                } else {
-                    (if key == 39 { step } else { 0.0f64 })
-                },
-                if key == 38 {
-                    (-step)
-                } else {
-                    (if key == 40 { step } else { 0.0f64 })
-                },
-            ),
-        );
-        remember_sheet(e);
-        reload_sheet(e);
+        move_items(e, delta);
+        unsafe {
+            remember_sheet(e);
+            reload_sheet(e);
+        }
         return true;
     }
-    let mut cmd: i32 = 0;
-    if !ctrl && !alt {
-        'cases1: {
-            match key {
-                8 => {
-                    cmd = LY_REMOVE;
-                }
-                13 => {
-                    cmd = LY_EDIT;
-                }
-                34 => {
-                    cmd = LY_NEXT;
-                }
-                33 => {
-                    cmd = LY_PREV;
-                }
-                187 | 107 => {
-                    cmd = LY_ZOOM_IN;
-                }
-                189 | 109 => {
-                    cmd = LY_ZOOM_OUT;
-                }
-                36 => {
-                    cmd = LY_FIT;
-                }
-                _ => {}
-            }
-        }
+    let Some(cmd) = sheet_shortcut(key) else {
+        return false;
+    };
+    if !repeat || hotkey_repeat(cmd) {
+        unsafe { action(e, cmd) };
     }
-    if cmd != 0 && (!repeat || (hotkey_repeat(cmd) as i32) != 0) {
-        action(e, cmd);
-    }
-    return cmd != 0;
+    true
 }
 
 /// # Safety
-/// Windows supplies the live subclass chain. No Rust address is stored
-/// on the child. Resolve its parent and verify the canvas for each event.
+/// Windows supplies the subclass handle and payload for this message.
+/// The workspace registry owns the session, including during destruction.
 unsafe extern "C" fn canvas_proc(
     h: *mut c_void,
     msg: u32,
@@ -5365,174 +5314,193 @@ unsafe extern "C" fn canvas_proc(
     unsafe { DefSubclassProc(h, msg, wp, lp) }
 }
 
+fn message_point(lp: i64) -> tagPOINT {
+    tagPOINT {
+        x: i32::from(lp as i16),
+        y: i32::from((lp >> 16) as i16),
+    }
+}
+
+fn cursor_point() -> Option<tagPOINT> {
+    let mut point = tagPOINT::default();
+    // SAFETY: only the local point is written. A disconnected input
+    // desktop can make the query fail.
+    (unsafe { GetCursorPos(&mut point) } != 0).then_some(point)
+}
+
+fn canvas_point(e: &SheetEditor, screen: tagPOINT) -> Option<V> {
+    let pt = e.window()?.child_point(25, screen)?;
+    Some(v(f64::from(pt.x), f64::from(pt.y)))
+}
+
 /// # Safety
-/// Only the canvas's registered subclass may dispatch these messages.
+/// The sheet host has exclusive access to the editor's schedule cache.
+unsafe fn hit_sheet(e: &SheetEditor, pos: V) -> Option<i32> {
+    let tolerance = f64::from(ui_px(5)) / paper_zoom(e);
+    unsafe { page_hit(e.layout.view(), e.page_view(), pos, tolerance) }
+        .filter(|&i| e.item_index(i).is_some())
+}
+
+/// # Safety
+/// Only the editor thread may perform grip and item hit tests.
+unsafe fn sheet_cursor(e: &SheetEditor, pos: V) -> SystemCursor {
+    if e.space || matches!(e.gesture, PAN_PAGE | PAN_VIEWPORT) {
+        return SystemCursor::Hand;
+    }
+    if e.tool != LY_SELECT || e.placing {
+        return SystemCursor::Cross;
+    }
+    let handle = unsafe { grip_at(e, pos) };
+    if handle >= 0 {
+        if is_two_point(e.item_view()) {
+            return SystemCursor::Cross;
+        }
+        return match handle {
+            0 | 2 => SystemCursor::NorthWest,
+            1 | 3 => SystemCursor::NorthEast,
+            4 | 6 => SystemCursor::Vertical,
+            5 | 7 => SystemCursor::Horizontal,
+            _ => SystemCursor::Arrow,
+        };
+    }
+    if unsafe { hit_sheet(e, pos) }.is_some() {
+        if held(18) {
+            SystemCursor::Hand
+        } else {
+            SystemCursor::Move
+        }
+    } else {
+        SystemCursor::Arrow
+    }
+}
+
+/// # Safety
+/// The active canvas owns this context request. Selection notifications
+/// and focus can run other window procedures before the popup opens.
+unsafe fn sheet_context(e: &mut SheetEditor, screen: tagPOINT) {
+    if e.placing {
+        e.placing = false;
+        e.redraw_canvas();
+        return;
+    }
+    if e.gesture != IDLE || e.arming {
+        clear_drag(e, true);
+        return;
+    }
+    let Some(mark) = (unsafe { DocumentMark::capture() }) else {
+        return;
+    };
+    let point = if screen.x == -1 && screen.y == -1 {
+        let Some(cursor) = cursor_point() else { return };
+        cursor
+    } else {
+        let Some(local) = canvas_point(e, screen) else {
+            return;
+        };
+        let index = unsafe { hit_sheet(e, to_paper(e, local)) }.unwrap_or(-1);
+        if e.item_index(index).is_some_and(|i| e.selected[i]) {
+            e.item = index;
+        } else {
+            choose_one(e, index);
+        }
+        unsafe { reload_sheet(e) };
+        screen
+    };
+    let Some(window) = e.window() else { return };
+    window.focus_child(25);
+    if window.is_live() && e.current() && unsafe { mark.current() } {
+        unsafe { popup(e, 0, point) };
+    }
+}
+
+/// # Safety
+/// Only the registered canvas subclass may dispatch these messages.
+/// Forward unhandled payloads only while their originating window lives.
 unsafe fn sheet_input(e: &mut SheetEditor, h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let px: V = v(
-        (((((lp as u64) & 65535u64) as u16) as i16) as i32) as f64,
-        ((((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32) as f64,
-    );
-    if (msg >= 512u32 && msg <= 526u32) || msg == 123u32 || msg == 32u32 {
-        let mut r: tagRECT = tagRECT::default();
-        GetClientRect(h, &raw mut r);
+    let pt = message_point(lp);
+    let px = v(f64::from(pt.x), f64::from(pt.y));
+    if matches!(msg, 512..=526 | 123 | 32) {
+        let Some(rect) = e.window().and_then(|window| window.child_client(25)) else {
+            return 0;
+        };
         e.sheet = fit_rect(
-            r,
-            sheet_frame(e.layout.as_mut_ptr(), page_of(e)),
+            rect,
+            frame_of(e.layout.view(), e.page_view()),
             e.zoom,
             e.offset,
         );
     }
-    'cases1: {
-        match msg {
-            256 | 260 => {
-                if (!alt_graph()
-                    && (sheet_key(e, wp as i32, ((lp & ((1 << 30) as i64)) != 0i64)) as i32) != 0)
-                {
-                    return 0i64;
-                }
+    match msg {
+        256 | 260 => {
+            if !alt_graph() && unsafe { sheet_key(e, wp as i32, lp & (1 << 30) != 0) } {
+                return 0;
             }
-            8 => {
-                e.space = false;
-            }
-            257 => {
-                if wp == 32u64 {
-                    e.space = false;
-                }
-            }
-            258 => {
-                return 0i64;
-            }
-            513 | 519 => {
-                drag_start(e, px, msg == 519u32);
-                return 0i64;
-            }
-            512 => {
-                drag_update(e, px);
-                return 0i64;
-            }
-            514 | 520 => {
-                finish_drag(e, px);
-                return 0i64;
-            }
-            515 => {
-                if e.arming {
-                    drag_start(e, px, false);
-                    finish_drag(e, px);
-                } else if !primary(e).is_null() {
-                    action(e, LY_EDIT);
-                }
-                return 0i64;
-            }
-            533 | 31 => {
-                if e.gesture != IDLE {
-                    clear_drag(e, true);
-                }
-                return 0i64;
-            }
-            522 => {
-                let mut pt: tagPOINT = tagPOINT {
-                    x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
-                    y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
-                };
-                ScreenToClient(h, &raw mut pt);
-                if e.gesture == IDLE {
-                    let steps = f64::from((wp >> 16) as i16) / 120.;
-                    e.zoom_to(pow(1.2, steps), Some(v(f64::from(pt.x), f64::from(pt.y))));
-                }
-                return 0i64;
-            }
-            123 => {
-                if e.placing {
-                    e.placing = false;
-                    InvalidateRect(e.canvas, null_mut::<tagRECT>(), 0);
-                    return 0i64;
-                }
-                if e.gesture != IDLE || (e.arming as i32) != 0 {
-                    clear_drag(e, true);
-                    return 0i64;
-                }
-                let mut pt: tagPOINT = tagPOINT {
-                    x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
-                    y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
-                };
-                if pt.x == (-1i32) && pt.y == (-1i32) {
-                    GetCursorPos(&raw mut pt);
-                } else {
-                    let mut local: tagPOINT = pt;
-                    ScreenToClient(h, &raw mut local);
-                    let hit: i32 = sheet_hit(
-                        e.layout.as_mut_ptr(),
-                        page_of(e),
-                        to_paper(e, v(local.x as f64, local.y as f64)),
-                        (ui_px(5) as f64) / paper_zoom(e),
-                    );
-                    if (hit < 0 || hit >= 2048 || !e.selected[hit as usize]) {
-                        choose_one(e, hit);
-                    } else {
-                        e.item = hit;
-                    }
-                    reload_sheet(e);
-                }
-                SetFocus(h);
-                popup(e, 0, pt);
-                return 0i64;
-            }
-            32 => {
-                if ((((lp as u64) & 65535u64) as u16) as i32) == 1 {
-                    let mut shape = SystemCursor::Arrow;
-                    let mut pt: tagPOINT = tagPOINT::default();
-                    GetCursorPos(&raw mut pt);
-                    ScreenToClient(h, &raw mut pt);
-                    let pos: V = to_paper(e, v(pt.x as f64, pt.y as f64));
-                    if (e.space as i32) != 0 || e.gesture == PAN_PAGE || e.gesture == PAN_VIEWPORT {
-                        shape = SystemCursor::Hand;
-                    } else if e.tool != LY_SELECT || (e.placing as i32) != 0 {
-                        shape = SystemCursor::Cross;
-                    } else {
-                        let handle: i32 = grip_at(e, pos);
-                        if handle >= 0 {
-                            const GRIPS: [SystemCursor; 8] = [
-                                SystemCursor::NorthWest,
-                                SystemCursor::NorthEast,
-                                SystemCursor::NorthWest,
-                                SystemCursor::NorthEast,
-                                SystemCursor::Vertical,
-                                SystemCursor::Horizontal,
-                                SystemCursor::Vertical,
-                                SystemCursor::Horizontal,
-                            ];
-                            shape = if (two_point_item(primary(e)) as i32) != 0 {
-                                SystemCursor::Cross
-                            } else {
-                                GRIPS
-                                    .get(handle as usize)
-                                    .copied()
-                                    .unwrap_or(SystemCursor::Arrow)
-                            };
-                        } else if sheet_hit(
-                            e.layout.as_mut_ptr(),
-                            page_of(e),
-                            pos,
-                            (ui_px(5) as f64) / paper_zoom(e),
-                        ) >= 0
-                        {
-                            shape = if (held(18) as i32) != 0 {
-                                SystemCursor::Hand
-                            } else {
-                                SystemCursor::Move
-                            };
-                        }
-                    }
-                    shape.show();
-                    return 1i64;
-                }
-            }
-            _ => {}
         }
+        8 => e.space = false,
+        257 if wp == 32 => e.space = false,
+        258 => return 0,
+        513 | 519 => {
+            unsafe { drag_start(e, px, msg == 519) };
+            return 0;
+        }
+        512 => {
+            unsafe { drag_update(e, px) };
+            return 0;
+        }
+        514 | 520 => {
+            unsafe { finish_drag(e, px) };
+            return 0;
+        }
+        515 => {
+            if e.arming {
+                unsafe {
+                    drag_start(e, px, false);
+                }
+                if e.current() {
+                    unsafe { finish_drag(e, px) };
+                }
+            } else if !e.item_view().is_null() {
+                unsafe { action(e, LY_EDIT) };
+            }
+            return 0;
+        }
+        533 | 31 => {
+            if e.gesture != IDLE {
+                clear_drag(e, true);
+            }
+            return 0;
+        }
+        522 => {
+            if e.gesture == IDLE {
+                if let Some(local) = canvas_point(e, pt) {
+                    let steps = f64::from((wp >> 16) as i16) / 120.;
+                    e.zoom_to(pow(1.2, steps), Some(local));
+                }
+            }
+            return 0;
+        }
+        123 => {
+            unsafe { sheet_context(e, pt) };
+            return 0;
+        }
+        32 if lp as u16 == 1 => {
+            if let Some(local) = cursor_point().and_then(|p| canvas_point(e, p)) {
+                let cursor = unsafe { sheet_cursor(e, to_paper(e, local)) };
+                cursor.show();
+                return 1;
+            }
+        }
+        _ => {}
     }
-    return DefSubclassProc(h, msg, wp, lp);
+    if e.closed.get() {
+        0
+    } else {
+        unsafe { DefSubclassProc(h, msg, wp, lp) }
+    }
 }
 
+/// # Safety
+/// Called only at initialization with the registered dialog handle.
 unsafe fn measure_controls(e: &mut SheetEditor) {
     static anchors: [DialogAnchor; 9] = [
         DialogAnchor {
@@ -5572,7 +5540,248 @@ unsafe fn measure_controls(e: &mut SheetEditor) {
             flags: MOVE_X | MOVE_Y,
         },
     ];
-    e.frame = dialog_layout(e.owner, &anchors);
+    e.frame = unsafe { dialog_layout(e.owner, &anchors) };
+}
+
+fn workspace_sheet_action(cmd: i32) -> Option<i32> {
+    Some(match cmd {
+        SHEETS => 0,
+        LY_OUTLINE | LY_PLAN_PDF => return None,
+        LY_SEND..=LY_NEXT | PRINT_PLAN | PDF_FILE | PASTE_HOLD => cmd,
+        SELECT_TOOL => LY_SELECT,
+        UNDO => LY_UNDO,
+        REDO => LY_REDO,
+        CUT => LY_CUT,
+        COPY_ITEM => LY_COPY_ITEMS,
+        DUPLICATE_ITEM => LY_DUP_ITEMS,
+        PASTE => LY_PASTE,
+        SPEC => LY_PROPERTIES,
+        DELETE_ITEM => LY_REMOVE,
+        SELECT_ALL => LY_ALL,
+        ZOOM_IN => LY_ZOOM_IN,
+        ZOOM_OUT => LY_ZOOM_OUT,
+        FIT => LY_FIT,
+        _ => return None,
+    })
+}
+
+fn sheet_button(control: i32) -> Option<i32> {
+    const LEFT: [i32; 9] = [
+        LY_AFTER,
+        LY_COPY,
+        LY_DELETE,
+        LY_UP,
+        LY_DOWN,
+        LY_SHEET_SETUP,
+        LY_EDIT,
+        LY_REFIT,
+        LY_REMOVE,
+    ];
+    const BOTTOM: [i32; 18] = [
+        LY_TITLE,
+        LY_PAGE_SETUP,
+        LY_DISPLAY,
+        LY_REVISIONS_EDIT,
+        LY_DEFAULTS,
+        0,
+        LY_SCHEDULE,
+        LY_IMAGE,
+        0,
+        LY_UNDO,
+        LY_REDO,
+        0,
+        LY_PREVIEW,
+        LY_PRINT,
+        LY_PDF,
+        LY_ZOOM_IN,
+        LY_ZOOM_OUT,
+        LY_FIT,
+    ];
+    let id = usize::try_from(control).ok()?;
+    id.checked_sub(13)
+        .and_then(|i| LEFT.get(i))
+        .or_else(|| id.checked_sub(27).and_then(|i| BOTTOM.get(i)))
+        .copied()
+        .filter(|&cmd| cmd != 0)
+}
+
+/// # Safety
+/// Initialize only the registered worksheet resource on the owning
+/// thread. Attach the canvas before posting the initial command.
+unsafe fn init_sheet(e: &mut SheetEditor, window: DialogWindow<'_>) {
+    let h = window.handle;
+    e.owner = h;
+    e.canvas = unsafe { GetDlgItem(h, 25) };
+    if e.canvas.is_null() || unsafe { SetWindowSubclass(e.canvas, canvas_proc, 1, 0) } == 0 {
+        if window.is_live() {
+            unsafe { DestroyWindow(h) };
+        }
+        return;
+    }
+    e.drawing = DrawingMark::capture();
+    e.document_stamp = unsafe { PlanRef::from_raw(plan()) }
+        .field(c"layout")
+        .stamp(0);
+    e.draft_stamp = e.layout.view().stamp(0);
+    e.link = Some(window.link());
+    unsafe { measure_controls(e) };
+    let labels = SheetEditor::tool_labels(unsafe { PlanRef::from_raw(scene_library().data) });
+    window.combo(35, labels.iter().map(|s| s.as_slice()), -1);
+    let labels = SheetEditor::scale_labels();
+    window.combo(24, labels.iter().map(|s| s.as_slice()), -1);
+    if !window.is_live() || !e.current() {
+        return;
+    }
+    if e.layout.view().field(c"sheets").count() == 0
+        && !matches!(
+            e.initial,
+            LY_DEFAULTS
+                | LY_MASTER
+                | LY_AFTER
+                | LY_BEFORE
+                | LY_NEW
+                | LY_SEND
+                | LY_TITLE
+                | LY_PAGE_INFO
+                | LY_CHANGE
+                | LY_DISPLAY
+        )
+    {
+        append_page(&mut e.layout.edit(), c"Sheet");
+        switch_sheet(e, 0);
+        unsafe { remember_sheet(e) };
+    }
+    unsafe { reload_sheet(e) };
+    window.focus_child(25);
+    if window.is_live() && e.current() {
+        unsafe { PostMessageW(h, 32768 + 42, 0, 0) };
+    }
+}
+
+/// # Safety
+/// The sheet resource exposes standard Unicode lists. Fetch a copy of
+/// the selection, then check that the document survived the messages.
+unsafe fn sheet_list_selection(e: &mut SheetEditor, window: DialogWindow<'_>, control: i32) {
+    if e.gesture != IDLE {
+        return;
+    }
+    if control == 10 {
+        let count = e.layout.view().field(c"sheets").count() as usize + 1;
+        let Some(index) =
+            (unsafe { TextList::attach(window, 10) }).and_then(|pages| pages.selection(count))
+        else {
+            return;
+        };
+        if !window.is_live() || !e.current() {
+            return;
+        }
+        switch_sheet(e, index as i32 - 1);
+    } else {
+        let mut selected = [false; 2048];
+        let len = selected.len().min(e.items().count() as usize);
+        let Some(index) = (unsafe { TextList::multiple(window, 11) })
+            .and_then(|items| items.marks(&mut selected[..len]))
+        else {
+            return;
+        };
+        if !window.is_live() || !e.current() {
+            return;
+        }
+        e.placing = false;
+        e.selected = selected;
+        e.item = index;
+        refresh_primary(e);
+        e.tool = LY_SELECT;
+        e.arming = false;
+    }
+    unsafe { reload_sheet(e) };
+}
+
+/// # Safety
+/// Post the close request on the editor thread for this live workspace.
+unsafe fn request_sheet_close(window: DialogWindow<'_>) {
+    if window.is_live() {
+        unsafe { PostMessageW(app().main.get(), 32768 + 52, window.handle as u64, 0) };
+    }
+}
+
+/// # Safety
+/// The sheet resource and its drawing are owned by the editor thread.
+unsafe fn sheet_control(
+    e: &mut SheetEditor,
+    window: DialogWindow<'_>,
+    control: i32,
+    notify: i32,
+) -> i64 {
+    match control {
+        2 => return i64::from(unsafe { sheet_key(e, 27, false) }),
+        1 => {
+            if e.gesture != IDLE || e.arming {
+                clear_drag(e, true);
+            } else {
+                unsafe { request_sheet_close(window) };
+            }
+            return 1;
+        }
+        10 | 11 => {
+            match notify {
+                2 => unsafe {
+                    action(
+                        e,
+                        if control == 10 {
+                            LY_SHEET_SETUP
+                        } else {
+                            LY_EDIT
+                        },
+                    )
+                },
+                1 => unsafe { sheet_list_selection(e, window, control) },
+                _ => return 0,
+            }
+            return 1;
+        }
+        24 | 35 => {
+            if notify != 1 {
+                return 0;
+            }
+            let Some(i) = window.combo_index(control) else {
+                return 1;
+            };
+            if !window.is_live() || !e.current() || e.gesture != IDLE {
+                return 1;
+            }
+            if control == 24 {
+                if let Some(scale) = scales
+                    .get(i as usize)
+                    .filter(|_| e.item_index(e.item).is_some())
+                {
+                    let index = e.item;
+                    e.items_edit()
+                        .at(index)
+                        .set_text(c"scale", scale.name.text());
+                    unsafe {
+                        remember_sheet(e);
+                        reload_sheet(e);
+                    }
+                }
+            } else if (0..=LY_REVISIONS - LY_TEXT + 1).contains(&i) {
+                unsafe { action(e, if i == 0 { LY_SELECT } else { LY_TEXT + i - 1 }) };
+            }
+        }
+        _ if notify != 0 => return 0,
+        12 | 32 => unsafe { popup(e, control, tagPOINT::default()) },
+        38 => e.snap = window.checked(38),
+        _ => {
+            let Some(cmd) = sheet_button(control) else {
+                return 0;
+            };
+            unsafe { action(e, cmd) };
+        }
+    }
+    if e.current() {
+        window.focus_child(25);
+    }
+    1
 }
 
 /// # Safety
@@ -5584,290 +5793,88 @@ unsafe fn sheet_dialog(
     wp: u64,
     lp: i64,
 ) -> i64 {
-    let h = window.handle;
-    if msg == 272 {
-        e.owner = h;
-        e.canvas = GetDlgItem(h, 25);
-        if e.canvas.is_null() || SetWindowSubclass(e.canvas, canvas_proc, 1, 0) == 0 {
-            DestroyWindow(h);
+    const START: u32 = 32768 + 42;
+    const SYNC: u32 = 32768 + 50;
+    const COMMAND: u32 = 32768 + 51;
+    const KEY: u32 = 32768 + 53;
+    match msg {
+        272 => {
+            unsafe { init_sheet(e, window) };
             return 0;
         }
-        e.drawing = DrawingMark::capture();
-        e.document_stamp = PlanRef::from_raw(plan()).field(c"layout").stamp(0);
-        e.draft_stamp = e.layout.view().stamp(0);
-        e.link = Some(window.link());
-        measure_controls(e);
-        let labels = SheetEditor::tool_labels(PlanRef::from_raw(scene_library().data));
-        window.combo(35, labels.iter().map(|s| s.as_slice()), -1);
-        let labels = SheetEditor::scale_labels();
-        window.combo(24, labels.iter().map(|s| s.as_slice()), -1);
-        if !window.is_live() {
-            return 0;
-        }
-        if count(get(e.layout.as_mut_ptr(), c"sheets".as_ptr().cast_mut())) == 0
-            && e.initial != LY_DEFAULTS
-            && e.initial != LY_MASTER
-            && e.initial != LY_AFTER
-            && e.initial != LY_BEFORE
-            && e.initial != LY_NEW
-            && e.initial != LY_SEND
-            && e.initial != LY_TITLE
-            && e.initial != LY_PAGE_INFO
-            && e.initial != LY_CHANGE
-            && e.initial != LY_DISPLAY
-        {
-            append_page(&mut e.layout.edit(), c"Sheet");
-            switch_sheet(e, 0);
-            remember_sheet(e);
-        }
-        reload_sheet(e);
-        if !window.is_live() {
-            return 0;
-        }
-        if !e.closed.get() {
-            SetFocus(e.canvas);
-        }
-        if !window.is_live() {
-            return 0;
-        }
-        PostMessageW(h, (32768 + 42) as u32, 0u64, 0i64);
-        return 0i64;
-    }
-    if msg == ((32768 + 50) as u32) {
-        if e.gesture == IDLE {
-            sync_sheet(e, false);
-            reload_sheet(e);
-        }
-        return 1i64;
-    }
-    if msg == ((32768 + 53) as u32) {
-        let repeat: bool = ((lp & ((1 << 30) as i64)) != 0i64);
-        if (wp == 27u64 && (repeat as i32) != 0) || (sheet_key(e, wp as i32, repeat) as i32) != 0 {
-            window.reply(1);
-            return 1i64;
-        }
-        return 0i64;
-    }
-    if msg == ((32768 + 51) as u32) {
-        let mut cmd: i32 = wp as i32;
-        if cmd == SHEETS {
-            cmd = 0;
-        } else if cmd < LY_SEND || cmd > LY_NEXT || cmd == LY_OUTLINE || cmd == LY_PLAN_PDF {
-            'cases3: {
-                match cmd {
-                    SELECT_TOOL => {
-                        cmd = LY_SELECT;
-                    }
-                    PRINT_PLAN | PDF_FILE => {}
-                    UNDO => {
-                        cmd = LY_UNDO;
-                    }
-                    REDO => {
-                        cmd = LY_REDO;
-                    }
-                    CUT => {
-                        cmd = LY_CUT;
-                    }
-                    COPY_ITEM => {
-                        cmd = LY_COPY_ITEMS;
-                    }
-                    DUPLICATE_ITEM => {
-                        cmd = LY_DUP_ITEMS;
-                    }
-                    PASTE_HOLD => {}
-                    PASTE => {
-                        cmd = LY_PASTE;
-                    }
-                    SPEC => {
-                        cmd = LY_PROPERTIES;
-                    }
-                    DELETE_ITEM => {
-                        cmd = LY_REMOVE;
-                    }
-                    SELECT_ALL => {
-                        cmd = LY_ALL;
-                    }
-                    ZOOM_IN => {
-                        cmd = LY_ZOOM_IN;
-                    }
-                    ZOOM_OUT => {
-                        cmd = LY_ZOOM_OUT;
-                    }
-                    FIT => {
-                        cmd = LY_FIT;
-                    }
-                    _ => {
-                        return 0i64;
-                    }
+        SYNC => {
+            if e.gesture == IDLE {
+                unsafe {
+                    sync_sheet(e, false);
+                    reload_sheet(e);
                 }
             }
         }
-        sync_sheet(e, false);
-        action(e, cmd);
-        window.reply(1);
-        return 1i64;
-    }
-    if msg == ((32768 + 42) as u32) {
-        if e.initial != SHEETS {
-            action(e, e.initial);
-        }
-        return 1i64;
-    }
-    if resize_dialog(h, e.frame, msg, wp, lp) {
-        if msg == 5u32 {
-            InvalidateRect(e.canvas, null_mut::<tagRECT>(), 0);
-        }
-        return 1i64;
-    }
-    if msg == 43u32 && wp == 25u64 {
-        let Some(di) = window.draw_item(wp, lp) else {
-            return 0;
-        };
-        paint_sheet(e, di.hDC, di.rcItem);
-        return 1i64;
-    }
-    if msg == 16u32 {
-        PostMessageW(app().main.get(), (32768 + 52) as u32, h as u64, 0i64);
-        return 1i64;
-    }
-    if msg != 273u32 {
-        return 0i64;
-    }
-    let control: i32 = ((wp & 65535u64) as u16) as i32;
-    let notify: i32 = (((wp >> 16) & 65535u64) as u16) as i32;
-    let mut cmd: i32 = 0;
-    if control == 2 {
-        return sheet_key(e, 27, false) as i64;
-    }
-    if control == 1 {
-        if e.gesture != IDLE || (e.arming as i32) != 0 {
-            clear_drag(e, true);
-            return 1i64;
-        }
-        PostMessageW(app().main.get(), (32768 + 52) as u32, h as u64, 0i64);
-        return 1i64;
-    }
-    if control == 10 || control == 11 {
-        if notify == 2 {
-            action(
-                e,
-                if control == 10 {
-                    LY_SHEET_SETUP
-                } else {
-                    LY_EDIT
-                },
-            );
-            return 1i64;
-        }
-        if notify != 1 {
-            return 0i64;
-        }
-        if control == 10 {
-            let count = e.layout.view().field(c"sheets").count() as usize + 1;
-            let Some(index) = TextList::attach(window, 10).and_then(|pages| pages.selection(count))
-            else {
-                return 1;
-            };
-            switch_sheet(e, index as i32 - 1);
-        } else {
-            let mut selected = [false; 2048];
-            let len = selected.len().min(e.items().count() as usize);
-            let Some(index) =
-                TextList::multiple(window, 11).and_then(|items| items.marks(&mut selected[..len]))
-            else {
-                return 1;
-            };
-            e.placing = false;
-            e.selected = selected;
-            e.item = index;
-            refresh_primary(e);
-            e.tool = LY_SELECT;
-            e.arming = false;
-        }
-        reload_sheet(e);
-        return 1i64;
-    }
-    if control == 24 || control == 35 {
-        if notify != 1 {
-            return 0i64;
-        }
-        let Some(i) = window.combo_index(control) else {
-            return 1;
-        };
-        if control == 24 {
-            if let Some(scale) = scales
-                .get(i as usize)
-                .filter(|_| e.item_index(e.item).is_some())
-            {
-                let index = e.item;
-                e.items_edit()
-                    .at(index)
-                    .set_text(c"scale", scale.name.text());
-                remember_sheet(e);
-                reload_sheet(e);
+        KEY => {
+            let repeat = lp & (1 << 30) != 0;
+            if (wp == 27 && repeat) || unsafe { sheet_key(e, wp as i32, repeat) } {
+                window.reply(1);
+            } else {
+                return 0;
             }
-        } else if i <= LY_REVISIONS - LY_TEXT + 1 {
-            action(e, if i == 0 { LY_SELECT } else { LY_TEXT + i - 1 })
         }
-        if !e.closed.get() {
-            SetFocus(e.canvas);
+        COMMAND => {
+            let Some(cmd) = workspace_sheet_action(wp as i32) else {
+                return 0;
+            };
+            unsafe {
+                sync_sheet(e, false);
+                action(e, cmd);
+            }
+            window.reply(1);
         }
-        return 1i64;
+        START => {
+            if e.initial != SHEETS {
+                unsafe { action(e, e.initial) };
+            }
+        }
+        5 | 36 => {
+            if !unsafe { resize_dialog(window.handle, e.frame, msg, wp, lp) } {
+                return 0;
+            }
+            if msg == 5 {
+                window.invalidate_child(25);
+            }
+        }
+        43 if wp == 25 => {
+            let Some(di) = (unsafe { window.draw_item(wp, lp) }) else {
+                return 0;
+            };
+            unsafe { paint_sheet(e, di.hDC, di.rcItem) };
+        }
+        16 => unsafe { request_sheet_close(window) },
+        273 => {
+            return unsafe {
+                sheet_control(
+                    e,
+                    window,
+                    i32::from(wp as u16),
+                    i32::from((wp >> 16) as u16),
+                )
+            }
+        }
+        _ => return 0,
     }
-    if notify != 0 {
-        return 0i64;
+    1
+}
+
+#[test]
+fn sheet_controls_ignore_unused_ids_and_preserve_signed_screen_coordinates() {
+    for id in [i32::MIN, -1, 0, 12, 22, 26, 32, 35, 38, 45, i32::MAX] {
+        assert_eq!(sheet_button(id), None);
     }
-    if control == 12 || control == 32 {
-        popup(e, control, tagPOINT::default());
-    } else if control == 38 {
-        e.snap = window.checked(38);
-    } else {
-        const left: &[i32; 9] = &[
-            LY_AFTER,
-            LY_COPY,
-            LY_DELETE,
-            LY_UP,
-            LY_DOWN,
-            LY_SHEET_SETUP,
-            LY_EDIT,
-            LY_REFIT,
-            LY_REMOVE,
-        ];
-        const bottom: &[i32; 18] = &[
-            LY_TITLE,
-            LY_PAGE_SETUP,
-            LY_DISPLAY,
-            LY_REVISIONS_EDIT,
-            LY_DEFAULTS,
-            0,
-            LY_SCHEDULE,
-            LY_IMAGE,
-            0,
-            LY_UNDO,
-            LY_REDO,
-            0,
-            LY_PREVIEW,
-            LY_PRINT,
-            LY_PDF,
-            LY_ZOOM_IN,
-            LY_ZOOM_OUT,
-            LY_FIT,
-        ];
-        if control >= 13 && control <= 21 {
-            cmd = left[(control - 13) as usize];
-        }
-        if control >= 27 && control <= 44 {
-            cmd = bottom[(control - 27) as usize];
-        }
-        if cmd == 0 {
-            return 0i64;
-        }
-        action(e, cmd);
-    }
-    if !e.closed.get() {
-        SetFocus(e.canvas);
-    }
-    return 1i64;
+    assert_eq!(sheet_button(13), Some(LY_AFTER));
+    assert_eq!(sheet_button(44), Some(LY_FIT));
+    assert_eq!(workspace_sheet_action(LY_OUTLINE), None);
+    assert_eq!(workspace_sheet_action(LY_PLAN_PDF), None);
+    assert_eq!(workspace_sheet_action(DELETE_ITEM), Some(LY_REMOVE));
+    let p = message_point(0x8000ffff);
+    assert_eq!((p.x, p.y), (-1, -32768));
 }
 
 /// # Safety
