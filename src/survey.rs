@@ -187,7 +187,7 @@ pub unsafe extern "C" fn read_angle_degrees(s: *mut i8, angle: *mut f64) -> bool
     ok
 }
 
-fn dms_text(angle: f64) -> String {
+pub(crate) fn dms_text(angle: f64) -> String {
     if !angle.is_finite() || angle.abs() > 10000000.0 {
         return "?".into();
     }

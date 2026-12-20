@@ -848,6 +848,7 @@ struct InspectorState {
     active_page: RefCell<Vec<u16>>,
     shown: [Cell<Option<Setting>>; ROWS as usize],
     original: [Cell<i32>; ROWS as usize],
+    fills: [FieldUpdates; ROWS as usize],
     n: Cell<i32>,
     updating: Cell<bool>,
     quiet: Cell<bool>,
@@ -897,6 +898,7 @@ impl InspectorState {
             active_page: RefCell::default(),
             shown: Default::default(),
             original: Default::default(),
+            fills: Default::default(),
             n: Cell::new(0),
             updating: Cell::new(false),
             quiet: Cell::new(false),
@@ -1297,18 +1299,6 @@ unsafe extern "C" fn page_keys(
     return DefSubclassProc(child, msg, wp, lp);
 }
 
-unsafe fn current_value(s: &InspectorState, f: Setting) -> *mut Json {
-    let mut val: *mut Json = get(s.changes(), f.path);
-    if val.is_null() {
-        val = property(s.options.target, f.path);
-    }
-    return if !val.is_null() {
-        val
-    } else {
-        property(s.options.defaults, f.path)
-    };
-}
-
 /// The two representations of a dropdown use the same stable key and
 /// display text. The key is independent of the localized caption.
 pub(crate) enum Choices<'a> {
@@ -1496,206 +1486,364 @@ fn field_length(buffer: &mut [u16], value: f64, drawing: PlanRef) {
     write_wide(buffer, &label);
 }
 
-unsafe fn fill_control(input: *mut c_void, state: &InspectorState, slot: i32, f: Setting) {
-    if f.type_ == ACTION_FIELD {
-        let mut label: [u16; 256] = [0; 256];
-        wide_source(
-            &mut label,
-            if !f.options.is_null() {
-                f.options
+/// Capture the choices before notifying the control. A reset or insertion
+/// can reenter the dialog and replace both the current key and its list.
+#[derive(PartialEq)]
+struct Dropdown {
+    rows: Vec<Box<[u16]>>,
+    selected: Option<usize>,
+    batch: bool,
+    mixed: bool,
+}
+
+impl Dropdown {
+    fn snapshot(
+        choices: Choices<'_>,
+        value: Option<&CStr>,
+        fallback: Option<&CStr>,
+        initial: i32,
+        batch: bool,
+        mixed: bool,
+    ) -> Self {
+        let mut rows = Vec::new();
+        let mut selected = None;
+        let mut title = [0; 256];
+        for index in 0..4096 {
+            let Some(choice) = choices.at(index) else {
+                break;
+            };
+            if choice.key.len() >= 512 {
+                break;
+            }
+            let matches = value
+                .or(fallback)
+                .map_or(index == initial, |key| key.to_bytes() == choice.key);
+            if matches {
+                selected = Some(rows.len());
+            }
+            write_wide(&mut title, &choice.title);
+            rows.push(chooser_caption(&title).into_boxed_slice());
+        }
+        if !mixed && selected.is_none() {
+            if let Some(unknown) = value.filter(|key| !key.is_empty()) {
+                selected = Some(rows.len());
+                rows.push(choice_title(unknown));
+            }
+        }
+        Self {
+            rows,
+            selected,
+            batch,
+            mixed,
+        }
+    }
+}
+
+#[derive(PartialEq)]
+enum FieldContent {
+    Action(Box<[u16]>),
+    Check(u64),
+    List(Dropdown),
+    Text { label: Box<[u16]>, read_only: bool },
+}
+
+fn number_label(kind: i32, number: f64, drawing: PlanRef<'_>, pitch_degrees: bool) -> Box<[u16]> {
+    if matches!(kind, DISTANCE | POSITIVE) {
+        let mut data = [0; 1024];
+        field_length(&mut data, number, drawing);
+        return chooser_caption(&data).into_boxed_slice();
+    }
+    let text = if matches!(kind, PAPER_LENGTH | PAPER_HEIGHT) {
+        let inches = if kind == PAPER_HEIGHT {
+            number * 0.718 / 72.
+        } else {
+            number
+        };
+        let unit = if plan_units(drawing) >= MM {
+            MM
+        } else {
+            INCHES
+        };
+        measurement_text(inches, unit, 64, 1).into_owned()
+    } else {
+        let pitch = kind == ROOF_PITCH && pitch_degrees;
+        let value = if pitch {
+            atan(number / 12.) * 180. / std::f64::consts::PI
+        } else if kind == DEGREES {
+            number * 180. / std::f64::consts::PI
+        } else {
+            number
+        };
+        if NUMBER_FORMAT.get().dms && (pitch || matches!(kind, DEGREES | ANGLE_VALUE)) {
+            dms_text(value)
+        } else {
+            significant_text(value, 10)
+        }
+    };
+    choice_title(&CString::new(text).unwrap_or_default())
+}
+
+impl FieldContent {
+    /// # Safety
+    /// Called with the current row and live inspector inputs on the UI
+    /// thread. Copy all displayed data before any messages are sent.
+    unsafe fn capture(state: &InspectorState, f: Setting) -> Option<Self> {
+        let options = (!f.options.is_null()).then(|| unsafe { CStr::from_ptr(f.options) });
+        if f.type_ == ACTION_FIELD {
+            let mut data = [0; 256];
+            write_wide(&mut data, options.unwrap_or(c"Apply"));
+            return Some(Self::Action(chooser_caption(&data).into_boxed_slice()));
+        }
+        if f.path.is_null() {
+            return None;
+        }
+        let key = unsafe { CStr::from_ptr(f.path) };
+        let (target, defaults, mixed) = unsafe {
+            (
+                PlanRef::from_raw(state.options.target),
+                PlanRef::from_raw(state.options.defaults),
+                PlanRef::from_raw(state.options.mixed),
+            )
+        };
+        let edits = state.changes.try_borrow().ok()?;
+        let edit = edits.view().field(key);
+        let batch = !mixed.is_null();
+        let mixed = batch && mixed.flag(key) && edit.is_null();
+        let value = if !edit.is_null() {
+            edit
+        } else {
+            let target = target.property(key);
+            if target.is_null() {
+                defaults.property(key)
             } else {
-                c"Apply".as_ptr().cast_mut()
-            },
-        );
-        SetWindowTextW(input, &raw mut label as *mut u16);
+                target
+            }
+        };
+        let number = if matches!(value.kind(), NUMBER | J_BOOL) {
+            value.scalar_number()
+        } else {
+            f.initial
+        };
+        if f.type_ == CHECK_BOX {
+            return Some(Self::Check(if mixed { 2 } else { u64::from(number != 0.) }));
+        }
+        if f.type_ == CHOICE {
+            let choices = unsafe { Choices::for_setting(&f) };
+            let fallback = if f.items.is_null() { None } else { options };
+            let key = (!value.is_null()).then(|| value.as_text());
+            return Some(Self::List(Dropdown::snapshot(
+                choices,
+                key,
+                fallback,
+                f.initial as i32,
+                batch,
+                mixed,
+            )));
+        }
+        let read_only = !mixed && f.type_ == READ_FIELD;
+        let label = if mixed {
+            choice_title(c"No Change")
+        } else if read_only {
+            if let Some(text) = state.readouts.borrow().get(key) {
+                choice_title(text)
+            } else if options.is_none() && value.kind() == NUMBER {
+                choice_title(&decimal_key(number))
+            } else {
+                choice_title(options.unwrap_or_else(|| value.as_text()))
+            }
+        } else if matches!(f.type_, LABEL | HEX_COLOR) {
+            choice_title(if value.is_null() {
+                options.unwrap_or(c"")
+            } else {
+                value.as_text()
+            })
+        } else {
+            number_label(
+                f.type_,
+                number,
+                unsafe { PlanRef::from_raw(plan()) },
+                state.pitch_degrees.get(),
+            )
+        };
+        Some(Self::Text { label, read_only })
+    }
+}
+
+/// Only the outermost update sends messages to this slot. A request
+/// from a subclass may arrive before the control has even processed the
+/// original message. Finish that message, then restart with the latest data.
+#[derive(Default)]
+struct FieldUpdates {
+    busy: Cell<bool>,
+    pending: RefCell<Option<ControlFill>>,
+}
+
+#[derive(PartialEq)]
+struct ControlFill {
+    input: *mut c_void,
+    page: i32,
+    content: FieldContent,
+}
+
+impl ControlFill {
+    /// # Safety
+    /// The captured handle belongs to this dialog and slot. All input
+    /// strings are terminated, and each synchronous message borrows them
+    /// only until it returns. Recheck the slot after every dispatch.
+    unsafe fn display(
+        &self,
+        state: &InspectorState,
+        slot: i32,
+        queue: &FieldUpdates,
+    ) -> Option<i32> {
+        let input = self.input;
+        let current = || {
+            if state.closed.get() || state.page.get() != self.page || state.host.get().is_null() {
+                return false;
+            }
+            let mut pending = queue.pending.borrow_mut();
+            if pending.as_ref() == Some(self) {
+                *pending = None;
+            }
+            if pending.is_some() {
+                return false;
+            }
+            std::mem::drop(pending);
+            unsafe { GetDlgItem(state.host.get(), FIELD_ID + slot) == input }
+        };
+        if !current() {
+            return None;
+        }
+        let query = match &self.content {
+            FieldContent::Action(title) => {
+                unsafe {
+                    SetWindowTextW(input, title.as_ptr().cast_mut());
+                }
+                return None;
+            }
+            FieldContent::Check(value) => {
+                unsafe {
+                    SendMessageW(input, 241, *value, 0);
+                }
+                240
+            }
+            FieldContent::List(list) => {
+                unsafe {
+                    SendMessageW(input, 331, 0, 0);
+                }
+                let mut selected = -1;
+                for (index, row) in list.rows.iter().enumerate() {
+                    if !current() {
+                        return None;
+                    }
+                    let position =
+                        unsafe { SendMessageW(input, 323, 0, row.as_ptr() as i64) } as i32;
+                    if position < 0 {
+                        break;
+                    }
+                    if Some(index) == list.selected {
+                        selected = position;
+                    }
+                }
+                if list.batch {
+                    if !current() {
+                        return None;
+                    }
+                    let unchanged =
+                        unsafe { SendMessageW(input, 323, 0, wide_ptr!("No Change") as i64) }
+                            as i32;
+                    if unchanged >= 0 {
+                        if !current() {
+                            return None;
+                        }
+                        unsafe {
+                            SendMessageW(input, 337, unchanged as u64, -2);
+                        }
+                        if list.mixed {
+                            selected = unchanged;
+                        }
+                    }
+                }
+                if !current() {
+                    return None;
+                }
+                unsafe {
+                    SendMessageW(input, 334, selected as u64, 0);
+                }
+                327
+            }
+            FieldContent::Text { label, read_only } => {
+                if *read_only {
+                    unsafe {
+                        SendMessageW(input, 207, 1, 0);
+                    }
+                    if !current() {
+                        return None;
+                    }
+                }
+                unsafe {
+                    SetWindowTextW(input, label.as_ptr().cast_mut());
+                }
+                if !current() {
+                    return None;
+                }
+                unsafe {
+                    SendMessageW(input, 197, 1023, 0);
+                }
+                if !current() {
+                    return None;
+                }
+                unsafe {
+                    SendMessageW(input, 185, 0, 0);
+                }
+                184
+            }
+        };
+        if !current() {
+            return None;
+        }
+        let original = unsafe { SendMessageW(input, query, 0, 0) } as i32;
+        current().then_some(original)
+    }
+}
+
+unsafe fn fill_control(input: *mut c_void, state: &InspectorState, slot: i32, f: Setting) {
+    let Ok(i) = usize::try_from(slot) else {
+        return;
+    };
+    let Some(queue) = state.fills.get(i) else {
+        return;
+    };
+    if input.is_null() || state.closed.get() || state.visible(slot).is_none() {
         return;
     }
-    let value: *mut Json = current_value(state, f);
-    let batch: bool = (state.options.mixed != (null_mut::<c_void>() as *mut Json));
-    let mixed: bool = (batch as i32) != 0
-        && (flag(state.options.mixed, f.path) as i32) != 0
-        && get(state.changes(), f.path).is_null();
-    let check: bool = f.type_ == CHECK_BOX;
-    let select: bool = f.type_ == CHOICE;
-    let number0: f64 = if !value.is_null() && ((*value).kind == NUMBER || (*value).kind == J_BOOL) {
-        (*value).number
-    } else {
-        f.initial
+    // SAFETY: the caller provides a live setting for this slot. Only
+    // owned control data can be queued across a nested window procedure.
+    let Some(content) = (unsafe { FieldContent::capture(state, f) }) else {
+        return;
     };
-    let mut data: [u16; 1024] = [0; 1024];
-    if check {
-        SendMessageW(
-            input,
-            241u32,
-            (if (mixed as i32) != 0 {
-                2
-            } else {
-                (if number0 != 0.0 { 1 } else { 0 })
-            }) as u64,
-            0i64,
-        );
-    } else if select {
-        SendMessageW(input, 331u32, 0u64, 0i64);
-        let mut current: i32 = -1i32;
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < 4096 {
-                {
-                    let mut key: [i8; 512] = [0; 512];
-                    if !Choices::for_setting(&f).write(i, &mut key, &mut data) {
-                        break 'cycle1;
-                    }
-                    let pos: i32 =
-                        SendMessageW(input, 323u32, 0u64, (&raw mut data as *mut u16) as i64)
-                            as i32;
-                    if pos < 0 {
-                        break 'cycle1;
-                    }
-                    if (if !value.is_null() {
-                        ((strcmp(&raw mut key as *mut i8, str(value)) == 0) as i32)
-                    } else {
-                        (if !f.items.is_null() && !f.options.is_null() {
-                            ((strcmp(&raw mut key as *mut i8, f.options) == 0) as i32)
-                        } else {
-                            ((i == (f.initial as i32)) as i32)
-                        })
-                    }) != 0
-                    {
-                        current = pos;
-                    }
-                }
-                i += 1;
-            }
-        }
-        if (!mixed && current < 0 && !value.is_null() && (*str(value) as i32) != 0) {
-            write_wide(&mut data, PlanRef::from_raw(value).as_text());
-            current = SendMessageW(input, 323u32, 0u64, (&raw mut data as *mut u16) as i64) as i32;
-        }
-        if batch {
-            let unchanged: i32 =
-                SendMessageW(input, 323u32, 0u64, wide_ptr!("No Change") as i64) as i32;
-            if unchanged >= 0 {
-                SendMessageW(input, 337u32, unchanged as u64, -2i32 as i64);
-                if mixed {
-                    current = unchanged;
-                }
-            }
-        }
-        SendMessageW(input, 334u32, current as u64, 0i64);
-    } else {
-        if mixed {
-            wcscpy(&raw mut data as *mut u16, wide_ptr!("No Change"));
-        } else if f.type_ == READ_FIELD {
-            // SAFETY: the current field has a terminated path. Copy only
-            // the value before the control can send a nested notification.
-            let readout = state
-                .readouts
-                .borrow()
-                .get(unsafe { CStr::from_ptr(f.path) })
-                .cloned();
-            if let Some(text) = readout {
-                write_wide(&mut data, &text);
-            } else if f.options.is_null() && !value.is_null() && (*value).kind == NUMBER {
-                swprintf(
-                    &raw mut data as *mut u16,
-                    (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%.10g"),
-                    number0,
-                );
-            } else {
-                wide_source(
-                    &mut data,
-                    if !f.options.is_null() {
-                        f.options
-                    } else {
-                        str(value)
-                    },
-                );
-            }
-            SendMessageW(input, 207u32, 1u64, 0i64);
-        } else if f.type_ == LABEL || f.type_ == HEX_COLOR {
-            wide_source(
-                &mut data,
-                if !value.is_null() {
-                    str(value)
-                } else {
-                    (if !f.options.is_null() {
-                        f.options
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    })
-                },
-            );
-        } else if f.type_ == PAPER_LENGTH || f.type_ == PAPER_HEIGHT {
-            let mut length0: [i8; 64] = [0; 64];
-            let paper0: f64 = if f.type_ == PAPER_HEIGHT {
-                ((number0 * 0.718f64) / 72.0f64)
-            } else {
-                number0
-            };
-            format_measurement(
-                &raw mut length0 as *mut i8,
-                paper0,
-                if units(plan()) >= MM { MM } else { INCHES },
-                64,
-                1,
-            );
-            write_wide(&mut data, fixed_cstr(&length0));
-        } else if f.type_ == DISTANCE || f.type_ == POSITIVE {
-            field_length(&mut data, number0, PlanRef::from_raw(plan()));
-        } else if f.type_ == ROOF_PITCH && (state.pitch_degrees.get() as i32) != 0 {
-            let degrees: f64 = (atan(number0 / 12.0f64) * 180.0f64) / 3.141592653589793f64;
-            if NUMBER_FORMAT.get().dms {
-                let mut buf: [i8; 64] = [0; 64];
-                format_dms(&raw mut buf as *mut i8, degrees);
-                write_wide(&mut data, fixed_cstr(&buf));
-            } else {
-                swprintf(
-                    &raw mut data as *mut u16,
-                    (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%.10g"),
-                    degrees,
-                );
-            }
-        } else if (NUMBER_FORMAT.get().dms as i32) != 0
-            && (f.type_ == DEGREES || f.type_ == ANGLE_VALUE)
-        {
-            let mut buf: [i8; 64] = [0; 64];
-            format_dms(
-                &raw mut buf as *mut i8,
-                if f.type_ == DEGREES {
-                    ((number0 * 180.0f64) / 3.141592653589793f64)
-                } else {
-                    number0
-                },
-            );
-            write_wide(&mut data, fixed_cstr(&buf));
-        } else {
-            swprintf(
-                &raw mut data as *mut u16,
-                (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize),
-                wide_ptr!("%.10g"),
-                if f.type_ == DEGREES {
-                    ((number0 * 180.0f64) / 3.141592653589793f64)
-                } else {
-                    number0
-                },
-            );
-        }
-        SetWindowTextW(input, &raw mut data as *mut u16);
-        SendMessageW(input, 197u32, 1023u64, 0i64);
-        SendMessageW(input, 185u32, 0u64, 0i64);
-    }
-    state.original[slot as usize].set(SendMessageW(
+    let mut update = ControlFill {
         input,
-        (if (select as i32) != 0 {
-            327
-        } else {
-            (if (check as i32) != 0 { 240 } else { 184 })
-        }) as u32,
-        0u64,
-        0i64,
-    ) as i32);
+        page: state.page.get(),
+        content,
+    };
+    if queue.busy.get() {
+        queue.pending.replace(Some(update));
+        return;
+    }
+    let _busy = TemporaryCell::new(&queue.busy, true);
+    loop {
+        if let Some(original) = unsafe { update.display(state, slot, queue) } {
+            state.original[i].set(original);
+        }
+        let Some(next) = queue.pending.take() else {
+            break;
+        };
+        if state.closed.get() || next == update {
+            break;
+        }
+        update = next;
+    }
 }
 
 /* For dependent values set by on_edit. Refresh only the field that was

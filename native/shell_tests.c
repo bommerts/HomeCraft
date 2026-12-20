@@ -16738,6 +16738,33 @@ static void nested_setting_edit(HWND h, Json *changes, void *ctx) {
     trial->ui->validation_error = invalid ? L"Please correct the name" : NULL;
     trial->inside = false;
 }
+
+static LRESULT CALLBACK change_nested_choice(HWND field, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR sid,
+                                             DWORD_PTR data) {
+    if (msg == CB_ADDSTRING) {
+        CHECK(RemoveWindowSubclass(field, change_nested_choice, sid));
+        Json *changes = (Json *)data;
+        setstr(changes, "key", "second");
+        refresh_inspector_field(GetParent(field), "key");
+    }
+    return DefSubclassProc(field, msg, wp, lp);
+}
+static void interrupt_dropdown(HWND h, Json *changes, void *ctx) {
+    bool *done = ctx;
+    if (*done || !is(changes, "name", "Start"))
+        return;
+    *done = true;
+    setstr(changes, "key", "first");
+    CHECK(SetWindowSubclass(GetDlgItem(h, 301), change_nested_choice, 1, (DWORD_PTR)changes));
+    refresh_inspector_field(h, "key");
+}
+static int check_nested_choice(HWND h) {
+    check_combo_value(h, 1, L"First");
+    inspector_change(h, 0, L"Start");
+    check_combo_value(h, 1, L"Second");
+    CHECK(SendDlgItemMessageW(h, 301, CB_GETCOUNT, 0, 0) == 2);
+    return IDOK;
+}
 static int check_outer_settings(HWND h) {
     check_control_text(h, 300, L"Outer");
     inspector_change(h, 0, L"Invalid");
@@ -16776,6 +16803,12 @@ static void nested_inspector_commands(void) {
     expect_inspector(L"Inner properties", check_inner_settings);
     CHECK(inspect_settings(&ui) && trial.nested && !trial.inside && !ui.validation_error);
     CHECK(is(draft, "name", "Accepted") && is(draft, "dependent", "Ready"));
+    bool done = false;
+    fields[1] = (Setting){L"Page", "key", L"Key", CHOICE, .options = "first=First|second=Second"};
+    ui.context = &done;
+    ui.on_edit = interrupt_dropdown;
+    expect_inspector(ui.title, check_nested_choice);
+    CHECK(inspect_settings(&ui) && done && is(draft, "key", "second"));
     drop(draft);
 }
 static void inspector_commands(void) {
