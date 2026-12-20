@@ -1593,196 +1593,194 @@ pub unsafe extern "C" fn edit_click(p: V) -> bool {
     return true;
 }
 
+pub(crate) fn rotation_available(
+    drawing: PlanRef<'_>,
+    level: i32,
+    rows: &[Option<SelectedRow<'_>>],
+) -> bool {
+    let floor = drawing.field(c"levels").at(level).id();
+    let label = drawing.field(c"livingAreaLabels").field(floor);
+    rows.iter().flatten().any(|item| {
+        let row = item.row;
+        row.kind() == OBJECT
+            && !row.same_node(label)
+            && !row.same_node(drawing.field(c"foundation"))
+            && !row.has(c"planeId")
+            && !row.has(c"scheduleId")
+            && (!row.has(c"wallId") || row.has(c"n") || row.has(c"at"))
+            && (row.text(c"from").is_empty() || row.text(c"to").is_empty())
+            && source_angle(drawing, row.as_ptr().cast_mut()).is_null()
+    })
+}
+
+/// # Safety
+/// The drawing and room and framing stores must remain readable. A stale
+/// selection slot never authorizes rotation or supplies any geometry.
 #[no_mangle]
 pub unsafe extern "C" fn can_rotate_items() -> bool {
-    let label: *mut Json = living_label();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < selection_count() {
-            {
-                let o: *mut Json = selected_at(i);
-                if o.is_null()
-                    || (*o).kind != OBJECT
-                    || o == label
-                    || o == get(plan(), c"foundation".as_ptr().cast_mut())
-                    || !get(o, c"planeId".as_ptr().cast_mut()).is_null()
-                    || !get(o, c"scheduleId".as_ptr().cast_mut()).is_null()
-                    || (!get(o, c"wallId".as_ptr().cast_mut()).is_null()
-                        && get(o, c"n".as_ptr().cast_mut()).is_null()
-                        && get(o, c"at".as_ptr().cast_mut()).is_null())
-                    || ((*text(o, c"from".as_ptr().cast_mut()) as i32) != 0
-                        && (*text(o, c"to".as_ptr().cast_mut()) as i32) != 0)
-                    || !solar_source(o).is_null()
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                return true;
-            }
-            i += 1;
-        }
+    if !editor_available() {
+        return false;
     }
-    return false;
+    let editor = app();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let rows = unsafe { selection_slots(drawing, &editor) };
+    rotation_available(drawing, editor.level.get(), &rows)
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
 struct TransformOptions {
-    pub rotate: bool,
-    pub copy: bool,
+    rotate: bool,
+    copy: bool,
 }
+
+const TURNS: [(&CStr, &[u16], &CStr); 3] = [
+    (c"_turn90", wide_str!("Quarter turn"), c"90°"),
+    (c"_turn180", wide_str!("Half turn"), c"180°"),
+    (c"_turn270", wide_str!("Three-quarter turn"), c"270°"),
+];
+
+fn transform_fields() -> InspectorFields {
+    let page = wide_str!("Transform");
+    let mut fields = InspectorFields::default();
+    fields.add(page, c"dx", wide_str!("Move horizontally"), DISTANCE);
+    fields.add(page, c"dy", wide_str!("Move vertically"), DISTANCE);
+    fields
+        .add(
+            page,
+            c"angle",
+            wide_str!("Clockwise angle (degrees)"),
+            DEGREES,
+        )
+        .range(0., -36000., 36000.);
+    fields
+        .add(
+            page,
+            c"copies",
+            wide_str!("Copies (0 moves selection)"),
+            INTEGER,
+        )
+        .range(0., 0., 200.);
+    for (key, title, degrees) in TURNS {
+        fields.add(page, key, title, ACTION_FIELD).options(degrees);
+    }
+    fields
+        .add(
+            page,
+            c"_note",
+            wide_str!("Each copy starts from"),
+            READ_FIELD,
+        )
+        .options(c"The previous copy's position and angle");
+    fields
+}
+
+/// # Safety
+/// The inspector dispatches on its owning thread. All three incoming
+/// identities must match the live registration before handling an action.
 unsafe extern "C" fn transform_changes(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    let allowed: *mut TransformOptions = context as *mut TransformOptions;
-    let mut steps: [*mut i8; 3] = [
-        c"_turn90".as_ptr().cast_mut(),
-        c"_turn180".as_ptr().cast_mut(),
-        c"_turn270".as_ptr().cast_mut(),
-    ];
-    enable_inspector_field(h, c"angle".as_ptr().cast_mut(), (*allowed).rotate);
-    enable_inspector_field(h, c"copies".as_ptr().cast_mut(), (*allowed).copy);
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                enable_inspector_field(h, steps[i as usize], (*allowed).rotate);
-                if ((*allowed).rotate as i32) != 0 && (flag(changes, steps[i as usize]) as i32) != 0
-                {
-                    setnum(
-                        changes,
-                        c"angle".as_ptr().cast_mut(),
-                        (((i + 1) as f64) * 3.141592653589793f64) / 2.0f64,
-                    );
-                    refresh_inspector_field(h, c"angle".as_ptr().cast_mut());
+    let Some(allowed) = InspectorContext::<TransformOptions>::lookup(context) else {
+        return;
+    };
+    let Some(update) = InspectorUpdate::for_edit(h, changes, context) else {
+        return;
+    };
+    update.enable(c"angle", allowed.rotate);
+    update.enable(c"copies", allowed.copy);
+    for (i, (key, _, _)) in TURNS.into_iter().enumerate() {
+        update.enable(key, allowed.rotate);
+        if allowed.rotate
+            && update.edit(|mut draft| {
+                if !draft.view().flag(key) {
+                    return false;
                 }
-            }
-            i += 1;
+                draft.set_number(c"angle", (i + 1) as f64 * std::f64::consts::PI / 2.);
+                true
+            }) == Some(true)
+        {
+            update.refresh(c"angle");
         }
     }
 }
 
+/// # Safety
+/// The current editor owns the drawing, selection stores and parent
+/// window. Do not apply the result if a nested message changed the targets.
 unsafe fn transform_dialog() {
-    let mut f: [Setting; 8] = [
-        Setting {
-            page: wide_ptr!("Transform"),
-            path: c"dx".as_ptr().cast_mut(),
-            label: wide_ptr!("Move horizontally"),
-            type_: DISTANCE,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Transform"),
-            path: c"dy".as_ptr().cast_mut(),
-            label: wide_ptr!("Move vertically"),
-            type_: DISTANCE,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Transform"),
-            path: c"angle".as_ptr().cast_mut(),
-            label: wide_ptr!("Clockwise angle (degrees)"),
-            type_: DEGREES,
-            initial: 0.0f64,
-            min: -36000i32 as f64,
-            max: 36000.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Transform"),
-            path: c"copies".as_ptr().cast_mut(),
-            label: wide_ptr!("Copies (0 moves selection)"),
-            type_: INTEGER,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 200.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Transform"),
-            path: c"_turn90".as_ptr().cast_mut(),
-            label: wide_ptr!("Quarter turn"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"90\xc2\xb0".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Transform"),
-            path: c"_turn180".as_ptr().cast_mut(),
-            label: wide_ptr!("Half turn"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"180\xc2\xb0".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Transform"),
-            path: c"_turn270".as_ptr().cast_mut(),
-            label: wide_ptr!("Three-quarter turn"),
-            type_: ACTION_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"270\xc2\xb0".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Transform"),
-            path: c"_note".as_ptr().cast_mut(),
-            label: wide_ptr!("Each copy starts from"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"The previous copy's position and angle"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-    ];
-    let data: *mut Json = node(OBJECT);
-    let mut allowed: TransformOptions = TransformOptions {
-        rotate: can_rotate_items(),
-        copy: CopyAccess::capture().copy,
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
     };
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Transform and Replicate"),
-        target: data,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 8]>() / size_of::<Setting>()) as i32),
+    let editor = app();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let rows = unsafe { selection_slots(drawing, &editor) };
+    let allowed = std::rc::Rc::new(TransformOptions {
+        rotate: rotation_available(drawing, editor.level.get(), &rows),
+        copy: CopyAccess::check(drawing, editor.level.get(), &rows).copy,
+    });
+    let Some(context) = InspectorContext::register(allowed.clone()) else {
+        return;
+    };
+    let mut data = json::Owned::empty_object();
+    let options = Inspector {
+        context: context.token(),
+        on_edit: Some(transform_changes),
         ..Default::default()
     };
-    ui.context = &raw mut allowed as *mut c_void;
-    ui.on_edit = Some(transform_changes);
-    if inspect_settings(&raw mut ui) {
-        let n: i32 = if (allowed.copy as i32) != 0 {
-            (num(data, c"copies".as_ptr().cast_mut()) as i32)
-        } else {
-            0
-        };
-        let angle: f64 = if (allowed.rotate as i32) != 0 {
-            num(data, c"angle".as_ptr().cast_mut())
-        } else {
-            0.0f64
-        };
-        let delta: V = v(
-            num(data, c"dx".as_ptr().cast_mut()),
-            num(data, c"dy".as_ptr().cast_mut()),
-        );
-        if n != 0 && n * selection_count() > 4096 {
+    if !unsafe {
+        transform_fields().edit_using(wide_str!("Transform and Replicate"), &mut data, options)
+    } || !unsafe { mark.current() }
+    {
+        return;
+    }
+    let data = data.view();
+    let copies = if allowed.copy {
+        data.num(c"copies") as i32
+    } else {
+        0
+    };
+    let angle = if allowed.rotate {
+        data.num(c"angle")
+    } else {
+        0.
+    };
+    let delta = v(data.num(c"dx"), data.num(c"dy"));
+    if !(0..=200).contains(&copies) || i64::from(copies) * i64::from(selection_count()) > 4096 {
+        unsafe {
             notice(wide_ptr!(
                 "Use fewer copies. The resulting selection can contain up to 4,096 items."
-            ));
-        } else if n != 0 || angle != 0.0 || delta.x != 0.0 || delta.y != 0.0 {
-            changed(apply_transform(delta, angle, n));
-        }
+            ))
+        };
+    } else if copies != 0 || angle != 0. || delta.x != 0. || delta.y != 0. {
+        let ok = unsafe { apply_transform(delta, angle, copies) };
+        unsafe { changed(ok) };
     }
-    drop(data);
+}
+
+#[test]
+fn rotation_requires_an_eligible_item_owned_by_the_current_editor() {
+    with_test_editor(|| {
+        let mut plan =
+            json::Owned::from_bytes(br#"{"openings":[{"wallId":"w"}],"walls":[{"id":"w"}]}"#)
+                .unwrap();
+        let editor = app();
+        let _doc = TemporaryCell::new(
+            &editor.doc,
+            Document {
+                plan: plan.as_mut_ptr(),
+                ..editor.doc.get()
+            },
+        );
+        let _sel = TemporaryCell::new(&editor.sel, std::ptr::without_provenance_mut(7));
+        let _rest = TemporaryCell::new(&editor.others_count, 0);
+        // SAFETY: this test owns the drawing and the selection stores.
+        assert!(!unsafe { can_rotate_items() });
+        editor
+            .sel
+            .set(plan.view().field(c"openings").at(0).as_ptr().cast_mut());
+        assert!(!unsafe { can_rotate_items() });
+        editor
+            .sel
+            .set(plan.view().field(c"walls").at(0).as_ptr().cast_mut());
+        assert!(unsafe { can_rotate_items() });
+    });
 }
 
 #[no_mangle]

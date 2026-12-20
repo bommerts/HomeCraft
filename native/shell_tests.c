@@ -11700,6 +11700,11 @@ static int transform_opening(HWND h) {
     inspector_change(h, 0, L"24 in");
     return IDOK;
 }
+static int change_transform_target(HWND h) {
+    inspector_change(h, 0, L"48 in");
+    select_one(at(get(plan(), "walls"), 0));
+    return IDOK;
+}
 static int transform_noop(HWND h) {
     CHECK(IsWindowEnabled(GetDlgItem(h, 302)));
     return IDOK;
@@ -11729,6 +11734,10 @@ static void transform_commands(void) {
     CHECK(trace && app.paste.n);
     select_one(o);
     int step = app.doc.current;
+    expect_inspector(L"Transform and Replicate", change_transform_target);
+    command(TRANSFORM);
+    CHECK(app.doc.current == step && app.sel == w && num(get(w, "a"), "x") == 0);
+    select_one(o);
     expect_inspector(L"Transform and Replicate", transform_noop);
     command(TRANSFORM);
     CHECK(app.doc.current == step);

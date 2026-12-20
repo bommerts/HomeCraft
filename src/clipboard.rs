@@ -177,7 +177,11 @@ impl CopyAccess {
         }
     }
 
-    fn check(drawing: PlanRef<'_>, level: i32, slots: &[Option<SelectedRow<'_>>]) -> Self {
+    pub(crate) fn check(
+        drawing: PlanRef<'_>,
+        level: i32,
+        slots: &[Option<SelectedRow<'_>>],
+    ) -> Self {
         let floor = drawing.field(c"levels").at(level).id();
         let label = drawing.field(c"livingAreaLabels").field(floor);
         let walls = drawing.field(c"walls");
