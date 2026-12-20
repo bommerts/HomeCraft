@@ -1,77 +1,95 @@
 use crate::*;
-const GROUPS: [*mut i8; 40] = [
-    c"walls".as_ptr().cast_mut(),
-    c"objects".as_ptr().cast_mut(),
-    c"roomTags".as_ptr().cast_mut(),
-    c"dimensions".as_ptr().cast_mut(),
-    c"annotations".as_ptr().cast_mut(),
-    c"planSchedules".as_ptr().cast_mut(),
-    c"cadShapes".as_ptr().cast_mut(),
-    c"cadBlocks".as_ptr().cast_mut(),
-    c"cadImports".as_ptr().cast_mut(),
-    c"stairs".as_ptr().cast_mut(),
-    c"decks".as_ptr().cast_mut(),
-    c"countertops".as_ptr().cast_mut(),
-    c"backsplashes".as_ptr().cast_mut(),
-    c"beams".as_ptr().cast_mut(),
-    c"mepRuns".as_ptr().cast_mut(),
-    c"paved".as_ptr().cast_mut(),
-    c"roofPlanes".as_ptr().cast_mut(),
-    c"walkPaths".as_ptr().cast_mut(),
-    c"sunAngles".as_ptr().cast_mut(),
-    c"cameras".as_ptr().cast_mut(),
-    c"slabs".as_ptr().cast_mut(),
-    c"piers".as_ptr().cast_mut(),
-    c"ceilingPlanes".as_ptr().cast_mut(),
-    c"framingLines".as_ptr().cast_mut(),
-    c"framingMembers".as_ptr().cast_mut(),
-    c"moldingPolylines".as_ptr().cast_mut(),
-    c"cornerTrims".as_ptr().cast_mut(),
-    c"propertyLines".as_ptr().cast_mut(),
-    c"fences".as_ptr().cast_mut(),
-    c"terrainWalls".as_ptr().cast_mut(),
-    c"wallRegions".as_ptr().cast_mut(),
-    c"gableLines".as_ptr().cast_mut(),
-    c"dormers".as_ptr().cast_mut(),
-    c"skylights".as_ptr().cast_mut(),
-    c"openings".as_ptr().cast_mut(),
-    c"wires".as_ptr().cast_mut(),
-    c"terrain.lines".as_ptr().cast_mut(),
-    c"terrain.points".as_ptr().cast_mut(),
-    c"terrain.modifiers".as_ptr().cast_mut(),
-    c"terrain.breaks".as_ptr().cast_mut(),
+pub(crate) const DRAWING_GROUPS: [&std::ffi::CStr; 40] = [
+    c"walls",
+    c"objects",
+    c"roomTags",
+    c"dimensions",
+    c"annotations",
+    c"planSchedules",
+    c"cadShapes",
+    c"cadBlocks",
+    c"cadImports",
+    c"stairs",
+    c"decks",
+    c"countertops",
+    c"backsplashes",
+    c"beams",
+    c"mepRuns",
+    c"paved",
+    c"roofPlanes",
+    c"walkPaths",
+    c"sunAngles",
+    c"cameras",
+    c"slabs",
+    c"piers",
+    c"ceilingPlanes",
+    c"framingLines",
+    c"framingMembers",
+    c"moldingPolylines",
+    c"cornerTrims",
+    c"propertyLines",
+    c"fences",
+    c"terrainWalls",
+    c"wallRegions",
+    c"gableLines",
+    c"dormers",
+    c"skylights",
+    c"openings",
+    c"wires",
+    c"terrain.lines",
+    c"terrain.points",
+    c"terrain.modifiers",
+    c"terrain.breaks",
 ];
-#[no_mangle]
-pub unsafe extern "C" fn drawing_entity(p: *mut Json, identifier: *mut i8) -> *mut Json {
-    if identifier.is_null() || (*identifier) == 0 {
-        return null_mut::<Json>();
+
+/// Keep the clipboard's precedence for duplicate IDs, including nested
+/// terrain collections and the legacy name for the terrain itself.
+pub(crate) fn drawing_item<'a>(drawing: PlanRef<'a>, key: &std::ffi::CStr) -> PlanRef<'a> {
+    if key.is_empty() {
+        return PlanRef::empty();
     }
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let o: *mut Json = find_id(property(p, GROUPS[k as usize]), identifier);
-                if !o.is_null() {
-                    return o;
-                }
-            }
-            k += 1;
+    for group in DRAWING_GROUPS {
+        let row = drawing.property(group).find_id(key);
+        if !row.is_null() {
+            return row;
         }
     }
-    let f: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-    if (flag(f, c"built".as_ptr().cast_mut()) as i32) != 0
-        && (is(f, c"id".as_ptr().cast_mut(), identifier) as i32) != 0
-    {
-        return f;
+    let base = drawing.field(c"foundation");
+    if base.flag(c"built") && base.id() == key {
+        return base;
     }
-    let terrain: *mut Json = get(p, c"terrain".as_ptr().cast_mut());
-    return (if strcmp(identifier, c"terrain".as_ptr().cast_mut()) == 0
-        || (is(terrain, c"id".as_ptr().cast_mut(), identifier) as i32) != 0
-    {
+    let terrain = drawing.field(c"terrain");
+    if key == c"terrain" || terrain.id() == key {
         terrain
     } else {
-        null_mut::<Json>()
-    });
+        PlanRef::empty()
+    }
+}
+
+/// # Safety
+/// The plan must be readable and the ID null or a terminated string.
+/// The returned item belongs to the plan and expires when it is edited.
+#[no_mangle]
+pub unsafe extern "C" fn drawing_entity(p: *mut Json, identifier: *mut i8) -> *mut Json {
+    if identifier.is_null() {
+        return null_mut();
+    }
+    let (drawing, key) = unsafe { (PlanRef::from_raw(p), std::ffi::CStr::from_ptr(identifier)) };
+    drawing_item(drawing, key).as_ptr().cast_mut()
+}
+
+#[test]
+fn drawing_lookup_honors_clipboard_order_and_legacy_ids() {
+    let root=json::Owned::from_bytes(br#"{"walls":[{"id":"part"}],"objects":[{"id":"part"}],"terrain":{"id":"lot","lines":[{"id":"trace"}]},"foundation":{"id":"part","built":true}}"#).unwrap();
+    let plan = root.view();
+    assert!(drawing_item(plan, c"part").same_node(plan.field(c"walls").at(0)));
+    assert!(drawing_item(plan, c"trace").same_node(plan.field(c"terrain").field(c"lines").at(0)));
+    assert!(drawing_item(plan, c"terrain").same_node(drawing_item(plan, c"lot")));
+    for key in [c"", c"absent"] {
+        assert!(drawing_item(plan, key).is_null())
+    }
+    assert!(object_group_name(-1).is_null());
+    assert!(object_group_name(40).is_null());
 }
 
 #[no_mangle]
@@ -573,15 +591,12 @@ unsafe fn transfer_assets(dest: *mut Json, source: *mut Json, paste: bool) -> bo
             != 0;
     {
         let mut g: i32 = 0;
-        while ((ok as i32) != 0 && g < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32))
-        {
+        while ((ok as i32) != 0 && g < (DRAWING_GROUPS.len() as i32)) {
             {
-                let items: *mut Json = get(clip, GROUPS[g as usize]);
+                let items: *mut Json = get(clip, DRAWING_GROUPS[g as usize].as_ptr().cast_mut());
                 ok = transfer_fields(&raw mut assets, items, ASSET_COUNT);
-                let block: bool = strcmp(GROUPS[g as usize], c"cadBlocks".as_ptr().cast_mut()) == 0;
-                if (block as i32) != 0
-                    || strcmp(GROUPS[g as usize], c"cadImports".as_ptr().cast_mut()) == 0
-                {
+                let block: bool = DRAWING_GROUPS[g as usize] == c"cadBlocks";
+                if (block as i32) != 0 || DRAWING_GROUPS[g as usize] == c"cadImports" {
                     {
                         let mut i: i32 = 0;
                         while ((ok as i32) != 0 && i < count(items)) {
@@ -626,11 +641,15 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
     );
     {
         let mut g: i32 = 0;
-        'cycle1: while (g < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32)) {
+        'cycle1: while (g < (DRAWING_GROUPS.len() as i32)) {
             {
-                let a: *mut Json = property(p, GROUPS[g as usize]);
-                let out: *mut Json = put(clip, GROUPS[g as usize], node(ARRAY));
-                if strcmp(GROUPS[g as usize], c"wires".as_ptr().cast_mut()) == 0 {
+                let a: *mut Json = property(p, DRAWING_GROUPS[g as usize].as_ptr().cast_mut());
+                let out: *mut Json = put(
+                    clip,
+                    DRAWING_GROUPS[g as usize].as_ptr().cast_mut(),
+                    node(ARRAY),
+                );
+                if DRAWING_GROUPS[g as usize] == c"wires" {
                     {
                         g += 1;
                         continue 'cycle1;
@@ -659,8 +678,7 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
                                     *place
                                 };
                             }
-                            if strcmp(GROUPS[g as usize], c"framingMembers".as_ptr().cast_mut())
-                                == 0
+                            if DRAWING_GROUPS[g as usize] == c"framingMembers"
                                 && strncmp(
                                     text(o, c"owner".as_ptr().cast_mut()),
                                     c"wall:".as_ptr().cast_mut(),
@@ -678,7 +696,7 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
                                     *place
                                 };
                             }
-                            if strcmp(GROUPS[g as usize], c"wallRegions".as_ptr().cast_mut()) == 0 {
+                            if DRAWING_GROUPS[g as usize] == c"wallRegions" {
                                 take = selected(host(p, o));
                             } else if !get(o, c"wallId".as_ptr().cast_mut()).is_null() {
                                 {
@@ -705,9 +723,8 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
                                 };
                             }
                             if (cutting as i32) != 0
-                                && (strcmp(GROUPS[g as usize], c"dormers".as_ptr().cast_mut()) == 0
-                                    || strcmp(GROUPS[g as usize], c"skylights".as_ptr().cast_mut())
-                                        == 0)
+                                && (DRAWING_GROUPS[g as usize] == c"dormers"
+                                    || DRAWING_GROUPS[g as usize] == c"skylights")
                                 && (*text(o, c"planeId".as_ptr().cast_mut()) as i32) != 0
                             {
                                 {
@@ -728,16 +745,14 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
                                 }
                             }
                             push(out, copy(o));
-                            if strcmp(GROUPS[g as usize], c"openings".as_ptr().cast_mut()) == 0
-                                && !host(p, o).is_null()
-                            {
+                            if DRAWING_GROUPS[g as usize] == c"openings" && !host(p, o).is_null() {
                                 setpt(
                                     ensure(clip, c"openingCenters".as_ptr().cast_mut(), OBJECT),
                                     id(o),
                                     along(host(p, o), num(o, c"offset".as_ptr().cast_mut())),
                                 );
                             }
-                            if strcmp(GROUPS[g as usize], c"roofPlanes".as_ptr().cast_mut()) == 0 {
+                            if DRAWING_GROUPS[g as usize] == c"roofPlanes" {
                                 setnum(
                                     ensure(clip, c"roofElevations".as_ptr().cast_mut(), OBJECT),
                                     id(o),
@@ -750,7 +765,12 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
                                     ),
                                 );
                             }
-                            clip_appearance(clip, GROUPS[g as usize], o, o);
+                            clip_appearance(
+                                clip,
+                                DRAWING_GROUPS[g as usize].as_ptr().cast_mut(),
+                                o,
+                                o,
+                            );
                         }
                         i += 1;
                     }
@@ -782,8 +802,8 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
     let mut total: i32 = 0;
     {
         let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32)) {
-            total += count(get(clip, GROUPS[i as usize]));
+        while (i < (DRAWING_GROUPS.len() as i32)) {
+            total += count(get(clip, DRAWING_GROUPS[i as usize].as_ptr().cast_mut()));
             i += 1;
         }
     }
@@ -830,12 +850,9 @@ pub unsafe extern "C" fn copy_selection(cutting: bool) -> bool {
 
 #[no_mangle]
 pub extern "C" fn object_group_name(index: i32) -> *mut i8 {
-    return (if (index >= 0 && index < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32))
-    {
-        GROUPS[index as usize]
-    } else {
-        null_mut::<i8>()
-    });
+    DRAWING_GROUPS
+        .get(index as usize)
+        .map_or(null_mut(), |group| group.as_ptr().cast_mut())
 }
 
 #[no_mangle]
@@ -891,10 +908,10 @@ pub unsafe extern "C" fn erase_selection() {
         setbool(label, c"hidden".as_ptr().cast_mut(), true);
     }
     {
-        let mut g: i32 = (((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32) - 1);
+        let mut g: i32 = ((DRAWING_GROUPS.len() as i32) - 1);
         while g >= 0 {
             {
-                let a: *mut Json = property(plan(), GROUPS[g as usize]);
+                let a: *mut Json = property(plan(), DRAWING_GROUPS[g as usize].as_ptr().cast_mut());
                 {
                     let mut i: i32 = count(a) - 1;
                     'cycle3: while i >= 0 {
@@ -907,7 +924,7 @@ pub unsafe extern "C" fn erase_selection() {
                                 }
                             }
                             toggle_selection(o);
-                            erase_group_item(GROUPS[g as usize], o);
+                            erase_group_item(DRAWING_GROUPS[g as usize].as_ptr().cast_mut(), o);
                         }
                         i -= 1;
                     }
@@ -1041,11 +1058,14 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
     let mut ok: bool = transfer_assets(p, clip, true);
     {
         let mut g: i32 = 0;
-        while (g < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32) && (ok as i32) != 0)
-        {
+        while (g < (DRAWING_GROUPS.len() as i32) && (ok as i32) != 0) {
             {
-                let src: *mut Json = get(clip, GROUPS[g as usize]);
-                let ids: *mut Json = ensure(typed, GROUPS[g as usize], OBJECT);
+                let src: *mut Json = get(clip, DRAWING_GROUPS[g as usize].as_ptr().cast_mut());
+                let ids: *mut Json = ensure(
+                    typed,
+                    DRAWING_GROUPS[g as usize].as_ptr().cast_mut(),
+                    OBJECT,
+                );
                 {
                     let mut i: i32 = 0;
                     'cycle2: while i < count(src) {
@@ -1053,7 +1073,7 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                             let o: *mut Json = at(src, i);
                             let mut from: *mut i8 = null_mut::<i8>();
                             let mut to: *mut i8 = null_mut::<i8>();
-                            if strcmp(GROUPS[g as usize], c"wires".as_ptr().cast_mut()) == 0 {
+                            if DRAWING_GROUPS[g as usize] == c"wires" {
                                 from = wire_end(clip, items, text(o, c"from".as_ptr().cast_mut()));
                                 to = wire_end(clip, items, text(o, c"to".as_ptr().cast_mut()));
                                 if (*from) == 0 || (*to) == 0 {
@@ -1064,7 +1084,7 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                                 }
                             }
                             if (reuse_rooms as i32) != 0
-                                && strcmp(GROUPS[g as usize], c"roomTags".as_ptr().cast_mut()) == 0
+                                && DRAWING_GROUPS[g as usize] == c"roomTags"
                             {
                                 let existing: *mut Json = existing_room(o, delta);
                                 if !existing.is_null() {
@@ -1080,20 +1100,23 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                                 }
                             }
                             let c: *mut Json = (if strncmp(
-                                GROUPS[g as usize],
+                                DRAWING_GROUPS[g as usize].as_ptr().cast_mut(),
                                 c"terrain.".as_ptr().cast_mut(),
                                 8usize,
                             ) == 0
                             {
                                 create(
                                     terrain_edit(),
-                                    GROUPS[g as usize].offset(8isize),
+                                    DRAWING_GROUPS[g as usize]
+                                        .as_ptr()
+                                        .cast_mut()
+                                        .offset(8isize),
                                     null_mut::<i8>(),
                                 )
                             } else {
                                 create(
                                     p,
-                                    GROUPS[g as usize],
+                                    DRAWING_GROUPS[g as usize].as_ptr().cast_mut(),
                                     if !get(o, c"levelId".as_ptr().cast_mut()).is_null() {
                                         level_id()
                                     } else {
@@ -1138,19 +1161,17 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                                     unset(c, c"elecWall".as_ptr().cast_mut());
                                 }
                             }
-                            if strcmp(GROUPS[g as usize], c"cameras".as_ptr().cast_mut()) == 0 {
+                            if DRAWING_GROUPS[g as usize] == c"cameras" {
                                 camera_paste(p, c, o);
                             }
-                            if strcmp(GROUPS[g as usize], c"sunAngles".as_ptr().cast_mut()) == 0 {
+                            if DRAWING_GROUPS[g as usize] == c"sunAngles" {
                                 setstr(
                                     c,
                                     c"levelId".as_ptr().cast_mut(),
                                     solar_level(p, floor_data()),
                                 );
                             }
-                            if strcmp(GROUPS[g as usize], c"framingMembers".as_ptr().cast_mut())
-                                == 0
-                            {
+                            if DRAWING_GROUPS[g as usize] == c"framingMembers" {
                                 let owner: *mut i8 = text(o, c"owner".as_ptr().cast_mut());
                                 let key: *mut i8 = strchr(owner, 58);
                                 let owner_kind: i32 = group_id(owner);
@@ -1193,10 +1214,10 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                                     update_number(at(geometry, 4), (*at(geometry, 4)).number + dy);
                                 }
                             }
-                            if strcmp(GROUPS[g as usize], c"mepRuns".as_ptr().cast_mut()) == 0 {
+                            if DRAWING_GROUPS[g as usize] == c"mepRuns" {
                                 unset(c, c"auto".as_ptr().cast_mut());
                             }
-                            if strcmp(GROUPS[g as usize], c"roofPlanes".as_ptr().cast_mut()) == 0 {
+                            if DRAWING_GROUPS[g as usize] == c"roofPlanes" {
                                 setbool(c, c"auto".as_ptr().cast_mut(), false);
                                 unset(c, c"edited".as_ptr().cast_mut());
                                 unset(c, c"dormerId".as_ptr().cast_mut());
@@ -1228,7 +1249,7 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                                         ),
                                 );
                             }
-                            if strcmp(GROUPS[g as usize], c"gableLines".as_ptr().cast_mut()) == 0 {
+                            if DRAWING_GROUPS[g as usize] == c"gableLines" {
                                 relink_gable(c, openings);
                             }
                             if !get(c, c"planeId".as_ptr().cast_mut()).is_null()
@@ -1240,7 +1261,7 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                                     text(planes, text(c, c"planeId".as_ptr().cast_mut())),
                                 );
                             }
-                            if strcmp(GROUPS[g as usize], c"wallRegions".as_ptr().cast_mut()) == 0 {
+                            if DRAWING_GROUPS[g as usize] == c"wallRegions" {
                                 {
                                     let mut end: i32 = 0;
                                     while end < 2 {
@@ -1268,7 +1289,7 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                                     }
                                 }
                             }
-                            if strcmp(GROUPS[g as usize], c"dimensions".as_ptr().cast_mut()) == 0 {
+                            if DRAWING_GROUPS[g as usize] == c"dimensions" {
                                 dim_detach_auto(c);
                                 translate_body(c, delta);
                             } else if (!get(c, c"n".as_ptr().cast_mut()).is_null()
@@ -1289,7 +1310,7 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                                 if (*new_host) != 0 {
                                     setstr(c, c"wallId".as_ptr().cast_mut(), new_host);
                                 } else if strcmp(
-                                    GROUPS[g as usize],
+                                    DRAWING_GROUPS[g as usize].as_ptr().cast_mut(),
                                     c"openings".as_ptr().cast_mut(),
                                 ) == 0
                                 {
@@ -1306,8 +1327,7 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                             } else if !from.is_null() && !to.is_null() {
                                 setstr(c, c"from".as_ptr().cast_mut(), from);
                                 setstr(c, c"to".as_ptr().cast_mut(), to);
-                            } else if strcmp(GROUPS[g as usize], c"walls".as_ptr().cast_mut()) == 0
-                            {
+                            } else if DRAWING_GROUPS[g as usize] == c"walls" {
                                 setpt(
                                     c,
                                     c"a".as_ptr().cast_mut(),
@@ -1354,7 +1374,7 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                             let layer: *mut i8 = text(
                                 get(
                                     get(clip, c"objectLayers".as_ptr().cast_mut()),
-                                    GROUPS[g as usize],
+                                    DRAWING_GROUPS[g as usize].as_ptr().cast_mut(),
                                 ),
                                 id(o),
                             );
@@ -1389,11 +1409,9 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                     });
                     {
                         let mut j: i32 = 0;
-                        'cycle6: while ((*type_ as i32) != 0
-                            && j < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32))
-                        {
+                        'cycle6: while ((*type_ as i32) != 0 && j < (DRAWING_GROUPS.len() as i32)) {
                             {
-                                let group: *mut i8 = GROUPS[j as usize];
+                                let group: *mut i8 = DRAWING_GROUPS[j as usize].as_ptr().cast_mut();
                                 if strcmp(type_, entity_type(group)) == 0
                                     || strcmp(type_, group) == 0
                                     || (strcmp(type_, c"mepRun".as_ptr().cast_mut()) == 0
