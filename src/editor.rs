@@ -1190,231 +1190,272 @@ pub unsafe extern "C" fn single_properties(command: i32) {
     changed(ok);
 }
 
+/// A move calculated from immutable geometry. No endpoint, host or
+/// framing reference crosses the edit of the item that supplied it.
+pub(crate) enum ItemShift {
+    Member(V, V),
+    End(Box<MemberRecord>),
+    Line {
+        a: V,
+        b: V,
+        up: Option<V>,
+        normal: Option<V>,
+        mid: Option<V>,
+    },
+    Wall(V, V),
+    Region(Option<(f64, f64)>),
+    Opening(OpeningPosition),
+    Detach,
+    Body,
+}
+
+impl ItemShift {
+    pub(crate) fn resolve(
+        drawing: PlanRef<'_>,
+        item: PlanRef<'_>,
+        delta: V,
+        handle: i32,
+        dest: V,
+    ) -> Option<Self> {
+        if item.is_null() {
+            return None;
+        }
+        if let Some((first, last)) = member_ends(item) {
+            return if handle == 0 {
+                Some(Self::Member(add(first, delta), add(last, delta)))
+            } else {
+                let change = FrameMember::read(drawing, item)?.move_end(handle == 1, dest)?;
+                Some(Self::End(Box::new(change)))
+            };
+        }
+        if item.has(c"a") {
+            let (a, b) = (item.point(c"a"), item.point(c"b"));
+            let (a, b) = match handle {
+                1 => (dest, b),
+                2 => (a, dest),
+                _ => (add(a, delta), add(b, delta)),
+            };
+            let tilted = handle != 0 && item.has(c"depth") && item.has(c"up");
+            let raised = item.has(c"n") && item.has(c"top");
+            if (tilted || raised) && dist(a, b) < 1. {
+                return None;
+            }
+            let orient = |flipped| mul(perp(unit(sub(b, a))), if flipped { -1. } else { 1. });
+            let up = tilted.then(|| orient(dot(item.point(c"up"), perp(item.direction())) < 0.));
+            let normal = raised.then(|| orient(cross(item.direction(), item.point(c"n")) < 0.));
+            if !raised && item.has(c"thickness") {
+                return Some(Self::Wall(a, b));
+            }
+            let mid = (!raised && handle == 0).then_some(delta);
+            return Some(Self::Line {
+                a,
+                b,
+                up,
+                normal,
+                mid,
+            });
+        }
+        if !item.has(c"wallId") {
+            return Some(Self::Body);
+        }
+        if item.has(c"at") {
+            return Some(Self::Detach);
+        }
+        let wall = drawing.field(c"walls").find_id(item.text(c"wallId"));
+        if wall.is_null() {
+            return None;
+        }
+        let along = dot(delta, unit(wall.direction()));
+        if item.has(c"s0") {
+            if item.flag(c"full") {
+                return Some(Self::Region(None));
+            }
+            let (a, b) = (item.num(c"s0"), item.num(c"s1"));
+            let travel = clamp(along, fmin(0., -a), fmax(0., length(wall.direction()) - b));
+            return Some(Self::Region(Some((a + travel, b + travel))));
+        }
+        let pos = item.num(c"offset");
+        let (a, b) = wall_stretch_at(drawing, wall, pos);
+        let desired = clamp(pos + along, a + 1e-6, b - 1e-6);
+        opening_position(drawing, wall, item, desired).map(Self::Opening)
+    }
+
+    /// Wall motion and general transforms need their parent drawing.
+    /// Only changes confined to this single row can be applied here.
+    pub(crate) fn apply(self, mut item: PlanEdit<'_>) -> bool {
+        match self {
+            Self::Member(a, b) => set_member_ends(item, a, b),
+            Self::End(change) => change.update(item),
+            Self::Line {
+                a,
+                b,
+                up,
+                normal,
+                mid,
+            } => {
+                if let Some(dir) = up {
+                    item.set_point(c"up", dir);
+                }
+                if let Some(dir) = normal {
+                    item.set_point(c"n", dir);
+                }
+                if let Some(delta) = mid {
+                    let mut points = item.field(c"mid");
+                    for i in 0..points.view().count() {
+                        let mut point = points.at(i);
+                        point.set_xy(add(point.view().xy(), delta));
+                    }
+                }
+                item.set_point(c"a", a);
+                item.set_point(c"b", b);
+                if normal.is_some() {
+                    item.unset(c"wallId");
+                }
+            }
+            Self::Region(Some((a, b))) => {
+                item.set_number(c"s0", a);
+                item.set_number(c"s1", b);
+            }
+            Self::Region(None) => {}
+            Self::Opening(position) => position.apply(item),
+            Self::Body | Self::Wall(..) | Self::Detach => return false,
+        }
+        true
+    }
+}
+
+pub(crate) fn shift_living_label(mut label: PlanEdit<'_>, delta: V) {
+    for (key, value) in [(c"dx", delta.x), (c"dy", delta.y)] {
+        label.set_number(key, label.view().num(key) + value);
+    }
+}
+
+/// # Safety
+/// Supply a live editable item on the editor thread. Detached preview
+/// items are allowed. Geometry queries finish before the item or its
+/// parent drawing is edited, including when a preview is materialized.
 #[no_mangle]
 pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest: V) -> bool {
-    if !o.is_null() && o == living_label() {
-        setnum(
-            o,
-            c"dx".as_ptr().cast_mut(),
-            num(o, c"dx".as_ptr().cast_mut()) + delta.x,
-        );
-        setnum(
-            o,
-            c"dy".as_ptr().cast_mut(),
-            num(o, c"dy".as_ptr().cast_mut()) + delta.y,
-        );
+    if !on_editor_thread() || o.is_null() {
+        return false;
+    }
+    if o == unsafe { living_label() } {
+        shift_living_label(unsafe { PlanEdit::from_raw(o) }, delta);
         return true;
     }
-    if !get(o, c"position".as_ptr().cast_mut()).is_null()
-        && !get(o, c"target".as_ptr().cast_mut()).is_null()
-    {
-        let Some(change) = CameraMove::between(
+    let (drawing, row, library) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
             PlanRef::from_raw(o),
-            handle,
-            sub(dest, delta),
-            dest,
-            app().drag_shift.get(),
-        ) else {
-            return false;
-        };
-        change.commit(o);
-        return true;
-    }
-    let drawing = PlanRef::from_raw(plan());
-    let row = PlanRef::from_raw(o);
-    if row.has(c"from")
-        && row.has(c"to")
-        && entity_location(drawing, row).is_some_and(|(group, _)| group == c"wires")
-    {
-        let Some(bow) = wire_bow(PlanRef::from_raw(scene_library().data), drawing, row, dest)
+            PlanRef::from_raw(scene_library().data),
+        )
+    };
+    if row.has(c"position") && row.has(c"target") {
+        let Some(change) =
+            CameraMove::between(row, handle, sub(dest, delta), dest, app().drag_shift.get())
         else {
             return false;
         };
-        // The read-only geometry pass has finished. Only the wire changes.
-        PlanEdit::from_raw(o).set_number(c"bow", bow);
+        unsafe { change.commit(o) };
         return true;
     }
-    if !get(o, c"a".as_ptr().cast_mut()).is_null()
-        && !get(o, c"offset".as_ptr().cast_mut()).is_null()
-        && strcmp(entity_group(plan(), o), c"dimensions".as_ptr().cast_mut()) == 0
+    if row.has(c"from") && row.has(c"to") && drawing.field(c"wires").child_index(o).is_some() {
+        let Some(bow) = wire_bow(library, drawing, row, dest) else {
+            return false;
+        };
+        unsafe { PlanEdit::from_raw(o) }.set_number(c"bow", bow);
+        return true;
+    }
+    if row.has(c"a") && row.has(c"offset") && drawing.field(c"dimensions").child_index(o).is_some()
     {
-        return move_dimension(o, handle, delta, dest);
+        return unsafe { move_dimension(o, handle, delta, dest) };
     }
     if handle >= 100 {
-        return edit_ring_vertex(o, handle, dest);
-    }
-    if o.is_null() {
-        return false;
+        return unsafe { edit_ring_vertex(o, handle, dest) };
     }
     if o == app().preview_member.get() {
-        if !selected(o) || !resolve_frame_edit() {
+        if !selected(o) || !unsafe { resolve_frame_edit() } {
             return false;
         }
         o = app().sel.get();
     }
-    if let Some((first, end)) = member_ends(unsafe { PlanRef::from_raw(o) }) {
-        if handle == 0 {
-            set_member_ends(
-                unsafe { PlanEdit::from_raw(o) },
-                add(first, delta),
-                add(end, delta),
-            );
+    // Materializing a framing preview may have replaced the old row.
+    let (drawing, item) = unsafe { (PlanRef::from_raw(plan()), PlanRef::from_raw(o)) };
+    match ItemShift::resolve(drawing, item, delta, handle, dest) {
+        None => return false,
+        Some(ItemShift::Wall(a, b)) => {
+            return reposition_wall(unsafe { PlanEdit::from_raw(plan()) }, library, o, a, b)
+        }
+        Some(ItemShift::Detach) => {
+            unsafe { PlanEdit::from_raw(o) }.unset(c"wallId");
+            unsafe { translate_body(o, delta) };
             return true;
         }
-        let Some(record) =
-            unsafe { FrameMember::read(PlanRef::from_raw(plan()), PlanRef::from_raw(o)) }
-                .and_then(|m| m.move_end(handle == 1, dest))
-        else {
-            return false;
-        };
-        // SAFETY: all geometry and strings were copied before this edit.
-        record.update(unsafe { PlanEdit::from_raw(o) });
-        return true;
+        Some(ItemShift::Body) => {}
+        Some(change) => return change.apply(unsafe { PlanEdit::from_raw(o) }),
     }
-    if !get(o, c"a".as_ptr().cast_mut()).is_null() {
-        let mut a: V = pt(o, c"a".as_ptr().cast_mut());
-        let mut b: V = pt(o, c"b".as_ptr().cast_mut());
-        if handle == 1 {
-            a = dest;
-        } else if handle == 2 {
-            b = dest;
-        } else {
-            a = add(a, delta);
-            b = add(b, delta);
-        }
-        if !get(o, c"depth".as_ptr().cast_mut()).is_null()
-            && !get(o, c"up".as_ptr().cast_mut()).is_null()
-            && handle != 0
-        {
-            if dist(a, b) < 1.0f64 {
-                return false;
-            }
-            let n: V = perp(unit(sub(b, a)));
-            setpt(
-                o,
-                c"up".as_ptr().cast_mut(),
-                (if dot(pt(o, c"up".as_ptr().cast_mut()), perp(vec(o))) < 0.0f64 {
-                    mul(n, -1i32 as f64)
-                } else {
-                    n
-                }),
-            );
-        }
-        if !get(o, c"n".as_ptr().cast_mut()).is_null()
-            && !get(o, c"top".as_ptr().cast_mut()).is_null()
-        {
-            if dist(a, b) < 1.0f64 {
-                return false;
-            }
-            let side: f64 = ((if cross(vec(o), pt(o, c"n".as_ptr().cast_mut())) < 0.0f64 {
-                (-1i32)
-            } else {
-                1
-            }) as f64);
-            setpt(
-                o,
-                c"n".as_ptr().cast_mut(),
-                mul(perp(unit(sub(b, a))), side),
-            );
-            setpt(o, c"a".as_ptr().cast_mut(), a);
-            setpt(o, c"b".as_ptr().cast_mut(), b);
-            unset(o, c"wallId".as_ptr().cast_mut());
-            return true;
-        }
-        if !get(o, c"thickness".as_ptr().cast_mut()).is_null() {
-            return reposition_wall(
-                PlanEdit::from_raw(plan()),
-                PlanRef::from_raw(scene_library().data),
-                o,
-                a,
-                b,
-            );
-        }
-        let mid: *mut Json = get(o, c"mid".as_ptr().cast_mut());
-        if handle == 0 {
-            {
-                let mut i: i32 = 0;
-                while i < count(mid) {
-                    setxy(at(mid, i), add(xy(at(mid, i)), delta));
-                    i += 1;
-                }
-            }
-        }
-        setpt(o, c"a".as_ptr().cast_mut(), a);
-        setpt(o, c"b".as_ptr().cast_mut(), b);
-        return true;
-    }
-    if !get(o, c"at".as_ptr().cast_mut()).is_null()
-        && !get(o, c"wallId".as_ptr().cast_mut()).is_null()
-    {
-        unset(o, c"wallId".as_ptr().cast_mut());
-        translate_body(o, delta);
-        return true;
-    }
-    if !get(o, c"wallId".as_ptr().cast_mut()).is_null() {
-        let w: *mut Json = host(plan(), o);
-        if !get(o, c"s0".as_ptr().cast_mut()).is_null() && !w.is_null() {
-            if flag(o, c"full".as_ptr().cast_mut()) {
-                return true;
-            }
-            let x: f64 = clamp(
-                dot(delta, unit(vec(w))),
-                fmin(0.0f64, -num(o, c"s0".as_ptr().cast_mut())),
-                fmax(0.0f64, length(vec(w)) - num(o, c"s1".as_ptr().cast_mut())),
-            );
-            setnum(
-                o,
-                c"s0".as_ptr().cast_mut(),
-                num(o, c"s0".as_ptr().cast_mut()) + x,
-            );
-            setnum(
-                o,
-                c"s1".as_ptr().cast_mut(),
-                num(o, c"s1".as_ptr().cast_mut()) + x,
-            );
-            return true;
-        }
-        if w.is_null() {
-            return false;
-        }
-        let wall = unsafe { PlanRef::from_raw(w) };
-        let drawing = unsafe { PlanRef::from_raw(plan()) };
-        let item = unsafe { PlanRef::from_raw(o) };
-        let pos = item.num(c"offset");
-        let (a, b) = wall_stretch_at(drawing, wall, pos);
-        let desired = clamp(pos + dot(delta, unit(wall.direction())), a + 1e-6, b - 1e-6);
-        let Some(at) = opening_position(drawing, wall, item, desired) else {
-            return false;
-        };
-        at.apply(unsafe { PlanEdit::from_raw(o) });
-        return true;
-    }
-    if (automatic_room(o) as i32) != 0 && (delta.x != 0.0 || delta.y != 0.0) {
-        o = stored_room(room_index(o));
+    if (delta.x != 0. || delta.y != 0.) && unsafe { automatic_room(o) } {
+        o = unsafe { stored_room(room_index(o)) };
         if o.is_null() {
             return false;
         }
     }
-    if !get(o, c"at".as_ptr().cast_mut()).is_null()
-        && find_id(get(plan(), c"roomTags".as_ptr().cast_mut()), id(o)) == o
+    let (drawing, item) = unsafe { (PlanRef::from_raw(plan()), PlanRef::from_raw(o)) };
+    if item.has(c"at")
+        && drawing
+            .field(c"roomTags")
+            .find_id(item.id())
+            .same_node(item)
     {
-        move_room_label(o, o, delta);
+        unsafe { move_room_label(o, o, delta) };
         return true;
     }
-    if !get(o, c"baseA".as_ptr().cast_mut()).is_null()
-        && !get(o, c"outline".as_ptr().cast_mut()).is_null()
-    {
-        mark_plane(plan(), o);
-        transform_roof_children(
-            o,
-            Transform {
-                delta: delta,
-                ..Default::default()
-            },
-        );
+    if item.has(c"baseA") && item.has(c"outline") {
+        let t = Transform {
+            delta,
+            ..Default::default()
+        };
+        unsafe {
+            mark_plane(plan(), o);
+            transform_roof_children(o, t);
+        }
     }
-    translate_body(o, delta);
-    return true;
+    unsafe { translate_body(o, delta) };
+    true
+}
+
+#[test]
+fn moving_a_profile_preserves_its_side_and_rejects_a_collapsed_edge() {
+    let mut edge = json::Owned::from_bytes(
+        br#"{"a":{"x":0,"y":0},"b":{"x":10,"y":0},"n":{"x":0,"y":-1},"top":1,"wallId":"host"}"#,
+    )
+    .unwrap();
+    let drag = |point| ItemShift::resolve(PlanRef::empty(), edge.view(), V::default(), 2, point);
+    assert!(drag(v(0.3, 0.)).is_none());
+    let shift = drag(v(0., 10.)).unwrap();
+    assert!(edge.view().has(c"wallId"));
+    assert!(shift.apply(edge.edit()));
+    assert!(!edge.view().has(c"wallId"));
+    assert_eq!(edge.view().point(c"n").x, 1.);
+    assert_eq!(edge.view().point(c"b").y, 10.);
+}
+
+#[test]
+fn host_limits_are_applied_before_mutating_a_wall_region() {
+    let mut item = json::Owned::from_bytes(br#"{"wallId":"w","s0":3,"s1":8}"#).unwrap();
+    let shift = {
+        let plan = json::Owned::from_bytes(
+            br#"{"walls":[{"id":"w","a":{"x":0,"y":0},"b":{"x":10,"y":0}}]}"#,
+        )
+        .unwrap();
+        ItemShift::resolve(plan.view(), item.view(), v(999., 0.), 0, V::default()).unwrap()
+    };
+    assert!(shift.apply(item.edit()));
+    assert_eq!(item.view().num(c"s0"), 5.);
+    assert_eq!(item.view().num(c"s1"), 10.);
+    assert!(
+        ItemShift::resolve(PlanRef::empty(), item.view(), V::default(), 0, V::default()).is_none()
+    );
 }
 
 #[no_mangle]
@@ -3331,7 +3372,11 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                 && find_id(get(p, c"openings".as_ptr().cast_mut()), id(app().sel.get()))
                     == app().sel.get()
             {
-                if move_opening(app().sel.get(), b, false) {
+                let drawing = PlanRef::from_raw(p);
+                let opening = drawing.field(c"openings").resolve_child(app().sel.get());
+                let floor = drawing.field(c"levels").at(app().level.get());
+                if let Some(at) = dragged_opening(drawing, opening, floor.id(), b, false) {
+                    at.apply(PlanEdit::from_raw(app().sel.get()));
                     changed(true);
                 }
             } else if selection_count() == 1
