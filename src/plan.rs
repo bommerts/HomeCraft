@@ -2990,6 +2990,14 @@ mod canvas {
             })
         }
 
+        pub(super) fn field(self, group: &'static CStr) -> StoredRow<'a> {
+            StoredRow {
+                drawing: self,
+                group,
+                row: self.0.field(group),
+            }
+        }
+
         /// A stale face index must not put its former tag into a new hit.
         /// An absent or detached tag behaves like an untagged room.
         pub(super) fn resolve(self, group: &'static CStr, identity: *mut Json) -> StoredRow<'a> {
@@ -3022,6 +3030,14 @@ mod canvas {
         pub(super) fn view(self) -> PlanRef<'a> {
             self.row
         }
+        pub(super) fn rows(self, group: &'static CStr) -> impl Iterator<Item = Self> + 'a {
+            self.row.field(group).children().map(move |row| Self {
+                drawing: self.drawing,
+                group,
+                row,
+            })
+        }
+
         pub(super) fn visible(self, fallback: &CStr) -> bool {
             item_visible(self.drawing.0, self.group, self.row, fallback, false)
         }
@@ -5759,30 +5775,36 @@ fn terrain_feature_plan(
 
 /// This draw pass pins the editor's plan, catalog and face graph. Picking
 /// and export keep the original owner for each mark, never its preview.
-unsafe fn terrain_plan(d: &mut Draw, lookup: SurfaceLookup<'_>) {
-    let drawing = lookup.plan;
-    let terrain = drawing.field(c"terrain");
+fn terrain_plan<'a>(
+    canvas: &mut PlanCanvas<'a>,
+    stored: StoredPlan<'a>,
+    library: PlanRef<'_>,
+    mut acquire: impl FnMut() -> Option<TerrainOwner>,
+) {
+    let drawing = stored.view();
+    let site = stored.field(c"terrain");
+    let terrain = site.view();
     if terrain.kind() != OBJECT {
         return;
     }
     let cleared = terrain.flag(c"cleared");
-    let show = item_visible(drawing, c"terrain", terrain, c"terrain", false);
+    let show = site.visible(c"terrain");
     if show {
-        let bounds = site_extent(lookup.library, drawing, true);
+        let bounds = site_extent(library, drawing, true);
         if terrain.field(c"perimeter").count() >= 3 || bounds.valid {
-            let mut canvas = unsafe { PlanCanvas::for_owner(d, terrain, None) };
-            terrain_outline(&mut canvas, terrain, bounds);
+            canvas.own(site, None);
+            terrain_outline(canvas, terrain, bounds);
         }
     }
     if !cleared
-        && !d.dc.is_null()
+        && canvas.on_dc()
         && terrain.option(c"showContours", true)
         && layer_visible(drawing, c"contours", false)
     {
-        let mut canvas = unsafe { PlanCanvas::for_owner(d, PlanRef::empty(), Some(c"contours")) };
+        canvas.clear_owner(Some(c"contours"));
         let units = plan_units(drawing);
         let mut labels = ContourLabels::new(terrain, units);
-        if let Some(field) = unsafe { acquire_terrain(drawing) } {
+        if let Some(field) = acquire() {
             canvas.with_selection(false, |c| {
                 c.with_dash(0, |c| {
                     field.visit_contours(terrain, units, |path, z, major| {
@@ -5796,20 +5818,21 @@ unsafe fn terrain_plan(d: &mut Draw, lookup: SurfaceLookup<'_>) {
         return;
     }
     for group in [c"modifiers", c"lines", c"breaks"] {
-        for row in terrain.field(group).children() {
-            if !item_visible(drawing, group, row, c"terrain", false) {
+        for row in site.rows(group) {
+            if !row.visible(c"terrain") {
                 continue;
             }
-            let mut canvas = unsafe { PlanCanvas::for_owner(d, row, None) };
-            terrain_feature_plan(&mut canvas, drawing, group, row);
+            canvas.own(row, None);
+            terrain_feature_plan(canvas, drawing, group, row.view());
         }
     }
     let samples = terrain.field(c"points");
     let ink = rgb(7031334);
     let zoom = tool_zoom();
-    for sample in samples.children() {
+    for row in site.rows(c"points") {
+        let sample = row.view();
         let pos = sample.point(c"p");
-        if !d.dc.is_null() {
+        if canvas.on_dc() {
             let p = screen(pos);
             if p.x < -100.
                 || p.y < -30.
@@ -5819,21 +5842,20 @@ unsafe fn terrain_plan(d: &mut Draw, lookup: SurfaceLookup<'_>) {
                 continue;
             }
         }
-        let mut canvas = unsafe { PlanCanvas::for_owner(d, sample, None) };
-        elevation_mark(&mut canvas, pos, 5. / zoom, ink, false);
+        canvas.own(row, None);
+        elevation_mark(canvas, pos, 5. / zoom, ink, false);
         if samples.count() < 800 || canvas.selected() || zoom > 4. {
             let label = CString::new(plan_length_text(drawing, sample.num(c"z")).as_bytes())
                 .unwrap_or_default();
             canvas.label(add(pos, v(0., -13. / zoom)), &label, 12, ink);
         }
     }
-    if !d.dc.is_null() && selected(terrain.as_ptr().cast_mut()) && !cleared && !app().printing.get()
-    {
+    if canvas.on_dc() && site.selected() && !cleared && !app().printing.get() {
         let manual = terrain.has(c"refPoint");
         let reference = if manual {
             Some(terrain.point(c"refPoint"))
         } else {
-            unsafe { acquire_terrain(drawing) }.map(|field| field.view().reference)
+            acquire().map(|field| field.view().reference)
         };
         if let Some(pos) = reference {
             let radius = 6. / zoom;
@@ -5843,7 +5865,6 @@ unsafe fn terrain_plan(d: &mut Draw, lookup: SurfaceLookup<'_>) {
             } else {
                 c"Reference Point (automatic)"
             };
-            let mut canvas = unsafe { PlanCanvas::bind(d) };
             canvas.with_selection(false, |c| {
                 elevation_mark(c, pos, radius, ink, true);
                 c.caption(
@@ -6195,8 +6216,29 @@ unsafe fn site_plan(d: &mut Draw) {
     {
         return;
     }
-    unsafe { terrain_plan(d, lookup) };
-    let faces = unsafe { FaceView::from_raw(app().faces.as_ptr()) };
+    // SAFETY: the editor pins these inputs through hit consumption. Cache
+    // refresh runs synchronously, without dispatching UI messages, and
+    // returns a retained field independent of the live terrain cache.
+    let (mut canvas, stored, faces) = unsafe {
+        (
+            PlanCanvas::bind(d),
+            StoredPlan::active(drawing),
+            FaceView::from_raw(app().faces.as_ptr()),
+        )
+    };
+    terrain_plan(&mut canvas, stored, lookup.library, || unsafe {
+        acquire_terrain(drawing)
+    });
+    draw_site(&mut canvas, stored, lookup, faces);
+}
+
+fn draw_site<'a>(
+    canvas: &mut PlanCanvas<'a>,
+    stored: StoredPlan<'a>,
+    lookup: SurfaceLookup<'_>,
+    faces: FaceView<'_>,
+) {
+    let drawing = stored.view();
     let profiles = RoomProfiles::new(lookup.library, lookup.loaded, drawing);
     let homes: Vec<_> = if drawing.field(c"propertyLines").count() > 0 {
         faces
@@ -6204,8 +6246,7 @@ unsafe fn site_plan(d: &mut Draw) {
             .iter()
             .enumerate()
             .filter_map(|(i, room)| {
-                // SAFETY: the room tag is part of the pinned face graph.
-                let tag = unsafe { PlanRef::from_raw(room.tag) };
+                let tag = stored.resolve(c"roomTags", room.tag).view();
                 building_kind(profiles.kind(tag)).then(|| faces.corners(i as i32))
             })
             .collect()
@@ -6213,20 +6254,21 @@ unsafe fn site_plan(d: &mut Draw) {
         Vec::new()
     };
     for group in [c"paved", c"terrainWalls", c"propertyLines", c"fences"] {
-        for row in drawing.field(group).children() {
-            if !item_visible(drawing, group, row, c"site", false) {
+        for target in stored.rows(group) {
+            if !target.visible(c"site") {
                 continue;
             }
-            let mut canvas = unsafe { PlanCanvas::for_owner(d, row, None) };
+            canvas.own(target, None);
+            let row = target.view();
             match group.to_bytes() {
-                b"paved" => paving_plan(&mut canvas, lookup, row),
-                b"terrainWalls" => site_wall_plan(&mut canvas, row),
-                b"fences" => fence_plan(&mut canvas, row),
-                _ => property_plan(&mut canvas, drawing, row, &homes),
+                b"paved" => paving_plan(canvas, lookup, row),
+                b"terrainWalls" => site_wall_plan(canvas, row),
+                b"fences" => fence_plan(canvas, row),
+                _ => property_plan(canvas, drawing, row, &homes),
             }
         }
     }
-    unsafe { owner(d, null_mut()) };
+    canvas.clear_owner(None);
 }
 
 unsafe fn locate_living(f: *mut Faces) {
@@ -13580,6 +13622,32 @@ mod path_tests {
         let curve = flex_curve(v(0., 0.), v(10000., 0.), 5., 1.).unwrap();
         assert_eq!(curve.len(), 2049);
         assert!(flex_curve(v(0., 0.), v(500., 0.), 4., 0.1).is_none());
+    }
+
+    #[test]
+    fn hit_targets_resolve_only_in_their_own_drawing_and_group() {
+        let model = json::Owned::from_bytes(
+            br#"{"roomTags":[{"id":"a"}],
+            "walls":[{"id":"a"}],"terrain":{"points":[{"z":14}]}}"#,
+        )
+        .unwrap();
+        let other = model.view().duplicate().unwrap();
+        // SAFETY: this isolated pass does not publish hits. Both trees
+        // remain intact until after the last check.
+        let stored = unsafe { StoredPlan::active(model.view()) };
+        let tag = model.view().field(c"roomTags").at(0);
+        let live = tag.as_ptr().cast_mut();
+        assert!(stored.resolve(c"roomTags", live).view().same_node(tag));
+        for identity in [
+            null_mut(),
+            other.view().field(c"roomTags").at(0).as_ptr().cast_mut(),
+            model.view().field(c"walls").at(0).as_ptr().cast_mut(),
+        ] {
+            assert!(stored.resolve(c"roomTags", identity).view().is_null());
+        }
+        let site = stored.field(c"terrain");
+        assert_eq!(site.rows(c"points").next().unwrap().view().num(c"z"), 14.);
+        assert_eq!(site.rows(c"breaks").count(), 0);
     }
 
     #[test]
