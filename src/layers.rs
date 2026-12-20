@@ -946,9 +946,10 @@ fn custom_layer_index(drawing: PlanRef<'_>, key: &CStr) -> Option<i32> {
 
 fn layer_draft(library: PlanRef<'_>, drawing: PlanRef<'_>, key: &CStr) -> json::Owned {
     let mut values = json::Owned::empty_object();
-    values
-        .edit()
-        .set_flag(c"locked", drawing.field(c"layerLocks").flag(key));
+    values.edit().set_flag(
+        c"locked",
+        !key.is_empty() && drawing.field(c"layerLocks").flag(key),
+    );
     values
         .edit()
         .set_text(c"name", layer_caption(library, drawing, key));
@@ -1160,6 +1161,14 @@ unsafe fn layer_props(mode: i32) {
         }
         _ => unsafe { edit_layer(key) },
     }
+}
+
+#[test]
+fn default_layer_never_uses_an_empty_lock_key() {
+    let plan = json::Owned::from_bytes(br#"{"layerLocks":{"":true,"walls":true}}"#).unwrap();
+    let draft = |key| layer_draft(PlanRef::empty(), plan.view(), key);
+    assert!(!draft(c"").view().flag(c"locked"));
+    assert!(draft(c"walls").view().flag(c"locked"));
 }
 
 #[test]
