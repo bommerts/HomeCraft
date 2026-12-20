@@ -1165,7 +1165,7 @@ impl SheetHost {
         let (result, owner, canvas, panels) = self.edit(|editor| {
             let value = f(editor);
             if self.cancel.replace(false) && !self.closed.get() && editor.gesture != IDLE {
-                unsafe { clear_drag(editor, true) }
+                clear_drag(editor, true)
             }
             (
                 value,
@@ -4730,90 +4730,86 @@ fn constrain(a: V, b: V, square: bool) -> V {
     return add(a, mul(v(cos(theta), sin(theta)), dist(a, b)));
 }
 
-unsafe fn guide_point(e: &mut SheetEditor, p: V, move_: *mut Bounds) -> V {
-    e.guide_x = false;
-    e.guide_y = false;
-    if !e.snap || (held(18) as i32) != 0 {
-        return p;
-    }
-    let mut out: V = sheet_point(p, true);
-    let mut near0: V = v(
-        (ui_px(5) as f64) / paper_zoom(e),
-        (ui_px(5) as f64) / paper_zoom(e),
-    );
-    let mut from: [V; 3] = {
-        let mut values = [V::default(); 3];
-        values[0] = p;
-        values
-    };
-    if !move_.is_null() {
-        from[0] = (*move_).lo;
-        from[1] = mul(add((*move_).lo, (*move_).hi), 0.5f64);
-        from[2] = (*move_).hi;
-    }
-    let s: *mut Json = page_of(e);
-    let items: *mut Json = items_of(e);
-    let b: PaperFrame = sheet_frame(e.layout.as_mut_ptr(), s);
-    {
-        let mut i: i32 = -1i32;
-        'cycle1: while i < count(items) {
-            {
-                let mut bounds0: Bounds = Bounds::default();
-                if i < 0 {
-                    bounds0 = Bounds {
-                        lo: v(b.m + b.pad, b.m + b.pad),
-                        hi: v(b.w - b.right - b.m - b.pad, b.h - b.bottom - b.m - b.pad),
-                        valid: true,
-                    };
-                } else {
-                    if i >= 2048
-                        || (e.selected[i as usize] as i32) != 0
-                        || (sheet_hidden(e.layout.as_mut_ptr(), at(items, i)) as i32) != 0
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    bounds0 = sheet_bounds(e.layout.as_mut_ptr(), s, at(items, i));
-                }
-                let mut to: [V; 3] = [
-                    bounds0.lo,
-                    mul(add(bounds0.lo, bounds0.hi), 0.5f64),
-                    bounds0.hi,
-                ];
-                {
-                    let mut k: i32 = 0;
-                    while k < (if !move_.is_null() { 3 } else { 1 }) {
-                        {
-                            let mut j: i32 = 0;
-                            while j < 3 {
-                                {
-                                    let d: V = sub(to[j as usize], from[k as usize]);
-                                    if fabs(d.x) < near0.x {
-                                        near0.x = fabs(d.x);
-                                        out.x = p.x + d.x;
-                                        e.guide.x = to[j as usize].x;
-                                        e.guide_x = true;
-                                    }
-                                    if fabs(d.y) < near0.y {
-                                        near0.y = fabs(d.y);
-                                        out.y = p.y + d.y;
-                                        e.guide.y = to[j as usize].y;
-                                        e.guide_y = true;
-                                    }
-                                }
-                                j += 1;
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
+struct SheetSnap {
+    point: V,
+    nearest: V,
+    guide_x: Option<f64>,
+    guide_y: Option<f64>,
+}
+
+fn snap_points(bounds: Bounds) -> [V; 3] {
+    [bounds.lo, mul(add(bounds.lo, bounds.hi), 0.5), bounds.hi]
+}
+
+impl SheetSnap {
+    fn new(p: V, tolerance: f64) -> Self {
+        Self {
+            point: sheet_point(p, true),
+            nearest: v(tolerance, tolerance),
+            guide_x: None,
+            guide_y: None,
         }
     }
-    return out;
+
+    fn consider(&mut self, p: V, from: &[V], bounds: Bounds) {
+        let targets = snap_points(bounds);
+        for &start in from {
+            for target in targets {
+                let delta = sub(target, start);
+                if fabs(delta.x) < self.nearest.x {
+                    self.nearest.x = fabs(delta.x);
+                    self.point.x = p.x + delta.x;
+                    self.guide_x = Some(target.x);
+                }
+                if fabs(delta.y) < self.nearest.y {
+                    self.nearest.y = fabs(delta.y);
+                    self.point.y = p.y + delta.y;
+                    self.guide_y = Some(target.y);
+                }
+            }
+        }
+    }
+}
+
+/// # Safety
+/// The editor's schedule cache is available on this thread. Moving
+/// bounds are copied, independent of the list being inspected.
+unsafe fn guide_point(e: &mut SheetEditor, p: V, moving: Option<Bounds>) -> V {
+    e.guide_x = false;
+    e.guide_y = false;
+    if !e.snap || held(18) {
+        return p;
+    }
+    let mut result = SheetSnap::new(p, f64::from(ui_px(5)) / paper_zoom(e));
+    let from = moving.map(snap_points);
+    let points = from
+        .as_ref()
+        .map_or(std::slice::from_ref(&p), |a| a.as_slice());
+    let layout = e.layout.view();
+    let sheet = e.page_view();
+    let b = frame_of(layout, sheet);
+    let frame = Bounds {
+        lo: v(b.m + b.pad, b.m + b.pad),
+        hi: v(b.w - b.right - b.m - b.pad, b.h - b.bottom - b.m - b.pad),
+        valid: true,
+    };
+    result.consider(p, points, frame);
+    for (item, &selected) in e.items().children().zip(&e.selected) {
+        if selected || is_hidden(layout, item) {
+            continue;
+        }
+        let bounds = unsafe { page_item_bounds(layout, sheet, item) };
+        result.consider(p, points, bounds);
+    }
+    if let Some(x) = result.guide_x {
+        e.guide.x = x;
+        e.guide_x = true;
+    }
+    if let Some(y) = result.guide_y {
+        e.guide.y = y;
+        e.guide_y = true;
+    }
+    result.point
 }
 
 fn move_items(e: &mut SheetEditor, delta: V) {
@@ -4831,136 +4827,140 @@ fn move_items(e: &mut SheetEditor, delta: V) {
     }
 }
 
+impl SheetEditor {
+    fn placement(&self, p: V) -> V {
+        placed_position(
+            area_of(self.layout.view(), self.page_view()),
+            self.item_view(),
+            p,
+            self.snap && !held(18),
+        )
+    }
+
+    fn original_item(&self) -> PlanRef<'_> {
+        self.original
+            .as_ref()
+            .map_or_else(PlanRef::empty, |rows| rows.view().at(self.item))
+    }
+
+    fn redraw_canvas(&self) {
+        if let Some(window) = self.window() {
+            window.invalidate_child(25);
+        }
+    }
+}
+
+fn pan_viewport(mut item: PlanEdit<'_>, original: PlanRef<'_>, delta: V) {
+    let d = mul(delta, divisor_of(original));
+    let dy = if original.is(c"kind", c"elevation") {
+        d.y
+    } else {
+        -d.y
+    };
+    item.set_number(c"cx", original.num(c"cx") - d.x);
+    item.set_number(c"cy", original.num(c"cy") + dy);
+}
+
+fn constrained_resize(original: PlanRef<'_>, handle: i32, to: V, shift: bool) -> (V, bool) {
+    let to = if shift && is_two_point(original) && handle < 2 {
+        let mut origin = original.xy();
+        if handle == 0 {
+            origin = add(origin, v(original.num(c"w"), original.num(c"h")));
+        }
+        constrain(origin, to, false)
+    } else {
+        to
+    };
+    let aspect = match original.text(c"kind").to_bytes() {
+        b"circle" | b"view3d" => shift,
+        b"image" | b"callout" => true,
+        _ => false,
+    };
+    (to, aspect)
+}
+
+/// # Safety
+/// Measurement uses the active editor thread's schedule cache. Original
+/// rows are in their own tree for the entire drag.
 unsafe fn drag_update(e: &mut SheetEditor, px: V) {
-    let shift: bool = held(16);
-    let p: V = to_paper(e, px);
+    if e.closed.get() {
+        return;
+    }
+    let shift = held(16);
+    let p = to_paper(e, px);
     if e.gesture == PAN_PAGE {
         e.offset = add(e.start, sub(px, e.drag_start));
-    } else if (e.placing as i32) != 0 && !primary(e).is_null() {
-        e.end = sheet_placement(
-            e.layout.as_mut_ptr(),
-            page_of(e),
-            primary(e),
-            p,
-            (e.snap as i32) != 0 && !held(18),
-        );
-    } else if e.gesture == DRAW_SHAPE || (e.arming as i32) != 0 {
-        e.end = guide_point(e, p, null_mut::<Bounds>());
-        if ((shift as i32) != 0
-            && ((e.tool >= LY_DIM && e.tool <= LY_ARROW) || e.tool == LY_CIRCLE))
-        {
+    } else if e.placing && !e.item_view().is_null() {
+        e.end = e.placement(p);
+    } else if e.gesture == DRAW_SHAPE || e.arming {
+        e.end = unsafe { guide_point(e, p, None) };
+        if shift && ((LY_DIM..=LY_ARROW).contains(&e.tool) || e.tool == LY_CIRCLE) {
             e.end = constrain(e.start, e.end, e.tool == LY_CIRCLE);
         }
     } else if e.gesture == SELECT_WINDOW {
         e.end = p;
     } else if e.gesture != IDLE {
-        let o: *mut Json = primary(e);
-        let orig: *mut Json = at(
-            e.original
-                .as_mut()
-                .map_or(null_mut(), json::Owned::as_mut_ptr),
-            e.item,
-        );
-        if (o.is_null() || orig.is_null() || dist(px, e.drag_start) < (ui_px(2) as f64)) {
+        let slot = SheetItem {
+            page: e.page,
+            index: e.item,
+        };
+        if e.item_index(e.item).is_none()
+            || e.original_item().is_null()
+            || dist(px, e.drag_start) < f64::from(ui_px(2))
+        {
             return;
         }
-        let mut d: V = sub(p, e.start);
-        if e.gesture == PAN_VIEWPORT {
-            d = mul(d, scales[scale_index(orig) as usize].divisor);
-            setnum(
-                o,
-                c"cx".as_ptr().cast_mut(),
-                num(orig, c"cx".as_ptr().cast_mut()) - d.x,
-            );
-            setnum(
-                o,
-                c"cy".as_ptr().cast_mut(),
-                num(orig, c"cy".as_ptr().cast_mut())
-                    + (if (is(
-                        orig,
-                        c"kind".as_ptr().cast_mut(),
-                        c"elevation".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    {
-                        d.y
-                    } else {
-                        (-d.y)
-                    }),
-            );
-        } else if e.gesture == MOVE_ITEMS {
-            let lock_x: bool = ((shift as i32) != 0 && fabs(d.x) < fabs(d.y));
-            let lock_y: bool = (shift as i32) != 0 && !lock_x;
-            if lock_x {
-                d.x = 0.0f64;
+        let mut d = sub(p, e.start);
+        match e.gesture {
+            PAN_VIEWPORT => {
+                let Some(rows) = &e.original else { return };
+                pan_viewport(slot.edit(e.layout.edit()), rows.view().at(e.item), d);
             }
-            if lock_y {
-                d.y = 0.0f64;
-            }
-            let mut b: Bounds = sheet_bounds(e.layout.as_mut_ptr(), page_of(e), orig);
-            b.lo = add(b.lo, d);
-            b.hi = add(b.hi, d);
-            d = sub(guide_point(e, add(xy(orig), d), &raw mut b), xy(orig));
-            if lock_x {
-                d.x = 0.0f64;
-                e.guide_x = false;
-            }
-            if lock_y {
-                d.y = 0.0f64;
-                e.guide_y = false;
-            }
-            move_items(e, d);
-        } else if e.gesture == RESIZE_ITEM {
-            let mut to: V = guide_point(e, p, null_mut::<Bounds>());
-            if ((two_point_item(orig) as i32) != 0 && e.handle < 2 && (shift as i32) != 0) {
-                let mut origin: V = xy(orig);
-                if e.handle == 0 {
-                    origin = add(
-                        origin,
-                        v(
-                            num(orig, c"w".as_ptr().cast_mut()),
-                            num(orig, c"h".as_ptr().cast_mut()),
-                        ),
-                    );
+            MOVE_ITEMS => {
+                let lock_x = shift && fabs(d.x) < fabs(d.y);
+                let lock_y = shift && !lock_x;
+                if lock_x {
+                    d.x = 0.;
                 }
-                to = constrain(origin, to, false);
+                if lock_y {
+                    d.y = 0.;
+                }
+                let origin = e.original_item().xy();
+                let mut bounds =
+                    unsafe { page_item_bounds(e.layout.view(), e.page_view(), e.original_item()) };
+                bounds.lo = add(bounds.lo, d);
+                bounds.hi = add(bounds.hi, d);
+                d = sub(
+                    unsafe { guide_point(e, add(origin, d), Some(bounds)) },
+                    origin,
+                );
+                if lock_x {
+                    d.x = 0.;
+                    e.guide_x = false;
+                }
+                if lock_y {
+                    d.y = 0.;
+                    e.guide_y = false;
+                }
+                move_items(e, d);
             }
-            resize_sheet_item(
-                o,
-                orig,
-                e.handle,
-                to,
-                ((shift as i32) != 0
-                    && ((is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"circle".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                        || (is(
-                            o,
-                            c"kind".as_ptr().cast_mut(),
-                            c"view3d".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0))
-                    || (is(o, c"kind".as_ptr().cast_mut(), c"image".as_ptr().cast_mut()) as i32)
-                        != 0
-                    || (is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"callout".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0,
-            );
+            RESIZE_ITEM => {
+                let to = unsafe { guide_point(e, p, None) };
+                let Some(rows) = &e.original else { return };
+                let old = rows.view().at(e.item);
+                let (to, aspect) = constrained_resize(old, e.handle, to, shift);
+                unsafe { resize_page_item(slot.edit(e.layout.edit()), old, e.handle, to, aspect) };
+            }
+            _ => return,
         }
     } else {
         return;
     }
-    InvalidateRect(e.canvas, null_mut::<tagRECT>(), 0);
+    e.redraw_canvas();
 }
 
-unsafe fn clear_drag(e: &mut SheetEditor, revert: bool) {
-    if (revert as i32) != 0 && e.gesture == PAN_PAGE {
+fn clear_drag(e: &mut SheetEditor, revert: bool) {
+    if revert && e.gesture == PAN_PAGE {
         e.offset = e.start;
     }
     e.cancel_items(revert);
@@ -4970,191 +4970,262 @@ unsafe fn clear_drag(e: &mut SheetEditor, revert: bool) {
     if revert {
         e.arming = false;
     }
-    if GetCapture() == e.canvas {
-        ReleaseCapture();
+    if let Some(window) = e.window() {
+        window.release_child(25);
     }
-    InvalidateRect(e.canvas, null_mut::<tagRECT>(), 0);
+    e.redraw_canvas();
 }
 
+/// # Safety
+/// Input is dispatched by the registered canvas on the editor thread.
+/// Focusing and capturing the mouse may run nested window procedures.
 unsafe fn drag_start(e: &mut SheetEditor, px: V, middle: bool) {
-    if e.gesture != IDLE {
+    if e.gesture != IDLE || !e.current() {
         return;
     }
-    if !e.closed.get() {
-        SetFocus(e.canvas);
+    let Some(window) = e.window() else { return };
+    window.focus_child(25);
+    if !window.is_live() || !e.current() {
+        return;
     }
     e.drag_start = px;
-    let s: *mut Json = page_of(e);
-    let items: *mut Json = items_of(e);
-    let p: V = to_paper(e, px);
-    if (middle as i32) != 0 || (e.space as i32) != 0 {
+    let p = to_paper(e, px);
+    if middle || e.space {
         e.arming = false;
         e.gesture = PAN_PAGE;
         e.start = e.offset;
-    } else if (e.placing as i32) != 0 && !primary(e).is_null() {
-        setxy(
-            primary(e),
-            sheet_placement(
-                e.layout.as_mut_ptr(),
-                s,
-                primary(e),
-                p,
-                (e.snap as i32) != 0 && !held(18),
-            ),
-        );
+    } else if e.placing && !e.item_view().is_null() {
+        let index = e.item;
+        let pos = e.placement(p);
+        e.items_edit().at(index).set_xy(pos);
         e.placing = false;
-        remember_sheet(e);
-        reload_sheet(e);
+        unsafe {
+            remember_sheet(e);
+            reload_sheet(e);
+        }
         return;
     } else if e.tool != LY_SELECT {
+        let point = unsafe { guide_point(e, p, None) };
         if !e.arming {
-            e.start = guide_point(e, p, null_mut::<Bounds>());
+            e.start = point;
         }
-        e.end = guide_point(e, p, null_mut::<Bounds>());
+        e.end = point;
         e.gesture = DRAW_SHAPE;
     } else {
-        e.start = {
-            let value = p;
-            e.end = value;
-            value
+        e.start = p;
+        e.end = p;
+        let hit = unsafe {
+            page_hit(
+                e.layout.view(),
+                e.page_view(),
+                p,
+                f64::from(ui_px(5)) / paper_zoom(e),
+            )
         };
-        let hit: i32 = sheet_hit(
-            e.layout.as_mut_ptr(),
-            s,
-            p,
-            (ui_px(5) as f64) / paper_zoom(e),
-        );
-        if hit >= 2048 {
+        if hit.is_some_and(|i| e.item_index(i).is_none()) {
             return;
         }
-        e.handle = grip_at(e, p);
+        e.handle = unsafe { grip_at(e, p) };
         if e.handle >= 0 {
             e.gesture = RESIZE_ITEM;
-        } else if hit >= 0 {
+        } else if let Some(index) = hit {
+            let Some(i) = e.item_index(index) else { return };
             if held(17) {
-                e.selected[hit as usize] = !e.selected[hit as usize];
-                if e.selected[hit as usize] {
-                    e.item = hit;
+                e.selected[i] = !e.selected[i];
+                if e.selected[i] {
+                    e.item = index;
                 }
                 refresh_primary(e);
-                reload_sheet(e);
+                unsafe { reload_sheet(e) };
                 return;
             }
-            if !e.selected[hit as usize] {
-                choose_one(e, hit);
+            if !e.selected[i] {
+                choose_one(e, index);
             }
-            e.item = hit;
-            let pan: bool = (held(18) as i32) != 0
-                && ((is(
-                    primary(e),
-                    c"kind".as_ptr().cast_mut(),
-                    c"plan".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    || (is(
-                        primary(e),
-                        c"kind".as_ptr().cast_mut(),
-                        c"elevation".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0);
-            e.gesture = if (pan as i32) != 0 {
-                PAN_VIEWPORT
-            } else {
-                MOVE_ITEMS
-            };
+            e.item = index;
+            let pan = held(18)
+                && matches!(
+                    e.item_view().text(c"kind").to_bytes(),
+                    b"plan" | b"elevation"
+                );
+            e.gesture = if pan { PAN_VIEWPORT } else { MOVE_ITEMS };
         } else {
             if !held(17) {
-                choose_one(e, -1i32);
+                choose_one(e, -1);
             }
             e.gesture = SELECT_WINDOW;
         }
         if e.gesture != SELECT_WINDOW {
             e.original = e.items().duplicate();
+            if e.original.is_none() {
+                clear_drag(e, true);
+                return;
+            }
         }
-        reload_sheet(e);
+        unsafe { reload_sheet(e) };
     }
-    if !e.closed.get() {
-        SetCapture(e.canvas);
+    if !e.current() || !e.window().is_some_and(|window| window.capture_child(25)) || !e.current() {
+        clear_drag(e, true);
     }
 }
 
+fn intersects_selection(b: Bounds, window: Bounds, crossing: bool) -> bool {
+    if crossing {
+        b.hi.x >= window.lo.x
+            && b.lo.x <= window.hi.x
+            && b.hi.y >= window.lo.y
+            && b.lo.y <= window.hi.y
+    } else {
+        b.lo.x >= window.lo.x
+            && b.hi.x <= window.hi.x
+            && b.lo.y >= window.lo.y
+            && b.hi.y <= window.hi.y
+    }
+}
+
+/// # Safety
+/// Measuring a placed schedule uses the active editor's cache.
+unsafe fn select_window(e: &mut SheetEditor) {
+    let mut window = Bounds::default();
+    grow(&mut window, e.start);
+    grow(&mut window, e.end);
+    let crossing = e.start.x > e.end.x;
+    let layout = e.layout.view();
+    let page = e.page_view();
+    let mut selected = e.selected;
+    for (mark, item) in selected.iter_mut().zip(e.items().children()) {
+        if is_hidden(layout, item) {
+            continue;
+        }
+        let b = unsafe { page_item_bounds(layout, page, item) };
+        if intersects_selection(b, window, crossing) {
+            *mark = true;
+        }
+    }
+    e.selected = selected;
+    refresh_primary(e);
+}
+
+/// # Safety
+/// Modal editing may close the canvas. Only publish the new shape to
+/// the active sheet after rechecking its owner and the drawing.
 unsafe fn finish_drag(e: &mut SheetEditor, px: V) {
-    if e.gesture == IDLE {
+    let gesture = e.gesture;
+    if gesture == IDLE {
         return;
     }
-    let gesture: i32 = e.gesture;
-    drag_update(e, px);
+    if !e.current() {
+        clear_drag(e, true);
+        unsafe { sync_sheet(e, true) };
+        return;
+    }
+    unsafe { drag_update(e, px) };
     clear_drag(
         e,
-        (e.original.is_some() && dist(px, e.drag_start) < (ui_px(2) as f64)),
+        e.original.is_some() && dist(px, e.drag_start) < f64::from(ui_px(2)),
     );
+    if !e.current() {
+        unsafe {
+            sync_sheet(e, true);
+            reload_sheet(e);
+        }
+        return;
+    }
     if gesture == PAN_PAGE {
         return;
     }
-    let s: *mut Json = page_of(e);
-    let items: *mut Json = items_of(e);
     if gesture == DRAW_SHAPE {
-        if (!e.arming
-            && e.tool >= LY_DIM
-            && e.tool <= LY_CLOUD
-            && dist(px, e.drag_start) < (ui_px(3) as f64))
+        if !e.arming
+            && (LY_DIM..=LY_CLOUD).contains(&e.tool)
+            && dist(px, e.drag_start) < f64::from(ui_px(3))
         {
             e.arming = true;
             return;
         }
         e.arming = false;
-        let o: *mut Json = draw_sheet_item(e.layout.as_mut_ptr(), s, e.tool, e.start, e.end);
-        if o.is_null() {
-            warning(e.owner, wide_ptr!("A page can hold up to 2,048 items."));
+        let Some(slot) = add_sheet_shape(e.layout.edit(), e.page, e.tool, e.start, e.end) else {
+            unsafe { warning(e.owner, wide_ptr!("A page can hold up to 2,048 items.")) };
             return;
-        }
-        choose_one(e, count(items) - 1);
-        if e.tool == LY_TEXT && !edit_note_text(e.owner, o, false) {
-            remove_at(items, e.item);
-            choose_one(e, -1i32);
+        };
+        choose_one(e, slot.index);
+        if e.tool == LY_TEXT {
+            let mut note = slot.view(e.layout.view()).duplicate();
+            let mark = unsafe { DocumentMark::capture() };
+            let accepted = note
+                .as_mut()
+                .is_some_and(|draft| unsafe { edit_note_text(e.owner, draft.as_mut_ptr(), false) });
+            if accepted && e.current() && mark.is_some_and(|m| unsafe { m.current() }) {
+                if let Some(draft) = note {
+                    slot.edit(e.layout.edit()).replace_contents(draft);
+                }
+            } else {
+                e.items_edit().remove(slot.index);
+                choose_one(e, -1);
+            }
         } else if e.tool == LY_CALLOUT {
-            edit_item(e, LY_EDIT);
+            unsafe { edit_item(e, LY_EDIT) };
         }
         e.tool = LY_SELECT;
-    } else if gesture == SELECT_WINDOW && dist(px, e.drag_start) > (ui_px(2) as f64) {
-        let mut window: Bounds = Bounds::default();
-        include(&raw mut window, e.start);
-        include(&raw mut window, e.end);
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(items) {
-                {
-                    let o: *mut Json = at(items, i);
-                    if i >= 2048 || (sheet_hidden(e.layout.as_mut_ptr(), o) as i32) != 0 {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let b: Bounds = sheet_bounds(e.layout.as_mut_ptr(), s, o);
-                    let crossing: bool = e.start.x > e.end.x;
-                    if ((if (crossing as i32) != 0 {
-                        ((b.hi.x >= window.lo.x
-                            && b.lo.x <= window.hi.x
-                            && b.hi.y >= window.lo.y
-                            && b.lo.y <= window.hi.y) as i32)
-                    } else {
-                        ((b.lo.x >= window.lo.x
-                            && b.hi.x <= window.hi.x
-                            && b.lo.y >= window.lo.y
-                            && b.hi.y <= window.hi.y) as i32)
-                    }) != 0)
-                    {
-                        e.selected[i as usize] = true;
-                    }
-                }
-                i += 1;
-            }
-        }
-        refresh_primary(e);
+    } else if gesture == SELECT_WINDOW && dist(px, e.drag_start) > f64::from(ui_px(2)) {
+        unsafe { select_window(e) };
     }
-    remember_sheet(e);
-    reload_sheet(e);
+    unsafe {
+        remember_sheet(e);
+        reload_sheet(e);
+    }
+}
+
+#[test]
+fn sheet_drag_guides_choose_each_axis_independently_and_respect_the_first_tie() {
+    let point = v(10., 20.);
+    let mut snap = SheetSnap::new(point, 1.);
+    snap.consider(
+        point,
+        &[point],
+        Bounds {
+            lo: v(10.5, 18.),
+            hi: v(14.5, 18.),
+            valid: true,
+        },
+    );
+    snap.consider(
+        point,
+        &[point],
+        Bounds {
+            lo: v(9.5, 20.25),
+            hi: v(9.5, 24.),
+            valid: true,
+        },
+    );
+    assert_eq!(snap.guide_x, Some(10.5));
+    assert_eq!(snap.guide_y, Some(20.25));
+    assert_eq!(dist(snap.point, v(10.5, 20.25)), 0.);
+    let window = Bounds {
+        lo: v(10., 20.),
+        hi: v(15., 25.),
+        valid: true,
+    };
+    let item = Bounds {
+        lo: v(8., 18.),
+        hi: v(10., 21.),
+        valid: true,
+    };
+    assert!(intersects_selection(item, window, true));
+    assert!(!intersects_selection(item, window, false));
+}
+
+#[test]
+fn sheet_pan_restarts_from_the_saved_camera_and_reverses_elevation_height() {
+    for (kind, invert) in [(c"plan", -1.), (c"elevation", 1.)] {
+        let mut source = json::Owned::from_bytes(br#"{"cx":5,"cy":7,"scale":"1/4"}"#).unwrap();
+        source.edit().set_text(c"kind", kind);
+        let mut row = source.view().duplicate().unwrap();
+        pan_viewport(row.edit(), source.view(), v(2., 1.));
+        pan_viewport(row.edit(), source.view(), v(1., 0.5));
+        assert_eq!(row.view().num(c"cx"), 5. - 48.);
+        assert_eq!(row.view().num(c"cy"), 7. + invert * 24.);
+        assert_eq!(source.view().num(c"cx"), 5.);
+    }
 }
 
 unsafe fn sheet_key(e: &mut SheetEditor, key: i32, repeat: bool) -> bool {

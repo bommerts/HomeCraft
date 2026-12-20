@@ -2242,6 +2242,32 @@ impl DialogWindow<'_> {
         (self.is_live() && child == info.hwndItem).then_some(info)
     }
 
+    pub(crate) fn capture_child(self, id: i32) -> bool {
+        if !self.is_live() {
+            return false;
+        }
+        // SAFETY: the child is owned by this dialog's UI thread.
+        // SetCapture can trigger window destruction or another capture.
+        let child = unsafe { GetDlgItem(self.handle, id) };
+        if child.is_null() {
+            return false;
+        }
+        unsafe { SetCapture(child) };
+        self.is_live() && unsafe { GetDlgItem(self.handle, id) == child && GetCapture() == child }
+    }
+
+    pub(crate) fn release_child(self, id: i32) {
+        if !self.is_live() {
+            return;
+        }
+        // SAFETY: never release another window's capture. No handle
+        // is used after ReleaseCapture dispatches WM_CAPTURECHANGED.
+        let child = unsafe { GetDlgItem(self.handle, id) };
+        if !child.is_null() && unsafe { GetCapture() } == child {
+            unsafe { ReleaseCapture() };
+        }
+    }
+
     pub(crate) fn child_screen_rect(self, id: i32) -> Option<tagRECT> {
         if !self.is_live() {
             return None;

@@ -1162,21 +1162,6 @@ pub unsafe extern "C" fn sheet_item_name(o: *mut Json) -> *mut i8 {
     key(sheet_item_label(unsafe { PlanRef::from_raw(o) }))
 }
 
-/// # Safety
-/// The layout and sheet must be live or null.
-unsafe fn create_item(layout: *mut Json, s: *mut Json, kind: &CStr) -> *mut Json {
-    if s.is_null() || count(sheet_items(layout, s)) >= MAX_ITEMS {
-        return null_mut();
-    }
-    let o = if is_master(PlanRef::from_raw(s)) {
-        create(layout, key(c"master"), null_mut())
-    } else {
-        create(s, key(c"items"), null_mut())
-    };
-    PlanEdit::from_raw(o).set_text(c"kind", kind);
-    o
-}
-
 #[no_mangle]
 pub extern "C" fn sheet_point(pos: V, snap: bool) -> V {
     if snap {
@@ -1404,14 +1389,13 @@ fn start_item(o: &mut PlanEdit<'_>, cmd: i32, from: V, to: V, number: &CStr) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn draw_sheet_item(
-    layout: *mut Json,
-    s: *mut Json,
+pub(crate) fn add_sheet_shape(
+    mut layout: PlanEdit<'_>,
+    page: i32,
     cmd: i32,
     from: V,
     to: V,
-) -> *mut Json {
+) -> Option<SheetItem> {
     let kind = match cmd {
         LY_TEXT => c"text",
         LY_CALLOUT => c"callout",
@@ -1421,24 +1405,50 @@ pub unsafe extern "C" fn draw_sheet_item(
         LY_CIRCLE => c"circle",
         LY_CLOUD => c"cloud",
         LY_PAGES | LY_REVISIONS => c"table",
-        _ => return null_mut(),
+        _ => return None,
     };
-    let o = create_item(layout, s, kind);
-    if o.is_null() {
-        return null_mut();
+    let slot = SheetItem::append(layout.reborrow(), page, kind, None)?;
+    let sheet = layout.view().field(c"sheets").at(page);
+    let number = if page == -1 {
+        c"0"
+    } else {
+        sheet.text(c"number")
     }
-    let number = PlanRef::from_raw(s).text(c"number").to_owned();
-    start_item(&mut PlanEdit::from_raw(o), cmd, from, to, &number);
+    .to_owned();
+    start_item(&mut slot.edit(layout.reborrow()), cmd, from, to, &number);
     if matches!(cmd, LY_PAGES | LY_REVISIONS) {
-        let height = item_size(
-            PlanRef::from_raw(layout),
-            PlanRef::from_raw(s),
-            PlanRef::from_raw(o),
-        )
-        .y;
-        PlanEdit::from_raw(o).set_number(c"h", height);
+        let id = if page == -1 {
+            MASTER
+        } else {
+            layout.view().field(c"sheets").at(page).id()
+        };
+        let mut table = build_table(layout.view(), id, cmd == LY_REVISIONS);
+        let size = ScheduleMetrics::new(&mut table.edit()).size(slot.view(layout.view()));
+        slot.edit(layout).set_number(c"h", size.y);
     }
-    o
+    Some(slot)
+}
+
+/// # Safety
+/// The host supplies a writable layout and one of its pages or the
+/// master template. Any returned pointer belongs to the layout.
+#[no_mangle]
+pub unsafe extern "C" fn draw_sheet_item(
+    layout: *mut Json,
+    s: *mut Json,
+    cmd: i32,
+    from: V,
+    to: V,
+) -> *mut Json {
+    let mut draft = unsafe { PlanEdit::from_raw(layout) };
+    let Some(target) = SheetDestination::from_sheet(draft.view(), unsafe { PlanRef::from_raw(s) })
+    else {
+        return null_mut();
+    };
+    let Some(item) = add_sheet_shape(draft.reborrow(), target.page, cmd, from, to) else {
+        return null_mut();
+    };
+    item.edit(draft).as_mut_ptr()
 }
 
 /// Handles 0 to 3 are corners, clockwise from the top left. The middles of
@@ -1507,16 +1517,17 @@ fn resize_item(o: &mut PlanEdit<'_>, original: PlanRef<'_>, handle: i32, mut to:
     }
 }
 
-/// # Safety
-/// As for `resize_sheet_item`.
-unsafe fn resize_schedule(o: *mut Json, original: *mut Json, handle: i32, to: V) {
-    let old = PlanRef::from_raw(original);
+fn resize_schedule(
+    mut item: PlanEdit<'_>,
+    old: PlanRef<'_>,
+    handle: i32,
+    to: V,
+    metrics: &ScheduleMetrics<'_>,
+) {
     let pos = old.xy();
-    let table = schedule_content(plan(), original);
-    let before = schedule_dimensions(table, original, true);
+    let before = metrics.size(old);
     if handle == 6 {
         let wrap = fmax(0.75, to.y - pos.y);
-        let mut item = PlanEdit::from_raw(o);
         if wrap >= old.number(c"wrap", before.y - 0.06) + 0.01 {
             item.unset(c"wrap");
         } else {
@@ -1524,25 +1535,50 @@ unsafe fn resize_schedule(o: *mut Json, original: *mut Json, handle: i32, to: V)
         }
     } else if handle != 4 {
         let west = moves_west(handle);
-        let columns = schedule_columns(table, original);
+        let columns = metrics.columns(old);
         let total = if west {
             pos.x + before.x - to.x
         } else {
             to.x - pos.x
         };
         let width = (total - 0.25 * f64::from(columns - 1)) / f64::from(columns);
-        PlanEdit::from_raw(o).set_number(c"w", fmax(0.5, width));
+        item.set_number(c"w", fmax(0.5, width));
         if west {
-            let width = schedule_dimensions(table, o, true).x;
-            PlanEdit::from_raw(o).set_number(c"x", pos.x + before.x - width);
+            let width = metrics.size(item.view()).x;
+            item.set_number(c"x", pos.x + before.x - width);
         }
     }
-    let height = schedule_dimensions(table, o, true).y;
-    PlanEdit::from_raw(o).set_number(c"h", height);
+    let height = metrics.size(item.view()).y;
+    item.set_number(c"h", height);
 }
 
 /// # Safety
-/// `original` is a separate copy of the drawing from before the drag.
+/// Schedule resizing needs the active editor's table cache. Hold
+/// its exclusive borrow only for these synchronous measurements.
+pub(crate) unsafe fn resize_page_item(
+    mut item: PlanEdit<'_>,
+    old: PlanRef<'_>,
+    handle: i32,
+    to: V,
+    aspect: bool,
+) {
+    if item.view().is_null() || old.is_null() || !(0..8).contains(&handle) {
+        return;
+    }
+    if old.is(c"kind", c"schedule") {
+        // SAFETY: the source is the private pre-drag copy. No Windows
+        // message or second cache lookup occurs during measurement.
+        let raw = unsafe { schedule_content(plan(), old.as_ptr().cast_mut()) };
+        let mut table = unsafe { PlanEdit::from_raw(raw) };
+        resize_schedule(item, old, handle, to, &ScheduleMetrics::new(&mut table));
+    } else {
+        resize_item(&mut item, old, handle, to, aspect);
+    }
+}
+
+/// # Safety
+/// The native item is editable and original is its independent pre-drag
+/// copy. Schedule measurements run on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn resize_sheet_item(
     o: *mut Json,
@@ -1551,11 +1587,14 @@ pub unsafe extern "C" fn resize_sheet_item(
     to: V,
     aspect: bool,
 ) {
-    let old = PlanRef::from_raw(original);
-    if old.is(c"kind", c"schedule") {
-        resize_schedule(o, original, handle, to);
-    } else {
-        resize_item(&mut PlanEdit::from_raw(o), old, handle, to, aspect);
+    unsafe {
+        resize_page_item(
+            PlanEdit::from_raw(o),
+            PlanRef::from_raw(original),
+            handle,
+            to,
+            aspect,
+        )
     }
 }
 
@@ -2624,12 +2663,6 @@ pub(crate) fn area_of(layout: PlanRef<'_>, s: PlanRef<'_>) -> Bounds {
     }
 }
 
-/// # Safety
-/// Both pointers must be live or null.
-unsafe fn content_area(layout: *mut Json, s: *mut Json) -> Bounds {
-    area_of(PlanRef::from_raw(layout), PlanRef::from_raw(s))
-}
-
 fn fit_elevation(o: &mut PlanEdit<'_>, drawn: Bounds, size: V, metric: bool) {
     let (center, ext) = if drawn.valid {
         (middle(drawn), extent(drawn))
@@ -3252,6 +3285,8 @@ pub unsafe extern "C" fn sheet_view(
     item.edit(layout).as_mut_ptr()
 }
 
+/// # Safety
+/// The page, layout and item are readable for this calculation.
 #[no_mangle]
 pub unsafe extern "C" fn sheet_placement(
     layout: *mut Json,
@@ -3260,8 +3295,11 @@ pub unsafe extern "C" fn sheet_placement(
     center: V,
     snap: bool,
 ) -> V {
-    let item = PlanRef::from_raw(o);
-    let area = content_area(layout, s);
+    let area = unsafe { area_of(PlanRef::from_raw(layout), PlanRef::from_raw(s)) };
+    placed_position(area, unsafe { PlanRef::from_raw(o) }, center, snap)
+}
+
+pub(crate) fn placed_position(area: Bounds, item: PlanRef<'_>, center: V, snap: bool) -> V {
     let dim = span(item);
     let pos = sheet_point(sub(center, mul(dim, 0.5)), snap);
     let mut last = sub(area.hi, dim);
@@ -3967,6 +4005,20 @@ mod tests {
         row.set_text(c"title", c"Current");
         assert_eq!(row.view().id(), id.as_c_str());
         assert_eq!(first.view(layout.view()).text(c"title"), c"Current");
+    }
+
+    #[test]
+    fn sheet_shapes_use_the_destination_number_and_do_not_mutate_other_pages() {
+        let mut layout = tree(r#"{"master":[],"sheets":[{"number":"A-8","items":[]}]}"#);
+        for (page, label) in [(-1, c"0"), (0, c"A-8")] {
+            let item =
+                add_sheet_shape(layout.edit(), page, LY_CALLOUT, v(2., 3.), v(0., 0.)).unwrap();
+            assert_eq!(item.view(layout.view()).text(c"sub"), label);
+        }
+        let before = layout.view().duplicate().unwrap();
+        assert!(add_sheet_shape(layout.edit(), 1, LY_LINE, v(1., 2.), v(0., 0.)).is_none());
+        assert!(add_sheet_shape(layout.edit(), 0, LY_SEND, v(0., 0.), v(0., 0.)).is_none());
+        assert!(before.view().same_value(layout.view()));
     }
 
     #[test]

@@ -1173,6 +1173,9 @@ impl<'a> ScheduleMetrics<'a> {
     fn grid(&self, item: PlanRef<'_>) -> Grid {
         layout_grid(&self.widths, self.data, item, true)
     }
+    pub(crate) fn columns(&self, item: PlanRef<'_>) -> i32 {
+        self.grid(item).blocks
+    }
     pub(crate) fn size(&self, item: PlanRef<'_>) -> V {
         self.grid(item).extent()
     }
