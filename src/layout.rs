@@ -1253,7 +1253,7 @@ unsafe fn item_size(layout: *mut Json, s: *mut Json, o: *mut Json) -> V {
     let item = PlanRef::from_raw(o);
     let mut size = span(item);
     if item.is(c"kind", c"text") {
-        size.y = sheet_text(null_mut(), layout, s, o);
+        size.y = sheet_note_height(PlanRef::from_raw(layout), PlanRef::from_raw(s), item);
     } else if item.is(c"kind", c"schedule") {
         size = schedule_dimensions(schedule_content(plan(), o), o, true);
     } else if item.is(c"kind", c"table") {

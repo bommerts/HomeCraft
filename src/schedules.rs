@@ -1295,7 +1295,7 @@ unsafe fn grid_label(dc: *mut c_void, mut r: tagRECT, s: &CStr, align: i32, pad:
     }
     r.left += pad;
     r.right -= pad;
-    paper_line(dc, r, w.as_mut_ptr(), n as i32, align);
+    fitted_paper_line(dc, r, &w[..n], align);
 }
 
 /// Regular, bold, title and heading text at one size.

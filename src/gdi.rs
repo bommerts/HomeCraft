@@ -385,6 +385,137 @@ pub(crate) struct TextRun<'a> {
     saved: SavedDc,
     _font: &'a UiFont,
 }
+/// Rounded GDI widths can overflow a column at small scales. Compute the
+/// new advances from cumulative positions to keep the last character visible.
+fn fit_advances(width: i32, extent: i32, steps: &mut [i32]) -> bool {
+    if width <= 0 || extent <= width {
+        return false;
+    }
+    let mut last = 0;
+    for step in steps {
+        let next = round(f64::from(*step) * f64::from(width) / f64::from(extent)) as i32;
+        let Some(delta) = next.checked_sub(last) else {
+            return false;
+        };
+        *step = delta;
+        last = next;
+    }
+    true
+}
+
+/// # Safety
+/// The caller lends a live DC with the desired font selected. GDI reads
+/// exactly the provided units, with no flags that modify the source text.
+pub(crate) unsafe fn fitted_paper_line(dc: *mut c_void, mut r: tagRECT, units: &[u16], align: i32) {
+    let Some(width) = r.right.checked_sub(r.left).filter(|w| *w > 0) else {
+        return;
+    };
+    let Ok(n) = i32::try_from(units.len()) else {
+        return;
+    };
+    if n == 0 || r.top >= r.bottom || dc.is_null() {
+        return;
+    }
+    let mut dx = [0i32; 4096];
+    let mut extent = tagSIZE::default();
+    let source = units.as_ptr().cast_mut();
+    if let Some(steps) = dx.get_mut(..units.len()) {
+        // SAFETY: steps has one writable entry for each UTF-16 unit.
+        let ok = unsafe {
+            GetTextExtentExPointW(
+                dc,
+                source,
+                n,
+                i32::MAX,
+                null_mut(),
+                steps.as_mut_ptr(),
+                &mut extent,
+            )
+        };
+        if ok != 0 && fit_advances(width, extent.cx, steps) {
+            let y = (i64::from(r.top) + i64::from(r.bottom) - i64::from(extent.cy)) / 2;
+            let Ok(y) = i32::try_from(y) else { return };
+            // SAFETY: both arrays have length n, and the rectangle lives
+            // for the complete clipped draw.
+            unsafe {
+                ExtTextOutW(
+                    dc,
+                    r.left,
+                    y,
+                    4,
+                    &mut r,
+                    source,
+                    n as u32,
+                    steps.as_mut_ptr(),
+                )
+            };
+            return;
+        }
+    }
+    // SAFETY: only left, center and right are permitted alignment values.
+    // No terminating null character is needed for this counted input.
+    unsafe {
+        DrawTextW(
+            dc,
+            source,
+            n,
+            &mut r,
+            32 | 4 | 2048 | align.clamp(0, 2) as u32,
+        )
+    };
+}
+
+impl SavedDc {
+    pub(crate) fn font<'a>(&'a mut self, font: &'a UiFont) -> Option<TextRun<'a>> {
+        // SAFETY: the saved level and the selected font both outlive the run.
+        unsafe { font.select(self.dc()) }
+    }
+}
+
+impl TextRun<'_> {
+    pub(crate) fn align_left(&mut self) {
+        // SAFETY: the current text selection restores alignment on drop.
+        unsafe { SetTextAlign(self.saved.dc(), 0) };
+    }
+    pub(crate) fn fitted(&self, bounds: tagRECT, text: &[u16], align: i32) {
+        // SAFETY: the selected font and DC are borrowed through this call.
+        unsafe { fitted_paper_line(self.saved.dc(), bounds, text, align) }
+    }
+    pub(crate) fn centered_or_wrapped(&self, mut rect: tagRECT, text: &[u16], wrap: bool) {
+        let Ok(n) = i32::try_from(text.len()) else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        let style = if wrap {
+            2048 | 16 | 1
+        } else {
+            32 | 1 | 4 | 2048
+        };
+        // SAFETY: both styles are read only and use a counted UTF-16 slice.
+        unsafe {
+            DrawTextW(
+                self.saved.dc(),
+                text.as_ptr().cast_mut(),
+                n,
+                &mut rect,
+                style,
+            )
+        };
+    }
+}
+
+#[test]
+fn fitted_character_widths_round_cumulative_positions_without_drift() {
+    let mut widths = [1, 3, 4, 6, 7];
+    assert!(fit_advances(4, 7, &mut widths));
+    assert_eq!(widths, [1, 1, 0, 1, 1]);
+    assert!(!fit_advances(7, 7, &mut widths));
+    assert!(!fit_advances(0, 7, &mut widths));
+    assert!(!fit_advances(2, 3, &mut [i32::MIN, i32::MAX]));
+}
+
 impl TextRun<'_> {
     pub(crate) fn style(&mut self, ink: u32, align: u32, fill: Option<u32>) {
         let dc = self.saved.handle.as_ptr();

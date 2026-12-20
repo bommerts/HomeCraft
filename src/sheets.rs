@@ -35,52 +35,22 @@ unsafe fn item_box(o: *mut Json) -> tagRECT {
     );
 }
 
-unsafe fn styled_label(
-    dc: *mut c_void,
-    mut r: tagRECT,
-    s: *mut i8,
-    pts: f64,
-    bold: bool,
-    align: i32,
-    style: *mut Json,
-) {
-    if ((*s) == 0) {
+/// # Safety
+/// The selected font and drawing DC are available for this label only.
+unsafe fn sheet_label(dc: *mut c_void, r: tagRECT, s: &CStr) {
+    if s.is_empty() {
         return;
     }
-    let mut w: [u16; 4096] = [0; 4096];
-    label_source(&mut w, s);
-    let font: *mut c_void = CreateFontW(
-        (-dots((clamp(pts, 3.0f64, 144.0f64) / 72.0f64))),
-        0,
-        0,
-        0,
-        (if ((bold as i32) != 0) { 700 } else { 400 }),
-        (flag(style, c"italic".as_ptr().cast_mut()) as u32),
-        (flag(style, c"underline".as_ptr().cast_mut()) as u32),
-        (0u32),
-        (1u32),
-        (0u32),
-        (0u32),
-        (4u32),
-        (0u32),
-        wide_ptr!("Segoe UI"),
-    );
-    let old: *mut c_void = SelectObject(dc, font);
-    let old_align: u32 = SetTextAlign(dc, ((0 | 0) as u32));
-    DrawTextW(
-        dc,
-        ((&raw mut w) as *mut u16),
-        (-1i32),
-        (&raw mut r),
-        (((2048 | 16) | align) as u32),
-    );
-    SetTextAlign(dc, old_align);
-    SelectObject(dc, old);
-    DeleteObject(font);
-}
-
-unsafe fn label(dc: *mut c_void, r: tagRECT, s: *mut i8, pts: f64, bold: bool, align: i32) {
-    styled_label(dc, r, s, pts, bold, align, null_mut::<Json>());
+    let mut w = [0; 4096];
+    write_wide_label(&mut w, s);
+    let Some(font) = UiFont::new(-dots(12. / 72.), 0, 700, false, false, 4) else {
+        return;
+    };
+    let Some(mut run) = (unsafe { font.select(dc) }) else {
+        return;
+    };
+    run.align_left();
+    run.centered_or_wrapped(r, wide_content(&w), true);
 }
 
 unsafe fn border(dc: *mut c_void, r: tagRECT) {
@@ -249,197 +219,226 @@ fn expanded_sheet_text_reserves_its_terminator_even_inside_a_substitution() {
     assert_eq!(sheet_scale(mixed.view()).as_c_str(), c"1/4\" = 1'-0\"");
 }
 
-/* Rounded GDI character widths can overflow a column at small scales.
-Fit the whole string, including the final digit of a measurement. */
-
+/// # Safety
+/// The caller lends the drawing DC and n readable UTF-16 units.
 #[no_mangle]
-pub unsafe extern "C" fn paper_line(
-    dc: *mut c_void,
-    mut r: tagRECT,
-    w: *mut u16,
-    n: i32,
-    align: i32,
-) {
-    if (((n <= 0) || ((r).left >= (r).right)) || ((r).top >= (r).bottom)) {
+pub unsafe extern "C" fn paper_line(dc: *mut c_void, r: tagRECT, w: *mut u16, n: i32, align: i32) {
+    if w.is_null() || n <= 0 {
         return;
     }
-    let mut dx: [i32; 4096] = [0; 4096];
-    let mut extent: tagSIZE = tagSIZE::default();
-    if (((n <= ((size_of::<[i32; 4096]>() / size_of::<i32>()) as i32))
-        && (GetTextExtentExPointW(
-            dc,
-            w,
-            n,
-            2147483647,
-            null_mut::<i32>(),
-            ((&raw mut dx) as *mut i32),
-            (&raw mut extent),
-        ) != 0))
-        && ((extent).cx > ((r).right - (r).left)))
-    {
-        let mut last: i32 = 0;
-        {
-            let mut i: i32 = 0;
-            while (i < n) {
-                {
-                    let next: i32 = (round(
-                        ((((*((&raw mut dx) as *mut i32).offset(i as isize)) as f64)
-                            * (((r).right - (r).left) as f64))
-                            / ((extent).cx as f64)),
-                    ) as i32);
-                    (*((&raw mut dx) as *mut i32).offset(i as isize)) = (next - last);
-                    last = next;
-                }
-                i += 1;
-            }
-        }
-        ExtTextOutW(
-            dc,
-            (r).left,
-            ((((r).top + (r).bottom) - (extent).cy) / 2),
-            (4u32),
-            (&raw mut r),
-            w,
-            (n as u32),
-            ((&raw mut dx) as *mut i32),
-        );
-    } else {
-        DrawTextW(dc, w, n, (&raw mut r), ((((32 | 4) | 2048) | align) as u32));
-    }
+    // SAFETY: n is a positive native count. No input pointer escapes.
+    let units = unsafe { std::slice::from_raw_parts(w, n as usize) };
+    unsafe { fitted_paper_line(dc, r, units, align) }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+/// Keep valid surrogate pairs together. A lone surrogate still occupies
+/// one position, as in the native paper measurement routine.
+fn paper_characters(mut text: &[u16]) -> impl Iterator<Item = &[u16]> {
+    std::iter::from_fn(move || {
+        let &first = text.first()?;
+        let pair = (0xd800..=0xdbff).contains(&first)
+            && text.get(1).is_some_and(|u| (0xdc00..=0xdfff).contains(u));
+        let (current, rest) = text.split_at(1 + usize::from(pair));
+        text = rest;
+        Some(current)
+    })
+}
+
+#[derive(Default)]
 struct SheetText {
-    pub dc: *mut c_void,
-    pub x: f64,
-    pub y: f64,
-    pub w: f64,
-    pub size: f64,
-    pub lines: i32,
-    pub align: i32,
-    pub bold: bool,
-    pub limit: i32,
-}
-unsafe fn write_line(t: *mut SheetText, w: *mut u16, n: i32) {
-    if (((*t).limit != 0) && ((*t).lines >= (*t).limit)) {
-        return;
-    }
-    if (!((*t).dc).is_null() && (n > 0)) {
-        paper_line(
-            (*t).dc,
-            box_(
-                (*t).x,
-                ((*t).y + ((((*t).lines as f64) * (*t).size) * 1.25f64)),
-                (*t).w,
-                ((*t).size * 1.25f64),
-            ),
-            w,
-            n,
-            (*t).align,
-        );
-    }
-    (*t).lines += 1;
+    x: f64,
+    y: f64,
+    w: f64,
+    size: f64,
+    align: i32,
+    bold: bool,
+    limit: Option<usize>,
 }
 
-/* Measure the same paragraphs for drawing, selection and placement. A long
-word breaks between code points. Explicit empty lines still use height. */
-
-unsafe fn wrap_paragraph(t: *mut SheetText, start: *mut u16, end: *mut u16) {
-    let available: f64 = (((*t).w * 1000.0f64) / (*t).size);
-    let space: i32 = paper_advance((32u16), (*t).bold);
-    let mut width: i32 = 0;
-    let mut used: i32 = 0;
-    let mut line0: [u16; 4096] = [0; 4096];
-    let mut p: *mut u16 = start;
-    'cycle1: while (p < end) {
-        if (((*t).limit != 0) && ((*t).lines >= (*t).limit)) {
-            return;
+impl SheetText {
+    /// All text supplied here comes from a bounded 4096-unit field.
+    /// Blank paragraphs count towards height even when there is no ink.
+    fn lines(&self, mut text: &[u16], mut emit: impl FnMut(usize, &[u16])) -> usize {
+        let mut line = Vec::with_capacity(text.len());
+        let mut n = 0;
+        let available = self.w * 1000. / self.size + 1e-7;
+        let advance = |c: &[u16]| f64::from(paper_advance(c[0], self.bold));
+        let space = f64::from(paper_advance(32, self.bold));
+        let limit = self.limit.unwrap_or(usize::MAX);
+        if limit == 0 {
+            return 0;
         }
-        while ((p < end) && (((*p) as i32) == 32)) {
-            p = (p).add(1);
-        }
-        if (p == end) {
-            break 'cycle1;
-        }
-        let mut word: *mut u16 = p;
-        let mut advance0: i32 = 0;
-        while ((p < end) && (((*p) as i32) != 32)) {
-            advance0 += paper_advance((*p), (*t).bold);
-            if ((((((*p) as i32) >= 55296) && (((*p) as i32) <= 56319))
-                && ((p).offset((1isize)) < end))
-                && ((((*(p).offset(1isize)) as i32) >= 56320)
-                    && (((*(p).offset(1isize)) as i32) <= 57343)))
+        loop {
+            let end = text
+                .iter()
+                .position(|c| matches!(c, 10 | 13))
+                .unwrap_or(text.len());
+            let mut width = 0.;
+            for word in text[..end]
+                .split(|&unit| unit == 32)
+                .filter(|w| !w.is_empty())
             {
-                p = (p).add(1);
+                let word_width = paper_characters(word).map(advance).sum::<f64>();
+                if !line.is_empty() && width + space + word_width > available {
+                    emit(n, &line);
+                    n += 1;
+                    if n >= limit {
+                        return n;
+                    }
+                    line.clear();
+                    width = 0.;
+                }
+                if !line.is_empty() {
+                    line.push(32);
+                    width += space
+                }
+                for ch in paper_characters(word) {
+                    let next = advance(ch);
+                    if !line.is_empty() && width + next > available {
+                        emit(n, &line);
+                        n += 1;
+                        if n >= limit {
+                            return n;
+                        }
+                        line.clear();
+                        width = 0.;
+                    }
+                    width += next;
+                    line.extend_from_slice(ch);
+                }
             }
-            p = (p).add(1);
-        }
-        if ((used != 0) && ((((width + space) + advance0) as f64) > (available + 1e-07f64))) {
-            write_line(t, ((&raw mut line0) as *mut u16), used);
-            used = 0;
-            width = 0;
-        }
-        if (used != 0) {
-            (*((&raw mut line0) as *mut u16).offset({
-                let place = (&raw mut used);
-                let old = *place;
-                *place += 1;
-                old
-            } as isize)) = (32u16);
-            width += space;
-        }
-        while (word < p) {
-            let advance1: i32 = paper_advance((*word), (*t).bold);
-            if ((used != 0) && (((width + advance1) as f64) > (available + 1e-07f64))) {
-                write_line(t, ((&raw mut line0) as *mut u16), used);
-                used = 0;
-                width = 0;
+            emit(n, &line);
+            n += 1;
+            if n >= limit || end == text.len() {
+                return n;
             }
-            width += advance1;
-            (*((&raw mut line0) as *mut u16).offset({
-                let place = (&raw mut used);
-                let old = *place;
-                *place += 1;
-                old
-            } as isize)) = (*word);
-            if ((((((*word) as i32) >= 55296) && (((*word) as i32) <= 56319))
-                && ((word).offset((1isize)) < p))
-                && ((((*(word).offset(1isize)) as i32) >= 56320)
-                    && (((*(word).offset(1isize)) as i32) <= 57343)))
-            {
-                (*((&raw mut line0) as *mut u16).offset({
-                    let place = (&raw mut used);
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = (*{
-                    let place = (&raw mut word);
-                    *place = (*place).add(1);
-                    *place
-                });
-            }
-            word = (word).add(1);
+            line.clear();
+            let skip = if text[end..].starts_with(&[13, 10]) {
+                2
+            } else {
+                1
+            };
+            text = &text[end + skip..];
         }
     }
-    write_line(t, ((&raw mut line0) as *mut u16), used);
-}
+    fn bounds(&self, index: usize) -> tagRECT {
+        box_(
+            self.x,
+            self.y + index as f64 * self.size * 1.25,
+            self.w,
+            self.size * 1.25,
+        )
+    }
 
-unsafe fn wrap_text(t: *mut SheetText, w: *mut u16) {
-    let mut p: *mut u16 = w;
-    'cycle1: loop {
-        let end: *mut u16 = (p).offset((wcscspn(p, wide_ptr!("\r\n")) as isize));
-        wrap_paragraph(t, p, end);
-        if ((((*t).limit != 0) && ((*t).lines >= (*t).limit)) || ((*end) == 0)) {
-            break 'cycle1;
-        }
-        p = (end).offset((1isize));
-        if ((((*end) as i32) == 13) && (((*p) as i32) == 10)) {
-            p = (p).add(1);
+    fn display(&self, run: Option<&TextRun<'_>>, text: &[u16]) -> usize {
+        let draw = |index, units: &[u16]| {
+            if let Some(run) = run.filter(|_| !units.is_empty()) {
+                run.fitted(self.bounds(index), units, self.align)
+            }
+        };
+        if self.limit == Some(1) {
+            draw(0, text);
+            1
+        } else {
+            self.lines(text, draw)
         }
     }
 }
 
+struct SheetNote {
+    text: [u16; 4096],
+    style: SheetText,
+    pad: f64,
+}
+
+impl SheetNote {
+    fn new(layout: PlanRef<'_>, page: PlanRef<'_>, item: PlanRef<'_>) -> Self {
+        let expanded = sheet_words(item.text(c"text"), layout, page);
+        let mut text = [0; 4096];
+        write_wide(&mut text, fixed_cstr(&expanded));
+        let size = clamp(item.number(c"fontSize", 12.), 2., 144.) / 72.;
+        let pad = if item.flag(c"border") {
+            fmax(0.06, size * 0.5)
+        } else {
+            0.
+        };
+        let style = SheetText {
+            x: item.num(c"x") + pad,
+            y: item.num(c"y") + pad,
+            w: fmax(0.1, item.num(c"w") - 2. * pad),
+            size,
+            align: if item.is(c"align", c"right") {
+                2
+            } else if item.is(c"align", c"center") {
+                1
+            } else {
+                0
+            },
+            bold: item.flag(c"bold"),
+            limit: None,
+        };
+        Self { text, style, pad }
+    }
+
+    fn height(&self, lines: usize) -> f64 {
+        self.pad * 2.
+            + lines.saturating_sub(1) as f64 * self.style.size * 1.25
+            + self.style.size * 1.21
+    }
+}
+
+pub(crate) fn sheet_note_height(layout: PlanRef<'_>, page: PlanRef<'_>, item: PlanRef<'_>) -> f64 {
+    let note = SheetNote::new(layout, page, item);
+    note.height(note.style.lines(wide_content(&note.text), |_, _| {}))
+}
+
+/// # Safety
+/// The DC remains live through the text and border passes. All trees
+/// are read only for this synchronous draw.
+unsafe fn draw_sheet_note(
+    dc: *mut c_void,
+    layout: PlanRef<'_>,
+    page: PlanRef<'_>,
+    item: PlanRef<'_>,
+) -> f64 {
+    let note = SheetNote::new(layout, page, item);
+    let style = &note.style;
+    let font = UiFont::new(
+        -dots(style.size),
+        0,
+        if style.bold { 700 } else { 400 },
+        item.flag(c"italic"),
+        item.flag(c"underline"),
+        4,
+    );
+    let lines = {
+        // SAFETY: the caller keeps this DC live, and the font outlives
+        // the saved selection even on early return.
+        let mut run = font.as_ref().and_then(|font| unsafe { font.select(dc) });
+        if let Some(active) = run.as_mut() {
+            active.align_left()
+        }
+        style.display(run.as_ref(), wide_content(&note.text))
+    };
+    let height = note.height(lines);
+    if note.pad != 0. {
+        if let Some(_saved) = unsafe { SavedDc::save(dc) } {
+            // SAFETY: the stock brush is borrowed on the saved DC.
+            unsafe {
+                SelectObject(dc, GetStockObject(5));
+                border(
+                    dc,
+                    box_(item.num(c"x"), item.num(c"y"), item.num(c"w"), height),
+                );
+            }
+        }
+    }
+    height
+}
+
+/// # Safety
+/// Native callers lend the sheet trees for the measurement and, when
+/// drawing, a live DC. Passing a null DC only measures the note.
 #[no_mangle]
 pub unsafe extern "C" fn sheet_text(
     dc: *mut c_void,
@@ -447,99 +446,18 @@ pub unsafe extern "C" fn sheet_text(
     sheet: *mut Json,
     o: *mut Json,
 ) -> f64 {
-    let mut w: [u16; 4096] = [0; 4096];
-    let expanded = sheet_words(
-        PlanRef::from_raw(o).text(c"text"),
-        PlanRef::from_raw(layout),
-        PlanRef::from_raw(sheet),
-    );
-    write_wide(&mut w, fixed_cstr(&expanded));
-    let size: f64 = (clamp(
-        number(o, c"fontSize".as_ptr().cast_mut(), 12.0f64),
-        2.0f64,
-        144.0f64,
-    ) / 72.0f64);
-    let pad: f64 = (if ((flag(o, c"border".as_ptr().cast_mut()) as i32) != 0) {
-        fmax(0.06f64, (size * 0.5f64))
-    } else {
-        0.0f64
-    });
-    let mut t: SheetText = SheetText {
-        dc: dc,
-        x: (num(o, c"x".as_ptr().cast_mut()) + pad),
-        y: (num(o, c"y".as_ptr().cast_mut()) + pad),
-        w: fmax(0.1f64, (num(o, c"w".as_ptr().cast_mut()) - (2.0f64 * pad))),
-        size: size,
-        lines: 0,
-        align: (if ((is(
-            o,
-            c"align".as_ptr().cast_mut(),
-            c"right".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-        {
-            2
-        } else {
-            (if ((is(
-                o,
-                c"align".as_ptr().cast_mut(),
-                c"center".as_ptr().cast_mut(),
-            ) as i32)
-                != 0)
-            {
-                1
-            } else {
-                0
-            })
-        }),
-        bold: flag(o, c"bold".as_ptr().cast_mut()),
-        ..Default::default()
+    let (layout, sheet, item) = unsafe {
+        (
+            PlanRef::from_raw(layout),
+            PlanRef::from_raw(sheet),
+            PlanRef::from_raw(o),
+        )
     };
-    let mut font: *mut c_void = null_mut::<c_void>();
-    let mut old: *mut c_void = null_mut::<c_void>();
-    let mut align: u32 = (0u32);
-    if !(dc).is_null() {
-        font = CreateFontW(
-            (-dots(size)),
-            0,
-            0,
-            0,
-            (if (((t).bold as i32) != 0) { 700 } else { 400 }),
-            (flag(o, c"italic".as_ptr().cast_mut()) as u32),
-            (flag(o, c"underline".as_ptr().cast_mut()) as u32),
-            (0u32),
-            (1u32),
-            (0u32),
-            (0u32),
-            (4u32),
-            (0u32),
-            wide_ptr!("Segoe UI"),
-        );
-        old = SelectObject(dc, font);
-        align = SetTextAlign(dc, ((0 | 0) as u32));
+    if dc.is_null() {
+        sheet_note_height(layout, sheet, item)
+    } else {
+        unsafe { draw_sheet_note(dc, layout, sheet, item) }
     }
-    wrap_text((&raw mut t), ((&raw mut w) as *mut u16));
-    let height: f64 =
-        (((pad * 2.0f64) + (((((t).lines - 1) as f64) * size) * 1.25f64)) + (size * 1.21f64));
-    if !(dc).is_null() {
-        SetTextAlign(dc, align);
-        SelectObject(dc, old);
-        DeleteObject(font);
-        if flag(o, c"border".as_ptr().cast_mut()) {
-            let brush: *mut c_void = SelectObject(dc, GetStockObject(5));
-            border(
-                dc,
-                box_(
-                    num(o, c"x".as_ptr().cast_mut()),
-                    num(o, c"y".as_ptr().cast_mut()),
-                    num(o, c"w".as_ptr().cast_mut()),
-                    height,
-                ),
-            );
-            SelectObject(dc, brush);
-        }
-    }
-    return height;
 }
 
 #[repr(C)]
@@ -556,462 +474,419 @@ const TITLE_BOLD: i32 = 1;
 const TITLE_CENTER: i32 = 2;
 const TITLE_MUTED: i32 = 4;
 const TITLE_UPPER: i32 = 8;
-unsafe fn title_value(
-    dc: *mut c_void,
-    cell: TitleCell,
-    top: f64,
-    s: *mut i8,
-    pts: f64,
-    flags: i32,
-    mut lines: i32,
-) -> f64 {
-    if (((*s) == 0) || (lines < 1)) {
-        return 0.0f64;
-    }
-    let mut w: [u16; 4096] = [0; 4096];
-    label_source(&mut w, s);
-    if ((flags & TITLE_UPPER) != 0) {
-        CharUpperBuffW(
-            ((&raw mut w) as *mut u16),
-            (wcslen(((&raw mut w) as *mut u16)) as u32),
+impl TitleCell {
+    fn value(
+        self,
+        canvas: &mut SavedDc,
+        top: f64,
+        text: &CStr,
+        pts: f64,
+        flags: i32,
+        lines: usize,
+    ) -> f64 {
+        if text.is_empty() || lines == 0 {
+            return 0.;
+        }
+        let width = self.w - 2. * self.pad;
+        let size = pts * self.scale / 72.;
+        if width <= 0. || size <= 0. {
+            return 0.;
+        }
+        let remaining = floor((self.h - top + 1e-5) / (size * 1.25)) as usize;
+        if remaining == 0 {
+            return 0.;
+        }
+        let mut label = [0u16; 4096];
+        write_wide_label(&mut label, text);
+        let len = wide_content(&label).len();
+        if flags & TITLE_UPPER != 0 && len != 0 {
+            // SAFETY: uppercasing is in place on this initialized prefix.
+            unsafe { CharUpperBuffW(label.as_mut_ptr(), len as u32) };
+        }
+        let bold = flags & TITLE_BOLD != 0;
+        let style = SheetText {
+            x: self.x + self.pad,
+            y: self.y + top,
+            w: width,
+            size,
+            align: i32::from(flags & TITLE_CENTER != 0),
+            bold,
+            limit: Some(lines.min(remaining)),
+        };
+        let font = UiFont::new(
+            -dots(size).max(1),
+            0,
+            if bold { 700 } else { 400 },
+            false,
+            false,
+            4,
         );
+        let mut run = font.as_ref().and_then(|font| canvas.font(font));
+        if let Some(active) = run.as_mut() {
+            active.style(
+                if flags & TITLE_MUTED != 0 {
+                    0x545859
+                } else {
+                    0
+                },
+                0,
+                None,
+            );
+        }
+        style.display(run.as_ref(), &label[..len]) as f64 * size * 1.25
     }
-    let width: f64 = ((cell).w - (2.0f64 * (cell).pad));
-    let size: f64 = ((pts * (cell).scale) / 72.0f64);
-    let bold: bool = ((flags & TITLE_BOLD) != 0);
-    if ((width <= 0.0f64) || (size <= 0.0f64)) {
-        return 0.0f64;
+
+    fn caption(self, canvas: &mut SavedDc, label: &CStr) -> f64 {
+        let pts = 5.5 * fmax(self.scale, 0.85) / self.scale;
+        self.pad
+            + self.value(
+                canvas,
+                self.pad,
+                label,
+                pts,
+                TITLE_BOLD | TITLE_MUTED | TITLE_UPPER,
+                1,
+            )
+            + 0.04 * self.scale
     }
-    let remaining: i32 = (floor(((((cell).h - top) + 1e-05f64) / (size * 1.25f64))) as i32);
-    if (remaining < 1) {
-        return 0.0f64;
-    }
-    if (lines > remaining) {
-        lines = remaining;
-    }
-    let mut t: SheetText = SheetText {
-        dc: dc,
-        x: ((cell).x + (cell).pad),
-        y: ((cell).y + top),
-        w: width,
-        size: size,
-        lines: 0,
-        align: (if ((flags & TITLE_CENTER) != 0) { 1 } else { 0 }),
-        bold: bold,
-        limit: lines,
-    };
-    let font: *mut c_void = CreateFontW(
-        (-(fmax(1.0f64, (dots(size) as f64)) as i32)),
-        0,
-        0,
-        0,
-        (if ((bold as i32) != 0) { 700 } else { 400 }),
-        (0u32),
-        (0u32),
-        (0u32),
-        (1u32),
-        (0u32),
-        (0u32),
-        (4u32),
-        (0u32),
-        wide_ptr!("Segoe UI"),
-    );
-    let prev: *mut c_void = SelectObject(dc, font);
-    let color0: u32 = SetTextColor(
-        dc,
-        (if ((flags & TITLE_MUTED) != 0) {
-            (((((89u8) as i32) | ((((88u8) as u16) as i32) << 8)) as u32) | (((84u8) as u32) << 16))
-        } else {
-            (((((0u8) as i32) | ((((0u8) as u16) as i32) << 8)) as u32) | (((0u8) as u32) << 16))
-        }),
-    );
-    if (lines == 1) {
-        write_line(
-            (&raw mut t),
-            ((&raw mut w) as *mut u16),
-            (wcslen(((&raw mut w) as *mut u16)) as i32),
-        );
-    } else {
-        wrap_text((&raw mut t), ((&raw mut w) as *mut u16));
-    }
-    SetTextColor(dc, color0);
-    SelectObject(dc, prev);
-    DeleteObject(font);
-    return ((((t).lines as f64) * size) * 1.25f64);
 }
 
-unsafe fn title_caption(dc: *mut c_void, cell: TitleCell, caption0: *mut i8) -> f64 {
-    let pts: f64 = ((5.5f64 * fmax((cell).scale, 0.85f64)) / (cell).scale);
-    return (((cell).pad
-        + title_value(
-            dc,
-            cell,
-            (cell).pad,
-            caption0,
-            pts,
-            ((TITLE_BOLD | TITLE_MUTED) | TITLE_UPPER),
-            1,
-        ))
-        + (0.04f64 * (cell).scale));
+struct TitleGrid {
+    right: bool,
+    cells: [TitleCell; 6],
+    width: f64,
+    height: f64,
 }
 
-unsafe fn title_rule(dc: *mut c_void, x: f64, y: f64, x2: f64, y2: f64) {
-    line(dc, dots(x), dots(y), dots(x2), dots(y2));
+fn title_label(prefix: &[u8], text: &CStr, limit: usize) -> std::ffi::CString {
+    let bytes = text.to_bytes();
+    let parts = bytes[..bytes.len().min(limit)].utf8_chunks();
+    let mut line = prefix.to_vec();
+    for part in parts {
+        line.extend_from_slice(part.valid().as_bytes())
+    }
+    std::ffi::CString::new(line).unwrap_or_default()
 }
 
-unsafe fn title_block(dc: *mut c_void, layout: *mut Json, s: *mut Json, b: PaperFrame) {
-    let d: *mut Json = get(layout, c"defaults".as_ptr().cast_mut());
-    let tb: *mut Json = get(layout, c"titleBlock".as_ptr().cast_mut());
-    let right: bool = ((b).right > 0.0f64);
-    let saved: i32 = SaveDC(dc);
-    if (saved == 0) {
-        return;
-    }
-    let main_pen: *mut c_void = CreatePen(
-        0,
-        dots(
-            ((if (fmax((b).w, (b).h) >= 22.0f64) {
-                0.7f64
-            } else {
-                0.5f64
-            }) / 25.4f64),
-        ),
-        (((((0u8) as i32) | ((((0u8) as u16) as i32) << 8)) as u32) | (((0u8) as u32) << 16)),
-    );
-    let divider: *mut c_void = CreatePen(
-        0,
-        dots((0.5f64 / 25.4f64)),
-        (((((0u8) as i32) | ((((0u8) as u16) as i32) << 8)) as u32) | (((0u8) as u32) << 16)),
-    );
-    SelectObject(dc, main_pen);
-    SetTextAlign(dc, ((0 | 0) as u32));
-    if option(d, c"border".as_ptr().cast_mut(), true) {
-        border(
-            dc,
-            box_(
-                (b).m,
-                (b).m,
-                ((b).w - (2.0f64 * (b).m)),
-                ((b).h - (2.0f64 * (b).m)),
-            ),
-        );
-    }
-    if (((right as i32) != 0) || ((b).bottom != 0.0)) {
-        let mut x: f64 = (if ((right as i32) != 0) {
-            (((b).w - (b).m) - (b).right)
+impl TitleGrid {
+    fn new(b: PaperFrame) -> Option<Self> {
+        let right = b.right > 0.;
+        if !right && b.bottom == 0. {
+            return None;
+        }
+        let (mut x, mut y, width, height, mut scale) = if right {
+            (
+                b.w - b.m - b.right,
+                b.m,
+                b.right,
+                b.h - 2. * b.m,
+                b.right / 3.25,
+            )
         } else {
-            (b).m
-        });
-        let mut y: f64 = (if ((right as i32) != 0) {
-            (b).m
-        } else {
-            (((b).h - (b).m) - (b).bottom)
-        });
-        let width: f64 = (if ((right as i32) != 0) {
-            (b).right
-        } else {
-            ((b).w - (2.0f64 * (b).m))
-        });
-        let height: f64 = (if ((right as i32) != 0) {
-            ((b).h - (2.0f64 * (b).m))
-        } else {
-            (b).bottom
-        });
-        let mut k: f64 = (if ((right as i32) != 0) {
-            ((b).right / 3.25f64)
-        } else {
-            ((b).bottom / 1.2f64)
-        });
-        let mut pad: f64 = (((if ((right as i32) != 0) {
-            0.12f64
-        } else {
-            0.08f64
-        }) * k)
-            + 0.02f64);
-        let mut measures: [f64; 6] = [0.2f64, 0.27f64, 0.18f64, 0.11f64, 0.15f64, 0.09f64];
-        let mut sizes: [f64; 6] = [
-            (1.05f64 * k),
-            (1.6f64 * k),
-            (height - (5.35f64 * k)),
-            (0.55f64 * k),
-            (0.9f64 * k),
-            (1.25f64 * k),
+            (
+                b.m,
+                b.h - b.m - b.bottom,
+                b.w - 2. * b.m,
+                b.bottom,
+                b.bottom / 1.2,
+            )
+        };
+        let mut notes = height - 5.35 * scale;
+        if right && notes < 0.25 {
+            notes = 0.25;
+            scale = (height - notes) / 5.35;
+        }
+        let pad = if right { 0.12 } else { 0.08 } * scale + 0.02;
+        let fractions = [0.2, 0.27, 0.18, 0.11, 0.15, 0.09];
+        let heights = [
+            1.05 * scale,
+            1.6 * scale,
+            notes,
+            0.55 * scale,
+            0.9 * scale,
+            1.25 * scale,
         ];
-        if (((right as i32) != 0) && ((*((&raw mut sizes) as *mut f64).offset(2isize)) < 0.25f64)) {
-            k = ((height - 0.25f64) / 5.35f64);
-            (*((&raw mut sizes) as *mut f64).offset(0isize)) = (1.05f64 * k);
-            (*((&raw mut sizes) as *mut f64).offset(1isize)) = (1.6f64 * k);
-            (*((&raw mut sizes) as *mut f64).offset(2isize)) = 0.25f64;
-            (*((&raw mut sizes) as *mut f64).offset(3isize)) = (0.55f64 * k);
-            (*((&raw mut sizes) as *mut f64).offset(4isize)) = (0.9f64 * k);
-            (*((&raw mut sizes) as *mut f64).offset(5isize)) = (1.25f64 * k);
-            pad = ((0.12f64 * k) + 0.02f64);
-        }
-        let mut cells: [TitleCell; 6] = [TitleCell::default(); 6];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[TitleCell; 6]>() / size_of::<TitleCell>()) as i32)) {
-                {
-                    let w0: f64 = (if ((right as i32) != 0) {
-                        width
-                    } else {
-                        (width * (*((&raw mut measures) as *mut f64).offset(i as isize)))
-                    });
-                    let h0: f64 = (if ((right as i32) != 0) {
-                        (*((&raw mut sizes) as *mut f64).offset(i as isize))
-                    } else {
-                        height
-                    });
-                    (*((&raw mut cells) as *mut TitleCell).offset(i as isize)) = TitleCell {
-                        x: x,
-                        y: y,
-                        w: w0,
-                        h: h0,
-                        pad: pad,
-                        scale: k,
-                    };
-                    SelectObject(
-                        dc,
-                        (if ((i == 0) || (i == 5)) {
-                            divider
-                        } else {
-                            GetStockObject(7)
-                        }),
-                    );
-                    if right {
-                        if (i == 0) {
-                            title_rule(dc, x, y, x, (y + height));
-                        } else {
-                            title_rule(dc, x, y, (x + width), y);
-                        }
-                        y += h0;
-                    } else {
-                        if (i == 0) {
-                            title_rule(dc, x, y, (x + width), y);
-                        } else {
-                            title_rule(dc, x, y, x, (y + h0));
-                        }
-                        x += w0;
-                    }
-                }
-                i += 1;
-            }
-        }
-        SelectObject(dc, GetStockObject(7));
-        let designer: *mut i8 = text(tb, c"designer".as_ptr().cast_mut());
-        let company: *mut i8 = text(tb, c"company".as_ptr().cast_mut());
-        let client: *mut i8 = text(tb, c"client".as_ptr().cast_mut());
-        let mut c: TitleCell = (*((&raw mut cells) as *mut TitleCell).offset(0isize));
-        let mut top: f64 = title_caption(dc, c, c"Designed by".as_ptr().cast_mut());
-        top += title_value(
-            dc,
-            c,
-            top,
-            (if (((*company) as i32) != 0) {
-                company
+        let cells = std::array::from_fn(|i| {
+            let (w, h) = if right {
+                (width, heights[i])
             } else {
+                (width * fractions[i], height)
+            };
+            let cell = TitleCell {
+                x,
+                y,
+                w,
+                h,
+                pad,
+                scale,
+            };
+            if right {
+                y += h
+            } else {
+                x += w
+            }
+            cell
+        });
+        Some(Self {
+            right,
+            cells,
+            width,
+            height,
+        })
+    }
+
+    fn rule(&self, i: usize, cell: TitleCell) -> (V, V) {
+        let start = v(cell.x, cell.y);
+        let end = if self.right == (i == 0) {
+            v(cell.x, cell.y + self.height)
+        } else {
+            v(cell.x + self.width, cell.y)
+        };
+        (start, end)
+    }
+
+    fn labels(&self, canvas: &mut SavedDc, layout: PlanRef<'_>, page: PlanRef<'_>) {
+        let title = layout.field(c"titleBlock");
+        let [by, project, notes, mut date, sheet, number] = self.cells;
+        let right = self.right;
+        let company = title.text(c"company");
+        let designer = title.text(c"designer");
+        let client = title.text(c"client");
+        let minor = if right { 7.5 } else { 7. };
+        let body = if right { 8. } else { 7. };
+        let mut top = by.caption(canvas, c"Designed by");
+        top += by.value(
+            canvas,
+            top,
+            if company.is_empty() {
                 designer
-            }),
-            ((if ((right as i32) != 0) { 11 } else { 10 }) as f64),
+            } else {
+                company
+            },
+            if right { 11. } else { 10. },
             TITLE_BOLD,
             2,
         );
-        if ((*company) != 0) {
-            top += title_value(
-                dc,
-                c,
-                top,
-                designer,
-                (if ((right as i32) != 0) {
-                    7.5f64
-                } else {
-                    7.0f64
-                }),
-                0,
-                1,
-            );
+        if !company.is_empty() {
+            top += by.value(canvas, top, designer, minor, 0, 1);
         }
-        title_value(
-            dc,
-            c,
+        by.value(canvas, top, title.text(c"phone"), minor, 0, 1);
+
+        let max = if right { 2 } else { 1 };
+        let mut top = project.caption(canvas, c"Project");
+        top += project.value(
+            canvas,
             top,
-            text(tb, c"phone".as_ptr().cast_mut()),
-            (if ((right as i32) != 0) {
-                7.5f64
-            } else {
-                7.0f64
-            }),
-            0,
-            1,
-        );
-        c = (*((&raw mut cells) as *mut TitleCell).offset(1isize));
-        top = title_caption(dc, c, c"Project".as_ptr().cast_mut());
-        top += title_value(
-            dc,
-            c,
-            top,
-            text(tb, c"project".as_ptr().cast_mut()),
-            ((if ((right as i32) != 0) { 13 } else { 12 }) as f64),
+            title.text(c"project"),
+            if right { 13. } else { 12. },
             TITLE_BOLD,
-            (if ((right as i32) != 0) { 2 } else { 1 }),
+            max,
         );
-        top += title_value(
-            dc,
-            c,
-            top,
-            text(tb, c"address".as_ptr().cast_mut()),
-            ((if ((right as i32) != 0) { 8 } else { 7 }) as f64),
-            0,
-            (if ((right as i32) != 0) { 3 } else { 2 }),
-        );
-        if ((*client) != 0) {
-            let mut buf: [i8; 4096] = [0; 4096];
-            format_utf8!(
-                ((&raw mut buf) as *mut i8),
-                size_of::<[i8; 4096]>(),
-                c"Client: %.4080s".as_ptr().cast_mut(),
-                client
-            );
-            title_value(
-                dc,
-                c,
+        top += project.value(canvas, top, title.text(c"address"), body, 0, max + 1);
+        if !client.is_empty() {
+            project.value(
+                canvas,
                 top,
-                ((&raw mut buf) as *mut i8),
-                ((if ((right as i32) != 0) { 8 } else { 7 }) as f64),
+                &title_label(b"Client: ", client, 4080),
+                body,
                 0,
-                (if ((right as i32) != 0) { 2 } else { 1 }),
+                max,
             );
         }
-        c = (*((&raw mut cells) as *mut TitleCell).offset(2isize));
-        top = title_caption(dc, c, c"Notes".as_ptr().cast_mut());
-        title_value(
-            dc,
-            c,
+        let top = notes.caption(canvas, c"Notes");
+        notes.value(
+            canvas,
             top,
-            text(tb, c"notes".as_ptr().cast_mut()),
-            (if ((right as i32) != 0) {
-                7.0f64
-            } else {
-                6.5f64
-            }),
+            title.text(c"notes"),
+            if right { 7. } else { 6.5 },
             0,
             512,
         );
-        c = (*((&raw mut cells) as *mut TitleCell).offset(3isize));
+
         if right {
-            (c).w *= 0.5f64;
-            title_rule(dc, ((c).x + (c).w), (c).y, ((c).x + (c).w), ((c).y + (c).h));
+            date.w *= 0.5
         } else {
-            (c).h *= 0.5f64;
-            title_rule(dc, (c).x, ((c).y + (c).h), ((c).x + (c).w), ((c).y + (c).h));
+            date.h *= 0.5
         }
-        let mut buf = sheet_words(c"%date%", PlanRef::from_raw(layout), PlanRef::from_raw(s));
-        {
-            let mut i: i32 = 0;
-            while (i < 2) {
-                {
-                    top = title_caption(
-                        dc,
-                        c,
-                        (if (i != 0) {
-                            c"Revision".as_ptr().cast_mut()
-                        } else {
-                            c"Date".as_ptr().cast_mut()
-                        }),
-                    );
-                    title_value(
-                        dc,
-                        c,
-                        fmax(top, (((c).h - pad) - (0.14f64 * k))),
-                        (if (i != 0) {
-                            text(tb, c"revision".as_ptr().cast_mut())
-                        } else {
-                            ((&raw mut buf) as *mut i8)
-                        }),
-                        (if ((right as i32) != 0) {
-                            8.5f64
-                        } else {
-                            8.0f64
-                        }),
-                        0,
-                        1,
-                    );
-                    if right {
-                        (c).x += (c).w;
-                    } else {
-                        (c).y += (c).h;
-                    }
-                }
-                i += 1;
+        let when = sheet_words(c"%date%", layout, page);
+        for (label, value) in [
+            (c"Date", fixed_cstr(&when)),
+            (c"Revision", title.text(c"revision")),
+        ] {
+            let top = date.caption(canvas, label);
+            date.value(
+                canvas,
+                fmax(top, date.h - date.pad - 0.14 * date.scale),
+                value,
+                if right { 8.5 } else { 8. },
+                0,
+                1,
+            );
+            if right {
+                date.x += date.w
+            } else {
+                date.y += date.h
             }
         }
-        c = (*((&raw mut cells) as *mut TitleCell).offset(4isize));
-        top = title_caption(dc, c, c"Sheet title".as_ptr().cast_mut());
-        title_value(
-            dc,
-            c,
+
+        let top = sheet.caption(canvas, c"Sheet title");
+        sheet.value(
+            canvas,
             top,
-            text(s, c"name".as_ptr().cast_mut()),
-            (if ((right as i32) != 0) {
-                11.5f64
-            } else {
-                10.0f64
-            }),
-            (TITLE_BOLD | TITLE_UPPER),
+            page.text(c"name"),
+            if right { 11.5 } else { 10. },
+            TITLE_BOLD | TITLE_UPPER,
             2,
         );
-        buf = sheet_words(c"%scale%", PlanRef::from_raw(layout), PlanRef::from_raw(s));
-        if ((*((&raw mut buf) as *mut i8)) != 0) {
-            let mut line0: [i8; 128] = [0; 128];
-            format_utf8!(
-                ((&raw mut line0) as *mut i8),
-                size_of::<[i8; 128]>(),
-                c"SCALE: %.115s".as_ptr().cast_mut(),
-                ((&raw mut buf) as *mut i8)
-            );
-            title_value(
-                dc,
-                c,
-                (((c).h - pad) - (0.125f64 * k)),
-                ((&raw mut line0) as *mut i8),
-                (if ((right as i32) != 0) {
-                    7.5f64
-                } else {
-                    7.0f64
-                }),
+        let scale = sheet_scale(page.field(c"items"));
+        if !scale.is_empty() {
+            sheet.value(
+                canvas,
+                sheet.h - sheet.pad - 0.125 * sheet.scale,
+                &title_label(b"SCALE: ", &scale, 115),
+                minor,
                 TITLE_MUTED,
                 1,
             );
         }
-        c = (*((&raw mut cells) as *mut TitleCell).offset(5isize));
-        top = title_caption(dc, c, c"Sheet".as_ptr().cast_mut());
-        title_value(
-            dc,
-            c,
+        let top = number.caption(canvas, c"Sheet");
+        number.value(
+            canvas,
             top,
-            text(s, c"number".as_ptr().cast_mut()),
-            ((if ((right as i32) != 0) { 34 } else { 26 }) as f64),
-            (TITLE_BOLD | TITLE_CENTER),
+            page.text(c"number"),
+            if right { 34. } else { 26. },
+            TITLE_BOLD | TITLE_CENTER,
             1,
         );
-        buf = sheet_words(
-            c"%page% OF %numpages%",
-            PlanRef::from_raw(layout),
-            PlanRef::from_raw(s),
-        );
-        title_value(
-            dc,
-            c,
-            (((c).h - pad) - (0.14f64 * k)),
-            ((&raw mut buf) as *mut i8),
-            ((if ((right as i32) != 0) { 8 } else { 7 }) as f64),
-            ((TITLE_BOLD | TITLE_CENTER) | TITLE_MUTED),
+        let index = sheet_words(c"%page% OF %numpages%", layout, page);
+        number.value(
+            canvas,
+            number.h - number.pad - 0.14 * number.scale,
+            fixed_cstr(&index),
+            body,
+            TITLE_BOLD | TITLE_CENTER | TITLE_MUTED,
             1,
         );
     }
-    RestoreDC(dc, saved);
-    DeleteObject(main_pen);
-    DeleteObject(divider);
+}
+
+/// # Safety
+/// Borrow a live editor DC for the whole draw. The saved selection must
+/// drop before either pen can be deleted.
+unsafe fn title_block(dc: *mut c_void, layout: PlanRef<'_>, page: PlanRef<'_>, b: PaperFrame) {
+    let width = if fmax(b.w, b.h) >= 22. { 0.7 } else { 0.5 };
+    let Some(outer) = DrawingObject::solid_pen(dots(width / 25.4), 0) else {
+        return;
+    };
+    let Some(divider) = DrawingObject::solid_pen(dots(0.5 / 25.4), 0) else {
+        return;
+    };
+    let Some(mut saved) = (unsafe { SavedDc::save(dc) }) else {
+        return;
+    };
+    // SAFETY: both pens outlive this saved level. Stock pens are borrowed.
+    unsafe {
+        SelectObject(dc, outer.raw());
+        SetTextAlign(dc, 0);
+        if layout.field(c"defaults").option(c"border", true) {
+            border(dc, box_(b.m, b.m, b.w - 2. * b.m, b.h - 2. * b.m));
+        }
+    }
+    let Some(grid) = TitleGrid::new(b) else {
+        return;
+    };
+    for (i, &cell) in grid.cells.iter().enumerate() {
+        let (a, z) = grid.rule(i, cell);
+        unsafe {
+            SelectObject(
+                dc,
+                if matches!(i, 0 | 5) {
+                    divider.raw()
+                } else {
+                    GetStockObject(7)
+                },
+            );
+            line(dc, dots(a.x), dots(a.y), dots(z.x), dots(z.y));
+        }
+    }
+    let c = grid.cells[3];
+    let end = v(c.x + c.w, c.y + c.h);
+    let (a, z) = if grid.right {
+        let mid = c.x + c.w * 0.5;
+        (v(mid, c.y), v(mid, end.y))
+    } else {
+        let mid = c.y + c.h * 0.5;
+        (v(c.x, mid), v(end.x, mid))
+    };
+    unsafe {
+        SelectObject(dc, GetStockObject(7));
+        line(dc, dots(a.x), dots(a.y), dots(z.x), dots(z.y));
+    }
+    grid.labels(&mut saved, layout, page);
+}
+
+#[test]
+fn paper_word_wrap_handles_spaces_pairs_line_endings_and_the_last_empty_row() {
+    let mut style = SheetText {
+        w: 100.,
+        size: 1.,
+        ..Default::default()
+    };
+    let mut rows = Vec::new();
+    let words: Vec<_> = "  a   b\t c\r\n\r\n  \nlast\r".encode_utf16().collect();
+    style.lines(&words, |_, text| {
+        rows.push(String::from_utf16(text).unwrap())
+    });
+    assert_eq!(rows, ["a b\t c", "", "", "last", ""]);
+    style.w = 0.01;
+    rows.clear();
+    let words: Vec<_> = "A🌆B".encode_utf16().collect();
+    style.lines(&words, |_, text| {
+        rows.push(String::from_utf16(text).unwrap())
+    });
+    assert_eq!(rows, ["A", "🌆", "B"]);
+    style.limit = Some(2);
+    assert_eq!(style.lines(&words, |_, _| {}), 2);
+    assert_eq!(
+        paper_characters(&[0xd800, 0xd800, 0xdc00, 0xdc00])
+            .map(|s| s.len())
+            .collect::<Vec<_>>(),
+        [1, 2, 1]
+    );
+}
+
+#[test]
+fn title_grids_align_all_six_cells_and_keep_the_minimum_notes_area() {
+    for right in [true, false] {
+        let frame = PaperFrame {
+            w: 11.,
+            h: 6.,
+            m: 0.5,
+            right: if right { 3.25 } else { 0. },
+            bottom: if right { 0. } else { 1.2 },
+            pad: 0.2,
+        };
+        let grid = TitleGrid::new(frame).unwrap();
+        let end = grid.cells[5];
+        assert!((end.x + end.w - 10.5).abs() < 1e-9);
+        assert!((end.y + end.h - 5.5).abs() < 1e-9);
+        if right {
+            assert_eq!(grid.cells[2].h, 0.25)
+        }
+    }
+    assert!(TitleGrid::new(PaperFrame {
+        w: 11.,
+        h: 8.5,
+        m: 0.5,
+        pad: 0.2,
+        right: 0.,
+        bottom: 0.
+    })
+    .is_none());
+    assert_eq!(
+        title_label(b"Client: ", c"José", 4).as_c_str(),
+        c"Client: Jos"
+    );
 }
 
 /* Share the plan renderer. All viewport overrides are local to this draw, including the saved layer set. */
@@ -1105,7 +980,7 @@ unsafe fn viewport(dc: *mut c_void, item: PlanRef<'_>, r: tagRECT) -> bool {
             *dest = *byte as i8;
         }
         unsafe {
-            label(
+            sheet_label(
                 dc,
                 tagRECT {
                     left: r.left,
@@ -1113,10 +988,7 @@ unsafe fn viewport(dc: *mut c_void, item: PlanRef<'_>, r: tagRECT) -> bool {
                     right: r.right,
                     bottom: r.bottom.saturating_add(40),
                 },
-                title.as_mut_ptr(),
-                12.,
-                true,
-                1,
+                fixed_cstr(&title),
             )
         };
     }
@@ -1667,7 +1539,7 @@ unsafe fn draw_item(
             ) {
                 *dest = *byte as i8;
             }
-            label(
+            sheet_label(
                 dc,
                 tagRECT {
                     left: (r).left,
@@ -1675,10 +1547,7 @@ unsafe fn draw_item(
                     right: (r).right,
                     bottom: ((r).bottom + 40),
                 },
-                ((&raw mut title) as *mut i8),
-                12.0f64,
-                true,
-                1,
+                fixed_cstr(&title),
             );
         }
         return true;
@@ -1755,7 +1624,12 @@ unsafe fn draw_item(
     SetTextColor(dc, c);
     let mut ok: bool = true;
     if (strcmp(k, c"text".as_ptr().cast_mut()) == 0) {
-        sheet_text(dc, layout, s, o);
+        draw_sheet_note(
+            dc,
+            PlanRef::from_raw(layout),
+            PlanRef::from_raw(s),
+            PlanRef::from_raw(o),
+        );
     } else if (strcmp(k, c"callout".as_ptr().cast_mut()) == 0) {
         detail_symbol(dc, layout, s, o, r);
     } else if (strcmp(k, c"dim".as_ptr().cast_mut()) == 0) {
@@ -1847,7 +1721,7 @@ unsafe fn compose_page(
     SetViewportOrgEx(dc, (area).left, (area).top, null_mut::<tagPOINT>());
     SetBkMode(dc, 1);
     SelectObject(dc, GetStockObject(5));
-    title_block(dc, layout, s, b);
+    title_block(dc, PlanRef::from_raw(layout), PlanRef::from_raw(s), b);
     let mut ok: bool = true;
     {
         let mut layer: i32 = (if ((flag(s, c"noMaster".as_ptr().cast_mut()) as i32) != 0) {
@@ -1871,14 +1745,7 @@ unsafe fn compose_page(
                                 ok = false;
                                 let r: tagRECT = item_box(o);
                                 border(dc, r);
-                                label(
-                                    dc,
-                                    r,
-                                    c"Unavailable view or item".as_ptr().cast_mut(),
-                                    12.0f64,
-                                    true,
-                                    1,
-                                );
+                                sheet_label(dc, r, c"Unavailable view or item");
                             }
                         }
                         i += 1;
