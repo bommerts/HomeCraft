@@ -265,7 +265,7 @@ pub extern "C" fn survey_leg(bearing: f64, distance: f64, north: f64) -> V {
     return mul(v(sin(r), -cos(r)), distance);
 }
 
-fn bearing_text(d: V, north: f64) -> String {
+pub(crate) fn bearing_text(d: V, north: f64) -> String {
     let heading = atan2(d.x, -d.y) * 180.0 / 3.141592653589793 - north;
     let deg = positive_degrees((positive_degrees(heading) * 3600.0).round() / 3600.0);
     let north = deg <= 90.0 || deg >= 270.0;
@@ -1386,7 +1386,7 @@ pub unsafe extern "C" fn parcel_area(out: *mut i8, area: f64, u: i32) {
     }
 }
 
-fn parcel_units(metric: bool) -> (f64, &'static str) {
+pub(crate) fn parcel_units(metric: bool) -> (f64, &'static str) {
     if metric {
         (0.0254, "m")
     } else {

@@ -769,7 +769,7 @@ pub extern "C" fn site_spline(cmd: i32) -> bool {
         || cmd == SITE_CURB_CURVE;
 }
 
-fn site_shape_points(cmd: i32, a: V, b: V, metric: bool, zoom: f64) -> json::Owned {
+pub(crate) fn site_shape_points(cmd: i32, a: V, b: V, metric: bool, zoom: f64) -> json::Owned {
     let kidney = matches!(cmd, SITE_KIDNEY | SITE_BED_KIDNEY | SITE_POND_KIDNEY);
     let size = match cmd {
         SITE_ELEVATION if metric => 600. / 25.4,
@@ -1740,7 +1740,7 @@ pub unsafe extern "C" fn site_key(key: i32) -> bool {
     true
 }
 
-fn preview_outline(
+pub(crate) fn preview_outline(
     plan: PlanRef<'_>,
     library: PlanRef<'_>,
     pts: PlanRef<'_>,

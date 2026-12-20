@@ -237,7 +237,7 @@ fn color_field(item: PlanRef<'_>, key: &CStr, fallback: u32) -> u32 {
     parse_color(item.text(key).to_bytes(), true).unwrap_or(fallback)
 }
 
-fn base_color(item: PlanRef<'_>, fallback: u32) -> u32 {
+pub(crate) fn base_color(item: PlanRef<'_>, fallback: u32) -> u32 {
     let color = color_field(item, c"color", fallback);
     if item.text(c"texture").is_empty() {
         color
