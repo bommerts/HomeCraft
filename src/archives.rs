@@ -1554,6 +1554,12 @@ pub unsafe extern "C" fn recovery_update(now: u64, blur: bool) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn recovery_dialog(mut startup: bool) -> bool {
+    let Some(action) = FileAction::begin() else {
+        return false;
+    };
+    let Some(before) = (unsafe { FileMark::capture() }) else {
+        return false;
+    };
     const YES: i32 = 6;
     const NO: i32 = 7;
     loop {
@@ -1575,6 +1581,9 @@ pub unsafe extern "C" fn recovery_dialog(mut startup: bool) -> bool {
         )
         .show(null_mut());
         std::mem::drop(rows);
+        if !unsafe { before.current() } {
+            return false;
+        }
         let Some(copy) = usize::try_from(n).ok().and_then(|n| found.get(n)) else {
             return false;
         };
@@ -1596,8 +1605,14 @@ pub unsafe extern "C" fn recovery_dialog(mut startup: bool) -> bool {
         } else {
             YES
         };
+        if !unsafe { before.current() } {
+            return false;
+        }
         if answer == YES {
-            let restored = install_plan(read_plan(copy.path.as_ptr()), wide_ptr!(""), true);
+            // Hold the recovery file claim while the current plan's save
+            // prompt runs. Transfer it only after installing the copy.
+            let drawing = read_json_file(copy.path.units());
+            let restored = unsafe { action.install(drawing, &DrawingPath::default(), true) };
             if restored && copy.owned {
                 *lock(&LIVE) = guard;
                 set_recovery_path(copy.path.units());
@@ -1616,6 +1631,7 @@ pub unsafe extern "C" fn recovery_dialog(mut startup: bool) -> bool {
             wide_ptr!("Recover Auto Save"),
             (48 | 4) | 256,
         ) == YES
+            && unsafe { before.current() }
             && !delete_file(&copy.path)
         {
             notice(wide_ptr!("Windows could not remove the recovery copy."));

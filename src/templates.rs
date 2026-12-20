@@ -1154,13 +1154,18 @@ pub unsafe extern "C" fn sample_plan() -> *mut Json {
         .map_or(null_mut(), json::Owned::into_raw)
 }
 
+pub enum DrawingSource {
+    Default,
+    Sample,
+    Template(i32),
+}
+
+/// Build a drawing without borrowing any profile data across a save prompt.
 /// # Safety
-/// The editor owns readable template and preference trees. The caller
-/// assumes ownership of the resulting new drawing.
-#[no_mangle]
-pub unsafe extern "C" fn default_plan() -> *mut Json {
+/// The editor owns the catalog, templates and preferences for this read.
+pub(crate) unsafe fn drawing_from(source: DrawingSource) -> Option<json::Owned> {
     if !editor_available() {
-        return null_mut();
+        return None;
     }
     let (library, profile, prefs) = unsafe {
         (
@@ -1169,13 +1174,24 @@ pub unsafe extern "C" fn default_plan() -> *mut Json {
             PlanRef::from_raw(app().prefs.get()),
         )
     };
-    let chosen = chosen_template(library, profile, prefs, wants_metric(prefs));
+    let chosen = match source {
+        DrawingSource::Sample => return sample_drawing(library),
+        DrawingSource::Default => chosen_template(library, profile, prefs, wants_metric(prefs)),
+        DrawingSource::Template(i) => library.field(c"templates").at(i),
+    };
     open_template(
         chosen,
         profile,
         prefs.field(c"templates").option(c"useMyDefaults", true),
     )
-    .map_or(null_mut(), json::Owned::into_raw)
+}
+
+/// # Safety
+/// The editor owns readable template and preference trees. The caller
+/// assumes ownership of the resulting new drawing.
+#[no_mangle]
+pub unsafe extern "C" fn default_plan() -> *mut Json {
+    unsafe { drawing_from(DrawingSource::Default) }.map_or(null_mut(), json::Owned::into_raw)
 }
 
 fn write_defaults(mut target: PlanEdit<'_>, source: PlanRef<'_>, saved: &CStr) {
@@ -3239,8 +3255,7 @@ unsafe fn templates() {
     let Some(selected) = dialog.result else {
         return;
     };
-    // install_plan consumes the detached drawing on success or cancellation.
-    if unsafe { install_plan(selected.plan.into_raw(), wide_ptr!(""), false) } {
+    if unsafe { install_drawing(Some(selected.plan), &DrawingPath::default(), false) } {
         if let Some(choice) = selected.default {
             unsafe { choice.save() };
         }
@@ -3267,7 +3282,7 @@ pub unsafe extern "C" fn template_command(cmd: i32) {
                     .field(c"items")
                     .at(edit.index);
                 if let Some(data) = open_template(entry, PlanRef::empty(), false) {
-                    unsafe { install_plan(data.into_raw(), wide_ptr!(""), false) };
+                    unsafe { install_drawing(Some(data), &DrawingPath::default(), false) };
                 }
             }
         }

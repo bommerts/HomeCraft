@@ -914,6 +914,320 @@ pub unsafe fn prepare_to_close_drawing() -> bool {
     FileAction::begin().is_some_and(|action| unsafe { action.proceed() })
 }
 
+fn first_plan_level(drawing: PlanRef<'_>) -> i32 {
+    drawing
+        .field(c"levels")
+        .children()
+        .position(|row| row.is(c"kind", c"floor"))
+        .and_then(|i| i32::try_from(i).ok())
+        .unwrap_or(0)
+}
+
+/// # Safety
+/// The starting desktop owns an initialized catalog and an empty document.
+pub unsafe fn initial_drawing() -> bool {
+    if !on_editor_thread() || app().lib.get().data.is_null() || app().lib.get().models.is_null() {
+        return false;
+    }
+    let load = |drawing| unsafe { load_drawing(app().doc.as_ptr(), drawing) };
+    let preferred = unsafe { drawing_from(DrawingSource::Default) };
+    if !preferred.is_some_and(load) {
+        // Fall back to the unmodified built-in drawing, as at first start.
+        let blank = unsafe { PlanRef::from_raw(app().lib.get().data) }
+            .field(c"templates")
+            .at(0)
+            .field(c"plan")
+            .duplicate();
+        if !blank.is_some_and(load) {
+            return false;
+        }
+    }
+    unsafe { preferences_apply() };
+    app().recovery_revision.set(u64::MAX);
+    app()
+        .level
+        .set(first_plan_level(unsafe { PlanRef::from_raw(plan()) }));
+    true
+}
+
+impl FileAction {
+    /// # Safety
+    /// The editor owns a complete desktop, document and drawing caches.
+    /// A detached replacement is consumed on success, rejection or cancel.
+    unsafe fn replace(
+        &self,
+        drawing: Option<json::Owned>,
+        path: &DrawingPath,
+        recovered: bool,
+    ) -> bool {
+        let Some(drawing) = drawing else {
+            unsafe {
+                notice(wide_ptr!(
+                    "Could not read this plan. Check the file format and the 32 MB size limit."
+                ))
+            };
+            return false;
+        };
+        let converted = !path.is_empty() && drawing.view().num(c"version") == 1.;
+        let previous = app().doc.get().instance;
+        // SAFETY: release interactive tools before the old plan goes away.
+        unsafe {
+            recording_finish();
+            cancel_drag();
+        }
+        if app().doc.get().instance != previous {
+            return false;
+        }
+        if !unsafe { load_drawing(app().doc.as_ptr(), drawing) } {
+            unsafe {
+                notice(wide_ptr!(
+                    "This file is not a supported Open Architect plan."
+                ))
+            };
+            return false;
+        }
+        let installed = app().doc.get().instance;
+        // Invalidate identities before closing any old window. Its cleanup
+        // can ask about the selection or cached room graph synchronously.
+        unsafe {
+            select_one(null_mut());
+            free_faces(app().faces.as_ptr());
+            drop(app().cad_points.take());
+        }
+        app().picked_owner.set(null_mut());
+        app().reference_level.as_array_of_cells()[0].set(0);
+        app().zoom_count.set(0);
+        app().wheel_tick.set(0);
+        path.store(&app());
+        app()
+            .level
+            .set(first_plan_level(unsafe { PlanRef::from_raw(plan()) }));
+        if converted || recovered {
+            app().doc.update(|mut state| {
+                state.saved = u64::MAX;
+                state
+            });
+        }
+
+        // SAFETY: UI services own their resources and can release them only
+        // on this thread. No drawing borrows survive any of these calls.
+        unsafe { views_init() };
+        if app().doc.get().instance != installed {
+            return false;
+        }
+        reset_sheet_selection();
+        clear_plan_pictures();
+        unsafe {
+            clear_camera();
+            render_reset();
+        }
+        dispose_plots();
+        unsafe {
+            recovery_close(true);
+            preferences_apply();
+        }
+        if !recovered && !path.is_empty() {
+            unsafe { remember_drawing(path) }
+        }
+        if app().doc.get().instance != installed {
+            return false;
+        }
+        unsafe {
+            refresh();
+            show_view(PLAN_VIEW);
+            set_tool(SELECT_TOOL);
+        }
+        if app().doc.get().instance != installed {
+            return false;
+        }
+        reset_tool_history();
+        unsafe {
+            fit_plan();
+            redraw();
+        }
+        if converted {
+            unsafe {
+                SetWindowTextW(
+                    app().status.get(),
+                    wide_ptr!("Converted an older plan. Save to keep it in the current format."),
+                )
+            };
+        }
+        app().doc.get().instance == installed
+    }
+
+    /// # Safety
+    /// Own the active desktop and a detached input on the editor thread.
+    pub(crate) unsafe fn install(
+        &self,
+        drawing: Option<json::Owned>,
+        path: &DrawingPath,
+        recovered: bool,
+    ) -> bool {
+        if drawing.is_some() && !unsafe { self.proceed() } {
+            return false;
+        }
+        unsafe { self.replace(drawing, path, recovered) }
+    }
+}
+
+/// # Safety
+/// Called with a live desktop on the editor thread.
+pub(crate) unsafe fn install_drawing(
+    drawing: Option<json::Owned>,
+    path: &DrawingPath,
+    recovered: bool,
+) -> bool {
+    FileAction::begin().is_some_and(|action| unsafe { action.install(drawing, path, recovered) })
+}
+
+/// # Safety
+/// The caller transfers a detached drawing and lends a terminated path.
+/// The input is consumed even if the path is invalid or a dialog is canceled.
+pub unsafe fn receive_drawing(root: *mut Json, path: *const u16, recovered: bool) -> bool {
+    if on_editor_thread() && !root.is_null() && root == app().doc.get().plan {
+        return false;
+    }
+    let drawing = unsafe { json::Owned::take_root(root) };
+    let Some(path) = (unsafe { DrawingPath::from_native(path) }) else {
+        return false;
+    };
+    unsafe { install_drawing(drawing, &path, recovered) }
+}
+
+/// # Safety
+/// The editor owns the live desktop, catalog, profiles and current drawing.
+pub unsafe fn start_drawing(source: DrawingSource) -> bool {
+    let Some(action) = FileAction::begin() else {
+        return false;
+    };
+    let drawing = unsafe { drawing_from(source) };
+    unsafe { action.install(drawing, &DrawingPath::default(), false) }
+}
+
+impl FileAction {
+    /// # Safety
+    /// The editor and its in-process import dialogs must be initialized.
+    unsafe fn import_building(&self, path: &DrawingPath) -> bool {
+        let Some(mark) = (unsafe { FileMark::capture() }) else {
+            return false;
+        };
+        let mut summary = [0; 2048];
+        let chief = path.has_extension(".plan");
+        let incoming = if chief {
+            unsafe { import_chief(path.units(), &mut summary) }
+        } else {
+            let _cursor = WaitCursor::enter();
+            // SAFETY: the library is live during decoding. The reader owns
+            // its plan and all geometry before the cursor is restored.
+            let library = unsafe { PlanRef::from_raw(scene_library().data) };
+            let mut skipped = 0;
+            import_ifc(library, path.units(), &mut skipped, Some(&mut summary))
+        };
+        if !unsafe { mark.current() } {
+            return false;
+        }
+        let Some(drawing) = incoming else {
+            let message = if chief {
+                summary.as_mut_ptr()
+            } else {
+                wide_ptr!("No supported building geometry found. Use an uncompressed IFC file up to 32 MB.")
+            };
+            unsafe { notice(message) };
+            return false;
+        };
+        let title = if chief {
+            wide_ptr!("Import Chief Architect Plan")
+        } else {
+            wide_ptr!("Import IFC Building")
+        };
+        // SAFETY: both UTF-16 strings are terminated and outlive the prompt.
+        let answer =
+            unsafe { native_prompt(app().main.get(), summary.as_mut_ptr(), title, 1 | 64) };
+        if answer != 1 || !unsafe { mark.current() } {
+            return false;
+        }
+        unsafe { self.install(Some(drawing), &DrawingPath::default(), true) }
+    }
+
+    /// # Safety
+    /// The editor owns the drawing, importer and any converter window.
+    unsafe fn import_cad(&self, path: &DrawingPath) -> bool {
+        let converter = if path.has_extension(".dwg") {
+            let Some(exe) = installed_converter() else {
+                unsafe {
+                    notice(wide_ptr!("DWG requires ODA File Converter. Install it in Program Files or import an ASCII DXF drawing."))
+                };
+                return false;
+            };
+            Some(exe)
+        } else {
+            None
+        };
+        let result = unsafe { import_drawing_file(path, converter.as_ref()) };
+        match result {
+            -1 => unsafe {
+                notice(wide_ptr!("Could not read the drawing. Check the file format and the 32 MiB size limit. DXF files must be text files with supported model-space geometry."))
+            },
+            -2 => unsafe {
+                notice(wide_ptr!("Nothing was imported. Check the selected layers, terrain perimeter, units and object count. For large surveys, try a grouped drawing or fewer layers."))
+            },
+            n if n > 0 => {
+                unsafe {
+                    changed(true);
+                    show_view(PLAN_VIEW);
+                    fit_plan();
+                }
+                return true;
+            }
+            _ => (),
+        }
+        false
+    }
+
+    /// # Safety
+    /// A desktop command owns this action and the current document.
+    unsafe fn open(&self, path: &DrawingPath) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        if path.has_extension(".plan") || path.has_extension(".ifc") {
+            return unsafe { self.import_building(path) };
+        }
+        if path.has_extension(".dwg") || path.has_extension(".dxf") {
+            return unsafe { self.import_cad(path) };
+        }
+        // Saving the current file may change the exact path being opened.
+        // Wait until that decision finishes before reading any bytes.
+        if !unsafe { self.proceed() } {
+            return false;
+        }
+        unsafe { self.replace(read_json_file(path.units()), path, false) }
+    }
+}
+
+/// # Safety
+/// Called by a live desktop on its registered thread. The path is owned
+/// independently of the editor and can safely name the current drawing.
+pub unsafe fn open_path(path: &DrawingPath) -> bool {
+    FileAction::begin().is_some_and(|action| unsafe { action.open(path) })
+}
+
+/// # Safety
+/// Called by the live desktop's open or import command.
+pub unsafe fn choose_and_open_drawing(command: i32) -> bool {
+    let Some(action) = FileAction::begin() else {
+        return false;
+    };
+    let Some(before) = (unsafe { FileMark::capture() }) else {
+        return false;
+    };
+    let Some(path) = (unsafe { choose_drawing(command, &DrawingPath::default()) }) else {
+        return false;
+    };
+    (unsafe { before.current() }) && unsafe { action.open(&path) }
+}
+
 // Stage beside the destination, keeping long names within component limits.
 // Never truncate an existing stage file, even after an earlier failed save.
 fn stage_path(full: &[u16], pid: u32) -> Option<Vec<u16>> {

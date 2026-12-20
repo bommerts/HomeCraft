@@ -343,6 +343,13 @@ static void save_commands(const wchar_t *dir) {
     Json *unchanged = read_plan(bad);
     CHECK(num(unchanged, "version") == 17);
     drop(unchanged);
+    before_file_answer = edit_during_save_prompt;
+    expect_file(false, L"house", bad);
+    command(OPEN_PLAN);
+    CHECK(!before_file_answer && !*app.path && app.doc.instance == original);
+    CHECK(is(plan(), "promptDraft", "pending"));
+    unset(plan(), "promptDraft");
+    CHECK(!install_plan(plan(), L"", false) && app.doc.instance == original);
     expect_prompt(L"Open Architect", L"Save changes", IDCANCEL);
     command(NEW_PLAN);
     CHECK(dirty(&app.doc) && is(plan(), "edits", "first"));
@@ -10138,6 +10145,14 @@ static void exchange_commands(const wchar_t *dir) {
     expect_prompt(L"Open Architect", L"valid Chief Architect", IDOK);
     command(CHIEF_OPEN);
     CHECK(is(plan(), "test", "unsaved") && dirty(&app.doc));
+    unsigned prior_instance = app.doc.instance;
+    before_prompt_answer = edit_during_save_prompt;
+    expect_file(false, L"plan", input);
+    expect_prompt(L"Import Chief Architect Plan", L"2 cabinets, 1 fixtures", IDOK);
+    command(CHIEF_OPEN);
+    CHECK(!before_prompt_answer && app.doc.instance == prior_instance);
+    CHECK(is(plan(), "promptDraft", "pending") && is(plan(), "test", "unsaved"));
+    unset(plan(), "promptDraft");
     for (int i = 0; i < 3; i++) {
         expect_file(false, L"plan", input);
         expect_prompt(L"Import Chief Architect Plan", L"2 cabinets, 1 fixtures", i ? IDOK : IDCANCEL);
@@ -10170,6 +10185,14 @@ static void exchange_commands(const wchar_t *dir) {
     command(IFC_FILE);
     CHECK(!dirty(&app.doc) && !option(get(app.prefs, "ifc"), "site", true));
     check_signature(ifc, "ISO-10303-21;");
+    prior_instance = app.doc.instance;
+    before_prompt_answer = edit_during_save_prompt;
+    expect_file(false, L"ifc", ifc);
+    expect_prompt(L"Import IFC Building", L"Oak Lane 日本", IDOK);
+    command(IFC_OPEN);
+    CHECK(!before_prompt_answer && app.doc.instance == prior_instance);
+    CHECK(is(plan(), "promptDraft", "pending") && !wcscmp(app.path, house));
+    unset(plan(), "promptDraft");
     for (int i = 0; i < 2; i++) {
         expect_file(false, L"ifc", ifc);
         expect_prompt(L"Import IFC Building", L"Oak Lane 日本", i ? IDOK : IDCANCEL);

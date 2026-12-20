@@ -2187,175 +2187,12 @@ unsafe fn restore_cam(o: *mut Json) {
     }
 }
 
-unsafe fn replace_plan(p: *mut Json, path: &DrawingPath, recovered: bool) -> bool {
-    if p.is_null() {
-        notice(wide_ptr!(
-            "Could not read this plan. Check the file format and the 32 MB size limit."
-        ));
-        return false;
-    }
-    let converted = !path.is_empty() && num(p, c"version".as_ptr().cast_mut()) == 1.0f64;
-    recording_finish();
-    cancel_drag();
-    if !load_doc(app().doc.as_ptr(), p) {
-        notice(wide_ptr!(
-            "This file is not a supported Open Architect plan."
-        ));
-        return false;
-    }
-    views_init();
-    app().reference_level.as_array_of_cells()[0].set(0 as i8);
-    reset_sheet_selection();
-    clear_plan_pictures();
-    clear_camera();
-    render_reset();
-    dispose_plots();
-    path.store(&app());
-    app().zoom_count.set(0);
-    app().wheel_tick.set(0u64);
-    drop(app().cad_points.get());
-    app().cad_points.set(null_mut::<Json>());
-    recovery_close(true);
-    preferences_apply();
-    if !recovered && !path.is_empty() {
-        remember_drawing(path);
-    }
-    if (converted as i32) != 0 || (recovered as i32) != 0 {
-        {
-            let value = 18446744073709551615u64;
-            app().doc.update(|mut state| {
-                state.saved = value;
-                state
-            });
-        };
-    }
-    select_one(null_mut::<Json>());
-    app().level.set(0);
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            if is(
-                at(levels, i),
-                c"kind".as_ptr().cast_mut(),
-                c"floor".as_ptr().cast_mut(),
-            ) {
-                app().level.set(i);
-                break 'cycle1;
-            }
-            i += 1;
-        }
-    }
-    refresh();
-    show_view(PLAN_VIEW);
-    set_tool(SELECT_TOOL);
-    reset_tool_history();
-    fit_plan();
-    redraw();
-    if converted {
-        SetWindowTextW(
-            app().status.get(),
-            wide_ptr!("Converted an older plan. Save to keep it in the current format."),
-        );
-    }
-    return true;
-}
-
+/// # Safety
+/// The host transfers a detached tree and lends a terminated name. The
+/// registered desktop thread owns the current document and UI services.
 #[no_mangle]
 pub unsafe extern "C" fn install_plan(p: *mut Json, path: *mut u16, recovered: bool) -> bool {
-    let Some(path) = DrawingPath::from_native(path) else {
-        drop(p);
-        return false;
-    };
-    install_drawing(p, &path, recovered)
-}
-
-unsafe fn install_drawing(p: *mut Json, path: &DrawingPath, recovered: bool) -> bool {
-    if !p.is_null() && !prepare_to_close_drawing() {
-        drop(p);
-        return false;
-    }
-    replace_plan(p, path, recovered)
-}
-
-unsafe fn open_path(path: &DrawingPath) -> bool {
-    if path.is_empty() {
-        return false;
-    }
-    if path.has_extension(".plan") {
-        let mut report: ChiefReport = zeroed::<ChiefReport>();
-        let p: *mut Json = read_chief(path.as_ptr(), &raw mut report);
-        let mut summary: [u16; 2048] = [0; 2048];
-        chief_summary(&raw mut report, p, &raw mut summary as *mut u16);
-        if p.is_null() {
-            notice(&raw mut summary as *mut u16);
-        } else {
-            if native_prompt(
-                app().main.get(),
-                &raw mut summary as *mut u16,
-                wide_ptr!("Import Chief Architect Plan"),
-                (1 | 64) as u32,
-            ) == 1
-            {
-                return install_drawing(p, &DrawingPath::default(), true);
-            } else {
-                drop(p);
-            }
-        }
-    } else if path.has_extension(".ifc") {
-        let mut skipped: i32 = 0;
-        let mut summary: [u16; 2048] = [0; 2048];
-        let cursor_guard = WaitCursor::enter();
-        let p: *mut Json = read_ifc_details(
-            path.as_ptr(),
-            &raw mut skipped,
-            &raw mut summary as *mut u16,
-        );
-        std::mem::drop(cursor_guard);
-        if p.is_null() {
-            notice(wide_ptr!(
-                "No supported building geometry found. Use an uncompressed IFC file up to 32 MB."
-            ));
-        } else {
-            if native_prompt(
-                app().main.get(),
-                &raw mut summary as *mut u16,
-                wide_ptr!("Import IFC Building"),
-                (1 | 64) as u32,
-            ) == 1
-            {
-                return install_drawing(p, &DrawingPath::default(), true);
-            } else {
-                drop(p);
-            }
-        }
-    } else if path.has_extension(".dxf") || path.has_extension(".dwg") {
-        let converter = if path.has_extension(".dwg") {
-            let Some(exe) = installed_converter() else {
-                notice(wide_ptr!("DWG requires ODA File Converter. Install it in Program Files or import an ASCII DXF drawing."));
-                return false;
-            };
-            Some(exe)
-        } else {
-            None
-        };
-        let result = import_drawing_file(path, converter.as_ref());
-        if result <= 0 {
-            if result == (-1i32) {
-                notice(wide_ptr!("Could not read the drawing. Check the file format and the 32 MiB size limit. DXF files must be text files with supported model-space geometry."));
-            } else if result == (-2i32) {
-                notice(wide_ptr!("Nothing was imported. Check the selected layers, terrain perimeter, units and object count. For large surveys, try a grouped drawing or fewer layers."));
-            }
-            return false;
-        }
-        changed(true);
-        show_view(PLAN_VIEW);
-        fit_plan();
-        return true;
-    } else {
-        return prepare_to_close_drawing() && replace_plan(read_plan(path.as_ptr()), path, false);
-    }
-    return false;
+    unsafe { receive_drawing(p, path, recovered) }
 }
 
 unsafe extern "C" fn help_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
@@ -2450,22 +2287,8 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
         show_view(cmd);
         return;
     }
-    if cmd >= TEMPLATES && cmd < STYLES {
-        install_drawing(
-            plan_from_template(
-                at(
-                    get(app().lib.get().data, c"templates".as_ptr().cast_mut()),
-                    cmd - TEMPLATES,
-                ),
-                option(
-                    get(app().prefs.get(), c"templates".as_ptr().cast_mut()),
-                    c"useMyDefaults".as_ptr().cast_mut(),
-                    true,
-                ),
-            ),
-            &DrawingPath::default(),
-            false,
-        );
+    if (TEMPLATES..STYLES).contains(&cmd) {
+        start_drawing(DrawingSource::Template(cmd - TEMPLATES));
         return;
     }
     if cmd >= STYLES && cmd < UNITS_MENU {
@@ -2504,16 +2327,14 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
     'cases2: {
         match cmd {
             SAMPLE_HOUSE => {
-                install_drawing(sample_plan(), &DrawingPath::default(), false);
+                start_drawing(DrawingSource::Sample);
             }
             NEW_PLAN => {
-                install_drawing(default_plan(), &DrawingPath::default(), false);
+                start_drawing(DrawingSource::Default);
                 return;
             }
             OPEN_PLAN | CHIEF_OPEN | IFC_OPEN | DXF_OPEN => {
-                if let Some(path) = choose_drawing(cmd, &DrawingPath::default()) {
-                    open_path(&path);
-                }
+                choose_and_open_drawing(cmd);
                 return;
             }
             SAVE_PLAN | SAVE_AS => {
@@ -3718,38 +3539,8 @@ unsafe fn init_desktop(
     }
     recovery_init(local, roaming);
     preferences_init(local);
-    if app().lib.get().data.is_null()
-        || app().lib.get().models.is_null()
-        || (!load_doc(app().doc.as_ptr(), default_plan())
-            && !load_doc(
-                app().doc.as_ptr(),
-                copy(get(
-                    at(
-                        get(app().lib.get().data, c"templates".as_ptr().cast_mut()),
-                        0,
-                    ),
-                    c"plan".as_ptr().cast_mut(),
-                )),
-            ))
-    {
+    if !initial_drawing() {
         return false;
-    }
-    preferences_apply();
-    app().recovery_revision.set(18446744073709551615u64);
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            if is(
-                at(levels, i),
-                c"kind".as_ptr().cast_mut(),
-                c"floor".as_ptr().cast_mut(),
-            ) {
-                app().level.set(i);
-                break 'cycle1;
-            }
-            i += 1;
-        }
     }
     let mut cls: tagWNDCLASSW = tagWNDCLASSW::default();
     cls.hInstance = instance;
