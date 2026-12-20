@@ -1582,7 +1582,8 @@ impl SavedDc {
         }
     }
 
-    fn dc(&self) -> *mut c_void {
+    /// Borrow only for synchronous drawing under this saved state.
+    pub(crate) fn dc(&self) -> *mut c_void {
         self.handle.as_ptr()
     }
 
@@ -1683,6 +1684,29 @@ impl SavedDc {
                 length,
                 &mut bounds,
                 1 | 2048 | layout,
+            );
+        }
+    }
+
+    pub(crate) fn paragraph(&mut self, mut rect: tagRECT, ink: u32, text: &[u16]) {
+        let text = wide_content(text);
+        let Ok(count) = i32::try_from(text.len()) else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        self.transparent();
+        // SAFETY: this counted UTF-16 input is read only. The layout
+        // flags use wrapping and ellipsis without DT_MODIFYSTRING.
+        unsafe {
+            SetTextColor(self.dc(), ink);
+            DrawTextW(
+                self.dc(),
+                text.as_ptr().cast_mut(),
+                count,
+                &mut rect,
+                16 | 2048 | 8192,
             );
         }
     }

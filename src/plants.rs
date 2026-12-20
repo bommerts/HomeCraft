@@ -470,19 +470,15 @@ impl PlantEntry {
     unsafe fn icon(&self, dc: &ClientDc, side: i32) -> Option<OwnedBitmap> {
         // SAFETY: all drawing uses a private memory DC and a live model.
         let surface = unsafe { MemorySurface::compatible(dc.raw(), side, side) }?;
-        let mut rect = tagRECT {
+        let rect = tagRECT {
             right: side,
             bottom: side,
             ..Default::default()
         };
-        unsafe {
-            FillRect(surface.dc(), &mut rect, GetStockObject(0));
-            plant_icon(
-                surface.dc(),
-                rect,
-                self.model.as_ptr().cast_mut(),
-                self.species().as_ptr().cast_mut(),
-            );
+        {
+            let mut state = unsafe { SavedDc::save(surface.dc()) }?;
+            state.fill(rect, 0xffffff);
+            paint_plant_icon(&mut state, rect, self.model.view(), self.species());
         }
         Some(surface.finish())
     }
@@ -1371,16 +1367,11 @@ struct PlantCard(json::Owned);
 /// # Safety
 /// The inspector lends this DC and rectangle for the duration of the
 /// paint. A lookup holds the image data through nested window messages.
-unsafe extern "C" fn plant_card(
-    dc: *mut c_void,
-    mut r: tagRECT,
-    _draft: *mut Json,
-    ctx: *mut c_void,
-) {
+unsafe extern "C" fn plant_card(dc: *mut c_void, r: tagRECT, _draft: *mut Json, ctx: *mut c_void) {
     let Some(card) = InspectorContext::<PlantCard>::lookup(ctx) else {
         return;
     };
-    let Some(_state) = (unsafe { SavedDc::save(dc) }) else {
+    let Some(mut state) = (unsafe { SavedDc::save(dc) }) else {
         return;
     };
     let item = card.0.view();
@@ -1388,29 +1379,16 @@ unsafe extern "C" fn plant_card(
     let mut body = [0u16; 1024];
     write_wide(&mut body, species.text(c"description"));
     let mut top = r;
-    top.bottom = top.top + (r.bottom - r.top) / 2;
-    // SAFETY: stock brushes remain owned by the system. The icon only
-    // reads the pinned snapshot. DrawTextW borrows a bounded local label.
-    unsafe {
-        FillRect(dc, &mut r, GetStockObject(0));
-        plant_icon(
-            dc,
-            top,
-            item.as_ptr().cast_mut(),
-            species.as_ptr().cast_mut(),
-        );
-        r.top = top.bottom + 6;
-        InflateRect(&mut r, -8, -4);
-        SetTextColor(dc, 43 | (42 << 8) | (38 << 16));
-        SetBkMode(dc, 1);
-        DrawTextW(
-            dc,
-            body.as_mut_ptr(),
-            wide_content(&body).len() as i32,
-            &mut r,
-            16 | 2048 | 8192,
-        );
-    }
+    top.bottom = (i64::from(r.top) + (i64::from(r.bottom) - i64::from(r.top)) / 2) as i32;
+    state.fill(r, 0xffffff);
+    paint_plant_icon(&mut state, top, item, species);
+    let description = tagRECT {
+        left: r.left.saturating_add(8),
+        right: r.right.saturating_sub(8),
+        top: top.bottom.saturating_add(10),
+        bottom: r.bottom.saturating_sub(4),
+    };
+    state.paragraph(description, 0x262a2b, &body);
 }
 
 fn plant_fields(lib: PlanRef<'_>, sp: PlanRef<'_>, units: i32, editable: bool) -> InspectorFields {

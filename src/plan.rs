@@ -1013,675 +1013,401 @@ unsafe fn symbol_color(s: *mut i8, fallback: u32) -> u32 {
     return rgb(color(s, fallback));
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
 struct Canopy {
-    pub center: V,
-    pub x: V,
-    pub y: V,
-    pub radius: f64,
-    pub rot: f64,
-    pub seed: u32,
-}
-unsafe fn canopy_point(c: *mut Canopy, a: f64, r: f64) -> V {
-    return add(
-        (*c).center,
-        add(mul((*c).x, cos(a) * r), mul((*c).y, sin(a) * r)),
-    );
+    center: V,
+    x: V,
+    y: V,
+    radius: f64,
+    rot: f64,
+    seed: u32,
 }
 
-unsafe fn plant_fill(props: *mut Json, mut base: u32, mut opacity: f64) -> u32 {
-    let fill: *mut i8 = text(props, c"fill".as_ptr().cast_mut());
-    if strcmp(fill, c"none".as_ptr().cast_mut()) == 0 {
-        return 4294967295u32;
+impl Canopy {
+    fn new(item: PlanRef<'_>, species: PlanRef<'_>) -> Option<Self> {
+        let rx = item.num(c"width") * 0.5;
+        let ry = item.num(c"depth") * 0.5;
+        if rx <= 0. || ry <= 0. {
+            return None;
+        }
+        let axis = rotate(v(1., 0.), item.num(c"rotation"));
+        let key = match item.id().to_bytes() {
+            b"" | b"thumb" | b"preview" => species.id(),
+            _ => item.id(),
+        };
+        let seed = seed_for_plant(key) ^ 1540483477;
+        Some(Self {
+            center: item.xy(),
+            x: mul(axis, if item.flag(c"mirrored") { -rx } else { rx }),
+            y: mul(perp(axis), ry),
+            radius: rx.min(ry),
+            rot: 0.,
+            seed: if seed == 0 { 2654435769 } else { seed },
+        })
     }
-    if (*fill as i32) == 35 {
-        base = rgb(color(fill, 8037212u32));
-        opacity = 0.32f64;
-    }
-    return blend_color(
-        ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32) | ((255u8 as u32) << 16)),
-        base,
-        opacity,
-    );
-}
 
-unsafe fn flower_ink(sp: *mut Json) -> u32 {
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct PlanRecord475 {
-        pub key: *mut i8,
-        pub color: u32,
+    fn point(&self, angle: f64, r: f64) -> V {
+        add(
+            self.center,
+            add(mul(self.x, cos(angle) * r), mul(self.y, sin(angle) * r)),
+        )
     }
-    const COLORS: [PlanRecord475; 8] = [
-        PlanRecord475 {
-            key: c"flower-white".as_ptr().cast_mut(),
-            color: 15921127u32,
-        },
-        PlanRecord475 {
-            key: c"flower-pink".as_ptr().cast_mut(),
-            color: 14978993u32,
-        },
-        PlanRecord475 {
-            key: c"flower-red".as_ptr().cast_mut(),
-            color: 13117498u32,
-        },
-        PlanRecord475 {
-            key: c"flower-purple".as_ptr().cast_mut(),
-            color: 9200826u32,
-        },
-        PlanRecord475 {
-            key: c"flower-blue".as_ptr().cast_mut(),
-            color: 7114712u32,
-        },
-        PlanRecord475 {
-            key: c"flower-yellow".as_ptr().cast_mut(),
-            color: 15711788u32,
-        },
-        PlanRecord475 {
-            key: c"flower-orange".as_ptr().cast_mut(),
-            color: 15501868u32,
-        },
-        PlanRecord475 {
-            key: c"grass-plume".as_ptr().cast_mut(),
-            color: 13480831u32,
-        },
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[PlanRecord475; 8]>() / size_of::<PlanRecord475>()) as i32)) {
-            if is(sp, c"flower".as_ptr().cast_mut(), COLORS[i as usize].key) {
-                return rgb(COLORS[i as usize].color);
-            }
-            i += 1;
+
+    fn random(&mut self) -> f64 {
+        mulberry_next(&mut self.seed)
+    }
+
+    fn flowers(&mut self, canvas: &mut PlanCanvas<'_>, ink: u32, n: usize, reach: f64, size: f64) {
+        if ink == u32::MAX {
+            return;
+        }
+        for _ in 0..n {
+            let a = self.random() * 2. * std::f64::consts::PI;
+            let r = sqrt(self.random()) * reach;
+            canvas.disk(self.point(a, r), size * self.radius, 0xbfbfbf, ink, 1);
         }
     }
-    return 4294967295u32;
-}
 
-unsafe fn flower_dots(d: *mut Draw, c: *mut Canopy, ink: u32, n: i32, reach: f64, size: f64) {
-    if ink == 4294967295u32 {
-        return;
+    /// The largest crown has sixteen lobes with eight samples each.
+    fn outline(
+        &mut self,
+        canvas: &mut PlanCanvas<'_>,
+        n: usize,
+        ink: u32,
+        fill: u32,
+        mut radius: impl FnMut(&mut Self, usize, f64) -> f64,
+    ) {
+        let mut points = [V::default(); 128];
+        let Some(points) = points.get_mut(..n) else {
+            return;
+        };
+        for (i, point) in points.iter_mut().enumerate() {
+            let a = plant_angle(i, n);
+            let r = radius(self, i, a);
+            *point = self.point(self.rot + a, r);
+        }
+        canvas.closed(points, ink, fill, 1);
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
+
+    fn fronds(
+        &self,
+        canvas: &mut PlanCanvas<'_>,
+        palm: bool,
+        form: &CStr,
+        edge: u32,
+        fill: u32,
+        detail: u32,
+    ) {
+        let fan = form == c"palm-fan";
+        let (n, steps, width) = match (palm, form.to_bytes()) {
+            (true, b"palm-fan") => (11, 7, 0.32),
+            (true, _) => (9, 7, 0.16),
+            (_, b"fern") => (9, 8, 0.18),
+            _ => (7, 8, 0.35),
+        };
+        let reach = if palm { 1. } else { 0.98 };
+        for i in 0..n {
+            let a = self.rot + plant_angle(i, n);
+            let mut points = [V::default(); 16];
+            let leaf = &mut points[..2 * steps];
+            let (front, back) = leaf.split_at_mut(steps);
+            front[0] = self.point(a, if palm { 0.08 } else { 0.05 });
+            back[0] = self.point(a, reach);
+            for (k, (left, right)) in front[1..]
+                .iter_mut()
+                .zip(back[1..].iter_mut().rev())
+                .enumerate()
             {
-                let a: f64 = mulberry_next(&mut (*c).seed) * 2.0f64 * 3.141592653589793f64;
-                let r: f64 = sqrt(mulberry_next(&mut (*c).seed)) * reach;
-                disk_plan(
-                    d,
-                    canopy_point(c, a, r),
-                    size * (*c).radius,
-                    ((((191u8 as i32) | (((191u8 as u16) as i32) << 8)) as u32)
-                        | ((191u8 as u32) << 16)),
-                    ink,
-                    1,
-                );
+                let t = (k + 1) as f64 / steps as f64;
+                let delta = width * sin(std::f64::consts::PI * t) * if fan { t } else { 1. };
+                *left = self.point(a + delta, t * reach);
+                *right = self.point(a - delta, t * reach);
             }
-            i += 1;
+            canvas.closed(leaf, edge, fill, 1);
+            if palm {
+                canvas.line(leaf[0], leaf[steps], detail, 1);
+            }
         }
     }
 }
 
-unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
-    let props: *mut Json = get(o, c"props".as_ptr().cast_mut());
-    let kind: *mut i8 = text(props, c"symbol".as_ptr().cast_mut());
-    let mut type_: *mut i8 = text(sp, c"type".as_ptr().cast_mut());
-    let mut form: *mut i8 = text(sp, c"form".as_ptr().cast_mut());
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct PlanRecord498 {
-        pub key: *mut i8,
-        pub type_: *mut i8,
-        pub form: *mut i8,
-    }
-    const shapes: &[PlanRecord498; 7] = &[
-        PlanRecord498 {
-            key: c"deciduous".as_ptr().cast_mut(),
-            type_: c"deciduous-tree".as_ptr().cast_mut(),
-            form: c"round".as_ptr().cast_mut(),
-        },
-        PlanRecord498 {
-            key: c"conifer".as_ptr().cast_mut(),
-            type_: c"evergreen-tree".as_ptr().cast_mut(),
-            form: c"conical".as_ptr().cast_mut(),
-        },
-        PlanRecord498 {
-            key: c"palm".as_ptr().cast_mut(),
-            type_: c"palm".as_ptr().cast_mut(),
-            form: c"palm-fan".as_ptr().cast_mut(),
-        },
-        PlanRecord498 {
-            key: c"shrub".as_ptr().cast_mut(),
-            type_: c"shrub".as_ptr().cast_mut(),
-            form: c"mound".as_ptr().cast_mut(),
-        },
-        PlanRecord498 {
-            key: c"perennial".as_ptr().cast_mut(),
-            type_: c"perennial".as_ptr().cast_mut(),
-            form: c"hosta".as_ptr().cast_mut(),
-        },
-        PlanRecord498 {
-            key: c"grass".as_ptr().cast_mut(),
-            type_: c"grass".as_ptr().cast_mut(),
-            form: c"grass".as_ptr().cast_mut(),
-        },
-        PlanRecord498 {
-            key: c"groundcover".as_ptr().cast_mut(),
-            type_: c"groundcover".as_ptr().cast_mut(),
-            form: c"mat".as_ptr().cast_mut(),
-        },
-    ];
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < ((size_of::<[PlanRecord498; 7]>() / size_of::<PlanRecord498>()) as i32))
-        {
-            if strcmp(kind, shapes[i as usize].key) == 0 {
-                type_ = shapes[i as usize].type_;
-                form = shapes[i as usize].form;
-                break 'cycle1;
-            }
-            i += 1;
-        }
-    }
-    let rx: f64 = num(o, c"width".as_ptr().cast_mut()) * 0.5f64;
-    let ry: f64 = num(o, c"depth".as_ptr().cast_mut()) * 0.5f64;
-    let r: f64 = fmin(rx, ry);
-    if rx <= 0.0f64 || ry <= 0.0f64 {
-        return;
-    }
-    let center: V = xy(o);
-    let axis: V = rotate(v(1.0f64, 0.0f64), num(o, c"rotation".as_ptr().cast_mut()));
-    let id = PlanRef::from_raw(o).id();
-    let key = match id.to_bytes() {
-        b"" | b"thumb" | b"preview" => PlanRef::from_raw(sp).id(),
-        _ => id,
-    };
-    let mut c: Canopy = Canopy {
-        center: center,
-        x: mul(
-            axis,
-            if (flag(o, c"mirrored".as_ptr().cast_mut()) as i32) != 0 {
-                (-rx)
-            } else {
-                rx
-            },
+fn plant_angle(i: usize, n: usize) -> f64 {
+    (i as f64 / n as f64) * 2. * std::f64::consts::PI
+}
+
+fn plant_fill(props: PlanRef<'_>, base: u32, opacity: f64) -> u32 {
+    match props.text(c"fill").to_bytes() {
+        b"none" => u32::MAX,
+        hex @ [b'#', ..] => blend_color(
+            0xffffff,
+            rgb(parse_color(hex, true).unwrap_or(8037212)),
+            0.32,
         ),
-        y: mul(perp(axis), ry),
-        radius: r,
-        rot: 0.0f64,
-        seed: seed_for_plant(key) ^ 1540483477u32,
+        _ => blend_color(0xffffff, base, opacity),
+    }
+}
+
+fn flower_ink(species: PlanRef<'_>) -> u32 {
+    rgb(match species.text(c"flower").to_bytes() {
+        b"flower-white" => 15921127,
+        b"flower-pink" => 14978993,
+        b"flower-red" => 13117498,
+        b"flower-purple" => 9200826,
+        b"flower-blue" => 7114712,
+        b"flower-yellow" => 15711788,
+        b"flower-orange" => 15501868,
+        b"grass-plume" => 13480831,
+        _ => return u32::MAX,
+    })
+}
+
+fn plant_shape<'a>(kind: &CStr, species: PlanRef<'a>) -> (&'a CStr, &'a CStr) {
+    match kind.to_bytes() {
+        b"deciduous" => (c"deciduous-tree", c"round"),
+        b"conifer" => (c"evergreen-tree", c"conical"),
+        b"palm" => (c"palm", c"palm-fan"),
+        b"shrub" => (c"shrub", c"mound"),
+        b"perennial" => (c"perennial", c"hosta"),
+        b"grass" => (c"grass", c"grass"),
+        b"groundcover" => (c"groundcover", c"mat"),
+        _ => (species.text(c"type"), species.text(c"form")),
+    }
+}
+
+fn plant_symbol(canvas: &mut PlanCanvas<'_>, item: PlanRef<'_>, species: PlanRef<'_>) {
+    use std::f64::consts::PI;
+    let Some(mut c) = Canopy::new(item, species) else {
+        return;
     };
-    if c.seed == 0 {
-        c.seed = 2654435769u32;
-    }
-    let mut p: [V; 128] = [V::default(); 128];
-    let tree: u32 = rgb(4944692u32);
-    let conifer: u32 = rgb(3103290u32);
-    let shrub: u32 = rgb(5405242u32);
-    let trunk: u32 = rgb(5981750u32);
-    let detail: u32 = blend_color(
-        ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32) | ((255u8 as u32) << 16)),
-        ((((60u8 as i32) | (((90u8 as u16) as i32) << 8)) as u32) | ((45u8 as u32) << 16)),
-        0.55f64,
-    );
-    let green: u32 = rgb(8037212u32);
-    let fill: u32 = plant_fill(props, green, 0.2f64);
-    if strcmp(kind, c"circle".as_ptr().cast_mut()) == 0 {
-        disk_plan(d, center, r, tree, fill, 1);
-        segment(
-            d,
-            sub(center, mul(c.x, 0.15f64)),
-            add(center, mul(c.x, 0.15f64)),
-            tree,
-            1,
-        );
-        segment(
-            d,
-            sub(center, mul(c.y, 0.15f64)),
-            add(center, mul(c.y, 0.15f64)),
-            tree,
-            1,
-        );
-        return;
-    }
-    if (*d).dc.is_null() {
-        {
-            let mut i: i32 = 0;
-            while i < 48 {
-                p[i as usize] = canopy_point(
-                    &raw mut c,
-                    (2.0f64 * 3.141592653589793f64 * (i as f64)) / 48.0f64,
-                    1.0f64,
-                );
-                i += 1;
-            }
+    let props = item.field(c"props");
+    let kind = props.text(c"symbol");
+    let (group, form) = plant_shape(kind, species);
+    let center = c.center;
+    let r = c.radius;
+    let tree = rgb(4944692);
+    let conifer = rgb(3103290);
+    let shrub = rgb(5405242);
+    let trunk = rgb(5981750);
+    let detail = blend_color(0xffffff, 0x2d5a3c, 0.55);
+    let green = rgb(8037212);
+    let fill = plant_fill(props, green, 0.2);
+
+    if kind == c"circle" {
+        canvas.disk(center, r, tree, fill, 1);
+        for dir in [c.x, c.y] {
+            let arm = mul(dir, 0.15);
+            canvas.line(sub(center, arm), add(center, arm), tree, 1);
         }
-        path(d, vertex_prefix(&p, 48), true, tree, green, 1);
         return;
     }
-    c.rot = mulberry_next(&mut c.seed) * 3.141592653589793f64 * 2.0f64;
-    let needle: u32 = plant_fill(
-        props,
-        ((((74u8 as i32) | (((112u8 as u16) as i32) << 8)) as u32) | ((78u8 as u32) << 16)),
-        0.24f64,
-    );
-    let bush: u32 = plant_fill(props, green, 0.3f64);
-    let mut flower: u32 = flower_ink(sp);
-    let evergreen: bool = strcmp(type_, c"evergreen-tree".as_ptr().cast_mut()) == 0;
-    if strcmp(type_, c"deciduous-tree".as_ptr().cast_mut()) == 0
-        || ((evergreen as i32) != 0 && strcmp(form, c"oval".as_ptr().cast_mut()) == 0)
-    {
-        let n: i32 = if (evergreen as i32) != 0 {
+    if !canvas.on_dc() {
+        let edge: [V; 48] = std::array::from_fn(|i| c.point(2. * PI * i as f64 / 48., 1.));
+        canvas.closed(&edge, tree, green, 1);
+        return;
+    }
+    // The placement seed and draw order determine each plant's appearance.
+    c.rot = c.random() * PI * 2.;
+    let needle = plant_fill(props, 0x4e704a, 0.24);
+    let bush = plant_fill(props, green, 0.3);
+    let flower = flower_ink(species);
+    let evergreen = group == c"evergreen-tree";
+    if group == c"deciduous-tree" || (evergreen && form == c"oval") {
+        let spread = item.num(c"width").max(item.num(c"depth")) * 0.5;
+        let n = if evergreen {
             12
         } else {
-            (clamp(round(9.0f64 + fmax(rx, ry) / 60.0f64), 9.0f64, 16.0f64) as i32)
+            clamp(round(9. + spread / 60.), 9., 16.) as usize
         };
-        {
-            let mut i: i32 = 0;
-            while i < 8 * n {
-                {
-                    let a: f64 = ((i as f64) / ((8 * n) as f64)) * 2.0f64 * 3.141592653589793f64;
-                    let k: f64 = (if (evergreen as i32) != 0 {
-                        0.84f64
-                    } else {
-                        0.86f64
-                    }) + (if (evergreen as i32) != 0 {
-                        0.16f64
-                    } else {
-                        0.14f64
-                    }) * fabs(sin((n as f64) * a * 0.5f64));
-                    p[i as usize] = canopy_point(&raw mut c, c.rot + a, k);
-                }
-                i += 1;
-            }
-        }
-        path(
-            d,
-            vertex_prefix(&p, 8 * n),
-            true,
-            if (evergreen as i32) != 0 {
-                conifer
-            } else {
-                tree
-            },
-            if (evergreen as i32) != 0 {
-                needle
-            } else {
-                fill
-            },
-            1,
-        );
+        let (edge, wash, base, lobe) = if evergreen {
+            (conifer, needle, 0.84, 0.16)
+        } else {
+            (tree, fill, 0.86, 0.14)
+        };
+        c.outline(canvas, 8 * n, edge, wash, |_, _, a| {
+            base + lobe * sin(n as f64 * a * 0.5).abs()
+        });
         if !evergreen {
-            let arms: i32 = 5 + ((mulberry_next(&mut c.seed) * 3.0f64) as i32);
-            {
-                let mut i: i32 = 0;
-                while i < arms {
-                    {
-                        let a: f64 = c.rot
-                            + ((i as f64) / (arms as f64)) * 2.0f64 * 3.141592653589793f64
-                            + (mulberry_next(&mut c.seed) - 0.5f64) * 0.5f64;
-                        let mid: f64 = a + (mulberry_next(&mut c.seed) - 0.5f64) * 0.35f64;
-                        p[0] = center;
-                        p[1] = canopy_point(&raw mut c, mid, 0.3f64);
-                        p[2] = canopy_point(
-                            &raw mut c,
-                            a + (mulberry_next(&mut c.seed) - 0.5f64) * 0.3f64,
-                            0.58f64,
-                        );
-                        path(d, vertex_prefix(&p, 3), false, detail, 4294967295u32, 1);
-                    }
-                    i += 1;
-                }
+            let arms = 5 + (c.random() * 3.) as usize;
+            for i in 0..arms {
+                let a = c.rot + plant_angle(i, arms) + (c.random() - 0.5) * 0.5;
+                let mid = a + (c.random() - 0.5) * 0.35;
+                let tip = a + (c.random() - 0.5) * 0.3;
+                canvas.polyline(&[center, c.point(mid, 0.3), c.point(tip, 0.58)], detail, 1);
             }
         }
-        disk_plan(d, center, fmax(1.5f64, r * 0.05f64), trunk, trunk, 1);
+        canvas.disk(center, 1.5_f64.max(r * 0.05), trunk, trunk, 1);
         if evergreen {
-            flower_dots(d, &raw mut c, flower, 8, 0.75f64, 0.06f64);
+            c.flowers(canvas, flower, 8, 0.75, 0.06);
         } else {
-            flower_dots(
-                d,
-                &raw mut c,
+            c.flowers(
+                canvas,
                 flower,
-                clamp(round(10.0f64 + r / 12.0f64), 10.0f64, 256.0f64) as i32,
-                0.8f64,
-                0.045f64,
+                clamp(round(10. + r / 12.), 10., 256.) as usize,
+                0.8,
+                0.045,
             );
         }
-    } else if (evergreen as i32) != 0 && strcmp(form, c"columnar".as_ptr().cast_mut()) == 0 {
-        {
-            let mut i: i32 = 0;
-            while i < 48 {
-                {
-                    let a: f64 = ((i as f64) / 48.0f64) * 2.0f64 * 3.141592653589793f64;
-                    p[i as usize] = canopy_point(
-                        &raw mut c,
-                        c.rot + a,
-                        0.9f64 + 0.1f64 * fabs(sin(4.0f64 * a)),
-                    );
-                }
-                i += 1;
-            }
+    } else if evergreen && form == c"columnar" {
+        c.outline(canvas, 48, conifer, needle, |_, _, a| {
+            0.9 + 0.1 * sin(4. * a).abs()
+        });
+        for i in 0..6 {
+            let a = c.rot + plant_angle(i, 6);
+            canvas.line(c.point(a, 0.15), c.point(a + 0.3, 0.75), detail, 1);
         }
-        path(d, vertex_prefix(&p, 48), true, conifer, needle, 1);
-        {
-            let mut i: i32 = 0;
-            while i < 6 {
-                {
-                    let a: f64 = c.rot + ((i as f64) / 6.0f64) * 2.0f64 * 3.141592653589793f64;
-                    segment(
-                        d,
-                        canopy_point(&raw mut c, a, 0.15f64),
-                        canopy_point(&raw mut c, a + 0.3f64, 0.75f64),
-                        detail,
-                        1,
-                    );
-                }
-                i += 1;
-            }
-        }
-    } else if (evergreen as i32) != 0
-        || (strcmp(type_, c"shrub".as_ptr().cast_mut()) == 0
-            && strcmp(form, c"conical".as_ptr().cast_mut()) == 0)
-    {
-        let n: i32 = if (evergreen as i32) != 0 {
-            (if strcmp(form, c"pine".as_ptr().cast_mut()) == 0 {
-                14
-            } else {
-                18
-            })
-        } else {
+    } else if evergreen || (group == c"shrub" && form == c"conical") {
+        let n = if !evergreen {
             12
+        } else if form == c"pine" {
+            14
+        } else {
+            18
         };
-        {
-            let mut i: i32 = 0;
-            while i < 2 * n {
-                {
-                    let a: f64 =
-                        c.rot + ((i as f64) / ((2 * n) as f64)) * 2.0f64 * 3.141592653589793f64;
-                    let k: f64 = if (i % 2) == 0 {
-                        1.0f64
-                    } else {
-                        (if (evergreen as i32) != 0 {
-                            (0.68f64 + mulberry_next(&mut c.seed) * 0.06f64)
-                        } else {
-                            0.72f64
-                        })
-                    };
-                    p[i as usize] = canopy_point(&raw mut c, a, k);
-                }
-                i += 1;
+        c.outline(canvas, 2 * n, conifer, needle, |c, i, _| {
+            if i % 2 == 0 {
+                1.
+            } else if evergreen {
+                0.68 + c.random() * 0.06
+            } else {
+                0.72
             }
-        }
-        path(d, vertex_prefix(&p, 2 * n), true, conifer, needle, 1);
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    let a: f64 = c.rot + ((i as f64) / (n as f64)) * 2.0f64 * 3.141592653589793f64;
-                    segment(
-                        d,
-                        canopy_point(
-                            &raw mut c,
-                            a,
-                            if (evergreen as i32) != 0 {
-                                0.08f64
-                            } else {
-                                0.1f64
-                            },
-                        ),
-                        canopy_point(
-                            &raw mut c,
-                            a,
-                            if (evergreen as i32) != 0 {
-                                0.92f64
-                            } else {
-                                0.9f64
-                            },
-                        ),
-                        detail,
-                        1,
-                    );
-                }
-                i += 1;
-            }
+        });
+        let (inner, outer) = if evergreen { (0.08, 0.92) } else { (0.1, 0.9) };
+        for i in 0..n {
+            let a = c.rot + plant_angle(i, n);
+            canvas.line(c.point(a, inner), c.point(a, outer), detail, 1);
         }
         if evergreen {
-            disk_plan(d, center, fmax(1.5f64, r * 0.05f64), trunk, trunk, 1);
+            canvas.disk(center, 1.5_f64.max(r * 0.05), trunk, trunk, 1);
         }
-    } else if strcmp(type_, c"shrub".as_ptr().cast_mut()) == 0 {
-        let n: i32 = 7 + ((mulberry_next(&mut c.seed) * 3.0f64) as i32);
-        let mut jitter: [f64; 9] = [0.0; 9];
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                jitter[i as usize] = 0.9f64 + mulberry_next(&mut c.seed) * 0.1f64;
-                i += 1;
-            }
+    } else if group == c"shrub" {
+        let n = 7 + (c.random() * 3.) as usize;
+        let mut offsets = [0.; 9];
+        let jitter = &mut offsets[..n];
+        for scale in jitter.iter_mut() {
+            *scale = 0.9 + c.random() * 0.1;
         }
-        {
-            let mut i: i32 = 0;
-            while i < n * 9 {
-                {
-                    let a: f64 = ((i as f64) / ((n * 9) as f64)) * 2.0f64 * 3.141592653589793f64;
-                    let k: i32 = fmod(
-                        (a / (2.0f64 * 3.141592653589793f64)) * (n as f64) + (n as f64),
-                        n as f64,
-                    ) as i32;
-                    p[i as usize] = canopy_point(
-                        &raw mut c,
-                        c.rot + a,
-                        jitter[k as usize]
-                            * (0.84f64 + 0.16f64 * fabs(sin((n as f64) * a * 0.5f64))),
-                    );
-                }
-                i += 1;
-            }
-        }
-        path(d, vertex_prefix(&p, n * 9), true, shrub, bush, 1);
-        disk_plan(d, center, fmax(0.8f64, r * 0.06f64), detail, detail, 1);
-        let hydrangea: bool = is(
-            sp,
-            c"id".as_ptr().cast_mut(),
-            c"hydrangea".as_ptr().cast_mut(),
-        );
-        flower_dots(
-            d,
-            &raw mut c,
-            flower,
-            if (hydrangea as i32) != 0 { 6 } else { 9 },
-            0.7f64,
-            if (hydrangea as i32) != 0 {
-                0.13f64
-            } else {
-                0.07f64
-            },
-        );
-    } else if strcmp(type_, c"grass".as_ptr().cast_mut()) == 0
-        || strcmp(form, c"strappy".as_ptr().cast_mut()) == 0
-        || strcmp(form, c"spiky".as_ptr().cast_mut()) == 0
-    {
-        disk_plan(d, center, r, shrub, plant_fill(props, green, 0.16f64), 1);
-        {
-            let mut i: i32 = 0;
-            while i < 16 {
-                {
-                    let a: f64 = c.rot + ((i as f64) / 16.0f64) * 2.0f64 * 3.141592653589793f64;
-                    p[0] = canopy_point(&raw mut c, a, 0.06f64);
-                    p[1] = canopy_point(&raw mut c, a + 0.15f64, 0.55f64);
-                    p[2] = canopy_point(&raw mut c, a + 0.05f64, 0.95f64);
-                    path(d, vertex_prefix(&p, 3), false, shrub, 4294967295u32, 1);
-                }
-                i += 1;
-            }
-        }
-        flower_dots(d, &raw mut c, flower, 6, 0.65f64, 0.08f64);
-    } else if strcmp(type_, c"palm".as_ptr().cast_mut()) == 0
-        || strcmp(type_, c"perennial".as_ptr().cast_mut()) == 0
-    {
-        let palm: bool = strcmp(type_, c"palm".as_ptr().cast_mut()) == 0;
-        let fan: bool = strcmp(form, c"palm-fan".as_ptr().cast_mut()) == 0;
-        let fern: bool = strcmp(form, c"fern".as_ptr().cast_mut()) == 0;
-        let n: i32 = if (palm as i32) != 0 {
-            (if (fan as i32) != 0 { 11 } else { 9 })
+        c.outline(canvas, n * 9, shrub, bush, |_, _, a| {
+            let count = n as f64;
+            let k = fmod(a / (2. * PI) * count + count, count) as usize;
+            jitter[k % jitter.len()] * (0.84 + 0.16 * sin(count * a * 0.5).abs())
+        });
+        canvas.disk(center, 0.8_f64.max(r * 0.06), detail, detail, 1);
+        if species.is(c"id", c"hydrangea") {
+            c.flowers(canvas, flower, 6, 0.7, 0.13);
         } else {
-            (if (fern as i32) != 0 { 9 } else { 7 })
-        };
-        let steps: i32 = if (palm as i32) != 0 { 7 } else { 8 };
-        let w: f64 = if (palm as i32) != 0 {
-            (if (fan as i32) != 0 { 0.32f64 } else { 0.16f64 })
-        } else {
-            (if (fern as i32) != 0 { 0.18f64 } else { 0.35f64 })
-        };
-        if palm {
-            let old: i32 = (*d).dash;
-            (*d).dash = 4;
-            disk_plan(
-                d,
-                center,
-                r,
-                blend_color(
-                    ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                        | ((255u8 as u32) << 16)),
-                    tree,
-                    0.35f64,
-                ),
-                4294967295u32,
-                1,
-            );
-            (*d).dash = old;
+            c.flowers(canvas, flower, 9, 0.7, 0.07);
         }
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    let a: f64 = c.rot + ((i as f64) / (n as f64)) * 2.0f64 * 3.141592653589793f64;
-                    p[0] = canopy_point(
-                        &raw mut c,
-                        a,
-                        if (palm as i32) != 0 { 0.08f64 } else { 0.05f64 },
-                    );
-                    p[steps as usize] = canopy_point(
-                        &raw mut c,
-                        a,
-                        if (palm as i32) != 0 { 1.0f64 } else { 0.98f64 },
-                    );
-                    {
-                        let mut k: i32 = 1;
-                        while k < steps {
-                            {
-                                let t: f64 = (k as f64) / (steps as f64);
-                                let delta: f64 = w
-                                    * sin(3.141592653589793f64 * t)
-                                    * (if (fan as i32) != 0 { t } else { 1.0f64 });
-                                p[k as usize] = canopy_point(
-                                    &raw mut c,
-                                    a + delta,
-                                    t * (if (palm as i32) != 0 { 1.0f64 } else { 0.98f64 }),
-                                );
-                                p[(2 * steps - k) as usize] = canopy_point(
-                                    &raw mut c,
-                                    a - delta,
-                                    t * (if (palm as i32) != 0 { 1.0f64 } else { 0.98f64 }),
-                                );
-                            }
-                            k += 1;
-                        }
-                    }
-                    path(
-                        d,
-                        vertex_prefix(&p, 2 * steps),
-                        true,
-                        if (palm as i32) != 0 { tree } else { shrub },
-                        if (palm as i32) != 0 { fill } else { bush },
-                        1,
-                    );
-                    if palm {
-                        segment(d, p[0], p[steps as usize], detail, 1);
-                    }
-                }
-                i += 1;
-            }
+    } else if group == c"grass" || matches!(form.to_bytes(), b"strappy" | b"spiky") {
+        canvas.disk(center, r, shrub, plant_fill(props, green, 0.16), 1);
+        for i in 0..16 {
+            let a = c.rot + plant_angle(i, 16);
+            let blade = [
+                c.point(a, 0.06),
+                c.point(a + 0.15, 0.55),
+                c.point(a + 0.05, 0.95),
+            ];
+            canvas.polyline(&blade, shrub, 1);
         }
-        if palm {
-            disk_plan(d, center, fmax(2.0f64, r * 0.08f64), trunk, trunk, 1);
-        } else {
-            flower_dots(d, &raw mut c, flower, 5, 0.6f64, 0.1f64);
-        }
+        c.flowers(canvas, flower, 6, 0.65, 0.08);
+    } else if group == c"palm" {
+        canvas.with_dash(4, |canvas| {
+            canvas.disk(center, r, blend_color(0xffffff, tree, 0.35), u32::MAX, 1)
+        });
+        c.fronds(canvas, true, form, tree, fill, detail);
+        canvas.disk(center, 2_f64.max(r * 0.08), trunk, trunk, 1);
+    } else if group == c"perennial" {
+        c.fronds(canvas, false, form, shrub, bush, detail);
+        c.flowers(canvas, flower, 5, 0.6, 0.1);
     } else {
-        {
-            let mut i: i32 = 0;
-            while i < 60 {
-                {
-                    let a: f64 = ((i as f64) / 60.0f64) * 2.0f64 * 3.141592653589793f64;
-                    p[i as usize] = canopy_point(
-                        &raw mut c,
-                        c.rot + a,
-                        0.82f64
-                            + 0.12f64 * fabs(sin(5.0f64 * a))
-                            + 0.06f64 * sin(3.0f64 * a + c.rot),
-                    );
-                }
-                i += 1;
-            }
-        }
-        let old: i32 = (*d).dash;
-        (*d).dash = 4;
-        path(
-            d,
-            vertex_prefix(&p, 60),
-            true,
-            shrub,
-            plant_fill(props, green, 0.24f64),
-            1,
-        );
-        (*d).dash = old;
-        if flower == 4294967295u32 {
-            flower = blend_color(
-                ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                    | ((255u8 as u32) << 16)),
-                ((((70u8 as i32) | (((110u8 as u16) as i32) << 8)) as u32) | ((55u8 as u32) << 16)),
-                0.6f64,
-            );
-        }
-        flower_dots(d, &raw mut c, flower, 12, 0.75f64, 0.035f64);
+        canvas.with_dash(4, |canvas| {
+            c.outline(
+                canvas,
+                60,
+                shrub,
+                plant_fill(props, green, 0.24),
+                |c, _, a| 0.82 + 0.12 * sin(5. * a).abs() + 0.06 * sin(3. * a + c.rot),
+            )
+        });
+        let flower = if flower == u32::MAX {
+            blend_color(0xffffff, 0x376e46, 0.6)
+        } else {
+            flower
+        };
+        c.flowers(canvas, flower, 12, 0.75, 0.035);
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn plant_icon(dc: *mut c_void, r: tagRECT, o: *mut Json, sp: *mut Json) {
-    if sp.is_null() || o.is_null() || dc.is_null() {
+/// Paint into a borrowed Windows drawing state. The nested level restores
+/// the original clipping region before the card description is painted.
+pub(crate) fn paint_plant_icon(
+    target: &mut SavedDc,
+    r: tagRECT,
+    item: PlanRef<'_>,
+    species: PlanRef<'_>,
+) {
+    if !on_editor_thread() || item.is_null() || species.is_null() {
         return;
     }
-    let center: V = v(
-        ((r.left + r.right) as f64) * 0.5f64,
-        ((r.top + r.bottom) as f64) * 0.5f64,
+    let center = v(
+        (f64::from(r.left) + f64::from(r.right)) * 0.5,
+        (f64::from(r.top) + f64::from(r.bottom)) * 0.5,
     );
-    let size: f64 = fmax(
-        1.0f64,
-        fmax(
-            num(o, c"width".as_ptr().cast_mut()),
-            num(o, c"depth".as_ptr().cast_mut()),
-        ),
-    );
-    let scale: f64 = fmax(
-        1.0f64,
-        fmin((r.right - r.left) as f64, (r.bottom - r.top) as f64) - 4.0f64,
-    ) / size;
-    let mut d: Draw = Draw {
-        dc: dc,
+    let width = f64::from(r.right) - f64::from(r.left);
+    let height = f64::from(r.bottom) - f64::from(r.top);
+    let size = 1_f64.max(item.num(c"width").max(item.num(c"depth")));
+    let scale = (width.min(height) - 4.).max(1.) / size;
+    // SAFETY: the outer state holds the live DC for this draw pass.
+    let Some(mut clipped) = (unsafe { SavedDc::save(target.dc()) }) else {
+        return;
+    };
+    if !clipped.clip(r) {
+        return;
+    }
+    let mut draw = Draw {
+        dc: clipped.dc(),
         overlay: true,
         icon_scale: scale,
-        icon_origin: sub(center, mul(xy(o), scale)),
+        icon_origin: sub(center, mul(item.xy(), scale)),
         ..Default::default()
     };
-    let save: i32 = SaveDC(dc);
-    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
-    plant_symbol(&raw mut d, o, sp);
-    if save != 0 {
-        RestoreDC(dc, save);
+    // SAFETY: only the borrowed icon DC is active. No selections, plan
+    // edits or sample outputs are produced by this private canvas.
+    let mut canvas = unsafe { PlanCanvas::bind(&mut draw) };
+    plant_symbol(&mut canvas, item, species);
+}
+
+/// # Safety
+/// Supply a live DC and readable item and species on the editor thread.
+#[no_mangle]
+pub unsafe extern "C" fn plant_icon(dc: *mut c_void, r: tagRECT, o: *mut Json, sp: *mut Json) {
+    if !on_editor_thread() {
+        return;
     }
+    let Some(mut target) = (unsafe { SavedDc::save(dc) }) else {
+        return;
+    };
+    let (item, species) = unsafe { (PlanRef::from_raw(o), PlanRef::from_raw(sp)) };
+    paint_plant_icon(&mut target, r, item, species);
+}
+
+#[test]
+fn canopy_previews_share_species_seeds_and_preserve_reflection() {
+    let sp = json::Owned::from_bytes(br#"{"id":"test-plant","type":"shrub"}"#).unwrap();
+    let mut item = json::Owned::from_bytes(br#"{"id":"thumb","width":40,"depth":12}"#).unwrap();
+    let first = Canopy::new(item.view(), sp.view()).unwrap();
+    item.edit().set_text(c"id", c"preview");
+    item.edit().set_flag(c"mirrored", true);
+    let second = Canopy::new(item.view(), sp.view()).unwrap();
+    assert_eq!(first.seed, second.seed);
+    assert_eq!(second.x.x, -first.x.x);
+    assert_eq!(second.y.y, first.y.y);
+    item.edit().set_text(c"id", c"placed");
+    assert_ne!(
+        Canopy::new(item.view(), sp.view()).unwrap().seed,
+        first.seed
+    );
+    item.edit().set_number(c"width", 0.);
+    assert!(Canopy::new(item.view(), sp.view()).is_none());
 }
 
 const GLASS_EDGE: u32 = 0xa68d54;
@@ -2108,7 +1834,10 @@ unsafe fn symbol(d: *mut Draw, w: *mut Json, o: *mut Json) {
     let mut prims: *mut Json = get(variant, c"symbol".as_ptr().cast_mut());
     let plant: *mut Json = get(def, c"plant".as_ptr().cast_mut());
     if !plant.is_null() && w.is_null() {
-        plant_symbol(d, o, plant);
+        // SAFETY: the plant is part of this catalog and its icon only
+        // uses the drawing targets held by the current pass.
+        let mut canvas = unsafe { PlanCanvas::bind(&mut *d) };
+        plant_symbol(&mut canvas, item, unsafe { PlanRef::from_raw(plant) });
         return;
     }
     if prims.is_null() {
