@@ -1705,12 +1705,12 @@ pub unsafe extern "C" fn counter_from_selection() -> i32 {
     if !on_editor_thread() {
         return 0;
     }
-    let p = unsafe { plan() };
+    let p = plan();
     let lookup = unsafe { SurfaceLookup::active(p) };
     let mut floors = HashSet::new();
     let mut members = HashSet::new();
-    for i in 0..unsafe { selection_count() } {
-        let o = unsafe { selected_at(i) };
+    for i in 0..selection_count() {
+        let o = selected_at(i);
         let item = lookup.plan.field(c"objects").resolve_child(o);
         if item.is_null() || !cabinet_dimensions(lookup, item).top || unsafe { item_locked(o) } {
             return 0;
@@ -2031,7 +2031,7 @@ pub(crate) unsafe fn edit_counter(identity: *mut Json) -> bool {
     }
     // SAFETY: re-resolve the destination after modal reentry. No old
     // drawing pointer is dereferenced, even for a replacement with the same ID.
-    let p = unsafe { plan() };
+    let p = plan();
     let Some(index) = row.locate(unsafe { PlanRef::from_raw(p) }) else {
         return true;
     };

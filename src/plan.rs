@@ -9675,7 +9675,7 @@ fn chimney_plan<'a>(canvas: &mut PlanCanvas<'a, '_>, source: FloorPlan<'a>) {
 /// its outputs and may borrow the terrain and schedule caches synchronously.
 unsafe fn draw_all(draw: &mut Draw) {
     let editor = app();
-    let p = unsafe { plan() };
+    let p = plan();
     // SAFETY: capture the active sources once. No input is an editable
     // output or part of a scratch cache used during rendering.
     let (source, prefs, temporary, desktop, options) = unsafe {
