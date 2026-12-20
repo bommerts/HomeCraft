@@ -4159,7 +4159,7 @@ unsafe fn fill_list(window: DialogWindow<'_>, e: &mut ListEditor, recalculate: b
         e.raw = if e.master {
             unsafe { master_table(e.show) }
         } else {
-            unsafe { json::Owned::take_root(materials_list(plan(), e.src.as_mut_ptr(), e.sum)) }
+            unsafe { estimate_list(PlanRef::from_raw(plan()), e.src.view(), e.sum) }
                 .unwrap_or_else(json::Owned::empty_object)
         };
         e.revision = unsafe { ListRevision::read() };
@@ -5724,9 +5724,8 @@ pub unsafe extern "C" fn costs_command(cmd: i32) -> bool {
     if cmd == ESTIMATE_FILE {
         // A one-shot export has no live tab. Its reports have this scope.
         unsafe {
-            editor.raw =
-                json::Owned::take_root(materials_list(plan(), editor.src.as_mut_ptr(), editor.sum))
-                    .unwrap_or_else(json::Owned::empty_object);
+            editor.raw = estimate_list(PlanRef::from_raw(plan()), editor.src.view(), editor.sum)
+                .unwrap_or_else(json::Owned::empty_object);
             editor.shown = ListFilter {
                 spec: editor.spec(),
                 query: c"",

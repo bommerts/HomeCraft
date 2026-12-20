@@ -438,6 +438,30 @@ impl<'a> Node<'a> {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PlanRef<'a>(Option<Node<'a>>);
 
+#[test]
+fn field_view_requires_a_matching_key_and_leaves_both_owners_intact() {
+    let drawing = Owned::from_bytes(br#"{"a":{"id":"a"},"b":{"id":"b"}}"#).unwrap();
+    let other = Owned::from_bytes(br#"{"a":{"id":"new"},"c":1}"#).unwrap();
+    let replacement = other.view().field(c"a").duplicate().unwrap();
+    let old = drawing.view().stamp(0);
+    let result = drawing.view().with_field(&replacement, |view| {
+        assert!(view.field(c"b").same_node(drawing.view().field(c"b")));
+        assert!(view.field(c"a").same_node(replacement.view()));
+        view.field(c"a").id().to_owned()
+    });
+    assert_eq!(result.as_deref(), Some(c"new"));
+    assert_eq!(drawing.view().stamp(0), old);
+    assert_eq!(replacement.view().id(), c"new");
+    assert!(drawing
+        .view()
+        .with_field(&other.view().field(c"c").duplicate().unwrap(), |_| ())
+        .is_none());
+    assert!(drawing
+        .view()
+        .with_field(&Owned::empty_object(), |_| ())
+        .is_none());
+}
+
 impl<'a> PlanRef<'a> {
     pub(crate) const fn empty() -> Self {
         Self(None)
@@ -470,6 +494,32 @@ impl<'a> PlanRef<'a> {
     #[inline]
     pub(crate) fn field(self, name: &CStr) -> Self {
         Self(self.0.and_then(|node| node.get(name.into())))
+    }
+
+    /// Read one alternative value of a named object field. Both trees
+    /// stay borrowed. Only the root slots are copied, so a report need
+    /// not duplicate an entire drawing to try a few temporary room tags.
+    /// The local root cannot be returned as a borrowed view.
+    pub(crate) fn with_field<T>(
+        self,
+        replacement: &Owned,
+        read: impl for<'view> FnOnce(PlanRef<'view>) -> T,
+    ) -> Option<T> {
+        let source = self.0.filter(|node| node.kind() == OBJECT)?;
+        let index = source.position(replacement.view().key()?.into())?;
+        let mut children = source.slots().to_vec();
+        *children.get_mut(index)? = replacement.as_ptr().cast_mut();
+        let mut root = Json {
+            child: children.as_mut_ptr(),
+            // A compiled root may have a second index after its children.
+            // This local array has only the original, unsorted slots.
+            cap: i32::try_from(children.len()).ok()?,
+            ..*source.item()
+        };
+        // SAFETY: all original fields and the independent replacement
+        // outlive this read. The stack root and the local array stay in
+        // place until the callback's higher-ranked borrow has ended.
+        Some(read(unsafe { PlanRef::from_raw(&raw mut root) }))
     }
 
     /// Resolve a dotted name with the same segment limits as the file format.

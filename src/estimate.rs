@@ -7288,144 +7288,177 @@ unsafe fn build_list(p: *mut Json, source: *mut Json, sum: bool) -> *mut Json {
     return all;
 }
 
-/* Calculating a room list must not create a persistent tag or an undo
-step. Resolve automatic rooms by the saved point on a temporary view. */
+/// Resolve room references for just this one list. Detection is lazy
+/// and runs at most once per floor. A second point in the same room
+/// reuses the first tag, including one created during this calculation.
+struct ListRooms {
+    tags: json::Owned,
+    scope: json::Owned,
+}
 
+impl ListRooms {
+    fn resolve(drawing: PlanRef<'_>, source: PlanRef<'_>) -> Option<Self> {
+        if source.is(c"kind", c"report") {
+            return None;
+        }
+        let scope = source.field(c"scope");
+        let refs = scope.field(c"refs");
+        let single = scope.is(c"kind", c"room");
+        if !(single && scope.has(c"at"))
+            && !refs
+                .children()
+                .any(|r| r.is(c"type", c"room") && r.has(c"at"))
+        {
+            return None;
+        }
+        let mut result = Self {
+            tags: drawing.field(c"roomTags").duplicate()?,
+            scope: scope.duplicate()?,
+        };
+        let count = if single { 1 } else { refs.count() };
+        let key = if single { c"roomId" } else { c"id" };
+        for level in drawing.field(c"levels").children() {
+            let mut graph = None;
+            for i in 0..count {
+                let mut item = if single {
+                    result.scope.edit()
+                } else {
+                    result.scope.edit().into_field(c"refs").into_at(i)
+                };
+                let r = item.view();
+                let id = r.text(key);
+                if (!single && !r.is(c"type", c"room"))
+                    || !r.is(c"levelId", level.id())
+                    || !r.has(c"at")
+                    || id.is_empty()
+                    || !result.tags.view().find_id(id).is_null()
+                {
+                    continue;
+                }
+                if graph.is_none() {
+                    graph = drawing
+                        .with_field(&result.tags, |view| DetectedFaces::new(view, level.id()));
+                }
+                let Some(faces) = graph.as_mut() else {
+                    continue;
+                };
+                let Some(index) = faces.room_at(r.point(c"at")) else {
+                    continue;
+                };
+                let Some(room) = faces.rooms().get(index) else {
+                    continue;
+                };
+                let existing = result.tags.view().resolve_child(room.tag);
+                if !existing.is_null() {
+                    item.set_text(key, existing.id());
+                } else {
+                    let label = room.label;
+                    let mut tags = result.tags.edit();
+                    let mut tag = tags.append_object();
+                    tag.set_text(c"id", id);
+                    tag.set_text(c"levelId", level.id());
+                    tag.set_point(c"at", label);
+                    faces.set_tag(index, &mut tag);
+                }
+            }
+        }
+        Some(result)
+    }
+}
+
+/// # Safety
+/// The editor thread supplies the active estimate settings and catalog.
+/// The cost calculator reads both trees synchronously. Its report is an
+/// independent allocation, never a borrowed subtree of either input.
+pub(crate) unsafe fn estimate_list(
+    drawing: PlanRef<'_>,
+    source: PlanRef<'_>,
+    sum: bool,
+) -> Option<json::Owned> {
+    let calculate = |drawing: PlanRef<'_>, source: PlanRef<'_>| {
+        // SAFETY: only const access to the two inputs is needed by the
+        // legacy estimate stages. Adopt their report before returning.
+        unsafe {
+            json::Owned::take_root(build_list(
+                drawing.as_ptr().cast_mut(),
+                source.as_ptr().cast_mut(),
+                sum,
+            ))
+        }
+    };
+    let Some(rooms) = ListRooms::resolve(drawing, source) else {
+        return calculate(drawing, source);
+    };
+    let mut local = json::Owned::empty_object();
+    local.edit().replace(c"scope", rooms.scope);
+    drawing
+        .with_field(&rooms.tags, |view| calculate(view, local.view()))
+        .flatten()
+}
+
+/// # Safety
+/// Both optional input trees must be live for this call. The caller
+/// takes ownership of the resulting report and must release it once.
 #[no_mangle]
 pub unsafe extern "C" fn materials_list(p: *mut Json, source: *mut Json, sum: bool) -> *mut Json {
-    let scope: *mut Json = get(source, c"scope".as_ptr().cast_mut());
-    let refs: *mut Json = get(scope, c"refs".as_ptr().cast_mut());
-    let single: bool = is(
-        scope,
-        c"kind".as_ptr().cast_mut(),
-        c"room".as_ptr().cast_mut(),
+    unsafe { estimate_list(PlanRef::from_raw(p), PlanRef::from_raw(source), sum) }
+        .map_or(null_mut(), json::Owned::into_raw)
+}
+
+#[test]
+fn automatic_room_list_merges_points_and_keeps_the_live_drawing_untouched() {
+    let mut plan =
+        json::Owned::from_bytes(br#"{"levels":[{"id":"L"}],"walls":[],"roomTags":[]}"#).unwrap();
+    for (id, a, b) in [
+        (c"s", v(0., 0.), v(200., 0.)),
+        (c"e", v(200., 0.), v(200., 100.)),
+        (c"n", v(200., 100.), v(0., 100.)),
+        (c"w", v(0., 100.), v(0., 0.)),
+    ] {
+        let mut root = plan.edit();
+        let mut walls = root.field(c"walls");
+        let mut wall = walls.append_object();
+        wall.set_text(c"id", id);
+        wall.set_text(c"levelId", c"L");
+        wall.set_number(c"thickness", 6.);
+        wall.set_point(c"a", a);
+        wall.set_point(c"b", b);
+    }
+    let mut source = json::Owned::from_bytes(
+        br#"{"scope":{"kind":"selection","refs":[
+        {"type":"room","levelId":"L","id":"one","at":{"x":50,"y":40}},
+        {"type":"room","levelId":"L","id":"two","at":{"x":80,"y":40}},
+        {"type":"room","levelId":"L","id":"outside","at":{"x":400,"y":40}},
+        {"type":"room","levelId":"G","id":"other","at":{"x":50,"y":40}},
+        {"type":"wall","levelId":"L","id":"w","at":{"x":50,"y":40}}]}}"#,
+    )
+    .unwrap();
+    let old = plan.view().stamp(0);
+    let before = source.view().stamp(0);
+    let result = ListRooms::resolve(plan.view(), source.view()).unwrap();
+    assert_eq!(result.tags.view().count(), 1);
+    let ids: Vec<_> = result
+        .scope
+        .view()
+        .field(c"refs")
+        .children()
+        .map(PlanRef::id)
+        .collect();
+    assert_eq!(ids, [c"one", c"one", c"outside", c"other", c"w"]);
+    assert_eq!(
+        (plan.view().stamp(0), source.view().stamp(0)),
+        (old, before)
     );
-    let mut resolve: bool =
-        (single as i32) != 0 && !get(scope, c"at".as_ptr().cast_mut()).is_null();
-    {
-        let mut k: i32 = 0;
-        while k < count(refs) {
-            if (is(
-                at(refs, k),
-                c"type".as_ptr().cast_mut(),
-                c"room".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-                && !get(at(refs, k), c"at".as_ptr().cast_mut()).is_null()
-            {
-                resolve = true;
-            }
-            k += 1;
-        }
-    }
-    let tags: *mut Json = get(p, c"roomTags".as_ptr().cast_mut());
-    if !resolve
-        || tags.is_null()
-        || (is(
-            source,
-            c"kind".as_ptr().cast_mut(),
-            c"report".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        return build_list(p, source, sum);
-    }
-    let local: *mut Json = node(OBJECT);
-    let spec: *mut Json = put(local, c"scope".as_ptr().cast_mut(), copy(scope));
-    let mut view: Json = *p;
-    view.cap = view.n;
-    view.child = (resize(
-        null_mut::<c_void>(),
-        ((view.n as usize) * size_of::<*mut Json>()),
-    ) as *mut *mut Json);
-    let temp: *mut Json = copy(tags);
-    {
-        let mut i: i32 = 0;
-        while i < count(p) {
-            (*view.child.offset(i as isize)) = if at(p, i) == tags { temp } else { at(p, i) };
-            i += 1;
-        }
-    }
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let selected: *mut Json = get(spec, c"refs".as_ptr().cast_mut());
-    {
-        let mut k: i32 = 0;
-        while k < count(levels) {
-            {
-                let level: *mut Json = at(levels, k);
-                let mut f: Faces = Faces::default();
-                let mut scanned: bool = false;
-                {
-                    let mut j: i32 = 0;
-                    'cycle4: while (j
-                        < (if (single as i32) != 0 {
-                            1
-                        } else {
-                            count(selected)
-                        }))
-                    {
-                        {
-                            let ref_: *mut Json = if (single as i32) != 0 {
-                                spec
-                            } else {
-                                at(selected, j)
-                            };
-                            let key: *mut i8 = if (single as i32) != 0 {
-                                c"roomId".as_ptr().cast_mut()
-                            } else {
-                                c"id".as_ptr().cast_mut()
-                            };
-                            if (!single
-                                && !is(
-                                    ref_,
-                                    c"type".as_ptr().cast_mut(),
-                                    c"room".as_ptr().cast_mut(),
-                                ))
-                                || !is(ref_, c"levelId".as_ptr().cast_mut(), id(level))
-                                || get(ref_, c"at".as_ptr().cast_mut()).is_null()
-                                || (*text(ref_, key)) == 0
-                                || !find_id(temp, text(ref_, key)).is_null()
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            if !scanned {
-                                f = detect(&raw mut view, id(level));
-                                scanned = true;
-                            }
-                            let index: i32 =
-                                room_at(&raw mut f, pt(ref_, c"at".as_ptr().cast_mut()));
-                            if index < 0 {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            let r: *mut Room = f.room.offset(index as isize);
-                            if !(*r).tag.is_null() {
-                                setstr(ref_, key, id((*r).tag));
-                            } else {
-                                (*r).tag = push(temp, node(OBJECT));
-                                setstr((*r).tag, c"id".as_ptr().cast_mut(), text(ref_, key));
-                                setstr((*r).tag, c"levelId".as_ptr().cast_mut(), id(level));
-                                setpt((*r).tag, c"at".as_ptr().cast_mut(), (*r).label);
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                free_faces(&raw mut f);
-            }
-            k += 1;
-        }
-    }
-    let list: *mut Json = build_list(&raw mut view, local, sum);
-    drop(temp);
-    free(view.child as *mut c_void);
-    drop(local);
-    return list;
+    plan.edit().replace(c"roomTags", result.tags);
+    let room = json::Owned::from_bytes(
+        br#"{"scope":{"kind":"room","roomId":"old","levelId":"L","at":{"x":30,"y":50}}}"#,
+    )
+    .unwrap();
+    let result = ListRooms::resolve(plan.view(), room.view()).unwrap();
+    assert!(result.scope.view().is(c"roomId", c"one"));
+    assert_eq!(result.tags.view().count(), 1);
+    source.edit().set_text(c"kind", c"report");
+    assert!(ListRooms::resolve(plan.view(), source.view()).is_none());
 }
 
 fn estimate_rows(out: &mut impl std::io::Write, report: PlanRef<'_>) -> std::io::Result<()> {

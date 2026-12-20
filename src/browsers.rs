@@ -5295,11 +5295,10 @@ unsafe fn estimate_rows(b: *mut Browser) {
         return;
     }
     let command = if floor_only { COST_FLOOR } else { ESTIMATE };
-    let Some(mut scope) = (unsafe { current_list(command) }) else {
+    let Some(scope) = (unsafe { current_list(command) }) else {
         return;
     };
-    let Some(report) =
-        (unsafe { json::Owned::take_root(materials_list(plan(), scope.as_mut_ptr(), true)) })
+    let Some(report) = (unsafe { estimate_list(PlanRef::from_raw(plan()), scope.view(), true) })
     else {
         return;
     };
