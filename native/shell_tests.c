@@ -16598,6 +16598,19 @@ static void dpi_commands(void) {
     CHECK(ui_dpi() == start && !dirty(&app.doc));
     command(NEW_PLAN);
 }
+/* This driver sends gestures synchronously with no normal message loop.
+   Let Windows controls process their own deferred work between groups.
+   Leave WM_COMMAND and app messages for the tests that check them. */
+static void dispatch_control_work(void) {
+    MSG msg;
+    unsigned count = 0;
+    while (PeekMessageW(&msg, NULL, WM_USER, WM_APP - 1, PM_REMOVE | PM_QS_POSTMESSAGE)) {
+        if (!msg.hwnd || ++count > 65536)
+            CHECK(msg.hwnd && count <= 65536);
+        DispatchMessageW(&msg);
+    }
+}
+
 int main(int argc, char **argv) {
     CHECK(argc <= 2);
     int runs = 0;
@@ -16607,6 +16620,7 @@ int main(int argc, char **argv) {
             !strncmp(#call, argv[1], strcspn(#call, "(")) && strlen(argv[1]) == strcspn(#call, "(")) {         \
             runs++;                                                                                            \
             call;                                                                                              \
+            dispatch_control_work();                                                                           \
             check_ui_idle();                                                                                   \
         }                                                                                                      \
     } while (0)
