@@ -1756,16 +1756,9 @@ struct ListEditor {
     query: [i8; 1024],
     font: Option<crate::gdi::DrawingObject>,
     frame: DialogLayout,
-    edit: *mut c_void,
-    row: i32,
-    column: i32,
-    original_choice: i32,
+    edit: Option<CostCell>,
     show: i32,
-    combo: bool,
-    original: [u16; 4096],
-    plan: *mut Json,
-    revision: u64,
-    prices: u64,
+    revision: Option<ListRevision>,
 }
 
 impl ListEditor {
@@ -1809,16 +1802,9 @@ impl ListEditor {
             query: [0; 1024],
             font: None,
             frame: DialogLayout::default(),
-            edit: null_mut(),
-            row: 0,
-            column: 0,
-            original_choice: 0,
+            edit: None,
             show: 0,
-            combo: false,
-            original: [0; 4096],
-            plan: null_mut(),
-            revision: 0,
-            prices: 0,
+            revision: None,
         }
     }
 
@@ -1827,8 +1813,9 @@ impl ListEditor {
         self.src = src;
     }
     fn set_source(&mut self, src: json::Owned) {
+        self.cancel_cell();
         self.replace_source(src);
-        self.plan = null_mut();
+        self.revision = None;
         self.master = false;
         self.query.fill(0);
     }
@@ -1863,8 +1850,11 @@ impl ListHost {
     unsafe fn message(&self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
         if matches!(msg, 2 | 130) {
             self.closed.set(true);
-            if EDITING_LIST.get() == window.handle {
-                EDITING_LIST.set(null_mut());
+            if EDITING_LIST
+                .get()
+                .is_some_and(|id| id.owner == window.handle)
+            {
+                EDITING_LIST.set(None);
             }
             return i64::from(msg == 2);
         }
@@ -1941,7 +1931,7 @@ const PRICE_BOOK: &CStr = c"estimatingMasterList";
 /// Keep the tab's identity, since Windows can reuse a closed handle.
 struct ListAction {
     owner: *mut c_void,
-    host: Option<std::rc::Rc<ListHost>>,
+    host: Option<std::rc::Weak<ListHost>>,
     drawing: DocumentMark,
 }
 
@@ -1953,7 +1943,7 @@ impl ListAction {
         let host = if owner == app().main.get() {
             None
         } else {
-            Some(workspace_state::<ListHost>(owner)?)
+            Some(std::rc::Rc::downgrade(&workspace_state::<ListHost>(owner)?))
         };
         Some(Self {
             owner,
@@ -1964,10 +1954,13 @@ impl ListAction {
 
     fn open(&self) -> bool {
         match &self.host {
-            Some(host) => {
+            Some(weak) => {
+                let Some(host) = weak.upgrade() else {
+                    return false;
+                };
                 !host.closed.get()
                     && workspace_state::<ListHost>(self.owner)
-                        .is_some_and(|current| std::rc::Rc::ptr_eq(&current, host))
+                        .is_some_and(|current| std::rc::Rc::ptr_eq(&current, &host))
             }
             None => on_editor_thread() && self.owner == app().main.get(),
         }
@@ -4385,15 +4378,7 @@ unsafe fn fill_list(h: *mut c_void, e: &mut ListEditor, recalculate: bool) {
             json::Owned::take_root(materials_list(plan(), e.src.as_mut_ptr(), e.sum))
                 .unwrap_or_else(json::Owned::empty_object)
         };
-        e.plan = plan();
-        e.revision = app().current_snapshot().map_or(0, |s| s.revision);
-        e.prices = json_stamp(
-            0u64,
-            get(
-                app().prefs.get(),
-                c"estimatingMasterList".as_ptr().cast_mut(),
-            ),
-        );
+        e.revision = ListRevision::read();
         style_list(h, e);
         let next = shown_columns(e.spec(), false);
         if next != e.order {
@@ -4703,7 +4688,245 @@ unsafe fn fill_list(h: *mut c_void, e: &mut ListEditor, recalculate: bool) {
     list_status(h, e);
 }
 
-thread_local! {static EDITING_LIST: std::cell::Cell<*mut c_void>=const { std::cell::Cell::new(null_mut()) };}
+/// The identity of a report belongs to a drawing and undo step. A
+/// different drawing can reuse the previous one's address.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ListRevision {
+    drawing: DrawingMark,
+    step: u64,
+    prices: u64,
+}
+
+impl ListRevision {
+    /// # Safety
+    /// Read the live editor and preferences only on their owning thread.
+    unsafe fn read() -> Option<Self> {
+        let drawing = DrawingMark::capture()?;
+        let step = app().doc.get().current_step()?.revision;
+        let prices = unsafe { PlanRef::from_raw(app().prefs.get()) }
+            .field(PRICE_BOOK)
+            .stamp(0);
+        Some(Self {
+            drawing,
+            step,
+            prices,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CellTicket {
+    owner: *mut c_void,
+    ticket: i64,
+}
+thread_local! {
+    static EDITING_LIST:std::cell::Cell<Option<CellTicket>>=const{std::cell::Cell::new(None)};
+}
+
+struct CostEntry {
+    value: CString,
+    amount: f64,
+}
+
+impl CostEntry {
+    fn read(input: &[u16], col: CostColumn, factor: f64) -> Option<Self> {
+        let text = String::from_utf16(input).ok()?;
+        if text.len() >= MAX_PRICE_FIELD as usize {
+            return None;
+        }
+        let trimmed = text
+            .trim_start_matches([' ', '\t', '\n', '\r'])
+            .trim_end_matches(|ch| matches!(ch, ' ' | '\t'..='\r'));
+        let value = CString::new(trimmed).ok()?;
+        let mut amount = 0.;
+        if col.numeric && !value.is_empty() {
+            if !value
+                .to_bytes()
+                .iter()
+                .all(|ch| b"$,% \t\r\n0123456789+-eE.".contains(ch))
+            {
+                return None;
+            }
+            amount = price_number(&value)?;
+            if amount < 0. && col.id != c"markup" {
+                return None;
+            }
+            if col.id == c"qty" || col.id == c"extra" {
+                amount /= factor
+            } else if money_field(col.key) {
+                amount *= factor
+            }
+            if !amount.is_finite() {
+                return None;
+            }
+        }
+        Some(Self { value, amount })
+    }
+
+    fn store(
+        &self,
+        mut target: PlanEdit<'_>,
+        column: CostColumn,
+        key: &CStr,
+        manual: bool,
+        report: bool,
+    ) -> bool {
+        if target.view().kind() != OBJECT || !self.amount.is_finite() {
+            return false;
+        }
+        if column.numeric && (!self.value.is_empty() || report || manual && key == c"qty") {
+            target.set_number(key, self.amount)
+        } else if !self.value.is_empty()
+            || ((manual || report) && column.id == c"item")
+            || (report && (key == c"code" || key == c"floor"))
+        {
+            target.set_text(key, &self.value)
+        } else {
+            target.unset(key)
+        }
+        true
+    }
+
+    fn master(&self, mut prices: PlanEdit<'_>, row: PlanRef<'_>, column: CostColumn) -> bool {
+        let code = row.text(c"code");
+        if !price_code(code) {
+            return false;
+        }
+        let mut dest = if prices.view().has(code) {
+            prices.field(code)
+        } else {
+            let mut new = prices.ensure_object(code);
+            new.set_text(c"description", row.text(c"description"));
+            new.set_text(c"unit", row.text(c"unit"));
+            new
+        };
+        if !self.store(dest.reborrow(), column, column.key, false, false) {
+            return false;
+        }
+        let used = dest
+            .view()
+            .children()
+            .filter_map(PlanRef::key)
+            .any(|key| key != c"unit" && key != c"description");
+        if !used && self.value.is_empty() {
+            prices.unset(code)
+        }
+        true
+    }
+
+    fn apply(
+        mut self,
+        mut drawing: PlanEdit<'_>,
+        editor: &ListEditor,
+        row: PlanRef<'_>,
+        column: CostColumn,
+    ) -> bool {
+        if let Some(index) = line_index(row, c"manualIndex") {
+            let key = if column.id == c"floor" {
+                c"levelId"
+            } else {
+                column.key
+            };
+            return self.store(
+                drawing.field(MANUAL_ROWS).at(index),
+                column,
+                key,
+                true,
+                false,
+            );
+        }
+        if row.has(c"manualIndex") {
+            return false;
+        }
+        if let Some(index) = line_index(row, c"reportIndex") {
+            let id = editor.src.view().id();
+            if id.is_empty() {
+                return false;
+            }
+            let Some(saved) = drawing.view().field(LISTS).id_index(id) else {
+                return false;
+            };
+            let key = if column.id == c"item" {
+                c"item"
+            } else {
+                column.key
+            };
+            return self.store(
+                drawing.field(LISTS).at(saved).field(c"rows").at(index),
+                column,
+                key,
+                false,
+                true,
+            );
+        }
+        let code = row.text(c"code");
+        if row.has(c"reportIndex") || !price_code(code) {
+            return false;
+        }
+        let mut key = column.key;
+        if column.id == c"code" {
+            key = c"sku";
+            if self.value.as_c_str() == code {
+                self.value = CString::default()
+            }
+        } else if column.id == c"item" {
+            key = c"descriptionEdit";
+        } else if column.id == c"extra"
+            && !self.value.is_empty()
+            && !editor.sum
+            && row.num(c"qty") > 0.
+        {
+            let total: f64 = editor
+                .raw
+                .view()
+                .field(c"rows")
+                .children()
+                .filter(|r| !r.has(c"manualIndex") && r.is(c"code", code))
+                .map(|r| r.num(c"qty"))
+                .sum();
+            let qty = row.num(c"qty");
+            if total > qty {
+                self.amount *= total / qty
+            }
+        }
+        if !self.amount.is_finite() {
+            return false;
+        }
+        let mut costs = drawing.ensure_object(c"costs");
+        if !self.store(costs.ensure_object(code), column, key, false, false) {
+            return false;
+        }
+        if costs.view().field(code).count() == 0 {
+            costs.unset(code)
+        }
+        true
+    }
+}
+
+fn line_index(row: PlanRef<'_>, key: &CStr) -> Option<i32> {
+    let index = row.number(key, -1.);
+    (index >= 0. && index.fract() == 0. && index < f64::from(MAX_COST_ROWS)).then_some(index as i32)
+}
+
+fn same_cost_row(row: PlanRef<'_>, old: PlanRef<'_>) -> bool {
+    if row.is_null() || old.is_null() {
+        return false;
+    }
+    if old.has(c"manualIndex") || old.has(c"reportIndex") {
+        if !old.id().is_empty() {
+            return row.id() == old.id();
+        }
+        return [c"manualIndex", c"reportIndex"]
+            .iter()
+            .all(|key| row.number(key, -1.) == old.number(key, -1.));
+    }
+    !row.has(c"manualIndex")
+        && !row.has(c"reportIndex")
+        && row.text(c"code") == old.text(c"code")
+        && row.text(c"levelId") == old.text(c"levelId")
+        && row.field(c"refs").same_value(old.field(c"refs"))
+}
+
 fn cost_editable(master: bool, row: PlanRef<'_>, field: &CStr) -> bool {
     if row.is_null() || field == c"total" {
         return false;
@@ -4727,703 +4950,404 @@ fn cost_editable(master: bool, row: PlanRef<'_>, field: &CStr) -> bool {
             || !matches!(field.to_bytes(), b"qty" | b"floor" | b"unit"))
 }
 
-unsafe fn cost_current(e: &mut ListEditor) -> bool {
-    return plan() == e.plan
-        && e.revision == app().current_snapshot().map_or(0, |s| s.revision)
-        && e.prices
-            == json_stamp(
-                0u64,
-                get(
-                    app().prefs.get(),
-                    c"estimatingMasterList".as_ptr().cast_mut(),
-                ),
+/// # Safety
+/// Read the live drawing and profile on the editor thread.
+unsafe fn cost_current(e: &ListEditor) -> bool {
+    e.revision.is_some() && e.revision == unsafe { ListRevision::read() }
+}
+
+struct CostChoice {
+    key: CString,
+    label: CString,
+}
+
+impl CostChoice {
+    fn new(key: &CStr, label: &CStr) -> Self {
+        Self {
+            key: key.to_owned(),
+            label: label.to_owned(),
+        }
+    }
+}
+
+enum CostDraft {
+    Choices {
+        entries: Vec<CostChoice>,
+        initial: i32,
+    },
+    Text {
+        original: Vec<u16>,
+        factor: f64,
+    },
+}
+
+impl CostDraft {
+    fn read(row: PlanRef<'_>, column: CostColumn, drawing: PlanRef<'_>) -> Option<Self> {
+        let floor = column.id == c"floor" && row.has(c"manualIndex");
+        let key = row.text(if floor { c"levelId" } else { column.id });
+        let entries = if floor {
+            let mut entries = vec![CostChoice::new(c"", c"All floors")];
+            entries.extend(
+                drawing
+                    .field(c"levels")
+                    .children()
+                    .map(|level| CostChoice::new(level.id(), level.text(c"name"))),
             );
-}
-
-unsafe fn select_cost(list: *mut c_void, row: i32) {
-    if (row < 0 || row >= (SendMessageW(list, (4096 + 4) as u32, 0u64, 0i64) as i32)) {
-        return;
-    }
-    {
-        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-        _macro_lvi.stateMask = (1 | 2) as u32;
-        _macro_lvi.state = 0u32;
-        SendMessageW(
-            list,
-            (4096 + 43) as u32,
-            -1i32 as u64,
-            &raw mut _macro_lvi as i64,
-        );
-    }
-    {
-        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-        _macro_lvi.stateMask = (1 | 2) as u32;
-        _macro_lvi.state = (1 | 2) as u32;
-        SendMessageW(
-            list,
-            (4096 + 43) as u32,
-            row as u64,
-            &raw mut _macro_lvi as i64,
-        );
-    }
-    (SendMessageW(list, (4096 + 67) as u32, 0u64, row as i64) as i32);
-    (SendMessageW(
-        list,
-        (4096 + 19) as u32,
-        row as u64,
-        (((((((0u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-}
-
-unsafe fn cost_choices(edit: *mut c_void, r: *mut Json, field: *mut i8, initial: *mut i32) -> bool {
-    let unit: bool = strcmp(field, c"unit".as_ptr().cast_mut()) == 0;
-    let floor: bool = strcmp(field, c"floor".as_ptr().cast_mut()) == 0;
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    let value: *mut i8 = text(
-        r,
-        if (floor as i32) != 0 {
-            c"levelId".as_ptr().cast_mut()
+            entries
+        } else if column.id == c"unit" {
+            COST_UNITS
+                .iter()
+                .map(|unit| CostChoice::new(unit, unit))
+                .collect()
+        } else if column.id == c"category" {
+            let mut entries: Vec<_> = cost_categories()
+                .iter()
+                .map(|name| CostChoice::new(name, name))
+                .collect();
+            if !key.is_empty() && !cost_categories().contains(&key) {
+                entries.push(CostChoice::new(key, key))
+            }
+            entries
         } else {
-            field
-        },
-    );
-    (*initial) = -1i32;
-    {
-        let mut i: i32 = 0;
-        'cycle1: loop {
-            {
-                let mut key: *mut i8 = null_mut::<i8>();
-                let mut name: *mut i8 = null_mut::<i8>();
-                if floor {
-                    if i > count(levels) {
-                        break 'cycle1;
-                    }
-                    key = if i != 0 {
-                        id(at(levels, i - 1))
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    };
-                    name = if i != 0 {
-                        text(at(levels, i - 1), c"name".as_ptr().cast_mut())
-                    } else {
-                        c"All floors".as_ptr().cast_mut()
-                    };
-                } else if unit {
-                    let Some(unit) = COST_UNITS.get(i as usize) else {
-                        break 'cycle1;
-                    };
-                    key = unit.as_ptr().cast_mut();
+            let metric = plan_units(drawing) >= MM;
+            let factor = display_unit(row, metric).1;
+            let text = if column.numeric {
+                if row.has(column.key) && !(column.key == c"unitCost" && row.flag(c"missing")) {
+                    CString::new(significant_text(field_number(row, column.key, factor), 12))
+                        .ok()?
                 } else {
-                    key = cost_category(i);
-                    if key.is_null() {
-                        if (*initial) >= 0 || (*value) == 0 {
-                            break 'cycle1;
-                        }
-                        key = value;
-                    }
+                    CString::default()
                 }
-                let mut label: [u16; 512] = [0; 512];
-                wide_source(&mut label, if !name.is_null() { name } else { key });
-                if SendMessageW(edit, 323u32, 0u64, (&raw mut label as *mut u16) as i64)
-                    != (i as i64)
-                {
-                    return false;
-                }
-                if strcmp(key, value) == 0 {
-                    (*initial) = i;
-                }
-            }
-            i += 1;
-        }
-    }
-    SendMessageW(edit, 334u32, *initial as u64, 0i64);
-    return true;
-}
-
-unsafe fn start_cost_edit(h: *mut c_void, e: &mut ListEditor, row: i32, col: i32) -> bool {
-    if !EDITING_LIST.get().is_null()
-        || col < 0
-        || col >= (e.order.len() as i32)
-        || row < 0
-        || !cost_current(e)
-    {
-        return false;
-    }
-    let list: *mut c_void = GetDlgItem(h, 10);
-    let r: *mut Json = raw_row(h, e, row);
-    let c: CostColumn = e.order[col as usize];
-    if !cost_editable(e.master, e.row_view(row), c.id) {
-        return false;
-    }
-    let combo: bool = c.id == c"category"
-        || c.id == c"unit"
-        || (c.id == c"floor" && !get(r, c"manualIndex".as_ptr().cast_mut()).is_null());
-    select_cost(list, row);
-    let edit: *mut c_void = report_editor(list, row, col, combo);
-    if edit.is_null() {
-        return false;
-    }
-    if combo {
-        if !cost_choices(
-            edit,
-            r,
-            c.id.as_ptr().cast_mut(),
-            &raw mut e.original_choice,
-        ) {
-            DestroyWindow(edit);
-            return false;
-        }
-    } else {
-        let row = PlanRef::from_raw(r);
-        let metric = units(plan()) >= MM;
-        let initial = if c.numeric {
-            if row.has(c.key) && !(c.key == c"unitCost" && row.flag(c"missing")) {
-                let factor = display_unit(row, metric).1;
-                CString::new(significant_text(field_number(row, c.key, factor), 12))
-                    .expect("formatted price")
             } else {
-                CString::default()
+                cell_text(row, column, metric).into_owned()
+            };
+            if text.count_bytes() >= MAX_PRICE_FIELD as usize {
+                return None;
             }
-        } else {
-            cell_text(row, c, metric).into_owned()
+            let original = text.to_str().ok()?.encode_utf16().chain([0]).collect();
+            return Some(Self::Text { original, factor });
         };
-        if initial.count_bytes() >= MAX_PRICE_FIELD as usize || initial.to_str().is_err() {
-            DestroyWindow(edit);
-            return false;
-        }
-        write_wide(&mut e.original, &initial);
-        SendMessageW(edit, 197u32, (MAX_PRICE_FIELD - 1) as u64, 0i64);
-        SetWindowTextW(edit, &raw mut e.original as *mut u16);
-        SendMessageW(edit, 177u32, 0u64, -1i32 as i64);
+        let initial = entries
+            .iter()
+            .position(|item| item.key.as_c_str() == key)
+            .map_or(-1, |i| i as i32);
+        Some(Self::Choices { entries, initial })
     }
-    e.combo = combo;
-    e.row = row;
-    e.column = col;
-    EDITING_LIST.set(h);
-    e.edit = edit;
-    SetWindowPos(
-        edit,
-        null_mut::<c_void>(),
-        0,
-        0,
-        0,
-        0,
-        (((2 | 1) | 64) | 16) as u32,
-    );
-    SetFocus(edit);
-    return true;
-}
 
-unsafe fn parse_cost_number(s: *mut i8, amount: *mut f64) -> bool {
-    let mut tail: *mut i8 = s;
-    {
-        let mut p: *mut i8 = s;
-        while (*p) != 0 {
-            if strchr(c"$,% \t\r\n".as_ptr().cast_mut(), *p as i32).is_null() {
-                (*{
-                    let place = &raw mut tail;
-                    let old = *place;
-                    *place = (*place).add(1);
-                    old
-                }) = *p;
-            }
-            p = p.add(1);
-        }
+    fn combo(&self) -> bool {
+        matches!(self, Self::Choices { .. })
     }
-    (*tail) = 0 as i8;
-    if (*s) == 0 || strspn(s, c"0123456789+-eE.".as_ptr().cast_mut()) != strlen(s) {
-        return false;
-    }
-    (*amount) = strtod(s, &raw mut tail);
-    return (tail != s && (*tail) == 0 && fpclassify(2, 1, -1i32, -2i32, 0, *amount as f64) <= 0);
-}
 
-unsafe fn apply_cost_edit(
-    h: *mut c_void,
-    e: &mut ListEditor,
-    r: *mut Json,
-    c: CostColumn,
-    mut value: *mut i8,
-    mut amount: f64,
-) -> bool {
-    let manual: bool =
-        (get(r, c"manualIndex".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
-    let report: bool =
-        (get(r, c"reportIndex".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
-    let code: *mut i8 = text(r, c"code".as_ptr().cast_mut());
-    let mut key: *mut i8 = c.key.as_ptr().cast_mut();
-    let mut book = None;
-    let mut dest: *mut Json = null_mut::<Json>();
-    if e.master {
-        if !price_code(PlanRef::from_raw(r).text(c"code")) {
-            return false;
-        }
-        let prices = book.insert(draft_prices()).as_mut_ptr();
-        dest = get(prices, code);
-        if dest.is_null() {
-            dest = ensure(prices, code, OBJECT);
-            setstr(
-                dest,
-                c"description".as_ptr().cast_mut(),
-                text(r, c"description".as_ptr().cast_mut()),
-            );
-            setstr(
-                dest,
-                c"unit".as_ptr().cast_mut(),
-                text(r, c"unit".as_ptr().cast_mut()),
-            );
-        }
-    } else if manual {
-        dest = at(
-            get(plan(), c"materialsListRows".as_ptr().cast_mut()),
-            num(r, c"manualIndex".as_ptr().cast_mut()) as i32,
-        );
-        if c.id == c"floor" {
-            key = c"levelId".as_ptr().cast_mut();
-        }
-    } else if report {
-        dest = at(
-            get(saved_list(e), c"rows".as_ptr().cast_mut()),
-            num(r, c"reportIndex".as_ptr().cast_mut()) as i32,
-        );
-        if c.id == c"item" {
-            key = c"item".as_ptr().cast_mut();
-        }
-    } else {
-        if !price_code(PlanRef::from_raw(r).text(c"code")) {
-            return false;
-        }
-        dest = ensure(
-            ensure(plan(), c"costs".as_ptr().cast_mut(), OBJECT),
-            code,
-            OBJECT,
-        );
-        if c.id == c"code" {
-            key = c"sku".as_ptr().cast_mut();
-            if strcmp(value, code) == 0 {
-                value = c"".as_ptr().cast_mut();
-            }
-        } else if c.id == c"item" {
-            key = c"descriptionEdit".as_ptr().cast_mut();
-        } else if c.id == c"extra"
-            && (*value as i32) != 0
-            && !e.sum
-            && num(r, c"qty".as_ptr().cast_mut()) > 0.0f64
-        {
-            let mut total: f64 = 0.0f64;
-            let rows: *mut Json = get(e.raw.as_mut_ptr(), c"rows".as_ptr().cast_mut());
-            {
-                let mut i: i32 = 0;
-                while i < count(rows) {
-                    {
-                        let part: *mut Json = at(rows, i);
-                        if get(part, c"manualIndex".as_ptr().cast_mut()).is_null()
-                            && (is(part, c"code".as_ptr().cast_mut(), code) as i32) != 0
-                        {
-                            total += num(part, c"qty".as_ptr().cast_mut());
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            if total > num(r, c"qty".as_ptr().cast_mut()) {
-                amount *= total / num(r, c"qty".as_ptr().cast_mut());
-            }
-        }
-    }
-    if (dest.is_null()
-        || (*dest).kind != OBJECT
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, amount as f64) <= 0))
-    {
-        return false;
-    }
-    if (c.numeric as i32) != 0
-        && ((*value as i32) != 0
-            || (report as i32) != 0
-            || ((manual as i32) != 0 && strcmp(key, c"qty".as_ptr().cast_mut()) == 0))
-    {
-        setnum(dest, key, amount);
-    } else if (*value as i32) != 0
-        || (((manual as i32) != 0 || (report as i32) != 0) && c.id == c"item")
-        || ((report as i32) != 0
-            && (strcmp(key, c"code".as_ptr().cast_mut()) == 0
-                || strcmp(key, c"floor".as_ptr().cast_mut()) == 0))
-    {
-        setstr(dest, key, value);
-    } else {
-        unset(dest, key);
-    }
-    if e.master {
-        let mut used: bool = false;
-        {
-            let mut k: i32 = 0;
-            while k < count(dest) {
-                {
-                    let item: *mut Json = at(dest, k);
-                    if !(*item).key.is_null()
-                        && !(strcmp((*item).key, c"unit".as_ptr().cast_mut()) == 0)
-                        && !(strcmp((*item).key, c"description".as_ptr().cast_mut()) == 0)
-                    {
-                        used = true;
+    fn populate(&self, input: &ReportInput) -> bool {
+        match self {
+            Self::Choices { entries, initial } => {
+                for (i, item) in entries.iter().enumerate() {
+                    let mut label = [0u16; 512];
+                    write_wide(&mut label, &item.label);
+                    if input.choice(&label, i as i64, false) != Some(i as i32) {
+                        return false;
                     }
                 }
-                k += 1;
+                input.pick(*initial);
+                input.live()
+            }
+            Self::Text { original, .. } => input.set_text(original, (MAX_PRICE_FIELD - 1) as u16),
+        }
+    }
+
+    fn answer(&self, input: &ReportInput, column: CostColumn) -> Result<Option<CostEntry>, ()> {
+        match self {
+            Self::Choices { entries, initial } => {
+                let Some((index, tag)) = input.selection() else {
+                    return Ok(None);
+                };
+                if index == *initial {
+                    return Ok(None);
+                }
+                if i64::from(index) != tag {
+                    return Err(());
+                }
+                let choice = entries.get(index as usize).ok_or(())?;
+                Ok(Some(CostEntry {
+                    value: choice.key.clone(),
+                    amount: 0.,
+                }))
+            }
+            Self::Text { original, factor } => {
+                let mut buf = [0u16; MAX_PRICE_FIELD as usize];
+                let text = input.read_text(&mut buf).ok_or(())?;
+                if text == wide_content(original) {
+                    return Ok(None);
+                }
+                CostEntry::read(text, column, *factor).map(Some).ok_or(())
             }
         }
-        let Some(mut prices) = book else { return false };
-        if !used && (*value) == 0 {
-            prices.edit().unset(CStr::from_ptr(code))
-        }
-        return save_prices(h, prices);
     }
-    if !manual && !report && count(dest) == 0 {
-        unset(get(plan(), c"costs".as_ptr().cast_mut()), code);
-    }
-    snprintf(
-        app().action.as_ptr().cast::<i8>(),
-        size_of::<[i8; 128]>(),
-        c"Edit materials list %s".as_ptr().cast_mut(),
-        c.label.as_ptr().cast_mut(),
-    );
-    commit_list(e);
-    return true;
 }
 
-unsafe fn same_cost_row(r: *mut Json, prev: *mut Json) -> bool {
-    if !get(prev, c"manualIndex".as_ptr().cast_mut()).is_null()
-        || !get(prev, c"reportIndex".as_ptr().cast_mut()).is_null()
-    {
-        return (if (*id(prev) as i32) != 0 {
-            (is(r, c"id".as_ptr().cast_mut(), id(prev)) as i32)
-        } else {
-            ((number(r, c"manualIndex".as_ptr().cast_mut(), -1i32 as f64)
-                == number(prev, c"manualIndex".as_ptr().cast_mut(), -1i32 as f64)
-                && number(r, c"reportIndex".as_ptr().cast_mut(), -1i32 as f64)
-                    == number(prev, c"reportIndex".as_ptr().cast_mut(), -1i32 as f64))
-                as i32)
-        }) != 0;
-    }
-    return get(r, c"manualIndex".as_ptr().cast_mut()).is_null()
-        && get(r, c"reportIndex".as_ptr().cast_mut()).is_null()
-        && (is(
-            r,
-            c"code".as_ptr().cast_mut(),
-            text(prev, c"code".as_ptr().cast_mut()),
-        ) as i32)
-            != 0
-        && strcmp(
-            text(r, c"levelId".as_ptr().cast_mut()),
-            text(prev, c"levelId".as_ptr().cast_mut()),
-        ) == 0
-        && json_stamp(0u64, get(r, c"refs".as_ptr().cast_mut()))
-            == json_stamp(0u64, get(prev, c"refs".as_ptr().cast_mut()));
+struct CostCell {
+    input: ReportInput,
+    before: PricePrompt,
+    source: json::Owned,
+    row: i32,
+    col: i32,
+    column: CostColumn,
+    draft: CostDraft,
 }
 
-unsafe fn end_cost_edit(h: *mut c_void, e: &mut ListEditor, move_: i32, back: bool, apply: bool) {
-    if e.edit.is_null() {
-        return;
-    }
-    let edit: *mut c_void = e.edit;
-    let list: *mut c_void = GetDlgItem(h, 10);
-    let mut row: i32 = e.row;
-    let mut col: i32 = e.column;
-    let r: *mut Json = raw_row(h, e, row);
-    let c: CostColumn = e.order[col as usize];
-    let mut valid: bool = true;
-    let mut edited: bool = false;
-    let current: bool = cost_current(e);
-    let mut data: [i8; 4096] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let mut value: *mut i8 = &raw mut data as *mut i8;
-    let mut amount: f64 = 0.0f64;
-    if (apply as i32) != 0 && (current as i32) != 0 && !r.is_null() && IsWindow(edit) != 0 {
-        if e.combo {
-            let pos: i32 = SendMessageW(edit, 327u32, 0u64, 0i64) as i32;
-            edited = pos >= 0 && pos != e.original_choice;
-            if edited {
-                if c.id == c"unit" {
-                    value = COST_UNITS
-                        .get(pos as usize)
-                        .map_or(null_mut(), |unit| unit.as_ptr().cast_mut());
-                } else if c.id == c"floor" {
-                    value = if pos != 0 {
-                        id(at(get(plan(), c"levels".as_ptr().cast_mut()), pos - 1))
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    };
-                } else {
-                    value = cost_category(pos);
-                }
-                valid = (value != (null_mut::<c_void>() as *mut i8));
-            }
-        } else {
-            let mut input: [u16; 4096] = [0; 4096];
-            GetWindowTextW(
-                edit,
-                &raw mut input as *mut u16,
-                ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
-            );
-            edited = wcscmp(&raw mut e.original as *mut u16, &raw mut input as *mut u16) != 0;
-            if edited {
-                valid = (WideCharToMultiByte(
-                    65001u32,
-                    128u32,
-                    &raw mut input as *mut u16,
-                    -1i32,
-                    &raw mut data as *mut i8,
-                    (size_of::<[i8; 4096]>() as i32),
-                    null_mut::<i8>(),
-                    null_mut::<i32>(),
-                ) != 0);
-                let trimmed: *mut i8 = (&raw mut data as *mut i8).offset(strspn(
-                    &raw mut data as *mut i8,
-                    c" \t\r\n".as_ptr().cast_mut(),
-                )
-                    as isize);
-                let mut n: usize = strlen(trimmed);
-                while n != 0 && isspace((*trimmed.offset((n - 1usize) as isize) as u8) as i32) != 0
-                {
-                    (*trimmed.offset({
-                        n -= 1;
-                        n
-                    } as isize)) = 0 as i8;
-                }
-                value = trimmed;
-                if (c.numeric as i32) != 0 && (*value as i32) != 0 {
-                    let factor = display_unit(PlanRef::from_raw(r), units(plan()) >= MM).1;
-                    valid = (valid as i32) != 0
-                        && (parse_cost_number(trimmed, &raw mut amount) as i32) != 0
-                        && (c.id == c"markup" || amount >= 0.0f64);
-                    if c.id == c"qty" || c.id == c"extra" {
-                        amount /= factor;
-                    } else if money_field(c.key) {
-                        amount *= factor;
-                    }
-                    valid = ((valid as i32) != 0
-                        && fpclassify(2, 1, -1i32, -2i32, 0, amount as f64) <= 0);
-                }
-            }
+impl CostCell {
+    fn identity(&self) -> CellTicket {
+        CellTicket {
+            owner: self.before.action.owner,
+            ticket: self.input.ticket(),
         }
     }
-    if !valid && move_ != 0 {
-        SendMessageW(edit, 177u32, 0u64, -1i32 as i64);
-        SetDlgItemTextW(
-            h,
-            30,
-            wide_ptr!("Enter a valid value or press Esc to cancel."),
-        );
-        return;
-    }
-    e.edit = null_mut::<c_void>();
-    EDITING_LIST.set(null_mut());
-    DestroyWindow(edit);
-    if (edited as i32) != 0 && (valid as i32) != 0 {
-        let before: *mut Json = copy(r);
-        if apply_cost_edit(h, e, r, c, value, amount) {
-            fill_list(h, e, true);
-            let mut new_row: i32 = -1i32;
-            let rows: *mut Json = get(e.shown.as_mut_ptr(), c"rows".as_ptr().cast_mut());
-            {
-                let mut i: i32 = 0;
-                while i < count(rows) {
-                    {
-                        if same_cost_row(raw_row(h, e, i), before) {
-                            if new_row < 0 || abs(i - row) < abs(new_row - row) {
-                                new_row = i;
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            row = new_row;
-            select_cost(list, row);
-        }
-        drop(before);
-    } else if !valid {
-        SetDlgItemTextW(h, 30, wide_ptr!("Invalid value. The original was kept."));
-    }
-    if move_ != 0 && (current as i32) != 0 && row >= 0 {
-        let step: i32 = if (back as i32) != 0 { (-1i32) } else { 1 };
-        let n: i32 = SendMessageW(list, (4096 + 4) as u32, 0u64, 0i64) as i32;
-        'cycle3: loop {
-            if move_ == 13 {
-                row += step;
-            } else {
-                col += step;
-                if col < 0 || col >= (e.order.len() as i32) {
-                    col = if (back as i32) != 0 {
-                        ((e.order.len() as i32) - 1)
-                    } else {
-                        0
-                    };
-                    row += step;
-                }
-            }
-            if row < 0 || row >= n {
-                break 'cycle3;
-            }
-            if cost_editable(e.master, e.row_view(row), e.order[col as usize].id) {
-                if start_cost_edit(h, e, row, col) {
-                    return;
-                }
-                break 'cycle3;
-            }
-        }
-    }
-    if move_ != 0 || !apply {
-        SetFocus(list);
+    /// # Safety
+    /// The editor owns its current drawing and price profile. Read only
+    /// fresh views, never the old drawing or its previous price storage.
+    unsafe fn current(&self, e: &ListEditor) -> bool {
+        e.order.get(self.col as usize) == Some(&self.column)
+            && e.row_view(self.row).same_value(self.source.view())
+            && unsafe { self.before.current() }
     }
 }
 
 /// # Safety
-/// The active editor owns its list control, drawing and prices.
-#[no_mangle]
-pub unsafe extern "C" fn finish_cost_edit() {
-    let h = EDITING_LIST.get();
-    let Some(host) = workspace_state::<ListHost>(h) else {
+/// The registered tab owns a Unicode list control and the editor's
+/// current drawing and settings. Finish collecting all choices before
+/// scrolling or creating children can start another Windows message.
+unsafe fn start_cost_edit(
+    window: DialogWindow<'_>,
+    e: &mut ListEditor,
+    row: i32,
+    col: i32,
+) -> bool {
+    if EDITING_LIST.get().is_some() || e.edit.is_some() || row < 0 || !unsafe { cost_current(e) } {
+        return false;
+    }
+    let Some(&column) = e.order.get(col as usize) else {
+        return false;
+    };
+    if !cost_editable(e.master, e.row_view(row), column.id) {
+        return false;
+    }
+    let Some(source) = e.row_view(row).duplicate() else {
+        return false;
+    };
+    let Some(before) = (unsafe { PricePrompt::capture(window.handle) }) else {
+        return false;
+    };
+    let Some(draft) = CostDraft::read(source.view(), column, unsafe { PlanRef::from_raw(plan()) })
+    else {
+        return false;
+    };
+    let Some(list) = (unsafe { ReportList::attach(window, 10) }) else {
+        return false;
+    };
+    list.mark_all(false);
+    list.select(row);
+    let Some(input) = list.input(row, col, draft.combo()) else {
+        return false;
+    };
+    if !draft.populate(&input) || !unsafe { before.current() } || EDITING_LIST.get().is_some() {
+        return false;
+    }
+    let cell = CostCell {
+        input,
+        before,
+        source,
+        row,
+        col,
+        column,
+        draft,
+    };
+    EDITING_LIST.set(Some(cell.identity()));
+    let cell = e.edit.insert(cell);
+    cell.input.show();
+    if !cell.input.live() || !window.is_live() {
+        e.cancel_cell();
+        return false;
+    }
+    true
+}
+
+impl ListEditor {
+    fn cancel_cell(&mut self) {
+        if let Some(cell) = self.edit.take() {
+            if EDITING_LIST.get() == Some(cell.identity()) {
+                EDITING_LIST.set(None)
+            }
+        }
+    }
+
+    fn next_cell(
+        &self,
+        mut row: i32,
+        mut col: i32,
+        vertical: bool,
+        back: bool,
+    ) -> Option<(i32, i32)> {
+        let step = if back { -1 } else { 1 };
+        let count = self.shown.view().field(c"rows").count();
+        let width = i32::try_from(self.order.len()).ok()?;
+        if !(0..count).contains(&row) || !(0..width).contains(&col) {
+            return None;
+        }
+        loop {
+            if vertical {
+                row += step
+            } else {
+                col += step;
+                if !(0..width).contains(&col) {
+                    col = if back { width - 1 } else { 0 };
+                    row += step;
+                }
+            }
+            if !(0..count).contains(&row) {
+                return None;
+            }
+            let column = self.order.get(col as usize)?;
+            if cost_editable(self.master, self.row_view(row), column.id) {
+                return Some((row, col));
+            }
+        }
+    }
+
+    fn closest_row(&self, old: PlanRef<'_>, row: i32) -> Option<i32> {
+        (0..self.shown.view().field(c"rows").count())
+            .filter(|&i| same_cost_row(self.row_view(i), old))
+            .min_by_key(|&i| i.abs_diff(row))
+    }
+}
+
+/// # Safety
+/// Use only after checking the drawing, tab and price profile that
+/// opened this cell. The source row is a private copy.
+unsafe fn apply_cost_edit(
+    h: *mut c_void,
+    e: &mut ListEditor,
+    row: PlanRef<'_>,
+    col: CostColumn,
+    value: CostEntry,
+) -> bool {
+    if e.master {
+        let mut prices = unsafe { draft_prices() };
+        return value.master(prices.edit(), row, col) && unsafe { save_prices(h, prices) };
+    }
+    if !value.apply(unsafe { PlanEdit::from_raw(plan()) }, e, row, col) {
+        return false;
+    }
+    let label = bounded_label(&[c"Edit materials list ", col.label], 127);
+    app().action.set(fixed_text(&label));
+    unsafe { commit_list(e) }
+    true
+}
+
+/// # Safety
+/// This is the active list's UI thread. Read the input while the
+/// registration is live, then release the control before committing.
+/// Its destruction can send focus messages and even close the tab.
+unsafe fn end_cost_edit(
+    window: DialogWindow<'_>,
+    e: &mut ListEditor,
+    movement: i32,
+    back: bool,
+    apply: bool,
+) {
+    let Some(cell) = e.edit.take() else { return };
+    let active = Some(cell.identity()) == EDITING_LIST.get();
+    let current = active && cell.input.live() && unsafe { cell.current(e) };
+    let answer = if apply && current {
+        cell.draft.answer(&cell.input, cell.column)
+    } else {
+        Ok(None)
+    };
+    if answer.is_err() && movement != 0 && cell.input.live() && unsafe { cell.current(e) } {
+        cell.input.select_text();
+        window.child_text(30, wide_str!("Enter a valid value or press Esc to cancel."));
+        e.edit = Some(cell);
+        return;
+    }
+    if active {
+        EDITING_LIST.set(None)
+    }
+    let CostCell {
+        input,
+        before,
+        source,
+        mut row,
+        col,
+        column,
+        ..
+    } = cell;
+    std::mem::drop(input);
+    if !window.is_live() {
+        return;
+    }
+    let Some(list) = (unsafe { ReportList::attach(window, 10) }) else {
         return;
     };
-    if EDITING_LIST.get() == h {
-        host.update(|e| unsafe { end_cost_edit(h, e, 0, false, true) });
+    if current && unsafe { before.current() } {
+        match answer {
+            Ok(Some(value)) => {
+                if unsafe { apply_cost_edit(window.handle, e, source.view(), column, value) }
+                    && list.live()
+                {
+                    unsafe { fill_list(window.handle, e, true) }
+                    if !list.live() {
+                        return;
+                    }
+                    row = e.closest_row(source.view(), row).unwrap_or(-1);
+                    if row >= 0 {
+                        list.mark_all(false);
+                        list.select(row);
+                    }
+                }
+            }
+            Err(()) => window.child_text(30, wide_str!("Invalid value. The original was kept.")),
+            Ok(None) => (),
+        }
+        if movement != 0 && list.live() {
+            if let Some((next, col)) = e.next_cell(row, col, movement == 13, back) {
+                if unsafe { start_cost_edit(window, e, next, col) } {
+                    return;
+                }
+            }
+        }
+    }
+    if movement != 0 || !apply {
+        list.focus()
+    }
+}
+
+impl CellTicket {
+    fn host(self) -> Option<std::rc::Rc<ListHost>> {
+        if EDITING_LIST.get() != Some(self) {
+            return None;
+        }
+        let host = workspace_state::<ListHost>(self.owner)?;
+        if !host.update(|e| e.edit.as_ref().is_some_and(|cell| cell.identity() == self))? {
+            return None;
+        }
+        Some(host)
+    }
+
+    /// # Safety
+    /// The current tab dispatches only on the editor thread. Pass a
+    /// registration number so a late message cannot commit a newer cell.
+    unsafe fn finish(self, key: u64) {
+        if self.host().is_some() {
+            unsafe { SendMessageW(self.owner, REPORT_FINISH, key, self.ticket) };
+        }
+    }
+}
+
+/// # Safety
+/// The editor owns the active list, its drawing and prices.
+#[no_mangle]
+pub unsafe extern "C" fn finish_cost_edit() {
+    if let Some(ticket) = EDITING_LIST.get() {
+        unsafe { ticket.finish(0) }
     }
 }
 
@@ -5431,85 +5355,91 @@ pub unsafe extern "C" fn finish_cost_edit() {
 /// Windows lends one message during the editor thread's input loop.
 #[no_mangle]
 pub unsafe extern "C" fn materials_input(msg: *mut tagMSG) -> bool {
-    let h = EDITING_LIST.get();
-    let Some(host) = workspace_state::<ListHost>(h) else {
+    let Some(active) = EDITING_LIST.get() else {
+        return false;
+    };
+    let Some(host) = active.host() else {
         return false;
     };
     let Some(mut message) = (unsafe { msg.as_ref() }).copied() else {
         return false;
     };
-    let Some((edit, combo)) = host.update(|e| (e.edit, e.combo)) else {
+    let mouse = matches!(message.message, 513 | 516 | 519 | 161 | 522 | 526);
+    let Some((own, combo, popup)) = host
+        .update(|e| {
+            let cell = e.edit.as_ref()?;
+            Some((
+                cell.input.is_control(message.hwnd as i64),
+                cell.draft.combo(),
+                mouse && cell.input.is_dropdown(message.hwnd),
+            ))
+        })
+        .flatten()
+    else {
         return false;
     };
-    if edit.is_null() {
+    if !own {
+        if mouse && !popup {
+            unsafe { active.finish(0) }
+        }
         return false;
     }
-    if message.hwnd == edit {
-        if message.message == 256 {
-            let k = message.wParam as i32;
-            if matches!(k, 27 | 13 | 9) {
-                let shift = unsafe { GetKeyState(16) } < 0;
-                host.update(|e| unsafe {
-                    end_cost_edit(h, e, if k == 27 { 0 } else { k }, shift, k != 27)
-                });
-                return true;
-            }
-            if unsafe { GetKeyState(17) < 0 && !alt_graph() } {
-                match k {
-                    65 if !combo => {
-                        unsafe {
-                            SendMessageW(edit, 177, 0, -1);
-                        }
-                        return true;
-                    }
-                    70 => {
-                        unsafe { finish_cost_edit() };
-                        if !host.closed.get() {
-                            unsafe {
-                                SetFocus(GetDlgItem(h, 22));
-                                SendDlgItemMessageW(h, 22, 177, 0, -1);
-                            }
-                        }
-                        return true;
-                    }
-                    83 | 87 => {
-                        unsafe { finish_cost_edit() };
-                        if !host.closed.get() {
-                            let cmd = unsafe {
-                                shortcut_for_view(ESTIMATE, k, true, GetKeyState(16) < 0, false)
-                            };
-                            if cmd != 0 {
-                                unsafe {
-                                    SendMessageW(app().main.get(), 273, cmd as u64, 0);
-                                }
-                            }
-                        }
-                        return true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if matches!(message.message, 256..=258) {
-            // No form borrow survives dispatch to the in-place edit.
-            unsafe {
-                TranslateMessage(&mut message);
-                DispatchMessageW(&mut message);
-            }
+    if message.message == 256 {
+        let key = message.wParam;
+        if matches!(key, 27 | 13 | 9) {
+            unsafe { active.finish(key) }
             return true;
         }
-    } else if matches!(message.message, 513 | 516 | 519 | 161 | 522 | 526) {
-        let mut info = tagCOMBOBOXINFO {
-            cbSize: size_of::<tagCOMBOBOXINFO>() as u32,
-            ..Default::default()
-        };
-        if combo
-            && unsafe { GetComboBoxInfo(edit, &mut info) } != 0
-            && info.hwndList == message.hwnd
-        {
-            return false;
+        if unsafe { GetKeyState(17) < 0 && !alt_graph() } {
+            match key {
+                65 if !combo => {
+                    host.update(|e| {
+                        if let Some(cell) = e.edit.as_ref() {
+                            cell.input.select_text()
+                        }
+                    });
+                    return true;
+                }
+                70 => {
+                    unsafe { active.finish(0) }
+                    if !host.closed.get() {
+                        let h = active.owner;
+                        unsafe { SetFocus(GetDlgItem(h, 22)) };
+                        if !host.closed.get() {
+                            unsafe { SendDlgItemMessageW(h, 22, 177, 0, -1) };
+                        }
+                    }
+                    return true;
+                }
+                83 | 87 => {
+                    unsafe { active.finish(0) }
+                    if !host.closed.get() {
+                        let cmd = unsafe {
+                            shortcut_for_view(
+                                ESTIMATE,
+                                key as i32,
+                                true,
+                                GetKeyState(16) < 0,
+                                false,
+                            )
+                        };
+                        if cmd != 0 {
+                            unsafe { SendMessageW(app().main.get(), 273, cmd as u64, 0) };
+                        }
+                    }
+                    return true;
+                }
+                _ => (),
+            }
         }
-        unsafe { finish_cost_edit() };
+    }
+    if matches!(message.message, 256..=258) && active.host().is_some() {
+        // No editor borrow survives dispatch to the in-place edit.
+        unsafe {
+            TranslateMessage(&mut message);
+            DispatchMessageW(&mut message);
+        }
+        return true;
     }
     false
 }
@@ -5779,25 +5709,28 @@ unsafe fn list_dialog(
     if e.updating {
         return 0i64;
     }
-    if msg == 273u32 && (((wp & 65535u64) as u16) as i32) == 32 {
-        if !e.edit.is_null()
-            && e.edit == (lp as *mut c_void)
-            && (((((wp >> 16) & 65535u64) as u16) as i32) == 512
-                || ((((wp >> 16) & 65535u64) as u16) as i32) == 4
-                || ((((wp >> 16) & 65535u64) as u16) as i32) == 9)
+    if msg == 273 && wp as u16 == 32 {
+        if let Some(cell) = e.edit.as_ref() {
+            cell.input.on_command((wp >> 16) as u16 as i32, lp)
+        }
+        return 1;
+    }
+    if msg == REPORT_FINISH {
+        if matches!(wp, 0 | 9 | 13 | 27)
+            && e.edit
+                .as_ref()
+                .is_some_and(|cell| cell.input.ticket() == lp)
         {
-            PostMessageW(h, (32768 + 54) as u32, 0u64, lp);
+            let movement = if wp == 27 { 0 } else { wp as i32 };
+            end_cost_edit(window, e, movement, GetKeyState(16) < 0, wp != 27);
         }
-        return 1i64;
+        return 1;
     }
-    if msg == ((32768 + 54) as u32) {
-        if !e.edit.is_null() && e.edit == (lp as *mut c_void) {
-            end_cost_edit(h, e, 0, false, true);
+    if msg == 5u32 && wp != 1u64 && e.edit.is_some() {
+        end_cost_edit(window, e, 0, false, true);
+        if !window.is_live() {
+            return 1;
         }
-        return 1i64;
-    }
-    if msg == 5u32 && wp != 1u64 && !e.edit.is_null() {
-        end_cost_edit(h, e, 0, false, true);
     }
     if resize_dialog(h, e.frame, msg, wp, lp) {
         return 1i64;
@@ -5806,17 +5739,14 @@ unsafe fn list_dialog(
         if cost_current(e) {
             return 1i64;
         }
-        if !e.edit.is_null() {
-            end_cost_edit(h, e, 0, false, false);
+        if e.edit.is_some() {
+            end_cost_edit(window, e, 0, false, false);
         }
-        if (*id(e.src.as_mut_ptr())) != 0 {
-            let saved: *mut Json = saved_list(e);
-            let newsrc: *mut Json = if !saved.is_null() {
-                copy(saved)
-            } else {
-                all_floors().into_raw()
-            };
-            e.replace_source(json::Owned::take_root(newsrc).unwrap_or_else(all_floors));
+        if !window.is_live() {
+            return 1;
+        }
+        if let Some(source) = saved_source(PlanRef::from_raw(plan()), e.src.view()) {
+            e.replace_source(source);
         }
         fill_list(h, e, true);
         return 1i64;
@@ -5896,7 +5826,7 @@ unsafe fn list_dialog(
         if (*n).code == (-2i32 as u32) {
             let click: *mut tagNMITEMACTIVATE = lp as *mut tagNMITEMACTIVATE;
             if ((*click).uKeyFlags & (((2 | 4) | 1) as u32)) == 0 {
-                start_cost_edit(h, e, (*click).iItem, (*click).iSubItem);
+                start_cost_edit(window, e, (*click).iItem, (*click).iSubItem);
             }
             return 1i64;
         }
@@ -5911,8 +5841,11 @@ unsafe fn list_dialog(
         if (*n).code == (-108i32 as u32) {
             let k: i32 = (*(lp as *mut tagNMLISTVIEW)).iSubItem;
             if k >= 0 && k < (e.order.len() as i32) {
-                if !e.edit.is_null() {
-                    end_cost_edit(h, e, 0, false, true);
+                if e.edit.is_some() {
+                    end_cost_edit(window, e, 0, false, true);
+                }
+                if !window.is_live() {
+                    return 1;
                 }
                 let Some(&column) = e.order.get(k as usize) else {
                     return 1;
@@ -5960,9 +5893,9 @@ unsafe fn list_dialog(
     } else {
         return 0i64;
     }
-    if !e.edit.is_null() {
-        end_cost_edit(h, e, 0, false, cmd != 2);
-        if cmd == 2 {
+    if e.edit.is_some() {
+        end_cost_edit(window, e, 0, false, cmd != 2);
+        if cmd == 2 || !window.is_live() {
             return 1i64;
         }
     }
@@ -6402,6 +6335,72 @@ pub unsafe extern "C" fn show_materials_list(list_id: *mut i8) -> bool {
 #[cfg(test)]
 mod order_tests {
     use super::*;
+    #[test]
+    fn typed_prices_check_utf16_bytes_and_conversion_before_writing() {
+        let col = column_for(c"unitCost").unwrap();
+        let price = |s: &str| CostEntry::read(&s.encode_utf16().collect::<Vec<_>>(), col, 0.3048);
+        assert_eq!(price(" $1,003.25\t").unwrap().amount, 1003.25 * 0.3048);
+        for text in [
+            "$", "$-1.5", "+-2", "1e3031", "0x10", "NaN", "1.2.3", "12\0a",
+        ] {
+            assert!(price(text).is_none())
+        }
+        assert!(CostEntry::read(&[0xd801], col, 1.).is_none());
+        let notes = column_for(c"notes").unwrap();
+        for (n, ok) in [(2047, true), (2048, false)] {
+            assert_eq!(CostEntry::read(&vec![0x00e9; n], notes, 1.).is_some(), ok);
+        }
+        assert!(CostEntry::read(&[49], column_for(c"qty").unwrap(), 0.).is_none());
+    }
+
+    #[test]
+    fn manual_and_calculated_edits_only_write_their_own_fields() {
+        let mut editor = ListEditor::new(all_floors(), PlanRef::empty(), ESTIMATE);
+        editor.raw=json::Owned::from_bytes(br#"{"rows":[{"code":"A","qty":2},{"code":"A","qty":6},{"code":"A","manualIndex":0,"qty":40}]}"#).unwrap();
+        editor.sum = false;
+        let mut drawing =
+            json::Owned::from_bytes(br#"{"materialsListRows":[{"code":"A","qty":40}]}"#).unwrap();
+        let raw = editor.raw.view().field(c"rows");
+        let extra = column_for(c"extra").unwrap();
+        assert!(CostEntry::read(&[51], extra, 1.).unwrap().apply(
+            drawing.edit(),
+            &editor,
+            raw.at(0),
+            extra
+        ));
+        assert_eq!(drawing.view().property(c"costs.A").num(c"extra"), 12.);
+        let qty = column_for(c"qty").unwrap();
+        let empty = || CostEntry::read(&[], qty, 1.).unwrap();
+        assert!(empty().apply(drawing.edit(), &editor, raw.at(2), qty));
+        assert!(drawing.view().field(MANUAL_ROWS).at(0).has(c"qty"));
+        assert_eq!(drawing.view().field(MANUAL_ROWS).at(0).num(c"qty"), 0.);
+        let before = drawing.view().stamp(0);
+        for index in [-1., 0.1, 5., 1e200] {
+            let mut row = json::Owned::empty_object();
+            row.edit().set_number(c"manualIndex", index);
+            assert!(!empty().apply(drawing.edit(), &editor, row.view(), qty));
+            assert_eq!(drawing.view().stamp(0), before)
+        }
+    }
+
+    #[test]
+    fn floor_choices_are_independent_of_later_drawing_changes() {
+        let mut drawing = json::Owned::from_bytes(
+            br#"{"levels":[{"id":"a","name":"Floor 1"},{"id":"b","name":"Floor 2"}]}"#,
+        )
+        .unwrap();
+        let row = json::Owned::from_bytes(br#"{"levelId":"b","manualIndex":0}"#).unwrap();
+        let CostDraft::Choices { entries, initial } =
+            CostDraft::read(row.view(), column_for(c"floor").unwrap(), drawing.view()).unwrap()
+        else {
+            panic!()
+        };
+        drawing.edit().unset(c"levels");
+        assert_eq!(initial, 2);
+        assert_eq!(entries[1].label.as_c_str(), c"Floor 1");
+        assert_eq!(entries[2].key.as_c_str(), c"b");
+    }
+
     #[test]
     fn column_order_checks_permutations_and_cycles_sort_direction() {
         let mut editor = ListEditor::new(all_floors(), PlanRef::empty(), ESTIMATE);

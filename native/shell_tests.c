@@ -1057,6 +1057,15 @@ static int name_report(HWND h) {
     inspector_change(h, 0, L"Bid");
     return IDOK;
 }
+static LRESULT CALLBACK change_price_during_close(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id,
+                                                  DWORD_PTR param) {
+    if (msg == WM_DESTROY) {
+        RemoveWindowSubclass(h, change_price_during_close, id);
+        setnum((Json *)param, "unitCost", 577);
+        finish_cost_edit();
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
 static void materials_commands(const wchar_t *dir) {
     command(NEW_PLAN);
     V corners[] = {{0, 0}, {168, 0}, {168, 132}, {0, 132}};
@@ -1085,6 +1094,27 @@ static void materials_commands(const wchar_t *dir) {
     edit_cell(h, row, L"Floor", false);
     edit_cell(h, row, L"Total", false);
     HWND box = edit_cell(h, row, L"Price", true);
+    CHECK(SetWindowTextW(box, L"429"));
+    CHECK(SetWindowSubclass(box, change_price_during_close, 557, (DWORD_PTR)cost));
+    finish_cost_edit();
+    CHECK(!GetDlgItem(h, 32) && num(cost, "unitCost") == 577);
+    setnum(cost, "unitCost", 141);
+    box = edit_cell(h, row, L"Comment", true);
+    wchar_t long_note[4200];
+    for (int i = 0; i < COUNT(long_note); ++i) long_note[i] = L'X';
+    long_note[COUNT(long_note) - 1] = 0;
+    CHECK(SetWindowTextW(box, long_note) && GetWindowTextLengthW(box) == COUNT(long_note) - 1);
+    finish_cost_edit();
+    CHECK(!GetDlgItem(h, 32) && !get(cost, "notes"));
+    box = edit_cell(h, row, L"Price", true);
+    SendMessageW(h, WM_COMMAND, MAKEWPARAM(32, EN_KILLFOCUS), (LPARAM)box);
+    MSG old;
+    CHECK(PeekMessageW(&old, h, WM_APP + 429, WM_APP + 429, PM_REMOVE) && old.lParam);
+    finish_cost_edit();
+    box = edit_cell(h, row, L"Price", true);
+    CHECK(SetWindowTextW(box, L"111"));
+    DispatchMessageW(&old);
+    CHECK(GetDlgItem(h, 32) == box && num(cost, "unitCost") == 141);
     CHECK(SetWindowTextW(box, L" -2 "));
     key_event(box, VK_RETURN, false, false, false);
     CHECK(GetDlgItem(h, 32) == box && num(cost, "unitCost") == 141);

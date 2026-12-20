@@ -3012,15 +3012,72 @@ impl ReportInput {
             }
         }
     }
-    pub(crate) fn text(&self) -> Option<Vec<u16>> {
-        let h = self.state.live()?;
-        let mut buf = [0u16; 40];
-        // SAFETY: the local buffer includes space for a trailing zero.
-        let len = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32) };
-        if !self.live() {
+    pub(crate) fn select_text(&self) {
+        if !self.state.combo {
+            if let Some(h) = self.state.live() {
+                // SAFETY: EM_SETSEL uses two integer selection bounds.
+                unsafe { SendMessageW(h, 177, 0, -1) };
+            }
+        }
+    }
+
+    pub(crate) fn set_text(&self, text: &[u16], limit: u16) -> bool {
+        let Some(h) = self.state.live() else {
+            return false;
+        };
+        if self.state.combo || !text.ends_with(&[0]) || text.len() > usize::from(limit) + 1 {
+            return false;
+        }
+        // SAFETY: the edit copies the terminated input before returning.
+        // A change notification can destroy it between any two messages.
+        unsafe { SendMessageW(h, 197, u64::from(limit), 0) };
+        if !self.live() || unsafe { SetWindowTextW(h, text.as_ptr().cast_mut()) } == 0 {
+            return false;
+        }
+        self.select_text();
+        self.live()
+    }
+
+    pub(crate) fn read_text<'a>(&self, dst: &'a mut [u16]) -> Option<&'a [u16]> {
+        if self.state.combo || dst.is_empty() {
             return None;
         }
-        Some(buf.get(..usize::try_from(len).ok()?)?.to_vec())
+        let h = self.state.live()?;
+        let size = i32::try_from(dst.len()).ok()?;
+        // SAFETY: the destination includes space for the terminator. Check
+        // the complete length in case WM_SETTEXT bypassed the input limit.
+        let len = unsafe { GetWindowTextW(h, dst.as_mut_ptr(), size) };
+        if !self.live()
+            || len < 0
+            || len >= size
+            || unsafe { GetWindowTextLengthW(h) } != len
+            || !self.live()
+        {
+            return None;
+        }
+        dst.get(..len as usize)
+    }
+
+    pub(crate) fn text(&self) -> Option<Vec<u16>> {
+        let mut buf = [0u16; 40];
+        Some(self.read_text(&mut buf)?.to_vec())
+    }
+
+    pub(crate) fn is_dropdown(&self, target: *mut c_void) -> bool {
+        if !self.state.combo {
+            return false;
+        }
+        let Some(handle) = self.state.live() else {
+            return false;
+        };
+        let mut info = tagCOMBOBOXINFO {
+            cbSize: size_of::<tagCOMBOBOXINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the control fills a local record of the advertised size.
+        (unsafe { GetComboBoxInfo(handle, &mut info) != 0 })
+            && self.live()
+            && info.hwndList == target
     }
     pub(crate) fn choice(&self, text: &[u16], value: i64, first: bool) -> Option<i32> {
         if !self.state.combo || !text.contains(&0) {
