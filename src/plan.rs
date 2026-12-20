@@ -11594,106 +11594,164 @@ fn draw_grips(canvas: &mut PlanCanvas<'_, '_>, view: GripView<'_>, size: f64, zo
     }
 }
 
-unsafe fn paint_overlay(d: *mut Draw) {
+/// Match hover identities to their live plan owners once per redraw. A
+/// component inside a block can be reached only by walking its parent tree.
+/// Missing identities never become references, even for a retired selection.
+fn paint_owners<'a>(
+    drawing: PlanRef<'a>,
+    level: PlanRef<'a>,
+    hits: &[PaintHit],
+) -> std::collections::HashMap<*mut Json, PlanRef<'a>> {
+    let mut pending: std::collections::HashSet<_> = hits
+        .iter()
+        .filter(|hit| hit.level == level.as_ptr().cast_mut() && !hit.owner.is_null())
+        .map(|hit| hit.owner)
+        .collect();
+    let mut owners = std::collections::HashMap::with_capacity(pending.len());
+    if pending.is_empty() {
+        return owners;
+    }
+    visit_stored_rows(drawing, |_, _, row| {
+        let id = row.as_ptr().cast_mut();
+        if pending.remove(&id) {
+            owners.insert(id, row);
+        }
+        pending.is_empty()
+    });
+    if !pending.is_empty() {
+        for row in drawing.subtree() {
+            let id = row.as_ptr().cast_mut();
+            if pending.remove(&id) {
+                owners.insert(id, row);
+                if pending.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    owners
+}
+
+#[test]
+fn hover_owners_must_belong_to_the_active_level_and_drawing() {
+    let source=json::Owned::from_bytes(br#"{"levels":[{"id":"A"},{"id":"B"}],"objects":[{"id":"x","block":[{"id":"part"}]},{"id":"y"}]}"#).unwrap();
+    let retired = source.view().duplicate().unwrap();
+    let drawing = source.view();
+    let level = drawing.field(c"levels").at(0);
+    let objects = drawing.field(c"objects");
+    let hit = |index, row: PlanRef<'_>| PaintHit {
+        level: drawing.field(c"levels").at(index).as_ptr().cast_mut(),
+        owner: row.as_ptr().cast_mut(),
+        ..Default::default()
+    };
+    let mut hits = [
+        hit(0, objects.at(0)),
+        hit(0, objects.at(0).field(c"block").at(0)),
+        hit(1, objects.at(1)),
+        hit(0, retired.view().field(c"objects").at(0)),
+        PaintHit::default(),
+    ];
+    std::mem::drop(retired);
+    hits[4].level = level.as_ptr().cast_mut();
+    let owners = paint_owners(drawing, level, &hits);
+    assert_eq!(owners.len(), 2);
+    assert_eq!(owners[&hits[0].owner].id(), c"x");
+    assert_eq!(owners[&hits[1].owner].id(), c"part");
+}
+
+fn paint_overlay(
+    canvas: &mut PlanCanvas<'_, '_>,
+    drawing: PlanRef<'_>,
+    library: PlanRef<'_>,
+    faces: FaceView<'_>,
+    mut extent: impl FnMut(PlanRef<'_>) -> Bounds,
+) {
     let Some(set) = active_paint_preview() else {
         return;
     };
     if set.items().is_empty() || set.limited() {
         return;
     }
-    // The frame pins the plan and its detected graph. Keep a strong
-    // reference to the hit list and copy the caption before drawing.
-    let mut readout = paint_label();
-    let level = floor_data();
-    let faces = FaceView::from_raw(app().faces.as_ptr());
+    let readout = paint_label();
+    let floor = drawing.field(c"levels").at(app().level.get());
+    let level = floor.as_ptr().cast_mut();
+    let owners = paint_owners(drawing, floor, set.items());
     let ink = PALETTE.get().line;
-    for e in faces.edges() {
-        let wall = PlanRef::from_raw(e.wall);
+    for edge in faces.edges() {
+        let Some(&wall) = owners.get(&edge.wall) else {
+            continue;
+        };
         let half = mul(perp(unit(wall.direction())), wall.num(c"thickness") * 0.5);
-        for (slot, room, sign) in [(c"left", e.left, 1.), (c"right", e.right, -1.)] {
-            let h = PaintHit {
-                owner: e.wall,
+        for (slot, room, sign) in [(c"left", edge.left, 1.), (c"right", edge.right, -1.)] {
+            let hit = PaintHit {
+                owner: edge.wall,
                 level,
                 room,
                 slot: fixed_text(slot),
                 ..Default::default()
             };
-            if set.contains(&h) {
+            if set.contains(&hit) {
                 let off = mul(half, sign);
-                segment(d, add(e.a, off), add(e.b, off), ink, 4);
+                canvas.line(add(edge.a, off), add(edge.b, off), ink, 4);
             }
         }
     }
     let mut last = null_mut();
-    for h in set.items() {
-        let owner = h.owner;
-        if h.level != level || (!owner.is_null() && owner == last) {
+    for hit in set.items() {
+        let owner = hit.owner;
+        if hit.level != level || (!owner.is_null() && owner == last) {
             continue;
         }
-        let object = PlanRef::from_raw(owner);
-        let slot = fixed_cstr(&h.slot).to_bytes();
-        if (slot.starts_with(b"left") || slot.starts_with(b"right"))
-            && !object.field(c"thickness").is_null()
-        {
+        let object = owners.get(&owner).copied().unwrap_or_else(PlanRef::empty);
+        let slot = fixed_cstr(&hit.slot).to_bytes();
+        if (slot.starts_with(b"left") || slot.starts_with(b"right")) && object.has(c"thickness") {
             continue;
         }
         if faces
-            .room(h.room)
+            .room(hit.room)
             .is_some_and(|r| owner.is_null() || r.tag == owner)
         {
-            path(d, faces.corners(h.room), true, ink, u32::MAX, 3);
-        } else if !object.field(c"pts").is_null() && !run_info(owner).is_null() {
+            canvas.closed(faces.corners(hit.room), ink, u32::MAX, 3);
+        } else if object.is_null() {
+            continue;
+        } else if object.has(c"pts") && !run_definition(library, object).is_null() {
             let mut points = object.field(c"pts").children().map(|p| p.xy());
             if let Some(mut start) = points.next() {
                 for end in points {
-                    segment(d, start, end, ink, 4);
+                    canvas.line(start, end, ink, 4);
                     start = end;
                 }
             }
-        } else if !object.field(c"catalogId").is_null() {
-            let mut q = [V::default(); 4];
-            footprint(
+        } else if object.has(c"catalogId") {
+            let ring = footprint_points(
                 object.xy(),
                 object.num(c"rotation"),
                 object.num(c"width"),
                 object.num(c"depth"),
-                q.as_mut_ptr(),
             );
-            path(d, &q, true, ink, u32::MAX, 3);
+            canvas.closed(&ring, ink, u32::MAX, 3);
         } else {
-            let b = item_bounds(owner);
-            if b.valid {
-                let q = [b.lo, v(b.hi.x, b.lo.y), b.hi, v(b.lo.x, b.hi.y)];
-                path(d, &q, true, ink, u32::MAX, 3);
+            let bounds = extent(object);
+            if bounds.valid {
+                let (lo, hi) = (bounds.lo, bounds.hi);
+                canvas.closed(&[lo, v(hi.x, lo.y), hi, v(lo.x, hi.y)], ink, u32::MAX, 3);
             }
         }
         last = owner;
     }
-    let s = readout.as_mut_ptr();
-    let w = fmin(
-        f64::from(app().width.get()) / 2.,
-        fixed_cstr(&readout).count_bytes() as f64 * 3.2 + 6.,
-    );
-    let a: tagPOINT = pixel(app().mouse.get());
-    let q: V = world(v(
+    let text = fixed_cstr(&readout);
+    let width = f64::from(app().width.get());
+    let half = fmin(width / 2., text.count_bytes() as f64 * 3.2 + 6.);
+    let mouse = pixel(app().mouse.get());
+    let pos = world(v(
+        clamp(f64::from(mouse.x) + half + 16., half, width - half),
         clamp(
-            (a.x as f64) + w + 16.0f64,
-            w,
-            (app().width.get() as f64) - w,
+            f64::from(mouse.y) + 22.,
+            10.,
+            f64::from(app().height.get()) - 10.,
         ),
-        clamp((a.y + 22) as f64, 10.0f64, (app().height.get() - 10) as f64),
     ));
-    styled_caption(
-        d,
-        q,
-        s,
-        12,
-        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
-        0.0f64,
-        false,
-        false,
-        true,
-    );
+    canvas.caption(pos, text, 12, rgb(0x2b2a26), 0., false, false, true, 6);
 }
 
 fn draw_paste(canvas: &mut PlanCanvas<'_, '_>, bounds: Bounds, delta: V, segments: &[[V; 2]]) {
@@ -11802,7 +11860,18 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
     }
     d.selected = false;
     if app().tool.get() == PAINT_TOOL {
-        paint_overlay(&raw mut d);
+        // SAFETY: the guard holds the active drawing, graph and catalog
+        // through the hover pass. Only matched owners can request extents.
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        let faces = unsafe { FaceView::from_raw(app().faces.as_ptr()) };
+        paint_overlay(
+            &mut PlanCanvas::bind(&mut d),
+            drawing,
+            library,
+            faces,
+            |item| unsafe { active_extent(library, drawing, item) },
+        );
     }
     if (app().corner_hover.get() as i32) != 0 && app().drag.get() == 0 {
         if let Some(q) = preview_corner(
