@@ -1506,8 +1506,7 @@ fn plant_rows(src: Source<'_>, limited: &mut bool) -> ScheduleTree {
 }
 
 fn cabinet_rows(src: Source<'_>) -> ScheduleTree {
-    // SAFETY: the plan is live, and we own the new list.
-    let mut tree = unsafe { ScheduleTree::from_raw(cabinet_schedule(src.plan.raw(), null_mut())) };
+    let mut tree = ScheduleTree(Some(cabinet_table(src.materials(), None)));
     let mut rows = tree.edit();
     for i in 0..rows.view().count() {
         let mut r = rows.at(i);

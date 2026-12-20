@@ -2191,53 +2191,183 @@ unsafe fn equipment_cost(rows: *mut Json, o: *mut Json, item: *mut Json) {
     drop(rating);
 }
 
-unsafe fn cabinet_price(c: Cabinet) -> f64 {
-    let w: f64 = c.width;
-    if c.filler {
-        return round(
-            25.0f64
-                + 4.0f64 * w
-                + ((if strcmp(c.family, c"tall".as_ptr().cast_mut()) == 0 {
-                    30
-                } else {
-                    0
-                }) as f64),
+fn cabinet_price(unit: CabinetUnit<'_>) -> f64 {
+    let c = unit.body;
+    let w = c.width;
+    let tall = unit.spec.is(c"family", c"tall");
+    match unit.kind.to_bytes() {
+        _ if c.filler => round(25. + 4. * w + if tall { 30. } else { 0. }),
+        b"shelf" => round(20. + 1.5 * w),
+        b"partition" => round(40. + 2. * c.depth),
+        b"corner" => 520.,
+        b"oven" => 1150.,
+        b"fridge" => 780.,
+        _ if c.island => round(420. + 16. * w),
+        b"sink" => round(140. + 11. * w),
+        b"drawer" => round(160. + 15. * w),
+        _ if c.wall => round(70. + 9. * w + 2.5 * fmax(0., c.height - 30.)),
+        _ if tall => round(260. + 24. * w),
+        _ if c.vanity => round(160. + 13. * w),
+        _ => round(110. + 12. * w),
+    }
+}
+
+fn alias_for(line: &mut PlanEdit<'_>, legacy: &CStr) {
+    if !line.view().is(c"code", legacy) {
+        line.set_text(c"legacyCode", legacy);
+    }
+}
+
+fn cabinet_fixtures(rows: &mut PlanEdit<'_>, unit: CabinetUnit<'_>) {
+    let layout = unit.basins();
+    let bowls = layout.as_slice();
+    let Some(b) = bowls.first() else {
+        return;
+    };
+    if b.cooktop {
+        priced_quantity(
+            rows,
+            c"Appliance",
+            c"cooktop-30",
+            c"Island cooktop",
+            c"ea",
+            1.,
+            1100.,
         );
+        return;
     }
-    if strcmp(c.type_, c"shelf".as_ptr().cast_mut()) == 0 {
-        return round(20.0f64 + 1.5f64 * w);
+    let vanity = unit.body.vanity;
+    let (kind, qty, price) = if vanity {
+        (c"vanity", bowls.len() as f64, 140.)
+    } else {
+        (c"kitchen", 1., if b.apron { 650. } else { 320. })
+    };
+    // Old price lists used the display type, including the historical
+    // "Undermount" alias for a sink selected with the single option.
+    let (old, variant, name) = if vanity {
+        if b.vessel {
+            (c"Vessel", c"vessel", c"Vessel lavatory sink")
+        } else if b.oval {
+            (c"Undermount", c"undermount", c"Undermount lavatory sink")
+        } else {
+            (c"Integrated", c"integrated", c"Integrated vanity top bowl")
+        }
+    } else if b.apron {
+        (c"Farmhouse", c"farmhouse", c"Farmhouse (apron) sink")
+    } else if bowls.len() == 2 {
+        (c"Double bowl", c"double", c"Double bowl kitchen sink")
+    } else {
+        match unit.props.text(c"sink").to_bytes() {
+            b"drop-in" => (c"Drop-in", c"single", c"Drop-in kitchen sink"),
+            b"single" => (c"Undermount", c"single", c"Drop-in kitchen sink"),
+            _ => (c"Undermount", c"undermount", c"Undermount kitchen sink"),
+        }
+    };
+    let code = bounded_label(&[c"sink-", kind, c"-", variant], 511);
+    if let Some(mut row) = priced_quantity(rows, c"Fixtures", &code, name, c"ea", qty, price) {
+        alias_for(&mut row, &bounded_label(&[c"sink-", kind, c"-", old], 319));
+        reference_item(&mut row, unit.item);
     }
-    if strcmp(c.type_, c"partition".as_ptr().cast_mut()) == 0 {
-        return round(40.0f64 + 2.0f64 * c.depth);
+    if b.show_faucet {
+        let (key, name, price) = if vanity {
+            (c"faucet-vanity", c"Lavatory faucet", 160.)
+        } else {
+            (c"faucet-kitchen", c"Kitchen faucet", 260.)
+        };
+        priced_quantity(rows, c"Fixtures", key, name, c"ea", qty, price);
     }
-    if strcmp(c.type_, c"corner".as_ptr().cast_mut()) == 0 {
-        return 520.0f64;
+}
+
+fn cabinet_costs(rows: &mut PlanEdit<'_>, lookup: SurfaceLookup<'_>, level: Option<&CStr>) {
+    for item in lookup.plan.field(c"objects").children() {
+        if level.is_some_and(|id| !item.is(c"levelId", id))
+            || cabinet_spec(lookup.loaded, item).is_null()
+        {
+            continue;
+        }
+        let unit = CabinetUnit::read(lookup, item);
+        let label = unit.label();
+        let legacy = bounded_label(
+            &[
+                c"cabinet-",
+                if label.is_empty() { unit.kind } else { &label },
+                c"-",
+                unit.kind,
+            ],
+            319,
+        );
+        let mut bytes = bounded_label(&[c"cabinet-", &label], 511).into_bytes();
+        bytes.make_ascii_lowercase();
+        let code = CString::new(bytes).unwrap_or_default();
+        let style = match unit.setting(c"doorStyle").as_text().to_bytes() {
+            b"raised" => c"Raised panel",
+            b"slab" => c"Slab",
+            b"glass" => c"Glass",
+            b"open" => c"Open",
+            _ => c"Shaker",
+        };
+        let finish = lookup.cabinet_finish(lookup.cabinet(item, c"door"));
+        let sep = if label.is_empty() { c"" } else { c" - " };
+        let name = bounded_label(
+            &[
+                &label,
+                sep,
+                unit.spec.text(c"typeLabel"),
+                c", ",
+                style,
+                c", ",
+                finish,
+            ],
+            511,
+        );
+        let key = if label.is_empty() { &legacy } else { &code };
+        if let Some(mut row) = add_quantity(rows, c"Cabinets", key, &name, c"ea", 1.) {
+            row.set_text(c"code", &code);
+            alias_for(&mut row, &legacy);
+            reference_item(&mut row, item);
+            if !row.view().has(c"unitCost") {
+                row.set_number(c"unitCost", cabinet_price(unit));
+            }
+        }
+        let hardware = unit.setting(c"hardware").as_text();
+        if hardware != c"none" {
+            let n = unit.hardware_count(hardware == c"knob");
+            if n != 0 {
+                let material = lookup.cabinet(item, c"hardware");
+                let code = bounded_label(&[c"cabinet-hw-", hardware, c"-", material], 511);
+                let name = bounded_label(&[c"Cabinet ", hardware, c", ", material], 511);
+                let price = match hardware.to_bytes() {
+                    b"knob" => 6.,
+                    b"cup" => 8.,
+                    _ => 9.,
+                };
+                priced_quantity(rows, c"Hardware", &code, &name, c"ea", f64::from(n), price);
+            }
+        }
+        cabinet_fixtures(rows, unit);
+        if unit.kind == c"oven" {
+            priced_quantity(
+                rows,
+                c"Appliance",
+                c"wall-oven-double",
+                c"Double wall oven",
+                c"ea",
+                1.,
+                2800.,
+            );
+        }
+        if unit.kind == c"wall-microwave" && unit.props.option(c"microwave", true) {
+            priced_quantity(
+                rows,
+                c"Appliance",
+                c"microwave-otr",
+                c"Over-the-range microwave",
+                c"ea",
+                1.,
+                420.,
+            );
+        }
     }
-    if strcmp(c.type_, c"oven".as_ptr().cast_mut()) == 0 {
-        return 1150.0f64;
-    }
-    if strcmp(c.type_, c"fridge".as_ptr().cast_mut()) == 0 {
-        return 780.0f64;
-    }
-    if c.island {
-        return round(420.0f64 + 16.0f64 * w);
-    }
-    if strcmp(c.type_, c"sink".as_ptr().cast_mut()) == 0 {
-        return round(140.0f64 + 11.0f64 * w);
-    }
-    if strcmp(c.type_, c"drawer".as_ptr().cast_mut()) == 0 {
-        return round(160.0f64 + 15.0f64 * w);
-    }
-    if c.wall {
-        return round(70.0f64 + 9.0f64 * w + 2.5f64 * fmax(0.0f64, c.height - 30.0f64));
-    }
-    if strcmp(c.family, c"tall".as_ptr().cast_mut()) == 0 {
-        return round(260.0f64 + 24.0f64 * w);
-    }
-    if c.vanity {
-        return round(160.0f64 + 13.0f64 * w);
-    }
-    return round(110.0f64 + 12.0f64 * w);
 }
 
 unsafe fn counter_price(mat: *mut i8) -> f64 {
@@ -2267,348 +2397,17 @@ unsafe fn counter_price(mat: *mut i8) -> f64 {
     return 60.0f64;
 }
 
+/// # Safety
+/// The drawing and active catalog stay readable. The optional level is
+/// terminated. The editable cost table must be separate from these inputs.
 #[no_mangle]
 pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *mut i8) {
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
+    let lookup = unsafe { SurfaceLookup::active(p) };
+    let filter = (!level.is_null()).then(|| unsafe { CStr::from_ptr(level) });
+    cabinet_costs(&mut unsafe { PlanEdit::from_raw(rows) }, lookup, filter);
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
     let mut code: [i8; 512] = [0; 512];
     let mut name: [i8; 512] = [0; 512];
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                if cabinet_type(o).is_null()
-                    || (!level.is_null() && !is(o, c"levelId".as_ptr().cast_mut(), level))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let lookup = SurfaceLookup::active(p);
-                let unit = CabinetUnit::read(lookup, PlanRef::from_raw(o));
-                let c = cabinet_data(lookup, unit.item);
-                let label = unit.label();
-
-                let style: *mut i8 = str(cabinet_setting(p, o, c"doorStyle".as_ptr().cast_mut()));
-                let finish0: *mut i8 = cabinet_material(p, o, c"door".as_ptr().cast_mut());
-                let mut legacy: [i8; 320] = [0; 320];
-                snprintf(
-                    &raw mut legacy as *mut i8,
-                    size_of::<[i8; 320]>(),
-                    c"cabinet-%s-%s".as_ptr().cast_mut(),
-                    if !label.is_empty() {
-                        (label.as_ptr().cast_mut())
-                    } else {
-                        c.type_
-                    },
-                    c.type_,
-                );
-                snprintf(
-                    &raw mut code as *mut i8,
-                    size_of::<[i8; 512]>(),
-                    c"cabinet-%s".as_ptr().cast_mut(),
-                    label.as_ptr().cast_mut(),
-                );
-                {
-                    let mut q: *mut i8 = &raw mut code as *mut i8;
-                    while (*q) != 0 {
-                        (*q) = tolower((*q as u8) as i32) as i8;
-                        q = q.add(1);
-                    }
-                }
-                let style_name: *mut i8 = if strcmp(style, c"raised".as_ptr().cast_mut()) == 0 {
-                    c"Raised panel".as_ptr().cast_mut()
-                } else {
-                    (if strcmp(style, c"slab".as_ptr().cast_mut()) == 0 {
-                        c"Slab".as_ptr().cast_mut()
-                    } else {
-                        (if strcmp(style, c"glass".as_ptr().cast_mut()) == 0 {
-                            c"Glass".as_ptr().cast_mut()
-                        } else {
-                            (if strcmp(style, c"open".as_ptr().cast_mut()) == 0 {
-                                c"Open".as_ptr().cast_mut()
-                            } else {
-                                c"Shaker".as_ptr().cast_mut()
-                            })
-                        })
-                    })
-                };
-                let finish_label: *mut i8 = value(
-                    material_def(scene_library(), p, finish0),
-                    c"name".as_ptr().cast_mut(),
-                    finish0,
-                );
-                snprintf(
-                    &raw mut name as *mut i8,
-                    size_of::<[i8; 512]>(),
-                    c"%s%s%s, %s, %s".as_ptr().cast_mut(),
-                    label.as_ptr().cast_mut(),
-                    if !label.is_empty() {
-                        c" - ".as_ptr().cast_mut()
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                    text(c.kind, c"typeLabel".as_ptr().cast_mut()),
-                    style_name,
-                    finish_label,
-                );
-                let entry: *mut Json = quantity(
-                    rows,
-                    c"Cabinets".as_ptr().cast_mut(),
-                    if !label.is_empty() {
-                        (&raw mut code as *mut i8)
-                    } else {
-                        (&raw mut legacy as *mut i8)
-                    },
-                    &raw mut name as *mut i8,
-                    c"ea".as_ptr().cast_mut(),
-                    1.0f64,
-                );
-                if !entry.is_null() {
-                    setstr(entry, c"code".as_ptr().cast_mut(), &raw mut code as *mut i8);
-                    cost_alias(entry, &raw mut legacy as *mut i8);
-                    cost_ref(entry, o);
-                    if get(entry, c"unitCost".as_ptr().cast_mut()).is_null() {
-                        rate(entry, cabinet_price(c));
-                    }
-                }
-                let hw = unit.setting(c"hardware").as_text();
-                if hw != c"none" {
-                    let n = unit.hardware_count(hw == c"knob");
-                    let mat: *mut i8 = cabinet_material(p, o, c"hardware".as_ptr().cast_mut());
-                    snprintf(
-                        &raw mut code as *mut i8,
-                        size_of::<[i8; 512]>(),
-                        c"cabinet-hw-%s-%s".as_ptr().cast_mut(),
-                        hw.as_ptr(),
-                        mat,
-                    );
-                    snprintf(
-                        &raw mut name as *mut i8,
-                        size_of::<[i8; 512]>(),
-                        c"Cabinet %s, %s".as_ptr().cast_mut(),
-                        hw.as_ptr(),
-                        mat,
-                    );
-                    if n != 0 {
-                        rate(
-                            quantity(
-                                rows,
-                                c"Hardware".as_ptr().cast_mut(),
-                                &raw mut code as *mut i8,
-                                &raw mut name as *mut i8,
-                                c"ea".as_ptr().cast_mut(),
-                                n as f64,
-                            ),
-                            (if hw == c"knob" {
-                                6
-                            } else {
-                                (if hw == c"cup" { 8 } else { 9 })
-                            }) as f64,
-                        );
-                    }
-                }
-                let layout = cabinet_bowls(c);
-                let count0 = layout.as_slice().len();
-                if layout.as_slice().first().is_some_and(|b| b.cooktop) {
-                    rate(
-                        quantity(
-                            rows,
-                            c"Appliance".as_ptr().cast_mut(),
-                            c"cooktop-30".as_ptr().cast_mut(),
-                            c"Island cooktop".as_ptr().cast_mut(),
-                            c"ea".as_ptr().cast_mut(),
-                            1.0f64,
-                        ),
-                        1100.0f64,
-                    );
-                } else if let Some(basin) = layout.as_slice().first() {
-                    let type_: *mut i8 = if (c.vanity as i32) != 0 {
-                        (if (basin.vessel as i32) != 0 {
-                            c"Vessel".as_ptr().cast_mut()
-                        } else {
-                            (if (basin.oval as i32) != 0 {
-                                c"Undermount".as_ptr().cast_mut()
-                            } else {
-                                c"Integrated".as_ptr().cast_mut()
-                            })
-                        })
-                    } else {
-                        (if (basin.apron as i32) != 0 {
-                            c"Farmhouse".as_ptr().cast_mut()
-                        } else {
-                            (if count0 == 2 {
-                                c"Double bowl".as_ptr().cast_mut()
-                            } else {
-                                (if (is(
-                                    c.props,
-                                    c"sink".as_ptr().cast_mut(),
-                                    c"drop-in".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                {
-                                    c"Drop-in".as_ptr().cast_mut()
-                                } else {
-                                    c"Undermount".as_ptr().cast_mut()
-                                })
-                            })
-                        })
-                    };
-                    let kind: *mut i8 = if (c.vanity as i32) != 0 {
-                        c"vanity".as_ptr().cast_mut()
-                    } else {
-                        c"kitchen".as_ptr().cast_mut()
-                    };
-                    let variant: *mut i8 = if (c.vanity as i32) != 0 {
-                        (if (basin.vessel as i32) != 0 {
-                            c"vessel".as_ptr().cast_mut()
-                        } else {
-                            (if (basin.oval as i32) != 0 {
-                                c"undermount".as_ptr().cast_mut()
-                            } else {
-                                c"integrated".as_ptr().cast_mut()
-                            })
-                        })
-                    } else {
-                        (if (basin.apron as i32) != 0 {
-                            c"farmhouse".as_ptr().cast_mut()
-                        } else {
-                            (if count0 == 2 {
-                                c"double".as_ptr().cast_mut()
-                            } else {
-                                (if (is(
-                                    c.props,
-                                    c"sink".as_ptr().cast_mut(),
-                                    c"single".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                    || (is(
-                                        c.props,
-                                        c"sink".as_ptr().cast_mut(),
-                                        c"drop-in".as_ptr().cast_mut(),
-                                    ) as i32)
-                                        != 0
-                                {
-                                    c"single".as_ptr().cast_mut()
-                                } else {
-                                    c"undermount".as_ptr().cast_mut()
-                                })
-                            })
-                        })
-                    };
-                    snprintf(
-                        &raw mut legacy as *mut i8,
-                        size_of::<[i8; 320]>(),
-                        c"sink-%s-%s".as_ptr().cast_mut(),
-                        kind,
-                        type_,
-                    );
-                    snprintf(
-                        &raw mut code as *mut i8,
-                        size_of::<[i8; 512]>(),
-                        c"sink-%s-%s".as_ptr().cast_mut(),
-                        kind,
-                        variant,
-                    );
-                    let desc: *mut i8 = if (c.vanity as i32) != 0 {
-                        (if (basin.vessel as i32) != 0 {
-                            c"Vessel lavatory sink".as_ptr().cast_mut()
-                        } else {
-                            (if (basin.oval as i32) != 0 {
-                                c"Undermount lavatory sink".as_ptr().cast_mut()
-                            } else {
-                                c"Integrated vanity top bowl".as_ptr().cast_mut()
-                            })
-                        })
-                    } else {
-                        (if (basin.apron as i32) != 0 {
-                            c"Farmhouse (apron) sink".as_ptr().cast_mut()
-                        } else {
-                            (if count0 == 2 {
-                                c"Double bowl kitchen sink".as_ptr().cast_mut()
-                            } else {
-                                (if strcmp(variant, c"single".as_ptr().cast_mut()) == 0 {
-                                    c"Drop-in kitchen sink".as_ptr().cast_mut()
-                                } else {
-                                    c"Undermount kitchen sink".as_ptr().cast_mut()
-                                })
-                            })
-                        })
-                    };
-                    let bowl: *mut Json = quantity(
-                        rows,
-                        c"Fixtures".as_ptr().cast_mut(),
-                        &raw mut code as *mut i8,
-                        desc,
-                        c"ea".as_ptr().cast_mut(),
-                        (if (c.vanity as i32) != 0 { count0 } else { 1 }) as f64,
-                    );
-                    rate(
-                        bowl,
-                        (if (c.vanity as i32) != 0 {
-                            140
-                        } else {
-                            (if (basin.apron as i32) != 0 { 650 } else { 320 })
-                        }) as f64,
-                    );
-                    cost_alias(bowl, &raw mut legacy as *mut i8);
-                    cost_ref(bowl, o);
-                    if basin.show_faucet {
-                        rate(
-                            quantity(
-                                rows,
-                                c"Fixtures".as_ptr().cast_mut(),
-                                if (c.vanity as i32) != 0 {
-                                    c"faucet-vanity".as_ptr().cast_mut()
-                                } else {
-                                    c"faucet-kitchen".as_ptr().cast_mut()
-                                },
-                                if (c.vanity as i32) != 0 {
-                                    c"Lavatory faucet".as_ptr().cast_mut()
-                                } else {
-                                    c"Kitchen faucet".as_ptr().cast_mut()
-                                },
-                                c"ea".as_ptr().cast_mut(),
-                                (if (c.vanity as i32) != 0 { count0 } else { 1 }) as f64,
-                            ),
-                            (if (c.vanity as i32) != 0 { 160 } else { 260 }) as f64,
-                        );
-                    }
-                }
-                if strcmp(c.type_, c"oven".as_ptr().cast_mut()) == 0 {
-                    rate(
-                        quantity(
-                            rows,
-                            c"Appliance".as_ptr().cast_mut(),
-                            c"wall-oven-double".as_ptr().cast_mut(),
-                            c"Double wall oven".as_ptr().cast_mut(),
-                            c"ea".as_ptr().cast_mut(),
-                            1.0f64,
-                        ),
-                        2800.0f64,
-                    );
-                }
-                if strcmp(c.type_, c"wall-microwave".as_ptr().cast_mut()) == 0
-                    && (option(c.props, c"microwave".as_ptr().cast_mut(), true) as i32) != 0
-                {
-                    rate(
-                        quantity(
-                            rows,
-                            c"Appliance".as_ptr().cast_mut(),
-                            c"microwave-otr".as_ptr().cast_mut(),
-                            c"Over-the-range microwave".as_ptr().cast_mut(),
-                            c"ea".as_ptr().cast_mut(),
-                            1.0f64,
-                        ),
-                        420.0f64,
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
     {
         let mut j: i32 = 0;
         'cycle4: while j < count(levels) {

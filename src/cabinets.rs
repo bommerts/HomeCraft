@@ -91,6 +91,15 @@ fn family_number(library: PlanRef<'_>, plan: PlanRef<'_>, family: &CStr, key: &C
 }
 
 impl<'a> SurfaceLookup<'a> {
+    pub(crate) fn cabinet_finish(self, material: &'a CStr) -> &'a CStr {
+        let finish = material_named(self.loaded, self.plan, material).text(c"name");
+        if finish.is_empty() {
+            material
+        } else {
+            finish
+        }
+    }
+
     fn cabinet_setting(self, item: PlanRef<'a>, key: &CStr) -> PlanRef<'a> {
         let spec = cabinet_spec(self.loaded, item);
         for source in [item.field(c"props"), spec.field(c"defaultProps")] {
@@ -5371,164 +5380,114 @@ fn compare_codes(a: &std::ffi::CStr, b: &std::ffi::CStr) -> std::cmp::Ordering {
     (left.get(i).copied().unwrap_or(0) as i8).cmp(&(right.get(j).copied().unwrap_or(0) as i8))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn cabinet_schedule(p: *mut Json, level: *mut i8) -> *mut Json {
-    let rows: *mut Json = node(ARRAY);
-    let list: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(list) {
-            {
-                let o: *mut Json = at(list, i);
-                if cabinet_type(o).is_null()
-                    || (!level.is_null() && !is(o, c"levelId".as_ptr().cast_mut(), level))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let lookup = SurfaceLookup::active(p);
-                let unit = CabinetUnit::read(lookup, PlanRef::from_raw(o));
-                let c = cabinet_data(lookup, unit.item);
-                let label = unit.label();
-                let mut size: [i8; 256] = [0; 256];
-                let mut width: [i8; 64] = [0; 64];
-                let mut height: [i8; 64] = [0; 64];
-                let mut depth: [i8; 64] = [0; 64];
-                let mut name: [i8; 512] = [0; 512];
-                let mut hint: [i8; 512] = [0; 512];
+#[derive(PartialEq, Eq, Hash)]
+struct CabinetKey<'a> {
+    code: CString,
+    size: CString,
+    door: CString,
+    kind: &'a CStr,
+    finish: &'a CStr,
+}
 
-                let type_: *mut i8 = text(c.kind, c"typeLabel".as_ptr().cast_mut());
-                let mut style: *mut i8 = if strcmp(c.type_, c"fridge".as_ptr().cast_mut()) == 0 {
-                    c"Panels".as_ptr().cast_mut()
-                } else {
-                    (if (c.filler as i32) != 0
-                        || strcmp(c.type_, c"shelf".as_ptr().cast_mut()) == 0
-                        || strcmp(c.type_, c"partition".as_ptr().cast_mut()) == 0
-                    {
-                        c"".as_ptr().cast_mut()
-                    } else {
-                        str(cabinet_setting(p, o, c"doorStyle".as_ptr().cast_mut()))
-                    })
-                };
-                let material0: *mut i8 = cabinet_material(
-                    p,
-                    o,
-                    if strcmp(c.type_, c"shelf".as_ptr().cast_mut()) == 0
-                        || strcmp(c.type_, c"partition".as_ptr().cast_mut()) == 0
-                    {
-                        c"box".as_ptr().cast_mut()
-                    } else {
-                        c"door".as_ptr().cast_mut()
-                    },
-                );
-                let mut finish: *mut i8 = text(
-                    material_def(scene_library(), p, material0),
-                    c"name".as_ptr().cast_mut(),
-                );
-                if (*finish) == 0 {
-                    finish = material0;
-                }
-                let mut door_label: [i8; 96] = [0; 96];
-                snprintf(
-                    &raw mut door_label as *mut i8,
-                    size_of::<[i8; 96]>(),
-                    c"%s".as_ptr().cast_mut(),
-                    if (*style) == 0 {
-                        c"-".as_ptr().cast_mut()
-                    } else {
-                        (if strcmp(style, c"raised".as_ptr().cast_mut()) == 0 {
-                            c"Raised panel".as_ptr().cast_mut()
-                        } else {
-                            style
-                        })
-                    },
-                );
-                if ((door_label[0] as i32) >= 97 && (door_label[0] as i32) <= 122) {
-                    {
-                        let place = (&raw mut door_label as *mut i8).offset(0isize);
-                        *place = ((*place as i32) + (65 - 97)) as i8;
-                        *place
-                    };
-                }
-                style = &raw mut door_label as *mut i8;
-                plan_length(&raw mut width as *mut i8, c.width, p);
-                plan_length(&raw mut depth as *mut i8, c.depth, p);
-                plan_length(&raw mut height as *mut i8, c.height, p);
-                snprintf(
-                    &raw mut size as *mut i8,
-                    size_of::<[i8; 256]>(),
-                    c"%s \xc3\x97 %s \xc3\x97 %s".as_ptr().cast_mut(),
-                    &raw mut width as *mut i8,
-                    &raw mut depth as *mut i8,
-                    &raw mut height as *mut i8,
-                );
-                let mut row: *mut Json = null_mut::<Json>();
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(rows) {
-                        {
-                            let r: *mut Json = at(rows, j);
-                            if (is(r, c"code".as_ptr().cast_mut(), label.as_ptr().cast_mut())
-                                as i32)
-                                != 0
-                                && (is(r, c"size".as_ptr().cast_mut(), &raw mut size as *mut i8)
-                                    as i32)
-                                    != 0
-                                && (is(r, c"door".as_ptr().cast_mut(), style) as i32) != 0
-                                && (is(r, c"type".as_ptr().cast_mut(), type_) as i32) != 0
-                                && (is(r, c"finish".as_ptr().cast_mut(), finish) as i32) != 0
-                            {
-                                row = r;
-                                break 'cycle2;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if row.is_null() {
-                    snprintf(
-                        &raw mut hint as *mut i8,
-                        size_of::<[i8; 512]>(),
-                        c"%s   %s   %s".as_ptr().cast_mut(),
-                        &raw mut size as *mut i8,
-                        style,
-                        finish,
-                    );
-                    row = list_row(rows, c"".as_ptr().cast_mut(), &raw mut hint as *mut i8);
-                    setstr(row, c"code".as_ptr().cast_mut(), label.as_ptr().cast_mut());
-                    setstr(row, c"type".as_ptr().cast_mut(), type_);
-                    setstr(row, c"size".as_ptr().cast_mut(), &raw mut size as *mut i8);
-                    setstr(row, c"door".as_ptr().cast_mut(), style);
-                    setstr(row, c"finish".as_ptr().cast_mut(), finish);
-                    setstr(row, c"id".as_ptr().cast_mut(), id(o));
-                }
-                setnum(
-                    row,
-                    c"qty".as_ptr().cast_mut(),
-                    num(row, c"qty".as_ptr().cast_mut()) + 1.0f64,
-                );
-                snprintf(
-                    &raw mut name as *mut i8,
-                    size_of::<[i8; 512]>(),
-                    c"%.0f    %s   %s".as_ptr().cast_mut(),
-                    num(row, c"qty".as_ptr().cast_mut()),
-                    label.as_ptr().cast_mut(),
-                    type_,
-                );
-                setstr(row, c"label".as_ptr().cast_mut(), &raw mut name as *mut i8);
-            }
-            i += 1;
+impl<'a> CabinetUnit<'a> {
+    fn schedule_key(self, format: LengthFormat) -> CabinetKey<'a> {
+        let c = self.body;
+        let shelf = matches!(self.kind.to_bytes(), b"shelf" | b"partition");
+        let style = if self.kind == c"fridge" {
+            c"Panels"
+        } else if c.filler || shelf {
+            c""
+        } else {
+            self.setting(c"doorStyle").as_text()
+        };
+        let style = match style.to_bytes() {
+            b"" => c"-",
+            b"raised" => c"Raised panel",
+            _ => style,
+        };
+        let mut door = bounded_label(&[style], 95).into_bytes();
+        if let Some(initial) = door.first_mut() {
+            initial.make_ascii_uppercase();
+        }
+        let material = self
+            .lookup
+            .cabinet(self.item, if shelf { c"box" } else { c"door" });
+        let finish = self.lookup.cabinet_finish(material);
+        let size = format!(
+            "{} × {} × {}",
+            format.text(c.width),
+            format.text(c.depth),
+            format.text(c.height)
+        );
+        CabinetKey {
+            code: self.label(),
+            size: CString::new(size).unwrap_or_default(),
+            door: CString::new(door).unwrap_or_default(),
+            kind: self.spec.text(c"typeLabel"),
+            finish,
         }
     }
-    if count(rows) > 1 {
-        PlanEdit::from_raw(rows).sort_rows(|x, y| {
-            compare_codes(x.text(c"code"), y.text(c"code"))
-                .then_with(|| compare_names(x.text(c"type"), y.text(c"type")))
-        });
+}
+
+pub(crate) fn cabinet_table(lookup: SurfaceLookup<'_>, level: Option<&CStr>) -> json::Owned {
+    let mut output = json::Owned::empty_array();
+    let mut rows = output.edit();
+    let mut groups = std::collections::HashMap::new();
+    let format = LengthFormat::of(lookup.plan);
+    for item in lookup.plan.field(c"objects").children() {
+        if level.is_some_and(|id| !item.is(c"levelId", id))
+            || cabinet_spec(lookup.loaded, item).is_null()
+        {
+            continue;
+        }
+        let key = CabinetUnit::read(lookup, item).schedule_key(format);
+        let mut row = if let Some(&index) = groups.get(&key) {
+            rows.at(index)
+        } else {
+            let index = rows.view().count();
+            let hint = bounded_label(&[&key.size, c"   ", &key.door, c"   ", key.finish], 511);
+            let mut row = rows.append_object();
+            row.set_text(c"label", c"");
+            row.set_text(c"hint", &hint);
+            row.set_text(c"code", &key.code);
+            row.set_text(c"type", key.kind);
+            row.set_text(c"size", &key.size);
+            row.set_text(c"door", &key.door);
+            row.set_text(c"finish", key.finish);
+            row.set_text(c"id", item.id());
+            groups.insert(key, index);
+            row
+        };
+        let qty = row.view().num(c"qty") + 1.;
+        let number = CString::new(format!("{qty:.0}")).unwrap_or_default();
+        let name = bounded_label(
+            &[
+                &number,
+                c"    ",
+                row.view().text(c"code"),
+                c"   ",
+                row.view().text(c"type"),
+            ],
+            511,
+        );
+        row.set_number(c"qty", qty);
+        row.set_text(c"label", &name);
     }
-    return rows;
+    rows.sort_rows(|x, y| {
+        compare_codes(x.text(c"code"), y.text(c"code"))
+            .then_with(|| compare_names(x.text(c"type"), y.text(c"type")))
+    });
+    output
+}
+
+/// # Safety
+/// The drawing, scene catalog and optional terminated level key must stay
+/// readable through the call. The caller owns the detached result.
+#[no_mangle]
+pub unsafe extern "C" fn cabinet_schedule(p: *mut Json, level: *mut i8) -> *mut Json {
+    let lookup = unsafe { SurfaceLookup::active(p) };
+    let level = (!level.is_null()).then(|| unsafe { CStr::from_ptr(level) });
+    cabinet_table(lookup, level).into_raw()
 }
 
 #[no_mangle]
@@ -5806,6 +5765,47 @@ mod cabinet_code_tests {
         assert_eq!(editor.draft.view().property(c"props.face").count(), 33);
         assert!(editor.apply(23, None));
         assert!(!editor.draft.view().field(c"props").has(c"face"));
+    }
+
+    #[test]
+    fn schedule_groups_by_finish_and_size_and_keeps_the_first_id() {
+        let library=json::Owned::from_bytes(br#"{"cabinets":{"types":{"case":{"type":"base","typeLabel":"Base","family":"base"}}},"materials":{"wood":{"name":"Oak"}}}"#).unwrap();
+        let mut plan = json::Owned::empty_object();
+        let mut edit = plan.edit();
+        let mut items = edit.ensure_array(c"objects");
+        for (id, level, width, finish) in [
+            (c"a", c"1", 24., c"wood"),
+            (c"b", c"1", 24., c"wood"),
+            (c"c", c"2", 24., c"wood"),
+            (c"d", c"1", 24., c"blue"),
+            (c"e", c"1", 27., c"wood"),
+        ] {
+            let mut row = items.append_object();
+            row.set_text(c"id", id);
+            row.set_text(c"levelId", level);
+            row.set_text(c"catalogId", c"case");
+            row.set_text(c"label", c"B24");
+            row.set_number(c"width", width);
+            row.set_number(c"height", 34.5);
+            row.set_number(c"depth", 24.);
+            let mut props = row.ensure_object(c"props");
+            props.set_text(c"doorStyle", c"raised");
+            props.ensure_object(c"mat").set_text(c"door", finish);
+        }
+        let lookup = SurfaceLookup {
+            plan: plan.view(),
+            loaded: library.view(),
+            library: library.view(),
+        };
+        for (level, n) in [(Some(c"1"), 2.), (None, 3.)] {
+            let rows = cabinet_table(lookup, level);
+            assert_eq!(rows.view().count(), 3);
+            let first = rows.view().find_id(c"a");
+            assert_eq!(first.num(c"qty"), n);
+            assert!(first.is(c"door", c"Raised panel") && first.is(c"finish", c"Oak"));
+            assert!(rows.view().find_id(c"d").is(c"finish", c"blue"));
+        }
+        assert_eq!(cabinet_table(lookup, Some(c"no floor")).view().count(), 0);
     }
 
     #[test]
