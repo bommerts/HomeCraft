@@ -1992,12 +1992,6 @@ impl<'a> OpeningTool<'a> {
     }
 }
 
-unsafe fn insert_opening(draft: *mut Json) -> *mut Json {
-    let o: *mut Json = create(plan(), c"openings".as_ptr().cast_mut(), null_mut::<i8>());
-    merge_fields(o, draft);
-    return o;
-}
-
 /// # Safety
 /// Edit only a live editor drawing. The optional style and host must be
 /// readable until the detached placement has been computed.
@@ -2268,191 +2262,384 @@ fn drag_hinge(mut o: PlanEdit<'_>, w: PlanRef<'_>, dest: V) {
     }
 }
 
+pub(crate) struct OpeningCandidate<'a> {
+    drawing: PlanRef<'a>,
+    pub(crate) wall: PlanRef<'a>,
+    existing: PlanRef<'a>,
+    draft: Option<json::Owned>,
+    pub(crate) fit: bool,
+}
+
+impl OpeningCandidate<'_> {
+    pub(crate) fn preview(&self) -> PlanRef<'_> {
+        self.draft.as_ref().map_or(self.existing, json::Owned::view)
+    }
+
+    pub(crate) fn can_drag(&self) -> bool {
+        self.fit && self.draft.is_some()
+    }
+
+    fn into_native(self) -> OpeningPlacement {
+        OpeningPlacement {
+            wall: self.wall.as_ptr().cast_mut(),
+            existing: self.existing.as_ptr().cast_mut(),
+            draft: self.draft.map_or(null_mut(), json::Owned::into_raw),
+            fit: self.fit,
+        }
+    }
+
+    pub(crate) fn pending(self) -> Option<PendingOpening> {
+        let drawing = self.drawing;
+        if !self.fit {
+            return None;
+        }
+        let wall = DrawingRow::capture(drawing, c"walls", self.wall.as_ptr().cast_mut())?;
+        let existing = if self.existing.is_null() {
+            self.draft.as_ref()?;
+            None
+        } else {
+            Some(DrawingRow::capture(
+                drawing,
+                c"openings",
+                self.existing.as_ptr().cast_mut(),
+            )?)
+        };
+        Some(PendingOpening {
+            wall,
+            existing,
+            draft: self.draft,
+        })
+    }
+}
+
+impl<'a> OpeningTool<'a> {
+    fn locked(self, group: &CStr, row: PlanRef<'_>) -> bool {
+        group_locked(self.library, self.drawing, group, row)
+    }
+
+    pub(crate) fn candidate(
+        self,
+        host: Option<i32>,
+        pos: V,
+        toward: Option<V>,
+        level: i32,
+        zoom: f64,
+    ) -> OpeningCandidate<'a> {
+        let drawing = self.drawing;
+        let wall = if let Some(index) = host {
+            drawing.field(c"walls").at(index)
+        } else {
+            opening_host(
+                drawing,
+                drawing.field(c"levels").at(level).id(),
+                pos,
+                24. / zoom.max(0.05) + 6.,
+                false,
+            )
+        };
+        let mut placement = OpeningCandidate {
+            drawing,
+            wall,
+            existing: PlanRef::empty(),
+            draft: None,
+            fit: false,
+        };
+        if wall.is_null() || !pos.x.is_finite() || !pos.y.is_finite() {
+            return placement;
+        }
+        let a = wall.point(c"a");
+        let dir = unit(wall.direction());
+        let hit = closest(pos, a, wall.point(c"b"));
+        let offset = dot(sub(hit, a), dir);
+        let right = dot(sub(pos, hit), perp(dir)) < 0.;
+        let Some(mut draft) = self.draft(wall, offset) else {
+            return placement;
+        };
+        let thickness = wall.num(c"thickness");
+        if dist(hit, pos) <= thickness * 0.5 + 6. / zoom.max(0.05) {
+            if let Some(item) = drawing.field(c"openings").children().find(|item| {
+                item.is(c"wallId", wall.id())
+                    && (offset - item.num(c"offset")).abs() <= item.num(c"width") * 0.5
+            }) {
+                placement.existing = item;
+                placement.fit = true;
+                if self.style.is_null()
+                    || draft.view().is(c"kind", c"window")
+                    || item.is(c"kind", c"window")
+                    || item.has(c"mulled")
+                    || self.locked(c"openings", item)
+                    || self.locked(c"walls", wall)
+                {
+                    return placement;
+                }
+                // Fill an existing doorway. Preserve its size and all
+                // unrelated details, including its identity in the drawing.
+                let Some(mut fill) = item.duplicate() else {
+                    return placement;
+                };
+                fill.edit().set_text(c"style", draft.view().text(c"style"));
+                fill.edit().set_text(c"kind", draft.view().text(c"kind"));
+                if draft.view().is(c"kind", c"door") {
+                    fill.edit()
+                        .set_text(c"location", draft.view().text(c"location"));
+                    fill.edit().set_number(c"sill", 0.);
+                    if !item.is(c"kind", c"door") {
+                        fill.edit().set_flag(c"swingRight", right);
+                    }
+                }
+                draft = fill;
+            }
+        }
+        if placement.existing.is_null() {
+            let (lo, hi) = wall_stretch_at(drawing, wall, offset);
+            let center = if host.is_some() {
+                offset
+            } else {
+                clamp(lo + floor(offset - lo + 0.5), lo + 1e-6, hi - 1e-6)
+            };
+            let top = wall_height_at(wall, lo) - draft.view().num(c"sill") - 2.;
+            let height = draft.view().num(c"height").min(top).max(6.);
+            draft.edit().set_number(c"height", height);
+            if draft.view().is(c"kind", c"door") && right {
+                draft.edit().set_flag(c"swingRight", true);
+            }
+            placement.fit = !self.locked(c"walls", wall)
+                && hi - lo >= draft.view().num(c"width") + thickness + 2. - 1e-6
+                && position_opening_draft(drawing, wall, draft.edit(), center);
+        }
+        if let Some(point) = toward.filter(|&point| dist(pos, point) * zoom > 4.) {
+            drag_hinge(draft.edit(), wall, point);
+        }
+        placement.draft = Some(draft);
+        placement
+    }
+
+    pub(crate) fn plan_candidate(self, pos: V, toward: Option<V>) -> OpeningCandidate<'a> {
+        self.candidate(None, pos, toward, app().level.get(), tool_zoom())
+    }
+
+    pub(crate) fn plan_placement(self, pos: V, toward: Option<V>) -> Option<PendingOpening> {
+        self.plan_candidate(pos, toward).pending()
+    }
+
+    pub(crate) fn camera_candidate(
+        self,
+        host: Option<i32>,
+        pos: V,
+    ) -> Option<OpeningCandidate<'a>> {
+        let index = host.or_else(|| editor_wall_slot(self.drawing, pos, 8.))?;
+        let wall = self.drawing.field(c"walls").at(index);
+        if wall.is_null() || self.locked(c"walls", wall) {
+            return None;
+        }
+        let candidate = self.candidate(Some(index), pos, None, app().level.get(), tool_zoom());
+        Some(candidate)
+    }
+}
+
+/// Resolving the proposal consumes it. No live plan references cross
+/// the change from a read-only hit test to an exclusive drawing edit.
+pub(crate) struct PendingOpening {
+    wall: DrawingRow,
+    existing: Option<DrawingRow>,
+    draft: Option<json::Owned>,
+}
+
+impl PendingOpening {
+    fn apply(self, drawing: PlanEdit<'_>) -> Option<(i32, bool)> {
+        let plan = drawing.view();
+        let wall = plan.field(c"walls").at(self.wall.locate(plan)?);
+        let index = if let Some(row) = self.existing {
+            let index = row.locate(plan)?;
+            if !plan.field(c"openings").at(index).is(c"wallId", wall.id()) {
+                return None;
+            }
+            if self.draft.is_none() {
+                return Some((index, false));
+            }
+            if group_locked(
+                PlanRef::empty(),
+                plan,
+                c"openings",
+                plan.field(c"openings").at(index),
+            ) {
+                return None;
+            }
+            index
+        } else {
+            plan.field(c"openings").count()
+        };
+        let draft = self.draft?;
+        if draft.view().kind() != OBJECT
+            || !draft.view().is(c"wallId", wall.id())
+            || group_locked(PlanRef::empty(), plan, c"walls", wall)
+        {
+            return None;
+        }
+        let mut row = if self.existing.is_some() {
+            drawing.into_field(c"openings").into_at(index)
+        } else {
+            drawing.into_new_entity(c"openings", None)
+        };
+        if row.view().kind() != OBJECT {
+            return None;
+        }
+        row.merge(draft);
+        Some((index, true))
+    }
+
+    /// # Safety
+    /// Called on the editor thread with exclusive access to the live plan
+    /// before dispatch. Nothing borrowed from it survives selection.
+    pub(crate) unsafe fn place(pending: Option<Self>) -> bool {
+        let Some(pending) = pending else { return false };
+        let Some((index, edited)) = pending.apply(unsafe { PlanEdit::from_raw(plan()) }) else {
+            return false;
+        };
+        let item = unsafe { PlanRef::from_raw(plan()) }
+            .field(c"openings")
+            .at(index)
+            .as_ptr()
+            .cast_mut();
+        unsafe {
+            select_one(item);
+            if edited {
+                changed(true);
+            } else {
+                update_ui();
+                redraw();
+            }
+        }
+        true
+    }
+}
+
+/// # Safety
+/// The editor drawing and tool must be readable. A non-null direction
+/// points to one initialized coordinate. The caller must either release
+/// the returned draft or transfer the whole proposal once to place_candidate.
 #[no_mangle]
 pub unsafe extern "C" fn opening_candidate(
     host0: *mut Json,
     pos: V,
     toward: *mut V,
 ) -> OpeningPlacement {
-    let w: *mut Json = if !host0.is_null() {
-        host0
+    if !on_editor_thread() {
+        return OpeningPlacement::default();
+    }
+    let tool = unsafe { OpeningTool::active() };
+    let host = if host0.is_null() {
+        None
+    } else if let Some(index) = tool.drawing.field(c"walls").child_index(host0) {
+        Some(index)
     } else {
-        let drawing = PlanRef::from_raw(plan());
-        opening_host(
-            drawing,
-            drawing.field(c"levels").at(app().level.get()).id(),
-            pos,
-            24. / fmax(0.05, tool_zoom()) + 6.,
-            false,
-        )
-        .as_ptr()
-        .cast_mut()
+        return OpeningPlacement::default();
     };
-    let mut placement: OpeningPlacement = OpeningPlacement {
-        wall: w,
-        ..Default::default()
-    };
-    if w.is_null() {
-        return placement;
-    }
-    let dir: V = unit(vec(w));
-    let hit: V = closest(
+    tool.candidate(
+        host,
         pos,
-        pt(w, c"a".as_ptr().cast_mut()),
-        pt(w, c"b".as_ptr().cast_mut()),
-    );
-    let offset: f64 = dot(sub(hit, pt(w, c"a".as_ptr().cast_mut())), dir);
-    let right: bool = dot(sub(pos, hit), perp(dir)) < 0.0f64;
-    let mut draft = unsafe { OpeningTool::active() }
-        .draft(unsafe { PlanRef::from_raw(w) }, offset)
-        .map_or(null_mut(), json::Owned::into_raw);
-    if draft.is_null() {
-        return placement;
-    }
-    let ops: *mut Json = get(plan(), c"openings".as_ptr().cast_mut());
-    if dist(hit, pos)
-        <= num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 6.0f64 / fmax(0.05f64, tool_zoom())
-    {
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(ops) {
-                {
-                    let o: *mut Json = at(ops, i);
-                    if !is(o, c"wallId".as_ptr().cast_mut(), id(w))
-                        || fabs(offset - num(o, c"offset".as_ptr().cast_mut()))
-                            > num(o, c"width".as_ptr().cast_mut()) * 0.5f64
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    placement.existing = o;
-                    if app().style.get().is_null()
-                        || (is(
-                            draft,
-                            c"kind".as_ptr().cast_mut(),
-                            c"window".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        || (is(
-                            o,
-                            c"kind".as_ptr().cast_mut(),
-                            c"window".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        || !get(o, c"mulled".as_ptr().cast_mut()).is_null()
-                        || (item_locked(o) as i32) != 0
-                        || (item_locked(w) as i32) != 0
-                    {
-                        drop(draft);
-                        placement.fit = true;
-                        return placement;
-                    }
-                    let fill: *mut Json = copy(o);
-                    setstr(
-                        fill,
-                        c"style".as_ptr().cast_mut(),
-                        text(draft, c"style".as_ptr().cast_mut()),
-                    );
-                    setstr(
-                        fill,
-                        c"kind".as_ptr().cast_mut(),
-                        text(draft, c"kind".as_ptr().cast_mut()),
-                    );
-                    if is(
-                        draft,
-                        c"kind".as_ptr().cast_mut(),
-                        c"door".as_ptr().cast_mut(),
-                    ) {
-                        setstr(
-                            fill,
-                            c"location".as_ptr().cast_mut(),
-                            text(draft, c"location".as_ptr().cast_mut()),
-                        );
-                        setnum(fill, c"sill".as_ptr().cast_mut(), 0.0f64);
-                        if !is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut()) {
-                            setbool(fill, c"swingRight".as_ptr().cast_mut(), right);
-                        }
-                    }
-                    drop(draft);
-                    draft = fill;
-                    placement.fit = true;
-                    break 'cycle1;
-                }
-                i += 1;
-            }
-        }
-    }
-    if placement.existing.is_null() {
-        let (lo, hi) = wall_stretch_at(PlanRef::from_raw(plan()), PlanRef::from_raw(w), offset);
-        let center: f64 = if !host0.is_null() {
-            offset
-        } else {
-            clamp(
-                lo + floor((offset - lo) + 0.5f64),
-                lo + 1e-06f64,
-                hi - 1e-06f64,
-            )
-        };
-        let top: f64 = wall_top(w, lo) - num(draft, c"sill".as_ptr().cast_mut()) - 2.0f64;
-        setnum(
-            draft,
-            c"height".as_ptr().cast_mut(),
-            fmax(6.0f64, fmin(num(draft, c"height".as_ptr().cast_mut()), top)),
-        );
-        if (is(
-            draft,
-            c"kind".as_ptr().cast_mut(),
-            c"door".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && (right as i32) != 0
-        {
-            setbool(draft, c"swingRight".as_ptr().cast_mut(), true);
-        }
-        placement.fit = !item_locked(w)
-            && hi - lo
-                >= (num(draft, c"width".as_ptr().cast_mut())
-                    + num(w, c"thickness".as_ptr().cast_mut())
-                    + 2.0f64)
-                    - 1e-06f64
-            && position_opening_draft(
-                PlanRef::from_raw(plan()),
-                PlanRef::from_raw(w),
-                PlanEdit::from_raw(draft),
-                center,
-            );
-    }
-    if !toward.is_null() && dist(pos, *toward) * tool_zoom() > 4.0f64 {
-        drag_hinge(PlanEdit::from_raw(draft), PlanRef::from_raw(w), *toward);
-    }
-    placement.draft = draft;
-    return placement;
+        unsafe { toward.as_ref() }.copied(),
+        app().level.get(),
+        tool_zoom(),
+    )
+    .into_native()
 }
 
+/// # Safety
+/// Consume one unmodified result of opening_candidate on the editor
+/// thread before further drawing edits. The draft, if present, must still
+/// be exclusively owned by the caller. It is consumed even on rejection.
 #[no_mangle]
 pub unsafe extern "C" fn place_candidate(c: OpeningPlacement) -> bool {
-    if !c.fit {
-        drop(c.draft);
+    let draft = unsafe { json::Owned::take_root(c.draft) };
+    if !c.fit || !on_editor_thread() {
         return false;
     }
-    let mut o: *mut Json = c.existing;
-    if c.draft.is_null() {
-        select_one(o);
-        update_ui();
-        redraw();
-        return true;
-    }
-    if !o.is_null() {
-        merge_fields(o, c.draft);
-    } else {
-        o = insert_opening(c.draft);
-    }
-    drop(c.draft);
-    select_one(o);
-    changed(true);
-    return true;
+    let pending = {
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let wall = drawing.field(c"walls").resolve_child(c.wall);
+        let existing = drawing.field(c"openings").resolve_child(c.existing);
+        if wall.is_null() || (!c.existing.is_null() && existing.is_null()) {
+            return false;
+        }
+        OpeningCandidate {
+            drawing,
+            wall,
+            existing,
+            draft,
+            fit: c.fit,
+        }
+        .pending()
+    };
+    unsafe { PendingOpening::place(pending) }
+}
+
+#[test]
+fn pending_openings_require_their_original_host_and_cut() {
+    with_test_editor(|| {
+        let mut plan = json::Owned::from_bytes(
+            br#"{
+            "walls":[{"id":"w","a":{},"b":{"x":240},"height":100,"thickness":4}],
+            "openings":[{"id":"o","kind":"opening","width":42,"offset":60,"wallId":"w"}],
+            "layerLocks":{}
+        }"#,
+        )
+        .unwrap();
+        let editor = app();
+        let doc = Document {
+            plan: plan.as_mut_ptr(),
+            ..editor.doc.get()
+        };
+        let _restore = TemporaryCell::new(&editor.doc, doc);
+        let library = json::Owned::from_bytes(
+            br#"{
+            "styles":[{"id":"hinged","family":"hinged","kind":"door"}]
+        }"#,
+        )
+        .unwrap();
+        let proposal = |drawing: PlanRef<'_>, x| {
+            let faces = DetectedFaces::new(drawing, c"");
+            let tool = OpeningTool {
+                drawing,
+                library: library.view(),
+                faces: FaceView::detected(&faces),
+                tool: DOOR,
+                variant: DOOR,
+                style: library.view().field(c"styles").at(0),
+                options: PlanRef::empty(),
+            };
+            tool.candidate(Some(0), v(x, 0.), None, 0, 1.)
+                .pending()
+                .unwrap()
+        };
+        for group in [c"walls", c"openings"] {
+            let placement = proposal(plan.view(), 60.);
+            let before = plan.view().stamp(0);
+            let same = plan.view().field(group).at(0).duplicate().unwrap();
+            let _prior = plan.edit().field(group).exchange(0, same).unwrap();
+            assert_eq!(placement.apply(plan.edit()), None);
+            assert_eq!(before, plan.view().stamp(0));
+        }
+        let placement = proposal(plan.view(), 180.);
+        plan.edit().field(c"layerLocks").set_flag(c"walls", true);
+        assert_eq!(placement.apply(plan.edit()), None);
+        plan.edit().field(c"layerLocks").unset(c"walls");
+        let placement = proposal(plan.view(), 60.);
+        plan.edit()
+            .field(c"openings")
+            .at(0)
+            .set_number(c"width", 52.);
+        assert_eq!(placement.apply(plan.edit()), None);
+        let placement = proposal(plan.view(), 60.);
+        assert_eq!(placement.apply(plan.edit()), Some((0, true)));
+        let door = plan.view().field(c"openings").at(0);
+        assert!(door.is(c"kind", c"door"));
+        assert_eq!(door.num(c"width"), 52.);
+        assert_eq!(door.id(), c"o");
+        let placement = proposal(plan.view(), 180.);
+        assert_eq!(placement.apply(plan.edit()), Some((1, true)));
+        assert_eq!(plan.view().field(c"openings").count(), 2);
+    });
 }
 
 /// Geometry and resolved options copied before changing a door. Neither the

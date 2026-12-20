@@ -1188,7 +1188,7 @@ pub const MAX_TEXTURE_FIELDS: i32 = 24;
 pub type FilterRows = unsafe extern "C" fn(*mut Json, *mut u16);
 pub const TOOL_MATCH_LIMIT: i32 = 14;
 #[repr(C)]
-#[derive(Copy, Clone, Default)]
+#[derive(Default)]
 pub struct OpeningPlacement {
     pub wall: *mut Json,
     pub existing: *mut Json,

@@ -13028,60 +13028,36 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         && !app().chorded.get()
         && (app().drag.get() == 0 || app().drag.get() == 1)
     {
-        let c: OpeningPlacement = opening_candidate(
-            null_mut::<Json>(),
-            if app().drag.get() != 0 {
-                app().start.get()
-            } else {
-                app().mouse.get()
-            },
-            if app().drag.get() != 0 {
-                (app().end.as_ptr())
-            } else {
-                null_mut::<V>()
-            },
-        );
-        let draft: *mut Json = if !c.draft.is_null() {
-            c.draft
+        let dragging = app().drag.get() != 0;
+        let pos = if dragging {
+            app().start.get()
         } else {
-            c.existing
+            app().mouse.get()
         };
+        let candidate =
+            OpeningTool::active().plan_candidate(pos, dragging.then(|| app().end.get()));
+        let draft = candidate.preview();
         if !draft.is_null() {
-            let center: V = along(c.wall, num(draft, c"offset".as_ptr().cast_mut()));
-            let axis: V = unit(vec(c.wall));
-            let mut q: [V; 4] = [V::default(); 4];
-            footprint(
-                center,
+            let wall = candidate.wall;
+            let axis = unit(wall.direction());
+            let bounds = footprint_points(
+                wall.along(draft.num(c"offset")),
                 atan2(axis.y, axis.x),
-                num(draft, c"width".as_ptr().cast_mut()),
-                num(c.wall, c"thickness".as_ptr().cast_mut()) + 2.0f64,
-                &raw mut q as *mut V,
+                draft.num(c"width"),
+                wall.num(c"thickness") + 2.,
             );
-            if (c.fit as i32) != 0 && !c.draft.is_null() {
-                d.selected = true;
-                opening_symbol(
-                    &mut PlanCanvas::bind(&mut d),
-                    PlanOpenings::current(drawing),
-                    PlanRef::from_raw(c.wall),
-                    PlanRef::from_raw(draft),
-                );
-                d.selected = false;
+            let mut canvas = PlanCanvas::bind(&mut d);
+            if candidate.can_drag() {
+                let source = PlanOpenings::current(drawing);
+                canvas.with_selection(true, |canvas| opening_symbol(canvas, source, wall, draft));
             }
-            path(
-                &raw mut d,
-                &q,
-                true,
-                (if (c.fit as i32) != 0 {
-                    PALETTE.get().line
-                } else {
-                    ((((194u8 as i32) | (((65u8 as u16) as i32) << 8)) as u32)
-                        | ((45u8 as u32) << 16))
-                }),
-                4294967295u32,
-                2,
-            );
+            let ink = if candidate.fit {
+                PALETTE.get().line
+            } else {
+                194 | 65 << 8 | 45 << 16
+            };
+            canvas.path(&bounds, true, ink, u32::MAX, 2);
         }
-        drop(c.draft);
     } else if app().tool.get() == STAIR
         && app().edit_mode.get() == 0
         && !app().chorded.get()

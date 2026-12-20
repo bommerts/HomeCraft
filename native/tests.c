@@ -12995,6 +12995,41 @@ static void test_opening_panels(void) {
     select_one(NULL);
     release_doc(&app.doc);
 }
+static void test_stale_opening_placement(void) {
+    CHECK(load_doc(&app.doc, empty_plan()));
+    app.level = 0;
+    app.view = PLAN_VIEW;
+    set_tool(DOOR);
+    select_one(NULL);
+    Json *p = plan(), *host = wall(p, 0, 0, 360, 0, 6);
+    Json *cut = add_opening(host, 90, OPENING, 0, NULL);
+    CHECK(cut && commit(&app.doc));
+    Json *walls = get(p, "walls"), *cuts = get(p, "openings");
+    CHECK(at(walls, 0) == host && at(cuts, 0) == cut);
+    uint64_t before = json_stamp(0, p);
+    int history = app.doc.current;
+    OpeningPlacement add = opening_candidate(host, v(220, 1), NULL);
+    CHECK(add.fit && add.draft && !add.existing);
+    walls->child[0] = copy(host);
+    CHECK(!place_candidate(add) && !app.sel && app.doc.current == history);
+    CHECK(json_stamp(0, p) == before);
+    OpeningPlacement missing = opening_candidate(host, v(220, 1), NULL);
+    CHECK(!missing.wall && !missing.fit && !missing.draft);
+    drop(host);
+    host = at(walls, 0);
+    OpeningPlacement select = opening_candidate(host, v(90, 1), NULL);
+    CHECK(select.fit && !select.draft && select.existing == cut);
+    app.style = find_id(get(app.lib.data, "styles"), "hinged");
+    OpeningPlacement fill = opening_candidate(host, v(90, 1), NULL);
+    CHECK(fill.fit && fill.draft && fill.existing == cut);
+    cuts->child[0] = copy(cut);
+    CHECK(!place_candidate(select) && !app.sel && app.doc.current == history);
+    CHECK(!place_candidate(fill) && !app.sel && app.doc.current == history);
+    CHECK(json_stamp(0, p) == before);
+    drop(cut);
+    set_tool(SELECT_TOOL);
+    release_doc(&app.doc);
+}
 static void test_opening_outlines(void) {
 
     V q[64], inner[64];
@@ -27094,6 +27129,7 @@ static void desktop_tests(Json *lib) {
     test_curve_handles();
     test_opening_placement();
     test_opening_panels();
+    test_stale_opening_placement();
     test_opening_outlines();
     test_opening_meshes();
     test_opening_moves();

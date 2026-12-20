@@ -3771,8 +3771,8 @@ pub unsafe extern "C" fn place_at(pos: V) {
         return;
     };
     if opening_tool() {
-        // SAFETY: consume the placement while its candidate is current.
-        if !unsafe { place_candidate(opening_candidate(null_mut(), pos, null_mut())) } {
+        let placement = unsafe { OpeningTool::active() }.plan_placement(pos, None);
+        if !unsafe { PendingOpening::place(placement) } {
             unsafe {
                 notice(wide_ptr!(
                     "Choose a clear section of an unlocked wall long enough for this opening."
@@ -5794,11 +5794,9 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             return;
         }
         if drag == 1 && (opening_tool() as i32) != 0 {
-            if !place_candidate(opening_candidate(
-                null_mut::<Json>(),
-                app().start.get(),
-                app().end.as_ptr(),
-            )) {
+            let placement =
+                OpeningTool::active().plan_placement(app().start.get(), Some(app().end.get()));
+            if !PendingOpening::place(placement) {
                 notice(wide_ptr!(
                     "Choose a clear section of an unlocked wall long enough for this opening."
                 ));
@@ -6142,20 +6140,19 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         }
     }
     if opening_tool() {
-        let c: OpeningPlacement =
-            opening_candidate(null_mut::<Json>(), app().mouse.get(), null_mut::<V>());
-        if c.wall.is_null() {
+        let candidate = OpeningTool::active().plan_candidate(app().mouse.get(), None);
+        if candidate.wall.is_null() {
             return;
         }
-        if c.draft.is_null() || !c.fit {
-            if !place_candidate(c) {
+        if !candidate.can_drag() {
+            if !PendingOpening::place(candidate.pending()) {
                 notice(wide_ptr!(
                     "Choose a clear section of an unlocked wall long enough for this opening."
                 ));
             }
             return;
         }
-        drop(c.draft);
+        std::mem::drop(candidate);
         app().start.set({
             let value = app().mouse.get();
             app().end.set(value);

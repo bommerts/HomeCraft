@@ -1162,7 +1162,9 @@ pub unsafe extern "C" fn model_place(pixel: V, preview: bool) -> bool {
     };
     let drawing = PlanRef::from_raw(plan());
     let (pos, index, wall) = placement_point(drawing, hit, app().level.get());
-    let mut w = wall.as_ptr().cast_mut();
+    let mut wall_index = drawing
+        .field(c"walls")
+        .child_index(wall.as_ptr().cast_mut());
     if preview {
         draw_placement(hit, pos, index);
         return true;
@@ -1172,14 +1174,22 @@ pub unsafe extern "C" fn model_place(pixel: V, preview: bool) -> bool {
         let Some(floor) = DrawingRow::capture(drawing, c"levels", level.as_ptr().cast_mut()) else {
             return false;
         };
-        let host = DrawingRow::capture(drawing, c"walls", w);
-        let selected = (app().variant.get(), app().item.get());
+        let host = DrawingRow::capture(drawing, c"walls", wall.as_ptr().cast_mut());
+        let placement_options = || {
+            (
+                app().variant.get(),
+                app().item.get(),
+                app().style.get(),
+                app().tool_options.get(),
+            )
+        };
+        let selected = placement_options();
         change_floor(index);
         // Refresh and focus messages can replace the drawing or tool.
         let current = PlanRef::from_raw(plan());
         if floor.on_floor(index).locate(current) != Some(index)
             || tool != app().tool.get()
-            || selected != (app().variant.get(), app().item.get())
+            || selected != placement_options()
         {
             return false;
         }
@@ -1187,8 +1197,8 @@ pub unsafe extern "C" fn model_place(pixel: V, preview: bool) -> bool {
             let Some(i) = host.on_floor(index).locate(current) else {
                 return false;
             };
-            w = current.field(c"walls").at(i).as_ptr().cast_mut();
-        } else if !w.is_null() {
+            wall_index = Some(i);
+        } else if wall_index.is_some() {
             return false;
         }
     }
@@ -1202,13 +1212,10 @@ pub unsafe extern "C" fn model_place(pixel: V, preview: bool) -> bool {
         place_at(pos);
         return true;
     }
-    if w.is_null() {
-        w = nearest_wall(pos, 8.0f64, null_mut::<Json>());
-    }
-    if w.is_null() || (item_locked(w) as i32) != 0 {
+    let Some(candidate) = OpeningTool::active().camera_candidate(wall_index, pos) else {
         return false;
-    }
-    if !place_candidate(opening_candidate(w, pos, null_mut::<V>())) {
+    };
+    if !PendingOpening::place(candidate.pending()) {
         notice(wide_ptr!(
             "This opening does not fit here. Choose a longer clear section of wall."
         ));
