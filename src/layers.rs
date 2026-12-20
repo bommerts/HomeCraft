@@ -234,70 +234,65 @@ pub unsafe extern "C" fn clear_locked_selection() {
     }
 }
 
-unsafe fn on_secondary_layer(o: *mut Json, key: *mut i8) -> bool {
-    let group: *mut i8 = entity_group(plan(), o);
-    let label: *mut i8 = symbol_label(group, o);
-    if !label.is_null() && strcmp(key, object_layer(plan(), o, label)) == 0 {
+/// # Safety
+/// The editor owns the current item and plan. No edits occur here.
+unsafe fn on_secondary_layer(o: *mut Json, key: &CStr) -> bool {
+    let (drawing, library, item, group) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
+            CStr::from_ptr(entity_group(plan(), o)),
+        )
+    };
+    let matches = |name: &CStr| display_layer(drawing, group, item, name) == key;
+    if layer_for_label(library, drawing, group, item).is_some_and(matches) {
         return true;
     }
-    if strcmp(group, c"roomTags".as_ptr().cast_mut()) == 0 {
-        if strcmp(key, object_layer(plan(), o, c"rooms".as_ptr().cast_mut())) == 0
-            || strcmp(
-                key,
-                object_layer(plan(), o, c"room-dims".as_ptr().cast_mut()),
-            ) == 0
-        {
-            return true;
-        }
-        if (is_platform(plan(), o) as i32) != 0
-            && strcmp(key, object_layer(plan(), o, c"decks".as_ptr().cast_mut())) == 0
-        {
-            return true;
-        }
+    if group == c"roomTags" {
+        return matches(c"rooms")
+            || matches(c"room-dims")
+            || (room_platform_kind(library, drawing, item).is_some() && matches(c"decks"));
     }
-    if strcmp(group, c"cadImports".as_ptr().cast_mut()) == 0
-        && (*object_layer(plan(), o, c"".as_ptr().cast_mut())) == 0
-    {
-        let map: *mut Json = get(o, c"layerMap".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while i < count(map) {
-                if strcmp(str(at(map, i)), key) == 0 {
-                    return true;
-                }
-                i += 1;
-            }
-        }
-    }
-    return false;
+    group == c"cadImports"
+        && display_layer(drawing, group, item, c"").is_empty()
+        && item
+            .field(c"layerMap")
+            .children()
+            .any(|entry| entry.as_text() == key)
 }
 
+/// # Safety
+/// The live editor owns the drawing and selection. The key is terminated
+/// and copied before the map holding any previous lock is edited.
 #[no_mangle]
 pub unsafe extern "C" fn set_layer_locked(key: *mut i8, on: bool) {
-    if key.is_null() || (*key) == 0 {
+    if key.is_null() || !editor_available() {
         return;
     }
-    let locks: *mut Json = get(plan(), c"layerLocks".as_ptr().cast_mut());
+    let key = unsafe { CStr::from_ptr(key) }.to_owned();
+    if key.is_empty() {
+        return;
+    }
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
     if on {
-        setbool(
-            ensure(plan(), c"layerLocks".as_ptr().cast_mut(), OBJECT),
-            key,
-            true,
-        );
-        clear_locked_selection();
-        {
-            let mut i: i32 = selection_count() - 1;
-            while i >= 0 {
-                if on_secondary_layer(selected_at(i), key) {
-                    toggle_selection(selected_at(i));
+        drawing.ensure_object(c"layerLocks").set_flag(&key, true);
+        unsafe {
+            clear_locked_selection();
+        }
+        for i in (0..selection_count()).rev() {
+            let item = selected_at(i);
+            if !item.is_null() && unsafe { on_secondary_layer(item, &key) } {
+                unsafe {
+                    toggle_selection(item);
                 }
-                i -= 1;
             }
         }
-    } else if !locks.is_null() {
-        unset(locks, key);
-        if count(locks) == 0 {
-            unset(plan(), c"layerLocks".as_ptr().cast_mut());
+    } else if drawing.view().has(c"layerLocks") {
+        let mut locks = drawing.field(c"layerLocks");
+        locks.unset(&key);
+        if locks.view().count() == 0 {
+            drawing.unset(c"layerLocks");
         }
     }
 }
@@ -1154,359 +1149,503 @@ unsafe fn layer_of(group: *mut i8, o: *mut Json) -> *mut i8 {
     return object_layer(plan(), o, group_layer(group, o));
 }
 
-unsafe fn floor_of(group: *mut i8, o: *mut Json) -> *mut i8 {
-    let level: *mut i8 = text(o, c"levelId".as_ptr().cast_mut());
-    if (*level) != 0 {
+fn owner_group(group: &CStr) -> &CStr {
+    group
+        .to_bytes_with_nul()
+        .strip_prefix(b"terrain.")
+        .and_then(|s| CStr::from_bytes_with_nul(s).ok())
+        .unwrap_or(group)
+}
+
+fn display_layer<'a>(
+    drawing: PlanRef<'a>,
+    group: &CStr,
+    item: PlanRef<'_>,
+    default: &'a CStr,
+) -> &'a CStr {
+    assigned_layer(drawing, owner_group(group), item, Some(default)).unwrap_or(default)
+}
+
+fn layer_floor<'a>(
+    drawing: PlanRef<'a>,
+    current: i32,
+    group: &CStr,
+    item: PlanRef<'a>,
+) -> &'a CStr {
+    let level = item.text(c"levelId");
+    if !level.is_empty() {
         return level;
     }
-    if (*text(o, c"wallId".as_ptr().cast_mut())) != 0 {
-        return text(host(plan(), o), c"levelId".as_ptr().cast_mut());
+    for (key, collection) in [(c"wallId", c"walls"), (c"planeId", c"roofPlanes")] {
+        let id = item.text(key);
+        if !id.is_empty() {
+            return drawing.field(collection).find_id(id).text(c"levelId");
+        }
     }
-    if (*text(o, c"planeId".as_ptr().cast_mut())) != 0 {
-        return text(
-            find_id(
-                get(plan(), c"roofPlanes".as_ptr().cast_mut()),
-                text(o, c"planeId".as_ptr().cast_mut()),
-            ),
-            c"levelId".as_ptr().cast_mut(),
-        );
+    if group == c"wires" {
+        return drawing
+            .field(c"objects")
+            .find_id(item.text(c"from"))
+            .text(c"levelId");
     }
-    if strcmp(group, c"wires".as_ptr().cast_mut()) == 0 {
-        return text(
-            find_id(
-                get(plan(), c"objects".as_ptr().cast_mut()),
-                text(o, c"from".as_ptr().cast_mut()),
-            ),
-            c"levelId".as_ptr().cast_mut(),
-        );
-    }
-    if strcmp(group, c"paved".as_ptr().cast_mut()) == 0
-        || strcmp(group, c"fences".as_ptr().cast_mut()) == 0
-        || strcmp(group, c"terrainWalls".as_ptr().cast_mut()) == 0
-        || strcmp(group, c"propertyLines".as_ptr().cast_mut()) == 0
-        || strncmp(group, c"terrain.".as_ptr().cast_mut(), 8usize) == 0
+    if matches!(
+        group.to_bytes(),
+        b"paved" | b"fences" | b"terrainWalls" | b"propertyLines"
+    ) || group.to_bytes().starts_with(b"terrain.")
     {
-        return id(site_floor(plan()));
+        return first_site_floor(drawing).id();
     }
-    return level_id();
+    drawing.field(c"levels").at(current).id()
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct LayerHit {
-    pub object: *mut Json,
-    pub room: i32,
-}
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct LayerQuery {
-    pub stats: *mut Json,
-    pub keys: *mut Json,
-    pub matches: *mut LayerHit,
-    pub n: i32,
-    pub best: i32,
-}
-unsafe fn wanted_layer(keys: *mut Json, key: *mut i8) -> bool {
-    return !key.is_null() && !get(keys, key).is_null() && !layer_locked(key);
+/// # Safety
+/// The active drawing, group and item are readable until the caller
+/// finishes using the returned level ID.
+unsafe fn floor_of(group: *mut i8, item: *mut Json) -> *mut i8 {
+    unsafe {
+        layer_floor(
+            PlanRef::from_raw(plan()),
+            app().level.get(),
+            CStr::from_ptr(group),
+            PlanRef::from_raw(item),
+        )
+    }
+    .as_ptr()
+    .cast_mut()
 }
 
-unsafe fn inventory_use(q: *mut LayerQuery, key: *mut i8, here0: bool, picked: bool) -> bool {
-    if key.is_null() || (*key) == 0 {
-        return false;
-    }
-    if !(*q).stats.is_null() {
-        let stat: *mut Json = ensure((*q).stats, key, OBJECT);
-        setnum(
-            stat,
-            c"total".as_ptr().cast_mut(),
-            num(stat, c"total".as_ptr().cast_mut()) + 1.0f64,
-        );
-        if here0 {
-            setnum(
-                stat,
-                c"here".as_ptr().cast_mut(),
-                num(stat, c"here".as_ptr().cast_mut()) + 1.0f64,
-            );
-        }
-        if picked {
-            setnum(
-                stat,
-                c"selected".as_ptr().cast_mut(),
-                num(stat, c"selected".as_ptr().cast_mut()) + 1.0f64,
-            );
-        }
-    }
-    return wanted_layer((*q).keys, key);
-}
-
-unsafe fn inventory_item(
-    q: *mut LayerQuery,
-    floor: i32,
-    o: *mut Json,
-    room: i32,
-    keys: *mut *mut i8,
-    size: i32,
-    map: *mut Json,
-) {
-    let current: bool = floor == app().level.get();
-    if (*q).stats.is_null() && !current && ((*q).best == app().level.get() || floor > (*q).best) {
-        return;
-    }
-    let picked: bool = (current as i32) != 0
-        && !(*q).stats.is_null()
-        && (if room >= 0 {
-            (room_selected(room) as i32)
-        } else {
-            (selected(o) as i32)
-        }) != 0;
-    let mut match_: bool = false;
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j < size {
-            {
-                let key: *mut i8 = *keys.offset(j as isize);
-                if key.is_null() || (*key) == 0 {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut k: i32 = 0;
-                while (k < j
-                    && ((*keys.offset(k as isize)).is_null()
-                        || !(strcmp(*keys.offset(k as isize), key) == 0)))
-                {
-                    k += 1;
-                }
-                if k == j {
-                    {
-                        let place = &raw mut match_;
-                        *place = ((*place as i32)
-                            | (inventory_use(q, key, current, picked) as i32))
-                            != 0;
-                        *place
-                    };
-                }
-            }
-            j += 1;
-        }
-    }
-    if count(map) != 0 {
-        let seen: *mut Json = node(OBJECT);
-        {
-            let mut j: i32 = 0;
-            while j < count(map) {
-                {
-                    let dest: *mut i8 = str(at(map, j));
-                    if (*dest as i32) != 0
-                        && !(strcmp(dest, *keys.offset(0isize)) == 0)
-                        && get(seen, dest).is_null()
-                    {
-                        {
-                            let place = &raw mut match_;
-                            *place = ((*place as i32)
-                                | (inventory_use(q, dest, current, picked) as i32))
-                                != 0;
-                            *place
-                        };
-                        setbool(seen, dest, true);
-                    }
-                }
-                j += 1;
-            }
-        }
-        drop(seen);
-    }
-    if (!match_
-        || floor < 0
-        || (item_locked(o) as i32) != 0
-        || (room >= 0 && (layer_locked(*keys.offset(0isize)) as i32) != 0))
-    {
-        return;
-    }
-    if floor != (*q).best {
-        (*q).best = floor;
-        (*q).n = 0;
-    }
-    if ((*q).n < ((size_of::<[*mut Json; 4095]>() / size_of::<*mut Json>()) as i32) + 1) {
-        (*(*q).matches.offset({
-            let old = (*q).n;
-            (*q).n += 1;
-            old
-        } as isize)) = LayerHit {
-            object: o,
-            room: room,
-        };
+fn opening_label_key(library: PlanRef<'_>, item: PlanRef<'_>) -> &'static CStr {
+    if !item.is(c"kind", c"window") {
+        c"door-labels"
+    } else if catalog_definition(library, item).is(c"family", c"niche") {
+        c"niche-labels"
     } else {
-        (*q).n = (((size_of::<[*mut Json; 4095]>() / size_of::<*mut Json>()) as i32) + 2);
+        c"window-labels"
     }
 }
 
-unsafe fn inventory_floor(level: *mut i8) -> i32 {
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            if is(at(levels, i), c"id".as_ptr().cast_mut(), level) {
-                return i;
-            }
-            i += 1;
-        }
-    }
-    return -1i32;
-}
-
+/// # Safety
+/// The item and scene catalog must be readable. The result is static
+/// and read-only, including when called by a rendering worker.
 #[no_mangle]
 pub unsafe extern "C" fn opening_label_layer(o: *mut Json) -> *mut i8 {
-    if !is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"window".as_ptr().cast_mut(),
+    unsafe {
+        opening_label_key(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(o),
+        )
+    }
+    .as_ptr()
+    .cast_mut()
+}
+
+fn layer_for_label(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    group: &CStr,
+    item: PlanRef<'_>,
+) -> Option<&'static CStr> {
+    if group == c"openings" {
+        let spec = catalog_definition(library, item);
+        if matches!(spec.text(c"family").to_bytes(), b"bay" | b"bow" | b"box")
+            && resolved_opening(drawing.settings(), spec, item)
+                .view()
+                .is(c"bayLabel", c"none")
+        {
+            return None;
+        }
+        return Some(opening_label_key(library, item));
+    }
+    if group == c"objects" {
+        if !cabinet_spec(library, item).is_null() {
+            return Some(c"cabinet-labels");
+        }
+        if item.field(c"props").flag(c"label") && catalog_definition(library, item).has(c"plant") {
+            return Some(c"plant-labels");
+        }
+    }
+    None
+}
+
+// Values kept across a view or floor change must never borrow the old
+// graph, a drawing node or an allocation of child slots.
+#[derive(Clone, Copy)]
+enum LayerHit {
+    Row(&'static CStr, i32),
+    Root(&'static CStr),
+    Room { index: i32, center: V },
+}
+
+impl LayerHit {
+    fn resolve<'a>(self, drawing: PlanRef<'a>, faces: FaceView<'_>) -> Option<PlanRef<'a>> {
+        let item = match self {
+            Self::Root(key) => drawing.field(key),
+            Self::Row(collection, index) => drawing.property(collection).at(index),
+            Self::Room { index, center } => {
+                let room = faces.room(index)?;
+                if dist(room.label, center) > 1e-6 {
+                    return None;
+                }
+                return Some(drawing.field(c"roomTags").resolve_child(room.tag));
+            }
+        };
+        (!item.is_null()).then_some(item)
+    }
+}
+
+const MAX_LAYER_HITS: usize = 4096;
+
+#[derive(Default)]
+struct LayerMatches {
+    floor: Option<i32>,
+    hits: Vec<LayerHit>,
+    overflow: bool,
+}
+
+impl LayerMatches {
+    fn skip(&self, current: i32, floor: i32) -> bool {
+        floor != current
+            && self
+                .floor
+                .is_some_and(|best| best == current || floor > best)
+    }
+
+    fn add(&mut self, floor: i32, hit: LayerHit) {
+        if self.floor != Some(floor) {
+            self.hits.clear();
+            self.overflow = false;
+            self.floor = Some(floor);
+        }
+        if self.hits.len() < MAX_LAYER_HITS {
+            self.hits.push(hit);
+        } else {
+            self.overflow = true;
+        }
+    }
+}
+
+enum LayerQuery<'a> {
+    Count(PlanEdit<'a>),
+    Find {
+        keys: PlanRef<'a>,
+        matches: &'a mut LayerMatches,
+    },
+}
+
+fn add_count(mut row: PlanEdit<'_>, key: &CStr, count: f64) {
+    let n = row.view().num(key) + count;
+    row.set_number(key, n);
+}
+
+impl LayerQuery<'_> {
+    fn skip(&self, active: i32, floor: i32) -> bool {
+        matches!(self,Self::Find{matches,..} if matches.skip(active,floor))
+    }
+
+    fn record(&mut self, key: &CStr, current: bool, picked: bool, locks: PlanRef<'_>) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        match self {
+            Self::Count(stats) => {
+                let mut row = stats.ensure_object(key);
+                add_count(row.reborrow(), c"total", 1.);
+                if current {
+                    add_count(row.reborrow(), c"here", 1.);
+                }
+                if picked {
+                    add_count(row, c"selected", 1.);
+                }
+                false
+            }
+            Self::Find { keys, .. } => keys.has(key) && !locks.flag(key),
+        }
+    }
+
+    fn use_cached(&mut self, cached: PlanRef<'_>) -> bool {
+        if cached.is_null() {
+            return false;
+        }
+        let Self::Count(stats) = self else {
+            return false;
+        };
+        for row in cached.children() {
+            if let Some(key) = row.key() {
+                add_count(stats.ensure_object(key), c"total", row.num(c"total"));
+            }
+        }
+        true
+    }
+}
+
+struct LayerInventory<'a> {
+    library: PlanRef<'a>,
+    drawing: PlanRef<'a>,
+    active: i32,
+    temporary: PlanRef<'a>,
+    faces: FaceView<'a>,
+    editor: &'a App,
+}
+
+impl LayerInventory<'_> {
+    fn item(
+        &self,
+        query: &mut LayerQuery<'_>,
+        floor: i32,
+        group: &CStr,
+        item: PlanRef<'_>,
+        hit: LayerHit,
+        names: &[&CStr],
+        map: PlanRef<'_>,
     ) {
-        return c"door-labels".as_ptr().cast_mut();
-    }
-    return if (is(
-        definition(scene_library(), o),
-        c"family".as_ptr().cast_mut(),
-        c"niche".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        c"niche-labels".as_ptr().cast_mut()
-    } else {
-        c"window-labels".as_ptr().cast_mut()
-    };
-}
-
-unsafe fn symbol_label(group: *mut i8, o: *mut Json) -> *mut i8 {
-    if strcmp(group, c"openings".as_ptr().cast_mut()) == 0 {
-        let spec: *mut Json = definition(scene_library(), o);
-        if (is(
-            spec,
-            c"family".as_ptr().cast_mut(),
-            c"bay".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                spec,
-                c"family".as_ptr().cast_mut(),
-                c"bow".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            || (is(
-                spec,
-                c"family".as_ptr().cast_mut(),
-                c"box".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            let details = resolved_opening(
-                PlanRef::from_raw(plan()).settings(),
-                PlanRef::from_raw(spec),
-                PlanRef::from_raw(o),
-            );
-            if details.view().is(c"bayLabel", c"none") {
-                return null_mut::<i8>();
+        if query.skip(self.active, floor) {
+            return;
+        }
+        let here = floor == self.active;
+        let picked = here && matches!(query, LayerQuery::Count(_)) && {
+            let tag = match hit {
+                LayerHit::Room { center, .. } if item.is_null() => temporary_at(
+                    self.temporary,
+                    self.drawing.field(c"levels").at(self.active).id(),
+                    center,
+                ),
+                _ => item,
+            };
+            self.editor.contains_item(tag.as_ptr().cast_mut())
+        };
+        let locks = self.drawing.field(c"layerLocks");
+        let mut found = false;
+        for (i, &key) in names.iter().enumerate() {
+            if !names[..i].contains(&key) {
+                found |= query.record(key, here, picked, locks);
             }
         }
-        return opening_label_layer(o);
-    }
-    if strcmp(group, c"objects".as_ptr().cast_mut()) == 0 {
-        if !cabinet_type(o).is_null() {
-            return c"cabinet-labels".as_ptr().cast_mut();
+        if map.count() > 0 {
+            let mut seen = std::collections::HashSet::new();
+            for entry in map.children() {
+                let name = entry.as_text();
+                if !name.is_empty() && names.first() != Some(&name) && seen.insert(name) {
+                    found |= query.record(name, here, picked, locks);
+                }
+            }
         }
-        if (flag(
-            get(o, c"props".as_ptr().cast_mut()),
-            c"label".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && !get(definition(scene_library(), o), c"plant".as_ptr().cast_mut()).is_null()
+        if !found || floor < 0 || group_locked(self.library, self.drawing, owner_group(group), item)
         {
-            return c"plant-labels".as_ptr().cast_mut();
+            return;
+        }
+        if matches!(hit, LayerHit::Room { .. }) && names.first().is_some_and(|key| locks.flag(key))
+        {
+            return;
+        }
+        if let LayerQuery::Find { matches, .. } = query {
+            matches.add(floor, hit);
         }
     }
-    return null_mut::<i8>();
-}
 
-/* Automatic rooms have no persistent identity until an edit. Store the
-floor and face index while searching, and resolve them after switching
-floors, when the new room graph is available. */
-
-unsafe fn inventory_rooms(q: *mut LayerQuery, index: i32, faces: *mut Faces) {
-    let p: *mut Json = plan();
-    let level: *mut Json = at(get(p, c"levels".as_ptr().cast_mut()), index);
-    let mut living: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < (*faces).n {
-            {
-                let r: *mut Room = (*faces).room.offset(i as isize);
-                let tag: *mut Json = (*r).tag;
-                let mut keys: [*mut i8; 4] = {
-                    let mut values = [null_mut::<i8>(); 4];
-                    values[0] = object_layer(p, tag, c"rooms".as_ptr().cast_mut());
-                    values
-                };
-                let mut n: i32 = 1;
-                if is_platform(p, tag) {
-                    keys[{
-                        let old = n;
-                        n += 1;
-                        old
-                    } as usize] = object_layer(p, tag, c"decks".as_ptr().cast_mut());
-                }
-                if (*r).area >= 288.0f64 {
-                    let caption = caption_text(&*r, room_corners(&*r), true);
-                    if caption.has_label() {
-                        keys[{
-                            let old = n;
-                            n += 1;
-                            old
-                        } as usize] = object_layer(p, tag, c"room-labels".as_ptr().cast_mut());
-                    }
-                    if caption.has_dimensions() {
-                        keys[{
-                            let old = n;
-                            n += 1;
-                            old
-                        } as usize] = object_layer(p, tag, c"room-dims".as_ptr().cast_mut());
-                    }
-                }
-                inventory_item(
-                    q,
-                    index,
+    fn rooms(&self, query: &mut LayerQuery<'_>, floor: i32, faces: FaceView<'_>) {
+        let level = self.drawing.field(c"levels").at(floor);
+        let profiles = RoomProfiles::new(self.library, self.library, self.drawing);
+        let tags = self.drawing.field(c"roomTags");
+        let mut living = false;
+        for (i, room) in faces.rooms().iter().enumerate() {
+            let index = i as i32;
+            let tag = tags.resolve_child(room.tag);
+            let layer =
+                |default: &'static CStr| display_layer(self.drawing, c"roomTags", tag, default);
+            let mut keys = vec![layer(c"rooms")];
+            if room_platform_kind(self.library, self.drawing, tag).is_some() {
+                keys.push(layer(c"decks"));
+            }
+            if room.area >= 288. {
+                let caption = room_caption_text(
+                    self.library,
+                    self.drawing,
                     tag,
-                    i,
-                    &raw mut keys as *mut *mut i8,
-                    n,
-                    null_mut::<Json>(),
+                    room,
+                    faces.corners(index),
+                    true,
                 );
-                if !living && (living_room_area(faces, i, level) as i32) != 0 {
-                    living = true;
+                if caption.has_label() {
+                    keys.push(layer(c"room-labels"));
+                }
+                if caption.has_dimensions() {
+                    keys.push(layer(c"room-dims"));
                 }
             }
-            i += 1;
+            let hit = LayerHit::Room {
+                index,
+                center: room.label,
+            };
+            self.item(query, floor, c"roomTags", tag, hit, &keys, PlanRef::empty());
+            living = living || profiles.living(self.drawing, faces, index, level);
+        }
+        let labels = self.drawing.field(c"livingAreaLabels");
+        let label = labels.field(level.id());
+        if living && !label.is_null() && !label.flag(c"hidden") {
+            if let Some(index) = labels.child_index(label.as_ptr().cast_mut()) {
+                let key = display_layer(self.drawing, c"livingAreaLabels", label, c"living-area");
+                self.item(
+                    query,
+                    floor,
+                    c"livingAreaLabels",
+                    label,
+                    LayerHit::Row(c"livingAreaLabels", index),
+                    &[key],
+                    PlanRef::empty(),
+                );
+            }
         }
     }
-    let label: *mut Json = get(get(p, c"livingAreaLabels".as_ptr().cast_mut()), id(level));
-    if (living as i32) != 0 && !label.is_null() && !flag(label, c"hidden".as_ptr().cast_mut()) {
-        let mut key: *mut i8 = object_layer(p, label, c"living-area".as_ptr().cast_mut());
-        inventory_item(q, index, label, -1i32, &raw mut key, 1, null_mut::<Json>());
+
+    fn visit(&self, query: &mut LayerQuery<'_>, other_floors: PlanRef<'_>) {
+        let drawing = self.drawing;
+        let levels = drawing.field(c"levels");
+        let floor_of = |id: &CStr| levels.id_index(id).unwrap_or(-1);
+        for group in DRAWING_GROUPS {
+            if group == c"roomTags" {
+                continue;
+            }
+            for (i, item) in drawing.property(group).children().enumerate() {
+                let floor = floor_of(layer_floor(drawing, self.active, group, item));
+                let base = group_layer_name(self.library, drawing, group, item);
+                let name = display_layer(drawing, group, item, base);
+                let label = layer_for_label(self.library, drawing, group, item)
+                    .map_or(c"", |key| display_layer(drawing, group, item, key));
+                let map = if group == c"cadImports"
+                    && display_layer(drawing, group, item, c"").is_empty()
+                {
+                    item.field(c"layerMap")
+                } else {
+                    PlanRef::empty()
+                };
+                self.item(
+                    query,
+                    floor,
+                    group,
+                    item,
+                    LayerHit::Row(group, i as i32),
+                    &[name, label],
+                    map,
+                );
+            }
+        }
+        for (i, shadow) in drawing.field(c"sunShadows").children().enumerate() {
+            let sun = source_angle(drawing, shadow.as_ptr().cast_mut());
+            if !sun.is_null() && shadow.count() != 0 {
+                let key = display_layer(drawing, c"sunShadows", shadow, c"sun-angles");
+                self.item(
+                    query,
+                    floor_of(sun.text(c"levelId")),
+                    c"sunShadows",
+                    shadow,
+                    LayerHit::Row(c"sunShadows", i as i32),
+                    &[key],
+                    PlanRef::empty(),
+                );
+            }
+        }
+        let base = drawing.field(c"foundation");
+        if base.flag(c"built")
+            && matches!(base.text(c"type").to_bytes(), b"slab" | b"piers")
+            && drawing.field(c"walls").count() != 0
+        {
+            let key = display_layer(drawing, c"foundation", base, c"foundation");
+            self.item(
+                query,
+                floor_of(support_level(drawing).id()),
+                c"foundation",
+                base,
+                LayerHit::Root(c"foundation"),
+                &[key],
+                PlanRef::empty(),
+            );
+        }
+        let terrain = drawing.field(c"terrain");
+        if terrain.kind() == OBJECT && site_extent(self.library, drawing, true).valid {
+            let key = display_layer(drawing, c"terrain", terrain, c"terrain");
+            self.item(
+                query,
+                floor_of(first_site_floor(drawing).id()),
+                c"terrain",
+                terrain,
+                LayerHit::Root(c"terrain"),
+                &[key],
+                PlanRef::empty(),
+            );
+        }
+        if let LayerQuery::Find { keys, .. } = query {
+            if drawing.field(c"objectLayers").count() == 0
+                && ![
+                    c"rooms",
+                    c"room-labels",
+                    c"room-dims",
+                    c"decks",
+                    c"living-area",
+                ]
+                .iter()
+                .any(|key| keys.has(key))
+            {
+                return;
+            }
+        }
+        self.rooms(query, self.active, self.faces);
+        for (i, level) in levels.children().enumerate() {
+            let floor = i as i32;
+            if floor == self.active {
+                continue;
+            }
+            if query.skip(self.active, floor) {
+                break;
+            }
+            if query.use_cached(other_floors.field(level.id())) {
+                continue;
+            }
+            let graph = DetectedFaces::new(drawing, level.id());
+            self.rooms(query, floor, FaceView::detected(&graph));
+        }
     }
+}
+
+/// # Safety
+/// The editor owns the current graph, catalog, drawing and temporary
+/// selections. No messages or mutations may run during this visit.
+unsafe fn visit_layers(query: &mut LayerQuery<'_>, other_floors: PlanRef<'_>, floor_only: bool) {
+    let editor = app();
+    let inventory = unsafe {
+        LayerInventory {
+            library: PlanRef::from_raw(scene_library().data),
+            drawing: PlanRef::from_raw(plan()),
+            active: editor.level.get(),
+            temporary: PlanRef::from_raw(editor.room_refs.get()),
+            faces: FaceView::from_raw(editor.faces.as_ptr()),
+            editor: &editor,
+        }
+    };
+    if floor_only {
+        inventory.rooms(query, inventory.active, inventory.faces);
+    } else {
+        inventory.visit(query, other_floors);
+    }
+}
+
+/// # Safety
+/// The active floor, catalog and drawing must be live on the editor thread.
+unsafe fn layer_counts(other_floors: PlanRef<'_>, floor_only: bool) -> json::Owned {
+    let mut stats = json::Owned::empty_object();
+    unsafe {
+        visit_layers(
+            &mut LayerQuery::Count(stats.edit()),
+            other_floors,
+            floor_only,
+        );
+    }
+    stats
 }
 
 /// # Safety
 /// Sample the current floor on the UI thread while its face cache is live.
 pub(crate) unsafe fn floor_layer_stats() -> json::Owned {
-    let mut stats = json::Owned::empty_object();
-    let mut query = LayerQuery {
-        stats: stats.as_mut_ptr(),
-        ..Default::default()
-    };
-    unsafe {
-        inventory_rooms(&mut query, app().level.get(), app().faces.as_ptr());
-    }
-    stats
+    unsafe { layer_counts(PlanRef::empty(), true) }
 }
 
 /// # Safety
@@ -1516,265 +1655,152 @@ pub unsafe extern "C" fn floor_room_layers() -> *mut Json {
     unsafe { floor_layer_stats() }.into_raw()
 }
 
-unsafe fn inventory_plan(q: *mut LayerQuery, other_floors: *mut Json) {
-    let p: *mut Json = plan();
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let mut group: *mut i8 = null_mut::<i8>();
-    {
-        let mut k: i32 = 0;
-        'cycle1: while ({
-            let value = object_group_name(k);
-            group = value;
-            value
-        } != (null_mut::<c_void>() as *mut i8))
-        {
-            {
-                if strcmp(group, c"roomTags".as_ptr().cast_mut()) == 0 {
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let items: *mut Json = property(p, group);
-                {
-                    let mut i: i32 = 0;
-                    while i < count(items) {
-                        {
-                            let o: *mut Json = at(items, i);
-                            let floor: i32 = inventory_floor(floor_of(group, o));
-                            let mut keys: [*mut i8; 2] = {
-                                let mut values = [null_mut::<i8>(); 2];
-                                values[0] = layer_of(group, o);
-                                values
-                            };
-                            let mut map: *mut Json = null_mut::<Json>();
-                            let label: *mut i8 = symbol_label(group, o);
-                            if !label.is_null() {
-                                keys[1] = object_layer(p, o, label);
-                            }
-                            if strcmp(group, c"cadImports".as_ptr().cast_mut()) == 0
-                                && (*object_layer(p, o, c"".as_ptr().cast_mut())) == 0
-                            {
-                                map = get(o, c"layerMap".as_ptr().cast_mut());
-                            }
-                            inventory_item(
-                                q,
-                                floor,
-                                o,
-                                -1i32,
-                                &raw mut keys as *mut *mut i8,
-                                ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32),
-                                map,
-                            );
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            k += 1;
-        }
-    }
-    let shadows: *mut Json = get(p, c"sunShadows".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(shadows) {
-            {
-                let r: *mut Json = at(shadows, i);
-                let sun: *mut Json = solar_source(r);
-                if !sun.is_null() && count(r) != 0 {
-                    let mut key: *mut i8 = object_layer(p, r, c"sun-angles".as_ptr().cast_mut());
-                    inventory_item(
-                        q,
-                        inventory_floor(text(sun, c"levelId".as_ptr().cast_mut())),
-                        r,
-                        -1i32,
-                        &raw mut key,
-                        1,
-                        null_mut::<Json>(),
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    let base: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-    if (flag(base, c"built".as_ptr().cast_mut()) as i32) != 0
-        && ((is(
-            base,
-            c"type".as_ptr().cast_mut(),
-            c"slab".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                base,
-                c"type".as_ptr().cast_mut(),
-                c"piers".as_ptr().cast_mut(),
-            ) as i32)
-                != 0)
-        && count(get(p, c"walls".as_ptr().cast_mut())) != 0
-    {
-        let mut key: *mut i8 = object_layer(p, base, c"foundation".as_ptr().cast_mut());
-        inventory_item(
-            q,
-            inventory_floor(id(foundation_level(p))),
-            base,
-            -1i32,
-            &raw mut key,
-            1,
-            null_mut::<Json>(),
-        );
-    }
-    let terrain: *mut Json = get(p, c"terrain".as_ptr().cast_mut());
-    if !terrain.is_null()
-        && (*terrain).kind == OBJECT
-        && (site_perimeter_bounds(p).valid as i32) != 0
-    {
-        let mut key: *mut i8 = object_layer(p, terrain, c"terrain".as_ptr().cast_mut());
-        inventory_item(
-            q,
-            inventory_floor(id(site_floor(p))),
-            terrain,
-            -1i32,
-            &raw mut key,
-            1,
-            null_mut::<Json>(),
-        );
-    }
-    if (*q).stats.is_null()
-        && count(get(p, c"objectLayers".as_ptr().cast_mut())) == 0
-        && get((*q).keys, c"rooms".as_ptr().cast_mut()).is_null()
-        && get((*q).keys, c"room-labels".as_ptr().cast_mut()).is_null()
-        && get((*q).keys, c"room-dims".as_ptr().cast_mut()).is_null()
-        && get((*q).keys, c"decks".as_ptr().cast_mut()).is_null()
-        && get((*q).keys, c"living-area".as_ptr().cast_mut()).is_null()
-    {
-        return;
-    }
-    inventory_rooms(q, app().level.get(), app().faces.as_ptr());
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < count(levels) {
-            {
-                if i == app().level.get() {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                if (*q).stats.is_null() && ((*q).best == app().level.get() || i > (*q).best) {
-                    break 'cycle4;
-                }
-                let cached: *mut Json = get(other_floors, id(at(levels, i)));
-                if !(*q).stats.is_null() && !cached.is_null() {
-                    {
-                        let mut j: i32 = 0;
-                        while j < count(cached) {
-                            {
-                                let s: *mut Json = at(cached, j);
-                                let total: *mut Json = ensure((*q).stats, (*s).key, OBJECT);
-                                setnum(
-                                    total,
-                                    c"total".as_ptr().cast_mut(),
-                                    num(total, c"total".as_ptr().cast_mut())
-                                        + num(s, c"total".as_ptr().cast_mut()),
-                                );
-                            }
-                            j += 1;
-                        }
-                    }
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let mut f: Faces = detect(p, id(at(levels, i)));
-                inventory_rooms(q, i, &raw mut f);
-                free_faces(&raw mut f);
-            }
-            i += 1;
-        }
-    }
-}
-
-unsafe fn layer_counts(room_uses: *mut Json) -> *mut Json {
-    let mut q: LayerQuery = LayerQuery {
-        stats: node(OBJECT),
-        ..Default::default()
-    };
-    inventory_plan(&raw mut q, room_uses);
-    return q.stats;
-}
-
+/// # Safety
+/// Count layers in the live editor drawing. The caller owns the returned tree.
 #[no_mangle]
 pub unsafe extern "C" fn layer_inventory() -> *mut Json {
-    return layer_counts(null_mut::<Json>());
+    unsafe { layer_counts(PlanRef::empty(), false) }.into_raw()
 }
 
-unsafe fn find_layers(keys: *mut Json) -> i32 {
-    let capacity: i32 = (((size_of::<[*mut Json; 4095]>() / size_of::<*mut Json>()) as i32) + 1);
-    let matches: *mut LayerHit = (resize(
-        null_mut::<c_void>(),
-        (size_of::<LayerHit>() * (capacity as usize)),
-    ) as *mut LayerHit);
-    let mut q: LayerQuery = LayerQuery {
-        keys: keys,
-        matches: matches,
-        best: count(get(plan(), c"levels".as_ptr().cast_mut())),
-        ..Default::default()
+/// # Safety
+/// The keys are independent of the drawing. The UI thread must own the
+/// current graph and document, including after a nested view switch.
+unsafe fn find_layers(keys: PlanRef<'_>) -> i32 {
+    let Some(mark) = DrawingMark::capture() else {
+        return 0;
     };
-    inventory_plan(&raw mut q, null_mut::<Json>());
-    if q.n == 0 || q.n > capacity {
-        free(matches as *mut c_void);
-        return if q.n != 0 { (-1i32) } else { 0 };
+    let mut matches = LayerMatches::default();
+    unsafe {
+        visit_layers(
+            &mut LayerQuery::Find {
+                keys,
+                matches: &mut matches,
+            },
+            PlanRef::empty(),
+            false,
+        );
     }
+    if matches.overflow {
+        return -1;
+    }
+    let Some(floor) = matches.floor else {
+        return 0;
+    };
+    let stamp = unsafe { PlanRef::from_raw(plan()) }.stamp(0);
     if app().view.get() != PLAN_VIEW || !workspace_active().is_null() {
-        show_view(PLAN_VIEW);
-    }
-    if app().level.get() != q.best {
-        change_floor(q.best);
-    }
-    set_tool(SELECT_TOOL);
-    select_one(null_mut::<Json>());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < q.n {
-            {
-                let o: *mut Json = if (*matches.offset(i as isize)).room >= 0 {
-                    room_reference((*matches.offset(i as isize)).room)
-                } else {
-                    (*matches.offset(i as isize)).object
-                };
-                if o.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if app().sel.get().is_null() {
-                    select_one(o);
-                } else {
-                    app().add_secondary(o);
-                }
-            }
-            i += 1;
+        unsafe {
+            show_view(PLAN_VIEW);
+        }
+        if !mark.current() {
+            return 0;
         }
     }
-    free(matches as *mut c_void);
-    update_ui();
-    redraw();
-    return selection_count();
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn find_layer_objects(key: *mut i8) -> i32 {
-    if key.is_null() || (*key) == 0 {
+    let target = mark.on_floor(floor);
+    if app().level.get() != floor {
+        unsafe {
+            change_floor(floor);
+        }
+        if !target.current() {
+            return 0;
+        }
+    }
+    unsafe {
+        set_tool(SELECT_TOOL);
+    }
+    if !target.current() || app().view.get() != PLAN_VIEW || !workspace_active().is_null() {
         return 0;
     }
-    let keys: *mut Json = node(OBJECT);
-    setbool(keys, key, true);
-    let n: i32 = find_layers(keys);
-    drop(keys);
-    return n;
+    // Reacquire everything after the last dispatch. Reject even an edit
+    // that did not advance history. Room references live in a separate
+    // temporary store and are created only for the current graph.
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if drawing.stamp(0) != stamp {
+        return 0;
+    }
+    let graph = unsafe { FaceView::from_raw(app().faces.as_ptr()) };
+    let mut items = Vec::with_capacity(matches.hits.len());
+    for hit in matches.hits {
+        let Some(row) = hit.resolve(drawing, graph) else {
+            return 0;
+        };
+        let item = match hit {
+            LayerHit::Room { index, .. } => unsafe { room_reference(index) },
+            _ => row.as_ptr().cast_mut(),
+        };
+        if !item.is_null() {
+            items.push(item);
+        }
+    }
+    let Some((&first, rest)) = items.split_first() else {
+        return 0;
+    };
+    unsafe {
+        select_one(first);
+    }
+    for &item in rest {
+        app().add_secondary(item);
+    }
+    unsafe {
+        update_ui();
+        redraw();
+    }
+    selection_count()
+}
+
+/// # Safety
+/// Supply a terminated key and live editor state on this thread. The
+/// command may show another floor and invalidate the original key.
+#[no_mangle]
+pub unsafe extern "C" fn find_layer_objects(key: *mut i8) -> i32 {
+    if key.is_null() || !editor_available() {
+        return 0;
+    }
+    let key = unsafe { CStr::from_ptr(key) };
+    if key.is_empty() {
+        return 0;
+    }
+    let mut keys = json::Owned::empty_object();
+    keys.edit().set_flag(key, true);
+    unsafe { find_layers(keys.view()) }
+}
+
+#[test]
+fn layer_hits_stop_at_the_selection_limit_and_prefer_the_current_floor() {
+    let mut found = LayerMatches::default();
+    let hit = LayerHit::Root(c"terrain");
+    for _ in 0..MAX_LAYER_HITS {
+        found.add(3, hit);
+    }
+    assert!(!found.overflow);
+    found.add(3, hit);
+    assert!(found.overflow);
+    assert_eq!(found.hits.len(), MAX_LAYER_HITS);
+    assert!(!found.skip(5, 1));
+    assert!(found.skip(5, 4));
+    assert!(!found.skip(5, 5));
+    found.add(5, hit);
+    assert!(!found.overflow);
+    assert_eq!(found.hits.len(), 1);
+    assert!(found.skip(5, 1));
+}
+
+#[test]
+fn layer_locations_do_not_read_detached_or_missing_objects() {
+    let drawing = json::Owned::from_bytes(br#"{"terrain":{"lines":[{"id":"line"}]}}"#).unwrap();
+    let graph = DetectedFaces::new(drawing.view(), c"L1");
+    let faces = FaceView::detected(&graph);
+    let line = LayerHit::Row(c"terrain.lines", 0);
+    assert_eq!(line.resolve(drawing.view(), faces).unwrap().id(), c"line");
+    assert!(line.resolve(PlanRef::empty(), faces).is_none());
+    assert!(LayerHit::Row(c"terrain.lines", -1)
+        .resolve(drawing.view(), faces)
+        .is_none());
+    assert!(LayerHit::Room {
+        index: 0,
+        center: v(0., 0.)
+    }
+    .resolve(drawing.view(), faces)
+    .is_none());
 }
 
 unsafe fn have_room() -> bool {
@@ -2878,9 +2904,8 @@ impl LayerTable {
                 room_uses,
             });
         }
-        let sampling = self.sampling.as_mut()?;
-        let stats =
-            unsafe { json::Owned::take_root(layer_counts(sampling.room_uses.as_mut_ptr())) }?;
+        let sampling = self.sampling.as_ref()?;
+        let stats = unsafe { layer_counts(sampling.room_uses.view(), false) };
         if !mark.current() {
             return None;
         }
@@ -3147,7 +3172,7 @@ impl LayerTable {
     /// The drawing must be readable on the editor thread. The key object
     /// is a separate copy and remains live throughout selection.
     unsafe fn find(&self, list: ReportList<'_>) {
-        let mut wanted = self.selection(list);
+        let wanted = self.selection(list);
         if !self.current() || !list.live() {
             return;
         }
@@ -3156,7 +3181,7 @@ impl LayerTable {
             && keys.at(0).key().is_some_and(|key| {
                 !layer_visible(unsafe { PlanRef::from_raw(plan()) }, key, false)
             });
-        let n = unsafe { find_layers(wanted.as_mut_ptr()) };
+        let n = unsafe { find_layers(wanted.view()) };
         if n <= 0 {
             unsafe {
                 notice(if n != 0 {

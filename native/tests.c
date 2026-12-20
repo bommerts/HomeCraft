@@ -5,8 +5,14 @@
 #include <wincrypt.h>
 App app;
 extern bool bind_editor_thread(void);
+static void (*during_floor_change)(void);
 void change_floor(int index) {
     app.level = index;
+    if (during_floor_change) {
+        void (*run)(void) = during_floor_change;
+        during_floor_change = NULL;
+        run();
+    }
 }
 void show_view(int view) {
     app.view = view;
@@ -10939,6 +10945,14 @@ static void test_shared_history(void) {
     release_doc(&d);
     CHECK(!d.bytes && !d.plan && !d.display.n);
 }
+static void replace_layer_match(void) {
+    Json *shapes = get(plan(), "cadShapes");
+    CHECK(count(shapes) == 3);
+    Json *next = copy(at(shapes, 2));
+    setbool(next, "editedDuringFind", true);
+    remove_at(shapes, 2);
+    push(shapes, next);
+}
 static void test_delete_objects(void) {
     CHECK(count(get(app.lib.data, "layers")) == 66);
     CHECK(load_doc(&app.doc, empty_plan()));
@@ -10994,6 +11008,13 @@ static void test_delete_objects(void) {
     char key[256];
     snprintf(key, sizeof key, "user:%s", id(custom));
     assign_layer(c, key);
+    select_one(NULL);
+    during_floor_change = replace_layer_match;
+    CHECK(find_layer_objects(key) == 0 && !app.sel && !during_floor_change);
+    c = at(get(p, "cadShapes"), 2);
+    CHECK(flag(c, "editedDuringFind"));
+    unset(c, "editedDuringFind");
+    change_floor(0);
     CHECK(find_layer_objects(key) == 1 && app.sel == c && app.level == 1);
     set_layer_locked(key, true);
     CHECK(!app.sel && item_locked(c));
