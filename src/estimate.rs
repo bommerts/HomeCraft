@@ -7428,83 +7428,86 @@ pub unsafe extern "C" fn materials_list(p: *mut Json, source: *mut Json, sum: bo
     return list;
 }
 
+fn estimate_rows(out: &mut impl std::io::Write, report: PlanRef<'_>) -> std::io::Result<()> {
+    let columns = [
+        c"category",
+        c"code",
+        c"description",
+        c"supplier",
+        c"unit",
+        c"qty",
+        c"extra",
+        c"unitCost",
+        c"markup",
+        c"labor",
+        c"equipment",
+        c"material",
+        c"markupAmount",
+        c"laborAmount",
+        c"equipmentAmount",
+        c"subtotal",
+    ];
+    out.write_all(b"\xef\xbb\xbfCategory,Code,Item,Supplier,Unit,Count,Extra,Price,Markup %,Labor,Equipment,Material total,Markup total,Labor total,Equipment total,Line total,Status\r\n")?;
+    for row in report.field(c"rows").children() {
+        for (index, column) in columns.iter().enumerate() {
+            if index != 0 {
+                out.write_all(b",")?;
+            }
+            match index {
+                0..=4 => csv_text(out, row.text(column))?,
+                5..=6 => write!(out, "{:.6}", row.num(column))?,
+                _ => write!(out, "{:.2}", row.num(column))?,
+            }
+        }
+        out.write_all(if row.flag(c"missing") {
+            b",Missing price\r\n"
+        } else {
+            b",\r\n"
+        })?;
+    }
+    for (caption, key) in [
+        ("Subtotal", c"subtotal"),
+        ("Tax on materials", c"tax"),
+        ("Total (USD)", c"total"),
+    ] {
+        write!(out, "{caption},,,,,,,,,,,,,,,{:.2}\r\n", report.num(key))?;
+    }
+    Ok(())
+}
+
+/// # Safety
+/// Run on the editor thread with a live drawing and the estimate database.
+pub(crate) unsafe fn export_estimate(mut out: &NativeOutput) -> bool {
+    // SAFETY: estimate transfers a new report to the caller.
+    let Some(report) = (unsafe { json::Owned::take_root(estimate(plan(), null_mut())) }) else {
+        return false;
+    };
+    !report.view().flag(c"limited") && estimate_rows(&mut out, report.view()).is_ok() && out.ok()
+}
+
+/// # Safety
+/// The caller supplies an exclusively writable stream for this drawing.
 #[no_mangle]
 pub unsafe extern "C" fn estimate_csv(f: *mut c_void) -> bool {
-    let report: *mut Json = estimate(plan(), null_mut::<i8>());
-    let rows: *mut Json = get(report, c"rows".as_ptr().cast_mut());
-    if flag(report, c"limited".as_ptr().cast_mut()) {
-        drop(report);
-        return false;
-    }
-    fputs(c"\xef\xbb\xbfCategory,Code,Item,Supplier,Unit,Count,Extra,Price,Markup %,Labor,Equipment,Material total,Markup total,Labor total,Equipment total,Line total,Status\r\n".as_ptr().cast_mut(), f);
-    let mut columns: [*mut i8; 16] = [
-        c"category".as_ptr().cast_mut(),
-        c"code".as_ptr().cast_mut(),
-        c"description".as_ptr().cast_mut(),
-        c"supplier".as_ptr().cast_mut(),
-        c"unit".as_ptr().cast_mut(),
-        c"qty".as_ptr().cast_mut(),
-        c"extra".as_ptr().cast_mut(),
-        c"unitCost".as_ptr().cast_mut(),
-        c"markup".as_ptr().cast_mut(),
-        c"labor".as_ptr().cast_mut(),
-        c"equipment".as_ptr().cast_mut(),
-        c"material".as_ptr().cast_mut(),
-        c"markupAmount".as_ptr().cast_mut(),
-        c"laborAmount".as_ptr().cast_mut(),
-        c"equipmentAmount".as_ptr().cast_mut(),
-        c"subtotal".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            {
-                let r: *mut Json = at(rows, i);
-                {
-                    let mut j: i32 = 0;
-                    while (j < ((size_of::<[*mut i8; 16]>() / size_of::<*mut i8>()) as i32)) {
-                        {
-                            if j != 0 {
-                                fputc(44, f);
-                            }
-                            if j < 5 {
-                                csv_cell(f, text(r, columns[j as usize]));
-                            } else {
-                                fprintf(
-                                    f,
-                                    if j < 7 {
-                                        c"%.6f".as_ptr().cast_mut()
-                                    } else {
-                                        c"%.2f".as_ptr().cast_mut()
-                                    },
-                                    num(r, columns[j as usize]),
-                                );
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                fprintf(
-                    f,
-                    c",%s\r\n".as_ptr().cast_mut(),
-                    if (flag(r, c"missing".as_ptr().cast_mut()) as i32) != 0 {
-                        c"Missing price".as_ptr().cast_mut()
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                );
-            }
-            i += 1;
-        }
-    }
-    fprintf(f, c"Subtotal,,,,,,,,,,,,,,,%.2f\r\nTax on materials,,,,,,,,,,,,,,,%.2f\r\nTotal (USD),,,,,,,,,,,,,,,%.2f\r\n".as_ptr().cast_mut(), num(report, c"subtotal".as_ptr().cast_mut()), num(report, c"tax".as_ptr().cast_mut()), num(report, c"total".as_ptr().cast_mut()));
-    drop(report);
-    return ferror(f) == 0;
+    on_editor_thread() && unsafe { NativeOutput::with(f, |out| export_estimate(out)) } == Some(true)
 }
 
 #[cfg(test)]
 mod amount_tests {
     use super::*;
+
+    #[test]
+    fn estimate_exports_exact_columns_and_reports_the_last_failed_byte() {
+        let data = json::Owned::from_bytes(br#"{"rows":[{"category":"@x","code":"q","qty":1.125,"extra":2,"missing":true,"unitCost":1.5}],"subtotal":3.5,"tax":0.5,"total":4}"#).unwrap();
+        let mut output = Vec::new();
+        estimate_rows(&mut output, data.view()).unwrap();
+        let s = std::str::from_utf8(&output).unwrap();
+        assert!(s.contains("\"'@x\",\"q\",\"\",\"\",\"\",1.125000,2.000000,1.50,"));
+        assert!(s.contains(",Missing price\r\nSubtotal,"));
+        assert!(s.ends_with("Total (USD),,,,,,,,,,,,,,,4.00\r\n"));
+        let mut partial = vec![0; output.len() - 1];
+        assert!(estimate_rows(&mut partial.as_mut_slice(), data.view()).is_err());
+    }
 
     #[test]
     fn each_opening_reduces_one_finish_per_side_including_a_hidden_center() {

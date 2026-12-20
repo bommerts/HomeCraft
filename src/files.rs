@@ -1480,6 +1480,27 @@ pub(crate) struct NativeOutput {
     failed: std::cell::Cell<bool>,
 }
 
+/// A borrowed stream supports ordinary Rust writers without exporting its
+/// handle or granting the ability to close it. A short write is terminal.
+impl std::io::Write for &NativeOutput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.bytes(bytes);
+        if self.failed.get() {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        // SAFETY: NativeOutput::with keeps the stream open for this borrow.
+        if self.failed.get() || unsafe { fflush(self.file.as_ptr()) } != 0 {
+            self.failed.set(true);
+            return Err(std::io::Error::other("Could not flush output"));
+        }
+        Ok(())
+    }
+}
+
 impl NativeOutput {
     /// # Safety
     /// The caller must keep the writable binary FILE open, exclusively
@@ -1601,115 +1622,112 @@ fn quoted_cell(data: &[u8]) -> Vec<u8> {
     cell
 }
 
+/// Quote text exactly once. Numeric columns are written separately.
+pub(crate) fn csv_text(out: &mut impl std::io::Write, value: &CStr) -> std::io::Result<()> {
+    out.write_all(&quoted_cell(value.to_bytes()))
+}
+
+/// # Safety
+/// The caller lends a writable stream and a terminated field value.
 #[no_mangle]
 pub unsafe extern "C" fn csv_cell(stream: *mut c_void, value: *mut i8) {
-    let mut cell = quoted_cell(CStr::from_ptr(value).to_bytes());
-    // The stream records a failed write, which close_output then reports.
-    fwrite(cell.as_mut_ptr().cast(), 1, cell.len(), stream);
-}
-
-fn key(name: &'static CStr) -> *mut i8 {
-    name.as_ptr().cast_mut()
-}
-
-// SAFETY: j must be null or a live node whose child list stays unchanged
-// during 'a.
-unsafe fn children<'a>(j: *mut Json) -> &'a [*mut Json] {
-    match count(j) {
-        n if n > 0 => slice::from_raw_parts((*j).child, n as usize),
-        _ => &[],
+    if value.is_null() {
+        return;
+    }
+    let text = unsafe { CStr::from_ptr(value) };
+    // Native callers check the stream on close.
+    unsafe {
+        NativeOutput::with(stream, |mut output| csv_text(&mut output, text));
     }
 }
 
-struct Rooms(Faces);
-
-impl Rooms {
-    fn list(&self) -> &[Room] {
-        if self.0.n <= 0 || self.0.room.is_null() {
-            return &[];
+fn schedule_length(item: PlanRef<'_>) -> f64 {
+    let mut len = length(item.direction());
+    let mut previous = None;
+    for point in item.field(c"pts").children().map(|v| v.xy()) {
+        if let Some(a) = previous {
+            len += dist(a, point);
         }
-        // SAFETY: detect returns n initialized rooms, owned by this value.
-        unsafe { slice::from_raw_parts(self.0.room, self.0.n as usize) }
+        previous = Some(point);
     }
+    len
 }
 
-impl Drop for Rooms {
-    fn drop(&mut self) {
-        // SAFETY: this value owns the result of detect.
-        unsafe { free_faces(&mut self.0) };
-    }
-}
-
-// SAFETY: stream must be open and the current plan must stay unchanged.
-unsafe fn schedule(stream: *mut c_void) {
-    fputs(key(c"\xef\xbb\xbfFloor,Category,Item,Width (in),Depth (in),Height (in),Length (ft),Area (sq ft)\r\n"), stream);
-    let p = plan();
-    for &floor in children(get(p, key(c"levels"))) {
-        let rooms = Rooms(detect(p, id(floor)));
-        for room in rooms.list() {
-            csv_cell(stream, text(floor, key(c"name")));
-            fputs(key(c",Room,"), stream);
-            csv_cell(stream, text(room.tag, key(c"name")));
-            fprintf(stream, key(c",,,,,%.3f\r\n"), room.area / 144.0);
+fn schedule(
+    out: &mut impl std::io::Write,
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+) -> std::io::Result<()> {
+    out.write_all(b"\xef\xbb\xbfFloor,Category,Item,Width (in),Depth (in),Height (in),Length (ft),Area (sq ft)\r\n")?;
+    let tags = drawing.field(c"roomTags");
+    let walls = drawing.field(c"walls");
+    for floor in drawing.field(c"levels").children() {
+        let name = quoted_cell(floor.text(c"name").to_bytes());
+        let rooms = DetectedFaces::new(drawing, floor.id());
+        for room in rooms.rooms() {
+            let tag = tags.resolve_child(room.tag);
+            out.write_all(&name)?;
+            out.write_all(b",Room,")?;
+            csv_text(out, tag.text(c"name"))?;
+            write!(out, ",,,,,{:.3}\r\n", room.area / 144.)?;
         }
-        std::mem::drop(rooms);
-        for (kind, group) in [
+        for group in [
             c"walls",
             c"openings",
             c"objects",
             c"stairs",
             c"beams",
             c"mepRuns",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            for &item in children(get(p, key(group))) {
-                let parent = if kind == 1 { host(p, item) } else { item };
-                if !is(parent, key(c"levelId"), id(floor)) {
+        ] {
+            for item in drawing.field(group).children() {
+                let parent = if group == c"openings" {
+                    walls.find_id(item.text(c"wallId"))
+                } else {
+                    item
+                };
+                if !parent.is(c"levelId", floor.id()) {
                     continue;
                 }
-                csv_cell(stream, text(floor, key(c"name")));
-                fprintf(stream, key(c",%s,"), group.as_ptr());
-                let label = match kind {
-                    2 => text(definition(scene_library(), item), key(c"name")),
-                    1 => text(definition(scene_library(), item), key(c"label")),
-                    _ => text(item, key(c"kind")),
+                out.write_all(&name)?;
+                out.write_all(b",")?;
+                out.write_all(group.to_bytes())?;
+                out.write_all(b",")?;
+                let label = match group.to_bytes() {
+                    b"objects" => catalog_definition(library, item).text(c"name"),
+                    b"openings" => catalog_definition(library, item).text(c"label"),
+                    _ => item.text(c"kind"),
                 };
-                csv_cell(stream, if *label == 0 { key(group) } else { label });
-                let mut len = length(vec(item));
-                for pair in children(get(item, key(c"pts"))).windows(2) {
-                    len += dist(xy(pair[0]), xy(pair[1]));
-                }
-                let width = number(item, key(c"width"), num(item, key(c"thickness")));
-                let depth = num(item, key(c"depth"));
-                let height = num(item, key(c"height"));
-                fprintf(
-                    stream,
-                    key(c",%.4g,%.4g,%.4g,%.4f,%.4f\r\n"),
-                    width,
-                    depth,
-                    height,
-                    len / 12.0,
-                    len * height / 144.0,
-                );
+                csv_text(out, if label.is_empty() { group } else { label })?;
+                let len = schedule_length(item);
+                let width = item.number(c"width", item.num(c"thickness"));
+                let height = item.num(c"height");
+                write!(
+                    out,
+                    ",{},{},{},{:.4},{:.4}\r\n",
+                    significant_text(width, 4),
+                    significant_text(item.num(c"depth"), 4),
+                    significant_text(height, 4),
+                    len / 12.,
+                    len * height / 144.
+                )?;
             }
         }
     }
+    Ok(())
 }
 
-unsafe fn dxf(stream: *mut c_void, all: bool) -> bool {
-    let options = node(OBJECT);
-    setbool(options, key(c"all"), all);
-    setbool(options, key(c"centerlines"), true);
+fn dxf_options(all: bool) -> json::Owned {
+    let mut options = json::Owned::empty_object();
+    options.edit().set_flag(c"all", all);
+    options.edit().set_flag(c"centerlines", true);
     for field in [c"aci", c"fills", c"patterns"] {
-        setbool(options, key(field), false);
+        options.edit().set_flag(field, false);
     }
-    let ok = dxf_write(stream, options);
-    crate::drop(options);
-    ok
+    options
 }
 
+/// # Safety
+/// Called with a live editor. A save dialog may dispatch nested messages.
 #[no_mangle]
 pub unsafe extern "C" fn export_file(command: i32) -> bool {
     let (extension, filter) = match command {
@@ -1725,45 +1743,62 @@ pub unsafe extern "C" fn export_file(command: i32) -> bool {
         | STL_FILE | DXF3D_FILE => return export_model(command),
         _ => return false,
     };
-    let path = select_path(
-        true,
-        wide_z(extension).as_mut_ptr(),
-        wide_z(filter).as_mut_ptr(),
-    );
-    if path.is_null() {
+    let Some(before) = (unsafe { DocumentMark::capture() }) else {
+        return false;
+    };
+    let Some(path) = (unsafe { choose_file(&[], true, extension, filter) }) else {
+        return true;
+    };
+    if !unsafe { before.current() } {
         return true;
     }
-    write_export(PathBuffer(path).0, command)
+    unsafe { write_to_target(&path, command) }
 }
 
+/// # Safety
+/// The native caller supplies a terminated path and a live editor.
+/// Copy the path before any renderer or file callback can run.
 #[no_mangle]
 pub unsafe extern "C" fn write_export(path: *mut u16, command: i32) -> bool {
-    if let Some(mut model) = model_defaults(command) {
-        let Some(target) = (unsafe { DrawingPath::from_native(path) }) else {
-            return false;
-        };
-        model.edit().set_flag(c"zip", false);
-        // SAFETY: native export lends the active drawing. The path and
-        // settings are private copies with no references into it.
-        return unsafe { export_scene_file(&target, model.view()) };
-    }
-    let mut out = FileOutput::default();
-    let stream = begin_output(&mut out, path);
-    if stream.is_null() {
+    let Some(target) = (unsafe { DrawingPath::from_native(path) }) else {
+        return false;
+    };
+    unsafe { write_to_target(&target, command) }
+}
+
+/// # Safety
+/// Run on the editor thread. The native exporters borrow the drawing
+/// and the open stage synchronously, without closing the file.
+unsafe fn write_to_target(target: &DrawingPath, command: i32) -> bool {
+    if !on_editor_thread() {
         return false;
     }
+    if let Some(mut model) = model_defaults(command) {
+        model.edit().set_flag(c"zip", false);
+        return unsafe { export_scene_file(target, model.view()) };
+    }
+    let Some(out) = StagedFile::create(target) else {
+        return false;
+    };
+    if command == CSV_FILE {
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        return out.write_with(|mut file| schedule(&mut file, library, drawing).is_ok());
+    }
+    if command == ESTIMATE_FILE {
+        return out.write_with(|file| unsafe { export_estimate(file) });
+    }
+    let stream = out.stream();
     let written = match command {
-        PDF_FILE | PNG_FILE => write_drawing(stream, command == PDF_FILE),
-        IFC_FILE => write_ifc(stream),
-        ESTIMATE_FILE => estimate_csv(stream),
-        CSV_FILE => {
-            schedule(stream);
-            true
+        PDF_FILE | PNG_FILE => unsafe { write_drawing(stream, command == PDF_FILE) },
+        IFC_FILE => unsafe { write_ifc(stream) },
+        DXF_FILE | DXF_ALL_FILE => {
+            let options = dxf_options(command == DXF_ALL_FILE);
+            unsafe { write_floors(stream, options.view()) }
         }
-        DXF_FILE | DXF_ALL_FILE => dxf(stream, command == DXF_ALL_FILE),
         _ => false,
     };
-    end_output(&mut out, written)
+    out.finish(written)
 }
 
 #[no_mangle]
@@ -1881,13 +1916,13 @@ mod tests {
         let root = load(&records, 33, &pool).unwrap();
         unsafe {
             assert_eq!((*root).cap, i32::MIN);
-            let items = get(root, key(c"items"));
-            assert_eq!(((*items).n, (*items).cap), (33, -1));
-            assert_eq!(CStr::from_ptr((*at(items, 0)).key), c"k32");
-            assert_eq!(number(items, key(c"k00"), -1.0), 0.0);
-            assert_eq!(number(items, key(c"k17"), -1.0), 17.0);
-            assert_eq!(number(items, key(c"k32"), -1.0), 32.0);
-            assert!(get(items, key(c"k33")).is_null());
+            let items = PlanRef::from_raw(root).field(c"items");
+            assert_eq!((items.count(), (*items.as_ptr()).cap), (33, -1));
+            assert_eq!(items.at(0).key(), Some(c"k32"));
+            assert_eq!(items.number(c"k00", -1.), 0.);
+            assert_eq!(items.number(c"k17", -1.), 17.);
+            assert_eq!(items.number(c"k32", -1.), 32.);
+            assert!(!items.has(c"k33"));
             crate::drop(root);
         }
     }
@@ -2013,6 +2048,30 @@ mod tests {
         assert_eq!(name(c"aux", c""), "_aux.pdf");
         let long = std::ffi::CString::new("x".repeat(5000)).unwrap();
         assert_eq!(name(&long, c"3D").len(), 224);
+    }
+
+    #[test]
+    fn schedule_resolves_doors_and_polylines_and_stops_at_a_short_write() {
+        let drawing = json::Owned::from_bytes(
+            br#"{
+            "levels":[{"id":"a","name":"=Lower"}],
+            "walls":[{"id":"w","levelId":"a","height":100,"thickness":6,"a":{"x":0},"b":{"x":12}}],
+            "openings":[{"wallId":"w","kind":"door","width":30},{"wallId":"lost","width":800}],
+            "mepRuns":[{"levelId":"a","kind":"run","pts":[{},{"x":3,"y":4},{"x":3,"y":11}]}]
+        }"#,
+        )
+        .unwrap();
+        let lib = json::Owned::from_bytes(br#"{"styles":[{"label":"Door A"}]}"#).unwrap();
+        let mut output = Vec::new();
+        schedule(&mut output, lib.view(), drawing.view()).unwrap();
+        assert!(output.starts_with(b"\xef\xbb\xbfFloor,"));
+        let text = std::str::from_utf8(&output).unwrap();
+        assert!(text.contains("\"'=Lower\",openings,\"Door A\",30,0,0,0.0000,0.0000\r\n"));
+        assert!(text.ends_with("\"'=Lower\",mepRuns,\"run\",0,0,0,1.0000,0.0000\r\n"));
+        assert!(!text.contains("800"));
+        let mut short = vec![0; output.len() - 1];
+        assert!(schedule(&mut short.as_mut_slice(), lib.view(), drawing.view()).is_err());
+        assert_eq!(short, output[..short.len()]);
     }
 
     #[test]

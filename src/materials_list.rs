@@ -822,12 +822,19 @@ pub unsafe extern "C" fn store_list(
     return dest;
 }
 
+fn price_code(code: &CStr) -> bool {
+    !code.is_empty()
+        && code.count_bytes() < MAX_PRICE_FIELD as usize
+        && !matches!(
+            code.to_bytes(),
+            b"__proto__" | b"prototype" | b"constructor"
+        )
+}
+
+/// # Safety
+/// The legacy input must be null or a terminated price code.
 unsafe fn safe_code(code: *mut i8) -> bool {
-    return ((*code as i32) != 0
-        && strlen(code) < (MAX_PRICE_FIELD as usize)
-        && !(strcmp(code, c"__proto__".as_ptr().cast_mut()) == 0)
-        && !(strcmp(code, c"prototype".as_ptr().cast_mut()) == 0)
-        && !(strcmp(code, c"constructor".as_ptr().cast_mut()) == 0));
+    !code.is_null() && price_code(unsafe { CStr::from_ptr(code) })
 }
 
 unsafe fn master_key(r: *mut Json, buf: *mut i8) -> *mut i8 {
@@ -987,77 +994,77 @@ pub unsafe extern "C" fn transfer_costs(
     return applied;
 }
 
-const PRICE_COLUMNS: [*mut i8; 13] = [
-    c"code".as_ptr().cast_mut(),
-    c"description".as_ptr().cast_mut(),
-    c"unit".as_ptr().cast_mut(),
-    c"unitCost".as_ptr().cast_mut(),
-    c"labor".as_ptr().cast_mut(),
-    c"equipment".as_ptr().cast_mut(),
-    c"markup".as_ptr().cast_mut(),
-    c"waste".as_ptr().cast_mut(),
-    c"supplier".as_ptr().cast_mut(),
-    c"manufacturer".as_ptr().cast_mut(),
-    c"notes".as_ptr().cast_mut(),
-    c"size".as_ptr().cast_mut(),
-    c"sku".as_ptr().cast_mut(),
+const PRICE_COLUMNS: [&CStr; 13] = [
+    c"code",
+    c"description",
+    c"unit",
+    c"unitCost",
+    c"labor",
+    c"equipment",
+    c"markup",
+    c"waste",
+    c"supplier",
+    c"manufacturer",
+    c"notes",
+    c"size",
+    c"sku",
 ];
+
+fn price_rows(out: &mut impl std::io::Write, prices: PlanRef<'_>) -> std::io::Result<()> {
+    if prices.count() > MAX_COST_ROWS {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    out.write_all(b"\xef\xbb\xbf")?;
+    for (index, column) in PRICE_COLUMNS.iter().enumerate() {
+        if index != 0 {
+            out.write_all(b",")?;
+        }
+        out.write_all(column.to_bytes())?;
+    }
+    out.write_all(b"\r\n")?;
+    for item in prices.children() {
+        let Some(code) = item.key().filter(|k| price_code(k)) else {
+            continue;
+        };
+        csv_text(out, code)?;
+        for key in &PRICE_COLUMNS[1..] {
+            out.write_all(b",")?;
+            let value = item.field(key);
+            if value.kind() == NUMBER {
+                out.write_all(significant_text(value.as_number(0.), 15).as_bytes())?;
+            } else {
+                csv_text(out, value.as_text())?;
+            }
+        }
+        out.write_all(b"\r\n")?;
+    }
+    Ok(())
+}
+
+/// # Safety
+/// The caller lends a writable stream and an immutable price table.
 #[no_mangle]
 pub unsafe extern "C" fn write_price_list(f: *mut c_void, prices: *mut Json) -> bool {
-    if count(prices) > MAX_COST_ROWS {
-        return false;
-    }
-    fputs(c"\xef\xbb\xbf".as_ptr().cast_mut(), f);
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 13]>() / size_of::<*mut i8>()) as i32)) {
-            fprintf(
-                f,
-                c"%s%s".as_ptr().cast_mut(),
-                if i != 0 {
-                    c",".as_ptr().cast_mut()
-                } else {
-                    c"".as_ptr().cast_mut()
-                },
-                PRICE_COLUMNS[i as usize],
-            );
-            i += 1;
-        }
-    }
-    fputs(c"\r\n".as_ptr().cast_mut(), f);
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(prices) {
-            {
-                let item: *mut Json = at(prices, i);
-                if (*item).key.is_null() || !safe_code((*item).key) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                csv_cell(f, (*item).key);
-                {
-                    let mut k: i32 = 1;
-                    while (k < ((size_of::<[*mut i8; 13]>() / size_of::<*mut i8>()) as i32)) {
-                        {
-                            fputc(44, f);
-                            let v: *mut Json = get(item, PRICE_COLUMNS[k as usize]);
-                            if !v.is_null() && (*v).kind == NUMBER {
-                                fprintf(f, c"%.15g".as_ptr().cast_mut(), (*v).number);
-                            } else {
-                                csv_cell(f, str(v));
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                fputs(c"\r\n".as_ptr().cast_mut(), f);
-            }
-            i += 1;
-        }
-    }
-    return ferror(f) == 0;
+    let prices = unsafe { PlanRef::from_raw(prices) };
+    (unsafe {
+        NativeOutput::with(f, |mut out| {
+            price_rows(&mut out, prices).is_ok() && out.ok()
+        })
+    }) == Some(true)
+}
+
+#[test]
+fn price_exports_preserve_header_order_limits_and_escape_text() {
+    let prices = json::Owned::from_bytes(br#"{"__proto__":{"unitCost":3},"+42":{"description":"a \"b\"","unit":"LF","unitCost":0.000012345,"sku":"=abc"}}"#).unwrap();
+    let mut out = Vec::new();
+    price_rows(&mut out, prices.view()).unwrap();
+    let text = std::str::from_utf8(&out).unwrap();
+    assert!(text.starts_with("\u{feff}code,description,unit,unitCost,labor,equipment,markup,waste,supplier,manufacturer,notes,size,sku\r\n"));
+    assert!(text.contains("\"'+42\",\"a \"\"b\"\"\",\"LF\",1.2345e-05,"));
+    assert!(text.ends_with("\"'=abc\"\r\n"));
+    assert!(!text.contains("__proto__"));
+    let mut short = vec![0; out.len() - 1];
+    assert!(price_rows(&mut short.as_mut_slice(), prices.view()).is_err());
 }
 
 unsafe fn unit_name(value: *mut i8) -> *mut i8 {
@@ -1105,7 +1112,7 @@ unsafe fn map_field(s: *mut i8) -> i32 {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 13]>() / size_of::<*mut i8>()) as i32)) {
-            if _stricmp(PRICE_COLUMNS[i as usize], s) == 0 {
+            if _stricmp(PRICE_COLUMNS[i as usize].as_ptr().cast_mut(), s) == 0 {
                 return i;
             }
             i += 1;
@@ -1469,7 +1476,7 @@ pub unsafe extern "C" fn read_price_list(f: *mut c_void, skipped: *mut i32) -> *
                                 continue 'cycle9;
                             }
                         }
-                        let key: *mut i8 = PRICE_COLUMNS[k as usize];
+                        let key: *mut i8 = PRICE_COLUMNS[k as usize].as_ptr().cast_mut();
                         if k == 0 {
                             code = s;
                         } else if k == 2 {

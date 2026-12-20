@@ -1357,7 +1357,7 @@ pub unsafe extern "C" fn dxf_write(out: *mut c_void, options: *mut Json) -> bool
 /// # Safety
 /// The output must be writable, the drawing live on the UI thread and
 /// options independent of the drawing during these temporary views.
-unsafe fn write_floors(out: *mut c_void, options: PlanRef<'_>) -> bool {
+pub(crate) unsafe fn write_floors(out: *mut c_void, options: PlanRef<'_>) -> bool {
     if out.is_null() {
         return false;
     }
