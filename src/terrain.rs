@@ -109,6 +109,10 @@ fn building_bounds(plan: PlanRef<'_>, homes: &[Vec<V>]) -> Bounds {
     b
 }
 
+pub(crate) fn site_home_bounds(library: PlanRef<'_>, plan: PlanRef<'_>) -> Bounds {
+    building_bounds(plan, &building_footprints(library, plan))
+}
+
 /// # Safety
 /// The drawing and scene catalog are readable for this query.
 #[no_mangle]
@@ -119,7 +123,7 @@ pub unsafe extern "C" fn site_building_bounds(p: *mut Json) -> Bounds {
             PlanRef::from_raw(p),
         )
     };
-    building_bounds(plan, &building_footprints(library, plan))
+    site_home_bounds(library, plan)
 }
 
 /// Enlarge small sites to a useful size and align them to whole feet.
@@ -206,9 +210,7 @@ pub(crate) fn site_extent(
     if !include_cleared && plan.field(c"terrain").flag(c"cleared") {
         return NO_BOUNDS;
     }
-    perimeter_bounds(plan, || {
-        building_bounds(plan, &building_footprints(library, plan))
-    })
+    perimeter_bounds(plan, || site_home_bounds(library, plan))
 }
 
 /// # Safety

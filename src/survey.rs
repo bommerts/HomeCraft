@@ -578,20 +578,20 @@ enum SurveyError {
 }
 
 impl SurveyError {
-    fn message(self) -> *mut u16 {
+    fn message(self) -> &'static [u16] {
         match self {
-            Self::Reread => wide_ptr!("Cannot reread this survey file."),
-            Self::Column => wide_ptr!("Choose a valid column for each coordinate."),
+            Self::Reread => wide_str!("Cannot reread this survey file."),
+            Self::Column => wide_str!("Choose a valid column for each coordinate."),
             Self::SharedColumn => {
-                wide_ptr!("Choose separate columns for easting, northing and elevation.")
+                wide_str!("Choose separate columns for easting, northing and elevation.")
             }
             Self::Limit => {
-                wide_ptr!("More than 50,000 elevation points. Choose a smaller survey.")
+                wide_str!("More than 50,000 elevation points. Choose a smaller survey.")
             }
-            Self::Read => wide_ptr!("Unable to read the survey file."),
-            Self::Empty => wide_ptr!("No complete rows with these columns."),
+            Self::Read => wide_str!("Unable to read the survey file."),
+            Self::Empty => wide_str!("No complete rows with these columns."),
             Self::Outside => {
-                wide_ptr!("Survey coordinates are outside the plan. Choose a centered placement.")
+                wide_str!("Survey coordinates are outside the plan. Choose a centered placement.")
             }
         }
     }
@@ -923,472 +923,440 @@ pub unsafe extern "C" fn show_site() {
 struct SurveyImport {
     file: std::fs::File,
     info: SurveyFile,
-    cloud: SurveyCloud,
-    stamp: u64,
-    existing: i32,
+    cloud: std::rc::Rc<SurveyCloud>,
+    stamp: Option<u64>,
+    existing: usize,
 }
 
-/// Rescan when the choices change. Returns a message, or null if importable.
-unsafe fn survey_update(d: &mut SurveyImport, options: *mut Json) -> *mut u16 {
-    const KEYS: [&CStr; 8] = [
-        c"x", c"y", c"z", c"unit", c"place", c"northUp", c"origin", c"view",
-    ];
-    let stamp = KEYS.iter().fold(0, |stamp, key| {
-        json_stamp(stamp, get(options, key.as_ptr().cast_mut()))
-    });
-    if stamp != d.stamp || (d.cloud.data.is_empty() && d.cloud.error.is_none()) {
-        d.stamp = stamp;
-        d.cloud = SurveyCloud::default();
-        d.cloud.error = scan_cloud(
-            &mut d.file,
-            &d.info,
-            SurveyChoices::read(PlanRef::from_raw(options), &d.info),
-            &mut d.cloud,
-            PlanEdit::missing(),
-        )
-        .err();
-    }
-    if let Some(error) = d.cloud.error {
-        return error.message();
-    }
-    if !flag(options, c"replace".as_ptr().cast_mut())
-        && d.existing as usize + d.cloud.data.len() > SURVEY_LIMIT
-    {
-        return wide_ptr!("More than 50,000 points in total. Choose Replace elevation points or use a smaller survey.");
-    }
-    return null_mut::<u16>();
-}
+type SurveyDialog = std::cell::RefCell<SurveyImport>;
 
-unsafe extern "C" fn survey_diagram(
-    dc: *mut c_void,
-    mut r: tagRECT,
-    draft: *mut Json,
-    context: *mut c_void,
-) {
-    let d: *mut SurveyImport = context as *mut SurveyImport;
-    // SAFETY: the dialog passes back the import, which nothing else is using.
-    let error: *mut u16 = survey_update(&mut *d, draft);
-    let cloud: &SurveyCloud = &(*d).cloud;
-    let points = cloud.data.as_slice();
-    theme_fill(dc, &raw mut r, ui_colors().field);
-    SetBkMode(dc, 1);
-    SetTextColor(dc, ui_colors().text);
-    InflateRect(&raw mut r, -8i32, -8i32);
-    if !error.is_null() {
-        DrawTextW(dc, error, -1i32, &raw mut r, ((1 | 16) | 2048) as u32);
-        return;
+impl SurveyImport {
+    fn open(path: &DrawingPath, existing: usize) -> Option<Self> {
+        use std::os::windows::ffi::OsStringExt;
+        let mut file = std::fs::File::open(std::ffi::OsString::from_wide(path.units())).ok()?;
+        let info = survey_guess(&mut file)?;
+        Some(Self {
+            file,
+            info,
+            cloud: std::rc::Rc::default(),
+            stamp: None,
+            existing,
+        })
     }
-    let box_: Bounds = cloud.bounds;
-    let size: V = sub(box_.hi, box_.lo);
-    let center: V = mul(add(box_.hi, box_.lo), 0.5f64);
-    let mut values: [[i8; 64]; 5] = [[0; 64]; 5];
-    plan_length(
-        (&raw mut values as *mut [i8; 64]).offset(0isize) as *mut i8,
-        size.x,
-        plan(),
-    );
-    plan_length(
-        (&raw mut values as *mut [i8; 64]).offset(1isize) as *mut i8,
-        size.y,
-        plan(),
-    );
-    format_area(
-        (&raw mut values as *mut [i8; 64]).offset(2isize) as *mut i8,
-        size.x * size.y,
-        units(plan()),
-    );
-    plan_length(
-        (&raw mut values as *mut [i8; 64]).offset(3isize) as *mut i8,
-        cloud.low,
-        plan(),
-    );
-    plan_length(
-        (&raw mut values as *mut [i8; 64]).offset(4isize) as *mut i8,
-        cloud.high,
-        plan(),
-    );
-    let mut parts: [[u16; 96]; 5] = [[0; 96]; 5];
-    let mut label: [u16; 720] = [0; 720];
-    {
-        let mut i: i32 = 0;
-        while i < 5 {
-            write_wide(&mut parts[i as usize], fixed_cstr(&values[i as usize]));
-            i += 1;
+
+    fn update(&mut self, options: PlanRef<'_>) -> Result<std::rc::Rc<SurveyCloud>, &'static [u16]> {
+        let keys = [
+            c"x", c"y", c"z", c"unit", c"place", c"northUp", c"origin", c"view",
+        ];
+        let stamp = keys
+            .into_iter()
+            .fold(0, |stamp, key| options.field(key).stamp(stamp));
+        if self.stamp != Some(stamp) {
+            let mut cloud = SurveyCloud::default();
+            let choices = SurveyChoices::read(options, &self.info);
+            cloud.error = scan_cloud(
+                &mut self.file,
+                &self.info,
+                choices,
+                &mut cloud,
+                PlanEdit::missing(),
+            )
+            .err();
+            self.cloud = std::rc::Rc::new(cloud);
+            self.stamp = Some(stamp);
         }
+        if let Some(error) = self.cloud.error {
+            return Err(error.message());
+        }
+        if !options.flag(c"replace")
+            && self.existing.saturating_add(self.cloud.data.len()) > SURVEY_LIMIT
+        {
+            return Err(wide_str!("More than 50,000 points in total. Choose Replace elevation points or use a smaller survey."));
+        }
+        Ok(self.cloud.clone())
     }
-    swprintf(
-        &raw mut label as *mut u16,
-        (((size_of::<[u16; 720]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("%d elevation points, %d skipped\r\n%ls x %ls (%ls)\r\nElevation %ls to %ls"),
-        points.len() as i32,
-        cloud.skipped,
-        (&raw mut parts as *mut [u16; 96]).offset(0isize) as *mut u16,
-        (&raw mut parts as *mut [u16; 96]).offset(1isize) as *mut u16,
-        (&raw mut parts as *mut [u16; 96]).offset(2isize) as *mut u16,
-        (&raw mut parts as *mut [u16; 96]).offset(3isize) as *mut u16,
-        (&raw mut parts as *mut [u16; 96]).offset(4isize) as *mut u16,
-    );
-    let mut body: tagRECT = r;
-    let mut info: tagRECT = r;
-    DrawTextW(
-        dc,
-        &raw mut label as *mut u16,
-        -1i32,
-        &raw mut info,
-        (((1 | 16) | 2048) | 1024) as u32,
-    );
-    info.top = r.bottom
-        - (if r.bottom - r.top < info.bottom - info.top {
-            (r.bottom - r.top)
-        } else {
-            (info.bottom - info.top)
-        });
-    info.right = r.right;
-    info.bottom = r.bottom;
-    DrawTextW(
-        dc,
-        &raw mut label as *mut u16,
-        -1i32,
-        &raw mut info,
-        ((1 | 16) | 2048) as u32,
-    );
-    body.bottom = info.top - 12;
-    if body.bottom < body.top + 20 || r.right <= r.left + 20 {
-        return;
-    }
-    let at0: V = v(
-        ((body.left + body.right) as f64) * 0.5f64,
-        ((body.top + body.bottom) as f64) * 0.5f64,
-    );
-    let zoom: f64 = fmin(
-        ((body.right - body.left - 14) as f64) / fmax(1.0f64, size.x),
-        ((body.bottom - body.top - 14) as f64) / fmax(1.0f64, size.y),
-    );
-    let state: i32 = SaveDC(dc);
-    SelectObject(dc, GetStockObject(19));
-    SelectObject(dc, GetStockObject(5));
-    SetDCPenColor(dc, ui_colors().border);
-    let half: V = mul(size, zoom * 0.5f64);
-    if flag(draft, c"fit".as_ptr().cast_mut()) {
-        Rectangle(
-            dc,
-            round(at0.x - half.x) as i32,
-            round(at0.y - half.y) as i32,
-            (round(at0.x + half.x) as i32) + 1,
-            (round(at0.y + half.y) as i32) + 1,
-        );
-    }
-    SelectObject(dc, GetStockObject(18));
-    SelectObject(dc, GetStockObject(8));
-    let radius: i32 = match points.len() {
-        1001.. => 1,
-        101.. => 2,
-        _ => 3,
-    };
-    let middle = (cloud.low + cloud.high) * 0.5;
-    for sample in points.iter().step_by(points.len().div_ceil(4096).max(1)) {
-        let q: V = add(at0, mul(sub(sample.p, center), zoom));
-        let x: i32 = round(q.x) as i32;
-        let y: i32 = round(q.y) as i32;
-        SetDCBrushColor(
-            dc,
-            if sample.z >= middle {
-                ui_colors().accent
+
+    fn settings(&mut self, drawing: PlanRef<'_>, home: Bounds, view: V) -> json::Owned {
+        let mut options = json::Owned::empty_object();
+        let mut draft = options.edit();
+        for (key, column) in AXES.into_iter().zip(self.info.axis) {
+            let id = column
+                .map(|i| CString::new((i + 1).to_string()).unwrap_or_default())
+                .unwrap_or_default();
+            draft.set_text(key, &id);
+        }
+        draft.set_text(
+            c"unit",
+            if plan_units(drawing) >= MM {
+                c"m"
             } else {
-                ui_colors().text
+                c"ft"
             },
         );
-        Ellipse(dc, x - radius, y - radius, x + radius + 1, y + radius + 1);
+        draft.set_flag(c"northUp", true);
+        draft.set_flag(
+            c"fit",
+            drawing.field(c"terrain").field(c"perimeter").count() < 3,
+        );
+        draft.set_flag(c"replace", false);
+        draft.set_point(
+            c"origin",
+            if home.valid {
+                mul(add(home.lo, home.hi), 0.5)
+            } else {
+                v(0., 0.)
+            },
+        );
+        draft.set_point(c"view", view);
+        draft.set_text(c"place", if home.valid { c"house" } else { c"keep" });
+        // Distant coordinates may be invalid until the first centering pass.
+        let _ = self.update(draft.view());
+        if self.cloud.distant || self.cloud.outside {
+            draft.set_text(c"place", c"house");
+        }
+        draft.set_flag(c"linear", self.cloud.data.len() > 300);
+        options
     }
-    RestoreDC(dc, state);
+
+    fn title(&self, path: &DrawingPath) -> Vec<u16> {
+        let name = path
+            .units()
+            .rsplit(|&ch| ch == 92)
+            .next()
+            .unwrap_or_default();
+        format!(
+            "Import Terrain Data ({} columns)   ",
+            self.info.rows.columns
+        )
+        .encode_utf16()
+        .chain(name.iter().copied().take(460))
+        .collect()
+    }
+
+    fn fields(&self, home: bool) -> InspectorFields {
+        let mut names = json::Owned::empty_array();
+        for i in 0..self.info.rows.columns {
+            let id = CString::new((i + 1).to_string()).unwrap_or_default();
+            let label = if let Some(heading) = self.info.headings.get(i).filter(|h| !h.is_empty()) {
+                let mut label = format!("{}. ", i + 1).into_bytes();
+                label.extend(heading.as_bytes());
+                label
+            } else {
+                format!("Column {}", i + 1).into_bytes()
+            };
+            names
+                .edit()
+                .append_owned(named_choice(&id, &CString::new(label).unwrap_or_default()));
+        }
+        let columns = InspectorChoices::new(names);
+        let page = wide_str!("Terrain Data");
+        let mut fields = InspectorFields::default();
+        fields
+            .add(page, c"x", wide_str!("Easting column"), CHOICE)
+            .shared_items(&columns);
+        fields
+            .add(page, c"y", wide_str!("Northing column"), CHOICE)
+            .shared_items(&columns);
+        fields
+            .add(page, c"z", wide_str!("Elevation column"), CHOICE)
+            .shared_items(&columns);
+        fields
+            .add(page, c"unit", wide_str!("File units"), CHOICE)
+            .options(c"ft=Feet|usft=US survey feet|in=Inches|m=Meters|mm=Millimeters");
+        fields
+            .add(page, c"place", wide_str!("Place points"), CHOICE)
+            .options(if home {
+                c"house=Center on house|keep=Keep coordinates|view=Center on current view"
+            } else {
+                c"house=Center on plan origin|keep=Keep coordinates|view=Center on current view"
+            });
+        fields
+            .add(page, c"northUp", wide_str!("North is up"), CHECK_BOX)
+            .initial(1.);
+        fields.add(
+            page,
+            c"fit",
+            wide_str!("Fit perimeter to imported points"),
+            CHECK_BOX,
+        );
+        fields.add(
+            page,
+            c"replace",
+            wide_str!("Replace elevation points"),
+            CHECK_BOX,
+        );
+        fields.add(
+            page,
+            c"linear",
+            wide_str!("Use linear smoothing"),
+            CHECK_BOX,
+        );
+        fields
+    }
 }
 
-unsafe fn set_survey_extent(terrain: *mut Json, mut box_: Bounds) {
-    if box_.hi.x - box_.lo.x <= 0.5f64 {
-        box_.lo.x -= 60.0f64;
-        box_.hi.x += 60.0f64;
+impl SurveyCloud {
+    fn label(&self, drawing: PlanRef<'_>) -> Vec<u16> {
+        let size = sub(self.bounds.hi, self.bounds.lo);
+        let length = |n| plan_length_text(drawing, n);
+        format!(
+            "{} elevation points, {} skipped\r\n{} x {} ({})\r\nElevation {} to {}",
+            self.data.len(),
+            self.skipped,
+            length(size.x),
+            length(size.y),
+            area_text(size.x * size.y, plan_units(drawing) >= MM),
+            length(self.low),
+            length(self.high)
+        )
+        .encode_utf16()
+        .collect()
     }
-    if box_.hi.y - box_.lo.y <= 0.5f64 {
-        box_.lo.y -= 60.0f64;
-        box_.hi.y += 60.0f64;
+
+    fn plot(&self, canvas: &mut SavedDc, body: tagRECT, fit: bool) {
+        let Some((w, h)) = body.positive_extent() else {
+            return;
+        };
+        if w <= 20 || h < 20 {
+            return;
+        }
+        let colors = ui_colors();
+        let size = sub(self.bounds.hi, self.bounds.lo);
+        let center = mul(add(self.bounds.hi, self.bounds.lo), 0.5);
+        let at = v(
+            f64::from(body.left) + f64::from(w) * 0.5,
+            f64::from(body.top) + f64::from(h) * 0.5,
+        );
+        let zoom = (f64::from(w - 14) / size.x.max(1.)).min(f64::from(h - 14) / size.y.max(1.));
+        if fit {
+            let half = mul(size, zoom * 0.5);
+            canvas.frame(
+                tagRECT {
+                    left: round(at.x - half.x) as i32,
+                    top: round(at.y - half.y) as i32,
+                    right: (round(at.x + half.x) as i32).saturating_add(1),
+                    bottom: (round(at.y + half.y) as i32).saturating_add(1),
+                },
+                colors.border,
+            );
+        }
+        let radius = match self.data.len() {
+            1001.. => 1,
+            101.. => 2,
+            _ => 3,
+        };
+        let middle = (self.low + self.high) * 0.5;
+        let step = self.data.len().div_ceil(4096).max(1);
+        canvas.dots(self.data.iter().step_by(step).map(|sample| {
+            let q = add(at, mul(sub(sample.p, center), zoom));
+            let x = round(q.x) as i32;
+            let y = round(q.y) as i32;
+            let bounds = tagRECT {
+                left: x.saturating_sub(radius),
+                top: y.saturating_sub(radius),
+                right: x.saturating_add(radius + 1),
+                bottom: y.saturating_add(radius + 1),
+            };
+            (
+                bounds,
+                if sample.z >= middle {
+                    colors.accent
+                } else {
+                    colors.text
+                },
+            )
+        }));
     }
-    let per: *mut Json = put(terrain, c"perimeter".as_ptr().cast_mut(), node(ARRAY));
-    push(per, point(box_.lo));
-    push(per, point(v(box_.hi.x, box_.lo.y)));
-    push(per, point(box_.hi));
-    push(per, point(v(box_.lo.x, box_.hi.y)));
+
+    fn apply(&self, mut drawing: PlanEdit<'_>, site: PlanRef<'_>, options: PlanRef<'_>) -> bool {
+        let replace = options.flag(c"replace");
+        let points = drawing.view().field(c"terrain").field(c"points");
+        if self.data.is_empty()
+            || self.error.is_some()
+            || self.data.len() > SURVEY_LIMIT
+            || !replace
+                && (!matches!(points.kind(), ARRAY | NIL)
+                    || points.count() as usize > SURVEY_LIMIT - self.data.len())
+        {
+            return false;
+        }
+        prepare_terrain(&mut drawing, site);
+        let mut terrain = drawing.field(c"terrain");
+        if replace {
+            terrain.replace(c"points", json::Owned::empty_array());
+        }
+        append_survey(terrain.reborrow(), &self.data);
+        if options.flag(c"linear") {
+            terrain.set_text(c"smoothing", c"linear");
+        }
+        if options.flag(c"fit") {
+            let mut b = self.bounds;
+            if b.hi.x - b.lo.x <= 0.5 {
+                b.lo.x -= 60.;
+                b.hi.x += 60.;
+            }
+            if b.hi.y - b.lo.y <= 0.5 {
+                b.lo.y -= 60.;
+                b.hi.y += 60.;
+            }
+            terrain.replace(c"perimeter", box_ring(b));
+        }
+        true
+    }
+
+    fn summary(&self) -> Vec<u16> {
+        format!(
+            "Imported {} elevation point{}. Skipped {} row{}.",
+            self.data.len(),
+            if self.data.len() == 1 { "" } else { "s" },
+            self.skipped,
+            if self.skipped == 1 { "" } else { "s" }
+        )
+        .encode_utf16()
+        .chain([0])
+        .collect()
+    }
+}
+
+/// Retain the point set independently of the dialog while GDI paints it.
+/// A nested paint can rescan the file without invalidating these samples.
+unsafe extern "C" fn survey_diagram(
+    dc: *mut c_void,
+    rect: tagRECT,
+    draft: *mut Json,
+    token: *mut c_void,
+) {
+    let Some(dialog) = InspectorContext::<SurveyDialog>::lookup(token) else {
+        return;
+    };
+    let options = unsafe { PlanRef::from_raw(draft) };
+    let fit = options.flag(c"fit");
+    let result = {
+        let Ok(mut state) = dialog.try_borrow_mut() else {
+            return;
+        };
+        state.update(options)
+    };
+    let Some(mut canvas) = (unsafe { SavedDc::save(dc) }) else {
+        return;
+    };
+    let colors = ui_colors();
+    canvas.fill(rect, colors.field);
+    let mut body = tagRECT {
+        left: rect.left.saturating_add(8),
+        right: rect.right.saturating_sub(8),
+        top: rect.top.saturating_add(8),
+        bottom: rect.bottom.saturating_sub(8),
+    };
+    match result {
+        Err(message) => {
+            canvas.diagram_caption(body, colors.text, message, false);
+        }
+        Ok(cloud) => {
+            let label = cloud.label(unsafe { PlanRef::from_raw(plan()) });
+            if let Some(top) = canvas.diagram_caption(body, colors.text, &label, true) {
+                body.bottom = top.saturating_sub(12);
+                cloud.plot(&mut canvas, body, fit);
+            }
+        }
+    }
 }
 
 unsafe fn import_data() {
-    use std::os::windows::ffi::OsStringExt;
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
+    };
+    let generation = tool_generation();
     let Some(path) = (unsafe {
-        choose_file(&[],false,"csv","Elevation data (*.csv, *.txt, *.xyz, *.tsv)\0*.csv;*.txt;*.xyz;*.tsv\0All files\0*.*\0")
+        choose_file(&[],false,"csv",
+        "Elevation data (*.csv, *.txt, *.xyz, *.tsv)\0*.csv;*.txt;*.xyz;*.tsv\0All files\0*.*\0")
     }) else {
         return;
     };
-    let source = std::ffi::OsString::from_wide(path.units());
-    let Some((file, info)) = std::fs::File::open(source).ok().and_then(|mut file| {
-        let info = survey_guess(&mut file)?;
-        Some((file, info))
-    }) else {
+    if generation != tool_generation() || !unsafe { mark.current() } {
+        return;
+    }
+    let (library, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+    };
+    let existing = drawing.field(c"terrain").field(c"points").count() as usize;
+    let Some(mut import) = SurveyImport::open(&path, existing) else {
         unsafe {
             notice(wide_ptr!("Select a text file with at least three numeric columns for east, north and elevation."))
         };
         return;
     };
-    let opts: *mut Json = node(OBJECT);
-    let names: *mut Json = node(ARRAY);
-    let terrain: *mut Json = get(plan(), c"terrain".as_ptr().cast_mut());
-    let mut import = SurveyImport {
-        file,
-        info,
-        cloud: SurveyCloud::default(),
-        stamp: 0,
-        existing: count(get(terrain, c"points".as_ptr().cast_mut())),
+    let home = site_home_bounds(library, drawing);
+    let mut draft = import.settings(drawing, home, app().center.get());
+    let mut fields = import.fields(home.valid);
+    let title = import.title(&path);
+    let dialog = std::rc::Rc::new(SurveyDialog::new(import));
+    let Some(callback) = InspectorContext::register(dialog.clone()) else {
+        return;
     };
-    // The dialog holds this pointer while it is open, so all access uses it.
-    let context: *mut SurveyImport = &raw mut import;
-    let d: &mut SurveyImport = &mut *context;
-    for i in 0..d.info.rows.columns {
-        let index = CString::new((i + 1).to_string()).unwrap_or_default();
-        let mut label = match d.info.headings.get(i) {
-            Some(heading) if !heading.is_empty() => {
-                let mut label = format!("{}. ", i + 1).into_bytes();
-                label.extend(heading.as_bytes());
-                label
-            }
-            _ => format!("Column {}", i + 1).into_bytes(),
+    let cloud = loop {
+        let options = Inspector {
+            context: callback.token(),
+            diagram: Some(survey_diagram),
+            ..Default::default()
         };
-        label.push(0);
-        setstr(
-            list_row(names, label.as_mut_ptr().cast(), null_mut::<i8>()),
-            c"id".as_ptr().cast_mut(),
-            index.as_ptr().cast_mut(),
-        );
-    }
-    for (key, column) in AXES.into_iter().zip(d.info.axis) {
-        let row = at(names, column.map_or(-1, |k| k as i32));
-        setstr(opts, key.as_ptr().cast_mut(), id(row));
-    }
-    setstr(
-        opts,
-        c"unit".as_ptr().cast_mut(),
-        if units(plan()) >= MM {
-            c"m".as_ptr().cast_mut()
-        } else {
-            c"ft".as_ptr().cast_mut()
-        },
-    );
-    setbool(opts, c"northUp".as_ptr().cast_mut(), true);
-    setbool(
-        opts,
-        c"fit".as_ptr().cast_mut(),
-        count(get(terrain, c"perimeter".as_ptr().cast_mut())) < 3,
-    );
-    setbool(opts, c"replace".as_ptr().cast_mut(), false);
-    let home: Bounds = site_building_bounds(plan());
-    setpt(
-        opts,
-        c"origin".as_ptr().cast_mut(),
-        if (home.valid as i32) != 0 {
-            mul(add(home.lo, home.hi), 0.5f64)
-        } else {
-            v(0.0f64, 0.0f64)
-        },
-    );
-    setpt(opts, c"view".as_ptr().cast_mut(), app().center.get());
-    setstr(
-        opts,
-        c"place".as_ptr().cast_mut(),
-        if (home.valid as i32) != 0 {
-            c"house".as_ptr().cast_mut()
-        } else {
-            c"keep".as_ptr().cast_mut()
-        },
-    );
-    survey_update(d, opts);
-    if d.cloud.distant || d.cloud.outside {
-        setstr(
-            opts,
-            c"place".as_ptr().cast_mut(),
-            c"house".as_ptr().cast_mut(),
-        );
-    }
-    setbool(
-        opts,
-        c"linear".as_ptr().cast_mut(),
-        d.cloud.data.len() > 300,
-    );
-    let mut fields: [Setting; 9] = [
-        Setting {
-            page: wide_ptr!("Terrain Data"),
-            path: c"x".as_ptr().cast_mut(),
-            label: wide_ptr!("Easting column"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: names,
-        },
-        Setting {
-            page: wide_ptr!("Terrain Data"),
-            path: c"y".as_ptr().cast_mut(),
-            label: wide_ptr!("Northing column"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: names,
-        },
-        Setting {
-            page: wide_ptr!("Terrain Data"),
-            path: c"z".as_ptr().cast_mut(),
-            label: wide_ptr!("Elevation column"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: names,
-        },
-        Setting {
-            page: wide_ptr!("Terrain Data"),
-            path: c"unit".as_ptr().cast_mut(),
-            label: wide_ptr!("File units"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"ft=Feet|usft=US survey feet|in=Inches|m=Meters|mm=Millimeters"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Terrain Data"),
-            path: c"place".as_ptr().cast_mut(),
-            label: wide_ptr!("Place points"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: if (home.valid as i32) != 0 {
-                c"house=Center on house|keep=Keep coordinates|view=Center on current view"
-                    .as_ptr()
-                    .cast_mut()
-            } else {
-                c"house=Center on plan origin|keep=Keep coordinates|view=Center on current view"
-                    .as_ptr()
-                    .cast_mut()
-            },
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Terrain Data"),
-            path: c"northUp".as_ptr().cast_mut(),
-            label: wide_ptr!("North is up"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Terrain Data"),
-            path: c"fit".as_ptr().cast_mut(),
-            label: wide_ptr!("Fit perimeter to imported points"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Terrain Data"),
-            path: c"replace".as_ptr().cast_mut(),
-            label: wide_ptr!("Replace elevation points"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Terrain Data"),
-            path: c"linear".as_ptr().cast_mut(),
-            label: wide_ptr!("Use linear smoothing"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-    ];
-    let mut caption: [u16; 512] = [0; 512];
-    let base = path
-        .units()
-        .rsplit(|&unit| unit == 92)
-        .next()
-        .unwrap_or_default();
-    let title = format!("Import Terrain Data ({} columns)   ", d.info.rows.columns);
-    for (unit, value) in caption
-        .iter_mut()
-        .zip(title.encode_utf16().chain(base.iter().copied().take(460)))
-    {
-        *unit = value;
-    }
-    let mut ui: Inspector = Inspector {
-        title: &raw mut caption as *mut u16,
-        target: opts,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32),
-        diagram: Some(survey_diagram),
-        context: context as *mut c_void,
-        ..Default::default()
-    };
-    'cycle3: while inspect_settings(&raw mut ui) {
-        // SAFETY: the dialog has closed and no longer uses its pointer.
-        let d: &mut SurveyImport = &mut *context;
-        let error: *mut u16 = survey_update(d, opts);
-        if !error.is_null() {
-            notice(error);
-            {
-                continue 'cycle3;
+        if !unsafe { fields.edit_using(&title, &mut draft, options) }
+            || generation != tool_generation()
+            || !unsafe { mark.current() }
+        {
+            return;
+        }
+        let result = {
+            let Ok(mut state) = dialog.try_borrow_mut() else {
+                return;
+            };
+            state.update(draft.view())
+        };
+        match result {
+            Ok(cloud) => break cloud,
+            Err(message) => {
+                let mut text: Vec<u16> = wide_content(message).iter().copied().chain([0]).collect();
+                unsafe { notice(text.as_mut_ptr()) };
+                if generation != tool_generation() || !unsafe { mark.current() } {
+                    return;
+                }
             }
         }
-        let t: *mut Json = terrain_edit();
-        if flag(opts, c"replace".as_ptr().cast_mut()) {
-            put(t, c"points".as_ptr().cast_mut(), node(ARRAY));
-        }
-        append_survey(PlanEdit::from_raw(t), &d.cloud.data);
-        if flag(opts, c"linear".as_ptr().cast_mut()) {
-            setstr(
-                t,
-                c"smoothing".as_ptr().cast_mut(),
-                c"linear".as_ptr().cast_mut(),
-            );
-        }
-        if flag(opts, c"fit".as_ptr().cast_mut()) {
-            set_survey_extent(t, d.cloud.bounds);
-        }
-        select_one(t);
-        changed(true);
-        if get(plan(), c"terrain".as_ptr().cast_mut()) == t {
-            fit_plan();
-            swprintf(
-                &raw mut caption as *mut u16,
-                (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-                wide_ptr!("Imported %d elevation point%ls. Skipped %d row%ls."),
-                d.cloud.data.len() as i32,
-                if d.cloud.data.len() == 1 {
-                    wide_ptr!("")
-                } else {
-                    wide_ptr!("s")
-                },
-                d.cloud.skipped,
-                if d.cloud.skipped == 1 {
-                    wide_ptr!("")
-                } else {
-                    wide_ptr!("s")
-                },
-            );
-            notice(&raw mut caption as *mut u16);
-        }
-        break 'cycle3;
+    };
+    // No dialog or file is needed while committing and fitting the view.
+    std::mem::drop(callback);
+    std::mem::drop(dialog);
+    let Some(target) = DrawingMark::capture() else {
+        return;
+    };
+    let (site, mut drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data).field(c"site"),
+            PlanEdit::from_raw(plan()),
+        )
+    };
+    if !cloud.apply(drawing.reborrow(), site, draft.view()) {
+        return;
     }
-    drop(names);
-    drop(opts);
+    let terrain = drawing.field(c"terrain").as_mut_ptr();
+    unsafe {
+        select_one(terrain);
+        changed(true);
+    }
+    if target.same_drawing()
+        && unsafe { PlanRef::from_raw(plan()) }
+            .field(c"terrain")
+            .as_ptr()
+            == terrain
+    {
+        unsafe { fit_plan() };
+        if target.same_drawing() {
+            unsafe { notice(cloud.summary().as_mut_ptr()) };
+        }
+    }
 }
 
 #[repr(C)]
@@ -2087,8 +2055,9 @@ pub unsafe extern "C" fn survey_click(p: V) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn survey_command(cmd: i32) -> bool {
     if cmd == SITE_IMPORT {
-        show_site();
-        import_data();
+        if unsafe { navigate_site() } {
+            unsafe { import_data() };
+        }
         return true;
     }
     if cmd != SITE_BEARINGS {
@@ -2435,6 +2404,57 @@ mod tests {
             );
             drop(options);
         }
+    }
+
+    #[test]
+    fn earlier_survey_preview_stays_live_when_units_change_or_the_dialog_closes() {
+        let source = File::new("previews", b"1,2,3\n4,5,6\n");
+        let mut import = SurveyImport {
+            file: std::fs::File::open(&source.path).unwrap(),
+            info: source.layout(),
+            cloud: std::rc::Rc::default(),
+            stamp: None,
+            existing: SURVEY_LIMIT - 1,
+        };
+        let mut draft = import.settings(PlanRef::empty(), Bounds::default(), v(0., 0.));
+        assert!(import.update(draft.view()).is_err());
+        draft.edit().set_flag(c"replace", true);
+        let feet = import.update(draft.view()).unwrap();
+        draft.edit().set_text(c"unit", c"in");
+        let inches = import.update(draft.view()).unwrap();
+        assert!(std::rc::Rc::ptr_eq(
+            &inches,
+            &import.update(draft.view()).unwrap()
+        ));
+        std::mem::drop(import);
+        assert_eq!(feet.data[1].z, 72.);
+        assert_eq!(inches.data[1].z, 6.);
+    }
+
+    impl SurveyInput for std::io::Cursor<Vec<u8>> {
+        fn restart(&mut self) -> bool {
+            self.set_position(0);
+            true
+        }
+    }
+
+    #[test]
+    fn survey_rows_discard_one_overlong_record_and_keep_an_unterminated_last_row() {
+        let mut bytes = b"1,2,3".to_vec();
+        bytes.resize(SURVEY_LINE - 2, b' ');
+        bytes.extend_from_slice(b"\n4,5,6");
+        bytes.resize(SURVEY_LINE * 5, b' ');
+        bytes.extend_from_slice(b"\n7,8,9");
+        let mut input = std::io::Cursor::new(bytes);
+        let mut rows = SurveyRows::new(&mut input);
+        let mut state = RowState::default();
+        let mut row = [0.; SURVEY_COLUMNS];
+        assert!(rows.next(&mut state, &mut row, &mut |_| {}).unwrap());
+        assert_eq!(&row[..3], &[1., 2., 3.]);
+        assert!(rows.next(&mut state, &mut row, &mut |_| {}).unwrap());
+        assert_eq!(&row[..3], &[7., 8., 9.]);
+        assert_eq!(state.skipped, 1);
+        assert!(!rows.next(&mut state, &mut row, &mut |_| {}).unwrap());
     }
 
     #[test]

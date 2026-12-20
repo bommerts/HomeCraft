@@ -1688,6 +1688,65 @@ impl SavedDc {
         }
     }
 
+    /// Draw a centered paragraph within the supplied bounds. A bottom
+    /// caption shrinks to the measured height when it fits. Return its top
+    /// so a diagram can use the space above it.
+    pub(crate) fn diagram_caption(
+        &mut self,
+        mut bounds: tagRECT,
+        ink: u32,
+        text: &[u16],
+        bottom: bool,
+    ) -> Option<i32> {
+        let text = wide_content(text);
+        let count = i32::try_from(text.len()).ok()?;
+        let style = 1 | 16 | 2048;
+        self.transparent();
+        // SAFETY: GDI reads exactly the bounded UTF-16 input. Only the
+        // temporary measurement and destination rectangles may be changed.
+        unsafe {
+            SetTextColor(self.dc(), ink);
+            if bottom {
+                let mut measured = bounds;
+                DrawTextW(
+                    self.dc(),
+                    text.as_ptr().cast_mut(),
+                    count,
+                    &mut measured,
+                    style | 1024,
+                );
+                let height = measured.bottom.checked_sub(measured.top)?;
+                bounds.top = bounds.top.max(bounds.bottom.checked_sub(height)?);
+            }
+            let result = bounds.top;
+            DrawTextW(
+                self.dc(),
+                text.as_ptr().cast_mut(),
+                count,
+                &mut bounds,
+                style,
+            );
+            Some(result)
+        }
+    }
+
+    /// A scatter plot selects one brush and a null pen for all samples.
+    pub(crate) fn dots(&mut self, samples: impl IntoIterator<Item = (tagRECT, u32)>) {
+        let dc = self.dc();
+        // SAFETY: both stock objects are process-owned. The saved level
+        // restores the selections and brush color, even on an early exit.
+        unsafe {
+            SelectObject(dc, GetStockObject(18));
+            SelectObject(dc, GetStockObject(8));
+        }
+        for (r, ink) in samples {
+            unsafe {
+                SetDCBrushColor(dc, ink);
+                Ellipse(dc, r.left, r.top, r.right, r.bottom);
+            }
+        }
+    }
+
     pub(crate) fn paragraph(&mut self, mut rect: tagRECT, ink: u32, text: &[u16]) {
         let text = wide_content(text);
         let Ok(count) = i32::try_from(text.len()) else {

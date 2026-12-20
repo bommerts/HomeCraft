@@ -5343,6 +5343,11 @@ static void render_diagram(HWND h) {
     SelectObject(dc, old);
     CHECK(DeleteObject(bmp) && DeleteDC(dc));
 }
+static int interrupted_survey(HWND h) {
+    check_combo_value(h, 0, L"3. Easting");
+    setbool(settings(plan()), "duringSurvey", true);
+    return IDOK;
+}
 static int original_survey(HWND h) {
     check_combo_value(h, 0, L"3. Easting");
     check_combo_value(h, 1, L"2. Northing");
@@ -5384,6 +5389,13 @@ static void survey_commands(const wchar_t *dir) {
         path,
         "\xef\xbb\xbf# A field survey\r\nID,Northing,Easting,Elevation,Description\r\n1,30,15,1.5,\"grade, "
         "existing\"\r\n2,20,60,2,pad\r\n3,20,15,2.5,A\r\n4,30,60,3,B\r\nbad row\r\n"));
+    int before_import = app.doc.current, previous_points = count(property(plan(), "terrain.points"));
+    expect_file(false, L"csv", path);
+    expect_inspector(L"Import Terrain Data", interrupted_survey);
+    command(SITE_IMPORT);
+    CHECK(flag(settings(plan()), "duringSurvey") && before_import == app.doc.current);
+    CHECK(count(property(plan(), "terrain.points")) == previous_points);
+    unset(settings(plan()), "duringSurvey");
     expect_file(false, L"csv", path);
     expect_inspector(L"Import Terrain Data", original_survey);
     expect_prompt(L"Open Architect", L"Imported 4 elevation points. Skipped 1 row.", IDOK);
