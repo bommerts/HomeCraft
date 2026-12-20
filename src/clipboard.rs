@@ -1175,6 +1175,154 @@ pub unsafe extern "C" fn erase_selection() {
     select_one(null_mut::<Json>());
 }
 
+fn relink_pasted_item(mut row: PlanEdit<'_>, group: &CStr, flat: PlanRef<'_>, groups: PlanRef<'_>) {
+    if row.view().is(c"kind", c"label") {
+        let mut target = row.field(c"target");
+        let name = target.view().text(c"type");
+        let links = if name.is_empty() {
+            flat
+        } else {
+            DRAWING_GROUPS
+                .into_iter()
+                .find(|&g| {
+                    name == type_for_group(g) || name == g || (name == c"mepRun" && g == c"mepRuns")
+                })
+                .map_or_else(PlanRef::empty, |g| groups.field(g))
+        };
+        let id = links.text(target.view().id());
+        if !id.is_empty() {
+            target.set_text(c"id", id);
+        }
+    }
+    if group == c"dimensions" {
+        // Removing an anchor can resize the options list. Reacquire each
+        // position in reverse order so surviving dimensions stay aligned.
+        for i in (0..row.view().field(c"anchors").count()).rev() {
+            let anchor = row.view().field(c"anchors").at(i);
+            if anchor.kind() != OBJECT {
+                continue;
+            }
+            let key = if anchor.has(c"w") {
+                c"w"
+            } else if anchor.has(c"o") {
+                c"o"
+            } else {
+                c"id"
+            };
+            let links = if key == c"w" {
+                groups.field(c"walls")
+            } else {
+                match anchor.text(c"k").to_bytes() {
+                    b"obj" => groups.field(c"objects"),
+                    b"open" => groups.field(c"openings"),
+                    b"cad" => groups.field(c"cadShapes"),
+                    _ => flat,
+                }
+            };
+            let id = links.text(anchor.text(key));
+            if id.is_empty() {
+                set_dimension_option(&mut row, c"anchors", i, None);
+            } else {
+                row.field(c"anchors").at(i).set_text(key, id);
+            }
+        }
+    }
+    let old = row.view().field(c"host").id();
+    if !old.is_empty() {
+        let id = groups.field(c"objects").text(old);
+        if id.is_empty() {
+            row.unset(c"host");
+        } else {
+            let pos = row.view().xy();
+            let mut host = row.field(c"host");
+            host.set_text(c"id", id);
+            host.set_xy(pos);
+        }
+    }
+}
+
+/// A binding belongs to the longest matching owner ID followed by ':'.
+/// Different collections may use the same ID, so keep all matches in
+/// collection order. Never split the material slot at a room ID's colon.
+fn restore_paint(mut dest: PlanEdit<'_>, src: PlanRef<'_>, groups: PlanRef<'_>) {
+    if src.count() == 0 {
+        return;
+    }
+    let mut owners: std::collections::HashMap<&[u8], Vec<&CStr>> = std::collections::HashMap::new();
+    let mut longest = 0;
+    for links in groups.children() {
+        for pair in links.children() {
+            let Some(key) = pair.key().filter(|key| !key.is_empty()) else {
+                continue;
+            };
+            longest = longest.max(key.count_bytes());
+            owners
+                .entry(key.to_bytes())
+                .or_default()
+                .push(pair.as_text());
+        }
+    }
+    for binding in src.children() {
+        let Some(key) = binding.key().map(CStr::to_bytes) else {
+            continue;
+        };
+        let Some((targets, tail)) = key
+            .iter()
+            .take(longest + 1)
+            .enumerate()
+            .rev()
+            .filter(|&(_, b)| *b == b':')
+            .find_map(|(index, _)| {
+                owners
+                    .get(&key[..index])
+                    .map(|targets| (targets, &key[index..]))
+            })
+        else {
+            continue;
+        };
+        for target in targets {
+            if let Ok(name) = CString::new([target.to_bytes(), tail].concat()) {
+                dest.copy_value(&name, binding);
+            }
+        }
+    }
+}
+
+#[test]
+fn pasted_paint_uses_longest_id_in_each_matching_group() {
+    let groups = json::Owned::from_bytes(
+        br#"{"walls":{"a":"short","a:b":"first"},"objects":{"a:b":"second"}}"#,
+    )
+    .unwrap();
+    let source =
+        json::Owned::from_bytes(br#"{"a:b:face@room:1":"blue","a:edge":"trim","unrelated":"no"}"#)
+            .unwrap();
+    let mut dest = json::Owned::empty_object();
+    restore_paint(dest.edit(), source.view(), groups.view());
+    assert_eq!(dest.view().count(), 3);
+    assert!(dest.view().is(c"first:face@room:1", c"blue"));
+    assert!(dest.view().is(c"second:face@room:1", c"blue"));
+    assert!(dest.view().is(c"short:edge", c"trim"));
+}
+
+#[test]
+fn pasted_labels_and_hosts_use_their_own_collections() {
+    let groups =
+        json::Owned::from_bytes(br#"{"mepRuns":{"id":"duct"},"objects":{"id":"chair"}}"#).unwrap();
+    let flat = json::Owned::from_bytes(br#"{"id":"other"}"#).unwrap();
+    let mut row = json::Owned::from_bytes(
+        br#"{
+        "kind":"label","target":{"type":"mepRun","id":"id"},"host":{"id":"id"},"x":30,"y":45
+    }"#,
+    )
+    .unwrap();
+    relink_pasted_item(row.edit(), c"annotations", flat.view(), groups.view());
+    assert_eq!(row.view().field(c"target").id(), c"duct");
+    let host = row.view().field(c"host");
+    assert_eq!(host.id(), c"chair");
+    assert_eq!((host.num(c"x"), host.num(c"y")), (30., 45.));
+}
+
 unsafe fn existing_room(tag: *mut Json, delta: V) -> *mut Json {
     let pos: V = add(pt(tag, c"at".as_ptr().cast_mut()), delta);
     let tags: *mut Json = get(plan(), c"roomTags".as_ptr().cast_mut());
@@ -1301,7 +1449,7 @@ pub(crate) unsafe fn paste_entities(source: PlanEdit<'_>, delta: V, reuse_rooms:
     let walls = groups.edit().ensure_object(c"walls").as_mut_ptr();
     let items = groups.edit().ensure_object(c"objects").as_mut_ptr();
     let planes = groups.edit().ensure_object(c"roofPlanes").as_mut_ptr();
-    let openings = groups.edit().ensure_object(c"openings").as_mut_ptr();
+    groups.edit().ensure_object(c"openings");
     {
         let mut g: i32 = 0;
         while (g < (DRAWING_GROUPS.len() as i32) && (ok as i32) != 0) {
@@ -1496,7 +1644,10 @@ pub(crate) unsafe fn paste_entities(source: PlanEdit<'_>, delta: V, reuse_rooms:
                                 );
                             }
                             if DRAWING_GROUPS[g as usize] == c"gableLines" {
-                                relink_gable(c, openings);
+                                relink_gable_openings(
+                                    PlanEdit::from_raw(c),
+                                    groups.view().field(c"openings"),
+                                );
                             }
                             if !get(c, c"planeId".as_ptr().cast_mut()).is_null()
                                 && !get(planes, text(c, c"planeId".as_ptr().cast_mut())).is_null()
@@ -1639,221 +1790,44 @@ pub(crate) unsafe fn paste_entities(source: PlanEdit<'_>, delta: V, reuse_rooms:
             g += 1;
         }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle5: while i < selection_count() {
-            {
-                let o: *mut Json = selected_at(i);
-                let h: *mut Json = get(o, c"host".as_ptr().cast_mut());
-                if is(o, c"kind".as_ptr().cast_mut(), c"label".as_ptr().cast_mut()) {
-                    let target: *mut Json = get(o, c"target".as_ptr().cast_mut());
-                    let type_: *mut i8 = text(target, c"type".as_ptr().cast_mut());
-                    let mut links: *mut Json = (if (*type_ as i32) != 0 {
-                        null_mut::<Json>()
-                    } else {
-                        map
-                    });
-                    {
-                        let mut j: i32 = 0;
-                        'cycle6: while ((*type_ as i32) != 0 && j < (DRAWING_GROUPS.len() as i32)) {
-                            {
-                                let group: *mut i8 = DRAWING_GROUPS[j as usize].as_ptr().cast_mut();
-                                if strcmp(type_, entity_type(group)) == 0
-                                    || strcmp(type_, group) == 0
-                                    || (strcmp(type_, c"mepRun".as_ptr().cast_mut()) == 0
-                                        && strcmp(group, c"mepRuns".as_ptr().cast_mut()) == 0)
-                                {
-                                    links = get(typed, group);
-                                    break 'cycle6;
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                    let replacement: *mut i8 = text(links, id(target));
-                    if (*replacement) != 0 {
-                        setstr(target, c"id".as_ptr().cast_mut(), replacement);
-                    }
-                }
-                if !get(o, c"anchors".as_ptr().cast_mut()).is_null()
-                    && strcmp(entity_group(p, o), c"dimensions".as_ptr().cast_mut()) == 0
-                {
-                    {
-                        let mut j: i32 = count(get(o, c"anchors".as_ptr().cast_mut())) - 1;
-                        'cycle7: while j >= 0 {
-                            {
-                                let a: *mut Json = at(get(o, c"anchors".as_ptr().cast_mut()), j);
-                                if a.is_null() || (*a).kind != OBJECT {
-                                    {
-                                        j -= 1;
-                                        continue 'cycle7;
-                                    }
-                                }
-                                let key: *mut i8 = if !get(a, c"w".as_ptr().cast_mut()).is_null() {
-                                    c"w".as_ptr().cast_mut()
-                                } else {
-                                    (if !get(a, c"o".as_ptr().cast_mut()).is_null() {
-                                        c"o".as_ptr().cast_mut()
-                                    } else {
-                                        c"id".as_ptr().cast_mut()
-                                    })
-                                };
-                                let links: *mut Json = if !get(a, c"w".as_ptr().cast_mut())
-                                    .is_null()
-                                {
-                                    walls
-                                } else {
-                                    (if (is(a, c"k".as_ptr().cast_mut(), c"obj".as_ptr().cast_mut())
-                                        as i32)
-                                        != 0
-                                    {
-                                        items
-                                    } else {
-                                        (if (is(
-                                            a,
-                                            c"k".as_ptr().cast_mut(),
-                                            c"open".as_ptr().cast_mut(),
-                                        ) as i32)
-                                            != 0
-                                        {
-                                            openings
-                                        } else {
-                                            (if (is(
-                                                a,
-                                                c"k".as_ptr().cast_mut(),
-                                                c"cad".as_ptr().cast_mut(),
-                                            )
-                                                as i32)
-                                                != 0
-                                            {
-                                                get(typed, c"cadShapes".as_ptr().cast_mut())
-                                            } else {
-                                                map
-                                            })
-                                        })
-                                    })
-                                };
-                                let replacement: *mut i8 = text(links, text(a, key));
-                                if (*replacement) != 0 {
-                                    setstr(a, key, replacement);
-                                } else {
-                                    set_dimension_option(
-                                        &mut PlanEdit::from_raw(o),
-                                        c"anchors",
-                                        j,
-                                        None,
-                                    );
-                                }
-                            }
-                            j -= 1;
-                        }
-                    }
-                }
-                if (*id(h)) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle5;
-                    }
-                }
-                let new_id: *mut i8 = text(items, id(h));
-                if (*new_id) != 0 {
-                    setstr(h, c"id".as_ptr().cast_mut(), new_id);
-                    setxy(h, xy(o));
-                } else {
-                    unset(o, c"host".as_ptr().cast_mut());
-                }
-            }
-            i += 1;
+    let mut drawing = PlanEdit::from_raw(p);
+    let pasted = {
+        let editor = app();
+        selected_items(drawing.view(), &editor).and_then(|rows| {
+            rows.iter()
+                .map(|row| {
+                    (row.source == SelectionOrigin::Stored && row.index >= 0).then_some(PlacedRow {
+                        group: row.group,
+                        index: row.index,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+    };
+    if let Some(pasted) = pasted {
+        for row in pasted {
+            relink_pasted_item(
+                row.edit(drawing.reborrow()),
+                row.group,
+                all.view(),
+                groups.view(),
+            );
         }
+    } else {
+        ok = false;
     }
-    let materials: *mut Json = get(clip, c"materials".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle8: while i < count(materials) {
-            {
-                let m: *mut Json = at(materials, i);
-                if (*m).key.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle8;
-                    }
-                }
-                let mut owners: [*mut i8; 40] = [null_mut::<i8>(); 40];
-                let mut n: i32 = 0;
-                let mut prefix: usize = 0usize;
-                {
-                    let mut j: i32 = 0;
-                    while j < count(typed) {
-                        {
-                            let links: *mut Json = at(typed, j);
-                            {
-                                let mut k: i32 = 0;
-                                'cycle10: while k < count(links) {
-                                    {
-                                        let a: *mut Json = at(links, k);
-                                        let len: usize = strlen((*a).key);
-                                        if (len == 0
-                                            || len < prefix
-                                            || strncmp((*a).key, (*m).key, len) != 0
-                                            || (*(*m).key.offset(len as isize) as i32) != 58)
-                                        {
-                                            {
-                                                k += 1;
-                                                continue 'cycle10;
-                                            }
-                                        }
-                                        if len > prefix {
-                                            n = 0;
-                                            prefix = len;
-                                        }
-                                        owners[{
-                                            let old = n;
-                                            n += 1;
-                                            old
-                                        }
-                                            as usize] = str(a);
-                                    }
-                                    k += 1;
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                let tail: *mut i8 = (*m).key.offset(prefix as isize);
-                {
-                    let mut j: i32 = 0;
-                    while j < n {
-                        {
-                            let size: usize = strlen(tail) + strlen(owners[j as usize]) + 1usize;
-                            let key: *mut i8 = (resize(null_mut::<c_void>(), size) as *mut i8);
-                            snprintf(
-                                key,
-                                size,
-                                c"%s%s".as_ptr().cast_mut(),
-                                owners[j as usize],
-                                tail,
-                            );
-                            put(get(p, c"materials".as_ptr().cast_mut()), key, copy(m));
-                            free(key as *mut c_void);
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    if (ok as i32) != 0
-        && num(clip, c"instance".as_ptr().cast_mut()) == (app().doc.get().instance as f64)
-    {
+    restore_paint(
+        drawing.field(c"materials"),
+        payload.view().field(c"materials"),
+        groups.view(),
+    );
+    if ok && same_plan {
         restore_light_states(
-            PlanEdit::from_raw(p),
-            PlanRef::from_raw(clip),
-            PlanRef::from_raw(items),
+            drawing.reborrow(),
+            payload.view(),
+            groups.view().field(c"objects"),
         );
     }
-
     if !ok {
         select_one(null_mut::<Json>());
     }

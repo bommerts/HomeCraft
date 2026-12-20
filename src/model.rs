@@ -303,100 +303,103 @@ pub unsafe extern "C" fn gable_covers(line: *mut Json, opening: *mut i8) -> bool
     covers_opening(PlanRef::from_raw(line), CStr::from_ptr(opening))
 }
 
-// An opening can belong to a shared gable. Promote a surviving member when
-// the original opening disappears, including when pasting a partial group.
-
-#[no_mangle]
-pub unsafe extern "C" fn relink_gable(line: *mut Json, openings: *mut Json) -> bool {
-    let more: *mut Json = get(line, c"otherOpeningIds".as_ptr().cast_mut());
-    if more.is_null() && get(line, c"openingId".as_ptr().cast_mut()).is_null() {
+/// Promote the first surviving opening for a shared gable. A paste passes
+/// an old-to-new ID map, while normal edits pass the live openings list.
+pub(crate) fn relink_gable_openings(mut line: PlanEdit<'_>, openings: PlanRef<'_>) -> bool {
+    let more = line.view().field(c"otherOpeningIds");
+    if more.is_null() && !line.view().has(c"openingId") {
         return true;
     }
-    let paste: bool = !openings.is_null() && (*openings).kind == OBJECT;
-    let old: *mut i8 = text(line, c"openingId".as_ptr().cast_mut());
+    let paste = openings.kind() == OBJECT;
+    let old = line.view().text(c"openingId");
     if more.is_null() && !paste {
-        return (find_id(openings, old) != (null_mut::<c_void>() as *mut Json));
+        return !openings.find_id(old).is_null();
     }
-    let mut first: *mut i8 = if (paste as i32) != 0 {
-        text(openings, old)
-    } else {
-        id(find_id(openings, old))
+    let resolve = |key: &CStr| {
+        if paste {
+            openings.text(key)
+        } else {
+            openings.find_id(key).id()
+        }
     };
-    let mut links: *mut Json = null_mut::<Json>();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(more) {
-            {
-                let key: *mut i8 = str(at(more, i));
-                let next: *mut i8 = if (paste as i32) != 0 {
-                    text(openings, key)
-                } else {
-                    id(find_id(openings, key))
-                };
-                if (*next) == 0 || strcmp(first, next) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (*first) == 0 {
-                    first = next;
-                } else {
-                    if links.is_null() {
-                        links = node(ARRAY);
-                    }
-                    push(links, string_value(next));
-                }
-            }
-            i += 1;
+    let mut first = resolve(old);
+    let mut links = json::Owned::empty_array();
+    for key in more.children() {
+        let next = resolve(key.as_text());
+        if next.is_empty() || first == next {
+            continue;
+        }
+        if first.is_empty() {
+            first = next;
+        } else {
+            links.edit().append_owned(json::Owned::text(next));
         }
     }
-    if (*first) != 0 {
-        setstr(line, c"openingId".as_ptr().cast_mut(), first);
+    if first.is_empty() {
+        line.unset(c"openingId");
     } else {
-        unset(line, c"openingId".as_ptr().cast_mut());
+        line.set_text(c"openingId", first);
     }
-    if !links.is_null() {
-        put(line, c"otherOpeningIds".as_ptr().cast_mut(), links);
+    if links.view().count() > 0 {
+        line.replace(c"otherOpeningIds", links);
     } else {
-        unset(line, c"otherOpeningIds".as_ptr().cast_mut());
+        line.unset(c"otherOpeningIds");
     }
-    return (*first as i32) != 0;
+    !first.is_empty()
 }
 
-unsafe fn prune_roof_links(p: *mut Json) {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let openings: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    let mut sets: [*mut i8; 4] = [
-        c"gableLines".as_ptr().cast_mut(),
-        c"dormers".as_ptr().cast_mut(),
-        c"skylights".as_ptr().cast_mut(),
-        c"roofPlanes".as_ptr().cast_mut(),
-    ];
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let list: *mut Json = get(p, sets[k as usize]);
-                {
-                    let mut i: i32 = count(list) - 1;
-                    while i >= 0 {
-                        {
-                            let o: *mut Json = at(list, i);
-                            if find_id(levels, text(o, c"levelId".as_ptr().cast_mut())).is_null()
-                                || (k == 0 && !relink_gable(o, openings))
-                                || (k == 3 && count(get(o, c"outline".as_ptr().cast_mut())) < 3)
-                            {
-                                erase(p, o);
-                            }
-                        }
-                        i -= 1;
-                    }
-                }
+/// # Safety
+/// The line is exclusively writable and the separate list or ID map
+/// is readable until relinking finishes.
+#[no_mangle]
+pub unsafe extern "C" fn relink_gable(line: *mut Json, openings: *mut Json) -> bool {
+    unsafe { relink_gable_openings(PlanEdit::from_raw(line), PlanRef::from_raw(openings)) }
+}
+
+fn prune_roof_links(mut drawing: PlanEdit<'_>) {
+    for group in [c"gableLines", c"dormers", c"skylights", c"roofPlanes"] {
+        for i in (0..drawing.view().field(group).count()).rev() {
+            let row = drawing.view().field(group).at(i);
+            let missing_level = drawing
+                .view()
+                .field(c"levels")
+                .find_id(row.text(c"levelId"))
+                .is_null();
+            let short_outline = group == c"roofPlanes" && row.field(c"outline").count() < 3;
+            let mut remove = missing_level || short_outline;
+            if !remove && group == c"gableLines" {
+                let (mut lines, openings) = drawing.field_with(group, c"openings");
+                remove = !relink_gable_openings(lines.at(i), openings);
             }
-            k += 1;
+            if remove {
+                erase_row(PlanRef::empty(), &mut drawing, group, i);
+            }
         }
     }
+}
+
+#[test]
+fn a_shared_gable_promotes_live_openings_and_releases_an_orphaned_line() {
+    let mut plan = json::Owned::from_bytes(br#"{
+      "levels":[{"id":"L"}],"openings":[{"id":"a"},{"id":"b"}],
+      "gableLines":[{"levelId":"L","id":"one","openingId":"missing","otherOpeningIds":["gone","a","a","b"]},
+                    {"levelId":"L","id":"two","openingId":"gone"}],
+      "materials":{"two:face":"paint"}
+    }"#).unwrap();
+    prune_roof_links(plan.edit());
+    let lines = plan.view().field(c"gableLines");
+    assert_eq!(lines.count(), 1);
+    assert!(lines.at(0).is(c"openingId", c"a"));
+    assert_eq!(lines.at(0).field(c"otherOpeningIds").count(), 1);
+    assert!(!plan.view().field(c"materials").has(c"two:face"));
+    let map = json::Owned::from_bytes(br#"{"b":"copy"}"#).unwrap();
+    assert!(relink_gable_openings(
+        plan.edit().field(c"gableLines").at(0),
+        map.view()
+    ));
+    let line = plan.view().field(c"gableLines").at(0);
+    assert!(line.is(c"openingId", c"copy"));
+    assert!(!line.has(c"otherOpeningIds"));
 }
 
 fn prepare_settings(plan: &mut PlanEdit<'_>, auto_roof: bool) -> bool {
@@ -626,7 +629,7 @@ unsafe fn migrate(p: *mut Json) -> bool {
         old,
     );
     normalize_openings(p, true);
-    prune_roof_links(p);
+    prune_roof_links(PlanEdit::from_raw(p));
     normalize_decks(p, true);
     normalize_room_tags(p);
     normalize_foundation(p, old);
@@ -2188,7 +2191,7 @@ unsafe fn commit_step(d: *mut Document, label: [i8; 128]) -> bool {
         false,
     );
     normalize_openings((*d).plan, false);
-    prune_roof_links((*d).plan);
+    prune_roof_links(PlanEdit::from_raw((*d).plan));
     normalize_decks((*d).plan, false);
     if room_stamp(PlanRef::from_raw((*d).plan)) != (*d).room_stamp {
         center_room_tags((*d).plan);
