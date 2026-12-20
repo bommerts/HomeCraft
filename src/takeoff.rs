@@ -18,22 +18,6 @@ pub unsafe extern "C" fn opening_rooms(
     exterior
 }
 
-unsafe fn priced(
-    rows: *mut Json,
-    category: *mut i8,
-    code: *mut i8,
-    item: *mut i8,
-    unit: *mut i8,
-    n: f64,
-    price: f64,
-) -> *mut Json {
-    let r: *mut Json = quantity(rows, category, code, item, unit, n);
-    if !r.is_null() {
-        setnum(r, c"unitCost".as_ptr().cast_mut(), price);
-    }
-    return r;
-}
-
 fn casing_length(o: PlanRef<'_>, r: PlanRef<'_>, trim: f64, bottom: bool) -> f64 {
     let width: f64 = o.num(c"width") + trim * 2.0f64;
     let h: f64 = o.num(c"height");
@@ -87,532 +71,333 @@ fn casing_length(o: PlanRef<'_>, r: PlanRef<'_>, trim: f64, bottom: bool) -> f64
     return base + 2.0f64 * ((h - rise) + total);
 }
 
-unsafe fn opening_part(rows: *mut Json, w: *mut Json, o: *mut Json, f: *mut Faces) {
-    let position = read_opening_sides(scene_library(), plan(), f, w, o);
-    let ext = position.exterior_for(PlanRef::from_raw(o));
-    let graph = FaceView::from_raw(f);
-    let privacy = position
-        .rooms
-        .into_iter()
-        .filter_map(|i| graph.room(i))
-        .any(|r| {
-            matches!(
-                PlanRef::from_raw(r.tag).text(c"type").to_bytes(),
-                b"bath" | b"bedroom"
-            )
-        });
-    let spec: *mut Json = definition(scene_library(), o);
-    let details = resolved_opening(
-        PlanRef::from_raw(plan()).settings(),
-        PlanRef::from_raw(spec),
-        PlanRef::from_raw(o),
-    );
-    let r = details.view().as_ptr().cast_mut();
-    let def: *mut Json = get(spec, c"defaults".as_ptr().cast_mut());
-    let family: *mut i8 = text(r, c"family".as_ptr().cast_mut());
-    let arch: *mut i8 = if num(r, c"rise".as_ptr().cast_mut()) > 0.0f64 {
-        text(r, c"arch".as_ptr().cast_mut())
-    } else {
-        c"".as_ptr().cast_mut()
-    };
-    let win: bool = (is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"window".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && !(strcmp(family, c"niche".as_ptr().cast_mut()) == 0);
-    let door: bool = is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut());
-    let pair: bool = flag(r, c"pair".as_ptr().cast_mut());
-    let jamb: bool = strcmp(family, c"cased".as_ptr().cast_mut()) == 0
-        || strcmp(family, c"wrapped".as_ptr().cast_mut()) == 0
-        || strcmp(family, c"pass-through".as_ptr().cast_mut()) == 0;
-    let width: f64 = num(o, c"width".as_ptr().cast_mut());
-    let height: f64 = num(o, c"height".as_ptr().cast_mut());
-    let factor: f64 = clamp(
-        (width * height)
-            / fmax(
-                1.0f64,
-                num(def, c"width".as_ptr().cast_mut()) * num(def, c"height".as_ptr().cast_mut()),
-            ),
-        0.6f64,
-        2.5f64,
-    );
-    let cost: f64 = num(spec, c"cost".as_ptr().cast_mut())
-        * (if (jamb as i32) != 0 {
-            1.0f64
-        } else {
-            ((0.55f64 + 0.45f64 * factor)
-                * (if (pair as i32) != 0 && strcmp(family, c"hinged".as_ptr().cast_mut()) == 0 {
-                    1.9f64
-                } else {
-                    1.0f64
-                }))
-        });
-    let mut code: [i8; 256] = [0; 256];
-    let mut item: [i8; 384] = [0; 384];
-    let mut legacy: [i8; 256] = [0; 256];
-    if jamb {
-        snprintf(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 256]>(),
-            c"dwl-jamb-%s-%.0fx%.0f".as_ptr().cast_mut(),
-            family,
-            round(width),
-            round(height),
-        );
-    } else {
-        snprintf(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 256]>(),
-            c"dwl-%s-%.0fx%.0f%s%s".as_ptr().cast_mut(),
-            id(spec),
-            round(width),
-            round(height),
-            if (*arch as i32) != 0 {
-                c"-".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-            arch,
-        );
-    }
-    snprintf(
-        &raw mut item as *mut i8,
-        size_of::<[i8; 384]>(),
-        c"%s%s %.4g x %.4g in".as_ptr().cast_mut(),
-        text(spec, c"label".as_ptr().cast_mut()),
-        if (jamb as i32) != 0 {
-            c" jamb set".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        width,
-        height,
-    );
-    let line: *mut Json = priced(
-        rows,
-        if (win as i32) != 0 {
-            c"Windows".as_ptr().cast_mut()
-        } else {
-            (if (door as i32) != 0 {
-                c"Doors".as_ptr().cast_mut()
-            } else {
-                c"Interior Trim".as_ptr().cast_mut()
-            })
-        },
-        &raw mut code as *mut i8,
-        &raw mut item as *mut i8,
-        c"ea".as_ptr().cast_mut(),
-        1.0f64,
-        round(cost),
-    );
-    snprintf(
-        &raw mut legacy as *mut i8,
-        size_of::<[i8; 256]>(),
-        c"%s/%s/%.4gx%.4g".as_ptr().cast_mut(),
-        if (win as i32) != 0 {
-            c"window".as_ptr().cast_mut()
-        } else {
-            (if (ext as i32) != 0 {
-                c"door-exterior".as_ptr().cast_mut()
-            } else {
-                c"door-interior".as_ptr().cast_mut()
-            })
-        },
-        if (*text(o, c"style".as_ptr().cast_mut()) as i32) != 0 {
-            text(o, c"style".as_ptr().cast_mut())
-        } else {
-            c"standard".as_ptr().cast_mut()
-        },
-        width,
-        height,
-    );
-    cost_ref(line, o);
-    if !line.is_null() {
-        setstr(
-            line,
-            c"legacyCode".as_ptr().cast_mut(),
-            &raw mut legacy as *mut i8,
-        );
-    }
-    if strcmp(family, c"double".as_ptr().cast_mut()) == 0
-        || strcmp(family, c"hinged".as_ptr().cast_mut()) == 0
-        || strcmp(family, c"entry".as_ptr().cast_mut()) == 0
-    {
-        if ext {
-            priced(
-                rows,
-                c"Doors".as_ptr().cast_mut(),
-                c"dwl-hw-entry".as_ptr().cast_mut(),
-                c"Entry handleset with deadbolt".as_ptr().cast_mut(),
-                c"ea".as_ptr().cast_mut(),
-                1.0f64,
-                185.0f64,
-            );
+fn opening_hardware(rows: &mut PlanEdit<'_>, spec: PlanRef<'_>, exterior: bool, privacy: bool) {
+    let pair = spec.flag(c"pair");
+    let family = spec.text(c"family");
+    if matches!(family.to_bytes(), b"double" | b"hinged" | b"entry") {
+        let (code, label, price) = if exterior {
+            (c"dwl-hw-entry", c"Entry handleset with deadbolt", 185.)
         } else if privacy {
-            priced(
-                rows,
-                c"Doors".as_ptr().cast_mut(),
-                c"dwl-hw-privacy".as_ptr().cast_mut(),
-                c"Privacy lever set".as_ptr().cast_mut(),
-                c"ea".as_ptr().cast_mut(),
-                1.0f64,
-                38.0f64,
-            );
+            (c"dwl-hw-privacy", c"Privacy lever set", 38.)
         } else {
-            priced(
-                rows,
-                c"Doors".as_ptr().cast_mut(),
-                c"dwl-hw-passage".as_ptr().cast_mut(),
-                c"Passage lever set".as_ptr().cast_mut(),
-                c"ea".as_ptr().cast_mut(),
-                1.0f64,
-                32.0f64,
-            );
-        }
+            (c"dwl-hw-passage", c"Passage lever set", 32.)
+        };
+        priced_quantity(rows, c"Doors", code, label, c"ea", 1., price);
         if pair {
-            priced(
+            priced_quantity(
                 rows,
-                c"Doors".as_ptr().cast_mut(),
-                c"dwl-hw-dummy".as_ptr().cast_mut(),
-                c"Dummy lever and flush bolts".as_ptr().cast_mut(),
-                c"ea".as_ptr().cast_mut(),
-                1.0f64,
-                45.0f64,
+                c"Doors",
+                c"dwl-hw-dummy",
+                c"Dummy lever and flush bolts",
+                c"ea",
+                1.,
+                45.,
             );
         }
-        priced(
+        priced_quantity(
             rows,
-            c"Doors".as_ptr().cast_mut(),
-            c"dwl-hw-hinge".as_ptr().cast_mut(),
-            c"3-1/2 in butt hinge".as_ptr().cast_mut(),
-            c"ea".as_ptr().cast_mut(),
-            (if (pair as i32) != 0 { 6 } else { 3 }) as f64,
-            6.0f64,
+            c"Doors",
+            c"dwl-hw-hinge",
+            c"3-1/2 in butt hinge",
+            c"ea",
+            if pair { 6. } else { 3. },
+            6.,
         );
+        return;
+    }
+    let (code, label, price) = match family.to_bytes() {
+        b"pocket" => (c"dwl-hw-pocket", c"Pocket door frame kit and pulls", 120.),
+        b"bifold" => (c"dwl-hw-bifold", c"Bifold track and pivot hardware", 28.),
+        b"barn" => (c"dwl-hw-barn", c"Barn door track kit", 165.),
+        b"bypass" => (c"dwl-hw-bypass", c"Bypass track and pulls", 45.),
+        b"sliding" => (c"dwl-hw-patio", c"Patio door handle set", 60.),
+        b"garage" => (c"dwl-hw-opener", c"Garage door opener", 320.),
+        b"shower" => (c"dwl-hw-shower", c"Shower door hinges and pull", 95.),
+        _ => return,
+    };
+    let qty = if (family == c"pocket" && pair) || spec.num(c"bifoldPanels") == 4. {
+        2.
     } else {
-        #[repr(C)]
-        #[derive(Copy, Clone)]
-        struct TakeoffRecord93 {
-            pub family: *mut i8,
-            pub suffix: *mut i8,
-            pub name: *mut i8,
-            pub cost: i32,
-        }
-        const KITS: [TakeoffRecord93; 7] = [
-            TakeoffRecord93 {
-                family: c"pocket".as_ptr().cast_mut(),
-                suffix: c"pocket".as_ptr().cast_mut(),
-                name: c"Pocket door frame kit and pulls".as_ptr().cast_mut(),
-                cost: 120,
-            },
-            TakeoffRecord93 {
-                family: c"bifold".as_ptr().cast_mut(),
-                suffix: c"bifold".as_ptr().cast_mut(),
-                name: c"Bifold track and pivot hardware".as_ptr().cast_mut(),
-                cost: 28,
-            },
-            TakeoffRecord93 {
-                family: c"barn".as_ptr().cast_mut(),
-                suffix: c"barn".as_ptr().cast_mut(),
-                name: c"Barn door track kit".as_ptr().cast_mut(),
-                cost: 165,
-            },
-            TakeoffRecord93 {
-                family: c"bypass".as_ptr().cast_mut(),
-                suffix: c"bypass".as_ptr().cast_mut(),
-                name: c"Bypass track and pulls".as_ptr().cast_mut(),
-                cost: 45,
-            },
-            TakeoffRecord93 {
-                family: c"sliding".as_ptr().cast_mut(),
-                suffix: c"patio".as_ptr().cast_mut(),
-                name: c"Patio door handle set".as_ptr().cast_mut(),
-                cost: 60,
-            },
-            TakeoffRecord93 {
-                family: c"garage".as_ptr().cast_mut(),
-                suffix: c"opener".as_ptr().cast_mut(),
-                name: c"Garage door opener".as_ptr().cast_mut(),
-                cost: 320,
-            },
-            TakeoffRecord93 {
-                family: c"shower".as_ptr().cast_mut(),
-                suffix: c"shower".as_ptr().cast_mut(),
-                name: c"Shower door hinges and pull".as_ptr().cast_mut(),
-                cost: 95,
-            },
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[TakeoffRecord93; 7]>() / size_of::<TakeoffRecord93>()) as i32))
-            {
-                if strcmp(family, KITS[i as usize].family) == 0 {
-                    snprintf(
-                        &raw mut code as *mut i8,
-                        size_of::<[i8; 256]>(),
-                        c"dwl-hw-%s".as_ptr().cast_mut(),
-                        KITS[i as usize].suffix,
-                    );
-                    let count0: i32 = if (strcmp(family, c"pocket".as_ptr().cast_mut()) == 0
-                        && (pair as i32) != 0)
-                        || num(r, c"bifoldPanels".as_ptr().cast_mut()) == 4.0f64
-                    {
-                        2
-                    } else {
-                        1
-                    };
-                    priced(
-                        rows,
-                        c"Doors".as_ptr().cast_mut(),
-                        &raw mut code as *mut i8,
-                        KITS[i as usize].name,
-                        c"ea".as_ptr().cast_mut(),
-                        count0 as f64,
-                        KITS[i as usize].cost as f64,
-                    );
-                }
-                i += 1;
+        1.
+    };
+    priced_quantity(rows, c"Doors", code, label, c"ea", qty, price);
+}
+
+fn opening_trim(
+    rows: &mut PlanEdit<'_>,
+    item: PlanRef<'_>,
+    spec: PlanRef<'_>,
+    window: bool,
+    exterior: bool,
+) {
+    let width = item.num(c"width");
+    let family = spec.text(c"family");
+    let casing = spec.field(c"casing");
+    let trim = spec.text(c"sillTrim").to_bytes();
+    let stool = window && matches!(trim, b"auto" | b"stool-apron" | b"both");
+    let outside = exterior && matches!(trim, b"auto" | b"exterior" | b"both");
+    let mut inner = 0.;
+    for outer in [false, true] {
+        let (enabled, style, size, category, prefix, label) = if outer {
+            if !exterior {
+                continue;
             }
-        }
-    }
-    let cs: *mut Json = get(r, c"casing".as_ptr().cast_mut());
-    let auto0: bool = is(
-        r,
-        c"sillTrim".as_ptr().cast_mut(),
-        c"auto".as_ptr().cast_mut(),
-    );
-    let stool: bool = (win as i32) != 0
-        && ((auto0 as i32) != 0
-            || (is(
-                r,
-                c"sillTrim".as_ptr().cast_mut(),
-                c"stool-apron".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            || (is(
-                r,
-                c"sillTrim".as_ptr().cast_mut(),
-                c"both".as_ptr().cast_mut(),
-            ) as i32)
-                != 0);
-    let outside: bool = (ext as i32) != 0
-        && ((auto0 as i32) != 0
-            || (is(
-                r,
-                c"sillTrim".as_ptr().cast_mut(),
-                c"exterior".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            || (is(
-                r,
-                c"sillTrim".as_ptr().cast_mut(),
-                c"both".as_ptr().cast_mut(),
-            ) as i32)
-                != 0);
-    let mut inner: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < 2 {
-            {
-                let style: *mut i8 = text(
-                    cs,
-                    if i != 0 {
-                        c"extStyle".as_ptr().cast_mut()
-                    } else {
-                        c"style".as_ptr().cast_mut()
-                    },
-                );
-                if !option(
-                    cs,
-                    if i != 0 {
-                        c"exterior".as_ptr().cast_mut()
-                    } else {
-                        c"interior".as_ptr().cast_mut()
-                    },
-                    true,
-                ) || strcmp(style, c"none".as_ptr().cast_mut()) == 0
-                    || (if i != 0 {
-                        (!ext as i32)
-                    } else {
-                        ((strcmp(family, c"shower".as_ptr().cast_mut()) == 0) as i32)
-                    }) != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let size: f64 = number(
-                    cs,
-                    if i != 0 {
-                        c"extWidth".as_ptr().cast_mut()
-                    } else {
-                        c"width".as_ptr().cast_mut()
-                    },
-                    if strcmp(style, c"brickmould".as_ptr().cast_mut()) == 0 {
-                        2.0f64
-                    } else {
-                        3.5f64
-                    },
-                );
-                if i == 0 {
-                    inner = size;
-                }
-                let lf: f64 = (casing_length(
-                    PlanRef::from_raw(o),
-                    PlanRef::from_raw(r),
-                    size,
-                    (win as i32) != 0 && !stool,
-                ) * ((if i != 0 || (ext as i32) != 0 { 1 } else { 2 }) as f64))
-                    / 12.0f64;
-                snprintf(
-                    &raw mut code as *mut i8,
-                    size_of::<[i8; 256]>(),
-                    c"dwl-casing-%s-%s-%.6g".as_ptr().cast_mut(),
-                    if i != 0 {
-                        c"ext".as_ptr().cast_mut()
-                    } else {
-                        c"int".as_ptr().cast_mut()
-                    },
-                    style,
-                    size,
-                );
-                snprintf(
-                    &raw mut item as *mut i8,
-                    size_of::<[i8; 384]>(),
-                    c"%s casing, %s %.6g in".as_ptr().cast_mut(),
-                    if i != 0 {
-                        c"Exterior".as_ptr().cast_mut()
-                    } else {
-                        c"Interior".as_ptr().cast_mut()
-                    },
-                    style,
-                    size,
-                );
-                priced(
-                    rows,
-                    if i != 0 {
-                        c"Exterior Trim".as_ptr().cast_mut()
-                    } else {
-                        c"Interior Trim".as_ptr().cast_mut()
-                    },
-                    &raw mut code as *mut i8,
-                    &raw mut item as *mut i8,
-                    c"lf".as_ptr().cast_mut(),
-                    round(lf * 10.0f64) / 10.0f64,
-                    if i != 0 {
-                        (if strcmp(style, c"brickmould".as_ptr().cast_mut()) == 0 {
-                            2.4f64
-                        } else {
-                            3.1f64
-                        })
-                    } else {
-                        (if strcmp(style, c"craftsman".as_ptr().cast_mut()) == 0 {
-                            4.2f64
-                        } else {
-                            (if strcmp(style, c"colonial".as_ptr().cast_mut()) == 0 {
-                                2.6f64
-                            } else {
-                                2.1f64
-                            })
-                        })
-                    },
-                );
+            (
+                c"exterior",
+                c"extStyle",
+                c"extWidth",
+                c"Exterior Trim",
+                c"dwl-casing-ext-",
+                c"Exterior casing, ",
+            )
+        } else {
+            if family == c"shower" {
+                continue;
             }
-            i += 1;
+            (
+                c"interior",
+                c"style",
+                c"width",
+                c"Interior Trim",
+                c"dwl-casing-int-",
+                c"Interior casing, ",
+            )
+        };
+        let style = casing.text(style);
+        if !casing.option(enabled, true) || style == c"none" {
+            continue;
         }
+        let size = casing.number(size, if style == c"brickmould" { 2. } else { 3.5 });
+        if !outer {
+            inner = size;
+        }
+        let sides = if outer || exterior { 1. } else { 2. };
+        let lf = casing_length(item, spec, size, window && !stool) * sides / 12.;
+        let size = six_digits(size);
+        let code = bounded_label(&[prefix, style, c"-", &size], 255);
+        let name = bounded_label(&[label, style, c" ", &size, c" in"], 383);
+        let price = match (outer, style.to_bytes()) {
+            (true, b"brickmould") => 2.4,
+            (true, _) => 3.1,
+            (false, b"craftsman") => 4.2,
+            (false, b"colonial") => 2.6,
+            (false, _) => 2.1,
+        };
+        priced_quantity(
+            rows,
+            category,
+            &code,
+            &name,
+            c"lf",
+            (lf * 10.).round() / 10.,
+            price,
+        );
     }
+    let feet = |length: f64| (length / 1.2).round() / 10.;
     if stool {
-        priced(
+        priced_quantity(
             rows,
-            c"Interior Trim".as_ptr().cast_mut(),
-            c"dwl-stool".as_ptr().cast_mut(),
-            c"Window stool".as_ptr().cast_mut(),
-            c"lf".as_ptr().cast_mut(),
-            round((width + 2.0f64 * inner + 1.5f64) / 1.2f64) / 10.0f64,
-            4.5f64,
+            c"Interior Trim",
+            c"dwl-stool",
+            c"Window stool",
+            c"lf",
+            feet(width + 2. * inner + 1.5),
+            4.5,
         );
-        priced(
+        priced_quantity(
             rows,
-            c"Interior Trim".as_ptr().cast_mut(),
-            c"dwl-apron".as_ptr().cast_mut(),
-            c"Window apron".as_ptr().cast_mut(),
-            c"lf".as_ptr().cast_mut(),
-            round((width + 2.0f64 * inner) / 1.2f64) / 10.0f64,
-            2.2f64,
-        );
-    }
-    if (win as i32) != 0 && (outside as i32) != 0 {
-        priced(
-            rows,
-            c"Exterior Trim".as_ptr().cast_mut(),
-            c"dwl-ext-sill".as_ptr().cast_mut(),
-            c"Exterior window sill".as_ptr().cast_mut(),
-            c"lf".as_ptr().cast_mut(),
-            round((width + 2.0f64 * num(cs, c"extWidth".as_ptr().cast_mut()) + 2.0f64) / 1.2f64)
-                / 10.0f64,
-            6.5f64,
+            c"Interior Trim",
+            c"dwl-apron",
+            c"Window apron",
+            c"lf",
+            feet(width + 2. * inner),
+            2.2,
         );
     }
-    if (door as i32) != 0
-        && (outside as i32) != 0
-        && !(strcmp(family, c"garage".as_ptr().cast_mut()) == 0)
-    {
-        snprintf(
-            &raw mut code as *mut i8,
-            size_of::<[i8; 256]>(),
-            c"dwl-threshold-%.0f".as_ptr().cast_mut(),
-            round(width),
-        );
-        priced(
+    if window && outside {
+        priced_quantity(
             rows,
-            c"Exterior Trim".as_ptr().cast_mut(),
-            &raw mut code as *mut i8,
-            c"Threshold".as_ptr().cast_mut(),
-            c"ea".as_ptr().cast_mut(),
-            1.0f64,
-            38.0f64,
+            c"Exterior Trim",
+            c"dwl-ext-sill",
+            c"Exterior window sill",
+            c"lf",
+            feet(width + 2. * casing.num(c"extWidth") + 2.),
+            6.5,
         );
     }
-    if strcmp(family, c"pass-through".as_ptr().cast_mut()) == 0 {
-        priced(
+    if item.is(c"kind", c"door") && outside && family != c"garage" {
+        let code = bounded_label(&[c"dwl-threshold-", &rounded_inches(width)], 255);
+        priced_quantity(rows, c"Exterior Trim", &code, c"Threshold", c"ea", 1., 38.);
+    }
+    if family == c"pass-through" {
+        priced_quantity(
             rows,
-            c"Interior Trim".as_ptr().cast_mut(),
-            c"dwl-shelf".as_ptr().cast_mut(),
-            c"Pass-through shelf".as_ptr().cast_mut(),
-            c"lf".as_ptr().cast_mut(),
-            round((width + 2.0f64 * num(cs, c"width".as_ptr().cast_mut()) + 3.0f64) / 1.2f64)
-                / 10.0f64,
-            9.0f64,
+            c"Interior Trim",
+            c"dwl-shelf",
+            c"Pass-through shelf",
+            c"lf",
+            feet(width + 2. * casing.num(c"width") + 3.),
+            9.,
         );
     }
-    if strcmp(family, c"bay".as_ptr().cast_mut()) == 0
-        || strcmp(family, c"box".as_ptr().cast_mut()) == 0
-        || strcmp(family, c"bow".as_ptr().cast_mut()) == 0
-    {
-        priced(
+    if matches!(family.to_bytes(), b"bay" | b"box" | b"bow") {
+        priced_quantity(
             rows,
-            c"Interior Trim".as_ptr().cast_mut(),
-            c"dwl-seat".as_ptr().cast_mut(),
-            c"Window seat board".as_ptr().cast_mut(),
-            c"lf".as_ptr().cast_mut(),
-            round((width + 3.0f64) / 1.2f64) / 10.0f64,
-            14.0f64,
+            c"Interior Trim",
+            c"dwl-seat",
+            c"Window seat board",
+            c"lf",
+            feet(width + 3.),
+            14.,
         );
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn opening_costs(rows: *mut Json, w: *mut Json, o: *mut Json, f: *mut Faces) {
-    if let Some(parts) = joined_openings(PlanRef::from_raw(o)) {
+fn rounded_inches(x: f64) -> std::ffi::CString {
+    std::ffi::CString::new(format!("{:.0}", x.round())).expect("decimal opening width")
+}
+
+/// Price one opening, keeping both the current lookup key and the
+/// original key used by older saved cost overrides.
+fn opening_part(
+    rows: &mut PlanEdit<'_>,
+    library: PlanRef<'_>,
+    settings: PlanRef<'_>,
+    item: PlanRef<'_>,
+    exterior: bool,
+    privacy: bool,
+) {
+    let style = catalog_definition(library, item);
+    let details = resolved_opening(settings, style, item);
+    let spec = details.view();
+    let defaults = style.field(c"defaults");
+    let family = spec.text(c"family");
+    let arch = if spec.num(c"rise") > 0. {
+        spec.text(c"arch")
+    } else {
+        c""
+    };
+    let window = item.is(c"kind", c"window") && family != c"niche";
+    let jamb = matches!(family.to_bytes(), b"cased" | b"wrapped" | b"pass-through");
+    let width = item.num(c"width");
+    let height = item.num(c"height");
+    let area = (defaults.num(c"width") * defaults.num(c"height")).max(1.);
+    let factor = clamp(width * height / area, 0.6, 2.5);
+    let pair = if spec.flag(c"pair") && family == c"hinged" {
+        1.9
+    } else {
+        1.
+    };
+    let cost = style.num(c"cost")
+        * if jamb {
+            1.
+        } else {
+            (0.55 + 0.45 * factor) * pair
+        };
+    let w = rounded_inches(width);
+    let h = rounded_inches(height);
+    let code = if jamb {
+        bounded_label(&[c"dwl-jamb-", family, c"-", &w, c"x", &h], 255)
+    } else {
+        let dash = if arch.is_empty() { c"" } else { c"-" };
+        bounded_label(&[c"dwl-", style.id(), c"-", &w, c"x", &h, dash, arch], 255)
+    };
+    let (width, height) = (four_digits(width), four_digits(height));
+    let label = bounded_label(
+        &[
+            style.text(c"label"),
+            if jamb { c" jamb set " } else { c" " },
+            &width,
+            c" x ",
+            &height,
+            c" in",
+        ],
+        383,
+    );
+    let category = if window {
+        c"Windows"
+    } else if item.is(c"kind", c"door") {
+        c"Doors"
+    } else {
+        c"Interior Trim"
+    };
+    if let Some(mut row) = priced_quantity(rows, category, &code, &label, c"ea", 1., cost.round()) {
+        let kind = if window {
+            c"window/"
+        } else if exterior {
+            c"door-exterior/"
+        } else {
+            c"door-interior/"
+        };
+        let key = match item.text(c"style") {
+            s if s.is_empty() => c"standard",
+            s => s,
+        };
+        let legacy = bounded_label(&[kind, key, c"/", &width, c"x", &height], 255);
+        reference_item(&mut row, item);
+        row.set_text(c"legacyCode", &legacy);
+    }
+    opening_hardware(rows, spec, exterior, privacy);
+    opening_trim(rows, item, spec, window, exterior);
+}
+
+pub(crate) fn opening_bill<'a>(
+    mut rows: PlanEdit<'_>,
+    library: PlanRef<'a>,
+    active: PlanRef<'a>,
+    graph: FaceView<'_>,
+    wall: PlanRef<'_>,
+    item: PlanRef<'_>,
+    tag: impl Fn(i32) -> PlanRef<'a>,
+) {
+    let profiles = RoomProfiles::new(library, library, active);
+    let mut add_part = |opening: PlanRef<'_>| {
+        let position = opening_facing(graph, wall, opening, |i| profiles.kind(tag(i as i32)));
+        let privacy = position
+            .rooms
+            .iter()
+            .any(|&i| i >= 0 && matches!(tag(i).text(c"type").to_bytes(), b"bath" | b"bedroom"));
+        opening_part(
+            &mut rows,
+            library,
+            active.settings(),
+            opening,
+            position.exterior_for(opening),
+            privacy,
+        );
+    };
+    if let Some(parts) = joined_openings(item) {
         for part in parts.view().children() {
-            opening_part(rows, w, part.as_ptr().cast_mut(), f);
+            add_part(part);
         }
     } else {
-        opening_part(rows, w, o, f);
+        add_part(item);
     }
+}
+
+/// # Safety
+/// The active catalog, plan, wall, opening and graph, including any
+/// linked tags, must stay readable. The report is a separate editable
+/// tree. The drawing and graph may be different for a native preview.
+#[no_mangle]
+pub unsafe extern "C" fn opening_costs(rows: *mut Json, w: *mut Json, o: *mut Json, f: *mut Faces) {
+    // SAFETY: these views last only for this synchronous estimate.
+    let (rows, library, active, graph, wall, opening) = unsafe {
+        (
+            PlanEdit::from_raw(rows),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            FaceView::from_raw(f),
+            PlanRef::from_raw(w),
+            PlanRef::from_raw(o),
+        )
+    };
+    opening_bill(rows, library, active, graph, wall, opening, |i| {
+        graph.room(i).map_or(PlanRef::empty(), |room| {
+            // SAFETY: a native room tag is borrowed with its graph.
+            unsafe { PlanRef::from_raw(room.tag) }
+        })
+    });
 }
 
 #[derive(Clone, Copy)]

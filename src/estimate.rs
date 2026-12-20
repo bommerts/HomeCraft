@@ -622,7 +622,7 @@ fn garage_slab(tag: PlanRef<'_>) -> bool {
     tag.flag(c"foundationAuto") && tag.is(c"name", c"Garage Slab")
 }
 
-fn priced_quantity<'a>(
+pub(crate) fn priced_quantity<'a>(
     rows: &'a mut PlanEdit<'_>,
     category: &CStr,
     code: &CStr,
@@ -6142,21 +6142,23 @@ unsafe fn calculate(
                         k += 1;
                     }
                 }
-                let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-                {
-                    let mut j: i32 = 0;
-                    while j < count(ops) {
-                        {
-                            let o: *mut Json = at(ops, j);
-                            let w: *mut Json = host(p, o);
-                            if (is(w, c"levelId".as_ptr().cast_mut(), l) as i32) != 0
-                                && ((includes_item(scope, w) as i32) != 0
-                                    || (includes_item(scope, o) as i32) != 0)
-                            {
-                                opening_costs(rows, w, o, &raw mut faces);
-                            }
-                        }
-                        j += 1;
+                // SAFETY: opening defaults belong to the active drawing even
+                // when this takeoff uses a local plan with temporary tags.
+                let active = unsafe { PlanRef::from_raw(crate::plan()) };
+                for opening in drawing.field(c"openings").children() {
+                    let wall = drawing.field(c"walls").find_id(opening.text(c"wallId"));
+                    if wall.is(c"levelId", level_node.id())
+                        && (scope_includes(selection, wall) || scope_includes(selection, opening))
+                    {
+                        opening_bill(
+                            PlanEdit::from_raw(rows),
+                            catalog,
+                            active,
+                            graph,
+                            wall,
+                            opening,
+                            |i| costs.room(i).tag,
+                        );
                     }
                 }
                 if scope.is_null() {
