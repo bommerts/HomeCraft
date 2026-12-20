@@ -578,7 +578,7 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
         }
         set_tool(cmd);
         if cmd == PAINT_TOOL {
-            panel_reveal(P_BROWSER, c"core/Materials".as_ptr().cast_mut());
+            reveal_panel(P_BROWSER, c"core/Materials");
         }
         return;
     }
@@ -703,7 +703,7 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
                 return;
             }
             STYLE_LIBRARY => {
-                panel_reveal(P_BROWSER, c"core/Architectural/Doors".as_ptr().cast_mut());
+                reveal_panel(P_BROWSER, c"core/Architectural/Doors");
                 return;
             }
             ZOOM_BACK => {
@@ -719,15 +719,15 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
                 }
             }
             REPLACE_LIBRARY => {
-                panel_reveal(P_BROWSER, c"".as_ptr().cast_mut());
+                reveal_panel(P_BROWSER, c"");
                 return;
             }
             PROJECT_PANEL => {
-                panel_reveal(P_PROJECT, c"doc/cameras".as_ptr().cast_mut());
+                reveal_panel(P_PROJECT, c"doc/cameras");
                 return;
             }
             MATERIAL_PANEL => {
-                panel_reveal(P_BROWSER, c"core/Materials".as_ptr().cast_mut());
+                reveal_panel(P_BROWSER, c"core/Materials");
                 return;
             }
             EXIT_CAMERA => {

@@ -1982,7 +1982,7 @@ pub unsafe extern "C" fn walk_command(cmd: i32) -> bool {
                     bounded_label(&[c"doc/walks/", walk.id()], 1023)
                 };
                 unsafe {
-                    panel_reveal(P_WALK, folder.as_ptr().cast_mut());
+                    reveal_panel(P_WALK, &folder);
                 }
             }
         }

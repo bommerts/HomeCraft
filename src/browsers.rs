@@ -1263,6 +1263,7 @@ use std::{
 struct Panel {
     ticket: u64,
     state: Cell<Browser>,
+    reveal: RevealState,
     route: RefCell<Option<Rc<PanelWalk>>>,
     resume: RefCell<Option<(std::ffi::CString, f64)>>,
     preview_epoch: Cell<u64>,
@@ -1312,6 +1313,7 @@ fn register_panel(index: i32) -> Option<Rc<Panel>> {
         let owner = Rc::new(Panel {
             ticket,
             state: Cell::new(browser),
+            reveal: RevealState::default(),
             route: RefCell::default(),
             resume: RefCell::default(),
             preview_epoch: Cell::new(0),
@@ -9819,7 +9821,7 @@ unsafe fn browser_choice(
             } else {
                 row.id()
             };
-            return unsafe { browser_reveal((*b).index, path.as_ptr().cast_mut()) };
+            return unsafe { reveal_in_browser((*b).index, path) };
         }
         5 => {
             let key = row.text(c"ref");
@@ -9943,7 +9945,7 @@ unsafe fn browser_choice(
         28 | 29 => return unsafe { catalog_mode(b, cmd == 29) },
         30 => return unsafe { dispatch_browser(PLANT_CHOOSE) },
         11 => unsafe { (*b).deep = !(*b).deep },
-        12 => return unsafe { browser_reveal((*b).index, c"".as_ptr().cast_mut()) },
+        12 => return unsafe { reveal_in_browser((*b).index, c"") },
         13 => unsafe { (*b).show_preview = !(*b).show_preview },
         14 => unsafe { (*b).show_details = !(*b).show_details },
         15 | 16 => return unsafe { session.expand_folders(cmd == 15) },
@@ -11092,7 +11094,7 @@ unsafe fn catalog_filters(b: *mut Browser) {
                 (*b).favorites = false;
                 catalog_navigate(b);
             }
-            52 => browser_reveal((*b).index, c"".as_ptr().cast_mut()),
+            52 => reveal_in_browser((*b).index, c""),
             n if n > 0 && n as usize <= terms.len() => catalog_pop(b, n - 1),
             _ => {}
         }
@@ -11701,7 +11703,7 @@ unsafe extern "C" fn browser_proc(
                     if (*b).index == P_HISTORY {
                         dispatch_browser(UNDO);
                     } else {
-                        browser_reveal((*b).index, c"".as_ptr().cast_mut());
+                        reveal_in_browser((*b).index, c"");
                     }
                     return 0i64;
                 }
@@ -12294,75 +12296,137 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
     populate(b);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn browser_reveal(index: i32, key: *mut i8) {
-    if index < 0 || index >= PANEL_COUNT {
+/// A browser can be asked to reveal another row while its search box or
+/// tree is notifying the parent. Coalesce recursion to an existing path.
+/// Only the newest distinct request may finish choosing a row.
+#[derive(Default)]
+struct RevealState {
+    generation: Cell<u64>,
+    active: RefCell<Vec<CString>>,
+}
+
+struct BrowserReveal {
+    owner: Rc<Panel>,
+    generation: u64,
+}
+
+impl BrowserReveal {
+    fn begin(owner: Rc<Panel>, key: &CStr) -> Option<Self> {
+        {
+            let mut active = owner.reveal.active.borrow_mut();
+            if active.iter().any(|path| path.as_c_str() == key) {
+                return None;
+            }
+            active.push(key.to_owned());
+        }
+        let generation = owner.reveal.generation.get().wrapping_add(1);
+        owner.reveal.generation.set(generation);
+        Some(Self { owner, generation })
+    }
+    fn current(&self) -> bool {
+        self.generation == self.owner.reveal.generation.get()
+            && registered_panel(self.owner.ticket)
+                .is_some_and(|active| Rc::ptr_eq(&active, &self.owner))
+    }
+}
+
+impl Drop for BrowserReveal {
+    fn drop(&mut self) {
+        self.owner.reveal.active.borrow_mut().pop();
+    }
+}
+
+/// # Safety
+/// Use the registered panel on the desktop thread. The path must belong
+/// to the caller, not to a row that can be replaced during notification.
+pub(crate) unsafe fn reveal_in_browser(index: i32, key: &CStr) {
+    if !on_editor_thread() {
         return;
     }
     let Some(owner) = panel(index) else {
         return;
     };
     let b = owner.state.as_ptr();
-    if (*b).host.is_null() {
+    let host = unsafe { (*b).host };
+    if host.is_null() {
         return;
     }
-    let mut path: [i8; 1024] = [0; 1024];
-    snprintf(
-        &raw mut path as *mut i8,
-        size_of::<[i8; 1024]>(),
-        c"%s".as_ptr().cast_mut(),
-        if !key.is_null() {
-            key
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-    );
-    (*b).filling = true;
-    KillTimer((*b).host, 1u64);
-    SetWindowTextW((*b).search, wide_ptr!(""));
-    (*b).favorites = false;
-    if index == P_WALK {
-        (*b).show_preview = true;
+    let path = fixed_text::<1024>(key);
+    let Some(request) = BrowserReveal::begin(owner, fixed_cstr(&path)) else {
+        return;
+    };
+    // Replacing the search text may synchronously select a different
+    // folder, rebuild the entire tree or close this instance.
+    unsafe {
+        (*b).filling = true;
+        KillTimer(host, 1);
+        SetWindowTextW((*b).search, wide_ptr!(""));
     }
-    if asset_panel(index) {
-        snprintf(
-            &raw mut (*b).filter_path as *mut i8,
-            size_of::<[i8; 1024]>(),
-            c"%s".as_ptr().cast_mut(),
-            &raw mut path as *mut i8,
-        );
+    if !request.current() {
+        return;
     }
-    if let Some(c) = (*b).catalog.clone() {
+    let pane = unsafe {
+        (*b).favorites = false;
+        if index == P_WALK {
+            (*b).show_preview = true;
+        }
+        if asset_panel(index) {
+            (*b).filter_path = path;
+        }
+        let pane = (*b).catalog.clone();
+        (*b).selected = if pane.is_some() { [0; 1024] } else { path };
+        (*b).filling = false;
+        pane
+    };
+    if let Some(c) = pane {
         c.navigation.borrow_mut().terms.clear();
         c.forced.set(path[0] != 0);
         c.results.set(true);
-        (*b).selected[0] = 0 as i8;
-        (*b).filling = false;
-        if c.items.borrow().is_none() {
-            populate(b);
+        let empty = c.items.borrow().is_none();
+        if empty {
+            unsafe { populate(b) }
         } else {
-            catalog_navigate(b);
+            unsafe { catalog_navigate(b) }
         }
-        catalog_save_expansion(b);
+        if request.current() {
+            unsafe { catalog_save_expansion(b) };
+        }
         return;
     }
-    snprintf(
-        &raw mut (*b).selected as *mut i8,
-        size_of::<[i8; 1024]>(),
-        c"%s".as_ptr().cast_mut(),
-        &raw mut path as *mut i8,
-    );
-    (*b).filling = false;
-    populate(b);
-    if (*(&raw mut path as *mut i8)) != 0 {
+    unsafe { populate(b) };
+    if !request.current() || path[0] == 0 {
+        return;
+    }
+    let Some(tree) = PanelTree::capture(b) else {
+        return;
+    };
+    let (window, item) = unsafe {
         let table = (*b).snapshot();
         let row = table.view().find_id(fixed_cstr(&path));
-        let h = (*b).row_handle(row);
-        if !h.is_null() {
-            (SendMessageW((*b).tree, (4352 + 2) as u32, 2u64, h as i64) as i32);
-            (SendMessageW((*b).tree, (4352 + 20) as u32, 0u64, h as i64) as i32);
+        ((*b).tree, (*b).row_handle(row))
+    };
+    if !item.is_null() && !window.is_null() {
+        unsafe { SendMessageW(window, 4352 + 2, 2, item as i64) };
+        if request.current() && tree.current() {
+            unsafe { SendMessageW(window, 4352 + 20, 0, item as i64) };
         }
     }
+}
+
+/// # Safety
+/// A non-null path must be terminated and readable through the initial
+/// copy. The editor owns its browser windows on this thread.
+#[no_mangle]
+pub unsafe extern "C" fn browser_reveal(index: i32, key: *mut i8) {
+    if !on_editor_thread() || !(0..PANEL_COUNT).contains(&index) {
+        return;
+    }
+    let path = if key.is_null() {
+        [0; 1024]
+    } else {
+        fixed_text(unsafe { CStr::from_ptr(key) })
+    };
+    unsafe { reveal_in_browser(index, fixed_cstr(&path)) };
 }
 
 #[no_mangle]
@@ -13198,4 +13262,25 @@ fn recent_preview_materials_skip_missing_and_current_ids_in_display_order() {
         wide_content(&state.recent[0]),
         wide_content(wide_str!("Paper"))
     );
+}
+
+#[test]
+fn recursive_browser_paths_cannot_reopen_retired_panels() {
+    let panel = register_panel(P_PROJECT).unwrap();
+    let first = BrowserReveal::begin(panel.clone(), c"doc").unwrap();
+    assert!(BrowserReveal::begin(panel.clone(), c"doc").is_none());
+    assert!(first.current());
+    {
+        let nested = BrowserReveal::begin(panel.clone(), c"doc/floors").unwrap();
+        assert!(!first.current() && nested.current());
+        assert!(BrowserReveal::begin(panel.clone(), c"doc").is_none());
+    }
+    assert!(!first.current());
+    std::mem::drop(first);
+    assert!(panel.reveal.active.borrow().is_empty());
+    let active = BrowserReveal::begin(panel.clone(), c"doc").unwrap();
+    unregister_panel(P_PROJECT, panel.ticket);
+    let replacement = register_panel(P_PROJECT).unwrap();
+    assert!(!active.current());
+    unregister_panel(P_PROJECT, replacement.ticket);
 }

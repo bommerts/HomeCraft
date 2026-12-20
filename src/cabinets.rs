@@ -6179,10 +6179,7 @@ pub unsafe extern "C" fn cabinet_command(cmd: i32) -> bool {
                 family_defaults();
             }
             CAB_LIBRARY => {
-                panel_reveal(
-                    P_BROWSER,
-                    c"core/Architectural/Cabinets".as_ptr().cast_mut(),
-                );
+                reveal_panel(P_BROWSER, c"core/Architectural/Cabinets");
             }
             CAB_SCHEDULE => {
                 show_object_report(c"cabinet-schedule");

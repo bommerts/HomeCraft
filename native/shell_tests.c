@@ -2038,6 +2038,16 @@ static int replace_while_renaming_camera(HWND h) {
     replace_browser_camera();
     return name_set(h);
 }
+static LRESULT CALLBACK redirect_project_search(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR tag,
+                                                DWORD_PTR data) {
+    (void)data;
+    if (msg != WM_SETTEXT)
+        return DefSubclassProc(h, msg, wp, lp);
+    CHECK(RemoveWindowSubclass(h, redirect_project_search, tag));
+    LRESULT result = DefSubclassProc(h, msg, wp, lp);
+    browser_reveal(P_PROJECT, "doc");
+    return result;
+}
 static void project_commands(void) {
     command(NEW_PLAN);
     Json *p = plan(), *lower = floor_data(), *upper = add_level(p, NULL, false);
@@ -2055,6 +2065,11 @@ static void project_commands(void) {
     panel(P_PROJECT);
     HWND tree = browser_control(P_PROJECT, 2);
     CHECK(tree && panel_visible(P_PROJECT));
+    CHECK(SetWindowSubclass(browser_control(P_PROJECT, 1), redirect_project_search, 482, 0));
+    browser_reveal(P_PROJECT, "doc/schedules/door-schedule");
+    wchar_t redirected[2048];
+    CHECK(GetWindowTextW(browser_control(P_PROJECT, 4), redirected, COUNT(redirected)) &&
+          wcsstr(redirected, L"Floors  2"));
     project_select("doc", "", L"Floors  2", true);
     project_select("doc/floors", id(lower), L"Rooms  0", true);
     project_select("doc/schedules", "door-schedule", L"Qty", false);

@@ -802,7 +802,7 @@ pub unsafe fn reveal_panel(index: i32, folder: &CStr) {
     let ticket = DOCK.with(|dock| dock.generation.get());
     unsafe { panel(index) };
     if DOCK.with(|dock| dock.current(ticket)) && panel_visible(index) {
-        unsafe { browser_reveal(index, folder.as_ptr().cast_mut()) };
+        unsafe { reveal_in_browser(index, &folder) };
     }
 }
 

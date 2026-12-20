@@ -1877,7 +1877,7 @@ pub unsafe extern "C" fn plant_command(cmd: i32) -> bool {
     } else if cmd == PLANT_CHOOSE || cmd == PLANT_IMAGE {
         choose_plant(cmd);
     } else if cmd == PLANT_LIBRARY {
-        panel_reveal(P_BROWSER, c"core/Exteriors/Plants".as_ptr().cast_mut());
+        reveal_panel(P_BROWSER, c"core/Exteriors/Plants");
     } else if cmd == PLANT_SCHEDULE {
         show_catalog_schedule(c"plants");
     } else if cmd == PLANT_ZONES {

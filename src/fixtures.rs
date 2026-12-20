@@ -903,23 +903,15 @@ pub unsafe extern "C" fn fixture_command(cmd: i32) -> bool {
     'cases1: {
         match cmd {
             FX_APPLIANCES => {
-                panel_reveal(P_BROWSER, c"core/Interiors/Appliances".as_ptr().cast_mut());
+                reveal_panel(P_BROWSER, c"core/Interiors/Appliances");
                 return true;
             }
             FX_PLUMBING => {
-                panel_reveal(
-                    P_BROWSER,
-                    c"core/Interiors/Bath and Kitchen Fixtures"
-                        .as_ptr()
-                        .cast_mut(),
-                );
+                reveal_panel(P_BROWSER, c"core/Interiors/Bath and Kitchen Fixtures");
                 return true;
             }
             FX_FIREPLACES => {
-                panel_reveal(
-                    P_BROWSER,
-                    c"core/Architectural/Fireplaces".as_ptr().cast_mut(),
-                );
+                reveal_panel(P_BROWSER, c"core/Architectural/Fireplaces");
                 return true;
             }
             FX_REPORT => {
