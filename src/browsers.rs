@@ -2269,35 +2269,6 @@ impl PanelTree {
     }
 }
 
-unsafe fn new_row(
-    b: *mut Browser,
-    parent: *mut Json,
-    kind: i32,
-    key: *mut i8,
-    label: *mut i8,
-) -> *mut Json {
-    // SAFETY: these legacy labels are borrowed only to make independent
-    // copies, since a notification may change the owning preferences.
-    let key = if key.is_null() {
-        CString::default()
-    } else {
-        unsafe { CStr::from_ptr(key) }.to_owned()
-    };
-    let label = if label.is_null() {
-        CString::default()
-    } else {
-        unsafe { CStr::from_ptr(label) }.to_owned()
-    };
-    unsafe {
-        let handle = if parent.is_null() {
-            -65536isize as *mut c_void
-        } else {
-            handle_of(b, parent)
-        };
-        add_tree_row(b, handle, kind, &key, &label)
-    }
-}
-
 fn label_matches(query: &[u16], label: &CStr, extra: &CStr) -> bool {
     if wide_content(query).is_empty() {
         return true;
@@ -2307,75 +2278,6 @@ fn label_matches(query: &[u16], label: &CStr, extra: &CStr) -> bool {
         write_wide(&mut buf, value);
         SearchLocale::Invariant.contains(&buf, query)
     })
-}
-
-unsafe fn match_label(b: *mut Browser, label: *mut i8, extra: *mut i8) -> bool {
-    // SAFETY: the panel and native labels are borrowed only during search.
-    unsafe {
-        let label = if label.is_null() {
-            c""
-        } else {
-            CStr::from_ptr(label)
-        };
-        let extra = if extra.is_null() {
-            c""
-        } else {
-            CStr::from_ptr(extra)
-        };
-        label_matches(&(*b).query, label, extra)
-    }
-}
-
-unsafe fn group_row(
-    b: *mut Browser,
-    parent: *mut Json,
-    key: *mut i8,
-    label: *mut i8,
-    expanded: bool,
-) -> *mut Json {
-    let mut row: *mut Json = (*b)
-        .rows_view()
-        .find_id(CStr::from_ptr(key))
-        .as_ptr()
-        .cast_mut();
-    if !row.is_null() {
-        return row;
-    }
-    row = new_row(b, parent, NODE_FOLDER, key, label);
-    if !row.is_null() {
-        setbool(row, c"expanded".as_ptr().cast_mut(), expanded);
-    }
-    return row;
-}
-
-unsafe fn command_row(
-    b: *mut Browser,
-    parent: *mut Json,
-    cmd: i32,
-    mut name: *mut i8,
-    hint: *mut i8,
-) -> *mut Json {
-    if name.is_null() || (*name) == 0 {
-        name = action_name(cmd);
-    }
-    if !match_label(b, name, hint) {
-        return null_mut::<Json>();
-    }
-    let mut key: [i8; 128] = [0; 128];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 128]>(),
-        c"cmd:%d".as_ptr().cast_mut(),
-        cmd,
-    );
-    let r: *mut Json = new_row(b, parent, NODE_COMMAND, &raw mut key as *mut i8, name);
-    if !r.is_null() {
-        setnum(r, c"command".as_ptr().cast_mut(), cmd as f64);
-        if !hint.is_null() {
-            setstr(r, c"hint".as_ptr().cast_mut(), hint);
-        }
-    }
-    return r;
 }
 
 unsafe fn member(a: *mut Json, key: *mut i8) -> bool {
@@ -3324,23 +3226,6 @@ unsafe fn history_rows(b: *mut Browser) {
         }
     }
     unsafe { rows.publish(&tree) }
-}
-
-unsafe fn info_row(b: *mut Browser, g: *mut Json, key: *mut i8, label: *mut i8, value: *mut i8) {
-    if (*value) == 0 {
-        return;
-    }
-    let mut line: [i8; 1024] = [0; 1024];
-    snprintf(
-        &raw mut line as *mut i8,
-        size_of::<[i8; 1024]>(),
-        c"%s   %s".as_ptr().cast_mut(),
-        label,
-        value,
-    );
-    if match_label(b, &raw mut line as *mut i8, null_mut::<i8>()) {
-        new_row(b, g, NODE_INFO, key, &raw mut line as *mut i8);
-    }
 }
 
 const B_VALUE: i32 = 76;
@@ -5164,379 +5049,299 @@ unsafe fn property_rows(b: *mut Browser) {
 
 const B_PLAN_TOTAL: i32 = 78;
 const B_FLOOR_TOTAL: i32 = 79;
-unsafe fn panel_floor_scope() -> bool {
-    return is(
-        get(app().prefs.get(), c"estimatingList".as_ptr().cast_mut()),
-        c"panelScope".as_ptr().cast_mut(),
-        c"level".as_ptr().cast_mut(),
-    );
+fn panel_floor_scope(prefs: PlanRef<'_>) -> bool {
+    prefs.field(c"estimatingList").is(c"panelScope", c"level")
 }
 
-unsafe fn cost_area(floor_only: bool) -> f64 {
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    let mut area: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            {
-                if (floor_only as i32) != 0 && i != app().level.get() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut rooms: Faces = if app().level.get() == i {
-                    app().faces.get()
-                } else {
-                    detect(plan(), id(at(levels, i)))
-                };
-                {
-                    let mut j: i32 = 0;
-                    while j < rooms.n {
-                        if strcmp(
-                            room_kind(
-                                scene_library(),
-                                plan(),
-                                (*rooms.room.offset(j as isize)).tag,
-                            ),
-                            c"interior".as_ptr().cast_mut(),
-                        ) == 0
-                        {
-                            area += (*rooms.room.offset(j as isize)).area;
-                        }
-                        j += 1;
-                    }
-                }
-                if app().level.get() != i {
-                    free_faces(&raw mut rooms);
-                }
-            }
-            i += 1;
-        }
-    }
-    return area;
-}
-
-unsafe fn category_rows(b: *mut Browser, report: *mut Json) {
-    let rows: *mut Json = get(report, c"rows".as_ptr().cast_mut());
-    let cats: *mut Json = node(ARRAY);
-    let mut money: [*mut i8; 5] = [
-        c"material".as_ptr().cast_mut(),
-        c"markupAmount".as_ptr().cast_mut(),
-        c"laborAmount".as_ptr().cast_mut(),
-        c"equipmentAmount".as_ptr().cast_mut(),
-        c"subtotal".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            {
-                let row: *mut Json = at(rows, i);
-                let mut category: *mut i8 = text(row, c"category".as_ptr().cast_mut());
-                if (*category) == 0 {
-                    category = c"General".as_ptr().cast_mut();
-                }
-                let mut group: *mut Json = find_id(cats, category);
-                if group.is_null() {
-                    group = push(cats, node(OBJECT));
-                    setstr(group, c"id".as_ptr().cast_mut(), category);
-                }
-                setnum(
-                    group,
-                    c"items".as_ptr().cast_mut(),
-                    num(group, c"items".as_ptr().cast_mut()) + 1.0f64,
-                );
-                {
-                    let mut k: i32 = 0;
-                    while (k < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-                        setnum(
-                            group,
-                            money[k as usize],
-                            num(group, money[k as usize]) + num(row, money[k as usize]),
-                        );
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    if count(cats) > 1 {
-        PlanEdit::from_raw(cats).sort_rows(|x, y| {
-            compare_measure(y.num(c"subtotal"), x.num(c"subtotal"))
-                .then_with(|| compare_names(x.id(), y.id()))
-        });
-    }
-    let max_cost: f64 = fmax(1.0f64, num(at(cats, 0), c"subtotal".as_ptr().cast_mut()));
-    let folder: *mut Json = if count(cats) != 0 {
-        group_row(
-            b,
-            null_mut::<Json>(),
-            c"categories".as_ptr().cast_mut(),
-            c"Cost by category".as_ptr().cast_mut(),
-            true,
-        )
-    } else {
-        null_mut::<Json>()
-    };
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < count(cats) {
-            {
-                let c: *mut Json = at(cats, i);
-                let cost: f64 = num(c, c"subtotal".as_ptr().cast_mut());
-                let base: f64 = num(report, c"subtotal".as_ptr().cast_mut());
-                let mut key: [i8; 1024] = [0; 1024];
-                let mut title: [i8; 1024] = [0; 1024];
-                let mut hint: [i8; 512] = [0; 512];
-                snprintf(
-                    &raw mut title as *mut i8,
-                    size_of::<[i8; 1024]>(),
-                    c"%s    $%.2f".as_ptr().cast_mut(),
-                    id(c),
-                    cost,
-                );
-                snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 1024]>(),
-                    c"category:%s".as_ptr().cast_mut(),
-                    id(c),
-                );
-                snprintf(  &raw mut hint  as *mut i8 , size_of::<[i8; 512]>(), c"%d items, %.1f%% of subtotal. Materials $%.2f, markup $%.2f, labor $%.2f, equipment $%.2f.".as_ptr().cast_mut(),  num(c, c"items".as_ptr().cast_mut()) as i32 ,  if  base > 0.0f64  { ((100.0f64 * cost) / base) } else { 0.0f64 } , num(c, c"material".as_ptr().cast_mut()), num(c, c"markupAmount".as_ptr().cast_mut()), num(c, c"laborAmount".as_ptr().cast_mut()), num(c, c"equipmentAmount".as_ptr().cast_mut()));
-                if !match_label(b, &raw mut title as *mut i8, &raw mut hint as *mut i8) {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let item: *mut Json = new_row(
-                    b,
-                    folder,
-                    NODE_COST,
-                    &raw mut key as *mut i8,
-                    &raw mut title as *mut i8,
-                );
-                if item.is_null() {
-                    break 'cycle3;
-                }
-                setstr(item, c"category".as_ptr().cast_mut(), id(c));
-                setstr(item, c"hint".as_ptr().cast_mut(), &raw mut hint as *mut i8);
-                setnum(
-                    item,
-                    c"share".as_ptr().cast_mut(),
-                    if cost > 0.0f64 {
-                        clamp(cost / max_cost, 0.015f64, 1.0f64)
-                    } else {
-                        0.0f64
-                    },
-                );
-            }
-            i += 1;
-        }
-    }
-    drop(cats);
-}
-
-unsafe fn estimate_rows(b: *mut Browser) {
-    let floor_only: bool = panel_floor_scope();
-    CheckDlgButton(
-        (*b).host,
-        B_PLAN_TOTAL,
-        (if (floor_only as i32) != 0 { 0 } else { 1 }) as u32,
-    );
-    CheckDlgButton(
-        (*b).host,
-        B_FLOOR_TOTAL,
-        (if (floor_only as i32) != 0 { 1 } else { 0 }) as u32,
-    );
-    let command: i32 = if (floor_only as i32) != 0 {
-        COST_FLOOR
-    } else {
-        ESTIMATE
-    };
-    let Some(mut scope) = current_list(command) else {
-        return;
-    };
-    let report = materials_list(plan(), scope.as_mut_ptr(), true);
-    let mut label: [i8; 1024] = [0; 1024];
-    let mut value: [i8; 180] = [0; 180];
-    let total: f64 = num(report, c"total".as_ptr().cast_mut());
-    snprintf(
-        &raw mut label as *mut i8,
-        size_of::<[i8; 1024]>(),
-        c"%s    $%.2f".as_ptr().cast_mut(),
-        if (floor_only as i32) != 0 {
-            text(floor_data(), c"name".as_ptr().cast_mut())
+fn cost_area(
+    drawing: PlanRef<'_>,
+    library: PlanRef<'_>,
+    current: i32,
+    active: FaceView<'_>,
+    floor_only: bool,
+) -> f64 {
+    let profiles = RoomProfiles::new(library, library, drawing);
+    let tags = drawing.field(c"roomTags");
+    let mut area = 0.;
+    for (i, level) in drawing.field(c"levels").children().enumerate() {
+        let graph;
+        let faces = if current == i as i32 {
+            active
+        } else if floor_only {
+            continue;
         } else {
-            c"All floors".as_ptr().cast_mut()
-        },
-        total,
-    );
-    let g: *mut Json = group_row(
-        b,
-        null_mut::<Json>(),
-        c"summary".as_ptr().cast_mut(),
-        &raw mut label as *mut i8,
-        true,
-    );
-    if flag(report, c"limited".as_ptr().cast_mut()) {
-        new_row(
-            b,
-            g,
-            NODE_INFO,
-            c"limited".as_ptr().cast_mut(),
-            c"Incomplete estimate. Reduce the scope."
-                .as_ptr()
-                .cast_mut(),
-        );
+            graph = DetectedFaces::new(drawing, level.id());
+            FaceView::detected(&graph)
+        };
+        for room in faces.rooms() {
+            if profiles.kind(tags.resolve_child(room.tag)) == c"interior" {
+                area += room.area
+            }
+        }
     }
-    let area: f64 = cost_area(floor_only);
-    if area > 0.0f64 {
-        let mut size: [i8; 64] = [0; 64];
-        format_area(&raw mut size as *mut i8, area, units(plan()));
-        let metric: bool = units(plan()) >= MM;
-        let rate: f64 = total
-            / (area
-                * (if (metric as i32) != 0 {
-                    (0.0254f64 * 0.0254f64)
-                } else {
-                    (1.0f64 / 144.0f64)
-                }));
-        snprintf(
-            &raw mut value as *mut i8,
-            size_of::<[i8; 180]>(),
-            c"$%.2f per %s (%s)".as_ptr().cast_mut(),
-            rate,
-            if (metric as i32) != 0 {
-                c"m\xc2\xb2".as_ptr().cast_mut()
-            } else {
-                c"sq ft".as_ptr().cast_mut()
-            },
-            &raw mut size as *mut i8,
-        );
-        info_row(
-            b,
-            g,
-            c"rate".as_ptr().cast_mut(),
-            c"Living area".as_ptr().cast_mut(),
-            &raw mut value as *mut i8,
-        );
-    }
-    snprintf(
-        &raw mut value as *mut i8,
-        size_of::<[i8; 180]>(),
-        c"$%.2f".as_ptr().cast_mut(),
-        num(report, c"material".as_ptr().cast_mut())
-            + num(report, c"markupAmount".as_ptr().cast_mut())
-            + num(report, c"tax".as_ptr().cast_mut()),
-    );
-    info_row(
-        b,
-        g,
-        c"material".as_ptr().cast_mut(),
-        c"Materials".as_ptr().cast_mut(),
-        &raw mut value as *mut i8,
-    );
-    snprintf(
-        &raw mut value as *mut i8,
-        size_of::<[i8; 180]>(),
-        c"$%.2f".as_ptr().cast_mut(),
-        num(report, c"laborAmount".as_ptr().cast_mut()),
-    );
-    info_row(
-        b,
-        g,
-        c"labor".as_ptr().cast_mut(),
-        c"Labor".as_ptr().cast_mut(),
-        &raw mut value as *mut i8,
-    );
-    if num(report, c"equipmentAmount".as_ptr().cast_mut()) != 0.0 {
-        snprintf(
-            &raw mut value as *mut i8,
-            size_of::<[i8; 180]>(),
-            c"$%.2f".as_ptr().cast_mut(),
-            num(report, c"equipmentAmount".as_ptr().cast_mut()),
-        );
-        info_row(
-            b,
-            g,
-            c"equipment".as_ptr().cast_mut(),
-            c"Equipment".as_ptr().cast_mut(),
-            &raw mut value as *mut i8,
-        );
-    }
-    if num(report, c"missing".as_ptr().cast_mut()) != 0.0 {
-        snprintf(
-            &raw mut value as *mut i8,
-            size_of::<[i8; 180]>(),
-            c"%d".as_ptr().cast_mut(),
-            num(report, c"missing".as_ptr().cast_mut()) as i32,
-        );
-        info_row(
-            b,
-            g,
-            c"missing".as_ptr().cast_mut(),
-            c"Items missing prices".as_ptr().cast_mut(),
-            &raw mut value as *mut i8,
-        );
-    }
-    category_rows(b, report);
-    if count(get(report, c"rows".as_ptr().cast_mut())) == 0 {
-        new_row(
-            b,
-            null_mut::<Json>(),
-            NODE_INFO,
-            c"empty".as_ptr().cast_mut(),
-            c"Nothing to estimate yet.".as_ptr().cast_mut(),
-        );
-    }
-    command_row(
-        b,
-        null_mut::<Json>(),
-        command,
-        c"Open Materials List".as_ptr().cast_mut(),
-        c"Show the complete list for this scope."
-            .as_ptr()
-            .cast_mut(),
-    );
-    command_row(
-        b,
-        null_mut::<Json>(),
-        COST_MASTER,
-        c"Master Price List".as_ptr().cast_mut(),
-        c"Prices shared by every plan.".as_ptr().cast_mut(),
-    );
-    if match_label(
-        b,
-        c"Estimate Settings".as_ptr().cast_mut(),
-        c"tax markup labor".as_ptr().cast_mut(),
-    ) {
-        new_row(
-            b,
-            null_mut::<Json>(),
-            NODE_COST,
-            c"estimateSettings".as_ptr().cast_mut(),
-            c"Estimate Settings...".as_ptr().cast_mut(),
-        );
-    }
-    drop(report);
+    area
 }
 
-unsafe fn cost_action(row: *mut Json) {
-    if strcmp(id(row), c"estimateSettings".as_ptr().cast_mut()) == 0 {
-        estimate_defaults();
+#[derive(Default)]
+struct CategoryTotals {
+    items: usize,
+    material: f64,
+    markup: f64,
+    labor: f64,
+    equipment: f64,
+    subtotal: f64,
+}
+
+fn cost_categories(rows: PlanRef<'_>) -> Vec<(&CStr, CategoryTotals)> {
+    let mut categories: Vec<(&CStr, CategoryTotals)> = Vec::new();
+    let mut positions = std::collections::HashMap::new();
+    for row in rows.children() {
+        let name = row.text(c"category");
+        let name = if name.is_empty() { c"General" } else { name };
+        let index = *positions.entry(name).or_insert_with(|| {
+            categories.push((name, CategoryTotals::default()));
+            categories.len() - 1
+        });
+        let group = &mut categories[index].1;
+        group.items += 1;
+        group.material += row.num(c"material");
+        group.markup += row.num(c"markupAmount");
+        group.labor += row.num(c"laborAmount");
+        group.equipment += row.num(c"equipmentAmount");
+        group.subtotal += row.num(c"subtotal");
+    }
+    categories.sort_by(|(a, x), (b, y)| {
+        compare_measure(y.subtotal, x.subtotal).then_with(|| compare_names(a, b))
+    });
+    categories
+}
+
+fn total_title(name: &CStr, amount: f64) -> CString {
+    let money = CString::new(format!("    ${amount:.2}")).unwrap_or_default();
+    bounded_label(&[name, &money], 1023)
+}
+
+impl PanelRows {
+    fn categories(&mut self, report: PlanRef<'_>) {
+        let categories = cost_categories(report.field(c"rows"));
+        let Some((_, top)) = categories.first() else {
+            return;
+        };
+        let max_cost = top.subtotal.max(1.);
+        let base = report.num(c"subtotal");
+        let parent = self.group(None, c"categories", c"Cost by category", true);
+        for (name, group) in categories {
+            let cost = group.subtotal;
+            let percent = if base > 0. { 100. * cost / base } else { 0. };
+            let title = total_title(name, cost);
+            let text=CString::new(format!("{} items, {percent:.1}% of subtotal. Materials ${:.2}, markup ${:.2}, labor ${:.2}, equipment ${:.2}.",group.items,group.material,group.markup,group.labor,group.equipment)).unwrap_or_default();
+            let hint = bounded_label(&[&text], 511);
+            if !self.matches(&title, &hint) {
+                continue;
+            }
+            let key = bounded_label(&[c"category:", name], 1023);
+            let Some(i) = self.push(parent, NODE_COST, &key, &title) else {
+                break;
+            };
+            let mut row = self.edit(i);
+            row.set_text(c"category", name);
+            row.set_text(c"hint", &hint);
+            row.set_number(
+                c"share",
+                if cost > 0. {
+                    (cost / max_cost).clamp(0.015, 1.)
+                } else {
+                    0.
+                },
+            );
+        }
+    }
+
+    fn summary_line(&mut self, parent: Option<usize>, key: &CStr, label: &CStr, value: String) {
+        let value = CString::new(value).unwrap_or_default();
+        if value.is_empty() {
+            return;
+        }
+        let text = bounded_label(&[label, c"   ", &bounded_label(&[&value], 179)], 1023);
+        if self.matches(&text, c"") {
+            self.push(parent, NODE_INFO, key, &text);
+        }
+    }
+
+    fn estimate(&mut self, report: PlanRef<'_>, floor: Option<&CStr>, area: f64, metric: bool) {
+        let total = report.num(c"total");
+        let title = total_title(floor.unwrap_or(c"All floors"), total);
+        let group = self.group(None, c"summary", &title, true);
+        if report.flag(c"limited") {
+            self.push(
+                group,
+                NODE_INFO,
+                c"limited",
+                c"Incomplete estimate. Reduce the scope.",
+            );
+        }
+        if area > 0. {
+            let rate = total / (area * if metric { 0.0254 * 0.0254 } else { 1. / 144. });
+            let unit = if metric { "m²" } else { "sq ft" };
+            self.summary_line(
+                group,
+                c"rate",
+                c"Living area",
+                format!("${rate:.2} per {unit} ({})", area_text(area, metric)),
+            );
+        }
+        let items = report.num(c"material") + report.num(c"markupAmount") + report.num(c"tax");
+        self.summary_line(group, c"material", c"Materials", format!("${items:.2}"));
+        self.summary_line(
+            group,
+            c"labor",
+            c"Labor",
+            format!("${:.2}", report.num(c"laborAmount")),
+        );
+        let equipment = report.num(c"equipmentAmount");
+        if equipment != 0. {
+            self.summary_line(
+                group,
+                c"equipment",
+                c"Equipment",
+                format!("${equipment:.2}"),
+            );
+        }
+        let missing = report.num(c"missing");
+        if missing != 0. {
+            self.summary_line(
+                group,
+                c"missing",
+                c"Items missing prices",
+                (missing as i32).to_string(),
+            );
+        }
+        self.categories(report);
+        if report.field(c"rows").count() == 0 {
+            self.push(None, NODE_INFO, c"empty", c"Nothing to estimate yet.");
+        }
+        self.command(
+            None,
+            if floor.is_some() {
+                COST_FLOOR
+            } else {
+                ESTIMATE
+            },
+            c"Open Materials List",
+            Some(c"Show the complete list for this scope."),
+        );
+        self.command(
+            None,
+            COST_MASTER,
+            c"Master Price List",
+            Some(c"Prices shared by every plan."),
+        );
+        if self.matches(c"Estimate Settings", c"tax markup labor") {
+            self.push(
+                None,
+                NODE_COST,
+                c"estimateSettings",
+                c"Estimate Settings...",
+            );
+        }
+    }
+}
+
+#[test]
+fn estimate_groups_keep_cost_order_bars_and_scope_labels() {
+    let report=json::Owned::from_bytes(br#"{"subtotal":100,"total":110,"tax":10,"material":59,"markupAmount":1,"laborAmount":30,"equipmentAmount":10,"missing":2,
+    "rows":[{"category":"Labor","subtotal":35},{"category":"Labor","subtotal":20},{"category":"","subtotal":44.9},{"category":"Other","subtotal":0.1}]}"#).unwrap();
+    let mut rows = PanelRows::new([0; 512]);
+    rows.estimate(report.view(), Some(c"Ground"), 144., false);
+    let table = rows.rows.view();
+    assert!(table.at(0).is(c"label", c"Ground    $110.00"));
+    assert!(table
+        .find_id(c"rate")
+        .is(c"label", c"Living area   $110.00 per sq ft (1 sq ft)"));
+    assert!(table
+        .find_id(c"material")
+        .is(c"label", c"Materials   $70.00"));
+    let category = table.find_id(c"category:Labor");
+    assert!(category.is(c"label", c"Labor    $55.00"));
+    assert_eq!(category.num(c"share"), 1.);
+    assert!(category.num(c"index") < table.find_id(c"category:General").num(c"index"));
+    assert_eq!(table.find_id(c"category:Other").num(c"share"), 0.015);
+    assert!(category
+        .text(c"hint")
+        .to_bytes()
+        .starts_with(b"2 items, 55.0% of subtotal."));
+}
+
+/// # Safety
+/// Called while the UI thread owns the browser panel. Check the scope
+/// again after the checkbox notifications, before reading the drawing.
+unsafe fn estimate_rows(b: *mut Browser) {
+    let Some(tree) = PanelTree::capture(b) else {
+        return;
+    };
+    let Some(drawing) = DrawingMark::capture() else {
+        return;
+    };
+    let floor_only = panel_floor_scope(unsafe { PlanRef::from_raw(app().prefs.get()) });
+    for (id, checked) in [(B_PLAN_TOTAL, !floor_only), (B_FLOOR_TOTAL, floor_only)] {
+        unsafe {
+            CheckDlgButton((*b).host, id, u32::from(checked));
+        }
+        if !tree.current() || !drawing.current() {
+            return;
+        }
+    }
+    if floor_only != panel_floor_scope(unsafe { PlanRef::from_raw(app().prefs.get()) }) {
         return;
     }
-    let mut category: [u16; 256] = [0; 256];
-    write_wide(&mut category, PlanRef::from_raw(row).text(c"category"));
-    dispatch_browser(if (panel_floor_scope() as i32) != 0 {
-        COST_FLOOR
-    } else {
-        ESTIMATE
-    });
-    let editor: *mut c_void = workspace_find(ESTIMATE);
-    if !editor.is_null() && (*(&raw mut category as *mut u16) as i32) != 0 {
-        SetDlgItemTextW(editor, 22, &raw mut category as *mut u16);
+    let command = if floor_only { COST_FLOOR } else { ESTIMATE };
+    let Some(mut scope) = (unsafe { current_list(command) }) else {
+        return;
+    };
+    let Some(report) =
+        (unsafe { json::Owned::take_root(materials_list(plan(), scope.as_mut_ptr(), true)) })
+    else {
+        return;
+    };
+    if !tree.current() || !drawing.current() {
+        return;
+    }
+    let mut table = PanelRows::new(unsafe { (*b).query });
+    {
+        let plan = unsafe { PlanRef::from_raw(plan()) };
+        let current = app().level.get();
+        let floor = floor_only.then(|| plan.field(c"levels").at(current).text(c"name"));
+        let area = cost_area(
+            plan,
+            unsafe { PlanRef::from_raw(scene_library().data) },
+            current,
+            unsafe { FaceView::from_raw(app().faces.as_ptr()) },
+            floor_only,
+        );
+        table.estimate(report.view(), floor, area, plan_units(plan) >= MM);
+    }
+    unsafe { table.publish(&tree) }
+}
+
+/// # Safety
+/// The caller owns a live row snapshot. Opening the workspace can
+/// dispatch commands, so retain just the category text across it.
+unsafe fn cost_action(row: PlanRef<'_>) {
+    if row.id() == c"estimateSettings" {
+        return unsafe { estimate_defaults() };
+    }
+    let mut category = [0; 256];
+    write_wide(&mut category, row.text(c"category"));
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let floor = panel_floor_scope(unsafe { PlanRef::from_raw(app().prefs.get()) });
+    unsafe { dispatch_browser(if floor { COST_FLOOR } else { ESTIMATE }) }
+    let editor = workspace_find(ESTIMATE);
+    if mark.current() && !editor.is_null() && category[0] != 0 {
+        unsafe {
+            SetDlgItemTextW(editor, 22, category.as_mut_ptr());
+        }
     }
 }
 
@@ -8525,7 +8330,7 @@ unsafe fn activate(b: *mut Browser, r: *mut Json) {
                 break 'cases1;
             }
             NODE_COST => {
-                cost_action(r);
+                cost_action(PlanRef::from_raw(r));
             }
             NODE_FIELD => {
                 if let Some(ui) = PropertyControls::capture(b, false) {
@@ -8535,7 +8340,7 @@ unsafe fn activate(b: *mut Browser, r: *mut Json) {
             }
             NODE_INFO => {
                 if (*b).index == P_ESTIMATE {
-                    cost_action(r);
+                    cost_action(PlanRef::from_raw(r));
                 } else if (*b).index == P_PROPERTIES {
                     if (*(&raw mut (*b).defaults_key as *mut i8)) != 0 {
                         let mut section: [i8; 64] = [0; 64];
