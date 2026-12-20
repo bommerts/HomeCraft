@@ -5775,12 +5775,19 @@ pub unsafe extern "C" fn show_materials_list(list_id: *mut i8) -> bool {
     if !on_editor_thread() || list_id.is_null() {
         return false;
     }
+    let key = unsafe { CStr::from_ptr(list_id) }.to_owned();
+    unsafe { open_list_key(&key) }
+}
+
+/// # Safety
+/// The host owns the active drawing and list tab on the editor thread.
+/// The key is copied by the caller when it comes from a native row.
+pub(crate) unsafe fn open_list_key(key: &CStr) -> bool {
+    let Some(mark) = DrawingMark::capture() else {
+        return false;
+    };
     let drawing = unsafe { PlanRef::from_raw(plan()) };
-    let Some(src) = drawing
-        .field(c"materialsLists")
-        .find_id(unsafe { CStr::from_ptr(list_id) })
-        .duplicate()
-    else {
+    let Some(src) = drawing.field(c"materialsLists").find_id(key).duplicate() else {
         return false;
     };
     if workspace_find(ESTIMATE).is_null() {
@@ -5788,7 +5795,7 @@ pub unsafe extern "C" fn show_materials_list(list_id: *mut i8) -> bool {
             costs_command(ESTIMATE);
         }
     }
-    unsafe { change_open_list(workspace_find(ESTIMATE), src) }
+    mark.same_drawing() && unsafe { change_open_list(workspace_find(ESTIMATE), src) }
 }
 
 #[cfg(test)]

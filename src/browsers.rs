@@ -1598,13 +1598,6 @@ unsafe fn read_catalogs<T>(read: impl for<'a> FnOnce(Catalogs<'a>) -> T) -> T {
     }
 }
 
-unsafe fn asset_collection(source: i32) -> *mut Json {
-    let Some(source) = AssetSource::from_id(source) else {
-        return null_mut();
-    };
-    unsafe { read_catalogs(|data| data.collection(source).as_ptr().cast_mut()) }
-}
-
 unsafe fn asset_of(row: *mut Json) -> *mut Json {
     unsafe { read_catalogs(|data| data.resolve(PlanRef::from_raw(row)).as_ptr().cast_mut()) }
 }
@@ -1902,9 +1895,6 @@ impl RowSnapshot {
         self.0
             .as_deref()
             .map_or(PlanRef::empty(), json::Owned::view)
-    }
-    fn raw(&self) -> *mut Json {
-        self.view().as_ptr().cast_mut()
     }
 }
 
@@ -2325,48 +2315,39 @@ fn label_matches(query: &[u16], label: &CStr, extra: &CStr) -> bool {
     })
 }
 
-unsafe fn member(a: *mut Json, key: *mut i8) -> bool {
-    !key.is_null() && unsafe { includes_key(PlanRef::from_raw(a), CStr::from_ptr(key)) }
-}
-
-unsafe fn fav_items() -> *mut Json {
-    return property(
-        app().prefs.get(),
-        c"libraryBrowser.favorites".as_ptr().cast_mut(),
-    );
-}
-
-unsafe fn favorite(b: *mut Browser, r: *mut Json) {
-    if r.is_null() || num(r, c"type".as_ptr().cast_mut()) != (NODE_ASSET as f64) {
-        return;
+fn toggle_favorite(mut settings: PlanEdit<'_>, key: &CStr) -> bool {
+    let mut browser = settings.ensure_object(c"libraryBrowser");
+    let mut items = browser.ensure_array(c"favorites");
+    if items.view().kind() != ARRAY {
+        return false;
     }
-    let prefs: *mut Json = ensure(
-        app().prefs.get(),
-        c"libraryBrowser".as_ptr().cast_mut(),
-        OBJECT,
-    );
-    let fav: *mut Json = ensure(prefs, c"favorites".as_ptr().cast_mut(), ARRAY);
-    if fav.is_null() {
-        return;
-    }
-    if member(fav, id(r)) {
-        {
-            let mut i: i32 = count(fav) - 1;
-            while i >= 0 {
-                if strcmp(str(at(fav, i)), id(r)) == 0 {
-                    remove_at(fav, i);
-                }
-                i -= 1;
-            }
-        }
+    if includes_key(items.view(), key) {
+        items.retain_rows(|row| row.as_text() != key);
     } else {
-        while count(fav) >= 512 {
-            remove_at(fav, 0);
+        let n = items.view().count();
+        if n >= 512 {
+            items.retain_indices(n - 511..n);
         }
-        push(fav, string_value(id(r)));
+        items.append_owned(json::Owned::text(key));
     }
-    SetTimer(app().main.get(), 8u64, 300u32, None);
-    populate(b);
+    true
+}
+
+/// # Safety
+/// The registered editor owns its preference tree and panel controls.
+/// The selection remains independent while the tree is repopulated.
+unsafe fn favorite(b: *mut Browser, selection: &RowSnapshot) {
+    let row = selection.view();
+    if row.num(c"type") != f64::from(NODE_ASSET) || browser_owner(b).is_none() {
+        return;
+    }
+    if !toggle_favorite(unsafe { PlanEdit::from_raw(app().prefs.get()) }, row.id()) {
+        return;
+    }
+    unsafe {
+        SetTimer(app().main.get(), 8, 300, None);
+        populate(b);
+    }
 }
 
 struct CatalogFolder {
@@ -2644,13 +2625,20 @@ unsafe fn publish_tree(
     }
 }
 
+/// # Safety
+/// Read the current catalog and preference roots on the editor thread.
 unsafe fn catalog_stamp(b: *mut Browser) -> u64 {
-    let mut stamp: u64 = json_stamp(0u64, fav_items());
-    if (*b).index == P_BROWSER || (*b).index == P_MATERIALS {
-        stamp = json_stamp(stamp, asset_collection(LIB_CUSTOM));
-        stamp = json_stamp(stamp, asset_collection(LIB_USER));
+    let include_custom = matches!(unsafe { (*b).index }, P_BROWSER | P_MATERIALS);
+    unsafe {
+        read_catalogs(|data| {
+            let mut stamp = data.favorites.stamp(0);
+            if include_custom {
+                stamp = data.collection(AssetSource::Custom).stamp(stamp);
+                stamp = data.collection(AssetSource::User).stamp(stamp);
+            }
+            stamp
+        })
     }
-    return stamp;
 }
 
 unsafe fn catalog_rows(b: *mut Browser) {
@@ -8190,210 +8178,264 @@ unsafe fn dispatch_browser(cmd: i32) {
     }
 }
 
-unsafe fn activate_asset(r: *mut Json, place: bool) {
-    let item: *mut Json = asset_of(r);
-    if item.is_null() {
-        return;
-    }
-    let source: i32 = num(r, c"source".as_ptr().cast_mut()) as i32;
-    if source >= LIB_MATERIAL {
-        paint_activate(item);
-        return;
-    }
-    if !place && replaceable(source) != 0 {
-        let Some(kind) = AssetSource::from_id(source) else {
-            return;
-        };
-        if replace_selected(PlanRef::from_raw(item), kind) != 0 {
-            app().action.set(fixed_text(c"Replace from library"));
-            changed(true);
+enum AssetUse {
+    Paint(CString),
+    Replace(AssetSource, json::Owned),
+    Place(i32),
+    Style(i32),
+}
+
+impl AssetUse {
+    fn for_row(data: Catalogs<'_>, row: PlanRef<'_>, replace: bool) -> Option<Self> {
+        let source = AssetSource::from_id(row.num(c"source") as i32)?;
+        let item = data.resolve(row);
+        if item.is_null() {
+            return None;
         }
-        return;
-    }
-    if source == LIB_OBJECT {
-        app().item.set(item);
-        set_tool(PLACE);
-    } else {
-        let styles: *mut Json = asset_collection(LIB_STYLE);
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(styles) {
-                if at(styles, i) == item {
-                    dispatch_browser(STYLES + i);
-                    if app().style.get() == item {
-                        if app().tool_options.get().is_null() {
-                            app().tool_options.set(node(OBJECT));
-                        }
-                        setnum(
-                            app().tool_options.get(),
-                            c"library".as_ptr().cast_mut(),
-                            1.0f64,
-                        );
-                        update_ui();
-                    }
-                    break 'cycle1;
-                }
-                i += 1;
-            }
+        if source.replacement_group().is_none() {
+            return Some(Self::Paint(item.id().to_owned()));
+        }
+        if replace {
+            return Some(Self::Replace(source, item.duplicate()?));
+        }
+        let index = data
+            .collection(source)
+            .child_index(item.as_ptr().cast_mut())?;
+        match source {
+            AssetSource::Object => Some(Self::Place(index)),
+            AssetSource::Style if index < UNITS_MENU - STYLES => Some(Self::Style(index)),
+            _ => None,
         }
     }
 }
 
-unsafe fn activate(b: *mut Browser, r: *mut Json) {
-    if r.is_null() || ((*b).filling as i32) != 0 {
+/// # Safety
+/// Resolve the asset on the editor thread. No catalog reference crosses
+/// a tool switch, redraw, preference update or native command.
+unsafe fn activate_asset(row: PlanRef<'_>, place: bool) {
+    let action = unsafe {
+        read_catalogs(|data| {
+            let replace = !place && can_replace(data.plan, row.num(c"source") as i32) != 0;
+            AssetUse::for_row(data, row, replace)
+        })
+    };
+    match action {
+        Some(AssetUse::Paint(id)) => unsafe { select_paint(Some(id)) },
+        Some(AssetUse::Replace(source, item)) => {
+            let keys: Vec<_> = (0..selection_count()).map(|i| selected_at(i)).collect();
+            if replace_rows(
+                unsafe { PlanEdit::from_raw(plan()) },
+                item.view(),
+                source,
+                &keys,
+            ) != 0
+            {
+                app().action.set(fixed_text(c"Replace from library"));
+                unsafe { changed(true) };
+            }
+        }
+        Some(AssetUse::Place(index)) => {
+            // Only a member of the editor's persistent object library may
+            // become the native placement tool's borrowed item.
+            unsafe {
+                read_catalogs(|data| {
+                    let item = data.collection(AssetSource::Object).at(index);
+                    app().item.set(item.as_ptr().cast_mut());
+                })
+            };
+            unsafe { switch_tool(PLACE) };
+        }
+        Some(AssetUse::Style(index)) => {
+            let Some(mark) = DrawingMark::capture() else {
+                return;
+            };
+            unsafe { dispatch_browser(STYLES + index) };
+            if !mark.same_drawing()
+                || !unsafe {
+                    read_catalogs(|data| {
+                        let style = data.collection(AssetSource::Style).at(index);
+                        !style.is_null()
+                            && style.as_ptr() == app().style.get()
+                            && style.same_node(data.resolve(row))
+                    })
+                }
+            {
+                return;
+            }
+            if app().tool_options.get().is_null() {
+                app()
+                    .tool_options
+                    .set(json::Owned::empty_object().into_raw());
+            }
+            unsafe { PlanEdit::from_raw(app().tool_options.get()) }.set_number(c"library", 1.);
+            unsafe { update_ui() };
+        }
+        None => {}
+    }
+}
+
+fn history_step(row: PlanRef<'_>, last: i32) -> Option<i32> {
+    let step = row.number(c"step", -1.);
+    (step.fract() == 0. && (0.0..=f64::from(last)).contains(&step)).then_some(step as i32)
+}
+
+fn info_action(selection: bool, placement: i32, tool: i32) -> i32 {
+    if selection {
+        SPEC
+    } else if placement != 0 {
+        placement
+    } else if tool == PLACE {
+        LIBRARY_PANEL
+    } else {
+        FLOOR_SPEC
+    }
+}
+
+/// # Safety
+/// Resolve the layer set in the current drawing on both sides of the
+/// view transition. The command number refers to the new row position.
+unsafe fn activate_layer_set(key: &CStr) {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let row = drawing.field(c"layerSets").find_id(key);
+    let Some(request) = DrawingRow::capture(drawing, c"layerSets", row.as_ptr().cast_mut()) else {
+        return;
+    };
+    if !drawing
+        .field(c"layerSets")
+        .id_index(key)
+        .is_some_and(|i| i < RECENT_PLAN - LAYER_SETS)
+    {
         return;
     }
-    let ref_: *mut i8 = text(r, c"ref".as_ptr().cast_mut());
-    'cases1: {
-        match num(r, c"type".as_ptr().cast_mut()) as i32 {
-            NODE_FOLDER => {
-                (SendMessageW(
-                    (*b).tree,
-                    (4352 + 2) as u32,
-                    3u64,
-                    (*b).row_handle(PlanRef::from_raw(r)) as i64,
-                ) as i32);
+    unsafe { show_view(PLAN_VIEW) };
+    if app().view.get() != PLAN_VIEW || view_active() != 0 {
+        return;
+    }
+    if let Some(index) = request
+        .on_floor(app().level.get())
+        .locate(unsafe { PlanRef::from_raw(plan()) })
+        .filter(|&i| i < RECENT_PLAN - LAYER_SETS)
+    {
+        unsafe { dispatch_browser(LAYER_SETS + index) };
+    }
+}
+
+/// # Safety
+/// The owner is registered on the editor thread and has a live drawing.
+/// The row is independent of the browser, even when an action rebuilds it.
+unsafe fn activate(b: *mut Browser, selection: &RowSnapshot) {
+    let row = selection.view();
+    if row.is_null() || unsafe { (*b).filling } || browser_owner(b).is_none() {
+        return;
+    }
+    let key = row.text(c"ref");
+    let panel = unsafe { (*b).index };
+    match row.num(c"type") as i32 {
+        NODE_FOLDER => {
+            let handle = unsafe { (*b).row_handle(row) };
+            if !handle.is_null() {
+                unsafe { SendMessageW((*b).tree, 4352 + 2, 3, handle as i64) };
             }
-            NODE_COMMAND => {
-                if (*b).index == P_PROPERTIES
-                    && app().tool.get() == PLACE
-                    && app().sel.get().is_null()
-                    && (num(r, c"command".as_ptr().cast_mut()) as i32) == ROTATE_ITEM
-                {
-                    rotate_placement(false);
-                    break 'cases1;
-                }
-                if (*text(r, c"section".as_ptr().cast_mut())) != 0 {
-                    let section = PlanRef::from_raw(r).text(c"section").to_owned();
-                    edit_default_section(&section);
-                    break 'cases1;
-                }
-                dispatch_browser(
-                    (if !(*b).child_list.is_null() {
-                        toolbar_child_info(
-                            text(r, c"childKey".as_ptr().cast_mut()),
-                            null_mut::<u16>(),
-                            false,
-                            null_mut::<bool>(),
-                        )
-                    } else {
-                        (num(r, c"command".as_ptr().cast_mut()) as i32)
-                    }),
-                );
-            }
-            NODE_FLOOR => {
-                show_project_floor(CStr::from_ptr(ref_));
-            }
-            NODE_ASSET => {
-                activate_asset(r, false);
-            }
-            NODE_CAMERA => {
-                let cam: *mut Json = find_id(get(plan(), c"cameras".as_ptr().cast_mut()), ref_);
-                if !cam.is_null() && !open_camera(cam) {
-                    notice(wide_ptr!("This camera's position is invalid."));
-                }
-                break 'cases1;
-            }
-            NODE_PATH => {
-                let path: *mut Json = find_id(get(plan(), c"walkPaths".as_ptr().cast_mut()), ref_);
-                if !path.is_null() {
-                    select_one(path);
-                    if (*b).index == P_WALK {
-                        walk_play(path, false, 1.0f64);
-                    } else {
-                        panel_reveal(P_WALK, id(r));
-                    }
-                }
-                break 'cases1;
-            }
-            NODE_LAYER => {
-                let dim: bool = app().view.get() != PLAN_VIEW;
-                let key: *mut i8 = id(r);
-                let value: bool = !visible(plan(), key, dim);
-                setbool(visibility(plan(), dim), key, value);
-                snprintf(
-                    app().action.as_ptr().cast::<i8>(),
-                    size_of::<[i8; 128]>(),
-                    c"Change layer visibility".as_ptr().cast_mut(),
-                );
-                changed(true);
-                break 'cases1;
-            }
-            NODE_STEP => {
-                let step = PlanRef::from_raw(r);
-                let position = step.number(c"step", -1.);
-                if let Some(history) = (*b).history {
-                    if position.fract() == 0. && (0.0..=f64::from(history.last)).contains(&position)
-                    {
-                        go_to_history(history, position as i32);
-                    }
-                }
-                break 'cases1;
-            }
-            NODE_SHEET => {
-                show_layout_page(ref_);
-            }
-            NODE_SCHEDULE => {
-                if !ref_.is_null() {
-                    let key = std::ffi::CStr::from_ptr(ref_).to_owned();
-                    show_catalog_schedule(&key);
-                }
-            }
-            NODE_LIST => {
-                show_materials_list(ref_);
-            }
-            NODE_LAYER_SET => {
-                let sets: *mut Json = get(plan(), c"layerSets".as_ptr().cast_mut());
-                {
-                    let mut i: i32 = 0;
-                    'cycle3: while i < count(sets) {
-                        if (i < 1000
-                            && (is(at(sets, i), c"id".as_ptr().cast_mut(), ref_) as i32) != 0)
-                        {
-                            show_view(PLAN_VIEW);
-                            dispatch_browser(LAYER_SETS + i);
-                            break 'cycle3;
-                        }
-                        i += 1;
-                    }
-                }
-                break 'cases1;
-            }
-            NODE_COST => {
-                cost_action(PlanRef::from_raw(r));
-            }
-            NODE_FIELD => {
-                if let Some(ui) = PropertyControls::capture(b, false) {
-                    let choice = (*b).input_for(PlanRef::from_raw(r)) == ui.combo;
-                    ui.focus(choice);
-                }
-            }
-            NODE_INFO => {
-                if (*b).index == P_ESTIMATE {
-                    cost_action(PlanRef::from_raw(r));
-                } else if (*b).index == P_PROPERTIES {
-                    if (*(&raw mut (*b).defaults_key as *mut i8)) != 0 {
-                        let section = fixed_cstr(&(*b).defaults_key).to_owned();
-                        edit_default_section(&section);
-                    } else {
-                        dispatch_browser(if !app().sel.get().is_null() {
-                            SPEC
-                        } else {
-                            (if (*b).placement != 0 {
-                                (*b).placement
-                            } else {
-                                (if app().tool.get() == PLACE {
-                                    LIBRARY_PANEL
-                                } else {
-                                    FLOOR_SPEC
-                                })
-                            })
-                        });
-                    }
-                }
-            }
-            _ => {}
         }
+        NODE_COMMAND => {
+            let command = row.num(c"command") as i32;
+            let section = row.text(c"section");
+            if panel == P_PROPERTIES
+                && app().tool.get() == PLACE
+                && app().sel.get().is_null()
+                && command == ROTATE_ITEM
+            {
+                unsafe { rotate_placement(false) };
+            } else if !section.is_empty() {
+                unsafe { edit_default_section(section) };
+            } else {
+                let cmd = if unsafe { (*b).child_list.is_null() } {
+                    command
+                } else {
+                    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+                    child_status(toolbar_command(library, row.text(c"childKey"))).0
+                };
+                unsafe { dispatch_browser(cmd) };
+            }
+        }
+        NODE_FLOOR => {
+            unsafe { show_project_floor(key) };
+        }
+        NODE_ASSET => unsafe { activate_asset(row, false) },
+        NODE_CAMERA => {
+            let lens = unsafe { PlanRef::from_raw(plan()) }
+                .field(c"cameras")
+                .find_id(key)
+                .duplicate();
+            if let Some(lens) = lens {
+                if !unsafe { open_lens(lens) } {
+                    unsafe { notice(wide_ptr!("This camera's position is invalid.")) };
+                }
+            }
+        }
+        NODE_PATH => {
+            let path = unsafe { PlanRef::from_raw(plan()) }
+                .field(c"walkPaths")
+                .find_id(key);
+            if path.is_null() {
+                return;
+            }
+            // Selection only changes scalar fields. Playback copies the
+            // path before it enters the native window loop.
+            unsafe { select_one(path.as_ptr().cast_mut()) };
+            if panel == P_WALK {
+                unsafe { walk_play(path.as_ptr().cast_mut(), false, 1.) };
+            } else {
+                unsafe { reveal_panel(P_WALK, row.id()) };
+            }
+        }
+        NODE_LAYER => {
+            let three = app().view.get() != PLAN_VIEW;
+            let drawing = unsafe { PlanEdit::from_raw(plan()) };
+            let show = !layer_visible(drawing.view(), row.id(), three);
+            set_layer_visibility(drawing, row.id(), three, show);
+            app().action.set(fixed_text(c"Change layer visibility"));
+            unsafe { changed(true) };
+        }
+        NODE_STEP => {
+            if let Some(history) = unsafe { (*b).history } {
+                if let Some(step) = history_step(row, history.last) {
+                    unsafe { go_to_history(history, step) };
+                }
+            }
+        }
+        NODE_SHEET => {
+            unsafe { open_sheet_key(key) };
+        }
+        NODE_SCHEDULE => {
+            unsafe { show_catalog_schedule(key) };
+        }
+        NODE_LIST => {
+            unsafe { open_list_key(key) };
+        }
+        NODE_LAYER_SET => unsafe { activate_layer_set(key) },
+        NODE_COST => unsafe { cost_action(row) },
+        NODE_FIELD => {
+            if let Some(ui) = PropertyControls::capture(b, false) {
+                unsafe { ui.focus((*b).input_for(row) == ui.combo) };
+            }
+        }
+        NODE_INFO if panel == P_ESTIMATE => unsafe { cost_action(row) },
+        NODE_INFO if panel == P_PROPERTIES => {
+            let name = unsafe { (*b).defaults_key };
+            let section = fixed_cstr(&name);
+            if !section.is_empty() {
+                unsafe { edit_default_section(section) };
+            } else {
+                let action = info_action(
+                    !app().sel.get().is_null(),
+                    unsafe { (*b).placement },
+                    app().tool.get(),
+                );
+                unsafe { dispatch_browser(action) };
+            }
+        }
+        _ => {}
     }
 }
 
@@ -8538,7 +8580,7 @@ unsafe fn preview_selection(b: *mut Browser) {
         return;
     }
     if asset_panel((*b).index) {
-        let favorite = member(fav_items(), row.id().as_ptr().cast_mut());
+        let favorite = read_catalogs(|data| includes_key(data.favorites, row.id()));
         SetWindowTextW(
             (*b).favorite,
             if favorite {
@@ -8692,57 +8734,68 @@ unsafe fn preview_selection(b: *mut Browser) {
     }
 }
 
-unsafe fn draw_page_thumb(dc: *mut c_void, r: tagRECT, row: *mut Json) -> bool {
-    let type_: i32 = num(row, c"type".as_ptr().cast_mut()) as i32;
-    let mut page: *mut Json = null_mut::<Json>();
-    let mut layout: *mut Json = null_mut::<Json>();
-    if type_ == NODE_SHEET {
-        layout = get(plan(), c"layout".as_ptr().cast_mut());
-        page = find_id(
-            get(layout, c"sheets".as_ptr().cast_mut()),
-            text(row, c"ref".as_ptr().cast_mut()),
-        );
+fn thumbnail_area(rect: tagRECT, frame: PaperFrame) -> Option<tagRECT> {
+    let (width, height) = rect.positive_extent()?;
+    if !frame.w.is_finite() || !frame.h.is_finite() || frame.w <= 0. || frame.h <= 0. {
+        return None;
+    }
+    let factor = (f64::from(width) / frame.w).min(f64::from(height) / frame.h);
+    let w = (frame.w * factor).round() as i32;
+    let h = (frame.h * factor).round() as i32;
+    if !(1..=width).contains(&w) || !(1..=height).contains(&h) {
+        return None;
+    }
+    let center =
+        |lo, hi, span| i32::try_from((i64::from(lo) + i64::from(hi) - i64::from(span)) / 2).ok();
+    let left = center(rect.left, rect.right, w)?;
+    let top = center(rect.top, rect.bottom, h)?;
+    Some(tagRECT {
+        left,
+        top,
+        right: left.checked_add(w)?,
+        bottom: top.checked_add(h)?,
+    })
+}
+
+/// # Safety
+/// The browser lends a live preview DC. The editor keeps the drawing
+/// stable through sheet measurement and painting. Generated layouts
+/// have a local owner even if measurement or painting fails.
+unsafe fn draw_page_thumb(dc: *mut c_void, rect: tagRECT, row: PlanRef<'_>) -> bool {
+    let kind = row.num(c"type") as i32;
+    let key = row.text(c"ref");
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let owned;
+    let (layout, page) = if kind == NODE_SHEET {
+        let layout = drawing.field(c"layout");
+        (layout, layout.field(c"sheets").find_id(key))
     } else {
-        let setup: *mut Json = drawing_setup(plan());
-        setstr(
-            setup,
-            if type_ == NODE_FLOOR {
-                c"levelId".as_ptr().cast_mut()
+        let mut setup = drawing_sheet_settings(drawing);
+        setup.edit().set_text(
+            if kind == NODE_FLOOR {
+                c"levelId"
             } else {
-                c"layerSetId".as_ptr().cast_mut()
+                c"layerSetId"
             },
-            text(row, c"ref".as_ptr().cast_mut()),
+            key,
         );
-        layout = quick_page(plan(), setup, true);
-        drop(setup);
-        page = at(get(layout, c"sheets".as_ptr().cast_mut()), 0);
+        let Some(temporary) =
+            (unsafe { quick_layout(drawing, setup.view(), PrintSelection::Drawing { fit: true }) })
+        else {
+            return false;
+        };
+        owned = temporary;
+        (owned.view(), owned.view().field(c"sheets").at(0))
+    };
+    if page.is_null() {
+        return false;
     }
-    if !page.is_null() {
-        let frame0: PaperFrame = sheet_frame(layout, page);
-        let factor: f64 = fmin(
-            ((r.right - r.left) as f64) / frame0.w,
-            ((r.bottom - r.top) as f64) / frame0.h,
-        );
-        let w: i32 = round(frame0.w * factor) as i32;
-        let h: i32 = round(frame0.h * factor) as i32;
-        let x: i32 = ((r.left + r.right) - w) / 2;
-        let y: i32 = ((r.top + r.bottom) - h) / 2;
-        draw_layout_page(
-            dc,
-            layout,
-            page,
-            tagRECT {
-                left: x,
-                top: y,
-                right: x + w,
-                bottom: y + h,
-            },
-        );
-    }
-    if type_ != NODE_SHEET {
-        drop(layout);
-    }
-    return (page != (null_mut::<c_void>() as *mut Json));
+    let Some(area) = thumbnail_area(rect, frame_of(layout, page)) else {
+        return false;
+    };
+    // compose_page supplies its own message for individual missing items.
+    unsafe { compose_page(dc, layout, page, area, PlanRef::empty(), false) };
+    true
 }
 
 unsafe fn draw_browser_preview(b: *mut Browser, dc: *mut c_void, mut r: tagRECT) {
@@ -8751,7 +8804,6 @@ unsafe fn draw_browser_preview(b: *mut Browser, dc: *mut c_void, mut r: tagRECT)
     };
     saved.fill(r, ui_colors().field);
     let selected_row = current_row(b);
-    let row = selected_row.raw();
     let mut painted: bool = false;
     if !(*b).filling && r.positive_extent().is_some_and(|(w, h)| w > 5 && h > 5) {
         'cases1: {
@@ -8772,7 +8824,7 @@ unsafe fn draw_browser_preview(b: *mut Browser, dc: *mut c_void, mut r: tagRECT)
                     painted = !camera.is_null() && paint_camera(dc, r, camera);
                 }
                 SHOW_PAGE => {
-                    painted = draw_page_thumb(dc, r, row);
+                    painted = draw_page_thumb(dc, r, selected_row.view());
                 }
                 SHOW_ROUTE => {
                     if let Some(frame) = panel_route(b).and_then(|p| p.frame()) {
@@ -9139,7 +9191,7 @@ unsafe fn project_action(b: *mut Browser, snapshot: &RowSnapshot, cmd: i32) {
             unsafe { dispatch_browser(REMOVE_LEVEL) }
         }
     } else if kind == NODE_SHEET && cmd == PB_DELETE {
-        if unsafe { show_layout_page(key.as_ptr().cast_mut()) } {
+        if unsafe { open_sheet_key(key) } {
             unsafe { dispatch_browser(LY_DELETE) }
         }
     } else if kind == NODE_CAMERA {
@@ -9506,7 +9558,6 @@ unsafe fn browser_choice(
     selected_row: &RowSnapshot,
     cmd: i32,
 ) {
-    let r = selected_row.raw();
     let row = selected_row.view();
     let t = row.num(c"type") as i32;
     if (PB_RENAME..=PB_CLOSE).contains(&cmd) {
@@ -9577,9 +9628,9 @@ unsafe fn browser_choice(
         31 | 32 => {
             return unsafe { catalog_item_action(row.text(c"ref").as_ptr().cast_mut(), cmd == 32) }
         }
-        1 => return unsafe { activate(b, r) },
-        2 => return unsafe { activate_asset(r, true) },
-        3 => return unsafe { favorite(b, r) },
+        1 => return unsafe { activate(b, selected_row) },
+        2 => return unsafe { activate_asset(row, true) },
+        3 => return unsafe { favorite(b, selected_row) },
         4 => {
             let path = if t == NODE_ASSET {
                 row.text(c"path")
@@ -10943,14 +10994,13 @@ unsafe fn catalog_key(b: *mut Browser, m: *mut tagMSG, ctrl: bool, shift: bool) 
     if (*m).hwnd == c.list {
         if key == 13 {
             let selected_row = current_row(b);
-            let row = selected_row.raw();
-            if num(row, c"type".as_ptr().cast_mut()) == (NODE_ASSET as f64) {
-                activate(b, row);
+            if selected_row.view().num(c"type") == f64::from(NODE_ASSET) {
+                activate(b, &selected_row);
             }
             return true;
         }
         if (ctrl as i32) != 0 && key == 68 {
-            favorite(b, current_row(b).raw());
+            favorite(b, &current_row(b));
             return true;
         }
         if key == 8 {
@@ -11061,7 +11111,10 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
                         as i32) as u32) as i64),
                 ) as i32))
         {
-            activate(b, catalog_row(&c, index).raw());
+            let row = catalog_row(&c, index);
+            if wp == u64::from((*b).generation) {
+                activate(b, &row);
+            }
         }
         return true;
     }
@@ -11186,14 +11239,11 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
     if (*n).code == (-158i32 as u32) {
         let tip: *mut tagNMLVGETINFOTIPW = lp as *mut tagNMLVGETINFOTIPW;
         let snapshot = catalog_row(&c, (*tip).iItem);
-        let r = snapshot.raw();
-        if !r.is_null() {
-            let mut details = fixed_text::<2048>(&catalog_result_details(
-                PlanRef::from_raw(plan()),
-                PlanRef::from_raw(r),
-                PlanRef::from_raw(asset_of(r)),
-                false,
-            ));
+        let row = snapshot.view();
+        if !row.is_null() {
+            let mut details = fixed_text::<2048>(&read_catalogs(|data| {
+                catalog_result_details(data.plan, row, data.resolve(row), false)
+            }));
             wide(
                 (*tip).pszText,
                 (*tip).cchTextMax,
@@ -11372,9 +11422,10 @@ unsafe extern "C" fn browser_proc(
     if msg == ((32768 + 67) as u32) {
         if wp == ((*b).generation as u64) {
             let selected_row = current_row(b);
-            let row = selected_row.raw();
-            if lp == 0 || lp == ((*b).row_handle(selected_row.view()) as i64) {
-                activate(b, row);
+            if wp == u64::from((*b).generation)
+                && (lp == 0 || lp == ((*b).row_handle(selected_row.view()) as i64))
+            {
+                activate(b, &selected_row);
             }
         }
         return 0i64;
@@ -11445,7 +11496,7 @@ unsafe extern "C" fn browser_proc(
                     if ui.is_some() && !(*b).property(row.view()).is_null() {
                         property_apply(b);
                     } else {
-                        activate(b, row.raw());
+                        activate(b, &row);
                     }
                     return 0i64;
                 }
@@ -11453,7 +11504,7 @@ unsafe extern "C" fn browser_proc(
                     if (*b).index == P_HISTORY {
                         dispatch_browser(REDO);
                     } else {
-                        favorite(b, current_row(b).raw());
+                        favorite(b, &current_row(b));
                     }
                     return 0i64;
                 }
@@ -12255,7 +12306,7 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
                 }
                 if (*m).hwnd == (*b).tree && (*m).wParam == 13u64 {
                     let row = selected_tree_row(b);
-                    activate(b, row.raw());
+                    activate(b, &row);
                     return true;
                 }
                 if (*m).hwnd == (*b).tree
@@ -12805,4 +12856,109 @@ fn property_lines_bound_text_before_combining_it_with_the_label() {
     let line = format.line(row.view(), wide_str!("floor")).unwrap();
     assert_eq!(line.label.as_c_str(), c"Name   Multiple values");
     assert!(format.line(row.view(), wide_str!("chimney")).is_none());
+}
+
+#[test]
+fn browser_favorites_keep_the_last_512_keys_and_remove_all_matches() {
+    let mut prefs =
+        json::Owned::from_bytes(br#"{"libraryBrowser":{"favorites":["red","green","red"]}}"#)
+            .unwrap();
+    assert!(toggle_favorite(prefs.edit(), c"red"));
+    let list = prefs.view().property(c"libraryBrowser.favorites");
+    assert_eq!(list.count(), 1);
+    assert_eq!(list.at(0).as_text(), c"green");
+    for i in 0..515 {
+        assert!(toggle_favorite(
+            prefs.edit(),
+            &CString::new(format!("id{i}")).unwrap()
+        ));
+    }
+    let list = prefs.view().property(c"libraryBrowser.favorites");
+    assert_eq!(list.count(), 512);
+    assert_eq!(list.at(0).as_text(), c"id3");
+    assert_eq!(list.at(511).as_text(), c"id514");
+    let mut malformed =
+        json::Owned::from_bytes(br#"{"libraryBrowser":{"favorites":true}}"#).unwrap();
+    let before = malformed.view().stamp(0);
+    assert!(!toggle_favorite(malformed.edit(), c"new"));
+    assert_eq!(malformed.view().stamp(0), before);
+}
+
+#[test]
+fn browser_placement_resolves_the_key_and_replacement_owns_a_snapshot() {
+    let action = {
+        let lib = json::Owned::from_bytes(
+            br#"{"items":[{"id":"x"},{"id":"chair","width":20}],"styles":[{"id":"s"}]}"#,
+        )
+        .unwrap();
+        let catalog = Catalogs {
+            library: lib.view(),
+            plan: PlanRef::empty(),
+            user: PlanRef::empty(),
+            favorites: PlanRef::empty(),
+        };
+        let source =
+            json::Owned::from_bytes(br#"{"source":0,"objectIndex":0,"ref":"chair"}"#).unwrap();
+        let row = source.view();
+        assert!(matches!(
+            AssetUse::for_row(catalog, row, false),
+            Some(AssetUse::Place(1))
+        ));
+        let style = json::Owned::from_bytes(br#"{"source":1,"ref":"s"}"#).unwrap();
+        assert!(matches!(
+            AssetUse::for_row(catalog, style.view(), false),
+            Some(AssetUse::Style(0))
+        ));
+        let stale =
+            json::Owned::from_bytes(br#"{"source":0,"objectIndex":1,"ref":"gone"}"#).unwrap();
+        assert!(AssetUse::for_row(catalog, stale.view(), false).is_none());
+        AssetUse::for_row(catalog, row, true)
+    };
+    let Some(AssetUse::Replace(AssetSource::Object, item)) = action else {
+        panic!("missing replacement")
+    };
+    assert_eq!(item.view().num(c"width"), 20.);
+    assert_eq!(item.view().id(), c"chair");
+}
+
+#[test]
+fn browser_actions_reject_fractional_steps_and_center_thumbnails_without_overflow() {
+    let mut row = json::Owned::empty_object();
+    for (value, expected) in [
+        (0., Some(0)),
+        (2., Some(2)),
+        (1.1, None),
+        (-1., None),
+        (3., None),
+    ] {
+        row.edit().set_number(c"step", value);
+        assert_eq!(history_step(row.view(), 2), expected);
+    }
+    let mut frame = frame_of(PlanRef::empty(), PlanRef::empty());
+    frame.w = 2.;
+    frame.h = 1.;
+    for start in [0, i32::MAX - 200, i32::MIN] {
+        let area = tagRECT {
+            left: start,
+            right: start + 200,
+            top: start,
+            bottom: start + 200,
+        };
+        let thumb = thumbnail_area(area, frame).unwrap();
+        assert_eq!(
+            (thumb.left, thumb.top, thumb.right, thumb.bottom),
+            (start, start + 50, start + 200, start + 150)
+        );
+    }
+    frame.h = f64::NAN;
+    assert!(thumbnail_area(
+        tagRECT {
+            left: 0,
+            top: 0,
+            right: 50,
+            bottom: 60
+        },
+        frame
+    )
+    .is_none());
 }

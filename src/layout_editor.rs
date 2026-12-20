@@ -6024,7 +6024,14 @@ pub unsafe extern "C" fn show_layout_page(page_id: *mut i8) -> bool {
         return false;
     }
     let key = unsafe { std::ffi::CStr::from_ptr(page_id) }.to_owned();
-    unsafe { present_sheet(&key, None, None) }
+    unsafe { open_sheet_key(&key) }
+}
+
+/// # Safety
+/// The editor owns the drawing and sheet controls. The key is independent
+/// of any layout or browser data that might be replaced during activation.
+pub(crate) unsafe fn open_sheet_key(key: &std::ffi::CStr) -> bool {
+    unsafe { present_sheet(key, None, None) }
 }
 
 #[test]
