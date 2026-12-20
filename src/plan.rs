@@ -3274,6 +3274,62 @@ mod canvas {
             // SAFETY: the pass consumes only this initialized slice.
             unsafe { path(self.0, points, closed, ink, fill, width) }
         }
+        /// Some layers supply their own sample or DXF name while their
+        /// strokes still belong to the wall or molding that supplied them.
+        pub(super) fn geometry_owner(&mut self, row: StoredRow<'a>) {
+            if self.on_dc() {
+                self.0.owner = row.view().as_ptr().cast_mut();
+            }
+        }
+
+        pub(super) fn fill_layer(&mut self, q: &[V; 4], color: u32) {
+            if self.exporting() || self.measuring() {
+                self.closed(q, u32::MAX, color, 1);
+                return;
+            }
+            if !self.on_dc() {
+                return;
+            }
+            let Some(brush) = DrawingObject::solid_brush(display_color(self.0, color)) else {
+                return;
+            };
+            let mut polygon = q.map(pixel);
+            // SAFETY: this pass owns the DC. Only the four initialized
+            // points are read, and the brush is restored before release.
+            unsafe { fill_pixels(self.0.dc, &mut polygon, &brush) };
+        }
+
+        pub(super) fn layer_pattern(&mut self, q: &[V; 4], dir: V, spacing: f64) {
+            let ink = rgb(11381151);
+            if self.measuring() {
+                if !self.0.sample.is_null() {
+                    // SAFETY: this pass owns the output sample, separate from the plan.
+                    let mut sample = unsafe { PlanEdit::from_raw(self.0.sample) };
+                    sample.set_flag(c"hatch", true);
+                    sample_stroke(sample, self.0.dash, ink, u32::MAX, 1);
+                }
+                return;
+            }
+            if let Some(writer) = self.writer() {
+                writer.pattern(q, ink, atan2(dir.y, dir.x), spacing, false);
+                return;
+            }
+            if !self.on_dc() {
+                return;
+            }
+            let Some(pen) = Pen::solid(1, display_color(self.0, ink)) else {
+                return;
+            };
+            // SAFETY: the stroke guard restores the pass's DC before the
+            // local pen is released. Scanning only visits borrowed points.
+            let Some(stroke) = (unsafe { pen.select(self.0.dc) }) else {
+                return;
+            };
+            scan_wall_layer(q, dir, spacing, |line| {
+                stroke.line(&line.map(pixel));
+            });
+        }
+
         pub(super) fn hatch_polygon(&mut self, vertices: &[V], pattern: i32, ink: u32) {
             if !self.0.sample.is_null() {
                 // SAFETY: samples belong exclusively to this plan pass.
@@ -9241,134 +9297,313 @@ unsafe fn plan_tables<'a>(canvas: &mut PlanCanvas<'a>, stored: StoredPlan<'a>, f
     }
 }
 
-unsafe fn layer_pattern(d: *mut Draw, q: &[V; 4], dir: V, mut spacing: f64) {
-    if (*d).measuring {
-        if !(*d).sample.is_null() {
-            setbool((*d).sample, c"hatch".as_ptr().cast_mut(), true);
-            sample_stroke(
-                PlanEdit::from_raw((*d).sample),
-                (*d).dash,
-                rgb(11381151u32),
-                4294967295u32,
-                1,
-            );
-        }
-        return;
-    }
-    if let Some(writer) = (*d).writer.as_mut() {
-        writer.pattern(q, rgb(11381151u32), atan2(dir.y, dir.x), spacing, false);
-        return;
-    }
-    let axis: V = perp(dir);
+fn scan_wall_layer(q: &[V; 4], dir: V, spacing: f64, mut line: impl FnMut([V; 2])) {
+    let axis = perp(dir);
     let (mut lo, mut hi) = axis_extent(q, axis);
-    if !app().printing.get() && app().width.get() > 0 && app().height.get() > 0 {
-        let mid: V = world(v(
-            (app().width.get() as f64) * 0.5f64,
-            (app().height.get() as f64) * 0.5f64,
-        ));
-        let extent: f64 = ((fabs(axis.x) * (app().width.get() as f64)
-            + fabs(axis.y) * (app().height.get() as f64))
-            * 0.5f64)
-            / fmax(0.0001f64, app().zoom.get());
-        lo = fmax(lo, dot(mid, axis) - extent - 1.0f64);
-        hi = fmin(hi, dot(mid, axis) + extent + 1.0f64);
+    let editor = app();
+    let width = f64::from(editor.width.get());
+    let height = f64::from(editor.height.get());
+    if !editor.printing.get() && width > 0. && height > 0. {
+        let mid = world(v(width * 0.5, height * 0.5));
+        let extent =
+            (fabs(axis.x) * width + fabs(axis.y) * height) * 0.5 / fmax(0.0001, editor.zoom.get());
+        lo = fmax(lo, dot(mid, axis) - extent - 1.);
+        hi = fmin(hi, dot(mid, axis) + extent + 1.);
     }
-    spacing = fmax(
+    let spacing = fmax(
         spacing,
-        fmax(3.0f64 / fmax(0.0001f64, tool_zoom()), (hi - lo) / 4096.0f64),
+        fmax(3. / fmax(0.0001, tool_zoom()), (hi - lo) / 4096.),
     );
-    let mut t: f64 = ceil(lo / spacing) * spacing;
-    let dc = (*d).dc;
-    let Some(pen) = Pen::solid(1, display_color(&*d, rgb(11381151))) else {
-        return;
-    };
-    // SAFETY: this draw borrows the DC throughout the scan.
-    let Some(stroke) = (unsafe { pen.select(dc) }) else {
-        return;
-    };
+    let mut t = ceil(lo / spacing) * spacing;
     for _ in 0..=4096 {
         if !(t < hi) {
             break;
         }
         let c = mul(axis, t);
         scan_intervals(q, dir, axis, t, |span| {
-            let line = [
-                pixel(add(c, mul(dir, span.lo))),
-                pixel(add(c, mul(dir, span.hi))),
-            ];
-            stroke.line(&line);
+            line([add(c, mul(dir, span.lo)), add(c, mul(dir, span.hi))]);
         });
         t += spacing;
     }
 }
 
-unsafe fn fill_layer(d: *mut Draw, q: &[V; 4], color: u32) {
-    if !(*d).writer.is_null() || (*d).measuring {
-        path(d, q, true, u32::MAX, color, 1);
-        return;
-    }
-    let mut polygon = q.map(|p| pixel(p));
-    let dc = (*d).dc;
-    let Some(brush) = DrawingObject::solid_brush(display_color(&*d, color)) else {
-        return;
-    };
-    fill_pixels(dc, &mut polygon, &brush);
-}
-
-unsafe fn draw_layer_strip(d: *mut Draw, q: &[V; 4], layer: Option<PlanRef<'_>>, line: bool) {
-    let Some(layer) = layer.filter(|l| !l.is_null()) else {
-        if line {
-            dashed(d, q[0], q[1], rgb(7892313));
-        }
-        return;
-    };
-    let material = layer.text(c"material");
-    if PlanRef::from_raw(app().prefs.get()).is(c"wallFill", c"solid") {
-        let color = rgb(plan_color(
-            scene_library(),
-            plan(),
-            material.as_ptr().cast_mut(),
-            14868438,
-        ));
-        fill_layer(d, q, color);
-    }
-    if !layer.is(c"role", c"air") {
-        let hatch = layer_hatching(material);
-        if hatch != 0.0 {
-            let u = unit(vec((*d).owner));
-            let angle = std::f64::consts::FRAC_PI_4;
-            layer_pattern(
-                d,
-                q,
-                rotate(u, if hatch < 0.0 { angle } else { -angle }),
-                fabs(hatch),
-            );
-            if hatch == 3.0 {
-                layer_pattern(d, q, rotate(u, angle), 3.0);
-            }
-        }
-    }
-    if line {
-        segment(d, q[0], q[1], rgb(6512730), 1);
-    }
-}
-
-unsafe fn region_linework(d: *mut Draw, w: *mut Json, r: *mut Json, ink: u32) {
-    let wall = PlanRef::from_raw(w);
-    let region = PlanRef::from_raw(r);
-    let spans = region_on_wall(PlanRef::from_raw(plan()).field(c"walls"), wall, region);
+fn region_linework(
+    canvas: &mut PlanCanvas<'_>,
+    drawing: PlanRef<'_>,
+    wall: PlanRef<'_>,
+    region: PlanRef<'_>,
+    ink: u32,
+) {
+    let spans = region_on_wall(drawing.field(c"walls"), wall, region);
     let shift = mul(
         perp(unit(wall.direction())),
-        region_side(region) as f64 * (wall.num(c"thickness") * 0.5 + 1.0 / tool_zoom()),
+        f64::from(region_side(region)) * (wall.num(c"thickness") * 0.5 + 1. / tool_zoom()),
     );
     for span in spans {
-        segment(
-            d,
+        canvas.line(
             add(wall.along(span.lo), shift),
             add(wall.along(span.hi), shift),
             ink,
             3,
         );
+    }
+}
+
+fn preview_region_move(
+    canvas: &mut PlanCanvas<'_>,
+    drawing: PlanRef<'_>,
+    selected: PlanRef<'_>,
+    start: V,
+    end: V,
+) {
+    let wall = drawing.field(c"walls").find_id(selected.text(c"wallId"));
+    if wall.is_null() {
+        return;
+    }
+    let Some(change) = ItemShift::resolve(drawing, selected, sub(end, start), 0, end) else {
+        return;
+    };
+    let Some(mut draft) = selected.duplicate() else {
+        return;
+    };
+    if change.apply(draft.edit()) {
+        region_linework(canvas, drawing, wall, draft.view(), PALETTE.get().line);
+    }
+}
+
+struct WallPaint<'a> {
+    source: FloorPlan<'a>,
+    solid: bool,
+    layers: bool,
+    hatch: bool,
+    framing: bool,
+}
+
+impl<'a> WallPaint<'a> {
+    const INK: u32 = 0x262a2b;
+
+    fn strip(
+        &self,
+        canvas: &mut PlanCanvas<'a>,
+        q: &[V; 4],
+        axis: V,
+        layer: Option<PlanRef<'_>>,
+        line: bool,
+    ) {
+        let Some(layer) = layer.filter(|l| !l.is_null()) else {
+            if line {
+                canvas.dash(q[0], q[1], rgb(7892313));
+            }
+            return;
+        };
+        let material = layer.text(c"material");
+        if self.solid {
+            let finish = material_named(self.source.library, self.source.stored.view(), material);
+            canvas.fill_layer(q, rgb(base_color(finish, 14868438)));
+        }
+        if !layer.is(c"role", c"air") {
+            let hatch = layer_hatching(material);
+            if hatch != 0. {
+                let angle = std::f64::consts::FRAC_PI_4;
+                canvas.layer_pattern(
+                    q,
+                    rotate(axis, if hatch < 0. { angle } else { -angle }),
+                    fabs(hatch),
+                );
+                if hatch == 3. {
+                    canvas.layer_pattern(q, rotate(axis, angle), 3.);
+                }
+            }
+        }
+        if line {
+            canvas.line(q[0], q[1], rgb(6512730), 1);
+        }
+    }
+
+    fn faces(
+        &self,
+        canvas: &mut PlanCanvas<'a>,
+        row: StoredRow<'a>,
+        neighbors: WallSet<'_>,
+        q: &[V; 4],
+    ) {
+        let wall = row.view();
+        let drawing = self.source.stored.view();
+        let axis = unit(wall.direction());
+        canvas.clear_owner(Some(c"wall-layers"));
+        canvas.geometry_owner(row);
+        let spacing = 1.4 / fmax(0.001, tool_zoom());
+        let upper = wall.num(c"thickness") >= spacing * 2.;
+        for (section, show) in [(WALL_UPPER, upper), (WALL_LOWER, wall.has(c"pony"))] {
+            if show {
+                layer_strips(
+                    drawing,
+                    neighbors,
+                    wall,
+                    section,
+                    spacing,
+                    |strip, layer, line| self.strip(canvas, &strip, axis, layer, line),
+                );
+            }
+        }
+        canvas.own(row, Some(c"walls"));
+        if self.solid && upper {
+            canvas.closed(q, Self::INK, u32::MAX, 1);
+        }
+    }
+
+    fn body(
+        &self,
+        canvas: &mut PlanCanvas<'a>,
+        row: StoredRow<'a>,
+        neighbors: WallSet<'_>,
+        frame: bool,
+    ) {
+        let wall = row.view();
+        let drawing = self.source.stored.view();
+        let (a, b) = (wall.point(c"a"), wall.point(c"b"));
+        let q = if canvas.on_dc() {
+            neighbors.outline(wall)
+        } else {
+            let dir = wall.direction();
+            footprint_points(
+                mul(add(a, b), 0.5),
+                atan2(dir.y, dir.x),
+                length(dir),
+                wall.num(c"thickness"),
+            )
+        };
+        if frame {
+            canvas.closed(&q, u32::MAX, rgb(16052976), 1);
+            frame_segments(drawing, neighbors, wall, &q, |a, b| {
+                canvas.line(a, b, rgb(3881526), 1)
+            });
+            if wall.flag(c"bearing") {
+                canvas.with_dash(3, |c| c.line(a, b, rgb(7226144), 1));
+            }
+            return;
+        }
+        canvas.closed(
+            &q,
+            Self::INK,
+            if self.solid { 0x717678 } else { 0xffffff },
+            1,
+        );
+        if self.framing && wall.flag(c"bearing") {
+            canvas.dash(a, b, rgb(7226144));
+        }
+        if self.layers && !canvas.selected() {
+            self.faces(canvas, row, neighbors, &q);
+        }
+        let hatch = wall.text(c"hatch");
+        if self.hatch && !hatch.is_empty() {
+            let pattern = match hatch.to_bytes() {
+                b"cross" => 5,
+                b"dense" => 4,
+                _ => 3,
+            };
+            canvas.clear_owner(Some(c"wall-hatching"));
+            canvas.hatch_polygon(&q, pattern, Self::INK);
+            canvas.own(row, Some(c"walls"));
+        }
+    }
+
+    fn draw(&self, canvas: &mut PlanCanvas<'a>, index: &mut WallSearch<'_>) {
+        let source = self.source;
+        let drawing = source.stored.view();
+        let level = source.level();
+        let basement = level.is(c"kind", c"basement");
+        for row in source.stored.rows(c"walls") {
+            let wall = row.view();
+            if !wall.is(c"levelId", level.id()) {
+                continue;
+            }
+            let (a, b) = (wall.point(c"a"), wall.point(c"b"));
+            let dir = wall.direction();
+            if canvas.collecting_obstacles() && length(dir) > 0.01 {
+                canvas.obstacle(FrameLabelBox {
+                    center: mul(add(a, b), 0.5),
+                    axis: unit(dir),
+                    half_width: length(dir) * 0.5,
+                    half_height: wall.num(c"thickness") * 0.5,
+                    wall: true,
+                });
+            }
+            let kind = wall.text(c"kind");
+            if kind == c"deck-railing" {
+                if row.visible(c"decks") {
+                    canvas.own(row, None);
+                    let deck = deck_rails(source.library, drawing, wall, Some(source.faces));
+                    deck_plan(canvas, drawing, &deck);
+                }
+                continue;
+            }
+            let layer = if kind == c"slab-footing" {
+                c"foundation"
+            } else {
+                c"walls"
+            };
+            let show_frame = self.framing && has_wall_frame(drawing, wall);
+            if !show_frame && !row.visible(layer) {
+                continue;
+            }
+            canvas.own(row, Some(layer));
+            if canvas.centerlines() {
+                canvas.line(a, b, Self::INK, 1);
+                continue;
+            }
+            let neighbors = index.nearby(wall);
+            match kind.to_bytes() {
+                b"slab-footing" => {
+                    let q = neighbors.outline(wall);
+                    if basement {
+                        canvas.closed(&q, rgb(5591627), rgb(14999766), 1);
+                        if canvas.on_dc() {
+                            canvas.layer_pattern(
+                                &q,
+                                rotate(unit(dir), -std::f64::consts::FRAC_PI_4),
+                                4.,
+                            );
+                        }
+                    } else {
+                        canvas.with_dash(1, |c| c.closed(&q, rgb(5591627), rgb(15790060), 1));
+                    }
+                }
+                b"railing" => {
+                    let mut rails = Rails::default();
+                    rails.wall(drawing, wall);
+                    plan_rails(canvas, drawing, &rails, false);
+                }
+                b"divider" => canvas.line(a, b, 0xb69468, 1),
+                _ => self.body(canvas, row, neighbors, show_frame),
+            }
+        }
+        let lookup = source.surfaces();
+        for row in source.stored.rows(c"wallRegions") {
+            let region = row.view();
+            let wall = index.walls().find_id(region.text(c"wallId"));
+            if wall.is_null() || !wall.is(c"levelId", level.id()) || !row.visible(c"wall-regions") {
+                continue;
+            }
+            canvas.own(row, None);
+            let name = lookup.override_for(region, c"face");
+            let finish = material_named(
+                source.library,
+                drawing,
+                if name.is_empty() {
+                    c"stone-ledgestone"
+                } else {
+                    name
+                },
+            );
+            region_linework(
+                canvas,
+                drawing,
+                wall,
+                region,
+                rgb(base_color(finish, 11377024)),
+            );
+        }
     }
 }
 
@@ -9420,7 +9655,6 @@ unsafe fn draw_all(d: *mut Draw) {
     };
     let drawing = source.stored.view();
     let wall_list = drawing.field(c"walls");
-    let walls = wall_list.as_ptr().cast_mut();
     {
         let draw = unsafe { &mut *d };
         draw.collect = !draw.dc.is_null()
@@ -9471,333 +9705,18 @@ unsafe fn draw_all(d: *mut Draw) {
             );
         }
     }
-    plan_details(&mut PlanCanvas::bind(&mut *d), source, desktop, options);
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if ((*d).collect as i32) != 0 && (here(w) as i32) != 0 && length(vec(w)) > 0.01f64 {
-                    (*d).add_obstacle(FrameLabelBox {
-                        center: mul(
-                            add(
-                                pt(w, c"a".as_ptr().cast_mut()),
-                                pt(w, c"b".as_ptr().cast_mut()),
-                            ),
-                            0.5f64,
-                        ),
-                        axis: unit(vec(w)),
-                        half_width: length(vec(w)) * 0.5f64,
-                        half_height: num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64,
-                        wall: true,
-                    });
-                }
-                if is(
-                    w,
-                    c"kind".as_ptr().cast_mut(),
-                    c"deck-railing".as_ptr().cast_mut(),
-                ) {
-                    if (here(w) as i32) != 0
-                        && (object_visible(p, w, c"decks".as_ptr().cast_mut(), false) as i32) != 0
-                    {
-                        owner(d, w);
-                        let drawing = PlanRef::from_raw(p);
-                        let deck = deck_rails(
-                            PlanRef::from_raw(scene_library().data),
-                            drawing,
-                            PlanRef::from_raw(w),
-                            Some(FaceView::from_raw(app().faces.as_ptr())),
-                        );
-                        deck_plan(&mut PlanCanvas::bind(&mut *d), drawing, &deck);
-                    }
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let footing: bool = is(
-                    w,
-                    c"kind".as_ptr().cast_mut(),
-                    c"slab-footing".as_ptr().cast_mut(),
-                );
-                let show_frame: bool = !(*d).dc.is_null()
-                    && (here(w) as i32) != 0
-                    && (visible(p, c"framing".as_ptr().cast_mut(), false) as i32) != 0
-                    && (framed_wall(p, w) as i32) != 0;
-                if !here(w)
-                    || (!show_frame
-                        && !object_visible(
-                            p,
-                            w,
-                            if (footing as i32) != 0 {
-                                c"foundation".as_ptr().cast_mut()
-                            } else {
-                                c"walls".as_ptr().cast_mut()
-                            },
-                            false,
-                        ))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                owner_layer(d, w, Some(if footing { c"foundation" } else { c"walls" }));
-                if dxf_centerlines((*d).writer) {
-                    segment(
-                        d,
-                        pt(w, c"a".as_ptr().cast_mut()),
-                        pt(w, c"b".as_ptr().cast_mut()),
-                        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                            | ((38u8 as u32) << 16)),
-                        1,
-                    );
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let wall = PlanRef::from_raw(w);
-                let neighbors = index.nearby(wall);
-                if footing {
-                    let q = neighbors.outline(wall);
-                    let basement: bool = is(
-                        floor_data(),
-                        c"kind".as_ptr().cast_mut(),
-                        c"basement".as_ptr().cast_mut(),
-                    );
-                    let previous: i32 = (*d).dash;
-                    if !basement {
-                        (*d).dash = 1;
-                    }
-                    path(
-                        d,
-                        &q,
-                        true,
-                        rgb(5591627u32),
-                        rgb((if (basement as i32) != 0 {
-                            14999766
-                        } else {
-                            15790060
-                        }) as u32),
-                        1,
-                    );
-                    (*d).dash = previous;
-                    if (basement as i32) != 0 && !(*d).dc.is_null() {
-                        layer_pattern(
-                            d,
-                            &q,
-                            rotate(unit(vec(w)), (-3.141592653589793f64) * 0.25f64),
-                            4.0f64,
-                        );
-                    }
-                } else if is(
-                    w,
-                    c"kind".as_ptr().cast_mut(),
-                    c"railing".as_ptr().cast_mut(),
-                ) {
-                    let drawing = PlanRef::from_raw(p);
-                    let mut rails = Rails::default();
-                    rails.wall(drawing, PlanRef::from_raw(w));
-                    plan_rails(&mut PlanCanvas::bind(&mut *d), drawing, &rails, false);
-                } else if is(
-                    w,
-                    c"kind".as_ptr().cast_mut(),
-                    c"divider".as_ptr().cast_mut(),
-                ) {
-                    segment(
-                        d,
-                        pt(w, c"a".as_ptr().cast_mut()),
-                        pt(w, c"b".as_ptr().cast_mut()),
-                        ((((104u8 as i32) | (((148u8 as u16) as i32) << 8)) as u32)
-                            | ((182u8 as u32) << 16)),
-                        1,
-                    );
-                } else {
-                    let q = if !(*d).dc.is_null() {
-                        neighbors.outline(wall)
-                    } else {
-                        let dir = wall.direction();
-                        footprint_points(
-                            mul(add(wall.point(c"a"), wall.point(c"b")), 0.5),
-                            atan2(dir.y, dir.x),
-                            length(dir),
-                            wall.num(c"thickness"),
-                        )
-                    };
-                    if show_frame {
-                        path(d, &q, true, 4294967295u32, rgb(16052976u32), 1);
-                        frame_segments(PlanRef::from_raw(p), neighbors, wall, &q, |a, b| {
-                            segment(d, a, b, rgb(3881526), 1);
-                        });
-                        if flag(w, c"bearing".as_ptr().cast_mut()) {
-                            let dash: i32 = (*d).dash;
-                            (*d).dash = 3;
-                            segment(
-                                d,
-                                pt(w, c"a".as_ptr().cast_mut()),
-                                pt(w, c"b".as_ptr().cast_mut()),
-                                rgb(7226144u32),
-                                1,
-                            );
-                            (*d).dash = dash;
-                        }
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    let solid: bool = is(
-                        app().prefs.get(),
-                        c"wallFill".as_ptr().cast_mut(),
-                        c"solid".as_ptr().cast_mut(),
-                    );
-                    path(
-                        d,
-                        &q,
-                        true,
-                        ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                            | ((38u8 as u32) << 16)),
-                        (if (solid as i32) != 0 {
-                            ((((120u8 as i32) | (((118u8 as u16) as i32) << 8)) as u32)
-                                | ((113u8 as u32) << 16))
-                        } else {
-                            ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                                | ((255u8 as u32) << 16))
-                        }),
-                        1,
-                    );
-                    if !(*d).dc.is_null()
-                        && (visible(p, c"framing".as_ptr().cast_mut(), false) as i32) != 0
-                        && (flag(w, c"bearing".as_ptr().cast_mut()) as i32) != 0
-                    {
-                        dashed(
-                            d,
-                            pt(w, c"a".as_ptr().cast_mut()),
-                            pt(w, c"b".as_ptr().cast_mut()),
-                            rgb(7226144u32),
-                        );
-                    }
-                    if !(*d).dc.is_null()
-                        && !(*d).selected
-                        && (visible(p, c"wall-layers".as_ptr().cast_mut(), false) as i32) != 0
-                    {
-                        owner_layer(d, null_mut::<Json>(), Some(c"wall-layers"));
-                        (*d).owner = w;
-                        let spacing: f64 = 1.4f64 / fmax(0.001f64, tool_zoom());
-                        let upper: bool =
-                            num(w, c"thickness".as_ptr().cast_mut()) >= spacing * 2.0f64;
-                        if upper {
-                            layer_strips(
-                                PlanRef::from_raw(p),
-                                neighbors,
-                                wall,
-                                WALL_UPPER,
-                                spacing,
-                                |q, layer, line| draw_layer_strip(d, &q, layer, line),
-                            );
-                        }
-                        if !get(w, c"pony".as_ptr().cast_mut()).is_null() {
-                            layer_strips(
-                                PlanRef::from_raw(p),
-                                neighbors,
-                                wall,
-                                WALL_LOWER,
-                                spacing,
-                                |q, layer, line| draw_layer_strip(d, &q, layer, line),
-                            );
-                        }
-                        owner_layer(d, w, Some(c"walls"));
-                        if (solid as i32) != 0 && (upper as i32) != 0 {
-                            path(
-                                d,
-                                &q,
-                                true,
-                                ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                                    | ((38u8 as u32) << 16)),
-                                4294967295u32,
-                                1,
-                            );
-                        }
-                    }
-                    if !(*d).dc.is_null()
-                        && (*text(w, c"hatch".as_ptr().cast_mut()) as i32) != 0
-                        && (visible(p, c"wall-hatching".as_ptr().cast_mut(), false) as i32) != 0
-                    {
-                        let pattern: i32 = if (is(
-                            w,
-                            c"hatch".as_ptr().cast_mut(),
-                            c"cross".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        {
-                            5
-                        } else {
-                            (if (is(
-                                w,
-                                c"hatch".as_ptr().cast_mut(),
-                                c"dense".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0
-                            {
-                                4
-                            } else {
-                                3
-                            })
-                        };
-                        owner_layer(d, null_mut::<Json>(), Some(c"wall-hatching"));
-                        PlanCanvas::bind(&mut *d).hatch_polygon(
-                            &q,
-                            pattern,
-                            ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
-                                | ((38u8 as u32) << 16)),
-                        );
-                        owner_layer(d, w, Some(c"walls"));
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    let regions: *mut Json = get(p, c"wallRegions".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < count(regions) {
-            {
-                let r: *mut Json = at(regions, i);
-                let w: *mut Json = host(p, r);
-                if w.is_null()
-                    || !here(w)
-                    || !object_visible(p, r, c"wall-regions".as_ptr().cast_mut(), false)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                owner(d, r);
-                let finish0: *mut i8 = surface_override(p, r, c"face".as_ptr().cast_mut());
-                region_linework(
-                    d,
-                    w,
-                    r,
-                    rgb(plan_color(
-                        scene_library(),
-                        p,
-                        if (*finish0 as i32) != 0 {
-                            finish0
-                        } else {
-                            c"stone-ledgestone".as_ptr().cast_mut()
-                        },
-                        11377024u32,
-                    )),
-                );
-            }
-            i += 1;
-        }
-    }
     {
         let mut canvas = PlanCanvas::bind(&mut *d);
+        plan_details(&mut canvas, source, desktop, options);
+        let show = |layer: &CStr| canvas.on_dc() && layer_visible(drawing, layer, false);
+        let paint = WallPaint {
+            source,
+            solid: prefs.is(c"wallFill", c"solid"),
+            layers: show(c"wall-layers"),
+            hatch: show(c"wall-hatching"),
+            framing: show(c"framing"),
+        };
+        paint.draw(&mut canvas, &mut index);
         opening_symbols(&mut canvas, source);
         header_lines(&mut canvas, source);
     }
@@ -12362,19 +12281,13 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         let drawing = PlanRef::from_raw(plan());
         let lib = PlanRef::from_raw(app().lib.get().data);
         let wall = region_host(lib, drawing, app().level.get(), a, tool_zoom());
-        if let Some(mut draft) =
-            covered_face(lib, drawing, wall, a, b, dist(a, b) * tool_zoom() < 4.)
-        {
-            let points = (!draft.view().flag(c"full"))
-                .then(|| [c"s0", c"s1"].map(|key| wall.along(draft.view().num(key))));
-            region_linework(
-                &raw mut d,
-                wall.as_ptr().cast_mut(),
-                draft.as_mut_ptr(),
-                PALETTE.get().line,
-            );
-            if let Some([start, end]) = points {
-                PlanCanvas::bind(&mut d).dimension(drawing, start, end, -18. / tool_zoom());
+        if let Some(draft) = covered_face(lib, drawing, wall, a, b, dist(a, b) * tool_zoom() < 4.) {
+            let mut canvas = PlanCanvas::bind(&mut d);
+            let region = draft.view();
+            region_linework(&mut canvas, drawing, wall, region, PALETTE.get().line);
+            if !region.flag(c"full") {
+                let [start, end] = [c"s0", c"s1"].map(|key| wall.along(region.num(key)));
+                canvas.dimension(drawing, start, end, -18. / tool_zoom());
             }
         }
     } else if (roof_placement() as i32) != 0
@@ -12834,15 +12747,8 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                         d.selected = false;
                     }
                 }
-            } else if !get(app().sel.get(), c"wallId".as_ptr().cast_mut()).is_null()
-                && !get(app().sel.get(), c"s0".as_ptr().cast_mut()).is_null()
-            {
-                let draft: *mut Json = copy(app().sel.get());
-                let w: *mut Json = host(plan(), draft);
-                if !w.is_null() && (translate(draft, sub(b, a), 0, b) as i32) != 0 {
-                    region_linework(&raw mut d, w, draft, PALETTE.get().line);
-                }
-                drop(draft);
+            } else if selected_item.has(c"wallId") && selected_item.has(c"s0") {
+                preview_region_move(&mut PlanCanvas::bind(&mut d), drawing, selected_item, a, b);
             } else if selected_item.has(c"wallId")
                 && !selected_item.is_null()
                 && drawing
