@@ -474,6 +474,9 @@ impl<'a> Vertices<'a> {
         Triangle::new(draw)
     }
 
+    pub(crate) fn rgba(&self, [r, g, b, a]: [u8; 4]) {
+        glColor4ub(r, g, b, a);
+    }
     pub(crate) fn normal(&self, n: V3) {
         glNormal3d(n.x, n.y, n.z);
     }
@@ -939,6 +942,169 @@ pub(crate) struct Recording<'frame> {
     open: Option<Vertices<'frame>>,
     access: Access,
 }
+/// A scene book may be updated while the next part is produced. Copy
+/// only the scalar material properties needed by the driver.
+pub(crate) struct Surface {
+    texture: u32,
+    emission: [f32; 4],
+    specular: [f32; 4],
+    shine: f32,
+    write_depth: bool,
+    blend: bool,
+}
+
+impl Surface {
+    pub(crate) fn new(map: Option<&MaterialMap>, opaque: bool, transparent: bool) -> Self {
+        let gloss = map.map_or(0., |m| (1. - m.rough) * (0.18 + 0.82 * m.metal)) as f32;
+        let mut emission = [0., 0., 0., 1.];
+        if let Some(m) = map {
+            for (channel, shift) in emission.iter_mut().zip([16, 8, 0]) {
+                *channel = (m.glow * f64::from((m.light >> shift) & 255) / 255.) as f32;
+            }
+        }
+        Self {
+            texture: map.map_or(0, |m| m.texture),
+            emission,
+            specular: [gloss, gloss, gloss, 1.],
+            shine: map.map_or(0., |m| (1. + 120. * (1. - m.rough)) as f32),
+            write_depth: !transparent,
+            blend: transparent
+                || (!opaque
+                    && map
+                        .is_some_and(|m| m.opacity < 1. || m.transmission > 0. || m.texture != 0)),
+        }
+    }
+}
+
+pub(crate) enum Xray {
+    Border,
+    Translucent,
+    Solid,
+}
+
+fn alpha_blend() {
+    glEnable(3042);
+    glBlendFunc(770, 771);
+}
+
+fn unlit() {
+    glDisable(2896);
+    glDisable(3553);
+    glDisable(3008);
+}
+
+impl Recording<'_> {
+    // A call from inside vertices() may still borrow the recording. Only
+    // change these states between primitives, on this list's own context.
+    fn between_batches(&self) -> bool {
+        self.open.is_none() && ACTIVITY.get() == Activity::Recording && self.context.is_current()
+    }
+
+    pub(crate) fn unshaded(&self) {
+        if self.between_batches() {
+            glDisable(2896);
+        }
+    }
+
+    pub(crate) fn resume_solids(&self) {
+        if !self.between_batches() {
+            return;
+        }
+        glEnable(2896);
+        glDisable(2884);
+        glDepthMask(1);
+    }
+
+    pub(crate) fn surface(&self, surface: Surface) {
+        if !self.between_batches() {
+            return;
+        }
+        if surface.texture != 0 {
+            glEnable(3553);
+            glBindTexture(3553, surface.texture);
+        } else {
+            glDisable(3553);
+        }
+        material(&surface.emission, &surface.specular);
+        glMaterialf(1032, 5633, surface.shine);
+        glDepthMask(u8::from(surface.write_depth));
+        if surface.blend {
+            alpha_blend();
+            glEnable(3008);
+            glAlphaFunc(516, 0.01);
+        } else {
+            glDisable(3042);
+            glDisable(3008);
+        }
+    }
+
+    pub(crate) fn xray(&self, style: Xray) {
+        if !self.between_batches() {
+            return;
+        }
+        unlit();
+        if matches!(style, Xray::Border) {
+            glEnable(2884);
+            glCullFace(1028);
+        } else {
+            glDisable(2884);
+        }
+        if matches!(style, Xray::Translucent) {
+            glDepthMask(0);
+            alpha_blend();
+        } else {
+            glDepthMask(1);
+            glDisable(3042);
+        }
+    }
+
+    pub(crate) fn features(&self, style: DrawingEdges) {
+        if !self.between_batches() {
+            return;
+        }
+        unlit();
+        alpha_blend();
+        glDepthFunc(515);
+        glDepthMask(0);
+        glDepthRange(0., 1. - if style.hand { 8e-5 } else { 2.5e-5 });
+        let [b, g, r, _] = style.ink.to_le_bytes();
+        glColor4ub(r, g, b, (255. * style.alpha) as u8);
+        glLineWidth(style.width as f32);
+    }
+
+    pub(crate) fn ghost_edges(&self) {
+        if !self.between_batches() {
+            return;
+        }
+        unlit();
+        glDepthMask(0);
+        alpha_blend();
+        glLineWidth(1.);
+        glColor4ub(111, 122, 135, 102);
+    }
+
+    pub(crate) fn outline(&self, [r, g, b]: [u8; 3]) {
+        if !self.between_batches() {
+            return;
+        }
+        glDisable(2896);
+        glDisable(2929);
+        glDisable(3553);
+        alpha_blend();
+        glLineWidth(1.5);
+        glColor4ub(r, g, b, 235);
+    }
+
+    pub(crate) fn glass(&self) {
+        if !self.between_batches() {
+            return;
+        }
+        unlit();
+        alpha_blend();
+        glDepthMask(0);
+    }
+}
+
 impl Recording<'_> {
     pub(crate) fn vertices<T>(
         &self,
@@ -961,7 +1127,7 @@ impl Recording<'_> {
     }
 
     pub(crate) fn reserve_texture(&self) -> u32 {
-        if self.open.is_some() || ACTIVITY.get() != Activity::Recording {
+        if !self.between_batches() {
             return 0;
         }
         FrameTexture::allocate(&self.access)
@@ -1361,6 +1527,12 @@ impl Frame {
         }
     }
 
+    pub(crate) fn unbind_texture(&self) {
+        let Some(_access) = self.commands() else {
+            return;
+        };
+        glBindTexture(3553, 0);
+    }
     pub(crate) fn solid_polygons(&self) {
         let Some(_access) = self.commands() else {
             return;
@@ -1398,7 +1570,7 @@ fn ambient(value: &[f32; 4]) {
     }
 }
 
-pub(crate) fn material(emission: &[f32; 4], specular: &[f32; 4]) {
+fn material(emission: &[f32; 4], specular: &[f32; 4]) {
     // SAFETY: both parameters are four-component RGBA colors.
     unsafe {
         glMaterialfv(0x0408, 0x1600, emission.as_ptr());
@@ -2229,4 +2401,64 @@ fn bitmap_context_stays_current_through_nested_release_and_failed_camera() {
         assert!(wglGetCurrentContext().is_null());
         assert!(!editor_busy());
     });
+}
+
+#[test]
+fn scene_styles_do_not_change_during_a_primitive() {
+    with_bitmap_editor(32, || {
+        let frame = Frame::begin().unwrap();
+        let recording = frame.record(DisplayList::Model).unwrap();
+        assert!(recording.between_batches());
+        recording.surface(Surface::new(None, false, false));
+        recording
+            .vertices(Primitive::Lines, |v| {
+                assert!(!recording.between_batches());
+                recording.ghost_edges();
+                recording.resume_solids();
+                recording.xray(Xray::Border);
+                recording.glass();
+                recording.surface(Surface::new(None, true, true));
+                frame.unbind_texture();
+                v.rgba([12, 34, 56, 90]);
+                v.line(
+                    V3::default(),
+                    V3 {
+                        x: 3.,
+                        ..Default::default()
+                    },
+                );
+            })
+            .unwrap();
+        assert!(recording.between_batches());
+        std::mem::drop(recording);
+        assert!(frame.play(DisplayList::Model));
+        assert_eq!(glGetError(), 0);
+    });
+}
+
+#[test]
+fn material_state_copies_emission_and_respects_depth_and_blending() {
+    let mut map = MaterialMap {
+        rough: 0.5,
+        metal: 1.,
+        glow: 0.5,
+        light: 0xff00ff,
+        opacity: 0.8,
+        ..Default::default()
+    };
+    let solid = Surface::new(Some(&map), true, false);
+    assert_eq!(solid.emission, [0.5, 0., 0.5, 1.]);
+    assert_eq!(solid.specular, [0.5, 0.5, 0.5, 1.]);
+    assert_eq!(solid.shine, 61.);
+    assert!(solid.write_depth && !solid.blend);
+    let glass = Surface::new(Some(&map), true, true);
+    assert!(!glass.write_depth && glass.blend);
+    assert!(Surface::new(Some(&map), false, false).blend);
+    map.opacity = 1.;
+    assert!(!Surface::new(Some(&map), false, false).blend);
+    map.texture = 9;
+    let textured = Surface::new(Some(&map), false, false);
+    assert!(textured.write_depth && textured.blend);
+    assert_eq!(solid.texture, 0);
+    assert_eq!(textured.texture, 9);
 }

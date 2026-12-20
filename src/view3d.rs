@@ -117,61 +117,6 @@ pub(crate) fn swap_red_blue(c: u32) -> u32 {
     (c & 0xff00ff00) | ((c >> 16) & 0xff) | ((c & 0xff) << 16)
 }
 
-fn bind_surface(map: Option<&MaterialMap>, opaque: bool, transparent: bool) {
-    if let Some(map) = map.filter(|m| m.texture != 0) {
-        glEnable(3553);
-        glBindTexture(3553, map.texture);
-    } else {
-        glDisable(3553);
-    }
-    let gloss = map.map_or(0., |m| (1. - m.rough) * (0.18 + 0.82 * m.metal)) as f32;
-    let spec = [gloss, gloss, gloss, 1.];
-    let mut emission = [0., 0., 0., 1.];
-    if let Some(m) = map {
-        for (channel, shift) in emission.iter_mut().zip([16, 8, 0]) {
-            *channel = (m.glow * f64::from((m.light >> shift) & 255) / 255.) as f32;
-        }
-    }
-    gl::material(&emission, &spec);
-    glMaterialf(
-        1032,
-        5633,
-        map.map_or(0., |m| (1. + 120. * (1. - m.rough)) as f32),
-    );
-    glDepthMask(u8::from(!transparent));
-    if transparent
-        || (!opaque && map.is_some_and(|m| m.opacity < 1. || m.transmission > 0. || m.texture != 0))
-    {
-        glEnable(3042);
-        glBlendFunc(770, 771);
-        glEnable(3008);
-        glAlphaFunc(516, 0.01);
-    } else {
-        glDisable(3042);
-        glDisable(3008);
-    }
-}
-
-fn bind_xray(look: Look) {
-    glDisable(2896);
-    glDisable(3553);
-    glDisable(3008);
-    if look == Look::Border {
-        glEnable(2884);
-        glCullFace(1028);
-    } else {
-        glDisable(2884);
-    }
-    if matches!(look, Look::Ghost | Look::Fixture) {
-        glDepthMask(0);
-        glEnable(3042);
-        glBlendFunc(770, 771);
-    } else {
-        glDepthMask(1);
-        glDisable(3042);
-    }
-}
-
 fn draw_vertex(
     vertices: &gl::Vertices<'_>,
     map: Option<&MaterialMap>,
@@ -369,17 +314,7 @@ fn record_features(frame: &gl::Frame, mesh: DrawingMesh, options: PlanRef<'_>) {
     let Some(recording) = frame.record(gl::DisplayList::Features) else {
         return;
     };
-    glDisable(2896);
-    glDisable(3553);
-    glDisable(3008);
-    glEnable(3042);
-    glBlendFunc(770, 771);
-    glDepthFunc(515);
-    glDepthMask(0);
-    glDepthRange(0., 1. - if style.hand { 8e-5 } else { 2.5e-5 });
-    let [b, g, r, _] = style.ink.to_le_bytes();
-    glColor4ub(r, g, b, (255. * style.alpha) as u8);
-    glLineWidth(style.width as f32);
+    recording.features(style);
     let mut emitted = 0;
     let limited = recording
         .vertices(gl::Primitive::Lines, |vertices| {
@@ -402,14 +337,7 @@ fn ghost_edges(recording: &gl::Recording<'_>, mesh: DrawingMesh) {
     if mesh.len() == 0 {
         return;
     }
-    glDisable(2896);
-    glDisable(3553);
-    glDisable(3008);
-    glDepthMask(0);
-    glEnable(3042);
-    glBlendFunc(770, 771);
-    glLineWidth(1.);
-    glColor4ub(111, 122, 135, 102);
+    recording.ghost_edges();
     recording.vertices(gl::Primitive::Lines, |vertices| {
         mesh.draw(None, |a, b| vertices.line(a, b))
     });
@@ -422,18 +350,12 @@ fn record_outline(frame: &gl::Frame, selection: Outline, ink: u32) {
     let Some(recording) = frame.record(gl::DisplayList::Outline) else {
         return;
     };
-    glDisable(2896);
-    glDisable(2929);
-    glDisable(3553);
-    glEnable(3042);
-    glBlendFunc(770, 771);
-    glLineWidth(1.5);
     let [r, g, b, _] = ink.to_le_bytes();
     let corners = selection.corners();
-    glColor4ub(r, g, b, 235);
+    recording.outline([r, g, b]);
     recording.vertices(gl::Primitive::Lines, |vertices| {
         selection.edges.draw(None, |a, b| vertices.line(a, b));
-        glColor4ub(r, g, b, 140);
+        vertices.rgba([r, g, b, 140]);
         for (i, &corner) in corners.iter().enumerate() {
             for bit in [1, 2, 4] {
                 if i & bit != 0 {
@@ -567,9 +489,7 @@ impl Display {
         recording.end_batch();
         if batch.look == Look::Solid {
             if self.ghost.is_some() {
-                glEnable(2896);
-                glDisable(2884);
-                glDepthMask(1);
+                recording.resume_solids();
             }
             let i = batch.index;
             if book.table().map(i).is_some_and(|m| !m.prepared)
@@ -577,9 +497,17 @@ impl Display {
             {
                 book.set_texture(i, recording.reserve_texture());
             }
-            bind_surface(book.table().map(i), self.opaque, batch.transparent);
+            recording.surface(gl::Surface::new(
+                book.table().map(i),
+                self.opaque,
+                batch.transparent,
+            ));
         } else {
-            bind_xray(batch.look);
+            recording.xray(match batch.look {
+                Look::Border => gl::Xray::Border,
+                Look::Ghost | Look::Fixture => gl::Xray::Translucent,
+                _ => gl::Xray::Solid,
+            });
         }
         self.batch = Some(batch);
         recording.triangles()
@@ -626,16 +554,11 @@ fn record_panes(frame: &gl::Frame, panes: &[Pane]) {
     let Some(recording) = frame.record(gl::DisplayList::Panes) else {
         return;
     };
-    glDisable(2896);
-    glDisable(3553);
-    glDisable(3008);
-    glEnable(3042);
-    glBlendFunc(770, 771);
-    glDepthMask(0);
+    recording.glass();
     recording.vertices(gl::Primitive::Triangles, |vertices| {
         for pane in panes {
             let [b, g, r, alpha] = pane.rgba.to_le_bytes();
-            glColor4ub(r, g, b, alpha);
+            vertices.rgba([r, g, b, alpha]);
             for vertex in [pane.a, pane.b, pane.c] {
                 vertices.point(vertex);
             }
@@ -758,12 +681,12 @@ unsafe extern "C" fn triangle(arg: *mut c_void, a: V3, b: V3, c: V3, code: u32) 
     vertices.normal(normal);
     let rgb = d.surface_color(mode, batch, rgb, map, glass, ground, glowing);
     let alpha = d.opacity(mode, batch, map);
-    glColor4ub(
+    vertices.rgba([
         (rgb >> 16) as u8,
         (rgb >> 8) as u8,
         rgb as u8,
         clamp(round(255. * alpha), 0., 255.) as u8,
-    );
+    ]);
     for vertex in points {
         draw_vertex(vertices, map, vertex, normal, &points);
     }
@@ -2469,7 +2392,7 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
             section_mark_reset();
         }
         if matches!(mode, R_GLASS | LINE_MODE | R_TECH | R_HAND) {
-            glDisable(2896);
+            sink.recording.unshaded();
         }
         let floor = head.is_none() && app().view.get() == FLOOR_VIEW;
         if sink.display.outline && selected(app().preview_member.get()) {
@@ -2544,7 +2467,7 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
                 head.is_some(),
             );
         }
-        glBindTexture(3553, 0);
+        frame.unbind_texture();
 
         app().rebuild.set(false);
     }
