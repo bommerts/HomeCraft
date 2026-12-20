@@ -7382,6 +7382,22 @@ static int cancel_roof_build(HWND h) {
     render_diagram(h);
     return IDCANCEL;
 }
+
+static int replace_build_settings(HWND h) {
+    inspector_page(h, L"Roof");
+    inspector_check(h, 0, true);
+    inspector_change(h, 3, L"10");
+    Json *p = plan(), *replacement = copy(settings(p));
+    setnum(replacement, "roofPitch", 7);
+    put(p, "settings", replacement);
+    render_diagram(h);
+    return IDOK;
+}
+
+static void supersede_roof_discard(void) {
+    setnum(settings(plan()), "roofPitch", 11);
+}
+
 static void build_roof_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -7395,6 +7411,10 @@ static void build_roof_commands(void) {
     room_box(0, 0, 300, 192);
     changed(true);
     index = app.doc.current;
+    expect_inspector(L"Build Roof", replace_build_settings);
+    command(ROOF);
+    s = settings(plan());
+    CHECK(num(s, "roofPitch") == 7 && app.doc.current == index && !count(get(plan(), "roofPlanes")));
     expect_inspector(L"Build Roof", style_roof);
     command(ROOF);
     Json *r = get(plan(), "roofPlanes");
@@ -7415,6 +7435,14 @@ static void build_roof_commands(void) {
     expect_prompt(L"Build Roof", L"discard", IDNO);
     command(ROOF);
     CHECK(json_stamp(0, plan()) == stamp);
+    index = app.doc.current;
+    expect_inspector(L"Build Roof", decline_roof_change);
+    expect_prompt(L"Build Roof", L"discard", IDYES);
+    before_prompt_answer = supersede_roof_discard;
+    command(ROOF);
+    CHECK(!before_prompt_answer && num(s, "roofPitch") == 11 && app.doc.current == index);
+    CHECK(flag(at(r, 0), "edited") && num(at(r, 0), "pitch") == 9);
+    setnum(s, "roofPitch", 9);
     expect_inspector(L"Build Roof", decline_roof_change);
     expect_prompt(L"Build Roof", L"discard", IDYES);
     command(ROOF);

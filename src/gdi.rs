@@ -1906,6 +1906,16 @@ impl SavedDc {
         }
     }
 
+    /// Return the first row below a centered, wrapped heading.
+    pub(crate) fn wrapped_heading(
+        &mut self,
+        bounds: tagRECT,
+        ink: u32,
+        text: &[u16],
+    ) -> Option<i32> {
+        self.wrapped_banner(bounds, ink, text, false)
+    }
+
     /// Measure and draw a centered, wrapped footer. Return the lower
     /// edge available to the diagram, with the same inset above the text.
     pub(crate) fn wrapped_footer(
@@ -1915,14 +1925,27 @@ impl SavedDc {
         ink: u32,
         text: &[u16],
     ) -> Option<i32> {
-        let count = i32::try_from(wide_content(text).len()).ok()?;
-        let mut rect = tagRECT {
+        let rect = tagRECT {
             left: bounds.left.checked_add(inset)?,
             right: bounds.right.checked_sub(inset)?,
             top: bounds.top.checked_add(inset)?,
             bottom: bounds.bottom.checked_sub(inset)?,
         };
+        self.wrapped_banner(rect, ink, text, true)?
+            .checked_sub(inset)
+    }
+
+    fn wrapped_banner(
+        &mut self,
+        bounds: tagRECT,
+        ink: u32,
+        text: &[u16],
+        footer: bool,
+    ) -> Option<i32> {
+        let text = wide_content(text);
+        let count = i32::try_from(text.len()).ok()?;
         let style = 16 | 1 | 2048;
+        let mut rect = bounds;
         // SAFETY: neither draw modifies the input. The count is in UTF-16
         // units, and DT_CALCRECT writes only the local rectangle.
         unsafe {
@@ -1934,12 +1957,15 @@ impl SavedDc {
                 &mut rect,
                 style | 1024,
             );
-            rect.bottom = bounds.bottom.checked_sub(inset)?;
-            rect.top = rect.bottom.checked_sub(height)?;
-            rect.right = bounds.right.checked_sub(inset)?;
+            rect = bounds;
+            if footer {
+                rect.top = rect.bottom.checked_sub(height)?;
+            } else {
+                rect.bottom = rect.top.checked_add(height)?;
+            }
             DrawTextW(self.dc(), text.as_ptr().cast_mut(), count, &mut rect, style);
         }
-        rect.top.checked_sub(inset)
+        Some(if footer { rect.top } else { rect.bottom })
     }
 
     pub(crate) fn centered(&mut self, rect: tagRECT, ink: u32, text: &[u16]) {

@@ -1,6 +1,7 @@
 use crate::*;
 use std::collections::HashMap;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
+use std::{cell::RefCell, rc::Rc};
 #[derive(Copy, Clone, Default)]
 struct Border {
     pub a: V,
@@ -2788,382 +2789,675 @@ unsafe fn generate_now(style: &CStr) {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
 struct BuildRoof {
-    pub draft: *mut Json,
-    pub fallback: bool,
-    pub valid: bool,
-    pub stamp: u64,
-    pub depth: [i8; 64],
-    pub note: [i8; 160],
+    source: json::Owned,
+    settings: json::Owned,
+    units: LengthFormat,
+    floor: i32,
+    preview: RefCell<Option<Rc<RoofExample>>>,
 }
-impl Default for BuildRoof {
-    fn default() -> Self {
-        Self {
-            draft: null_mut(),
-            fallback: false,
-            valid: false,
-            stamp: 0,
-            depth: [0; 64],
-            note: [0; 160],
+
+struct RoofExample {
+    work: json::Owned,
+    stamp: u64,
+    valid: bool,
+    fallback: bool,
+}
+
+fn apply_roof_height_rule(mut s: PlanEdit<'_>) {
+    if s.view().has(c"_eaveRule") {
+        let eaves = s.view().is(c"_eaveRule", c"eaves");
+        let walls = s.view().is(c"_eaveRule", c"walls");
+        s.set_flag(c"roofSameEaves", eaves);
+        s.set_flag(c"roofSameHeight", walls);
+        s.unset(c"_eaveRule");
+    }
+}
+
+impl BuildRoof {
+    fn capture(drawing: PlanRef<'_>, floor: i32) -> Option<Self> {
+        let mut source = json::Owned::empty_object();
+        for key in [
+            c"walls",
+            c"wallTypes",
+            c"roomTags",
+            c"roomTypes",
+            c"gableLines",
+            c"roofPlanes",
+            c"levels",
+            c"skylights",
+            c"dormers",
+        ] {
+            if let Some(items) = drawing.field(key).duplicate() {
+                source.edit().replace(key, items);
+            }
+        }
+        Some(Self {
+            source,
+            settings: drawing.settings().duplicate()?,
+            units: LengthFormat::of(drawing),
+            floor,
+            preview: RefCell::default(),
+        })
+    }
+
+    fn initialize(&self) -> Option<json::Owned> {
+        let mut draft = self.settings.view().duplicate()?;
+        let eaves =
+            draft.view().flag(c"roofSameEaves") || !draft.view().option(c"roofSameHeight", true);
+        draft.edit().set_text(c"style", c"keep");
+        draft
+            .edit()
+            .set_text(c"_eaveRule", if eaves { c"eaves" } else { c"walls" });
+        Some(draft)
+    }
+
+    fn fields(materials: InspectorChoices) -> InspectorFields {
+        let mut fields = InspectorFields::default();
+        fields.add(
+            wide_str!("Roof"),
+            c"_build",
+            wide_str!("Build roof planes now"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("Roof"),
+            c"autoRoof",
+            wide_str!("Auto rebuild roofs"),
+            CHECK_BOX,
+        );
+        fields.add(wide_str!("Roof"),c"style",wide_str!("Roof style"),CHOICE).options(c"keep=Use wall settings|hip=Hip|gable=Gable|dutch=Dutch gable|shed=Shed|gambrel=Gambrel|mansard=Mansard|saltbox=Saltbox|flat=Flat");
+        fields
+            .add(
+                wide_str!("Roof"),
+                c"roofPitch",
+                wide_str!("Pitch"),
+                ROOF_PITCH,
+            )
+            .range(6.0, 0.0, 48.0);
+        fields.add(
+            wide_str!("Roof"),
+            c"roofPitchDegrees",
+            wide_str!("Pitch in degrees"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Roof"),
+                c"eaveOverhang",
+                wide_str!("Eave overhang"),
+                DISTANCE,
+            )
+            .range(18.0, 0.0, 1200.0);
+        fields
+            .add(
+                wide_str!("Roof"),
+                c"gableOverhang",
+                wide_str!("Gable overhang"),
+                DISTANCE,
+            )
+            .range(12.0, 0.0, 1200.0);
+        fields
+            .add(
+                wide_str!("Roof"),
+                c"roofRetainManual",
+                wide_str!("Retain drawn planes"),
+                CHECK_BOX,
+            )
+            .initial(1.0);
+        fields
+            .add(
+                wide_str!("Roof"),
+                c"roofRetainEdited",
+                wide_str!("Retain edited planes"),
+                CHECK_BOX,
+            )
+            .initial(1.0);
+        fields.add(
+            wide_str!("Roof height"),
+            c"roofIgnoreTopFloor",
+            wide_str!("Ignore top floor"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Roof height"),
+                c"roofMinAlcove",
+                wide_str!("Minimum alcove size"),
+                DISTANCE,
+            )
+            .range(24.0, 0.0, 1200.0);
+        fields
+            .add(
+                wide_str!("Roof height"),
+                c"_eaveRule",
+                wide_str!("Match heights at"),
+                CHOICE,
+            )
+            .options(c"walls=Exterior walls|eaves=Eaves");
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"roofThickness",
+                wide_str!("Assembly thickness"),
+                POSITIVE,
+            )
+            .range(8.75, 0.1, 600.0);
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"roofFraming",
+                wide_str!("Framing"),
+                CHOICE,
+            )
+            .options(c"rafters=Rafters|trusses=Trusses");
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"rafterDepth",
+                wide_str!("Rafter depth"),
+                POSITIVE,
+            )
+            .range(7.25, 0.1, 600.0);
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"roofRaiseOffPlate",
+                wide_str!("Raise off plate"),
+                DISTANCE,
+            )
+            .range(0.0, -120., 1200.0);
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"roofHeelHeight",
+                wide_str!("Truss heel height"),
+                DISTANCE,
+            )
+            .range(0.0, 0.0, 1200.0);
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"roofRaiseLower",
+                wide_str!("Raise or lower all"),
+                DISTANCE,
+            )
+            .range(0.0, -1200., 1200.0);
+        fields
+            .add(
+                wide_str!("Structure"),
+                c"_verticalDepth",
+                wide_str!("Vertical structure depth"),
+                READ_FIELD,
+            )
+            .options(c"");
+        fields
+            .add(
+                wide_str!("Fascia"),
+                c"fasciaHeight",
+                wide_str!("Fascia height"),
+                POSITIVE,
+            )
+            .range(7.25, 0.1, 120.0);
+        fields
+            .add(
+                wide_str!("Fascia"),
+                c"soffit",
+                wide_str!("Soffit style"),
+                CHOICE,
+            )
+            .options(c"boxed=Boxed|sloped=Sloped");
+        fields
+            .add(
+                wide_str!("Fascia"),
+                c"roofCut",
+                wide_str!("Rafter cut"),
+                CHOICE,
+            )
+            .options(c"plumb=Plumb|square=Square");
+        fields.add(
+            wide_str!("Fascia"),
+            c"roofFlushEave",
+            wide_str!("Flush eave"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Fascia"),
+                c"gutters",
+                wide_str!("Gutters"),
+                CHECK_BOX,
+            )
+            .initial(1.0);
+        fields
+            .add(
+                wide_str!("Fascia"),
+                c"roofGutterStyle",
+                wide_str!("Gutter style"),
+                CHOICE,
+            )
+            .options(c"k=K style|half-round=Half round");
+        fields
+            .add(
+                wide_str!("Details"),
+                c"roofRidgeCaps",
+                wide_str!("Ridge caps"),
+                CHECK_BOX,
+            )
+            .initial(1.0);
+        fields.add(
+            wide_str!("Details"),
+            c"roofRafterTails",
+            wide_str!("Exposed rafter tails"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Details"),
+                c"roofRafterTailLength",
+                wide_str!("Tail length"),
+                DISTANCE,
+            )
+            .range(8.0, 0.0, 120.0);
+        fields.add(
+            wide_str!("Details"),
+            c"roofFrieze",
+            wide_str!("Frieze board"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Details"),
+                c"roofFriezeHeight",
+                wide_str!("Frieze height"),
+                POSITIVE,
+            )
+            .range(7.25, 0.1, 120.0);
+        fields.add(
+            wide_str!("Details"),
+            c"roofShadowBoards",
+            wide_str!("Shadow boards"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Details"),
+                c"roofShadowBoardHeight",
+                wide_str!("Shadow board height"),
+                POSITIVE,
+            )
+            .range(3.5, 0.1, 120.0);
+        fields
+            .add(
+                wide_str!("Details"),
+                c"_tailInfo",
+                wide_str!("Rafter tails"),
+                READ_FIELD,
+            )
+            .options(c"");
+        fields
+            .add(
+                wide_str!("Materials"),
+                c"roofMaterial",
+                wide_str!("Roof surface"),
+                CHOICE,
+            )
+            .options(c"roof-shingle-charcoal")
+            .shared_items(&materials);
+        fields
+            .add(
+                wide_str!("Materials"),
+                c"roofLowSlopeMaterial",
+                wide_str!("Low-slope surface"),
+                CHOICE,
+            )
+            .options(c"roof-membrane-white")
+            .shared_items(&materials);
+        fields
+            .add(
+                wide_str!("Materials"),
+                c"roofFasciaMaterial",
+                wide_str!("Fascia"),
+                CHOICE,
+            )
+            .options(c"trim-white")
+            .shared_items(&materials);
+        fields
+            .add(
+                wide_str!("Materials"),
+                c"roofSoffitMaterial",
+                wide_str!("Soffit"),
+                CHOICE,
+            )
+            .options(c"trim-white")
+            .shared_items(&materials);
+        fields
+            .add(
+                wide_str!("Materials"),
+                c"roofGutterMaterial",
+                wide_str!("Gutter"),
+                CHOICE,
+            )
+            .options(c"trim-white")
+            .shared_items(&materials);
+        fields
+            .add(
+                wide_str!("Materials"),
+                c"roofCeilingMaterial",
+                wide_str!("Ceiling and shafts"),
+                CHOICE,
+            )
+            .options(c"paint-ceiling")
+            .shared_items(&materials);
+        fields
+            .add(
+                wide_str!("Supply"),
+                c"roofSupply.edgeFlashing",
+                wide_str!("Edge flashing"),
+                CHECK_BOX,
+            )
+            .initial(1.0);
+        fields.add(
+            wide_str!("Supply"),
+            c"roofSupply.ridgeVent",
+            wide_str!("Ridge ventilation"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Supply"),
+                c"roofSupply.dripEdgeEave",
+                wide_str!("Eave drip edge"),
+                CHECK_BOX,
+            )
+            .initial(1.0);
+        fields
+            .add(
+                wide_str!("Supply"),
+                c"roofSupply.dripEdgeGable",
+                wide_str!("Gable drip edge"),
+                CHECK_BOX,
+            )
+            .initial(1.0);
+        fields
+            .add(
+                wide_str!("Supply"),
+                c"roofSupply.valleyFlashing",
+                wide_str!("Valley flashing"),
+                CHECK_BOX,
+            )
+            .initial(1.0);
+        fields
+    }
+
+    fn keep_default_pitch(&self, mut settings: PlanEdit<'_>) {
+        if settings.view().is(c"style", c"flat") {
+            settings.set_number(c"roofPitch", self.settings.view().number(c"roofPitch", 6.0));
+        }
+    }
+
+    fn update(&self, ui: InspectorUpdate) {
+        let Some(next) = ui.draft(self.settings.view()) else {
+            return;
+        };
+        let s = next.view();
+        let truss = s.is(c"roofFraming", c"trusses");
+        let boxed = !s.is(c"soffit", c"sloped");
+        for (name, enabled) in [
+            (c"roofHeelHeight", truss),
+            (c"roofRaiseOffPlate", !truss),
+            (c"roofFlushEave", boxed),
+            (c"roofGutterStyle", s.option(c"gutters", true)),
+            (c"roofRafterTailLength", s.flag(c"roofRafterTails")),
+            (c"roofFriezeHeight", s.flag(c"roofFrieze")),
+            (c"roofShadowBoardHeight", s.flag(c"roofShadowBoards")),
+        ] {
+            ui.enable(name, enabled);
+        }
+        let depth = square_depth(s, s.number(c"roofPitch", 6.0));
+        let length = CString::new(self.units.text(depth).as_bytes()).unwrap_or_default();
+        ui.readout(c"_verticalDepth", &length);
+        ui.readout(
+            c"_tailInfo",
+            if boxed {
+                c"Choose sloped soffits to show exposed rafter tails."
+            } else {
+                c"Tails extend under the open eaves."
+            },
+        );
+    }
+
+    // Hold the rendered example separately from the cache. A second
+    // paint may replace the cache without freeing an in-flight diagram.
+    fn example(&self, library: PlanRef<'_>, options: PlanRef<'_>) -> Option<Rc<RoofExample>> {
+        let stamp = options.stamp(0);
+        if let Some(example) = self
+            .preview
+            .borrow()
+            .as_ref()
+            .filter(|example| example.stamp == stamp)
+        {
+            return Some(example.clone());
+        }
+        let mut work = self.source.view().duplicate()?;
+        let mut settings = options.duplicate()?;
+        apply_roof_height_rule(settings.edit());
+        self.keep_default_pitch(settings.edit());
+        work.edit().replace(c"settings", settings);
+        let style = if options.flag(c"_build") {
+            options.text(c"style")
+        } else {
+            c"keep"
+        };
+        let result = rebuild_planes(library, work.edit(), style);
+        let valid = result.built && refresh_roof_openings(work.edit());
+        let example = Rc::new(RoofExample {
+            stamp,
+            work,
+            fallback: result.fallback,
+            valid,
+        });
+        self.preview.replace(Some(example.clone()));
+        Some(example)
+    }
+
+    fn finish(&self, mut draft: json::Owned) -> BuildSettings {
+        let style = draft.view().text(c"style").to_owned();
+        let build = draft.view().flag(c"_build");
+        self.keep_default_pitch(draft.edit());
+        draft.edit().unset(c"style");
+        draft.edit().unset(c"_build");
+        apply_roof_height_rule(draft.edit());
+        BuildSettings {
+            draft,
+            style,
+            build,
         }
     }
 }
 
-unsafe extern "C" fn roof_field_state(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    let e: *mut BuildRoof = context as *mut BuildRoof;
-    let s: *mut Json = copy(settings(plan()));
-    merge_fields(s, changes);
-    let truss: bool = is(
-        s,
-        c"roofFraming".as_ptr().cast_mut(),
-        c"trusses".as_ptr().cast_mut(),
-    );
-    let boxed: bool = !is(
-        s,
-        c"soffit".as_ptr().cast_mut(),
-        c"sloped".as_ptr().cast_mut(),
-    );
-    enable_inspector_field(h, c"roofHeelHeight".as_ptr().cast_mut(), truss);
-    enable_inspector_field(h, c"roofRaiseOffPlate".as_ptr().cast_mut(), !truss);
-    enable_inspector_field(h, c"roofFlushEave".as_ptr().cast_mut(), boxed);
-    enable_inspector_field(
-        h,
-        c"roofGutterStyle".as_ptr().cast_mut(),
-        option(s, c"gutters".as_ptr().cast_mut(), true),
-    );
-    enable_inspector_field(
-        h,
-        c"roofRafterTailLength".as_ptr().cast_mut(),
-        flag(s, c"roofRafterTails".as_ptr().cast_mut()),
-    );
-    enable_inspector_field(
-        h,
-        c"roofFriezeHeight".as_ptr().cast_mut(),
-        flag(s, c"roofFrieze".as_ptr().cast_mut()),
-    );
-    enable_inspector_field(
-        h,
-        c"roofShadowBoardHeight".as_ptr().cast_mut(),
-        flag(s, c"roofShadowBoards".as_ptr().cast_mut()),
-    );
-    plan_length(
-        &raw mut (*e).depth as *mut i8,
-        square_depth(
-            PlanRef::from_raw(s),
-            number(s, c"roofPitch".as_ptr().cast_mut(), 6.0f64),
-        ),
-        plan(),
-    );
-    refresh_inspector_field(h, c"_verticalDepth".as_ptr().cast_mut());
-    strcpy(
-        &raw mut (*e).note as *mut i8,
-        if (boxed as i32) != 0 {
-            c"Choose sloped soffits to show exposed rafter tails."
-                .as_ptr()
-                .cast_mut()
-        } else {
-            c"Tails extend under the open eaves.".as_ptr().cast_mut()
-        },
-    );
-    refresh_inspector_field(h, c"_tailInfo".as_ptr().cast_mut());
-    drop(s);
+struct BuildSettings {
+    draft: json::Owned,
+    style: CString,
+    build: bool,
 }
 
-unsafe fn apply_roof_height_rule(s: *mut Json) {
-    if !get(s, c"_eaveRule".as_ptr().cast_mut()).is_null() {
-        setbool(
-            s,
-            c"roofSameEaves".as_ptr().cast_mut(),
-            is(
-                s,
-                c"_eaveRule".as_ptr().cast_mut(),
-                c"eaves".as_ptr().cast_mut(),
-            ),
-        );
-        setbool(
-            s,
-            c"roofSameHeight".as_ptr().cast_mut(),
-            is(
-                s,
-                c"_eaveRule".as_ptr().cast_mut(),
-                c"walls".as_ptr().cast_mut(),
-            ),
-        );
-        unset(s, c"_eaveRule".as_ptr().cast_mut());
+impl BuildSettings {
+    fn discards_planes(&self, planes: PlanRef<'_>) -> bool {
+        let settings = self.draft.view();
+        (self.build || settings.flag(c"autoRoof"))
+            && planes
+                .children()
+                .any(|plane| !plane.flag(c"auto") && !retained(settings, plane))
+    }
+}
+
+unsafe extern "C" fn roof_field_state(h: *mut c_void, changes: *mut Json, token: *mut c_void) {
+    let Some(state) = InspectorContext::<BuildRoof>::lookup(token) else {
+        return;
+    };
+    if let Some(ui) = InspectorUpdate::for_edit(h, changes, token) {
+        state.update(ui);
+    }
+}
+
+impl RoofExample {
+    fn caption(&self, options: PlanRef<'_>) -> &'static [u16] {
+        let build = options.flag(c"_build");
+        let keep = options.is(c"style", c"keep");
+        if self.fallback {
+            wide_str!("Some sections need a regular hip roof.")
+        } else if !build && !keep {
+            wide_str!("Check Build roof planes now to apply this style.")
+        } else if !build && !options.flag(c"autoRoof") {
+            wide_str!("Preview only. Check Build roof planes now to build.")
+        } else if keep {
+            wide_str!("Using exterior wall settings.")
+        } else {
+            wide_str!("The style will update exterior wall settings.")
+        }
+    }
+
+    fn summary(&self, floor: i32) -> (PlanRef<'_>, Vec<u16>) {
+        let drawing = self.work.view();
+        let levels = drawing.field(c"levels");
+        let active = levels.at(floor).id();
+        let mut level = PlanRef::empty();
+        let (mut generated, mut kept) = (0usize, 0usize);
+        for plane in drawing
+            .field(c"roofPlanes")
+            .children()
+            .filter(|p| !p.has(c"dormerId"))
+        {
+            if plane.flag(c"auto") {
+                generated += 1;
+            } else {
+                kept += 1;
+            }
+            if level.is_null() || plane.is(c"levelId", active) {
+                level = levels.find_id(plane.text(c"levelId"));
+            }
+        }
+        let mut name = [0; 160];
+        write_wide(&mut name, level.text(c"name"));
+        let mut title = wide_content(&name).to_vec();
+        title.extend(format!("\n{generated} automatic, {kept} retained").encode_utf16());
+        (level, title)
+    }
+
+    fn paint(&self, dc: &mut SavedDc, mut bounds: tagRECT, floor: i32, caption: &[u16]) {
+        dc.fill(bounds, ui_colors().field);
+        dc.transparent();
+        let ink = ui_colors().text;
+        bounds.left = bounds.left.saturating_add(6);
+        bounds.top = bounds.top.saturating_add(6);
+        bounds.bottom = bounds.bottom.saturating_sub(6);
+        bounds.right = bounds.right.saturating_sub(6);
+        let (level, title) = self.summary(floor);
+        if !self.valid || level.is_null() {
+            let message: &[u16] = if self.valid {
+                wide_str!("Close the exterior walls around a room to build a roof.")
+            } else {
+                wide_str!("These settings cannot generate a roof on this plan.")
+            };
+            dc.wrapped_heading(bounds, ink, message);
+            return;
+        }
+        let Some(top) = dc.wrapped_heading(bounds, ink, &title) else {
+            return;
+        };
+        bounds.top = top.saturating_add(4);
+        let Some(bottom) = dc.wrapped_footer(bounds, 0, ink, caption) else {
+            return;
+        };
+        bounds.bottom = bottom.saturating_sub(4);
+        paint_roof_sample(dc, bounds, self.work.view(), level.id());
     }
 }
 
 unsafe extern "C" fn roof_example(
     dc: *mut c_void,
-    mut r: tagRECT,
+    r: tagRECT,
     options: *mut Json,
-    context: *mut c_void,
+    token: *mut c_void,
 ) {
-    let e: *mut BuildRoof = context as *mut BuildRoof;
-    let build: bool = flag(options, c"_build".as_ptr().cast_mut());
-    let style = if build {
-        PlanRef::from_raw(options).text(c"style")
-    } else {
-        c"keep"
+    let Some(state) = InspectorContext::<BuildRoof>::lookup(token) else {
+        return;
     };
-    let stamp: u64 = json_stamp(0u64, options);
-    if (*e).draft.is_null() || stamp != (*e).stamp {
-        (*e).stamp = stamp;
-        drop((*e).draft);
-        let work: *mut Json = {
-            let value = node(OBJECT);
-            (*e).draft = value;
-            value
-        };
-        let sets: [*mut i8; 9] = [
-            c"walls".as_ptr().cast_mut(),
-            c"wallTypes".as_ptr().cast_mut(),
-            c"roomTags".as_ptr().cast_mut(),
-            c"roomTypes".as_ptr().cast_mut(),
-            c"gableLines".as_ptr().cast_mut(),
-            c"roofPlanes".as_ptr().cast_mut(),
-            c"levels".as_ptr().cast_mut(),
-            c"skylights".as_ptr().cast_mut(),
-            c"dormers".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    let items: *mut Json = get(plan(), sets[i as usize]);
-                    if !items.is_null() {
-                        put(work, sets[i as usize], copy(items));
-                    }
-                }
-                i += 1;
-            }
-        }
-        let s: *mut Json = put(work, c"settings".as_ptr().cast_mut(), copy(options));
-        apply_roof_height_rule(s);
-        if is(s, c"style".as_ptr().cast_mut(), c"flat".as_ptr().cast_mut()) {
-            setnum(
-                s,
-                c"roofPitch".as_ptr().cast_mut(),
-                number(settings(plan()), c"roofPitch".as_ptr().cast_mut(), 6.0f64),
-            );
-        }
-        let result = rebuild_planes(
+    // SAFETY: the inspector lends this options tree for the callback.
+    // Finish reading it and the resource bank before any GDI work.
+    let (library, options) = unsafe {
+        (
             PlanRef::from_raw(scene_library().data),
-            PlanEdit::from_raw(work),
-            style,
-        );
-        (*e).fallback = result.fallback;
-        (*e).valid = result.built && refresh_roof_openings(PlanEdit::from_raw(work));
+            PlanRef::from_raw(options),
+        )
+    };
+    let Some(sample) = state.example(library, options) else {
+        return;
+    };
+    let caption = sample.caption(options);
+    // SAFETY: this is the inspector's drawing DC for this paint.
+    if let Some(mut canvas) = unsafe { SavedDc::save(dc) } {
+        sample.paint(&mut canvas, r, state.floor, caption);
     }
-    let save: i32 = SaveDC(dc);
-    theme_fill(dc, &raw mut r, ui_colors().field);
-    SetBkMode(dc, 1);
-    SetTextColor(dc, ui_colors().text);
-    let p: *mut Json = (*e).draft;
-    let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
-    let mut level: *mut Json = null_mut::<Json>();
-    let mut generated: i32 = 0;
-    let mut kept: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(planes) {
-            {
-                let o: *mut Json = at(planes, i);
-                if !get(o, c"dormerId".as_ptr().cast_mut()).is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if flag(o, c"auto".as_ptr().cast_mut()) {
-                    generated += 1;
-                } else {
-                    kept += 1;
-                }
-                if level.is_null()
-                    || (is(o, c"levelId".as_ptr().cast_mut(), level_id()) as i32) != 0
-                {
-                    level = find_id(
-                        get(p, c"levels".as_ptr().cast_mut()),
-                        text(o, c"levelId".as_ptr().cast_mut()),
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    InflateRect(&raw mut r, -6i32, -6i32);
-    if !(*e).valid || level.is_null() {
-        DrawTextW(
-            dc,
-            if ((*e).valid as i32) != 0 {
-                wide_ptr!("Close the exterior walls around a room to build a roof.")
-            } else {
-                wide_ptr!("These settings cannot generate a roof on this plan.")
-            },
-            -1i32,
-            &raw mut r,
-            ((1 | 16) | 2048) as u32,
-        );
-    } else {
-        let mut name: [u16; 160] = [0; 160];
-        let mut title: [u16; 256] = [0; 256];
-        write_wide(&mut name, PlanRef::from_raw(level).text(c"name"));
-        swprintf(
-            &raw mut title as *mut u16,
-            (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%ls\n%d automatic, %d retained"),
-            &raw mut name as *mut u16,
-            generated,
-            kept,
-        );
-        let mut top: tagRECT = r;
-        let lines: i32 = DrawTextW(
-            dc,
-            &raw mut title as *mut u16,
-            -1i32,
-            &raw mut top,
-            (((1 | 16) | 2048) | 1024) as u32,
-        );
-        top = r;
-        top.bottom = top.top + lines;
-        DrawTextW(
-            dc,
-            &raw mut title as *mut u16,
-            -1i32,
-            &raw mut top,
-            ((1 | 16) | 2048) as u32,
-        );
-        r.top = top.bottom + 4;
-        let hint: *mut u16 = if ((*e).fallback as i32) != 0 {
-            wide_ptr!("Some sections need a regular hip roof.")
-        } else {
-            (if !build
-                && !is(
-                    options,
-                    c"style".as_ptr().cast_mut(),
-                    c"keep".as_ptr().cast_mut(),
-                )
-            {
-                wide_ptr!("Check Build roof planes now to apply this style.")
-            } else {
-                (if !build && !flag(options, c"autoRoof".as_ptr().cast_mut()) {
-                    wide_ptr!("Preview only. Check Build roof planes now to build.")
-                } else {
-                    (if (is(
-                        options,
-                        c"style".as_ptr().cast_mut(),
-                        c"keep".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    {
-                        wide_ptr!("Using exterior wall settings.")
-                    } else {
-                        wide_ptr!("The style will update exterior wall settings.")
-                    })
-                })
-            })
-        };
-        let mut note: tagRECT = r;
-        let height: i32 = DrawTextW(
-            dc,
-            hint,
-            -1i32,
-            &raw mut note,
-            (((1 | 16) | 2048) | 1024) as u32,
-        );
-        note = r;
-        note.top = note.bottom - height;
-        DrawTextW(dc, hint, -1i32, &raw mut note, ((1 | 16) | 2048) as u32);
-        r.bottom = note.top - 4;
-        draw_roof_example(dc, r, p, id(level));
-    }
-    RestoreDC(dc, save);
 }
 
 unsafe fn build_options() {
-    let s: *mut Json = settings(plan());
-    let temp: *mut Json = copy(s);
-    let m: *mut Json = finish_choices(null_mut::<i8>(), null_mut::<i8>());
-    let mut e: BuildRoof = BuildRoof::default();
-    let mut f: [Setting; 44] = [Setting { page: wide_ptr!("Roof"), path: c"_build".as_ptr().cast_mut(), label: wide_ptr!("Build roof planes now"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"autoRoof".as_ptr().cast_mut(), label: wide_ptr!("Auto rebuild roofs"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"style".as_ptr().cast_mut(), label: wide_ptr!("Roof style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"keep=Use wall settings|hip=Hip|gable=Gable|dutch=Dutch gable|shed=Shed|gambrel=Gambrel|mansard=Mansard|saltbox=Saltbox|flat=Flat".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofPitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: 6.0f64, min: 0.0f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofPitchDegrees".as_ptr().cast_mut(), label: wide_ptr!("Pitch in degrees"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"eaveOverhang".as_ptr().cast_mut(), label: wide_ptr!("Eave overhang"), type_: DISTANCE, initial: 18.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"gableOverhang".as_ptr().cast_mut(), label: wide_ptr!("Gable overhang"), type_: DISTANCE, initial: 12.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofRetainManual".as_ptr().cast_mut(), label: wide_ptr!("Retain drawn planes"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofRetainEdited".as_ptr().cast_mut(), label: wide_ptr!("Retain edited planes"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof height"), path: c"roofIgnoreTopFloor".as_ptr().cast_mut(), label: wide_ptr!("Ignore top floor"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof height"), path: c"roofMinAlcove".as_ptr().cast_mut(), label: wide_ptr!("Minimum alcove size"), type_: DISTANCE, initial: 24.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof height"), path: c"_eaveRule".as_ptr().cast_mut(), label: wide_ptr!("Match heights at"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"walls=Exterior walls|eaves=Eaves".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"roofThickness".as_ptr().cast_mut(), label: wide_ptr!("Assembly thickness"), type_: POSITIVE, initial: 8.75f64, min: 0.1f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"roofFraming".as_ptr().cast_mut(), label: wide_ptr!("Framing"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"rafters=Rafters|trusses=Trusses".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"rafterDepth".as_ptr().cast_mut(), label: wide_ptr!("Rafter depth"), type_: POSITIVE, initial: 7.25f64, min: 0.1f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"roofRaiseOffPlate".as_ptr().cast_mut(), label: wide_ptr!("Raise off plate"), type_: DISTANCE, initial: 0.0f64, min:   -120i32  as f64 , max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"roofHeelHeight".as_ptr().cast_mut(), label: wide_ptr!("Truss heel height"), type_: DISTANCE, initial: 0.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"roofRaiseLower".as_ptr().cast_mut(), label: wide_ptr!("Raise or lower all"), type_: DISTANCE, initial: 0.0f64, min:   -1200i32  as f64 , max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_verticalDepth".as_ptr().cast_mut(), label: wide_ptr!("Vertical structure depth"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut  e .depth  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Fascia"), path: c"fasciaHeight".as_ptr().cast_mut(), label: wide_ptr!("Fascia height"), type_: POSITIVE, initial: 7.25f64, min: 0.1f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Fascia"), path: c"soffit".as_ptr().cast_mut(), label: wide_ptr!("Soffit style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"boxed=Boxed|sloped=Sloped".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Fascia"), path: c"roofCut".as_ptr().cast_mut(), label: wide_ptr!("Rafter cut"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"plumb=Plumb|square=Square".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Fascia"), path: c"roofFlushEave".as_ptr().cast_mut(), label: wide_ptr!("Flush eave"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Fascia"), path: c"gutters".as_ptr().cast_mut(), label: wide_ptr!("Gutters"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Fascia"), path: c"roofGutterStyle".as_ptr().cast_mut(), label: wide_ptr!("Gutter style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"k=K style|half-round=Half round".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Details"), path: c"roofRidgeCaps".as_ptr().cast_mut(), label: wide_ptr!("Ridge caps"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Details"), path: c"roofRafterTails".as_ptr().cast_mut(), label: wide_ptr!("Exposed rafter tails"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Details"), path: c"roofRafterTailLength".as_ptr().cast_mut(), label: wide_ptr!("Tail length"), type_: DISTANCE, initial: 8.0f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Details"), path: c"roofFrieze".as_ptr().cast_mut(), label: wide_ptr!("Frieze board"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Details"), path: c"roofFriezeHeight".as_ptr().cast_mut(), label: wide_ptr!("Frieze height"), type_: POSITIVE, initial: 7.25f64, min: 0.1f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Details"), path: c"roofShadowBoards".as_ptr().cast_mut(), label: wide_ptr!("Shadow boards"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Details"), path: c"roofShadowBoardHeight".as_ptr().cast_mut(), label: wide_ptr!("Shadow board height"), type_: POSITIVE, initial: 3.5f64, min: 0.1f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Details"), path: c"_tailInfo".as_ptr().cast_mut(), label: wide_ptr!("Rafter tails"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut  e .note  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"roofMaterial".as_ptr().cast_mut(), label: wide_ptr!("Roof surface"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"roof-shingle-charcoal".as_ptr().cast_mut(), items: m }, Setting { page: wide_ptr!("Materials"), path: c"roofLowSlopeMaterial".as_ptr().cast_mut(), label: wide_ptr!("Low-slope surface"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"roof-membrane-white".as_ptr().cast_mut(), items: m }, Setting { page: wide_ptr!("Materials"), path: c"roofFasciaMaterial".as_ptr().cast_mut(), label: wide_ptr!("Fascia"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"trim-white".as_ptr().cast_mut(), items: m }, Setting { page: wide_ptr!("Materials"), path: c"roofSoffitMaterial".as_ptr().cast_mut(), label: wide_ptr!("Soffit"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"trim-white".as_ptr().cast_mut(), items: m }, Setting { page: wide_ptr!("Materials"), path: c"roofGutterMaterial".as_ptr().cast_mut(), label: wide_ptr!("Gutter"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"trim-white".as_ptr().cast_mut(), items: m }, Setting { page: wide_ptr!("Materials"), path: c"roofCeilingMaterial".as_ptr().cast_mut(), label: wide_ptr!("Ceiling and shafts"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"paint-ceiling".as_ptr().cast_mut(), items: m }, Setting { page: wide_ptr!("Supply"), path: c"roofSupply.edgeFlashing".as_ptr().cast_mut(), label: wide_ptr!("Edge flashing"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Supply"), path: c"roofSupply.ridgeVent".as_ptr().cast_mut(), label: wide_ptr!("Ridge ventilation"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Supply"), path: c"roofSupply.dripEdgeEave".as_ptr().cast_mut(), label: wide_ptr!("Eave drip edge"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Supply"), path: c"roofSupply.dripEdgeGable".as_ptr().cast_mut(), label: wide_ptr!("Gable drip edge"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Supply"), path: c"roofSupply.valleyFlashing".as_ptr().cast_mut(), label: wide_ptr!("Valley flashing"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }];
-    setstr(
-        temp,
-        c"style".as_ptr().cast_mut(),
-        c"keep".as_ptr().cast_mut(),
-    );
-    setstr(
-        temp,
-        c"_eaveRule".as_ptr().cast_mut(),
-        if (flag(temp, c"roofSameEaves".as_ptr().cast_mut()) as i32) != 0
-            || !option(temp, c"roofSameHeight".as_ptr().cast_mut(), true)
-        {
-            c"eaves".as_ptr().cast_mut()
-        } else {
-            c"walls".as_ptr().cast_mut()
-        },
-    );
-    let mut ui: Inspector = Inspector { title: wide_ptr!("Build Roof"), target: temp, fields:   &raw mut f  as *mut Setting , count: ((size_of::<[Setting; 44]>() / size_of::<Setting>()) as i32), diagram:  Some(roof_example), context:   &raw mut e  as *mut c_void , on_edit:  Some(roof_field_state), help: wide_ptr!("Build roof planes over a closed exterior wall outline. Choose a roof style here, then use the Roof panel of individual walls to set gables and pitches. Turn on automatic rebuilding to follow wall edits. Use the retain options to keep manual or edited roof planes."), ..Default::default() };
-    if inspect_settings(&raw mut ui) {
-        let mut style: [i8; 48] = [0; 48];
-        snprintf(
-            &raw mut style as *mut i8,
-            size_of::<[i8; 48]>(),
-            c"%s".as_ptr().cast_mut(),
-            text(temp, c"style".as_ptr().cast_mut()),
-        );
-        unset(temp, c"style".as_ptr().cast_mut());
-        let build: bool = flag(temp, c"_build".as_ptr().cast_mut());
-        if strcmp(&raw mut style as *mut i8, c"flat".as_ptr().cast_mut()) == 0 {
-            setnum(
-                temp,
-                c"roofPitch".as_ptr().cast_mut(),
-                number(s, c"roofPitch".as_ptr().cast_mut(), 6.0f64),
-            );
-        }
-        unset(temp, c"_build".as_ptr().cast_mut());
-        let mut discard: bool = false;
-        let planes: *mut Json = get(plan(), c"roofPlanes".as_ptr().cast_mut());
-        if (build as i32) != 0 || (flag(temp, c"autoRoof".as_ptr().cast_mut()) as i32) != 0 {
-            {
-                let mut i: i32 = 0;
-                while i < count(planes) {
-                    {
-                        let plane: *mut Json = at(planes, i);
-                        if !flag(plane, c"auto".as_ptr().cast_mut())
-                            && !retained(PlanRef::from_raw(temp), PlanRef::from_raw(plane))
-                        {
-                            discard = true;
-                        }
-                    }
-                    i += 1;
-                }
-            }
-        }
-        if !discard
-            || native_prompt(
-                app().main.get(),
-                wide_ptr!(
-                    "Rebuilding will discard the unchecked categories of roof planes. Continue?"
-                ),
-                wide_ptr!("Build Roof"),
-                ((4 | 48) | 256) as u32,
-            ) == 6
-        {
-            apply_roof_height_rule(temp);
-            merge_fields(s, temp);
-            if build {
-                generate_now(fixed_cstr(&style));
-            } else {
-                changed(true);
-            }
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
+    };
+    // SAFETY: the UI thread lends its current plan and catalogs only
+    // while building private copies. Nothing aliases the dialog target.
+    let (drawing, library, catalog) = unsafe {
+        (
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().catalog.get()),
+        )
+    };
+    let Some(state) = BuildRoof::capture(drawing, app().level.get()).map(Rc::new) else {
+        return;
+    };
+    let Some(mut draft) = state.initialize() else {
+        return;
+    };
+    let materials = InspectorChoices::new(material_choices(library, catalog, drawing));
+    let mut fields = BuildRoof::fields(materials);
+    let Some(callback) = InspectorContext::register(state.clone()) else {
+        return;
+    };
+    let options=Inspector{
+        context:callback.token(),diagram:Some(roof_example),on_edit:Some(roof_field_state),
+        help:wide_ptr!("Build roof planes over a closed exterior wall outline. Choose a roof style here, then use the Roof panel of individual walls to set gables and pitches. Turn on automatic rebuilding to follow wall edits. Use the retain options to keep manual or edited roof planes."),..Default::default()
+    };
+    // SAFETY: the callback registration and all fields outlive this dialog.
+    if !unsafe { fields.edit_using(wide_str!("Build Roof"), &mut draft, options) }
+        || !unsafe { mark.current() }
+    {
+        return;
+    }
+    let result = state.finish(draft);
+    if result.discards_planes(state.source.view().field(c"roofPlanes")) {
+        let answer =
+            unsafe {
+                native_prompt(app().main.get(),
+            wide_ptr!("Rebuilding will discard the unchecked categories of roof planes. Continue?"),
+            wide_ptr!("Build Roof"),4|48|256)
+            };
+        if answer != 6 || !unsafe { mark.current() } {
+            return;
         }
     }
-    drop(e.draft);
-    release_finish_choices(m);
-    drop(temp);
+    // SAFETY: reacquire the settings only after both modal callbacks,
+    // and release the exclusive borrow before generating or notifying.
+    unsafe { PlanEdit::from_raw(plan()) }
+        .field(c"settings")
+        .merge(result.draft);
+    if result.build {
+        unsafe { generate_now(&result.style) }
+    } else {
+        unsafe { changed(true) }
+    }
 }
 
 // Project the outline onto the eave side of the baseline. Integrate the
@@ -6673,6 +6967,33 @@ pub unsafe extern "C" fn roof_covered(p: *mut Json, index: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_the_roof_preview_keeps_previous_geometry_and_default_pitch_alive() {
+        let state = {
+            let drawing=json::Owned::from_bytes(br#"{"settings":{"roofPitch":8,"roofSameHeight":false},"walls":[],"levels":[{"id":"L1","name":"Storey"}],"roofPlanes":[]}"#).unwrap();
+            BuildRoof::capture(drawing.view(), 0).unwrap()
+        };
+        let mut options = state.initialize().unwrap();
+        assert!(options.view().is(c"_eaveRule", c"eaves"));
+        let first = state.example(PlanRef::empty(), options.view()).unwrap();
+        let duplicate = state.example(PlanRef::empty(), options.view()).unwrap();
+        assert!(Rc::ptr_eq(&first, &duplicate));
+        options.edit().set_number(c"roofPitch", 12.);
+        let second = state.example(PlanRef::empty(), options.view()).unwrap();
+        assert!(!Rc::ptr_eq(&first, &second));
+        assert_eq!(first.work.view().settings().num(c"roofPitch"), 8.);
+        assert_eq!(second.work.view().settings().num(c"roofPitch"), 12.);
+        options.edit().set_text(c"style", c"flat");
+        options.edit().set_flag(c"_build", true);
+        let result = state.finish(options);
+        let settings = result.draft.view();
+        assert_eq!(settings.num(c"roofPitch"), 8.);
+        assert!(
+            result.build && settings.flag(c"roofSameEaves") && !settings.flag(c"roofSameHeight")
+        );
+        assert!(!settings.has(c"_build") && !settings.has(c"_eaveRule") && !settings.has(c"style"));
+    }
 
     #[test]
     fn manual_roof_and_opening_previews_keep_dimensions_after_the_drawing_is_gone() {

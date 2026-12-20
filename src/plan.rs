@@ -4083,13 +4083,26 @@ pub unsafe extern "C" fn draw_roof_example(
     if level.is_null() || dc.is_null() || !on_editor_thread() {
         return;
     }
-    // SAFETY: all data needed after viewport setup is copied from the plan.
-    let (walls, bounds, planes) = unsafe {
-        let plan = PlanRef::from_raw(p);
-        let level = std::ffi::CStr::from_ptr(level);
-        let (bounds, planes) = example_planes(plan, level);
-        (example_walls(plan, level), bounds, planes)
+
+    // SAFETY: the caller lends the plan, DC and terminated level ID.
+    let Some(mut state) = (unsafe { SavedDc::save(dc) }) else {
+        return;
     };
+    unsafe {
+        paint_roof_sample(
+            &mut state,
+            r,
+            PlanRef::from_raw(p),
+            std::ffi::CStr::from_ptr(level),
+        )
+    };
+}
+
+pub(crate) fn paint_roof_sample(state: &mut SavedDc, r: tagRECT, plan: PlanRef<'_>, level: &CStr) {
+    let (bounds, planes) = example_planes(plan, level);
+    let walls = example_walls(plan, level);
+    let dc = state.dc();
+    // SAFETY: the saved DC stays alive until the viewport is restored.
     let Some(_viewport) = (unsafe { PlanExample::begin(dc, r, bounds) }) else {
         return;
     };
