@@ -8956,6 +8956,9 @@ static int import_solid_test(HWND h) {
     CHECK(!IsWindowEnabled(GetDlgItem(h, 301)));
     return IDOK;
 }
+static void change_during_catalog_removal(void) {
+    setstr(at(get(app.catalog, "customMaterials"), 0), "duringPrompt", "keep");
+}
 static int change_during_catalog_folder(HWND h) {
     inspector_page(h, L"Materials");
     inspector_change(h, 0, L"Old folder");
@@ -9013,6 +9016,13 @@ static void texture_commands(const wchar_t *dir) {
     m = at(get(plan(), "customMaterials"), 0);
     paint_activate(m);
     uint64_t painted = json_stamp(0, plan());
+    Json *first_finish = at(get(app.catalog, "customMaterials"), 0);
+    before_prompt_answer = change_during_catalog_removal;
+    expect_prompt(L"Delete Material", L"Delete this material", IDYES);
+    catalog_item_action(id(first_finish), true);
+    CHECK(!before_prompt_answer && count(get(app.catalog, "customMaterials")) == 1);
+    CHECK(first_finish == at(get(app.catalog, "customMaterials"), 0) && is(first_finish, "duringPrompt", "keep"));
+    unset(first_finish, "duringPrompt");
     expect_inspector(L"Add to User Catalog", change_during_catalog_folder);
     command(MAT_KEEP);
     CHECK(is(app.catalog, "duringFolder", "independent catalog change"));

@@ -4094,23 +4094,8 @@ unsafe fn finish_rows(data: &mut json::Owned, user: bool) -> Vec<FinishRow> {
         .collect()
 }
 
-unsafe fn managed_finish(data: &mut json::Owned, user: bool, name: &CStr) -> *mut Json {
-    if user {
-        find_id(
-            get(data.as_mut_ptr(), c"customMaterials".as_ptr().cast_mut()),
-            name.as_ptr().cast_mut(),
-        )
-    } else {
-        material_def(scene_library(), data.as_mut_ptr(), name.as_ptr().cast_mut())
-    }
-}
-
 fn finish_tags(rows: &[FinishRow], column: i32, descending: bool) -> Vec<i64> {
     list_tags(rows, descending, |a, b| a.compare(b, column))
-}
-
-unsafe fn row_item(rows: &[FinishRow], list: *mut c_void, index: i32) -> Option<&FinishRow> {
-    rows.get(unsafe { list_row_number(list, index, rows.len()) }?)
 }
 
 fn material_search(name: &[u16], words: &[u16]) -> bool {
@@ -4120,158 +4105,168 @@ fn material_search(name: &[u16], words: &[u16]) -> bool {
         .all(|word| SearchLocale::User.contains(name, word))
 }
 
-unsafe fn selected_finishes(list: *mut c_void, rows: &[FinishRow]) -> Vec<usize> {
-    let mut selected = Vec::new();
-    let mut previous = -1i32;
-    for _ in 0..rows.len() {
-        let next = SendMessageW(list, 4096 + 12, previous as u64, 2) as i32;
-        if next <= previous {
-            break;
-        }
-        if let Some(index) = list_row_number(list, next, rows.len()) {
-            selected.push(index);
-        }
-        previous = next;
-    }
-    selected
+fn selected_finishes(list: ReportList<'_>, rows: &[FinishRow]) -> Vec<usize> {
+    list.selections()
+        .take(rows.len())
+        .filter_map(|row| list.row_index(row, rows.len()))
+        .collect()
 }
 
-unsafe fn manager_buttons(h: *mut c_void, e: &mut FinishManager) {
-    let list = GetDlgItem(h, 12);
-    let selected = selected_finishes(list, &e.rows);
-    let row = selected.first().and_then(|&i| e.rows.get(i));
-    let m = managed_finish(&mut e.data, e.user, row.map_or(c"", |r| r.id.as_c_str()));
-    let n = selected.len();
-    let one = n == 1 && !m.is_null();
-    let erase = n > 0 && selected.iter().all(|&i| e.rows[i].removable(e.user));
-    let merge = n > 1 && selected.iter().all(|&i| !e.rows[i].limited);
-    let restore = one && !e.user && row.is_some_and(|r| r.origin == c"Edited library");
-    let replace = one && !e.user && row.is_some_and(|r| !r.limited);
-    for (id, enabled) in [
-        (14, one),
-        (16, one),
-        (17, erase),
-        (19, merge && !e.user),
-        (20, replace),
-        (21, n > 0 && !e.user),
-        (22, one),
-        (23, restore),
-    ] {
-        EnableWindow(GetDlgItem(h, id), enabled as i32);
-    }
-    if let Some(pane) = &e.pane {
-        let material = PlanRef::from_raw(m);
-        pane.display(material, linked_picture(e.data.view(), material));
-    }
-    let mut details = [0u16; 512];
-    let mut name = [0u16; 256];
-    let mut category = [0u16; 160];
-    write_wide(&mut name, PlanRef::from_raw(m).text(c"name"));
-    write_wide(&mut category, PlanRef::from_raw(m).text(c"category"));
-    if n > 1 {
-        swprintf(
-            details.as_mut_ptr(),
-            details.len(),
-            wide_ptr!("%d selected. Merge keeps %.125ls."),
-            n as i32,
-            name.as_ptr(),
-        );
-    } else if !m.is_null() {
-        let status = if row.is_some_and(|r| r.linked) {
-            wide_ptr!("Used in settings")
-        } else if row.is_some_and(|r| r.limited) {
-            wide_ptr!("Usage incomplete")
+impl FinishRow {
+    fn details(&self, count: usize) -> Vec<u16> {
+        let mut name = [0; 256];
+        let mut category = [0; 160];
+        write_wide(&mut name, &self.title);
+        write_wide(&mut category, &self.category);
+        let mut text = Vec::new();
+        if count > 1 {
+            text.extend(format!("{count} selected. Merge keeps ").encode_utf16());
+            text.extend(wide_content(&name).iter().take(125));
+            text.push(46);
         } else {
-            wide_ptr!("")
-        };
-        swprintf(
-            details.as_mut_ptr(),
-            details.len(),
-            wide_ptr!("%.120ls\r\n%.96ls  %ls"),
-            name.as_ptr(),
-            category.as_ptr(),
-            status,
-        );
+            text.extend(wide_content(&name).iter().take(120));
+            text.extend("\r\n".encode_utf16());
+            text.extend(wide_content(&category).iter().take(96));
+            let status = if self.linked {
+                "  Used in settings"
+            } else if self.limited {
+                "  Usage incomplete"
+            } else {
+                "  "
+            };
+            text.extend(status.encode_utf16());
+        }
+        text.push(0);
+        text
     }
-    SetDlgItemTextW(h, 13, details.as_mut_ptr());
+
+    fn insert(&self, list: ReportList<'_>, user: bool, words: &[u16], tag: i64) -> Option<i32> {
+        let mut title = [0; 384];
+        let mut hint = [0; 256];
+        let mut source = [0; 64];
+        write_wide_label(&mut title, &self.title);
+        write_wide_label(&mut hint, &self.category);
+        write_wide(&mut source, self.origin);
+        if !words.is_empty() {
+            let line = [
+                wide_content(&title),
+                wide_content(&hint),
+                wide_content(&source),
+            ]
+            .join(&32);
+            if !material_search(&line, words) {
+                return None;
+            }
+        }
+        let uses = if user {
+            vec![0]
+        } else {
+            self.uses.to_string().encode_utf16().chain([0]).collect()
+        };
+        list.insert([&title, &uses, &source, &hint], tag)
+    }
 }
 
-unsafe fn list_finishes(h: *mut c_void, e: &mut FinishManager, select: &CStr, rebuild: bool) {
-    let list = GetDlgItem(h, 12);
-    SendMessageW(list, 4096 + 9, 0, 0);
-    if rebuild {
-        e.rows = finish_rows(&mut e.data, e.user);
-    }
-    let tags = finish_tags(&e.rows, e.sort, e.descending);
-    let mut words = [0u16; 256];
-    GetDlgItemTextW(h, 10, words.as_mut_ptr(), words.len() as i32);
-    let mut purge = unused_textures(e.data.view()) > 0;
-    let mut active = 0;
-    for (row, tag) in e.rows.iter().zip(tags) {
-        if row.active {
-            active += 1;
-        }
-        purge |= row.removable(e.user);
-        let mut title = [0u16; 384];
-        let mut hint = [0u16; 256];
-        let mut source = [0u16; 64];
-        let mut uses = [0u16; 48];
-        write_wide_label(&mut title, &row.title);
-        write_wide_label(&mut hint, &row.category);
-        write_wide(&mut source, row.origin);
-        let mut line = [0u16; 704];
-        swprintf(
-            line.as_mut_ptr(),
-            line.len(),
-            wide_ptr!("%ls %ls %ls"),
-            title.as_ptr(),
-            hint.as_ptr(),
-            source.as_ptr(),
-        );
-        if !material_search(&line, &words) {
-            continue;
-        }
-        if !e.user {
-            write_wide(
-                &mut uses,
-                &CString::new(row.uses.to_string()).unwrap_or_default(),
-            );
-        }
-        let j = insert_tagged_row(list, [&title[..], &uses, &source, &hint], tag);
-        if j < 0 {
-            continue;
-        }
-        if row.id.as_c_str() == select {
-            let mut state = tagLVITEMW {
-                stateMask: 3,
-                state: 3,
-                ..Default::default()
-            };
-            SendMessageW(list, 4096 + 43, j as u64, &raw mut state as i64);
+impl FinishManager {
+    fn material<'a>(&'a self, library: PlanRef<'a>, key: &CStr) -> PlanRef<'a> {
+        if self.user {
+            self.data.view().field(c"customMaterials").find_id(key)
+        } else {
+            material_named(library, self.data.view(), key)
         }
     }
-    sort_tagged_list(list, None);
-    let mut j = SendMessageW(list, 4096 + 12, u64::MAX, 2) as i32;
-    if j < 0 && SendMessageW(list, 4096 + 4, 0, 0) > 0 {
-        j = 0;
-        let mut state = tagLVITEMW {
-            stateMask: 3,
-            state: 3,
-            ..Default::default()
+
+    fn selection(&self, list: ReportList<'_>) -> Option<CString> {
+        let index = list.row_index(list.selected()?, self.rows.len())?;
+        Some(self.rows.get(index)?.id.clone())
+    }
+
+    unsafe fn buttons(&self, window: DialogWindow<'_>, list: ReportList<'_>) {
+        let selected = selected_finishes(list, &self.rows);
+        if !list.live() {
+            return;
+        }
+        let row = selected.first().and_then(|&i| self.rows.get(i));
+        let count = selected.len();
+        let available = {
+            // SAFETY: read only until display copies both preview trees.
+            let library = unsafe { PlanRef::from_raw(scene_library().data) };
+            let item = self.material(library, row.map_or(c"", |r| r.id.as_c_str()));
+            let available = !item.is_null();
+            if let Some(pane) = &self.pane {
+                pane.display(item, linked_picture(self.data.view(), item));
+            }
+            available
         };
-        SendMessageW(list, 4096 + 43, 0, &raw mut state as i64);
+        let one = count == 1 && available;
+        let erase = count > 0 && selected.iter().all(|&i| self.rows[i].removable(self.user));
+        let merge = count > 1 && selected.iter().all(|&i| !self.rows[i].limited);
+        let restore = one && !self.user && row.is_some_and(|r| r.origin == c"Edited library");
+        let replace = one && !self.user && row.is_some_and(|r| !r.limited);
+        for (id, enabled) in [
+            (14, one),
+            (16, one),
+            (17, erase),
+            (19, merge && !self.user),
+            (20, replace),
+            (21, count > 0 && !self.user),
+            (22, one),
+            (23, restore),
+        ] {
+            window.enable_child(id, enabled);
+        }
+        let details = row
+            .filter(|_| available)
+            .map_or_else(|| vec![0], |r| r.details(count));
+        window.child_text(13, &details);
     }
-    if j >= 0 {
-        SendMessageW(list, 4096 + 19, j as u64, 0);
+
+    unsafe fn fill(
+        &mut self,
+        window: DialogWindow<'_>,
+        list: ReportList<'_>,
+        select: &CStr,
+        rebuild: bool,
+    ) {
+        if rebuild {
+            self.rows = unsafe { finish_rows(&mut self.data, self.user) };
+        }
+        let tags = finish_tags(&self.rows, self.sort, self.descending);
+        let mut words = [0; 256];
+        let words = window.read_child(10, &mut words).unwrap_or_default();
+        let Some(redraw) = list.refill() else {
+            return;
+        };
+        let mut purge = unused_textures(self.data.view()) > 0;
+        let mut active = 0;
+        let mut any = false;
+        for (row, tag) in self.rows.iter().zip(tags) {
+            active += i32::from(row.active);
+            purge |= row.removable(self.user);
+            if let Some(i) = row.insert(list, self.user, words, tag) {
+                any = true;
+                if row.id.as_c_str() == select {
+                    list.focus_row(i);
+                }
+            }
+        }
+        list.sort_tags(None);
+        if let Some(row) = list.selected() {
+            list.ensure_visible(row);
+        } else if any {
+            list.focus_row(0);
+            list.ensure_visible(0);
+        }
+        std::mem::drop(redraw);
+        let mut status = format!("{} materials", self.rows.len());
+        if !self.user {
+            status.push_str(&format!(", {active} in use"));
+        }
+        let line: Vec<u16> = status.encode_utf16().chain([0]).collect();
+        window.child_text(11, &line);
+        window.enable_child(18, purge && !self.user);
+        unsafe { self.buttons(window, list) };
     }
-    let mut status = format!("{} materials", e.rows.len());
-    if !e.user {
-        status.push_str(&format!(", {active} in use"));
-    }
-    let mut line: Vec<u16> = status.encode_utf16().chain([0]).collect();
-    SetDlgItemTextW(h, 11, line.as_mut_ptr());
-    EnableWindow(GetDlgItem(h, 18), (purge && !e.user) as i32);
-    manager_buttons(h, e);
 }
 
 unsafe fn manager_delete(
@@ -4327,8 +4322,9 @@ unsafe fn manager_library(e: &mut FinishManager, names: PlanRef<'_>) -> bool {
     };
     for row in names.children() {
         let Some(name) = row.key() else { continue };
-        let m = managed_finish(&mut e.data, e.user, name);
-        let category = PlanRef::from_raw(m).text(c"category");
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        let material = e.material(library, name);
+        let category = material.text(c"category");
         let folder = if category.is_empty() {
             c"My materials"
         } else {
@@ -4339,7 +4335,7 @@ unsafe fn manager_library(e: &mut FinishManager, names: PlanRef<'_>) -> bool {
             PlanRef::from_raw(app().catalog.get()),
             next.view(),
             e.data.view(),
-            PlanRef::from_raw(m),
+            material,
             folder,
             PlanRef::empty(),
         )
@@ -4353,17 +4349,24 @@ unsafe fn manager_library(e: &mut FinishManager, names: PlanRef<'_>) -> bool {
 }
 
 unsafe fn manager_edit(
-    h: *mut c_void,
+    window: Option<DialogWindow<'_>>,
     e: &mut FinishManager,
-    m: *mut Json,
+    name: &CStr,
     cmd: i32,
 ) -> Option<CString> {
-    // SAFETY: material_draft creates a separate editable material.
-    let mut draft = draft_finish(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(m),
-        cmd == 14,
-    );
+    let h = window.map_or_else(|| app().main.get(), |window| window.handle);
+    // SAFETY: read the source only when creating the independent draft.
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let item = if cmd == 15 {
+        PlanRef::empty()
+    } else {
+        let selected = e.material(library, name);
+        if selected.is_null() {
+            return None;
+        }
+        selected
+    };
+    let mut draft = draft_finish(library, item, cmd == 14);
     if e.user && cmd != 14 {
         fresh_id(draft.edit(), c"user");
     }
@@ -4380,115 +4383,131 @@ unsafe fn manager_edit(
         PlanRef::empty()
     };
     if saved.is_null() {
-        let error = wide_ptr!("Could not save the material. Check the image and material limits.");
-        if h == app().main.get() {
-            notice(error);
+        let error = wide_str!("Could not save the material. Check the image and material limits.");
+        if let Some(window) = window {
+            window.child_text(24, error);
         } else {
-            SetDlgItemTextW(h, 24, error);
+            unsafe { notice(error.as_ptr().cast_mut()) };
         }
         return None;
     }
     Some(saved.id().to_owned())
 }
 
-unsafe fn manager_action(h: *mut c_void, e: &mut FinishManager, cmd: i32) {
-    if IsWindowEnabled(GetDlgItem(h, cmd)) == 0 {
-        return;
-    }
-    let list = GetDlgItem(h, 12);
-    let selected = selected_finishes(list, &e.rows);
-    let mut selection = selected
-        .first()
-        .map(|&i| e.rows[i].id.clone())
-        .unwrap_or_default();
-    let m = managed_finish(&mut e.data, e.user, &selection);
-    let mut names = json::Owned::empty_object();
-    for i in selected {
-        names.edit().set_flag(&e.rows[i].id, true);
-    }
-    let mut dirty = false;
-    match cmd {
-        14..=16 => {
-            if let Some(saved) = manager_edit(h, e, if cmd == 15 { null_mut() } else { m }, cmd) {
-                selection = saved;
-                dirty = true;
-            }
+impl FinishManager {
+    unsafe fn action(&mut self, window: DialogWindow<'_>, list: ReportList<'_>, cmd: i32) {
+        if !window.child_enabled(cmd) {
+            return;
         }
-        17 | 18 | 23 => dirty = manager_delete(e, names.view(), cmd == 18, cmd == 23),
-        19 if !m.is_null() => {
-            names.edit().unset(PlanRef::from_raw(m).id());
-            let n = merge_finishes(e.data.as_mut_ptr(), names.as_mut_ptr(), m);
-            if n < 0 {
-                SetDlgItemTextW(
-                    h,
-                    24,
-                    wide_ptr!("The plan exceeds the material or surface limit. Merge canceled."),
-                );
-            } else {
-                let current = finish_rows(&mut e.data, false);
-                let prior = std::mem::replace(&mut e.rows, current);
-                dirty = manager_delete(e, names.view(), false, false) || n > 0;
-                e.rows = prior;
-            }
+        let selected = selected_finishes(list, &self.rows);
+        if !list.live() {
+            return;
         }
-        20 if !m.is_null() => {
-            let n = choose_replacement(h, Some(&mut e.data), &selection);
-            dirty = n > 0;
-            if n < 0 {
-                SetDlgItemTextW(h,24,wide_ptr!("The plan exceeds the material, image or surface limit. Replacement canceled."));
-            }
+        let mut selection = selected
+            .first()
+            .map(|&i| self.rows[i].id.clone())
+            .unwrap_or_default();
+        let mut names = json::Owned::empty_object();
+        for i in selected {
+            names.edit().set_flag(&self.rows[i].id, true);
         }
-        21 => {
-            let status = if manager_library(e, names.view()) {
-                wide_ptr!("Click OK to save the selected materials to the User Catalog.")
-            } else {
-                wide_ptr!(
-                    "Could not add the selection. Check the User Catalog and its 16 MiB limit."
-                )
-            };
-            SetDlgItemTextW(h, 24, status);
-        }
-        _ => {}
-    }
-    if dirty {
-        e.dirty = true;
-        SetDlgItemTextW(h, 10, wide_ptr!(""));
-        list_finishes(h, e, &selection, true);
-        SetDlgItemTextW(
-            h,
-            24,
-            wide_ptr!("Click OK to keep your changes or Cancel to discard them."),
-        );
-    }
-}
-
-unsafe fn manager_proc(h: *mut c_void, e: &mut FinishManager, msg: u32, wp: u64, lp: i64) -> i64 {
-    if msg == 272 {
-        if e.user {
-            SetWindowTextW(h, wide_ptr!("User Catalog Materials"));
-            let mut hide: [i32; 5] = [18, 19, 20, 21, 23];
-            {
-                let mut j: i32 = 0;
-                while (j < ((size_of::<[i32; 5]>() / size_of::<i32>()) as i32)) {
-                    {
-                        EnableWindow(GetDlgItem(h, hide[j as usize]), 0);
-                        ShowWindow(GetDlgItem(h, hide[j as usize]), 0);
-                    }
-                    j += 1;
+        let mut dirty = false;
+        match cmd {
+            14..=16 => {
+                if let Some(saved) = unsafe { manager_edit(Some(window), self, &selection, cmd) } {
+                    selection = saved;
+                    dirty = true;
                 }
             }
-            SetDlgItemTextW(
-                h,
+            17 | 18 | 23 => {
+                dirty = unsafe { manager_delete(self, names.view(), cmd == 18, cmd == 23) }
+            }
+            19 => {
+                names.edit().unset(&selection);
+                // SAFETY: the manager owns the list and the draft. Resolve
+                // the material only for this synchronous assignment.
+                let keep = self
+                    .material(
+                        unsafe { PlanRef::from_raw(scene_library().data) },
+                        &selection,
+                    )
+                    .as_ptr()
+                    .cast_mut();
+                if keep.is_null() {
+                    return;
+                }
+                let n = unsafe { merge_finishes(self.data.as_mut_ptr(), names.as_mut_ptr(), keep) };
+                if n < 0 {
+                    window.child_text(
+                        24,
+                        wide_str!(
+                            "The plan exceeds the material or surface limit. Merge canceled."
+                        ),
+                    );
+                } else {
+                    let current = unsafe { finish_rows(&mut self.data, false) };
+                    let prior = std::mem::replace(&mut self.rows, current);
+                    dirty = unsafe { manager_delete(self, names.view(), false, false) } || n > 0;
+                    self.rows = prior;
+                }
+            }
+            20 if !selection.is_empty() => {
+                let n =
+                    unsafe { choose_replacement(window.handle, Some(&mut self.data), &selection) };
+                dirty = n > 0;
+                if n < 0 {
+                    window.child_text(24,wide_str!("The plan exceeds the material, image or surface limit. Replacement canceled."));
+                }
+            }
+            21 => {
+                let status: &[u16] = if unsafe { manager_library(self, names.view()) } {
+                    wide_str!("Click OK to save the selected materials to the User Catalog.")
+                } else {
+                    wide_str!(
+                        "Could not add the selection. Check the User Catalog and its 16 MiB limit."
+                    )
+                };
+                window.child_text(24, status);
+            }
+            _ => {}
+        }
+        if dirty && list.live() {
+            self.dirty = true;
+            window.child_text(10, wide_str!(""));
+            unsafe { self.fill(window, list, &selection, true) };
+            window.child_text(
                 24,
-                wide_ptr!(
+                wide_str!("Click OK to keep your changes or Cancel to discard them."),
+            );
+        }
+    }
+
+    unsafe fn initialize(&mut self, window: DialogWindow<'_>, list: ReportList<'_>) {
+        if self.user {
+            window.title(wide_str!("User Catalog Materials"));
+            for id in [18, 19, 20, 21, 23] {
+                window.enable_child(id, false);
+                window.hide_child(id);
+            }
+            window.child_text(
+                24,
+                wide_str!(
                     "Edits to the User Catalog leave copies already saved in plans unchanged."
                 ),
             );
         } else {
-            SetDlgItemTextW(h, 24, wide_ptr!("Select several materials with Ctrl or Shift. Merge keeps the first one listed. Purge removes unused definitions and images."));
+            window.child_text(24,wide_str!("Select several materials with Ctrl or Shift. Merge keeps the first one listed. Purge removes unused definitions and images."));
         }
-        e.pane = MaterialPane::attach(h, 402, 8, 196, 177);
-        static anchors: [DialogAnchor; 23] = [
+        if !window.is_live() {
+            return;
+        }
+        // SAFETY: the parent is registered on this thread. Keep the
+        // preview registration until the whole dialog is released.
+        self.pane = unsafe { MaterialPane::attach(window.handle, 402, 8, 196, 177) };
+        if !window.is_live() {
+            return;
+        }
+        static ANCHORS: [DialogAnchor; 23] = [
             DialogAnchor {
                 id: 10,
                 flags: GROW_X,
@@ -4582,160 +4601,106 @@ unsafe fn manager_proc(h: *mut c_void, e: &mut FinishManager, msg: u32, wp: u64,
                 flags: MOVE_X | MOVE_Y,
             },
         ];
-        e.layout = dialog_layout(h, &anchors);
-        SendDlgItemMessageW(h, 10, 197u32, 255u64, 0i64);
-        let list: *mut c_void = GetDlgItem(h, 12);
-        (SendMessageW(
-            list,
-            (4096 + 54) as u32,
-            0u64,
-            (((32 | 65536) | 16384) | 1) as i64,
-        ) as u32);
-        #[repr(C)]
-        #[derive(Copy, Clone)]
-        struct MaterialsRecord1975 {
-            pub label: *mut u16,
-            pub width: i32,
+
+        self.layout = unsafe { dialog_layout(window.handle, &ANCHORS) };
+        window.edit_limit(10, 255);
+        list.configure();
+        let widths = if self.user {
+            [191, 0, 73, 109]
+        } else {
+            [153, 38, 73, 109]
+        };
+        if !list.fixed_columns(
+            [
+                wide_str!("Material"),
+                wide_str!("Uses"),
+                wide_str!("Source"),
+                wide_str!("Category"),
+            ],
+            widths,
+            &[1],
+        ) {
+            return;
         }
-        const COLS: [MaterialsRecord1975; 4] = [
-            MaterialsRecord1975 {
-                label: wide_ptr!("Material"),
-                width: 153,
-            },
-            MaterialsRecord1975 {
-                label: wide_ptr!("Uses"),
-                width: 38,
-            },
-            MaterialsRecord1975 {
-                label: wide_ptr!("Source"),
-                width: 73,
-            },
-            MaterialsRecord1975 {
-                label: wide_ptr!("Category"),
-                width: 109,
-            },
-        ];
+        let selected = unsafe { PlanRef::from_raw(paint_current()) }
+            .id()
+            .to_owned();
+        unsafe { self.fill(window, list, &selected, true) };
+    }
+
+    unsafe fn message(&mut self, window: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        if !window.is_live() {
+            return 0;
+        }
+        if msg != 272 && unsafe { resize_dialog(window.handle, self.layout, msg, wp, lp) } {
+            return 1;
+        }
+        if !matches!(msg, 272 | 273 | 78) {
+            return 0;
+        }
+        // SAFETY: control 12 is the material list in resource 215.
+        let Some(list) = (unsafe { ReportList::attach(window, 12) }) else {
+            return 0;
+        };
+        if msg == 272 {
+            unsafe { self.initialize(window, list) };
+            return 1;
+        }
+        if msg == 78 {
+            // SAFETY: consume this WM_NOTIFY payload once, before
+            // dispatching another command. Reject other controls.
+            match unsafe { list.event(wp, lp) } {
+                Some(ReportEvent::Changed) => unsafe { self.buttons(window, list) },
+                Some(ReportEvent::Click { twice: true, .. }) => unsafe {
+                    self.action(window, list, 14)
+                },
+                Some(ReportEvent::Column(column @ 0..=3)) => {
+                    self.descending = self.sort == column && !self.descending;
+                    self.sort = column;
+                    let tags = finish_tags(&self.rows, column, self.descending);
+                    list.sort_tags(Some(&tags));
+                    unsafe { self.buttons(window, list) };
+                }
+                Some(ReportEvent::Key(46)) => unsafe { self.action(window, list, 17) },
+                Some(ReportEvent::Key(65)) if unsafe { keydown(17) } => {
+                    list.mark_all(true);
+                    unsafe { self.buttons(window, list) };
+                }
+                _ => {}
+            }
+            return 0;
+        }
+        if self
+            .pane
+            .as_ref()
+            .is_some_and(|pane| pane.dispatch(window.handle, wp))
         {
-            let mut j: i32 = 0;
-            while (j
-                < ((size_of::<[MaterialsRecord1975; 4]>() / size_of::<MaterialsRecord1975>())
-                    as i32))
-            {
-                {
-                    let mut r: tagRECT = tagRECT {
-                        left: 0,
-                        top: 0,
-                        right: COLS[j as usize].width,
-                        bottom: 0,
-                    };
-                    if (e.user as i32) != 0 && j == 1 {
-                        r.right = 0;
-                    }
-                    if (e.user as i32) != 0 && j == 0 {
-                        r.right += 38;
-                    }
-                    MapDialogRect(h, &raw mut r);
-                    let mut c: tagLVCOLUMNW = tagLVCOLUMNW {
-                        mask: ((4 | 2) | 1) as u32,
-                        fmt: if j == 1 { 1 } else { 0 },
-                        cx: r.right,
-                        pszText: COLS[j as usize].label,
-                        ..Default::default()
-                    };
-                    (SendMessageW(list, (4096 + 97) as u32, j as u64, &raw mut c as i64) as i32);
+            return 1;
+        }
+        let cmd = (wp & 65535) as i32;
+        let event = (wp >> 16) as u16;
+        match cmd {
+            10 if event == 768 => {
+                let selected = self.selection(list).unwrap_or_default();
+                unsafe { self.fill(window, list, &selected, false) };
+            }
+            2 => window.end(false),
+            1 => window.end(true),
+            22 => {
+                if list.selections().take(2).count() != 1 {
+                    return 1;
                 }
-                j += 1;
+                let Some(id) = self.selection(list) else {
+                    return 1;
+                };
+                self.paint = Some(id);
+                window.end(true);
             }
+            14..=23 if event == 0 => unsafe { self.action(window, list, cmd) },
+            _ => return 0,
         }
-        let selected = PlanRef::from_raw(paint_current()).id().to_owned();
-        list_finishes(h, e, &selected, true);
-        return 1i64;
+        1
     }
-    if resize_dialog(h, e.layout, msg, wp, lp) {
-        return 1;
-    }
-    let list: *mut c_void = GetDlgItem(h, 12);
-    if msg == 78 && lp != 0 && (*(lp as *const tagNMHDR)).idFrom == 12 {
-        let header: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*header).code == (-101i32 as u32) {
-            manager_buttons(h, e);
-        } else if (*header).code == (-3i32 as u32) {
-            manager_action(h, e, 14);
-        } else if (*header).code == (-108i32 as u32) {
-            let col: i32 = (*(lp as *mut tagNMLISTVIEW)).iSubItem;
-            e.descending = e.sort == col && !e.descending;
-            e.sort = col;
-            let tags = finish_tags(&e.rows, e.sort, e.descending);
-            sort_tagged_list(list, Some(&tags));
-            manager_buttons(h, e);
-        } else if (*header).code == (-155i32 as u32) {
-            let key: i32 = (*(lp as *mut tagLVKEYDOWN)).wVKey as i32;
-            if key == 46 {
-                manager_action(h, e, 17);
-            }
-            if key == 65 && (keydown(17) as i32) != 0 {
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.stateMask = 2u32;
-                    _macro_lvi.state = 2u32;
-                    SendMessageW(
-                        list,
-                        (4096 + 43) as u32,
-                        -1i32 as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                manager_buttons(h, e);
-            }
-        }
-        return 0i64;
-    }
-    if msg != 273u32 {
-        return 0i64;
-    }
-    if e.pane.as_ref().is_some_and(|p| p.dispatch(h, wp)) {
-        return 1i64;
-    }
-    let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-    if cmd == 10 && ((((wp >> 16) & 65535u64) as u16) as i32) == 768 {
-        let i: i32 = (SendMessageW(
-            list,
-            (4096 + 12) as u32,
-            -1i32 as u64,
-            (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
-        let selected = row_item(&e.rows, list, i)
-            .map(|r| r.id.clone())
-            .unwrap_or_default();
-        list_finishes(h, e, &selected, false);
-    } else if cmd == 2 {
-        EndDialog(h, 0i64);
-    } else if cmd == 1 || cmd == 22 {
-        if cmd == 22 {
-            let i: i32 = (SendMessageW(
-                list,
-                (4096 + 12) as u32,
-                -1i32 as u64,
-                (((((((2u64 & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as i64),
-            ) as i32);
-            if (i < 0 || (SendMessageW(list, (4096 + 50) as u32, 0u64, 0i64) as u32) != 1u32) {
-                return 1i64;
-            }
-            let Some(row) = row_item(&e.rows, list, i) else {
-                return 1;
-            };
-            e.paint = Some(row.id.clone());
-        }
-        EndDialog(h, 1i64);
-    } else if (cmd >= 14 && cmd <= 23 && ((((wp >> 16) & 65535u64) as u16) as i32) == 0) {
-        manager_action(h, e, cmd);
-    } else {
-        return 0i64;
-    }
-    return 1i64;
 }
 
 unsafe fn commit_catalog(next: json::Owned) -> bool {
@@ -4762,6 +4727,7 @@ pub unsafe extern "C" fn catalog_item_action(id0: *mut i8, remove: bool) {
     if catalog.field(c"customMaterials").find_id(&key).is_null() {
         return;
     }
+    let before = ProfileRevision::capture(ProfileFile::Materials, catalog);
     if remove
         && native_prompt(
             app().main.get(),
@@ -4774,22 +4740,24 @@ pub unsafe extern "C" fn catalog_item_action(id0: *mut i8, remove: bool) {
     {
         return;
     }
-    let Some(mut e) = FinishManager::new(PlanRef::from_raw(app().catalog.get()), true) else {
-        return;
-    };
-    let items = get(e.data.as_mut_ptr(), c"customMaterials".as_ptr().cast_mut());
-    let found = find_id(items, key.as_ptr().cast_mut());
-    if found.is_null() {
+    if !unsafe { before.current() } {
         return;
     }
+    let Some(mut e) = FinishManager::new(unsafe { PlanRef::from_raw(app().catalog.get()) }, true)
+    else {
+        return;
+    };
     if remove {
         let mut data = e.data.edit();
         let mut materials = data.field(c"customMaterials");
-        let Some(index) = materials.view().child_index(found) else {
+        let Some(index) = materials.view().id_index(&key) else {
             return;
         };
         materials.remove(index);
-    } else if manager_edit(app().main.get(), &mut e, found, 14).is_none() {
+    } else if unsafe { manager_edit(None, &mut e, &key, 14) }.is_none() {
+        return;
+    }
+    if !unsafe { before.current() } {
         return;
     }
     purge_textures(e.data.edit());
@@ -4822,30 +4790,14 @@ pub unsafe extern "C" fn show_materials(user: bool) {
     let Some(editor) = FinishManager::new(PlanRef::from_raw(original), user) else {
         return;
     };
-    let state = Rc::new(RefCell::new(editor));
-    let session = state.clone();
-    // SAFETY: this modal callback belongs to the same editor. The state
-    // is kept alive even if Windows destroys the child while dispatching.
-    // Notifications emitted by our own list operations cannot borrow it
-    // a second time. Preview painting uses its own independent snapshot.
-    let ok = unsafe {
-        run_dialog(app().main.get(), 215, move |window, msg, wp, lp| {
-            if !window.is_live() {
-                return 0;
-            }
-            let Ok(mut e) = session.try_borrow_mut() else {
-                return 0;
-            };
-            manager_proc(window.handle, &mut e, msg, wp, lp)
-        })
-    } == 1;
-    if !ok || !unsafe { revision.current() } {
+    // SAFETY: resource 215 matches the registered controls. run_form
+    // lends the manager to just one message at a time and returns its
+    // ownership only after the last nested notification has unwound.
+    let (result, mut e) =
+        unsafe { run_form(app().main.get(), 215, editor, FinishManager::message) };
+    if result != 1 || !unsafe { revision.current() } {
         return;
     }
-    let Ok(state) = Rc::try_unwrap(state) else {
-        return;
-    };
-    let mut e = state.into_inner();
     e.pane = None;
     if user && e.dirty {
         purge_textures(e.data.edit());
@@ -4859,15 +4811,21 @@ pub unsafe extern "C" fn show_materials(user: bool) {
             return;
         }
         refresh();
+        if !unsafe { revision.drawing.current() } {
+            return;
+        }
     }
+    let before = DrawingMark::capture();
     if !user && e.dirty {
         apply_materials(PlanEdit::from_raw(plan()), e.data.view());
         changed(true);
     }
-    if let Some(id) = e.paint {
-        let m = catalog_material(plan(), id.as_ptr().cast_mut());
-        if !m.is_null() {
-            paint_activate(m);
+    if let Some(id) = e
+        .paint
+        .filter(|_| before.is_some_and(DrawingMark::same_drawing))
+    {
+        if unsafe { with_finish_sources(|sources| !sources.material(&id).is_null()) } {
+            unsafe { select_paint(Some(id)) };
         }
     }
 }

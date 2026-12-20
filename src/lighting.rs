@@ -1844,7 +1844,7 @@ impl SourceTable {
             // SAFETY: the list validates the sender before decoding the payload.
             match unsafe { list.event(wp, lp) } {
                 Some(ReportEvent::Changed) => self.buttons(window, list),
-                Some(ReportEvent::EndEdit | ReportEvent::Return) => {}
+                Some(ReportEvent::EndEdit | ReportEvent::Column(_) | ReportEvent::Return) => {}
                 Some(ReportEvent::Click { row, column, twice }) => {
                     let cmd = match (column, twice) {
                         (4..=6, false) => 14 + column,
@@ -3957,7 +3957,7 @@ impl LightTable {
                     clicked = Some(row);
                     cmd = 23;
                 }
-                Some(ReportEvent::EndEdit) => {
+                Some(ReportEvent::EndEdit | ReportEvent::Column(_)) => {
                     unsafe {
                         self.finish(window, list, 0);
                     }

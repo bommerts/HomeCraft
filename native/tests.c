@@ -17666,6 +17666,10 @@ static int finish_group(HWND h) {
     wchar_t first[80];
     ListView_GetItemText(list, 0, 0, first, COUNT(first));
     CHECK(!wcscmp(first, L"Batch Finish A"));
+    NMLISTVIEW other = {.hdr = {GetDlgItem(h, 10), 12, LVN_COLUMNCLICK}, .iSubItem = 0};
+    SendMessageW(h, WM_NOTIFY, 12, (LPARAM)&other);
+    ListView_GetItemText(list, 0, 0, first, COUNT(first));
+    CHECK(!wcscmp(first, L"Batch Finish A") && ListView_GetNextItem(list, -1, LVNI_SELECTED) == 0);
     SendMessageW(h, WM_NOTIFY, 12, (LPARAM)&sort);
     ListView_GetItemText(list, 0, 0, first, COUNT(first));
     CHECK(!wcscmp(first, L"Batch Finish B") && ListView_GetNextItem(list, -1, LVNI_SELECTED) == 1);

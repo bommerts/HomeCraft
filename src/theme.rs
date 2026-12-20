@@ -1831,6 +1831,7 @@ pub(crate) enum ReportEvent {
     Return,
     Changed,
     EndEdit,
+    Column(i32),
     Click { row: i32, column: i32, twice: bool },
     Key(u16),
 }
@@ -2162,7 +2163,15 @@ impl<'a> ReportList<'a> {
         match code {
             -101 => Some(ReportEvent::Changed),
             -4 => Some(ReportEvent::Return),
-            -180 | -108 => Some(ReportEvent::EndEdit),
+            -180 => Some(ReportEvent::EndEdit),
+            -108 => {
+                // SAFETY: LVN_COLUMNCLICK supplies a live NMLISTVIEW.
+                // Return only the integer, never a reference to the notification.
+                let column = unsafe {
+                    (&raw const (*(lp as *const tagNMLISTVIEW)).iSubItem).read_unaligned()
+                };
+                (column >= 0).then_some(ReportEvent::Column(column))
+            }
             -2 | -3 => {
                 let a = lp as *const tagNMITEMACTIVATE;
                 let (row, column) = unsafe { ((*a).iItem, (*a).iSubItem) };
@@ -3317,29 +3326,56 @@ pub(crate) unsafe fn list_row_number(list: *mut c_void, index: i32, len: usize) 
 /// # Safety
 /// Supply a live list view with numeric tags. Re-sorting must use the same rows.
 pub(crate) unsafe fn sort_tagged_list(list: *mut c_void, tags: Option<&[i64]>) {
+    unsafe { sort_tagged_while(list, tags, || true) };
+}
+
+impl ReportList<'_> {
+    pub(crate) fn sort_tags(self, tags: Option<&[i64]>) {
+        // SAFETY: this list belongs to the attached dialog. The check
+        // precedes each message, including the final callback sort.
+        unsafe { sort_tagged_while(self.grid, tags, || self.live()) };
+    }
+    pub(crate) fn row_index(self, row: i32, len: usize) -> Option<usize> {
+        list_tag_index(self.tag(row)?, len)
+    }
+}
+
+/// # Safety
+/// Before each list message, live must establish that the list is
+/// still the caller's control. Each item holds a numeric sort tag.
+unsafe fn sort_tagged_while(list: *mut c_void, tags: Option<&[i64]>, live: impl Fn() -> bool) {
+    if !live() {
+        return;
+    }
     if let Some(tags) = tags {
-        // SAFETY: all item data are initialized local copies and the
-        // checked tag index looks up only a number in the new table.
-        unsafe {
-            let shown = SendMessageW(list, 4096 + 4, 0, 0) as i32;
-            for i in 0..shown {
-                let Some(index) = list_row_number(list, i, tags.len()) else {
-                    continue;
-                };
-                let mut item = tagLVITEMW {
-                    mask: 4,
-                    iItem: i,
-                    lParam: tags[index],
-                    ..Default::default()
-                };
-                SendMessageW(list, 4096 + 76, 0, &raw mut item as i64);
+        let shown = unsafe { SendMessageW(list, 4096 + 4, 0, 0) } as i32;
+        for i in 0..shown {
+            if !live() {
+                return;
             }
+            let Some(index) = (unsafe { list_row_number(list, i, tags.len()) }) else {
+                continue;
+            };
+            let mut item = tagLVITEMW {
+                mask: 4,
+                iItem: i,
+                lParam: tags[index],
+                ..Default::default()
+            };
+            if !live() {
+                return;
+            }
+            // SAFETY: synchronous LVM_SETITEMW reads this local item.
+            unsafe {
+                SendMessageW(list, 4096 + 76, 0, &raw mut item as i64);
+            };
         }
     }
-    // SAFETY: LVM_SORTITEMS is synchronous. The comparator is a static
-    // CALLBACK over integer values and needs no mutable context.
-    unsafe {
-        SendMessageW(list, 4096 + 48, 0, compare_list_tags as *const () as i64);
+    if live() {
+        // SAFETY: the static comparator reads numeric tags only.
+        unsafe {
+            SendMessageW(list, 4096 + 48, 0, compare_list_tags as *const () as i64);
+        };
     }
 }
 
