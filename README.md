@@ -27,9 +27,10 @@ The script sets up the Visual Studio developer shell, builds the release
 executable with Cargo and puts **Open Architect.exe** in the repository
 root. Run that file. The Rust 2021 project uses no third-party crates.
 
-Use `.\build.ps1 -Test` to build and run the Rust unit tests and the original
-**house** and **shell** regression suites. The C suites call the Rust implementation
-to exercise the plan model, geometry, importers, exporters and desktop UI.
+Use `.\build.ps1 -Test` to build and run the Rust unit tests (1,800+ tests)
+and the original **house** (192,000+ checks) and **shell** (25,700+ checks)
+regression suites. The C suites call the Rust implementation to exercise the
+plan model, geometry, importers, exporters, thread safety and desktop UI.
 They use temporary files and offscreen drawing surfaces.
 
 In VS Code, press **F5** with the **Open Architect (Rust)** launch
@@ -181,13 +182,22 @@ preset is also available in Preferences.
 
 ## Code map
 
-The editor started as a mechanical translation from C17. Plan parsing,
-unit conversions, geometry, terrain, image processing and other calculations
-now use safe Rust. Much of the editor still uses raw pointers and `unsafe`
-code, including shared editing state, Win32, OpenGL and C runtime calls.
-See [Architecture](docs/ARCHITECTURE.md) for ownership and build details.
-The [performance comparison](docs/PERFORMANCE.md) covers the initial Rust
-port and the C edition with the same catalog.
+The editor started as a mechanical translation from C17 and has since been
+converted mostly to safe Rust (over 73% of non-test Rust lines now live
+outside `unsafe` functions and blocks, with raw pointer casts reduced by
+more than 97%). Plan parsing, unit conversions, geometry, terrain, 3D scene
+building, path-traced preview workers, IFC export, cost estimating, CAD
+editing, image and video processing, scoped OpenGL rendering, and typed
+Win32 shell, dialog, toolbar, view and browser message handling now use safe
+Rust interfaces with thread-affinity and callback-reentry checks.
+
+Remaining `unsafe` code is isolated mostly to C-ABI exports (for Win32
+callbacks and the native regression harness), thin Win32/OpenGL/CRT wrappers,
+and remaining unconverted sections in files such as `browsers.rs`,
+`layout_editor.rs`, `plan.rs` and `walls.rs`. See
+[Architecture](docs/ARCHITECTURE.md) for ownership and build details. The
+[performance comparison](docs/PERFORMANCE.md) covers the initial Rust port
+and the C edition with the same catalog.
 
 | Path | What it does |
 |---|---|

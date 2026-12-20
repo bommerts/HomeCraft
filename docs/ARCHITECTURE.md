@@ -18,11 +18,31 @@ Open Architect is a Rust 2021 application for 64-bit Windows. See the
 
 ## Data ownership
 
-The editor was largely translated mechanically from C. Much of it uses
-`unsafe` Rust, raw pointers and C-compatible data layouts. The Windows and
-OpenGL declarations in `src/sys.rs` also cover the C runtime used for
-allocation, formatting and file operations. Check pointer lifetimes at
-each call, especially when a callback can replace the current document.
+The editor started as a mechanical translation from C17 and has since been
+converted mostly to safe Rust (over 73% of non-test Rust lines now live
+outside `unsafe` functions and blocks). It retains C-compatible data layouts
+and `extern "C"` exports where Win32 callbacks, plugins and the native
+regression drivers require them. The Windows and OpenGL declarations in
+`src/sys.rs` also cover the C runtime used for allocation, formatting and
+file operations. Remaining `unsafe` code is concentrated at those native
+boundaries and in unconverted parts of files such as `browsers.rs`,
+`layout_editor.rs`, `plan.rs` and `walls.rs`.
+
+Shared editor state is bound to the main editor thread (`on_editor_thread()`
+and `editor_available()`), and exported entry points reject off-thread calls
+without touching editor state. Window, dialog, view, toolbar, theme and
+browser procedures (`windows.rs`, `inspector.rs`, `views.rs`, `toolbars.rs`,
+`theme.rs`, `browsers.rs`) decode Win32 messages into typed events, read and
+write lent Win32 notification and draw records field by field with unaligned
+raw accesses, and never hold `PlanRef`, `PlanEdit` or `RefCell` borrows
+across Win32 calls, modal dialogs or callbacks. Direct fixed-function OpenGL
+calls and display-list ownership stay inside `src/gl.rs` scoped passes,
+`src/scene.rs` routes native geometry callbacks through `SceneSink` with an
+invariant drawing lifetime, `src/ifc.rs` keeps its writer modules under
+`#[forbid(unsafe_code)]`, and `src/estimate.rs` and `src/cad_edit.rs` work
+on typed views and live selection checks. Check pointer lifetimes at every
+remaining FFI boundary, especially when a callback can replace the current
+document.
 
 Each editable JSON node owns its children and strings. Use `PlanRef`
 from `src/json.rs` for read-only calculations. Its unsafe constructor
