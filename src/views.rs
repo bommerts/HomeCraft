@@ -196,6 +196,14 @@ pub extern "C" fn tile_cell(r: tagRECT, n: i32, i: i32, horizontal: bool) -> tag
 pub(crate) struct CameraPose(Option<Rc<crate::json::Owned>>);
 
 impl CameraPose {
+    fn same(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     fn snapshot(source: PlanRef<'_>) -> Self {
         Self(source.duplicate().map(Rc::new))
     }
@@ -2380,51 +2388,57 @@ fn save_camera_fields(mut target: PlanEdit<'_>, pose: PlanRef<'_>) {
     }
 }
 
+/// # Safety
+/// The editor owns its current camera and drawing. A prompt may delete
+/// or edit the saved camera even when the same tab remains open.
 unsafe fn close_camera(slot: i32) {
     let book = BOOK.with(Rc::clone);
-    let Some(entry) = book.slot(slot) else { return };
+    let Some(entry) = book.slot(slot) else {
+        return;
+    };
     let view = entry.get();
     let pose = view.pose.view();
     if app().main.get().is_null() || !view.moved || pose.id().is_empty() {
         return;
     }
-    let saved = || {
-        find_id(
-            get(plan(), c"cameras".as_ptr().cast_mut()),
-            pose.id().as_ptr().cast_mut(),
-        )
-    };
-    if saved().is_null() {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let camera = drawing.field(c"cameras").find_id(pose.id());
+    let Some(owner) = DrawingRow::capture(drawing, c"cameras", camera.as_ptr().cast_mut()) else {
         return;
-    }
-    let mut title = view_label(slot);
+    };
+    let mut title = unsafe { view_label(slot) };
     title.push(0);
     let answer = {
         let _busy = EditorGuard::enter();
-        native_prompt(
-            app().main.get(),
-            wide_ptr!("Save this camera's new position? Choose No to keep its original position."),
-            title.as_mut_ptr(),
-            32 | 4,
-        )
+        unsafe {
+            native_prompt(
+                app().main.get(),
+                wide_ptr!(
+                    "Save this camera's new position? Choose No to keep its original position."
+                ),
+                title.as_mut_ptr(),
+                32 | 4,
+            )
+        }
     };
-    // The prompt may have pumped messages. Keep the pose alive, but resolve
-    // the destination again before writing into the current document.
-    if !entry.current(&view) || entry.get().pose.as_ptr() != view.pose.as_ptr() {
+    let current = || entry.current(&view) && view.pose.same(&entry.get().pose);
+    if !current() {
         return;
     }
     if answer == 6 {
-        let target = saved();
-        if target.is_null() {
+        let Some(index) = owner.locate(unsafe { PlanRef::from_raw(plan()) }) else {
             return;
-        }
-        save_camera_fields(PlanEdit::from_raw(target), pose);
-        changed(true);
+        };
+        let target = unsafe { PlanEdit::from_raw(plan()) }
+            .into_field(c"cameras")
+            .into_at(index);
+        save_camera_fields(target, pose);
+        unsafe { changed(true) };
     }
-    if entry.current(&view) && entry.get().pose.as_ptr() == view.pose.as_ptr() {
-        entry.update(|mut v| {
-            v.moved = false;
-            v
+    if current() {
+        entry.update(|mut view| {
+            view.moved = false;
+            view
         });
         if book.live.get() == slot {
             app().camera_moved.set(false);
@@ -2450,16 +2464,20 @@ pub unsafe extern "C" fn views_finish() {
 }
 
 unsafe fn close_view(slot: i32) {
-    let book = BOOK.with(Rc::clone);
-    if (slot <= 0
-        || slot >= VIEW_LIMIT - VIEW_FIRST
-        || book.entries[slot as usize].get().kind == 0
-        || (book.updating.get() as i32) != 0)
-    {
+    if !on_editor_thread() || slot <= 0 {
         return;
     }
-    let Some(entry) = book.slot(slot) else { return };
+    let book = BOOK.with(Rc::clone);
+    if book.updating.get() || book.target(slot).is_none() {
+        return;
+    }
+    let Some(entry) = book.slot(slot) else {
+        return;
+    };
     let view = entry.get();
+    if view.kind == 0 {
+        return;
+    }
     let updating = TemporaryCell::new(&book.updating, true);
     let active: bool = slot == view_active();
     let live: bool = slot == book.live.get();
@@ -2510,8 +2528,8 @@ unsafe fn close_view(slot: i32) {
     };
     if live && app().tiled.get() && !camera_kind(next_view.kind) {
         let other: i32 = recent_3d();
-        if other > 0 {
-            change_view(other);
+        if other > 0 && !unsafe { activate_tab(other) } {
+            return;
         }
     }
     if active || live {
@@ -2562,39 +2580,61 @@ pub unsafe extern "C" fn close_saved_camera(key: *mut i8) {
     }
 }
 
+/// # Safety
+/// The editor owns all affected tabs. Opening an extra 3D view may
+/// reenter, including replacing the document and its plan tab.
 unsafe fn tile_views(mode: i32) {
     let book = BOOK.with(Rc::clone);
-    let active: i32 = view_active();
-    if mode != VIEW_TABS && book.tabs.get().n < 2 {
-        open_view(ORBIT_VIEW, None, true);
+    let Some(active) = book.target(view_active()) else {
+        return;
+    };
+    if mode != VIEW_TABS && view_count() < 2 && !unsafe { open_view(ORBIT_VIEW, None, true) } {
+        return;
     }
-    book.tile.set(if book.tabs.get().n < 2 {
-        VIEW_TABS
-    } else {
-        mode
-    });
-    app().tiled.set(book.tile.get() != VIEW_TABS);
-    if ((app().tiled.get() as i32) != 0 && book.live.get() < 1) {
-        let slot: i32 = recent_3d();
-        if slot > 0 {
-            change_view(slot);
+    if !active.current(&book) {
+        return;
+    }
+    let mode = if view_count() < 2 { VIEW_TABS } else { mode };
+    book.tile.set(mode);
+    app().tiled.set(mode != VIEW_TABS);
+    if app().tiled.get() && book.live.get() < 1 {
+        let slot = recent_3d();
+        if slot > 0 && !unsafe { activate_tab(slot) } {
+            return;
         }
     }
-    if active != view_active() || !app().tiled.get() {
-        change_view(active);
+    if !active.current(&book) || book.tile.get() != mode {
+        return;
+    }
+    if (active.slot != view_active() || !app().tiled.get()) && !unsafe { activate_tab(active.slot) }
+    {
+        return;
+    }
+    if book.tile.get() != mode {
+        return;
     }
     place_tiles();
-    arrange_windows();
-    if !app().main.get().is_null() {
-        fit_plan();
+    let current =
+        || active.current(&book) && active.slot == view_active() && book.tile.get() == mode;
+    unsafe { arrange_windows() };
+    if current() && !app().main.get().is_null() {
+        unsafe { fit_plan() };
     }
-    update_ui();
-    redraw();
+    if current() {
+        unsafe { update_ui() };
+    }
+    if current() {
+        unsafe { redraw() };
+    }
 }
 
+/// # Safety
+/// The editor thread owns the inspector's parent and view controls.
 unsafe fn rename_view(slot: i32) {
     let book = BOOK.with(Rc::clone);
-    let Some(entry) = book.slot(slot) else { return };
+    let Some(entry) = book.slot(slot) else {
+        return;
+    };
     let view = entry.get();
     if view.kind == 0 {
         return;
@@ -2602,273 +2642,285 @@ unsafe fn rename_view(slot: i32) {
     let Ok(initial) = CString::new(String::from_utf16_lossy(caption_units(&view.label))) else {
         return;
     };
-    let mut data = crate::json::Owned::empty_object();
+    let mut data = json::Owned::empty_object();
     data.edit().set_text(c"name", &initial);
-    let mut f: [Setting; 2] = [
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"name".as_ptr().cast_mut(),
-            label: wide_ptr!("View name"),
-            type_: LABEL,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("General"),
-            path: c"_hint".as_ptr().cast_mut(),
-            label: wide_ptr!("Blank name"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Use the default title".as_ptr().cast_mut(),
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Rename View"),
-        target: data.as_mut_ptr(),
-        fields: f.as_mut_ptr(),
-        count: f.len() as i32,
-        ..Default::default()
-    };
-    if inspect_settings(&mut ui) {
-        let mut label = [0; 180];
-        write_wide(&mut label, data.view().text(c"name"));
-        if entry.set_label(&view, label) {
-            view_sync();
-            update_ui();
+    let mut fields = InspectorFields::default();
+    fields.add(wide_str!("General"), c"name", wide_str!("View name"), LABEL);
+    fields
+        .add(
+            wide_str!("General"),
+            c"_hint",
+            wide_str!("Blank name"),
+            READ_FIELD,
+        )
+        .options(c"Use the default title");
+    if !unsafe { fields.edit(wide_str!("Rename View"), &mut data) }
+        || entry.get().label != view.label
+    {
+        return;
+    }
+    let mut label = [0; 180];
+    write_wide(&mut label, data.view().text(c"name"));
+    if entry.set_label(&view, label) {
+        unsafe { view_sync() };
+        if entry.current(&view) {
+            unsafe { update_ui() };
         }
     }
 }
 
-unsafe fn show_all() {
-    let book = BOOK.with(Rc::clone);
-    let choices = book.choices();
-    let rows = node(ARRAY);
-    let selected = current_index();
-    for (i, (slot, _)) in choices.iter().enumerate() {
-        let label = view_label(*slot);
-        let text = CString::new(String::from_utf16_lossy(&label)).unwrap_or_default();
-        let hint = if i as i32 == selected {
-            c"Active view."
-        } else {
-            c"Switch to this view."
+impl Windows {
+    // Preserve the historical descending close order. Only tabs that
+    // existed when the command began are eligible, even after a prompt.
+    fn close_targets(&self, command: i32, active: i32) -> Vec<TabTarget> {
+        let mut targets = self.ordered_tabs().unwrap_or_default();
+        targets.retain(|tab| {
+            tab.slot > 0
+                && match command {
+                    VIEW_CLOSE_OTHERS => tab.slot != active,
+                    VIEW_CLOSE_3D => self
+                        .snapshot(tab.slot)
+                        .is_some_and(|view| camera_kind(view.kind)),
+                    VIEW_CLOSE_ALL => true,
+                    _ => false,
+                }
+        });
+        targets.sort_by_key(|tab| std::cmp::Reverse(tab.slot));
+        targets
+    }
+
+    fn previous(&self, command: i32) -> Option<i32> {
+        let tabs = self.tabs.get();
+        if tabs.len()? < 2 {
+            return None;
+        }
+        let slot = match command {
+            VIEW_SWAP => tabs.recent[1],
+            VIEW_NEXT => tabs.cycle(1),
+            VIEW_PREVIOUS => tabs.cycle(-1),
+            _ => return None,
         };
-        list_row(rows, text.as_ptr().cast_mut(), hint.as_ptr().cast_mut());
+        self.target(slot).map(|tab| tab.slot)
     }
-    let index = ChoicePrompt::read(
-        wide_str!("Windows"),
-        PlanRef::from_raw(rows),
-        selected,
-        wide_str!("Activate"),
-    )
-    .show(null_mut());
-    drop(rows);
-    if let Some((slot, view)) = choices.get(index as usize) {
-        if book.slot(*slot).is_some_and(|entry| entry.current(view)) {
-            change_view(*slot);
+}
+
+/// # Safety
+/// The owner and labels belong to this editor. The chooser holds copies
+/// of its labels and can stay open across changes to the tab order.
+unsafe fn choose_view(book: &Windows, popup: bool) {
+    let Some(choices) = book.ordered_tabs() else {
+        return;
+    };
+    let selected = if popup {
+        let Some(menu) = ToolMenu::new() else {
+            return;
+        };
+        for (i, target) in choices.iter().enumerate() {
+            let mut name = [0; 576];
+            let mut escaped = [0; 1152];
+            unsafe { window_caption(target.slot, &mut name) };
+            write_menu_label(&mut escaped, &name);
+            menu.checked_command(
+                VIEW_FIRST + i as i32,
+                &escaped,
+                true,
+                target.slot == view_active(),
+            );
+        }
+        let mut area = tagRECT::default();
+        if unsafe { GetWindowRect(app().view_list.get(), &mut area) } == 0 {
+            return;
+        }
+        let command = unsafe {
+            menu.choose_at(
+                app().main.get(),
+                tagPOINT {
+                    x: area.right,
+                    y: area.bottom,
+                },
+                MenuPlacement::RightAligned,
+            )
+        };
+        command.checked_sub(VIEW_FIRST).unwrap_or(-1)
+    } else {
+        let selected = current_index();
+        let entries = choices
+            .iter()
+            .enumerate()
+            .map(|(index, target)| {
+                let label = unsafe { view_label(target.slot) };
+                let text = CString::new(String::from_utf16_lossy(&label)).unwrap_or_default();
+                let hint = if index as i32 == selected {
+                    c"Active view."
+                } else {
+                    c"Switch to this view."
+                };
+                ListChoice::new(&text, hint, index as i32, true)
+            })
+            .collect();
+        let prompt = ChoicePrompt::new(
+            wide_str!("Windows"),
+            entries,
+            selected,
+            wide_str!("Activate"),
+        );
+        unsafe { prompt.show(null_mut()) }
+    };
+    if let Some(target) = choices
+        .get(selected as usize)
+        .filter(|tab| tab.current(book))
+    {
+        unsafe { change_view(target.slot) };
+    }
+}
+
+enum ProjectEntry {
+    Page(i32),
+    Estimate,
+    Plan,
+    Camera,
+}
+
+impl ProjectEntry {
+    fn key(&self, drawing: PlanRef<'_>, lens: PlanRef<'_>) -> CString {
+        let (prefix, row) = match self {
+            Self::Page(index) => (
+                c"layout/pages",
+                drawing.field(c"layout").field(c"sheets").at(*index),
+            ),
+            Self::Estimate => {
+                return CString::new(format!("cmd:{ESTIMATE}")).expect("numeric command")
+            }
+            Self::Plan => {
+                return bounded_label(&[c"doc/planviews/", drawing.text(c"activeLayerSet")], 1023)
+            }
+            Self::Camera => {
+                let folder = if lens.has(c"section") {
+                    c"doc/sections"
+                } else {
+                    c"doc/cameras"
+                };
+                (folder, drawing.field(c"cameras").find_id(lens.id()))
+            }
+        };
+        if row.is_null() {
+            prefix.to_owned()
+        } else {
+            bounded_label(&[prefix, c"/", row.id()], 1023)
         }
     }
 }
 
+/// # Safety
+/// The editor thread owns the active sheet list and project browser.
+/// LB_GETCURSEL can close the tab or install another document.
+unsafe fn reveal_view() {
+    let editor = workspace_active();
+    let entry = if !editor.is_null() && editor == workspace_find(SHEETS) {
+        let mark = ViewMark::capture();
+        let drawing = DrawingMark::capture();
+        let item = unsafe { SendDlgItemMessageW(editor, 10, 392, 0, 0) };
+        if !mark.current()
+            || workspace_active() != editor
+            || !drawing.is_some_and(|mark| mark.same_drawing())
+        {
+            return;
+        }
+        ProjectEntry::Page(
+            i32::try_from(item)
+                .ok()
+                .and_then(|i| i.checked_sub(1))
+                .unwrap_or(-1),
+        )
+    } else if !editor.is_null() {
+        ProjectEntry::Estimate
+    } else if app().view.get() == PLAN_VIEW {
+        ProjectEntry::Plan
+    } else {
+        ProjectEntry::Camera
+    };
+    let key = entry.key(unsafe { PlanRef::from_raw(plan()) }, unsafe {
+        PlanRef::from_raw(app().lens.get())
+    });
+    unsafe { reveal_panel(P_PROJECT, &key) };
+}
+
+/// # Safety
+/// Commands dispatch to live editor windows and may pump nested messages.
 #[no_mangle]
 pub unsafe extern "C" fn view_command(cmd: i32) -> bool {
-    let book = BOOK.with(Rc::clone);
-    if book.tabs.get().n == 0 {
+    if !on_editor_thread() {
         return false;
     }
-    if cmd >= VIEW_FIRST && cmd < VIEW_LIMIT {
-        view_select(cmd - VIEW_FIRST);
+    let book = BOOK.with(Rc::clone);
+    if !book.tabs.get().len().is_some_and(|n| n > 0) {
+        return false;
+    }
+    if (VIEW_FIRST..VIEW_LIMIT).contains(&cmd) {
+        unsafe { view_select(cmd - VIEW_FIRST) };
         return true;
     }
-    'cases1: {
-        match cmd {
-            ORBIT_VIEW => {
-                open_view(ORBIT_VIEW, None, true);
-            }
-            WALK_VIEW => {
-                if walker_view() {
-                    close_view(view_active());
-                } else {
-                    set_tool(SELECT_TOOL);
-                    open_view(WALK_VIEW, None, false);
+    match cmd {
+        ORBIT_VIEW => {
+            unsafe { open_view(ORBIT_VIEW, None, true) };
+        }
+        WALK_VIEW => {
+            if walker_view() {
+                unsafe { close_view(view_active()) };
+            } else {
+                let mark = ViewMark::capture();
+                if unsafe { switch_tool(SELECT_TOOL) } && mark.current() {
+                    unsafe { open_view(WALK_VIEW, None, false) };
                 }
-            }
-            VIEW_SWAP => {
-                if book.tabs.get().n > 1 {
-                    change_view(book.tabs.get().recent[1]);
-                }
-            }
-            VIEW_NEXT | VIEW_PREVIOUS => {
-                if book.tabs.get().n > 1 {
-                    change_view(book.tabs.get().cycle(if cmd == VIEW_NEXT { 1 } else { -1 }));
-                }
-            }
-            SPLIT_VIEW => {
-                if !app().tiled.get() && recent_3d() < 1 {
-                    let old: i32 = view_active();
-                    open_view(ORBIT_VIEW, None, true);
-                    change_view(old);
-                }
-                tile_views(if (app().tiled.get() as i32) != 0 {
-                    VIEW_TABS
-                } else {
-                    VIEW_VERTICAL
-                });
-            }
-            VIEW_TABS | VIEW_HORIZONTAL | VIEW_VERTICAL => {
-                tile_views(cmd);
-            }
-            VIEW_TAB_PICKER => {
-                let Some(menu) = ToolMenu::new() else {
-                    return true;
-                };
-                let choices = book.choices();
-                for (i, (slot, _)) in choices.iter().enumerate() {
-                    let mut name = [0; 576];
-                    let mut escaped = [0; 1152];
-                    window_caption(*slot, &mut name);
-                    write_menu_label(&mut escaped, &name);
-                    menu.checked_command(
-                        VIEW_FIRST + i as i32,
-                        &escaped,
-                        true,
-                        *slot == view_active(),
-                    );
-                }
-                let mut area = tagRECT::default();
-                if GetWindowRect(app().view_list.get(), &mut area) == 0 {
-                    return true;
-                }
-                let selected = menu.choose_at(
-                    app().main.get(),
-                    tagPOINT {
-                        x: area.right,
-                        y: area.bottom,
-                    },
-                    MenuPlacement::RightAligned,
-                );
-                if let Some((slot, view)) = selected
-                    .checked_sub(VIEW_FIRST)
-                    .and_then(|index| choices.get(index as usize))
-                {
-                    if book.slot(*slot).is_some_and(|entry| entry.current(view)) {
-                        change_view(*slot);
-                    }
-                }
-                break 'cases1;
-            }
-            VIEW_MORE => {
-                show_all();
-            }
-            VIEW_RENAME => {
-                rename_view(view_active());
-            }
-            VIEW_CLOSE => {
-                close_view(view_active());
-            }
-            VIEW_CLOSE_3D | VIEW_CLOSE_OTHERS | VIEW_CLOSE_ALL => {
-                let active: i32 = view_active();
-                {
-                    let mut i: i32 = VIEW_LIMIT - VIEW_FIRST - 1;
-                    'cycle3: while i > 0 {
-                        {
-                            if cmd == VIEW_CLOSE_3D
-                                && !camera_kind(book.entries[i as usize].get().kind)
-                            {
-                                {
-                                    i -= 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            if cmd == VIEW_CLOSE_OTHERS && active == i {
-                                {
-                                    i -= 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            close_view(i);
-                        }
-                        i -= 1;
-                    }
-                }
-                break 'cases1;
-            }
-            VIEW_PROJECT => {
-                let mut key: [i8; 1024] = [0; 1024];
-                let h: *mut c_void = workspace_active();
-                if !h.is_null() && h == workspace_find(SHEETS) {
-                    let index: i32 =
-                        ((SendMessageW(GetDlgItem(h, 10), 392u32, 0u64, 0i64) as u32) as i32) - 1;
-                    let page: *mut Json = at(
-                        property(plan(), c"layout.sheets".as_ptr().cast_mut()),
-                        index,
-                    );
-                    snprintf(
-                        &raw mut key as *mut i8,
-                        size_of::<[i8; 1024]>(),
-                        c"layout/pages%s%s".as_ptr().cast_mut(),
-                        if !page.is_null() {
-                            c"/".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        },
-                        id(page),
-                    );
-                } else if !h.is_null() {
-                    snprintf(
-                        &raw mut key as *mut i8,
-                        size_of::<[i8; 1024]>(),
-                        c"cmd:%d".as_ptr().cast_mut(),
-                        ESTIMATE,
-                    );
-                } else if app().view.get() == PLAN_VIEW {
-                    snprintf(
-                        &raw mut key as *mut i8,
-                        size_of::<[i8; 1024]>(),
-                        c"doc/planviews/%s".as_ptr().cast_mut(),
-                        text(plan(), c"activeLayerSet".as_ptr().cast_mut()),
-                    );
-                } else {
-                    let saved: *mut Json = find_id(
-                        get(plan(), c"cameras".as_ptr().cast_mut()),
-                        id(app().lens.get()),
-                    );
-                    snprintf(
-                        &raw mut key as *mut i8,
-                        size_of::<[i8; 1024]>(),
-                        c"doc/%s%s%s".as_ptr().cast_mut(),
-                        if !get(app().lens.get(), c"section".as_ptr().cast_mut()).is_null() {
-                            c"sections".as_ptr().cast_mut()
-                        } else {
-                            c"cameras".as_ptr().cast_mut()
-                        },
-                        if !saved.is_null() {
-                            c"/".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        },
-                        id(saved),
-                    );
-                }
-                panel_reveal(P_PROJECT, &raw mut key as *mut i8);
-                break 'cases1;
-            }
-            _ => {
-                return false;
             }
         }
+        VIEW_SWAP | VIEW_NEXT | VIEW_PREVIOUS => {
+            if let Some(slot) = book.previous(cmd) {
+                unsafe { change_view(slot) };
+            }
+        }
+        SPLIT_VIEW => {
+            let tiled = app().tiled.get();
+            if !tiled && recent_3d() < 1 {
+                let Some(old) = book.target(view_active()) else {
+                    return true;
+                };
+                if !unsafe { open_view(ORBIT_VIEW, None, true) }
+                    || !old.current(&book)
+                    || !unsafe { activate_tab(old.slot) }
+                    || app().tiled.get()
+                {
+                    return true;
+                }
+            }
+            unsafe { tile_views(if tiled { VIEW_TABS } else { VIEW_VERTICAL }) };
+        }
+        VIEW_TABS | VIEW_HORIZONTAL | VIEW_VERTICAL => unsafe { tile_views(cmd) },
+        VIEW_TAB_PICKER | VIEW_MORE => unsafe { choose_view(&book, cmd == VIEW_TAB_PICKER) },
+        VIEW_RENAME => unsafe { rename_view(view_active()) },
+        VIEW_CLOSE => unsafe { close_view(view_active()) },
+        VIEW_CLOSE_3D | VIEW_CLOSE_OTHERS | VIEW_CLOSE_ALL => {
+            for target in book.close_targets(cmd, view_active()) {
+                if target.current(&book) {
+                    unsafe { close_view(target.slot) };
+                }
+            }
+        }
+        VIEW_PROJECT => unsafe { reveal_view() },
+        _ => return false,
     }
-    return true;
+    true
 }
 
+/// # Safety
+/// Route keys only on the thread that owns the command and view controls.
 #[no_mangle]
 pub unsafe extern "C" fn view_shortcut(key: i32, ctrl: bool, shift: bool, alt: bool) -> bool {
-    if alt_graph() {
+    if !on_editor_thread() || alt_graph() {
         return false;
     }
-    let cmd: i32 = shortcut_command(key, ctrl, shift, alt);
-    return (cmd >= VIEW_SWAP && cmd <= VIEW_CLOSE_ALL && (view_command(cmd) as i32) != 0);
+    let cmd = unsafe { shortcut_command(key, ctrl, shift, alt) };
+    (VIEW_SWAP..=VIEW_CLOSE_ALL).contains(&cmd) && unsafe { view_command(cmd) }
 }
 
 fn tiling_choices(tile: i32, tiled: bool) -> [(i32, &'static [u16], bool); 3] {
@@ -4299,4 +4351,49 @@ fn isometric_rotation_wraps_across_the_full_step_range() {
     assert_eq!(next_corner(ISO_VIEW, pose, 1), 0);
     assert_eq!(next_corner(ORBIT_VIEW, pose, 1), 0);
     assert_eq!(next_corner(ISO_VIEW, PlanRef::empty(), 2), 0);
+}
+
+#[test]
+fn closing_others_only_visits_the_original_tabs_in_descending_order() {
+    let book = Windows::default();
+    for (slot, kind) in [(0, PLAN_VIEW), (1, ISO_VIEW), (3, SHEETS), (2, WALK_VIEW)] {
+        book.slot(slot).unwrap().set(View {
+            kind,
+            ..Default::default()
+        });
+        assert!(book.activate(slot));
+    }
+    let ids = |command| {
+        book.close_targets(command, 2)
+            .iter()
+            .map(|tab| tab.slot)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(VIEW_CLOSE_3D), [2, 1]);
+    assert_eq!(ids(VIEW_CLOSE_ALL), [3, 2, 1]);
+    assert_eq!(ids(VIEW_CLOSE_OTHERS), [3, 1]);
+    let batch = book.close_targets(VIEW_CLOSE_OTHERS, 2);
+    book.slot(1).unwrap().set(View {
+        kind: ISO_VIEW,
+        ..Default::default()
+    });
+    assert!(batch[0].current(&book));
+    assert!(!batch[1].current(&book));
+}
+
+#[test]
+fn browser_destinations_distinguish_sheet_sections_and_unstored_cameras() {
+    let source=json::Owned::from_bytes(br#"{"activeLayerSet":"plan2","layout":{"sheets":[{"id":"p1"}]},"cameras":[{"id":"A","section":{}},{"id":"b"}]}"#).unwrap();
+    let drawing = source.view();
+    let key = |entry: ProjectEntry| entry.key(drawing, PlanRef::empty());
+    assert_eq!(key(ProjectEntry::Page(0)).as_c_str(), c"layout/pages/p1");
+    assert_eq!(
+        key(ProjectEntry::Page(i32::MIN)).as_c_str(),
+        c"layout/pages"
+    );
+    assert_eq!(key(ProjectEntry::Plan).as_c_str(), c"doc/planviews/plan2");
+    assert_eq!(key(ProjectEntry::Camera).as_c_str(), c"doc/cameras");
+    let camera = |i| ProjectEntry::Camera.key(drawing, drawing.field(c"cameras").at(i));
+    assert_eq!(camera(0).as_c_str(), c"doc/sections/A");
+    assert_eq!(camera(1).as_c_str(), c"doc/cameras/b");
 }

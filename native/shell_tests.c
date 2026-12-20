@@ -3405,8 +3405,7 @@ static LRESULT CALLBACK replace_tab_on_message(HWND h, UINT msg, WPARAM wp, LPAR
 }
 static LRESULT CALLBACK replace_opening_view(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id0,
                                              DWORD_PTR data) {
-    (void)data;
-    if (msg != TCM_INSERTITEMW || wp != 1)
+    if (msg != (UINT)data || wp != (data == TCM_DELETEITEM ? 2u : 1u))
         return DefSubclassProc(h, msg, wp, lp);
     CHECK(RemoveWindowSubclass(h, replace_opening_view, id0));
     LRESULT result = DefSubclassProc(h, msg, wp, lp);
@@ -3417,8 +3416,14 @@ static LRESULT CALLBACK replace_opening_view(HWND h, UINT msg, WPARAM wp, LPARAM
 }
 static void exercise_tab_reentry(void) {
     CHECK(view_count() == 1);
-    CHECK(SetWindowSubclass(app.tab, replace_opening_view, 403, 0));
+    CHECK(SetWindowSubclass(app.tab, replace_opening_view, 403, TCM_INSERTITEMW));
     CHECK(!open_overview(ORBIT_VIEW, true));
+    CHECK(view_count() == 2 && app.view == ISO_VIEW && is(app.lens, "view", "isometric"));
+    CHECK(view_command(VIEW_CLOSE) && view_count() == 1);
+    CHECK(view_open(ORBIT_VIEW, NULL, true));
+    CHECK(view_open(ORBIT_VIEW, NULL, true));
+    CHECK(SetWindowSubclass(app.tab, replace_opening_view, 404, TCM_DELETEITEM));
+    CHECK(view_command(VIEW_CLOSE_ALL));
     CHECK(view_count() == 2 && app.view == ISO_VIEW && is(app.lens, "view", "isometric"));
     CHECK(view_command(VIEW_CLOSE) && view_count() == 1);
     CHECK(view_open(ORBIT_VIEW, NULL, true));

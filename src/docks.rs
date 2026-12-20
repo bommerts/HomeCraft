@@ -790,20 +790,37 @@ pub unsafe extern "C" fn panel(index: i32) {
     }
 }
 
+/// # Safety
+/// The editor owns the dock windows, their browser state and timers.
+/// Refresh can invalidate a path borrowed from another browser. Take
+/// the name before sending any messages and verify the same dock is live.
+pub unsafe fn reveal_panel(index: i32, folder: &CStr) {
+    if !on_editor_thread() || !(0..PANEL_COUNT).contains(&index) {
+        return;
+    }
+    let folder = bounded_label(&[folder], 1023);
+    let ticket = DOCK.with(|dock| dock.generation.get());
+    unsafe { panel(index) };
+    if DOCK.with(|dock| dock.current(ticket)) && panel_visible(index) {
+        unsafe { browser_reveal(index, folder.as_ptr().cast_mut()) };
+    }
+}
+
+/// # Safety
+/// The UI thread supplies its current browser. A non-null folder must
+/// be terminated and readable until copied.
 #[no_mangle]
 pub unsafe extern "C" fn panel_reveal(index: i32, folder: *mut i8) {
-    // A refresh in panel() may invalidate a folder name in browser data.
-    let folder = (!folder.is_null()).then(|| CStr::from_ptr(folder).to_owned());
-    let ticket = DOCK.with(|dock| dock.generation.get());
-    panel(index);
-    if DOCK.with(|dock| dock.current(ticket)) && panel_visible(index) {
-        browser_reveal(
-            index,
-            folder
-                .as_ref()
-                .map_or(null_mut(), |s| s.as_ptr().cast_mut()),
-        );
+    if !on_editor_thread() {
+        return;
     }
+    let folder = if folder.is_null() {
+        c""
+    } else {
+        unsafe { CStr::from_ptr(folder) }
+    };
+    let copy = bounded_label(&[folder], 1023);
+    unsafe { reveal_panel(index, &copy) };
 }
 
 #[no_mangle]
