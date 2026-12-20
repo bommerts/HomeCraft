@@ -389,7 +389,7 @@ void update_ui(void) {
 }
 void status(void) {
 }
-static bool remove_import_in_tool, replace_tool_during_activation;
+static bool remove_import_in_tool, remove_roof_in_tool, replace_tool_during_activation;
 void set_tool(int t) {
     activate_tool(t);
     if (replace_tool_during_activation) {
@@ -397,6 +397,11 @@ void set_tool(int t) {
         Json *replacement = node(OBJECT);
         setstr(replacement, "owner", "nested tool");
         start_variant(t, GABLE_LINE, replacement);
+    }
+    if (remove_roof_in_tool) {
+        remove_roof_in_tool = false;
+        Json *planes = get(plan(), "roofPlanes");
+        remove_at(planes, count(planes) - 1);
     }
     if (remove_import_in_tool) {
         remove_import_in_tool = false;
@@ -3351,11 +3356,33 @@ static void test_build_roofs(void) {
     CHECK(extra_click(v(580, 90)));
     Json *b = app.sel;
     CHECK(a && b && a != b && !flag(a, "auto") && !flag(b, "auto") && count(planes) == 4);
+    // A focus callback can select a new tool before the prepared join
+    // is applied. Neither the new tool nor the old planes should be changed.
+    select_one(a);
+    setbool(visibility(p, false), "roof", true);
+    CHECK(roof_command(JOIN_ROOFS) && app.variant == JOIN_ROOFS && app.sel == a);
+    uint64_t a_stamp = json_stamp(0, a), b_stamp = json_stamp(0, b);
+    replace_tool_during_activation = true;
+    CHECK(roof_click(v(600, 110)));
+    CHECK(!replace_tool_during_activation && app.variant == GABLE_LINE);
+    CHECK(is(app.tool_options, "owner", "nested tool"));
+    CHECK(json_stamp(0, a) == a_stamp && json_stamp(0, b) == b_stamp);
+    set_tool(SELECT_TOOL);
     CHECK(join_roofs(a, b, v(600, 48), v(600, 90)));
     CHECK(!join_roofs(a, a, v(600, 72), v(600, 72)));
     CLOSE_TO(roof_z(a, v(600, 72)), roof_z(b, v(600, 72)));
     CHECK(roof_at(p, "L1", v(600, 71), NULL) == a && roof_at(p, "L1", v(600, 73), NULL) == b);
     CHECK(rebuild_roofs(p, NULL, NULL) && count(planes) == 4);
+    // The reference can also disappear without a change of tool or revision.
+    CHECK(at(planes, 3) == b);
+    select_one(a);
+    CHECK(roof_command(JOIN_ROOFS) && app.variant == JOIN_ROOFS);
+    a_stamp = json_stamp(0, a);
+    int cursor = app.doc.current;
+    remove_roof_in_tool = true;
+    CHECK(roof_click(v(600, 110)));
+    CHECK(!remove_roof_in_tool && count(planes) == 3);
+    CHECK(json_stamp(0, a) == a_stamp && app.doc.current == cursor);
     select_one(NULL);
     set_tool(SELECT_TOOL);
     release_doc(&app.doc);

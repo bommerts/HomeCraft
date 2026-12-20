@@ -1998,44 +1998,107 @@ pub unsafe extern "C" fn roof_update(p: *mut Json) -> bool {
     return refresh_children(p);
 }
 
-unsafe fn plane_runs(o: *mut Json, lo: *mut f64, hi: *mut f64) {
-    let ring: *mut Json = get(o, c"outline".as_ptr().cast_mut());
-    let u: V = pt(o, c"up".as_ptr().cast_mut());
-    let a: V = pt(o, c"baseA".as_ptr().cast_mut());
-    (*lo) = f64::INFINITY;
-    (*hi) = -(1e+300f64 as f32) as f64;
-    {
-        let mut i: i32 = 0;
-        while i < count(ring) {
-            {
-                let t: f64 = dot(sub(xy(at(ring, i)), a), u);
-                (*lo) = fmin(*lo, t);
-                (*hi) = fmax(*hi, t);
-            }
-            i += 1;
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RoofReference {
+    #[default]
+    Base,
+    Ridge,
+    Fascia,
+    Pitch,
+    Overhang,
+}
+
+impl RoofReference {
+    fn read(key: &CStr) -> Self {
+        match key.to_bytes() {
+            b"ridge" => Self::Ridge,
+            b"fascia" => Self::Fascia,
+            b"pitch" => Self::Pitch,
+            b"overhang" => Self::Overhang,
+            _ => Self::Base,
         }
     }
-    if count(ring) == 0 {
-        (*lo) = {
-            let value = 0.0f64;
-            (*hi) = value;
-            value
-        };
+
+    fn run(self, (lo, hi): (f64, f64)) -> f64 {
+        match self {
+            Self::Ridge => hi,
+            Self::Fascia => lo,
+            _ => 0.,
+        }
     }
 }
 
-unsafe fn target_run(key: *mut i8, lo: f64, hi: f64) -> f64 {
-    return if strcmp(key, c"fascia".as_ptr().cast_mut()) == 0 {
-        lo
-    } else {
-        (if strcmp(key, c"ridge".as_ptr().cast_mut()) == 0 {
-            hi
-        } else {
-            0.0f64
+fn plane_runs(plane: PlanRef<'_>) -> (f64, f64) {
+    let ring = plane.field(c"outline");
+    if ring.count() == 0 {
+        return (0., 0.);
+    }
+    let up = plane.point(c"up");
+    let base = plane.point(c"baseA");
+    ring.children()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| {
+            let run = dot(sub(q.xy(), base), up);
+            (fmin(lo, run), fmax(hi, run))
         })
-    };
 }
 
+fn change_height(
+    mut plane: PlanEdit<'_>,
+    key: RoofReference,
+    value: f64,
+    lock: RoofReference,
+) -> bool {
+    let row = plane.view();
+    if !value.is_finite() || row.field(c"outline").count() < 3 {
+        return false;
+    }
+    let runs = plane_runs(row);
+    if key == RoofReference::Overhang {
+        let up = row.point(c"up");
+        let base = row.point(c"baseA");
+        let Some(mut ring) = row.field(c"outline").duplicate() else {
+            return false;
+        };
+        for i in 0..ring.view().count() {
+            let point = ring.view().at(i).xy();
+            if fabs(dot(sub(point, base), up) - runs.0) < 0.05 {
+                let offset = mul(up, -fmax(0., value) - runs.0);
+                ring.edit().at(i).set_xy(rounded_point(add(point, offset)));
+            }
+        }
+        if !normalize_ring(ring.edit()) {
+            return false;
+        }
+        plane.replace(c"outline", ring);
+        return true;
+    }
+    let pitch = row.num(c"pitch");
+    let base = row.num(c"baseHeight");
+    let pivot = lock.run(runs);
+    let run = key.run(runs);
+    let fixed = base + pitch * pivot / 12.;
+    let next = if key == RoofReference::Pitch {
+        value
+    } else if lock == RoofReference::Pitch || key == lock || fabs(run - pivot) < 0.5 {
+        let old = base + pitch * run / 12.;
+        plane.set_number(c"baseHeight", base + value - old);
+        return true;
+    } else {
+        12. * (value - fixed) / (run - pivot)
+    };
+    if !(0.0..=120.).contains(&next) {
+        return false;
+    }
+    let depth = row.num(c"thickness") * hypot(1., next / 12.) / hypot(1., pitch / 12.);
+    plane.set_number(c"thickness", depth);
+    plane.set_number(c"pitch", next);
+    plane.set_number(c"baseHeight", fixed - next * pivot / 12.);
+    true
+}
+
+/// # Safety
+/// The plane must be exclusively editable. The input names must be
+/// terminated and readable before the edit begins.
 #[no_mangle]
 pub unsafe extern "C" fn change_plane(
     o: *mut Json,
@@ -2043,74 +2106,16 @@ pub unsafe extern "C" fn change_plane(
     value: f64,
     lock: *mut i8,
 ) -> bool {
-    let mut lo: f64 = 0.0;
-    let mut hi: f64 = 0.0;
-    plane_runs(o, &raw mut lo, &raw mut hi);
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, value as f64) <= 0)
-        || count(get(o, c"outline".as_ptr().cast_mut())) < 3)
-    {
+    if o.is_null() || key.is_null() || lock.is_null() {
         return false;
     }
-    let pitch: f64 = num(o, c"pitch".as_ptr().cast_mut());
-    let base: f64 = num(o, c"baseHeight".as_ptr().cast_mut());
-    let pivot: f64 = target_run(lock, lo, hi);
-    let run: f64 = target_run(key, lo, hi);
-    let fixed: f64 = base + (pitch * pivot) / 12.0f64;
-    let old: f64 = base + (pitch * run) / 12.0f64;
-    if strcmp(key, c"overhang".as_ptr().cast_mut()) == 0 {
-        let ring: *mut Json = copy(get(o, c"outline".as_ptr().cast_mut()));
-        let u: V = pt(o, c"up".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while i < count(ring) {
-                {
-                    let q: V = xy(at(ring, i));
-                    if fabs(dot(sub(q, pt(o, c"baseA".as_ptr().cast_mut())), u) - lo) < 0.05f64 {
-                        setxy(
-                            at(ring, i),
-                            rounded_point(add(q, mul(u, (-fmax(0.0f64, value)) - lo))),
-                        );
-                    }
-                }
-                i += 1;
-            }
-        }
-        if !normalize_outline(ring) {
-            drop(ring);
-            return false;
-        }
-        put(o, c"outline".as_ptr().cast_mut(), ring);
-        return true;
-    }
-    let mut next: f64 = pitch;
-    if strcmp(key, c"pitch".as_ptr().cast_mut()) == 0 {
-        next = value;
-    } else if strcmp(lock, c"pitch".as_ptr().cast_mut()) == 0
-        || strcmp(key, lock) == 0
-        || fabs(run - pivot) < 0.5f64
-    {
-        setnum(o, c"baseHeight".as_ptr().cast_mut(), (base + value) - old);
-        return true;
-    } else {
-        next = (12.0f64 * (value - fixed)) / (run - pivot);
-    }
-    if (next < 0.0f64 || next > 120.0f64 || !(fpclassify(2, 1, -1i32, -2i32, 0, next as f64) <= 0))
-    {
-        return false;
-    }
-    setnum(
-        o,
-        c"thickness".as_ptr().cast_mut(),
-        (num(o, c"thickness".as_ptr().cast_mut()) * hypot(1.0f64, next / 12.0f64))
-            / hypot(1.0f64, pitch / 12.0f64),
-    );
-    setnum(o, c"pitch".as_ptr().cast_mut(), next);
-    setnum(
-        o,
-        c"baseHeight".as_ptr().cast_mut(),
-        fixed - (next * pivot) / 12.0f64,
-    );
-    return true;
+    let (key, lock) = unsafe {
+        (
+            RoofReference::read(CStr::from_ptr(key)),
+            RoofReference::read(CStr::from_ptr(lock)),
+        )
+    };
+    change_height(unsafe { PlanEdit::from_raw(o) }, key, value, lock)
 }
 
 /* Move the side of ring `q` nearest to `pos` onto the line through `p` along
@@ -2119,6 +2124,9 @@ possibly changed, when the result would flip, vanish or blow up. Needs at
 least three points. */
 fn slide_side(q: &mut [V], pos: V, p: V, d: V) -> bool {
     let n = q.len();
+    if n < 3 {
+        return false;
+    }
     let mut best: f64 = f64::INFINITY;
     let mut k: usize = 0;
     for i in 0..n {
@@ -2143,81 +2151,94 @@ fn slide_side(q: &mut [V], pos: V, p: V, d: V) -> bool {
     area * before > 0.0f64 && fabs(area) >= 8.0f64 && fabs(area) <= fabs(before) * 50.0f64
 }
 
-unsafe fn joined_ring(plane: *mut Json, pos: V, p: V, d: V) -> *mut Json {
-    let ring: *mut Json = get(plane, c"outline".as_ptr().cast_mut());
-    let n: i32 = count(ring);
-    if n < 3 || n > 2048 {
-        return null_mut::<Json>();
+fn joined_ring(plane: PlanRef<'_>, pos: V, p: V, d: V) -> Option<json::Owned> {
+    let ring = plane.field(c"outline");
+    if !(3..=2048).contains(&ring.count()) {
+        return None;
     }
-    let mut q: Vec<V> = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        q.push(xy(at(ring, i)));
+    let mut points: Vec<_> = ring.children().map(PlanRef::xy).collect();
+    if !slide_side(&mut points, pos, p, d) {
+        return None;
     }
-    if !slide_side(&mut q, pos, p, d) {
-        return null_mut::<Json>();
-    }
-    let result: *mut Json = node(ARRAY);
-    for &corner in &q {
-        push(result, point(corner));
-    }
-    if !normalize_outline(result) {
-        drop(result);
-        return null_mut::<Json>();
-    }
-    return result;
+    let mut outline = owned_ring(points);
+    normalize_ring(outline.edit()).then_some(outline)
 }
 
-unsafe fn meet_planes(a: *mut Json, b: *mut Json, first: V, second: *mut V) -> bool {
-    if a.is_null()
-        || b.is_null()
-        || a == b
-        || !is(
-            b,
-            c"levelId".as_ptr().cast_mut(),
-            text(a, c"levelId".as_ptr().cast_mut()),
-        )
-    {
-        return false;
-    }
-    let n: V = sub(
-        mul(
-            pt(a, c"up".as_ptr().cast_mut()),
-            num(a, c"pitch".as_ptr().cast_mut()) / 12.0f64,
-        ),
-        mul(
-            pt(b, c"up".as_ptr().cast_mut()),
-            num(b, c"pitch".as_ptr().cast_mut()) / 12.0f64,
-        ),
-    );
-    if dot(n, n) < 1e-10f64 {
-        return false;
-    }
-    let p: V = mul(
-        n,
-        (roof_z(b, v(0.0f64, 0.0f64)) - roof_z(a, v(0.0f64, 0.0f64))) / dot(n, n),
-    );
-    let d: V = perp(unit(n));
-    let left: *mut Json = joined_ring(a, first, p, d);
-    let right: *mut Json = if !second.is_null() {
-        joined_ring(b, *second, p, d)
-    } else {
-        null_mut::<Json>()
-    };
-    if left.is_null() || (!second.is_null() && right.is_null()) {
-        drop(left);
-        drop(right);
-        return false;
-    }
-    put(a, c"outline".as_ptr().cast_mut(), left);
-    if !right.is_null() {
-        put(b, c"outline".as_ptr().cast_mut(), right);
-    }
-    return true;
+struct RoofJoin {
+    left: json::Owned,
+    right: Option<json::Owned>,
 }
 
+impl RoofJoin {
+    // Both outlines must be usable before either plane is changed.
+    fn prepare(a: PlanRef<'_>, b: PlanRef<'_>, first: V, second: Option<V>) -> Option<Self> {
+        if a.is_null() || b.is_null() || a.same_node(b) || !b.is(c"levelId", a.text(c"levelId")) {
+            return None;
+        }
+        let gradient = |plane: PlanRef| mul(plane.point(c"up"), plane.num(c"pitch") / 12.);
+        let n = sub(gradient(a), gradient(b));
+        if dot(n, n) < 1e-10 {
+            return None;
+        }
+        let p = mul(
+            n,
+            (roof_elevation(b, v(0., 0.)) - roof_elevation(a, v(0., 0.))) / dot(n, n),
+        );
+        let d = perp(unit(n));
+        let left = joined_ring(a, first, p, d)?;
+        let right = match second {
+            Some(pos) => Some(joined_ring(b, pos, p, d)?),
+            None => None,
+        };
+        Some(Self { left, right })
+    }
+
+    fn apply(self, mut drawing: PlanEdit<'_>, a: i32, b: i32) -> bool {
+        let rows = drawing.view().field(c"roofPlanes");
+        if a == b || rows.at(a).is_null() || rows.at(b).is_null() {
+            return false;
+        }
+        let mut manual = false;
+        for (index, ring) in [(a, Some(self.left)), (b, self.right)] {
+            if let Some(ring) = ring {
+                let mut plane = drawing.reborrow().into_field(c"roofPlanes").into_at(index);
+                plane.replace(c"outline", ring);
+                manual |= mark_edited_plane(plane);
+            }
+        }
+        if manual {
+            drawing.field(c"settings").set_flag(c"autoRoof", false);
+        }
+        true
+    }
+}
+
+/// # Safety
+/// The two plane roots must be live, independent and exclusively editable.
 #[no_mangle]
-pub unsafe extern "C" fn join_roofs(a: *mut Json, b: *mut Json, first: V, mut second: V) -> bool {
-    return meet_planes(a, b, first, &raw mut second);
+pub unsafe extern "C" fn join_roofs(a: *mut Json, b: *mut Json, first: V, second: V) -> bool {
+    if a.is_null() || b.is_null() || a == b {
+        return false;
+    }
+    let Some(RoofJoin {
+        left,
+        right: Some(right),
+    }) = (unsafe {
+        RoofJoin::prepare(
+            PlanRef::from_raw(a),
+            PlanRef::from_raw(b),
+            first,
+            Some(second),
+        )
+    })
+    else {
+        return false;
+    };
+    unsafe {
+        PlanEdit::from_raw(a).replace(c"outline", left);
+        PlanEdit::from_raw(b).replace(c"outline", right);
+    }
+    true
 }
 
 /// The same perimeter is used for roof cuts, plan strokes and 3D glazing.
@@ -3515,22 +3536,17 @@ unsafe fn plate_elevation(plane: *mut Json) -> f64 {
     ) + plate;
 }
 
-const ROOF_DIMENSIONS: [*mut i8; 8] = [
-    c"pitch".as_ptr().cast_mut(),
-    c"baseHeight".as_ptr().cast_mut(),
-    c"ridge".as_ptr().cast_mut(),
-    c"fascia".as_ptr().cast_mut(),
-    c"overhang".as_ptr().cast_mut(),
-    c"raise".as_ptr().cast_mut(),
-    c"thickness".as_ptr().cast_mut(),
-    c"_squareThickness".as_ptr().cast_mut(),
+const ROOF_DIMENSIONS: [&CStr; 8] = [
+    c"pitch",
+    c"baseHeight",
+    c"ridge",
+    c"fascia",
+    c"overhang",
+    c"raise",
+    c"thickness",
+    c"_squareThickness",
 ];
-const HEIGHT_LOCKS: [*mut i8; 4] = [
-    c"baseline".as_ptr().cast_mut(),
-    c"ridge".as_ptr().cast_mut(),
-    c"fascia".as_ptr().cast_mut(),
-    c"pitch".as_ptr().cast_mut(),
-];
+const HEIGHT_LOCKS: [&CStr; 4] = [c"baseline", c"ridge", c"fascia", c"pitch"];
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
 struct RoofChange {
@@ -3604,9 +3620,7 @@ unsafe fn roof_readings(e: *mut RoofEdit, h: *mut c_void) {
 
 unsafe fn slope_values(e: *mut RoofEdit, h: *mut c_void, changes: *mut Json) {
     let o: *mut Json = (*e).plane;
-    let mut lo: f64 = 0.0;
-    let mut hi: f64 = 0.0;
-    plane_runs(o, &raw mut lo, &raw mut hi);
+    let (lo, hi) = plane_runs(PlanRef::from_raw(o));
     let base: f64 = num(o, c"baseHeight".as_ptr().cast_mut());
     let pitch: f64 = num(o, c"pitch".as_ptr().cast_mut());
     let t: f64 = num(o, c"thickness".as_ptr().cast_mut());
@@ -3624,7 +3638,7 @@ unsafe fn slope_values(e: *mut RoofEdit, h: *mut c_void, changes: *mut Json) {
         let mut i: i32 = 0;
         while (i < ((size_of::<[f64; 8]>() / size_of::<f64>()) as i32)) {
             {
-                let key: *mut i8 = ROOF_DIMENSIONS[i as usize];
+                let key = ROOF_DIMENSIONS[i as usize].as_ptr().cast_mut();
                 let shown: f64 = number(changes, key, num((*e).values, key));
                 setnum((*e).values, key, values[i as usize]);
                 unset(changes, key);
@@ -3645,7 +3659,7 @@ unsafe fn slope_change(dim: i32, value: f64, lock: *mut i8) -> RoofChange {
     {
         let mut i: i32 = 1;
         while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(lock, HEIGHT_LOCKS[i as usize]) == 0 {
+            if strcmp(lock, HEIGHT_LOCKS[i as usize].as_ptr().cast_mut()) == 0 {
                 index = i;
             }
             i += 1;
@@ -3659,7 +3673,7 @@ unsafe fn slope_change(dim: i32, value: f64, lock: *mut i8) -> RoofChange {
 }
 
 unsafe fn apply_slope(o: *mut Json, c: RoofChange) -> bool {
-    let key: *mut i8 = ROOF_DIMENSIONS[c.dimension as usize];
+    let key = ROOF_DIMENSIONS[c.dimension as usize].as_ptr().cast_mut();
     if strcmp(key, c"raise".as_ptr().cast_mut()) == 0 {
         setnum(
             o,
@@ -3674,7 +3688,12 @@ unsafe fn apply_slope(o: *mut Json, c: RoofChange) -> bool {
         );
     } else if strcmp(key, c"thickness".as_ptr().cast_mut()) == 0 {
         setnum(o, c"thickness".as_ptr().cast_mut(), c.value);
-    } else if !change_plane(o, key, c.value, HEIGHT_LOCKS[c.lock as usize]) {
+    } else if !change_height(
+        PlanEdit::from_raw(o),
+        RoofReference::read(ROOF_DIMENSIONS[c.dimension as usize]),
+        c.value,
+        RoofReference::read(HEIGHT_LOCKS[c.lock as usize]),
+    ) {
         return false;
     }
     return (fpclassify(
@@ -3722,7 +3741,7 @@ unsafe extern "C" fn roof_changed(h: *mut c_void, changes: *mut Json, context: *
         let mut i: i32 = 0;
         'cycle1: while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let key: *mut i8 = ROOF_DIMENSIONS[i as usize];
+                let key = ROOF_DIMENSIONS[i as usize].as_ptr().cast_mut();
                 if get(changes, key).is_null() {
                     {
                         i += 1;
@@ -3781,7 +3800,7 @@ unsafe extern "C" fn roof_changed(h: *mut c_void, changes: *mut Json, context: *
                     if !last.is_null() && (*last).dimension == c.dimension && (*last).lock == c.lock
                     {
                         if strcmp(
-                            ROOF_DIMENSIONS[c.dimension as usize],
+                            ROOF_DIMENSIONS[c.dimension as usize].as_ptr().cast_mut(),
                             c"raise".as_ptr().cast_mut(),
                         ) == 0
                         {
@@ -4386,7 +4405,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
                                 && (ok as i32) != 0)
                             {
                                 {
-                                    let key: *mut i8 = ROOF_DIMENSIONS[j as usize];
+                                    let key = ROOF_DIMENSIONS[j as usize].as_ptr().cast_mut();
                                     if !get(temp, key).is_null() {
                                         ok = apply_slope(
                                             plane,
@@ -5901,60 +5920,157 @@ pub unsafe extern "C" fn roof_draw(a: V, mut b: V) -> bool {
     return false;
 }
 
-unsafe fn join_target(p: V, first: *mut Json, reference: bool) -> *mut Json {
-    let mut best: f64 = 18.0f64 / fmax(tool_zoom(), 0.01f64);
-    let planes: *mut Json = get(plan(), c"roofPlanes".as_ptr().cast_mut());
-    let mut result: *mut Json = null_mut::<Json>();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(planes) {
+fn roof_target_allowed(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    level: i32,
+    plane: PlanRef<'_>,
+    reference: bool,
+) -> bool {
+    !plane.is_null()
+        && !plane.has(c"dormerId")
+        && plane.is(c"levelId", drawing.field(c"levels").at(level).id())
+        && (reference || !group_locked(library, drawing, c"roofPlanes", plane))
+        && item_visible(drawing, c"roofPlanes", plane, c"roof", false)
+}
+
+fn join_target(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    level: i32,
+    first: PlanRef<'_>,
+    p: V,
+    reference: bool,
+    zoom: f64,
+) -> Option<i32> {
+    let mut best = 18. / fmax(zoom, 0.01);
+    let planes = drawing.field(c"roofPlanes");
+    let mut result = None;
+    for i in 0..planes.count() {
+        let r = planes.at(i);
+        if r.same_node(first) || !roof_target_allowed(library, drawing, level, r, reference) {
+            continue;
+        }
+        let ring = r.field(c"outline");
+        let n = ring.count();
+        let mut distance = f64::INFINITY;
+        for j in 0..n {
+            let a = ring.at(j).xy();
+            let b = ring.at((j + 1) % n).xy();
+            distance = fmin(distance, dist(closest(p, a, b), p));
+        }
+        if reference {
+            if (distance <= 2. || inside_ring(ring, p))
+                && result
+                    .is_none_or(|index| r.num(c"baseHeight") > planes.at(index).num(c"baseHeight"))
             {
-                let r: *mut Json = at(planes, i);
-                if r == first
-                    || !here(r)
-                    || !get(r, c"dormerId".as_ptr().cast_mut()).is_null()
-                    || !object_visible(plan(), r, c"roof".as_ptr().cast_mut(), false)
-                    || (!reference && (item_locked(r) as i32) != 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let ring: *mut Json = get(r, c"outline".as_ptr().cast_mut());
-                let mut distance: f64 = f64::INFINITY;
-                {
-                    let mut j: i32 = 0;
-                    while j < count(ring) {
-                        {
-                            let a: V = xy(at(ring, j));
-                            let b: V = xy(at(ring, (j + 1) % count(ring)));
-                            distance = fmin(distance, dist(closest(p, a, b), p));
-                        }
-                        j += 1;
-                    }
-                }
-                if reference {
-                    if ((distance <= 2.0f64 || (in_outline(ring, p) as i32) != 0)
-                        && (result.is_null()
-                            || num(r, c"baseHeight".as_ptr().cast_mut())
-                                > num(result, c"baseHeight".as_ptr().cast_mut())))
-                    {
-                        result = r;
-                    }
-                } else if distance < best {
-                    best = distance;
-                    result = r;
-                }
+                result = Some(i);
             }
-            i += 1;
+        } else if distance < best {
+            best = distance;
+            result = Some(i);
         }
     }
-    return result;
+    result
+}
+
+// The native tool change may send focus or redraw messages. Carry owned
+// geometry and row identities across it and recheck both rows before editing.
+unsafe fn join_click(p: V) {
+    let editor = app();
+    let data = unsafe { PlanRef::from_raw(editor.tool_options.get()) };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let planes = drawing.field(c"roofPlanes");
+    let first = planes.find_id(data.text(c"first"));
+    let reference = data.flag(c"selected");
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let level = editor.level.get();
+    if data.has(c"first") && !joinable_roof(library, drawing, level, first) {
+        let mark = DrawingMark::capture();
+        let selected = editor.sel.get();
+        if unsafe { switch_tool(SELECT_TOOL) }
+            && mark.is_some_and(DrawingMark::current)
+            && editor.sel.get() == selected
+        {
+            editor.clear_selection();
+            unsafe {
+                status();
+                redraw();
+            }
+        }
+        return;
+    }
+    let Some(index) = join_target(library, drawing, level, first, p, reference, tool_zoom()) else {
+        if reference && !editor.status.get().is_null() {
+            unsafe {
+                SetWindowTextW(
+                    editor.status.get(),
+                    wide_ptr!("Click inside another roof plane on this floor."),
+                );
+            }
+        }
+        return;
+    };
+    let other = planes.at(index);
+    if first.is_null() {
+        let mut options = unsafe { PlanEdit::from_raw(editor.tool_options.get()) };
+        options.set_text(c"first", other.id());
+        options.set_point(c"at", p);
+        unsafe {
+            select_one(other.as_ptr().cast_mut());
+            status();
+            redraw();
+        }
+        return;
+    }
+    let (a, b) = if reference {
+        (p, None)
+    } else {
+        (data.point(c"at"), Some(p))
+    };
+    let Some(join) = RoofJoin::prepare(first, other, a, b) else {
+        unsafe {
+            notice(wide_ptr!("Choose two roof planes that can meet at the same height. Parallel planes cannot be joined."));
+        }
+        return;
+    };
+    let record =
+        |row: PlanRef<'_>| DrawingRow::capture(drawing, c"roofPlanes", row.as_ptr().cast_mut());
+    let (Some(left), Some(right)) = (record(first), record(other)) else {
+        return;
+    };
+    let selected = editor.sel.get();
+    if !unsafe { switch_tool(SELECT_TOOL) } || editor.sel.get() != selected {
+        return;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let (Some(a), Some(b)) = (left.locate(drawing), right.locate(drawing)) else {
+        return;
+    };
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let planes = drawing.field(c"roofPlanes");
+    if !joinable_roof(library, drawing, level, planes.at(a))
+        || !roof_target_allowed(library, drawing, level, planes.at(b), reference)
+    {
+        return;
+    }
+    let chosen = if reference { a } else { b };
+    if join.apply(unsafe { PlanEdit::from_raw(plan()) }, a, b) {
+        let row = unsafe { PlanRef::from_raw(plan()) }
+            .field(c"roofPlanes")
+            .at(chosen);
+        unsafe {
+            select_one(row.as_ptr().cast_mut());
+            changed(true);
+        }
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn roof_click(p: V) -> bool {
+    if !editor_available() {
+        return false;
+    }
     let data: *mut Json = app().tool_options.get();
     if app().variant.get() == ROOF_PLANE && !get(data, c"a".as_ptr().cast_mut()).is_null() {
         let o: *mut Json = manual_plane(
@@ -5970,57 +6086,9 @@ pub unsafe extern "C" fn roof_click(p: V) -> bool {
         }
         return true;
     }
-    if app().variant.get() == ROOF_JOIN_TOOL || app().variant.get() == JOIN_ROOFS {
-        let first: *mut Json = find_id(
-            get(plan(), c"roofPlanes".as_ptr().cast_mut()),
-            text(data, c"first".as_ptr().cast_mut()),
-        );
-        let reference: bool = flag(data, c"selected".as_ptr().cast_mut());
-        if !get(data, c"first".as_ptr().cast_mut()).is_null()
-            && (first.is_null()
-                || !here(first)
-                || (item_locked(first) as i32) != 0
-                || !object_visible(plan(), first, c"roof".as_ptr().cast_mut(), false))
-        {
-            set_tool(SELECT_TOOL);
-            select_one(null_mut::<Json>());
-            status();
-            redraw();
-            return true;
-        }
-        let r: *mut Json = join_target(p, first, reference);
-        if r.is_null() {
-            if !app().status.get().is_null() && (reference as i32) != 0 {
-                SetWindowTextW(
-                    app().status.get(),
-                    wide_ptr!("Click inside another roof plane on this floor."),
-                );
-            }
-            return true;
-        }
-        if first.is_null() {
-            select_one(r);
-            setstr(data, c"first".as_ptr().cast_mut(), id(r));
-            setpt(data, c"at".as_ptr().cast_mut(), p);
-            status();
-            redraw();
-            return true;
-        }
-        if ((if (reference as i32) != 0 {
-            (meet_planes(first, r, p, null_mut::<V>()) as i32)
-        } else {
-            (join_roofs(first, r, pt(data, c"at".as_ptr().cast_mut()), p) as i32)
-        }) != 0)
-        {
-            mark_plane(plan(), first);
-            if !reference {
-                mark_plane(plan(), r);
-            }
-            set_tool(SELECT_TOOL);
-            select_one(if (reference as i32) != 0 { first } else { r });
-            changed(true);
-        } else {
-            notice(wide_ptr!("Choose two roof planes that can meet at the same height. Parallel planes cannot be joined."));
+    if matches!(app().variant.get(), ROOF_JOIN_TOOL | JOIN_ROOFS) {
+        unsafe {
+            join_click(p);
         }
         return true;
     }
@@ -6346,11 +6414,7 @@ fn joinable_roof(
     level: i32,
     plane: PlanRef<'_>,
 ) -> bool {
-    !plane.is_null()
-        && !plane.has(c"dormerId")
-        && plane.is(c"levelId", drawing.field(c"levels").at(level).id())
-        && !group_locked(library, drawing, c"roofPlanes", plane)
-        && item_visible(drawing, c"roofPlanes", plane, c"roof", false)
+    roof_target_allowed(library, drawing, level, plane, false)
 }
 
 unsafe fn begin_join(cmd: i32) {
@@ -7818,6 +7882,35 @@ mod tests {
         nest_rings(&mut rings, &ordered, &mut q);
         let parents: Vec<i32> = rings.iter().map(|r| r.parent).collect();
         assert_eq!(parents, [-1, 2, -1, -1]);
+    }
+
+    #[test]
+    fn invalid_height_and_short_join_inputs_leave_the_plane_unchanged() {
+        let mut plane=json::Owned::from_bytes(br#"{"levelId":"L","baseA":{},"up":{"y":1},
+        "pitch":6,"baseHeight":120,"thickness":12,"outline":[{},{"x":100},{"x":100,"y":40},{"y":40}]}"#).unwrap();
+        let before = plane.view().duplicate().unwrap();
+        for value in [f64::NAN, f64::INFINITY, -2., 121.] {
+            assert!(!change_height(
+                plane.edit(),
+                RoofReference::Pitch,
+                value,
+                RoofReference::Ridge
+            ));
+        }
+        let mut parallel = before.view().duplicate().unwrap();
+        assert!(RoofJoin::prepare(plane.view(), parallel.view(), v(40., 40.), None).is_none());
+        parallel.edit().set_point(c"up", v(0., -1.));
+        parallel.edit().set_point(c"baseA", v(100., 120.));
+        parallel
+            .edit()
+            .replace(c"outline", owned_ring([v(2., 3.), v(4., 5.)]));
+        assert!(
+            RoofJoin::prepare(plane.view(), parallel.view(), v(40., 40.), Some(v(2., 3.)))
+                .is_none()
+        );
+        assert!(RoofJoin::prepare(plane.view(), parallel.view(), v(40., 40.), None).is_some());
+        assert!(!slide_side(&mut [], v(0., 0.), v(0., 0.), v(1., 0.)));
+        assert!(plane.view().same_value(before.view()));
     }
 
     #[test]
