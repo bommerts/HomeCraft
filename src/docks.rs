@@ -863,32 +863,28 @@ pub unsafe extern "C" fn dock_command(cmd: i32) -> bool {
     return true;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dock_check(menu: *mut c_void) {
-    let dock = DOCK.with(Rc::clone);
-    if !dock.ready.get() || menu.is_null() {
+pub(crate) fn panel_actions(commands: &mut CommandState) {
+    if !DOCK.with(|dock| dock.ready.get()) {
         return;
     }
-    {
-        let mut p: i32 = 0;
-        while p < PANEL_COUNT {
-            CheckMenuItem(
-                menu,
-                (DOCK_FIRST + p) as u32,
-                (0 | (if (panel_visible(p) as i32) != 0 { 8 } else { 0 })) as u32,
-            );
-            p += 1;
-        }
+    commands
+        .checked
+        .extend((0..PANEL_COUNT).map(|i| (DOCK_FIRST + i, panel_visible(i))));
+    commands
+        .checked
+        .push((TOOLS_PANEL, panel_visible(P_PALETTE)));
+}
+
+/// # Safety
+/// Borrow the current menu on the editor thread.
+#[no_mangle]
+pub unsafe extern "C" fn dock_check(menu: *mut c_void) {
+    if !on_editor_thread() || menu.is_null() {
+        return;
     }
-    CheckMenuItem(
-        menu,
-        TOOLS_PANEL as u32,
-        (0 | (if (panel_visible(P_PALETTE) as i32) != 0 {
-            8
-        } else {
-            0
-        })) as u32,
-    );
+    let mut commands = CommandState::default();
+    panel_actions(&mut commands);
+    unsafe { commands.apply(menu) };
 }
 
 #[no_mangle]

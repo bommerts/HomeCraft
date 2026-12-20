@@ -3565,23 +3565,16 @@ fn picture_aspect_updates_do_not_follow_disabled_dimensions() {
     );
 }
 
-/// # Safety
-/// Windows lends the active menu on its editor thread. Finish all menu
-/// writes before sending any messages to toolbar windows.
-#[no_mangle]
-pub unsafe extern "C" fn render_checks(menu: *mut c_void) {
-    if !on_editor_thread() {
-        return;
-    }
-    let settings = unsafe { active_render_settings() };
-    let o = settings.view();
+pub(crate) fn render_actions(
+    commands: &mut CommandState,
+    o: PlanRef<'_>,
+    lens: PlanRef<'_>,
+    preferences: PlanRef<'_>,
+) {
     let mode = mode_command(o);
-    let can_trace = !unsafe { orthographic_view() };
+    let can_trace = !orthographic(app().view.get(), lens);
     let study = study_running();
-    let show_bar = unsafe { PlanRef::from_raw(app().prefs.get()) }.flag(c"renderingBar");
-    let bar = app().render_bar.get();
-    let camera = app().camera_bar.get();
-    let view = ViewMark::capture();
+    let show_bar = preferences.flag(c"renderingBar");
     let modes = COMMANDS.map(|cmd| (cmd, mode == cmd));
     let toggles = TOGGLES.map(|(cmd, key)| (cmd, o.flag(key)));
     let drags = [SUN_MOVE, MOON_MOVE, R_ROTATE].map(|cmd| {
@@ -3605,45 +3598,40 @@ pub unsafe extern "C" fn render_checks(menu: *mut c_void) {
         (NAV_SHADOW, o.flag(c"shadows")),
         (NAV_HIDE, hidden),
     ];
-    for (id, checked) in modes.into_iter().chain(toggles).chain(drags).chain(checks) {
-        // SAFETY: only a command identifier and flag reach the menu.
-        unsafe {
-            CheckMenuItem(menu, id as u32, if checked { 8 } else { 0 });
-        }
-    }
-    for (id, enabled) in [
+    commands
+        .checked
+        .extend(modes.into_iter().chain(toggles).chain(drags).chain(checks));
+    commands.enabled.extend([
         (R_TRACE, can_trace),
         (R_PBR, can_trace),
         (R_DENOISE, mode == R_PBR),
-    ] {
-        unsafe {
-            EnableMenuItem(menu, id as u32, u32::from(!enabled));
-        }
+    ]);
+    for (command, on) in modes.into_iter().chain(toggles) {
+        commands.check_button(ButtonBar::Render, command, on);
     }
-    const ENABLE: u32 = 1024 + 1;
-    const CHECK: u32 = 1024 + 2;
-    let buttons = modes
-        .into_iter()
-        .chain(toggles)
-        .map(|(cmd, on)| (CHECK, cmd, on))
-        .chain([(ENABLE, R_PBR, can_trace), (CHECK, SUN_STUDY, study)]);
-    for (msg, id, on) in buttons {
-        if !view.current() || app().render_bar.get() != bar {
-            return;
-        }
-        if !bar.is_null() {
-            // SAFETY: the toolbar receives only scalar values. Recheck
-            // the original view and handle after each synchronous send.
-            unsafe {
-                SendMessageW(bar, msg, id as u64, i64::from(on));
-            }
-        }
+    commands.enable_button(ButtonBar::Render, R_PBR, can_trace);
+    commands.check_button(ButtonBar::Render, SUN_STUDY, study);
+    commands.check_button(ButtonBar::Camera, NAV_HIDE, hidden);
+}
+
+/// # Safety
+/// Windows lends the active menu on its editor thread. Finish all menu
+/// writes before sending any messages to toolbar windows.
+#[no_mangle]
+pub unsafe extern "C" fn render_checks(menu: *mut c_void) {
+    if !on_editor_thread() {
+        return;
     }
-    if view.current() && !camera.is_null() && app().camera_bar.get() == camera {
-        unsafe {
-            SendMessageW(camera, CHECK, NAV_HIDE as u64, i64::from(hidden));
-        }
-    }
+    let (settings, lens, preferences) = unsafe {
+        (
+            active_render_settings(),
+            PlanRef::from_raw(app().lens.get()),
+            PlanRef::from_raw(app().prefs.get()),
+        )
+    };
+    let mut commands = CommandState::default();
+    render_actions(&mut commands, settings.view(), lens, preferences);
+    unsafe { commands.apply(menu) };
 }
 
 #[no_mangle]

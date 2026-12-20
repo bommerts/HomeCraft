@@ -1415,32 +1415,18 @@ impl CameraButton {
         }
     }
 
-    /// # Safety
-    /// The menu and toolbar must be live editor handles. Only scalar
-    /// command IDs and flags cross into the toolbar procedure.
-    unsafe fn apply(self, menu: *mut c_void, bar: *mut c_void) {
-        let cmd = self.command;
+    fn queue(self, commands: &mut CommandState) {
         if self.menu {
-            unsafe {
-                EnableMenuItem(menu, cmd as u32, u32::from(!self.enabled));
+            commands.enabled.push((self.command, self.enabled));
+            if let Some(on) = self.checked {
+                commands.checked.push((self.command, on));
             }
         }
-        if self.bar && !bar.is_null() && bar == app().camera_bar.get() {
-            unsafe {
-                SendMessageW(bar, 1024 + 1, cmd as u64, i64::from(self.enabled));
-            }
+        if self.bar {
+            commands.enable_button(ButtonBar::Camera, self.command, self.enabled);
         }
         if let Some(on) = self.checked {
-            if self.menu {
-                unsafe {
-                    CheckMenuItem(menu, cmd as u32, if on { 8 } else { 0 });
-                }
-            }
-            if !bar.is_null() && bar == app().camera_bar.get() {
-                unsafe {
-                    SendMessageW(bar, 1024 + 2, cmd as u64, i64::from(on));
-                }
-            }
+            commands.check_button(ButtonBar::Camera, self.command, on);
         }
     }
 }
@@ -1522,27 +1508,37 @@ fn camera_buttons(
     buttons
 }
 
+pub(crate) fn camera_actions(
+    commands: &mut CommandState,
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    lens: PlanRef<'_>,
+    panel: *mut Json,
+) {
+    for button in camera_buttons(library, drawing, lens, panel) {
+        button.queue(commands);
+    }
+}
+
 /// # Safety
 /// Called for the editor's current menu. Snapshot all drawing-derived
 /// choices before sending any synchronous toolbar messages.
 #[no_mangle]
 pub unsafe extern "C" fn camera_checks(menu: *mut c_void) {
-    if !editor_available() {
+    if !on_editor_thread() {
         return;
     }
+    let mut commands = CommandState::default();
     let panel = unsafe { walk_panel_path() };
-    let buttons = camera_buttons(
-        unsafe { PlanRef::from_raw(scene_library().data) },
-        unsafe { PlanRef::from_raw(plan()) },
-        unsafe { PlanRef::from_raw(app().lens.get()) },
-        panel,
-    );
-    let bar = app().camera_bar.get();
-    for button in buttons {
-        unsafe {
-            button.apply(menu, bar);
-        }
-    }
+    let (library, drawing, lens) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().lens.get()),
+        )
+    };
+    camera_actions(&mut commands, library, drawing, lens, panel);
+    unsafe { commands.apply(menu) };
 }
 
 fn reset_lens(saved: PlanRef<'_>, lens: PlanRef<'_>, position_only: bool) -> Option<json::Owned> {

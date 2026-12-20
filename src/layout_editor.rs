@@ -1256,12 +1256,8 @@ fn page_available(cmd: i32, page: i32, n: i32) -> bool {
     }
 }
 
-/// # Safety
-/// Run on the editor thread with a live menu. All information from the
-/// drawing is copied before updating the native menu.
-#[no_mangle]
-pub unsafe extern "C" fn layout_checks(menu: *mut c_void) {
-    let sheets = unsafe { PlanRef::from_raw(plan()) }.property(c"layout.sheets");
+pub(crate) fn layout_actions(commands: &mut CommandState, drawing: PlanRef<'_>) {
+    let sheets = drawing.property(c"layout.sheets");
     let page = current_sheet(sheets);
     let count = sheets.count();
     for cmd in [
@@ -1281,14 +1277,23 @@ pub unsafe extern "C" fn layout_checks(menu: *mut c_void) {
         PDF_FILE,
         LY_SHEET_PDF,
     ] {
-        unsafe {
-            EnableMenuItem(
-                menu,
-                cmd as u32,
-                u32::from(!page_available(cmd, page, count)),
-            )
-        };
+        commands
+            .enabled
+            .push((cmd, page_available(cmd, page, count)));
     }
+}
+
+/// # Safety
+/// Run on the editor thread with a live menu. All information from the
+/// drawing is copied before updating the native menu.
+#[no_mangle]
+pub unsafe extern "C" fn layout_checks(menu: *mut c_void) {
+    if !on_editor_thread() || menu.is_null() {
+        return;
+    }
+    let mut commands = CommandState::default();
+    layout_actions(&mut commands, unsafe { PlanRef::from_raw(plan()) });
+    unsafe { commands.apply(menu) };
 }
 
 fn selected_count0(e: &SheetEditor) -> i32 {

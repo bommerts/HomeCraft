@@ -5614,6 +5614,32 @@ unsafe fn locate_cost(window: DialogWindow<'_>, e: &ListEditor) {
     }
 }
 
+pub(crate) fn cost_actions(commands: &mut CommandState, drawing: PlanRef<'_>, refs: PlanRef<'_>) {
+    let active = workspace_active();
+    let list = (active == workspace_find(ESTIMATE))
+        .then(|| workspace_state::<ListHost>(active))
+        .flatten();
+    let live = list.as_ref().is_some_and(|list| list.live.get());
+    let selected = active.is_null() && selection_count() != 0;
+    let room = selected && {
+        let items: Vec<_> = (0..selection_count()).map(|i| selected_at(i)).collect();
+        CostSelection {
+            drawing,
+            temporary: refs.field(c"roomTags"),
+            items: &items,
+        }
+        .room()
+        .is_some()
+    };
+    commands.enabled.extend([
+        (COST_SELECTED, selected),
+        (COST_ROOM, room),
+        (COST_REPORT, live),
+        (COST_PULL, live),
+        (COST_PUSH, list.is_some()),
+    ]);
+}
+
 /// # Safety
 /// The caller lends a live menu for this editor thread.
 #[no_mangle]
@@ -5621,25 +5647,13 @@ pub unsafe extern "C" fn cost_checks(menu: *mut c_void) {
     if !on_editor_thread() || menu.is_null() {
         return;
     }
-    let active = workspace_active();
-    let list = (active == workspace_find(ESTIMATE))
-        .then(|| workspace_state::<ListHost>(active))
-        .flatten();
-    let live = list.as_ref().is_some_and(|list| list.live.get());
-    for (command, enabled) in [
-        (COST_SELECTED, active.is_null() && selection_count() != 0),
-        (
-            COST_ROOM,
-            active.is_null() && unsafe { current_list(COST_ROOM) }.is_some(),
-        ),
-        (COST_REPORT, live),
-        (COST_PULL, live),
-        (COST_PUSH, list.is_some()),
-    ] {
-        unsafe {
-            EnableMenuItem(menu, command as u32, u32::from(!enabled));
-        }
-    }
+    let mut commands = CommandState::default();
+    cost_actions(
+        &mut commands,
+        unsafe { PlanRef::from_raw(plan()) },
+        unsafe { PlanRef::from_raw(app().room_refs.get()) },
+    );
+    unsafe { commands.apply(menu) };
 }
 
 /// # Safety

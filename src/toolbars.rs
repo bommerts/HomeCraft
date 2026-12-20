@@ -789,6 +789,89 @@ pub extern "C" fn toolbar_sizes() -> *mut Json {
     toolbar_choices().into_raw()
 }
 
+/// Queue scalar choices only. Apply all menu edits before the first
+/// synchronous message can replace a toolbar, menu or drawing.
+#[derive(Default)]
+pub(crate) struct CommandState {
+    pub(crate) enabled: Vec<(i32, bool)>,
+    pub(crate) checked: Vec<(i32, bool)>,
+    buttons: Vec<(ButtonBar, ButtonAction)>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ButtonBar {
+    Camera,
+    Render,
+}
+
+impl ButtonBar {
+    fn handle(self) -> *mut c_void {
+        match self {
+            Self::Camera => app().camera_bar.get(),
+            Self::Render => app().render_bar.get(),
+        }
+    }
+}
+
+enum ButtonAction {
+    Enable(i32, bool),
+    Check(i32, bool),
+}
+
+impl CommandState {
+    pub(crate) fn enable_button(&mut self, bar: ButtonBar, id: i32, enabled: bool) {
+        self.buttons.push((bar, ButtonAction::Enable(id, enabled)));
+    }
+
+    pub(crate) fn check_button(&mut self, bar: ButtonBar, id: i32, checked: bool) {
+        self.buttons.push((bar, ButtonAction::Check(id, checked)));
+    }
+
+    /// # Safety
+    /// The caller borrows the editor's current menu (or null) on the
+    /// owning thread. No borrowed editor data can cross a toolbar send.
+    pub(crate) unsafe fn apply(self, menu: *mut c_void) {
+        if !on_editor_thread() {
+            return;
+        }
+        unsafe {
+            MenuEntries::with_native(menu, |menu| {
+                for &(id, enabled) in &self.enabled {
+                    menu.enable(id, enabled);
+                }
+                for &(id, checked) in &self.checked {
+                    menu.check(id, checked);
+                }
+            });
+        }
+        if self.buttons.is_empty() {
+            return;
+        }
+        let view = ViewMark::capture();
+        let main = app().main.get();
+        let camera = ButtonBar::Camera.handle();
+        let render = ButtonBar::Render.handle();
+        for (bar, action) in self.buttons {
+            let window = match bar {
+                ButtonBar::Camera => camera,
+                ButtonBar::Render => render,
+            };
+            if !view.current() || main != app().main.get() || window != bar.handle() {
+                return;
+            }
+            if window.is_null() {
+                continue;
+            }
+            let (message, id, value) = match action {
+                ButtonAction::Enable(id, on) => (1024 + 1, id, on),
+                ButtonAction::Check(id, on) => (1024 + 2, id, on),
+            };
+            // TB_ENABLEBUTTON and TB_CHECKBUTTON carry no pointers.
+            unsafe { SendMessageW(window, message, id as u64, i64::from(value)) };
+        }
+    }
+}
+
 // A detached menu belongs to this thread. After attachment Windows
 // owns it. Only borrow the entries of a menu already owned by Windows.
 pub(crate) struct MenuEntries(std::ptr::NonNull<c_void>);
