@@ -805,20 +805,37 @@ unsafe extern "C" fn triangle(arg: *mut c_void, a: V3, b: V3, c: V3, code: u32) 
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn clear_camera() {
-    drop(app().lens.take());
+/// # Safety
+/// The attached editor exclusively owns its current detached JSON lens.
+/// The new owner transfers its root into the native editor's lens field.
+unsafe fn replace_lens(next: Option<json::Owned>) {
+    let old = app()
+        .lens
+        .replace(next.map_or(null_mut(), json::Owned::into_raw));
+    let _previous = unsafe { json::Owned::take_root(old) };
     app().camera_moved.set(false);
-    app().focus_length.set(0.0f64);
-    app().fit_aspect.set(0.0f64);
+    app().focus_length.set(0.);
+    app().fit_aspect.set(0.);
     app().fit_box.set(ViewBox::default());
 }
 
+/// # Safety
+/// The active lens belongs to the editor and has no remaining readers.
+#[no_mangle]
+pub unsafe extern "C" fn clear_camera() {
+    if editor_available() {
+        unsafe { replace_lens(None) };
+    }
+}
+
+/// # Safety
+/// The editor thread supplies a readable active lens, or none.
 #[no_mangle]
 pub unsafe extern "C" fn orthographic_view() -> bool {
-    orthographic(app().view.get(), unsafe {
-        PlanRef::from_raw(app().lens.get())
-    })
+    editor_available()
+        && orthographic(app().view.get(), unsafe {
+            PlanRef::from_raw(app().lens.get())
+        })
 }
 
 pub(crate) fn saved_lens<'a>(drawing: PlanRef<'a>, lens: PlanRef<'_>) -> PlanRef<'a> {
@@ -1200,154 +1217,202 @@ unsafe fn refit_overview() {
     }
 }
 
+/// An unattached camera with its projection and motion defaults.
+/// Its values remain usable if the original drawing is closed.
+struct FreshCamera {
+    lens: json::Owned,
+    fov: f64,
+    eye_height: f64,
+    pitch: f64,
+}
+
+impl FreshCamera {
+    fn new(view: i32, defaults: PlanRef<'_>, level: &std::ffi::CStr) -> Self {
+        let ortho = orthographic(view, PlanRef::empty());
+        let mut lens = json::Owned::empty_object();
+        let mut camera = lens.edit();
+        camera.set_text(
+            c"kind",
+            if ortho {
+                c"orthographic"
+            } else {
+                c"perspective"
+            },
+        );
+        camera.set_text(
+            c"view",
+            match view {
+                WALK_VIEW => c"camera",
+                FLOOR_VIEW => c"floor-overview",
+                ISO_VIEW => c"isometric",
+                _ if ortho => c"ortho-overview",
+                FRAME_VIEW => c"framing",
+                _ => c"overview",
+            },
+        );
+        if view == ISO_VIEW {
+            camera.set_number(c"iso", 0.);
+        }
+        if matches!(view, FLOOR_VIEW | WALK_VIEW) {
+            camera.set_text(c"levelId", level);
+        }
+        let style = camera_style(defaults, camera.view());
+        camera.merge(style);
+        let fov = match view {
+            WALK_VIEW => defaults.number(c"fov", 55.),
+            FLOOR_VIEW => defaults.number(c"floorFov", 50.),
+            _ => 49.,
+        };
+        Self {
+            lens,
+            fov: clamp(fov, 5., 150.),
+            pitch: clamp(
+                -defaults.num(c"pitch") * std::f64::consts::PI / 180.,
+                -1.5,
+                1.5,
+            ),
+            eye_height: defaults.number(c"eyeHeight", 60.),
+        }
+    }
+}
+
+fn set_orthographic(mut camera: PlanEdit<'_>, kind: i32, defaults: PlanRef<'_>) {
+    let extension = match kind {
+        FRAME_VIEW => c"framing",
+        ISO_VIEW => c"ortho-overview",
+        _ => c"floor-overview",
+    };
+    camera.set_text(c"view", extension);
+    camera.set_text(c"kind", c"orthographic");
+    camera.unset(c"iso");
+    let style = camera_style(defaults, camera.view());
+    camera.merge(style);
+}
+
+/// # Safety
+/// The editor owns the active drawing and an independent, editable lens.
+/// Do not retain a drawing or camera reference across a host callback.
 #[no_mangle]
 pub unsafe extern "C" fn open_overview(kind: i32, ortho: bool) -> bool {
+    if !editor_available() {
+        return false;
+    }
     if view_count() != 0 {
-        if !open_view(kind, None, true) {
+        if !unsafe { open_view(kind, None, true) } {
             return false;
         }
     } else {
-        show_view(kind);
-        frame_view();
+        // Headless hosts select the requested projection directly.
+        unsafe { show_view(kind) };
+        if app().view.get() != kind {
+            return false;
+        }
+        unsafe { frame_view() };
     }
-    if ortho {
-        setstr(
-            app().lens.get(),
-            c"view".as_ptr().cast_mut(),
-            if kind == FRAME_VIEW {
-                c"framing".as_ptr().cast_mut()
-            } else {
-                (if kind == ISO_VIEW {
-                    c"ortho-overview".as_ptr().cast_mut()
-                } else {
-                    c"floor-overview".as_ptr().cast_mut()
-                })
-            },
-        );
-        setstr(
-            app().lens.get(),
-            c"kind".as_ptr().cast_mut(),
-            c"orthographic".as_ptr().cast_mut(),
-        );
-        unset(app().lens.get(), c"iso".as_ptr().cast_mut());
-        camera_look(plan(), app().lens.get());
+    if !ortho {
+        return true;
+    }
+    let mark = ViewMark::capture();
+    let defaults = unsafe { PlanRef::from_raw(plan()) }
+        .settings()
+        .field(c"cameraDefaults");
+    if app().lens.get().is_null() {
+        return false;
+    }
+    set_orthographic(
+        unsafe { PlanEdit::from_raw(app().lens.get()) },
+        kind,
+        defaults,
+    );
+    unsafe {
         refit_overview();
         nav_reset();
-        app().rebuild.set(true);
-        arrange_windows();
-        update_ui();
-        redraw();
     }
-    return true;
+    if !mark.current() {
+        return false;
+    }
+    app().rebuild.set(true);
+    unsafe { arrange_windows() };
+    if !mark.current() {
+        return false;
+    }
+    unsafe { update_ui() };
+    if !mark.current() {
+        return false;
+    }
+    unsafe { redraw() };
+    mark.current()
 }
 
+/// # Safety
+/// The editor owns a readable camera, scene and active floor. Resizing
+/// may replace the current camera, including the source of a section.
 #[no_mangle]
 pub unsafe extern "C" fn resize_overview() {
-    if (app().lens.get().is_null()
-        || (app().camera_moved.get() as i32) != 0
-        || (app().printing.get() as i32) != 0
-        || app().view.get() == PLAN_VIEW
-        || app().view.get() == WALK_VIEW
-        || fabs(canvas_aspect() - app().fit_aspect.get()) < 0.01f64)
+    if !editor_available()
+        || app().camera_moved.get()
+        || app().printing.get()
+        || matches!(app().view.get(), PLAN_VIEW | WALK_VIEW)
+        || (canvas_aspect() - app().fit_aspect.get()).abs() < 0.01
     {
         return;
     }
-    if !get(app().lens.get(), c"section".as_ptr().cast_mut()).is_null() {
-        if option(app().lens.get(), c"fit".as_ptr().cast_mut(), true) {
-            apply_camera(app().lens.get());
+    let camera = unsafe { PlanRef::from_raw(app().lens.get()) };
+    if camera.is_null() {
+        return;
+    }
+    if camera.has(c"section") {
+        if camera.option(c"fit", true) {
+            if let Some(copy) = camera.duplicate() {
+                unsafe { use_lens(copy) };
+            }
         }
-    } else if (*id(app().lens.get())) == 0 {
-        refit_overview();
+    } else if camera.id().is_empty() {
+        unsafe { refit_overview() };
     }
 }
 
+/// # Safety
+/// The owner thread supplies a stable drawing, active floor, room graph
+/// and scene library. The old lens is detached before it is released.
 #[no_mangle]
 pub unsafe extern "C" fn frame_view() {
-    clear_camera();
-    let d: *mut Json = camera_defaults(plan());
-    app().lens.set(node(OBJECT));
-    setstr(
-        app().lens.get(),
-        c"kind".as_ptr().cast_mut(),
-        if (orthographic_view() as i32) != 0 {
-            c"orthographic".as_ptr().cast_mut()
-        } else {
-            c"perspective".as_ptr().cast_mut()
-        },
+    if !editor_available() {
+        return;
+    }
+    let view = app().view.get();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let floor = drawing.field(c"levels").at(app().level.get());
+    let fresh = FreshCamera::new(
+        view,
+        drawing.settings().field(c"cameraDefaults"),
+        floor.id(),
     );
-    let view: *mut i8 = if app().view.get() == WALK_VIEW {
-        c"camera".as_ptr().cast_mut()
+    unsafe { replace_lens(Some(fresh.lens)) };
+    app().fov.set(fresh.fov);
+    if view != WALK_VIEW {
+        unsafe { fit_overview() };
     } else {
-        (if app().view.get() == FLOOR_VIEW {
-            c"floor-overview".as_ptr().cast_mut()
-        } else {
-            (if app().view.get() == ISO_VIEW {
-                c"isometric".as_ptr().cast_mut()
-            } else {
-                (if (orthographic_view() as i32) != 0 {
-                    c"ortho-overview".as_ptr().cast_mut()
-                } else {
-                    (if app().view.get() == FRAME_VIEW {
-                        c"framing".as_ptr().cast_mut()
-                    } else {
-                        c"overview".as_ptr().cast_mut()
-                    })
-                })
-            })
-        })
-    };
-    setstr(app().lens.get(), c"view".as_ptr().cast_mut(), view);
-    if app().view.get() == ISO_VIEW {
-        setnum(app().lens.get(), c"iso".as_ptr().cast_mut(), 0.0f64);
-    }
-    if app().view.get() == FLOOR_VIEW || app().view.get() == WALK_VIEW {
-        setstr(app().lens.get(), c"levelId".as_ptr().cast_mut(), level_id());
-    }
-    camera_look(plan(), app().lens.get());
-    app().fov.set(clamp(
-        if app().view.get() == WALK_VIEW {
-            number(d, c"fov".as_ptr().cast_mut(), 55.0f64)
-        } else {
-            (if app().view.get() == FLOOR_VIEW {
-                number(d, c"floorFov".as_ptr().cast_mut(), 50.0f64)
-            } else {
-                49.0f64
-            })
-        },
-        5.0f64,
-        150.0f64,
-    ));
-    if app().view.get() != WALK_VIEW {
-        fit_overview();
-    } else {
-        let b = model_extent(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(plan()),
-        )
-        .bounds;
-        app().target.set(mul(add(b.lo, b.hi), 0.5f64));
+        let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+        let bounds = model_extent(lib, drawing).bounds;
+        let rooms = unsafe { FaceView::from_raw(app().faces.as_ptr()) };
+        let target = rooms
+            .rooms()
+            .first()
+            .map_or_else(|| mul(add(bounds.lo, bounds.hi), 0.5), |room| room.label);
+        let base = unsafe { walking_height(drawing, floor, target) };
+        app().target.set(target);
         app()
             .distance
-            .set(fmax(200.0f64, dist(b.lo, b.hi) * 1.22f64));
-        app().pitch.set(clamp(
-            ((-num(d, c"pitch".as_ptr().cast_mut())) * 3.141592653589793f64) / 180.0f64,
-            -1.5f64,
-            1.5f64,
-        ));
-        app().focus_length.set(100.0f64);
-        app().yaw.set(0.0f64);
-        if let Some(first) = FaceView::from_raw(app().faces.as_ptr()).rooms().first() {
-            app().target.set(first.label);
-        }
-        app()
-            .walk_base
-            .set(walk_base_at(plan(), floor_data(), app().target.get()));
-        app()
-            .eye
-            .set(app().walk_base.get() + number(d, c"eyeHeight".as_ptr().cast_mut(), 60.0f64));
+            .set(fmax(200., dist(bounds.lo, bounds.hi) * 1.22));
+        app().pitch.set(fresh.pitch);
+        app().focus_length.set(100.);
+        app().yaw.set(0.);
+        app().walk_base.set(base);
+        app().eye.set(base + fresh.eye_height);
     }
     if !app().printing.get() {
-        nav_reset();
+        unsafe { nav_reset() };
     }
 }
 
@@ -2961,18 +3026,19 @@ pub(crate) unsafe fn use_lens(lens: json::Owned) -> bool {
         return false;
     };
     app().view.set(pose.kind);
-    unsafe { clear_camera() };
-    app().lens.set(pose.lens.into_raw());
+    unsafe { replace_lens(Some(pose.lens)) };
     if pose.section {
         app().fit_aspect.set(canvas_aspect());
     }
     if let Some(level) = pose.level {
         app().level.set(level);
     }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let floor = drawing.field(c"levels").at(app().level.get());
     let base = if pose.kind == WALK_VIEW {
-        unsafe { walk_base_at(plan(), floor_data(), pose.center) }
+        unsafe { walking_height(drawing, floor, pose.center) }
     } else {
-        unsafe { PlanRef::from_raw(floor_data()) }.num(c"elevation")
+        floor.num(c"elevation")
     };
     app().walk_base.set(base);
     app().eye.set(pose.eye);
@@ -3427,4 +3493,29 @@ mod display_tests {
         assert_eq!((bounds.lo.y, bounds.hi.y), (18., 130.));
         assert_eq!((bounds.lo.z, bounds.hi.z), (3., 9.));
     }
+}
+
+#[test]
+fn detached_view_defaults_survive_the_source_and_clamp_projection_limits() {
+    let (mut iso, walk, floor) = {
+        let defaults = json::Owned::from_bytes(
+            br#"{"pitch":155,"eyeHeight":48.25,"cameraShadows":false,"floorFov":189,"fov":1}"#,
+        )
+        .unwrap();
+        let camera = |kind| FreshCamera::new(kind, defaults.view(), c"Loft");
+        (camera(ISO_VIEW), camera(WALK_VIEW), camera(FLOOR_VIEW))
+    };
+    assert_eq!(walk.fov, 5.);
+    assert_eq!(walk.pitch, -1.5);
+    assert_eq!(walk.eye_height, 48.25);
+    assert!(!walk.lens.view().option(c"shadows", true));
+    assert!(walk.lens.view().is(c"levelId", c"Loft"));
+    assert!(floor.lens.view().is(c"levelId", c"Loft"));
+    assert_eq!(floor.fov, 150.);
+    assert!(!iso.lens.view().has(c"levelId"));
+    assert!(iso.lens.view().has(c"iso"));
+    set_orthographic(iso.lens.edit(), ISO_VIEW, PlanRef::empty());
+    assert!(!iso.lens.view().has(c"iso"));
+    assert!(iso.lens.view().is(c"kind", c"orthographic"));
+    assert!(iso.lens.view().is(c"view", c"ortho-overview"));
 }
