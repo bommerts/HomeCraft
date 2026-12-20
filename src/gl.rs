@@ -13,19 +13,19 @@ use std::rc::Rc;
 // client arrays, callbacks or host memory offsets. Incorrect drawing state
 // is a GL error, not a memory-safety precondition. Keep these private to
 // the renderer. All client-memory operations live behind typed calls below.
-pub(crate) mod fixed {
+mod fixed {
     unsafe extern "system" {
-        pub(crate) safe fn glAlphaFunc(a0: u32, a1: f32);
+        pub(super) safe fn glAlphaFunc(a0: u32, a1: f32);
         pub(super) safe fn glBegin(a0: u32);
-        pub(crate) safe fn glBindTexture(a0: u32, a1: u32);
-        pub(crate) safe fn glBlendFunc(a0: u32, a1: u32);
+        pub(super) safe fn glBindTexture(a0: u32, a1: u32);
+        pub(super) safe fn glBlendFunc(a0: u32, a1: u32);
         pub(super) safe fn glCallList(a0: u32);
-        pub(crate) safe fn glClear(a0: u32);
-        pub(crate) safe fn glClearColor(a0: f32, a1: f32, a2: f32, a3: f32);
-        pub(crate) safe fn glColor3ub(a0: u8, a1: u8, a2: u8);
-        pub(crate) safe fn glColor4ub(a0: u8, a1: u8, a2: u8, a3: u8);
-        pub(crate) safe fn glColorMaterial(a0: u32, a1: u32);
-        pub(crate) safe fn glCopyTexSubImage2D(
+        pub(super) safe fn glClear(a0: u32);
+        pub(super) safe fn glClearColor(a0: f32, a1: f32, a2: f32, a3: f32);
+        pub(super) safe fn glColor3ub(a0: u8, a1: u8, a2: u8);
+        pub(super) safe fn glColor4ub(a0: u8, a1: u8, a2: u8, a3: u8);
+        pub(super) safe fn glColorMaterial(a0: u32, a1: u32);
+        pub(super) safe fn glCopyTexSubImage2D(
             a0: u32,
             a1: i32,
             a2: i32,
@@ -35,53 +35,53 @@ pub(crate) mod fixed {
             a6: i32,
             a7: i32,
         );
-        pub(crate) safe fn glCullFace(a0: u32);
+        pub(super) safe fn glCullFace(a0: u32);
         pub(super) safe fn glDeleteLists(a0: u32, a1: i32);
-        pub(crate) safe fn glDepthFunc(a0: u32);
-        pub(crate) safe fn glDepthMask(a0: u8);
-        pub(crate) safe fn glDepthRange(a0: f64, a1: f64);
-        pub(crate) safe fn glDisable(a0: u32);
-        pub(crate) safe fn glEnable(a0: u32);
+        pub(super) safe fn glDepthFunc(a0: u32);
+        pub(super) safe fn glDepthMask(a0: u8);
+        pub(super) safe fn glDepthRange(a0: f64, a1: f64);
+        pub(super) safe fn glDisable(a0: u32);
+        pub(super) safe fn glEnable(a0: u32);
         pub(super) safe fn glEnd();
         pub(super) safe fn glEndList();
-        pub(crate) safe fn glFinish();
-        pub(crate) safe fn glFlush();
-        pub(crate) safe fn glFrustum(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64);
+        pub(super) safe fn glFinish();
+        pub(super) safe fn glFlush();
+        pub(super) safe fn glFrustum(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64);
         pub(super) safe fn glGenLists(a0: i32) -> u32;
-        pub(crate) safe fn glGetError() -> u32;
-        pub(crate) safe fn glLightModeli(a0: u32, a1: i32);
-        pub(crate) safe fn glLightf(a0: u32, a1: u32, a2: f32);
-        pub(crate) safe fn glLineWidth(a0: f32);
-        pub(crate) safe fn glLoadIdentity();
-        pub(crate) safe fn glMaterialf(a0: u32, a1: u32, a2: f32);
-        pub(crate) safe fn glMatrixMode(a0: u32);
+        pub(super) safe fn glGetError() -> u32;
+        pub(super) safe fn glLightModeli(a0: u32, a1: i32);
+        pub(super) safe fn glLightf(a0: u32, a1: u32, a2: f32);
+        pub(super) safe fn glLineWidth(a0: f32);
+        pub(super) safe fn glLoadIdentity();
+        pub(super) safe fn glMaterialf(a0: u32, a1: u32, a2: f32);
+        pub(super) safe fn glMatrixMode(a0: u32);
         pub(super) safe fn glNewList(a0: u32, a1: u32);
         pub(super) safe fn glNormal3d(a0: f64, a1: f64, a2: f64);
-        pub(crate) safe fn glOrtho(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64);
-        pub(crate) safe fn glPixelZoom(a0: f32, a1: f32);
-        pub(crate) safe fn glPolygonMode(a0: u32, a1: u32);
-        pub(crate) safe fn glPolygonOffset(a0: f32, a1: f32);
+        pub(super) safe fn glOrtho(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64);
+        pub(super) safe fn glPixelZoom(a0: f32, a1: f32);
+        pub(super) safe fn glPolygonMode(a0: u32, a1: u32);
+        pub(super) safe fn glPolygonOffset(a0: f32, a1: f32);
         pub(super) safe fn glPopAttrib();
         pub(super) safe fn glPopMatrix();
         pub(super) safe fn glPushAttrib(a0: u32);
         pub(super) safe fn glPushMatrix();
-        pub(crate) safe fn glRasterPos2d(a0: f64, a1: f64);
-        pub(crate) safe fn glRasterPos2i(a0: i32, a1: i32);
-        pub(crate) safe fn glRecti(a0: i32, a1: i32, a2: i32, a3: i32);
-        pub(crate) safe fn glRotated(a0: f64, a1: f64, a2: f64, a3: f64);
-        pub(crate) safe fn glScaled(a0: f64, a1: f64, a2: f64);
-        pub(crate) safe fn glScalef(a0: f32, a1: f32, a2: f32);
-        pub(crate) safe fn glScissor(a0: i32, a1: i32, a2: i32, a3: i32);
+        pub(super) safe fn glRasterPos2d(a0: f64, a1: f64);
+        pub(super) safe fn glRasterPos2i(a0: i32, a1: i32);
+        pub(super) safe fn glRecti(a0: i32, a1: i32, a2: i32, a3: i32);
+        pub(super) safe fn glRotated(a0: f64, a1: f64, a2: f64, a3: f64);
+        pub(super) safe fn glScaled(a0: f64, a1: f64, a2: f64);
+        pub(super) safe fn glScalef(a0: f32, a1: f32, a2: f32);
+        pub(super) safe fn glScissor(a0: i32, a1: i32, a2: i32, a3: i32);
         pub(super) safe fn glTexCoord2d(a0: f64, a1: f64);
         pub(super) safe fn glTexCoord2i(a0: i32, a1: i32);
         pub(super) safe fn glTexCoord4d(a0: f64, a1: f64, a2: f64, a3: f64);
-        pub(crate) safe fn glTexParameteri(a0: u32, a1: u32, a2: i32);
-        pub(crate) safe fn glTranslated(a0: f64, a1: f64, a2: f64);
+        pub(super) safe fn glTexParameteri(a0: u32, a1: u32, a2: i32);
+        pub(super) safe fn glTranslated(a0: f64, a1: f64, a2: f64);
         pub(super) safe fn glVertex2d(a0: f64, a1: f64);
         pub(super) safe fn glVertex2i(a0: i32, a1: i32);
         pub(super) safe fn glVertex3d(a0: f64, a1: f64, a2: f64);
-        pub(crate) safe fn glViewport(a0: i32, a1: i32, a2: i32, a3: i32);
-        pub(crate) safe fn gluLookAt(
+        pub(super) safe fn glViewport(a0: i32, a1: i32, a2: i32, a3: i32);
+        pub(super) safe fn gluLookAt(
             a0: f64,
             a1: f64,
             a2: f64,
@@ -92,7 +92,7 @@ pub(crate) mod fixed {
             a7: f64,
             a8: f64,
         );
-        pub(crate) safe fn gluPerspective(a0: f64, a1: f64, a2: f64, a3: f64);
+        pub(super) safe fn gluPerspective(a0: f64, a1: f64, a2: f64, a3: f64);
     }
 }
 use fixed::*;
@@ -604,10 +604,136 @@ pub(crate) fn draw_layer<T>(layer: Layer, draw: impl FnOnce(&LayerPass) -> T) ->
     Some(draw(&state))
 }
 
+/// Read model, projection and viewport under one context guard. Callers
+/// can project points later without relying on the current matrix mode.
+#[derive(Clone, Copy)]
+pub(crate) struct Transform {
+    pub(crate) model: [f64; 16],
+    pub(crate) projection: [f64; 16],
+    viewport: [i32; 4],
+}
+
+impl Transform {
+    pub(crate) fn capture() -> Option<Self> {
+        let _access = Access::begin(Activity::Transfer)?;
+        let _context = current()?;
+        Some(Self {
+            model: modelview(),
+            projection: projection(),
+            viewport: viewport(),
+        })
+    }
+
+    pub(crate) fn on_screen(&self, point: V3) -> Option<V3> {
+        let mut screen = project(point, &self.model, &self.projection, &self.viewport)?;
+        screen.y = f64::from(self.viewport[3]) - screen.y;
+        Some(screen)
+    }
+}
+
+/// The texture is square. Only the viewport-shaped part contains a mirror.
+#[derive(Clone, Copy)]
+pub(crate) struct MirrorView {
+    pub(crate) transform: Transform,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) size: i32,
+}
+
+impl MirrorView {
+    fn new(transform: Transform, maximum: i32) -> Option<Self> {
+        let [_, _, w, h] = transform.viewport;
+        let size = maximum.min(1024);
+        if size <= 0 || w <= 0 || h <= 0 {
+            return None;
+        }
+        let scale = (size as f64 / w.max(h) as f64).min(1.);
+        let dimension = |n: i32| ((n as f64 * scale) as i32).clamp(1, size);
+        Some(Self {
+            transform,
+            width: dimension(w),
+            height: dimension(h),
+            size,
+        })
+    }
+}
+
+impl Frame {
+    fn mirror_view(&self) -> Option<MirrorView> {
+        let transform = Transform::capture()?;
+        let _access = self.commands()?;
+        MirrorView::new(transform, max_texture_size())
+    }
+
+    /// No handle leaves this frame. Even if the draw stops early, each
+    /// temporary texture is deleted while its own context is still current.
+    pub(crate) fn reflections<T>(
+        &self,
+        surfaces: impl IntoIterator<Item = T>,
+        reflect: impl Fn(&T) -> ([f64; 4], [f64; 16]),
+        paint: impl Fn(T, &MirrorView, &Vertices<'_>),
+    ) {
+        if !self.context.model_ready.get() {
+            return;
+        }
+        let Some(view) = self.mirror_view() else {
+            self.play(DisplayList::Model);
+            return;
+        };
+        let Some(images) = draw_layer(Layer::Scene, |pass| {
+            glViewport(0, 0, view.width, view.height);
+            let mut images = Vec::with_capacity(6);
+            for surface in surfaces {
+                let Some(texture) = FrameTexture::create(view.size) else {
+                    continue;
+                };
+                let (plane, matrix) = reflect(&surface);
+                if !pass.reflected(&matrix, &plane) {
+                    continue;
+                }
+                texture.bind();
+                glCopyTexSubImage2D(3553, 0, 0, 0, 0, 0, view.width, view.height);
+                images.push((surface, texture));
+                if images.len() == 6 {
+                    break;
+                }
+            }
+            images
+        }) else {
+            self.play(DisplayList::Model);
+            return;
+        };
+        {
+            let Some(_access) = self.commands() else {
+                return;
+            };
+            glClear(16384 | 256);
+        }
+        if !self.play(DisplayList::Model) {
+            return;
+        }
+        draw_layer(Layer::Scene, |pass| {
+            glEnable(3553);
+            glDisable(2896);
+            glDisable(3042);
+            glColor3ub(232, 231, 228);
+            glDepthFunc(515);
+            glEnable(32823);
+            glPolygonOffset(-1., -1.);
+            for (surface, texture) in images {
+                texture.bind();
+                pass.vertices(Primitive::Triangles, |vertices| {
+                    paint(surface, &view, vertices)
+                });
+            }
+        });
+    }
+}
+
 /// Mirror rendering needs one temporary model matrix per surface. Draw
 /// only inside an active scene layer so the context cannot be replaced.
 impl LayerPass {
-    pub(crate) fn reflected(&self, matrix: &[f64; 16], plane: &[f64; 4]) -> bool {
+    fn reflected(&self, matrix: &[f64; 16], plane: &[f64; 4]) -> bool {
         if !self.context.model_ready.get() {
             return false;
         }
@@ -1705,7 +1831,7 @@ fn reflection(matrix: &[f64; 16], plane: &[f64; 4]) {
     }
 }
 
-pub(crate) fn modelview() -> [f64; 16] {
+fn modelview() -> [f64; 16] {
     let mut matrix = [0.0; 16];
     // SAFETY: GL_MODELVIEW_MATRIX writes exactly 16 doubles.
     unsafe {
@@ -1714,7 +1840,7 @@ pub(crate) fn modelview() -> [f64; 16] {
     matrix
 }
 
-pub(crate) fn projection() -> [f64; 16] {
+fn projection() -> [f64; 16] {
     let mut matrix = [0.0; 16];
     // SAFETY: GL_PROJECTION_MATRIX writes exactly 16 doubles.
     unsafe {
@@ -1723,7 +1849,7 @@ pub(crate) fn projection() -> [f64; 16] {
     matrix
 }
 
-pub(crate) fn viewport() -> [i32; 4] {
+fn viewport() -> [i32; 4] {
     let mut bounds = [0; 4];
     // SAFETY: GL_VIEWPORT writes x, y, width and height.
     unsafe {
@@ -1732,7 +1858,7 @@ pub(crate) fn viewport() -> [i32; 4] {
     bounds
 }
 
-pub(crate) fn max_viewport() -> [i32; 2] {
+fn max_viewport() -> [i32; 2] {
     let mut size = [0; 2];
     // SAFETY: GL_MAX_VIEWPORT_DIMS writes width and height.
     unsafe {
@@ -1741,7 +1867,7 @@ pub(crate) fn max_viewport() -> [i32; 2] {
     size
 }
 
-pub(crate) fn max_texture_size() -> i32 {
+fn max_texture_size() -> i32 {
     let mut value = 0;
     // SAFETY: GL_MAX_TEXTURE_SIZE is a single integer.
     unsafe {
@@ -1750,7 +1876,7 @@ pub(crate) fn max_texture_size() -> i32 {
     value
 }
 
-pub(crate) fn project(
+fn project(
     point: V3,
     model: &[f64; 16],
     projection: &[f64; 16],
@@ -1796,7 +1922,7 @@ fn delete_textures(names: &[u32]) {
 /// The context owns a name until the end of a reflection or a failed
 /// upload. Only a successful scene upload or display list reserves the
 /// name until the next rebuild.
-pub(crate) struct FrameTexture {
+struct FrameTexture {
     name: u32,
     context: Rc<Context>,
 }
@@ -1824,7 +1950,7 @@ impl FrameTexture {
         Some(std::mem::take(&mut self.name))
     }
 
-    pub(crate) fn create(size: i32) -> Option<Self> {
+    fn create(size: i32) -> Option<Self> {
         if size <= 0 {
             return None;
         }
@@ -1842,7 +1968,7 @@ impl FrameTexture {
         Some(texture)
     }
 
-    pub(crate) fn bind(&self) {
+    fn bind(&self) {
         glBindTexture(3553, self.name);
     }
 }
@@ -2876,6 +3002,65 @@ fn card_projection_cannot_replace_the_scene_during_drawing() {
         assert!(drawn.through);
         assert_eq!(drawn.depth, 0.4);
         assert_eq!(drawn.texture, card.texture);
+        assert_eq!(glGetError(), 0);
+    });
+}
+
+#[test]
+fn mirror_sizes_follow_the_viewport_and_respect_the_texture_limit() {
+    let mut transform = Transform {
+        model: [0.; 16],
+        projection: [0.; 16],
+        viewport: [0, 0, 1600, 900],
+    };
+    let view = MirrorView::new(transform, 4096).unwrap();
+    assert_eq!((view.width, view.height, view.size), (1024, 576, 1024));
+    let view = MirrorView::new(transform, 256).unwrap();
+    assert_eq!((view.width, view.height, view.size), (256, 144, 256));
+    assert!(MirrorView::new(transform, 0).is_none());
+    transform.viewport = [0, 0, 1, 65536];
+    let view = MirrorView::new(transform, 1024).unwrap();
+    assert_eq!((view.width, view.height), (1, 1024));
+    transform.viewport[3] = 0;
+    assert!(MirrorView::new(transform, 256).is_none());
+}
+
+#[test]
+fn interrupted_reflections_release_the_temporary_texture_and_restore_the_view() {
+    with_bitmap_editor(32, || {
+        let frame = Frame::begin().unwrap();
+        let before = Transform::capture().unwrap();
+        let model = frame.record(DisplayList::Model).unwrap();
+        std::mem::drop(model);
+        let name = Cell::new(0u32);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            frame.reflections(
+                0..1,
+                |_| {
+                    let mut bound = 0;
+                    // SAFETY: GL_TEXTURE_BINDING_2D writes one GLint.
+                    unsafe {
+                        glGetIntegerv(0x8069, &mut bound);
+                    }
+                    name.set(bound as u32);
+                    ([0., 1., 0., 0.], before.model)
+                },
+                |_, _, vertices| {
+                    assert!(Transform::capture().is_none());
+                    vertices.point(V3::default());
+                    panic!("interrupted reflection");
+                },
+            );
+        }));
+        assert!(result.is_err());
+        assert_ne!(name.get(), 0);
+        assert_eq!(glIsTexture(name.get()), 0);
+        assert_eq!(app().texture_count.get(), 0);
+        let after = Transform::capture().unwrap();
+        assert_eq!(after.viewport, before.viewport);
+        assert_eq!(after.model, before.model);
+        assert_eq!(after.projection, before.projection);
+        assert!(frame.play(DisplayList::Model));
         assert_eq!(glGetError(), 0);
     });
 }

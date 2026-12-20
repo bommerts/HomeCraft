@@ -1754,9 +1754,10 @@ fn draw_room_cards(walk: bool) {
     if count == 0 {
         return;
     }
-    let m = gl::modelview();
-    let p = gl::projection();
-    let viewport = gl::viewport();
+    let Some(transform) = gl::Transform::capture() else {
+        return;
+    };
+    let m = transform.model;
     let u: V3 = V3 {
         x: m[0],
         y: m[4],
@@ -1783,11 +1784,7 @@ fn draw_room_cards(walk: bool) {
                     plus(left, times(b, -1.)),
                 ]
             },
-            |point| {
-                let mut screen = gl::project(point, &m, &p, &viewport)?;
-                screen.y = f64::from(viewport[3]) - screen.y;
-                Some(screen)
-            },
+            |point| transform.on_screen(point),
         );
     });
 }
@@ -2031,7 +2028,10 @@ fn coordinate_axes(preferences: PlanRef<'_>) {
     {
         return;
     }
-    let m = gl::modelview();
+    let Some(transform) = gl::Transform::capture() else {
+        return;
+    };
+    let m = transform.model;
     let axes = [v(m[0], m[1]), v(-m[8], -m[9]), v(m[4], m[5])];
     let factor = ui_dpi() as f32 / 96.;
     const GLYPHS: [&[(f64, f64)]; 3] = [

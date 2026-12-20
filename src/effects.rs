@@ -1,4 +1,4 @@
-use crate::gl::{self, fixed::*};
+use crate::gl;
 use crate::*;
 use std::alloc::{alloc_zeroed, Layout};
 use std::sync::{Mutex, PoisonError};
@@ -740,63 +740,23 @@ pub(crate) fn reflect_scene(frame: &gl::Frame, eye: V3) {
         frame.play(gl::DisplayList::Model);
         return;
     };
-    let model = gl::modelview();
-    let proj = gl::projection();
-    let vp = gl::viewport();
-    let maximum = gl::max_texture_size();
-    let size = if maximum >= 1024 { 1024 } else { maximum };
-    if size <= 0 {
-        frame.play(gl::DisplayList::Model);
-        return;
-    }
-    let scale = fmin(1.0, (size as f64) / fmax(vp[2] as f64, vp[3] as f64));
-    let w = fmax(1.0, (vp[2] as f64) * scale) as i32;
-    let h = fmax(1.0, (vp[3] as f64) * scale) as i32;
-    let Some(reflections) = gl::draw_layer(gl::Layer::Scene, |pass| {
-        glViewport(0, 0, w, h);
-        let mut reflections = Vec::with_capacity(6);
-        for m in &book.items {
-            if reflections.len() >= 6 {
-                break;
+    frame.reflections(
+        book.items.iter().filter(|m| m.area >= 16.),
+        |mirror| reflection(mirror.normal, mirror.k, eye),
+        |mirror, view, vertices| {
+            for &point in mirror.faces.iter().flatten() {
+                let (s, t, q) = mirror_coords(
+                    point,
+                    &view.transform.model,
+                    &view.transform.projection,
+                    view.width,
+                    view.height,
+                    view.size,
+                );
+                vertices.projected(point, s, t, q);
             }
-            if m.area < 16.0 {
-                continue;
-            }
-            let Some(texture) = gl::FrameTexture::create(size) else {
-                continue;
-            };
-            let (plane, matrix) = reflection(m.normal, m.k, eye);
-            if !pass.reflected(&matrix, &plane) {
-                continue;
-            }
-            glCopyTexSubImage2D(3553, 0, 0, 0, 0, 0, w, h);
-            reflections.push((m, texture));
-        }
-        reflections
-    }) else {
-        frame.play(gl::DisplayList::Model);
-        return;
-    };
-    glClear(16384 | 256);
-    frame.play(gl::DisplayList::Model);
-    gl::draw_layer(gl::Layer::Scene, |pass| {
-        glEnable(3553);
-        glDisable(2896);
-        glDisable(3042);
-        glColor3ub(232, 231, 228);
-        glDepthFunc(515);
-        glEnable(32823);
-        glPolygonOffset(-1.0, -1.0);
-        for (m, texture) in reflections {
-            texture.bind();
-            pass.vertices(gl::Primitive::Triangles, |vertices| {
-                for &p in m.faces.iter().flatten() {
-                    let (s, t, q) = mirror_coords(p, &model, &proj, w, h, size);
-                    vertices.projected(p, s, t, q);
-                }
-            });
-        }
-    });
+        },
+    );
 }
 
 /// Settings for one frame. The pixel buffers are passed separately so that the
@@ -1481,8 +1441,11 @@ pub unsafe extern "C" fn render_effects(
         return;
     }
     let n = (width as usize) * (height as usize);
-    let proj = gl::projection();
-    let model = gl::modelview();
+    let Some(transform) = gl::Transform::capture() else {
+        return;
+    };
+    let proj = transform.projection;
+    let model = transform.model;
     if proj[0] == 0.0 || proj[5] == 0.0 {
         return;
     }
