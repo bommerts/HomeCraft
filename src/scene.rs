@@ -571,36 +571,54 @@ fn ear_triangles(q: &[V]) -> Vec<[usize; 3]> {
 /// # Safety
 /// Same contract as [`tri`]; `roof` must be null or a live roof plane.
 unsafe fn slab(s: *mut Scene, q: &[V], top: f64, depth: f64, roof: *mut Json, rgb: u32) {
-    let n = q.len();
-    if !(3..=8192).contains(&n) {
+    if !(3..=8192).contains(&q.len()) {
         return;
     }
-    if (*s).section_solid {
-        (*s).cut_index += 1;
+    // SAFETY: the scene, roof and sink belong to this drawing pass.
+    if unsafe { (*s).section_solid } {
+        unsafe {
+            (*s).cut_index = (*s).cut_index.saturating_add(1);
+        }
     }
-    let under: u32 = under_material(s, roof, rgb);
-    let mut a: Vec<V3> = Vec::with_capacity(n);
-    for &p in q {
-        a.push(xyz(
-            p,
-            if !roof.is_null() {
-                roof_z(roof, p)
-            } else {
+    let under = unsafe { under_material(s, roof, rgb) };
+    slab_faces(
+        q,
+        depth,
+        |p| {
+            if roof.is_null() {
                 top
-            },
-        ));
-    }
+            } else {
+                unsafe { roof_z(roof, p) }
+            }
+        },
+        rgb,
+        under,
+        |[a, b, c], color| unsafe { tri(s, a, b, c, color) },
+    );
+}
+
+fn slab_faces(
+    q: &[V],
+    depth: f64,
+    mut height: impl FnMut(V) -> f64,
+    rgb: u32,
+    under: u32,
+    mut emit: impl FnMut([V3; 3], u32),
+) {
+    let a: Vec<_> = q.iter().map(|&p| xyz(p, height(p))).collect();
     let lowered = |p: V3| V3 {
         y: p.y - depth,
         ..p
     };
-    for i in 0..n {
-        let j = (i + 1) % n;
-        quad(s, a[i], lowered(a[i]), lowered(a[j]), a[j], rgb);
+    for i in 0..a.len() {
+        let j = (i + 1) % a.len();
+        for face in quad_triangles(a[i], lowered(a[i]), lowered(a[j]), a[j]) {
+            emit(face, rgb);
+        }
     }
     for [x, y, z] in ear_triangles(q) {
-        tri(s, a[x], a[y], a[z], rgb);
-        tri(s, lowered(a[z]), lowered(a[y]), lowered(a[x]), under);
+        emit([a[x], a[y], a[z]], rgb);
+        emit([lowered(a[z]), lowered(a[y]), lowered(a[x])], under);
     }
 }
 
@@ -1920,6 +1938,154 @@ mod output {
             draw(self)
         }
 
+        /// Resolve material owners from the drawing that backs this book.
+        /// A temporary layout can supply an identity, never its own storage.
+        pub(crate) fn for_item(
+            &mut self,
+            collection: &std::ffi::CStr,
+            item: PlanRef<'_>,
+        ) -> SceneOutput<'_> {
+            SceneOutput {
+                scene: self.scene,
+                plan: self.plan,
+                framing: self.framing,
+                owner: self
+                    .plan
+                    .field(collection)
+                    .resolve_child(item.as_ptr().cast_mut()),
+            }
+        }
+
+        pub(crate) fn has_book(&self) -> bool {
+            // SAFETY: bind keeps the scene header live.
+            unsafe { !(*self.scene.as_ptr()).book.is_null() }
+        }
+
+        pub(crate) fn floor_base(&self, library: PlanRef<'_>) -> f64 {
+            let ptr = self.scene.as_ptr();
+            // SAFETY: bind pins this level and the optional room graph.
+            let (level, graph, index) =
+                unsafe { (PlanRef::from_raw((*ptr).level), (*ptr).faces, (*ptr).room) };
+            let base = level.num(c"elevation");
+            if graph.is_null() {
+                return base;
+            }
+            let faces = unsafe { FaceView::from_raw(graph) };
+            let Some(room) = faces.room(index) else {
+                return base;
+            };
+            let tag = self.plan.field(c"roomTags").resolve_child(room.tag);
+            base + room_base_offset(library, self.plan, level, tag)
+        }
+
+        pub(crate) fn in_section<R>(
+            &mut self,
+            solid: bool,
+            draw: impl FnOnce(&mut Self) -> R,
+        ) -> R {
+            struct Restore {
+                scene: std::ptr::NonNull<Scene>,
+                solid: bool,
+            }
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    // SAFETY: this guard cannot outlive the bound scene.
+                    unsafe {
+                        (*self.scene.as_ptr()).section_solid = self.solid;
+                    }
+                }
+            }
+            let ptr = self.scene.as_ptr();
+            // SAFETY: the pass owns writes to the header. No borrow of the
+            // header or change of callback is needed while drawing the caps.
+            let _restore = Restore {
+                scene: self.scene,
+                solid: unsafe { (*ptr).section_solid },
+            };
+            unsafe {
+                (*ptr).section_solid = solid;
+            }
+            draw(self)
+        }
+
+        fn count_cut(&mut self, always: bool) {
+            let ptr = self.scene.as_ptr();
+            // SAFETY: no callback can interrupt this header update.
+            unsafe {
+                if always || (*ptr).section_solid {
+                    (*ptr).cut_index = (*ptr).cut_index.saturating_add(1);
+                }
+            }
+        }
+
+        /// Stream a flat sheet through a local filter. The native sink and its
+        /// context stay paired for the entire pass, including nested draws.
+        pub(crate) fn sheet_triangles(
+            &mut self,
+            profile: &SheetProfile<'_>,
+            top: f64,
+            depth: f64,
+            color: u32,
+            mut emit: impl FnMut(&mut Self, [V3; 3], u32),
+        ) {
+            if !(3..=8192).contains(&profile.outline.len()) || depth <= 0. {
+                return;
+            }
+            self.count_cut(true);
+            self.in_section(depth > 0.001, |s| {
+                let area = profile.sweep(None, &mut |strip| {
+                    if let Strip::Fill {
+                        left,
+                        right,
+                        y0,
+                        y1,
+                    } = strip
+                    {
+                        strip_faces(
+                            strip_corners(left, right, y0, y1),
+                            [right.x0 - left.x0, right.x1 - left.x1],
+                            depth,
+                            |_| top,
+                            color,
+                            color,
+                            |tri, rgb| emit(s, tri, rgb),
+                        );
+                    }
+                });
+                if area < 0. {
+                    s.count_cut(false);
+                    slab_faces(
+                        profile.outline,
+                        depth,
+                        |_| top,
+                        color,
+                        color,
+                        |tri, rgb| emit(s, tri, rgb),
+                    );
+                }
+            });
+        }
+
+        pub(crate) fn block_triangles(
+            &mut self,
+            corners: [V; 4],
+            lo: f64,
+            hi: f64,
+            rgb: u32,
+            mut emit: impl FnMut(&mut Self, [V3; 3], u32),
+        ) {
+            if hi <= lo {
+                return;
+            }
+            self.count_cut(false);
+            for face in prism_faces(corners, lo, [hi; 4]) {
+                let [a, b, c, d] = face.corners;
+                for tri in quad_triangles(a, b, c, d) {
+                    emit(self, tri, rgb);
+                }
+            }
+        }
+
         pub(crate) fn solid(
             &mut self,
             ring: &[V],
@@ -2580,42 +2746,33 @@ fn strip_corners(left: Crossing, right: Crossing, y0: f64, y1: f64) -> [V; 4] {
     })
 }
 
-unsafe fn emit_strip(
-    s: *mut Scene,
-    top: f64,
+fn strip_faces(
+    points: [V; 4],
+    widths: [f64; 2],
     depth: f64,
-    roof: *mut Json,
+    mut height: impl FnMut(V) -> f64,
     rgb: u32,
     under: u32,
-    left: Crossing,
-    right: Crossing,
-    y0: f64,
-    y1: f64,
+    mut emit: impl FnMut([V3; 3], u32),
 ) {
-    let a = strip_corners(left, right, y0, y1).map(|p| {
-        xyz(
-            p,
-            if !roof.is_null() {
-                roof_z(roof, p)
-            } else {
-                top
-            },
-        )
-    });
+    let a = points.map(|p| xyz(p, height(p)));
     let b = a.map(|p| V3 {
         y: p.y - depth,
         ..p
     });
-    if right.x0 - left.x0 > 1e-08f64 {
-        tri(s, a[0], a[1], a[2], rgb);
-        tri(s, b[2], b[1], b[0], under);
+    if widths[0] > 1e-8 {
+        emit([a[0], a[1], a[2]], rgb);
+        emit([b[2], b[1], b[0]], under);
     }
-    if right.x1 - left.x1 > 1e-08f64 {
-        tri(s, a[2], a[3], a[0], rgb);
-        tri(s, b[0], b[3], b[2], under);
+    if widths[1] > 1e-8 {
+        emit([a[2], a[3], a[0]], rgb);
+        emit([b[0], b[3], b[2]], under);
     }
-    quad(s, a[1], b[1], b[2], a[2], rgb);
-    quad(s, a[3], b[3], b[0], a[0], rgb);
+    for (i, j) in [(1, 2), (3, 0)] {
+        for tri in quad_triangles(a[i], b[i], b[j], a[j]) {
+            emit(tri, rgb);
+        }
+    }
 }
 
 const MAX_PLANES: usize = 96;
@@ -3055,7 +3212,7 @@ impl<'a> SheetProfile<'a> {
         self
     }
 
-    fn cut(&mut self, points: &'a [V]) {
+    pub(crate) fn cut(&mut self, points: &'a [V]) {
         self.include(points.len(), || std::borrow::Cow::Borrowed(points));
     }
 
@@ -3124,7 +3281,21 @@ unsafe fn sweep_sheet(
         } => {
             if !s.is_null() {
                 // SAFETY: `s` is non-null here and live by the contract.
-                unsafe { emit_strip(s, top, depth, roof, rgb, under, left, right, y0, y1) }
+                strip_faces(
+                    strip_corners(left, right, y0, y1),
+                    [right.x0 - left.x0, right.x1 - left.x1],
+                    depth,
+                    |p| {
+                        if roof.is_null() {
+                            top
+                        } else {
+                            unsafe { roof_z(roof, p) }
+                        }
+                    },
+                    rgb,
+                    under,
+                    |[a, b, c], color| unsafe { tri(s, a, b, c, color) },
+                );
             }
         }
     })
@@ -3165,7 +3336,7 @@ unsafe fn surface(
     unsafe { draw_sheet(s, &profile, top, depth, roof, rgb) }
 }
 
-fn ring_vec(ring: PlanRef<'_>) -> Vec<V> {
+pub(crate) fn ring_vec(ring: PlanRef<'_>) -> Vec<V> {
     ring.children().map(PlanRef::xy).collect()
 }
 
@@ -7688,7 +7859,10 @@ pub unsafe extern "C" fn scene_build(s: *mut Scene) {
                 }
                 if !(*s).framing {
                     scene_part(s, null_mut::<Json>(), c"cabinets".as_ptr().cast_mut());
-                    kitchen_model(s, l);
+                    // SAFETY: the drawing, level and callbacks stay bound for this pass.
+                    let mut kitchen = unsafe { SceneOutput::bind(s, null_mut()) };
+                    let lookup = unsafe { SurfaceLookup::active((*s).plan) };
+                    draw_kitchen(&mut kitchen, lookup, unsafe { PlanRef::from_raw(l) });
                     scene_part(s, null_mut::<Json>(), c"fireplaces".as_ptr().cast_mut());
                     chimney_model(s);
                 }
@@ -7906,6 +8080,53 @@ mod geometry_tests {
 
     fn xyzs<const N: usize>(q: [V3; N]) -> [(f64, f64, f64); N] {
         q.map(|p| (p.x, p.y, p.z))
+    }
+
+    #[test]
+    fn filtered_solids_keep_outer_section_and_count_only_live_cuts() {
+        let mut scene = Scene {
+            section_solid: false,
+            cut_index: 6,
+            ..Default::default()
+        };
+        // SAFETY: the filters consume every face here, without a native sink.
+        let mut out = unsafe { SceneOutput::local(&mut scene, null_mut()) };
+        let ring = [v(0., 0.), v(2., 0.), v(2., 2.), v(0., 2.)];
+        let mut triangles = 0;
+        out.in_section(true, |s| {
+            s.in_section(false, |s| {
+                s.block_triangles(ring, 0., 1., 5, |_, _, _| triangles += 1)
+            });
+            s.sheet_triangles(&SheetProfile::new(&ring), 1., 1., 5, |_, _, _| {
+                triangles += 1
+            });
+            s.block_triangles(ring, 0., 1., 5, |_, _, _| triangles += 1);
+        });
+        assert_eq!(triangles, 36);
+        assert_eq!(scene.cut_index, 9);
+        assert!(!scene.section_solid);
+    }
+
+    #[test]
+    fn temporary_layout_cannot_become_a_stored_material_owner() {
+        let plan = json::Owned::from_bytes(br#"{"objects":[{"id":"cab"}]}"#).unwrap();
+        let draft = plan.view().duplicate().unwrap();
+        let mut scene = Scene {
+            plan: plan.view().as_ptr().cast_mut(),
+            ..Default::default()
+        };
+        // SAFETY: plan and scene are live, and no native sink is called.
+        let mut out = unsafe { SceneOutput::local(&mut scene, null_mut()) };
+        assert!(out
+            .for_item(c"objects", draft.view().field(c"objects").at(0))
+            .owner()
+            .is_null());
+        assert_eq!(
+            out.for_item(c"objects", plan.view().field(c"objects").at(0))
+                .owner()
+                .id(),
+            c"cab"
+        );
     }
 
     #[test]

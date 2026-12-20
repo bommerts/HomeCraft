@@ -929,663 +929,379 @@ pub unsafe extern "C" fn cabinet_model(s: *mut Scene, o: *mut Json, base: f64) {
     draw_casework(&mut out, cab, base);
 }
 
-unsafe fn floor_base(s: *mut Scene, pt0: V) -> f64 {
-    let drawing = PlanRef::from_raw((*s).plan);
-    let level = PlanRef::from_raw((*s).level);
-    let base = level.num(c"elevation");
-    if (*s).faces.is_null() {
-        return base;
-    }
-    let faces = FaceView::from_raw((*s).faces);
-    let index = faces.room_at(pt0);
-    (*s).room = index;
-    let Some(room) = faces.room(index) else {
-        return base;
-    };
-    let tag = drawing.field(c"roomTags").resolve_child(room.tag);
-    base + room_base_offset(PlanRef::from_raw(scene_library().data), drawing, level, tag)
+/// A clipping step can insert one crossing after every vertex. Split
+/// larger polygons into a triangle fan before the next plane.
+#[derive(Default)]
+struct StonePiece {
+    points: [V3; 32],
+    len: usize,
+    next_cell: usize,
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct TopCaps {
-    pub emit: Triangle,
-    pub user: *mut c_void,
-}
-unsafe extern "C" fn stone_cap(data: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
-    let caps: *mut TopCaps = data as *mut TopCaps;
-    if a.y == b.y && a.y == c.y {
-        (*caps).emit.emit((*caps).user, a, b, c, rgb);
+impl StonePiece {
+    fn triangle(points: [V3; 3]) -> Self {
+        let mut piece = Self::default();
+        piece.points[..3].copy_from_slice(&points);
+        piece.len = 3;
+        piece
     }
-}
 
-unsafe fn offset_edge(ring: *mut Json, distance: f64) -> *mut Json {
-    let n: i32 = count(ring);
-    if n < 3 || n > 2048 {
-        return null_mut::<Json>();
+    fn push(&mut self, p: V3) {
+        self.points[self.len] = p;
+        self.len += 1;
     }
-    let q: *mut V = (resize(
-        null_mut::<c_void>(),
-        (size_of::<V>() * (n as usize) * (2u64 as usize)),
-    ) as *mut V);
-    let in_: *mut V = q.offset(n as isize);
-    {
-        let mut i: i32 = 0;
-        while i < count(ring) {
-            (*q.offset(i as isize)) = xy(at(ring, i));
-            i += 1;
-        }
+
+    fn fan(&self) -> impl Iterator<Item = [V3; 3]> + '_ {
+        self.points[..self.len]
+            .windows(2)
+            .skip(1)
+            .map(|pair| [self.points[0], pair[0], pair[1]])
     }
-    let mut result: *mut Json = null_mut::<Json>();
-    if offset_ring(q, n, distance, in_) {
-        result = node(ARRAY);
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                push(result, point(*in_.offset(i as isize)));
-                i += 1;
+
+    fn emit(&self, color: u32, send: &mut impl FnMut([V3; 3], u32)) {
+        for [a, b, c] in self.fan() {
+            let n = normal3(plus(b, times(a, -1.)), plus(c, times(a, -1.)));
+            if dot3(n, n) > 1e-18 {
+                send([a, b, c], color);
             }
         }
     }
-    free(q as *mut c_void);
-    return result;
+
+    fn clip(&self, h: &[f64]) -> (Self, Self) {
+        let mut inside = Self::default();
+        let mut outside = Self::default();
+        for k in 0..self.len {
+            let next = (k + 1) % self.len;
+            let x = self.points[k];
+            if h[k] >= 0. {
+                inside.push(x);
+            }
+            if h[k] <= 0. {
+                outside.push(x);
+            }
+            if (h[k] > 0. && h[next] < 0.) || (h[k] < 0. && h[next] > 0.) {
+                let f = h[k] / (h[k] - h[next]);
+                let crossing = plus(times(x, 1. - f), times(self.points[next], f));
+                inside.push(crossing);
+                outside.push(crossing);
+            }
+        }
+        (inside, outside)
+    }
 }
 
-unsafe fn molded_edge(
-    s: *mut Scene,
-    edge: *mut Json,
-    cap: *mut Json,
-    height: f64,
+struct StonePaint<'a, 'p> {
+    cells: Vec<(&'a TopCell<'p>, u32)>,
+    pending: Vec<StonePiece>,
+}
+
+impl StonePaint<'_, '_> {
+    fn draw(&mut self, s: &mut SceneOutput<'_>, points: [V3; 3], color: u32) {
+        self.split(points, color, |[a, b, c], rgb| s.triangle(a, b, c, rgb));
+    }
+
+    fn split(&mut self, points: [V3; 3], base: u32, mut send: impl FnMut([V3; 3], u32)) {
+        if self.cells.is_empty() {
+            send(points, base);
+            return;
+        }
+        let mut part = StonePiece::triangle(points);
+        let pending = &mut self.pending;
+        pending.clear();
+        loop {
+            for (i, &(cell, finish)) in self.cells.iter().enumerate().skip(part.next_cell) {
+                if part.len < 3 {
+                    break;
+                }
+                let mut queue = |mut piece: StonePiece, next: usize| {
+                    if piece.len < 3 {
+                        return;
+                    }
+                    if next >= self.cells.len() || pending.len() >= 4096 {
+                        piece.emit(base, &mut send);
+                    } else {
+                        piece.next_cell = next;
+                        pending.push(piece);
+                    }
+                };
+                let mut outside = false;
+                for (&normal, &plane) in cell.normal.iter().zip(&cell.plane).take(cell.n) {
+                    let mut h = [0.; 32];
+                    let mut lo = f64::INFINITY;
+                    let mut hi = f64::NEG_INFINITY;
+                    for (h, p) in h.iter_mut().zip(&part.points[..part.len]) {
+                        *h = dot(v(p.x, p.z), normal) - plane;
+                        lo = fmin(lo, *h);
+                        hi = fmax(hi, *h);
+                    }
+                    if lo >= -1e-7 {
+                        continue;
+                    }
+                    if hi <= 1e-7 {
+                        outside = true;
+                        break;
+                    }
+                    if part.len > 16 {
+                        for tri in part.fan() {
+                            queue(StonePiece::triangle(tri), i);
+                        }
+                        part.len = 0;
+                        break;
+                    }
+                    let (inside, rest) = part.clip(&h);
+                    queue(rest, i + 1);
+                    part = inside;
+                }
+                if !outside && part.len >= 3 {
+                    part.emit(finish, &mut send);
+                    part.len = 0;
+                }
+            }
+            if part.len >= 3 {
+                part.emit(base, &mut send);
+            }
+            let Some(next) = pending.pop() else { break };
+            part = next;
+        }
+    }
+}
+
+struct MoldedRing {
+    edge: Vec<V>,
+    cap: Vec<V>,
+}
+impl MoldedRing {
+    fn read(ring: PlanRef<'_>, distance: f64) -> Option<Self> {
+        if !(3..=2048).contains(&ring.count()) {
+            return None;
+        }
+        let edge = ring_vec(ring);
+        let mut cap = vec![V::default(); edge.len()];
+        offset_outline(&edge, distance, &mut cap).then_some(Self { edge, cap })
+    }
+
+    // Rounded bowls may be closer together than the plan picking tolerance.
+    fn contains(&self, q: V) -> bool {
+        let mut hit = false;
+        for (&a, &b) in self.cap.iter().zip(self.cap.iter().cycle().skip(1)) {
+            if (a.y > q.y) != (b.y > q.y) && q.x < a.x + (q.y - a.y) * (b.x - a.x) / (b.y - a.y) {
+                hit = !hit;
+            }
+        }
+        hit
+    }
+
+    fn mold(
+        &self,
+        s: &mut SceneOutput<'_>,
+        paint: &mut StonePaint<'_, '_>,
+        height: f64,
+        lo: f64,
+        hi: f64,
+        bands: i32,
+        rgb: u32,
+        hole: bool,
+    ) {
+        let reverse = (outline_area(&self.edge) < 0.) != hole;
+        for i in 0..self.edge.len() {
+            let j = (i + 1) % self.edge.len();
+            let (ai, bi) = if reverse { (j, i) } else { (i, j) };
+            let a = self.edge[ai];
+            let b = self.edge[bi];
+            let da = sub(self.cap[ai], a);
+            let db = sub(self.cap[bi], b);
+            let mut last0 = lift(add(a, da), lo);
+            let mut last1 = lift(add(b, db), lo);
+            for k in 1..=bands * 2 + 1 {
+                let upper = k > bands;
+                let step = if upper { k - bands - 1 } else { bands - k };
+                let theta = step as f64 * std::f64::consts::PI / (2 * bands) as f64;
+                let x = 1. - cos(theta);
+                let y = height * (1. - sin(theta));
+                let z = if upper { hi - y } else { lo + y };
+                let a0 = lift(add(a, mul(da, x)), z);
+                let b0 = lift(add(b, mul(db, x)), z);
+                for tri in quad_triangles(a0, last0, last1, b0) {
+                    paint.draw(s, tri, rgb);
+                }
+                last0 = a0;
+                last1 = b0;
+            }
+        }
+    }
+}
+
+fn detailed_stone(
+    s: &mut SceneOutput<'_>,
+    paint: &mut StonePaint<'_, '_>,
+    t: &Worktop<'_>,
     lo: f64,
     hi: f64,
-    bands: i32,
     rgb: u32,
-    hole: bool,
+) -> Option<()> {
+    let (bands, radius) = match t.edge.to_bytes() {
+        b"bullnose" => (5, t.thickness * 0.5 - 0.005),
+        b"bevel" => (1, fmin(t.thickness / 3., 0.375)),
+        b"eased" => (2, fmin(t.thickness * 0.25, 0.1875)),
+        _ => return None,
+    };
+    if radius < 0.001 {
+        return None;
+    }
+    let outline = MoldedRing::read(t.outline.view(), radius)?;
+    let mut holes: Vec<MoldedRing> = Vec::new();
+    let mut vertices = outline.cap.len();
+    for hole in t.holes.view().children() {
+        vertices = vertices.checked_add(hole.count() as usize)?;
+        if vertices > 2048 {
+            return None;
+        }
+        let cut = MoldedRing::read(hole, -radius)?;
+        if cut
+            .cap
+            .iter()
+            .any(|&q| !outline.contains(q) || holes.iter().any(|h| h.contains(q)))
+        {
+            return None;
+        }
+        holes.push(cut);
+    }
+    let mut profile = SheetProfile::new(&outline.cap);
+    for cut in &holes {
+        profile.cut(&cut.cap);
+    }
+    s.sheet_triangles(&profile, hi, hi - lo, rgb, |out, [a, b, c], color| {
+        if a.y == b.y && a.y == c.y {
+            paint.draw(out, [a, b, c], color);
+        }
+    });
+    s.in_section(true, |out| {
+        outline.mold(out, paint, radius, lo, hi, bands, rgb, false);
+        for cut in &holes {
+            cut.mold(out, paint, radius, lo, hi, bands, rgb, true);
+        }
+    });
+    Some(())
+}
+
+fn stone_model(
+    s: &mut SceneOutput<'_>,
+    t: &Worktop<'_>,
+    cells: &[TopCell<'_>],
+    base: f64,
+    rgb: u32,
 ) {
-    let reverse: bool = (((polygon_signed_area(edge) < 0.0f64) as i32) != (hole as i32));
-    {
-        let mut i: i32 = 0;
-        while i < count(edge) {
-            {
-                let j: i32 = (i + 1) % count(edge);
-                let a: V = xy(at(edge, if (reverse as i32) != 0 { j } else { i }));
-                let b: V = xy(at(edge, if (reverse as i32) != 0 { i } else { j }));
-                let da: V = sub(xy(at(cap, if (reverse as i32) != 0 { j } else { i })), a);
-                let db: V = sub(xy(at(cap, if (reverse as i32) != 0 { i } else { j })), b);
-                let mut last0: V3 = lift(add(a, da), lo);
-                let mut last1: V3 = lift(add(b, db), lo);
-                {
-                    let mut k: i32 = 1;
-                    while k <= bands * 2 + 1 {
-                        {
-                            let upper: bool = k > bands;
-                            let theta: f64 = (((if (upper as i32) != 0 {
-                                (k - bands - 1)
-                            } else {
-                                (bands - k)
-                            }) as f64)
-                                * 3.141592653589793f64)
-                                / ((2 * bands) as f64);
-                            let x: f64 = 1.0f64 - cos(theta);
-                            let y: f64 = height * (1.0f64 - sin(theta));
-                            let a0: V3 = lift(
-                                add(a, mul(da, x)),
-                                if (upper as i32) != 0 {
-                                    (hi - y)
-                                } else {
-                                    (lo + y)
-                                },
-                            );
-                            let b0: V3 = lift(
-                                add(b, mul(db, x)),
-                                if (upper as i32) != 0 {
-                                    (hi - y)
-                                } else {
-                                    (lo + y)
-                                },
-                            );
-                            model_quad(s, a0, last0, last1, b0, rgb);
-                            last0 = a0;
-                            last1 = b0;
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-}
-
-// The space between two rounded bowls can be less than the plan picking tolerance.
-
-fn inside_cap(ring: PlanRef<'_>, q: V) -> bool {
-    let mut hit: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < ring.count() {
-            {
-                let a: V = ring.at(i).xy();
-                let b: V = ring.at((i + 1) % ring.count()).xy();
-                if (((a.y > q.y) as i32) != ((b.y > q.y) as i32)
-                    && q.x < a.x + ((q.y - a.y) * (b.x - a.x)) / (b.y - a.y))
-                {
-                    hit = !hit;
-                }
-            }
-            i += 1;
-        }
-    }
-    return hit;
-}
-
-unsafe fn detailed_stone(s: *mut Scene, t: *mut Counter, lo: f64, hi: f64, rgb: u32) -> bool {
-    let round0: bool = strcmp((*t).edge, c"bullnose".as_ptr().cast_mut()) == 0;
-    let bevel: bool = strcmp((*t).edge, c"bevel".as_ptr().cast_mut()) == 0;
-    let bands: i32 = if (round0 as i32) != 0 {
-        5
-    } else {
-        (if (bevel as i32) != 0 {
-            1
-        } else {
-            (if strcmp((*t).edge, c"eased".as_ptr().cast_mut()) == 0 {
-                2
-            } else {
-                0
+    let finishes = if s.has_book() && cells.len() >= 2 {
+        cells
+            .iter()
+            .map(|c| {
+                let color = s.for_item(c"objects", c.owner).surface(
+                    c"countertop-run",
+                    t.material,
+                    14276043,
+                );
+                (c, color)
             })
-        })
-    };
-    let radius: f64 = if (round0 as i32) != 0 {
-        ((*t).thickness * 0.5f64 - 0.005f64)
+            .collect()
     } else {
-        (if (bevel as i32) != 0 {
-            fmin((*t).thickness / 3.0f64, 0.375f64)
+        Vec::new()
+    };
+    let mut paint = StonePaint {
+        cells: finishes,
+        pending: Vec::new(),
+    };
+    let lo = base + t.bottom;
+    let hi = lo + t.thickness;
+    if detailed_stone(s, &mut paint, t, lo, hi, rgb).is_none()
+        && (3..=8192).contains(&t.outline.view().count())
+    {
+        let ring = ring_vec(t.outline.view());
+        let profile = SheetProfile::new(&ring).openings(t.holes.view().children());
+        s.sheet_triangles(&profile, hi, hi - lo, rgb, |out, tri, color| {
+            paint.draw(out, tri, color)
+        });
+    }
+    let sign = if ring_signed_area(t.outline.view()) < 0. {
+        -1.
+    } else {
+        1.
+    };
+    for (x, y) in t.drops() {
+        let d = mul(perp(unit(sub(y, x))), t.thickness * sign);
+        s.block_triangles(
+            [x, y, add(y, d), add(x, d)],
+            base,
+            lo,
+            rgb,
+            |out, tri, color| paint.draw(out, tri, color),
+        );
+    }
+}
+
+pub(crate) fn draw_kitchen<'a>(
+    out: &mut SceneOutput<'_>,
+    lookup: SurfaceLookup<'a>,
+    level: PlanRef<'a>,
+) {
+    let kitchen = kitchen_layout(lookup, level);
+    for top in &kitchen.tops {
+        let run = !cabinet_spec(lookup.loaded, top.owner).is_null();
+        let group = if run { c"objects" } else { c"countertops" };
+        if !item_visible(lookup.plan, group, top.owner, c"cabinets", true) {
+            continue;
+        }
+        let pt = if run {
+            top.owner.xy()
         } else {
-            fmin((*t).thickness * 0.25f64, 0.1875f64)
-        })
-    };
-    if bands == 0 || radius < 0.001f64 {
-        return false;
-    }
-    let cap: *mut Json = offset_edge((*t).outline, radius);
-    if cap.is_null() {
-        return false;
-    }
-    let cuts: *mut Json = node(ARRAY);
-    let mut ok: bool = true;
-    let mut vertices: i32 = count(cap);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count((*t).holes) {
-            {
-                let hole: *mut Json = at((*t).holes, i);
-                vertices += count(hole);
-                if vertices > 2048 {
-                    ok = false;
-                    break 'cycle1;
-                }
-                let cut: *mut Json = offset_edge(hole, -radius);
-                if cut.is_null() {
-                    ok = false;
-                    break 'cycle1;
-                }
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while k < count(cut) {
-                        {
-                            let q: V = xy(at(cut, k));
-                            if !inside_cap(PlanRef::from_raw(cap), q) {
-                                ok = false;
-                                break 'cycle2;
-                            }
-                            {
-                                let mut j: i32 = 0;
-                                'cycle3: while j < count(cuts) {
-                                    if inside_cap(PlanRef::from_raw(at(cuts, j)), q) {
-                                        ok = false;
-                                        break 'cycle3;
-                                    }
-                                    j += 1;
-                                }
-                            }
-                            if !ok {
-                                break 'cycle2;
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                push(cuts, cut);
-                if !ok {
-                    break 'cycle1;
-                }
-            }
-            i += 1;
-        }
-    }
-    if ok {
-        let mut caps: TopCaps = TopCaps {
-            emit: (*s).triangle,
-            user: (*s).user,
+            top.outline.view().at(0).xy()
         };
-        let previous: bool = (*s).section_solid;
-        (*s).triangle = Triangle::new(stone_cap);
-        (*s).user = &raw mut caps as *mut c_void;
-        solid_loop(s, cap, lo, hi, rgb, cuts);
-        (*s).triangle = caps.emit;
-        (*s).user = caps.user;
-        (*s).section_solid = true;
-        molded_edge(s, (*t).outline, cap, radius, lo, hi, bands, rgb, false);
-        {
-            let mut i: i32 = 0;
-            while i < count(cuts) {
-                molded_edge(
-                    s,
-                    at((*t).holes, i),
-                    at(cuts, i),
-                    radius,
-                    lo,
-                    hi,
-                    bands,
-                    rgb,
-                    true,
-                );
-                i += 1;
-            }
-        }
-        (*s).section_solid = previous;
-    }
-    drop(cuts);
-    drop(cap);
-    return ok;
-}
-
-unsafe fn stone(s: *mut Scene, t: *mut Counter, base: f64, rgb: u32) {
-    let n: i32 = count((*t).outline);
-    let lo: f64 = base + (*t).bottom;
-    let hi: f64 = lo + (*t).thickness;
-    if !detailed_stone(s, t, lo, hi, rgb) {
-        solid_loop(s, (*t).outline, lo, hi, rgb, (*t).holes);
-    }
-    {
-        let mut j: i32 = 0;
-        'cycle1: while !(*t).waterfall.is_null() && j < n {
-            {
-                if !(*(*t).waterfall.offset(j as isize)) {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let x: V = xy(at((*t).outline, j));
-                let y: V = xy(at((*t).outline, (j + 1) % n));
-                let d: V = mul(
-                    perp(unit(sub(y, x))),
-                    ((*t).thickness
-                        * ((if polygon_signed_area((*t).outline) < 0.0f64 {
-                            (-1i32)
-                        } else {
-                            1
-                        }) as f64)),
-                );
-                let mut side: [V; 4] = [x, y, add(y, d), add(x, d)];
-                model_block(s, &raw mut side as *mut V, base, lo, rgb);
-            }
-            j += 1;
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct StonePiece {
-    pub q: [V3; 32],
-    pub n: i32,
-    pub next_cell: i32,
-}
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct SplitStone {
-    pub top: *mut Counter,
-    pub emit: Triangle,
-    pub user: *mut c_void,
-    pub stack: *mut StonePiece,
-    pub count: i32,
-    pub capacity: i32,
-    pub finish: *mut u32,
-}
-unsafe fn emit_piece(split: *mut SplitStone, piece: *mut StonePiece, rgb: u32) {
-    {
-        let mut i: i32 = 1;
-        while i + 1 < (*piece).n {
-            {
-                let a: V3 = (*piece).q[0];
-                let b: V3 = (*piece).q[i as usize];
-                let c: V3 = (*piece).q[(i + 1) as usize];
-                let n: V3 = normal3(
-                    plus(b, times(a, -1i32 as f64)),
-                    plus(c, times(a, -1i32 as f64)),
-                );
-                if dot3(n, n) > 1e-18f64 {
-                    (*split).emit.emit((*split).user, a, b, c, rgb);
-                }
-            }
-            i += 1;
-        }
-    }
-}
-
-unsafe fn remainder_piece(s: *mut SplitStone, piece: *mut StonePiece, next: i32, rgb: u32) {
-    if (*piece).n < 3 {
-        return;
-    }
-    if next >= (*(*s).top).ncells || (*s).count >= 4096 {
-        emit_piece(s, piece, rgb);
-        return;
-    }
-    if (*s).count >= (*s).capacity {
-        (*s).capacity = if (*s).capacity != 0 {
-            (2 * (*s).capacity)
-        } else {
-            8
-        };
-        (*s).stack = (resize(
-            (*s).stack as *mut c_void,
-            (size_of::<StonePiece>() * ((*s).capacity as usize)),
-        ) as *mut StonePiece);
-    }
-    (*piece).next_cell = next;
-    (*(*s).stack.offset({
-        let old = (*s).count;
-        (*s).count += 1;
-        old
-    } as isize)) = *piece;
-}
-
-unsafe extern "C" fn split_stone_triangle(data: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
-    let split: *mut SplitStone = data as *mut SplitStone;
-    let t: *mut Counter = (*split).top;
-    let mut part: StonePiece = StonePiece {
-        q: {
-            let mut values = [V3::default(); 32];
-            values[0] = a;
-            values[1] = b;
-            values[2] = c;
-            values
-        },
-        n: 3,
-        ..Default::default()
-    };
-    'cycle1: loop {
-        {
-            {
-                let mut i: i32 = part.next_cell;
-                while i < (*t).ncells && part.n >= 3 {
-                    {
-                        let cell: *mut CounterCell = (*t).cells.offset(i as isize);
-                        let mut outside: bool = false;
-                        {
-                            let mut j: i32 = 0;
-                            'cycle3: while j < (*cell).n {
-                                {
-                                    let mut lo: f64 = f64::INFINITY;
-                                    let mut hi: f64 = -(1e+300f64 as f32) as f64;
-                                    let mut h: [f64; 32] = [0.0; 32];
-                                    {
-                                        let mut k: i32 = 0;
-                                        while k < part.n {
-                                            {
-                                                let pt0: V3 = part.q[k as usize];
-                                                h[k as usize] = dot(
-                                                    v(pt0.x, pt0.z),
-                                                    (*cell).normal[j as usize],
-                                                ) - (*cell).plane[j as usize];
-                                                lo = fmin(lo, h[k as usize]);
-                                                hi = fmax(hi, h[k as usize]);
-                                            }
-                                            k += 1;
-                                        }
-                                    }
-                                    if lo >= (-1e-07f64) {
-                                        {
-                                            j += 1;
-                                            continue 'cycle3;
-                                        }
-                                    }
-                                    if hi <= 1e-07f64 {
-                                        outside = true;
-                                        break 'cycle3;
-                                    }
-                                    if part.n > 16 {
-                                        {
-                                            let mut k: i32 = 2;
-                                            while k < part.n {
-                                                {
-                                                    let mut tri0: StonePiece = StonePiece {
-                                                        q: {
-                                                            let mut values = [V3::default(); 32];
-                                                            values[0] = part.q[0];
-                                                            values[1] = part.q[(k - 1) as usize];
-                                                            values[2] = part.q[k as usize];
-                                                            values
-                                                        },
-                                                        n: 3,
-                                                        ..Default::default()
-                                                    };
-                                                    remainder_piece(split, &raw mut tri0, i, rgb);
-                                                }
-                                                k += 1;
-                                            }
-                                        }
-                                        part.n = 0;
-                                        break 'cycle3;
-                                    }
-                                    let mut inside0: StonePiece = StonePiece::default();
-                                    let mut rest: StonePiece = StonePiece::default();
-                                    {
-                                        let mut k: i32 = 0;
-                                        while k < part.n {
-                                            {
-                                                let m: i32 = (k + 1) % part.n;
-                                                let x: V3 = part.q[k as usize];
-                                                let y: V3 = part.q[m as usize];
-                                                if h[k as usize] >= 0.0f64 {
-                                                    inside0.q[{
-                                                        let old = inside0.n;
-                                                        inside0.n += 1;
-                                                        old
-                                                    }
-                                                        as usize] = x;
-                                                }
-                                                if (h[k as usize] <= 0.0f64) {
-                                                    rest.q[{
-                                                        let old = rest.n;
-                                                        rest.n += 1;
-                                                        old
-                                                    }
-                                                        as usize] = x;
-                                                }
-                                                if ((h[k as usize] > 0.0f64
-                                                    && h[m as usize] < 0.0f64)
-                                                    || (h[k as usize] < 0.0f64
-                                                        && h[m as usize] > 0.0f64))
-                                                {
-                                                    let f: f64 = h[k as usize]
-                                                        / (h[k as usize] - h[m as usize]);
-                                                    let cross0: V3 =
-                                                        plus(times(x, 1.0f64 - f), times(y, f));
-                                                    inside0.q[{
-                                                        let old = inside0.n;
-                                                        inside0.n += 1;
-                                                        old
-                                                    }
-                                                        as usize] = cross0;
-                                                    rest.q[{
-                                                        let old = rest.n;
-                                                        rest.n += 1;
-                                                        old
-                                                    }
-                                                        as usize] = cross0;
-                                                }
-                                            }
-                                            k += 1;
-                                        }
-                                    }
-                                    remainder_piece(split, &raw mut rest, i + 1, rgb);
-                                    part = inside0;
-                                }
-                                j += 1;
-                            }
-                        }
-                        if !outside && part.n >= 3 {
-                            emit_piece(split, &raw mut part, *(*split).finish.offset(i as isize));
-                            part.n = 0;
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            if part.n >= 3 {
-                emit_piece(split, &raw mut part, rgb);
-            }
-            if (*split).count == 0 {
-                break 'cycle1;
-            }
-            part = *(*split).stack.offset({
-                (*split).count -= 1;
-                (*split).count
-            } as isize);
-        }
-        if false {
-            break;
-        }
-    }
-}
-
-unsafe fn stone_model(s: *mut Scene, t: *mut Counter, base: f64, rgb: u32) {
-    if (*s).book.is_null() || (*t).ncells < 2 {
-        stone(s, t, base, rgb);
-        return;
-    }
-    let mut split: SplitStone = SplitStone {
-        top: t,
-        emit: (*s).triangle,
-        user: (*s).user,
-        ..Default::default()
-    };
-    split.finish = (resize(
-        null_mut::<c_void>(),
-        (size_of::<u32>() * ((*t).ncells as usize)),
-    ) as *mut u32);
-    {
-        let mut i: i32 = 0;
-        while i < (*t).ncells {
-            (*split.finish.offset(i as isize)) = surface_finish(
-                s,
-                (*(*t).cells.offset(i as isize)).owner,
-                c"countertop-run".as_ptr().cast_mut(),
-                (*t).material,
-                14276043u32,
+        out.for_item(group, top.owner).with_room_at(pt, |s| {
+            let base = s.floor_base(lookup.loaded);
+            let rgb = s.surface(
+                if run {
+                    c"countertop-run"
+                } else {
+                    c"countertop"
+                },
+                top.material,
+                14276043,
             );
-            i += 1;
-        }
+            stone_model(s, top, kitchen.cells(top), base, rgb);
+        });
     }
-    (*s).triangle = Triangle::new(split_stone_triangle);
-    (*s).user = &raw mut split as *mut c_void;
-    stone(s, t, base, rgb);
-    (*s).triangle = split.emit;
-    (*s).user = split.user;
-    free(split.finish as *mut c_void);
-    free(split.stack as *mut c_void);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn kitchen_model(s: *mut Scene, level: *mut Json) {
-    let mut k: Kitchen = counter_runs((*s).plan, level);
-    let room: i32 = (*s).room;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < k.n {
-            {
-                let t: *mut Counter = k.tops.offset(i as isize);
-                if !object_visible((*s).plan, (*t).owner, c"cabinets".as_ptr().cast_mut(), true) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let run: bool = (cabinet_type((*t).owner) != (null_mut::<c_void>() as *mut Json));
-                let base: f64 = floor_base(
-                    s,
-                    if (run as i32) != 0 {
-                        xy((*t).owner)
-                    } else {
-                        xy(at((*t).outline, 0))
-                    },
-                );
-                let rgb: u32 = surface_finish(
-                    s,
-                    (*t).owner,
-                    if (run as i32) != 0 {
-                        c"countertop-run".as_ptr().cast_mut()
-                    } else {
-                        c"countertop".as_ptr().cast_mut()
-                    },
-                    (*t).material,
-                    14276043u32,
-                );
-                stone_model(s, t, base, rgb);
-            }
-            i += 1;
+    for t in &kitchen.splash {
+        let run = !cabinet_spec(lookup.loaded, t.owner).is_null();
+        let group = if run { c"objects" } else { c"backsplashes" };
+        if !item_visible(lookup.plan, group, t.owner, c"cabinets", true) {
+            continue;
         }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < k.ns {
-            {
-                let t: Splash = *k.splash.offset(i as isize);
-                if !object_visible((*s).plan, t.owner, c"cabinets".as_ptr().cast_mut(), true) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let d: V = mul(t.n, (-t.thickness) * 0.5f64);
-                let a: V = add(t.a, d);
-                let b: V = add(t.b, d);
-                let base: f64 = floor_base(s, mul(add(a, b), 0.5f64));
-                let rgb: u32 = surface_finish(
-                    s,
-                    t.owner,
-                    if !cabinet_type(t.owner).is_null() {
-                        c"backsplash-run".as_ptr().cast_mut()
+        let d = mul(t.n, -t.thickness * 0.5);
+        let a = add(t.a, d);
+        let b = add(t.b, d);
+        out.for_item(group, t.owner)
+            .with_room_at(mul(add(a, b), 0.5), |s| {
+                let base = s.floor_base(lookup.loaded);
+                let rgb = s.surface(
+                    if run {
+                        c"backsplash-run"
                     } else {
-                        c"backsplash".as_ptr().cast_mut()
+                        c"backsplash"
                     },
                     t.material,
-                    14605264u32,
+                    14605264,
                 );
-                bar_model(s, a, b, t.thickness, base + t.bottom, base + t.top, rgb);
-            }
-            i += 1;
-        }
+                s.bar(a, b, t.thickness, base + t.bottom, base + t.top, rgb);
+            });
     }
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < k.nf {
-            {
-                let f: *mut Filler = k.fill.offset(i as isize);
-                if !object_visible((*s).plan, (*f).owner, c"cabinets".as_ptr().cast_mut(), true) {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let mut out = SceneOutput::bind(s, (*f).owner);
-                let cab = CabinetUnit::read(SurfaceLookup::active((*s).plan), out.owner());
-                let c = cab.body;
-                let z = floor_base(s, cab.item.xy()) + c.z;
-                let s = &mut out;
+    for f in &kitchen.fill {
+        if !item_visible(lookup.plan, c"objects", f.owner, c"cabinets", true) {
+            continue;
+        }
+        let cab = CabinetUnit::read(lookup, f.owner);
+        let c = cab.body;
+        out.for_item(c"objects", f.owner)
+            .with_room_at(cab.item.xy(), |s| {
+                let z = s.floor_base(lookup.loaded) + c.z;
                 let m = Casework {
                     cab,
                     base: z,
@@ -1595,34 +1311,24 @@ pub unsafe extern "C" fn kitchen_model(s: *mut Scene, level: *mut Json) {
                     glass: 0,
                     steel: 0,
                 };
-                let panel: Panel = Panel {
-                    a: (*f).pts[3],
+                let w = f.width;
+                let panel = Panel {
+                    a: f.pts[3],
                     u: c.u,
                     n: c.d,
-                    width: (*f).width,
+                    width: w,
                     lo: z,
                     hi: z + c.height,
                 };
-                let toe: f64 = fmin((*f).depth, c.recess + 0.75f64);
-                let w: f64 = (*f).width;
-                panel_box(
-                    s,
-                    panel,
-                    0.0f64,
-                    w,
-                    -0.75f64,
-                    0.0f64,
-                    z + c.toe,
-                    z + c.height,
-                    m.door,
-                );
-                if c.toe > 0.0f64 {
+                let toe = fmin(f.depth, c.recess + 0.75);
+                panel_box(s, panel, 0., w, -0.75, 0., z + c.toe, z + c.height, m.door);
+                if c.toe > 0. {
                     panel_box(
                         s,
                         panel,
-                        0.0f64,
+                        0.,
                         w,
-                        -fmin(toe + 0.75f64, (*f).depth),
+                        -fmin(toe + 0.75, f.depth),
                         -toe,
                         z,
                         z + c.toe,
@@ -1630,33 +1336,110 @@ pub unsafe extern "C" fn kitchen_model(s: *mut Scene, level: *mut Json) {
                     );
                 }
                 if c.wall {
-                    panel_box(
-                        s,
-                        panel,
-                        0.0f64,
-                        w,
-                        (-(*f).depth) + 0.5f64,
-                        -0.75f64,
-                        z,
-                        z + 0.75f64,
-                        m.box_,
-                    );
+                    panel_box(s, panel, 0., w, -f.depth + 0.5, -0.75, z, z + 0.75, m.box_);
                 }
                 cabinet_trim(
                     s,
                     &m,
                     panel,
                     CabinetEnds::default(),
-                    -(*f).depth,
-                    0.0f64,
+                    -f.depth,
+                    0.,
                     -toe,
-                    0.0f64,
+                    0.,
                     w,
                 );
-            }
-            i += 1;
+            });
+    }
+}
+
+/// # Safety
+/// The caller keeps the drawing, level, library and room graph readable,
+/// and supplies a live synchronous scene sink and exclusive material book.
+#[no_mangle]
+pub unsafe extern "C" fn kitchen_model(s: *mut Scene, level: *mut Json) {
+    if s.is_null() {
+        return;
+    }
+    // SAFETY: the native build pins these inputs for the full draw.
+    let (mut out, lookup, level) = unsafe {
+        (
+            SceneOutput::bind(s, null_mut()),
+            SurfaceLookup::active((*s).plan),
+            PlanRef::from_raw(level),
+        )
+    };
+    draw_kitchen(&mut out, lookup, level);
+}
+
+#[cfg(test)]
+mod stone_tests {
+    use super::*;
+
+    fn half(normal: V, plane: f64) -> TopCell<'static> {
+        TopCell {
+            owner: PlanRef::empty(),
+            normal: [normal; 16],
+            plane: [plane; 16],
+            n: 1,
         }
     }
-    (*s).room = room;
-    free_kitchen(&raw mut k);
+
+    #[test]
+    fn crossing_triangles_keep_each_material_and_the_original_area() {
+        let right = half(v(1., 0.), 1.);
+        let left = half(v(-1., 0.), -1.);
+        let mut paint = StonePaint {
+            cells: vec![(&right, 1), (&left, 2)],
+            pending: Vec::new(),
+        };
+        let triangle = [v(0., 0.), v(2., 0.), v(0., 2.)].map(|p| lift(p, 36.));
+        for _ in 0..2 {
+            let mut areas = [0.; 3];
+            paint.split(triangle, 0, |tri, color| {
+                let points = tri.map(|p| {
+                    assert_eq!(p.y, 36.);
+                    assert!(if color == 1 { p.x >= 1. } else { p.x <= 1. });
+                    v(p.x, p.z)
+                });
+                areas[color as usize] += outline_area(&points);
+            });
+            assert_eq!(areas, [0., 0.5, 1.5]);
+            assert!(paint.pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn shared_faces_are_assigned_once_and_degenerate_slivers_are_skipped() {
+        let right = half(v(1., 0.), 1.);
+        let left = half(v(-1., 0.), -1.);
+        let mut paint = StonePaint {
+            cells: vec![(&right, 10), (&left, 20)],
+            pending: Vec::new(),
+        };
+        let edge = v(1., 0.);
+        let mut colors = Vec::new();
+        paint.split(
+            [lift(edge, 36.), lift(edge, 35.), lift(v(1., 2.), 35.)],
+            0,
+            |_, color| colors.push(color),
+        );
+        paint.split([lift(edge, 36.); 3], 0, |_, color| colors.push(color));
+        assert_eq!(colors, [10]);
+    }
+
+    #[test]
+    fn alternating_crossings_fit_the_largest_single_clip() {
+        let mut piece = StonePiece::default();
+        let mut h = [0.; 16];
+        for (i, distance) in h.iter_mut().enumerate() {
+            *distance = if i % 2 == 0 { 1. } else { -1. };
+            piece.push(lift(v(*distance, i as f64), 30.));
+        }
+        let (left, right) = piece.clip(&h);
+        assert_eq!((left.len, right.len), (24, 24));
+        assert_eq!(left.fan().count(), 22);
+        assert!(left.points[..left.len].iter().all(|p| p.x >= 0.));
+        assert!(right.points[..right.len].iter().all(|p| p.x <= 0.));
+    }
 }
