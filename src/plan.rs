@@ -16,14 +16,13 @@ struct MarqueeEntry {
     pub change: i32,
     pub touch: bool,
 }
-#[derive(Clone)]
-struct Draw {
+struct Draw<'out> {
     pub dc: *mut c_void,
-    pub writer: *mut DxfWriter,
-    capture: Option<PasteTrace>,
+    writer: Option<&'out mut DxfWriter>,
+    capture: Option<&'out mut PasteTrace>,
     pub trace_attached: bool,
-    pub samples: *mut Json,
-    pub sample: *mut Json,
+    samples: Option<PlanEdit<'out>>,
+    sample: Option<i32>,
     pub test: V,
     pub hit: *mut Json,
     pub owner: *mut Json,
@@ -58,7 +57,7 @@ struct Draw {
     pub icon_scale: f64,
     pub icon_origin: V,
 }
-impl Default for Draw {
+impl Default for Draw<'_> {
     fn default() -> Self {
         Self {
             dc: Default::default(),
@@ -266,7 +265,31 @@ const MARQUEE_LIMIT: i32 = 262_144;
 /// Most objects a selection may hold.
 const SELECTION_LIMIT: i32 = 4096;
 
-impl Draw {
+impl Draw<'_> {
+    fn select_sample(&mut self, layer: Option<&CStr>) {
+        self.sample = None;
+        let (Some(root), Some(name)) =
+            (self.samples.as_mut(), layer.filter(|name| !name.is_empty()))
+        else {
+            return;
+        };
+        if root.ensure_object(name).view().is_null() {
+            return;
+        }
+        // Appending another layer can move the child array. Keep a slot,
+        // then borrow that sample afresh for a single stroke or label.
+        self.sample = root
+            .view()
+            .children()
+            .position(|row| row.key() == Some(name))
+            .and_then(|i| i32::try_from(i).ok());
+    }
+
+    fn current_sample(&mut self) -> Option<PlanEdit<'_>> {
+        let index = self.sample?;
+        Some(self.samples.as_mut()?.at(index))
+    }
+
     fn obstacles(&self) -> &[FrameLabelBox] {
         &self.obstacles
     }
@@ -419,6 +442,33 @@ fn sample_ink(sample: &mut PlanEdit<'_>, key: &CStr, ink: u32) {
     sample.set_text(key, &color);
 }
 
+#[test]
+fn layer_samples_borrow_the_current_slot_after_growth() {
+    let mut tree = json::Owned::empty_object();
+    {
+        let mut draw = Draw {
+            samples: Some(tree.edit()),
+            ..Default::default()
+        };
+        draw.select_sample(Some(c"walls"));
+        draw.current_sample().unwrap().set_flag(c"hatched", true);
+        for i in 0..130 {
+            let name = CString::new(format!("extra{i}")).unwrap();
+            draw.select_sample(Some(&name));
+            draw.current_sample()
+                .unwrap()
+                .set_number(c"value", f64::from(i));
+        }
+        draw.select_sample(None);
+        assert!(draw.current_sample().is_none());
+        draw.select_sample(Some(c"walls"));
+        let sample = draw.current_sample().unwrap();
+        assert!(sample.view().flag(c"hatched"));
+        assert!(!sample.view().has(c"value"));
+    }
+    assert_eq!(tree.view().field(c"extra129").num(c"value"), 129.);
+}
+
 fn sample_mode(sample: &mut PlanEdit<'_>, field: &CStr, histogram: &CStr, n: i32) {
     let key = decimal_key(f64::from(n));
     let mut counts = sample.ensure_object(histogram);
@@ -534,7 +584,7 @@ fn marquee_geometry(d: &mut Draw, points: &[V], closed: bool) {
 
 // A paste keeps at most 1 MiB of linework. No native pointer is retained
 // while measuring, even when another caller asks to extend a previous trace.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct PasteTrace {
     segments: Vec<[V; 2]>,
     prior: usize,
@@ -700,103 +750,10 @@ fn path_picking_counts_fills_closing_edges_and_stroke_width() {
     assert_eq!(hits, [0., 0., 4.]);
 }
 
-unsafe fn path(
-    d: *mut Draw,
-    points: &[V],
-    closed: bool,
-    mut ink: u32,
-    mut fill: u32,
-    mut width: i32,
-) {
-    let Ok(n) = i32::try_from(points.len()) else {
-        return;
-    };
-    if n < 2 {
-        return;
-    }
-    if !(*d).sample.is_null() {
-        sample_stroke(PlanEdit::from_raw((*d).sample), (*d).dash, ink, fill, width);
-    }
-    if (*d).measuring {
-        if !(*d).skip_owner || (*d).trace_attached {
-            if let Some(trace) = &mut (*d).capture {
-                trace.path(points, closed);
-            }
-        }
-        if (*d).skip_owner {
-            return;
-        }
-        for &point in points {
-            crate::geometry::grow(&mut (*d).extent, point);
-        }
-        return;
-    }
-    if let Some(writer) = (*d).writer.as_mut() {
-        writer.path(points, closed, ink, fill, width as f64, (*d).dash);
-        return;
-    }
-    if (*d).dc.is_null() {
-        if (*d).owner.is_null() && !(*d).measuring {
-            return;
-        }
-        if (*d).selecting {
-            marquee_geometry(&mut *d, points, closed);
-            return;
-        }
-        // SAFETY: these preferences are read once before scoring the path.
-        let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) };
-        let draw = unsafe { &mut *d };
-        let pick = PlanPick::new(draw.test, tool_zoom(), prefs);
-        pick.distances(points, closed, fill != u32::MAX, width, |score| {
-            hit_score(draw, score)
-        });
-        return;
-    }
-    let mut small = [tagPOINT::default(); 96];
-    let mut large;
-    let screen_points = if points.len() <= small.len() {
-        &mut small[..points.len()]
-    } else {
-        large = vec![tagPOINT::default(); points.len()];
-        &mut large[..]
-    };
-    for (out, &point) in screen_points.iter_mut().zip(points) {
-        *out = if (*d).icon_scale > 0.0 {
-            let z = add((*d).icon_origin, mul(point, (*d).icon_scale));
-            tagPOINT {
-                x: px(z.x),
-                y: px(z.y),
-            }
-        } else {
-            pixel(point)
-        };
-    }
-    // SAFETY: drawing owns a live DC until this path finishes. All point
-    // data is in the local screen buffer and no plan node is borrowed.
-    let dc = unsafe { (*d).dc };
-    let selected = unsafe { (*d).selected };
-    ink = unsafe { display_color(&*d, ink) };
-    fill = unsafe { display_color(&*d, fill) };
-    if selected && fill != u32::MAX {
-        fill = blend_color(fill, PALETTE.get().fill, PALETTE.get().fill_alpha);
-    }
-    if !app().printing.get() && unsafe { (*d).icon_scale } == 0. {
-        width = ui_px(width);
-    }
-    if app().thin_lines.get() && !app().printing.get() {
-        width = 1;
-    }
-    let Some(pen) = path_pen(ink, width, unsafe { (*d).dash }, selected) else {
-        return;
-    };
-    let Some(stroke) = (unsafe { pen.select(dc) }) else {
-        return;
-    };
-    if closed {
-        stroke.polygon(screen_points, (fill != u32::MAX).then_some(fill));
-    } else {
-        stroke.line(screen_points);
-    }
+/// # Safety
+/// The editor exclusively lends a live draw pass for this call.
+unsafe fn path(d: *mut Draw, points: &[V], closed: bool, ink: u32, fill: u32, width: i32) {
+    unsafe { PlanCanvas::bind(&mut *d) }.path(points, closed, ink, fill, width);
 }
 
 fn path_pen(ink: u32, width: i32, dash: i32, selected: bool) -> Option<Pen> {
@@ -874,7 +831,7 @@ unsafe fn caption(d: *mut Draw, at0: V, s: *mut i8, size: i32, ink: u32) {
 
 // The new clipboard is private until capture succeeds. Index the IDs once
 // so that tracing a selection need not read the previous editor clipboard.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct PasteLinks {
     groups: std::collections::HashMap<&'static CStr, std::collections::HashSet<CString>>,
     external: std::collections::HashSet<CString>,
@@ -1001,7 +958,7 @@ unsafe fn owner_layer(d: *mut Draw, o: *mut Json, layer: Option<&CStr>) {
     let editor = app();
     let (d, item, drawing) = unsafe { (&mut *d, PlanRef::from_raw(o), PlanRef::from_raw(plan())) };
     let hit = d.dc.is_null() && !d.measuring;
-    let details = !d.samples.is_null() || !d.writer.is_null();
+    let details = d.samples.is_some() || d.writer.is_some();
     let needs_layer = details || hit && drawing.field(c"layerLocks").count() != 0;
     let library = if needs_layer {
         unsafe { PlanRef::from_raw(scene_library().data) }
@@ -1026,16 +983,8 @@ unsafe fn owner_layer(d: *mut Draw, o: *mut Json, layer: Option<&CStr>) {
     } else {
         o
     };
-    if !d.samples.is_null() {
-        // SAFETY: samples are private to the pass. Reacquire a child
-        // for every owner before recording any ink, stroke or text.
-        let mut samples = unsafe { PlanEdit::from_raw(d.samples) };
-        d.sample = resolved
-            .key
-            .filter(|key| !key.is_empty())
-            .map_or(null_mut(), |key| samples.ensure_object(key).as_mut_ptr());
-    }
-    if let Some(writer) = unsafe { d.writer.as_mut() } {
+    d.select_sample(resolved.key);
+    if let Some(writer) = d.writer.as_deref_mut() {
         let source = item.text(c"dxfLayer");
         if source.is_empty() {
             writer.plan_layer(library, drawing, resolved.key.unwrap_or(c"0"))
@@ -1204,7 +1153,14 @@ impl Canopy {
         mulberry_next(&mut self.seed)
     }
 
-    fn flowers(&mut self, canvas: &mut PlanCanvas<'_>, ink: u32, n: usize, reach: f64, size: f64) {
+    fn flowers(
+        &mut self,
+        canvas: &mut PlanCanvas<'_, '_>,
+        ink: u32,
+        n: usize,
+        reach: f64,
+        size: f64,
+    ) {
         if ink == u32::MAX {
             return;
         }
@@ -1218,7 +1174,7 @@ impl Canopy {
     /// The largest crown has sixteen lobes with eight samples each.
     fn outline(
         &mut self,
-        canvas: &mut PlanCanvas<'_>,
+        canvas: &mut PlanCanvas<'_, '_>,
         n: usize,
         ink: u32,
         fill: u32,
@@ -1238,7 +1194,7 @@ impl Canopy {
 
     fn fronds(
         &self,
-        canvas: &mut PlanCanvas<'_>,
+        canvas: &mut PlanCanvas<'_, '_>,
         palm: bool,
         form: &CStr,
         edge: u32,
@@ -1321,7 +1277,7 @@ fn plant_shape<'a>(kind: &CStr, species: PlanRef<'a>) -> (&'a CStr, &'a CStr) {
     }
 }
 
-fn plant_symbol(canvas: &mut PlanCanvas<'_>, item: PlanRef<'_>, species: PlanRef<'_>) {
+fn plant_symbol(canvas: &mut PlanCanvas<'_, '_>, item: PlanRef<'_>, species: PlanRef<'_>) {
     use std::f64::consts::PI;
     let Some(mut c) = Canopy::new(item, species) else {
         return;
@@ -1560,7 +1516,7 @@ fn canopy_previews_share_species_seeds_and_preserve_reflection() {
 
 const GLASS_EDGE: u32 = 0xa68d54;
 
-fn panel_mark(canvas: &mut PlanCanvas<'_>, a: V, b: V, width: f64, fill: u32) {
+fn panel_mark(canvas: &mut PlanCanvas<'_, '_>, a: V, b: V, width: f64, fill: u32) {
     let u = sub(b, a);
     let span = length(u);
     if span < 0.001 {
@@ -1575,7 +1531,7 @@ fn swing_path(hinge: V, closed: V, sweep: f64) -> [V; 25] {
     std::array::from_fn(|i| add(hinge, rotate(arm, sweep * i as f64 / 24.)))
 }
 
-fn swing_mark(canvas: &mut PlanCanvas<'_>, hinge: V, closed: V, sweep: f64, hidden: bool) {
+fn swing_mark(canvas: &mut PlanCanvas<'_, '_>, hinge: V, closed: V, sweep: f64, hidden: bool) {
     if sweep.abs() < 1e-6 {
         return;
     }
@@ -1611,7 +1567,7 @@ fn swing_mark(canvas: &mut PlanCanvas<'_>, hinge: V, closed: V, sweep: f64, hidd
 }
 
 fn bay_plan(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     r: PlanRef<'_>,
     profile: &BayProfile,
     center: V,
@@ -1751,7 +1707,7 @@ impl<'a> PlanOpening<'a> {
         }
     }
 
-    fn trim(&self, canvas: &mut PlanCanvas<'_>) {
+    fn trim(&self, canvas: &mut PlanCanvas<'_, '_>) {
         let (a, b) = (self.a, self.b);
         if !matches!(
             self.details.text(c"family").to_bytes(),
@@ -1785,7 +1741,7 @@ impl<'a> PlanOpening<'a> {
         }
     }
 
-    fn sketch(&self, canvas: &mut PlanCanvas<'_>) {
+    fn sketch(&self, canvas: &mut PlanCanvas<'_, '_>) {
         self.trim(canvas);
         let half = self.thickness * 0.5;
         if let Some(profile) = BayProfile::read(self.item, self.details) {
@@ -1828,7 +1784,7 @@ impl<'a> PlanOpening<'a> {
         }
     }
 
-    fn pocket(&self, canvas: &mut PlanCanvas<'_>, count: usize, index: usize, thickness: f64) {
+    fn pocket(&self, canvas: &mut PlanCanvas<'_, '_>, count: usize, index: usize, thickness: f64) {
         let right = if count == 1 {
             self.item.flag(c"hingeAtB")
         } else {
@@ -1843,7 +1799,7 @@ impl<'a> PlanOpening<'a> {
         });
     }
 
-    fn panels(&self, canvas: &mut PlanCanvas<'_>) {
+    fn panels(&self, canvas: &mut PlanCanvas<'_, '_>) {
         const GLASS: u32 = 0xebe1c9;
         let panels = OpeningPanels::read(
             self.source.stored.view(),
@@ -1938,14 +1894,14 @@ impl<'a> PlanOpening<'a> {
 }
 
 fn opening_plan(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     source: FloorPlan<'_>,
     item: PlanRef<'_>,
     wall: PlanRef<'_>,
     style: PlanRef<'_>,
 ) {
     let rules = OpeningRules::new(source.library, source.stored.view());
-    let draw = |canvas: &mut PlanCanvas<'_>, opening: PlanRef<'_>, style: PlanRef<'_>| {
+    let draw = |canvas: &mut PlanCanvas<'_, '_>, opening: PlanRef<'_>, style: PlanRef<'_>| {
         let details = rules.details(opening);
         PlanOpening::read(source, opening, wall, style, details.view()).sketch(canvas);
     };
@@ -1994,7 +1950,7 @@ fn symbol_arc(primitive: PlanRef<'_>) -> [V; 33] {
     std::array::from_fn(|i| add(center, rotate(radius, from + sweep * i as f64 / 32.)))
 }
 
-fn catalog_symbol(canvas: &mut PlanCanvas<'_>, library: PlanRef<'_>, item: PlanRef<'_>) {
+fn catalog_symbol(canvas: &mut PlanCanvas<'_, '_>, library: PlanRef<'_>, item: PlanRef<'_>) {
     let definition = catalog_definition(library, item);
     let plant = definition.field(c"plant");
     if !plant.is_null() {
@@ -2076,7 +2032,7 @@ fn catalog_symbol(canvas: &mut PlanCanvas<'_>, library: PlanRef<'_>, item: PlanR
 }
 
 fn opening_symbol(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     source: FloorPlan<'_>,
     wall: PlanRef<'_>,
     item: PlanRef<'_>,
@@ -2100,7 +2056,7 @@ fn opening_symbol(
     }
 }
 
-fn center_mark(canvas: &mut PlanCanvas<'_>, a: V, size: f64, angle: f64, ink: u32) {
+fn center_mark(canvas: &mut PlanCanvas<'_, '_>, a: V, size: f64, angle: f64, ink: u32) {
     let r = size * 0.42;
     let points: [V; 15] = std::array::from_fn(|i| {
         add(
@@ -2117,7 +2073,7 @@ fn center_mark(canvas: &mut PlanCanvas<'_>, a: V, size: f64, angle: f64, ink: u3
     canvas.line(b, add(b, rotate(v(0.8 * r, 0.), angle)), ink, 1);
 }
 
-fn draw_dimension(canvas: &mut PlanCanvas<'_>, layout: &DimensionLayout, temporary: bool) {
+fn draw_dimension(canvas: &mut PlanCanvas<'_, '_>, layout: &DimensionLayout, temporary: bool) {
     use std::f64::consts::PI;
     let [first, .., last] = layout.feet.as_slice() else {
         return;
@@ -2246,7 +2202,7 @@ fn draw_dimension(canvas: &mut PlanCanvas<'_>, layout: &DimensionLayout, tempora
     }
 }
 
-fn draw_cad_shape(canvas: &mut PlanCanvas<'_>, drawing: PlanRef<'_>, shape: PlanRef<'_>) {
+fn draw_cad_shape(canvas: &mut PlanCanvas<'_, '_>, drawing: PlanRef<'_>, shape: PlanRef<'_>) {
     let construction = shape.flag(c"construction");
     if app().printing.get() && construction {
         return;
@@ -2370,7 +2326,7 @@ struct CadOverlay<'a> {
 }
 
 impl CadOverlay<'_> {
-    fn size(&self, canvas: &mut PlanCanvas<'_>, at: V, prefix: &str, value: f64) {
+    fn size(&self, canvas: &mut PlanCanvas<'_, '_>, at: V, prefix: &str, value: f64) {
         let title = CString::new(format!(
             "{prefix} {}",
             plan_length_text(self.drawing, value)
@@ -2378,7 +2334,7 @@ impl CadOverlay<'_> {
         .unwrap_or_default();
         canvas.caption(at, &title, 12, PALETTE.get().line, 0., true, false, true, 6);
     }
-    fn arc(&self, canvas: &mut PlanCanvas<'_>, draft: Option<&json::Owned>) {
+    fn arc(&self, canvas: &mut PlanCanvas<'_, '_>, draft: Option<&json::Owned>) {
         let n = self.track.count();
         let center = matches!(self.mode, CAD_ARC_CENTER | CAD_ARC_ABOUT);
         let ink = PALETTE.get().line;
@@ -2419,7 +2375,7 @@ impl CadOverlay<'_> {
             );
         }
     }
-    fn measure(&self, canvas: &mut PlanCanvas<'_>, row: PlanRef<'_>) {
+    fn measure(&self, canvas: &mut PlanCanvas<'_, '_>, row: PlanRef<'_>) {
         let (a, b) = (self.start, self.end);
         if row.is(c"kind", c"circle") {
             canvas.with_dash(4, |canvas| canvas.polyline(&[a, b], PALETTE.get().line, 1));
@@ -2435,7 +2391,12 @@ impl CadOverlay<'_> {
             canvas.dimension(self.drawing, a, b, -18. / tool_zoom());
         }
     }
-    fn draw(&self, canvas: &mut PlanCanvas<'_>, draft: Option<json::Owned>, sketch: PlanRef<'_>) {
+    fn draw(
+        &self,
+        canvas: &mut PlanCanvas<'_, '_>,
+        draft: Option<json::Owned>,
+        sketch: PlanRef<'_>,
+    ) {
         let ink = PALETTE.get().line;
         if self.variant == ARC_TOOL {
             self.arc(canvas, draft.as_ref());
@@ -2466,7 +2427,7 @@ impl CadOverlay<'_> {
 /// # Safety
 /// The active drawing and the independent sketch and preference trees
 /// must be readable throughout the paint. All outputs belong to the pass.
-unsafe fn cad_overlay(canvas: &mut PlanCanvas<'_>) {
+unsafe fn cad_overlay(canvas: &mut PlanCanvas<'_, '_>) {
     let mode = unsafe { cad_arc_mode() };
     let (drawing, track, sketch, prefs, options) = unsafe {
         (
@@ -2490,7 +2451,7 @@ unsafe fn cad_overlay(canvas: &mut PlanCanvas<'_>) {
     overlay.draw(canvas, unsafe { active_cad_draft() }, sketch);
 }
 
-fn draw_note(canvas: &mut PlanCanvas<'_>, note: PlanRef<'_>, b: &NoteLayout<'_>) {
+fn draw_note(canvas: &mut PlanCanvas<'_, '_>, note: PlanRef<'_>, b: &NoteLayout<'_>) {
     let ink = rgb(parse_color(b.ink.to_bytes(), true).unwrap_or(0x22211e));
     let border = note.flag(c"border");
     if !canvas.on_dc() || canvas.measuring() || canvas.selected() || border || !b.fill.is_empty() {
@@ -2543,7 +2504,7 @@ fn draw_note(canvas: &mut PlanCanvas<'_>, note: PlanRef<'_>, b: &NoteLayout<'_>)
 
 /// Members are temporary. The selected owner stays the original block.
 fn draw_block(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     lib: PlanRef<'_>,
     desktop: PlanRef<'_>,
     drawing: PlanRef<'_>,
@@ -2644,7 +2605,7 @@ impl<'a> Annotation<'a> {
         px(clamp(self.size * tool_zoom(), 3., 512.))
     }
 
-    fn cloud(&self, canvas: &mut PlanCanvas<'_>) {
+    fn cloud(&self, canvas: &mut PlanCanvas<'_, '_>) {
         let pts = self.item.field(c"pts");
         let n = pts.count();
         if n < 2 {
@@ -2695,7 +2656,7 @@ impl<'a> Annotation<'a> {
         }
     }
 
-    fn north(&self, canvas: &mut PlanCanvas<'_>) {
+    fn north(&self, canvas: &mut PlanCanvas<'_, '_>) {
         use std::f64::consts::PI;
         let r = clamp(self.item.number(c"size", 48.) * 0.5, 1., 1200.);
         let angle = self
@@ -2750,7 +2711,7 @@ impl<'a> Annotation<'a> {
         }
     }
 
-    fn marker(&self, canvas: &mut PlanCanvas<'_>) {
+    fn marker(&self, canvas: &mut PlanCanvas<'_, '_>) {
         use std::f64::consts::PI;
         let (c, size, ink) = (self.item.point(c"at"), self.size, self.ink);
         let r = size / 2.;
@@ -2815,7 +2776,7 @@ impl<'a> Annotation<'a> {
         (self.item.text(c"shape"), self.label(), lower)
     }
 
-    fn callout(&self, canvas: &mut PlanCanvas<'_>) {
+    fn callout(&self, canvas: &mut PlanCanvas<'_, '_>) {
         let (size, ink) = (self.size, self.ink);
         let (kind, upper, lower) = self.titles();
         let len = windows_units(&upper)
@@ -2859,7 +2820,7 @@ impl<'a> Annotation<'a> {
         }
     }
 
-    fn table(&self, canvas: &mut PlanCanvas<'_>) {
+    fn table(&self, canvas: &mut PlanCanvas<'_, '_>) {
         let (size, ink) = (self.size, self.ink);
         let rows = annotation_rows(self.drawing, self.item, self.numbers);
         let longest = rows
@@ -2879,7 +2840,7 @@ impl<'a> Annotation<'a> {
         canvas.label(add(a, v(width * 0.5, size * 1.2)), &title, font, ink);
         canvas.line(a, right, ink, 1);
         let mut y = 2.4 * size;
-        let rule = |c: &mut PlanCanvas<'_>, offset| {
+        let rule = |c: &mut PlanCanvas<'_, '_>, offset| {
             c.line(add(a, v(0., offset)), add(right, v(0., offset)), ink, 1)
         };
         rule(canvas, y);
@@ -2923,7 +2884,7 @@ impl<'a> Annotation<'a> {
         canvas.line(right, add(right, v(0., y)), ink, 1);
     }
 
-    fn linked_label(&self, canvas: &mut PlanCanvas<'_>, faces: Option<FaceView<'_>>) {
+    fn linked_label(&self, canvas: &mut PlanCanvas<'_, '_>, faces: Option<FaceView<'_>>) {
         let a = self.item.point(c"at");
         let tip = linked_tip(self.drawing, self.item, faces);
         if dist(a, tip) > self.size {
@@ -2941,7 +2902,7 @@ impl<'a> Annotation<'a> {
         canvas.label(a, &self.label(), self.font(), self.ink);
     }
 
-    fn arrow(&self, canvas: &mut PlanCanvas<'_>) {
+    fn arrow(&self, canvas: &mut PlanCanvas<'_, '_>) {
         let mut draft = if self.item.flag(c"curved") {
             self.item.duplicate()
         } else {
@@ -2975,7 +2936,7 @@ impl<'a> Annotation<'a> {
         }
     }
 
-    fn draw(&self, canvas: &mut PlanCanvas<'_>, faces: Option<FaceView<'_>>) -> bool {
+    fn draw(&self, canvas: &mut PlanCanvas<'_, '_>, faces: Option<FaceView<'_>>) -> bool {
         match self.item.text(c"kind").to_bytes() {
             b"text" => draw_note(
                 canvas,
@@ -3050,7 +3011,7 @@ fn callout_outline(kind: &CStr, center: V, w: f64, h: f64) -> (f64, Vec<V>) {
 }
 
 fn annotation_plan(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     lib: PlanRef<'_>,
     drawing: PlanRef<'_>,
     item: PlanRef<'_>,
@@ -3064,31 +3025,10 @@ fn annotation_plan(
     }
 }
 
+/// # Safety
+/// The editor exclusively lends a live draw pass for this call.
 unsafe fn dashed(d: *mut Draw, a: V, b: V, ink: u32) {
-    if !(*d).sample.is_null() {
-        let dash: i32 = (*d).dash;
-        (*d).dash = 1;
-        segment(d, a, b, ink, 1);
-        (*d).dash = dash;
-        return;
-    }
-    if let Some(writer) = (*d).writer.as_mut() {
-        let q: [V; 2] = [a, b];
-        writer.path(vertex_prefix(&q, 2), false, ink, 4294967295u32, 1.0f64, 1);
-        return;
-    }
-    if (*d).dc.is_null() || ((*d).selected as i32) != 0 || ((*d).measuring as i32) != 0 {
-        segment(d, a, b, ink, 1);
-        return;
-    }
-    let Some(pen) = Pen::dashed(false, display_color(&*d, ink)) else {
-        return;
-    };
-    // SAFETY: the preview DC remains live until the pen is restored.
-    let Some(stroke) = (unsafe { pen.select((*d).dc) }) else {
-        return;
-    };
-    stroke.line(&[pixel(a), pixel(b)]);
+    unsafe { PlanCanvas::bind(&mut *d) }.dash(a, b, ink);
 }
 
 /// A short borrow of the current drawing pass. The output mode can be
@@ -3234,13 +3174,13 @@ mod canvas {
         }
     }
 
-    pub(super) struct PlanCanvas<'a>(&'a mut Draw);
-    impl<'a> PlanCanvas<'a> {
+    pub(super) struct PlanCanvas<'a, 'out>(&'a mut Draw<'out>);
+    impl<'a, 'out> PlanCanvas<'a, 'out> {
         /// # Safety
         /// The editor thread owns this pass. All selected destinations
         /// and the drawing must stay live until the borrow ends. Samples
         /// and other editable outputs are separate from the input plan.
-        pub(super) unsafe fn bind(draw: &'a mut Draw) -> Self {
+        pub(super) unsafe fn bind(draw: &'a mut Draw<'out>) -> Self {
             Self(draw)
         }
 
@@ -3249,7 +3189,7 @@ mod canvas {
         /// belongs to the active plan until selection consumes any hits. A
         /// temporary draft can supply geometry but must never own a hit.
         pub(super) unsafe fn for_owner(
-            draw: &'a mut Draw,
+            draw: &'a mut Draw<'out>,
             row: PlanRef<'_>,
             layer: Option<&CStr>,
         ) -> Self {
@@ -3339,7 +3279,7 @@ mod canvas {
         }
 
         pub(super) fn exporting(&self) -> bool {
-            !self.0.writer.is_null()
+            self.0.writer.is_some()
         }
         pub(super) fn selecting(&self) -> bool {
             self.0.selecting
@@ -3368,11 +3308,8 @@ mod canvas {
             self.0.dash = previous;
         }
         pub(super) fn sample_layer(&mut self, layer: &CStr) {
-            if !self.0.samples.is_null() && !layer.is_empty() {
-                // SAFETY: this pass owns the separate sample tree. The
-                // selection points into it only until the pass finishes.
-                let mut samples = unsafe { PlanEdit::from_raw(self.0.samples) };
-                self.0.sample = samples.ensure_object(layer).as_mut_ptr();
+            if !layer.is_empty() {
+                self.0.select_sample(Some(layer));
             }
         }
 
@@ -3465,13 +3402,10 @@ mod canvas {
         }
 
         pub(super) fn writer(&mut self) -> Option<&mut DxfWriter> {
-            // SAFETY: the active writer belongs exclusively to this pass.
-            // The borrow ends before the canvas can issue another draw.
-            unsafe { self.0.writer.as_mut() }
+            self.0.writer.as_deref_mut()
         }
         pub(super) fn centerlines(&self) -> bool {
-            // SAFETY: the pass keeps the writer alive until drawing is done.
-            unsafe { self.0.writer.as_ref() }.is_some_and(DxfWriter::centerlines)
+            self.0.writer.as_deref().is_some_and(DxfWriter::centerlines)
         }
         pub(super) fn exact_shape(&mut self, shape: PlanRef<'_>) -> bool {
             self.writer().is_some_and(|writer| writer.shape(shape))
@@ -3481,10 +3415,105 @@ mod canvas {
             // SAFETY: this pass owns the destination DC for the entire draw.
             unsafe { paint_plan_picture(self.0.dc, image, a, b, d, app().monochrome.get()) }
         }
-        pub(super) fn path(&mut self, points: &[V], closed: bool, ink: u32, fill: u32, width: i32) {
-            // SAFETY: the pass consumes only this initialized slice.
-            unsafe { path(self.0, points, closed, ink, fill, width) }
+        pub(super) fn path(
+            &mut self,
+            points: &[V],
+            closed: bool,
+            mut ink: u32,
+            mut fill: u32,
+            mut width: i32,
+        ) {
+            let Ok(n) = i32::try_from(points.len()) else {
+                return;
+            };
+            if n < 2 {
+                return;
+            }
+            let draw = &mut *self.0;
+            let dash = draw.dash;
+            if let Some(sample) = draw.current_sample() {
+                sample_stroke(sample, dash, ink, fill, width);
+            }
+            if draw.measuring {
+                if !draw.skip_owner || draw.trace_attached {
+                    if let Some(trace) = &mut draw.capture {
+                        trace.path(points, closed);
+                    }
+                }
+                if draw.skip_owner {
+                    return;
+                }
+                for &point in points {
+                    crate::geometry::grow(&mut draw.extent, point);
+                }
+                return;
+            }
+            if let Some(writer) = draw.writer.as_deref_mut() {
+                writer.path(points, closed, ink, fill, width as f64, draw.dash);
+                return;
+            }
+            if draw.dc.is_null() {
+                if draw.owner.is_null() {
+                    return;
+                }
+                if draw.selecting {
+                    marquee_geometry(draw, points, closed);
+                    return;
+                }
+                // SAFETY: these preferences are read once before scoring the path.
+                let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) };
+                let pick = PlanPick::new(draw.test, tool_zoom(), prefs);
+                pick.distances(points, closed, fill != u32::MAX, width, |score| {
+                    hit_score(draw, score)
+                });
+                return;
+            }
+            let mut small = [tagPOINT::default(); 96];
+            let mut large;
+            let screen_points = if points.len() <= small.len() {
+                &mut small[..points.len()]
+            } else {
+                large = vec![tagPOINT::default(); points.len()];
+                &mut large[..]
+            };
+            for (out, &point) in screen_points.iter_mut().zip(points) {
+                *out = if draw.icon_scale > 0.0 {
+                    let z = add(draw.icon_origin, mul(point, draw.icon_scale));
+                    tagPOINT {
+                        x: px(z.x),
+                        y: px(z.y),
+                    }
+                } else {
+                    pixel(point)
+                };
+            }
+            let selected = draw.selected;
+            ink = display_color(draw, ink);
+            fill = display_color(draw, fill);
+            if selected && fill != u32::MAX {
+                fill = blend_color(fill, PALETTE.get().fill, PALETTE.get().fill_alpha);
+            }
+            if !app().printing.get() && draw.icon_scale == 0. {
+                width = ui_px(width);
+            }
+            if app().thin_lines.get() && !app().printing.get() {
+                width = 1;
+            }
+            let Some(pen) = path_pen(ink, width, dash, selected) else {
+                return;
+            };
+            // SAFETY: this pass keeps the destination DC live. The guard
+            // restores the selected objects before the temporary pen drops.
+            let Some(stroke) = (unsafe { pen.select(draw.dc) }) else {
+                return;
+            };
+            if closed {
+                stroke.polygon(screen_points, (fill != u32::MAX).then_some(fill));
+            } else {
+                stroke.line(screen_points);
+            }
         }
+
         /// Some layers supply their own sample or DXF name while their
         /// strokes still belong to the wall or molding that supplied them.
         pub(super) fn geometry_owner(&mut self, row: StoredRow<'a>) {
@@ -3516,11 +3545,10 @@ mod canvas {
         pub(super) fn layer_pattern(&mut self, q: &[V; 4], dir: V, spacing: f64) {
             let ink = rgb(11381151);
             if self.measuring() {
-                if !self.0.sample.is_null() {
-                    // SAFETY: this pass owns the output sample, separate from the plan.
-                    let mut sample = unsafe { PlanEdit::from_raw(self.0.sample) };
+                let dash = self.0.dash;
+                if let Some(mut sample) = self.0.current_sample() {
                     sample.set_flag(c"hatch", true);
-                    sample_stroke(sample, self.0.dash, ink, u32::MAX, 1);
+                    sample_stroke(sample, dash, ink, u32::MAX, 1);
                 }
                 return;
             }
@@ -3545,7 +3573,7 @@ mod canvas {
         }
 
         pub(super) fn hatch_polygon(&mut self, vertices: &[V], pattern: i32, ink: u32) {
-            if !self.0.sample.is_null() {
+            if self.0.sample.is_some() {
                 self.mark_hatch();
                 return;
             }
@@ -3594,9 +3622,8 @@ mod canvas {
         }
 
         pub(super) fn mark_hatch(&mut self) {
-            if !self.0.sample.is_null() {
-                // SAFETY: samples belong exclusively to this plan pass.
-                unsafe { PlanEdit::from_raw(self.0.sample) }.set_flag(c"hatch", true);
+            if let Some(mut sample) = self.0.current_sample() {
+                sample.set_flag(c"hatch", true);
             }
         }
 
@@ -3666,10 +3693,7 @@ mod canvas {
         }
 
         pub(super) fn hatch(&mut self, points: &[V], angle: f64, spacing: f64, ink: u32) {
-            if !self.0.sample.is_null() {
-                // SAFETY: the pass owns the separate sample tree.
-                unsafe { PlanEdit::from_raw(self.0.sample) }.set_flag(c"hatch", true);
-            }
+            self.mark_hatch();
             if let Some(writer) = self.writer() {
                 writer.pattern(points, ink, angle, spacing, false);
                 return;
@@ -3724,7 +3748,7 @@ mod canvas {
             self.0.fitting
         }
 
-        pub(super) fn overlay(&mut self, paint: impl FnOnce(&mut PlanCanvas<'_>)) {
+        pub(super) fn overlay(&mut self, paint: impl FnOnce(&mut PlanCanvas<'_, '_>)) {
             if !self.on_dc() {
                 return;
             }
@@ -3761,12 +3785,30 @@ mod canvas {
             self.closed(points, ink, fill, 1);
         }
         pub(super) fn line(&mut self, a: V, b: V, ink: u32, width: i32) {
-            // SAFETY: the two endpoints are copied into this pass.
-            unsafe { segment(self.0, a, b, ink, width) }
+            self.polyline(&[a, b], ink, width);
         }
+
         pub(super) fn dash(&mut self, a: V, b: V, ink: u32) {
-            // SAFETY: the stroke is scoped to this pass and restored on return.
-            unsafe { dashed(self.0, a, b, ink) }
+            if self.0.sample.is_some() {
+                self.with_dash(1, |canvas| canvas.line(a, b, ink, 1));
+                return;
+            }
+            if let Some(writer) = self.writer() {
+                writer.path(&[a, b], false, ink, u32::MAX, 1., 1);
+                return;
+            }
+            if !self.on_dc() || self.selected() || self.measuring() {
+                self.line(a, b, ink, 1);
+                return;
+            }
+            let Some(pen) = Pen::dashed(false, display_color(self.0, ink)) else {
+                return;
+            };
+            // SAFETY: the canvas keeps its DC live through the scoped stroke.
+            let Some(stroke) = (unsafe { pen.select(self.0.dc) }) else {
+                return;
+            };
+            stroke.line(&[pixel(a), pixel(b)]);
         }
 
         pub(super) fn label(&mut self, at: V, text: &CStr, size: i32, ink: u32) {
@@ -3779,8 +3821,7 @@ mod canvas {
             self.0.selected
         }
         pub(super) fn polyline(&mut self, points: &[V], ink: u32, width: i32) {
-            // SAFETY: the draw pass consumes this borrowed path synchronously.
-            unsafe { path(self.0, points, false, ink, u32::MAX, width) }
+            self.path(points, false, ink, u32::MAX, width);
         }
 
         pub(super) fn unselected_disk(
@@ -3813,8 +3854,7 @@ mod canvas {
             self.0.dash = 0;
         }
         pub(super) fn closed(&mut self, points: &[V], ink: u32, fill: u32, width: i32) {
-            // SAFETY: points are consumed during this pass.
-            unsafe { path(self.0, points, true, ink, fill, width) }
+            self.path(points, true, ink, fill, width);
         }
         pub(super) fn head(
             &mut self,
@@ -3929,10 +3969,7 @@ mod canvas {
             if text.is_empty() || d.fitting {
                 return;
             }
-            if !d.sample.is_null() {
-                // SAFETY: the output is owned by this draw pass and is
-                // disjoint from the plan and caption string.
-                let mut sample = unsafe { PlanEdit::from_raw(d.sample) };
+            if let Some(mut sample) = d.current_sample() {
                 sample_ink(&mut sample, c"color", ink);
                 sample_mode(&mut sample, c"textSize", c"textSizes", size.clamp(1, 512));
             }
@@ -3969,8 +4006,7 @@ mod canvas {
                 half_height,
                 wall: false,
             };
-            // SAFETY: any writer belongs exclusively to this pass.
-            if let Some(writer) = unsafe { d.writer.as_mut() } {
+            if let Some(writer) = d.writer.as_deref_mut() {
                 writer.caption(
                     at,
                     text,
@@ -4041,7 +4077,12 @@ mod canvas {
 }
 use canvas::{FrameProxy, PlanCanvas, StoredPlan, StoredRow};
 
-fn plan_rails(canvas: &mut PlanCanvas<'_>, drawing: PlanRef<'_>, rails: &Rails<'_>, ghost: bool) {
+fn plan_rails(
+    canvas: &mut PlanCanvas<'_, '_>,
+    drawing: PlanRef<'_>,
+    rails: &Rails<'_>,
+    ghost: bool,
+) {
     let ink = rgb(if ghost { 0x71747a } else { 0x2b2a26 });
     for piece in rails.pieces() {
         let r = piece.run();
@@ -4096,7 +4137,7 @@ impl StairPlan<'_> {
             c"nothing"
         }
     }
-    fn tread(&mut self, canvas: &mut PlanCanvas<'_>, step: StairStep<'_>) {
+    fn tread(&mut self, canvas: &mut PlanCanvas<'_, '_>, step: StairStep<'_>) {
         let layout = self.layout;
         let ink = rgb(0x2b2a26);
         let mut a = mul(add(step.front[0], step.front[1]), 0.5);
@@ -4178,7 +4219,7 @@ impl StairPlan<'_> {
             canvas.dash(position(step.front), position(step.back), rgb(0x5b6778));
         }
     }
-    fn caption(&self, canvas: &mut PlanCanvas<'_>) {
+    fn caption(&self, canvas: &mut PlanCanvas<'_, '_>) {
         let ink = rgb(0x2b2a26);
         let down = self.ghost || self.stair.flag(c"down");
         let mut pos = self.layout.label;
@@ -4214,7 +4255,7 @@ impl StairPlan<'_> {
 }
 
 fn draw_stair_layout(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     drawing: PlanRef<'_>,
     stair: PlanRef<'_>,
     above: bool,
@@ -4328,7 +4369,7 @@ fn example_walls(plan: PlanRef<'_>, level: &std::ffi::CStr) -> Vec<(V, V, f64)> 
         .collect()
 }
 
-fn draw_example_walls(canvas: &mut PlanCanvas<'_>, walls: &[(V, V, f64)]) {
+fn draw_example_walls(canvas: &mut PlanCanvas<'_, '_>, walls: &[(V, V, f64)]) {
     let zoom = tool_zoom();
     for &(a, b, thickness) in walls {
         canvas.line(
@@ -4368,7 +4409,7 @@ pub unsafe extern "C" fn draw_stair_example(
 }
 
 fn lower_stairs(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     lib: PlanRef<'_>,
     drawing: PlanRef<'_>,
     index: i32,
@@ -4492,7 +4533,7 @@ fn roof_arrow(r: PlanRef<'_>, ring: &[V], degrees: bool) -> Option<PitchArrow> {
     })
 }
 
-fn pitch_arrow(canvas: &mut PlanCanvas<'_>, arrow: &PitchArrow, ring: &[V], ink: u32) {
+fn pitch_arrow(canvas: &mut PlanCanvas<'_, '_>, arrow: &PitchArrow, ring: &[V], ink: u32) {
     let mut c = arrow.center;
     let u = arrow.up;
     let px_height: i32 = px(clamp(7.0f64 * tool_zoom(), 8.0f64, 48.0f64));
@@ -4617,7 +4658,7 @@ pub(crate) fn paint_roof_sample(state: &mut SavedDc, r: tagRECT, plan: PlanRef<'
 }
 
 fn roof_opening_preview(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     drawing: PlanRef<'_>,
     draft: OpeningDraft<'_>,
     a: V,
@@ -4650,7 +4691,7 @@ const ROOF_TRIM: u32 = 0x634a3d;
 const DORMER_WALL: u32 = 0x80706d;
 const ROOF_WARNING: u32 = 0x2b39c0;
 
-fn roof_plane_plan(canvas: &mut PlanCanvas<'_>, plane: PlanRef<'_>) {
+fn roof_plane_plan(canvas: &mut PlanCanvas<'_, '_>, plane: PlanRef<'_>) {
     if !canvas.on_dc() {
         let ring: Vec<_> = plane
             .field(c"outline")
@@ -4681,7 +4722,7 @@ fn roof_plane_plan(canvas: &mut PlanCanvas<'_>, plane: PlanRef<'_>) {
     }
 }
 
-fn skylight_plan(canvas: &mut PlanCanvas<'_>, opening: PlanRef<'_>, host: PlanRef<'_>) {
+fn skylight_plan(canvas: &mut PlanCanvas<'_, '_>, opening: PlanRef<'_>, host: PlanRef<'_>) {
     let outline = SkyOutline::read(opening, host);
     let hole = opening.flag(c"hole");
     let ink = if host.is_null() {
@@ -4699,7 +4740,7 @@ fn skylight_plan(canvas: &mut PlanCanvas<'_>, opening: PlanRef<'_>, host: PlanRe
 }
 
 fn dormer_plan(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     drawing: PlanRef<'_>,
     item: PlanRef<'_>,
     host: PlanRef<'_>,
@@ -4748,7 +4789,7 @@ fn dormer_plan(
     }
 }
 
-fn roof_plan<'p>(canvas: &mut PlanCanvas<'p>, plan: StoredPlan<'p>, level: PlanRef<'_>) {
+fn roof_plan<'p>(canvas: &mut PlanCanvas<'p, '_>, plan: StoredPlan<'p>, level: PlanRef<'_>) {
     let drawing = plan.view();
     if canvas.on_dc() {
         canvas.begin_roof_edges();
@@ -4822,7 +4863,7 @@ fn roof_plan<'p>(canvas: &mut PlanCanvas<'p>, plan: StoredPlan<'p>, level: PlanR
     }
 }
 
-fn roof_labels<'p>(canvas: &mut PlanCanvas<'p>, plan: StoredPlan<'p>, level: &CStr) {
+fn roof_labels<'p>(canvas: &mut PlanCanvas<'p, '_>, plan: StoredPlan<'p>, level: &CStr) {
     let degrees = plan.view().settings().flag(c"roofPitchDegrees");
     for plane in plan.rows(c"roofPlanes") {
         let item = plane.view();
@@ -4841,7 +4882,7 @@ fn roof_labels<'p>(canvas: &mut PlanCanvas<'p>, plan: StoredPlan<'p>, level: &CS
     }
 }
 
-fn deck_plan(canvas: &mut PlanCanvas<'_>, drawing: PlanRef<'_>, layout: &DeckLayout<'_>) {
+fn deck_plan(canvas: &mut PlanCanvas<'_, '_>, drawing: PlanRef<'_>, layout: &DeckLayout<'_>) {
     let edge = rgb(0x877156);
     let rail = rgb(0x6a5744);
     let ink = rgb(0x2b2a26);
@@ -4996,7 +5037,7 @@ struct DuctStyle {
     rectangular: bool,
 }
 
-fn duct_plan(canvas: &mut PlanCanvas<'_>, style: DuctStyle, q: &[V], width: f64, col: u32) {
+fn duct_plan(canvas: &mut PlanCanvas<'_, '_>, style: DuctStyle, q: &[V], width: f64, col: u32) {
     let n = q.len();
     if n < 2 {
         return;
@@ -5157,7 +5198,7 @@ impl RunAppearance {
 }
 
 fn run_plan(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     lib: PlanRef<'_>,
     drawing: PlanRef<'_>,
     run: PlanRef<'_>,
@@ -5169,7 +5210,7 @@ fn run_plan(
     }
 }
 
-fn draw_run(canvas: &mut PlanCanvas<'_>, run: &RunAppearance, tees: i32) {
+fn draw_run(canvas: &mut PlanCanvas<'_, '_>, run: &RunAppearance, tees: i32) {
     let q = &run.points;
     let (Some(&start), Some(&end)) = (q.first(), q.last()) else {
         return;
@@ -5296,7 +5337,7 @@ pub unsafe extern "C" fn draw_run_example(dc: *mut c_void, r: tagRECT, runs: *mu
 }
 
 fn connection_plan(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     lib: PlanRef<'_>,
     plan: PlanRef<'_>,
     item: PlanRef<'_>,
@@ -5376,7 +5417,7 @@ unsafe fn circuit_overlay(d: *mut Draw) {
     }
 }
 
-fn beam_plan(canvas: &mut PlanCanvas<'_>, beam: PlanRef<'_>, preview: bool) {
+fn beam_plan(canvas: &mut PlanCanvas<'_, '_>, beam: PlanRef<'_>, preview: bool) {
     let direction = beam.direction();
     if length(direction) < 0.5 {
         return;
@@ -5479,7 +5520,7 @@ fn hatch_lines(
 }
 
 fn imported_primitive(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     drawing: PlanRef<'_>,
     shape: ImportedShape<'_>,
 ) -> bool {
@@ -5570,7 +5611,7 @@ fn imported_primitive(
 }
 
 fn draw_import(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     drawing: PlanRef<'_>,
     item: PlanRef<'_>,
     remaining: Option<&mut i32>,
@@ -5643,7 +5684,7 @@ fn drawing_layers_prefer_explicit_then_import_then_construction() {
 }
 
 impl Linework<'_> {
-    fn draw_row(&self, canvas: &mut PlanCanvas<'_>, group: &CStr, row: PlanRef<'_>) {
+    fn draw_row(&self, canvas: &mut PlanCanvas<'_, '_>, group: &CStr, row: PlanRef<'_>) {
         let (lib, drawing) = (self.lib, self.drawing);
         match group.to_bytes() {
             b"decks" => {
@@ -5683,7 +5724,7 @@ impl Linework<'_> {
 }
 
 fn plan_details<'a>(
-    canvas: &mut PlanCanvas<'a>,
+    canvas: &mut PlanCanvas<'a, '_>,
     source: FloorPlan<'a>,
     desktop: PlanRef<'_>,
     options: PlanRef<'_>,
@@ -5901,7 +5942,7 @@ impl ContourLabels {
 }
 
 fn contour_line(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     labels: &mut ContourLabels,
     line: &[V],
     z: f64,
@@ -5920,7 +5961,7 @@ fn contour_line(
     });
 }
 
-fn elevation_mark(canvas: &mut PlanCanvas<'_>, p: V, radius: f64, ink: u32, reference: bool) {
+fn elevation_mark(canvas: &mut PlanCanvas<'_, '_>, p: V, radius: f64, ink: u32, reference: bool) {
     let ring = site_marker::<16>(p, radius);
     let fill = if reference {
         u32::MAX
@@ -5962,7 +6003,7 @@ fn terrain_label_size() -> i32 {
 }
 
 fn modifier_plan(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     drawing: PlanRef<'_>,
     row: PlanRef<'_>,
     path: &mut [V],
@@ -6001,7 +6042,7 @@ fn modifier_plan(
     );
 }
 
-fn terrain_outline(canvas: &mut PlanCanvas<'_>, terrain: PlanRef<'_>, bounds: Bounds) {
+fn terrain_outline(canvas: &mut PlanCanvas<'_, '_>, terrain: PlanRef<'_>, bounds: Bounds) {
     let saved = terrain.field(c"perimeter");
     let outline;
     let vertices = if saved.count() >= 3 {
@@ -6046,7 +6087,7 @@ fn terrain_outline(canvas: &mut PlanCanvas<'_>, terrain: PlanRef<'_>, bounds: Bo
 }
 
 fn terrain_feature_plan(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     drawing: PlanRef<'_>,
     group: &CStr,
     row: PlanRef<'_>,
@@ -6108,7 +6149,7 @@ fn terrain_feature_plan(
 /// This draw pass pins the editor's plan, catalog and face graph. Picking
 /// and export keep the original owner for each mark, never its preview.
 fn terrain_plan<'a>(
-    canvas: &mut PlanCanvas<'a>,
+    canvas: &mut PlanCanvas<'a, '_>,
     stored: StoredPlan<'a>,
     library: PlanRef<'_>,
     mut acquire: impl FnMut() -> Option<TerrainOwner>,
@@ -6260,7 +6301,7 @@ fn site_marker<const N: usize>(center: V, radius: f64) -> [V; N] {
 }
 
 fn setback_plan(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     drawing: PlanRef<'_>,
     points: &[V],
     setback: f64,
@@ -6307,7 +6348,7 @@ fn setback_plan(
 }
 
 fn property_plan(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     drawing: PlanRef<'_>,
     row: PlanRef<'_>,
     homes: &[&[V]],
@@ -6405,7 +6446,7 @@ fn property_plan(
 }
 
 fn site_preview_plan(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     lookup: SurfaceLookup<'_>,
     points: PlanRef<'_>,
     cmd: i32,
@@ -6426,7 +6467,7 @@ fn site_preview_plan(
     canvas.with_dash(4, |c| c.path(&path, closed, colors.line, fill, 1));
 }
 
-fn fence_gate(canvas: &mut PlanCanvas<'_>, a: V, span: V, ink: u32) {
+fn fence_gate(canvas: &mut PlanCanvas<'_, '_>, a: V, span: V, ink: u32) {
     let swing: [V; 17] = std::array::from_fn(|k| {
         add(
             a,
@@ -6437,7 +6478,7 @@ fn fence_gate(canvas: &mut PlanCanvas<'_>, a: V, span: V, ink: u32) {
     canvas.with_dash(4, |c| c.path(&swing, false, ink, u32::MAX, 1));
 }
 
-fn fence_mesh(canvas: &mut PlanCanvas<'_>, a: V, span: V, ink: u32) {
+fn fence_mesh(canvas: &mut PlanCanvas<'_, '_>, a: V, span: V, ink: u32) {
     let marks = clamp(floor(length(span) / 48.), 1., 32.) as i32;
     let u = mul(unit(span), fmax(2., 3.5 / tool_zoom()));
     let normal = perp(u);
@@ -6449,7 +6490,7 @@ fn fence_mesh(canvas: &mut PlanCanvas<'_>, a: V, span: V, ink: u32) {
     }
 }
 
-fn fence_plan(canvas: &mut PlanCanvas<'_>, item: PlanRef<'_>) {
+fn fence_plan(canvas: &mut PlanCanvas<'_, '_>, item: PlanRef<'_>) {
     let path = FencePath::new(item);
     let ink = rgb(4143924);
     let split = item.is(c"style", c"split-rail");
@@ -6499,7 +6540,7 @@ fn fence_plan(canvas: &mut PlanCanvas<'_>, item: PlanRef<'_>) {
     }
 }
 
-fn site_wall_plan(canvas: &mut PlanCanvas<'_>, wall: PlanRef<'_>) {
+fn site_wall_plan(canvas: &mut PlanCanvas<'_, '_>, wall: PlanRef<'_>) {
     let line = path_points(wall, false);
     let thickness = wall.num(c"thickness");
     let width = px(clamp(thickness * tool_zoom(), 1., 512.));
@@ -6519,7 +6560,7 @@ fn site_wall_plan(canvas: &mut PlanCanvas<'_>, wall: PlanRef<'_>) {
     }
 }
 
-fn paving_plan(canvas: &mut PlanCanvas<'_>, lookup: SurfaceLookup<'_>, row: PlanRef<'_>) {
+fn paving_plan(canvas: &mut PlanCanvas<'_, '_>, lookup: SurfaceLookup<'_>, row: PlanRef<'_>) {
     let points = paving_points(row);
     let definition = material_named(lookup.library, lookup.plan, site_material(lookup, row));
     let base = base_color(definition, 13289924);
@@ -6537,7 +6578,7 @@ fn paving_plan(canvas: &mut PlanCanvas<'_>, lookup: SurfaceLookup<'_>, row: Plan
 }
 
 fn site_plan<'a>(
-    canvas: &mut PlanCanvas<'a>,
+    canvas: &mut PlanCanvas<'a, '_>,
     source: FloorPlan<'a>,
     acquire: impl FnMut() -> Option<TerrainOwner>,
 ) {
@@ -6585,7 +6626,7 @@ fn living_spot(
     library: PlanRef<'_>,
     drawing: PlanRef<'_>,
     faces: FaceView<'_>,
-    openings: impl FnOnce() -> Draw,
+    openings: impl FnOnce() -> Draw<'static>,
 ) -> Option<V> {
     // Keep the first ring when areas tie, as in the saved footprint list.
     let mut largest = Vec::new();
@@ -6740,7 +6781,7 @@ pub unsafe extern "C" fn living_area(pos: *mut V, area: *mut f64) -> bool {
 }
 
 fn living_caption<'a>(
-    canvas: &mut PlanCanvas<'a>,
+    canvas: &mut PlanCanvas<'a, '_>,
     stored: StoredPlan<'a>,
     level: &CStr,
     measure: impl FnOnce() -> LivingArea,
@@ -6763,7 +6804,7 @@ fn living_caption<'a>(
     }
 }
 
-fn header_lines(canvas: &mut PlanCanvas<'_>, source: FloorPlan<'_>) {
+fn header_lines(canvas: &mut PlanCanvas<'_, '_>, source: FloorPlan<'_>) {
     if !canvas.on_dc() || !layer_visible(source.stored.view(), c"opening-headers", false) {
         return;
     }
@@ -6782,7 +6823,7 @@ fn header_lines(canvas: &mut PlanCanvas<'_>, source: FloorPlan<'_>) {
 
 // Use the same axes, insets and spacing as the 3D ceiling.
 fn ceiling_span(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     points: &[V],
     normal: V,
     offset: f64,
@@ -6813,7 +6854,7 @@ fn ceiling_span(
     });
 }
 
-fn ceiling_grid(canvas: &mut PlanCanvas<'_>, outline: &[V], spec: PlanRef<'_>, tray: bool) {
+fn ceiling_grid(canvas: &mut PlanCanvas<'_, '_>, outline: &[V], spec: PlanRef<'_>, tray: bool) {
     if outline.len() < 3 {
         return;
     }
@@ -6854,7 +6895,7 @@ fn ceiling_grid(canvas: &mut PlanCanvas<'_>, outline: &[V], spec: PlanRef<'_>, t
     }
 }
 
-fn ceiling_arrow(canvas: &mut PlanCanvas<'_>, outline: &[V], a: V, b: V, head: f64) {
+fn ceiling_arrow(canvas: &mut PlanCanvas<'_, '_>, outline: &[V], a: V, b: V, head: f64) {
     if dist(a, b) < head * 2. || !contains(outline, a) || !contains(outline, b) {
         return;
     }
@@ -6879,7 +6920,13 @@ fn ceiling_angle(axis: V) -> f64 {
     }
 }
 
-fn vault_guides(canvas: &mut PlanCanvas<'_>, outline: &[V], axis: V, vaulted: bool, pitch: &CStr) {
+fn vault_guides(
+    canvas: &mut PlanCanvas<'_, '_>,
+    outline: &[V],
+    axis: V,
+    vaulted: bool,
+    pitch: &CStr,
+) {
     let mut u = perp(axis);
     if u.x + u.y < 0. {
         u = mul(u, -1.);
@@ -6961,7 +7008,7 @@ fn ceiling_pitch(pitch: f64) -> String {
 }
 
 fn ceiling_guides<'a>(
-    canvas: &mut PlanCanvas<'a>,
+    canvas: &mut PlanCanvas<'a, '_>,
     stored: StoredPlan<'a>,
     library: PlanRef<'_>,
     faces: FaceView<'_>,
@@ -7037,7 +7084,7 @@ fn ceiling_guides<'a>(
     }
 }
 
-fn draw_ceiling_slope(canvas: &mut PlanCanvas<'_>, quad: &[V; 4], pitch: f64, ink: u32) {
+fn draw_ceiling_slope(canvas: &mut PlanCanvas<'_, '_>, quad: &[V; 4], pitch: f64, ink: u32) {
     canvas.line(quad[0], quad[1], ink, 2);
     for (a, b) in ring_sides(quad).skip(1) {
         canvas.dash(a, b, ink);
@@ -7075,7 +7122,7 @@ fn draw_ceiling_slope(canvas: &mut PlanCanvas<'_>, quad: &[V; 4], pitch: f64, in
     );
 }
 
-fn ceiling_lines<'a>(canvas: &mut PlanCanvas<'a>, stored: StoredPlan<'a>, level: &CStr) {
+fn ceiling_lines<'a>(canvas: &mut PlanCanvas<'a, '_>, stored: StoredPlan<'a>, level: &CStr) {
     for row in stored.rows(c"ceilingPlanes") {
         let plane = row.view();
         if !plane.is(c"levelId", level) || !row.visible(c"ceiling-planes") {
@@ -7147,7 +7194,7 @@ enum OpeningPass {
     Labels,
 }
 
-fn opening_symbols<'a>(canvas: &mut PlanCanvas<'a>, source: FloorPlan<'a>) {
+fn opening_symbols<'a>(canvas: &mut PlanCanvas<'a, '_>, source: FloorPlan<'a>) {
     canvas.opening_obstacles(OpeningPass::Symbols, |canvas| {
         for (row, wall) in source.items() {
             let item = row.view();
@@ -7365,7 +7412,12 @@ impl<'a> FloorPlan<'a> {
         })
     }
 
-    fn room_fills(self, canvas: &mut PlanCanvas<'a>, prefs: PlanRef<'_>, temporary: PlanRef<'_>) {
+    fn room_fills(
+        self,
+        canvas: &mut PlanCanvas<'a, '_>,
+        prefs: PlanRef<'_>,
+        temporary: PlanRef<'_>,
+    ) {
         if !canvas.on_dc() {
             return;
         }
@@ -7411,7 +7463,7 @@ impl<'a> FloorPlan<'a> {
         }
     }
 
-    fn room_labels(self, canvas: &mut PlanCanvas<'a>) {
+    fn room_labels(self, canvas: &mut PlanCanvas<'a, '_>) {
         for i in 0..self.faces.rooms().len() {
             let Some(room) = self.room(i as i32) else {
                 continue;
@@ -7447,7 +7499,7 @@ impl<'a> CaptionRoom<'a> {
         )
     }
 
-    fn draw(self, canvas: &mut PlanCanvas<'a>, preview: Option<PlanRef<'_>>) {
+    fn draw(self, canvas: &mut PlanCanvas<'a, '_>, preview: Option<PlanRef<'_>>) {
         if self.room.area < 288. {
             return;
         }
@@ -7480,7 +7532,7 @@ impl<'a> CaptionRoom<'a> {
         let drawing = self.source.stored.view();
         // Preview text and geometry can come from a private draft. Its
         // address must never be published by a hit or a selection.
-        let owner = |canvas: &mut PlanCanvas<'a>, layer: &CStr| {
+        let owner = |canvas: &mut PlanCanvas<'a, '_>, layer: &CStr| {
             if preview.is_some() {
                 canvas.clear_owner(Some(layer));
             } else {
@@ -7538,7 +7590,7 @@ impl<'a> CaptionRoom<'a> {
 /// # Safety
 /// The current editor pass pins its plan, graph, catalog and settings.
 /// No other caller may have a native borrow of the schedule cache.
-unsafe fn caption_obstacles() -> Draw {
+unsafe fn caption_obstacles() -> Draw<'static> {
     let mut d: Draw = Draw {
         selecting: true,
         measuring: true,
@@ -7664,7 +7716,7 @@ pub unsafe extern "C" fn room_label_hit(tag: *mut Json, pos: V) -> bool {
     unsafe { hit_room_label(tag, pos) }
 }
 
-fn foundation_plan<'a>(canvas: &mut PlanCanvas<'a>, source: FloorPlan<'a>) {
+fn foundation_plan<'a>(canvas: &mut PlanCanvas<'a, '_>, source: FloorPlan<'a>) {
     let stored = source.stored;
     let drawing = stored.view();
     let level = source.level();
@@ -7766,7 +7818,7 @@ fn foundation_plan<'a>(canvas: &mut PlanCanvas<'a>, source: FloorPlan<'a>) {
     canvas.clear_owner(None);
 }
 
-fn arrow_head(canvas: &mut PlanCanvas<'_>, tip: V, dir: V, size: f64, ink: u32) {
+fn arrow_head(canvas: &mut PlanCanvas<'_, '_>, tip: V, dir: V, size: f64, ink: u32) {
     let back = sub(tip, mul(dir, size));
     let off = mul(perp(dir), size * 0.36);
     canvas.closed(&[tip, add(back, off), sub(back, off)], ink, ink, 1);
@@ -7905,7 +7957,7 @@ pub unsafe extern "C" fn frame_note_position(
     }
 }
 
-fn framing_arrow(canvas: &mut PlanCanvas<'_>, a: V, b: V, label: &CStr, group: i32, ink: u32) {
+fn framing_arrow(canvas: &mut PlanCanvas<'_, '_>, a: V, b: V, label: &CStr, group: i32, ink: u32) {
     let u = unit(sub(b, a));
     let angle = upright_angle(u);
     if group == FRAME_CEILING {
@@ -7946,7 +7998,7 @@ impl FrameSymbol {
     }
 }
 
-fn frame_line_plan(canvas: &mut PlanCanvas<'_>, symbol: FrameSymbol, a: V, b: V, labels: bool) {
+fn frame_line_plan(canvas: &mut PlanCanvas<'_, '_>, symbol: FrameSymbol, a: V, b: V, labels: bool) {
     let mut ink = rgb(3108767);
     let title = match symbol {
         FrameSymbol::Reference => {
@@ -8014,7 +8066,7 @@ fn note_clear(d: &mut Draw, box_: FrameLabelBox) -> bool {
     label_clear(obstacles, budget, box_)
 }
 
-fn member_label(canvas: &mut PlanCanvas<'_>, member: BuiltMember<'_>) {
+fn member_label(canvas: &mut PlanCanvas<'_, '_>, member: BuiltMember<'_>) {
     let m = member.timber;
     let label = fixed_cstr(&m.label);
     let a: V = v(m.a.x, m.a.z);
@@ -8061,7 +8113,7 @@ fn member_label(canvas: &mut PlanCanvas<'_>, member: BuiltMember<'_>) {
     );
 }
 
-fn framing_member(canvas: &mut PlanCanvas<'_>, member: BuiltMember<'_>) {
+fn framing_member(canvas: &mut PlanCanvas<'_, '_>, member: BuiltMember<'_>) {
     let m = member.timber;
     let outline = TimberOutline::project(m);
     let q = outline.points();
@@ -8102,7 +8154,7 @@ fn framing_member(canvas: &mut PlanCanvas<'_>, member: BuiltMember<'_>) {
 }
 
 fn drawn_members<'a>(
-    canvas: &mut PlanCanvas<'a>,
+    canvas: &mut PlanCanvas<'a, '_>,
     source: FloorPlan<'a>,
     frame: &FrameParts<'_>,
     selected: Option<FrameProxy<'a>>,
@@ -8169,7 +8221,7 @@ fn drawn_members<'a>(
 }
 
 fn framing_plan<'a>(
-    canvas: &mut PlanCanvas<'a>,
+    canvas: &mut PlanCanvas<'a, '_>,
     source: FloorPlan<'a>,
     assemble: impl FnOnce() -> (FrameParts<'a>, Option<FrameProxy<'a>>),
 ) {
@@ -8450,7 +8502,7 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
         free(faces as *mut c_void);
     }
     if (object_visible(plan(), o, c"cabinet-labels".as_ptr().cast_mut(), false) as i32) != 0
-        && (!(*d).samples.is_null() || tool_zoom() * c.width > 22.0f64)
+        && ((*d).samples.is_some() || tool_zoom() * c.width > 22.0f64)
     {
         owner_layer(d, o, Some(c"cabinet-labels"));
         let mut label: [i8; 128] = [0; 128];
@@ -8654,7 +8706,7 @@ fn molding_outline(edge: &MoldingEdge, depth: f64) -> [V; 4] {
     [edge.a, edge.b, add(edge.b, offset), add(edge.a, offset)]
 }
 
-fn draw_molding_path(canvas: &mut PlanCanvas<'_>, line: PlanRef, depth: f64) {
+fn draw_molding_path(canvas: &mut PlanCanvas<'_, '_>, line: PlanRef, depth: f64) {
     let fill = blend_color(PALETTE.get().background, 0x588ab0, 0.28);
     for edge in molding_edges(line) {
         if edge.hidden {
@@ -8725,7 +8777,7 @@ pub unsafe extern "C" fn pick_molding(pos: V) -> *mut Json {
     })
 }
 
-fn molding_plan<'a>(canvas: &mut PlanCanvas<'a>, source: FloorPlan<'a>) {
+fn molding_plan<'a>(canvas: &mut PlanCanvas<'a, '_>, source: FloorPlan<'a>) {
     let drawing = source.stored.view();
     let floor = source.level().id();
     for row in source.stored.rows(c"moldingPolylines") {
@@ -8758,7 +8810,7 @@ fn molding_plan<'a>(canvas: &mut PlanCanvas<'a>, source: FloorPlan<'a>) {
 }
 
 fn camera_marker(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     drawing: PlanRef<'_>,
     camera: PlanRef<'_>,
     live: bool,
@@ -8860,7 +8912,7 @@ fn camera_marker(
     }
 }
 
-fn walker_marker(canvas: &mut PlanCanvas<'_>, q: V, yaw: f64, zoom: f64) {
+fn walker_marker(canvas: &mut PlanCanvas<'_, '_>, q: V, yaw: f64, zoom: f64) {
     let ink = 0x2f55e0;
     let u = rotate(v(0., -1. / zoom), -yaw);
     let n = perp(u);
@@ -8882,7 +8934,7 @@ fn walker_marker(canvas: &mut PlanCanvas<'_>, q: V, yaw: f64, zoom: f64) {
 }
 
 fn camera_plan<'a>(
-    canvas: &mut PlanCanvas<'a>,
+    canvas: &mut PlanCanvas<'a, '_>,
     source: FloorPlan<'a>,
     tool: PlanRef<'_>,
     panel: impl FnOnce() -> Option<std::rc::Rc<json::Owned>>,
@@ -8970,7 +9022,7 @@ fn sun_label(sun: PlanRef<'_>, metric: bool) -> CString {
     CString::new(bytes).unwrap_or_default()
 }
 
-fn sun_marker(canvas: &mut PlanCanvas<'_>, drawing: PlanRef<'_>, sun: PlanRef<'_>) {
+fn sun_marker(canvas: &mut PlanCanvas<'_, '_>, drawing: PlanRef<'_>, sun: PlanRef<'_>) {
     use std::f64::consts::PI;
     let settings = drawing.settings();
     let angle = solar_position(settings, sun);
@@ -9022,7 +9074,7 @@ fn sun_marker(canvas: &mut PlanCanvas<'_>, drawing: PlanRef<'_>, sun: PlanRef<'_
     }
 }
 
-fn sun_shadow(canvas: &mut PlanCanvas<'_>, sun: PlanRef<'_>, outlines: PlanRef<'_>) {
+fn sun_shadow(canvas: &mut PlanCanvas<'_, '_>, sun: PlanRef<'_>, outlines: PlanRef<'_>) {
     canvas.mark_hatch();
     let shade = rgb(parse_color(sun.text(c"fillColor").to_bytes(), true).unwrap_or(7042694));
     let [red, green, blue, _] = shade.to_le_bytes();
@@ -9042,7 +9094,7 @@ enum SunPass {
     Markers,
 }
 
-fn solar_plan<'a>(canvas: &mut PlanCanvas<'a>, source: FloorPlan<'a>, pass: SunPass) {
+fn solar_plan<'a>(canvas: &mut PlanCanvas<'a, '_>, source: FloorPlan<'a>, pass: SunPass) {
     let level = source.level().id();
     for row in source
         .stored
@@ -9151,7 +9203,7 @@ fn opening_angle(axis: V) -> f64 {
     }
 }
 
-fn opening_callout(canvas: &mut PlanCanvas<'_>, item: PlanRef<'_>, pos: V, marks: PlanRef<'_>) {
+fn opening_callout(canvas: &mut PlanCanvas<'_, '_>, item: PlanRef<'_>, pos: V, marks: PlanRef<'_>) {
     let text = marks.text(item.id());
     if text.is_empty() {
         return;
@@ -9239,7 +9291,7 @@ impl<'a> FloorPlan<'a> {
         plan_opening_sides(self.library, self.stored.view(), self.faces, wall, item)
     }
 
-    fn code(self, canvas: &mut PlanCanvas<'_>, item: PlanRef<'_>, pos: V, axis: V, size: f64) {
+    fn code(self, canvas: &mut PlanCanvas<'_, '_>, item: PlanRef<'_>, pos: V, axis: V, size: f64) {
         let code = opening_title(self.library, item, plan_units(self.stored.view()));
         canvas.obstacle(FrameLabelBox {
             center: pos,
@@ -9324,7 +9376,7 @@ struct OpeningLabel<'a> {
 }
 
 impl<'a> OpeningLabel<'a> {
-    fn draw(&self, canvas: &mut PlanCanvas<'a>, marks: PlanRef<'_>) {
+    fn draw(&self, canvas: &mut PlanCanvas<'a, '_>, marks: PlanRef<'_>) {
         canvas.own(self.row, Some(self.layer));
         let item = self.row.view();
         let center = self.wall.along(item.num(c"offset"));
@@ -9395,7 +9447,7 @@ impl<'a> OpeningLabel<'a> {
 /// # Safety
 /// The editor owns the schedule cache and preferences during this pass.
 /// No native code may retain a borrow of its table or marks.
-unsafe fn opening_labels<'a>(canvas: &mut PlanCanvas<'a>, source: FloorPlan<'a>) {
+unsafe fn opening_labels<'a>(canvas: &mut PlanCanvas<'a, '_>, source: FloorPlan<'a>) {
     let sum = sum_openings(unsafe { PlanRef::from_raw(app().prefs.get()) });
     canvas.opening_obstacles(OpeningPass::Labels, |canvas| {
         let mut labels = source
@@ -9425,7 +9477,7 @@ unsafe fn opening_labels<'a>(canvas: &mut PlanCanvas<'a>, source: FloorPlan<'a>)
 
 /// # Safety
 /// This editor pass has exclusive access to the schedule cache while rendering.
-unsafe fn plan_tables<'a>(canvas: &mut PlanCanvas<'a>, stored: StoredPlan<'a>, floor: &CStr) {
+unsafe fn plan_tables<'a>(canvas: &mut PlanCanvas<'a, '_>, stored: StoredPlan<'a>, floor: &CStr) {
     for row in stored.rows(c"planSchedules") {
         let item = row.view();
         if !item.is(c"levelId", floor) || !row.visible(c"schedules") {
@@ -9468,7 +9520,7 @@ fn scan_wall_layer(q: &[V; 4], dir: V, spacing: f64, mut line: impl FnMut([V; 2]
 }
 
 fn region_linework(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     drawing: PlanRef<'_>,
     wall: PlanRef<'_>,
     region: PlanRef<'_>,
@@ -9490,7 +9542,7 @@ fn region_linework(
 }
 
 fn preview_region_move(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     drawing: PlanRef<'_>,
     selected: PlanRef<'_>,
     start: V,
@@ -9524,7 +9576,7 @@ impl<'a> WallPaint<'a> {
 
     fn strip(
         &self,
-        canvas: &mut PlanCanvas<'a>,
+        canvas: &mut PlanCanvas<'a, '_>,
         q: &[V; 4],
         axis: V,
         layer: Option<PlanRef<'_>>,
@@ -9562,7 +9614,7 @@ impl<'a> WallPaint<'a> {
 
     fn faces(
         &self,
-        canvas: &mut PlanCanvas<'a>,
+        canvas: &mut PlanCanvas<'a, '_>,
         row: StoredRow<'a>,
         neighbors: WallSet<'_>,
         q: &[V; 4],
@@ -9594,7 +9646,7 @@ impl<'a> WallPaint<'a> {
 
     fn body(
         &self,
-        canvas: &mut PlanCanvas<'a>,
+        canvas: &mut PlanCanvas<'a, '_>,
         row: StoredRow<'a>,
         neighbors: WallSet<'_>,
         frame: bool,
@@ -9648,7 +9700,7 @@ impl<'a> WallPaint<'a> {
         }
     }
 
-    fn draw(&self, canvas: &mut PlanCanvas<'a>, index: &mut WallSearch<'_>) {
+    fn draw(&self, canvas: &mut PlanCanvas<'a, '_>, index: &mut WallSearch<'_>) {
         let source = self.source;
         let drawing = source.stored.view();
         let level = source.level();
@@ -9748,7 +9800,7 @@ impl<'a> WallPaint<'a> {
 }
 
 fn reference_walls(
-    d: &mut PlanCanvas<'_>,
+    d: &mut PlanCanvas<'_, '_>,
     index: &mut WallSearch<'_>,
     level: PlanRef<'_>,
     ink: u32,
@@ -9776,7 +9828,7 @@ fn reference_walls(
 }
 
 fn walls_and_openings<'a>(
-    canvas: &mut PlanCanvas<'a>,
+    canvas: &mut PlanCanvas<'a, '_>,
     source: FloorPlan<'a>,
     desktop: PlanRef<'_>,
     prefs: PlanRef<'_>,
@@ -9823,7 +9875,7 @@ fn walls_and_openings<'a>(
     header_lines(canvas, source);
 }
 
-fn chimney_plan<'a>(canvas: &mut PlanCanvas<'a>, source: FloorPlan<'a>) {
+fn chimney_plan<'a>(canvas: &mut PlanCanvas<'a, '_>, source: FloorPlan<'a>) {
     let level = source.level();
     let elevation = level.num(c"elevation");
     let plan = source.stored.view();
@@ -10214,7 +10266,7 @@ pub(crate) unsafe fn draw_dxf_floor(
     };
     let mut draw = Draw {
         dc: dc.raw(),
-        writer,
+        writer: Some(writer),
         ..Default::default()
     };
     // SAFETY: the view, writer and DC remain live until drawing returns.
@@ -10285,7 +10337,7 @@ pub(crate) unsafe fn sample_layer_styles(mut room_uses: PlanEdit<'_>) -> json::O
         }
         let mut draw = Draw {
             dc: dc.raw(),
-            samples: samples.as_mut_ptr(),
+            samples: Some(samples.edit()),
             selecting: true,
             measuring: true,
             ..Default::default()
@@ -10650,7 +10702,7 @@ fn nearest_visible_wall_checks_floor_ties_skip_and_view_layers() {
 }
 
 fn walk_arrow(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     route: &WalkTrack,
     at: f64,
     end: bool,
@@ -10665,7 +10717,7 @@ fn walk_arrow(
 }
 
 fn key_marker(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     track: &WalkTrack,
     point: V,
     index: i32,
@@ -10715,7 +10767,7 @@ fn key_marker(
 }
 
 fn draw_walk(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     drawing: PlanRef<'_>,
     walk: PlanRef<'_>,
     draft: bool,
@@ -10835,7 +10887,7 @@ fn draw_walk(
     }
 }
 
-fn draft_walk(canvas: &mut PlanCanvas<'_>, drawing: PlanRef<'_>, walk: PlanRef<'_>, end: V) {
+fn draft_walk(canvas: &mut PlanCanvas<'_, '_>, drawing: PlanRef<'_>, walk: PlanRef<'_>, end: V) {
     let points = walk.field(c"points");
     let count = points.count();
     if !(1..4096).contains(&count) || dist(points.at(count - 1).xy(), end) <= 1. {
@@ -10946,7 +10998,7 @@ pub unsafe extern "C" fn sheet_outline(dc: *mut c_void) {
     );
 }
 
-fn ghost_wall(canvas: &mut PlanCanvas<'_>, ghost: WallGhost) {
+fn ghost_wall(canvas: &mut PlanCanvas<'_, '_>, ghost: WallGhost) {
     let [a, b] = ghost.ends;
     if !ghost.moving && dist(a, ghost.original[0]) < 0.001 && dist(b, ghost.original[1]) < 0.001 {
         return;
@@ -10962,7 +11014,13 @@ fn ghost_wall(canvas: &mut PlanCanvas<'_>, ghost: WallGhost) {
     );
 }
 
-fn wall_preview(canvas: &mut PlanCanvas<'_>, drawing: PlanRef<'_>, prefs: PlanRef<'_>, a: V, b: V) {
+fn wall_preview(
+    canvas: &mut PlanCanvas<'_, '_>,
+    drawing: PlanRef<'_>,
+    prefs: PlanRef<'_>,
+    a: V,
+    b: V,
+) {
     let key = app().sel.get();
     let wall = drawing.field(c"walls").resolve_child(key);
     if wall.is_null() {
@@ -10996,7 +11054,7 @@ fn wall_preview(canvas: &mut PlanCanvas<'_>, drawing: PlanRef<'_>, prefs: PlanRe
 }
 
 fn preview_supported_items(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     library: PlanRef<'_>,
     drawing: PlanRef<'_>,
     parent: PlanRef<'_>,
@@ -11024,7 +11082,7 @@ fn preview_supported_items(
 }
 
 fn preview_opening_move(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     source: FloorPlan<'_>,
     item: PlanRef<'_>,
     start: V,
@@ -11268,7 +11326,7 @@ unsafe fn bending_wall(d: *mut Draw) {
 }
 
 fn stair_label(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     drawing: PlanRef<'_>,
     stair: PlanRef<'_>,
     layout: StairLayout,
@@ -11283,7 +11341,7 @@ fn stair_label(
     canvas.label(center, &describe_stair(drawing, stair, layout), 11, ink);
 }
 fn stair_dimensions(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     drawing: PlanRef<'_>,
     stair: PlanRef<'_>,
     layout: StairLayout,
@@ -11305,7 +11363,7 @@ fn stair_dimensions(
     );
 }
 
-fn draw_dim_handle(canvas: &mut PlanCanvas<'_>, code: i32, p: V) {
+fn draw_dim_handle(canvas: &mut PlanCanvas<'_, '_>, code: i32, p: V) {
     let palette = PALETTE.get();
     let mut size = f64::from(2 * palette.handle_size + 1) / tool_zoom();
     if (DIM_ROTATE_GRIP..DIM_GAP_GRIP).contains(&code) {
@@ -11338,7 +11396,7 @@ fn draw_dim_handle(canvas: &mut PlanCanvas<'_>, code: i32, p: V) {
 }
 
 fn draw_path_handles(
-    canvas: &mut PlanCanvas<'_>,
+    canvas: &mut PlanCanvas<'_, '_>,
     drawing: PlanRef<'_>,
     lib: PlanRef<'_>,
     row: PlanRef<'_>,
@@ -11398,7 +11456,7 @@ fn draw_path_handles(
     }
 }
 
-fn draw_grips(canvas: &mut PlanCanvas<'_>, view: GripView<'_>, size: f64, zoom: f64) {
+fn draw_grips(canvas: &mut PlanCanvas<'_, '_>, view: GripView<'_>, size: f64, zoom: f64) {
     let palette = PALETTE.get();
     let g = &view.grips;
     if g.box_.valid {
@@ -11559,7 +11617,7 @@ unsafe fn paint_overlay(d: *mut Draw) {
     );
 }
 
-fn draw_paste(canvas: &mut PlanCanvas<'_>, bounds: Bounds, delta: V, segments: &[[V; 2]]) {
+fn draw_paste(canvas: &mut PlanCanvas<'_, '_>, bounds: Bounds, delta: V, segments: &[[V; 2]]) {
     let color = PALETTE.get().line;
     if segments.is_empty() {
         let size = sub(bounds.hi, bounds.lo);
@@ -13248,25 +13306,18 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             .settings()
             .field(c"electrical")
             .number(c"curvature", 0.2);
-        let mut overlay = d.clone();
-        overlay.selected = false;
-        overlay.dash = 0;
-        if let Some((pos, r)) = target.filter(|_| to != source) {
-            disk_plan(&mut overlay, pos, r, PALETTE.get().secondary, u32::MAX, 2);
-        }
-        if let Some((a, r)) = from {
-            let b = target.map_or_else(|| app().mouse.get(), |(p, _)| p);
-            disk_plan(&mut overlay, a, r, PALETTE.get().line, u32::MAX, 2);
-            overlay.dash = 4;
-            path(
-                &mut overlay,
-                &wire_path(a, b, bow),
-                false,
-                PALETTE.get().line,
-                u32::MAX,
-                1,
-            );
-        }
+        PlanCanvas::bind(&mut d).overlay(|overlay| {
+            if let Some((pos, r)) = target.filter(|_| to != source) {
+                overlay.disk(pos, r, PALETTE.get().secondary, u32::MAX, 2);
+            }
+            if let Some((a, r)) = from {
+                let b = target.map_or_else(|| app().mouse.get(), |(p, _)| p);
+                overlay.disk(a, r, PALETTE.get().line, u32::MAX, 2);
+                overlay.with_dash(4, |canvas| {
+                    canvas.polyline(&wire_path(a, b, bow), PALETTE.get().line, 1)
+                });
+            }
+        });
     }
     if app().variant.get() == EL_AUTO_OUTLET
         && !app().printing.get()
@@ -13275,17 +13326,11 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         let faces = FaceView::from_raw(app().faces.as_ptr());
         let i = faces.room_at(app().mouse.get());
         if i >= 0 {
-            let mut overlay = d.clone();
-            overlay.selected = false;
-            overlay.dash = 4;
-            path(
-                &raw mut overlay,
-                faces.corners(i),
-                true,
-                PALETTE.get().line,
-                4294967295u32,
-                2,
-            );
+            PlanCanvas::bind(&mut d).overlay(|overlay| {
+                overlay.with_dash(4, |canvas| {
+                    canvas.closed(faces.corners(i), PALETTE.get().line, u32::MAX, 2)
+                });
+            });
         }
     }
     if app().tool.get() == PLACE && !app().item.get().is_null() {
@@ -13356,10 +13401,7 @@ fn fit_region(b: Bounds, padding: f64, minimum: f64) {
 
 /// # Safety
 /// The editor thread owns the active plan and its selection for this pass.
-unsafe fn fit_geometry(
-    selection_only: bool,
-    capture: Option<PasteTrace>,
-) -> (Bounds, Option<PasteTrace>) {
+unsafe fn fit_geometry(selection_only: bool, capture: Option<&mut PasteTrace>) -> Bounds {
     let editor = app();
     let scale = if editor.printing.get() {
         1.
@@ -13381,7 +13423,7 @@ unsafe fn fit_geometry(
     };
     // SAFETY: the memory DC remains owned here through measurement.
     unsafe { draw_all(&mut draw) };
-    (draw.extent, draw.capture)
+    draw.extent
 }
 
 /// # Safety
@@ -13396,7 +13438,7 @@ pub unsafe extern "C" fn trace_clipboard(outline: *mut PasteOutline) {
     };
     // SAFETY: snapshot the published clipboard before measuring the drawing.
     trace.links = PasteLinks::read(unsafe { PlanRef::from_raw(app().clipboard.get()) });
-    let (bounds, trace) = unsafe { measure_selection(trace) };
+    let bounds = unsafe { measure_selection(&mut trace) };
     // SAFETY: the same native caller still owns this buffer exclusively.
     let out = unsafe { &mut *outline };
     out.box_ = bounds;
@@ -13405,16 +13447,14 @@ pub unsafe extern "C" fn trace_clipboard(outline: *mut PasteOutline) {
 
 /// # Safety
 /// The editor thread owns a live drawing and selection.
-unsafe fn measure_selection(trace: PasteTrace) -> (Bounds, PasteTrace) {
+unsafe fn measure_selection(trace: &mut PasteTrace) -> Bounds {
     // SAFETY: both passes read the same active selection.
-    let (mut bounds, trace) = unsafe { fit_geometry(true, Some(trace)) };
-    if !bounds.valid {
-        bounds = unsafe { selection_bounds() };
+    let bounds = unsafe { fit_geometry(true, Some(trace)) };
+    if bounds.valid {
+        bounds
+    } else {
+        unsafe { selection_bounds() }
     }
-    (
-        bounds,
-        trace.expect("capture stays with the measurement pass"),
-    )
 }
 
 /// # Safety
@@ -13422,12 +13462,11 @@ unsafe fn measure_selection(trace: PasteTrace) -> (Bounds, PasteTrace) {
 /// transfer the resulting buffer to the editor or free it with the CRT.
 pub(crate) unsafe fn traced_selection(clip: PlanRef<'_>) -> PasteOutline {
     // SAFETY: the trace starts empty and is private until the pass returns.
-    let (box_, trace) = unsafe {
-        measure_selection(PasteTrace {
-            links: PasteLinks::read(clip),
-            ..Default::default()
-        })
+    let mut trace = PasteTrace {
+        links: PasteLinks::read(clip),
+        ..Default::default()
     };
+    let box_ = unsafe { measure_selection(&mut trace) };
     let mut outline = PasteOutline {
         box_,
         ..Default::default()
@@ -13454,7 +13493,7 @@ pub unsafe extern "C" fn fit_plan() {
     if app().width.get() <= 0 || app().height.get() <= 0 {
         return;
     }
-    let mut b: Bounds = fit_geometry(false, None).0;
+    let mut b: Bounds = fit_geometry(false, None);
     if !b.valid {
         b = wall_limits(PlanRef::from_raw(plan()), None);
     }
@@ -13512,7 +13551,7 @@ pub unsafe extern "C" fn zoom_to_selection() {
     if app().sel.get().is_null() || app().width.get() <= 0 || app().height.get() <= 0 {
         return;
     }
-    let mut b: Bounds = fit_geometry(true, None).0;
+    let mut b: Bounds = fit_geometry(true, None);
     if !b.valid {
         b = selection_bounds();
     }
