@@ -1971,8 +1971,8 @@ fn treatments_resolve_again_after_erasure_and_preserve_other_floors() {
     assert!(!covers.has(c"lowered"));
 }
 
-struct WindowCover<'a> {
-    out: SceneOutput<'a>,
+struct WindowCover<'a, 'scene> {
+    out: &'a mut SceneOutput<'scene>,
     center: V,
     u: V,
     n: V,
@@ -1988,7 +1988,7 @@ struct WindowCover<'a> {
     shade: u32,
 }
 
-impl WindowCover<'_> {
+impl WindowCover<'_, '_> {
     fn point(&self, x: f64, y: f64) -> V {
         add(self.center, add(mul(self.u, x), mul(self.n, y)))
     }
@@ -2270,7 +2270,7 @@ impl WindowCover<'_> {
 }
 
 pub(crate) fn draw_treatments(
-    mut out: SceneOutput<'_>,
+    out: &mut SceneOutput<'_>,
     library: PlanRef<'_>,
     wall: PlanRef<'_>,
     sill: f64,
@@ -2336,7 +2336,7 @@ pub unsafe extern "C" fn treatment_model(s: *mut Scene, o: *mut Json, w: *mut Js
     if s.is_null() || o.is_null() || w.is_null() {
         return;
     }
-    let (out, library, wall, side) = unsafe {
+    let (mut out, library, wall, side) = unsafe {
         (
             SceneOutput::bind(s, o),
             PlanRef::from_raw((*s).lib.data),
@@ -2344,7 +2344,7 @@ pub unsafe extern "C" fn treatment_model(s: *mut Scene, o: *mut Json, w: *mut Js
             read_opening_sides((*s).lib, (*s).plan, (*s).faces, w, o),
         )
     };
-    draw_treatments(out, library, wall, sill, side.direction);
+    draw_treatments(&mut out, library, wall, sill, side.direction);
 }
 
 #[test]

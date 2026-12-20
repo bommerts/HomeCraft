@@ -13230,6 +13230,13 @@ static void test_opening_meshes(void) {
     CHECK(bay.clear >= 36);
     setbool(o, "showOpen3d", true);
     CHECK(opening_mesh(o, w).glass.hi.y > bay.glass.hi.y);
+    setstr(o, "bayCenter", "fixed");
+    setstr(o, "baySides", "fixed");
+    OpeningMesh fixed_bay = opening_mesh(o, w);
+    /* Three rectangular panes, each with two triangles on each of six faces. */
+    CHECK(fixed_bay.clear == 3 * 12 && !fixed_bay.degenerate);
+    unset(o, "bayCenter");
+    setstr(o, "baySides", "casement");
     setstr(o, "style", "window-fixed");
     setnum(o, "width", 36);
     setstr(o, "glass", "frosted");

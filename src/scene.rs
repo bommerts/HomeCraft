@@ -275,7 +275,7 @@ unsafe fn tri(s: *mut Scene, a: V3, b: V3, c: V3, rgb: u32) {
 }
 
 /// The two triangles that make up quad `a b c d`, in emit order.
-fn quad_triangles(a: V3, b: V3, c: V3, d: V3) -> [[V3; 3]; 2] {
+pub(crate) fn quad_triangles(a: V3, b: V3, c: V3, d: V3) -> [[V3; 3]; 2] {
     [[a, b, c], [c, d, a]]
 }
 
@@ -868,7 +868,7 @@ impl CatalogObject<'_> {
                 continue;
             };
             if let Some(&Some((rgb, glass))) = finishes.get(slot) {
-                out.catalog_triangle(points, rgb, glass);
+                out.face(points, rgb, glass);
             }
         }
     }
@@ -1815,6 +1815,47 @@ mod output {
                 framing,
             }
         }
+        /// # Safety
+        /// The same guarantees as bind apply to this local scene copy,
+        /// including a stable proxy if the owner is temporary. The pass
+        /// cannot outlive the stack slot used to hold this copy.
+        pub(crate) unsafe fn local(scene: &'a mut Scene, owner: *mut Json) -> Self {
+            unsafe { Self::bind(scene, owner) }
+        }
+
+        /// Select the room at the opening without changing the room that
+        /// the next part of the scene will use.
+        pub(crate) fn wall_paint(&mut self, left: bool, position: V) -> u32 {
+            // SAFETY: bind pins the scene, the graph with its optional tags
+            // and the owner's storage. Only this lookup can update the book.
+            let mut scene = unsafe { *self.scene.as_ptr() };
+            let wall = self.owner.as_ptr().cast_mut();
+            let mut slot = [0i8; 128];
+            if !scene.faces.is_null() {
+                let faces = unsafe { FaceView::from_raw(scene.faces) };
+                scene.room = nearest_room(faces.edges(), wall, left, position);
+                unsafe { wall_finish_slot(faces, wall, left, scene.room, &mut slot) };
+            }
+            let name = if slot[0] != 0 {
+                fixed_cstr(&slot)
+            } else if left {
+                c"left"
+            } else {
+                c"right"
+            };
+            // The local copy shares the scene's book. It retains only
+            // the bound owner and copies the temporary slot name.
+            unsafe {
+                surface_finish(
+                    &mut scene,
+                    wall,
+                    name.as_ptr().cast_mut(),
+                    null_mut(),
+                    16052454,
+                )
+            }
+        }
+
         pub(crate) fn plan(&self) -> PlanRef<'a> {
             self.plan
         }
@@ -1897,10 +1938,10 @@ mod output {
         }
 
         pub(crate) fn triangle(&mut self, a: V3, b: V3, c: V3, color: u32) {
-            self.catalog_triangle([a, b, c], color, false);
+            self.face([a, b, c], color, false);
         }
 
-        pub(super) fn catalog_triangle(&mut self, [a, b, c]: [V3; 3], color: u32, glass: bool) {
+        pub(crate) fn face(&mut self, [a, b, c]: [V3; 3], color: u32, glass: bool) {
             // SAFETY: bind ties this pass to a live callback and context.
             // Resolve them afresh for each face and release the scene
             // borrow before the callback can reenter another pass.
