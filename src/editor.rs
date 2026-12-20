@@ -3113,6 +3113,10 @@ fn next_corner(pts: PlanRef<'_>, p: V, closed: bool, zoom: f64) -> SketchStep {
     }
 }
 
+pub(crate) fn sketch_position(p: V) -> V {
+    v((p.x * 1000.).round() / 1000., (p.y * 1000.).round() / 1000.)
+}
+
 pub(crate) fn sketch_minimum(closed: bool) -> i32 {
     if closed {
         3
@@ -5323,7 +5327,7 @@ pub(crate) struct PointerDispatch {
 }
 
 impl PointerDispatch {
-    fn current() -> Self {
+    pub(crate) fn current() -> Self {
         let editor = app();
         let view = editor.view.get();
         Self {

@@ -1819,9 +1819,10 @@ pub unsafe extern "C" fn run_point(p: V, shift: bool, ctrl: bool) {
         }
     } else {
         // SAFETY: read the drawing before borrowing the independent sketch.
-        unsafe {
-            RunDrawing::read(plan()).snap(
-                CStr::from_ptr(level_id()),
+        {
+            let drawing = unsafe { RunDrawing::read(plan()) };
+            drawing.snap(
+                drawing.plan.field(c"levels").at(app().level.get()).id(),
                 run_kind(app().variant.get()),
                 p,
                 clamp(9. / tool_zoom(), 0.5, 12.),
@@ -1992,28 +1993,27 @@ fn append_prepared_run(plan: &mut PlanEdit<'_>, run: json::Owned) -> Option<i32>
 /// # Safety
 /// The caller has detached the editable sketch from the active drawing.
 /// Layer queries here read the same editor plan without calling its UI.
-unsafe fn run_install(pts: *mut Json, keep: bool) {
-    // SAFETY: only independent, immutable inputs are borrowed for matching.
-    let (lib, p, sketch, level) = unsafe {
-        (
-            PlanRef::from_raw(scene_library().data),
-            plan(),
-            PlanEdit::from_raw(pts),
-            CStr::from_ptr(level_id()).to_owned(),
-        )
-    };
+unsafe fn run_install(sketch: PlanEdit<'_>, keep: bool) {
     if sketch.view().count() < 2 {
         return;
     }
-    let kind = run_kind(app().variant.get());
-    let continuation = continued_run(
-        lib,
-        unsafe { PlanRef::from_raw(p) },
-        &level,
-        kind,
-        sketch.view().at(0),
-        |run| unsafe { item_locked(run.as_ptr().cast_mut()) },
-    );
+    let editor = app();
+    let p = plan();
+    let (lib, drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+        )
+    };
+    let level = drawing
+        .field(c"levels")
+        .at(editor.level.get())
+        .id()
+        .to_owned();
+    let kind = run_kind(editor.variant.get());
+    let continuation = continued_run(lib, drawing, &level, kind, sketch.view().at(0), |row| {
+        group_locked(lib, drawing, c"mepRuns", row)
+    });
     let Ok(continuation) = continuation else {
         unsafe { cancel_drag() };
         return;
@@ -2049,7 +2049,7 @@ unsafe fn run_install(pts: *mut Json, keep: bool) {
 }
 
 unsafe extern "C" fn finish_run(pts: *mut Json) {
-    run_install(pts, false);
+    unsafe { run_install(PlanEdit::from_raw(pts), false) };
 }
 
 #[no_mangle]
@@ -2082,7 +2082,7 @@ unsafe fn run_cursor(raw: V, shift: bool, ctrl: bool) -> RunSnap {
         };
         let guide = (!origin.is_null() && !ctrl).then(|| (origin.xy(), shift));
         let result = drawing.snap(
-            CStr::from_ptr(level_id()),
+            drawing.plan.field(c"levels").at(app().level.get()).id(),
             run_kind(app().variant.get()),
             raw,
             tol,
@@ -2128,48 +2128,103 @@ unsafe fn build_leg(q: V, shift: bool, ctrl: bool, key: &CStr) {
     app().sketch.set(null_mut());
     if let Some(mut pts) = unsafe { json::Owned::take_root(sketch) } {
         append_run_point(pts.edit(), q, shift, ctrl, key);
-        unsafe { run_install(pts.as_mut_ptr(), true) };
+        unsafe { run_install(pts.edit(), true) };
     }
 }
 
+impl RunDrawing<'_> {
+    fn begin_run(
+        &self,
+        level: i32,
+        kind: &CStr,
+        hit: &RunSnap,
+        shift: bool,
+        ctrl: bool,
+    ) -> json::Owned {
+        let mut points = json::Owned::empty_array();
+        append_run_point(points.edit(), hit.point, shift, ctrl, &hit.key);
+        if hit.key.is_empty() {
+            let spec = run_spec(self.lib, self.plan, kind, false);
+            let runs = self.plan.field(c"mepRuns");
+            let floor = self.plan.field(c"levels").at(level).id();
+            if let Some((index, start)) =
+                matching_end(self.lib, runs, floor, hit.point, spec.view(), |row| {
+                    group_locked(self.lib, self.plan, c"mepRuns", row)
+                })
+            {
+                run_anchor(points.edit().at(0), runs.at(index), start);
+            }
+        }
+        points
+    }
+}
+
+fn typed_leg(a: V, end: V, len: f64, ctrl: bool, shift: bool) -> V {
+    let d = sub(end, a);
+    let angle = if length(d) < 1e-6 {
+        0.
+    } else {
+        atan2(d.y, d.x)
+    };
+    let pi = std::f64::consts::PI;
+    let angle = if ctrl {
+        angle
+    } else if shift {
+        ((angle * 4. / pi + 0.5).floor() * pi) / 4.
+    } else if d.x.abs() >= d.y.abs() {
+        if d.x < 0. {
+            pi
+        } else {
+            0.
+        }
+    } else {
+        (pi / 2.).copysign(d.y)
+    };
+    sketch_position(add(a, mul(v(cos(angle), sin(angle)), len)))
+}
+
+#[test]
+fn typed_runs_distinguish_axis_diagonal_and_free_directions() {
+    let a = v(1.25, 3.75);
+    let end = add(a, v(-4., -3.));
+    let axis = typed_leg(a, end, 10., false, false);
+    assert_eq!((axis.x, axis.y), (-8.75, 3.75));
+    let diagonal = typed_leg(a, end, 10., false, true);
+    assert_eq!((diagonal.x, diagonal.y), (-5.821, -3.321));
+    let free = typed_leg(a, end, 10., true, true);
+    assert_eq!((free.x, free.y), (-6.75, -2.25));
+}
+
+/// # Safety
+/// The editor supplies the active drawing and owns the unfinished run.
 #[no_mangle]
 pub unsafe extern "C" fn run_click(raw: V, keys: u64) {
-    let shift = (keys & 4) != 0 || keydown(16);
-    let ctrl = (keys & 8) != 0 || keydown(17);
     if !on_editor_thread() {
         return;
     }
-    let RunSnap { point: q, key, .. } = run_cursor(raw, shift, ctrl);
-    if !app().sketch.get().is_null() {
-        build_leg(q, shift, ctrl, &key);
-    } else {
-        let mut pts = json::Owned::empty_array();
-        append_run_point(pts.edit(), q, shift, ctrl, &key);
-        if key.is_empty() {
-            let lib = PlanRef::from_raw(scene_library().data);
-            let plan = PlanRef::from_raw(plan());
-            let spec = run_spec(lib, plan, run_kind(app().variant.get()), false);
-            let runs = plan.field(c"mepRuns");
-            if let Some((index, start)) = matching_end(
-                lib,
-                runs,
-                CStr::from_ptr(level_id()),
-                q,
-                spec.view(),
-                |row| item_locked(row.as_ptr().cast_mut()),
-            ) {
-                run_anchor(pts.edit().at(0), runs.at(index), start);
-            }
-        }
-        let start = pts.view().at(0).xy();
-        app().sketch.set(pts.into_raw());
-        app().start.set(start);
-        app().snapped.set(start);
-        app().end.set(start);
-        app().clear_typed();
-        status();
+    let shift = keys & 4 != 0 || keydown(16);
+    let ctrl = keys & 8 != 0 || keydown(17);
+    let press = PointerDispatch::current();
+    let hit = unsafe { run_cursor(raw, shift, ctrl) };
+    if press != PointerDispatch::current() {
+        return;
     }
-    redraw();
+    let editor = app();
+    if !editor.sketch.get().is_null() {
+        unsafe { build_leg(hit.point, shift, ctrl, &hit.key) };
+    } else {
+        let drawing = unsafe { RunDrawing::read(plan()) };
+        let kind = run_kind(editor.variant.get());
+        let points = drawing.begin_run(editor.level.get(), kind, &hit, shift, ctrl);
+        let start = points.view().at(0).xy();
+        editor.sketch.set(points.into_raw());
+        editor.start.set(start);
+        editor.snapped.set(start);
+        editor.end.set(start);
+        editor.clear_typed();
+        unsafe { status() };
+    }
+    unsafe { redraw() };
 }
 
 #[no_mangle]
@@ -2177,66 +2232,42 @@ pub unsafe extern "C" fn run_key(key: i32) -> bool {
     if !run_drawing() || app().sketch.get().is_null() {
         return false;
     }
-    if key == 27 {
-        cancel_drag();
-        status();
-        return true;
-    }
-    if key == 8 || key == 46 {
-        if (app().typed.get()[0]) != 0 {
-            app().pop_typed();
-        }
-        status();
-        return true;
-    }
-    if key != 13 {
-        return false;
-    }
-    if (app().typed.get()[0]) == 0 {
-        if count(app().sketch.get()) > 1 {
-            return false;
-        }
-        cancel_drag();
-        status();
-        return true;
-    }
-    let entry = field_number(fixed_cstr(&app().typed.get()), DISTANCE, units(plan()));
-    if let Some(len) = entry.filter(|&x| x > 0.0 && x < 10000000.0) {
-        let a: V = xy(at(app().sketch.get(), 0));
-        let d: V = sub(app().end.get(), a);
-        let mut angle: f64 = if length(d) < 1e-06f64 {
-            0.0f64
-        } else {
-            atan2(d.y, d.x)
-        };
-        if !app().drag_ctrl.get() {
-            if app().drag_shift.get() {
-                angle = (floor((angle * 4.0f64) / 3.141592653589793f64 + 0.5f64)
-                    * 3.141592653589793f64)
-                    / 4.0f64;
-            } else {
-                angle = if fabs(d.x) >= fabs(d.y) {
-                    (if d.x < 0.0f64 {
-                        3.141592653589793f64
-                    } else {
-                        0.0f64
-                    })
-                } else {
-                    copysign(3.141592653589793f64 / 2.0f64, d.y)
-                };
+    let editor = app();
+    match key {
+        27 => unsafe { cancel_drag() },
+        8 | 46 => {
+            if editor.typed.get()[0] != 0 {
+                editor.pop_typed();
             }
         }
-        let mut b: V = add(a, mul(v(cos(angle), sin(angle)), len));
-        b = v(
-            round(b.x * 1000.0f64) / 1000.0f64,
-            round(b.y * 1000.0f64) / 1000.0f64,
-        );
-        build_leg(b, false, true, c"");
+        13 => {
+            let sketch = unsafe { PlanRef::from_raw(editor.sketch.get()) };
+            if editor.typed.get()[0] == 0 {
+                if sketch.count() > 1 {
+                    return false;
+                }
+                unsafe { cancel_drag() };
+            } else {
+                let units = plan_units(unsafe { PlanRef::from_raw(plan()) });
+                let entry = field_number(fixed_cstr(&editor.typed.get()), DISTANCE, units);
+                editor.clear_typed();
+                if let Some(len) = entry.filter(|&x| x > 0. && x < 10_000_000.) {
+                    let end = typed_leg(
+                        sketch.at(0).xy(),
+                        editor.end.get(),
+                        len,
+                        editor.drag_ctrl.get(),
+                        editor.drag_shift.get(),
+                    );
+                    unsafe { build_leg(end, false, true, c"") };
+                }
+                unsafe { redraw() };
+            }
+        }
+        _ => return false,
     }
-    app().clear_typed();
-    redraw();
-    status();
-    return true;
+    unsafe { status() };
+    true
 }
 
 pub(crate) fn draft_run(

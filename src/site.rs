@@ -1761,121 +1761,134 @@ pub extern "C" fn site_closes() -> bool {
         || app().variant.get() == SITE_SPLINE;
 }
 
+fn site_close_to_start(points: PlanRef<'_>, position: V, closable: bool, zoom: f64) -> bool {
+    closable && points.count() >= 3 && dist(points.at(0).xy(), position) * zoom < 10.
+}
+
+/// # Safety
+/// The editor thread owns the active sketch and snapping geometry.
 #[no_mangle]
 pub unsafe extern "C" fn site_motion(raw: V, keys: u64) {
-    let ctrl: bool = (keys & 8u64) != 0u64 || (keydown(17) as i32) != 0;
-    let shift: bool = (keys & 4u64) != 0u64 || (keydown(16) as i32) != 0;
-    app().end.set(snap_position(
-        raw,
-        (app().sketch.get() != (null_mut::<c_void>() as *mut Json)),
-        ctrl,
-        keydown(83),
-        shift,
-    ));
-    if (count(app().sketch.get()) >= 3
-        && (site_closes() as i32) != 0
-        && dist(xy(at(app().sketch.get(), 0)), raw) * tool_zoom() < 10.0f64)
-    {
-        app().end.set({
-            let value = xy(at(app().sketch.get(), 0));
-            app().snapped.set(value);
-            value
-        });
-        app().snap_active.set(true);
-        app().snap_kind.set(SNAP_END);
+    if !editor_available() {
+        return;
+    }
+    let ctrl = keys & 8 != 0 || keydown(17);
+    let shift = keys & 4 != 0 || keydown(16);
+    let editor = app();
+    let input = PointerDispatch::current();
+    let position = unsafe {
+        snap_position(
+            raw,
+            !editor.sketch.get().is_null(),
+            ctrl,
+            keydown(83),
+            shift,
+        )
+    };
+    if input != PointerDispatch::current() {
+        return;
+    }
+    let points = unsafe { PlanRef::from_raw(editor.sketch.get()) };
+    if site_close_to_start(points, raw, site_closes(), tool_zoom()) {
+        let first = points.at(0).xy();
+        editor.end.set(first);
+        editor.snapped.set(first);
+        editor.snap_active.set(true);
+        editor.snap_kind.set(SNAP_END);
+    } else {
+        editor.end.set(position);
     }
 }
 
+/// # Safety
+/// Use the current site tool on the editing thread. Finishing a sketch can
+/// open dialogs or start a new tool, so retain no point views across it.
 #[no_mangle]
 pub unsafe extern "C" fn site_vertex(raw: V, keys: u64) {
-    site_motion(raw, keys);
-    let n: i32 = count(app().sketch.get());
-    let pos: V = app().end.get();
-    if (n >= 3
-        && (site_closes() as i32) != 0
-        && dist(pos, xy(at(app().sketch.get(), 0))) * tool_zoom() < 10.0f64)
-    {
-        if !app().sketch_closed.get() {
-            push(app().sketch.get(), copy(at(app().sketch.get(), 0)));
-        }
-        sketch_key(13);
+    if !editor_available() {
         return;
     }
-    if n != 0 && (dist(app().start.get(), pos) < 0.5f64 || n >= 1024) {
+    let input = PointerDispatch::current();
+    unsafe { site_motion(raw, keys) };
+    if input != PointerDispatch::current() {
+        return;
+    }
+    let editor = app();
+    let points = unsafe { PlanRef::from_raw(editor.sketch.get()) };
+    let n = points.count();
+    let pos = editor.end.get();
+    if site_close_to_start(points, pos, site_closes(), tool_zoom()) {
+        if !editor.sketch_closed.get() {
+            if let Some(first) = points.at(0).duplicate() {
+                unsafe { PlanEdit::from_raw(editor.sketch.get()) }.append_owned(first);
+            }
+        }
+        unsafe { sketch_key(13) };
+        return;
+    }
+    if n != 0 && (dist(editor.start.get(), pos) < 0.5 || n >= 1024) {
         return;
     }
     if n == 0 {
-        select_one(null_mut::<Json>());
+        editor.clear_selection();
     }
-    app().clear_typed();
-    sketch_point(v(
-        round(pos.x * 1000.0f64) / 1000.0f64,
-        round(pos.y * 1000.0f64) / 1000.0f64,
-    ));
+    editor.clear_typed();
+    unsafe { sketch_point(sketch_position(pos)) };
 }
 
+/// # Safety
+/// Run on the editing thread with the current site's point list.
 #[no_mangle]
 pub unsafe extern "C" fn site_key(key: i32) -> bool {
     if !site_sketch() || app().sketch.get().is_null() {
         return false;
     }
-    let n: i32 = count(app().sketch.get());
-    if key == 8 || key == 46 {
-        if (app().typed.get()[0]) != 0 {
-            app().pop_typed();
-        } else if n > 1 {
-            remove_at(app().sketch.get(), n - 1);
-            app().start.set(xy(at(app().sketch.get(), n - 2)));
-            site_motion(app().mouse.get(), 0u64);
-        } else {
-            cancel_drag();
+    let editor = app();
+    let n = unsafe { PlanRef::from_raw(editor.sketch.get()) }.count();
+    let enough = n >= sketch_minimum(editor.sketch_closed.get());
+    let typed = editor.typed.get()[0] != 0;
+    match key {
+        8 | 46 if typed => {
+            editor.pop_typed();
         }
-    } else if key == 27 {
-        if (app().typed.get()[0]) != 0 {
-            app().clear_typed();
-        } else if n
-            >= (if (app().sketch_closed.get() as i32) != 0 {
-                3
-            } else {
-                2
-            })
-        {
-            sketch_key(13);
-        } else {
-            cancel_drag();
-        }
-    } else if key == 13 && (app().typed.get()[0] as i32) != 0 {
-        let length = field_number(fixed_cstr(&app().typed.get()), DISTANCE, units(plan()));
-        app().clear_typed();
-        if let Some(len) = length.filter(|x| (0.5..100000000.0).contains(x)) {
-            let u: V = if dist(app().end.get(), app().start.get()) > 0.001f64 {
-                unit(sub(app().end.get(), app().start.get()))
-            } else {
-                v(1.0f64, 0.0f64)
-            };
-            let p: V = add(app().start.get(), mul(u, len));
-            sketch_point(v(
-                round(p.x * 1000.0f64) / 1000.0f64,
-                round(p.y * 1000.0f64) / 1000.0f64,
-            ));
-            if !app().sketch.get().is_null() {
-                app().end.set(app().start.get());
+        8 | 46 if n > 1 => {
+            if let Some(last) = previous_corner(unsafe { PlanEdit::from_raw(editor.sketch.get()) })
+            {
+                editor.start.set(last);
+                unsafe { site_motion(editor.mouse.get(), 0) };
             }
         }
-    } else if (key == 13
-        && n < (if (app().sketch_closed.get() as i32) != 0 {
-            3
-        } else {
-            2
-        }))
-    {
-        cancel_drag();
-    } else {
-        return false;
+        27 if typed => editor.clear_typed(),
+        27 if enough => {
+            unsafe { sketch_key(13) };
+        }
+        13 if typed => {
+            let units = plan_units(unsafe { PlanRef::from_raw(plan()) });
+            let length = field_number(fixed_cstr(&editor.typed.get()), DISTANCE, units);
+            editor.clear_typed();
+            if let Some(len) = length.filter(|x| (0.5..100_000_000.).contains(x)) {
+                let (a, b) = (editor.start.get(), editor.end.get());
+                let u = if dist(b, a) > 0.001 {
+                    unit(sub(b, a))
+                } else {
+                    v(1., 0.)
+                };
+                let input = PointerDispatch::current();
+                unsafe { sketch_point(sketch_position(add(a, mul(u, len)))) };
+                if input == PointerDispatch::current() {
+                    editor.end.set(editor.start.get());
+                }
+            }
+        }
+        8 | 46 | 27 => unsafe { cancel_drag() },
+        13 if !enough => unsafe { cancel_drag() },
+        _ => return false,
     }
-    redraw();
-    status();
-    return true;
+    unsafe {
+        redraw();
+        status();
+    }
+    true
 }
 
 fn preview_outline(
