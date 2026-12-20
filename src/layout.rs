@@ -110,68 +110,18 @@ pub static scales: [DrawingScale; 13] = {
     out
 };
 
-/// A detached tree, or null. Early returns release it.
-struct OwnedTree(*mut Json);
-
-impl OwnedTree {
-    fn new(kind: i32) -> Self {
-        Self(node(kind))
-    }
-
-    /// # Safety
-    /// The caller gives up its only reference to a detached tree, or null.
-    unsafe fn from_raw(tree: *mut Json) -> Self {
-        Self(tree)
-    }
-
-    /// # Safety
-    /// The source must be null or a live tree.
-    unsafe fn copy(source: *mut Json) -> Self {
-        Self(copy(source))
-    }
-
-    fn view(&self) -> PlanRef<'_> {
-        // SAFETY: this owns the tree, and an edit needs a mutable borrow.
-        unsafe { PlanRef::from_raw(self.0) }
-    }
-
-    fn edit(&mut self) -> PlanEdit<'_> {
-        // SAFETY: this is the only owner of the tree.
-        unsafe { PlanEdit::from_raw(self.0) }
-    }
-
-    /// For callbacks that take a node. Ownership stays here.
-    fn raw(&self) -> *mut Json {
-        self.0
-    }
-
-    fn into_raw(self) -> *mut Json {
-        std::mem::ManuallyDrop::new(self).0
-    }
-}
-
-impl Drop for OwnedTree {
-    fn drop(&mut self) {
-        // SAFETY: this is the only owner. Null is ignored.
-        unsafe { drop(self.0) }
-    }
-}
-
 fn key(name: &CStr) -> *mut i8 {
     name.as_ptr().cast_mut()
 }
 
-/// Replace a field in place. An empty tree leaves the field unchanged.
-fn put_tree(target: &mut PlanEdit<'_>, name: &CStr, value: OwnedTree) {
-    // SAFETY: put copies the key and always consumes the detached value.
-    unsafe {
-        put(target.as_mut_ptr(), key(name), value.into_raw());
-    }
-}
-
 fn require_kind(target: &mut PlanEdit<'_>, name: &CStr, kind: i32) {
     if target.view().field(name).kind() != kind {
-        put_tree(target, name, OwnedTree::new(kind));
+        let value = if kind == ARRAY {
+            json::Owned::empty_array()
+        } else {
+            json::Owned::empty_object()
+        };
+        target.replace(name, value);
     }
 }
 
@@ -388,60 +338,86 @@ fn position_plan(
 }
 
 /// # Safety
-/// The pointers must be live. No view of `o` may be in use.
-unsafe fn place_plan(layout: *mut Json, s: *mut Json, o: *mut Json, scale: Option<usize>) {
-    let frame = sheet_frame(layout, s);
-    let drawn = sheet_plan_extent(o);
-    position_plan(
-        &mut PlanEdit::from_raw(o),
-        frame,
-        drawn,
-        metric_plan(),
-        scale,
-    );
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn fit_item(layout: *mut Json, s: *mut Json, o: *mut Json) {
-    place_plan(layout, s, o, None);
+/// The editor thread owns the drawing. Measure the detached item with
+/// the active layer overrides scoped to the measurement.
+unsafe fn place_plan(mut item: PlanEdit<'_>, frame: PaperFrame, scale: Option<usize>) {
+    let drawn = unsafe { measured_sheet_extent(item.view()) };
+    position_plan(&mut item, frame, drawn, metric_plan(), scale);
 }
 
 /// # Safety
-/// As for `place_plan`. The level and set must be outside the edited drawing.
+/// The page and layout are readable and the item editable on the editor
+/// thread. The item cannot alias the active drawing's layer overrides.
+#[no_mangle]
+pub unsafe extern "C" fn fit_item(layout: *mut Json, s: *mut Json, o: *mut Json) {
+    let frame = unsafe { frame_of(PlanRef::from_raw(layout), PlanRef::from_raw(s)) };
+    unsafe { place_plan(PlanEdit::from_raw(o), frame, None) };
+}
+
+/// # Safety
+/// The active drawing is live on the editor thread. Only the detached
+/// layout item is changed. Its source level is read before measuring.
 unsafe fn floor_view(
-    layout: *mut Json,
-    s: *mut Json,
-    o: *mut Json,
+    mut item: PlanEdit<'_>,
+    frame: PaperFrame,
     level: PlanRef<'_>,
     set: &CStr,
     scale: Option<usize>,
 ) {
-    let drawing = PlanRef::from_raw(plan());
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
     let set = if drawing.field(c"layerSets").find_id(set).is_null() {
         drawing.text(c"activeLayerSet")
     } else {
         set
     };
-    let title = floor_title(level.text(c"name"));
-    let mut item = PlanEdit::from_raw(o);
     item.set_text(c"kind", c"plan");
     item.set_text(c"levelId", level.id());
     item.set_text(c"layerSetId", set);
-    item.set_text(c"title", &title);
+    item.set_text(c"title", &floor_title(level.text(c"name")));
     item.set_flag(c"showTitle", true);
-    place_plan(layout, s, o, scale);
+    unsafe { place_plan(item, frame, scale) };
 }
 
+/// # Safety
+/// Use a private draft on the drawing's editor thread.
+unsafe fn add_active_plan(
+    mut layout: PlanEdit<'_>,
+    destination: SheetDestination,
+) -> Option<SheetItem> {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let level = drawing.field(c"levels").at(app().level.get());
+    let slot = SheetItem::append(
+        layout.reborrow(),
+        destination.page,
+        c"plan",
+        Some(level.id()),
+    )?;
+    unsafe {
+        floor_view(
+            slot.edit(layout),
+            destination.frame,
+            level,
+            drawing.text(c"activeLayerSet"),
+            None,
+        )
+    };
+    Some(slot)
+}
+
+/// # Safety
+/// The sheet belongs to the editable draft or is its master template.
+/// The returned item stays owned by that draft.
 #[no_mangle]
 pub unsafe extern "C" fn add_plan(layout: *mut Json, s: *mut Json) -> *mut Json {
-    let o = if is_master(PlanRef::from_raw(s)) {
-        create(layout, key(c"master"), level_id())
-    } else {
-        create(s, key(c"items"), level_id())
+    let mut layout = unsafe { PlanEdit::from_raw(layout) };
+    let Some(page) = SheetDestination::from_sheet(layout.view(), unsafe { PlanRef::from_raw(s) })
+    else {
+        return null_mut();
     };
-    let set = PlanRef::from_raw(plan()).text(c"activeLayerSet");
-    floor_view(layout, s, o, PlanRef::from_raw(floor_data()), set, None);
-    o
+    let Some(item) = (unsafe { add_active_plan(layout.reborrow(), page) }) else {
+        return null_mut();
+    };
+    item.edit(layout).as_mut_ptr()
 }
 
 /// Keep the letters of a page number and replace its digits.
@@ -525,11 +501,12 @@ pub unsafe extern "C" fn new_sheet(layout: *mut Json, with_plan: bool) -> *mut J
     let Some(index) = append_page(&mut edit, &label) else {
         return null_mut();
     };
-    let page = edit.field(c"sheets").at(index).as_mut_ptr();
     if with_plan {
-        unsafe { add_plan(layout, page) };
+        if let Some(page) = SheetDestination::at(edit.view(), index) {
+            unsafe { add_active_plan(edit.reborrow(), page) };
+        }
     }
-    page
+    edit.field(c"sheets").at(index).as_mut_ptr()
 }
 
 /// Check for letters and digits with a hyphen between them.
@@ -688,7 +665,7 @@ fn fill_item(o: &mut PlanEdit<'_>, kind: &CStr, facts: &PlanFacts) {
         o.set_text(c"side", c"front");
     }
     if wants_overview(o.view()) {
-        put_tree(o, c"pose", overview_pose(facts.overview, false));
+        o.replace(c"pose", overview_pose(facts.overview, false));
     }
     let shapes = [c"split", c"box", c"hexagon", c"circle"];
     if any(&[c"callout"]) && !one_of(o.view(), c"shape", &shapes) {
@@ -2299,6 +2276,47 @@ fn unused_picture(layout: PlanRef<'_>, o: PlanRef<'_>) -> Option<CString> {
     (!name.is_empty() && !shared).then(|| name.to_owned())
 }
 
+/// Page geometry is copied before adding items. No sheet or array
+/// address is held through drawing, picture capture or a resize.
+#[derive(Clone, Copy)]
+pub(crate) struct SheetDestination {
+    page: i32,
+    frame: PaperFrame,
+    area: Bounds,
+}
+
+impl SheetDestination {
+    pub(crate) fn at(layout: PlanRef<'_>, page: i32) -> Option<Self> {
+        let sheet = layout.field(c"sheets").at(page);
+        if sheet.kind() != OBJECT {
+            return None;
+        }
+        Some(Self {
+            page,
+            frame: frame_of(layout, sheet),
+            area: area_of(layout, sheet),
+        })
+    }
+    fn from_sheet(layout: PlanRef<'_>, sheet: PlanRef<'_>) -> Option<Self> {
+        if sheet.kind() != OBJECT {
+            return None;
+        }
+        if is_master(sheet) {
+            Some(Self {
+                page: -1,
+                frame: frame_of(layout, sheet),
+                area: area_of(layout, sheet),
+            })
+        } else {
+            let index = layout
+                .field(c"sheets")
+                .children()
+                .position(|s| s.same_node(sheet))?;
+            Self::at(layout, index as i32)
+        }
+    }
+}
+
 /// Identify an item in the detached sheet draft by checked positions.
 /// Page -1 is the separate master list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2405,6 +2423,36 @@ impl SheetItem {
         true
     }
 
+    fn append(
+        mut layout: PlanEdit<'_>,
+        page: i32,
+        kind: &CStr,
+        level: Option<&CStr>,
+    ) -> Option<Self> {
+        if page != -1 && layout.view().field(c"sheets").at(page).kind() != OBJECT {
+            return None;
+        }
+        let rows = Self::rows(layout.view(), page);
+        let index = rows.count();
+        if index >= MAX_ITEMS || (!rows.is_null() && rows.kind() != ARRAY) {
+            return None;
+        }
+        let mut row = if page == -1 {
+            layout.reborrow().into_new_entity(c"master", level)
+        } else {
+            layout
+                .reborrow()
+                .into_field(c"sheets")
+                .into_at(page)
+                .into_new_entity(c"items", level)
+        };
+        if row.view().is_null() {
+            return None;
+        }
+        row.set_text(c"kind", kind);
+        Some(Self { page, index })
+    }
+
     pub(crate) fn add_image(
         mut layout: PlanEdit<'_>,
         page: i32,
@@ -2412,27 +2460,9 @@ impl SheetItem {
         image: PlanRef<'_>,
         position: V,
     ) -> Option<Self> {
-        let rows = Self::rows(layout.view(), page);
-        let index = rows.count();
-        if index >= MAX_ITEMS || (!rows.is_null() && rows.kind() != ARRAY) {
-            return None;
-        }
-        let mut row = if page == -1 {
-            layout.reborrow().into_new_entity(c"master", None)
-        } else {
-            layout
-                .reborrow()
-                .into_field(c"sheets")
-                .into_at(page)
-                .into_new_entity(c"items", None)
-        };
-        if row.view().is_null() {
-            return None;
-        }
-        row.set_text(c"kind", c"image");
-        let slot = Self { page, index };
+        let slot = Self::append(layout.reborrow(), page, c"image", None)?;
         if !slot.replace_image(layout.reborrow(), store, image) {
-            Self::rows_edit(layout, page).remove(index);
+            Self::rows_edit(layout, page).remove(slot.index);
             return None;
         }
         slot.edit(layout).set_xy(position);
@@ -2479,16 +2509,6 @@ pub unsafe extern "C" fn replace_layout_picture(
 }
 
 /// # Safety
-/// The layout and sheet must be live with no views in use.
-unsafe fn remove_last_item(layout: *mut Json, s: *mut Json) {
-    let mut items = unsafe { PlanEdit::from_raw(sheet_items(layout, s)) };
-    let last = items.view().count() - 1;
-    if last >= 0 {
-        items.remove(last)
-    }
-}
-
-/// # Safety
 /// The caller lends a live, exclusively editable draft and a sheet
 /// belonging to it (or the master template) for the entire import.
 #[no_mangle]
@@ -2508,18 +2528,12 @@ pub unsafe extern "C" fn layout_picture(
     let Some((image, _)) = picture_from_file(&path, 2048, false) else {
         return false;
     };
-    let page = if is_master(unsafe { PlanRef::from_raw(s) }) {
-        -1
-    } else {
-        let Some(index) = unsafe { PlanRef::from_raw(layout) }
-            .field(c"sheets")
-            .children()
-            .position(|row| row.as_ptr() == s)
-        else {
-            return false;
-        };
-        index as i32
+    let Some(destination) =
+        (unsafe { SheetDestination::from_sheet(PlanRef::from_raw(layout), PlanRef::from_raw(s)) })
+    else {
+        return false;
     };
+    let page = destination.page;
     let store = unsafe { PlanRef::from_raw(plan()) }.field(c"layoutImages");
     SheetItem::add_image(
         unsafe { PlanEdit::from_raw(layout) },
@@ -3061,57 +3075,53 @@ fn shrink_item(o: &mut PlanEdit<'_>, size: V) {
 }
 
 /// # Safety
-/// The camera or floor in `source` must be outside the layout, or null.
-#[no_mangle]
-pub unsafe extern "C" fn sheet_view(
-    layout: *mut Json,
-    s: *mut Json,
+/// Read floor, camera and plot settings on the editor thread. The draft
+/// must be independent of the live drawing and view state.
+unsafe fn add_sheet_view(
+    mut layout: PlanEdit<'_>,
+    destination: SheetDestination,
     cmd: i32,
-    source: *mut Json,
-    side: *mut i8,
-) -> *mut Json {
+    camera: PlanRef<'_>,
+    side: &CStr,
+) -> Option<SheetItem> {
     let kind = match cmd {
         LY_PLAN => c"plan",
         LY_ELEVATION => c"elevation",
         _ => c"view3d",
     };
-    let o = create_item(layout, s, kind);
-    if o.is_null() {
-        return null_mut();
-    }
-    let area = content_area(layout, s);
-    let mut size = extent(area);
+    let slot = SheetItem::append(layout.reborrow(), destination.page, kind, None)?;
+    let mut size = extent(destination.area);
     size.y -= 0.4;
-    let mut item = PlanEdit::from_raw(o);
+    let mut item = slot.edit(layout);
     item.set_flag(c"showTitle", true);
-    item.set_xy(area.lo);
+    item.set_xy(destination.area.lo);
     set_span(&mut item, size);
-
-    let camera = PlanRef::from_raw(source);
     if cmd == LY_PLAN {
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
         let level = if camera.is_null() {
-            PlanRef::from_raw(floor_data())
+            drawing.field(c"levels").at(app().level.get())
         } else {
             camera
         };
-        let set = PlanRef::from_raw(plan()).text(c"activeLayerSet");
-        floor_view(layout, s, o, level, set, None);
+        unsafe {
+            floor_view(
+                item,
+                destination.frame,
+                level,
+                drawing.text(c"activeLayerSet"),
+                None,
+            )
+        };
     } else if cmd == LY_ELEVATION {
         if camera.is_null() {
-            let side = if side.is_null() {
-                c"front"
-            } else {
-                CStr::from_ptr(side)
-            };
             item.set_text(c"side", side);
-            let title = side_title(item.view().text(c"side"));
-            item.set_text(c"title", title);
+            item.set_text(c"title", side_title(side));
         } else {
-            link_sheet_camera(o, source);
+            link_sheet_source(item.reborrow(), camera);
             item.set_text(c"title", camera.text(c"name"));
         }
-        let drawn = unsafe { sheet_view_extent(PlanRef::from_raw(o)) };
-        fit_elevation(&mut PlanEdit::from_raw(o), drawn, size, metric_plan());
+        let drawn = unsafe { sheet_view_extent(item.view()) };
+        fit_elevation(&mut item, drawn, size, metric_plan());
     } else {
         item.set_text(c"style", c"image");
         item.set_flag(c"border", true);
@@ -3121,16 +3131,52 @@ pub unsafe extern "C" fn sheet_view(
         } else {
             item.set_text(c"title", camera.text(c"name"));
             if camera.id().is_empty() {
-                put_tree(&mut item, c"pose", OwnedTree::copy(source));
+                item.replace(c"pose", camera.duplicate()?);
             } else {
-                link_sheet_camera(o, source);
+                link_sheet_source(item.reborrow(), camera);
             }
         }
         let ratio = view_ratio(app().width.get(), app().height.get());
         let dim = v(fmin(size.x, size.y * ratio), fmin(size.y, size.x / ratio));
-        shrink_item(&mut PlanEdit::from_raw(o), dim);
+        shrink_item(&mut item, dim);
     }
-    o
+    Some(slot)
+}
+
+/// # Safety
+/// The sheet belongs to this editor-thread draft or is its master
+/// template. The optional camera or floor and terminated side name
+/// are outside the layout. The returned row belongs to the draft.
+#[no_mangle]
+pub unsafe extern "C" fn sheet_view(
+    layout: *mut Json,
+    s: *mut Json,
+    cmd: i32,
+    source: *mut Json,
+    side: *mut i8,
+) -> *mut Json {
+    let mut layout = unsafe { PlanEdit::from_raw(layout) };
+    let Some(page) = SheetDestination::from_sheet(layout.view(), unsafe { PlanRef::from_raw(s) })
+    else {
+        return null_mut();
+    };
+    let side = if side.is_null() {
+        c"front"
+    } else {
+        unsafe { CStr::from_ptr(side) }
+    };
+    let Some(item) = (unsafe {
+        add_sheet_view(
+            layout.reborrow(),
+            page,
+            cmd,
+            PlanRef::from_raw(source),
+            side,
+        )
+    }) else {
+        return null_mut();
+    };
+    item.edit(layout).as_mut_ptr()
 }
 
 #[no_mangle]
@@ -3161,21 +3207,20 @@ fn picture_pixels(dim: V) -> (i32, i32) {
 }
 
 /// # Safety
-/// The layout must be live with no views in use, and `o` one of its items.
-unsafe fn static_picture(layout: *mut Json, o: *mut Json, camera: *mut Json) -> bool {
-    let (w, h) = picture_pixels(span(PlanRef::from_raw(o)));
+/// Picture capture requires the active editor's rendering context.
+/// The drawing and layout are independent. Only the owned request
+/// and checked destination survive a render.
+unsafe fn static_picture(
+    mut layout: PlanEdit<'_>,
+    slot: SheetItem,
+    request: CameraRequest,
+) -> bool {
+    let (w, h) = picture_pixels(span(slot.view(layout.view())));
     let mut image = json::Owned::empty_object();
-    let Some(request) = CameraRequest::capture(unsafe { PlanRef::from_raw(camera) }) else {
-        return false;
-    };
     if !unsafe { encode_camera(image.edit(), request, w, h) } {
         return false;
     }
-    let Some(slot) = SheetItem::find(PlanRef::from_raw(layout), o) else {
-        return false;
-    };
-    let store = PlanRef::from_raw(plan()).field(c"layoutImages");
-    let mut layout = PlanEdit::from_raw(layout);
+    let store = unsafe { PlanRef::from_raw(plan()) }.field(c"layoutImages");
     let Some(name) = slot.embed(layout.reborrow(), store, image.view(), false) else {
         return false;
     };
@@ -3189,40 +3234,23 @@ unsafe fn static_picture(layout: *mut Json, o: *mut Json, camera: *mut Json) -> 
 }
 
 /// # Safety
-/// As for `sheet_view`.
-unsafe fn send_elevation(
-    layout: *mut Json,
-    s: *mut Json,
-    source: *mut Json,
-    side: &CStr,
-    scale: Option<usize>,
-) -> *mut Json {
-    let side = if source.is_null() {
-        key(side)
-    } else {
-        null_mut()
-    };
-    let o = sheet_view(layout, s, LY_ELEVATION, source, side);
-    if o.is_null() {
-        return null_mut();
-    }
-    let mut item = PlanEdit::from_raw(o);
-    if let Some(scale) = scale {
-        item.set_text(c"scale", SCALES[scale].0);
+/// Measure a disconnected sheet under the current editor's plot settings.
+unsafe fn size_elevation(mut item: PlanEdit<'_>, camera: PlanRef<'_>, scale: Option<usize>) {
+    if let Some(&(name, _)) = scale.and_then(|i| SCALES.get(i)) {
+        item.set_text(c"scale", name);
     }
     let dim = span(item.view());
     let factor = 1.0 / divisor_of(item.view());
     let mut size = dim;
-    if source.is_null() {
-        let drawn = unsafe { sheet_view_extent(PlanRef::from_raw(o)) };
+    if camera.is_null() {
+        let drawn = unsafe { sheet_view_extent(item.view()) };
         if drawn.valid {
             size = add(mul(extent(drawn), factor), v(0.6, 0.6));
         }
     } else {
-        let camera = PlanRef::from_raw(source);
-        let h = clamp(camera.number(c"fov", 240.0), 24.0, 100000.0);
-        let t = camera_xz(source, key(c"target"));
-        let forward = sub(t, camera_xz(source, key(c"position")));
+        let h = clamp(camera.number(c"fov", 240.0), 24., 100000.);
+        let t = camera_plan_point(camera, c"target");
+        let forward = sub(t, camera_plan_point(camera, c"position"));
         if length(forward) > EPSILON {
             item.set_number(c"cx", dot(perp(unit(forward)), t));
             item.set_number(c"cy", camera.field(c"target").num(c"y"));
@@ -3230,61 +3258,111 @@ unsafe fn send_elevation(
         size = mul(v(h * 1.6, h), factor);
     }
     let size = v(fmin(dim.x, size.x), fmin(dim.y, size.y));
-    shrink_item(&mut PlanEdit::from_raw(o), size);
-    o
+    shrink_item(&mut item, size);
 }
 
 /// # Safety
-/// As for `sheet_view`.
+/// Read the current scene and render only on the editor thread. The
+/// layout and source must stay independent of the live rendering state.
 unsafe fn send_3d(
-    layout: *mut Json,
-    s: *mut Json,
-    mut source: *mut Json,
+    mut layout: PlanEdit<'_>,
+    page: SheetDestination,
+    source: PlanRef<'_>,
     options: PlanRef<'_>,
-) -> *mut Json {
-    let mut automatic = OwnedTree(null_mut());
-    if source.is_null() && one_of(options, c"view", &[c"front", c"rear"]) {
+) -> Option<SheetItem> {
+    let automatic = if source.is_null() && one_of(options, c"view", &[c"front", c"rear"]) {
         let rear = options.is(c"view", c"rear");
-        automatic = overview_pose(
+        let bounds = unsafe {
             drawing_extent(
                 PlanRef::from_raw(scene_library().data),
                 PlanRef::from_raw(plan()),
                 None,
-            ),
-            rear,
-        );
-        automatic.edit().set_text(c"name", perspective_title(rear));
-        source = automatic.raw();
-    }
-    let o = sheet_view(layout, s, LY_3D, source, null_mut());
-    if o.is_null() {
-        return null_mut();
-    }
-    let mut item = PlanEdit::from_raw(o);
+            )
+        };
+        let mut pose = overview_pose(bounds, rear);
+        pose.edit().set_text(c"name", perspective_title(rear));
+        Some(pose)
+    } else {
+        None
+    };
+    let camera = automatic.as_ref().map_or(source, json::Owned::view);
+    let slot = unsafe { add_sheet_view(layout.reborrow(), page, LY_3D, camera, c"front")? };
+    let mut item = slot.edit(layout.reborrow());
     let dim = span(item.view());
-    let factor = fmin(1.0, fmax(4.0 / fmax(dim.x, 0.05), 0.55));
+    let factor = fmin(1., fmax(4. / fmax(dim.x, 0.05), 0.55));
     shrink_item(&mut item, mul(dim, factor));
     if options.is(c"style", c"picture") {
-        let camera = if source.is_null() {
-            get(o, key(c"pose"))
+        let source = if camera.is_null() {
+            item.view().field(c"pose")
         } else {
-            source
+            camera
         };
-        if !static_picture(layout, o, camera) {
-            remove_last_item(layout, s);
-            return null_mut();
+        let request = CameraRequest::capture(source);
+        if !request
+            .is_some_and(|request| unsafe { static_picture(layout.reborrow(), slot, request) })
+        {
+            SheetItem::rows_edit(layout, slot.page).remove(slot.index);
+            return None;
         }
     } else if options.is(c"style", c"lines") {
         item.set_text(c"style", c"lines");
     } else if options.is(c"style", c"always") {
         item.set_flag(c"always", true);
     }
-    o
+    Some(slot)
 }
 
-/* Send creates a drawing on the chosen page. A fixed camera picture is
-embedded once. A live camera keeps a compact link with a fallback pose. */
+/// # Safety
+/// The detached draft belongs to this editor-thread operation. Source
+/// and options must not overlap live fields changed by view rendering.
+pub(crate) unsafe fn place_sheet_view(
+    mut layout: PlanEdit<'_>,
+    page: SheetDestination,
+    cmd: i32,
+    source: PlanRef<'_>,
+    options: PlanRef<'_>,
+) -> Option<SheetItem> {
+    let scale = if options.has(c"scale") {
+        chosen_scale(options)
+    } else {
+        None
+    };
+    match cmd {
+        LY_PLAN if !source.is_null() => {
+            let slot = SheetItem::append(layout.reborrow(), page.page, c"plan", None)?;
+            unsafe {
+                floor_view(
+                    slot.edit(layout),
+                    page.frame,
+                    source,
+                    options.text(c"layerSetId"),
+                    scale,
+                )
+            };
+            Some(slot)
+        }
+        LY_ELEVATION => {
+            let slot = unsafe {
+                add_sheet_view(
+                    layout.reborrow(),
+                    page,
+                    LY_ELEVATION,
+                    source,
+                    options.text(c"view"),
+                )?
+            };
+            unsafe { size_elevation(slot.edit(layout), source, scale) };
+            Some(slot)
+        }
+        LY_3D => unsafe { send_3d(layout, page, source, options) },
+        _ => None,
+    }
+}
 
+/// # Safety
+/// Use on the editor thread with an exclusively owned draft and its
+/// page or master. Source and options are independent readable trees.
+/// The returned item is owned by the layout.
 #[no_mangle]
 pub unsafe extern "C" fn send_sheet_view(
     layout: *mut Json,
@@ -3293,28 +3371,23 @@ pub unsafe extern "C" fn send_sheet_view(
     source: *mut Json,
     options: *mut Json,
 ) -> *mut Json {
-    let options = PlanRef::from_raw(options);
-    let scale = if options.field(c"scale").is_null() {
-        None
-    } else {
-        chosen_scale(options)
+    let mut layout = unsafe { PlanEdit::from_raw(layout) };
+    let Some(page) = SheetDestination::from_sheet(layout.view(), unsafe { PlanRef::from_raw(s) })
+    else {
+        return null_mut();
     };
-    match cmd {
-        LY_PLAN => {
-            if source.is_null() {
-                return null_mut();
-            }
-            let o = create_item(layout, s, c"plan");
-            if !o.is_null() {
-                let set = options.text(c"layerSetId");
-                floor_view(layout, s, o, PlanRef::from_raw(source), set, scale);
-            }
-            o
-        }
-        LY_ELEVATION => send_elevation(layout, s, source, options.text(c"view"), scale),
-        LY_3D => send_3d(layout, s, source, options),
-        _ => null_mut(),
-    }
+    let Some(slot) = (unsafe {
+        place_sheet_view(
+            layout.reborrow(),
+            page,
+            cmd,
+            PlanRef::from_raw(source),
+            PlanRef::from_raw(options),
+        )
+    }) else {
+        return null_mut();
+    };
+    slot.edit(layout).as_mut_ptr()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3357,46 +3430,40 @@ fn level_plan(p: PlanRef<'_>, level: &CStr) -> LevelPlan {
     }
 }
 
-/// # Safety
-/// The layout must be live or null.
-unsafe fn room_for_sheet(layout: *mut Json) -> bool {
-    PlanRef::from_raw(layout).field(c"sheets").count() < MAX_SHEETS
+fn named_page(layout: &mut PlanEdit<'_>, label: &CStr) -> Option<SheetDestination> {
+    if layout.view().field(c"sheets").count() >= MAX_SHEETS {
+        return None;
+    }
+    let page = append_page(layout, label)?;
+    SheetDestination::at(layout.view(), page)
 }
 
 /// # Safety
-/// The layout must be live with no views in use. The level is outside it.
+/// The drawing and selected floor must remain live on the editor thread.
+/// The draft being filled is independent of that drawing.
 unsafe fn default_plan_page(
-    layout: *mut Json,
+    mut layout: PlanEdit<'_>,
     level: PlanRef<'_>,
     name: Option<&CStr>,
     layer: &CStr,
 ) -> bool {
-    if !room_for_sheet(layout) {
+    let Some(dest) = named_page(&mut layout, c"Sheet") else {
         return false;
-    }
-    let s = new_sheet(layout, false);
-    let o = create_item(layout, s, c"plan");
-    if o.is_null() {
+    };
+    let Some(slot) = SheetItem::append(layout.reborrow(), dest.page, c"plan", None) else {
         return false;
+    };
+    let mut item = slot.edit(layout.reborrow());
+    unsafe { floor_view(item.reborrow(), dest.frame, level, layer, None) };
+    if let Some(title) = name {
+        item.set_text(c"title", title);
     }
-    floor_view(layout, s, o, level, layer, None);
-    if let Some(name) = name {
-        PlanEdit::from_raw(o).set_text(c"title", name);
-    }
-    let title = PlanRef::from_raw(o).text(c"title").to_owned();
-    PlanEdit::from_raw(s).set_text(c"name", &title);
+    let title = item.view().text(c"title").to_owned();
+    layout
+        .field(c"sheets")
+        .at(dest.page)
+        .set_text(c"name", &title);
     true
-}
-
-/// # Safety
-/// The layout must be live with no views in use.
-unsafe fn default_elevations(layout: *mut Json) -> bool {
-    if !room_for_sheet(layout) {
-        return false;
-    }
-    let s = new_sheet(layout, false);
-    PlanEdit::from_raw(s).set_text(c"name", c"Exterior Elevations");
-    sheet_elevations(layout, s, -1)
 }
 
 /// Center one of four elevations in its quarter of the page, resting on the
@@ -3414,60 +3481,85 @@ fn elevation_place(area: Bounds, size: V, drawn: Bounds, scale: f64, index: usiz
     (add(area.lo, offset), ext)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn sheet_elevations(
-    layout: *mut Json,
-    s: *mut Json,
-    scale_index0: i32,
+/// # Safety
+/// Each plot uses the current editor's scene. The page belongs to this
+/// private draft, separate from the live drawing.
+pub(crate) unsafe fn place_elevations(
+    mut layout: PlanEdit<'_>,
+    page: SheetDestination,
+    scale: Option<usize>,
 ) -> bool {
-    let items = sheet_items(layout, s);
-    let before = count(items);
-    // A negative index fits each drawing to the page.
-    let scale = usize::try_from(scale_index0).ok();
-    if s.is_null()
-        || items.is_null()
-        || before > MAX_ITEMS - 4
-        || scale.is_some_and(|i| i >= SCALES.len())
-    {
+    let items = SheetItem::rows(layout.view(), page.page);
+    let before = items.count();
+    if items.kind() != ARRAY || before > MAX_ITEMS - 4 || scale.is_some_and(|i| i >= SCALES.len()) {
         return false;
     }
-    let area = content_area(layout, s);
-    let size = mul(sub(extent(area), v(0.5, 1.3)), 0.5);
+    let size = mul(sub(extent(page.area), v(0.5, 1.3)), 0.5);
     let mut views = Vec::with_capacity(4);
-    let mut most = v(0.0, 0.0);
+    let mut most = v(0., 0.);
     for side in [c"front", c"back", c"left", c"right"] {
-        let o = sheet_view(layout, s, LY_ELEVATION, null_mut(), key(side));
-        let drawn = unsafe { sheet_view_extent(PlanRef::from_raw(o)) };
+        let Some(slot) = (unsafe {
+            add_sheet_view(
+                layout.reborrow(),
+                page,
+                LY_ELEVATION,
+                PlanRef::empty(),
+                side,
+            )
+        }) else {
+            break;
+        };
+        let drawn = unsafe { sheet_view_extent(slot.view(layout.view())) };
         if !drawn.valid {
-            while count(items) > before {
-                remove_at(items, count(items) - 1);
-            }
-            return false;
+            break;
         }
         let ext = extent(drawn);
         most = v(fmax(most.x, ext.x), fmax(most.y, ext.y));
-        views.push((o, drawn));
+        views.push((slot, drawn));
     }
-    let half = v(most.x * 0.5, most.y * 0.5);
+    if views.len() != 4 {
+        let mut rows = SheetItem::rows_edit(layout, page.page);
+        for i in (before..rows.view().count()).rev() {
+            rows.remove(i);
+        }
+        return false;
+    }
+    let half = mul(most, 0.5);
     let metric = metric_plan();
-    for (i, (o, drawn)) in views.into_iter().enumerate() {
+    for (i, (slot, drawn)) in views.into_iter().enumerate() {
         let center = middle(drawn);
         let shared = Bounds {
             lo: sub(center, half),
             hi: add(center, half),
             valid: true,
         };
-        let mut item = PlanEdit::from_raw(o);
+        let mut item = slot.edit(layout.reborrow());
         fit_elevation(&mut item, shared, size, metric);
-        if let Some(scale) = scale {
-            item.set_text(c"scale", SCALES[scale].0);
+        if let Some(index) = scale {
+            item.set_text(c"scale", SCALES[index].0);
         }
-        let scale = divisor_of(item.view());
-        let (pos, ext) = elevation_place(area, size, drawn, scale, i);
+        let (pos, ext) = elevation_place(page.area, size, drawn, divisor_of(item.view()), i);
         item.set_xy(pos);
         set_span(&mut item, ext);
     }
     true
+}
+
+/// # Safety
+/// This editor-thread call borrows the draft exclusively. The sheet must
+/// belong to it or be the separate master template.
+#[no_mangle]
+pub unsafe extern "C" fn sheet_elevations(
+    layout: *mut Json,
+    s: *mut Json,
+    scale_index0: i32,
+) -> bool {
+    let layout = unsafe { PlanEdit::from_raw(layout) };
+    let Some(page) = SheetDestination::from_sheet(layout.view(), unsafe { PlanRef::from_raw(s) })
+    else {
+        return false;
+    };
+    unsafe { place_elevations(layout, page, usize::try_from(scale_index0).ok()) }
 }
 
 fn perspective_title(rear: bool) -> &'static CStr {
@@ -3479,11 +3571,11 @@ fn perspective_title(rear: bool) -> &'static CStr {
 }
 
 /// A camera that shows the whole plan from the front or rear.
-fn overview_pose(b: Bounds, rear: bool) -> OwnedTree {
+fn overview_pose(b: Bounds, rear: bool) -> json::Owned {
     let center = middle(b);
     let d = fmax(300.0, dist(b.lo, b.hi) * 1.1);
     let offset = mul(v(-0.5, 0.86), if rear { -d } else { d });
-    let mut pose = OwnedTree::new(OBJECT);
+    let mut pose = json::Owned::empty_object();
     let mut camera = pose.edit();
     camera.set_text(c"kind", c"perspective");
     camera.set_text(c"view", c"overview");
@@ -3525,65 +3617,61 @@ fn picture_cells(area: Bounds, n: usize) -> (Vec<V>, V) {
 }
 
 /// # Safety
-/// The layout must be live with no views in use.
-unsafe fn default_3d(layout: *mut Json) -> bool {
-    if !room_for_sheet(layout) {
+/// Render using the editor thread's current drawing and library. The
+/// sheet session and saved cameras must not share editable nodes.
+unsafe fn default_3d(mut layout: PlanEdit<'_>, drawing: PlanRef<'_>, library: PlanRef<'_>) -> bool {
+    let Some(dest) = named_page(&mut layout, c"3D Views") else {
         return false;
-    }
-    let s = new_sheet(layout, false);
-    PlanEdit::from_raw(s).set_text(c"name", c"3D Views");
-    let cameras = get(plan(), key(c"cameras"));
-    let saved: Vec<*mut Json> = (0..count(cameras))
-        .map(|i| at(cameras, i))
-        .filter(|&camera| PlanRef::from_raw(camera).is(c"kind", c"perspective"))
+    };
+    let saved: Vec<_> = drawing
+        .field(c"cameras")
+        .children()
+        .filter(|cam| cam.is(c"kind", c"perspective"))
         .take(4)
         .collect();
     let n = if saved.is_empty() { 2 } else { saved.len() };
-    let (corners, cell) = picture_cells(content_area(layout, s), n);
+    let (corners, cell) = picture_cells(dest.area, n);
     for (i, pos) in corners.into_iter().enumerate() {
-        let o = if let Some(&camera) = saved.get(i) {
-            sheet_view(layout, s, LY_3D, camera, null_mut())
+        let rear = i == 1;
+        let pose;
+        let camera = if let Some(&cam) = saved.get(i) {
+            cam
         } else {
-            let rear = i == 1;
-            let pose = overview_pose(
-                drawing_extent(
-                    PlanRef::from_raw(scene_library().data),
-                    PlanRef::from_raw(plan()),
-                    None,
-                ),
-                rear,
-            );
-            let o = sheet_view(layout, s, LY_3D, pose.raw(), null_mut());
-            PlanEdit::from_raw(o).set_text(c"title", perspective_title(rear));
-            o
+            pose = overview_pose(drawing_extent(library, drawing, None), rear);
+            pose.view()
         };
-        let mut item = PlanEdit::from_raw(o);
+        let Some(slot) =
+            (unsafe { add_sheet_view(layout.reborrow(), dest, LY_3D, camera, c"front") })
+        else {
+            return false;
+        };
+        let mut item = slot.edit(layout.reborrow());
+        if saved.is_empty() {
+            item.set_text(c"title", perspective_title(rear));
+        }
         item.set_xy(pos);
         set_span(&mut item, cell);
     }
     true
 }
 
-/// # Safety
-/// The plan must be live.
-unsafe fn has_electrical(p: *mut Json, level: &CStr) -> bool {
-    let objects = get(p, key(c"objects"));
-    (0..count(objects)).map(|i| at(objects, i)).any(|o| {
-        if !PlanRef::from_raw(o).is(c"levelId", level) {
-            return false;
-        }
-        let kind = PlanRef::from_raw(definition(scene_library(), o));
-        let category = kind.text(c"category").to_bytes();
-        starts_with_ignoring_case(category, b"Electrical")
-            || starts_with_ignoring_case(category, b"Lighting")
-    })
+fn has_electrical(drawing: PlanRef<'_>, library: PlanRef<'_>, level: &CStr) -> bool {
+    drawing
+        .field(c"objects")
+        .children()
+        .filter(|o| o.is(c"levelId", level))
+        .any(|o| {
+            let category = catalog_definition(library, o).text(c"category").to_bytes();
+            starts_with_ignoring_case(category, b"Electrical")
+                || starts_with_ignoring_case(category, b"Lighting")
+        })
 }
 
 /// # Safety
 /// The layout must be detached from the plan, with no views in use.
-unsafe fn build_pages(layout: *mut Json) -> bool {
-    let p = plan();
-    let drawing = PlanRef::from_raw(p);
+unsafe fn build_pages(mut layout: PlanEdit<'_>) -> bool {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
     let levels: Vec<_> = drawing.field(c"levels").children().collect();
     let plans: Vec<_> = levels.iter().map(|l| level_plan(drawing, l.id())).collect();
     let of_kind = |kind: LevelPlan| {
@@ -3595,22 +3683,27 @@ unsafe fn build_pages(layout: *mut Json) -> bool {
     let has_walls = drawing.field(c"walls").count() != 0;
 
     for level in of_kind(LevelPlan::Floor) {
-        if !default_plan_page(layout, level, None, c"floor-plan") {
+        if !unsafe { default_plan_page(layout.reborrow(), level, None, c"floor-plan") } {
             return false;
         }
     }
     if !has_walls && !plans.contains(&LevelPlan::Floor) {
-        let level = PlanRef::from_raw(floor_data());
-        if !default_plan_page(layout, level, None, c"floor-plan") {
+        let level = drawing.field(c"levels").at(app().level.get());
+        if !unsafe { default_plan_page(layout.reborrow(), level, None, c"floor-plan") } {
             return false;
         }
     }
-    if has_walls && !default_elevations(layout) {
-        return false;
+    if has_walls {
+        let Some(dest) = named_page(&mut layout, c"Exterior Elevations") else {
+            return false;
+        };
+        if !unsafe { place_elevations(layout.reborrow(), dest, None) } {
+            return false;
+        }
     }
     for level in of_kind(LevelPlan::Foundation) {
         let name = Some(c"Foundation Plan");
-        if !default_plan_page(layout, level, name, c"foundation-plan") {
+        if !unsafe { default_plan_page(layout.reborrow(), level, name, c"foundation-plan") } {
             return false;
         }
     }
@@ -3620,29 +3713,37 @@ unsafe fn build_pages(layout: *mut Json) -> bool {
         .rev()
         .find(|level| roofs.children().any(|r| r.is(c"levelId", level.id())));
     if let Some(&level) = top {
-        if !default_plan_page(layout, level, Some(c"Roof Plan"), c"roof-plan") {
+        if !unsafe { default_plan_page(layout.reborrow(), level, Some(c"Roof Plan"), c"roof-plan") }
+        {
             return false;
         }
     }
     for &level in &levels {
-        if has_electrical(p, level.id()) {
+        if has_electrical(drawing, library, level.id()) {
             let title = join_text(&[cut(level.text(c"name"), 460), b" Electrical Plan"]);
-            if !default_plan_page(layout, level, Some(&title), c"electrical-plan") {
+            if !unsafe {
+                default_plan_page(layout.reborrow(), level, Some(&title), c"electrical-plan")
+            } {
                 return false;
             }
         }
     }
-    default_3d(layout) && default_schedules(layout, p)
+    unsafe {
+        default_3d(layout.reborrow(), drawing, library)
+            && default_schedules(layout, drawing, library)
+    }
 }
 
 /// # Safety
-/// As for `build_pages`.
-unsafe fn default_schedules(layout: *mut Json, p: *mut Json) -> bool {
+/// Consult the editor's schedule cache only on its owning thread, while
+/// drawing and library remain live. Each data call returns a new tree.
+unsafe fn default_schedules(
+    mut layout: PlanEdit<'_>,
+    drawing: PlanRef<'_>,
+    library: PlanRef<'_>,
+) -> bool {
     let mut page = -1;
-    for schedule in PlanRef::from_raw(scene_library().data)
-        .field(c"schedules")
-        .children()
-    {
+    for schedule in library.field(c"schedules").children() {
         let id = schedule.id();
         if matches!(
             id.to_bytes(),
@@ -3652,40 +3753,60 @@ unsafe fn default_schedules(layout: *mut Json, p: *mut Json) -> bool {
         }
         let finishes = id == c"room-finish-schedule";
         if !finishes {
-            let rows = OwnedTree::from_raw(schedule_data(p, key(id), null_mut()));
-            if rows.view().count() == 0 {
+            let rows = unsafe {
+                json::Owned::take_root(schedule_data(
+                    drawing.as_ptr().cast_mut(),
+                    key(id),
+                    null_mut(),
+                ))
+            };
+            if rows.as_ref().is_none_or(|v| v.view().count() == 0) {
                 continue;
             }
         }
-        if !add_sheet_schedule(PlanEdit::from_raw(layout), page, id, !finishes) {
+        if !unsafe { add_sheet_schedule(layout.reborrow(), page, id, !finishes) } {
             return false;
         }
-        let sheets = get(layout, key(c"sheets"));
-        page = count(sheets) - 1;
-        PlanEdit::from_raw(at(sheets, page)).set_text(c"name", c"Schedules");
+        let mut sheets = layout.field(c"sheets");
+        page = sheets.view().count() - 1;
+        sheets.at(page).set_text(c"name", c"Schedules");
     }
     true
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn default_pages(layout: *mut Json, replace: bool) -> bool {
-    // Build a copy, so a failure leaves the original pages alone.
-    let mut draft = OwnedTree::copy(layout);
+/// # Safety
+/// This is a detached layout under the editor's drawing and schedule
+/// context. Publish only the completed pages and retain the old draft
+/// unchanged on failure.
+pub(crate) unsafe fn populate_sheets(mut layout: PlanEdit<'_>, replace: bool) -> bool {
+    let Some(mut draft) = layout.view().duplicate() else {
+        return false;
+    };
     if replace {
-        put_tree(&mut draft.edit(), c"sheets", OwnedTree::new(ARRAY));
-        put_tree(&mut draft.edit(), c"revisions", OwnedTree::new(ARRAY));
+        draft.edit().replace(c"sheets", json::Owned::empty_array());
+        draft
+            .edit()
+            .replace(c"revisions", json::Owned::empty_array());
     }
-    if !build_pages(draft.raw()) {
+    if !unsafe { build_pages(draft.edit()) } {
         return false;
     }
-    let sheets = OwnedTree::copy(get(draft.raw(), key(c"sheets")));
-    let mut target = PlanEdit::from_raw(layout);
-    put_tree(&mut target, c"sheets", sheets);
+    let Some(sheets) = draft.view().field(c"sheets").duplicate() else {
+        return false;
+    };
+    layout.replace(c"sheets", sheets);
     if replace {
-        put_tree(&mut target, c"revisions", OwnedTree::new(ARRAY));
+        layout.replace(c"revisions", json::Owned::empty_array());
     }
-    target.set_flag(c"_printLayers", true);
+    layout.set_flag(c"_printLayers", true);
     true
+}
+
+/// # Safety
+/// The editor thread lends an exclusive layout draft for this call.
+#[no_mangle]
+pub unsafe extern "C" fn default_pages(layout: *mut Json, replace: bool) -> bool {
+    unsafe { populate_sheets(PlanEdit::from_raw(layout), replace) }
 }
 
 /// Hide roofs in service plans which do not mention them.
@@ -3728,15 +3849,8 @@ fn print_layers(drawing: &mut PlanEdit<'_>, library: PlanRef<'_>) {
 mod tests {
     use super::*;
 
-    fn tree(source: &str) -> OwnedTree {
-        // SAFETY: the source is a live slice, and parse returns a new tree.
-        let tree = unsafe { OwnedTree::from_raw(parse(key_bytes(source), source.len())) };
-        assert!(!tree.view().is_null(), "{source}");
-        tree
-    }
-
-    fn key_bytes(source: &str) -> *mut i8 {
-        source.as_ptr().cast_mut().cast()
+    fn tree(source: &str) -> json::Owned {
+        json::Owned::from_bytes(source.as_bytes()).unwrap()
     }
 
     fn near(a: V, b: V) {
@@ -3749,6 +3863,37 @@ mod tests {
             hi: v(x + w, y + h),
             valid: true,
         }
+    }
+
+    #[test]
+    fn drawing_destinations_reject_unrelated_sheets_and_missing_arrays() {
+        let mut layout =
+            tree(r#"{"master":[],"sheets":[{"id":"a","items":[]},{"id":"b","items":"bad"}]}"#);
+        let foreign = layout.view().field(c"sheets").at(0).duplicate().unwrap();
+        assert!(SheetDestination::from_sheet(layout.view(), foreign.view()).is_none());
+        assert!(SheetDestination::at(layout.view(), -1).is_none());
+        assert!(SheetDestination::at(layout.view(), 2).is_none());
+        let original = layout.view().duplicate().unwrap();
+        for page in [-2, 1, 2, i32::MAX] {
+            assert!(SheetItem::append(layout.edit(), page, c"plan", None).is_none());
+        }
+        assert!(layout.view().same_value(original.view()));
+    }
+
+    #[test]
+    fn checked_view_positions_survive_item_array_growth_and_refuse_overflow() {
+        let mut layout = tree(r#"{"sheets":[{"id":"s","items":[]}]}"#);
+        let first = SheetItem::append(layout.edit(), 0, c"view3d", None).unwrap();
+        let id = first.view(layout.view()).id().to_owned();
+        let mut rows = SheetItem::rows_edit(layout.edit(), 0);
+        for _ in 1..MAX_ITEMS {
+            assert!(rows.append_owned(json::Owned::empty_object()));
+        }
+        assert!(SheetItem::append(layout.edit(), 0, c"plan", None).is_none());
+        let mut row = first.edit(layout.edit());
+        row.set_text(c"title", c"Current");
+        assert_eq!(row.view().id(), id.as_c_str());
+        assert_eq!(first.view(layout.view()).text(c"title"), c"Current");
     }
 
     #[test]
@@ -4020,7 +4165,7 @@ mod tests {
         let mut layout = tree(
             r#"{"sheets":[{"id":"original","number":"A-1","name":"Site","description":"North","customNumber":true,"paper":"a3","orientation":"portrait","items":[{"id":"source","text":"gate"}]}]}"#,
         );
-        let capture = |layout: &OwnedTree, copy| {
+        let capture = |layout: &json::Owned, copy| {
             PageSeed::capture(layout.view(), layout.view().field(c"sheets").at(0), copy).unwrap()
         };
         let duplicate = capture(&layout, true);
@@ -4045,7 +4190,7 @@ mod tests {
     fn sheets_move_and_renumber() {
         let mut order =
             tree(r#"{"sheets":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"},{"id":"e"}]}"#);
-        let ids = |order: &OwnedTree| {
+        let ids = |order: &json::Owned| {
             order
                 .view()
                 .field(c"sheets")
@@ -4066,7 +4211,7 @@ mod tests {
                 "revisions":[{"sheetId":"a"},{"sheetId":"b"},{}]}"#,
         );
         // SAFETY: the layout is owned here, and no view is in use.
-        assert!(unsafe { exchange_sheet(layout.raw(), 2, 0) });
+        assert!(unsafe { exchange_sheet(layout.as_mut_ptr(), 2, 0) });
         assert!(layout.view().field(c"sheets").at(0).is(c"number", c"S-1"));
         assert!(remove_sheet(&mut layout.edit(), 1) && !remove_sheet(&mut layout.edit(), 2));
         let sheets = layout.view().field(c"sheets");
@@ -4200,7 +4345,7 @@ mod tests {
                 "walls":[{"levelId":"f","kind":"foundation"},{"levelId":"2"}],
                 "slabs":[{"levelId":"1"}]}"#,
         );
-        let ids = |plan: &OwnedTree| -> Vec<CString> {
+        let ids = |plan: &json::Owned| -> Vec<CString> {
             let levels = printed_levels(plan.view());
             levels.iter().map(|l| l.id().to_owned()).collect()
         };
