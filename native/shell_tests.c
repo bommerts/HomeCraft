@@ -791,6 +791,17 @@ static void layout_commands(const wchar_t *dir) {
     CHECK(file && fread(header, 1, 5, file) == 5 && !strcmp(header, "%PDF-"));
     CHECK(fseek(file, 0, SEEK_END) == 0 && ftell(file) > 1000 && !fclose(file));
     CHECK(DeleteFileW(pdf));
+    file = _wfopen(pdf, L"wb");
+    CHECK(file && fwrite("saved", 1, 5, file) == 5 && !fclose(file));
+    expect_file(true, L"pdf", pdf);
+    dialog_test = output_selection;
+    before_file_answer = edit_during_file_selection;
+    command(PDF_FILE);
+    check_ui_idle();
+    CHECK(is(plan(), "fileEdit", "new history step"));
+    file = _wfopen(pdf, L"rb");
+    CHECK(file && fread(header, 1, 5, file) == 5 && !memcmp(header, "saved", 5));
+    CHECK(fgetc(file) == EOF && !fclose(file) && DeleteFileW(pdf));
     key_event(canvas, 'W', true, false, false);
     CHECK(!workspace_find(SHEETS) && app.view == PLAN_VIEW);
     expect_prompt(L"Open Architect", L"Save changes", IDNO);

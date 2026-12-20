@@ -1783,13 +1783,12 @@ fn valid_order(layout: PlanRef<'_>, order: &[i32]) -> bool {
 /// The editor thread keeps the layout and project live for the recording.
 /// The binary CRT stream is borrowed for this export and stays open.
 pub(crate) unsafe fn pdf_pages(
-    file: *mut c_void,
-    layout: *mut Json,
+    out: &NativeOutput,
+    layout: PlanRef<'_>,
     order: &[i32],
     style: SheetStyle,
 ) -> bool {
-    // SAFETY: the validation borrow ends before any drawing callback.
-    if file.is_null() || !valid_order(unsafe { PlanRef::from_raw(layout) }, order) {
+    if !on_editor_thread() || !valid_order(layout, order) {
         return false;
     }
     let _busy = EditorGuard::enter();
@@ -1798,66 +1797,60 @@ pub(crate) unsafe fn pdf_pages(
     let Some(factory) = (unsafe { imaging_factory() }) else {
         return false;
     };
-    let write = |out: &NativeOutput| {
-        let n = order.len() as i32;
-        let mut doc = Pdf {
-            file: out,
-            offsets: vec![0; OBJECT_LIMIT as usize + 1],
-            n: 0,
-            font: 3 + n,
-            info: 7 + n,
-            factory: &factory,
-            images: Vec::new(),
-            style,
-        };
-        out.bytes(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n");
-        if !doc.object(1) {
-            return false;
-        }
-        out.bytes(b"<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-        if !doc.object(2) {
-            return false;
-        }
-        out.print(format_args!("<< /Type /Pages /Count {n} /Kids ["));
-        for i in 0..n {
-            out.print(format_args!("{} 0 R ", i + 3));
-        }
-        out.bytes(b"] >>\nendobj\n");
-        doc.n = doc.info;
-        for (index, &page) in order.iter().enumerate() {
-            // SAFETY: resolve the page afresh after any earlier callbacks.
-            // Keep plan borrows out of composition, which may render previews.
-            let sheet = unsafe { at(get(layout, c"sheets".as_ptr().cast_mut()), page) };
-            if sheet.is_null() {
-                return false;
-            }
-            let frame = unsafe { sheet_frame(layout, sheet) };
-            let (w, h) = (round(frame.w * 102.) as i32, round(frame.h * 102.) as i32);
-            if w <= 0 || h <= 0 {
-                return false;
-            }
-            let area = tagRECT {
-                left: 0,
-                top: 0,
-                right: w,
-                bottom: h,
-            };
-            // SAFETY: the drawing remains live under the editor guard.
-            let Some(emf) = (unsafe { SheetMetafile::record(layout, sheet, area) }) else {
-                return false;
-            };
-            let Some(mut out_page) = PdfPage::new(&mut doc, &emf, w, h) else {
-                return false;
-            };
-            if !out_page.write(&emf, index as i32, frame) {
-                return false;
-            }
-        }
-        // SAFETY: no page recording is active while reading the title.
-        doc.finish(unsafe { PlanRef::from_raw(layout) }.field(c"titleBlock"))
+
+    let n = order.len() as i32;
+    let mut doc = Pdf {
+        file: out,
+        offsets: vec![0; OBJECT_LIMIT as usize + 1],
+        n: 0,
+        font: 3 + n,
+        info: 7 + n,
+        factory: &factory,
+        images: Vec::new(),
+        style,
     };
-    // SAFETY: the caller supplies an exclusively borrowed binary stream.
-    unsafe { NativeOutput::with(file, write) }.unwrap_or(false)
+    out.bytes(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n");
+    if !doc.object(1) {
+        return false;
+    }
+    out.bytes(b"<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    if !doc.object(2) {
+        return false;
+    }
+    out.print(format_args!("<< /Type /Pages /Count {n} /Kids ["));
+    for i in 0..n {
+        out.print(format_args!("{} 0 R ", i + 3));
+    }
+    out.bytes(b"] >>\nendobj\n");
+    doc.n = doc.info;
+    for (index, &page) in order.iter().enumerate() {
+        let sheet = layout.field(c"sheets").at(page);
+        if sheet.is_null() {
+            return false;
+        }
+        let frame = frame_of(layout, sheet);
+        let (w, h) = (round(frame.w * 102.) as i32, round(frame.h * 102.) as i32);
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        let area = tagRECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        // SAFETY: the drawing remains live under the editor guard.
+        let Some(emf) = (unsafe { SheetMetafile::record(layout, sheet, area) }) else {
+            return false;
+        };
+        let Some(mut out_page) = PdfPage::new(&mut doc, &emf, w, h) else {
+            return false;
+        };
+        if !out_page.write(&emf, index as i32, frame) {
+            return false;
+        }
+    }
+    doc.finish(layout.field(c"titleBlock")) && out.ok()
 }
 
 /// # Safety
@@ -1893,8 +1886,18 @@ pub unsafe extern "C" fn write_styled_pdf(
         // SAFETY: at most 128 initialized indices. Copy before callbacks.
         unsafe { std::slice::from_raw_parts(order, n as usize) }.to_vec()
     };
-    // SAFETY: the stream and drawing remain borrowed for this export.
-    unsafe { pdf_pages(f, layout, &indices, style) }
+    // Validate before copying. A renderer cannot invalidate the host's
+    // layout or any indices through a nested window callback.
+    let layout = unsafe { PlanRef::from_raw(layout) };
+    if f.is_null() || !valid_order(layout, &indices) {
+        return false;
+    }
+    let Some(private) = layout.duplicate() else {
+        return false;
+    };
+    // SAFETY: the exclusive stream and private pages outlive the export.
+    unsafe { NativeOutput::with(f, |out| pdf_pages(out, private.view(), &indices, style)) }
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

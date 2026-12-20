@@ -2175,14 +2175,22 @@ impl SheetMetafile {
     /// The editor thread must keep this layout, sheet and the drawing live
     /// during composition. The finished metafile owns all recorded marks.
     pub(crate) unsafe fn record(
-        layout: *mut Json,
-        sheet: *mut Json,
+        layout: PlanRef<'_>,
+        sheet: PlanRef<'_>,
         area: tagRECT,
     ) -> Option<Self> {
         let _busy = EditorGuard::enter();
         let dc = Recording::new()?;
         // SAFETY: the new recording remains open through composition.
-        if !unsafe { draw_page(dc.0.as_ptr(), layout, sheet, area, null_mut()) } {
+        if !unsafe {
+            draw_page(
+                dc.0.as_ptr(),
+                layout.as_ptr().cast_mut(),
+                sheet.as_ptr().cast_mut(),
+                area,
+                null_mut(),
+            )
+        } {
             return None;
         }
         dc.finish()
@@ -2222,31 +2230,68 @@ impl SheetMetafile {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn draw_output(
+/// # Safety
+/// The editor must be on its drawing thread with the current plan and DC
+/// live until composition returns. The layout and page are read only.
+pub(crate) unsafe fn render_sheet(
     dc: *mut c_void,
-    layout: *mut Json,
-    sheet: *mut Json,
+    layout: PlanRef<'_>,
+    sheet: PlanRef<'_>,
     mut area: tagRECT,
     style: SheetStyle,
 ) -> bool {
-    if style.color == PRINT_COLOR && !style.fine {
-        return draw_page(dc, layout, sheet, area, null_mut());
+    if !on_editor_thread() || dc.is_null() || sheet.is_null() {
+        return false;
     }
-    let frame = sheet_frame(layout, sheet);
+    if style.color == PRINT_COLOR && !style.fine {
+        // SAFETY: the legacy renderer reads these two trees and never
+        // retains them. There is no mutable selection on output pages.
+        return unsafe {
+            draw_page(
+                dc,
+                layout.as_ptr().cast_mut(),
+                sheet.as_ptr().cast_mut(),
+                area,
+                null_mut(),
+            )
+        };
+    }
+    let frame = frame_of(layout, sheet);
     let bounds = tagRECT {
         left: 0,
         top: 0,
         right: dots(frame.w),
         bottom: dots(frame.h),
     };
-    let Some(emf) = SheetMetafile::record(layout, sheet, bounds) else {
+    let Some(emf) = (unsafe { SheetMetafile::record(layout, sheet, bounds) }) else {
         return false;
     };
-    let Some(_saved) = SavedDc::save(dc) else {
+    let Some(_saved) = (unsafe { SavedDc::save(dc) }) else {
         return false;
     };
-    emf.header().is_some() && output_records(dc, emf.0.as_ptr(), &mut area, style, None, null_mut())
+    emf.header().is_some()
+        && unsafe { output_records(dc, emf.0.as_ptr(), &mut area, style, None, null_mut()) }
+}
+
+/// # Safety
+/// The drawing, page, layout and DC remain live on the editor thread.
+#[no_mangle]
+pub unsafe extern "C" fn draw_output(
+    dc: *mut c_void,
+    layout: *mut Json,
+    sheet: *mut Json,
+    area: tagRECT,
+    style: SheetStyle,
+) -> bool {
+    unsafe {
+        render_sheet(
+            dc,
+            PlanRef::from_raw(layout),
+            PlanRef::from_raw(sheet),
+            area,
+            style,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -2618,33 +2663,44 @@ fn schedules_only_install_complete_sets_and_retain_following_pages() {
     assert_eq!(layout.view().stamp(0), stamp)
 }
 
+/// # Safety
+/// Run on the editor thread with the current document available for
+/// recording. A drawing without layout pages uses its fitted plan instead.
+pub(crate) unsafe fn drawing_pdf(out: &NativeOutput) -> bool {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let layout = drawing.field(c"layout");
+    let sheets = layout.field(c"sheets");
+    if !sheets.is_null() && sheets.kind() != ARRAY {
+        return false;
+    }
+    let count = sheets.count();
+    if !(0..=128).contains(&count) {
+        return false;
+    }
+    let Some(layout) = (if count > 0 {
+        layout.duplicate()
+    } else {
+        let setup = drawing_sheet_settings(drawing);
+        unsafe { quick_layout(drawing, setup.view(), PrintSelection::Drawing { fit: true }) }
+    }) else {
+        return false;
+    };
+    let order: Vec<_> = (0..count.max(1)).collect();
+    unsafe { pdf_pages(out, layout.view(), &order, SheetStyle::default()) }
+}
+
+/// # Safety
+/// The editor thread lends an open binary output stream and a live drawing.
 #[no_mangle]
 pub unsafe extern "C" fn write_drawing(f: *mut c_void, pdf: bool) -> bool {
-    if (f).is_null() {
+    if f.is_null() || !on_editor_thread() {
         return false;
     }
     if pdf {
-        let layout: *mut Json = get(plan(), c"layout".as_ptr().cast_mut());
-        let sheets: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-        if (!(sheets).is_null() && ((*sheets).kind != ARRAY)) {
-            return false;
-        }
-        if (count(sheets) != 0) {
-            let count = count(sheets);
-            if !(1..=128).contains(&count) {
-                return false;
-            }
-            let order: Vec<_> = (0..count).collect();
-            return pdf_pages(f, layout, &order, SheetStyle::default());
-        }
-        let setup: *mut Json = drawing_setup(plan());
-        let temp: *mut Json = quick_page(plan(), setup, true);
-        let ok = pdf_pages(f, temp, &[0], SheetStyle::default());
-        drop(temp);
-        drop(setup);
-        return ok;
+        unsafe { NativeOutput::with(f, |out| drawing_pdf(out) && out.ok()) }.unwrap_or(false)
+    } else {
+        unsafe { write_current_png(f) }
     }
-    return write_current_png(f);
 }
 
 #[derive(Debug, PartialEq)]
@@ -2731,7 +2787,7 @@ impl PrintDocument for DrawingPrint<'_> {
 /// the layout or array borrowed from native code is held by the printer.
 pub(crate) unsafe fn print_sheets(
     owner: *mut c_void,
-    layout: *mut Json,
+    layout: PlanRef<'_>,
     order: &[i32],
     actual: bool,
     style: SheetStyle,
@@ -2739,19 +2795,18 @@ pub(crate) unsafe fn print_sheets(
     if !(1..=128).contains(&order.len()) {
         return false;
     }
-    let frames = {
-        let plan = PlanRef::from_raw(layout);
-        let sheets = plan.field(c"sheets");
-        let mut frames = Vec::with_capacity(order.len());
-        for &index in order {
-            let sheet = sheets.at(index);
-            if sheet.is_null() {
-                return false;
-            }
-            frames.push(crate::layout::frame_of(plan, sheet));
-        }
-        frames
+    let Some(mark) = (unsafe { DocumentMark::capture() }) else {
+        return false;
     };
+    let sheets = layout.field(c"sheets");
+    let mut frames = Vec::with_capacity(order.len());
+    for &index in order {
+        let sheet = sheets.at(index);
+        if sheet.is_null() {
+            return false;
+        }
+        frames.push(frame_of(layout, sheet));
+    }
     let mut warn = || {
         native_prompt(owner, wide_ptr!("The sheet is larger than the printer paper. Match the paper size and orientation or choose Fit to paper."),wide_ptr!("Print"),48);
     };
@@ -2759,10 +2814,13 @@ pub(crate) unsafe fn print_sheets(
         let Some(&number) = order.get(index) else {
             return false;
         };
-        // SAFETY: resolve after the modal print dialog. The editor guard
-        // keeps the document alive through this synchronous draw.
-        let sheet = at(get(layout, c"sheets".as_ptr().cast_mut()), number);
-        !sheet.is_null() && draw_output(canvas.dc(), layout, sheet, area, style)
+        // SAFETY: the layout is private to the print job. The editor
+        // guard serializes commands, but the printer may dispatch callbacks.
+        if !unsafe { mark.current() } {
+            return false;
+        }
+        let sheet = sheets.at(number);
+        !sheet.is_null() && unsafe { render_sheet(canvas.dc(), layout, sheet, area, style) }
     };
     let mut job = DrawingPrint {
         frames,
@@ -2791,7 +2849,11 @@ pub unsafe extern "C" fn print_pages(
     }
     // SAFETY: copy the bounded native order before opening the dialog.
     let order = unsafe { std::slice::from_raw_parts(order, n as usize) }.to_vec();
-    print_sheets(owner, layout, &order, actual, style)
+    // Never keep a borrow of the native layout across the printer dialog.
+    let Some(layout) = unsafe { PlanRef::from_raw(layout) }.duplicate() else {
+        return false;
+    };
+    unsafe { print_sheets(owner, layout.view(), &order, actual, style) }
 }
 
 #[test]

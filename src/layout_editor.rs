@@ -123,308 +123,471 @@ pub unsafe extern "C" fn pdf_name(path: *mut u16, layout: *mut Json, page: *mut 
     put_wide(path, DRAWING_PATH_UNITS, name.units());
 }
 
-unsafe fn save_pages(
-    h: *mut c_void,
-    layout: *mut Json,
-    order: &[i32],
-    quick: bool,
-    style: SheetStyle,
-) {
-    let _busy = EditorGuard::enter();
-    let suggestion = {
-        let layout = PlanRef::from_raw(layout);
-        let page = match order {
-            [index] => layout.field(c"sheets").at(*index),
-            _ => PlanRef::empty(),
-        };
-        pdf_suggestion(&DrawingPath::current(&app()), layout, page, quick).unwrap_or_default()
-    };
-    let Some(path) = choose_file(
-        suggestion.units(),
-        true,
-        "pdf",
-        "PDF documents (*.pdf)\0*.pdf\0",
-    ) else {
-        return;
-    };
-    let ok = StagedFile::create(&path).is_some_and(|out| {
-        let _cursor = WaitCursor::enter();
-        let written = pdf_pages(out.stream(), layout, order, style);
-        out.finish(written)
-    });
-    if !ok {
-        warning(
-            h,
-            wide_ptr!(
-                "Could not save the complete PDF. Check each page for unavailable views or items."
-            ),
-        );
-    }
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct OutputPreview {
-    pub layout: *mut Json,
-    pub page: i32,
-}
-fn selection_style(d: PlanRef<'_>) -> SheetStyle {
-    let color0: i32 = if (d.is(c"color", c"gray") as i32) != 0 {
+fn selection_style(draft: PlanRef<'_>) -> SheetStyle {
+    let color = if draft.is(c"color", c"gray") {
         PRINT_GRAY
+    } else if draft.is(c"color", c"bw") {
+        PRINT_BW
     } else {
-        (if (d.is(c"color", c"bw") as i32) != 0 {
-            PRINT_BW
-        } else {
-            PRINT_COLOR
-        })
+        PRINT_COLOR
     };
-    return SheetStyle {
-        color: color0,
-        fine: !d.flag(c"weights"),
-    };
-}
-
-unsafe extern "C" fn output_preview(
-    dc: *mut c_void,
-    mut r: tagRECT,
-    draft: *mut Json,
-    ctx: *mut c_void,
-) {
-    let opts: *mut OutputPreview = ctx as *mut OutputPreview;
-    let layout: *mut Json = if !(*opts).layout.is_null() {
-        (*opts).layout
-    } else {
-        quick_sheets(plan(), draft)
-    };
-    let a = get(layout, c"sheets".as_ptr().cast_mut());
-    let order =
-        crate::layout::chosen_pages(PlanRef::from_raw(a), (*opts).page, PlanRef::from_raw(draft));
-    let n = order.len() as i32;
-    let s = order.first().map_or(null_mut(), |&idx| at(a, idx));
-    let mut caption = [0; 768];
-    write_wide(&mut caption, c"No pages in this range");
-    FillRect(dc, &raw mut r, GetSysColorBrush(12));
-    let mut status0: tagRECT = r;
-    let mut tm: tagTEXTMETRICW = tagTEXTMETRICW::default();
-    GetTextMetricsW(dc, &raw mut tm);
-    status0.top = {
-        let place = &raw mut r.bottom;
-        *place = (*place) - (tm.tmHeight * 2 + 8);
-        *place
-    };
-    if !s.is_null() {
-        let mut number0: [u16; 128] = [0; 128];
-        let mut title: [u16; 512] = [0; 512];
-        write_wide(&mut number0, PlanRef::from_raw(s).text(c"number"));
-        write_wide(&mut title, PlanRef::from_raw(s).text(c"name"));
-        let frame: PaperFrame = sheet_frame(layout, s);
-        let area: tagRECT = fit_rect(r, frame, 1.0f64, v(0.0f64, 0.0f64));
-        let ok: bool = draw_output(
-            dc,
-            layout,
-            s,
-            area,
-            selection_style(PlanRef::from_raw(draft)),
-        );
-        swprintf(
-            &raw mut caption as *mut u16,
-            (((size_of::<[u16; 768]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%d page%ls   %ls   %ls\n%.2f x %.2f in%ls"),
-            n,
-            if n > 1 { wide_ptr!("s") } else { wide_ptr!("") },
-            &raw mut number0 as *mut u16,
-            &raw mut title as *mut u16,
-            frame.w,
-            frame.h,
-            if (ok as i32) != 0 {
-                wide_ptr!("")
-            } else {
-                wide_ptr!("   Unavailable view")
-            },
-        );
-    }
-    FillRect(dc, &raw mut status0, GetSysColorBrush(15));
-    SetTextColor(dc, GetSysColor(18));
-    SetBkMode(dc, 1);
-    status0.top += 4;
-    DrawTextW(
-        dc,
-        &raw mut caption as *mut u16,
-        -1i32,
-        &raw mut status0,
-        ((1 | 2048) | 32768) as u32,
-    );
-    if (*opts).layout.is_null() {
-        drop(layout);
+    SheetStyle {
+        color,
+        fine: !draft.flag(c"weights"),
     }
 }
 
-fn output_fields(fields: &mut [Setting], mut draft: PlanEdit<'_>, pdf: bool) -> i32 {
-    let [color, weights, scaling] = fields else {
-        return 0;
-    };
+fn output_fields(fields: &mut InspectorFields, draft: &mut PlanEdit<'_>, pdf: bool) {
     let style = OUTPUT_STYLE.get();
-    let value = match style.color {
+    let color = match style.color {
         PRINT_GRAY => c"gray",
         PRINT_BW => c"bw",
         _ => c"color",
     };
-    draft.set_text(c"color", value);
+    draft.set_text(c"color", color);
     draft.set_flag(c"weights", !style.fine);
-    *color = Setting {
-        page: wide_ptr!("Output"),
-        path: c"color".as_ptr().cast_mut(),
-        label: wide_ptr!("Print colors"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"color=Color|gray=Grayscale|bw=Black and white"
-            .as_ptr()
-            .cast_mut(),
-        ..Default::default()
-    };
-    *weights = Setting {
-        page: wide_ptr!("Output"),
-        path: c"weights".as_ptr().cast_mut(),
-        label: wide_ptr!("Use line weights"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Default::default()
-    };
-    *scaling = Setting {
-        page: wide_ptr!("Output"),
-        path: c"actual".as_ptr().cast_mut(),
-        label: wide_ptr!("Printer scaling"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"scale=Actual size|fit=Fit to paper".as_ptr().cast_mut(),
-        ..Default::default()
-    };
-    return if (pdf as i32) != 0 { 2 } else { 3 };
-}
-
-unsafe fn deliver_pages(
-    h: *mut c_void,
-    layout: *mut Json,
-    order: &[i32],
-    pdf: bool,
-    quick: bool,
-    d: *mut Json,
-) {
-    let settings = PlanRef::from_raw(d);
-    let style = selection_style(settings);
-    let actual = !settings.is(c"actual", c"fit");
-    OUTPUT_STYLE.set(style);
-    if pdf {
-        save_pages(h, layout, order, quick, style);
-    } else if !print_sheets(h, layout, order, actual, style) {
-        warning(
-            h,
-            wide_ptr!("The printer could not complete this sheet set."),
-        );
+    fields
+        .add(
+            wide_str!("Output"),
+            c"color",
+            wide_str!("Print colors"),
+            CHOICE,
+        )
+        .options(c"color=Color|gray=Grayscale|bw=Black and white");
+    fields
+        .add(
+            wide_str!("Output"),
+            c"weights",
+            wide_str!("Use line weights"),
+            CHECK_BOX,
+        )
+        .initial(1.0);
+    if !pdf {
+        fields
+            .add(
+                wide_str!("Output"),
+                c"actual",
+                wide_str!("Printer scaling"),
+                CHOICE,
+            )
+            .options(c"scale=Actual size|fit=Fit to paper");
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn sheet_output(
-    h: *mut c_void,
-    layout: *mut Json,
-    mut page: i32,
+fn plan_output_fields(drawing: PlanRef<'_>) -> InspectorFields {
+    let mut levels = json::Owned::empty_array();
+    let mut add = |id: &std::ffi::CStr, name: &std::ffi::CStr| {
+        let mut entry = json::Owned::empty_object();
+        entry.edit().set_text(c"id", id);
+        entry.edit().set_text(c"name", name);
+        levels.edit().append_owned(entry);
+    };
+    for level in drawing.field(c"levels").children() {
+        add(level.id(), level.text(c"name"))
+    }
+    add(c"*", c"All floors (one page each)");
+    let sets = drawing
+        .field(c"layerSets")
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_array);
+    let mut fields = InspectorFields::default();
+    fields
+        .add(wide_str!("Plan"), c"levelId", wide_str!("Floor"), CHOICE)
+        .items(levels);
+    fields
+        .add(
+            wide_str!("Plan"),
+            c"layerSetId",
+            wide_str!("Layer set"),
+            CHOICE,
+        )
+        .items(sets);
+    fields.add(wide_str!("Plan"),c"scale",wide_str!("Drawing scale"),CHOICE).options(c"auto=Fit at standard scale|1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20");
+    fields.add(wide_str!("Plan"),c"paper",wide_str!("Paper"),CHOICE).options(c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1");
+    fields
+        .add(
+            wide_str!("Plan"),
+            c"orientation",
+            wide_str!("Orientation"),
+            CHOICE,
+        )
+        .options(c"landscape=Landscape|portrait=Portrait");
+    fields
+        .add(
+            wide_str!("Plan"),
+            c"titleBlock",
+            wide_str!("Border and title block"),
+            CHECK_BOX,
+        )
+        .initial(1.0);
+    fields
+}
+
+fn sheet_output_fields() -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    fields
+        .add(wide_str!("Output"), c"mode", wide_str!("Pages"), CHOICE)
+        .options(c"all=All nonempty pages|page=Current page|range=Page range");
+    fields.add(
+        wide_str!("Output"),
+        c"range",
+        wide_str!("Page range (1-3, 5, 7)"),
+        LABEL,
+    );
+    fields
+}
+
+fn output_status(page: PlanRef<'_>, n: usize, frame: PaperFrame, ok: bool) -> Vec<u16> {
+    let mut number = [0; 128];
+    let mut title = [0; 512];
+    write_wide(&mut number, page.text(c"number"));
+    write_wide(&mut title, page.text(c"name"));
+    let plural = if n > 1 { "s" } else { "" };
+    let suffix = if ok { "" } else { "   Unavailable view" };
+    let head = format!("{n} page{plural}   ");
+    let tail = format!("\n{:.2} x {:.2} in{suffix}", frame.w, frame.h);
+    head.encode_utf16()
+        .chain(wide_content(&number).iter().copied())
+        .chain("   ".encode_utf16())
+        .chain(wide_content(&title).iter().copied())
+        .chain(tail.encode_utf16())
+        .chain([0])
+        .collect()
+}
+
+struct PageOutput {
+    owner: *mut c_void,
+    document: DocumentMark,
+    view: ViewMark,
+    layout: Option<json::Owned>,
+    page: i32,
+    painting: std::cell::Cell<bool>,
+}
+
+impl PageOutput {
+    /// # Safety
+    /// Run on the editor thread with a live document and a modal owner
+    /// which is a valid window or null.
+    unsafe fn new(owner: *mut c_void, layout: Option<json::Owned>, page: i32) -> Option<Self> {
+        Some(Self {
+            owner,
+            document: unsafe { DocumentMark::capture() }?,
+            view: ViewMark::capture(),
+            layout,
+            page,
+            painting: std::cell::Cell::new(false),
+        })
+    }
+
+    /// # Safety
+    /// The editor must be readable after returning from a modal callback.
+    unsafe fn current(&self) -> bool {
+        self.view.current()
+            && (self.owner.is_null() || unsafe { IsWindow(self.owner) } != 0)
+            && unsafe { self.document.current() }
+    }
+
+    /// # Safety
+    /// The active drawing belongs to this request. No editor pointers
+    /// escape the construction of a detached set of floor sheets.
+    unsafe fn pages(&self, draft: PlanRef<'_>, use_pages: impl FnOnce(PlanRef<'_>)) {
+        if let Some(layout) = &self.layout {
+            use_pages(layout.view())
+        } else {
+            let quick =
+                unsafe { quick_layout(PlanRef::from_raw(plan()), draft, PrintSelection::Floors) };
+            use_pages(quick.as_ref().map_or(PlanRef::empty(), json::Owned::view))
+        }
+    }
+
+    /// # Safety
+    /// The inspector lends the DC for the duration of this diagram call.
+    unsafe fn diagram(&self, dc: *mut c_void, mut rect: tagRECT, draft: PlanRef<'_>) {
+        if dc.is_null() || self.painting.get() || !unsafe { self.current() } {
+            return;
+        }
+        let _painting = TemporaryCell::new(&self.painting, true);
+        let Some(_saved) = (unsafe { gdi::SavedDc::save(dc) }) else {
+            return;
+        };
+        let mut tm = tagTEXTMETRICW::default();
+        // SAFETY: the local rectangle and font metrics are writable for
+        // these synchronous calls. The DC guard restores all drawing state.
+        unsafe {
+            FillRect(dc, &mut rect, GetSysColorBrush(12));
+            GetTextMetricsW(dc, &mut tm);
+        }
+        let mut footer = rect;
+        rect.bottom = rect
+            .bottom
+            .saturating_sub(tm.tmHeight.saturating_mul(2).saturating_add(8));
+        footer.top = rect.bottom;
+        let mut caption = wide_str!("No pages in this range").to_vec();
+        // SAFETY: pages and settings are private, and the diagram guard
+        // rejects recursive paints while the renderer uses the DC.
+        unsafe {
+            self.pages(draft, |layout| {
+                let sheets = layout.field(c"sheets");
+                let order = chosen_pages(sheets, self.page, draft);
+                let Some(&index) = order.first() else { return };
+                let page = sheets.at(index);
+                if page.is_null() {
+                    return;
+                }
+                let frame = frame_of(layout, page);
+                let area = fit_rect(rect, frame, 1., v(0., 0.));
+                let ok = render_sheet(dc, layout, page, area, selection_style(draft));
+                caption = output_status(page, order.len(), frame, ok);
+            })
+        };
+        // SAFETY: the caption is a private terminated vector, and remains
+        // allocated until DrawTextW returns.
+        unsafe {
+            FillRect(dc, &mut footer, GetSysColorBrush(15));
+            SetTextColor(dc, GetSysColor(18));
+            SetBkMode(dc, 1);
+            footer.top = footer.top.saturating_add(4);
+            DrawTextW(dc, caption.as_mut_ptr(), -1, &mut footer, 1 | 2048 | 32768);
+        }
+    }
+
+    /// # Safety
+    /// Use on the editor thread with the private layout and validated
+    /// page positions from this output request.
+    unsafe fn save(&self, layout: PlanRef<'_>, order: &[i32], style: SheetStyle) {
+        let _busy = EditorGuard::enter();
+        let page = match order {
+            [index] => layout.field(c"sheets").at(*index),
+            _ => PlanRef::empty(),
+        };
+        let suggestion = pdf_suggestion(
+            &DrawingPath::current(&app()),
+            layout,
+            page,
+            self.layout.is_none(),
+        )
+        .unwrap_or_default();
+        let Some(path) = (unsafe {
+            choose_file(
+                suggestion.units(),
+                true,
+                "pdf",
+                "PDF documents (*.pdf)\0*.pdf\0",
+            )
+        }) else {
+            return;
+        };
+        if !unsafe { self.current() } {
+            return;
+        }
+        let ok = StagedFile::create(&path).is_some_and(|out| {
+            let _cursor = WaitCursor::enter();
+            out.write_with(|file| unsafe {
+                self.current() && pdf_pages(file, layout, order, style) && self.current()
+            })
+        });
+        if !ok && unsafe { self.current() } {
+            unsafe {
+                warning(self.owner,wide_ptr!("Could not save the complete PDF. Check each page for unavailable views or items."))
+            };
+        }
+    }
+
+    /// # Safety
+    /// Use the editor's active drawing and the private pages belonging to
+    /// this request. The print service owns the printer session.
+    unsafe fn deliver(&self, layout: PlanRef<'_>, order: &[i32], pdf: bool, draft: PlanRef<'_>) {
+        if !unsafe { self.current() } {
+            return;
+        }
+        let style = selection_style(draft);
+        OUTPUT_STYLE.set(style);
+        if pdf {
+            unsafe { self.save(layout, order, style) }
+        } else if !unsafe {
+            print_sheets(
+                self.owner,
+                layout,
+                order,
+                !draft.is(c"actual", c"fit"),
+                style,
+            )
+        } && unsafe { self.current() }
+        {
+            unsafe {
+                warning(
+                    self.owner,
+                    wide_ptr!("The printer could not complete this sheet set."),
+                )
+            };
+        }
+    }
+
+    /// # Safety
+    /// Run on the editor thread. The options and registration live for
+    /// the entire sequence, including a retry after an invalid range.
+    unsafe fn choose(self, mut fields: InspectorFields, mut draft: json::Owned, pdf: bool) {
+        let quick = self.layout.is_none();
+        let title: &[u16] = match (quick, pdf) {
+            (true, true) => wide_str!("Export Floor Plan as PDF"),
+            (true, false) => wide_str!("Print Floor Plan"),
+            (false, true) => wide_str!("Export Layout as PDF"),
+            (false, false) => wide_str!("Print Layout"),
+        };
+        output_fields(&mut fields, &mut draft.edit(), pdf);
+        if quick && draft.view().flag(c"mono") {
+            draft.edit().set_text(c"color", c"bw");
+        }
+        let job = std::rc::Rc::new(self);
+        let Some(context) = InspectorContext::register(job.clone()) else {
+            return;
+        };
+        while unsafe { job.current() } {
+            let options = Inspector {
+                owner: job.owner,
+                diagram: Some(output_preview),
+                context: context.token(),
+                ..Default::default()
+            };
+            if !unsafe { fields.edit_using(title, &mut draft, options) }
+                || !unsafe { job.current() }
+            {
+                return;
+            }
+            let choice = draft.view();
+            let mut retry = false;
+            // SAFETY: both the order and the page collection are resolved
+            // from this job after the modal settings dialog returns.
+            unsafe {
+                job.pages(choice,|layout|{
+                let selection=if quick{PlanRef::empty()}else{choice};
+                let order=chosen_pages(layout.field(c"sheets"),job.page,selection);
+                if !order.is_empty(){
+                    job.deliver(layout,&order,pdf,choice);
+                    return
+                }
+                retry=!quick;
+                let message=if quick{
+                    wide_ptr!("Choose a floor or a set of 1 to 128 floors.")
+                }else if choice.is(c"mode",c"page"){
+                    wide_ptr!("Select a numbered page first.")
+                }else if choice.is(c"mode",c"range")||(choice.field(c"mode").is_null()&&!choice.text(c"range").is_empty()){
+                    wide_ptr!("Enter page numbers or ranges within this set, for example 1-3, 5.")
+                }else{
+                    wide_ptr!("There are no pages with anything on them. Choose a specific page or range to print blank pages.")
+                };
+                if job.current(){warning(job.owner,message)}
+            })
+            };
+            if !retry {
+                return;
+            }
+        }
+    }
+}
+
+/// # Safety
+/// The inspector lends the diagram DC and draft during this callback.
+/// Its numeric context is looked up on the registering thread only.
+unsafe extern "C" fn output_preview(
+    dc: *mut c_void,
+    rect: tagRECT,
+    draft: *mut Json,
+    ctx: *mut c_void,
+) {
+    let Some(job) = InspectorContext::<PageOutput>::lookup(ctx) else {
+        return;
+    };
+    if job.painting.get() {
+        return;
+    }
+    let Some(copy) = unsafe { PlanRef::from_raw(draft) }.duplicate() else {
+        return;
+    };
+    unsafe { job.diagram(dc, rect, copy.view()) };
+}
+
+/// # Safety
+/// Run on the editor thread with a live owner or null. The layout must
+/// be fully detached from the active drawing before opening a dialog.
+unsafe fn output_layout(
+    owner: *mut c_void,
+    layout: json::Owned,
+    page: i32,
     pdf: bool,
     current: bool,
 ) {
-    let a: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-    if count(a) == 0 {
+    let count = layout.view().field(c"sheets").count();
+    if count == 0 {
         if !pdf {
-            quick_output(h, PRINT_PLAN);
+            unsafe { quick_output(owner, PRINT_PLAN) }
         }
         return;
     }
-    if count(a) > 128 {
-        warning(h, wide_ptr!("Choose a layout with up to 128 pages."));
+    if count > 128 {
+        unsafe { warning(owner, wide_ptr!("Choose a layout with up to 128 pages.")) };
         return;
     }
-    if ((current as i32) != 0 && page < 0) {
-        page = page_prompt(PlanRef::from_raw(layout), 0, false).show(h);
-    }
-    if (current as i32) != 0 && at(a, page).is_null() {
+    let Some(mut job) = (unsafe { PageOutput::new(owner, Some(layout), page) }) else {
         return;
-    }
-    let d: *mut Json = node(OBJECT);
+    };
+    let mut draft = json::Owned::empty_object();
     if current {
-        setstr(d, c"mode".as_ptr().cast_mut(), c"page".as_ptr().cast_mut());
-    }
-    let mut f: [Setting; 5] = {
-        let mut values = [Setting::default(); 5];
-        values[0] = Setting {
-            page: wide_ptr!("Output"),
-            path: c"mode".as_ptr().cast_mut(),
-            label: wide_ptr!("Pages"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"all=All nonempty pages|page=Current page|range=Page range"
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
+        let Some(layout) = job.layout.as_ref() else {
+            return;
         };
-        values[1] = Setting {
-            page: wide_ptr!("Output"),
-            path: c"range".as_ptr().cast_mut(),
-            label: wide_ptr!("Page range (1-3, 5, 7)"),
-            type_: LABEL,
-            ..Default::default()
-        };
-        values
-    };
-    let nfields: i32 = 2 + output_fields(&mut f[2..], PlanEdit::from_raw(d), pdf);
-    let mut context: OutputPreview = OutputPreview {
-        layout: layout,
-        page: page,
-    };
-    let mut ui: Inspector = Inspector {
-        title: if (pdf as i32) != 0 {
-            wide_ptr!("Export Layout as PDF")
-        } else {
-            wide_ptr!("Print Layout")
-        },
-        target: d,
-        fields: &raw mut f as *mut Setting,
-        count: nfields,
-        owner: h,
-        ..Default::default()
-    };
-    ui.diagram = Some(output_preview);
-    ui.context = &raw mut context as *mut c_void;
-    'cycle1: while inspect_settings(&raw mut ui) {
-        let order = crate::layout::chosen_pages(
-            PlanRef::from_raw(layout).field(c"sheets"),
-            page,
-            PlanRef::from_raw(d),
-        );
-        if !order.is_empty() {
-            deliver_pages(h, layout, &order, pdf, false, d);
-            break 'cycle1;
+        if page < 0 {
+            job.page = unsafe { page_prompt(layout.view(), 0, false).show(owner) };
         }
-        if is(d, c"mode".as_ptr().cast_mut(), c"page".as_ptr().cast_mut()) {
-            warning(h, wide_ptr!("Select a numbered page first."));
-        } else if (is(d, c"mode".as_ptr().cast_mut(), c"range".as_ptr().cast_mut()) as i32) != 0
-            || (get(d, c"mode".as_ptr().cast_mut()).is_null()
-                && (*text(d, c"range".as_ptr().cast_mut()) as i32) != 0)
-        {
-            warning(
-                h,
-                wide_ptr!("Enter page numbers or ranges within this set, for example 1-3, 5."),
-            );
-        } else {
-            warning(h, wide_ptr!("There are no pages with anything on them. Choose a specific page or range to print blank pages."));
+        if layout.view().field(c"sheets").at(job.page).is_null() {
+            return;
         }
+        draft.edit().set_text(c"mode", c"page");
     }
-    drop(d);
+    unsafe { job.choose(sheet_output_fields(), draft, pdf) };
+}
+
+/// # Safety
+/// The editor lends a live owner and a readable layout for the copy.
+#[no_mangle]
+pub unsafe extern "C" fn sheet_output(
+    owner: *mut c_void,
+    layout: *mut Json,
+    page: i32,
+    pdf: bool,
+    current: bool,
+) {
+    if !on_editor_thread() {
+        return;
+    }
+    let draft = unsafe { PlanRef::from_raw(layout) }
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_object);
+    unsafe { output_layout(owner, draft, page, pdf, current) }
+}
+
+#[test]
+fn output_caption_preserves_paper_dimensions_and_reserves_space_for_failure_text() {
+    let mut page = json::Owned::empty_object();
+    page.edit().set_text(c"number", c"A-1");
+    page.edit().set_text(c"name", c"First floor");
+    let frame = frame_of(PlanRef::empty(), page.view());
+    let text = output_status(page.view(), 1, frame, true);
+    assert_eq!(
+        String::from_utf16_lossy(wide_content(&text)),
+        format!(
+            "1 page   A-1   First floor\n{:.2} x {:.2} in",
+            frame.w, frame.h
+        )
+    );
+    page.edit()
+        .set_text(c"name", &std::ffi::CString::new("名".repeat(2000)).unwrap());
+    let text = output_status(page.view(), 128, frame, false);
+    assert_eq!(text.last(), Some(&0));
+    assert!(String::from_utf16(wide_content(&text))
+        .unwrap()
+        .ends_with("   Unavailable view"));
+    assert!(text.len() <= 768);
 }
 
 fn drawing_sheet_fields() -> InspectorFields {
@@ -556,15 +719,7 @@ impl SheetPreview {
         let area = fit_rect(item.rcItem, frame, 1., v(0., 0.));
         // SAFETY: the registered form owns the immutable pages. The
         // renderer borrows them and the drawing DC for this callback only.
-        let ok = unsafe {
-            draw_output(
-                item.hDC,
-                layout.as_ptr().cast_mut(),
-                page.as_ptr().cast_mut(),
-                area,
-                OUTPUT_STYLE.get(),
-            )
-        };
+        let ok = unsafe { render_sheet(item.hDC, layout, page, area, OUTPUT_STYLE.get()) };
         let state = if !ok {
             c"Unavailable view or item"
         } else if self.quick {
@@ -692,7 +847,9 @@ impl SheetPreview {
             }
             15 if self.quick => self.fit = window.checked(15),
             16 | 17 => unsafe {
-                sheet_output(h, self.layout.as_mut_ptr(), self.page, id == 16, false)
+                if let Some(draft) = self.layout.view().duplicate() {
+                    output_layout(h, draft, self.page, id == 16, false)
+                }
             },
             18 if (wp >> 16) as u16 == 1 => {
                 if let Some(color @ 0..=2) = window.combo_index(18) {
@@ -767,134 +924,23 @@ pub unsafe extern "C" fn quick_output(owner: *mut c_void, cmd: i32) {
         unsafe { open_preview(owner, None, 0) };
         return;
     }
-    let setup: *mut Json = drawing_setup(plan());
-    let levels: *mut Json = node(ARRAY);
-    let source: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(source) {
-            {
-                let entry: *mut Json = push(levels, node(OBJECT));
-                setstr(entry, c"id".as_ptr().cast_mut(), id(at(source, i)));
-                setstr(
-                    entry,
-                    c"name".as_ptr().cast_mut(),
-                    text(at(source, i), c"name".as_ptr().cast_mut()),
-                );
-            }
-            i += 1;
-        }
-    }
-    let all: *mut Json = push(levels, node(OBJECT));
-    setstr(all, c"id".as_ptr().cast_mut(), c"*".as_ptr().cast_mut());
-    setstr(
-        all,
-        c"name".as_ptr().cast_mut(),
-        c"All floors (one page each)".as_ptr().cast_mut(),
-    );
-    setstr(setup, c"levelId".as_ptr().cast_mut(), level_id());
-    setstr(
-        setup,
-        c"layerSetId".as_ptr().cast_mut(),
-        text(plan(), c"activeLayerSet".as_ptr().cast_mut()),
-    );
-    if !scale_fits(plan(), setup) {
-        setstr(
-            setup,
-            c"scale".as_ptr().cast_mut(),
-            c"auto".as_ptr().cast_mut(),
-        );
-    }
-    let pdf: bool = cmd == LY_PLAN_PDF;
-    let mut f: [Setting; 9] = {
-        let mut values = [Setting::default(); 9];
-        values[0] = Setting {
-            page: wide_ptr!("Plan"),
-            path: c"levelId".as_ptr().cast_mut(),
-            label: wide_ptr!("Floor"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: levels,
-        };
-        values[1] = Setting {
-            page: wide_ptr!("Plan"),
-            path: c"layerSetId".as_ptr().cast_mut(),
-            label: wide_ptr!("Layer set"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: get(plan(), c"layerSets".as_ptr().cast_mut()),
-        };
-        values[2] = Setting { page: wide_ptr!("Plan"), path: c"scale".as_ptr().cast_mut(), label: wide_ptr!("Drawing scale"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Fit at standard scale|1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20".as_ptr().cast_mut(), ..Default::default() };
-        values[3] = Setting { page: wide_ptr!("Plan"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Paper"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..Default::default() };
-        values[4] = Setting {
-            page: wide_ptr!("Plan"),
-            path: c"orientation".as_ptr().cast_mut(),
-            label: wide_ptr!("Orientation"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"landscape=Landscape|portrait=Portrait".as_ptr().cast_mut(),
-            ..Default::default()
-        };
-        values[5] = Setting {
-            page: wide_ptr!("Plan"),
-            path: c"titleBlock".as_ptr().cast_mut(),
-            label: wide_ptr!("Border and title block"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-        values
+    let Some(job) = (unsafe { PageOutput::new(owner, None, 0) }) else {
+        return;
     };
-    let nfields: i32 = 6 + output_fields(&mut f[6..], PlanEdit::from_raw(setup), pdf);
-    if flag(setup, c"mono".as_ptr().cast_mut()) {
-        setstr(
-            setup,
-            c"color".as_ptr().cast_mut(),
-            c"bw".as_ptr().cast_mut(),
-        );
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let mut setup = drawing_sheet_settings(drawing);
+    setup.edit().set_text(
+        c"levelId",
+        drawing.field(c"levels").at(app().level.get()).id(),
+    );
+    setup
+        .edit()
+        .set_text(c"layerSetId", drawing.text(c"activeLayerSet"));
+    let fields = plan_output_fields(drawing);
+    if !unsafe { print_scale_fits(drawing, setup.view()) } {
+        setup.edit().set_text(c"scale", c"auto");
     }
-    let mut context: OutputPreview = OutputPreview::default();
-    let mut ui: Inspector = Inspector {
-        title: if (pdf as i32) != 0 {
-            wide_ptr!("Export Floor Plan as PDF")
-        } else {
-            wide_ptr!("Print Floor Plan")
-        },
-        target: setup,
-        fields: &raw mut f as *mut Setting,
-        count: nfields,
-        owner: owner,
-        ..Default::default()
-    };
-    ui.diagram = Some(output_preview);
-    ui.context = &raw mut context as *mut c_void;
-    if inspect_settings(&raw mut ui) {
-        let layout: *mut Json = quick_sheets(plan(), setup);
-        let order = crate::layout::chosen_pages(
-            PlanRef::from_raw(layout).field(c"sheets"),
-            0,
-            PlanRef::empty(),
-        );
-        if !order.is_empty() {
-            deliver_pages(owner, layout, &order, pdf, true, setup);
-        } else {
-            warning(
-                owner,
-                wide_ptr!("Choose a floor or a set of 1 to 128 floors."),
-            );
-        }
-        drop(layout);
-    }
-    drop(levels);
-    drop(setup);
+    unsafe { job.choose(fields, setup, cmd == LY_PLAN_PDF) };
 }
 
 const LY_SELECT: i32 = 8001;
@@ -4469,7 +4515,7 @@ LY_PREVIEW => {
     return;
 },
 LY_PRINT | PRINT_PLAN | LY_PDF | LY_SHEET_PDF | PDF_FILE => {
-sheet_output(h, layout, index,   cmd != LY_PRINT  &&  cmd != PRINT_PLAN  ,  cmd == LY_SHEET_PDF );
+if let Some(draft)=e.layout.view().duplicate(){output_layout(h,draft,index,!matches!(cmd,LY_PRINT|PRINT_PLAN),cmd==LY_SHEET_PDF)}
 return;
 },
 LY_EDIT | LY_PROPERTIES | LY_FRAME => {
@@ -6148,7 +6194,7 @@ pub unsafe extern "C" fn open_sheets(cmd: i32) {
     }
     if pdf {
         unsafe {
-            sheet_output(owner, layout.as_mut_ptr(), page, true, cmd == LY_SHEET_PDF);
+            output_layout(owner, layout, page, true, cmd == LY_SHEET_PDF);
         }
         return;
     }

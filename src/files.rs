@@ -1792,9 +1792,12 @@ unsafe fn write_to_target(target: &DrawingPath, command: i32) -> bool {
     if command == ESTIMATE_FILE {
         return out.write_with(|file| unsafe { export_estimate(file) });
     }
+    if command == PDF_FILE {
+        return out.write_with(|file| unsafe { drawing_pdf(file) });
+    }
     let stream = out.stream();
     let written = match command {
-        PDF_FILE | PNG_FILE => unsafe { write_drawing(stream, command == PDF_FILE) },
+        PNG_FILE => unsafe { write_current_png(stream) },
         IFC_FILE => unsafe { write_ifc(stream) },
         DXF_FILE | DXF_ALL_FILE => {
             let options = dxf_options(command == DXF_ALL_FILE);
