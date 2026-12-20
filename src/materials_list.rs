@@ -19,17 +19,8 @@ const info_keys: &[*mut i8; 5] = &[
     c"sku".as_ptr().cast_mut(),
     c"notes".as_ptr().cast_mut(),
 ];
-const cost_units: &[*mut i8; 10] = &[
-    c"ea".as_ptr().cast_mut(),
-    c"lf".as_ptr().cast_mut(),
-    c"sf".as_ptr().cast_mut(),
-    c"sy".as_ptr().cast_mut(),
-    c"cy".as_ptr().cast_mut(),
-    c"bf".as_ptr().cast_mut(),
-    c"sq".as_ptr().cast_mut(),
-    c"gal".as_ptr().cast_mut(),
-    c"lb".as_ptr().cast_mut(),
-    c"hr".as_ptr().cast_mut(),
+const COST_UNITS: [&CStr; 10] = [
+    c"ea", c"lf", c"sf", c"sy", c"cy", c"bf", c"sq", c"gal", c"lb", c"hr",
 ];
 fn live_list(label: &CStr, scope: json::Owned) -> json::Owned {
     let mut list = json::Owned::empty_object();
@@ -1067,481 +1058,366 @@ fn price_exports_preserve_header_order_limits_and_escape_text() {
     assert!(price_rows(&mut short.as_mut_slice(), prices.view()).is_err());
 }
 
-unsafe fn unit_name(value: *mut i8) -> *mut i8 {
+const PRICE_FILE_LIMIT: usize = 4 * 1024 * 1024;
+const PRICE_CELL_LIMIT: usize = 64;
+
+fn price_unit(value: &[u8]) -> Option<&'static CStr> {
+    if let Some(&unit) = COST_UNITS
+        .iter()
+        .find(|s| s.to_bytes().eq_ignore_ascii_case(value))
     {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 10]>() / size_of::<*mut i8>()) as i32)) {
-            if _stricmp(cost_units[i as usize], value) == 0 {
-                return cost_units[i as usize];
-            }
-            i += 1;
-        }
+        return Some(unit);
     }
-    const aliases: &[[*mut i8; 2]; 17] = &[
-        [c"each".as_ptr().cast_mut(), c"ea".as_ptr().cast_mut()],
-        [c"pc".as_ptr().cast_mut(), c"ea".as_ptr().cast_mut()],
-        [c"pcs".as_ptr().cast_mut(), c"ea".as_ptr().cast_mut()],
-        [c"piece".as_ptr().cast_mut(), c"ea".as_ptr().cast_mut()],
-        [c"sq ft".as_ptr().cast_mut(), c"sf".as_ptr().cast_mut()],
-        [c"sqft".as_ptr().cast_mut(), c"sf".as_ptr().cast_mut()],
-        [c"ft2".as_ptr().cast_mut(), c"sf".as_ptr().cast_mut()],
-        [c"lin ft".as_ptr().cast_mut(), c"lf".as_ptr().cast_mut()],
-        [c"ft".as_ptr().cast_mut(), c"lf".as_ptr().cast_mut()],
-        [c"sq yd".as_ptr().cast_mut(), c"sy".as_ptr().cast_mut()],
-        [c"cu yd".as_ptr().cast_mut(), c"cy".as_ptr().cast_mut()],
-        [c"gallon".as_ptr().cast_mut(), c"gal".as_ptr().cast_mut()],
-        [c"gallons".as_ptr().cast_mut(), c"gal".as_ptr().cast_mut()],
-        [c"hour".as_ptr().cast_mut(), c"hr".as_ptr().cast_mut()],
-        [c"hours".as_ptr().cast_mut(), c"hr".as_ptr().cast_mut()],
-        [c"square".as_ptr().cast_mut(), c"sq".as_ptr().cast_mut()],
-        [c"squares".as_ptr().cast_mut(), c"sq".as_ptr().cast_mut()],
+    const ALIASES: &[(&[u8], &CStr)] = &[
+        (b"each", c"ea"),
+        (b"pc", c"ea"),
+        (b"pcs", c"ea"),
+        (b"piece", c"ea"),
+        (b"sq ft", c"sf"),
+        (b"sqft", c"sf"),
+        (b"ft2", c"sf"),
+        (b"lin ft", c"lf"),
+        (b"ft", c"lf"),
+        (b"sq yd", c"sy"),
+        (b"cu yd", c"cy"),
+        (b"gallon", c"gal"),
+        (b"gallons", c"gal"),
+        (b"hour", c"hr"),
+        (b"hours", c"hr"),
+        (b"square", c"sq"),
+        (b"squares", c"sq"),
     ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[[*mut i8; 2]; 17]>() / size_of::<[*mut i8; 2]>()) as i32)) {
-            if _stricmp(value, aliases[i as usize][0]) == 0 {
-                return aliases[i as usize][1];
-            }
-            i += 1;
-        }
-    }
-    return null_mut::<i8>();
+    ALIASES
+        .iter()
+        .find_map(|&(name, unit)| name.eq_ignore_ascii_case(value).then_some(unit))
 }
 
-unsafe fn map_field(s: *mut i8) -> i32 {
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 13]>() / size_of::<*mut i8>()) as i32)) {
-            if _stricmp(PRICE_COLUMNS[i as usize].as_ptr().cast_mut(), s) == 0 {
-                return i;
-            }
-            i += 1;
+fn price_column(value: &[u8]) -> Option<usize> {
+    const ALIASES: &[(&[u8], usize)] = &[
+        (b"item code", 0),
+        (b"desc", 1),
+        (b"item", 1),
+        (b"name", 1),
+        (b"uom", 2),
+        (b"units", 2),
+        (b"unit cost", 3),
+        (b"price", 3),
+        (b"price/unit", 3),
+        (b"cost", 3),
+        (b"material", 3),
+        (b"labour", 4),
+        (b"labor/unit", 4),
+        (b"labor cost", 4),
+        (b"equipment cost", 5),
+        (b"markup %", 6),
+        (b"% markup", 6),
+        (b"waste %", 7),
+        (b"extra %", 7),
+        (b"vendor", 8),
+        (b"brand", 9),
+        (b"note", 10),
+        (b"comment", 10),
+    ];
+    PRICE_COLUMNS
+        .iter()
+        .position(|name| name.to_bytes().eq_ignore_ascii_case(value))
+        .or_else(|| {
+            ALIASES
+                .iter()
+                .find_map(|&(name, index)| name.eq_ignore_ascii_case(value).then_some(index))
+        })
+}
+
+fn clean_price_text(mut bytes: &[u8]) -> &[u8] {
+    while let [9..=13 | 32, rest @ ..] = bytes {
+        bytes = rest;
+    }
+    while let [rest @ .., 9..=13 | 32] = bytes {
+        bytes = rest;
+    }
+    if let [b'\'', second, ..] = bytes {
+        if b"=+-@'\t\r".contains(second) {
+            return &bytes[1..];
         }
     }
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct MaterialsListRecord420 {
-        pub text: *mut i8,
-        pub index: i32,
-    }
-    const ALIAS: [MaterialsListRecord420; 23] = [
-        MaterialsListRecord420 {
-            text: c"item code".as_ptr().cast_mut(),
-            index: 0,
-        },
-        MaterialsListRecord420 {
-            text: c"desc".as_ptr().cast_mut(),
-            index: 1,
-        },
-        MaterialsListRecord420 {
-            text: c"item".as_ptr().cast_mut(),
-            index: 1,
-        },
-        MaterialsListRecord420 {
-            text: c"name".as_ptr().cast_mut(),
-            index: 1,
-        },
-        MaterialsListRecord420 {
-            text: c"uom".as_ptr().cast_mut(),
-            index: 2,
-        },
-        MaterialsListRecord420 {
-            text: c"units".as_ptr().cast_mut(),
-            index: 2,
-        },
-        MaterialsListRecord420 {
-            text: c"unit cost".as_ptr().cast_mut(),
-            index: 3,
-        },
-        MaterialsListRecord420 {
-            text: c"price".as_ptr().cast_mut(),
-            index: 3,
-        },
-        MaterialsListRecord420 {
-            text: c"price/unit".as_ptr().cast_mut(),
-            index: 3,
-        },
-        MaterialsListRecord420 {
-            text: c"cost".as_ptr().cast_mut(),
-            index: 3,
-        },
-        MaterialsListRecord420 {
-            text: c"material".as_ptr().cast_mut(),
-            index: 3,
-        },
-        MaterialsListRecord420 {
-            text: c"labour".as_ptr().cast_mut(),
-            index: 4,
-        },
-        MaterialsListRecord420 {
-            text: c"labor/unit".as_ptr().cast_mut(),
-            index: 4,
-        },
-        MaterialsListRecord420 {
-            text: c"labor cost".as_ptr().cast_mut(),
-            index: 4,
-        },
-        MaterialsListRecord420 {
-            text: c"equipment cost".as_ptr().cast_mut(),
-            index: 5,
-        },
-        MaterialsListRecord420 {
-            text: c"markup %".as_ptr().cast_mut(),
-            index: 6,
-        },
-        MaterialsListRecord420 {
-            text: c"% markup".as_ptr().cast_mut(),
-            index: 6,
-        },
-        MaterialsListRecord420 {
-            text: c"waste %".as_ptr().cast_mut(),
-            index: 7,
-        },
-        MaterialsListRecord420 {
-            text: c"extra %".as_ptr().cast_mut(),
-            index: 7,
-        },
-        MaterialsListRecord420 {
-            text: c"vendor".as_ptr().cast_mut(),
-            index: 8,
-        },
-        MaterialsListRecord420 {
-            text: c"brand".as_ptr().cast_mut(),
-            index: 9,
-        },
-        MaterialsListRecord420 {
-            text: c"note".as_ptr().cast_mut(),
-            index: 10,
-        },
-        MaterialsListRecord420 {
-            text: c"comment".as_ptr().cast_mut(),
-            index: 10,
-        },
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i
-            < ((size_of::<[MaterialsListRecord420; 23]>() / size_of::<MaterialsListRecord420>())
-                as i32))
+    bytes
+}
+
+struct PriceInput<'a> {
+    rest: &'a [u8],
+    separator: u8,
+}
+
+impl<'a> PriceInput<'a> {
+    fn new(input: &'a [u8]) -> Option<Self> {
+        if input.is_empty()
+            || input.len() > PRICE_FILE_LIMIT
+            || input.contains(&0)
+            || std::str::from_utf8(input).is_err()
         {
-            if _stricmp(ALIAS[i as usize].text, s) == 0 {
-                return ALIAS[i as usize].index;
+            return None;
+        }
+        let rest = input.strip_prefix(b"\xef\xbb\xbf").unwrap_or(input);
+        let mut quoted = false;
+        let mut separator = b',';
+        for &byte in rest {
+            match byte {
+                b'\n' | b'\r' => break,
+                b'"' => quoted = !quoted,
+                b',' | b'\t' | b';' if !quoted => {
+                    separator = byte;
+                    break;
+                }
+                _ => {}
             }
-            i += 1;
+        }
+        Some(Self { rest, separator })
+    }
+
+    fn take(&mut self, byte: u8) -> bool {
+        if let Some(rest) = self.rest.strip_prefix(&[byte]) {
+            self.rest = rest;
+            true
+        } else {
+            false
         }
     }
-    return -1i32;
+
+    /// Newlines inside quotes are data. Reuse the row's storage only
+    /// after all of its cells have been copied into the resulting table.
+    fn row(&mut self, cells: &mut Vec<std::ffi::CString>) -> Option<()> {
+        cells.clear();
+        if self.rest.is_empty() {
+            return None;
+        }
+        let mut text = Vec::new();
+        loop {
+            if cells.len() >= PRICE_CELL_LIMIT {
+                return None;
+            }
+            text.clear();
+            let mut quoted = self.take(b'"');
+            while let Some((&byte, rest)) = self.rest.split_first() {
+                if quoted && byte == b'"' {
+                    self.rest = rest;
+                    if !self.take(b'"') {
+                        quoted = false;
+                        break;
+                    }
+                } else {
+                    if !quoted && (byte == self.separator || matches!(byte, b'\r' | b'\n')) {
+                        break;
+                    }
+                    self.rest = rest;
+                }
+                if text.len() >= MAX_PRICE_FIELD as usize - 1 {
+                    return None;
+                }
+                text.push(byte);
+            }
+            if quoted {
+                return None;
+            }
+            while self.take(b' ') || (self.separator != b'\t' && self.take(b'\t')) {}
+            cells.push(std::ffi::CString::new(clean_price_text(&text)).ok()?);
+            if self.take(self.separator) {
+                continue;
+            }
+            if self.take(b'\r') {
+                self.take(b'\n');
+            } else if !self.take(b'\n') && !self.rest.is_empty() {
+                return None;
+            }
+            return Some(());
+        }
+    }
 }
 
-unsafe fn clean_cell(mut s: *mut i8) -> *mut i8 {
-    while isspace((*s as u8) as i32) != 0 {
-        s = s.add(1);
-    }
-    let mut n: usize = strlen(s);
-    while n != 0 && isspace((*s.offset((n - 1usize) as isize) as u8) as i32) != 0 {
-        (*s.offset({
-            n -= 1;
-            n
-        } as isize)) = 0 as i8;
-    }
-    return if (*s as i32) == 39
-        && (*s.offset(1isize) as i32) != 0
-        && !strchr(c"=+-@'\t\r".as_ptr().cast_mut(), *s.offset(1isize) as i32).is_null()
-    {
-        s.offset(1isize)
-    } else {
-        s
-    };
+fn price_number(value: &CStr) -> Option<f64> {
+    let bytes: Vec<_> = value
+        .to_bytes()
+        .iter()
+        .copied()
+        .filter(|c| !b"$,% \t\r\n".contains(c))
+        .collect();
+    let text = std::ffi::CString::new(bytes).ok()?;
+    let (number, rest) = numeric_prefix(&text)?;
+    (rest.is_empty() && number.is_finite()).then_some(number)
 }
 
-/* Parse one record at a time. A newline within a quoted supplier or comment
-is text. Unterminated records invalidate the entire import. */
+fn price_record<'a>(
+    row: &'a [std::ffi::CString],
+    map: &[Option<usize>],
+) -> Option<(&'a CStr, json::Owned)> {
+    let mut code: &CStr = c"";
+    let mut record = json::Owned::empty_object();
+    let mut has_value = false;
+    for (field, &column) in row.iter().zip(map) {
+        if field.is_empty() {
+            continue;
+        }
+        let Some(column) = column else { continue };
+        let key = *PRICE_COLUMNS.get(column)?;
+        match column {
+            0 => code = field,
+            2 => {
+                if let Some(unit) = price_unit(field.to_bytes()) {
+                    record.edit().set_text(key, unit)
+                }
+            }
+            3..=7 => {
+                if let Some(number) = price_number(field) {
+                    record.edit().set_number(key, number);
+                    has_value = true;
+                }
+            }
+            _ => {
+                record.edit().set_text(key, field);
+                has_value |= column != 1;
+            }
+        }
+    }
+    (has_value && price_code(code)).then_some((code, record))
+}
 
+fn parse_prices(input: &[u8], skipped: &mut i32) -> Option<json::Owned> {
+    *skipped = 0;
+    let mut reader = PriceInput::new(input)?;
+    let mut prices = json::Owned::empty_object();
+    let mut row = Vec::new();
+    let mut map = vec![
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(3),
+        Some(4),
+        Some(6),
+        Some(7),
+        Some(10),
+    ];
+    let mut first = true;
+    while !reader.rest.is_empty() {
+        reader.row(&mut row)?;
+        if row.iter().all(|s| s.is_empty()) {
+            continue;
+        }
+        if first {
+            first = false;
+            let mut header: Vec<_> = row.iter().map(|s| price_column(s.to_bytes())).collect();
+            let code = header.contains(&Some(0));
+            if code || header.contains(&Some(12)) {
+                if !code {
+                    for key in &mut header {
+                        if *key == Some(12) {
+                            *key = Some(0);
+                        }
+                    }
+                }
+                map = header;
+                continue;
+            }
+        }
+        let Some((code, entry)) = price_record(&row, &map) else {
+            *skipped += 1;
+            continue;
+        };
+        if prices.view().count() >= MAX_COST_ROWS && !prices.view().has(code) {
+            return None;
+        }
+        prices.edit().replace(code, entry);
+    }
+    Some(prices)
+}
+
+/// # Safety
+/// The caller lends a seekable CRT stream and a writable skipped-row
+/// counter. Ownership of a successful result transfers to the caller.
 #[no_mangle]
 pub unsafe extern "C" fn read_price_list(f: *mut c_void, skipped: *mut i32) -> *mut Json {
-    (*skipped) = 0;
-    if fseek(f, 0, 2) != 0 {
-        return null_mut::<Json>();
+    if skipped.is_null() {
+        return null_mut();
     }
-    let n: i32 = ftell(f);
-    if n <= 0 || n > 4 * 1024 * 1024 || fseek(f, 0, 0) != 0 {
-        return null_mut::<Json>();
+    unsafe { skipped.write(0) };
+    if f.is_null() || unsafe { fseek(f, 0, 2) } != 0 {
+        return null_mut();
     }
-    let data: *mut i8 = (resize(null_mut::<c_void>(), (n as usize) + 2usize) as *mut i8);
-    if (fread(data as *mut c_void, 1usize, n as usize, f) != (n as usize)
-        || !memchr(data as *mut c_void, 0, n as usize).is_null()
-        || MultiByteToWideChar(65001u32, 8u32, data, n, null_mut::<u16>(), 0) == 0)
-    {
-        free(data as *mut c_void);
-        return null_mut::<Json>();
+    let size = unsafe { ftell(f) };
+    if !(1..=PRICE_FILE_LIMIT as i32).contains(&size) || unsafe { fseek(f, 0, 0) } != 0 {
+        return null_mut();
     }
-    (*data.offset(n as isize)) = 10 as i8;
-    (*data.offset((n + 1) as isize)) = 0 as i8;
-    let mut input: *mut i8 = data.offset(
-        (if strncmp(data, c"\xef\xbb\xbf".as_ptr().cast_mut(), 3usize) == 0 {
-            3
-        } else {
-            0
-        }) as isize,
-    );
-    let mut delimiter: i8 = 44 as i8;
-    let mut quoted: bool = false;
-    {
-        let mut s: *mut i8 = input;
-        'cycle1: while (*s as i32) != 0 && (*s as i32) != 10 && (*s as i32) != 13 {
-            {
-                if (*s as i32) == 34 {
-                    quoted = !quoted;
-                }
-                if !quoted && ((*s as i32) == 44 || (*s as i32) == 9 || (*s as i32) == 59) {
-                    delimiter = *s;
-                    break 'cycle1;
-                }
-            }
-            s = s.add(1);
-        }
+    let mut data = vec![0u8; size as usize];
+    // SAFETY: data owns exactly the checked byte count for this read.
+    if unsafe { fread(data.as_mut_ptr().cast(), 1, data.len(), f) } != data.len() {
+        return null_mut();
     }
-    let master: *mut Json = node(OBJECT);
-    let mut first: bool = true;
-    let mut map: [i32; 64] = [0; 64];
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[i32; 64]>() / size_of::<i32>()) as i32)) {
-            map[k as usize] = if k < 5 {
-                k
-            } else {
-                (if k == 5 {
-                    6
-                } else {
-                    (if k == 6 {
-                        7
-                    } else {
-                        (if k == 7 { 10 } else { (-1i32) })
-                    })
-                })
-            };
-            k += 1;
-        }
+    let mut count = 0;
+    let result = parse_prices(&data, &mut count);
+    unsafe { skipped.write(count) };
+    result.map_or(null_mut(), json::Owned::into_raw)
+}
+
+#[test]
+fn price_cells_keep_embedded_newlines_and_match_aliases() {
+    let mut skipped = -1;
+    let prices = parse_prices(
+        b"\xef\xbb\xbfSKU;desc;uom;material;vendor;comment;Waste %\r\n\
+        '@xy;\"A \"\"label\"\"\";lin FT;\"$1,245.50\";Test;\"multi\r\nline\";12%\r\n\
+        constructor;item;ea;5;;;\r\nincomplete;item;lf;nan;;;",
+        &mut skipped,
+    )
+    .unwrap();
+    assert_eq!(skipped, 2);
+    let row = prices.view().field(c"@xy");
+    assert!(row.is(c"unit", c"lf") && row.is(c"description", c"A \"label\""));
+    assert!(row.is(c"notes", c"multi\r\nline"));
+    assert_eq!(row.num(c"unitCost"), 1245.50);
+    assert_eq!(row.num(c"waste"), 12.);
+    let tabbed = parse_prices(
+        b"code\tuom\tprice\nt\tSqFt\t0x1p4\nt\thour\t1.25e2",
+        &mut skipped,
+    )
+    .unwrap();
+    assert_eq!(skipped, 0);
+    assert_eq!(tabbed.view().count(), 1);
+    let item = tabbed.view().field(c"t");
+    assert!(item.is(c"unit", c"hr"));
+    assert_eq!(item.num(c"unitCost"), 125.);
+}
+
+#[test]
+fn price_input_rejects_bad_rows_and_honors_exact_limits() {
+    let mut skipped = 0;
+    for text in [
+        b"a,b\0".as_slice(),
+        b"invalid,\xff",
+        b"name,\"unterminated",
+        b"\"end\"extra\n",
+        b"",
+    ] {
+        assert!(parse_prices(text, &mut skipped).is_none());
     }
-    let row: *mut i8 = data;
-    'to_fail: {
-        'cycle3: while (*input) != 0 {
-            let mut cells: [*mut i8; 64] = [null_mut::<i8>(); 64];
-            let mut write: *mut i8 = row;
-            let mut cols: i32 = 0;
-            let mut any: bool = false;
-            'cycle4: loop {
-                if (cols >= ((size_of::<[*mut i8; 64]>() / size_of::<*mut i8>()) as i32)) {
-                    break 'to_fail;
-                }
-                let begin: *mut i8 = write;
-                quoted = (*input as i32) == 34;
-                if quoted {
-                    input = input.add(1);
-                }
-                'cycle5: while (*input) != 0 {
-                    if (quoted as i32) != 0 && (*input as i32) == 34 {
-                        input = input.add(1);
-                        if (*input as i32) != 34 {
-                            quoted = false;
-                            break 'cycle5;
-                        }
-                    } else if !quoted
-                        && ((*input as i32) == 13
-                            || (*input as i32) == 10
-                            || (*input as i32) == (delimiter as i32))
-                    {
-                        break 'cycle5;
-                    }
-                    if write.offset_from(begin) >= ((MAX_PRICE_FIELD - 1) as isize) {
-                        break 'to_fail;
-                    }
-                    (*{
-                        let place = &raw mut write;
-                        let old = *place;
-                        *place = (*place).add(1);
-                        old
-                    }) = *{
-                        let place = &raw mut input;
-                        let old = *place;
-                        *place = (*place).add(1);
-                        old
-                    };
-                }
-                if quoted {
-                    break 'to_fail;
-                }
-                while (*input as i32) == 32 || ((*input as i32) == 9 && (delimiter as i32) != 9) {
-                    input = input.add(1);
-                }
-                let end: i8 = *input;
-                if end != 0 {
-                    input = input.add(1);
-                }
-                (*{
-                    let place = &raw mut write;
-                    let old = *place;
-                    *place = (*place).add(1);
-                    old
-                }) = 0 as i8;
-                cells[cols as usize] = clean_cell(begin);
-                {
-                    let place = &raw mut any;
-                    *place = ((*place as i32)
-                        | (((*cells[{
-                            let old = cols;
-                            cols += 1;
-                            old
-                        } as usize]
-                            .offset(0isize) as i32)
-                            != 0) as i32))
-                        != 0;
-                    *place
-                };
-                if (end as i32) == (delimiter as i32) {
-                    {
-                        continue 'cycle4;
-                    }
-                }
-                if (end as i32) == 13 && (*input as i32) == 10 {
-                    input = input.add(1);
-                }
-                if (end as i32) != 0 && (end as i32) != 10 && (end as i32) != 13 {
-                    break 'to_fail;
-                }
-                break 'cycle4;
-            }
-            if !any {
-                {
-                    continue 'cycle3;
-                }
-            }
-            if first {
-                let mut header: bool = false;
-                let mut sku: bool = false;
-                {
-                    let mut i: i32 = 0;
-                    while i < cols {
-                        {
-                            let k: i32 = map_field(cells[i as usize]);
-                            {
-                                let place = &raw mut header;
-                                *place = ((*place as i32) | ((k == 0) as i32)) != 0;
-                                *place
-                            };
-                            {
-                                let place = &raw mut sku;
-                                *place = ((*place as i32) | ((k == 12) as i32)) != 0;
-                                *place
-                            };
-                        }
-                        i += 1;
-                    }
-                }
-                first = false;
-                if (header as i32) != 0 || (sku as i32) != 0 {
-                    {
-                        let mut i: i32 = 0;
-                        while (i < ((size_of::<[i32; 64]>() / size_of::<i32>()) as i32)) {
-                            {
-                                map[i as usize] = (if i < cols {
-                                    map_field(cells[i as usize])
-                                } else {
-                                    (-1i32)
-                                });
-                                if !header && map[i as usize] == 12 {
-                                    map[i as usize] = 0;
-                                }
-                            }
-                            i += 1;
-                        }
-                    }
-                    {
-                        continue 'cycle3;
-                    }
-                }
-            }
-            let mut code: *mut i8 = c"".as_ptr().cast_mut();
-            let entry: *mut Json = node(OBJECT);
-            let mut value: bool = false;
-            {
-                let mut i: i32 = 0;
-                'cycle9: while i < cols {
-                    {
-                        let s: *mut i8 = cells[i as usize];
-                        let k: i32 = map[i as usize];
-                        if (*s) == 0 || k < 0 {
-                            {
-                                i += 1;
-                                continue 'cycle9;
-                            }
-                        }
-                        let key: *mut i8 = PRICE_COLUMNS[k as usize].as_ptr().cast_mut();
-                        if k == 0 {
-                            code = s;
-                        } else if k == 2 {
-                            let unit: *mut i8 = unit_name(s);
-                            if !unit.is_null() {
-                                setstr(entry, c"unit".as_ptr().cast_mut(), unit);
-                            }
-                        } else if k >= 3 && k <= 7 {
-                            let mut out: *mut i8 = s;
-                            {
-                                let mut p: *mut i8 = s;
-                                while (*p) != 0 {
-                                    if strchr(c"$,% \t\r\n".as_ptr().cast_mut(), *p as i32)
-                                        .is_null()
-                                    {
-                                        (*{
-                                            let place = &raw mut out;
-                                            let old = *place;
-                                            *place = (*place).add(1);
-                                            old
-                                        }) = *p;
-                                    }
-                                    p = p.add(1);
-                                }
-                            }
-                            (*out) = 0 as i8;
-                            let number0: f64 = strtod(s, &raw mut out);
-                            if (out != s
-                                && (*out) == 0
-                                && fpclassify(2, 1, -1i32, -2i32, 0, number0 as f64) <= 0)
-                            {
-                                setnum(entry, key, number0);
-                                value = true;
-                            }
-                        } else {
-                            setstr(entry, key, s);
-                            {
-                                let place = &raw mut value;
-                                *place = ((*place as i32) | ((k != 1) as i32)) != 0;
-                                *place
-                            };
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            if !safe_code(code) || !value {
-                drop(entry);
-                *skipped += 1;
-                {
-                    continue 'cycle3;
-                }
-            }
-            if count(master) >= MAX_COST_ROWS && get(master, code).is_null() {
-                drop(entry);
-                break 'to_fail;
-            }
-            put(master, code, entry);
-        }
-        free(data as *mut c_void);
-        return master;
+    assert!(parse_prices(b"code,price\nbad,nan\ngood,12\nbad,\"price", &mut skipped).is_none());
+    assert_eq!(skipped, 1);
+    for (n, ok) in [(4095, true), (4096, false)] {
+        let data = format!("code,price\n{},3", "a".repeat(n));
+        assert_eq!(parse_prices(data.as_bytes(), &mut skipped).is_some(), ok);
     }
-    free(data as *mut c_void);
-    drop(master);
-    return null_mut::<Json>();
+    for (n, ok) in [(64, true), (65, false)] {
+        let line = vec!["field"; n].join(",");
+        assert_eq!(parse_prices(line.as_bytes(), &mut skipped).is_some(), ok);
+    }
+    let input = vec![b'x'; PRICE_FILE_LIMIT + 1];
+    assert!(PriceInput::new(&input[..PRICE_FILE_LIMIT]).is_some());
+    assert!(PriceInput::new(&input).is_none());
+    let mut data = String::from("code,price\n");
+    for i in 0..MAX_COST_ROWS {
+        data.push_str(&format!("c{i},1\n"))
+    }
+    data.push_str("c0,9\n");
+    let table = parse_prices(data.as_bytes(), &mut skipped).unwrap();
+    assert_eq!(table.view().field(c"c0").num(c"unitCost"), 9.);
+    data.push_str("another,1\n");
+    assert!(parse_prices(data.as_bytes(), &mut skipped).is_none());
 }
 
 unsafe fn display_unit(row: *mut Json, metric: bool, factor: *mut f64) -> *mut i8 {
@@ -4940,10 +4816,10 @@ unsafe fn cost_choices(edit: *mut c_void, r: *mut Json, field: *mut i8, initial:
                         c"All floors".as_ptr().cast_mut()
                     };
                 } else if unit {
-                    if (i == ((size_of::<[*mut i8; 10]>() / size_of::<*mut i8>()) as i32)) {
+                    let Some(unit) = COST_UNITS.get(i as usize) else {
                         break 'cycle1;
-                    }
-                    key = cost_units[i as usize];
+                    };
+                    key = unit.as_ptr().cast_mut();
                 } else {
                     key = cost_category(i);
                     if key.is_null() {
@@ -5417,12 +5293,9 @@ unsafe fn end_cost_edit(h: *mut c_void, e: *mut ListEditor, move_: i32, back: bo
             edited = pos >= 0 && pos != (*e).original_choice;
             if edited {
                 if strcmp(c.id, c"unit".as_ptr().cast_mut()) == 0 {
-                    value = (if (pos < ((size_of::<[*mut i8; 10]>() / size_of::<*mut i8>()) as i32))
-                    {
-                        cost_units[pos as usize]
-                    } else {
-                        null_mut::<i8>()
-                    });
+                    value = COST_UNITS
+                        .get(pos as usize)
+                        .map_or(null_mut(), |unit| unit.as_ptr().cast_mut());
                 } else if strcmp(c.id, c"floor".as_ptr().cast_mut()) == 0 {
                     value = if pos != 0 {
                         id(at(get(plan(), c"levels".as_ptr().cast_mut()), pos - 1))
