@@ -4180,7 +4180,7 @@ unsafe fn framing_overview(ortho: bool) {
 #[no_mangle]
 pub unsafe extern "C" fn frame_command(cmd: i32) -> bool {
     if cmd >= FRAME_JOIST && cmd <= FRAME_REF {
-        start_variant(LINE_TOOL, cmd, null_mut::<Json>());
+        begin_variant(LINE_TOOL, cmd, None);
         return true;
     }
     let p: *mut Json = plan();

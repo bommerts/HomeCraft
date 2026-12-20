@@ -6896,7 +6896,7 @@ unsafe fn begin_join(cmd: i32) {
         }
     }
     // Switching tools can send window messages, replace the plan or change a lock.
-    unsafe { start_variant(LINE_TOOL, cmd, options.into_raw()) };
+    unsafe { begin_variant(LINE_TOOL, cmd, Some(options)) };
     let Some(target) = target else { return };
     if app().variant.get() != cmd || app().tool.get() != LINE_TOOL || selection_count() != 0 {
         return;
@@ -7003,11 +7003,11 @@ pub unsafe extern "C" fn roof_command(cmd: i32) -> bool {
                     return true;
                 }
             }
-            unsafe { start_variant(LINE_TOOL, cmd, json::Owned::empty_object().into_raw()) };
+            unsafe { begin_variant(LINE_TOOL, cmd, Some(json::Owned::empty_object())) };
         }
         ROOF_JOIN_TOOL | JOIN_ROOFS => unsafe { begin_join(cmd) },
         SKY_LIGHT | ROOF_HOLE | DORMER | FLOAT_DORMER => {
-            unsafe { start_variant(RECT_TOOL, cmd, null_mut()) };
+            unsafe { begin_variant(RECT_TOOL, cmd, None) };
         }
         GABLE_WINDOW | REMOVE_GABLE => {
             if unsafe { gable_openings(cmd == REMOVE_GABLE) } {

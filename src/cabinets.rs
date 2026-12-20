@@ -6170,7 +6170,7 @@ pub unsafe extern "C" fn cabinet_command(cmd: i32) -> bool {
             c"cab-partition".as_ptr().cast_mut(),
         ];
         app().item.set(item_by_id(ITEMS[(cmd - CAB_BASE) as usize]));
-        start_variant(PLACE, cmd, null_mut::<Json>());
+        begin_variant(PLACE, cmd, None);
         return true;
     }
     'cases1: {
@@ -6188,7 +6188,7 @@ pub unsafe extern "C" fn cabinet_command(cmd: i32) -> bool {
                 show_object_report(c"cabinet-schedule");
             }
             COUNTER_DRAW | COUNTER_HOLE | SPLASH_DRAW => {
-                start_variant(
+                begin_variant(
                     if (camera_placement(PLACE) as i32) != 0 {
                         SELECT_TOOL
                     } else {
@@ -6199,7 +6199,7 @@ pub unsafe extern "C" fn cabinet_command(cmd: i32) -> bool {
                         })
                     },
                     cmd,
-                    null_mut::<Json>(),
+                    None,
                 );
             }
             CAB_GENERATE => {

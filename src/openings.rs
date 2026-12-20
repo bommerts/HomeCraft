@@ -3342,14 +3342,14 @@ pub unsafe extern "C" fn opening_command(cmd: i32) -> bool {
         return true;
     }
     if cmd >= SLIDING_DOOR && cmd <= BOW_WINDOW {
-        start_variant(
+        begin_variant(
             if cmd == SLIDING_DOOR || cmd == GARAGE_DOOR {
                 DOOR
             } else {
                 WINDOW_TOOL
             },
             cmd,
-            null_mut::<Json>(),
+            None,
         );
         return true;
     }

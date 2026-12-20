@@ -3507,39 +3507,53 @@ pub unsafe extern "C" fn note_command(cmd: i32) -> bool {
             ));
         }
     } else if cmd == NOTE_ADD_LEADER || cmd == NOTE_CLEAR_LEADERS {
-        if !is(
-            app().sel.get(),
-            c"kind".as_ptr().cast_mut(),
-            c"text".as_ptr().cast_mut(),
-        ) {
-            notice(wide_ptr!("Select the text to attach a leader to."));
-        } else if cmd == NOTE_CLEAR_LEADERS {
-            unset(app().sel.get(), c"leaders".as_ptr().cast_mut());
-            changed(true);
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let notes = drawing.field(c"annotations");
+        let index = notes
+            .child_index(app().sel.get())
+            .filter(|&i| notes.at(i).is(c"kind", c"text"));
+        let Some(index) = index else {
+            unsafe { notice(wide_ptr!("Select the text to attach a leader to.")) };
+            return true;
+        };
+        if cmd == NOTE_CLEAR_LEADERS {
+            unsafe { PlanEdit::from_raw(plan()) }
+                .field(c"annotations")
+                .at(index)
+                .unset(c"leaders");
+            unsafe { changed(true) };
         } else {
-            let opts: *mut Json = node(OBJECT);
-            setstr(opts, c"id".as_ptr().cast_mut(), id(app().sel.get()));
-            start_sketch(LINE_TOOL, cmd, false, Some(finish_note_sketch), opts);
+            let mut options = json::Owned::empty_object();
+            options.edit().set_text(c"id", notes.at(index).id());
+            unsafe {
+                begin_sketch(
+                    LINE_TOOL,
+                    cmd,
+                    false,
+                    Some(finish_note_sketch),
+                    Some(options),
+                )
+            };
         }
     } else if cmd == NOTE_CLOUD || cmd == NOTE_LEADER || cmd == ARROW {
-        start_sketch(
+        begin_sketch(
             if cmd == NOTE_CLOUD { RECT_TOOL } else { ARROW },
             cmd,
             cmd == NOTE_CLOUD,
             Some(finish_note_sketch),
-            node(OBJECT),
+            Some(json::Owned::empty_object()),
         );
     } else if cmd == TEXT_TOOL || cmd == NOTE_MARK || cmd == NOTE_POINT || cmd == NOTE_LIST {
-        start_variant(TEXT_TOOL, cmd, node(OBJECT));
+        begin_variant(TEXT_TOOL, cmd, Some(json::Owned::empty_object()));
     } else if note_body(cmd) {
-        start_variant(
+        begin_variant(
             if cmd == NOTE_RICH {
                 RECT_TOOL
             } else {
                 LINE_TOOL
             },
             cmd,
-            node(OBJECT),
+            Some(json::Owned::empty_object()),
         );
     } else {
         return false;

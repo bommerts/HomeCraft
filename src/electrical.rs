@@ -2612,14 +2612,14 @@ pub unsafe extern "C" fn electrical_command(cmd: i32) -> bool {
         app()
             .item
             .set(unsafe { device_for_tool(library, cmd) }.as_ptr().cast_mut());
-        start_variant(PLACE, cmd, null_mut::<Json>());
+        begin_variant(PLACE, cmd, None);
         return true;
     }
     if cmd == EL_AUTO_OUTLET {
         if app().view.get() != PLAN_VIEW {
             show_view(PLAN_VIEW);
         }
-        start_variant(SELECT_TOOL, cmd, null_mut::<Json>());
+        begin_variant(SELECT_TOOL, cmd, None);
         return true;
     }
     if cmd == EL_AUTO_LIGHT || cmd == EL_FLOOR_OUTLETS {

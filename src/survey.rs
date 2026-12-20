@@ -2033,7 +2033,7 @@ pub unsafe extern "C" fn survey_command(cmd: i32) -> bool {
             false,
         );
     } else {
-        start_variant(SITE_POINT, SITE_BEARINGS, null_mut::<Json>());
+        begin_variant(SITE_POINT, SITE_BEARINGS, None);
     }
     return true;
 }

@@ -459,7 +459,7 @@ unsafe fn structure_tool(cmd: i32) -> bool {
         return false;
     }
     editor.item.set(item.as_ptr().cast_mut());
-    unsafe { start_variant(PLACE, cmd, null_mut()) }
+    unsafe { begin_variant(PLACE, cmd, None) }
     if editor.tool.get() == PLACE && editor.variant.get() == cmd {
         editor
             .placement_angle

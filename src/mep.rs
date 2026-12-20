@@ -2935,7 +2935,7 @@ pub unsafe extern "C" fn mep_command(cmd: i32) -> bool {
             PIPE_GAS | PIPE_VENT => COLD,
             _ => cmd,
         };
-        unsafe { start_sketch(base, cmd, false, Some(finish_run), null_mut()) };
+        unsafe { begin_sketch(base, cmd, false, Some(finish_run), None) };
         return true;
     }
     if !(PIPE_CONNECT..=MEP_XRAY).contains(&cmd) {

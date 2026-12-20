@@ -1617,7 +1617,7 @@ pub unsafe extern "C" fn camera_command(cmd: i32) -> bool {
     }
     match cmd {
         CAM_PLACE..=CAM_WALL => unsafe {
-            start_variant(LINE_TOOL, cmd, null_mut());
+            begin_variant(LINE_TOOL, cmd, None);
         },
         FRONT_VIEW | SIDE_VIEW | CAM_LEFT | CAM_BACK | CAM_ALL => {
             let side = match cmd {

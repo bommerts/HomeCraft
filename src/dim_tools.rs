@@ -932,7 +932,7 @@ pub unsafe extern "C" fn dim_command(cmd: i32) -> bool {
         return false;
     }
     if dim_tool(cmd) {
-        unsafe { start_variant(DIMENSION, cmd, json::Owned::empty_object().into_raw()) };
+        unsafe { begin_variant(DIMENSION, cmd, Some(json::Owned::empty_object())) };
     } else if matches!(cmd, DIM_AUTO_INSIDE | DIM_AUTO_ROOM) {
         let locations = if cmd == DIM_AUTO_ROOM {
             let Some(rooms) = (unsafe { selected_rooms() }) else {

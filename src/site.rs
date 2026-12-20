@@ -2053,7 +2053,7 @@ pub unsafe extern "C" fn site_command(cmd: i32) -> bool {
     }
     if cmd == SITE_SET_REF {
         show_site();
-        start_variant(SITE_POINT, cmd, null_mut::<Json>());
+        begin_variant(SITE_POINT, cmd, None);
         return true;
     }
     if cmd == SITE_POINT {
@@ -2081,7 +2081,7 @@ pub unsafe extern "C" fn site_command(cmd: i32) -> bool {
         return true;
     }
     if site_shape_tool(cmd) {
-        start_variant(RECT_TOOL, cmd, null_mut::<Json>());
+        begin_variant(RECT_TOOL, cmd, None);
     } else {
         let open: bool = ((path_tool(cmd) as i32) != 0
             || cmd == SITE_LINE
@@ -2101,7 +2101,7 @@ pub unsafe extern "C" fn site_command(cmd: i32) -> bool {
         if cmd == DRIVE || cmd == SIDEWALK {
             base = cmd;
         }
-        start_sketch(base, cmd, !open, Some(finish_site), null_mut::<Json>());
+        begin_sketch(base, cmd, !open, Some(finish_site), None);
     }
     return true;
 }

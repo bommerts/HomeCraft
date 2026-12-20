@@ -16,17 +16,15 @@ pub(crate) fn selected_cad(drawing: PlanRef<'_>, level: i32, row: PlanRef<'_>) -
 }
 
 /// # Safety
-/// The active drawing and the supplied item are readable for this query.
+/// The editor owns the active drawing. The argument is an identity only.
 #[no_mangle]
 pub unsafe extern "C" fn cad_selected(o: *mut Json) -> bool {
-    editor_available()
-        && unsafe {
-            selected_cad(
-                PlanRef::from_raw(plan()),
-                app().level.get(),
-                PlanRef::from_raw(o),
-            )
-        }
+    if !editor_available() {
+        return false;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let row = drawing.field(c"cadShapes").resolve_child(o);
+    selected_cad(drawing, app().level.get(), row)
 }
 
 fn intersect(a: V, u: V, b: V, w: V) -> Option<(f64, f64)> {
@@ -2164,6 +2162,71 @@ unsafe fn convert_dialog(o: *mut Json) -> bool {
     return ok;
 }
 
+fn cad_edit_options(
+    cmd: i32,
+    drawing: PlanRef<'_>,
+    level: i32,
+    selected: &[*mut Json],
+    click: Option<V>,
+    zoom: f64,
+) -> json::Owned {
+    let mut options = json::Owned::empty_object();
+    let rows = drawing.field(c"cadShapes");
+    let editable = selected
+        .iter()
+        .map(|&id| rows.resolve_child(id))
+        .filter(|&item| selected_cad(drawing, level, item));
+    if matches!(cmd, CAD_TRIM | CAD_EXTEND) {
+        let mut root = options.edit();
+        let mut boundaries = root.require_array(c"boundaries");
+        for item in editable {
+            boundaries.append_object().set_text(c"id", item.id());
+        }
+    } else if let Some(&first) = selected.first() {
+        let row = rows.resolve_child(first);
+        if selected_cad(drawing, level, row) {
+            if cmd == CAD_BREAK {
+                options.edit().set_text(c"target", row.id());
+            } else if matches!(cmd, CAD_JOIN | CAD_FILLET | CAD_CHAMFER)
+                && open_line(row)
+                && row.field(c"pts").count() == 2
+            {
+                let (a, b) = (vertex(row, 0), vertex(row, 1));
+                let q = click
+                    .filter(|&at| dist(closest(at, a, b), at) * zoom < 12.)
+                    .unwrap_or_else(|| mul(add(a, b), 0.5));
+                options.edit().set_text(c"first", row.id());
+                options.edit().set_point(c"pick", q);
+            }
+        }
+    }
+    options
+}
+
+#[test]
+fn cad_edit_keeps_valid_boundaries_without_substituting_for_a_stale_first_pick() {
+    let plan = json::Owned::from_bytes(
+        br#"{"levels":[{"id":"one"}],"cadShapes":[
+        {"id":"wall","levelId":"one","kind":"line","pts":[{"x":4},{"x":18}]},
+        {"id":"other","levelId":"two"}]}"#,
+    )
+    .unwrap();
+    let rows = plan.view().field(c"cadShapes");
+    let ids = [
+        plan.view().as_ptr().cast_mut(),
+        rows.at(1).as_ptr().cast_mut(),
+        rows.at(0).as_ptr().cast_mut(),
+    ];
+    let opts = |cmd, idx| cad_edit_options(cmd, plan.view(), 0, &ids[idx..], Some(v(5., 1.)), 1.);
+    let trim = opts(CAD_TRIM, 0);
+    let bounds = trim.view().field(c"boundaries");
+    assert_eq!(bounds.count(), 1);
+    assert_eq!(bounds.at(0).id(), c"wall");
+    assert!(!opts(CAD_BREAK, 0).view().has(c"target"));
+    assert_eq!(opts(CAD_BREAK, 2).view().text(c"target"), c"wall");
+    assert_eq!(opts(CAD_JOIN, 2).view().point(c"pick").x, 5.);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn cad_edit_command(cmd: i32) -> bool {
     if cmd == CAD_SET_RADIUS {
@@ -2171,7 +2234,7 @@ pub unsafe extern "C" fn cad_edit_command(cmd: i32) -> bool {
         return true;
     }
     if cmd == CAD_STRETCH {
-        start_variant(RECT_TOOL, cmd, node(OBJECT));
+        begin_variant(RECT_TOOL, cmd, Some(json::Owned::empty_object()));
         return true;
     }
     if cmd == CAD_PICK
@@ -2182,48 +2245,17 @@ pub unsafe extern "C" fn cad_edit_command(cmd: i32) -> bool {
         || cmd == CAD_FILLET
         || cmd == CAD_CHAMFER
     {
-        let opts: *mut Json = node(OBJECT);
-        if cmd == CAD_BREAK && (cad_selected(app().sel.get()) as i32) != 0 {
-            setstr(opts, c"target".as_ptr().cast_mut(), id(app().sel.get()));
-        }
-        if (cmd == CAD_JOIN || cmd == CAD_FILLET || cmd == CAD_CHAMFER)
-            && (cad_selected(app().sel.get()) as i32) != 0
-            && (open_line(PlanRef::from_raw(app().sel.get())) as i32) != 0
-            && count(get(app().sel.get(), c"pts".as_ptr().cast_mut())) == 2
-        {
-            let a: V = vertex(PlanRef::from_raw(app().sel.get()), 0);
-            let b: V = vertex(PlanRef::from_raw(app().sel.get()), 1);
-            let q: V = (if ((app().have_click.get() as i32) != 0
-                && dist(
-                    closest(app().last_click.get(), a, b),
-                    app().last_click.get(),
-                ) * tool_zoom()
-                    < 12.0f64)
-            {
-                app().last_click.get()
-            } else {
-                mul(add(a, b), 0.5f64)
-            });
-            setstr(opts, c"first".as_ptr().cast_mut(), id(app().sel.get()));
-            setpt(opts, c"pick".as_ptr().cast_mut(), q);
-        }
-        if cmd == CAD_TRIM || cmd == CAD_EXTEND {
-            let a: *mut Json = put(opts, c"boundaries".as_ptr().cast_mut(), node(ARRAY));
-            {
-                let mut i: i32 = 0;
-                while i < selection_count() {
-                    if cad_selected(selected_at(i)) {
-                        setstr(
-                            push(a, node(OBJECT)),
-                            c"id".as_ptr().cast_mut(),
-                            id(selected_at(i)),
-                        );
-                    }
-                    i += 1;
-                }
-            }
-        }
-        start_variant(SELECT_TOOL, cmd, opts);
+        let editor = app();
+        let ids: Vec<_> = (0..selection_count()).map(|i| selected_at(i)).collect();
+        let options = cad_edit_options(
+            cmd,
+            unsafe { PlanRef::from_raw(plan()) },
+            editor.level.get(),
+            &ids,
+            editor.have_click.get().then(|| editor.last_click.get()),
+            tool_zoom(),
+        );
+        unsafe { begin_variant(SELECT_TOOL, cmd, Some(options)) };
         return true;
     }
     if cmd != CAD_LINE_ARC

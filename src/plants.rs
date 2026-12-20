@@ -1057,7 +1057,7 @@ unsafe fn choose_plant(cmd: i32) {
     app().item.set(item.as_ptr().cast_mut());
     // SAFETY: start_variant takes ownership of the detached options.
     unsafe {
-        start_variant(PLACE, cmd, opts.into_raw());
+        begin_variant(PLACE, cmd, Some(opts));
     }
 }
 

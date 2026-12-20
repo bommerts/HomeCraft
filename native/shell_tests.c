@@ -13985,6 +13985,11 @@ static int polygon_shape(HWND h) {
     inspector_change(h, 2, L"96 in");
     return IDOK;
 }
+static int change_polygon_options(HWND h) {
+    polygon_shape(h);
+    setbool(ensure(app.prefs, "polygonRoom", OBJECT), "nestedEdit", true);
+    return IDOK;
+}
 static int set_wall_height(HWND h) {
     inspector_page(h, L"General");
     inspector_change(h, 0, L"108 in");
@@ -14001,6 +14006,10 @@ static void wall_tool_commands(void) {
     app.zoom = 1;
     app.center = v(app.width * .5, app.height * .5);
     Json *p = plan(), *walls = get(p, "walls");
+    expect_inspector(L"Polygon Shaped Room", change_polygon_options);
+    command(POLYGON_ROOM);
+    CHECK(app.tool == SELECT_TOOL && flag(get(app.prefs, "polygonRoom"), "nestedEdit"));
+    unset(get(app.prefs, "polygonRoom"), "nestedEdit");
     expect_inspector(L"Polygon Shaped Room", polygon_shape);
     command(POLYGON_ROOM);
     CHECK(app.tool == ROOM && app.variant == POLYGON_ROOM && num(app.tool_options, "sides") == 8);

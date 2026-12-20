@@ -2838,7 +2838,7 @@ pub unsafe extern "C" fn stair_command(cmd: i32) -> bool {
             return true;
         };
         unsafe {
-            start_variant(STAIR, cmd, null_mut());
+            begin_variant(STAIR, cmd, None);
         }
         if !mark.current() || editor.tool.get() != STAIR || editor.variant.get() != cmd {
             return true;
@@ -2888,7 +2888,7 @@ pub unsafe extern "C" fn stair_command(cmd: i32) -> bool {
             }
         }
         STAIR_DEFAULTS => unsafe { stair_defaults() },
-        DRAW_RAILING => unsafe { start_variant(HALF_WALL, DRAW_RAILING, null_mut()) },
+        DRAW_RAILING => unsafe { begin_variant(HALF_WALL, DRAW_RAILING, None) },
         STAIR_DOWN => {
             editor.stair_down.set(!editor.stair_down.get());
             unsafe {

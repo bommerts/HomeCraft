@@ -5941,6 +5941,41 @@ fn new_wall_kind_resets_only_the_unchanged_dimensions() {
     assert!(form.finish(saved) == WallPreset::default());
 }
 
+unsafe fn polygon_room_options() {
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
+    };
+    let mut keys = json::Owned::empty_object();
+    keys.edit().set_flag(c"polygonRoom", true);
+    let prefs = unsafe { PlanRef::from_raw(app().prefs.get()) };
+    let guard = ProfileRevision::capture_fields(ProfileFile::Settings, prefs, keys.view());
+    let mut draft = prefs
+        .field(c"polygonRoom")
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_object);
+    let page = wide_str!("Room");
+    let mut fields = InspectorFields::default();
+    fields
+        .add(page, c"by", wide_str!("Define by"), CHOICE)
+        .options(c"side=Side length|corner=Radius to corner|flat=Radius to side");
+    fields
+        .add(page, c"sides", wide_str!("Number of sides"), INTEGER)
+        .range(6., 3., 64.);
+    fields
+        .add(page, c"size", wide_str!("Side length or radius"), POSITIVE)
+        .range(120., 12., 100000.);
+    if !unsafe { fields.edit(wide_str!("Polygon Shaped Room"), &mut draft) }
+        || !unsafe { mark.current() && guard.current_fields(keys.view()) }
+    {
+        return;
+    }
+    unsafe { PlanEdit::from_raw(app().prefs.get()) }.copy_property(c"polygonRoom", draft.view());
+    unsafe { preferences_save() };
+    if unsafe { mark.current() } {
+        unsafe { begin_variant(ROOM, POLYGON_ROOM, Some(draft)) };
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn wall_command(cmd: i32) -> bool {
     if cmd == NEW_WALL_OPTIONS || cmd == RESET_WALL_OPTIONS {
@@ -5957,7 +5992,7 @@ pub unsafe extern "C" fn wall_command(cmd: i32) -> bool {
                 (if cmd == CURVE_INT { INTERIOR } else { EXTERIOR })
             })
         };
-        start_variant(base, cmd, null_mut::<Json>());
+        begin_variant(base, cmd, None);
         return true;
     }
     'cases1: {
@@ -5974,7 +6009,7 @@ pub unsafe extern "C" fn wall_command(cmd: i32) -> bool {
                 edit_wall_types();
             }
             WALL_REGION => {
-                start_variant(
+                begin_variant(
                     if app().view.get() == PLAN_VIEW
                         || (walker_view() as i32) != 0
                         || app().view.get() == FRAME_VIEW
@@ -5984,80 +6019,22 @@ pub unsafe extern "C" fn wall_command(cmd: i32) -> bool {
                         SELECT_TOOL
                     },
                     cmd,
-                    null_mut::<Json>(),
+                    None,
                 );
             }
             WALL_HATCH | SLAB_FOOTING | PONY_WALL | GLASS_WALL | GLASS_PONY => {
-                start_variant(
+                begin_variant(
                     if cmd == SLAB_FOOTING {
                         FOUNDATION
                     } else {
                         EXTERIOR
                     },
                     cmd,
-                    null_mut::<Json>(),
+                    None,
                 );
             }
             POLYGON_ROOM => {
-                let data: *mut Json =
-                    if !get(app().prefs.get(), c"polygonRoom".as_ptr().cast_mut()).is_null() {
-                        copy(get(app().prefs.get(), c"polygonRoom".as_ptr().cast_mut()))
-                    } else {
-                        node(OBJECT)
-                    };
-                let mut fields: [Setting; 3] = [
-                    Setting {
-                        page: wide_ptr!("Room"),
-                        path: c"by".as_ptr().cast_mut(),
-                        label: wide_ptr!("Define by"),
-                        type_: CHOICE,
-                        initial: 0.0f64,
-                        min: 0.0f64,
-                        max: 0.0f64,
-                        options: c"side=Side length|corner=Radius to corner|flat=Radius to side"
-                            .as_ptr()
-                            .cast_mut(),
-                        ..Default::default()
-                    },
-                    Setting {
-                        page: wide_ptr!("Room"),
-                        path: c"sides".as_ptr().cast_mut(),
-                        label: wide_ptr!("Number of sides"),
-                        type_: INTEGER,
-                        initial: 6.0f64,
-                        min: 3.0f64,
-                        max: 64.0f64,
-                        ..Default::default()
-                    },
-                    Setting {
-                        page: wide_ptr!("Room"),
-                        path: c"size".as_ptr().cast_mut(),
-                        label: wide_ptr!("Side length or radius"),
-                        type_: POSITIVE,
-                        initial: 120.0f64,
-                        min: 12.0f64,
-                        max: 100000.0f64,
-                        ..Default::default()
-                    },
-                ];
-                let mut ui: Inspector = Inspector {
-                    title: wide_ptr!("Polygon Shaped Room"),
-                    target: data,
-                    fields: &raw mut fields as *mut Setting,
-                    count: ((size_of::<[Setting; 3]>() / size_of::<Setting>()) as i32),
-                    ..Default::default()
-                };
-                if inspect_settings(&raw mut ui) {
-                    put(
-                        app().prefs.get(),
-                        c"polygonRoom".as_ptr().cast_mut(),
-                        copy(data),
-                    );
-                    preferences_save();
-                    start_variant(ROOM, cmd, data);
-                } else {
-                    drop(data);
-                }
+                unsafe { polygon_room_options() };
                 break 'cases1;
             }
             _ => {

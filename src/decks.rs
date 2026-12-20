@@ -3960,16 +3960,16 @@ pub unsafe extern "C" fn deck_command(cmd: i32) -> bool {
         return true;
     }
     if cmd == DECK_RAIL {
-        start_variant(HALF_WALL, cmd, null_mut::<Json>());
+        begin_variant(HALF_WALL, cmd, None);
         return true;
     }
     if cmd == DECK || cmd == DRAW_PORCH || cmd == PATIO {
-        start_sketch(
+        begin_sketch(
             if cmd == PATIO { PATIO } else { DECK },
             cmd,
             true,
             Some(finish_deck),
-            null_mut::<Json>(),
+            None,
         );
         return true;
     }

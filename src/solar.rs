@@ -3797,7 +3797,7 @@ pub unsafe extern "C" fn solar_command(cmd: i32) -> bool {
                 "Place a sun angle on the first floor or the level directly below it."
             ));
         } else {
-            start_variant(LINE_TOOL, SUN_ANGLE, null_mut::<Json>());
+            begin_variant(LINE_TOOL, SUN_ANGLE, None);
         }
     } else if cmd == SUN_CLEAR || cmd == SUN_SHAPE {
         selected_shadows(cmd == SUN_SHAPE);

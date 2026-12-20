@@ -3073,11 +3073,11 @@ pub unsafe extern "C" fn cad_command(cmd: i32) -> bool {
             ARC_MODE[(cmd - CAD_ARC_FREE) as usize].as_ptr().cast_mut(),
         );
         preferences_save();
-        start_variant(ARC_TOOL, ARC_TOOL, node(OBJECT));
+        begin_variant(ARC_TOOL, ARC_TOOL, Some(json::Owned::empty_object()));
     } else if cmd == CAD_DEFAULTS {
         plan_defaults(wide_ptr!("CAD"));
     } else if cmd == CAD_POLY || cmd == CAD_SPLINE {
-        start_sketch(LINE_TOOL, cmd, false, Some(finish_poly), null_mut::<Json>());
+        begin_sketch(LINE_TOOL, cmd, false, Some(finish_poly), None);
     } else if (base_shape(cmd) as i32) != 0 || cmd == CAD_POINT {
         let base: i32 = if (chain_tool(cmd) as i32) != 0 || cmd == CAD_POINT {
             LINE_TOOL
@@ -3092,7 +3092,7 @@ pub unsafe extern "C" fn cad_command(cmd: i32) -> bool {
                 })
             })
         };
-        start_variant(base, cmd, node(OBJECT));
+        begin_variant(base, cmd, Some(json::Owned::empty_object()));
     } else if !cad_block_command(cmd) && !cad_edit_command(cmd) {
         return false;
     }

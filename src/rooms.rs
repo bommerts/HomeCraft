@@ -6012,7 +6012,7 @@ pub unsafe extern "C" fn room_command(cmd: i32) -> bool {
         return true;
     }
     if cmd == CEILING_PLANE {
-        start_variant(LINE_TOOL, cmd, node(OBJECT));
+        begin_variant(LINE_TOOL, cmd, Some(json::Owned::empty_object()));
         return true;
     }
     if cmd == DELETE_CEILINGS {

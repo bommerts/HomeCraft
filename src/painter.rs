@@ -1797,7 +1797,7 @@ pub unsafe extern "C" fn paint_click(pos: V) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn painter_command(cmd: i32) -> bool {
     if cmd == PAINT_PICK || cmd == PAINT_EDIT {
-        start_variant(PAINT_TOOL, cmd, null_mut::<Json>());
+        begin_variant(PAINT_TOOL, cmd, None);
         return true;
     }
     if cmd == MAT_RESTORE {

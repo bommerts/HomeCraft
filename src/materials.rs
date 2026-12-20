@@ -4039,7 +4039,7 @@ pub unsafe extern "C" fn material_command(cmd: i32) -> bool {
                 save_to_catalog(null_mut::<Json>(), true);
             }
             MAT_EDIT => {
-                start_variant(PAINT_TOOL, PAINT_EDIT, null_mut::<Json>());
+                begin_variant(PAINT_TOOL, PAINT_EDIT, None);
             }
             MAT_KEEP | MAT_REPLACE | MAT_DUPLICATE => {
                 if m.is_null() {

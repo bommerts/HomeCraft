@@ -5027,7 +5027,7 @@ pub unsafe extern "C" fn molding_command(cmd: i32) -> bool {
         if app().view.get() != PLAN_VIEW {
             show_view(PLAN_VIEW);
         }
-        start_variant(SELECT_TOOL, cmd, null_mut::<Json>());
+        begin_variant(SELECT_TOOL, cmd, None);
     } else if cmd == MOLD_REPLACE || cmd == MOLD_LINE || cmd == MOLD_PATH {
         if let Some(pr) = pick_profile(app().main.get(), None) {
             let mut options = json::Owned::empty_object();
@@ -5037,7 +5037,7 @@ pub unsafe extern "C" fn molding_command(cmd: i32) -> bool {
                 MOLD_LINE => LINE_TOOL,
                 _ => SELECT_TOOL,
             };
-            start_variant(tool, cmd, options.into_raw());
+            begin_variant(tool, cmd, Some(options));
         }
     }
     return true;

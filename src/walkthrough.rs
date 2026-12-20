@@ -1948,7 +1948,7 @@ unsafe fn key_command(cmd: i32) {
         let path = drawing.field(c"walkPaths").at(index);
         unsafe {
             select_one(path.as_ptr().cast_mut());
-            start_variant(SELECT_TOOL, cmd, data.into_raw());
+            begin_variant(SELECT_TOOL, cmd, Some(data));
         }
     }
 }

@@ -2885,10 +2885,10 @@ pub unsafe extern "C" fn foundation_command(cmd: i32) -> bool {
                 delete_foundation(false);
             }
             SLAB_DRAW | SLAB_EDGE | SLAB_CUT => {
-                start_sketch(RECT_TOOL, cmd, true, Some(place_slab), null_mut::<Json>());
+                begin_sketch(RECT_TOOL, cmd, true, Some(place_slab), None);
             }
             ROUND_PIER | SQUARE_PAD => {
-                start_variant(RECT_TOOL, cmd, null_mut::<Json>());
+                begin_variant(RECT_TOOL, cmd, None);
             }
             _ => {
                 return false;
