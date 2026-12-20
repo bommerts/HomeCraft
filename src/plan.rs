@@ -3509,6 +3509,24 @@ mod canvas {
             }
         }
 
+        pub(super) fn fitting(&self) -> bool {
+            self.0.fitting
+        }
+
+        pub(super) fn overlay(&mut self, paint: impl FnOnce(&mut PlanCanvas<'_>)) {
+            if !self.on_dc() {
+                return;
+            }
+            let mut faded = Draw {
+                dc: self.0.dc,
+                overlay: true,
+                ..Default::default()
+            };
+            // Reborrow only the live DC for this call. No hit destinations
+            // or mutable samples are shared with the outer pass.
+            paint(&mut PlanCanvas(&mut faded));
+        }
+
         pub(super) fn on_dc(&self) -> bool {
             !self.0.dc.is_null()
         }
@@ -8680,14 +8698,18 @@ fn walker_marker(canvas: &mut PlanCanvas<'_>, q: V, yaw: f64, zoom: f64) {
     canvas.polygon(&tips, ink, ink);
 }
 
-/// # Safety
-/// The drawing and editor scene must remain readable, and the current
-/// pass owns its outputs. The owner is cleared before drawing previews.
-unsafe fn camera_plan(d: &mut Draw) {
+fn camera_plan<'a>(
+    canvas: &mut PlanCanvas<'a>,
+    source: FloorPlan<'a>,
+    tool: PlanRef<'_>,
+    panel: impl FnOnce() -> Option<std::rc::Rc<json::Owned>>,
+    capture: impl FnOnce() -> json::Owned,
+) {
     let editor = app();
-    let drawing = unsafe { PlanRef::from_raw(plan()) };
-    let floor = unsafe { PlanRef::from_raw(floor_data()) };
-    for camera in drawing.field(c"cameras").children() {
+    let drawing = source.stored.view();
+    let floor = source.level();
+    for row in source.stored.rows(c"cameras") {
+        let camera = row.view();
         if !camera_on_level(camera, floor) {
             continue;
         }
@@ -8704,42 +8726,25 @@ unsafe fn camera_plan(d: &mut Draw) {
         } else {
             c"cameras"
         };
-        if !item_visible(drawing, c"cameras", camera, layer, false) {
-            continue;
+        if row.visible(layer) {
+            canvas.own(row, None);
+            camera_marker(canvas, drawing, camera, false);
         }
-        unsafe {
-            owner(d, camera.as_ptr().cast_mut());
-        }
-        camera_marker(&mut unsafe { PlanCanvas::bind(d) }, drawing, camera, false);
     }
-    let tool = unsafe { PlanRef::from_raw(editor.tool_options.get()) };
-    for walk in drawing.field(c"walkPaths").children() {
-        if !walk.is(c"levelId", floor.id())
-            || !item_visible(drawing, c"walkPaths", walk, c"walk-paths", false)
-        {
-            continue;
+    for row in source.stored.rows(c"walkPaths") {
+        let path = row.view();
+        if path.is(c"levelId", floor.id()) && row.visible(c"walk-paths") {
+            canvas.own(row, None);
+            draw_walk(canvas, drawing, path, false, tool);
         }
-        unsafe {
-            owner(d, walk.as_ptr().cast_mut());
-        }
-        draw_walk(
-            &mut unsafe { PlanCanvas::bind(d) },
-            drawing,
-            walk,
-            false,
-            tool,
-        );
     }
-    unsafe {
-        owner(d, null_mut());
-    }
-    if d.fitting || d.dc.is_null() || editor.printing.get() {
+    canvas.clear_owner(None);
+    if canvas.fitting() || !canvas.on_dc() || editor.printing.get() {
         return;
     }
-    let mut canvas = unsafe { PlanCanvas::bind(d) };
-    if let Some(frame) = unsafe { panel_camera_frame() } {
+    if let Some(frame) = panel() {
         if frame.view().is(c"levelId", floor.id()) {
-            camera_marker(&mut canvas, drawing, frame.view(), true);
+            camera_marker(canvas, drawing, frame.view(), true);
         }
     }
     if !editor.tiled.get() || editor.lens.get().is_null() {
@@ -8748,20 +8753,15 @@ unsafe fn camera_plan(d: &mut Draw) {
     let _mode = (editor.view.get() == PLAN_VIEW)
         .then(|| TemporaryCell::new(&editor.view, editor.tiled_view.get()));
     if walker_view() {
-        walker_marker(
-            &mut canvas,
-            editor.target.get(),
-            editor.yaw.get(),
-            tool_zoom(),
-        );
+        walker_marker(canvas, editor.target.get(), editor.yaw.get(), tool_zoom());
     } else if drawing
         .settings()
         .field(c"cameraDefaults")
         .option(c"alwaysShowActive", true)
     {
-        let camera = unsafe { captured_camera() };
+        let camera = capture();
         if camera.view().is(c"view", c"camera") || camera.view().has(c"section") {
-            camera_marker(&mut canvas, drawing, camera.view(), true);
+            camera_marker(canvas, drawing, camera.view(), true);
         }
     }
 }
@@ -9592,11 +9592,96 @@ fn reference_walls(
     }
 }
 
+fn walls_and_openings<'a>(
+    canvas: &mut PlanCanvas<'a>,
+    source: FloorPlan<'a>,
+    desktop: PlanRef<'_>,
+    prefs: PlanRef<'_>,
+    options: PlanRef<'_>,
+) {
+    let editor = app();
+    let drawing = source.stored.view();
+    let wall_list = drawing.field(c"walls");
+    let mut index = if canvas.on_dc() {
+        WallSearch::new(wall_list)
+    } else {
+        WallSearch::direct(wall_list)
+    };
+    if canvas.on_dc()
+        && !editor.printing.get()
+        && !canvas.fitting()
+        && (editor.ghost.get() || editor.above.get())
+        && layer_visible(drawing, c"walls-ghost", false)
+    {
+        let (reference, higher) = reference_levels(drawing, &editor);
+        canvas.overlay(|overlay| {
+            reference_walls(overlay, &mut index, reference, PALETTE.get().reference);
+            if !higher.same_node(reference) {
+                reference_walls(
+                    overlay,
+                    &mut index,
+                    higher,
+                    blend_color(PALETTE.get().background, PALETTE.get().extension, 0.55),
+                );
+            }
+        });
+    }
+    plan_details(canvas, source, desktop, options);
+    let show = |layer: &CStr| canvas.on_dc() && layer_visible(drawing, layer, false);
+    let paint = WallPaint {
+        source,
+        solid: prefs.is(c"wallFill", c"solid"),
+        layers: show(c"wall-layers"),
+        hatch: show(c"wall-hatching"),
+        framing: show(c"framing"),
+    };
+    paint.draw(canvas, &mut index);
+    opening_symbols(canvas, source);
+    header_lines(canvas, source);
+}
+
+fn chimney_plan<'a>(canvas: &mut PlanCanvas<'a>, source: FloorPlan<'a>) {
+    let level = source.level();
+    let elevation = level.num(c"elevation");
+    let plan = source.stored.view();
+    let lib = source.library;
+    for row in source.stored.rows(c"objects") {
+        let item = row.view();
+        if catalog_definition(lib, item)
+            .field(c"fx")
+            .field(c"chimney")
+            .is_null()
+            || !row.visible(c"fireplaces")
+        {
+            continue;
+        }
+        let Some(stack) = chimney_shape(lib, plan, item) else {
+            continue;
+        };
+        if item.is(c"levelId", level.id()) {
+            if !stack.exterior {
+                continue;
+            }
+            canvas.own(row, None);
+        } else if stack.base < elevation - 0.5 && stack.top > elevation + 0.5 {
+            canvas.clear_owner(None);
+        } else {
+            continue;
+        }
+        let edge = 0x262a2b;
+        canvas.closed(stack.outline(), edge, 0xc3ccd5, 1);
+        if let [a, b, c, d] = stack.outline() {
+            canvas.line(*a, *c, edge, 1);
+            canvas.line(*b, *d, edge, 1);
+        }
+    }
+}
+
 /// # Safety
 /// The drawing, face graph, scene and editor inputs stay live and unchanged
 /// for this pass and consumption of hit identities. The pass exclusively owns
 /// its outputs and may borrow the terrain and schedule caches synchronously.
-unsafe fn draw_all(d: *mut Draw) {
+unsafe fn draw_all(draw: &mut Draw) {
     let editor = app();
     let p = unsafe { plan() };
     // SAFETY: capture the active sources once. No input is an editable
@@ -9611,9 +9696,7 @@ unsafe fn draw_all(d: *mut Draw) {
         )
     };
     let drawing = source.stored.view();
-    let wall_list = drawing.field(c"walls");
     {
-        let draw = unsafe { &mut *d };
         draw.collect = !draw.dc.is_null()
             && (layer_visible(drawing, c"framing-labels", false)
                 || drawing.field(c"roofPlanes").count() != 0);
@@ -9630,102 +9713,23 @@ unsafe fn draw_all(d: *mut Draw) {
         // SAFETY: cache refresh is synchronous. Contours hold an independent
         // reference to the computed field through the complete visit.
         site_plan(&mut canvas, source, || unsafe { acquire_terrain(drawing) });
+        solar_plan(&mut canvas, source, SunPass::Shadows);
+        source.room_fills(&mut canvas, prefs, temporary);
+        walls_and_openings(&mut canvas, source, desktop, prefs, options);
     }
-    solar_plan(&mut PlanCanvas::bind(&mut *d), source, SunPass::Shadows);
-    source.room_fills(&mut PlanCanvas::bind(&mut *d), prefs, temporary);
-    let mut index = if (*d).dc.is_null() {
-        WallSearch::direct(wall_list)
-    } else {
-        WallSearch::new(wall_list)
-    };
-    if !(*d).dc.is_null()
-        && !app().printing.get()
-        && !(*d).fitting
-        && ((app().ghost.get() as i32) != 0 || (app().above.get() as i32) != 0)
-        && layer_visible(drawing, c"walls-ghost", false)
-    {
-        let (reference, higher) = reference_levels(drawing, &editor);
-        let mut faded: Draw = Draw {
-            dc: (*d).dc,
-            overlay: true,
-            ..Default::default()
-        };
-        // The overlay uses the live pass's DC and keeps no selection hits.
-        let mut canvas = PlanCanvas::bind(&mut faded);
-        reference_walls(&mut canvas, &mut index, reference, PALETTE.get().reference);
-        if !higher.same_node(reference) {
-            reference_walls(
-                &mut canvas,
-                &mut index,
-                higher,
-                blend_color(PALETTE.get().background, PALETTE.get().extension, 0.55f64),
-            );
-        }
-    }
-    {
-        let mut canvas = PlanCanvas::bind(&mut *d);
-        plan_details(&mut canvas, source, desktop, options);
-        let show = |layer: &CStr| canvas.on_dc() && layer_visible(drawing, layer, false);
-        let paint = WallPaint {
-            source,
-            solid: prefs.is(c"wallFill", c"solid"),
-            layers: show(c"wall-layers"),
-            hatch: show(c"wall-hatching"),
-            framing: show(c"framing"),
-        };
-        paint.draw(&mut canvas, &mut index);
-        opening_symbols(&mut canvas, source);
-        header_lines(&mut canvas, source);
-    }
-    object_symbols(&mut *d, source.library, source.stored.view());
-    kitchen_plan(d);
-    molding_plan(d);
-    // Copy the visible outlines before invoking any drawing callbacks.
-    let outlines = {
-        let plan = PlanRef::from_raw(p);
-        let lib = PlanRef::from_raw(scene_library().data);
-        let level = PlanRef::from_raw(floor_data());
-        let h = level.num(c"elevation");
-        plan.field(c"objects")
-            .children()
-            .filter_map(|item| {
-                if catalog_definition(lib, item)
-                    .field(c"fx")
-                    .field(c"chimney")
-                    .is_null()
-                    || !item_visible(plan, c"objects", item, c"fireplaces", false)
-                {
-                    return None;
-                }
-                let c = chimney_shape(lib, plan, item)?;
-                let same = item.is(c"levelId", level.id());
-                ((same && c.exterior) || (!same && c.base < h - 0.5 && c.top > h + 0.5))
-                    .then_some((c, same))
-            })
-            .collect::<Vec<_>>()
-    };
-    for (c, same) in outlines {
-        owner(d, if same { c.owner } else { null_mut() });
-        let edge = 43 | (42 << 8) | (38 << 16);
-        path(
-            d,
-            c.outline(),
-            true,
-            edge,
-            213 | (204 << 8) | (195 << 16),
-            1,
-        );
-        if let [a, b, c, d0] = c.outline() {
-            segment(d, *a, *c, edge, 1);
-            segment(d, *b, *d0, edge, 1);
-        }
+    // SAFETY: these older geometry passes share the same borrowed draw and plan.
+    unsafe {
+        object_symbols(draw, source.library, drawing);
+        kitchen_plan(draw);
+        molding_plan(draw);
     }
     let stored = source.stored;
     let level = source.level().id();
     {
         // SAFETY: the current drawing, room graph and cache stay live while
         // laying out the labels. Hits only retain active row identities.
-        let mut canvas = unsafe { PlanCanvas::bind(&mut *d) };
+        let mut canvas = unsafe { PlanCanvas::bind(draw) };
+        chimney_plan(&mut canvas, source);
         unsafe { opening_labels(&mut canvas, source) };
         source.room_labels(&mut canvas);
         living_caption(&mut canvas, stored, level, || unsafe {
@@ -9735,16 +9739,27 @@ unsafe fn draw_all(d: *mut Draw) {
             roof_labels(&mut canvas, stored, level);
         }
     }
-    framing_plan(d);
-    (*d).collect = false;
-    (*d).obstacles = Vec::new();
-    (*d).has_roof = false;
-    (*d).spans.fill(0);
-    plan_tables(&mut PlanCanvas::bind(&mut *d), stored, level);
-    camera_plan(&mut *d);
-    solar_plan(&mut PlanCanvas::bind(&mut *d), source, SunPass::Markers);
-    (*d).switches = None;
-    owner(d, null_mut::<Json>());
+    // SAFETY: the frame cache and all active row identities outlive the pass.
+    unsafe { framing_plan(draw) };
+    draw.collect = false;
+    draw.obstacles = Vec::new();
+    draw.has_roof = false;
+    draw.spans.fill(0);
+    {
+        // SAFETY: the editor owns the schedule cache and lens. Preview
+        // frames are retained independently of panel and view changes.
+        let mut canvas = unsafe { PlanCanvas::bind(draw) };
+        unsafe { plan_tables(&mut canvas, stored, level) };
+        camera_plan(
+            &mut canvas,
+            source,
+            options,
+            || unsafe { panel_camera_frame() },
+            || unsafe { captured_camera() },
+        );
+        solar_plan(&mut canvas, source, SunPass::Markers);
+    }
+    draw.switches = None;
 }
 
 /// Own a temporary value without replacing the property node. Its name and
@@ -10179,7 +10194,7 @@ fn output_settings_own_the_selected_layer_and_restore_nested_overrides() {
 pub unsafe extern "C" fn pick_plan(pos: V, walls_only: bool, foreground: bool) -> *mut Json {
     let mut d: Draw = Draw::default();
     d.test = pos;
-    draw_all(&raw mut d);
+    draw_all(&mut d);
     for (&o, &score) in d.ranked().iter().zip(&d.scores) {
         // Scores of 100000 and up are background hits.
         if foreground && score >= 100000.0 {
@@ -10264,7 +10279,7 @@ pub unsafe extern "C" fn pick_next(pos: V, previous: *mut Json) -> *mut Json {
         test: pos,
         ..Default::default()
     };
-    draw_all(&raw mut d);
+    draw_all(&mut d);
     next_candidate(d.ranked(), previous).unwrap_or(d.hit)
 }
 
@@ -10315,7 +10330,7 @@ pub unsafe extern "C" fn marquee_select(a: V, b: V, mode: i32) {
     };
     include(&raw mut d.region, a);
     include(&raw mut d.region, b);
-    draw_all(&raw mut d);
+    draw_all(&mut d);
     // SAFETY: selecting never rebuilds the room faces, so the list stays put.
     let rooms = unsafe { raw_slice(app().faces.get().room, app().faces.get().n) };
     for (i, r) in rooms.iter().enumerate() {
@@ -11469,7 +11484,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
     }
     d.overlay = false;
     sheet_outline(dc);
-    draw_all(&raw mut d);
+    draw_all(&mut d);
     d.overlay = true;
     if app().printing.get() {
         return;
@@ -13176,7 +13191,7 @@ unsafe fn fit_geometry(selection_only: bool, capture: *mut PasteOutline) -> Boun
         skip_owner: selection_only,
         ..Default::default()
     };
-    draw_all(&raw mut d);
+    draw_all(&mut d);
     if !dc.is_null() {
         DeleteDC(dc);
     }
