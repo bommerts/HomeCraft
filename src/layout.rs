@@ -2994,8 +2994,55 @@ fn box_grips(b: Bounds) -> [V; 8] {
     })
 }
 
+/// The native line format writes the offset point for both lines and
+/// dimensions. Only dimensions expose that third point for picking.
+pub(crate) enum SheetGrips {
+    None,
+    Line { points: [V; 3], dimension: bool },
+    Box([V; 8]),
+}
+
+impl SheetGrips {
+    fn stored(&self) -> &[V] {
+        match self {
+            Self::None => &[],
+            Self::Line { points, .. } => points,
+            Self::Box(points) => points,
+        }
+    }
+    pub(crate) fn visible(&self) -> &[V] {
+        match self {
+            Self::Line {
+                points,
+                dimension: false,
+            } => &points[..2],
+            _ => self.stored(),
+        }
+    }
+}
+
 /// # Safety
-/// `out` must have room for eight points.
+/// The editor's schedule cache is available for measuring this page.
+pub(crate) unsafe fn page_grips(
+    layout: PlanRef<'_>,
+    page: PlanRef<'_>,
+    item: PlanRef<'_>,
+) -> SheetGrips {
+    if item.is_null() || is_hidden(layout, item) {
+        return SheetGrips::None;
+    }
+    if is_two_point(item) {
+        return SheetGrips::Line {
+            points: line_grips(item),
+            dimension: item.is(c"kind", c"dim"),
+        };
+    }
+    SheetGrips::Box(box_grips(unsafe { page_item_bounds(layout, page, item) }))
+}
+
+/// # Safety
+/// The native layout, page and item are readable on the editor thread.
+/// A non-null output must hold eight independent writable points.
 #[no_mangle]
 pub unsafe extern "C" fn sheet_grips(
     layout: *mut Json,
@@ -3003,18 +3050,44 @@ pub unsafe extern "C" fn sheet_grips(
     o: *mut Json,
     out: *mut V,
 ) -> i32 {
-    if o.is_null() || sheet_hidden(layout, o) {
+    if out.is_null() {
         return 0;
     }
-    let item = PlanRef::from_raw(o);
-    if is_two_point(item) {
-        let grips = line_grips(item);
-        std::ptr::copy_nonoverlapping(grips.as_ptr(), out, grips.len());
-        return if item.is(c"kind", c"dim") { 3 } else { 2 };
-    }
-    let grips = box_grips(sheet_bounds(layout, s, o));
-    std::ptr::copy_nonoverlapping(grips.as_ptr(), out, grips.len());
-    8
+    let grips = unsafe {
+        page_grips(
+            PlanRef::from_raw(layout),
+            PlanRef::from_raw(s),
+            PlanRef::from_raw(o),
+        )
+    };
+    let points = grips.stored();
+    // SAFETY: the temporary contains at most eight points, separate
+    // from the caller's buffer. Leave any unused elements untouched.
+    unsafe { std::ptr::copy_nonoverlapping(points.as_ptr(), out, points.len()) };
+    grips.visible().len() as i32
+}
+
+#[test]
+fn line_grips_preserve_the_native_offset_but_hide_it_from_hit_testing() {
+    let line =
+        json::Owned::from_bytes(br#"{"kind":"line","x":1,"y":2,"w":3,"h":5,"offset":0}"#).unwrap();
+    let mut points = [v(-10., -10.); 8];
+    // SAFETY: no schedule or editor state for a line. The fixed buffer
+    // has room for every kind of item.
+    let count = unsafe {
+        sheet_grips(
+            null_mut(),
+            null_mut(),
+            line.as_ptr().cast_mut(),
+            points.as_mut_ptr(),
+        )
+    };
+    assert_eq!(count, 2);
+    assert_eq!(points[1].x, 4.);
+    assert_eq!(points[1].y, 7.);
+    assert_eq!(points[2].x, 2.5);
+    assert_eq!(points[2].y, 4.5);
+    assert_eq!(points[3].x, -10.);
 }
 
 /* Store a compact fallback with the link. The camera still owns its

@@ -4509,232 +4509,210 @@ unsafe fn popup(e: &mut SheetEditor, button: i32, mut point: tagPOINT) {
 /* GDI maps each axis to the rounded paper rectangle. Keep grips and
 pointer coordinates on that same rectangle even between paint messages. */
 
-unsafe fn paper_scale(e: &mut SheetEditor) -> V {
-    let b: PaperFrame = sheet_frame(e.layout.as_mut_ptr(), page_of(e));
-    return v(
-        fmax(1.0f64, (e.sheet.right - e.sheet.left) as f64) / b.w,
-        fmax(1.0f64, (e.sheet.bottom - e.sheet.top) as f64) / b.h,
-    );
+fn paper_scale(e: &SheetEditor) -> V {
+    let frame = frame_of(e.layout.view(), e.page_view());
+    let width = f64::from(e.sheet.right) - f64::from(e.sheet.left);
+    let height = f64::from(e.sheet.bottom) - f64::from(e.sheet.top);
+    v(fmax(1., width) / frame.w, fmax(1., height) / frame.h)
 }
 
-unsafe fn paper_zoom(e: &mut SheetEditor) -> f64 {
-    return paper_scale(e).x;
+fn paper_zoom(e: &SheetEditor) -> f64 {
+    paper_scale(e).x
 }
 
-unsafe fn to_paper(e: &mut SheetEditor, p: V) -> V {
-    let k: V = paper_scale(e);
-    return v(
-        (p.x - (e.sheet.left as f64)) / k.x,
-        (p.y - (e.sheet.top as f64)) / k.y,
-    );
+fn to_paper(e: &SheetEditor, p: V) -> V {
+    let k = paper_scale(e);
+    v(
+        (p.x - f64::from(e.sheet.left)) / k.x,
+        (p.y - f64::from(e.sheet.top)) / k.y,
+    )
 }
 
-unsafe fn sheet_px(e: &mut SheetEditor, p: V) -> tagPOINT {
-    let k: V = paper_scale(e);
-    return tagPOINT {
-        x: clamp(
-            round((e.sheet.left as f64) + p.x * k.x),
-            -8000000i32 as f64,
-            8000000.0f64,
-        ) as i32,
-        y: clamp(
-            round((e.sheet.top as f64) + p.y * k.y),
-            -8000000i32 as f64,
-            8000000.0f64,
-        ) as i32,
-    };
-}
-
-unsafe fn grip_at(e: &mut SheetEditor, p: V) -> i32 {
-    let mut grips: [V; 8] = [V::default(); 8];
-    let n: i32 = sheet_grips(
-        e.layout.as_mut_ptr(),
-        page_of(e),
-        primary(e),
-        &raw mut grips as *mut V,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            if (dist(p, grips[i as usize]) * paper_zoom(e) <= (ui_px(6) as f64)) {
-                return i;
-            }
-            i += 1;
-        }
+fn sheet_px(e: &SheetEditor, p: V) -> tagPOINT {
+    let k = paper_scale(e);
+    let pixel = |x: f64| clamp(round(x), -8_000_000., 8_000_000.) as i32;
+    tagPOINT {
+        x: pixel(f64::from(e.sheet.left) + p.x * k.x),
+        y: pixel(f64::from(e.sheet.top) + p.y * k.y),
     }
-    return -1i32;
 }
 
-unsafe fn overlay(e: &mut SheetEditor, dc: *mut c_void) {
-    let saved: i32 = SaveDC(dc);
-    if saved == 0 {
-        return;
+/// # Safety
+/// Grip measurement can read the active editor's schedule cache.
+unsafe fn grip_at(e: &SheetEditor, p: V) -> i32 {
+    let grips = unsafe { page_grips(e.layout.view(), e.page_view(), e.item_view()) };
+    let zoom = paper_zoom(e);
+    let tolerance = f64::from(ui_px(6));
+    grips
+        .visible()
+        .iter()
+        .position(|&point| dist(p, point) * zoom <= tolerance)
+        .map_or(-1, |i| i as i32)
+}
+
+fn sheet_box(a: tagPOINT, b: tagPOINT) -> tagRECT {
+    tagRECT {
+        left: a.x,
+        top: a.y,
+        right: b.x,
+        bottom: b.y,
     }
-    SetBkMode(dc, 1);
-    let c: u32 = GetSysColor(13);
-    let pen: *mut c_void = CreatePen(2, 1, c);
-    SelectObject(dc, pen);
-    SelectObject(dc, GetStockObject(5));
-    let s: *mut Json = page_of(e);
-    let items: *mut Json = items_of(e);
-    {
-        let mut i: i32 = 0;
-        while i < count(items) {
-            if (i < 2048
-                && (e.selected[i as usize] as i32) != 0
-                && !sheet_hidden(e.layout.as_mut_ptr(), at(items, i)))
-            {
-                let b: Bounds = sheet_bounds(e.layout.as_mut_ptr(), s, at(items, i));
-                let lo: tagPOINT = sheet_px(e, b.lo);
-                let hi: tagPOINT = sheet_px(e, b.hi);
-                Rectangle(
-                    dc,
-                    lo.x - ui_px(2),
-                    lo.y - ui_px(2),
-                    hi.x + ui_px(3),
-                    hi.y + ui_px(3),
-                );
-            }
-            i += 1;
-        }
+}
+
+fn draw_sheet_gesture(e: &SheetEditor, pen: &gdi::Stroke<'_>) {
+    if e.placing && !e.item_view().is_null() {
+        let row = e.item_view();
+        let end = add(e.end, v(row.num(c"w"), row.num(c"h")));
+        pen.rectangle(sheet_box(sheet_px(e, e.end), sheet_px(e, end)), None);
     }
-    if (e.placing as i32) != 0 && !primary(e).is_null() {
-        let o: *mut Json = primary(e);
-        let a: tagPOINT = sheet_px(e, e.end);
-        let b: tagPOINT = sheet_px(
-            e,
-            add(
-                e.end,
-                v(
-                    num(o, c"w".as_ptr().cast_mut()),
-                    num(o, c"h".as_ptr().cast_mut()),
-                ),
-            ),
-        );
-        Rectangle(dc, a.x, a.y, b.x, b.y);
-    }
-    if e.gesture == SELECT_WINDOW || e.gesture == DRAW_SHAPE || (e.arming as i32) != 0 {
-        let a: tagPOINT = sheet_px(e, e.start);
-        let b: tagPOINT = sheet_px(e, e.end);
-        if ((e.gesture == DRAW_SHAPE || (e.arming as i32) != 0)
-            && e.tool >= LY_DIM
-            && e.tool <= LY_ARROW)
-        {
-            MoveToEx(dc, a.x, a.y, null_mut::<tagPOINT>());
-            LineTo(dc, b.x, b.y);
+    if matches!(e.gesture, SELECT_WINDOW | DRAW_SHAPE) || e.arming {
+        let a = sheet_px(e, e.start);
+        let b = sheet_px(e, e.end);
+        if (e.gesture == DRAW_SHAPE || e.arming) && (LY_DIM..=LY_ARROW).contains(&e.tool) {
+            pen.segment(a, b);
         } else if e.gesture == DRAW_SHAPE && e.tool == LY_CIRCLE {
-            Ellipse(dc, a.x, a.y, b.x, b.y);
+            pen.ellipse(a, b, None);
         } else {
-            Rectangle(dc, a.x, a.y, b.x, b.y);
+            pen.rectangle(sheet_box(a, b), None);
         }
     }
-    let guide: tagPOINT = sheet_px(e, e.guide);
+    let guide = sheet_px(e, e.guide);
     if e.guide_x {
-        MoveToEx(dc, guide.x, e.sheet.top, null_mut::<tagPOINT>());
-        LineTo(dc, guide.x, e.sheet.bottom);
+        pen.segment(
+            tagPOINT {
+                x: guide.x,
+                y: e.sheet.top,
+            },
+            tagPOINT {
+                x: guide.x,
+                y: e.sheet.bottom,
+            },
+        );
     }
     if e.guide_y {
-        MoveToEx(dc, e.sheet.left, guide.y, null_mut::<tagPOINT>());
-        LineTo(dc, e.sheet.right, guide.y);
+        pen.segment(
+            tagPOINT {
+                x: e.sheet.left,
+                y: guide.y,
+            },
+            tagPOINT {
+                x: e.sheet.right,
+                y: guide.y,
+            },
+        );
     }
-    let mut grips: [V; 8] = [V::default(); 8];
-    let n: i32 = sheet_grips(
-        e.layout.as_mut_ptr(),
-        s,
-        primary(e),
-        &raw mut grips as *mut V,
-    );
-    SelectObject(dc, GetStockObject(6));
-    SelectObject(dc, GetSysColorBrush(13));
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let p: tagPOINT = sheet_px(e, grips[i as usize]);
-                if i == 6
-                    && (is(
-                        primary(e),
-                        c"kind".as_ptr().cast_mut(),
-                        c"schedule".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    let mut diamond: [tagPOINT; 4] = [
-                        tagPOINT {
-                            x: p.x - ui_px(6),
-                            y: p.y,
-                        },
-                        tagPOINT {
-                            x: p.x,
-                            y: p.y - ui_px(6),
-                        },
-                        tagPOINT {
-                            x: p.x + ui_px(6),
-                            y: p.y,
-                        },
-                        tagPOINT {
-                            x: p.x,
-                            y: p.y + ui_px(6),
-                        },
-                    ];
-                    Polygon(dc, &raw mut diamond as *mut tagPOINT, 4);
-                } else {
-                    Rectangle(
-                        dc,
-                        p.x - ui_px(4),
-                        p.y - ui_px(4),
-                        p.x + ui_px(5),
-                        p.y + ui_px(5),
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    RestoreDC(dc, saved);
-    DeleteObject(pen);
 }
 
-unsafe fn paint_sheet(e: &mut SheetEditor, target: *mut c_void, mut r: tagRECT) {
-    let buffer: *mut c_void = CreateCompatibleDC(target);
-    let bitmap: *mut c_void = if !buffer.is_null() {
-        CreateCompatibleBitmap(target, r.right, r.bottom)
-    } else {
-        null_mut::<c_void>()
+fn draw_sheet_grips(e: &SheetEditor, dc: &mut gdi::SavedDc, grips: &[V], highlight: u32) {
+    for (index, &point) in grips.iter().enumerate() {
+        let p = sheet_px(e, point);
+        if index == 6 && e.item_view().is(c"kind", c"schedule") {
+            let d = ui_px(6);
+            let points = [
+                tagPOINT { x: p.x - d, y: p.y },
+                tagPOINT { x: p.x, y: p.y - d },
+                tagPOINT { x: p.x + d, y: p.y },
+                tagPOINT { x: p.x, y: p.y + d },
+            ];
+            dc.polygon(&points, 0xffffff, highlight);
+        } else {
+            let r = tagRECT {
+                left: p.x - ui_px(4),
+                top: p.y - ui_px(4),
+                right: p.x + ui_px(5),
+                bottom: p.y + ui_px(5),
+            };
+            dc.rectangle(r, 0xffffff, highlight);
+        }
+    }
+}
+
+/// # Safety
+/// The sheet host holds the edit guard. Bounds and grip measurements
+/// have exclusive access to the current schedule cache on this thread.
+unsafe fn overlay(e: &SheetEditor, dc: &mut gdi::SavedDc) {
+    let layout = e.layout.view();
+    let page = e.page_view();
+    let highlight = unsafe { GetSysColor(13) };
+    if let Some(dotted) = gdi::Pen::dashed(true, highlight) {
+        if let Some(mut pen) = dc.pen(&dotted) {
+            pen.transparent();
+            for (row, &on) in e.items().children().zip(&e.selected) {
+                if !on || is_hidden(layout, row) {
+                    continue;
+                }
+                let bounds = unsafe { page_item_bounds(layout, page, row) };
+                let lo = sheet_px(e, bounds.lo);
+                let hi = sheet_px(e, bounds.hi);
+                let r = tagRECT {
+                    left: lo.x - ui_px(2),
+                    top: lo.y - ui_px(2),
+                    right: hi.x + ui_px(3),
+                    bottom: hi.y + ui_px(3),
+                };
+                pen.rectangle(r, None);
+            }
+            draw_sheet_gesture(e, &pen);
+        }
+    }
+    let grips = unsafe { page_grips(layout, page, e.item_view()) };
+    draw_sheet_grips(e, dc, grips.visible(), highlight);
+}
+
+/// # Safety
+/// Windows lends a live owner-draw DC for this message on the editor
+/// thread. The caller keeps the sheet host alive through nested drawing.
+unsafe fn paint_sheet(e: &mut SheetEditor, target: *mut c_void, mut rect: tagRECT) {
+    if target.is_null() || rect.right <= 0 || rect.bottom <= 0 {
+        return;
+    }
+    let ok = {
+        let buffer = unsafe { gdi::MemorySurface::compatible(target, rect.right, rect.bottom) };
+        let dc = buffer.as_ref().map_or(target, gdi::MemorySurface::dc);
+        // SAFETY: the background brush is system-owned and the rectangle
+        // lives for this call. The selected bitmap stays in the buffer.
+        unsafe { FillRect(dc, &mut rect, GetSysColorBrush(12)) };
+        e.sheet = fit_rect(
+            rect,
+            frame_of(e.layout.view(), e.page_view()),
+            e.zoom,
+            e.offset,
+        );
+        let ok = unsafe {
+            compose_page(
+                dc,
+                e.layout.view(),
+                e.page_view(),
+                e.sheet,
+                PlanRef::empty(),
+                false,
+            )
+        };
+        if e.closed.get() {
+            return;
+        }
+        if let Some(mut state) = unsafe { gdi::SavedDc::save(dc) } {
+            unsafe { overlay(e, &mut state) };
+        }
+        if let Some(source) = buffer.as_ref() {
+            // SAFETY: both DCs remain live for this synchronous transfer.
+            unsafe {
+                BitBlt(
+                    target,
+                    0,
+                    0,
+                    rect.right,
+                    rect.bottom,
+                    source.dc(),
+                    0,
+                    0,
+                    13369376,
+                )
+            };
+        }
+        ok
     };
-    let old: *mut c_void = if !bitmap.is_null() {
-        SelectObject(buffer, bitmap)
-    } else {
-        null_mut::<c_void>()
-    };
-    let dc: *mut c_void = if !old.is_null() { buffer } else { target };
-    FillRect(dc, &raw mut r, GetSysColorBrush(12));
-    e.sheet = fit_rect(
-        r,
-        frame_of(e.layout.view(), e.page_view()),
-        e.zoom,
-        e.offset,
-    );
-    let ok = compose_page(
-        dc,
-        e.layout.view(),
-        e.page_view(),
-        e.sheet,
-        PlanRef::empty(),
-        false,
-    );
-    overlay(e, dc);
-    if !old.is_null() {
-        BitBlt(target, 0, 0, r.right, r.bottom, buffer, 0, 0, 13369376u32);
-        SelectObject(buffer, old);
-    }
-    if !bitmap.is_null() {
-        DeleteObject(bitmap);
-    }
-    if !buffer.is_null() {
-        DeleteDC(buffer);
-    }
-    sheet_status(e, ok);
+    unsafe { sheet_status(e, ok) };
 }
 
 fn held(key: i32) -> bool {
