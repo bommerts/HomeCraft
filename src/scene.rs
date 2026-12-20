@@ -6621,16 +6621,16 @@ unsafe fn roof_windows(
     }
 }
 
-unsafe fn gutter_pipe(s: *mut Scene, e: RoofLine, end: bool, grade: f64, paint: u32) {
+unsafe fn gutter_pipe(s: *mut Scene, e: RoofSegment<'_>, end: bool, grade: f64, paint: u32) {
     let along0: V = perp(e.out);
     let corner: V = if (end as i32) != 0 { e.b } else { e.a };
     let mut inset: f64 = fmin(dist(e.a, e.b) * 0.4f64, 12.0f64);
     if !e.wall.is_null() {
-        let u: V = unit(vec(e.wall));
-        let x: f64 = dot(sub(corner, pt(e.wall, c"a".as_ptr().cast_mut())), u);
+        let u: V = unit(e.wall.direction());
+        let x: f64 = dot(sub(corner, e.wall.point(c"a")), u);
         inset = fmin(
             dist(e.a, e.b) * 0.4f64,
-            fmax(0.0f64, fmax(-x, x - length(vec(e.wall)))) + 4.0f64,
+            fmax(0.0f64, fmax(-x, x - length(e.wall.direction()))) + 4.0f64,
         );
     }
     let p: V = add(
@@ -6703,7 +6703,7 @@ fn gutter_section(half_round: bool) -> Vec<V> {
     .to_vec()
 }
 
-unsafe fn gutter_model(s: *mut Scene, e: RoofLine, paint: u32) {
+unsafe fn gutter_model(s: *mut Scene, e: RoofSegment<'_>, paint: u32) {
     let cfg: *mut Json = settings((*s).plan);
     let section = gutter_section(is(
         cfg,
@@ -6761,376 +6761,335 @@ unsafe fn roof_trim(s: *mut Scene, level: *mut Json) {
     }
     let p: *mut Json = (*s).plan;
     let cfg: *mut Json = settings(p);
-    let mut lines: *mut RoofLine = null_mut::<RoofLine>();
-    let n: i32 = roof_lines(p, level, &raw mut lines);
-    // SAFETY: the helper hands over an array of `n` lines.
-    let lines = unsafe { NativeArray::new(lines, n) };
-    let lines = lines.as_slice();
-    {
-        let mut i: usize = 0;
-        'cycle1: while i < lines.len() {
+    // SAFETY: the scene owns a stable drawing throughout this pass.
+    let plan = PlanRef::from_raw(p);
+    for e in roof_segments(plan, PlanRef::from_raw(level)) {
+        let r = e.plane.as_ptr().cast_mut();
+        let opt: *mut Json = get(r, c"options".as_ptr().cast_mut());
+        let owner: *mut Json = if !get(r, c"dormerId".as_ptr().cast_mut()).is_null() {
+            find_id(
+                get(p, c"dormers".as_ptr().cast_mut()),
+                text(r, c"dormerId".as_ptr().cast_mut()),
+            )
+        } else {
+            r
+        };
+        if !object_visible(p, owner, c"roof".as_ptr().cast_mut(), true) {
+            continue;
+        }
+        let u: V = e.out;
+        let axis: V = perp(u);
+        let fascia: u32 = finish(
+            s,
+            owner,
+            c"fascia".as_ptr().cast_mut(),
+            plan_color(
+                (*s).lib,
+                (*s).plan,
+                text(cfg, c"roofFasciaMaterial".as_ptr().cast_mut()),
+                16118764u32,
+            ),
+        );
+        let soffit: u32 = finish(
+            s,
+            owner,
+            c"soffit".as_ptr().cast_mut(),
+            plan_color(
+                (*s).lib,
+                (*s).plan,
+                text(cfg, c"roofSoffitMaterial".as_ptr().cast_mut()),
+                15856105u32,
+            ),
+        );
+        let cover: u32 = finish(
+            s,
+            r,
+            c"surface".as_ptr().cast_mut(),
+            plan_color(
+                (*s).lib,
+                (*s).plan,
+                text(r, c"material".as_ptr().cast_mut()),
+                6510161u32,
+            ),
+        );
+        if e.kind == RoofBoundary::Ridge || e.kind == RoofBoundary::Hip {
+            if !roof_feature(plan.settings(), e.plane, c"ridgeCaps") {
+                continue;
+            }
             {
-                let e: RoofLine = lines[i];
-                let r: *mut Json = e.plane;
-                let opt: *mut Json = get(r, c"options".as_ptr().cast_mut());
-                let owner: *mut Json = if !get(r, c"dormerId".as_ptr().cast_mut()).is_null() {
-                    find_id(
-                        get(p, c"dormers".as_ptr().cast_mut()),
-                        text(r, c"dormerId".as_ptr().cast_mut()),
-                    )
-                } else {
-                    r
-                };
-                if !object_visible(p, owner, c"roof".as_ptr().cast_mut(), true) {
+                let mut k: i32 = -1i32;
+                while k <= 1 {
                     {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let u: V = e.out;
-                let axis: V = perp(u);
-                let fascia: u32 = finish(
-                    s,
-                    owner,
-                    c"fascia".as_ptr().cast_mut(),
-                    plan_color(
-                        (*s).lib,
-                        (*s).plan,
-                        text(cfg, c"roofFasciaMaterial".as_ptr().cast_mut()),
-                        16118764u32,
-                    ),
-                );
-                let soffit: u32 = finish(
-                    s,
-                    owner,
-                    c"soffit".as_ptr().cast_mut(),
-                    plan_color(
-                        (*s).lib,
-                        (*s).plan,
-                        text(cfg, c"roofSoffitMaterial".as_ptr().cast_mut()),
-                        15856105u32,
-                    ),
-                );
-                let cover: u32 = finish(
-                    s,
-                    r,
-                    c"surface".as_ptr().cast_mut(),
-                    plan_color(
-                        (*s).lib,
-                        (*s).plan,
-                        text(r, c"material".as_ptr().cast_mut()),
-                        6510161u32,
-                    ),
-                );
-                if e.kind == EDGE_RIDGE || e.kind == EDGE_HIP {
-                    if !roof_option(cfg, r, c"ridgeCaps".as_ptr().cast_mut()) {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    {
-                        let mut k: i32 = -1i32;
-                        while k <= 1 {
-                            {
-                                let face: *mut Json = if k < 0 { r } else { e.other };
-                                let a: V = add(e.a, mul(u, (k as f64) * 5.5f64));
-                                let b: V = add(e.b, mul(u, (k as f64) * 5.5f64));
-                                quad(
-                                    s,
-                                    xyz(e.a, e.ha + 1.0f64),
-                                    xyz(e.b, e.hb + 1.0f64),
-                                    xyz(b, roof_z(face, b) + 0.25f64),
-                                    xyz(a, roof_z(face, a) + 0.25f64),
-                                    cover,
-                                );
-                            }
-                            k += 2;
-                        }
-                    }
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if e.kind > EDGE_TOP {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let h: f64 = clamp(
-                    number(cfg, c"fasciaHeight".as_ptr().cast_mut(), 7.25f64),
-                    1.0f64,
-                    120.0f64,
-                );
-                let square: bool = is(
-                    if !get(opt, c"cut".as_ptr().cast_mut()).is_null() {
-                        opt
-                    } else {
-                        cfg
-                    },
-                    if !get(opt, c"cut".as_ptr().cast_mut()).is_null() {
-                        c"cut".as_ptr().cast_mut()
-                    } else {
-                        c"roofCut".as_ptr().cast_mut()
-                    },
-                    c"square".as_ptr().cast_mut(),
-                );
-                let swing: f64 = if (square as i32) != 0 && e.kind == EDGE_EAVE {
-                    ((h * num(r, c"pitch".as_ptr().cast_mut())) / 12.0f64)
-                } else {
-                    0.0f64
-                };
-                let dh: f64 = if swing > 0.0f64 {
-                    (h / hypot(1.0f64, num(r, c"pitch".as_ptr().cast_mut()) / 12.0f64))
-                } else {
-                    h
-                };
-                let a: V = add(e.a, mul(u, 0.5f64));
-                let b: V = add(e.b, mul(u, 0.5f64));
-                if swing == 0.0 {
-                    pitched_beam(s, a, b, e.ha, e.hb, 1.0f64, dh, fascia);
-                } else {
-                    let ha: V = add(e.a, u);
-                    let hb: V = add(e.b, u);
-                    let shift: V = mul(u, ((-dh) * num(r, c"pitch".as_ptr().cast_mut())) / 12.0f64);
-                    let q: [V; 4] = [e.a, e.b, hb, ha];
-                    let z: [f64; 4] = [e.ha, e.hb, e.hb, e.ha];
-                    {
-                        let mut k: i32 = 0;
-                        while k < 4 {
-                            {
-                                let j: i32 = (k + 1) % 4;
-                                quad(
-                                    s,
-                                    xyz(q[k as usize], z[k as usize]),
-                                    xyz(q[j as usize], z[j as usize]),
-                                    xyz(add(q[j as usize], shift), z[j as usize] - dh),
-                                    xyz(add(q[k as usize], shift), z[k as usize] - dh),
-                                    fascia,
-                                );
-                            }
-                            k += 1;
-                        }
-                    }
-                    quad(
-                        s,
-                        xyz(add(ha, shift), e.ha - dh),
-                        xyz(add(hb, shift), e.hb - dh),
-                        xyz(add(e.b, shift), e.hb - dh),
-                        xyz(add(e.a, shift), e.ha - dh),
-                        fascia,
-                    );
-                }
-                if e.kind != EDGE_TOP
-                    && (roof_option(cfg, r, c"shadowBoards".as_ptr().cast_mut()) as i32) != 0
-                {
-                    pitched_beam(
-                        s,
-                        add(a, u),
-                        add(b, u),
-                        e.ha + 0.5f64,
-                        e.hb + 0.5f64,
-                        1.0f64,
-                        number(cfg, c"roofShadowBoardHeight".as_ptr().cast_mut(), 3.5f64),
-                        fascia,
-                    );
-                }
-                if e.kind == EDGE_TOP && get(r, c"dormerId".as_ptr().cast_mut()).is_null() {
-                    let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
-                    {
-                        let mut j: i32 = 0;
-                        'cycle4: while j < count(planes) {
-                            {
-                                let other: *mut Json = at(planes, j);
-                                if r == other
-                                    || !is(other, c"levelId".as_ptr().cast_mut(), id(level))
-                                    || !get(other, c"dormerId".as_ptr().cast_mut()).is_null()
-                                {
-                                    {
-                                        j += 1;
-                                        continue 'cycle4;
-                                    }
-                                }
-                                let spans = ring_intervals(
-                                    PlanRef::from_raw(other).field(c"outline"),
-                                    e.a,
-                                    axis,
-                                    0.0f64,
-                                    dist(e.a, e.b),
-                                    64,
-                                );
-                                {
-                                    {
-                                        for span in spans {
-                                            let x: V = add(e.a, mul(axis, span.lo));
-                                            let y: V = add(e.a, mul(axis, span.hi));
-                                            let h0: f64 = roof_z(other, x)
-                                                - num(other, c"thickness".as_ptr().cast_mut());
-                                            let h1: f64 = roof_z(other, y)
-                                                - num(other, c"thickness".as_ptr().cast_mut());
-                                            if fmax(h0, h1) > e.ha + 0.5f64 {
-                                                quad(
-                                                    s,
-                                                    xyz(x, e.ha),
-                                                    xyz(y, e.ha),
-                                                    xyz(y, fmax(h1, e.ha)),
-                                                    xyz(x, fmax(h0, e.ha)),
-                                                    15657180u32,
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                if e.kind != EDGE_EAVE {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if e.gutter {
-                    gutter_model(
-                        s,
-                        e,
-                        finish(
+                        let face = if k < 0 { e.plane } else { e.other };
+                        let a: V = add(e.a, mul(u, (k as f64) * 5.5f64));
+                        let b: V = add(e.b, mul(u, (k as f64) * 5.5f64));
+                        quad(
                             s,
-                            owner,
-                            c"gutter".as_ptr().cast_mut(),
-                            plan_color(
-                                (*s).lib,
-                                (*s).plan,
-                                text(cfg, c"roofGutterMaterial".as_ptr().cast_mut()),
-                                16185078u32,
-                            ),
-                        ),
-                    );
-                }
-                if e.overhang < 0.05f64 || !get(r, c"dormerId".as_ptr().cast_mut()).is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
+                            xyz(e.a, e.ha + 1.0f64),
+                            xyz(e.b, e.hb + 1.0f64),
+                            xyz(b, roof_elevation(face, b) + 0.25f64),
+                            xyz(a, roof_elevation(face, a) + 0.25f64),
+                            cover,
+                        );
                     }
-                }
-                let mut start: V = e.a;
-                let mut end: V = e.b;
-                if (roof_option(cfg, r, c"flushEave".as_ptr().cast_mut()) as i32) != 0
-                    && !e.wall.is_null()
-                {
-                    let lo: V = pt(e.wall, c"a".as_ptr().cast_mut());
-                    let hi: V = pt(e.wall, c"b".as_ptr().cast_mut());
-                    let x: f64 = dot(sub(lo, e.a), axis);
-                    let y: f64 = dot(sub(hi, e.a), axis);
-                    start = add(
-                        start,
-                        mul(
-                            axis,
-                            fmax(
-                                0.0f64,
-                                fmin(x, y) - num(e.wall, c"thickness".as_ptr().cast_mut()) * 0.5f64,
-                            ),
-                        ),
-                    );
-                    end = sub(
-                        end,
-                        mul(
-                            axis,
-                            fmax(
-                                0.0f64,
-                                dist(e.a, e.b)
-                                    - fmax(x, y)
-                                    - num(e.wall, c"thickness".as_ptr().cast_mut()) * 0.5f64,
-                            ),
-                        ),
-                    );
-                }
-                let x: V = sub(start, mul(u, e.overhang));
-                let y: V = sub(end, mul(u, e.overhang));
-                let boxed: bool = !is(
-                    if !get(opt, c"soffit".as_ptr().cast_mut()).is_null() {
-                        opt
-                    } else {
-                        cfg
-                    },
-                    c"soffit".as_ptr().cast_mut(),
-                    c"sloped".as_ptr().cast_mut(),
-                );
-                let edge: f64 = e.ha - fmax(num(r, c"thickness".as_ptr().cast_mut()), h);
-                let wall: f64 = if (boxed as i32) != 0 {
-                    edge
-                } else {
-                    (roof_z(r, x) - num(r, c"thickness".as_ptr().cast_mut()))
-                };
-                if !roof_option(cfg, r, c"rafterTails".as_ptr().cast_mut()) || (boxed as i32) != 0 {
-                    quad(
-                        s,
-                        xyz(start, edge),
-                        xyz(end, edge),
-                        xyz(y, wall),
-                        xyz(x, wall),
-                        soffit,
-                    );
-                    if boxed {
-                        let walltop: f64 = roof_z(r, x) - num(r, c"thickness".as_ptr().cast_mut());
-                        tri(s, xyz(start, edge), xyz(x, wall), xyz(x, walltop), soffit);
-                        tri(s, xyz(end, edge), xyz(y, walltop), xyz(y, wall), soffit);
-                    }
-                }
-                if (roof_option(cfg, r, c"frieze".as_ptr().cast_mut()) as i32) != 0
-                    && !flag(
-                        get(e.wall, c"roof".as_ptr().cast_mut()),
-                        c"noFrieze".as_ptr().cast_mut(),
-                    )
-                {
-                    let side: V = mul(u, 0.5f64);
-                    pitched_beam(
-                        s,
-                        add(x, side),
-                        add(y, side),
-                        wall,
-                        wall,
-                        1.0f64,
-                        number(cfg, c"roofFriezeHeight".as_ptr().cast_mut(), 7.25f64),
-                        fascia,
-                    );
-                }
-                if roof_option(cfg, r, c"rafterTails".as_ptr().cast_mut()) {
-                    let extra: f64 =
-                        number(cfg, c"roofRafterTailLength".as_ptr().cast_mut(), 8.0f64);
-                    let spacing: f64 = clamp(
-                        number(cfg, c"rafterSpacing".as_ptr().cast_mut(), 24.0f64),
-                        4.0f64,
-                        120.0f64,
-                    );
-                    {
-                        let mut t: f64 = spacing * 0.5f64;
-                        while t < e.span && t < spacing * 2048.0f64 {
-                            {
-                                let from: V = add(e.a, mul(axis, t));
-                                let tail: V = add(from, mul(u, extra));
-                                let to: V = sub(from, mul(u, e.overhang));
-                                pitched_beam(
-                                    s,
-                                    tail,
-                                    to,
-                                    roof_z(r, tail) - 1.0f64,
-                                    roof_z(r, to) - 1.0f64,
-                                    1.5f64,
-                                    number(r, c"rafterDepth".as_ptr().cast_mut(), 7.25f64),
-                                    12424810u32,
-                                );
-                            }
-                            t += spacing;
-                        }
-                    }
+                    k += 2;
                 }
             }
-            i += 1;
+            continue;
+        }
+        if !e.kind.perimeter() {
+            continue;
+        }
+        let h: f64 = clamp(
+            plan.settings().number(c"fasciaHeight", 7.25f64),
+            1.0f64,
+            120.0f64,
+        );
+        let square: bool = is(
+            if !get(opt, c"cut".as_ptr().cast_mut()).is_null() {
+                opt
+            } else {
+                cfg
+            },
+            if !get(opt, c"cut".as_ptr().cast_mut()).is_null() {
+                c"cut".as_ptr().cast_mut()
+            } else {
+                c"roofCut".as_ptr().cast_mut()
+            },
+            c"square".as_ptr().cast_mut(),
+        );
+        let swing: f64 = if (square as i32) != 0 && e.kind == RoofBoundary::Eave {
+            ((h * e.plane.num(c"pitch")) / 12.0f64)
+        } else {
+            0.0f64
+        };
+        let dh: f64 = if swing > 0.0f64 {
+            (h / hypot(1.0f64, e.plane.num(c"pitch") / 12.0f64))
+        } else {
+            h
+        };
+        let a: V = add(e.a, mul(u, 0.5f64));
+        let b: V = add(e.b, mul(u, 0.5f64));
+        if swing == 0.0 {
+            pitched_beam(s, a, b, e.ha, e.hb, 1.0f64, dh, fascia);
+        } else {
+            let ha: V = add(e.a, u);
+            let hb: V = add(e.b, u);
+            let shift: V = mul(u, ((-dh) * e.plane.num(c"pitch")) / 12.0f64);
+            let q: [V; 4] = [e.a, e.b, hb, ha];
+            let z: [f64; 4] = [e.ha, e.hb, e.hb, e.ha];
+            {
+                let mut k: i32 = 0;
+                while k < 4 {
+                    {
+                        let j: i32 = (k + 1) % 4;
+                        quad(
+                            s,
+                            xyz(q[k as usize], z[k as usize]),
+                            xyz(q[j as usize], z[j as usize]),
+                            xyz(add(q[j as usize], shift), z[j as usize] - dh),
+                            xyz(add(q[k as usize], shift), z[k as usize] - dh),
+                            fascia,
+                        );
+                    }
+                    k += 1;
+                }
+            }
+            quad(
+                s,
+                xyz(add(ha, shift), e.ha - dh),
+                xyz(add(hb, shift), e.hb - dh),
+                xyz(add(e.b, shift), e.hb - dh),
+                xyz(add(e.a, shift), e.ha - dh),
+                fascia,
+            );
+        }
+        if e.kind != RoofBoundary::Top && roof_feature(plan.settings(), e.plane, c"shadowBoards") {
+            pitched_beam(
+                s,
+                add(a, u),
+                add(b, u),
+                e.ha + 0.5f64,
+                e.hb + 0.5f64,
+                1.0f64,
+                plan.settings().number(c"roofShadowBoardHeight", 3.5f64),
+                fascia,
+            );
+        }
+        if e.kind == RoofBoundary::Top && get(r, c"dormerId".as_ptr().cast_mut()).is_null() {
+            let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
+            {
+                let mut j: i32 = 0;
+                'cycle4: while j < count(planes) {
+                    {
+                        let other: *mut Json = at(planes, j);
+                        if r == other
+                            || !is(other, c"levelId".as_ptr().cast_mut(), id(level))
+                            || !get(other, c"dormerId".as_ptr().cast_mut()).is_null()
+                        {
+                            {
+                                j += 1;
+                                continue 'cycle4;
+                            }
+                        }
+                        let spans = ring_intervals(
+                            PlanRef::from_raw(other).field(c"outline"),
+                            e.a,
+                            axis,
+                            0.0f64,
+                            dist(e.a, e.b),
+                            64,
+                        );
+                        {
+                            {
+                                for span in spans {
+                                    let x: V = add(e.a, mul(axis, span.lo));
+                                    let y: V = add(e.a, mul(axis, span.hi));
+                                    let h0: f64 = roof_z(other, x)
+                                        - num(other, c"thickness".as_ptr().cast_mut());
+                                    let h1: f64 = roof_z(other, y)
+                                        - num(other, c"thickness".as_ptr().cast_mut());
+                                    if fmax(h0, h1) > e.ha + 0.5f64 {
+                                        quad(
+                                            s,
+                                            xyz(x, e.ha),
+                                            xyz(y, e.ha),
+                                            xyz(y, fmax(h1, e.ha)),
+                                            xyz(x, fmax(h0, e.ha)),
+                                            15657180u32,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    j += 1;
+                }
+            }
+        }
+        if e.kind != RoofBoundary::Eave {
+            continue;
+        }
+        if e.gutter {
+            gutter_model(
+                s,
+                e,
+                finish(
+                    s,
+                    owner,
+                    c"gutter".as_ptr().cast_mut(),
+                    plan_color(
+                        (*s).lib,
+                        (*s).plan,
+                        text(cfg, c"roofGutterMaterial".as_ptr().cast_mut()),
+                        16185078u32,
+                    ),
+                ),
+            );
+        }
+        if e.overhang < 0.05f64 || !get(r, c"dormerId".as_ptr().cast_mut()).is_null() {
+            continue;
+        }
+        let mut start: V = e.a;
+        let mut end: V = e.b;
+        if roof_feature(plan.settings(), e.plane, c"flushEave") && !e.wall.is_null() {
+            let lo: V = e.wall.point(c"a");
+            let hi: V = e.wall.point(c"b");
+            let x: f64 = dot(sub(lo, e.a), axis);
+            let y: f64 = dot(sub(hi, e.a), axis);
+            start = add(
+                start,
+                mul(
+                    axis,
+                    fmax(0.0f64, fmin(x, y) - e.wall.num(c"thickness") * 0.5f64),
+                ),
+            );
+            end = sub(
+                end,
+                mul(
+                    axis,
+                    fmax(
+                        0.0f64,
+                        dist(e.a, e.b) - fmax(x, y) - e.wall.num(c"thickness") * 0.5f64,
+                    ),
+                ),
+            );
+        }
+        let x: V = sub(start, mul(u, e.overhang));
+        let y: V = sub(end, mul(u, e.overhang));
+        let boxed: bool = !is(
+            if !get(opt, c"soffit".as_ptr().cast_mut()).is_null() {
+                opt
+            } else {
+                cfg
+            },
+            c"soffit".as_ptr().cast_mut(),
+            c"sloped".as_ptr().cast_mut(),
+        );
+        let edge: f64 = e.ha - fmax(e.plane.num(c"thickness"), h);
+        let wall: f64 = if (boxed as i32) != 0 {
+            edge
+        } else {
+            (roof_elevation(e.plane, x) - e.plane.num(c"thickness"))
+        };
+        if !roof_feature(plan.settings(), e.plane, c"rafterTails") || (boxed as i32) != 0 {
+            quad(
+                s,
+                xyz(start, edge),
+                xyz(end, edge),
+                xyz(y, wall),
+                xyz(x, wall),
+                soffit,
+            );
+            if boxed {
+                let walltop: f64 = roof_elevation(e.plane, x) - e.plane.num(c"thickness");
+                tri(s, xyz(start, edge), xyz(x, wall), xyz(x, walltop), soffit);
+                tri(s, xyz(end, edge), xyz(y, walltop), xyz(y, wall), soffit);
+            }
+        }
+        if roof_feature(plan.settings(), e.plane, c"frieze")
+            && !e.wall.field(c"roof").flag(c"noFrieze")
+        {
+            let side: V = mul(u, 0.5f64);
+            pitched_beam(
+                s,
+                add(x, side),
+                add(y, side),
+                wall,
+                wall,
+                1.0f64,
+                plan.settings().number(c"roofFriezeHeight", 7.25f64),
+                fascia,
+            );
+        }
+        if roof_feature(plan.settings(), e.plane, c"rafterTails") {
+            let extra: f64 = plan.settings().number(c"roofRafterTailLength", 8.0f64);
+            let spacing: f64 = clamp(
+                plan.settings().number(c"rafterSpacing", 24.0f64),
+                4.0f64,
+                120.0f64,
+            );
+            {
+                let mut t: f64 = spacing * 0.5f64;
+                while t < e.span && t < spacing * 2048.0f64 {
+                    {
+                        let from: V = add(e.a, mul(axis, t));
+                        let tail: V = add(from, mul(u, extra));
+                        let to: V = sub(from, mul(u, e.overhang));
+                        pitched_beam(
+                            s,
+                            tail,
+                            to,
+                            roof_elevation(e.plane, tail) - 1.0f64,
+                            roof_elevation(e.plane, to) - 1.0f64,
+                            1.5f64,
+                            e.plane.number(c"rafterDepth", 7.25f64),
+                            12424810u32,
+                        );
+                    }
+                    t += spacing;
+                }
+            }
         }
     }
 }

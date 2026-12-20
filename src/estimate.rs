@@ -1466,8 +1466,8 @@ fn wall_lines(
 unsafe fn roof_supplies(p: *mut Json, rows: *mut Json, level: *mut i8) {
     let s: *mut Json = settings(p);
     let sup: *mut Json = get(s, c"roofSupply".as_ptr().cast_mut());
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
+    let drawing = PlanRef::from_raw(p);
+    let only = (!level.is_null()).then(|| std::ffi::CStr::from_ptr(level));
     let mut len: [f64; 8] = [0.0; 8];
     let mut shadow: f64 = 0.0f64;
     let mut frieze: f64 = 0.0f64;
@@ -1475,80 +1475,43 @@ unsafe fn roof_supplies(p: *mut Json, rows: *mut Json, level: *mut i8) {
     let mut cap: f64 = 0.0f64;
     let mut soffit: f64 = 0.0f64;
     let mut spouts: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            {
-                let l: *mut Json = at(levels, i);
-                if !level.is_null() && !(strcmp(level, id(l)) == 0) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut lines: *mut RoofLine = null_mut::<RoofLine>();
-                let n: i32 = roof_lines(p, l, &raw mut lines);
-                {
-                    let mut j: i32 = 0;
-                    while j < n {
-                        {
-                            let e: RoofLine = *lines.offset(j as isize);
-                            let o: *mut Json = e.plane;
-                            let feet: f64 = e.span / 12.0f64;
-                            len[e.kind as usize] += feet;
-                            if e.gutter {
-                                gutter += feet;
-                                spouts += (e.down_a as i32) + (e.down_b as i32);
-                            }
-                            if (e.kind == EDGE_HIP || e.kind == EDGE_RIDGE)
-                                && (roof_option(s, o, c"ridgeCaps".as_ptr().cast_mut()) as i32) != 0
-                            {
-                                cap += feet;
-                            }
-                            if (e.kind == EDGE_EAVE || e.kind == EDGE_RAKE)
-                                && (roof_option(s, o, c"shadowBoards".as_ptr().cast_mut()) as i32)
-                                    != 0
-                            {
-                                shadow += feet;
-                            }
-                            if e.kind == EDGE_EAVE
-                                && (roof_option(s, o, c"frieze".as_ptr().cast_mut()) as i32) != 0
-                                && get(o, c"dormerId".as_ptr().cast_mut()).is_null()
-                                && !flag(
-                                    get(e.wall, c"roof".as_ptr().cast_mut()),
-                                    c"noFrieze".as_ptr().cast_mut(),
-                                )
-                            {
-                                frieze += feet;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                free(lines as *mut c_void);
-                let mut area: f64 = 0.0f64;
-                {
-                    let mut j: i32 = 0;
-                    while j < count(planes) {
-                        {
-                            let o: *mut Json = at(planes, j);
-                            if (is(o, c"levelId".as_ptr().cast_mut(), id(l)) as i32) != 0
-                                && get(o, c"dormerId".as_ptr().cast_mut()).is_null()
-                            {
-                                area += polygon_area(PlanRef::from_raw(get(
-                                    o,
-                                    c"outline".as_ptr().cast_mut(),
-                                )));
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if area > 0.0f64 {
-                    soffit += fmax(0.0f64, area - roof_covered(p, i)) / 144.0f64;
-                }
+    for (i, floor) in drawing.field(c"levels").children().enumerate() {
+        if only.is_some_and(|key| key != floor.id()) {
+            continue;
+        }
+        for edge in roof_segments(drawing, floor) {
+            let feet = edge.span / 12.;
+            len[edge.kind as usize] += feet;
+            if edge.gutter {
+                gutter += feet;
+                spouts += i32::from(edge.down_a) + i32::from(edge.down_b);
             }
-            i += 1;
+            let feature = |key| roof_feature(drawing.settings(), edge.plane, key);
+            if matches!(edge.kind, RoofBoundary::Hip | RoofBoundary::Ridge) && feature(c"ridgeCaps")
+            {
+                cap += feet;
+            }
+            if matches!(edge.kind, RoofBoundary::Eave | RoofBoundary::Rake)
+                && feature(c"shadowBoards")
+            {
+                shadow += feet;
+            }
+            if edge.kind == RoofBoundary::Eave
+                && feature(c"frieze")
+                && !edge.plane.has(c"dormerId")
+                && !edge.wall.field(c"roof").flag(c"noFrieze")
+            {
+                frieze += feet;
+            }
+        }
+        let mut area = 0.;
+        for plane in drawing.field(c"roofPlanes").children() {
+            if plane.is(c"levelId", floor.id()) && !plane.has(c"dormerId") {
+                area += polygon_area(plane.field(c"outline"));
+            }
+        }
+        if area > 0. {
+            soffit += fmax(0., area - roof_covered(p, i as i32)) / 144.;
         }
     }
     let drip: f64 = (if (option(sup, c"dripEdgeEave".as_ptr().cast_mut(), true) as i32) != 0 {

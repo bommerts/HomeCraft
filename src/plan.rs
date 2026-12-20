@@ -3896,16 +3896,14 @@ fn lower_stairs(
     plan_rails(canvas, drawing, &guards, true);
 }
 
-unsafe fn roof_owner(o: *mut Json) -> *mut Json {
-    let dm: *mut Json = if !get(o, c"dormerId".as_ptr().cast_mut()).is_null() {
-        find_id(
-            get(plan(), c"dormers".as_ptr().cast_mut()),
-            text(o, c"dormerId".as_ptr().cast_mut()),
-        )
-    } else {
-        null_mut::<Json>()
-    };
-    return if !dm.is_null() { dm } else { o };
+fn roof_plan_owner<'a>(drawing: PlanRef<'a>, plane: PlanRef<'a>) -> PlanRef<'a> {
+    if plane.has(c"dormerId") {
+        let dormer = drawing.field(c"dormers").find_id(plane.text(c"dormerId"));
+        if !dormer.is_null() {
+            return dormer;
+        }
+    }
+    plane
 }
 
 fn pitch_position(d: &mut Draw, c: V, u: V, ring: &[V], size: f64, span: f64) -> V {
@@ -4126,55 +4124,39 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
     let err: u32 =
         ((((192u8 as i32) | (((57u8 as u16) as i32) << 8)) as u32) | ((43u8 as u32) << 16));
     if !(*d).dc.is_null() {
-        let mut lines: *mut RoofLine = null_mut::<RoofLine>();
-        let n: i32 = roof_lines(p, floor_data(), &raw mut lines);
+        let drawing = PlanRef::from_raw(p);
+        let level = PlanRef::from_raw(floor_data());
         (*d).roof_start = (*d).obstacles.len() as i32;
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < n {
-                {
-                    let e: RoofLine = *lines.offset(i as isize);
-                    let a: *mut Json = roof_owner(e.plane);
-                    let b: *mut Json = roof_owner(e.other);
-                    if !object_visible(p, a, c"roof".as_ptr().cast_mut(), false)
-                        && (b.is_null()
-                            || !object_visible(p, b, c"roof".as_ptr().cast_mut(), false))
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    owner_layer(
-                        d,
-                        if !b.is_null() && (selected(b) as i32) != 0 {
-                            b
-                        } else {
-                            a
-                        },
-                        Some(c"roof"),
-                    );
-                    (*d).has_roof = true;
-                    note_obstacle(
-                        d,
-                        FrameLabelBox {
-                            center: mul(add(e.a, e.b), 0.5f64),
-                            axis: unit(sub(e.b, e.a)),
-                            half_width: dist(e.a, e.b) * 0.5f64,
-                            half_height: 0.5f64,
-                            wall: false,
-                        },
-                    );
-                    if e.kind <= EDGE_TOP || e.kind == EDGE_WALL {
-                        dashed(d, e.a, e.b, ink);
-                    } else {
-                        segment(d, e.a, e.b, ink, 1);
-                    }
-                }
-                i += 1;
+        for edge in roof_segments(drawing, level) {
+            let a = roof_plan_owner(drawing, edge.plane).as_ptr().cast_mut();
+            let b = roof_plan_owner(drawing, edge.other).as_ptr().cast_mut();
+            if !object_visible(p, a, c"roof".as_ptr().cast_mut(), false)
+                && (b.is_null() || !object_visible(p, b, c"roof".as_ptr().cast_mut(), false))
+            {
+                continue;
+            }
+            owner_layer(
+                d,
+                if !b.is_null() && selected(b) { b } else { a },
+                Some(c"roof"),
+            );
+            (*d).has_roof = true;
+            note_obstacle(
+                d,
+                FrameLabelBox {
+                    center: mul(add(edge.a, edge.b), 0.5),
+                    axis: unit(sub(edge.b, edge.a)),
+                    half_width: dist(edge.a, edge.b) * 0.5,
+                    half_height: 0.5,
+                    wall: false,
+                },
+            );
+            if edge.kind.perimeter() || edge.kind == RoofBoundary::Wall {
+                dashed(d, edge.a, edge.b, ink);
+            } else {
+                segment(d, edge.a, edge.b, ink, 1);
             }
         }
-        free(lines as *mut c_void);
         (*d).roof_end = (*d).obstacles.len() as i32;
     }
     {
@@ -4182,7 +4164,9 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
         'cycle2: while i < count(planes) {
             {
                 let r: *mut Json = at(planes, i);
-                let o: *mut Json = roof_owner(r);
+                let o: *mut Json = roof_plan_owner(PlanRef::from_raw(plan()), PlanRef::from_raw(r))
+                    .as_ptr()
+                    .cast_mut();
                 if !here(r) || !object_visible(p, o, c"roof".as_ptr().cast_mut(), false) {
                     {
                         i += 1;
@@ -9921,7 +9905,10 @@ unsafe fn draw_all(d: *mut Draw) {
             'cycle9: while i < count(planes) {
                 {
                     let r: *mut Json = at(planes, i);
-                    let o: *mut Json = roof_owner(r);
+                    let o: *mut Json =
+                        roof_plan_owner(PlanRef::from_raw(plan()), PlanRef::from_raw(r))
+                            .as_ptr()
+                            .cast_mut();
                     if !here(r) || !object_visible(p, o, c"roof".as_ptr().cast_mut(), false) {
                         {
                             i += 1;

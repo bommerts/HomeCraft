@@ -7028,34 +7028,111 @@ pub unsafe extern "C" fn roof_command(cmd: i32) -> bool {
     true
 }
 
+/// # Safety
+/// Native callers lend readable settings, a plane and a terminated key.
 #[no_mangle]
 pub unsafe extern "C" fn roof_option(s: *mut Json, r: *mut Json, key: *mut i8) -> bool {
-    let mut path: [i8; 64] = [0; 64];
-    snprintf(
-        &raw mut path as *mut i8,
-        size_of::<[i8; 64]>(),
-        c"roof%c%s".as_ptr().cast_mut(),
-        ((*key.offset(0isize) as i32) - 97) + 65,
-        key.offset(1isize),
-    );
-    let k: *mut i8 = if strcmp(key, c"gutters".as_ptr().cast_mut()) == 0 {
-        key
-    } else {
-        (&raw mut path as *mut i8)
-    };
-    return option(
-        get(r, c"options".as_ptr().cast_mut()),
-        key,
-        option(
-            s,
-            k,
-            strcmp(key, c"ridgeCaps".as_ptr().cast_mut()) == 0
-                || strcmp(key, c"gutters".as_ptr().cast_mut()) == 0,
-        ),
-    );
+    if key.is_null() {
+        return false;
+    }
+    unsafe {
+        roof_feature(
+            PlanRef::from_raw(s),
+            PlanRef::from_raw(r),
+            std::ffi::CStr::from_ptr(key),
+        )
+    }
 }
 
-fn line_position(a: &RoofLine, b: &RoofLine) -> std::cmp::Ordering {
+pub(crate) fn roof_feature(
+    settings: PlanRef<'_>,
+    plane: PlanRef<'_>,
+    key: &std::ffi::CStr,
+) -> bool {
+    let Some((&first, rest)) = key.to_bytes().split_first() else {
+        return false;
+    };
+    let mut storage = [0u8; 64];
+    let global = if key == c"gutters" {
+        key
+    } else {
+        // Preserve the original 63-byte limit and first-byte conversion.
+        storage[..4].copy_from_slice(b"roof");
+        storage[4] = first.wrapping_sub(b'a' - b'A');
+        let n = rest.len().min(storage.len() - 6);
+        storage[5..5 + n].copy_from_slice(&rest[..n]);
+        std::ffi::CStr::from_bytes_until_nul(&storage).unwrap_or(c"")
+    };
+    let default = matches!(key.to_bytes(), b"ridgeCaps" | b"gutters");
+    plane
+        .field(c"options")
+        .option(key, settings.option(global, default))
+}
+
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+#[repr(i32)]
+pub(crate) enum RoofBoundary {
+    #[default]
+    Eave = EDGE_EAVE,
+    Rake = EDGE_RAKE,
+    Top = EDGE_TOP,
+    Ridge = EDGE_RIDGE,
+    Hip = EDGE_HIP,
+    Valley = EDGE_VALLEY,
+    Break = EDGE_BREAK,
+    Wall = EDGE_WALL,
+}
+impl RoofBoundary {
+    pub(crate) fn perimeter(self) -> bool {
+        matches!(self, Self::Eave | Self::Rake | Self::Top)
+    }
+}
+
+/// The adjacent planes and wall remain borrowed from the same drawing.
+/// The native export borrows the same nodes for the C caller.
+#[derive(Copy, Clone, Default)]
+pub(crate) struct RoofSegment<'a> {
+    pub a: V,
+    pub b: V,
+    pub out: V,
+    pub ma: V,
+    pub mb: V,
+    pub ha: f64,
+    pub hb: f64,
+    pub span: f64,
+    pub overhang: f64,
+    pub plane: PlanRef<'a>,
+    pub other: PlanRef<'a>,
+    pub wall: PlanRef<'a>,
+    pub kind: RoofBoundary,
+    pub gutter: bool,
+    pub down_a: bool,
+    pub down_b: bool,
+}
+impl RoofSegment<'_> {
+    fn native(self) -> RoofLine {
+        RoofLine {
+            a: self.a,
+            b: self.b,
+            out: self.out,
+            ma: self.ma,
+            mb: self.mb,
+            ha: self.ha,
+            hb: self.hb,
+            span: self.span,
+            overhang: self.overhang,
+            plane: self.plane.as_ptr().cast_mut(),
+            other: self.other.as_ptr().cast_mut(),
+            wall: self.wall.as_ptr().cast_mut(),
+            kind: self.kind as i32,
+            gutter: self.gutter,
+            down_a: self.down_a,
+            down_b: self.down_b,
+        }
+    }
+}
+
+fn line_position(a: &RoofSegment<'_>, b: &RoofSegment<'_>) -> std::cmp::Ordering {
     let dx = a.a.x.min(a.b.x) - b.a.x.min(b.b.x);
     let dy = a.a.y.min(a.b.y) - b.a.y.min(b.b.y);
     for delta in [dx, dy] {
@@ -7070,129 +7147,81 @@ fn line_position(a: &RoofLine, b: &RoofLine) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
-unsafe fn partnered(a: RoofLine, b: RoofLine) -> bool {
-    if a.plane == b.plane
-        || fabs(dot(sub(b.a, a.a), a.out)) > 0.05f64
-        || fabs(dot(sub(b.b, a.a), a.out)) > 0.05f64
+fn partnered(a: RoofSegment<'_>, b: RoofSegment<'_>) -> bool {
+    if a.plane.same_node(b.plane)
+        || dot(sub(b.a, a.a), a.out).abs() > 0.05
+        || dot(sub(b.b, a.a), a.out).abs() > 0.05
     {
         return false;
     }
-    let d: V = perp(a.out);
-    let x: f64 = dot(sub(b.a, a.a), d);
-    let y: f64 = dot(sub(b.b, a.a), d);
-    let lo: f64 = fmax(0.0f64, fmin(x, y));
-    let hi: f64 = fmin(dist(a.a, a.b), fmax(x, y));
-    if hi - lo < 0.9f64 * fmax(dist(a.a, a.b), dist(b.a, b.b)) {
+    let axis = perp(a.out);
+    let x = dot(sub(b.a, a.a), axis);
+    let y = dot(sub(b.b, a.a), axis);
+    let lo = fmax(0., fmin(x, y));
+    let hi = fmin(dist(a.a, a.b), fmax(x, y));
+    if hi - lo < 0.9 * fmax(dist(a.a, a.b), dist(b.a, b.b)) {
         return false;
     }
-    let u: V = add(a.a, mul(d, lo));
-    let v0: V = add(a.a, mul(d, hi));
-    return fabs(roof_z(a.plane, u) - roof_z(b.plane, u)) < 0.5f64
-        && fabs(roof_z(a.plane, v0) - roof_z(b.plane, v0)) < 0.5f64;
+    [lo, hi].into_iter().all(|t| {
+        let p = add(a.a, mul(axis, t));
+        (roof_elevation(a.plane, p) - roof_elevation(b.plane, p)).abs() < 0.5
+    })
 }
 
-unsafe fn on_another(line: RoofLine, planes: *mut Json) -> bool {
-    let m: V = center_of(line.a, line.b);
-    let h: f64 = (line.ha + line.hb) * 0.5f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(planes) {
-            {
-                let o: *mut Json = at(planes, i);
-                if o == line.plane
-                    || !is(
-                        o,
-                        c"levelId".as_ptr().cast_mut(),
-                        text(line.plane, c"levelId".as_ptr().cast_mut()),
-                    )
-                    || fabs(roof_z(o, m) - h) >= 0.75f64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let ring: *mut Json = get(o, c"outline".as_ptr().cast_mut());
-                if (fabs(roof_z(o, line.a) - line.ha) < 0.75f64
-                    && fabs(roof_z(o, line.b) - line.hb) < 0.75f64
-                    && (in_outline(ring, m) as i32) != 0
-                    && (in_outline(ring, line.a) as i32) != 0
-                    && (in_outline(ring, line.b) as i32) != 0)
-                {
-                    return true;
-                }
-            }
-            i += 1;
+fn on_another(line: RoofSegment<'_>, planes: PlanRef<'_>) -> bool {
+    let mid = center_of(line.a, line.b);
+    let height = (line.ha + line.hb) * 0.5;
+    planes.children().any(|plane| {
+        if plane.same_node(line.plane)
+            || !plane.is(c"levelId", line.plane.text(c"levelId"))
+            || (roof_elevation(plane, mid) - height).abs() >= 0.75
+        {
+            return false;
         }
-    }
-    return false;
+        let ring = plane.field(c"outline");
+        (roof_elevation(plane, line.a) - line.ha).abs() < 0.75
+            && (roof_elevation(plane, line.b) - line.hb).abs() < 0.75
+            && inside_ring(ring, mid)
+            && inside_ring(ring, line.a)
+            && inside_ring(ring, line.b)
+    })
 }
 
-unsafe fn wall_at_line(p: *mut Json, level: *mut Json, line: *mut RoofLine) {
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let l: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let o: *mut Json = (*line).plane;
-    let mid: V = center_of((*line).a, (*line).b);
-    let mut best: f64 = 1e+30f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if (is(
-                    w,
-                    c"kind".as_ptr().cast_mut(),
-                    c"divider".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    || fabs(dot(unit(vec(w)), (*line).out)) > 0.05f64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let t: f64 = num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64;
-                let offset: f64 = dot(sub(mid, pt(w, c"a".as_ptr().cast_mut())), (*line).out);
-                let x: f64 = dot(sub(mid, pt(w, c"a".as_ptr().cast_mut())), unit(vec(w)));
-                if x < (-t) * 2.0f64 || x > length(vec(w)) + t * 2.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let z: f64 = num(
-                    find_id(l, text(w, c"levelId".as_ptr().cast_mut())),
-                    c"elevation".as_ptr().cast_mut(),
-                );
-                if fabs(offset) <= t + 1.5f64
-                    && (!get(o, c"returnOf".as_ptr().cast_mut()).is_null()
-                        || (z < fmax((*line).ha, (*line).hb) - 1.0f64
-                            && z + wall_top(w, x) > fmin((*line).ha, (*line).hb) + 1.0f64))
-                {
-                    (*line).wall = w;
-                    (*line).kind = EDGE_WALL;
-                    (*line).overhang = 0.0f64;
-                    return;
-                }
-                if ((is(w, c"levelId".as_ptr().cast_mut(), id(level)) as i32) != 0
-                    && offset >= (-0.1f64)
-                    && offset < best
-                    && offset < 1200.0f64)
-                {
-                    best = offset;
-                    (*line).wall = w;
-                    (*line).overhang = fmax(0.0f64, offset - t);
-                }
-            }
-            i += 1;
+fn wall_at_line<'a>(plan: PlanRef<'a>, level: PlanRef<'_>, line: &mut RoofSegment<'a>) {
+    let levels = plan.field(c"levels");
+    let mid = center_of(line.a, line.b);
+    let mut best = 1e30;
+    for wall in plan.field(c"walls").children() {
+        let axis = unit(wall.direction());
+        if wall.is(c"kind", c"divider") || dot(axis, line.out).abs() > 0.05 {
+            continue;
+        }
+        let half = wall.num(c"thickness") * 0.5;
+        let delta = sub(mid, wall.point(c"a"));
+        let offset = dot(delta, line.out);
+        let x = dot(delta, axis);
+        if x < -half * 2. || x > length(wall.direction()) + half * 2. {
+            continue;
+        }
+        let base = levels.find_id(wall.text(c"levelId")).num(c"elevation");
+        if offset.abs() <= half + 1.5
+            && (line.plane.has(c"returnOf")
+                || (base < fmax(line.ha, line.hb) - 1.
+                    && base + wall_height_at(wall, x) > fmin(line.ha, line.hb) + 1.))
+        {
+            line.wall = wall;
+            line.kind = RoofBoundary::Wall;
+            line.overhang = 0.;
+            return;
+        }
+        if wall.is(c"levelId", level.id()) && offset >= -0.1 && offset < best && offset < 1200. {
+            best = offset;
+            line.wall = wall;
+            line.overhang = fmax(0., offset - half);
         }
     }
-    if (*line).wall.is_null() && (*line).kind == EDGE_EAVE {
-        (*line).overhang = fmax(
-            0.0f64,
-            dot(sub(mid, pt(o, c"baseA".as_ptr().cast_mut())), (*line).out),
-        );
+    if line.wall.is_null() && line.kind == RoofBoundary::Eave {
+        line.overhang = fmax(0., dot(sub(mid, line.plane.point(c"baseA")), line.out));
     }
 }
 
@@ -7207,7 +7236,7 @@ fn miter_dir(a: V, b: V) -> V {
 
 /* Link gutter edges end to end, set the mitre at each joint and place the
 downspouts. Edges whose eave sits above `low` lose their gutter. */
-fn connect_gutters(edges: &mut [RoofLine], low: f64) {
+fn connect_gutters(edges: &mut [RoofSegment<'_>], low: f64) {
     let n = edges.len();
     let mut chain: Vec<usize> = vec![0; 2 * n + 1];
     let mut used: Vec<bool> = vec![false; n];
@@ -7228,9 +7257,9 @@ fn connect_gutters(edges: &mut [RoofLine], low: f64) {
         chain[start] = i;
         for k in 0..2 {
             loop {
-                let cur: RoofLine = edges[chain[if k != 0 { start } else { end }]];
+                let cur = edges[chain[if k != 0 { start } else { end }]];
                 let found = (0..n).find(|&j| {
-                    let c: &RoofLine = &edges[j];
+                    let c = &edges[j];
                     c.gutter
                         && !used[j]
                         && (if k != 0 {
@@ -7288,176 +7317,169 @@ fn connect_gutters(edges: &mut [RoofLine], low: f64) {
     }
 }
 
+const ROOF_LINE_LIMIT: usize = 65_536;
+
+fn roof_capacity(planes: PlanRef<'_>, level: PlanRef<'_>) -> Option<usize> {
+    let mut capacity = 0;
+    for plane in planes.children().filter(|o| o.is(c"levelId", level.id())) {
+        let n = usize::try_from(plane.field(c"outline").count()).ok()?;
+        if n > ROOF_LINE_LIMIT - capacity {
+            return None;
+        }
+        if n >= 3 {
+            capacity += n;
+        }
+    }
+    Some(capacity)
+}
+
+fn plane_segments<'a>(edges: &mut Vec<RoofSegment<'a>>, plane: PlanRef<'a>) {
+    let ring = plane.field(c"outline");
+    let n = ring.count();
+    if n < 3 {
+        return;
+    }
+    let edge = |i| (ring.at(i).xy(), ring.at((i + 1) % n).xy());
+    let mut area = 0.;
+    for i in 0..n {
+        let (a, b) = edge(i);
+        area += cross(a, b);
+    }
+    for i in 0..n {
+        let (mut a, mut b) = edge(i);
+        if dist(a, b) < 0.01 {
+            continue;
+        }
+        if area < 0. {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let ha = roof_elevation(plane, a);
+        let hb = roof_elevation(plane, b);
+        edges.push(RoofSegment {
+            a,
+            b,
+            out: perp(unit(sub(a, b))),
+            ha,
+            hb,
+            span: hypot(dist(a, b), ha - hb),
+            plane,
+            ..RoofSegment::default()
+        });
+    }
+}
+
+fn classify_edge<'a>(plan: PlanRef<'a>, level: PlanRef<'_>, edge: &mut RoofSegment<'a>) {
+    use RoofBoundary::*;
+    let plane = edge.plane;
+    let pitch = plane.num(c"pitch");
+    let rise = -dot(plane.point(c"up"), edge.out) * pitch * 0.5;
+    let flat = (edge.ha - edge.hb).abs() < 0.25;
+    if !edge.other.is_null() {
+        let other = dot(edge.other.point(c"up"), edge.out) * edge.other.num(c"pitch") * 0.5;
+        edge.kind = if rise < -0.01 && other < -0.01 {
+            if flat {
+                Ridge
+            } else {
+                Hip
+            }
+        } else if rise > 0.01 && other > 0.01 {
+            Valley
+        } else {
+            Break
+        };
+        return;
+    }
+    edge.kind = if !flat {
+        Rake
+    } else if pitch < 0.01 || rise > 0.01 {
+        Eave
+    } else {
+        Top
+    };
+    wall_at_line(plan, level, edge);
+    if edge.kind != Wall && on_another(*edge, plan.field(c"roofPlanes")) {
+        edge.kind = Valley;
+    }
+    edge.gutter = edge.kind == Eave
+        && edge.span > 0.5
+        && pitch >= 1.
+        && !plane.has(c"dormerId")
+        && roof_feature(plan.settings(), plane, c"gutters")
+        && (!plane.has(c"returnOf") || plane.field(c"options").flag(c"gutters"));
+}
+
+pub(crate) fn roof_segments<'a>(plan: PlanRef<'a>, level: PlanRef<'_>) -> Vec<RoofSegment<'a>> {
+    let planes = plan.field(c"roofPlanes");
+    let Some(cap) = roof_capacity(planes, level) else {
+        return Vec::new();
+    };
+    let mut edges = Vec::new();
+    if cap == 0 || edges.try_reserve_exact(cap).is_err() {
+        return edges;
+    }
+    for plane in planes.children().filter(|p| p.is(c"levelId", level.id())) {
+        plane_segments(&mut edges, plane);
+    }
+    crt_sort(&mut edges, |a, b| {
+        line_position(a, b).then_with(|| a.plane.id().cmp(b.plane.id()))
+    });
+    let mut lowest = f64::INFINITY;
+    let mut written = 0;
+    for i in 0..edges.len() {
+        let mut edge = edges[i];
+        if edge.plane.is_null() {
+            continue;
+        }
+        for candidate in &mut edges[i + 1..] {
+            if candidate.a.x.min(candidate.b.x) > edge.a.x.max(edge.b.x) + 0.05 {
+                break;
+            }
+            if !candidate.plane.is_null() && partnered(edge, *candidate) {
+                edge.other = candidate.plane;
+                // Consume the matching side once. The write cursor never
+                // overtakes the unread portion of the sorted edges.
+                candidate.plane = PlanRef::empty();
+                break;
+            }
+        }
+        classify_edge(plan, level, &mut edge);
+        if edge.gutter {
+            lowest = fmin(lowest, fmin(edge.ha, edge.hb));
+        }
+        edges[written] = edge;
+        written += 1;
+    }
+    edges.truncate(written);
+    if lowest.is_finite() {
+        let high =
+            level.num(c"elevation") + level.num(c"height") + rise_allowance(plan.settings()) + 24.;
+        connect_gutters(&mut edges, fmax(lowest + 12., high));
+    }
+    edges
+}
+
+/// # Safety
+/// The host lends readable plan and level objects and a writable output
+/// slot. It frees the returned array with free. Its plane and wall
+/// pointers are borrowed and expire when the drawing changes.
 #[no_mangle]
 pub unsafe extern "C" fn roof_lines(
     p: *mut Json,
     level: *mut Json,
     out: *mut *mut RoofLine,
 ) -> i32 {
-    let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
-    let s: *mut Json = settings(p);
-    let mut n = 0usize;
-    let mut cap: i32 = 0;
-    (*out) = null_mut::<RoofLine>();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(planes) {
-            {
-                let o: *mut Json = at(planes, i);
-                if !is(o, c"levelId".as_ptr().cast_mut(), id(level)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let size: i32 = count(get(o, c"outline".as_ptr().cast_mut()));
-                if size > 65536 - cap {
-                    return 0;
-                }
-                if size >= 3 {
-                    cap += size;
-                }
-            }
-            i += 1;
-        }
-    }
-    if cap == 0 {
+    if out.is_null() {
         return 0;
     }
-    let lines: *mut RoofLine = (calloc(cap as usize, size_of::<RoofLine>()) as *mut RoofLine);
-    if lines.is_null() {
-        return 0;
+    let edges = unsafe { roof_segments(PlanRef::from_raw(p), PlanRef::from_raw(level)) };
+    let buffer = json::try_crt_map(&edges, |line| line.native());
+    // SAFETY: only the CRT copy crosses the ABI, never a Vec allocation.
+    unsafe { out.write_unaligned(buffer.unwrap_or(null_mut())) };
+    if buffer.is_some() {
+        edges.len() as i32
+    } else {
+        0
     }
-    // SAFETY: the allocation holds cap zero-initialized RoofLine values.
-    // Only this function accesses them until the pointer is handed to the caller.
-    let buffer = std::slice::from_raw_parts_mut(lines, cap as usize);
-    for i in 0..count(planes) {
-        let o = at(planes, i);
-        let ring = get(o, c"outline".as_ptr().cast_mut());
-        let size = count(ring);
-        if !is(o, c"levelId".as_ptr().cast_mut(), id(level)) || size < 3 {
-            continue;
-        }
-        let edge = |j| (xy(at(ring, j)), xy(at(ring, (j + 1) % size)));
-        let mut area = 0.0;
-        for j in 0..size {
-            let (a, b) = edge(j);
-            area += cross(a, b);
-        }
-        for j in 0..size {
-            let (mut a, mut b) = edge(j);
-            if dist(a, b) < 0.01 {
-                continue;
-            }
-            if area < 0.0 {
-                std::mem::swap(&mut a, &mut b);
-            }
-            let h = roof_z(o, a);
-            let z = roof_z(o, b);
-            buffer[n] = RoofLine {
-                a,
-                b,
-                out: perp(unit(sub(a, b))),
-                ha: h,
-                hb: z,
-                span: hypot(dist(a, b), h - z),
-                plane: o,
-                ..Default::default()
-            };
-            n += 1;
-        }
-    }
-    let edges = &mut buffer[..n];
-    crt_sort(edges, |a, b| {
-        line_position(a, b).then_with(|| {
-            PlanRef::from_raw(a.plane)
-                .id()
-                .cmp(PlanRef::from_raw(b.plane).id())
-        })
-    });
-    let mut written = 0usize;
-    let mut lowest = f64::INFINITY;
-    for i in 0..n {
-        let mut a = edges[i];
-        if a.plane.is_null() {
-            continue;
-        }
-        for b in &mut edges[i + 1..] {
-            if b.a.x.min(b.b.x) > a.a.x.max(a.b.x) + 0.05 {
-                break;
-            }
-            if !b.plane.is_null() && partnered(a, *b) {
-                a.other = b.plane;
-                b.plane = null_mut();
-                break;
-            }
-        }
-        let rise: f64 = (-dot(pt(a.plane, c"up".as_ptr().cast_mut()), a.out))
-            * num(a.plane, c"pitch".as_ptr().cast_mut())
-            * 0.5f64;
-        let flat: bool = fabs(a.ha - a.hb) < 0.25f64;
-        if !a.other.is_null() {
-            let other: f64 = dot(pt(a.other, c"up".as_ptr().cast_mut()), a.out)
-                * num(a.other, c"pitch".as_ptr().cast_mut())
-                * 0.5f64;
-            if rise < (-0.01f64) && other < (-0.01f64) {
-                a.kind = if (flat as i32) != 0 {
-                    EDGE_RIDGE
-                } else {
-                    EDGE_HIP
-                };
-            } else if rise > 0.01f64 && other > 0.01f64 {
-                a.kind = EDGE_VALLEY;
-            } else {
-                a.kind = EDGE_BREAK;
-            }
-        } else {
-            a.kind = if !flat {
-                EDGE_RAKE
-            } else {
-                (if num(a.plane, c"pitch".as_ptr().cast_mut()) < 0.01f64 || rise > 0.01f64 {
-                    EDGE_EAVE
-                } else {
-                    EDGE_TOP
-                })
-            };
-            wall_at_line(p, level, &raw mut a);
-            if a.kind != EDGE_WALL && (on_another(a, planes) as i32) != 0 {
-                a.kind = EDGE_VALLEY;
-            }
-            if a.kind == EDGE_EAVE
-                && a.span > 0.5f64
-                && num(a.plane, c"pitch".as_ptr().cast_mut()) >= 1.0f64
-                && get(a.plane, c"dormerId".as_ptr().cast_mut()).is_null()
-                && (roof_option(s, a.plane, c"gutters".as_ptr().cast_mut()) as i32) != 0
-                && (get(a.plane, c"returnOf".as_ptr().cast_mut()).is_null()
-                    || (flag(
-                        get(a.plane, c"options".as_ptr().cast_mut()),
-                        c"gutters".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0)
-            {
-                a.gutter = true;
-                lowest = fmin(lowest, fmin(a.ha, a.hb));
-            }
-        }
-        edges[written] = a;
-        written += 1;
-    }
-    if lowest.is_finite() {
-        connect_gutters(
-            &mut edges[..written],
-            fmax(
-                lowest + 12.0f64,
-                num(level, c"elevation".as_ptr().cast_mut())
-                    + num(level, c"height".as_ptr().cast_mut())
-                    + rise_allowance(PlanRef::from_raw(s))
-                    + 24.0f64,
-            ),
-        );
-    }
-    (*out) = lines;
-    return written as i32;
 }
 
 #[no_mangle]
@@ -7487,6 +7509,85 @@ pub unsafe extern "C" fn roof_covered(p: *mut Json, index: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roof_edges_keep_owned_coordinates_and_only_borrow_their_floor() {
+        let mut house = json::Owned::from_bytes(
+            br#"{
+          "levels":[{"id":"L1"},{"id":"L2"}],
+          "roofPlanes":[
+            {"id":"flat","levelId":"L1","outline":[{},{"x":16},{"x":16},{"y":12},{}]},
+            {"id":"empty","levelId":"L1","outline":[{},{}]},
+            {"id":"upper","levelId":"L2","outline":[{},{"x":10},{"y":4}]}]
+        }"#,
+        )
+        .unwrap();
+        let plan = house.view();
+        let floor = plan.field(c"levels").at(0);
+        let segments = roof_segments(plan, floor);
+        assert_eq!(segments.len(), 3);
+        assert!(segments
+            .iter()
+            .all(|e| e.plane.id() == c"flat" && e.other.is_null() && e.kind == RoofBoundary::Eave));
+        assert_eq!(segments.iter().map(|e| e.span).sum::<f64>(), 48.);
+        let mut output = null_mut();
+        // SAFETY: the inputs and output slot stay live through the native
+        // call. Only the CRT buffer is owned by this test.
+        unsafe {
+            assert_eq!(
+                roof_lines(
+                    plan.as_ptr().cast_mut(),
+                    floor.as_ptr().cast_mut(),
+                    &mut output
+                ),
+                3
+            );
+            assert!(!output.is_null());
+            for (i, e) in segments.iter().enumerate() {
+                let raw = output.add(i).read();
+                assert_eq!(raw.plane, e.plane.as_ptr().cast_mut());
+                assert_eq!(raw.span, e.span);
+                assert_eq!(raw.kind, EDGE_EAVE);
+            }
+            free(output.cast());
+            assert_eq!(roof_lines(null_mut(), null_mut(), null_mut()), 0);
+            assert_eq!(roof_lines(null_mut(), null_mut(), &mut output), 0);
+            assert!(output.is_null());
+        }
+        house
+            .edit()
+            .replace(c"roofPlanes", json::Owned::empty_array());
+        assert!(roof_segments(house.view(), PlanRef::empty()).is_empty());
+    }
+
+    #[test]
+    fn roof_edge_budget_applies_to_the_combined_outlines() {
+        let repeated = "0,".repeat(ROOF_LINE_LIMIT - 4);
+        let input = format!(
+            r#"[{{"levelId":"A","outline":[{repeated}0]}},{{"levelId":"A","outline":[0,0,0]}},{{"levelId":"B","outline":[0,0,0]}}]"#
+        );
+        let mut planes = json::Owned::from_bytes(input.as_bytes()).unwrap();
+        let level = json::Owned::from_bytes(br#"{"id":"A"}"#).unwrap();
+        assert_eq!(
+            roof_capacity(planes.view(), level.view()),
+            Some(ROOF_LINE_LIMIT)
+        );
+        planes.edit().at(2).set_text(c"levelId", c"A");
+        assert_eq!(roof_capacity(planes.view(), level.view()), None);
+    }
+
+    #[test]
+    fn feature_keys_preserve_plane_override_and_roof_defaults() {
+        let data=json::Owned::from_bytes(br#"{"roofFlushEave":true,"roofRidgeCaps":false,"gutters":false,"options":{"ridgeCaps":true}}"#).unwrap();
+        let empty = PlanRef::empty();
+        assert!(roof_feature(empty, empty, c"gutters"));
+        assert!(roof_feature(empty, empty, c"ridgeCaps"));
+        assert!(roof_feature(data.view(), empty, c"flushEave"));
+        assert!(!roof_feature(data.view(), empty, c"ridgeCaps"));
+        assert!(roof_feature(data.view(), data.view(), c"ridgeCaps"));
+        assert!(!roof_feature(data.view(), empty, c"gutters"));
+        assert!(!roof_feature(empty, empty, c""));
+    }
 
     fn border(a: (f64, f64), b: (f64, f64), upper: bool) -> Border {
         Border {
@@ -7972,20 +8073,20 @@ mod tests {
         assert_eq!((q[0].x, q[0].y, q[1].x, q[1].y), (4.0, 4.0, 16.0, 4.0));
     }
 
-    fn gutter(a: (f64, f64), b: (f64, f64), height: f64) -> RoofLine {
+    fn gutter(a: (f64, f64), b: (f64, f64), height: f64) -> RoofSegment<'static> {
         let (a, b) = (v(a.0, a.1), v(b.0, b.1));
-        // SAFETY: RoofLine is plain numbers, flags and nullable pointers.
-        let mut line: RoofLine = unsafe { std::mem::zeroed() };
-        line.a = a;
-        line.b = b;
-        line.out = mul(perp(unit(sub(b, a))), -1.0);
-        line.ha = height;
-        line.hb = height;
-        line.gutter = true;
-        line
+        RoofSegment {
+            a,
+            b,
+            out: mul(perp(unit(sub(b, a))), -1.),
+            ha: height,
+            hb: height,
+            gutter: true,
+            ..Default::default()
+        }
     }
 
-    fn loop_of(p: &[(f64, f64)], height: f64) -> Vec<RoofLine> {
+    fn loop_of(p: &[(f64, f64)], height: f64) -> Vec<RoofSegment<'static>> {
         (0..p.len())
             .map(|i| gutter(p[i], p[(i + 1) % p.len()], height))
             .collect()
@@ -8031,7 +8132,7 @@ mod tests {
         let mut stamp = 0xcbf29ce484222325;
         let mut dice = Dice(23);
         for _ in 0..200 {
-            let mut lines: Vec<RoofLine> = Vec::new();
+            let mut lines = Vec::new();
             for _ in 0..1 + dice.below(4) {
                 /* Rectangles and L shapes at a few shared heights and spots. */
                 let x = (dice.below(3) * 30) as f64;

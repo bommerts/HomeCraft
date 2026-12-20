@@ -179,6 +179,30 @@ pub(crate) unsafe fn crt_append<T: Copy>(
     true
 }
 
+/// Convert into a caller-owned CRT array. Use this for ABIs that report
+/// allocation failure to the caller. A partial conversion owns its buffer
+/// until all elements have been initialized.
+pub(crate) fn try_crt_map<T: Copy, U>(source: &[U], convert: impl Fn(&U) -> T) -> Option<*mut T> {
+    const {
+        assert!(size_of::<T>() > 0 && align_of::<T>() <= 16);
+    }
+    if source.is_empty() {
+        return Some(null_mut());
+    }
+    let bytes = source
+        .len()
+        .checked_mul(size_of::<T>())
+        .filter(|&n| n <= isize::MAX as usize)?;
+    // SAFETY: realloc with a null address creates a fresh, aligned
+    // allocation. No slots are exposed as initialized until push.
+    let pointer = NonNull::new(unsafe { realloc(null_mut(), bytes) }.cast::<T>())?;
+    let mut out = unsafe { CrtVec::from_raw(pointer.as_ptr(), 0, source.len()) };
+    for item in source {
+        out.push(convert(item));
+    }
+    Some(out.into_raw().0)
+}
+
 /// Copy initialized elements for a native owner who releases them with free.
 /// Empty arrays are null. Never transfer a Rust Vec to the C allocator.
 pub(crate) fn crt_copy<T: Copy>(items: &[T]) -> *mut T {
