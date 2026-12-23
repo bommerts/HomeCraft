@@ -143,7 +143,7 @@ test headers up to date when that interface changes.
 
 For an optional side-by-side check, run `tools/benchmark.py` with 64-bit
 Python and pywin32. Pass the two release executables as arguments. Use a
-baseline built from commit `37d50d6` so both apps have the same catalog.
+baseline built from commit `09e953a` so both apps have the same catalog.
 The script uses a private desktop and temporary profiles. It alternates
 launch order, measures editing and navigation, and compares the saved
 plan and two PNG exports. Use `--outputs` with a new directory to retain

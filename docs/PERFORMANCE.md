@@ -1,10 +1,10 @@
 # Open Architect performance on Windows
 
-These measurements cover the [initial Rust port](https://github.com/bommerts/Open-3D-House-Designer/commit/14e1900ed08a61a8d130bf0509aa5df364c76368).
+These measurements cover the [initial Rust port](https://github.com/bommerts/Open-3D-House-Designer/commit/ab3487700f588586be4b2df407cd42b22483bdf6).
 They predate the later safe Rust changes.
 
 Both x64 release builds contain all 1,875 catalog items and their credits.
-The C executable was built from [37d50d6](https://github.com/bommerts/Open-3D-House-Designer/commit/37d50d62586ddbc79de64eadf4985486b2baf43e)
+The C executable was built from [09e953a](https://github.com/bommerts/Open-3D-House-Designer/commit/09e953a034f8200e39733051ddb273a70f1b3f4f)
 before the port. The older executable with the smaller catalog was excluded.
 The Rust build embeds compressed stock meshes and loads them on demand.
 
