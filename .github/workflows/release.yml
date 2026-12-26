@@ -43,22 +43,22 @@ jobs:
         run: |
           $version = $env:TAG.TrimStart('v')
           New-Item -ItemType Directory -Force -Path release | Out-Null
-          $exeOut = "release/Open-Architect-$version-win-x64.exe"
-          $zipOut = "release/Open-Architect-$version-win-x64.zip"
-          Copy-Item -LiteralPath "Open Architect.exe" -Destination $exeOut -Force
-          Compress-Archive -Path "Open Architect.exe", "LICENSE" -DestinationPath $zipOut -Force
+          $exeOut = "release/HomeCraft-$version-win-x64.exe"
+          $zipOut = "release/HomeCraft-$version-win-x64.zip"
+          Copy-Item -LiteralPath "HomeCraft.exe" -Destination $exeOut -Force
+          Compress-Archive -Path "HomeCraft.exe", "LICENSE" -DestinationPath $zipOut -Force
 
       - name: Create or update draft release
         run: |
           gh release view "$env:TAG" 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create "$env:TAG" --draft --title "Open Architect $($env:TAG.TrimStart('v'))" --notes-file .github/release-notes.md
+            gh release create "$env:TAG" --draft --title "HomeCraft $($env:TAG.TrimStart('v'))" --notes-file .github/release-notes.md
           }
 
       - name: Upload release artifacts
         run: |
           $version = $env:TAG.TrimStart('v')
-          gh release upload "$env:TAG" "release/Open-Architect-$version-win-x64.exe" "release/Open-Architect-$version-win-x64.zip" --clobber
+          gh release upload "$env:TAG" "release/HomeCraft-$version-win-x64.exe" "release/HomeCraft-$version-win-x64.zip" --clobber
 
       - name: Publish release
         run: gh release edit "$env:TAG" --repo "$env:GITHUB_REPOSITORY" --draft=false

@@ -1,4 +1,4 @@
-//! Open Architect. The editor retains the C ABI for Win32 callbacks, plugins and
+//! HomeCraft. The editor retains the C ABI for Win32 callbacks, plugins and
 //! the independent regression harness. All application logic is compiled by Rust.
 #![allow(
     non_snake_case,
@@ -380,7 +380,7 @@ pub use webp::*;
 // Supply the ordinary desktop callbacks when libtest links the editor.
 // The test harness runs its own main and never starts the message loop.
 #[cfg(test)]
-extern crate self as architect;
+extern crate self as homecraft;
 #[cfg(test)]
 #[path = "main.rs"]
 mod test_host;

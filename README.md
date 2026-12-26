@@ -1,11 +1,11 @@
-# Open Architect
+# HomeCraft
 
-Draw a house in 2D and walk through it in 3D. Open Architect is a native
+Draw a house in 2D and walk through it in 3D. HomeCraft is a native
 Windows desktop application written in Rust, modelled on professional
 home-design software such as Chief Architect (see [ROADMAP.md](ROADMAP.md)
 and [docs/UI-REFERENCE.md](docs/UI-REFERENCE.md)).
 
-The build produces a single self-contained executable, **Open Architect.exe**,
+The build produces a single self-contained executable, **HomeCraft.exe**,
 with the plan templates, object library, door and window styles, material
 definitions, 3D models, pricing data and toolbar icons embedded inside. It
 uses standard Windows system libraries (Win32 controls, GDI, Direct2D, OpenGL,
@@ -24,7 +24,7 @@ and Windows SDK, and PowerShell 7. From the repository root, run
 ```
 
 The script sets up the Visual Studio developer shell, builds the release
-executable with Cargo and puts **Open Architect.exe** in the repository
+executable with Cargo and puts **HomeCraft.exe** in the repository
 root. Run that file. The Rust 2021 project uses no third-party crates.
 
 Use `.\build.ps1 -Test` to build and run the Rust unit tests (1,800+ tests)
@@ -33,7 +33,7 @@ regression suites. The C suites call the Rust implementation to exercise the
 plan model, geometry, importers, exporters, thread safety and desktop UI.
 They use temporary files and offscreen drawing surfaces.
 
-In VS Code, press **F5** with the **Open Architect (Rust)** launch
+In VS Code, press **F5** with the **HomeCraft (Rust)** launch
 configuration. The tasks use PowerShell 7 (`pwsh`) and the debugger comes
 from the Microsoft C/C++ extension.
 
@@ -87,7 +87,7 @@ in **Plant Chooser**. Doors, windows, stairs and cabinets labeled **(Model)**
 are freestanding objects. Use the dedicated building tools for wall openings,
 stairwells and configurable cabinets.
 
-Open Architect uses simplified geometry and its own paintable finishes.
+HomeCraft uses simplified geometry and its own paintable finishes.
 Source texture maps and fine details can look different. No Chief Architect
 catalogs, login or network connection are used.
 
@@ -218,11 +218,11 @@ and the C edition with the same catalog.
 
 ## Authors
 
-Open Architect is written by [bommerts](https://github.com/bommerts).
+HomeCraft is written by [bommerts](https://github.com/bommerts).
 
 ## License
 
-Copyright (C) 2026 the Open Architect authors.
+Copyright (C) 2026 the HomeCraft authors.
 
 This program is free software: you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
@@ -236,7 +236,7 @@ PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full text.
 Right-click an added object and choose **Object Credits** for the original
 title, creator, download location and license. The same information is in
 [`native/stock.json`](native/stock.json). The models are separately licensed.
-Open Architect contributors converted dimensions to inches, simplified and
+HomeCraft contributors converted dimensions to inches, simplified and
 indexed the geometry, mapped finishes, and added plan outlines and lighting.
 The adapted models retain their respective licenses.
 
@@ -256,7 +256,7 @@ a material slot index). All values are little-endian, with Y up.
 
 ## Trademarks
 
-Chief Architect is a trademark of Chief Architect, Inc. Open Architect
+Chief Architect is a trademark of Chief Architect, Inc. HomeCraft
 is an independent project. It is not affiliated with, sponsored by or endorsed
 by Chief Architect, Inc. The name is used only to describe the interface
 conventions this app follows.

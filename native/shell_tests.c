@@ -330,7 +330,7 @@ static void save_commands(const wchar_t *dir) {
     // A response only belongs to the drawing shown when the dialog opened.
     unsigned original = app.doc.instance;
     before_prompt_answer = edit_during_save_prompt;
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     CHECK(!before_prompt_answer && app.doc.instance == original && dirty(&app.doc));
     CHECK(is(plan(), "promptDraft", "pending"));
@@ -350,15 +350,15 @@ static void save_commands(const wchar_t *dir) {
     CHECK(is(plan(), "promptDraft", "pending"));
     unset(plan(), "promptDraft");
     CHECK(!install_plan(plan(), L"", false) && app.doc.instance == original);
-    expect_prompt(L"Open Architect", L"Save changes", IDCANCEL);
+    expect_prompt(L"HomeCraft", L"Save changes", IDCANCEL);
     command(NEW_PLAN);
     CHECK(dirty(&app.doc) && is(plan(), "edits", "first"));
-    expect_prompt(L"Open Architect", L"Save changes", IDYES);
+    expect_prompt(L"HomeCraft", L"Save changes", IDYES);
     expect_file(true, L"house", NULL);
     SendMessageW(app.main, WM_CLOSE, 0, 0);
     CHECK(IsWindow(app.main) && dirty(&app.doc));
     expect_file(true, L"house", chief);
-    expect_prompt(L"Open Architect", L"import-only", IDOK);
+    expect_prompt(L"HomeCraft", L"import-only", IDOK);
     command(SAVE_AS);
     CHECK(!*app.path && dirty(&app.doc));
     WIN32_FILE_ATTRIBUTE_DATA data;
@@ -367,7 +367,7 @@ static void save_commands(const wchar_t *dir) {
     command(SAVE_AS);
     CHECK(!dirty(&app.doc) && !wcscmp(app.path, file));
     expect_file(true, L"csv", file);
-    expect_prompt(L"Open Architect", L"Use a filename matching", IDOK);
+    expect_prompt(L"HomeCraft", L"Use a filename matching", IDOK);
     command(CSV_FILE);
     Json *intact = read_plan(file);
     CHECK(is(intact, "edits", "first"));
@@ -377,14 +377,14 @@ static void save_commands(const wchar_t *dir) {
                                 L"jpg", L"webp", L"png", L"mp4", L"webm", L"ifc",  L"zip"};
     for (int i = 0; i < COUNT(exports); i++) {
         expect_file(true, exports[i], file);
-        expect_prompt(L"Open Architect", L"Use a filename matching", IDOK);
+        expect_prompt(L"HomeCraft", L"Use a filename matching", IDOK);
         CHECK(!select_file(chosen, true, exports[i], L"Test\0*.*\0"));
     }
     const wchar_t *invalid[] = {L"Home.plan:part.pdf", L"Home.house.", L"NUL.pdf", L".pdf",
                                 L"Folder.pdf\\House"};
     for (int i = 0; i < COUNT(invalid); i++) {
         expect_file(true, L"pdf", invalid[i]);
-        expect_prompt(L"Open Architect", L"Use a filename matching", IDOK);
+        expect_prompt(L"HomeCraft", L"Use a filename matching", IDOK);
         CHECK(!select_file(chosen, true, L"pdf", L"PDF\0*.pdf\0"));
     }
     expect_file(true, L"jpg", L"Exterior.JPEG");
@@ -396,7 +396,7 @@ static void save_commands(const wchar_t *dir) {
     setstr(plan(), "edits", "newer");
     changed(true);
     expect_file(false, L"house", file);
-    expect_prompt(L"Open Architect", L"Save changes", IDYES);
+    expect_prompt(L"HomeCraft", L"Save changes", IDYES);
     command(OPEN_PLAN);
     Json *disk = read_plan(file);
     CHECK(is(disk, "edits", "newer"));
@@ -404,10 +404,10 @@ static void save_commands(const wchar_t *dir) {
     CHECK(is(plan(), "edits", "newer") && !dirty(&app.doc));
     setstr(plan(), "edits", "discard");
     changed(true);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(RECENT_PLAN);
     CHECK(is(plan(), "edits", "newer") && !dirty(&app.doc));
-    expect_prompt(L"Open Architect", L"not a supported", IDOK);
+    expect_prompt(L"HomeCraft", L"not a supported", IDOK);
     expect_file(false, L"house", bad);
     command(OPEN_PLAN);
     CHECK(is(plan(), "edits", "newer") && !wcscmp(app.path, file));
@@ -440,7 +440,7 @@ static void recovery_commands(const wchar_t *dir) {
     CHECK(RemoveDirectoryW(folder));
     folder_result = false;
     folder_expected = archive_root();
-    expect_prompt(L"Open Architect", L"archive folder", IDOK);
+    expect_prompt(L"HomeCraft", L"archive folder", IDOK);
     command(AUTO_ARCHIVES);
     check_ui_idle();
     setstr(plan(), "trial", "changed");
@@ -448,7 +448,7 @@ static void recovery_commands(const wchar_t *dir) {
     CHECK(recovery_update(app.recovery_time + 610000, false) && *app.recovery);
     wcscpy(scratch, app.recovery);
     recovery_close(false);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     expected_dialog = 206;
     dialog_test = select_recovery;
@@ -812,7 +812,7 @@ static void layout_commands(const wchar_t *dir) {
     CHECK(fgetc(file) == EOF && !fclose(file) && DeleteFileW(pdf));
     key_event(canvas, 'W', true, false, false);
     CHECK(!workspace_find(SHEETS) && app.view == PLAN_VIEW);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     CHECK(!dirty(&app.doc) && !page(0));
 }
@@ -977,7 +977,7 @@ static void layout_view_commands(void) {
     CHECK(plot_segments(cut, -1) > 0);
     CHECK(json_stamp(0, get(plan(), "layoutImages")) == picture);
     check_ui_idle();
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     CHECK(!workspace_find(SHEETS) && !page(0) && !dirty(&app.doc));
 }
@@ -1048,7 +1048,7 @@ static void svg_commands(const wchar_t *dir) {
     }
     CHECK(DeleteFileW(path));
     drop(o);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
 }
 static int grid_column(HWND h, const wchar_t *name) {
@@ -1282,7 +1282,7 @@ static void materials_commands(const wchar_t *dir) {
     SendMessageW(h, WORKSPACE_REFRESH, 0, 0);
     CHECK(grid_row(h, L"Price", L"$30.48") == row);
     drop(base);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -1475,7 +1475,7 @@ static void saved_list_commands(const wchar_t *dir) {
     expect_prompt(L"Master List", L"Remove all saved", IDYES);
     SendMessageW(m, WM_COMMAND, 25, 0);
     CHECK(!count(get(app.prefs, "estimatingMasterList")));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -1703,7 +1703,7 @@ static void layer_commands(void) {
     command(VIEW_CLOSE);
     CHECK(ListView_GetItemCount(list) > 60);
     panel_close(P_LAYERS);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -1764,7 +1764,7 @@ static void delete_commands(void) {
     CHECK(count(get(plan(), "walls")) == 1 && host(plan(), win) == w);
     command(UNDO);
     CHECK(count(get(plan(), "walls")) == 2 && layer_locked("windows"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -2000,7 +2000,7 @@ static void catalog_commands(void) {
     CHECK(count(get(app.catalog, "customMaterials")) == 0 && ListView_GetItemCount(list) == total);
     CHECK(DeleteFileW(app.catalog_path));
     panel_close(P_BROWSER);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -2215,7 +2215,7 @@ static void project_commands(void) {
     choose_popup(tree, L"Open View");
     CHECK(is(plan(), "activeLayerSet", "roof-plan") && !view_active());
     panel_close(P_PROJECT);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -2350,7 +2350,7 @@ static void palette_commands(void) {
     CHECK(!panel_visible(P_PALETTE));
     command(BAR_PALETTE);
     CHECK(panel_visible(P_PALETTE));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -2493,7 +2493,7 @@ static void history_commands(void) {
     unset(app.prefs, "maxUndos");
     preferences_apply();
     panel_close(P_HISTORY);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -2656,7 +2656,7 @@ static void keyboard_commands(void) {
     saved = read_plan(app.preferences_path);
     CHECK(!step_count && saved && !get(saved, "hotkeys"));
     drop(saved);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -2774,7 +2774,7 @@ static void search_commands(void) {
     expect_choice(L"Edit Selection", L"Edit   /   Delete");
     command(EDIT_SEARCH);
     CHECK(!count(get(plan(), "walls")));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -2898,7 +2898,7 @@ static void family_defaults_commands(void) {
           num(at(get(plan(), "fences"), 0), "height") == 42);
     command(UNDO);
     CHECK(num(get(settings(plan()), "site"), "fenceHeight") == 54);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -3042,7 +3042,7 @@ static void defaults_commands(void) {
     CHECK(num(property(settings(plan()), "cabinets.base"), "width") != 30);
     command(UNDO);
     CHECK(!app.doc.current && dirty(&app.doc));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -3171,7 +3171,7 @@ static void status_commands(void) {
     Json *saved = read_plan(app.preferences_path);
     CHECK(count(get(saved, "statusFields")) == 6 && !flag(get(saved, "statusFields"), "group"));
     drop(saved);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -3399,7 +3399,7 @@ static void toolbar_commands(void) {
     command(BAR_PALETTE);
     host = bars_host();
     CHECK(SendMessageW(host, RB_GETBANDCOUNT, 0, 0) == 14 && panel_visible(P_PALETTE));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -3843,7 +3843,7 @@ static void preferences_commands(const wchar_t *dir) {
     wcscpy(folder, app.templates_path);
     wcscat(app.templates_path, L"\\unavailable.json");
     expect_inspector(L"Preferences", failed_preference_save);
-    expect_prompt(L"Open Architect", L"template library could not be saved", IDOK);
+    expect_prompt(L"HomeCraft", L"template library could not be saved", IDOK);
     command(PREFERENCES);
     wcscpy(app.templates_path, folder);
     CHECK(app.prefs == old_settings && app.templates == old_templates);
@@ -3863,7 +3863,7 @@ static void preferences_commands(const wchar_t *dir) {
     expect_inspector(L"Preferences", forget_settings);
     command(PREFERENCES);
     CHECK(get(app.templates, "metric"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     CHECK(metric_plan(plan()) && num(settings(plan()), "ceilingHeight") == 141.5);
     setnum(ensure(ensure(app.prefs, "estimatingMasterList", OBJECT), "custom", OBJECT), "unitCost", 31.99);
@@ -4015,7 +4015,7 @@ static void property_commands(void) {
     CHECK(flag(at(get(plan(), "walls"), 0), "bearing") && !flag(at(get(plan(), "walls"), 1), "bearing"));
     CHECK(num(at(get(plan(), "walls"), 0), "height") == 111.5);
     command(DOCK_RESTORE);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -4109,7 +4109,7 @@ static void estimate_panel_commands(void) {
     command(UNDO);
     CHECK(scope_total(tree, ESTIMATE, category) == total);
     command(DOCK_RESTORE);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -4390,7 +4390,7 @@ static void placement_choice_commands(void) {
     CHECK(!app.wire_star);
     command(SELECT_TOOL);
     panel_close(P_PROPERTIES);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -4596,7 +4596,7 @@ static void wall_type_commands(void) {
     command(REDO);
     CHECK(num(at(get(plan(), "walls"), 0), "thickness") == 9.25 &&
           num(settings(plan()), "interiorWallThickness") == 6.75);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -4760,7 +4760,7 @@ static void walkthrough_commands(const wchar_t *dir) {
     CHECK(DeleteFileW(path));
     command(UNDO);
     CHECK(count(get(plan(), "walkPaths")) == 2);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -4807,7 +4807,7 @@ static void panorama_commands(const wchar_t *dir) {
     CHECK(wall_add(plan(), level_id(), v(12, 40), v(172, 40), 4.5, "wall"));
     changed(true);
     command(ISO_VIEW);
-    expect_prompt(L"Open Architect", L"perspective", IDOK);
+    expect_prompt(L"HomeCraft", L"perspective", IDOK);
     command(PANORAMA_FILE);
     command(VIEW_CLOSE_ALL);
     command(ORBIT_VIEW);
@@ -4816,7 +4816,7 @@ static void panorama_commands(const wchar_t *dir) {
     wchar_t path[1024];
     swprintf(path, COUNT(path), L"%ls\\Render.png", dir);
     expect_inspector(L"360 Panorama", select_custom_panorama);
-    expect_prompt(L"Open Architect", L"even panorama width", IDOK);
+    expect_prompt(L"HomeCraft", L"even panorama width", IDOK);
     expect_inspector(L"360 Panorama", valid_panorama);
     expect_file(true, L"png", path);
     expect_step((DialogStep){204, L"Rendering", NULL, progress_worker});
@@ -4840,7 +4840,7 @@ static void panorama_commands(const wchar_t *dir) {
     png_size(path, 320, 192);
     CHECK(app.view == PLAN_VIEW);
     command(VIEW_CLOSE_ALL);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -4968,7 +4968,7 @@ static void face_commands(void) {
     changed(true);
     expect_step((DialogStep){224, NULL, NULL, special_face});
     command(CAB_FRONTS);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -5079,7 +5079,7 @@ static void room_commands(void) {
     command(UNDO);
     room = at(get(plan(), "roomTags"), 0);
     CHECK(is(room, "name", "Studio") && !is(room, "type", "kitchen"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -5259,7 +5259,7 @@ static void room_types_commands(void) {
     command(UNDO);
     command(UNDO);
     CHECK(!property(plan(), "roomTypeEdits.room-type-1") && count(get(plan(), "roomTags")) == 0);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -5552,7 +5552,7 @@ static void trim_commands(void) {
     expect_step((DialogStep){227, L"Molding Edges", NULL, remove_edited_path});
     CHECK(trim_specification(path));
     CHECK(!count(get(plan(), "moldingPolylines")) && app.doc.current == step);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -5637,7 +5637,7 @@ static void survey_commands(const wchar_t *dir) {
     unset(settings(plan()), "duringSurvey");
     expect_file(false, L"csv", path);
     expect_inspector(L"Import Terrain Data", original_survey);
-    expect_prompt(L"Open Architect", L"Imported 4 elevation points. Skipped 1 row.", IDOK);
+    expect_prompt(L"HomeCraft", L"Imported 4 elevation points. Skipped 1 row.", IDOK);
     command(SITE_IMPORT);
     check_ui_idle();
     Json *terrain = get(plan(), "terrain"), *points = get(terrain, "points");
@@ -5664,9 +5664,9 @@ static void survey_commands(const wchar_t *dir) {
     int step = app.doc.current;
     expect_file(false, L"csv", path);
     expect_inspector(L"Import Terrain Data", overlap_columns);
-    expect_prompt(L"Open Architect", L"Choose separate columns", IDOK);
+    expect_prompt(L"HomeCraft", L"Choose separate columns", IDOK);
     expect_inspector(L"Import Terrain Data", center_survey);
-    expect_prompt(L"Open Architect", L"Imported 400 elevation points", IDOK);
+    expect_prompt(L"HomeCraft", L"Imported 400 elevation points", IDOK);
     command(SITE_IMPORT);
     check_ui_idle();
     terrain = get(plan(), "terrain");
@@ -5681,7 +5681,7 @@ static void survey_commands(const wchar_t *dir) {
     command(REDO);
     CHECK(count(property(plan(), "terrain.points")) == 400);
     CHECK(DeleteFileW(path));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -5803,7 +5803,7 @@ static void fence_commands(void) {
     setnum(fence, "height", 57);
     CHECK(stamp == json_stamp(0, fence));
     expect_inspector(L"Fence Specification", gate_overlap);
-    expect_prompt(L"Open Architect", L"Keep each gate", IDOK);
+    expect_prompt(L"HomeCraft", L"Keep each gate", IDOK);
     expect_inspector(L"Fence Specification", gate_retry);
     command(SPEC);
     CHECK(num(at(get(fence, "gates"), 0), "s") == 132);
@@ -5835,7 +5835,7 @@ static void fence_commands(void) {
     expect_inspector(L"Fence Specification", gate_no_space);
     command(SPEC);
     CHECK(count(get(fence, "gates")) == 1);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
 }
 static int stair_cancel(HWND h) {
@@ -5993,7 +5993,7 @@ static void stair_commands(void) {
     command(SELECT_TOOL);
     panel_close(P_PROPERTIES);
     if (dirty(&app.doc))
-        expect_prompt(L"Open Architect", L"Save changes", IDNO);
+        expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
 }
 
@@ -6207,7 +6207,7 @@ static void framing_commands(void) {
     command(FRAME_LEVEL);
     check_ui_idle();
     CHECK(app.doc.current == step && num(get(floor_data(), "framing"), "floorSpacing") == 25);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
 }
 
@@ -6285,7 +6285,7 @@ static void routing_commands(void) {
     changed(true);
     int step = app.doc.current;
     expect_inspector(L"Connect Registers", ducts_setup);
-    expect_prompt(L"Open Architect", L"a furnace or air handler", IDOK);
+    expect_prompt(L"HomeCraft", L"a furnace or air handler", IDOK);
     command(DUCT_CONNECT);
     CHECK(app.doc.current == step);
     new_item(p, l, get(items, "mep-air-handler"), v(60, 110), 0);
@@ -6361,7 +6361,7 @@ static void routing_commands(void) {
     CHECK(count(get(plan(), "mepRuns")) == before);
     command(REDO);
     CHECK(count(get(plan(), "mepRuns")) == 1);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
 }
 static int edit_track_source(HWND h) {
@@ -6530,7 +6530,7 @@ static void light_commands(void) {
     command(SPEC);
     CHECK(count(property(lamp, "props.lightSources")) == 2 && !get(lamp, "_fixtureSources"));
     CHECK(!flag(at(property(lamp, "props.lightSources"), 1), "on"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -6692,7 +6692,7 @@ static void device_commands(void) {
     command(ELECTRICAL_DEFAULTS);
     CHECK(is(get(cfg, "library"), "lightCeiling", "el-light-flush") && !count(get(cfg, "libraryProps")));
     CHECK(fixture_lumens(o) == 1025 && !get(settings(p), "_devices") && !get(settings(p), "_resetElectrical"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -6792,7 +6792,7 @@ static void site_tool_commands(void) {
     changed(true);
     panel_close(P_PROPERTIES);
     command(SELECT_TOOL);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -6907,7 +6907,7 @@ static void paving_commands(void) {
     command(UNDO);
     drive = at(get(plan(), "paved"), 0);
     CHECK(is(drive, "kind", "driveway") && SAME(site_surface(plan(), drive), "asphalt"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -7027,7 +7027,7 @@ static void ceiling_slope_commands(void) {
     plane = at(get(plan(), "ceilingPlanes"), 0);
     CHECK(num(plane, "height") == 96 && !is(get(app.faces.room[0].tag, "ceiling"), "type", "cathedral"));
     panel_close(P_PROPERTIES);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -7065,7 +7065,7 @@ static void edit_bar_commands(void) {
     RECT r;
     CHECK(GetClientRect(host, &r) && r.bottom == original.bottom);
     panel_close(P_PROPERTIES);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -7215,7 +7215,7 @@ static void roof_slope_commands(void) {
     type_property("prop:baseHeight", L"107 in");
     CHECK(num(app.sel, "pitch") == 9 && fabs(num(app.sel, "baseHeight") - 107) < 1e-6);
     panel_close(P_PROPERTIES);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -7375,7 +7375,7 @@ static void roof_opening_commands(void) {
     command(UNDO);
     CHECK(count(get(plan(), "roofPlanes")) == 3 &&
           !*surface_override(plan(), at(get(plan(), "dormers"), 0), "walls"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -7509,7 +7509,7 @@ static void build_roof_commands(void) {
         CHECK(num(at(r, i), "pitch") == 0 && flag(at(r, i), "auto"));
     command(UNDO);
     CHECK(flag(at(get(plan(), "roofPlanes"), 0), "edited"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -7577,7 +7577,7 @@ static void shared_property_commands(void) {
     Json *skylights = get(plan(), "skylights");
     uint64_t original = json_stamp(0, plan());
     expect_inspector(L"Object Specification (64 selected)", change_shared_skylight_target);
-    expect_prompt(L"Open Architect", L"selection changed", IDOK);
+    expect_prompt(L"HomeCraft", L"selection changed", IDOK);
     command(SPEC);
     CHECK(app.doc.current == index + 1 && json_stamp(0, plan()) == original);
     CHECK(selection_count() == 1 && app.sel == at(skylights, 4));
@@ -7602,10 +7602,10 @@ static void shared_property_commands(void) {
     CHECK(toggle_selection(at(get(plan(), "roofPlanes"), 1)));
     uint64_t stamp = json_stamp(0, plan());
     expect_inspector(L"Object Specification (2 selected)", reject_mixed_slopes);
-    expect_prompt(L"Open Architect", L"selection is unchanged", IDOK);
+    expect_prompt(L"HomeCraft", L"selection is unchanged", IDOK);
     command(SPEC);
     CHECK(stamp == json_stamp(0, plan()) && selection_count() == 2);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -7660,7 +7660,7 @@ static int reset_block_size(HWND h) {
 static void block_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
-    expect_prompt(L"Open Architect", L"two CAD", IDOK);
+    expect_prompt(L"HomeCraft", L"two CAD", IDOK);
     command(CAD_BLOCKS);
     Json *p = plan();
     for (int i = 0; i < 2; i++) {
@@ -7693,7 +7693,7 @@ static void block_commands(void) {
     expect_inspector(L"CAD Block Specification", size_block);
     command(SPEC);
     CHECK(num(b, "sx") == -2 && !get(b, "sy") && fabs(num(b, "angle") + PI / 6) < 1e-6);
-    expect_prompt(L"Open Architect", L"original size", IDOK);
+    expect_prompt(L"HomeCraft", L"original size", IDOK);
     command(CAD_EXPLODE);
     CHECK(count(blocks) == 1 && !count(get(p, "cadShapes")));
     expect_inspector(L"CAD Block Specification", reset_block_size);
@@ -7711,7 +7711,7 @@ static void block_commands(void) {
     CHECK(!count(defs) && !count(blocks) && selection_count() == 4 && count(get(p, "cadShapes")) == 4);
     command(UNDO);
     CHECK(count(get(plan(), "cadBlocks")) == 2);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -7851,7 +7851,7 @@ static void coordinate_commands(void) {
     key_event(app.canvas, VK_TAB, false, false, false);
     CHECK(count(walls) == 1 && num(settings(plan()), "northAngle") == 97);
     command(SELECT_TOOL);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -7938,7 +7938,7 @@ static void conversion_commands(void) {
     CHECK(is(app.sel, "kind", "cloud") && count(get(app.sel, "pts")) == 20 && count(shape) == 16);
     command(UNDO);
     CHECK(!count(get(plan(), "annotations")) && count(get(plan(), "cadShapes")) == 17);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -8065,7 +8065,7 @@ static void dimension_state_commands(void) {
     expect_inspector(L"Dimension Defaults", changed_dimension_defaults);
     command(DIM_DEFAULTS);
     CHECK(app.doc.current == step && num(get(settings(plan()), "dimStyle"), "reach") == 87);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -8125,7 +8125,7 @@ static void dimension_commands(void) {
     CHECK(dim_count(d) == 2 && dim_point(d, 0).x == 240 && num(d, "offset") == -40);
     command(UNDO);
     CHECK(dim_count(at(get(plan(), "dimensions"), 0)) == 3);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -8211,7 +8211,7 @@ static void layer_paint_commands(void) {
     command(UNDO);
     CHECK(count(get(plan(), "userLayers")) == 1);
     panel_close(P_PROPERTIES);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -8271,7 +8271,7 @@ static void terrain_tool_commands(void) {
     CHECK(flag(app.sel, "closed") && count(get(app.sel, "pts")) == 3);
     drop(pts);
     panel_close(P_PROPERTIES);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -8429,11 +8429,11 @@ static void macro_commands(void) {
     CHECK(edit_note_text(NULL, sheet, false) && is(sheet, "text", "%sheet_number%"));
     drop(sheet);
     expect_step((DialogStep){233, L"Find and Replace Text", NULL, find_text_test});
-    expect_prompt(L"Open Architect", L"Found 2 occurrences", IDOK);
+    expect_prompt(L"HomeCraft", L"Found 2 occurrences", IDOK);
     command(NOTE_FIND);
     CHECK(selection_count() == 1 && app.sel == callout && app.doc.current == step + 2);
     expect_step((DialogStep){233, L"Find and Replace Text", NULL, replace_text_test});
-    expect_prompt(L"Open Architect", L"Replaced 2 occurrences", IDOK);
+    expect_prompt(L"HomeCraft", L"Replaced 2 occurrences", IDOK);
     command(NOTE_FIND);
     CHECK(is(callout, "text", "Maple, Maple and Oakland"));
     command(UNDO);
@@ -8443,7 +8443,7 @@ static void macro_commands(void) {
     CHECK(is(at(get(plan(), "annotations"), 1), "lower", "%address%"));
     command(REDO);
     CHECK(is(at(get(plan(), "annotations"), 1), "lower", "%street%"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -8500,7 +8500,7 @@ static void macro_state_commands(void) {
     CHECK(app.doc.current == step);
     CHECK(is(at(get(settings(p), "textMacros"), 0), "name", "old_name"));
     CHECK(is(at(get(p, "annotations"), 0), "text", "Edited during rename"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -8598,7 +8598,7 @@ static void annotation_state_commands(void) {
     CHECK(note_draw(v(0, 0), v(144, 96)));
     CHECK(count(get(p, "annotations")) == 1 && is(at(get(p, "annotations"), 0), "text", "Updated during creation"));
     CHECK(app.doc.current == step);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -8722,7 +8722,7 @@ static void plan_text_commands(void) {
     command(NOTE_FIND);
     CHECK(app.level == 1 && app.sel == tag && selection_count() == 1 && app.doc.current == step);
     expect_step((DialogStep){233, NULL, NULL, replace_many_test});
-    expect_prompt(L"Open Architect", L"Replaced 412 occurrences", IDOK);
+    expect_prompt(L"HomeCraft", L"Replaced 412 occurrences", IDOK);
     command(NOTE_FIND);
     CHECK(app.doc.current == step + 1 && is(w, "description", "$1, $1") && is(next, "name", "A.B upper"));
     Json *notes = get(p, "annotations");
@@ -8731,7 +8731,7 @@ static void plan_text_commands(void) {
     command(UNDO);
     CHECK(is(at(get(plan(), "walls"), 0), "description", "A.B, A.B"));
     CHECK(is(at(get(plan(), "annotations"), 205), "text", "A.B a.b axb"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -8859,7 +8859,7 @@ static void note_style_commands(void) {
     command(NOTE_TYPES);
     command(UNDO);
     CHECK(count(note_types(plan())) == 4);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -9031,7 +9031,7 @@ static void report_commands(const wchar_t *dir) {
     CHECK(is(app.sel, "scheduleId", "wall-schedule"));
     command(UNDO);
     CHECK(!count(get(plan(), "planSchedules")) && page(0));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -9109,7 +9109,7 @@ static void price_print_commands(void) {
     else
         unset(app.prefs, "estimatingList");
     CHECK(preferences_save());
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -9224,7 +9224,7 @@ static void relink_commands(void) {
     expect_choice(NULL, L"Saved view: Lawn");
     choose_popup(canvas, L"Link to a different view");
     CHECK(is(drawing(2), "title", "Lawn") && get(drawing(2), "cameraId"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -9383,7 +9383,7 @@ static void texture_commands(const wchar_t *dir) {
     app.catalog = prior;
     CHECK(DeleteFileW(app.catalog_path) && DeleteFileW(path));
     paint_activate(catalog_material(plan(), "paint-white"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -9416,7 +9416,7 @@ static void light_set_commands(void) {
     CHECK(a && b && c && d && has_lights(b) && !has_lights(d));
     changed(true);
     select_one(d);
-    expect_prompt(L"Open Architect", L"unlocked lights", IDOK);
+    expect_prompt(L"HomeCraft", L"unlocked lights", IDOK);
     command(EL_LIGHT_SET);
     CHECK(toggle_selection(a) && toggle_selection(b));
     int step = app.doc.current;
@@ -9439,7 +9439,7 @@ static void light_set_commands(void) {
     command(UNDO);
     CHECK(!count(get(plan(), "lightSets")) &&
           initial_set == json_stamp(0, get(get(settings(plan()), "electrical"), "lightSet")));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -9600,7 +9600,7 @@ static void sun_study_commands(const wchar_t *dir) {
         if (i) {
             swprintf(hourly, COUNT(hourly), L"%ls\\Light-2024-02-29-%02d00.png", dir, times[n - 1] / 60);
             CHECK(save_bytes(hourly, "keep"));
-            expect_prompt(L"Open Architect", L"use a new filename", IDOK);
+            expect_prompt(L"HomeCraft", L"use a new filename", IDOK);
         }
         expect_inspector(L"Save Shadow Study", study_sequence);
         if (!i)
@@ -9625,7 +9625,7 @@ static void sun_study_commands(const wchar_t *dir) {
     CHECK(n > 7 && !study_running());
     expect_inspector(L"Save Shadow Study", study_sequence);
     expect_file(true, L"png", file);
-    expect_prompt(L"Open Architect", L"use a new filename", IDOK);
+    expect_prompt(L"HomeCraft", L"use a new filename", IDOK);
     command(SUN_IMAGES);
     for (int i = 0; i < n; i++) {
         swprintf(hourly, COUNT(hourly), L"%ls\\Light-2024-02-29-%02d00.png", dir, times[i] / 60);
@@ -9646,7 +9646,7 @@ static void sun_study_commands(const wchar_t *dir) {
     CHECK(study_running());
     command(PLAN_VIEW);
     CHECK(!study_running() && !GetDlgItem(app.main, SUN_STUDY));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -9735,7 +9735,7 @@ static void area_commands(void) {
     CHECK(app.level == 1 && app.view == PLAN_VIEW && app.tool == SELECT_TOOL);
     CHECK(automatic_room(app.sel) && room_index(app.sel) == room_at(&app.faces, v(360, 106)));
     CHECK(dist(app.center, v(367, 107)) < .01 && app.doc.current == step && json_stamp(0, p) == stamp);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -9816,7 +9816,7 @@ static void convert_trim_commands(void) {
     line = at(get(plan(), "moldingPolylines"), 0);
     CHECK(selected(line) && flag(line, "closed") && num(line, "height") == 51 && !count(get(line, "items")));
     CHECK(count(get(app.faces.room[0].tag, "moldingList")) == 3);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -9889,7 +9889,7 @@ static void template_commands(const wchar_t *dir) {
     expect_choice(NULL, L"Import My Defaults");
     expect_file(false, L"house", mine);
     expect_prompt(L"Import My Defaults", L"U.S.", IDOK);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(USER_TEMPLATES);
     check_ui_idle();
     CHECK(num(settings(plan()), "ceilingHeight") == 151 && num(floor_data(), "height") == 151);
@@ -10052,7 +10052,7 @@ static void floor_prompt_commands(void) {
     command(GO_TO_LEVEL);
     CHECK(!app.level && app.doc.current == first + 3 && is(plan(), "referenceDraft", "new"));
     CHECK(num(floor_data(), "height") == original + 24);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -10128,7 +10128,7 @@ static void level_commands(void) {
         preferences_apply();
         preferences_save();
     }
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -10277,7 +10277,7 @@ static void structure_commands(void) {
     changed(true);
     CHECK(num(col, "height") == 122 && num(box, "height") == 30);
     command(RESET_BEAM_OPTIONS);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -10365,7 +10365,7 @@ static void frame_line_commands(void) {
     CHECK(bb.valid && bb.lo.x <= -122 && bb.hi.x >= 935 && bb.hi.y >= 640);
     fit_plan();
     CHECK(app.center.x > 340 && app.center.x < 430);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     p = plan();
     room_box(0, 0, 240, 180);
@@ -10414,7 +10414,7 @@ static void frame_line_commands(void) {
     }
     command(UNDO);
     CHECK(num(at(get(plan(), "framingLines"), 4), "plies") == 2);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -10485,7 +10485,7 @@ static void fit_commands(void) {
     CHECK(!previous_zoom());
     remember_zoom();
     app.above = above;
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     CHECK(!app.zoom_count);
     check_ui_idle();
@@ -10557,7 +10557,7 @@ static void overview_commands(void) {
     CHECK(!app.level && orthographic_view() && app.fit_box.hi.x < 600);
     command(VIEW_CLOSE_ALL);
     CHECK(!view_active());
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -10689,7 +10689,7 @@ static void saved_camera_commands(void) {
     key_event(app.gl, VK_BACK, false, false, false);
     CHECK(!get(c, "notes"));
     command(VIEW_CLOSE_ALL);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -10783,13 +10783,13 @@ static void model_export_commands(const wchar_t *dir) {
         expect_inspector(L"Export 3D Model", i ? export_pair_again : export_pair);
         expect_file(true, L"obj", !i ? NULL : i == 1 ? mtl : obj);
         if (i == 1)
-            expect_prompt(L"Open Architect", L"Use a filename matching", IDOK);
+            expect_prompt(L"HomeCraft", L"Use a filename matching", IDOK);
         else if (i >= 2)
             expect_prompt(L"Export 3D Model", L"Replace the existing material file Oak plan.mtl",
                           i == 2 ? IDNO : IDYES);
         command(MODEL_EXPORT);
         check_ui_idle();
-        check_signature(obj, i == 3 ? "# Open Architect, ft, Y up\nmtllib Oak plan.mtl\n" : "previous object");
+        check_signature(obj, i == 3 ? "# HomeCraft, ft, Y up\nmtllib Oak plan.mtl\n" : "previous object");
         check_signature(mtl, i == 3 ? "newmtl mat0" : "prior material");
     }
     // A floor change in either modal prompt cancels both output files.
@@ -10826,7 +10826,7 @@ static void model_export_commands(const wchar_t *dir) {
     expect_prompt(L"Export 3D Model", L"Replace the existing material file", IDYES);
     command(MODEL_EXPORT);
     check_ui_idle();
-    check_signature(obj, "# Open Architect, ft, Y up\nmtllib XXXXX");
+    check_signature(obj, "# HomeCraft, ft, Y up\nmtllib XXXXX");
     check_signature(mtl, "newmtl mat0");
     CHECK(DeleteFileW(obj) && DeleteFileW(mtl));
     const struct {
@@ -10839,7 +10839,7 @@ static void model_export_commands(const wchar_t *dir) {
                    {DAE_FILE, L"zip", "PK\3\4"},
                    {USDZ_FILE, L"usdz", "PK\3\4"},
                    {STUDIO_FILE, L"3ds", "MM"},
-                   {STL_FILE, L"stl", "Open Architect, binary STL"},
+                   {STL_FILE, L"stl", "HomeCraft, binary STL"},
                    {DXF3D_FILE, L"dxf", "0\nSECTION"}};
     for (int i = 0; i < COUNT(formats); i++) {
         swprintf(file, COUNT(file), L"%ls\\My House.%ls", dir, formats[i].extension);
@@ -10851,7 +10851,7 @@ static void model_export_commands(const wchar_t *dir) {
         check_signature(file, formats[i].prefix);
         CHECK(DeleteFileW(file));
     }
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -10950,7 +10950,7 @@ static void modifier_commands(void) {
     CHECK(SetKeyboardState(saved));
     drop(app.prefs);
     app.prefs = prefs;
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -11073,7 +11073,7 @@ static void exchange_commands(const wchar_t *dir) {
     setstr(plan(), "test", "unsaved");
     changed(true);
     expect_file(false, L"plan", bad);
-    expect_prompt(L"Open Architect", L"valid Chief Architect", IDOK);
+    expect_prompt(L"HomeCraft", L"valid Chief Architect", IDOK);
     command(CHIEF_OPEN);
     CHECK(is(plan(), "test", "unsaved") && dirty(&app.doc));
     unsigned prior_instance = app.doc.instance;
@@ -11088,7 +11088,7 @@ static void exchange_commands(const wchar_t *dir) {
         expect_file(false, L"plan", input);
         expect_prompt(L"Import Chief Architect Plan", L"2 cabinets, 1 fixtures", i ? IDOK : IDCANCEL);
         if (i)
-            expect_prompt(L"Open Architect", L"Save changes", i == 1 ? IDCANCEL : IDNO);
+            expect_prompt(L"HomeCraft", L"Save changes", i == 1 ? IDCANCEL : IDNO);
         command(CHIEF_OPEN);
         check_ui_idle();
         if (i < 2)
@@ -11112,7 +11112,7 @@ static void exchange_commands(const wchar_t *dir) {
     unset(app.prefs, "ifc");
     expect_inspector(L"Export IFC", ifc_export_project);
     expect_file(true, L"ifc", ifc);
-    expect_prompt(L"Open Architect", L"IFC model saved", IDOK);
+    expect_prompt(L"HomeCraft", L"IFC model saved", IDOK);
     command(IFC_FILE);
     CHECK(!dirty(&app.doc) && !option(get(app.prefs, "ifc"), "site", true));
     check_signature(ifc, "ISO-10303-21;");
@@ -11138,7 +11138,7 @@ static void exchange_commands(const wchar_t *dir) {
         put(app.prefs, "ifc", prior);
     else
         unset(app.prefs, "ifc");
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     CHECK(DeleteFileW(house) && DeleteFileW(input) && DeleteFileW(ifc) && DeleteFileW(bad));
     check_ui_idle();
@@ -11265,7 +11265,7 @@ static void drawing_exchange_commands(const wchar_t *dir) {
     CHECK(file && file->units == 4 && SAME(file->version, "AC1015") && file->count >= 4 && file->count < n);
     Bounds bounds = file->extent;
     free_dxf(file);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     expect_file(false, L"dxf", path);
     expect_inspector(L"Import Drawing", NULL);
@@ -11483,7 +11483,7 @@ static void painter_commands(void) {
         put(app.prefs, "materials", prior);
     else
         unset(app.prefs, "materials");
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -11576,7 +11576,7 @@ static void wall_region_commands(void) {
     panel_close(P_PROPERTIES);
     command(UNDO);
     CHECK(is(at(get(plan(), "wallRegions"), 0), "side", "left"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -11892,7 +11892,7 @@ static void capture_commands(void) {
     CHECK(!verify_dib && capture_signature != initial && stamp == json_stamp(0, plan()));
     command(PLAN_VIEW);
     accept_image = false;
-    expect_prompt(L"Open Architect", L"clipboard", IDOK);
+    expect_prompt(L"HomeCraft", L"clipboard", IDOK);
     verify_dib = check_capture;
     command(NAV_CAPTURE);
     CHECK(!verify_dib && stamp == json_stamp(0, plan()));
@@ -11985,7 +11985,7 @@ static void framing_view_commands(void) {
     changed(true);
     command(SHOW_FRAME);
     CHECK(flag(layers, "walls") && !flag(layers, "framing") && !get(plan(), "framingOverview"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -12085,7 +12085,7 @@ static void paste_commands(void) {
     drop(app.prefs);
     app.prefs = prefs;
     app.crosshairs = cross0;
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -12127,7 +12127,7 @@ static void clipboard_links(void) {
     wire = at(get(p, "wires"), 1);
     CHECK(is(wire, "from", id(at(items, 2))) && is(wire, "to", id(at(items, 3))));
     clear_clipboard();
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     p = plan();
     Json *w = wall_add(p, level_id(), v(0, 0), v(240, 0), 6, "wall");
@@ -12158,7 +12158,7 @@ static void clipboard_links(void) {
     CHECK(host(p, r) == at(walls, 6) && flag(r, "full"));
     CHECK(!*text(get(r, "from"), "stem") && !*text(get(r, "to"), "stem"));
     CHECK(num(r, "s0") == 72 && num(r, "s1") == 164);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     p = plan();
     setbool(settings(p), "autoRoof", false);
@@ -12212,7 +12212,7 @@ static void clipboard_links(void) {
     command(REDO);
     CHECK(count(get(plan(), "roofPlanes")) == 3 && count(get(at(get(plan(), "roofPlanes"), 0), "holes")) == 2);
     clear_clipboard();
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -12305,7 +12305,7 @@ static void transform_commands(void) {
     command(PASTE_HOLD);
     CHECK(dist(xy(at(get(app.sel, "pts"), 1)), v(80, 100)) < .001);
     clear_clipboard();
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -12336,11 +12336,11 @@ static int check_key_list(HWND h) {
 static void help_commands(void) {
     command(NEW_PLAN);
     int current = app.doc.current;
-    expect_step((DialogStep){236, L"Open Architect Help", NULL, help_shortcuts});
+    expect_step((DialogStep){236, L"HomeCraft Help", NULL, help_shortcuts});
     expect_step((DialogStep){221, L"Keyboard Shortcuts", NULL, check_key_list});
     key_event(app.canvas, VK_F1, false, false, false);
     check_ui_idle();
-    expect_step((DialogStep){236, L"Open Architect Help"});
+    expect_step((DialogStep){236, L"HomeCraft Help"});
     command(HELP_KEYS);
     check_ui_idle();
     CHECK(current == app.doc.current);
@@ -12426,7 +12426,7 @@ static void object_report_commands(void) {
     command(FX_REPORT);
     CHECK(app.level == 0 && app.sel == tub && dist(app.center, xy(tub)) < .001);
     CHECK(current == app.doc.current);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -12535,7 +12535,7 @@ static void placement_tools(void) {
     CHECK(num(o, "ductWidth") == 23 && step == app.doc.current);
     setnum(o, "ductWidth", 22);
     CHECK(!mep_specification(get(o, "pts")));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -12733,7 +12733,7 @@ static void light_table_commands(void) {
     app.prefs = prefs;
     app.lights_mode = mode;
     preferences_save();
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -12800,7 +12800,7 @@ static void clipboard_electrical(void) {
     CHECK(count(get(p, "wires")) == 1 && count(get(p, "objects")) == 3);
     CHECK(here(app.sel) && light_state(p, app.sel, &pct) && fabs(pct - .76) < .0001);
     Json *other = copy(p);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     CHECK(install_plan(other, L"", false));
     p = plan();
     CHECK(p == other && !app.level && app.clipboard);
@@ -12809,7 +12809,7 @@ static void clipboard_electrical(void) {
     CHECK(here(b) && count(get(p, "wires")) == 1 && count(get(p, "objects")) == 4);
     CHECK(!light_state(p, b, &pct) && fabs(pct - 1) < .0001);
     clear_clipboard();
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -12861,7 +12861,7 @@ static void clipboard_identifiers(void) {
     CHECK(SAME(surface_override(p, cw, "left"), "brick-red") &&
           SAME(surface_override(p, cop, "frame"), "wood-oak"));
     clear_clipboard();
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -12952,7 +12952,7 @@ static void clipboard_resources(void) {
     setnum(find_id(get(settings(target), "textStyles"), "custom-label"), "size", 7);
     setstr(at(get(target, "cadBlockDefs"), 0), "name", "Chain");
     setstr(get(get(target, "cadData"), "file"), "name", "Other.dxf");
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     CHECK(install_plan(target, L"", false));
     p = plan();
     CHECK(p == target && get(p, "cadData"));
@@ -12996,7 +12996,7 @@ static void clipboard_resources(void) {
     command(REDO);
     CHECK(count(get(plan(), "textures")) == 3 && count(get(plan(), "cadData")) == 2);
     clear_clipboard();
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -13133,7 +13133,7 @@ static void sheet_setup_commands(void) {
     check_ui_idle();
     key_event(canvas, 'W', true, false, false);
     CHECK(!workspace_find(SHEETS));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -13166,7 +13166,7 @@ static void roof_join_commands(void) {
     CHECK(app.variant == JOIN_ROOFS && app.sel == r && is(app.tool_options, "first", id(r)));
     canvas_click(260, 270, 0);
     CHECK(app.sel == r && app.doc.current == step);
-    expect_prompt(L"Open Architect", L"Parallel planes", IDOK);
+    expect_prompt(L"HomeCraft", L"Parallel planes", IDOK);
     canvas_click(380, 80, 0);
     CHECK(app.sel == r && json_stamp(0, p) == stamp && app.doc.current == step);
     canvas_click(140, 125, 0);
@@ -13206,7 +13206,7 @@ static void roof_join_commands(void) {
     CHECK(app.tool == SELECT_TOOL && app.sel == other && app.doc.current == step + 1);
     CHECK(in_outline(get(r, "outline"), v(140, 69)) && in_outline(get(other, "outline"), v(140, 69)));
     CHECK(!in_outline(get(r, "outline"), v(140, 70)) && !in_outline(get(other, "outline"), v(140, 68)));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -13283,7 +13283,7 @@ static void picture_commands(const wchar_t *dir) {
     CHECK(json_stamp(0, plan()) == stamp && step == app.doc.current);
     command(SHADED);
     command(VIEW_CLOSE_ALL);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -13448,7 +13448,7 @@ static void platform_commands(void) {
     CHECK(is(o, "kind", "porch") && num(get(o, "steps"), "width") == 54);
     command(REDO);
     CHECK(is(at(get(plan(), "decks"), 0), "kind", "patio"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -13556,7 +13556,7 @@ static void rail_finish_commands(void) {
     command(REDO);
     d = at(get(plan(), "walls"), 1);
     CHECK(d && SAME(surface_override(plan(), d, "railing"), "paint-red"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -13638,7 +13638,7 @@ static void editing_options_commands(void) {
     CHECK(app.variant == CAD_CHAMFER && cad_edit_click(v(100, 90)));
     CHECK(selection_count() == 1 && count(shapes) == 1);
     CHECK(num(at(get(app.sel, "pts"), 1), "x") == 96 && num(at(get(app.sel, "pts"), 2), "y") == 4);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -13703,7 +13703,7 @@ static void wiring_delete_commands(void) {
     CHECK(count(get(plan(), "wires")) == 1 && count(get(plan(), "objects")) == 6);
     command(REDO);
     CHECK(!count(get(plan(), "wires")));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -13772,7 +13772,7 @@ static void sheet_zoom_commands(void) {
     held_key(VK_SHIFT, false);
     CHECK(count(page_items(0)) == 6 && num(drawing(5), "w") > 1.5 * num(drawing(5), "h"));
     key_event(canvas, 'W', true, false, false);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -13952,7 +13952,7 @@ static void member_commands(void) {
     command(UNDO);
     CHECK(count(get(plan(), "framingMembers")) == 1 &&
           !flag(at(get(plan(), "walls"), 0), "retainFraming"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -14102,7 +14102,7 @@ static void template_library_commands(const wchar_t *dir) {
     CHECK(count(get(app.templates, "items")) == 32);
     uint64_t stamp = json_stamp(0, app.templates);
     expect_inspector(L"Save as Plan Template", extra_template);
-    expect_prompt(L"Open Architect", L"32 custom templates", IDOK);
+    expect_prompt(L"HomeCraft", L"32 custom templates", IDOK);
     command(SAVE_TEMPLATE);
     CHECK(json_stamp(0, app.templates) == stamp);
     Json *stored = read_plan(app.templates_path);
@@ -14235,7 +14235,7 @@ static void replace_trim_commands(void) {
     held_key(VK_SHIFT, false);
     check_ui_idle();
     CHECK(!count(get(plan(), "moldingPolylines")) && app.doc.current == step);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -14345,7 +14345,7 @@ static void display_commands(void) {
     command(placement_id);
     CHECK(app.item == last_item && app.tool == PLACE);
     command(SELECT_TOOL);
-    expect_prompt(L"Open Architect", L"Windows Rust edition", IDOK);
+    expect_prompt(L"HomeCraft", L"Windows Rust edition", IDOK);
     command(ABOUT);
     command(NEW_PLAN);
     check_ui_idle();
@@ -14431,7 +14431,7 @@ static void ceiling_commands(void) {
     command(UNDO);
     CHECK(count(get(plan(), "ceilingPlanes")) == 2);
     command(SELECT_TOOL);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -14491,7 +14491,7 @@ static void opening_commands(void) {
     command(SWING);
     CHECK(!flag(at(property(unit0, "mulled.components"), 0), "swingRight"));
     clear_clipboard();
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -14566,7 +14566,7 @@ static void wall_tool_commands(void) {
     set_layer_locked("text", true);
     changed(true);
     int step = app.doc.current;
-    expect_prompt(L"Open Architect", L"No loose wall ends", IDOK);
+    expect_prompt(L"HomeCraft", L"No loose wall ends", IDOK);
     command(FIX_WALLS);
     CHECK(app.doc.current == step && pt(tee, "a").y == 4);
     set_layer_locked("text", false);
@@ -14583,7 +14583,7 @@ static void wall_tool_commands(void) {
     CHECK(wall_specification(base));
     CHECK(num(base, "height") == 108 && step + 1 == app.doc.current);
     CHECK(!wall_specification(NULL) && !wall_specification(at(get(p, "levels"), 0)));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -14733,7 +14733,7 @@ static void foundation_commands(void) {
     CHECK(app.sel == at(get(p, "slabs"), 0) && num(app.sel, "thickness") == 5);
     command(SELECT_TOOL);
     panel_close(P_PROPERTIES);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -14825,7 +14825,7 @@ static void gable_commands(void) {
     CHECK(!count(planes) && !flag(s, "autoRoof") && count(lines) == 1 && !editable_roof(false));
     command(UNDO);
     CHECK(count(get(plan(), "roofPlanes")) == n && flag(settings(plan()), "autoRoof"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -14841,7 +14841,7 @@ static void stairwell_commands(void) {
     select_one(o);
     CHECK(!enabled_edit(MAKE_WELL));
     int index = app.doc.current;
-    expect_prompt(L"Open Architect", L"rise toward", IDOK);
+    expect_prompt(L"HomeCraft", L"rise toward", IDOK);
     command(MAKE_WELL);
     CHECK(app.doc.current == index);
     Json *upper = new_floor(p, app.level + 1, NULL, NULL);
@@ -14854,7 +14854,7 @@ static void stairwell_commands(void) {
     select_one(o);
     setnum(o, "rise", 4);
     CHECK(!enabled_edit(MAKE_WELL));
-    expect_prompt(L"Open Architect", L"does not need an opening", IDOK);
+    expect_prompt(L"HomeCraft", L"does not need an opening", IDOK);
     command(MAKE_WELL);
     unset(o, "rise");
     CHECK(enabled_edit(MAKE_WELL));
@@ -14881,7 +14881,7 @@ static void stairwell_commands(void) {
     CHECK(count(get(p, "framingMembers")) > 60 && !app.sel);
     command(UNDO);
     CHECK(!count(get(plan(), "framingMembers")));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -15015,7 +15015,7 @@ static void landscape_commands(void) {
     CHECK(flag(t, "cleared") && count(get(t, "points")) == 1 && count(get(p, "paved")) == COUNT(shapes));
     command(UNDO);
     CHECK(!flag(get(plan(), "terrain"), "cleared") && num(settings(plan()), "grade") == -26);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -15056,7 +15056,7 @@ static void context_commands(void) {
             CHECK(msg.wParam == ROTATE_ITEM);
         }
     }
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -15165,7 +15165,7 @@ static void plan_menu_commands(void) {
     CHECK(visible(p, "hvac", true) != hvac);
     command(DUCT_SHOW);
     CHECK(visible(p, "hvac", true) == hvac);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -15240,7 +15240,7 @@ static void cabinet_placement_commands(void) {
     Json *splash = at(get(p, "backsplashes"), 0);
     CHECK(app.sel == splash && is(splash, "wallId", id(w)) && num(splash, "top") > num(splash, "bottom"));
     CHECK(dist(pt(splash, "a"), v(40, 3)) < .001 && dist(pt(splash, "b"), v(144, 3)) < .001);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -15364,7 +15364,7 @@ static void corner_trim_commands(void) {
         CHECK(flag(at(rows, i), "exterior") && is(at(rows, i), "kind", "quoin"));
     expect_step((DialogStep){210, L"Molding Report", NULL, molding_report_check});
     command(MOLD_REPORT);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -15473,7 +15473,7 @@ static void electrical_placement_commands(void) {
         check_ui_idle();
     }
     CHECK(app.doc.current == before);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -15571,7 +15571,7 @@ static void cad_chain_commands(void) {
             centers++;
     CHECK(centers == 2);
     CHECK(fabs(num(get(dim, "a"), "x") - 120) < .001);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -15709,7 +15709,7 @@ static void painter_scope_commands(const wchar_t *dir) {
     else
         unset(app.prefs, "materials");
     preferences_save();
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -15811,7 +15811,7 @@ static void import_defaults_commands(const wchar_t *dir) {
     CHECK(DeleteFileW(path) && DeleteFileW(app.templates_path));
     drop(app.templates);
     app.templates = original;
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -15858,7 +15858,7 @@ static void manage_estimate_commands(void) {
     workspace_close(list);
     command(UNDO);
     CHECK(is(at(get(plan(), "materialsLists"), 0), "name", "Room estimate copy"));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -16024,7 +16024,7 @@ static void layout_page_commands(void) {
         RemoveWindowSubclass(GetDlgItem(h, 11), close_sheet_during_redraw, 561);
         workspace_close(h);
     }
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -16129,7 +16129,7 @@ static void navigation_commands(void) {
     CHECK(is(current_camera(), "auto", "right") && app.view == SIDE_VIEW);
     CHECK(count(get(plan(), "cameras")) == 5);
     command(VIEW_CLOSE_ALL);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -16219,7 +16219,7 @@ static void walk_key_commands(void) {
     command(WALK_SELECTED_FILE);
     CHECK(at(get(plan(), "walkPaths"), 0) == walk && stamp == json_stamp(0, walk));
     panel_close(P_WALK);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -16296,7 +16296,7 @@ static void sky_commands(const wchar_t *dir) {
           num(o, "depthEnd") == 600);
     CHECK(fabs(num(o, "depthOpacity") - .45) < 1e-6);
     drop(o);
-    expect_prompt(L"Open Architect", L"spherical backdrop", IDOK);
+    expect_prompt(L"HomeCraft", L"spherical backdrop", IDOK);
     command(R_ROTATE);
     CHECK(app.mouse_nav == NAV_ORBIT);
     wchar_t png[1024];
@@ -16398,7 +16398,7 @@ static void sky_commands(const wchar_t *dir) {
     command(REDO);
     CHECK(!count(get(plan(), "renderBackdrops")) && num(settings(plan()), "northAngle") == 40);
     command(VIEW_CLOSE_ALL);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -16509,7 +16509,7 @@ static void corner_view_commands(const wchar_t *dir) {
     command(UNDO);
     CHECK(!option(app.lens, "showLowerFloors", true) && !option(current_camera(), "showLowerFloors", true));
     CHECK(!SendMessageW(app.camera_bar, TB_ISBUTTONCHECKED, CAM_LOWER, 0));
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     CHECK(DeleteFileW(file));
     check_ui_idle();
@@ -16650,7 +16650,7 @@ static void reference_commands(void) {
     setbool(app.prefs, "showAbove", also);
     preferences_apply();
     preferences_save();
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     CHECK(!*app.reference_level && !reference_floor());
     check_ui_idle();
@@ -16980,7 +16980,7 @@ static void damaged_list_commands(void) {
     else
         unset(app.prefs, "estimatingList");
     CHECK(preferences_save());
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }
@@ -17111,7 +17111,7 @@ static void profile_commands(const wchar_t *dir) {
     command(NEW_PLAN);
     CHECK(!*app.roaming && wcslen(dir) < COUNT(app.roaming) && menu_enabled(IMPORT_PROFILE));
     CHECK(command_id("@IMPORT_PROFILE") == IMPORT_PROFILE);
-    expect_prompt(L"Open Architect", L"No earlier", IDOK);
+    expect_prompt(L"HomeCraft", L"No earlier", IDOK);
     command(IMPORT_PROFILE);
     wcscpy(app.roaming, dir);
     wchar_t root[1024], name[1024], catalog[1024], templates[1024];
@@ -17154,27 +17154,27 @@ static void profile_commands(const wchar_t *dir) {
     swprintf(alternate, COUNT(alternate), L"%ls\\Open 3D House Designer", dir);
     swprintf(name, COUNT(name), L"%ls\\Local Storage", alternate);
     CHECK(CreateDirectoryW(alternate, NULL) && CreateDirectoryW(name, NULL));
-    expect_choice(L"Earlier Open Architect Profiles", NULL);
+    expect_choice(L"Earlier Profiles", NULL);
     command(IMPORT_PROFILE);
-    expect_choice(L"Earlier Open Architect Profiles", L"Open 3D House Designer");
-    expect_prompt(L"Open Architect", L"No new templates", IDOK);
+    expect_choice(L"Earlier Profiles", L"Open 3D House Designer");
+    expect_prompt(L"HomeCraft", L"No new templates", IDOK);
     command(IMPORT_PROFILE);
-    expect_choice(L"Earlier Open Architect Profiles", L"Open Architect");
+    expect_choice(L"Earlier Profiles", L"Open Architect");
     expect_inspector(L"Import Earlier Data", earlier_cancel);
     command(IMPORT_PROFILE);
     CHECK(RemoveDirectoryW(name) && RemoveDirectoryW(alternate));
     expect_inspector(L"Import Earlier Data", earlier_changed);
-    expect_prompt(L"Open Architect", L"profile changed during review", IDOK);
+    expect_prompt(L"HomeCraft", L"profile changed during review", IDOK);
     command(IMPORT_PROFILE);
     CHECK(is(app.templates, "reviewEdit", "newer"));
     unset(app.templates, "reviewEdit");
     expect_inspector(L"Import Earlier Data", earlier_path_changed);
-    expect_prompt(L"Open Architect", L"profile changed during review", IDOK);
+    expect_prompt(L"HomeCraft", L"profile changed during review", IDOK);
     command(IMPORT_PROFILE);
     CHECK(!*app.catalog_path);
     swprintf(app.catalog_path, COUNT(app.catalog_path), L"%ls\\new-materials.json", dir);
     expect_inspector(L"Import Earlier Data", earlier_prefs_changed);
-    expect_prompt(L"Open Architect", L"profile changed during review", IDOK);
+    expect_prompt(L"HomeCraft", L"profile changed during review", IDOK);
     command(IMPORT_PROFILE);
     CHECK(num(app.prefs, "angleStep") == 15);
     unset(app.prefs, "angleStep");
@@ -17297,7 +17297,7 @@ static void plan_output_commands(const wchar_t *dir) {
     CHECK(!fseek(pdf, -24, SEEK_END) && fread(header, 1, 24, pdf) == 24 && strstr(header, "%%EOF") &&
           !fclose(pdf));
     CHECK(DeleteFileW(path) && stamp == json_stamp(0, plan()) && app.level == 0);
-    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
 }

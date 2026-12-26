@@ -751,7 +751,7 @@ unsafe fn runtime_instance(vr: &mut Viewer) -> bool {
         enabledExtensionNames: &raw mut extension,
         ..Default::default()
     };
-    if !write_name(&mut info.applicationInfo.applicationName, c"Open Architect") {
+    if !write_name(&mut info.applicationInfo.applicationName, c"HomeCraft") {
         return false;
     }
     info.applicationInfo.apiVersion = 1u64 << 48;

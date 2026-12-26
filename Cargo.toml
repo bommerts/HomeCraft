@@ -1,9 +1,9 @@
 [package]
-name = "architect"
+name = "homecraft"
 version = "0.1.0"
 edition = "2021"
 publish = false
-default-run = "architect"
+default-run = "homecraft"
 
 [profile.release]
 panic = "abort"
@@ -18,7 +18,7 @@ opt-level = 2
 regression = []
 
 [[bin]]
-name = "architect"
+name = "homecraft"
 path = "src/main.rs"
 test = false
 

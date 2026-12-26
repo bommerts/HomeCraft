@@ -8,6 +8,6 @@
     unreachable_code
 )]
 #![deny(static_mut_refs)]
-extern crate architect;
+extern crate homecraft;
 #[path = "../src/windows.rs"]
 mod windows;

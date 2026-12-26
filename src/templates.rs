@@ -1,7 +1,7 @@
 use crate::*;
 use std::ffi::CStr;
 
-const TEMPLATE_FILTER: &str = "Open Architect (*.house)\0*.house\0JSON (*.json)\0*.json\0";
+const TEMPLATE_FILTER: &str = "HomeCraft (*.house)\0*.house\0JSON (*.json)\0*.json\0";
 
 fn metric_unit(u: &CStr) -> bool {
     matches!(u.to_bytes(), b"mm" | b"cm" | b"m")
@@ -1700,7 +1700,7 @@ unsafe fn read_template(owner: *mut c_void, mode: TemplateImport) -> Option<i32>
         unsafe { PreviewDocument::load(data) }
     });
     let Some(doc) = loaded else {
-        unsafe { notice(wide_ptr!("Choose a valid Open Architect plan or template.")) };
+        unsafe { notice(wide_ptr!("Choose a valid HomeCraft plan or template.")) };
         return None;
     };
     let source = doc.drawing();

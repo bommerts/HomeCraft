@@ -23633,7 +23633,7 @@ static void test_model_files(void) {
     CHECK(!save_model(obj, o) && starts_with(pending, "keep stage"));
     CHECK(starts_with(obj, "old model") && starts_with(mtl, "old material"));
     CHECK(DeleteFileW(pending));
-    CHECK(save_model(obj, o) && starts_with(obj, "# Open Architect, m, Y up\nmtllib ") &&
+    CHECK(save_model(obj, o) && starts_with(obj, "# HomeCraft, m, Y up\nmtllib ") &&
           starts_with(mtl, "newmtl mat0"));
     CHECK(DeleteFileW(obj) && DeleteFileW(mtl));
     drop(o);

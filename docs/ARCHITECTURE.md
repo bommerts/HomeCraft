@@ -1,6 +1,6 @@
 # Architecture
 
-Open Architect is a Rust 2021 application for 64-bit Windows. See the
+HomeCraft is a Rust 2021 application for 64-bit Windows. See the
 [build instructions and code map](../README.md) for the main files.
 
 ## Window and drawing code

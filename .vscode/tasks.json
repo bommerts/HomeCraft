@@ -3,7 +3,7 @@
   "version": "2.0.0",
   "tasks": [
     {
-      "label": "Build Open Architect",
+      "label": "Build HomeCraft",
       "type": "process",
       "command": "pwsh",
       "args": ["-NoProfile", "-File", "${workspaceFolder}/build.ps1"],
@@ -11,7 +11,7 @@
       "problemMatcher": []
     },
     {
-      "label": "Test Open Architect",
+      "label": "Test HomeCraft",
       "type": "process",
       "command": "pwsh",
       "args": ["-NoProfile", "-File", "${workspaceFolder}/build.ps1", "-Test"],

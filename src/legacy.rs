@@ -1535,7 +1535,7 @@ impl ImportData {
         let (mut fields, mut options) = self.fields(name, partial);
         let ui=Inspector{
             owner:app().main.get(),
-            help:wide_ptr!("Bring in data from an earlier version of Open Architect. Import adds missing entries. Replace existing preferences lets earlier values take precedence. File history, recovery and undo settings stay unchanged. The earlier profile is read only."),
+            help:wide_ptr!("Bring data from an earlier profile into HomeCraft. Import adds missing entries. Replace existing preferences lets earlier values take precedence. File history, recovery and undo settings stay unchanged. The earlier profile is read only."),
             ..Default::default()
         };
         // SAFETY: only the private options tree is lent to the inspector.
@@ -1626,7 +1626,7 @@ unsafe fn choose_profile() {
     if found.is_empty() {
         unsafe {
             notice(wide_ptr!(
-                "No earlier Open Architect profile was found for this Windows account."
+                "No earlier profile was found for this Windows account."
             ))
         };
         return;
@@ -1637,12 +1637,8 @@ unsafe fn choose_profile() {
             .enumerate()
             .map(|(i, (_, name))| ListChoice::new(name, c"", i as i32, true))
             .collect();
-        let choices = ChoicePrompt::new(
-            wide_str!("Earlier Open Architect Profiles"),
-            rows,
-            0,
-            wide_str!("Review"),
-        );
+        let choices =
+            ChoicePrompt::new(wide_str!("Earlier Profiles"), rows, 0, wide_str!("Review"));
         unsafe { choices.show(app().main.get()) }
     } else {
         0

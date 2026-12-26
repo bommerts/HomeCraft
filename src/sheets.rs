@@ -2530,7 +2530,7 @@ pub(crate) unsafe fn print_sheets(
         warn: &mut warn,
         page: &mut page,
     };
-    print_document(owner, wide_str!("Open Architect Drawings"), &mut job)
+    print_document(owner, wide_str!("HomeCraft Drawings"), &mut job)
 }
 
 /// # Safety

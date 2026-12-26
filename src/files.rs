@@ -439,8 +439,8 @@ fn show_message(text: &str) {
 /// obey its ABI and retain no pointers after the modal dialog returns.
 pub unsafe fn choose_drawing(command: i32, current: &DrawingPath) -> Option<DrawingPath> {
     let (save, ext, filter) = match command {
-        SAVE_PLAN | SAVE_AS => (true, "house", "Open Architect Plan (*.house)\0*.house\0JSON (*.json)\0*.json\0"),
-        OPEN_PLAN => (false, "house", "House plans (*.house, *.plan, *.json)\0*.house;*.plan;*.json\0Open Architect Plan (*.house)\0*.house\0Chief Architect plan (*.plan)\0*.plan\0JSON (*.json)\0*.json\0"),
+        SAVE_PLAN | SAVE_AS => (true, "house", "HomeCraft Plan (*.house)\0*.house\0JSON (*.json)\0*.json\0"),
+        OPEN_PLAN => (false, "house", "House plans (*.house, *.plan, *.json)\0*.house;*.plan;*.json\0HomeCraft Plan (*.house)\0*.house\0Chief Architect plan (*.plan)\0*.plan\0JSON (*.json)\0*.json\0"),
         CHIEF_OPEN => (false, "plan", "Chief Architect plan (*.plan)\0*.plan\0"),
         IFC_OPEN => (false, "ifc", "IFC building (*.ifc)\0*.ifc\0"),
         DXF_OPEN => (false, "dxf", "AutoCAD drawings (*.dxf, *.dwg)\0*.dxf;*.dwg\0"),
@@ -895,7 +895,7 @@ impl FileAction {
             native_prompt(
                 app().main.get(),
                 wide_ptr!("Save changes to the current plan?"),
-                wide_ptr!("Open Architect"),
+                wide_ptr!("HomeCraft"),
                 3 | 32,
             )
         };
@@ -983,11 +983,7 @@ impl FileAction {
             return false;
         }
         if !unsafe { load_drawing(app().doc.as_ptr(), drawing) } {
-            unsafe {
-                notice(wide_ptr!(
-                    "This file is not a supported Open Architect plan."
-                ))
-            };
+            unsafe { notice(wide_ptr!("This file is not a supported HomeCraft plan.")) };
             return false;
         }
         let installed = app().doc.get().instance;

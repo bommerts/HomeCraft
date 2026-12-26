@@ -436,7 +436,7 @@ impl Pdf<'_> {
             return false;
         }
         let name = block.text(c"project");
-        f.bytes(b"<< /Producer (Open Architect) /Title ");
+        f.bytes(b"<< /Producer (HomeCraft) /Title ");
         title_string(
             f,
             if name.is_empty() {

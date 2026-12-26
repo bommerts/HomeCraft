@@ -16,7 +16,7 @@
 //!   never through a Rust reference to the whole record.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use architect::*;
+use homecraft::*;
 use state::{editor, Editor, Handle, Hwnd, SavedPlacement};
 use std::cell::Cell;
 use std::ptr::NonNull;
@@ -161,7 +161,7 @@ mod state {
     //!
     //! Window and GDI handles are opaque tokens that Windows validates on
     //! every use, so storing or returning one is safe.
-    use architect::*;
+    use homecraft::*;
     use std::cell::Cell;
     use std::ffi::CStr;
 
@@ -1084,7 +1084,7 @@ pub unsafe extern "C" fn notice(message: *mut u16) {
     };
     // SAFETY: the caller lends terminated text, the title is static and
     // the owner is this desktop's main window or null. MB_ICONINFORMATION.
-    unsafe { native_prompt(ed.main(), message, wide_ptr!("Open Architect"), 64) };
+    unsafe { native_prompt(ed.main(), message, wide_ptr!("HomeCraft"), 64) };
 }
 
 /// Pixel sizes of the fixed desktop bands at one DPI.
@@ -1933,7 +1933,7 @@ fn named_command(ed: Editor, command: i32, live: impl Fn() -> bool) -> bool {
             }
         }
         ABOUT => show_notice(wide_str!(
-            "Open Architect 0.1.0\nWindows Rust edition\nCopyright (C) 2026 the Open Architect authors\nGNU General Public License v3 or later"
+            "HomeCraft 0.1.0\nWindows Rust edition\nCopyright (C) 2026 the HomeCraft authors\nGNU General Public License v3 or later"
         )),
         _ => {
             // SAFETY: an edit command on the editor thread. It reads the

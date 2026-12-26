@@ -16,7 +16,7 @@ fn main() {
     );
     println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
     println!("cargo:rustc-link-arg-bins=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'");
-    println!("cargo:rustc-link-arg-bin=architect=/ENTRY:wWinMainCRTStartup");
+    println!("cargo:rustc-link-arg-bin=homecraft=/ENTRY:wWinMainCRTStartup");
     if env::var_os("CARGO_FEATURE_REGRESSION").is_some() {
         for entry in std::fs::read_dir("native").unwrap().flatten() {
             if entry.path().extension().is_some_and(|e| e == "h") {

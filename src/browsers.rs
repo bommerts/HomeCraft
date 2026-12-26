@@ -9844,7 +9844,7 @@ fn object_credits(library: PlanRef<'_>, item: PlanRef<'_>) -> Option<[u16; 2048]
     let info=bounded_label(&[item.text(c"name"),c"\n",item.text(c"original"),c" by ",item.text(c"creator"),
         if url.is_empty(){c""}else{c"\n"},url,c"\n\nSweet Home 3D / ",pack,c" 1.9.3\n",
         source.text(c"credit"),c"\n",source.text(c"url"),c"\n",source.text(c"license"),c"\n\n",
-        source.text(c"terms"),c"\n\nOpen Architect contributors adapted the geometry, finishes and plan symbol. The model keeps its original license."],2047);
+        source.text(c"terms"),c"\n\nHomeCraft contributors adapted the geometry, finishes and plan symbol. The model keeps its original license."],2047);
     let mut message = [0; 2048];
     write_wide(&mut message, &info);
     Some(message)
@@ -9862,7 +9862,7 @@ fn object_credits_keep_original_source_license_and_attribution() {
         let message = object_credits(lib.view(), item.view()).unwrap();
         let extra = if origin.is_empty() { "" } else { "\nsource" };
         assert_eq!(String::from_utf16(wide_content(&message)).unwrap(),
-        format!("Label\nOriginal by Person{extra}\n\nSweet Home 3D / Example 1.9.3\ncredit\nurl\nlicense\n\nterms\n\nOpen Architect contributors adapted the geometry, finishes and plan symbol. The model keeps its original license."));
+        format!("Label\nOriginal by Person{extra}\n\nSweet Home 3D / Example 1.9.3\ncredit\nurl\nlicense\n\nterms\n\nHomeCraft contributors adapted the geometry, finishes and plan symbol. The model keeps its original license."));
     }
     assert!(object_credits(PlanRef::empty(), item.view()).is_none());
 }

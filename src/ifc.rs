@@ -233,7 +233,7 @@ impl<'a> StepFile<'a> {
         self.out.print(format_args!(
             "ISO-10303-21;\nHEADER;\n\
              FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');\n\
-             FILE_NAME({},'{seconds}',({}),({}),'Open Architect 0.1.0','Open Architect','');\n\
+             FILE_NAME({},'{seconds}',({}),({}),'HomeCraft 0.1.0','HomeCraft','');\n\
              FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n",
             Quoted(text_or(filename, c"House.ifc")),
             credit(author),
@@ -243,14 +243,14 @@ impl<'a> StepFile<'a> {
         let person = self.record(c"IFCPERSON", format_args!("$,$,{person},$,$,$,$,$"));
         let company = Quoted(text_or(organization, c"Unknown"));
         let company = self.record(c"IFCORGANIZATION", format_args!("$,{company},$,$,$"));
-        let publisher = self.record(c"IFCORGANIZATION", format_args!("$,'Open Architect',$,$,$"));
+        let publisher = self.record(c"IFCORGANIZATION", format_args!("$,'HomeCraft',$,$,$"));
         let user = self.record(
             c"IFCPERSONANDORGANIZATION",
             format_args!("{person},{company},$"),
         );
         let tool = self.record(
             c"IFCAPPLICATION",
-            format_args!("{publisher},'0.1.0','Open Architect','OpenArchitect'"),
+            format_args!("{publisher},'0.1.0','HomeCraft','HomeCraft'"),
         );
         let time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4775,7 +4775,7 @@ mod tests {
         let holes = tree(&format!("[{}]", vec!["[]"; 257].join(",")));
         let (mut good, mut bad) = (house(), altered(c"roofPlanes", c"holes", holes));
         let mut library = catalog();
-        let name = format!("OpenArchitect-ifc-{}.ifc", std::process::id());
+        let name = format!("HomeCraft-ifc-{}.ifc", std::process::id());
         let path = std::env::temp_dir().join(name);
         let mut target: Vec<u16> = path.to_str().unwrap().encode_utf16().collect();
         target.push(0);

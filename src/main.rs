@@ -11,8 +11,8 @@
 #[path = "windows.rs"]
 mod windows;
 #[cfg(not(test))]
-use architect::native_editor as app;
-use architect::*;
+use homecraft::native_editor as app;
+use homecraft::*;
 #[no_mangle]
 pub unsafe extern "C" fn native_folder(owner: *mut c_void, path: *mut u16) -> bool {
     return ((ShellExecuteW(
@@ -343,7 +343,7 @@ pub unsafe extern "system" fn wWinMain(
     let mut path = startup_path();
     let Some(gate) = StartupGate::acquire() else {
         notice(wide_ptr!(
-            "Open Architect could not finish starting. Try opening the drawing again."
+            "HomeCraft could not finish starting. Try opening the drawing again."
         ));
         return 1;
     };
@@ -403,7 +403,7 @@ pub unsafe extern "system" fn wWinMain(
     let h: *mut c_void = CreateWindowExW(
         0u32,
         wide_ptr!("OpenArchitect"),
-        wide_ptr!("Open Architect"),
+        wide_ptr!("HomeCraft"),
         ((((((0 | 12582912) | 524288) | 262144) | 131072) | 65536) | 33554432) as u32,
         if (restore as i32) != 0 {
             start.left

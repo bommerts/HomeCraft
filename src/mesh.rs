@@ -1319,7 +1319,7 @@ unsafe fn flat_model(f: *mut c_void, m: &mut Model) -> bool {
     let mut base: V3 = times(plus(m.bounds.lo, m.bounds.hi), 0.5f64);
     base.y = m.bounds.lo.y;
     if stl {
-        let head: [u8; 80] = fixed_name("Open Architect, binary STL in millimeters");
+        let head: [u8; 80] = fixed_name("HomeCraft, binary STL in millimeters");
         write_bytes(f, &head);
         write32(f, m.bounds.triangles as u32);
     } else if studio {
@@ -1669,7 +1669,7 @@ fn zip_header_bytes(e: &Entry, central: bool) -> Vec<u8> {
 unsafe fn export_obj(obj: *mut c_void, mtl: *mut c_void, m: &mut Model, library: *mut i8) -> bool {
     fprintf(
         obj,
-        c"# Open Architect, %s, Y up\n".as_ptr().cast_mut(),
+        c"# HomeCraft, %s, Y up\n".as_ptr().cast_mut(),
         drawing_unit(m.options.text(c"units")).id.as_ptr(),
     );
     if !mtl.is_null() {
@@ -1889,7 +1889,7 @@ unsafe fn collada_source(f: *mut c_void, v: &[Vertex], i: i32, column: i32) {
 }
 
 unsafe fn collada(f: *mut c_void, m: &mut Model) -> bool {
-    fputs(c"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<COLLADA xmlns=\"http://www.collada.org/2005/11/COLLADASchema\" version=\"1.4.1\"><asset><contributor><authoring_tool>Open Architect</authoring_tool></contributor>".as_ptr().cast_mut(), f);
+    fputs(c"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<COLLADA xmlns=\"http://www.collada.org/2005/11/COLLADASchema\" version=\"1.4.1\"><asset><contributor><authoring_tool>HomeCraft</authoring_tool></contributor>".as_ptr().cast_mut(), f);
     let mut now: _SYSTEMTIME = _SYSTEMTIME::default();
     GetSystemTime(&raw mut now);
     let mut stamp: [i8; 48] = [0; 48];
@@ -2269,7 +2269,7 @@ unsafe fn gltf_output(f: *mut c_void, bin: *mut c_void, m: &mut Model) -> bool {
         write32(f, 0u32);
         write32(f, 1313821514u32);
     }
-    fputs(c"{\"asset\":{\"version\":\"2.0\",\"generator\":\"Open Architect\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"House\",\"children\":[".as_ptr().cast_mut(), f);
+    fputs(c"{\"asset\":{\"version\":\"2.0\",\"generator\":\"HomeCraft\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"House\",\"children\":[".as_ptr().cast_mut(), f);
     {
         let mut i: i32 = 0;
         while i < (m.pieces.len() as i32) {

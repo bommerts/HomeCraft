@@ -3,12 +3,12 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "Open Architect (Rust)",
+      "name": "HomeCraft (Rust)",
       "type": "cppvsdbg",
       "request": "launch",
-      "program": "${workspaceFolder}/Open Architect.exe",
+      "program": "${workspaceFolder}/HomeCraft.exe",
       "cwd": "${workspaceFolder}",
-      "preLaunchTask": "Build Open Architect"
+      "preLaunchTask": "Build HomeCraft"
     }
   ]
 }

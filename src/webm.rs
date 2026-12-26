@@ -24,7 +24,7 @@ const FILE_LIMIT: u32 = 512 * 1024 * 1024;
 const SAMPLE_LIMIT: u32 = 64 * 1024 * 1024;
 const FRAME_LIMIT: u32 = 18000;
 const CLUSTER_MS: u32 = 30000;
-const APP: &[u8] = b"Open Architect";
+const APP: &[u8] = b"HomeCraft";
 /// Numbered features, each with a length: profile 0, 8 bit color, 4:2:0 chroma.
 const VP9_FEATURES: [u8; 9] = [1, 1, 0, 3, 1, 8, 4, 1, 0];
 

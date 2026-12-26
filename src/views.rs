@@ -1862,7 +1862,7 @@ fn title_text() -> Vec<u16> {
     }
     value.extend(" - [".encode_utf16());
     value.extend(view_label(view_active()));
-    value.extend("] - Open Architect".encode_utf16());
+    value.extend("] - HomeCraft".encode_utf16());
     value.push(0);
     value
 }
@@ -6499,7 +6499,7 @@ fn views_are_named_by_kind_label_and_document() {
             view_title(std::ptr::null_mut());
             view_title(title.as_mut_ptr());
         }
-        assert_eq!(text_of(&title), "Untitled - [Floor Plan] - Open Architect");
+        assert_eq!(text_of(&title), "Untitled - [Floor Plan] - HomeCraft");
         // SAFETY: the title is built from this thread's own editor.
         let owned = unsafe { desktop_title() };
         assert_eq!(owned.last(), Some(&0));

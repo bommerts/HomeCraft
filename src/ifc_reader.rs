@@ -251,6 +251,10 @@ impl<'file> Step<'file> {
             ..Default::default()
         }
     }
+    fn is_native_export(&self) -> bool {
+        let name = arg(self.application, 2);
+        eq(name, c"'HomeCraft'") || eq(name, c"'Open Architect'")
+    }
     fn entities(&self) -> impl Iterator<Item = Entity<'file>> + 'file {
         self.file
             .into_iter()
@@ -2311,7 +2315,7 @@ fn storeys<'file>(s: &Step<'file>, mut plan: PlanEdit<'_>) -> Option<Storeys<'fi
     crt_sort(&mut floors, |a, b| {
         compare_measure(a.elevation, b.elevation)
     });
-    let own = eq(arg(s.application, 2), c"'Open Architect'")
+    let own = s.is_native_export()
         || !specification(s, s.project, Some(c"'O3HD_Plan'"), c"'PlanUnits'").is_null();
     let mut kept = Vec::<Floor>::with_capacity(floors.len());
     let mut base = 0;
@@ -3860,7 +3864,7 @@ fn import_opening<'file>(
         return false;
     }
     let mut sill = g.body.start.z - level.elevation;
-    let native = eq(arg(s.application, 2), c"'Open Architect'");
+    let native = s.is_native_export();
     if fill.is_null() && (height < 60. || sill >= 6.) && !native {
         return false;
     }
@@ -4411,6 +4415,21 @@ mod tests {
 
     fn accepts(data: &str) -> bool {
         part21::parse(&file("", data)).is_some()
+    }
+
+    #[test]
+    fn native_ifc_exports_recognize_both_product_names() {
+        for (name, native) in [
+            ("HomeCraft", true),
+            ("Open Architect", true),
+            ("Other", false),
+        ] {
+            let source = file("", &format!("#1=IFCAPPLICATION($,'0.1.0','{name}',$);"));
+            let index = part21::parse(&source).unwrap();
+            let mut step = Step::start(&index, 16);
+            step.application = step.item(0);
+            assert_eq!(step.is_native_export(), native);
+        }
     }
 
     /// Write a value back in its shortest form.

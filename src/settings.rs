@@ -1203,7 +1203,7 @@ fn preference_fields(choices: &[InspectorChoices; 2], metric: bool) -> Inspector
             wide_str!("Keyboard shortcuts"),
             CHOICE,
         )
-        .options(c"default=Default|classic=Classic Open Architect keys");
+        .options(c"default=Default|classic=Classic HomeCraft keys");
     fields
         .add(
             wide_str!("Edit"),

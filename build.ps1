@@ -29,8 +29,8 @@ try {
             Pop-Location
         }
     }
-    Copy-Item -LiteralPath "$output\release\architect.exe" -Destination 'Open Architect.exe' -Force
-    Write-Output "Built $PSScriptRoot\Open Architect.exe"
+    Copy-Item -LiteralPath "$output\release\homecraft.exe" -Destination 'HomeCraft.exe' -Force
+    Write-Output "Built $PSScriptRoot\HomeCraft.exe"
 } finally {
     Pop-Location
     foreach ($item in [Environment]::GetEnvironmentVariables('Process').Keys) {
