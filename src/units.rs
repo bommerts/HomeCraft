@@ -251,9 +251,9 @@ pub(crate) fn measurement_text(
     }
 }
 
-/// Read the same decimal, exponent and hexadecimal prefixes accepted
-/// by the original Windows drawing tools. Each caller decides if the
-/// remaining bytes and nonfinite values are valid for its file format.
+/// Read a decimal, exponent or hexadecimal prefix with Windows `strtod`.
+/// Each caller decides whether the remaining bytes and nonfinite values
+/// are valid for its file format.
 pub(crate) fn numeric_prefix(input: &CStr) -> Option<(f64, &[u8])> {
     let mut end = std::ptr::null_mut();
     // SAFETY: input is terminated. The CRT only reads it and returns

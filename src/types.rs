@@ -3496,7 +3496,7 @@ pub struct DxfFile {
     pub extent: Bounds,
     pub version: [i8; 48],
 }
-/// A pointer-sized entry in the read-only tables shared with the C host.
+/// A pointer-sized entry in the editor's read-only tables.
 #[repr(transparent)]
 #[derive(Copy, Clone)]
 pub struct StaticText(*const i8);

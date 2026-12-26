@@ -327,7 +327,7 @@ editor_fields! {
 impl App {
     fn empty() -> Box<Self> {
         // SAFETY: all fields are numbers, booleans, nullable pointers,
-        // optional callbacks or aggregates of these, as in the C host.
+        // optional callbacks or aggregates of these. All accept zero.
         unsafe { Box::<Self>::new_zeroed().assume_init() }
     }
 

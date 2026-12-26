@@ -339,7 +339,6 @@ fn difference(all: &Boundary, result: &mut Boundary) -> bool {
                 }
             }
         }
-        /* Same order as the old qsort for finite cuts; NaN sorts last. */
         cuts.sort_unstable_by(f64::total_cmp);
         for j in 1..cuts.len() {
             if cuts[j] - cuts[j - 1] < 0.005f64 {

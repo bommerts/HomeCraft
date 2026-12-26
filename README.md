@@ -93,9 +93,9 @@ after building. The installer goes in `release` and uses the version from
 **HomeCraft.exe**.
 
 Use `.\build.ps1 -Test` to build and run the Rust unit tests (1,800+ tests)
-and the original **house** (192,000+ checks) and **shell** (25,700+ checks)
-regression suites. The C suites call the Rust implementation to exercise the
-plan model, geometry, importers, exporters, thread safety and desktop UI.
+and the **house** (192,000+ checks) and **shell** (25,700+ checks)
+regression suites. These suites exercise the plan model, geometry,
+importers, exporters, thread safety and desktop UI.
 They use temporary files and offscreen drawing surfaces.
 
 In VS Code, press **F5** with the **HomeCraft (Rust)** launch
@@ -250,22 +250,11 @@ A classic preset is also available in Preferences.
 
 ## Code map
 
-The editor started as a mechanical translation from C17 and has since been
-converted mostly to safe Rust (over 73% of non-test Rust lines now live
-outside `unsafe` functions and blocks, with raw pointer casts reduced by
-more than 97%). Plan parsing, unit conversions, geometry, terrain, 3D scene
-building, path-traced preview workers, IFC export, cost estimating, CAD
-editing, image and video processing, scoped OpenGL rendering, and typed
-Win32 shell, dialog, toolbar, view and browser message handling now use safe
-Rust interfaces with thread-affinity and callback-reentry checks.
-
-Remaining `unsafe` code is isolated mostly to C-ABI exports (for Win32
-callbacks and the native regression harness), thin Win32/OpenGL/CRT wrappers,
-and remaining unconverted sections in files such as `browsers.rs`,
-`layout_editor.rs`, `plan.rs` and `walls.rs`. See
-[Architecture](docs/ARCHITECTURE.md) for ownership and build details. The
-[performance comparison](docs/PERFORMANCE.md) covers the initial Rust port
-and the C edition with the same catalog.
+HomeCraft uses safe Rust interfaces for plan editing, geometry, rendering,
+file exchange and Windows message handling. See the
+[architecture notes](docs/ARCHITECTURE.md) for details on data ownership,
+thread safety and native interfaces. The [Windows benchmarks](docs/PERFORMANCE.md)
+cover startup, editing, 3D navigation, memory use and build times.
 
 | Path | What it does |
 |---|---|
@@ -282,7 +271,7 @@ and the C edition with the same catalog.
 | `src/dxf*.rs`, `dwg.rs`, `ifc.rs`, `binary_plan.rs`, `mesh.rs`, `svg.rs`, `images.rs`, `legacy.rs` | CAD, BIM, binary plan, 3D mesh, image and legacy Electron data exchange |
 | `native/resources.rc`, `library.json`, `models.bin`, `icons.svg` | Embedded Windows resources, catalog/pricing metadata, indexed 3D geometry and toolbar icons |
 | `native/stock.json`, `stock.bin` | Additional object definitions, source credits, floor-plan outlines and indexed meshes |
-| `native/tests.c`, `shell_tests.c`, `*.h` | C regression tests and their interface to the Rust code |
+| `native/tests.c`, `shell_tests.c`, `*.h` | Regression tests for the editor and Windows interface |
 
 ## Authors
 

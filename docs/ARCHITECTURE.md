@@ -18,14 +18,11 @@ HomeCraft is a Rust 2021 application for 64-bit Windows. See the
 
 ## Data ownership
 
-The editor started as a mechanical translation from C17 and has since been
-converted mostly to safe Rust (over 73% of non-test Rust lines now live
-outside `unsafe` functions and blocks). It retains C-compatible data layouts
-and `extern "C"` exports where Win32 callbacks, plugins and the native
-regression drivers require them. The Windows and OpenGL declarations in
-`src/sys.rs` also cover the C runtime used for allocation, formatting and
-file operations. Remaining `unsafe` code is concentrated at those native
-boundaries and in unconverted parts of files such as `browsers.rs`,
+The editor uses C-compatible data layouts and `extern "C"` exports where
+Win32 callbacks, plugins and the regression tests require them.
+`src/sys.rs` declares the Windows, OpenGL and runtime functions used for
+drawing, allocation, formatting and file operations. Most `unsafe` code
+handles these interfaces or accesses editor data in `browsers.rs`,
 `layout_editor.rs`, `plan.rs` and `walls.rs`.
 
 Shared editor state is bound to the main editor thread (`on_editor_thread()`
@@ -141,13 +138,11 @@ separate test drivers. They exercise the Rust editor through its C calling
 interface. Keep the matching declarations and structure layouts in the
 test headers up to date when that interface changes.
 
-For an optional side-by-side check, run `tools/benchmark.py` with 64-bit
-Python and pywin32. Pass the two release executables as arguments. Use a
-baseline built from commit `09e953a` so both apps have the same catalog.
-The script uses a private desktop and temporary profiles. It alternates
-launch order, measures editing and navigation, and compares the saved
-plan and two PNG exports. Use `--outputs` with a new directory to retain
-one set of comparison files per executable.
+The [Windows benchmark](PERFORMANCE.md) measures editing and navigation
+on a private desktop with temporary profiles. It checks that the saved
+plan and two PNG exports match across runs. To compare builds, pass
+multiple release executables with the same catalog to `tools/benchmark.py`.
+Use `--outputs` with a new directory to keep one set of files per build.
 
 ## Historical design notes
 

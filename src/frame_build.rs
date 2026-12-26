@@ -24,9 +24,8 @@ fn position2(u: V, n: V, s: f64, t: f64) -> V {
     return add(mul(u, s), mul(n, t));
 }
 
-/// Order used by every framing sort. Adding 0.0 folds -0.0 into 0.0, so all
-/// ordered values compare as the old C comparator did; `total_cmp` also gives
-/// NaN a fixed place, so the sort never sees an inconsistent order.
+/// All framing sorts treat -0.0 and 0.0 as equal. Adding 0.0 normalizes
+/// the sign before `total_cmp` orders the values, including NaNs.
 fn by_offset(x: f64, y: f64) -> core::cmp::Ordering {
     (x + 0.0).total_cmp(&(y + 0.0))
 }
@@ -413,8 +412,7 @@ struct PanelFrame<'r> {
     end: f64,
     bottom: f64,
     top_depth: f64,
-    /// Stud offsets already used. Never grows past `cap`; reaching it marks
-    /// the frame as limited, as the fixed C buffer did.
+    /// Stud offsets already used. Reaching `cap` marks the frame as limited.
     taken: Vec<f64>,
     cap: usize,
     rough: &'r [Rough],
@@ -782,7 +780,7 @@ fn frame_strip(
     }
     let nt = clamp(s.number(c"topPlates", 2.), 1., 3.) as i32;
     let nb = clamp(s.number(c"bottomPlates", 1.), 1., 2.) as i32;
-    // Same 32..=16384 stud limit as the old fixed buffer.
+    // Reserve between 32 and 16,384 stud offsets.
     let cap: usize = clamp(
         ceil((end.x - start.x) / st.spacing) + 32.0f64 + (openings as f64) * 16.0f64,
         32.0f64,

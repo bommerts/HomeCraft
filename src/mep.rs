@@ -710,7 +710,7 @@ struct RunLine<'a> {
     host: bool,
 }
 
-/// The C comparison `(x > y) - (x < y)`. A NaN is equal to every number.
+/// Treat unordered values as equal when either argument is NaN.
 fn number_order(x: f64, y: f64) -> Ordering {
     if x > y {
         Ordering::Greater

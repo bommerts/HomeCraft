@@ -50,7 +50,7 @@ static COLLECTIONS: [&CStr; 40] = [
     c"textures",
 ];
 
-/// Finish keys longer than this are skipped, as the C editor did.
+/// Maximum size of a finish key in bytes, including its NUL terminator.
 const KEY_BYTES: usize = 768;
 
 /// View a C string without copying it. A null pointer reads as empty.
@@ -80,7 +80,7 @@ fn fixed_text<const N: usize>(text: &[u8]) -> [i8; N] {
     out
 }
 
-/// Join a finish key, rejecting one that the C editor could not have stored.
+/// Join a finish key, rejecting empty keys and those that exceed the limit.
 fn binding_key(parts: &[&[u8]]) -> Option<CString> {
     let key = parts.concat();
     (!key.is_empty() && key.len() < KEY_BYTES).then(|| c_text(key))

@@ -36,7 +36,7 @@ const CAP_FINISH: u32 = 0x40000000;
 const POCHE_COLOR: u32 = 0x393633;
 const EARTH_COLOR: u32 = 0xb6a28a;
 
-/// Ordered values compare as the C comparators did, with -0 equal to 0.
+/// Adding 0.0 makes both signs of zero compare equal.
 /// `total_cmp` also gives NaN a place, so a bad vertex cannot upset a sort.
 fn ascending(a: f64, b: f64) -> Ordering {
     (a + 0.0).total_cmp(&(b + 0.0))

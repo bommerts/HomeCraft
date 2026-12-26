@@ -1843,8 +1843,8 @@ pub unsafe extern "C" fn timber_outline(m: *mut Timber, q: *mut V) -> i32 {
     points.len() as i32
 }
 
-/// Orders points by x, then y. Adding 0.0 folds -0.0 into 0.0 so ties match
-/// the old C comparator, while `total_cmp` keeps the order total.
+/// Orders points by x, then y. Adding 0.0 makes both signs of zero
+/// compare equal under `total_cmp`.
 fn compare_vec(a: &V, b: &V) -> core::cmp::Ordering {
     (a.x + 0.0)
         .total_cmp(&(b.x + 0.0))

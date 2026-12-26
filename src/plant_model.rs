@@ -51,7 +51,7 @@ pub unsafe extern "C" fn plant_seed(s: *const i8) -> u32 {
     seed_for_plant(id)
 }
 
-/// Hash the UTF-16 words used by the original editor, excluding the terminator.
+/// Hash the plant ID as UTF-16 words, excluding the terminator.
 pub(crate) fn seed_for_plant(id: &std::ffi::CStr) -> u32 {
     windows_units(id).fold(2166136261, |h, u| (h ^ u32::from(u)).wrapping_mul(16777619))
 }

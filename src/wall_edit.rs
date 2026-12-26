@@ -69,7 +69,7 @@ struct OpeningRange {
     last: f64,
 }
 
-/// Three-way result of a C comparison, where NaN compares equal.
+/// Return Equal when neither comparison holds, including for NaN.
 fn sign(above: bool, below: bool) -> Ordering {
     if above {
         Ordering::Greater

@@ -804,8 +804,8 @@ fn sha1(data: &[u8]) -> [u8; 20] {
     digest
 }
 
-// Match the earlier desktop app's path suffix, used to distinguish plans
-// with the same file name in different folders.
+// Keep the archive suffix stable for plans with identical names in
+// different folders.
 fn path_tag(path: &[u16]) -> Option<String> {
     let mut full = full_path(path)?;
     // Keep the Windows case mapping, which existing folder names rely on.

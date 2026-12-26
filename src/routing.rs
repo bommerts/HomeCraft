@@ -478,7 +478,7 @@ fn coord(s: f64, c: f64, vertical: bool) -> V {
     }
 }
 
-/// The C comparison `(x > y) - (x < y)`. A NaN is equal to every number.
+/// Treat unordered values as equal when either argument is NaN.
 fn number_order(x: f64, y: f64) -> Ordering {
     if x > y {
         Ordering::Greater
@@ -2317,7 +2317,7 @@ mod tests {
     }
 
     #[test]
-    fn number_order_matches_the_c_comparison() {
+    fn number_order_treats_signed_zeros_and_unordered_pairs_as_equal() {
         assert_eq!(number_order(1.0, 2.0), Ordering::Less);
         assert_eq!(number_order(2.0, 1.0), Ordering::Greater);
         assert_eq!(number_order(-0.0, 0.0), Ordering::Equal);

@@ -1725,7 +1725,7 @@ mod tests {
     }
 
     #[test]
-    fn joined_text_stops_where_a_c_buffer_would() {
+    fn joined_text_reserves_one_byte_for_the_terminator() {
         assert_eq!(joined_text(6, &[c"abc", c"def"]).as_c_str(), c"abcde");
         assert_eq!(joined_text(7, &[c"abc", c"def"]).as_c_str(), c"abcdef");
         assert_eq!(joined_text(1, &[c"abc"]).as_c_str(), c"");
@@ -1781,7 +1781,7 @@ mod tests {
 
     #[test]
     fn equal_names_keep_the_windows_tie_order() {
-        // The original sorter moves the largest name last, so ties reverse
+        // The Windows sorter moves the largest name last, so ties reverse
         // only where its short selection pass swaps them.
         let names = [c"b", c"A", c"a", c"B", c"c"];
         let mut tagged: Vec<(usize, &CStr)> = names.into_iter().enumerate().collect();

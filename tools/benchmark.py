@@ -1,4 +1,4 @@
-"""Compare release EXEs on a private Windows desktop. Requires 64-bit Python and pywin32."""
+"""Benchmark HomeCraft builds on a private Windows desktop. Requires 64-bit Python and pywin32."""
 import argparse
 import hashlib
 import json
@@ -19,7 +19,7 @@ import win32service
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "native"
-# Application command IDs shared by both editions.
+# HomeCraft command IDs.
 SAVE, UNDO, REDO, DELETE, SELECT_ALL = 140, 144, 145, 149, 214
 FIT, ZOOM_IN, ZOOM_OUT, PLAN, ORBIT, PNG, REOPEN = 157, 158, 159, 183, 184, 205, 4000
 LEFT, RIGHT = 5156, 5157

@@ -331,8 +331,7 @@ fn planks_tile(t: &mut Tile) {
                             i += 1;
                         }
                     }
-                    // The comparator matches the original `qsort` callback,
-                    // which ranks unordered values as equal.
+                    // Treat unordered values as equal.
                     joints[..n as usize]
                         .sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
                     {
@@ -1150,7 +1149,7 @@ impl Course {
 }
 
 /// Splits the tile into `n` courses of random height, each cut into random
-/// widths. Draws the same random sequence as the original C layout.
+/// widths. Keep the draw order stable so each seed reproduces its pattern.
 fn courses(seed: u32, n: i32, height_var: f64, aspect: f64, width_var: f64) -> Vec<Course> {
     let mut rng: u32 = rng_state(seed);
     let mut rows: Vec<Course> = vec![Course::EMPTY; n.max(0) as usize];

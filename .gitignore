@@ -1,6 +1,5 @@
 /build/
 release/
 *.log
-/Open Architect.exe
 /HomeCraft.exe
 /target/

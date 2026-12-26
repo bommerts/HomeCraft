@@ -21,7 +21,7 @@ use state::{editor, Editor, Handle, Hwnd, SavedPlacement};
 use std::cell::Cell;
 use std::ptr::NonNull;
 
-// The C host accesses the same cells by their original field offsets.
+// Native callers rely on the exported editor state's field offsets.
 // SAFETY: App contains only fields for which zero is a valid initial value.
 #[export_name = "app"]
 static mut DESKTOP: App = unsafe { zeroed() };

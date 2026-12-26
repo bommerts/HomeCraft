@@ -2847,7 +2847,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_fields_like_the_c_decoder() {
+    fn reads_the_first_matching_field_and_handles_invalid_numbers() {
         let recs =
             records(b"0\nline\n10\n 2.5\n20\n3x\n40\n1e13\n62\n99999999999\n70\n-7.9\n10\n9\n");
         let r = recs.get(0);
